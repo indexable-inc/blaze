@@ -28,6 +28,8 @@ use core::alloc::Allocator;
 
 use blaze_own::{Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
 use crate::ids::{Mutability, Ty};
 use crate::type_set::erase_regions;
@@ -344,7 +346,7 @@ pub fn may_overlap(
     disjoint_bounds: &[DisjointBound],
     scratch: Alloc<'_>,
 ) -> bool {
-    let mut stack: Vec<(Ty, Ty), Alloc<'_>> = Vec::with_capacity_in(8, scratch);
+    let mut stack: GuardedVec<'_, (Ty, Ty)> = GuardedVec::with_capacity_in(8, scratch);
     stack.push((a, b));
 
     while let Some((x, y)) = stack.pop() {
@@ -487,17 +489,17 @@ pub fn may_overlap(
 #[derive(Debug)]
 pub struct UnionTy<'a> {
     /// Sorted strictly ascending by `member.key` (each entry's index is its local tag).
-    members: Vec<UnionMember, Alloc<'a>>,
+    members: GuardedVec<'a, UnionMember>,
     /// Sorted, deduplicated `T != U` disjointness bounds in scope for this union.
-    disjoint_bounds: Vec<DisjointBound, Alloc<'a>>,
+    disjoint_bounds: GuardedVec<'a, DisjointBound>,
 }
 
 impl<'a> UnionTy<'a> {
     /// Constructs an empty (uninhabited, `!`) union.
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
-            members: Vec::new_in(alloc),
-            disjoint_bounds: Vec::new_in(alloc),
+            members: GuardedVec::new_in(alloc),
+            disjoint_bounds: GuardedVec::new_in(alloc),
         }
     }
 
@@ -527,14 +529,14 @@ impl<'a> UnionTy<'a> {
         policy: DuplicatePolicy,
         alloc: Alloc<'a>,
     ) -> Result<Self, UnionError> {
-        let mut disjoint_bounds = Vec::with_capacity_in(raw_bounds.len(), alloc);
+        let mut disjoint_bounds = GuardedVec::with_capacity_in(raw_bounds.len(), alloc);
         for &b in raw_bounds {
             disjoint_bounds.push(DisjointBound::new(cx, b.lhs, b.rhs, alloc));
         }
         disjoint_bounds.sort_unstable();
         disjoint_bounds.dedup();
 
-        let mut members = Vec::with_capacity_in(raw_members.len(), alloc);
+        let mut members = GuardedVec::with_capacity_in(raw_members.len(), alloc);
         for &ty in raw_members {
             if ty == Ty::NEVER {
                 // `!` is the algebraic identity element of union (`A | ! == A`).
@@ -752,7 +754,7 @@ impl<'a> UnionTy<'a> {
                 Ok(NarrowResult::Single(sole.ty))
             }
             _ => {
-                let mut members = Vec::with_capacity_in(rem_len, alloc);
+                let mut members = GuardedVec::with_capacity_in(rem_len, alloc);
                 if let Some(head) = self.members.get(..pos) {
                     members.extend_from_slice(head);
                 }
@@ -760,7 +762,7 @@ impl<'a> UnionTy<'a> {
                     members.extend_from_slice(tail);
                 }
 
-                let mut disjoint_bounds = Vec::with_capacity_in(self.disjoint_bounds.len(), alloc);
+                let mut disjoint_bounds = GuardedVec::with_capacity_in(self.disjoint_bounds.len(), alloc);
                 disjoint_bounds.extend_from_slice(&self.disjoint_bounds);
 
                 Ok(NarrowResult::Union(UnionTy {
@@ -793,7 +795,7 @@ impl<'a> UnionTy<'a> {
         matched: &[Ty],
         alloc: Alloc<'a>,
     ) -> Result<NarrowResult<'a>, UnionError> {
-        let mut removed: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.members.len(), alloc);
+        let mut removed: GuardedVec<'a, bool> = GuardedVec::with_capacity_in(self.members.len(), alloc);
         removed.resize(self.members.len(), false);
         let mut remaining = self.members.len();
 
@@ -823,13 +825,13 @@ impl<'a> UnionTy<'a> {
                 Ok(NarrowResult::Empty)
             }
             _ => {
-                let mut members = Vec::with_capacity_in(remaining, alloc);
+                let mut members = GuardedVec::with_capacity_in(remaining, alloc);
                 for (m, &is_rm) in self.members.iter().zip(removed.iter()) {
                     if !is_rm {
                         members.push(*m);
                     }
                 }
-                let mut disjoint_bounds = Vec::with_capacity_in(self.disjoint_bounds.len(), alloc);
+                let mut disjoint_bounds = GuardedVec::with_capacity_in(self.disjoint_bounds.len(), alloc);
                 disjoint_bounds.extend_from_slice(&self.disjoint_bounds);
                 Ok(NarrowResult::Union(UnionTy { members, disjoint_bounds }))
             }
@@ -981,7 +983,7 @@ impl<'a> UnionTy<'a> {
     /// sorted tag order.
     pub fn to_ty(&self, cx: &mut TyCx<'_>) -> Ty {
         let scratch = cx.tys.allocator();
-        let mut tys: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(self.members.len(), scratch);
+        let mut tys: GuardedVec<'_, Ty> = GuardedVec::with_capacity_in(self.members.len(), scratch);
         for m in self.members.iter() {
             tys.push(m.ty);
         }
@@ -1009,13 +1011,13 @@ impl<'a> UnionTy<'a> {
                 NarrowResult::Empty
             }
             _ => {
-                let mut members = Vec::with_capacity_in(remaining, alloc);
+                let mut members = GuardedVec::with_capacity_in(remaining, alloc);
                 for (idx, m) in self.members.iter().enumerate() {
                     if keep.get(idx).copied().unwrap_or(false) {
                         members.push(*m);
                     }
                 }
-                let mut disjoint_bounds = Vec::with_capacity_in(self.disjoint_bounds.len(), alloc);
+                let mut disjoint_bounds = GuardedVec::with_capacity_in(self.disjoint_bounds.len(), alloc);
                 disjoint_bounds.extend_from_slice(&self.disjoint_bounds);
                 NarrowResult::Union(UnionTy { members, disjoint_bounds })
             }
@@ -1142,7 +1144,7 @@ pub fn plan_try_widen<A: Allocator>(
     let scratch = cx.tys.allocator();
     if let TyKind::Union(src_list) = cx.tys.ty_kind(src_err) {
         let args = cx.tys.list(src_list);
-        let mut raw_src: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(args.len(), scratch);
+        let mut raw_src: GuardedVec<'_, Ty> = GuardedVec::with_capacity_in(args.len(), scratch);
         for &arg in args {
             if let Some(m) = arg.ty() {
                 raw_src.push(m);
@@ -1250,10 +1252,10 @@ pub fn check_match_exhaustiveness<A: Allocator>(
 ) -> Result<MatchExhaustiveness<A>, UnionError> {
     let scratch = cx.tys.allocator();
     let member_count = union_ty.members.len();
-    let mut covered: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(member_count, scratch);
+    let mut covered: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(member_count, scratch);
     covered.resize(member_count, false);
     let mut remaining = member_count;
-    let mut dead_scratch: Vec<usize, Alloc<'_>> = Vec::new_in(scratch);
+    let mut dead_scratch: GuardedVec<'_, usize> = GuardedVec::new_in(scratch);
 
     for (arm_idx, &arm) in arms.iter().enumerate() {
         match arm.kind {
@@ -1321,14 +1323,14 @@ pub enum InstMember<'s> {
 /// parameters and normalizes, flattens, and deduplicates at monomorphization time.
 #[derive(Debug)]
 pub struct ParametricUnionTy<'a> {
-    members: Vec<Ty, Alloc<'a>>,
+    members: GuardedVec<'a, Ty>,
 }
 
 impl<'a> ParametricUnionTy<'a> {
     /// Constructs a parametric union from raw member types (preserving type parameters without
     /// requiring `T != U` bounds up front; `!` is dropped immediately).
     pub fn from_members(raw: &[Ty], alloc: Alloc<'a>) -> Self {
-        let mut members = Vec::with_capacity_in(raw.len(), alloc);
+        let mut members = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &ty in raw {
             if ty != Ty::NEVER {
                 members.push(ty);
@@ -1352,7 +1354,7 @@ impl<'a> ParametricUnionTy<'a> {
         mut subst: impl FnMut(Ty) -> InstMember<'s>,
         alloc: Alloc<'b>,
     ) -> Result<NarrowResult<'b>, UnionError> {
-        let mut flat = Vec::with_capacity_in(self.members.len(), alloc);
+        let mut flat = GuardedVec::with_capacity_in(self.members.len(), alloc);
         for &m in self.members.iter() {
             match subst(m) {
                 InstMember::Single(ty) => {
@@ -1385,13 +1387,13 @@ impl<'a> ParametricUnionTy<'a> {
 /// whose signature writes `Result<T, _>` ("infer inside, declare at the border").
 #[derive(Debug)]
 pub struct ErrorSetInfer<'a> {
-    collected: Vec<Ty, Alloc<'a>>,
+    collected: GuardedVec<'a, Ty>,
 }
 
 impl<'a> ErrorSetInfer<'a> {
     /// Creates an empty error-set inference accumulator.
     pub fn new(alloc: Alloc<'a>) -> Self {
-        Self { collected: Vec::new_in(alloc) }
+        Self { collected: GuardedVec::new_in(alloc) }
     }
 
     /// Records a single error type produced by an expression (`?`, `Err(e)`).
@@ -1596,7 +1598,7 @@ mod tests {
         assert_eq!(UnionTy::local_tag_bytes_for_count(256), 1);
         assert_eq!(UnionTy::local_tag_bytes_for_count(257), 2);
 
-        let mut many = Vec::with_capacity_in(257, alloc);
+        let mut many = GuardedVec::with_capacity_in(257, alloc);
         for id in 1000..1257u32 {
             many.push(cx.tys.adt(Def(id), List::EMPTY));
         }
@@ -1830,7 +1832,7 @@ mod tests {
         assert!(inferred.eq_canonical(&expected_inf));
 
         // 4. Arbitrary arity (> 12 members): 20-member union with u8 local tag & widening.
-        let mut twenty = Vec::with_capacity_in(20, alloc);
+        let mut twenty = GuardedVec::with_capacity_in(20, alloc);
         for d in 100..120u32 {
             twenty.push(cx.tys.adt(Def(d), List::EMPTY));
         }

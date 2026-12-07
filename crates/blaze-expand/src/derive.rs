@@ -278,7 +278,7 @@ impl<'a> W<'_, '_, 'a> {
     /// then the side's suffix.
     fn binding(&mut self, field: usize, side: Side) -> Written {
         let (input, adt) = (self.input, self.adt);
-        let field = &adt.fields[field];
+        let field = &adt.fields()[field];
         self.made_ident(|text| {
             match field.name {
                 Some(at) => text.push_str(input.text_at(at)),
@@ -330,9 +330,9 @@ impl<'a> W<'_, '_, 'a> {
         };
         self.out.automatically_derived()?;
         self.code("impl")?;
-        if !adt.params.is_empty() {
+        if !adt.params().is_empty() {
             self.code("<")?;
-            for param in &adt.params {
+            for param in adt.params() {
                 match &param.kind {
                     ParamKind::Lifetime => self.range(&param.decl)?,
                     ParamKind::Const { ty } => {
@@ -359,23 +359,23 @@ impl<'a> W<'_, '_, 'a> {
         self.code(path)?;
         self.code("for")?;
         self.input(adt.name)?;
-        if !adt.params.is_empty() {
+        if !adt.params().is_empty() {
             self.code("<")?;
-            for param in &adt.params {
+            for param in adt.params() {
                 self.range(&param.name)?;
                 self.code(",")?;
             }
             self.code(">")?;
         }
-        let types = || adt.params.iter().filter(|it| matches!(it.kind, ParamKind::Type { .. }));
+        let types = || adt.params().iter().filter(|it| matches!(it.kind, ParamKind::Type { .. }));
         let bounded = types().any(|it| matches!(it.kind, ParamKind::Type { bounds: Some(_) }));
-        let copies = copy && (types().next().is_some() || !adt.assoc.is_empty());
-        let traits = bound && !adt.assoc.is_empty();
-        if adt.predicates.is_empty() && !bounded && !copies && !traits {
+        let copies = copy && (types().next().is_some() || !adt.assoc().is_empty());
+        let traits = bound && !adt.assoc().is_empty();
+        if adt.predicates().is_empty() && !bounded && !copies && !traits {
             return Ok(());
         }
         self.code("where")?;
-        for predicate in &adt.predicates {
+        for predicate in adt.predicates() {
             self.range(predicate)?;
             self.code(",")?;
         }
@@ -384,7 +384,7 @@ impl<'a> W<'_, '_, 'a> {
                 self.range(&param.name)?;
                 self.code(": $crate::marker::Copy,")?;
             }
-            for ty in &adt.assoc {
+            for ty in adt.assoc() {
                 self.range(ty)?;
                 self.code(": $crate::marker::Copy,")?;
             }
@@ -398,7 +398,7 @@ impl<'a> W<'_, '_, 'a> {
             }
         }
         if bound {
-            for ty in &adt.assoc {
+            for ty in adt.assoc() {
                 self.range(ty)?;
                 self.code(":")?;
                 bound_by(self)?;
@@ -442,7 +442,7 @@ impl<'a> W<'_, '_, 'a> {
             FieldsKind::Record => {
                 self.code("{")?;
                 for i in v.fields.clone() {
-                    if let Some(name) = adt.fields[i].name {
+                    if let Some(name) = adt.fields()[i].name {
                         self.input(name)?;
                         self.code(":")?;
                     }
@@ -471,9 +471,9 @@ impl<'a> W<'_, '_, 'a> {
     /// name the patterns of the other derives bind it to. The field's name is the item's token.
     fn packed_lets(&mut self, side: Side) -> Written {
         let adt = self.adt;
-        let Some(v) = adt.variants.first() else { return Ok(()) };
+        let Some(v) = adt.variants().first() else { return Ok(()) };
         for i in v.fields.clone() {
-            let field = &adt.fields[i];
+            let field = &adt.fields()[i];
             self.code("let")?;
             self.binding(i, side)?;
             self.code("= {")?;
@@ -496,11 +496,11 @@ impl<'a> W<'_, '_, 'a> {
         if adt.packed_struct() {
             self.code("{")?;
             self.packed_lets(Side::This)?;
-            body(self, &adt.variants[0])?;
+            body(self, &adt.variants()[0])?;
             return self.code("}");
         }
         self.code("match self {")?;
-        for v in &adt.variants {
+        for v in adt.variants() {
             self.pattern(v, Side::This)?;
             self.code("=>")?;
             body(self, v)?;
@@ -524,7 +524,7 @@ impl<'a> W<'_, '_, 'a> {
             self.code("{")?;
             self.packed_lets(Side::This)?;
             self.packed_lets(Side::Other)?;
-            body(self, &adt.variants[0])?;
+            body(self, &adt.variants()[0])?;
             return self.code("}");
         }
         self.code("match (self, other) {")?;
@@ -539,7 +539,7 @@ impl<'a> W<'_, '_, 'a> {
             body(self, v)?;
             self.code(",")?;
         }
-        if !(adt.variants.len() == 1 && written == 1) {
+        if !(adt.variants().len() == 1 && written == 1) {
             self.code("_unused =>")?;
             catch_all(self)?;
         }
@@ -551,7 +551,7 @@ impl<'a> W<'_, '_, 'a> {
     /// anything else clones field by field.
     fn derive_clone(&mut self) -> Written {
         let adt = self.adt;
-        let typed = adt.params.iter().any(|it| matches!(it.kind, ParamKind::Type { .. }));
+        let typed = adt.params().iter().any(|it| matches!(it.kind, ParamKind::Type { .. }));
         if adt.kind == AdtKind::Union {
             // A union's parameters are bounded by `Copy` as well: `*self` copies it.
             self.header("$crate::clone::Clone", true, true)?;
@@ -562,7 +562,7 @@ impl<'a> W<'_, '_, 'a> {
         if self.facts.copy == AlsoCopy::Yes && !typed {
             self.header("$crate::clone::Clone", true, false)?;
             self.code("{ #[inline] fn clone(&self) -> Self {")?;
-            for field in &adt.fields {
+            for field in adt.fields() {
                 self.code("let _: $crate::clone::AssertParamIsClone<")?;
                 self.range(&field.ty)?;
                 self.code(">;")?;
@@ -594,8 +594,8 @@ impl<'a> W<'_, '_, 'a> {
     fn derive_default(&mut self) -> Written {
         let adt = self.adt;
         let (v, bound) = match adt.kind {
-            AdtKind::Struct => (&adt.variants[0], true),
-            AdtKind::Enum { default_variant: Some(at) } => (&adt.variants[at], false),
+            AdtKind::Struct => (&adt.variants()[0], true),
+            AdtKind::Enum { default_variant: Some(at) } => (&adt.variants()[at], false),
             AdtKind::Enum { default_variant: None } => {
                 return refuse(self.out, "no default declared");
             }
@@ -603,7 +603,7 @@ impl<'a> W<'_, '_, 'a> {
         };
         self.header("$crate::default::Default", bound, false)?;
         self.code("{ fn default() -> Self {")?;
-        let fields = &adt.fields[v.fields.clone()];
+        let fields = &adt.fields()[v.fields.clone()];
         if v.kind == FieldsKind::Record && fields.iter().any(|f| f.defaulted) {
             // A field's declared default is its value (RFC 3681, as rustc's derive): each other
             // field is `Default::default()`, and `..` with no base takes the declared ones.
@@ -654,7 +654,7 @@ impl<'a> W<'_, '_, 'a> {
             w.code(");")?;
             for i in v.fields.clone() {
                 w.code(field)?;
-                if let Some(name) = adt.fields[i].name {
+                if let Some(name) = adt.fields()[i].name {
                     w.name_literal(name)?;
                     w.code(",")?;
                 }
@@ -679,7 +679,7 @@ impl<'a> W<'_, '_, 'a> {
             return self.code("} }");
         }
         // rustc leaves the discriminant out when there is only one variant.
-        if adt.is_enum() && adt.variants.len() > 1 {
+        if adt.is_enum() && adt.variants().len() > 1 {
             self.code(
                 "$crate::hash::Hash::hash(&$crate::mem::discriminant(self), ra_expand_state);",
             )?;
@@ -712,8 +712,8 @@ impl<'a> W<'_, '_, 'a> {
         self.code("{ fn eq(&self, other: &Self) -> bool {")?;
         // An enum of several variants compares the discriminants, then the fields of the
         // variants that have any.
-        let discriminants = adt.is_enum() && adt.variants.len() > 1;
-        let arms = || adt.variants.iter().filter(move |v| !discriminants || !v.is_empty());
+        let discriminants = adt.is_enum() && adt.variants().len() > 1;
+        let arms = || adt.variants().iter().filter(move |v| !discriminants || !v.is_empty());
         if discriminants {
             self.code(
                 "let __self_discr = $crate::intrinsics::discriminant_value(self); \
@@ -764,13 +764,13 @@ impl<'a> W<'_, '_, 'a> {
             self.header("$crate::cmp::Ord", true, adt.packed)?;
             self.code("{ fn cmp(&self, other: &Self) -> $crate::cmp::Ordering {")?;
         }
-        let discriminants = adt.is_enum() && adt.variants.len() > 1;
+        let discriminants = adt.is_enum() && adt.variants().len() > 1;
         if discriminants {
             self.compare_open(partial)?;
             self.code("&$crate::intrinsics::discriminant_value(self), &$crate::intrinsics::discriminant_value(other)")?;
             self.compare_equal(partial)?;
         }
-        let arms = adt.variants.iter().filter(|v| !discriminants || !v.is_empty());
+        let arms = adt.variants().iter().filter(|v| !discriminants || !v.is_empty());
         let arm = |w: &mut Self, v: &Variant| -> Written {
             for i in v.fields.clone() {
                 w.compare_open(partial)?;

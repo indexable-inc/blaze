@@ -78,9 +78,11 @@ use blaze_file_items::nested::Nested;
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_lower::scope_origin::{CallAt, ScopeOrigin};
 use blaze_lower::{ScopeId, TextAt, View};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_scope::expanded_blocks::{ExpansionBlocks, WRAP_OPEN, expansion_block_name, expansion_blocks};
 use blaze_scope::task::key_of;
+
+use crate::guarded::Covariant;
 
 /// Where the names written in one block scope of a body are read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,21 +652,22 @@ pub fn build<'a>(
     // The expansions a scope stands in, and every expansion whose text holds such a call:
     // the call's key needs its writer's blocks. Allocated lazily only when a scope actually comes
     // from an expansion, keeping expansion-free and expression-macro bodies zero-alloc here.
-    let mut needed: AVec<'a, bool> = AVec::new_in(alloc);
+    let mut needed = Covariant::new(Vec::new(), alloc);
     let mut max_needed: Option<usize> = None;
     for s in 0..scopes {
         let s_u32 = u32::try_from(s).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
         let ScopeOrigin::Expansion { expansion, .. } = view.scope_origin(ScopeId(s_u32))? else { continue };
         if needed.is_empty() && expansions > 0 {
-            needed = AVec::with_capacity_in(expansions, alloc);
-            needed.resize(expansions, false);
+            with alloc = alloc {
+                needed.resize(expansions, false);
+            }
         }
         let mut e = expansion;
         // Each step goes to an earlier expansion (`View::expansion_call_at`): at most one step
         // per expansion.
         for _ in 0..=expansions {
             let e_idx = usize::try_from(e).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "scopes", tag: u16::MAX })))?;
-            match needed.get_mut(e_idx) {
+            match needed.as_mut_slice().get_mut(e_idx) {
                 Some(slot) if !*slot => {
                     *slot = true;
                     max_needed = Some(max_needed.map_or(e_idx, |prev| prev.max(e_idx)));
@@ -681,15 +684,15 @@ pub fn build<'a>(
     // Each needed expansion in order: a writer's index is below its calls' (the View's rule),
     // so its key and modules are made first.
     let made_len = max_needed.map_or(0, |last| last.saturating_add(1));
-    let mut made: AVec<'a, Option<Expanded<'a>>> = AVec::with_capacity_in(made_len, alloc);
+    let mut made = Covariant::new(with alloc = alloc { Vec::with_capacity(made_len) }, alloc);
     for j in 0..made_len {
-        if !needed.get(j).copied().unwrap_or(false) {
-            made.push(None);
+        if !needed.as_slice().get(j).copied().unwrap_or(false) {
+            with alloc = alloc { made.push(None) };
             continue;
         }
         let j_u32 = u32::try_from(j).map_err(|_| ScopeRefused::Record(TextAt::Row(blaze_lower::BadRow { column: "expansion_keys", tag: u16::MAX })))?;
         let one = expanded(krate, nested, hand, view, j_u32, &made, alloc)?;
-        made.push(Some(one));
+        with alloc = alloc { made.push(Some(one)) };
     }
     let mut table = ScopeTable {
         scopes: AVec::with_capacity_in(scopes, alloc),
@@ -723,7 +726,7 @@ pub fn build<'a>(
             ScopeOrigin::Expansion { expansion, open } => {
                 let e = usize::try_from(expansion)
                     .ok()
-                    .and_then(|idx| made.get(idx))
+                    .and_then(|idx| made.as_slice().get(idx))
                     .and_then(|e| e.as_ref())
                     .ok_or(ScopeRefused::ScopeNotScanned { scope: s_u32 })?;
                 let target_open = open.saturating_add(WRAP_OPEN);

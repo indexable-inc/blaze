@@ -223,7 +223,7 @@ fn kinds(s: &Store<'_>) -> String {
         s.impls.len(),
         s.fns.len(),
         s.maps.traits.len(),
-        s.trait_defs.len(),
+        s.trait_defs.loaded_keys().count(),
         s.preds.len(),
         s.maps.generics.len(),
         s.maps.aliases.len(),

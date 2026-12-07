@@ -5,7 +5,8 @@
 //! needs; item names come from the caller, which knows them, through [`Names`]).
 
 use blaze_id::ItemKey;
-use blaze_own::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::Vec;
 
 use crate::ids::{Arg, Def, List, Mutability, Node, TAG_CONST, TAG_LIST, TAG_REGION, TAG_TY};
 use crate::tys::{AliasKind, ConstKind, PredKind, RegionKind, TyKind, Tys};
@@ -89,23 +90,23 @@ enum Item {
 
 struct Printer<'t, 'a> {
     tys: &'t Tys<'a>,
-    stack: Vec<Item, blaze_own::Alloc<'a>>,
+    stack: &'t mut Vec<Item>,
 }
 
 impl Printer<'_, '_> {
-    fn push(&mut self, i: Item) {
+    fn push(&mut self, i: Item) using alloc: Alloc<'_> {
         self.stack.push(i);
     }
 
     /// Pushes, to come out in this order, `items` (pushed in reverse).
-    fn seq(&mut self, items: &[Item]) {
+    fn seq(&mut self, items: &[Item]) using alloc: Alloc<'_> {
         for &i in items.iter().rev() {
             self.stack.push(i);
         }
     }
 
     /// Pushes a list's elements `from..to` with `sep` between them.
-    fn list(&mut self, l: List, from: u32, to: u32, sep: &'static str) {
+    fn list(&mut self, l: List, from: u32, to: u32, sep: &'static str) using alloc: Alloc<'_> {
         let mut i = to;
         while i > from {
             i -= 1;
@@ -119,7 +120,7 @@ impl Printer<'_, '_> {
     }
 
     /// `<args>` if there are any.
-    fn args(&mut self, l: List, from: u32) {
+    fn args(&mut self, l: List, from: u32) using alloc: Alloc<'_> {
         let len = self.tys.list_len(l);
         if len > from {
             self.push(Item::Text(">"));
@@ -129,12 +130,12 @@ impl Printer<'_, '_> {
     }
 
     /// `name<args>`, pushed so it comes out next.
-    fn path(&mut self, d: Def, l: List, from: u32) {
+    fn path(&mut self, d: Def, l: List, from: u32) using alloc: Alloc<'_> {
         self.args(l, from);
         self.push(Item::Def(d));
     }
 
-    fn ty(&mut self, n: Node) {
+    fn ty(&mut self, n: Node) using alloc: Alloc<'_> {
         let t = n.ty();
         use Item::{Node as N, Num, Text};
         match self.tys.ty_kind(t) {
@@ -236,13 +237,13 @@ impl Printer<'_, '_> {
         }
     }
 
-    fn wrapped(&mut self, open: &'static str, d: Def, l: List) {
+    fn wrapped(&mut self, open: &'static str, d: Def, l: List) using alloc: Alloc<'_> {
         self.push(Item::Text("}"));
         self.path(d, l, 0);
         self.push(Item::Text(open));
     }
 
-    fn pred(&mut self, t: crate::ids::Ty) {
+    fn pred(&mut self, t: crate::ids::Ty) using alloc: Alloc<'_> {
         use Item::{Node as N, Text};
         let Some(p) = self.tys.as_pred(t) else { return };
         let a = |x: Arg| N(x.node());
@@ -291,7 +292,7 @@ impl Printer<'_, '_> {
         }
     }
 
-    fn region(&mut self, n: Node) {
+    fn region(&mut self, n: Node) using alloc: Alloc<'_> {
         use Item::{Num, Text};
         match self.tys.region_kind(n.region()) {
             RegionKind::EarlyParam(i) => self.seq(&[Text("'"), Item::RegionParam(i)]),
@@ -308,7 +309,7 @@ impl Printer<'_, '_> {
         }
     }
 
-    fn konst(&mut self, n: Node) {
+    fn konst(&mut self, n: Node) using alloc: Alloc<'_> {
         use Item::{Num, Text};
         match self.tys.const_kind(n.konst()) {
             ConstKind::Param(i) => self.push(Item::ConstParam(i)),
@@ -323,32 +324,40 @@ impl Printer<'_, '_> {
     }
 }
 
+fn release_stack(#[blaze::consumes] (stack, alloc): (Vec<Item>, Alloc<'_>)) {
+    stack.drop_with(alloc);
+}
+
 /// Prints `n` (a type, region, const, predicate or list) to `out`.
 pub fn print(tys: &Tys<'_>, n: Node, names: &mut dyn Names, out: &mut dyn Out) {
-    let mut p = Printer { tys, stack: Vec::new_in(tys.allocator()) };
-    p.push(Item::Node(n));
-    while let Some(i) = p.stack.pop() {
-        match i {
-            Item::Text(s) => out.str(s),
-            Item::Effects(effs) => effs.emit_canonical(|s| out.str(s)),
-            Item::Num(v) => decimal(v, out),
-            Item::Def(d) => names.item(tys.item_key(d), out),
-            Item::TyParam(i) => names.ty_param(i, out),
-            Item::RegionParam(i) => names.region_param(i, out),
-            Item::ConstParam(i) => names.const_param(i, out),
-            Item::Node(n) => match n.tag() {
-                TAG_TY => p.ty(n),
-                TAG_REGION => p.region(n),
-                TAG_CONST => p.konst(n),
-                _ => {
-                    debug_assert!(n.tag() == TAG_LIST);
-                    let l = n.list();
-                    let len = tys.list_len(l);
-                    p.push(Item::Text("]"));
-                    p.list(l, 0, len, ", ");
-                    p.push(Item::Text("["));
-                }
-            },
+    let alloc = tys.allocator();
+    let mut stack = LinearGuard::new((Vec::new(), alloc), release_stack as fn(_));
+    with alloc = alloc {
+        let mut p = Printer { tys, stack: &mut stack.0 };
+        p.push(Item::Node(n));
+        while let Some(i) = p.stack.pop() {
+            match i {
+                Item::Text(s) => out.str(s),
+                Item::Effects(effs) => effs.emit_canonical(|s| out.str(s)),
+                Item::Num(v) => decimal(v, out),
+                Item::Def(d) => names.item(tys.item_key(d), out),
+                Item::TyParam(i) => names.ty_param(i, out),
+                Item::RegionParam(i) => names.region_param(i, out),
+                Item::ConstParam(i) => names.const_param(i, out),
+                Item::Node(n) => match n.tag() {
+                    TAG_TY => p.ty(n),
+                    TAG_REGION => p.region(n),
+                    TAG_CONST => p.konst(n),
+                    _ => {
+                        debug_assert!(n.tag() == TAG_LIST);
+                        let l = n.list();
+                        let len = tys.list_len(l);
+                        p.push(Item::Text("]"));
+                        p.list(l, 0, len, ", ");
+                        p.push(Item::Text("["));
+                    }
+                },
+            }
         }
     }
 }

@@ -10,7 +10,10 @@ use blaze_body::{
     FmtTemplateRow, ItemSiteRow, ParamUseRow, RefEntry, SubConstEntry, UnifiedError, UnifiedInput,
     ref_kind, unified_flags,
 };
-use blaze_own::Vec;
+use blaze_own::{Alloc, Erased, Vec};
+use blaze_own::cap::Vec as CapVec;
+
+use crate::guarded::Scratch;
 use blaze_typeck::{BodyView, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys};
 
 use crate::{At, BodyFacts, Construct, Lower, LowerError, lower_closure, lower_coroutine};
@@ -54,10 +57,15 @@ impl<A: Allocator + Copy> UnifiedBundle<A> {
     /// Encodes this bundle together with `tys` (`ck.types.view()`) into one deterministic `BZIR01`
     /// byte buffer in `alloc`.
     pub fn encode_bzir01(&self, tys: PTys<'_>, alloc: A) -> Result<Vec<u8, A>, UnifiedError> {
-        let mut sub_views: Vec<BodyRef<'_>, A> = Vec::with_capacity_in(self.sub_bodies.len(), alloc);
-        for sb in self.sub_bodies.iter() {
-            sub_views.push(sb.view());
-        }
+        let erased = Erased::new(&alloc);
+        let cap_alloc = erased.handle();
+        let sub_views = with alloc = cap_alloc {
+            let mut views = Scratch::with_capacity(self.sub_bodies.len());
+            for sb in self.sub_bodies.iter() {
+                views.push(sb.view());
+            }
+            views
+        };
         let input = UnifiedInput {
             owner: self.owner,
             flags: self.flags,
@@ -84,7 +92,7 @@ impl<A: Allocator + Copy> UnifiedBundle<A> {
 }
 
 /// Collects every `ItemKey` referenced by `body`'s callees and constants into `keys`.
-fn collect_body_refs<A: Allocator>(body: BodyRef<'_>, keys: &mut Vec<(ItemKey, u8), A>) {
+fn collect_body_refs(body: BodyRef<'_>, keys: &mut CapVec<(ItemKey, u8)>) using alloc: Alloc<'_> {
     for i in 0..body.callees() {
         if let Ok(callee) = body.callee(CalleeId(i)) {
             match callee {
@@ -122,6 +130,21 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     keys: &K,
     alloc: A,
 ) -> Result<UnifiedBundle<A>, LowerError> {
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        lower_bundle_in(body, ck, facts, keys, backing)
+    }
+}
+
+fn lower_bundle_in<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    keys: &K,
+    backing: A,
+) -> Result<UnifiedBundle<A>, LowerError> using alloc: Alloc<'_> {
     if body.coroutine.is_some()
         && !matches!(body.exprs.get(body.root.ix()), Some(Expr::AsyncBlock { .. }))
     {
@@ -131,7 +154,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
             range: crate::range_of(body, body.root),
         });
     }
-    let mut l = Lower::new(body, ck, facts, alloc);
+    let mut l = Lower::new(body, ck, facts, backing);
     l.fn_frame()?;
     let root_expr = body.root;
     let ret = l.ret;
@@ -141,15 +164,15 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     l.emit_exit(0, span)?;
     l.b.terminate(blaze_body::StmtKind::Return, span);
     l.fill_cleanups(span);
-    let fmt_templates = core::mem::replace(&mut l.fmt_templates, Vec::new_in(alloc));
-    let fmt_data = core::mem::replace(&mut l.fmt_data, Vec::new_in(alloc));
+    let fmt_templates = core::mem::replace(&mut l.fmt_templates, Vec::new_in(backing));
+    let fmt_data = core::mem::replace(&mut l.fmt_data, Vec::new_in(backing));
     let range = crate::range_of(body, root_expr);
     let root = l.b.finish().map_err(|e| LowerError { construct: Construct::Build(e), at: At::Body, range })?;
 
-    let mut sub_bodies: Vec<Body<A>, A> = Vec::new_in(alloc);
-    let mut closures: Vec<ClosureEntry, A> = Vec::new_in(alloc);
-    let mut coroutines: Vec<CoroutineEntry, A> = Vec::new_in(alloc);
-    let mut sub_consts: Vec<SubConstEntry, A> = Vec::new_in(alloc);
+    let mut sub_bodies: Vec<Body<A>, A> = Vec::new_in(backing);
+    let mut closures: Vec<ClosureEntry, A> = Vec::new_in(backing);
+    let mut coroutines: Vec<CoroutineEntry, A> = Vec::new_in(backing);
+    let mut sub_consts: Vec<SubConstEntry, A> = Vec::new_in(backing);
     let mut flags: u32 = 0;
 
     let mut closure_ord: u32 = 0;
@@ -159,7 +182,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
         let eid = ExprId(eid_u32);
         match *expr {
             Expr::Closure { is_async: false, .. } => {
-                let cbody = lower_closure(body, ck, facts, eid, alloc)?;
+                let cbody = lower_closure(body, ck, facts, eid, backing)?;
                 let body_idx = u32::try_from(sub_bodies.len()).unwrap_or(u32::MAX);
                 sub_bodies.push(cbody);
                 let ckind = ck
@@ -188,7 +211,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
             }
             Expr::AsyncBlock { .. } => {
                 flags |= unified_flags::HAS_ASYNC;
-                let abody = lower_coroutine(body, ck, facts, eid, alloc)?;
+                let abody = lower_coroutine(body, ck, facts, eid, backing)?;
                 let body_idx = u32::try_from(sub_bodies.len()).unwrap_or(u32::MAX);
                 sub_bodies.push(abody);
                 let out_ty = ck
@@ -214,7 +237,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
                 coro_ord += 1;
             }
             Expr::ConstBlock { stmts, tail, .. } => {
-                let mut cl = Lower::new(body, ck, facts, alloc);
+                let mut cl = Lower::new(body, ck, facts, backing);
                 let cty = cl.adjusted_ty(eid)?;
                 let cty = cl.canonical_ty(cty, At::Expr(eid))?;
                 cl.return_place(cty);
@@ -242,14 +265,14 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     }
 
     // Collect closed-world refs from root + all sub-bodies, sort strictly ascending, dedup.
-    let mut raw_refs: Vec<(ItemKey, u8), A> = Vec::new_in(alloc);
+    let mut raw_refs = Scratch::new();
     collect_body_refs(root.view(), &mut raw_refs);
     for sb in sub_bodies.iter() {
         collect_body_refs(sb.view(), &mut raw_refs);
     }
     raw_refs.sort_unstable_by_key(|&(k, _)| k.0);
-    let mut refs: Vec<RefEntry, A> = Vec::new_in(alloc);
-    let mut ref_strings: Vec<u8, A> = Vec::new_in(alloc);
+    let mut refs: Vec<RefEntry, A> = Vec::new_in(backing);
+    let mut ref_strings: Vec<u8, A> = Vec::new_in(backing);
     let mut prev: Option<ItemKey> = None;
     for &(key, fallback_kind) in raw_refs.iter() {
         if prev == Some(key) {
@@ -264,7 +287,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     }
 
     // Collect polymorphic item sites from `ck.callees` and `ck.expr_defs`.
-    let mut item_sites: Vec<ItemSiteRow, A> = Vec::new_in(alloc);
+    let mut item_sites: Vec<ItemSiteRow, A> = Vec::new_in(backing);
     let callee_exprs = ck.callees.column::<0>();
     let callee_keys = ck.callees.column::<1>();
     let callee_args = ck.callees.column::<2>();
@@ -298,7 +321,7 @@ pub fn lower_bundle<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     }
 
     // Collect polymorphic parameter usage from `ck.types`.
-    let mut poly_usage: Vec<ParamUseRow, A> = Vec::new_in(alloc);
+    let mut poly_usage: Vec<ParamUseRow, A> = Vec::new_in(backing);
     let tys = ck.types.view();
     for i in 0..tys.len() {
         let Ok(ti) = u32::try_from(i) else { break };

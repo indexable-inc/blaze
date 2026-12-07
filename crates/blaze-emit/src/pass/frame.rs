@@ -43,7 +43,7 @@ use blaze_lir::{
     func::NONE,
     op::{Layout, Word, walk},
 };
-use blaze_own::Vec;
+use blaze_own::{Alloc, LinearGuard, Vec, cap};
 
 use super::{FRAME_LIMIT, MOST_SLOT_ALIGN, float_width::FloatWidth, wide};
 use crate::EmitError;
@@ -80,12 +80,20 @@ fn set_u32(s: &mut [u32], i: usize, v: u32) {
 }
 
 #[inline]
-fn filled<T: Copy, A: Allocator>(len: usize, val: T, alloc: A) -> Vec<T, A> {
+fn filled_output<T: Copy, A: Allocator>(len: usize, val: T, alloc: A) -> Vec<T, A> {
     let mut v = Vec::with_capacity_in(len, alloc);
     for _ in 0..len {
         v.push(val);
     }
     v
+}
+
+fn filled<'a, T: Copy>(
+    len: usize,
+    val: T,
+) -> LinearGuard<cap::Vec<T>, impl FnOnce(cap::Vec<T>) + use<'a, T>>
+using alloc: Alloc<'a> {
+    super::scratch_vec(cap::Vec::from_elem(val, len))
 }
 
 /// Cell size/alignment class for one LIR instruction in `pass.rs`.
@@ -214,12 +222,10 @@ pub(crate) fn float_compound_member(view: View<'_>, ty: Ty, k: u32) -> Option<(u
 ///
 /// Returns `(comp_id, comp_ranges)` where `comp_id[b]` is the component index covering block `b`
 /// (or `NONE`), and `comp_ranges[cid]` is `(first_inst, last_inst)` inclusive.
-fn back_edge_components<A: Allocator + Copy>(
-    view: View<'_>,
-    alloc: A,
-) -> (Vec<u32, A>, Vec<(u32, u32), A>) {
+fn back_edge_components(view: View<'_>) -> (cap::Vec<u32>, cap::Vec<(u32, u32)>)
+using alloc: Alloc<'_> {
     let blocks = view.blocks();
-    let mut max_back_from = filled(blocks, NONE, alloc);
+    let mut max_back_from = filled(blocks, NONE);
 
     for b in 0..blocks {
         let range = view.block(Block(u32_of(b)));
@@ -241,8 +247,8 @@ fn back_edge_components<A: Allocator + Copy>(
         });
     }
 
-    let mut comp_id = filled(blocks, NONE, alloc);
-    let mut comp_ranges: Vec<(u32, u32), A> = Vec::new_in(alloc);
+    let mut comp_id = filled(blocks, NONE);
+    let mut comp_ranges = super::scratch_vec(cap::Vec::<(u32, u32)>::new());
 
     let mut cur_start: Option<usize> = None;
     let mut cur_end: usize = 0;
@@ -274,7 +280,7 @@ fn back_edge_components<A: Allocator + Copy>(
         }
     }
 
-    (comp_id, comp_ranges)
+    (LinearGuard::dismiss(comp_id), LinearGuard::dismiss(comp_ranges))
 }
 
 /// Min-heap entry for active intervals during linear-scan cell coloring, ordered by smallest `hi`.
@@ -286,7 +292,7 @@ struct ActiveCell {
 }
 
 #[inline]
-fn heap_push<A: Allocator>(heap: &mut Vec<ActiveCell, A>, item: ActiveCell) {
+fn heap_push(heap: &mut cap::Vec<ActiveCell>, item: ActiveCell) using alloc: Alloc<'_> {
     heap.push(item);
     let mut i = heap.len().saturating_sub(1);
     while i > 0 {
@@ -303,7 +309,7 @@ fn heap_push<A: Allocator>(heap: &mut Vec<ActiveCell, A>, item: ActiveCell) {
 }
 
 #[inline]
-fn heap_pop<A: Allocator>(heap: &mut Vec<ActiveCell, A>) -> Option<ActiveCell> {
+fn heap_pop(heap: &mut cap::Vec<ActiveCell>) -> Option<ActiveCell> {
     if heap.is_empty() {
         return None;
     }
@@ -340,22 +346,25 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<CellLayout<A>, EmitError> {
+    let output_alloc = alloc;
+    let erased = blaze_own::Erased::new(output_alloc);
+    let scratch = erased.handle();
     let n = view.len();
     let blocks = view.blocks();
 
-    let mut cell_at = filled(n, NONE, alloc);
-    let mut wide_pair_at = filled(n, NONE, alloc);
+    let mut cell_at = filled_output(n, NONE, output_alloc);
+    let mut wide_pair_at = filled_output(n, NONE, output_alloc);
 
     if n == 0 || blocks == 0 {
         return Ok(CellLayout { cell_at, wide_pair_at, end: 0 });
     }
 
     // 1. Classify every instruction and record its owning block.
-    let mut class = Vec::with_capacity_in(n, alloc);
-    let mut block_of = filled(n, 0u32, alloc);
-    let mut is_cross = filled(n, false, alloc);
-    let mut lo = Vec::with_capacity_in(n, alloc);
-    let mut hi = Vec::with_capacity_in(n, alloc);
+    let mut class = with alloc = scratch { super::scratch_vec(cap::Vec::with_capacity(n)) };
+    let mut block_of = with alloc = scratch { filled(n, 0u32) };
+    let mut is_cross = with alloc = scratch { filled(n, false) };
+    let mut lo = with alloc = scratch { super::scratch_vec(cap::Vec::with_capacity(n)) };
+    let mut hi = with alloc = scratch { super::scratch_vec(cap::Vec::with_capacity(n)) };
 
     for inst in 0..n {
         let inst_u32 = u32_of(inst);
@@ -380,9 +389,11 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
         } else {
             CellClass::W8
         };
-        class.push(c);
-        lo.push(inst_u32);
-        hi.push(inst_u32);
+        with alloc = scratch {
+            class.push(c);
+            lo.push(inst_u32);
+            hi.push(inst_u32);
+        }
     }
 
     for b in 0..blocks {
@@ -476,7 +487,9 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     }
 
     // 3. Extend cross-block values over any overlapping merged back-edge component in O(1) each.
-    let (comp_id, comp_ranges) = back_edge_components(view, alloc);
+    let (comp_id, comp_ranges) = with alloc = scratch { back_edge_components(view) };
+    let comp_id = with alloc = scratch { super::scratch_vec(comp_id) };
+    let comp_ranges = with alloc = scratch { super::scratch_vec(comp_ranges) };
     if !comp_ranges.is_empty() {
         for v in 0..n {
             if class.get(v).copied() == Some(CellClass::None)
@@ -504,8 +517,8 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     }
 
     // 4. Counting-sort all valued instructions by ascending `lo` in O(N).
-    let mut bucket_head = filled(n, NONE, alloc);
-    let mut bucket_next = filled(n, NONE, alloc);
+    let mut bucket_head = with alloc = scratch { filled(n, NONE) };
+    let mut bucket_next = with alloc = scratch { filled(n, NONE) };
     // Iterate in reverse so each bucket list comes out in ascending `v` order (deterministic).
     for v in (0..n).rev() {
         if class.get(v).copied() == Some(CellClass::None) {
@@ -518,13 +531,13 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
     }
 
     // 5. Linear scan with binary min-heap on `hi` and O(1) per-class free lists.
-    let mut assigned = filled(n, NONE, alloc);
-    let mut active: Vec<ActiveCell, A> = Vec::new_in(alloc);
-    let mut free_w8: Vec<u32, A> = Vec::new_in(alloc);
-    let mut free_w16: Vec<u32, A> = Vec::new_in(alloc);
-    let mut free_w24: Vec<u32, A> = Vec::new_in(alloc);
-    let mut free_w32: Vec<u32, A> = Vec::new_in(alloc);
-    let mut free_w64: Vec<u32, A> = Vec::new_in(alloc);
+    let mut assigned = with alloc = scratch { filled(n, NONE) };
+    let mut active = with alloc = scratch { super::scratch_vec(cap::Vec::<ActiveCell>::new()) };
+    let mut free_w8 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
+    let mut free_w16 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
+    let mut free_w24 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
+    let mut free_w32 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
+    let mut free_w64 = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
     let mut count_w8: u32 = 0;
     let mut count_w16: u32 = 0;
     let mut count_w24: u32 = 0;
@@ -539,13 +552,15 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                 break;
             }
             let Some(done) = heap_pop(&mut active) else { break };
-            match done.class {
-                CellClass::W8 => free_w8.push(done.slot),
-                CellClass::W16 => free_w16.push(done.slot),
-                CellClass::W24 => free_w24.push(done.slot),
-                CellClass::W32 => free_w32.push(done.slot),
-                CellClass::W64 => free_w64.push(done.slot),
-                CellClass::None => {}
+            with alloc = scratch {
+                match done.class {
+                    CellClass::W8 => free_w8.push(done.slot),
+                    CellClass::W16 => free_w16.push(done.slot),
+                    CellClass::W24 => free_w24.push(done.slot),
+                    CellClass::W32 => free_w32.push(done.slot),
+                    CellClass::W64 => free_w64.push(done.slot),
+                    CellClass::None => {}
+                }
             }
         }
 
@@ -583,7 +598,9 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                 CellClass::None => continue,
             };
             set_u32(&mut assigned, v, slot);
-            heap_push(&mut active, ActiveCell { hi: get_u32(&hi, v), class: c, slot });
+            with alloc = scratch {
+                heap_push(&mut active, ActiveCell { hi: get_u32(&hi, v), class: c, slot });
+            }
         }
     }
 
@@ -639,10 +656,11 @@ fn for_each_bit(bits: &[u64], mut f: impl FnMut(usize)) {
 }
 
 /// Computes reverse postorder of reachable blocks (followed by any unreachable blocks).
-fn block_rpo<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Vec<u32, A> {
+fn block_rpo<A: Allocator + Copy>(view: View<'_>, cfg_alloc: A) -> cap::Vec<u32>
+using alloc: Alloc<'_> {
     let blocks = view.blocks();
-    let cfg = CfgAnalysis::build(&view, alloc);
-    let mut rpo = Vec::with_capacity_in(blocks, alloc);
+    let cfg = CfgAnalysis::build(&view, cfg_alloc);
+    let mut rpo = super::scratch_vec(cap::Vec::with_capacity(blocks));
     rpo.extend_from_slice(&cfg.rpo);
     // Append any unreachable blocks in deterministic order so all blocks are processed.
     for b in 0..blocks {
@@ -651,7 +669,7 @@ fn block_rpo<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Vec<u32, A> {
             rpo.push(b_u32);
         }
     }
-    rpo
+    LinearGuard::dismiss(rpo)
 }
 
 /// Packs LIR stack slots starting at `base_offset` using sound forward may-addressed lifetime
@@ -666,6 +684,9 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     frame_limit: u64,
     alloc: A,
 ) -> Result<SlotLayout<A>, EmitError> {
+    let output_alloc = alloc;
+    let erased = blaze_own::Erased::new(output_alloc);
+    let scratch = erased.handle();
     let slot_count = view.slots.len();
     let mut most_align: u64 = 16;
     for slot in view.slots {
@@ -675,7 +696,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         most_align = most_align.max(1u64 << slot.align);
     }
 
-    let mut slot_at = filled(slot_count, 0u32, alloc);
+    let mut slot_at = filled_output(slot_count, 0u32, output_alloc);
 
     if slot_count == 0 {
         return Ok(SlotLayout { slot_at, end: base_offset, most_align });
@@ -697,10 +718,12 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     let n = view.len();
 
     // 1. Select tracked non-zero slots within the bounded bitset memory budget.
-    let mut nonzero: Vec<u32, A> = Vec::with_capacity_in(slot_count, alloc);
+    let mut nonzero = with alloc = scratch {
+        super::scratch_vec(cap::Vec::<u32>::with_capacity(slot_count))
+    };
     for (i, s) in view.slots.iter().enumerate() {
         if s.size > 0 {
-            nonzero.push(u32_of(i));
+            with alloc = scratch { nonzero.push(u32_of(i)); }
         }
     }
     nonzero.sort_unstable_by_key(|&s| {
@@ -732,15 +755,15 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
         return Ok(SlotLayout { slot_at, end: cursor, most_align });
     }
 
-    let mut bit_of = filled(slot_count, NONE, alloc);
+    let mut bit_of = with alloc = scratch { filled(slot_count, NONE) };
     for (bit, &s) in tracked.iter().enumerate() {
         set_u32(&mut bit_of, idx(s), u32_of(bit));
     }
 
     // 2. Compute RPO, then propagate single-slot pointer provenance
     //    (`SlotAddr` -> `PtrAdd` / `Freeze` / `PtrWithAddr`) in RPO order.
-    let rpo = block_rpo(view, alloc);
-    let mut val_bit = filled(n, NONE, alloc);
+    let rpo = with alloc = scratch { super::scratch_vec(block_rpo(view, output_alloc)) };
+    let mut val_bit = with alloc = scratch { filled(n, NONE) };
 
     for &b_u32 in rpo.iter() {
         let range = view.block(Block(b_u32));
@@ -776,12 +799,14 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     }
 
     // 3. Collect per-block slot live/dead events in block index order.
-    let mut never_kill = filled(tracked_count, false, alloc);
-    let mut event_start = Vec::with_capacity_in(blocks + 1, alloc);
-    let mut events: Vec<u32, A> = Vec::new_in(alloc);
+    let mut never_kill = with alloc = scratch { filled(tracked_count, false) };
+    let mut event_start = with alloc = scratch {
+        super::scratch_vec(cap::Vec::with_capacity(blocks + 1))
+    };
+    let mut events = with alloc = scratch { super::scratch_vec(cap::Vec::<u32>::new()) };
 
     for b in 0..blocks {
-        event_start.push(u32_of(events.len()));
+        with alloc = scratch { event_start.push(u32_of(events.len())); }
         let range = view.block(Block(u32_of(b)));
         for inst in range.start..range.end {
             let op = view.op(inst);
@@ -790,7 +815,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                     if let Some(&s_raw) = view.data.get(inst) {
                         let bit = get_u32(&bit_of, idx(s_raw));
                         if bit != NONE {
-                            events.push(bit << 1);
+                            with alloc = scratch { events.push(bit << 1); }
                         }
                     }
                 }
@@ -798,7 +823,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                     if let Some(&s_raw) = view.data.get(inst) {
                         let bit = get_u32(&bit_of, idx(s_raw));
                         if bit != NONE {
-                            events.push((bit << 1) | 1);
+                            with alloc = scratch { events.push((bit << 1) | 1); }
                         }
                     }
                 }
@@ -811,7 +836,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                             if vi < n {
                                 let bit = get_u32(&val_bit, vi);
                                 if bit != NONE {
-                                    events.push(bit << 1);
+                                    with alloc = scratch { events.push(bit << 1); }
                                     if escapes_to_phi_or_select {
                                         if let Some(nk) = never_kill.get_mut(idx(bit)) {
                                             *nk = true;
@@ -825,17 +850,17 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
             }
         }
     }
-    event_start.push(u32_of(events.len()));
+    with alloc = scratch { event_start.push(u32_of(events.len())); }
 
     // 4. Forward may-addressed fixed-point dataflow in RPO worklist order.
-    let mut at_start = filled(blocks * words, 0u64, alloc);
-    let mut cur = filled(words, 0u64, alloc);
+    let mut at_start = with alloc = scratch { filled(blocks * words, 0u64) };
+    let mut cur = with alloc = scratch { filled(words, 0u64) };
 
-    let mut queued = filled(blocks, true, alloc);
-    let mut work = Vec::with_capacity_in(blocks, alloc);
+    let mut queued = with alloc = scratch { filled(blocks, true) };
+    let mut work = with alloc = scratch { super::scratch_vec(cap::Vec::with_capacity(blocks)) };
     // Push reverse RPO so pop() visits blocks in RPO order (1 pass on DAGs).
     for &b in rpo.iter().rev() {
-        work.push(b);
+        with alloc = scratch { work.push(b); }
     }
 
     while let Some(b_u32) = work.pop() {
@@ -891,7 +916,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                         if let Some(q) = queued.get_mut(to_usize) {
                             if !*q {
                                 *q = true;
-                                work.push(to);
+                                with alloc = scratch { work.push(to); }
                             }
                         }
                     }
@@ -906,7 +931,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     //    live (and thus present in the forward may-live set `cur`). Recording conflicts on EVERY
     //    `Live(bit)` event (even when `bit` is already in `cur` via a loop back-edge) captures
     //    every true conflict with ZERO false merge-block conflicts between disjoint `if/else` arms.
-    let mut conflict = filled(tracked_count * words, 0u64, alloc);
+    let mut conflict = with alloc = scratch { filled(tracked_count * words, 0u64) };
 
     for b in 0..blocks {
         let base = b * words;
@@ -956,9 +981,11 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
     //    and scan once to find the lowest aligned offset `>= base_offset` disjoint from all of them.
     //    Produces the exact same first-fit layout as repeated rescanning while eliminating the O(S^3)
     //    blowup on large mutually-interfering frames (O(S^2) / O(S log S) when sorted / sparse).
-    let mut placed_start = filled(tracked_count, 0u32, alloc);
-    let mut placed_end = filled(tracked_count, 0u32, alloc);
-    let mut blocked: Vec<(u32, u32), A> = Vec::with_capacity_in(tracked_count, alloc);
+    let mut placed_start = with alloc = scratch { filled(tracked_count, 0u32) };
+    let mut placed_end = with alloc = scratch { filled(tracked_count, 0u32) };
+    let mut blocked = with alloc = scratch {
+        super::scratch_vec(cap::Vec::<(u32, u32)>::with_capacity(tracked_count))
+    };
     let mut max_end = base_offset;
 
     for (t, &s_u32) in tracked.iter().enumerate() {
@@ -986,7 +1013,7 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
                     sorted = false;
                 }
                 prev_start = u_s;
-                blocked.push((u_s, u_e));
+                with alloc = scratch { blocked.push((u_s, u_e)); }
             }
         }
         if !sorted {
@@ -1061,9 +1088,12 @@ pub(crate) fn pack_slots<A: Allocator + Copy>(
 /// Matches `blaze_lir::verify::sole_switch_default` identically, avoiding an O(B) scan per
 /// `Op::Unreachable` / `Op::Switch` instruction (which becomes O(B^2) on large match-heavy functions).
 pub(crate) fn sole_switch_defaults<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Vec<u32, A> {
+    let output_alloc = alloc;
+    let erased = blaze_own::Erased::new(output_alloc);
+    let scratch = erased.handle();
     let blocks = view.blocks();
-    let mut in_edges = filled(blocks, 0u32, alloc);
-    let mut switch_term = filled(blocks, NONE, alloc);
+    let mut in_edges = with alloc = scratch { filled(blocks, 0u32) };
+    let mut switch_term = filled_output(blocks, NONE, output_alloc);
 
     for b in 0..blocks {
         let range = view.block(Block(u32_of(b)));

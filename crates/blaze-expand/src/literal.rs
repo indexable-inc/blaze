@@ -5,29 +5,38 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::{String, Vec};
 
+use crate::guarded::{Guarded, guard};
 use crate::tokens::LitKind;
 
 /// UTF-8 text built in an allocator the caller names.
-pub(crate) struct Buf<'a>(pub(crate) AVec<'a, u8>);
+pub(crate) struct Buf<'a>(Guarded<'a, String>);
 
 impl<'a> Buf<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Buf<'a> {
-        Buf(Vec::new_in(alloc))
+        Buf(guard(String::new(), alloc))
     }
 
     pub(crate) fn push_str(&mut self, text: &str) {
-        self.0.extend_from_slice(text.as_bytes());
+        with alloc = self.0.1 {
+            self.0.0.push_str(text);
+        }
     }
 
     pub(crate) fn push_char(&mut self, char: char) {
-        let mut bytes = [0; 4];
-        self.push_str(char.encode_utf8(&mut bytes));
+        with alloc = self.0.1 {
+            self.0.0.push(char);
+        }
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).expect("a `Buf` is pushed only whole `str`s and `char`s")
+        self.0.0.as_str()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.0.clear();
     }
 }
 
@@ -83,8 +92,8 @@ pub(crate) fn bytes_piece(
     kind: LitKind,
     text: &str,
     suffix_len: u32,
-    out: &mut AVec<'_, u8>,
-) -> Result<(), LitError> {
+    out: &mut Vec<u8>,
+) -> Result<(), LitError> using alloc: Alloc<'_> {
     if suffix_len != 0 && !matches!(kind, LitKind::Integer | LitKind::Float) {
         return Err(LitError::Invalid);
     }
@@ -97,7 +106,7 @@ pub(crate) fn bytes_piece(
         LitKind::ByteStrRaw(_) => {
             let mut refused = None;
             parser::unescape::check_raw_byte_str(text, |_, unit| match unit {
-                Ok(byte) => out.push(byte),
+                Ok(byte) => with alloc = alloc { out.push(byte) },
                 Err(error) => {
                     refused.get_or_insert(lit_error(error));
                 }
@@ -152,10 +161,10 @@ fn unescape_byte(body: &str) -> Result<u8, LitError> {
 /// The value of a `b"…"` literal's inside, appended (parser::unescape: its escapes, a `\`
 /// before a line break, CR LF as LF, a bare CR refused). A warning (whitespace a continuation
 /// leaves) is no refusal, as in rustc.
-fn unescape_bytes(body: &str, out: &mut AVec<'_, u8>) -> Result<(), LitError> {
+fn unescape_bytes(body: &str, out: &mut Vec<u8>) -> Result<(), LitError> using alloc: Alloc<'_> {
     let mut refused = None;
     parser::unescape::unescape_byte_str(body, |_, unit| match unit {
-        Ok(byte) => out.push(byte),
+        Ok(byte) => with alloc = alloc { out.push(byte) },
         Err(error) if error.is_fatal() => {
             refused.get_or_insert(lit_error(error));
         }

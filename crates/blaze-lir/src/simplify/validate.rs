@@ -400,6 +400,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     opts: ValidationOpts,
     alloc: A,
 ) -> ValidationReport<A> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let Some(abi) = check_compatible_abi(before, after, alloc) else {
         return ValidationReport {
             cases_checked: 0,
@@ -413,8 +415,14 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     };
 
     let n_params = abi.param_bits.len();
-    let mut args_u64: Vec<u64, A> = Vec::from_elem_in(0u64, n_params, alloc);
-    let mut args_vals: Vec<Val, A> = Vec::from_elem_in(Val::Int(0), n_params, alloc);
+    let mut args_u64 = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(0u64, n_params) },
+        move |v: blaze_own::cap::Vec<u64>| with alloc = wave_alloc { v.free() },
+    );
+    let mut args_vals = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(Val::Int(0), n_params) },
+        move |v: blaze_own::cap::Vec<Val>| with alloc = wave_alloc { v.free() },
+    );
 
     // Compute exact total bit-vector domain cardinality `product(2^bits(param_i))`.
     let mut total_domain: Option<u128> = Some(1u128);

@@ -178,17 +178,16 @@ fn bounded_deadline(cx: &Cx, clock: &WaitClock<'_>, limit: Duration) -> Deadline
 // ============================================================================
 
 pub(crate) fn encode_expansions_v2<'a>(
-    expansions: &blaze_own::BTreeMap<LibKey, &str, Alloc<'a>>,
-    origins: &blaze_own::BTreeMap<LibKey, &[u8], Alloc<'a>>,
-    alloc: Alloc<'a>,
-) -> AVec<'a, u8> {
+    expansions: &blaze_own::cap::BTreeMap<LibKey, &str>,
+    origins: &blaze_own::cap::BTreeMap<LibKey, &[u8]>,
+) -> crate::guarded::Scratch<'a, u8> using alloc: Alloc<'a> {
     let count = expansions.len();
     let table_len = EXPANSIONS_V2_HEADER + count * EXPANSIONS_V2_ROW;
     let mut payload_len = 0usize;
     for (call, text) in expansions.iter() {
         payload_len += text.len() + origins.get(call).map_or(0, |b| b.len());
     }
-    let mut out: AVec<'a, u8> = OwnVec::with_capacity_in(table_len + payload_len, alloc);
+    let mut out = crate::guarded::Scratch::with_capacity(table_len + payload_len);
     out.extend_from_slice(&EXPANSIONS_V2_MAGIC);
     out.extend_from_slice(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes());
     let mut cursor = table_len;
@@ -290,37 +289,39 @@ struct V2CallRow<'a> {
 fn parse_expansions_v2_rows<'a, 'b>(
     bytes: &'a [u8],
     alloc: Alloc<'b>,
-) -> Option<AVec<'b, V2CallRow<'a>>> {
-    validate_expansions_v2(bytes).ok()?;
-    let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])).ok()?;
-    let mut rows: AVec<'b, V2CallRow<'a>> = OwnVec::with_capacity_in(count, alloc);
-    for i in 0..count {
-        let row_at = EXPANSIONS_V2_HEADER + i * EXPANSIONS_V2_ROW;
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(bytes.get(row_at..row_at + 32)?);
-        let call = LibKey(ContentId(key_bytes));
-        let le32 = |off: usize| -> Option<usize> {
-            let s = bytes.get(row_at + off..row_at + off + 4)?;
-            usize::try_from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok()
-        };
-        let text_off = le32(32)?;
-        let text_len = le32(36)?;
-        let orig_off = le32(40)?;
-        let orig_len = le32(44)?;
-        let text_end = text_off.checked_add(text_len)?;
-        let orig_end = orig_off.checked_add(orig_len)?;
-        let text = core::str::from_utf8(bytes.get(text_off..text_end)?).ok()?;
-        let orig_bytes = bytes.get(orig_off..orig_end)?;
-        let (call_part, column) = if orig_bytes.is_empty() {
-            (&[][..], &[][..])
-        } else {
-            blaze_scope::expansion_origins::split(orig_bytes).ok()?
-        };
-        let dedup_key = key_of(text, column).ok()?;
-        rows.push(V2CallRow { call, text, call_part, column, dedup_key });
+) -> Option<crate::guarded::Scratch<'b, V2CallRow<'a>>> {
+    with alloc = alloc {
+        validate_expansions_v2(bytes).ok()?;
+        let count = usize::try_from(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])).ok()?;
+        let mut rows = crate::guarded::Scratch::with_capacity(count);
+        for i in 0..count {
+            let row_at = EXPANSIONS_V2_HEADER + i * EXPANSIONS_V2_ROW;
+            let mut key_bytes = [0u8; 32];
+            key_bytes.copy_from_slice(bytes.get(row_at..row_at + 32)?);
+            let call = LibKey(ContentId(key_bytes));
+            let le32 = |off: usize| -> Option<usize> {
+                let s = bytes.get(row_at + off..row_at + off + 4)?;
+                usize::try_from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok()
+            };
+            let text_off = le32(32)?;
+            let text_len = le32(36)?;
+            let orig_off = le32(40)?;
+            let orig_len = le32(44)?;
+            let text_end = text_off.checked_add(text_len)?;
+            let orig_end = orig_off.checked_add(orig_len)?;
+            let text = core::str::from_utf8(bytes.get(text_off..text_end)?).ok()?;
+            let orig_bytes = bytes.get(orig_off..orig_end)?;
+            let (call_part, column) = if orig_bytes.is_empty() {
+                (&[][..], &[][..])
+            } else {
+                blaze_scope::expansion_origins::split(orig_bytes).ok()?
+            };
+            let dedup_key = key_of(text, column).ok()?;
+            rows.push(V2CallRow { call, text, call_part, column, dedup_key });
+        }
+        rows.sort_unstable_by_key(|r| r.call);
+        Some(rows)
     }
-    rows.sort_unstable_by_key(|r| r.call);
-    Some(rows)
 }
 
 /// Encodes `BZNEXP02` expansion rows into the exact form-5 `Directory` + `Extras` +
@@ -337,13 +338,13 @@ fn encode_expansions_v2_to_stage_names(
     let calls = parse_expansions_v2_rows(v2_bytes, alloc)?;
     let call_count = u32::try_from(calls.len()).ok()?;
 
-    let mut by_key: AVec<'_, (ContentId, usize)> = OwnVec::with_capacity_in(calls.len(), alloc);
-    by_key.extend(calls.iter().enumerate().map(|(i, c)| (c.dedup_key, i)));
+    let mut by_key = with alloc = alloc { crate::guarded::Scratch::with_capacity(calls.len()) };
+    with alloc = alloc { by_key.extend_from_iter(calls.iter().enumerate().map(|(i, c)| (c.dedup_key, i))); }
     by_key.sort_unstable();
 
-    let mut unique: AVec<'_, (&str, &[u8])> = OwnVec::new_in(alloc);
-    let mut call_to_unique: AVec<'_, u32> = OwnVec::new_in(alloc);
-    call_to_unique.resize(calls.len(), 0);
+    let mut unique = with alloc = alloc { crate::guarded::Scratch::new() };
+    let mut call_to_unique = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { call_to_unique.resize(calls.len(), 0); }
     let mut last: Option<(ContentId, usize, u32)> = None;
     for &(dedup_key, i) in by_key.iter() {
         let ci = calls.get(i)?;
@@ -359,7 +360,7 @@ fn encode_expansions_v2_to_stage_names(
             continue;
         }
         let uid = u32::try_from(unique.len()).ok()?;
-        unique.push((ci.text, ci.column));
+        with alloc = alloc { unique.push((ci.text, ci.column)); }
         if let Some(slot) = call_to_unique.get_mut(i) {
             *slot = uid;
         }
@@ -415,15 +416,23 @@ fn encode_expansions_v2_to_stage_names(
         flat = compress_one_chunk(unique.as_slice())?;
     }
 
-    let mut stored_keys: AVec<'_, ContentId> = OwnVec::with_capacity_in(n_rec, alloc);
-    for (k, _) in flat.iter() {
-        stored_keys.push(*k);
-    }
+    let stored_keys = with alloc = alloc {
+        let mut keys = crate::guarded::Scratch::with_capacity(n_rec);
+        keys.extend_from_iter(flat.iter().map(|(key, _)| *key));
+        keys
+    };
     let rec_count = u32::try_from(n_rec).ok()?;
-    let mut order: AVec<'_, usize> = OwnVec::from_iter_in(0..n_rec, alloc);
+    let mut order = with alloc = alloc {
+        let mut order = crate::guarded::Scratch::with_capacity(n_rec);
+        order.extend_from_iter(0..n_rec);
+        order
+    };
     order.sort_unstable_by_key(|&u| stored_keys.get(u).copied().unwrap_or_default());
-    let mut rank: AVec<'_, u32> = OwnVec::new_in(alloc);
-    rank.resize(n_rec, 0);
+    let mut rank = with alloc = alloc {
+        let mut rank = crate::guarded::Scratch::with_capacity(n_rec);
+        rank.resize(n_rec, 0u32);
+        rank
+    };
     for (sorted_idx, &u) in order.iter().enumerate() {
         if let Some(slot) = rank.get_mut(u) {
             *slot = u32::try_from(sorted_idx).unwrap_or(u32::MAX);
@@ -603,25 +612,27 @@ fn decode_stage_names_expansions_to_v2(
     let erased = Erased::new(&frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let mut exp_map: blaze_own::BTreeMap<LibKey, &str, Alloc<'_>> = blaze_own::BTreeMap::new_in(alloc);
-    let mut orig_map: blaze_own::BTreeMap<LibKey, &[u8], Alloc<'_>> = blaze_own::BTreeMap::new_in(alloc);
-    for i in 0..dir.len() {
-        let entry = dir.entry_at(i).ok()?;
-        let pos = extras.binary_search_by_key(&entry.record, |(k, _)| *k).ok()?;
-        let (_, rec_mapping) = extras.get(pos)?;
-        let rec = ExpansionRecord::open_in(rec_mapping.bytes(), bump).ok()?;
-        exp_map.insert(entry.call, rec.text);
-        if entry.call_part.is_empty() && rec.column.is_empty() {
-            orig_map.insert(entry.call, &[]);
-        } else {
-            let mut joined: OwnVec<u8, Bump<'_>> =
-                OwnVec::with_capacity_in(entry.call_part.len() + rec.column.len(), bump);
-            joined.extend_from_slice(entry.call_part);
-            joined.extend_from_slice(rec.column);
-            orig_map.insert(entry.call, joined.into_bump_slice());
+    let encoded = with alloc = alloc {
+        let mut exp_map = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+        let mut orig_map = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+        for i in 0..dir.len() {
+            let entry = dir.entry_at(i).ok()?;
+            let pos = extras.binary_search_by_key(&entry.record, |(k, _)| *k).ok()?;
+            let (_, rec_mapping) = extras.get(pos)?;
+            let rec = ExpansionRecord::open_in(rec_mapping.bytes(), bump).ok()?;
+            exp_map.0.insert(entry.call, rec.text);
+            if entry.call_part.is_empty() && rec.column.is_empty() {
+                orig_map.0.insert(entry.call, &[][..]);
+            } else {
+                let mut joined: OwnVec<u8, Bump<'_>> =
+                    OwnVec::with_capacity_in(entry.call_part.len() + rec.column.len(), bump);
+                joined.extend_from_slice(entry.call_part);
+                joined.extend_from_slice(rec.column);
+                orig_map.0.insert(entry.call, joined.into_bump_slice());
+            }
         }
-    }
-    let encoded = encode_expansions_v2(&exp_map, &orig_map, alloc);
+        encode_expansions_v2(&exp_map.0, &orig_map.0)
+    };
     Some(Mapping::copy(encoded.as_slice()))
 }
 
@@ -633,18 +644,19 @@ fn encode_sysroot_meta<'a>(
     unresolved: u32,
     handed_deps: &[(CrateItemKey, ContentId)],
     alloc: Alloc<'a>,
-) -> AVec<'a, u8> {
-    let count = u32::try_from(handed_deps.len()).unwrap_or(u32::MAX);
-    let mut out: AVec<'a, u8> =
-        OwnVec::with_capacity_in(SYSROOT_META_HEADER + handed_deps.len() * SYSROOT_META_ROW, alloc);
-    out.extend_from_slice(&SYSROOT_META_MAGIC);
-    out.extend_from_slice(&unresolved.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    for &(dep_key, dep_digest) in handed_deps {
-        out.extend_from_slice(&dep_key.0.0);
-        out.extend_from_slice(&dep_digest.0);
+) -> crate::guarded::Scratch<'a, u8> {
+    with alloc = alloc {
+        let count = u32::try_from(handed_deps.len()).unwrap_or(u32::MAX);
+        let mut out = crate::guarded::Scratch::with_capacity(SYSROOT_META_HEADER + handed_deps.len() * SYSROOT_META_ROW);
+        out.extend_from_slice(&SYSROOT_META_MAGIC);
+        out.extend_from_slice(&unresolved.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for &(dep_key, dep_digest) in handed_deps {
+            out.extend_from_slice(&dep_key.0.0);
+            out.extend_from_slice(&dep_digest.0);
+        }
+        out
     }
-    out
 }
 
 fn decode_sysroot_meta(bytes: &[u8]) -> Option<(u32, Arc<[(CrateItemKey, ContentId)]>)> {
@@ -2024,13 +2036,15 @@ fn resolve_one_sysroot_crate<'tc>(
     let read_bump = parallel_bump.unwrap_or(bump);
 
     // Local dependency order matches `Stage::Names` (`engine_names.rs` + `sysroot_given(true, ...)`).
-    let mut local_globals: AVec<'_, usize> = OwnVec::with_capacity_in(tc.deps.len() + 4, alloc);
+    let mut local_globals = with alloc = alloc {
+        crate::guarded::Scratch::with_capacity(tc.deps.len() + 4)
+    };
     let mut place = |g: usize| -> usize {
         if let Some(p) = local_globals.iter().position(|&x| x == g) {
             return p;
         }
         let p = local_globals.len();
-        local_globals.push(g);
+        with alloc = alloc { local_globals.push(g); }
         p
     };
     let mut own_deps: OwnVec<(&str, usize), Bump<'_>> = OwnVec::with_capacity_in(tc.deps.len(), bump);
@@ -2093,8 +2107,9 @@ fn resolve_one_sysroot_crate<'tc>(
             proc_macro: resolve_slot(3),
             bstd: resolve_slot(4),
         };
-        let mut verified_deps: AVec<'_, VerifiedExports<'_>> =
-            OwnVec::with_capacity_in(local_globals.len(), alloc);
+        let mut verified_deps = with alloc = alloc {
+            crate::guarded::Scratch::with_capacity(local_globals.len())
+        };
         let mut handed_vec: std::vec::Vec<(CrateItemKey, ContentId)> =
             std::vec::Vec::with_capacity(local_globals.len());
         for &g in local_globals.iter() {
@@ -2113,7 +2128,7 @@ fn resolve_one_sysroot_crate<'tc>(
                     tc_crates[g].name
                 )
             })?;
-            verified_deps.push(proof);
+            with alloc = alloc { verified_deps.push(proof); }
             handed_vec.push((*dep_key, ContentId::of(EXPORTS_DOMAIN, dep_exports.bytes())));
         }
         let local_input = CrateInput {
@@ -2153,7 +2168,7 @@ fn resolve_one_sysroot_crate<'tc>(
                         ));
                     };
                     if !local_globals.contains(&g) {
-                        local_globals.push(g);
+                        with alloc = alloc { local_globals.push(g); }
                     }
                 }
             }
@@ -2181,19 +2196,21 @@ fn resolve_one_sysroot_crate<'tc>(
         .map_err(|e| std::format!("link table encode for host sysroot `{}`: {e:?}", tc.name))?;
     let links = Mapping::copy(links_buf.as_slice());
 
-    let mut e_map = blaze_own::BTreeMap::new_in(alloc);
-    let mut o_map = blaze_own::BTreeMap::new_in(alloc);
-    for (call, e) in done.names.expansions.iter() {
-        if let Some(m) = e.made.as_ref() {
-            e_map.insert(*call, m.text);
-            let orig: &[u8] = match &m.origins {
-                Ok(b) => b,
-                Err(_) => &[],
-            };
-            o_map.insert(*call, orig);
+    let exp_v2 = with alloc = alloc {
+        let mut e_map = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+        let mut o_map = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+        for (call, e) in done.names.expansions.iter() {
+            if let Some(m) = e.made.as_ref() {
+                e_map.0.insert(*call, m.text);
+                let orig: &[u8] = match &m.origins {
+                    Ok(b) => b,
+                    Err(_) => &[],
+                };
+                o_map.0.insert(*call, orig);
+            }
         }
-    }
-    let exp_v2 = encode_expansions_v2(&e_map, &o_map, alloc);
+        encode_expansions_v2(&e_map.0, &o_map.0)
+    };
     let expansions = SharedExpansions::ReadyV2(Mapping::copy(exp_v2.as_slice()));
     let unresolved = count_non_member_unresolved(done.names);
 
@@ -2680,14 +2697,15 @@ pub(crate) fn load_verified_sysroot_from_store<'tc>(
 #[cfg(test)]
 mod tests {
     use super::{
-        HostSysrootSingleflight, ResolvedHostSysroot, SharedExpansions, SharedSysrootCrate,
-        decode_stage_names_expansions_to_v2, encode_expansions_v2,
-        encode_expansions_v2_to_stage_names, lookup_mapped_expansion_v2,
+        CrateClaim, HostSysrootBridge, HostSysrootSingleflight, ResolvedHostSysroot, SharedExpansions,
+        SharedSysrootCrate, bridge_claim_or_wait_on, decode_stage_names_exp_blob,
+        decode_stage_names_expansions_to_v2, encode_expansions_v2, encode_expansions_v2_to_stage_names,
+        encode_stage_names_exp_blob, lookup_mapped_expansion_v2, publish_sysroot_crate_to_disk,
     };
     use blaze_core::Mapping;
     use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
     use blaze_mem::{Frame, Tag};
-    use blaze_own::{Arc as OwnArc, BTreeMap, Erased};
+    use blaze_own::{Arc as OwnArc, Erased};
     use blaze_scope::crate_scope::{EXPORTS_DOMAIN, error_record};
     use blaze_scope::scope_record::Verified as VerifiedExports;
     use blaze_surface::Edition;
@@ -2748,14 +2766,16 @@ mod tests {
 
         let k1 = LibKey(ContentId([0x11; 32]));
         let k2 = LibKey(ContentId([0x22; 32]));
-        let mut exps = BTreeMap::new_in(alloc);
-        let mut origs = BTreeMap::new_in(alloc);
-        exps.insert(k1, "pub fn alpha() -> u32 { 1 }");
-        exps.insert(k2, "pub fn beta() -> u32 { 2 }");
-        origs.insert(k1, &[][..]);
-        origs.insert(k2, &[][..]);
+        let v2 = with alloc = alloc {
+            let mut exps = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            let mut origs = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            exps.0.insert(k1, "pub fn alpha() -> u32 { 1 }");
+            exps.0.insert(k2, "pub fn beta() -> u32 { 2 }");
+            origs.0.insert(k1, &[][..]);
+            origs.0.insert(k2, &[][..]);
 
-        let v2 = encode_expansions_v2(&exps, &origs, alloc);
+            encode_expansions_v2(&exps.0, &origs.0)
+        };
         let workers = core::num::NonZeroU32::new(2).expect("2");
         let (dir_bytes, extras, _out) = encode_expansions_v2_to_stage_names(
             &cx,
@@ -2879,11 +2899,6 @@ mod tests {
 
     #[test]
     fn disk_cached_core_reused_at_t0_without_resolve_or_load() {
-        use super::{
-            CrateClaim, HostSysrootBridge, bridge_claim_or_wait_on, decode_stage_names_exp_blob,
-            encode_stage_names_exp_blob, publish_sysroot_crate_to_disk,
-        };
-
         let frame = Frame::new(Tag::Other).expect("frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
@@ -2894,11 +2909,13 @@ mod tests {
         let core_key = CrateItemKey(ContentId([0xd1; 32]));
         let exports_rec = error_record(core_key, "core", Edition::E2024, alloc).expect("exports");
         let k1 = LibKey(ContentId([0x33; 32]));
-        let mut exps = BTreeMap::new_in(alloc);
-        let mut origs = BTreeMap::new_in(alloc);
-        exps.insert(k1, "pub const CORE_VAL: u32 = 7;");
-        origs.insert(k1, &[][..]);
-        let v2 = encode_expansions_v2(&exps, &origs, alloc);
+        let v2 = with alloc = alloc {
+            let mut exps = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            let mut origs = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            exps.0.insert(k1, "pub const CORE_VAL: u32 = 7;");
+            origs.0.insert(k1, &[][..]);
+            encode_expansions_v2(&exps.0, &origs.0)
+        };
 
         let domain = "test stage names exp domain";
         let workers = core::num::NonZeroU32::new(1).expect("1");

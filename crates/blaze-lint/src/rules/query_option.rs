@@ -347,14 +347,14 @@ mod tests {
     #[test]
     fn the_trait_mark_reaches_its_fns_through_the_scope() {
         use crate::{Findings, RuleSet, Span, Unit, lint};
-        let children = |text: &str| -> alloc::vec::Vec<bool> {
+        let children = |text: &str| {
             let alloc = blaze_own::testing::heap().alloc();
             let mut out = Findings::new_in(alloc);
             let first = text.find("fn a").map_or(0, |at| at as u32);
             let holes = [Span::new(first, first + "fn a(&self) -> bool;".len() as u32)];
             let unit = Unit { text, holes: &holes, scope: FILE };
             match lint(&RuleSet::only(&[R]), &unit, alloc, &mut out) {
-                Ok(linted) => linted.children.iter().map(|child| child.query).collect(),
+                Ok(linted) => crate::rules::tests::Rows::from_iter(linted.children.iter().map(|child| child.query)),
                 Err(error) => panic!("lint refused {text:?}: {error:?}"),
             }
         };

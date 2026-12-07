@@ -808,12 +808,9 @@ fn skip_nested_item(view: &View<'_>, k: usize, limit: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
+    use crate::rules::tests::{FILE, found, message, none};
     use crate::{
         Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint,
-        show_message,
     };
 
     const R: Rule = Rule::IndexedSliceLoop;
@@ -921,8 +918,7 @@ mod tests {
                 lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok()
             );
             assert_eq!(out.list.len(), 1, "expected 1 finding for {src}");
-            let mut msg = OwnString::new_in(alloc);
-            show_message(&only, src, &out, &out.list[0], &mut msg);
+            let msg = message(&only, src, &out, &out.list[0]);
             for needle in needles {
                 assert!(msg.as_str().contains(needle), "expected {needle:?} in: {}", msg.as_str());
             }

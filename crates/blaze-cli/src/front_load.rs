@@ -1816,7 +1816,7 @@ pub(crate) struct StoreLoad<'n> {
     outlines: Option<&'n [crate::engine_tasks::Outlined<'n>]>,
     /// Bounded per-loader cache of outlined `CurrentFile` views for `CratesFrom::Opened` (e.g.
     /// `blaze run`), keyed by `(krate, file_index, edition_byte)`.
-    opened_file_items: RefCell<blaze_hash::HashMap<(usize, u32, u8), CurrentFile<'n>, Alloc<'n>>>,
+    opened_file_items: RefCell<crate::guarded::Guarded<'n, blaze_hash::cap::Map<(usize, u32, u8), CurrentFile<'n>>>>,
     /// Each (crate, call) whose expansion was asked and none was served, with why when its
     /// directory names one ([`ExpansionRecordsError::Missing`]: the store lacks its record; a
     /// damaged row); `None`: the crate made no text for the call.
@@ -1916,7 +1916,7 @@ impl<'n> StoreLoad<'n> {
             expansion_keys,
             expansion_cache,
             outlines,
-            opened_file_items: RefCell::new(blaze_hash::HashMap::new_in(alloc)),
+            opened_file_items: RefCell::new(crate::guarded::guard(blaze_hash::cap::Map::new(), alloc)),
             unserved: RefCell::new(AVec::new_in(alloc)),
             alloc,
             bump,
@@ -2076,7 +2076,7 @@ impl<'n> Load<'n> for StoreLoad<'n> {
                 }
             }
             let cache_key = (krate, index, edition.byte());
-            if let Some(&cached) = self.opened_file_items.borrow().get(&cache_key)
+            if let Some(&cached) = self.opened_file_items.borrow().0.get(&cache_key)
                 && cached.text.as_ptr() == text.as_ptr()
                 && cached.text.len() == text.len()
             {
@@ -2084,8 +2084,10 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             }
             let built = CurrentFile::from_text(index, text, edition, self.bump)?;
             let mut cache = self.opened_file_items.borrow_mut();
-            if cache.len() < MOST_OPENED_FILE_ITEMS {
-                cache.insert(cache_key, built);
+            if cache.0.len() < MOST_OPENED_FILE_ITEMS {
+                with alloc = self.alloc {
+                    cache.0.insert(cache_key, built);
+                }
             }
             return Ok(Some(built));
         };
@@ -2097,9 +2099,13 @@ impl<'n> Load<'n> for StoreLoad<'n> {
             .filter(|one| one.path.as_slice() == real.as_bytes() && !crate::data_include::is_data(one.edition));
         let mod_slot = || {
             let stem = real.strip_suffix("/mod.rs")?;
-            let mut slot = AVec::from_slice_in(stem.as_bytes(), self.alloc);
-            slot.extend_from_slice(b".rs");
-            locate(Name::file(&slot))
+            let alloc = self.alloc;
+            with alloc = alloc {
+                let mut slot = crate::guarded::Scratch::with_capacity(stem.len() + 3);
+                slot.extend_from_slice(stem.as_bytes());
+                slot.extend_from_slice(b".rs");
+                locate(Name::file(slot.as_slice()))
+            }
         };
         let literal = locate(Name::file(real.as_bytes()));
         let one = literal.filter(|o| o.edition == edition.byte())

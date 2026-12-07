@@ -17,7 +17,8 @@
 //! Every emitted thunk and outlined helper is verified by [`crate::verify`].
 #![blaze::sans_io]
 
-use blaze_own::Vec;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, Erased, Vec};
 use blaze_typeck::{ItemKey, List, Mutbl, PNode, PTy, PTys, StableHasher};
 use core::alloc::Allocator;
 
@@ -27,6 +28,7 @@ use crate::body::{
     Place, Proj, Span, Stmt, StmtKind, TyError, UnOp, Unwind, Value,
 };
 use crate::build::{BodyBuilder, BuildError};
+use crate::guarded::{Guarded, guard};
 use crate::verify::{Verified, VerifyError, verify};
 
 /// Domain separator for the low 64 bits of a deterministic monomorphic outlined region `ItemKey`.
@@ -182,23 +184,36 @@ pub fn is_concrete_ty_in_ptys<A: Allocator + Copy>(
     current_owner: Option<ItemKey>,
     alloc: A,
 ) -> Result<bool, OutlineError> {
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    with alloc = cap_alloc {
+        is_concrete_ty_in_ptys_in(body, tys, ty, current_owner)
+    }
+}
+
+fn is_concrete_ty_in_ptys_in(
+    body: Option<BodyRef<'_>>,
+    tys: PTys<'_>,
+    ty: PTy,
+    current_owner: Option<ItemKey>,
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
     let total_tys = match body {
         Some(b) if b.ty_base != NONE => (b.ty_base as usize).saturating_add(b.own_tys() as usize),
         _ => tys.len(),
     };
-    let mut visited: Vec<u8, A> = Vec::new_in(alloc);
-    visited.resize(total_tys.max(1), 0);
-    let mut stack: Vec<PTy, A> = Vec::new_in(alloc);
-    stack.push(ty);
+    let mut visited = guard(CapVec::<u8>::new(), alloc);
+    visited.0.resize(total_tys.max(1), 0);
+    let mut stack = guard(CapVec::<PTy>::new(), alloc);
+    stack.0.push(ty);
     let mut steps = 0usize;
 
-    while let Some(cur) = stack.pop() {
+    while let Some(cur) = stack.0.pop() {
         let idx = cur.0 as usize;
-        if idx < visited.len() {
-            if visited[idx] != 0 {
+        if idx < visited.0.len() {
+            if visited.0[idx] != 0 {
                 continue;
             }
-            visited[idx] = 1;
+            visited.0[idx] = 1;
         }
         steps += 1;
         if steps > MAX_TYPE_WALK_NODES {
@@ -228,18 +243,18 @@ pub fn is_concrete_ty_in_ptys<A: Allocator + Copy>(
             | PNode::Foreign(_)
             | PNode::ExAuto(_) => {}
             PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) => {
-                stack.push(inner);
+                stack.0.push(inner);
             }
             PNode::Array(elem, len) => {
-                stack.push(elem);
-                stack.push(len);
+                stack.0.push(elem);
+                stack.0.push(len);
             }
             PNode::ConstValue { ty: cty, .. } => {
-                stack.push(cty);
+                stack.0.push(cty);
             }
             PNode::Pat(base, ranges) => {
-                stack.push(base);
-                push_list(body, tys, ranges, &mut stack)?;
+                stack.0.push(base);
+                push_list(body, tys, ranges, &mut stack.0)?;
             }
             PNode::Tuple(list)
             | PNode::Record(_, list)
@@ -249,11 +264,11 @@ pub fn is_concrete_ty_in_ptys<A: Allocator + Copy>(
             | PNode::FnPtr(list, _)
             | PNode::Dynamic(list)
             | PNode::ExTrait(_, list) => {
-                push_list(body, tys, list, &mut stack)?;
+                push_list(body, tys, list, &mut stack.0)?;
             }
             PNode::ExProj { args, term, .. } => {
-                stack.push(term);
-                push_list(body, tys, args, &mut stack)?;
+                stack.0.push(term);
+                push_list(body, tys, args, &mut stack.0)?;
             }
         }
     }
@@ -269,11 +284,23 @@ pub fn is_trivially_copy_ty_in_ptys<A: Allocator + Copy>(
     ty: PTy,
     alloc: A,
 ) -> Result<bool, OutlineError> {
-    let mut stack: Vec<PTy, A> = Vec::new_in(alloc);
-    stack.push(ty);
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    with alloc = cap_alloc {
+        is_trivially_copy_ty_in_ptys_in(body, tys, ty)
+    }
+}
+
+fn is_trivially_copy_ty_in_ptys_in(
+    body: Option<BodyRef<'_>>,
+    tys: PTys<'_>,
+    ty: PTy,
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
+    let mut stack = guard(CapVec::<PTy>::new(), alloc);
+    stack.0.push(ty);
     let mut steps = 0usize;
 
-    while let Some(cur) = stack.pop() {
+    while let Some(cur) = stack.0.pop() {
         steps += 1;
         if steps > MAX_TYPE_WALK_NODES {
             return Err(OutlineError::TypeWalkCap);
@@ -291,13 +318,13 @@ pub fn is_trivially_copy_ty_in_ptys<A: Allocator + Copy>(
             | PNode::FnDef(_, _)
             | PNode::FnPtr(_, _) => {}
             PNode::Tuple(list) => {
-                push_list(body, tys, list, &mut stack)?;
+                push_list(body, tys, list, &mut stack.0)?;
             }
             PNode::Array(elem, _) => {
-                stack.push(elem);
+                stack.0.push(elem);
             }
             PNode::Pat(base, _) => {
-                stack.push(base);
+                stack.0.push(base);
             }
             PNode::Ref(Mutbl::Mut, _)
             | PNode::OutRef(_)
@@ -344,10 +371,23 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
     ty: PTy,
     alloc: A,
 ) -> Result<(), OutlineError> {
-    let mut stack: Vec<PTy, A> = Vec::new_in(alloc);
-    stack.push(ty);
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    with alloc = cap_alloc {
+        hash_structural_ty_in(h, body, tys, ty)
+    }
+}
+
+fn hash_structural_ty_in(
+    h: &mut StableHasher,
+    body: Option<BodyRef<'_>>,
+    tys: PTys<'_>,
+    ty: PTy,
+) -> Result<(), OutlineError> using alloc: Alloc<'_> {
+    let mut stack = guard(CapVec::<PTy>::new(), alloc);
+    stack.0.push(ty);
     let mut steps = 0usize;
-    while let Some(cur) = stack.pop() {
+    while let Some(cur) = stack.0.pop() {
         steps += 1;
         if steps > MAX_TYPE_WALK_NODES {
             return Err(OutlineError::TypeWalkCap);
@@ -373,61 +413,61 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
             PNode::Tuple(l) => {
                 h.tag(8);
                 h.u32(l.len);
-                push_list_rev(body, tys, l, &mut stack)?;
+                push_list_rev(body, tys, l, &mut stack.0)?;
             }
             PNode::Record(schema, l) => {
                 h.tag(9);
                 h.u64(schema.0);
                 h.u32(l.len);
-                push_list_rev(body, tys, l, &mut stack)?;
+                push_list_rev(body, tys, l, &mut stack.0)?;
             }
             PNode::Union(l) => {
                 h.tag(10);
                 h.u32(l.len);
-                push_list_rev(body, tys, l, &mut stack)?;
+                push_list_rev(body, tys, l, &mut stack.0)?;
             }
             PNode::Ref(m, t) => {
                 h.tag(11);
                 h.tag(m as u8);
-                stack.push(t);
+                stack.0.push(t);
             }
             PNode::OutRef(t) => {
                 h.tag(12);
-                stack.push(t);
+                stack.0.push(t);
             }
             PNode::Ptr(m, t) => {
                 h.tag(13);
                 h.tag(m as u8);
-                stack.push(t);
+                stack.0.push(t);
             }
             PNode::Array(elem, len) => {
                 h.tag(14);
-                stack.push(len);
-                stack.push(elem);
+                stack.0.push(len);
+                stack.0.push(elem);
             }
             PNode::Slice(t) => {
                 h.tag(15);
-                stack.push(t);
+                stack.0.push(t);
             }
             PNode::Pat(base, ranges) => {
                 h.tag(16);
                 h.u32(ranges.len);
-                push_list_rev(body, tys, ranges, &mut stack)?;
-                stack.push(base);
+                push_list_rev(body, tys, ranges, &mut stack.0)?;
+                stack.0.push(base);
             }
             PNode::Adt(key, args) => {
                 h.tag(17);
                 h.u64(key.0 as u64);
                 h.u64((key.0 >> 64) as u64);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::FnDef(key, args) => {
                 h.tag(18);
                 h.u64(key.0 as u64);
                 h.u64((key.0 >> 64) as u64);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::FnPtr(l, hdr) => {
                 h.tag(19);
@@ -435,7 +475,7 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
                 h.tag(hdr.safety as u8);
                 h.tag(u8::from(hdr.c_variadic));
                 h.u32(l.len);
-                push_list_rev(body, tys, l, &mut stack)?;
+                push_list_rev(body, tys, l, &mut stack.0)?;
             }
             PNode::Closure { owner, ordinal, args } => {
                 h.tag(20);
@@ -443,13 +483,13 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
                 h.u64((owner.0 >> 64) as u64);
                 h.u32(ordinal);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::Future(expr, a, b) => {
                 h.tag(21);
                 h.u32(expr.0);
-                stack.push(b);
-                stack.push(a);
+                stack.0.push(b);
+                stack.0.push(a);
             }
             PNode::Coroutine { owner, ordinal, args } => {
                 h.tag(22);
@@ -457,7 +497,7 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
                 h.u64((owner.0 >> 64) as u64);
                 h.u32(ordinal);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::Param(idx) => {
                 h.tag(23);
@@ -469,14 +509,14 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
                 h.u64((trait_.0 >> 64) as u64);
                 h.u64(name.0);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::Opaque(key, args) => {
                 h.tag(25);
                 h.u64(key.0 as u64);
                 h.u64((key.0 >> 64) as u64);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::Infer => h.tag(26),
             PNode::Error => h.tag(27),
@@ -484,7 +524,7 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
                 h.tag(28);
                 h.u64(bits as u64);
                 h.u64((bits >> 64) as u64);
-                stack.push(cty);
+                stack.0.push(cty);
             }
             PNode::ConstParam(idx) => {
                 h.tag(29);
@@ -493,14 +533,14 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
             PNode::Dynamic(l) => {
                 h.tag(30);
                 h.u32(l.len);
-                push_list_rev(body, tys, l, &mut stack)?;
+                push_list_rev(body, tys, l, &mut stack.0)?;
             }
             PNode::ExTrait(key, args) => {
                 h.tag(31);
                 h.u64(key.0 as u64);
                 h.u64((key.0 >> 64) as u64);
                 h.u32(args.len);
-                push_list_rev(body, tys, args, &mut stack)?;
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::ExProj { trait_, name, args, term } => {
                 h.tag(32);
@@ -508,8 +548,8 @@ pub fn hash_structural_ty<A: Allocator + Copy>(
                 h.u64((trait_.0 >> 64) as u64);
                 h.u64(name.0);
                 h.u32(args.len);
-                stack.push(term);
-                push_list_rev(body, tys, args, &mut stack)?;
+                stack.0.push(term);
+                push_list_rev(body, tys, args, &mut stack.0)?;
             }
             PNode::ExAuto(key) => {
                 h.tag(33);
@@ -536,6 +576,19 @@ pub fn mono_region_key<A: Allocator + Copy>(
     tys: PTys<'_>,
     alloc: A,
 ) -> Result<ItemKey, OutlineError> {
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    with alloc = cap_alloc {
+        mono_region_key_in(owner, region_index, region_body, tys)
+    }
+}
+
+fn mono_region_key_in(
+    owner: ItemKey,
+    region_index: u32,
+    region_body: BodyRef<'_>,
+    tys: PTys<'_>,
+) -> Result<ItemKey, OutlineError> using alloc: Alloc<'_> {
     let mut lo = StableHasher::new(MONO_OUTLINE_DOMAIN_LO);
     let mut hi = StableHasher::new(MONO_OUTLINE_DOMAIN_HI);
     for h in [&mut lo, &mut hi] {
@@ -547,7 +600,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
         h.u32(region_body.locals());
         for i in 0..region_body.locals() {
             let d = region_body.local(Local(i))?;
-            hash_structural_ty(h, Some(region_body), tys, d.ty, alloc)?;
+            hash_structural_ty_in(h, Some(region_body), tys, d.ty)?;
             h.tag(d.mutbl as u8);
             match d.kind {
                 LocalKind::Return => h.tag(0),
@@ -584,7 +637,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
                 Some(Proj::Field { index, ty }) => {
                     h.tag(1);
                     h.u32(index);
-                    hash_structural_ty(h, Some(region_body), tys, ty, alloc)?;
+                    hash_structural_ty_in(h, Some(region_body), tys, ty)?;
                 }
                 Some(Proj::Deref) => h.tag(2),
                 Some(Proj::DerefBox) => h.tag(3),
@@ -615,7 +668,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
         h.u32(region_body.consts());
         for i in 0..region_body.consts() {
             let c = region_body.konst(Const(i))?;
-            hash_structural_ty(h, Some(region_body), tys, c.ty, alloc)?;
+            hash_structural_ty_in(h, Some(region_body), tys, c.ty)?;
             match c.kind {
                 ConstKind::Scalar { bits } => {
                     h.tag(0);
@@ -631,7 +684,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
                     h.tag(2);
                     h.u64(key.0 as u64);
                     h.u64((key.0 >> 64) as u64);
-                    hash_structural_list(h, Some(region_body), tys, args, alloc)?;
+                    hash_structural_list(h, Some(region_body), tys, args)?;
                 }
                 ConstKind::Promoted(id) => {
                     h.tag(3);
@@ -641,7 +694,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
                     h.tag(4);
                     h.u64(key.0 as u64);
                     h.u64((key.0 >> 64) as u64);
-                    hash_structural_list(h, Some(region_body), tys, args, alloc)?;
+                    hash_structural_list(h, Some(region_body), tys, args)?;
                 }
                 ConstKind::StaticAddr(key) => {
                     h.tag(5);
@@ -672,13 +725,13 @@ pub fn mono_region_key<A: Allocator + Copy>(
                     h.tag(0);
                     h.u64(key.0 as u64);
                     h.u64((key.0 >> 64) as u64);
-                    hash_structural_list(h, Some(region_body), tys, args, alloc)?;
+                    hash_structural_list(h, Some(region_body), tys, args)?;
                 }
                 Callee::Method { key, args } => {
                     h.tag(1);
                     h.u64(key.0 as u64);
                     h.u64((key.0 >> 64) as u64);
-                    hash_structural_list(h, Some(region_body), tys, args, alloc)?;
+                    hash_structural_list(h, Some(region_body), tys, args)?;
                 }
                 Callee::Value(op) => {
                     h.tag(2);
@@ -688,7 +741,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
                     h.tag(3);
                     h.u64(key.0 as u64);
                     h.u64((key.0 >> 64) as u64);
-                    hash_structural_list(h, Some(region_body), tys, args, alloc)?;
+                    hash_structural_list(h, Some(region_body), tys, args)?;
                 }
             }
         }
@@ -703,7 +756,7 @@ pub fn mono_region_key<A: Allocator + Copy>(
                 let row = region_body.stmt(Stmt(s))?;
                 h.u32(row.span.lo);
                 h.u32(row.span.hi);
-                hash_stmt_kind(h, region_body, tys, row.kind, alloc)?;
+                hash_stmt_kind(h, region_body, tys, row.kind)?;
             }
         }
     }
@@ -718,12 +771,12 @@ fn resolve_ty(body: Option<BodyRef<'_>>, tys: PTys<'_>, ty: PTy) -> Result<PNode
     }
 }
 
-fn push_list<A: Allocator>(
+fn push_list(
     body: Option<BodyRef<'_>>,
     tys: PTys<'_>,
     list: List,
-    stack: &mut Vec<PTy, A>,
-) -> Result<(), OutlineError> {
+    stack: &mut CapVec<PTy>,
+) -> Result<(), OutlineError> using alloc: Alloc<'_> {
     if list.len == 0 {
         return Ok(());
     }
@@ -744,12 +797,12 @@ fn push_list<A: Allocator>(
     Ok(())
 }
 
-fn push_list_rev<A: Allocator>(
+fn push_list_rev(
     body: Option<BodyRef<'_>>,
     tys: PTys<'_>,
     list: List,
-    stack: &mut Vec<PTy, A>,
-) -> Result<(), OutlineError> {
+    stack: &mut CapVec<PTy>,
+) -> Result<(), OutlineError> using alloc: Alloc<'_> {
     if list.len == 0 {
         return Ok(());
     }
@@ -772,13 +825,12 @@ fn push_list_rev<A: Allocator>(
     Ok(())
 }
 
-fn hash_structural_list<A: Allocator + Copy>(
+fn hash_structural_list(
     h: &mut StableHasher,
     body: Option<BodyRef<'_>>,
     tys: PTys<'_>,
     list: List,
-    alloc: A,
-) -> Result<(), OutlineError> {
+) -> Result<(), OutlineError> using alloc: Alloc<'_> {
     h.u32(list.len);
     if list.len == 0 {
         return Ok(());
@@ -787,13 +839,13 @@ fn hash_structural_list<A: Allocator + Copy>(
         Some(b) => {
             let r = b.ty_list(&tys, list)?;
             for t in r.iter() {
-                hash_structural_ty(h, body, tys, t, alloc)?;
+                hash_structural_ty_in(h, body, tys, t)?;
             }
         }
         None => {
             let slice = tys.list(list).map_err(|_| OutlineError::Ty(TyError::ListNotInRecord(list)))?;
             for &t in slice {
-                hash_structural_ty(h, body, tys, t, alloc)?;
+                hash_structural_ty_in(h, body, tys, t)?;
             }
         }
     }
@@ -829,13 +881,12 @@ fn hash_unwind(h: &mut StableHasher, u: Unwind) {
     }
 }
 
-fn hash_stmt_kind<A: Allocator + Copy>(
+fn hash_stmt_kind(
     h: &mut StableHasher,
     body: BodyRef<'_>,
     tys: PTys<'_>,
     kind: StmtKind,
-    alloc: A,
-) -> Result<(), OutlineError> {
+) -> Result<(), OutlineError> using alloc: Alloc<'_> {
     match kind {
         StmtKind::Assign { dest, value } => {
             h.tag(1);
@@ -877,7 +928,7 @@ fn hash_stmt_kind<A: Allocator + Copy>(
                     h.tag(6);
                     h.tag(kind as u8);
                     hash_operand(h, operand);
-                    hash_structural_ty(h, Some(body), tys, ty, alloc)?;
+                    hash_structural_ty_in(h, Some(body), tys, ty)?;
                 }
                 Value::Aggregate { kind, ty, operands } => {
                     h.tag(7);
@@ -891,7 +942,7 @@ fn hash_stmt_kind<A: Allocator + Copy>(
                         AggregateKind::Closure => h.tag(3),
                         AggregateKind::Coroutine => h.tag(4),
                     }
-                    hash_structural_ty(h, Some(body), tys, ty, alloc)?;
+                    hash_structural_ty_in(h, Some(body), tys, ty)?;
                     h.u32(operands.len());
                     for i in operands.start..operands.end {
                         hash_operand(h, body.operand(i)?);
@@ -912,11 +963,11 @@ fn hash_stmt_kind<A: Allocator + Copy>(
                 }
                 Value::SizeOf(ty) => {
                     h.tag(11);
-                    hash_structural_ty(h, Some(body), tys, ty, alloc)?;
+                    hash_structural_ty_in(h, Some(body), tys, ty)?;
                 }
                 Value::AlignOf(ty) => {
                     h.tag(12);
-                    hash_structural_ty(h, Some(body), tys, ty, alloc)?;
+                    hash_structural_ty_in(h, Some(body), tys, ty)?;
                 }
                 Value::ThreadLocalAddr(c) => {
                     h.tag(13);
@@ -924,7 +975,7 @@ fn hash_stmt_kind<A: Allocator + Copy>(
                 }
                 Value::OffsetOf { ty, fields_start, fields_len } => {
                     h.tag(14);
-                    hash_structural_ty(h, Some(body), tys, ty, alloc)?;
+                    hash_structural_ty_in(h, Some(body), tys, ty)?;
                     h.u32(fields_len);
                     for step in 0..fields_len {
                         let name = body.offset_of_field(fields_start, fields_len, step)?;
@@ -1094,12 +1145,12 @@ enum UnwindExit {
     Cleanup(Block),
 }
 
-struct SelectedRegion<A: Allocator> {
+struct SelectedRegion<'a> {
     entry: Block,
-    blocks: Vec<Block, A>,
+    blocks: Guarded<'a, CapVec<Block>>,
     exit: ExitKind,
     unwind_exit: UnwindExit,
-    live_ins: Vec<(Local, bool), A>, // (local, pass_by_copy)
+    live_ins: Guarded<'a, CapVec<(Local, bool)>>, // (local, pass_by_copy)
     live_out: Option<Local>,
     stmts_count: u32,
     is_cold_suffix: bool,
@@ -1117,35 +1168,50 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
     opts: &OutlineOpts<'_>,
     alloc: A,
 ) -> Result<OutlineResult<A>, OutlineError> {
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        outline_monomorphic_regions_in(owner, verified, tys, opts, backing)
+    }
+}
+
+fn outline_monomorphic_regions_in<A: Allocator + Copy>(
+    owner: ItemKey,
+    verified: Verified<'_>,
+    tys: PTys<'_>,
+    opts: &OutlineOpts<'_>,
+    backing: A,
+) -> Result<OutlineResult<A>, OutlineError> using alloc: Alloc<'_> {
     let body = verified.body();
     let n_locals = body.locals() as usize;
     let n_blocks = body.blocks() as usize;
 
     // 1. Compute local concreteness (always computed for stats, even if we bail out early).
-    let mut local_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    local_concrete.resize(n_locals, 0);
-    let mut local_copy: Vec<u8, A> = Vec::new_in(alloc);
-    local_copy.resize(n_locals, 0);
+    let mut local_concrete = guard(CapVec::<u8>::new(), alloc);
+    local_concrete.0.resize(n_locals, 0);
+    let mut local_copy = guard(CapVec::<u8>::new(), alloc);
+    local_copy.0.resize(n_locals, 0);
     for i in 0..n_locals {
         let decl = verified.local(Local(i as u32));
-        if is_concrete_ty_in_ptys(Some(body), tys, decl.ty, Some(owner), alloc)? {
-            local_concrete[i] = 1;
-            if is_trivially_copy_ty_in_ptys(Some(body), tys, decl.ty, alloc)? {
-                local_copy[i] = 1;
+        if is_concrete_ty_in_ptys_in(Some(body), tys, decl.ty, Some(owner))? {
+            local_concrete.0[i] = 1;
+            if is_trivially_copy_ty_in_ptys_in(Some(body), tys, decl.ty)? {
+                local_copy.0[i] = 1;
             }
         }
     }
     // DropFlag(of) inherits param-dependence from `of` (and `verify` requires `of < i`).
     for i in 0..n_locals {
         if let LocalKind::DropFlag(of) = verified.local(Local(i as u32)).kind
-            && local_concrete[of.index()] == 0
+            && local_concrete.0[of.index()] == 0
         {
-            local_concrete[i] = 0;
-            local_copy[i] = 0;
+            local_concrete.0[i] = 0;
+            local_copy.0[i] = 0;
         }
     }
 
-    let concrete_locals = local_concrete.iter().filter(|&&b| b != 0).count() as u32;
+    let concrete_locals = local_concrete.0.iter().filter(|&&b| b != 0).count() as u32;
     let generic_locals = (n_locals as u32).saturating_sub(concrete_locals);
 
     let mut stats = OutlineStats {
@@ -1164,54 +1230,54 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
         || opts.is_track_caller
         || n_blocks == 0
     {
-        let cloned = clone_body(verified, tys, alloc)?;
-        return Ok(OutlineResult { thunk: cloned, regions: Vec::new_in(alloc), stats });
+        let cloned = clone_body(verified, tys, backing)?;
+        return Ok(OutlineResult { thunk: cloned, regions: Vec::new_in(backing), stats });
     }
 
     // 2. Constant, place, callee, and block concreteness.
     let n_consts = body.consts() as usize;
-    let mut const_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    const_concrete.resize(n_consts, 0);
+    let mut const_concrete = guard(CapVec::<u8>::new(), alloc);
+    const_concrete.0.resize(n_consts, 0);
     for i in 0..n_consts {
         let decl = verified.konst(Const(i as u32));
-        if is_concrete_ty_in_ptys(Some(body), tys, decl.ty, Some(owner), alloc)?
-            && is_concrete_const_kind(body, tys, decl.kind, owner, alloc)?
+        if is_concrete_ty_in_ptys_in(Some(body), tys, decl.ty, Some(owner))?
+            && is_concrete_const_kind(body, tys, decl.kind, owner)?
         {
-            const_concrete[i] = 1;
+            const_concrete.0[i] = 1;
         }
     }
 
     let n_places = body.places() as usize;
-    let mut place_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    place_concrete.resize(n_places, 0);
+    let mut place_concrete = guard(CapVec::<u8>::new(), alloc);
+    place_concrete.0.resize(n_places, 0);
     for i in 0..n_places {
         let row = verified.place(Place(i as u32));
         let parent_ok = match row.parent {
-            None => local_concrete[row.local.index()] != 0,
-            Some(p) => place_concrete[p.index()] != 0,
+            None => local_concrete.0[row.local.index()] != 0,
+            Some(p) => place_concrete.0[p.index()] != 0,
         };
         let proj_ok = match row.proj {
             None | Some(Proj::Deref | Proj::DerefBox | Proj::ConstIndex { .. } | Proj::Subslice { .. } | Proj::Downcast(_)) => true,
-            Some(Proj::Field { ty, .. }) => is_concrete_ty_in_ptys(Some(body), tys, ty, Some(owner), alloc)?,
-            Some(Proj::Index(idx)) => local_concrete[idx.index()] != 0,
+            Some(Proj::Field { ty, .. }) => is_concrete_ty_in_ptys_in(Some(body), tys, ty, Some(owner))?,
+            Some(Proj::Index(idx)) => local_concrete.0[idx.index()] != 0,
         };
         if parent_ok && proj_ok {
-            place_concrete[i] = 1;
+            place_concrete.0[i] = 1;
         }
     }
 
     let n_callees = body.callees() as usize;
-    let mut callee_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    callee_concrete.resize(n_callees, 0);
+    let mut callee_concrete = guard(CapVec::<u8>::new(), alloc);
+    callee_concrete.0.resize(n_callees, 0);
     for i in 0..n_callees {
         let c = verified.callee(crate::body::CalleeId(i as u32));
-        if is_concrete_callee(body, tys, c, owner, opts.reflection_items, &place_concrete, &const_concrete, alloc)? {
-            callee_concrete[i] = 1;
+        if is_concrete_callee(body, tys, c, owner, opts.reflection_items, &place_concrete.0, &const_concrete.0)? {
+            callee_concrete.0[i] = 1;
         }
     }
 
-    let mut block_concrete: Vec<u8, A> = Vec::new_in(alloc);
-    block_concrete.resize(n_blocks, 1);
+    let mut block_concrete = guard(CapVec::<u8>::new(), alloc);
+    block_concrete.0.resize(n_blocks, 1);
     for b in 0..n_blocks {
         let br = verified.block(Block(b as u32));
         for s in br.stmts.start..br.stmts.end {
@@ -1221,70 +1287,69 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
                 tys,
                 row.kind,
                 owner,
-                &local_concrete,
-                &place_concrete,
-                &const_concrete,
-                &callee_concrete,
-                alloc,
+                &local_concrete.0,
+                &place_concrete.0,
+                &const_concrete.0,
+                &callee_concrete.0,
             )? {
-                block_concrete[b] = 0;
+                block_concrete.0[b] = 0;
                 break;
             }
         }
     }
 
     // 3. Build CFG edges (CSR flat tables) & per-block dataflow sets.
-    let mut succ_off: Vec<u32, A> = Vec::new_in(alloc);
-    let mut succ_dst: Vec<(Block, Edge), A> = Vec::new_in(alloc);
-    let mut pred_cnt: Vec<u32, A> = Vec::new_in(alloc);
-    pred_cnt.resize(n_blocks, 0);
+    let mut succ_off = guard(CapVec::<u32>::new(), alloc);
+    let mut succ_dst = guard(CapVec::<(Block, Edge)>::new(), alloc);
+    let mut pred_cnt = guard(CapVec::<u32>::new(), alloc);
+    pred_cnt.0.resize(n_blocks, 0);
 
     for b in 0..n_blocks {
-        succ_off.push(succ_dst.len() as u32);
+        succ_off.0.push(succ_dst.0.len() as u32);
         let br = verified.block(Block(b as u32));
         let term = verified.stmt(Stmt(br.stmts.end - 1)).kind;
         body.for_each_edge(&term, |dst, edge| {
-            succ_dst.push((dst, edge));
-            pred_cnt[dst.index()] += 1;
+            succ_dst.0.push((dst, edge));
+            pred_cnt.0[dst.index()] += 1;
         })?;
     }
-    succ_off.push(succ_dst.len() as u32);
+    succ_off.0.push(succ_dst.0.len() as u32);
 
-    let mut pred_off: Vec<u32, A> = Vec::new_in(alloc);
+    let mut pred_off = guard(CapVec::<u32>::new(), alloc);
     let mut total_preds = 0u32;
-    for &c in pred_cnt.iter() {
-        pred_off.push(total_preds);
+    for &c in pred_cnt.0.iter() {
+        pred_off.0.push(total_preds);
         total_preds += c;
     }
-    pred_off.push(total_preds);
-    let mut pred_src: Vec<(Block, Edge), A> = Vec::new_in(alloc);
-    pred_src.resize(total_preds as usize, (Block(0), Edge::Normal));
-    let mut pred_cur: Vec<u32, A> = Vec::new_in(alloc);
-    pred_cur.extend_from_slice(&pred_off[..n_blocks]);
+    pred_off.0.push(total_preds);
+    let mut pred_src = guard(CapVec::<(Block, Edge)>::new(), alloc);
+    pred_src.0.resize(total_preds as usize, (Block(0), Edge::Normal));
+    let mut pred_cur = guard(CapVec::<u32>::new(), alloc);
+    pred_cur.0.extend_from_slice(&pred_off.0[..n_blocks]);
     for b in 0..n_blocks {
-        for &(dst, edge) in &succ_dst[succ_off[b] as usize..succ_off[b + 1] as usize] {
-            let slot = pred_cur[dst.index()] as usize;
-            pred_src[slot] = (Block(b as u32), edge);
-            pred_cur[dst.index()] += 1;
+        for &(dst, edge) in &succ_dst.0[succ_off.0[b] as usize..succ_off.0[b + 1] as usize] {
+            let slot = pred_cur.0[dst.index()] as usize;
+            pred_src.0[slot] = (Block(b as u32), edge);
+            pred_cur.0[dst.index()] += 1;
         }
     }
 
     // Per-block dataflow bitsets: `use_set`, `def_set`, `write_set`, `drop_set`, `addr_set`, `mut_or_move_set`.
     let words = n_locals.div_ceil(64).max(1);
-    let mut blk_use: Vec<u64, A> = Vec::new_in(alloc);
-    let mut blk_def: Vec<u64, A> = Vec::new_in(alloc);
-    let mut blk_write: Vec<u64, A> = Vec::new_in(alloc);
-    let mut blk_drop: Vec<u64, A> = Vec::new_in(alloc);
-    let mut blk_addr: Vec<u64, A> = Vec::new_in(alloc);
-    let mut blk_mut_or_move: Vec<u64, A> = Vec::new_in(alloc);
-    let mut blk_any_ref: Vec<u64, A> = Vec::new_in(alloc);
-    blk_use.resize(n_blocks * words, 0);
-    blk_def.resize(n_blocks * words, 0);
-    blk_write.resize(n_blocks * words, 0);
-    blk_drop.resize(n_blocks * words, 0);
-    blk_addr.resize(n_blocks * words, 0);
-    blk_mut_or_move.resize(n_blocks * words, 0);
-    blk_any_ref.resize(n_blocks * words, 0);
+    let mut blk_use = guard(CapVec::<u64>::new(), alloc);
+    let mut blk_def = guard(CapVec::<u64>::new(), alloc);
+    let mut blk_write = guard(CapVec::<u64>::new(), alloc);
+    let mut blk_drop = guard(CapVec::<u64>::new(), alloc);
+    let mut blk_addr = guard(CapVec::<u64>::new(), alloc);
+    let mut blk_mut_or_move = guard(CapVec::<u64>::new(), alloc);
+    let mut blk_any_ref = guard(CapVec::<u64>::new(), alloc);
+    blk_use.0.resize(n_blocks * words, 0);
+    blk_def.0.resize(n_blocks * words, 0);
+    blk_write.0.resize(n_blocks * words, 0);
+    blk_drop.0.resize(n_blocks * words, 0);
+    blk_addr.0.resize(n_blocks * words, 0);
+    blk_mut_or_move.0.resize(n_blocks * words, 0);
+    blk_any_ref.0.resize(n_blocks * words, 0);
 
     for b in 0..n_blocks {
         let base = b * words;
@@ -1294,35 +1359,35 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
             collect_stmt_effects(
                 verified,
                 kind,
-                &mut blk_use[base..base + words],
-                &mut blk_def[base..base + words],
-                &mut blk_write[base..base + words],
-                &mut blk_drop[base..base + words],
-                &mut blk_addr[base..base + words],
-                &mut blk_mut_or_move[base..base + words],
-                &mut blk_any_ref[base..base + words],
+                &mut blk_use.0[base..base + words],
+                &mut blk_def.0[base..base + words],
+                &mut blk_write.0[base..base + words],
+                &mut blk_drop.0[base..base + words],
+                &mut blk_addr.0[base..base + words],
+                &mut blk_mut_or_move.0[base..base + words],
+                &mut blk_any_ref.0[base..base + words],
             );
         }
     }
 
     // Backward liveness across ALL edges (normal + unwind) to fixpoint.
-    let mut live_in: Vec<u64, A> = Vec::new_in(alloc);
-    let mut live_out: Vec<u64, A> = Vec::new_in(alloc);
-    live_in.resize(n_blocks * words, 0);
-    live_out.resize(n_blocks * words, 0);
+    let mut live_in = guard(CapVec::<u64>::new(), alloc);
+    let mut live_out = guard(CapVec::<u64>::new(), alloc);
+    live_in.0.resize(n_blocks * words, 0);
+    live_out.0.resize(n_blocks * words, 0);
     for _iter in 0..MAX_LIVENESS_ITERS {
         let mut changed = false;
         for b in (0..n_blocks).rev() {
             let base = b * words;
             for w in 0..words {
                 let mut out_w = 0u64;
-                for &(dst, _) in &succ_dst[succ_off[b] as usize..succ_off[b + 1] as usize] {
-                    out_w |= live_in[dst.index() * words + w];
+                for &(dst, _) in &succ_dst.0[succ_off.0[b] as usize..succ_off.0[b + 1] as usize] {
+                    out_w |= live_in.0[dst.index() * words + w];
                 }
-                live_out[base + w] = out_w;
-                let in_w = blk_use[base + w] | (out_w & !blk_def[base + w]);
-                if in_w != live_in[base + w] {
-                    live_in[base + w] = in_w;
+                live_out.0[base + w] = out_w;
+                let in_w = blk_use.0[base + w] | (out_w & !blk_def.0[base + w]);
+                if in_w != live_in.0[base + w] {
+                    live_in.0[base + w] = in_w;
                     changed = true;
                 }
             }
@@ -1333,18 +1398,18 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
     }
 
     // 4. Discover disjoint maximal single-entry concrete regions.
-    let mut claimed: Vec<u8, A> = Vec::new_in(alloc);
-    claimed.resize(n_blocks, 0);
-    let mut selected: Vec<SelectedRegion<A>, A> = Vec::new_in(alloc);
+    let mut claimed = guard(CapVec::<u8>::new(), alloc);
+    claimed.0.resize(n_blocks, 0);
+    let mut selected = guard(CapVec::<SelectedRegion<'_>>::new(), alloc);
 
     // Traverse blocks in RPO order from Block(0) so outer maximal regions are considered before
     // any nested sub-regions.
-    let rpo = compute_rpo(n_blocks, &succ_off, &succ_dst, alloc);
+    let rpo = compute_rpo(n_blocks, &succ_off.0, &succ_dst.0);
 
-    for &entry in rpo.iter() {
+    for &entry in rpo.0.iter() {
         let e_idx = entry.index();
-        if claimed[e_idx] != 0
-            || block_concrete[e_idx] == 0
+        if claimed.0[e_idx] != 0
+            || block_concrete.0[e_idx] == 0
             || verified.block(entry).kind != BlockKind::Normal
         {
             continue;
@@ -1358,45 +1423,44 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
         let Some(candidate) = try_build_region(
             verified,
             entry,
-            &block_concrete,
-            &claimed,
-            &succ_off,
-            &succ_dst,
-            &pred_off,
-            &pred_src,
-            &live_in,
-            &blk_write,
-            &blk_drop,
-            &blk_addr,
-            &blk_mut_or_move,
-            &blk_any_ref,
-            &local_concrete,
-            &local_copy,
+            &block_concrete.0,
+            &claimed.0,
+            &succ_off.0,
+            &succ_dst.0,
+            &pred_off.0,
+            &pred_src.0,
+            &live_in.0,
+            &blk_write.0,
+            &blk_drop.0,
+            &blk_addr.0,
+            &blk_mut_or_move.0,
+            &blk_any_ref.0,
+            &local_concrete.0,
+            &local_copy.0,
             words,
             opts,
             tys,
-            alloc,
         )?
         else {
             continue;
         };
 
-        for &b in candidate.blocks.iter() {
-            claimed[b.index()] = 1;
+        for &b in candidate.blocks.0.iter() {
+            claimed.0[b.index()] = 1;
         }
-        selected.push(candidate);
+        selected.0.push(candidate);
     }
 
-    if selected.is_empty() {
-        let cloned = clone_body(verified, tys, alloc)?;
-        return Ok(OutlineResult { thunk: cloned, regions: Vec::new_in(alloc), stats });
+    if selected.0.is_empty() {
+        let cloned = clone_body(verified, tys, backing)?;
+        return Ok(OutlineResult { thunk: cloned, regions: Vec::new_in(backing), stats });
     }
 
     // 5. Build each standalone verified monomorphic helper body + compute its deterministic key.
-    let mut regions: Vec<OutlinedRegion<A>, A> = Vec::with_capacity_in(selected.len(), alloc);
-    for (idx, sel) in selected.iter().enumerate() {
+    let mut regions: Vec<OutlinedRegion<A>, A> = Vec::with_capacity_in(selected.0.len(), backing);
+    for (idx, sel) in selected.0.iter().enumerate() {
         let region_index = idx as u32;
-        let built = build_outlined_region(owner, region_index, verified, tys, sel, alloc)?;
+        let built = build_outlined_region(owner, region_index, verified, tys, sel, backing)?;
         stats.outlined_regions += 1;
         if built.is_cold_suffix {
             stats.cold_regions += 1;
@@ -1407,7 +1471,7 @@ pub fn outline_monomorphic_regions<A: Allocator + Copy>(
     }
 
     // 6. Rewrite generic entry thunk calling each outlined helper by its deterministic `ItemKey`.
-    let thunk = build_rewritten_thunk(verified, tys, &selected, &regions, alloc)?;
+    let thunk = build_rewritten_thunk(verified, tys, &selected.0, &regions, backing)?;
     Ok(OutlineResult { thunk, regions, stats })
 }
 
@@ -1422,39 +1486,38 @@ fn is_trivial_thunk(v: Verified<'_>) -> bool {
     false
 }
 
-fn compute_rpo<A: Allocator + Copy>(
+fn compute_rpo<'a>(
     n_blocks: usize,
     succ_off: &[u32],
     succ_dst: &[(Block, Edge)],
-    alloc: A,
-) -> Vec<Block, A> {
-    let mut visited: Vec<u8, A> = Vec::new_in(alloc);
-    visited.resize(n_blocks, 0);
-    let mut post: Vec<Block, A> = Vec::with_capacity_in(n_blocks, alloc);
-    let mut stack: Vec<(usize, usize), A> = Vec::new_in(alloc);
+) -> Guarded<'a, CapVec<Block>> using alloc: Alloc<'a> {
+    let mut visited = guard(CapVec::<u8>::new(), alloc);
+    visited.0.resize(n_blocks, 0);
+    let mut post = guard(CapVec::<Block>::with_capacity(n_blocks), alloc);
+    let mut stack = guard(CapVec::<(usize, usize)>::new(), alloc);
     if n_blocks > 0 {
-        visited[0] = 1;
-        stack.push((0, succ_off[0] as usize));
+        visited.0[0] = 1;
+        stack.0.push((0, succ_off[0] as usize));
     }
-    while let Some((b, edge_idx)) = stack.pop() {
+    while let Some((b, edge_idx)) = stack.0.pop() {
         let end = succ_off[b + 1] as usize;
         if edge_idx < end {
-            stack.push((b, edge_idx + 1));
+            stack.0.push((b, edge_idx + 1));
             let next = succ_dst[edge_idx].0.index();
-            if visited[next] == 0 {
-                visited[next] = 1;
-                stack.push((next, succ_off[next] as usize));
+            if visited.0[next] == 0 {
+                visited.0[next] = 1;
+                stack.0.push((next, succ_off[next] as usize));
             }
         } else {
-            post.push(Block(b as u32));
+            post.0.push(Block(b as u32));
         }
     }
-    post.reverse();
+    post.0.reverse();
     post
 }
 
 #[expect(clippy::too_many_arguments, reason = "pure sans-IO region validator taking precomputed CFG and bitset slices")]
-fn try_build_region<A: Allocator + Copy>(
+fn try_build_region<'a>(
     v: Verified<'_>,
     entry: Block,
     block_concrete: &[u8],
@@ -1474,26 +1537,25 @@ fn try_build_region<A: Allocator + Copy>(
     words: usize,
     opts: &OutlineOpts<'_>,
     tys: PTys<'_>,
-    alloc: A,
-) -> Result<Option<SelectedRegion<A>>, OutlineError> {
+) -> Result<Option<SelectedRegion<'a>>, OutlineError> using alloc: Alloc<'a> {
     let n_blocks = v.blocks() as usize;
     let n_locals = v.locals() as usize;
 
     // Step A: Flood-fill concrete unclaimed blocks reachable from `entry`.
-    let mut in_region: Vec<u8, A> = Vec::new_in(alloc);
-    in_region.resize(n_blocks, 0);
-    let mut queue: Vec<Block, A> = Vec::new_in(alloc);
-    in_region[entry.index()] = 1;
-    queue.push(entry);
+    let mut in_region = guard(CapVec::<u8>::new(), alloc);
+    in_region.0.resize(n_blocks, 0);
+    let mut queue = guard(CapVec::<Block>::new(), alloc);
+    in_region.0[entry.index()] = 1;
+    queue.0.push(entry);
     let mut q_head = 0usize;
-    while q_head < queue.len() {
-        let cur = queue[q_head];
+    while q_head < queue.0.len() {
+        let cur = queue.0[q_head];
         q_head += 1;
         for &(dst, _) in &succ_dst[succ_off[cur.index()] as usize..succ_off[cur.index() + 1] as usize] {
             let d = dst.index();
-            if in_region[d] == 0 && block_concrete[d] != 0 && claimed[d] == 0 {
-                in_region[d] = 1;
-                queue.push(dst);
+            if in_region.0[d] == 0 && block_concrete[d] != 0 && claimed[d] == 0 {
+                in_region.0[d] = 1;
+                queue.0.push(dst);
             }
         }
     }
@@ -1503,12 +1565,12 @@ fn try_build_region<A: Allocator + Copy>(
     loop {
         let mut pruned = false;
         for b in 0..n_blocks {
-            if in_region[b] == 0 || b == entry.index() {
+            if in_region.0[b] == 0 || b == entry.index() {
                 continue;
             }
             let preds = &pred_src[pred_off[b] as usize..pred_off[b + 1] as usize];
-            if preds.iter().any(|&(src, _)| in_region[src.index()] == 0) {
-                in_region[b] = 0;
+            if preds.iter().any(|&(src, _)| in_region.0[src.index()] == 0) {
+                in_region.0[b] = 0;
                 pruned = true;
             }
         }
@@ -1518,25 +1580,25 @@ fn try_build_region<A: Allocator + Copy>(
     }
 
     // Prune blocks no longer reachable from `entry` after step B.
-    let mut reach: Vec<u8, A> = Vec::new_in(alloc);
-    reach.resize(n_blocks, 0);
-    let mut blocks: Vec<Block, A> = Vec::new_in(alloc);
-    reach[entry.index()] = 1;
-    blocks.push(entry);
+    let mut reach = guard(CapVec::<u8>::new(), alloc);
+    reach.0.resize(n_blocks, 0);
+    let mut blocks = guard(CapVec::<Block>::new(), alloc);
+    reach.0[entry.index()] = 1;
+    blocks.0.push(entry);
     let mut r_head = 0usize;
-    while r_head < blocks.len() {
-        let cur = blocks[r_head];
+    while r_head < blocks.0.len() {
+        let cur = blocks.0[r_head];
         r_head += 1;
         for &(dst, _) in &succ_dst[succ_off[cur.index()] as usize..succ_off[cur.index() + 1] as usize] {
             let d = dst.index();
-            if in_region[d] != 0 && reach[d] == 0 {
-                reach[d] = 1;
-                blocks.push(dst);
+            if in_region.0[d] != 0 && reach.0[d] == 0 {
+                reach.0[d] = 1;
+                blocks.0.push(dst);
             }
         }
     }
-    in_region.clear();
-    in_region.extend_from_slice(&reach);
+    in_region.0.clear();
+    in_region.0.extend_from_slice(&reach.0);
 
     // Step C: Check normal exits (S3) & unwind exits (S4).
     let mut has_return = false;
@@ -1544,7 +1606,7 @@ fn try_build_region<A: Allocator + Copy>(
     let mut unwind_exit = UnwindExit::None;
     let mut stmts_count = 0u32;
 
-    for &b in blocks.iter() {
+    for &b in blocks.0.iter() {
         let br = v.block(b);
         stmts_count += br.stmts.len();
         let term = v.stmt(Stmt(br.stmts.end - 1)).kind;
@@ -1572,7 +1634,7 @@ fn try_build_region<A: Allocator + Copy>(
             }
         }
         for &(dst, edge) in &succ_dst[succ_off[b.index()] as usize..succ_off[b.index() + 1] as usize] {
-            if in_region[dst.index()] != 0 {
+            if in_region.0[dst.index()] != 0 {
                 continue;
             }
             if edge == Edge::Unwind || br.kind == BlockKind::Cleanup {
@@ -1604,7 +1666,7 @@ fn try_build_region<A: Allocator + Copy>(
     };
 
     let is_cold_suffix = matches!(exit, ExitKind::Diverge);
-    let blocks_count = blocks.len() as u32;
+    let blocks_count = blocks.0.len() as u32;
     if is_cold_suffix {
         if stmts_count < opts.min_cold_stmts && blocks_count < opts.min_cold_blocks {
             return Ok(None);
@@ -1614,32 +1676,32 @@ fn try_build_region<A: Allocator + Copy>(
     }
 
     // Step D: Aggregate bitsets inside vs outside `R`.
-    let mut reg_ref: Vec<u64, A> = Vec::new_in(alloc);
-    let mut reg_write: Vec<u64, A> = Vec::new_in(alloc);
-    let mut reg_drop: Vec<u64, A> = Vec::new_in(alloc);
-    let mut reg_addr: Vec<u64, A> = Vec::new_in(alloc);
-    let mut reg_mut_or_move: Vec<u64, A> = Vec::new_in(alloc);
-    let mut out_addr: Vec<u64, A> = Vec::new_in(alloc);
-    reg_ref.resize(words, 0);
-    reg_write.resize(words, 0);
-    reg_drop.resize(words, 0);
-    reg_addr.resize(words, 0);
-    reg_mut_or_move.resize(words, 0);
-    out_addr.resize(words, 0);
+    let mut reg_ref = guard(CapVec::<u64>::new(), alloc);
+    let mut reg_write = guard(CapVec::<u64>::new(), alloc);
+    let mut reg_drop = guard(CapVec::<u64>::new(), alloc);
+    let mut reg_addr = guard(CapVec::<u64>::new(), alloc);
+    let mut reg_mut_or_move = guard(CapVec::<u64>::new(), alloc);
+    let mut out_addr = guard(CapVec::<u64>::new(), alloc);
+    reg_ref.0.resize(words, 0);
+    reg_write.0.resize(words, 0);
+    reg_drop.0.resize(words, 0);
+    reg_addr.0.resize(words, 0);
+    reg_mut_or_move.0.resize(words, 0);
+    out_addr.0.resize(words, 0);
 
     for b in 0..n_blocks {
         let base = b * words;
-        if in_region[b] != 0 {
+        if in_region.0[b] != 0 {
             for w in 0..words {
-                reg_ref[w] |= blk_any_ref[base + w];
-                reg_write[w] |= blk_write[base + w];
-                reg_drop[w] |= blk_drop[base + w];
-                reg_addr[w] |= blk_addr[base + w];
-                reg_mut_or_move[w] |= blk_mut_or_move[base + w];
+                reg_ref.0[w] |= blk_any_ref[base + w];
+                reg_write.0[w] |= blk_write[base + w];
+                reg_drop.0[w] |= blk_drop[base + w];
+                reg_addr.0[w] |= blk_addr[base + w];
+                reg_mut_or_move.0[w] |= blk_mut_or_move[base + w];
             }
         } else {
             for w in 0..words {
-                out_addr[w] |= blk_addr[base + w];
+                out_addr.0[w] |= blk_addr[base + w];
             }
         }
     }
@@ -1647,18 +1709,18 @@ fn try_build_region<A: Allocator + Copy>(
     // Step E: Loan containment check (no loan crosses the region boundary).
     for i in 0..v.loans() {
         let loan = v.loan(Loan(i));
-        let loan_in = in_region[v.block_of(loan.at).index()] != 0;
+        let loan_in = in_region.0[v.block_of(loan.at).index()] != 0;
         let place_local = v.place(loan.place).local.index();
-        if loan_in && bit_get(&out_addr, place_local) {
+        if loan_in && bit_get(&out_addr.0, place_local) {
             return Ok(None);
         }
     }
     for b in 0..n_blocks {
-        let b_in = in_region[b] != 0;
+        let b_in = in_region.0[b] != 0;
         let br = v.block(Block(b as u32));
         for s in br.stmts.start..br.stmts.end {
             if let StmtKind::Activate(loan) = v.stmt(Stmt(s)).kind {
-                let issued_in = in_region[v.block_of(v.loan(loan).at).index()] != 0;
+                let issued_in = in_region.0[v.block_of(v.loan(loan).at).index()] != 0;
                 if b_in != issued_in {
                     return Ok(None);
                 }
@@ -1680,7 +1742,7 @@ fn try_build_region<A: Allocator + Copy>(
     // No local written inside `R` may be live on unwind `C`.
     if let Some(ul) = unwind_live {
         for w in 0..words {
-            if (reg_write[w] & ul[w]) != 0 {
+            if (reg_write.0[w] & ul[w]) != 0 {
                 return Ok(None);
             }
         }
@@ -1688,7 +1750,7 @@ fn try_build_region<A: Allocator + Copy>(
 
     // No local whose address is taken outside `R` may be directly referenced inside `R`.
     for w in 0..words {
-        if (reg_ref[w] & out_addr[w]) != 0 {
+        if (reg_ref.0[w] & out_addr.0[w]) != 0 {
             return Ok(None);
         }
     }
@@ -1701,7 +1763,7 @@ fn try_build_region<A: Allocator + Copy>(
             let xl = exit_live.unwrap();
             let mut found_out: Option<Local> = None;
             for l in 0..n_locals {
-                if bit_get(&reg_write, l) && bit_get(xl, l) {
+                if bit_get(&reg_write.0, l) && bit_get(xl, l) {
                     if found_out.is_some() {
                         // Multiple live-out locals: reject to stay simple & sound.
                         return Ok(None);
@@ -1717,9 +1779,9 @@ fn try_build_region<A: Allocator + Copy>(
     };
 
     // Determine live-in locals (locals live at `entry` that are actually referenced in `R`).
-    let mut live_ins: Vec<(Local, bool), A> = Vec::new_in(alloc);
+    let mut live_ins = guard(CapVec::<(Local, bool)>::new(), alloc);
     for l in 0..n_locals {
-        if !bit_get(entry_live, l) || !bit_get(&reg_ref, l) {
+        if !bit_get(entry_live, l) || !bit_get(&reg_ref.0, l) {
             continue;
         }
         if local_concrete[l] == 0 {
@@ -1736,15 +1798,15 @@ fn try_build_region<A: Allocator + Copy>(
         if live_after {
             // Caller still needs `l` after the helper returns or unwinds:
             // must be Copy and never mutated/moved/dropped inside `R`.
-            if !is_copy || bit_get(&reg_mut_or_move, l) || bit_get(&reg_drop, l) {
+            if !is_copy || bit_get(&reg_mut_or_move.0, l) || bit_get(&reg_drop.0, l) {
                 return Ok(None);
             }
-            live_ins.push((Local(l as u32), true));
+            live_ins.0.push((Local(l as u32), true));
         } else {
             // Dead after `R`: Copy passes by Copy, non-Copy passes by Move.
-            live_ins.push((Local(l as u32), is_copy));
+            live_ins.0.push((Local(l as u32), is_copy));
         }
-        if live_ins.len() as u32 > opts.max_live_ins {
+        if live_ins.0.len() as u32 > opts.max_live_ins {
             return Ok(None);
         }
     }
@@ -1753,10 +1815,10 @@ fn try_build_region<A: Allocator + Copy>(
     // reference/pointer (prevents returning a reference to a helper stack slot).
     if let Some(out_l) = live_out {
         let out_ty = v.local(out_l).ty;
-        let out_may_hold_ref = !is_scalar_non_ref_ty(v.body(), tys, out_ty, alloc)?;
+        let out_may_hold_ref = !is_scalar_non_ref_ty(v.body(), tys, out_ty)?;
         if out_may_hold_ref {
             for l in 0..n_locals {
-                if bit_get(&reg_addr, l) && !live_ins.iter().any(|&(li, _)| li.index() == l) {
+                if bit_get(&reg_addr.0, l) && !live_ins.0.iter().any(|&(li, _)| li.index() == l) {
                     return Ok(None);
                 }
             }
@@ -1765,9 +1827,9 @@ fn try_build_region<A: Allocator + Copy>(
 
     // Ensure every DropFlag referenced in `R` has its target local also inside `R`.
     for l in 0..n_locals {
-        if bit_get(&reg_ref, l)
+        if bit_get(&reg_ref.0, l)
             && let LocalKind::DropFlag(of) = v.local(Local(l as u32)).kind
-            && !bit_get(&reg_ref, of.index())
+            && !bit_get(&reg_ref.0, of.index())
         {
             return Ok(None);
         }
@@ -1785,60 +1847,57 @@ fn try_build_region<A: Allocator + Copy>(
     }))
 }
 
-fn is_scalar_non_ref_ty<A: Allocator + Copy>(
+fn is_scalar_non_ref_ty(
     body: BodyRef<'_>,
     tys: PTys<'_>,
     ty: PTy,
-    alloc: A,
-) -> Result<bool, OutlineError> {
-    let mut stack: Vec<PTy, A> = Vec::new_in(alloc);
-    stack.push(ty);
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
+    let mut stack = guard(CapVec::<PTy>::new(), alloc);
+    stack.0.push(ty);
     let mut steps = 0usize;
-    while let Some(cur) = stack.pop() {
+    while let Some(cur) = stack.0.pop() {
         steps += 1;
         if steps > MAX_TYPE_WALK_NODES {
             return Err(OutlineError::TypeWalkCap);
         }
         match body.ty(&tys, cur)? {
             PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Never => {}
-            PNode::Tuple(l) => push_list(Some(body), tys, l, &mut stack)?,
-            PNode::Array(elem, _) => stack.push(elem),
-            PNode::Pat(base, _) => stack.push(base),
+            PNode::Tuple(l) => push_list(Some(body), tys, l, &mut stack.0)?,
+            PNode::Array(elem, _) => stack.0.push(elem),
+            PNode::Pat(base, _) => stack.0.push(base),
             _ => return Ok(false),
         }
     }
     Ok(true)
 }
 
-fn is_concrete_const_kind<A: Allocator + Copy>(
+fn is_concrete_const_kind(
     body: BodyRef<'_>,
     tys: PTys<'_>,
     kind: ConstKind,
     owner: ItemKey,
-    alloc: A,
-) -> Result<bool, OutlineError> {
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
     match kind {
         ConstKind::Scalar { .. } | ConstKind::Bytes { .. } | ConstKind::CStr { .. } | ConstKind::StaticAddr(_) => Ok(true),
         ConstKind::Item { args, .. } | ConstKind::FnItem { args, .. } => {
-            list_is_concrete(body, tys, args, owner, alloc)
+            list_is_concrete(body, tys, args, owner)
         }
         ConstKind::Param(_) | ConstKind::Promoted(_) | ConstKind::Anon(_) => Ok(false),
     }
 }
 
-fn list_is_concrete<A: Allocator + Copy>(
+fn list_is_concrete(
     body: BodyRef<'_>,
     tys: PTys<'_>,
     list: List,
     owner: ItemKey,
-    alloc: A,
-) -> Result<bool, OutlineError> {
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
     if list.len == 0 {
         return Ok(true);
     }
     let r = body.ty_list(&tys, list)?;
     for t in r.iter() {
-        if !is_concrete_ty_in_ptys(Some(body), tys, t, Some(owner), alloc)? {
+        if !is_concrete_ty_in_ptys_in(Some(body), tys, t, Some(owner))? {
             return Ok(false);
         }
     }
@@ -1846,7 +1905,7 @@ fn list_is_concrete<A: Allocator + Copy>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "pure sans-IO callee concreteness check")]
-fn is_concrete_callee<A: Allocator + Copy>(
+fn is_concrete_callee(
     body: BodyRef<'_>,
     tys: PTys<'_>,
     callee: Callee,
@@ -1854,14 +1913,13 @@ fn is_concrete_callee<A: Allocator + Copy>(
     reflection_items: &[ItemKey],
     place_concrete: &[u8],
     const_concrete: &[u8],
-    alloc: A,
-) -> Result<bool, OutlineError> {
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
     match callee {
         Callee::FnItem { key, args } | Callee::Method { key, args } | Callee::Intrinsic { key, args } => {
             if reflection_items.contains(&key) {
                 return Ok(false);
             }
-            list_is_concrete(body, tys, args, owner, alloc)
+            list_is_concrete(body, tys, args, owner)
         }
         Callee::Value(op) => Ok(operand_concrete(op, place_concrete, const_concrete)),
     }
@@ -1876,7 +1934,7 @@ fn operand_concrete(op: Operand, place_concrete: &[u8], const_concrete: &[u8]) -
 }
 
 #[expect(clippy::too_many_arguments, reason = "pure sans-IO statement concreteness check")]
-fn is_stmt_concrete<A: Allocator + Copy>(
+fn is_stmt_concrete(
     v: Verified<'_>,
     tys: PTys<'_>,
     kind: StmtKind,
@@ -1885,8 +1943,7 @@ fn is_stmt_concrete<A: Allocator + Copy>(
     place_concrete: &[u8],
     const_concrete: &[u8],
     callee_concrete: &[u8],
-    alloc: A,
-) -> Result<bool, OutlineError> {
+) -> Result<bool, OutlineError> using alloc: Alloc<'_> {
     let body = v.body();
     match kind {
         StmtKind::Assign { dest, value } => {
@@ -1907,13 +1964,13 @@ fn is_stmt_concrete<A: Allocator + Copy>(
                 }
                 Value::Cast { operand, ty, .. } => {
                     Ok(operand_concrete(operand, place_concrete, const_concrete)
-                        && is_concrete_ty_in_ptys(Some(body), tys, ty, Some(owner), alloc)?)
+                        && is_concrete_ty_in_ptys_in(Some(body), tys, ty, Some(owner))?)
                 }
                 Value::Aggregate { kind, ty, operands } => {
                     if matches!(kind, AggregateKind::Closure | AggregateKind::Coroutine) {
                         return Ok(false);
                     }
-                    if !is_concrete_ty_in_ptys(Some(body), tys, ty, Some(owner), alloc)? {
+                    if !is_concrete_ty_in_ptys_in(Some(body), tys, ty, Some(owner))? {
                         return Ok(false);
                     }
                     for op in v.ops(operands) {
@@ -1928,7 +1985,7 @@ fn is_stmt_concrete<A: Allocator + Copy>(
                         && const_concrete[count.index()] != 0)
                 }
                 Value::SizeOf(ty) | Value::AlignOf(ty) | Value::OffsetOf { ty, .. } => {
-                    is_concrete_ty_in_ptys(Some(body), tys, ty, Some(owner), alloc)
+                    is_concrete_ty_in_ptys_in(Some(body), tys, ty, Some(owner))
                 }
                 Value::ThreadLocalAddr(c) => Ok(const_concrete[c.index()] != 0),
                 Value::FormatArgs { .. } => Ok(false),
@@ -2163,11 +2220,11 @@ fn build_outlined_region<A: Allocator + Copy>(
     region_index: u32,
     v: Verified<'_>,
     tys: PTys<'_>,
-    sel: &SelectedRegion<A>,
-    alloc: A,
-) -> Result<OutlinedRegion<A>, OutlineError> {
+    sel: &SelectedRegion<'_>,
+    backing: A,
+) -> Result<OutlinedRegion<A>, OutlineError> using alloc: Alloc<'_> {
     let body = v.body();
-    let mut b = BodyBuilder::new_with_types_and_overlay_in(tys, &body, alloc);
+    let mut b = BodyBuilder::new_with_types_and_overlay_in(tys, &body, backing);
 
     // 1. Return type & Local(0).
     let ret_ty = match sel.live_out {
@@ -2182,21 +2239,21 @@ fn build_outlined_region<A: Allocator + Copy>(
     // 2. Map locals: live-ins -> Args (1..=k), live_out -> Local(0) (unless also live-in),
     //    other referenced concrete locals -> region-internal locals.
     let n_locals = v.locals() as usize;
-    let mut local_map: Vec<Option<Local>, A> = Vec::new_in(alloc);
-    local_map.resize(n_locals, None);
+    let mut local_map = guard(CapVec::<Option<Local>>::new(), alloc);
+    local_map.0.resize(n_locals, None);
 
-    let mut param_tys: Vec<PTy, A> = Vec::with_capacity_in(sel.live_ins.len(), alloc);
-    let mut live_in_locals: Vec<Local, A> = Vec::with_capacity_in(sel.live_ins.len(), alloc);
+    let mut param_tys: Vec<PTy, A> = Vec::with_capacity_in(sel.live_ins.0.len(), backing);
+    let mut live_in_locals: Vec<Local, A> = Vec::with_capacity_in(sel.live_ins.0.len(), backing);
     let mut live_in_also_out: Option<Local> = None;
 
-    for (arg_idx, &(orig_l, _)) in sel.live_ins.iter().enumerate() {
+    for (arg_idx, &(orig_l, _)) in sel.live_ins.0.iter().enumerate() {
         let orig_decl = v.local(orig_l);
         let new_l = b.new_local(LocalDecl {
             ty: orig_decl.ty,
             kind: LocalKind::Arg(arg_idx as u32),
             mutbl: orig_decl.mutbl,
         });
-        local_map[orig_l.index()] = Some(new_l);
+        local_map.0[orig_l.index()] = Some(new_l);
         param_tys.push(orig_decl.ty);
         live_in_locals.push(orig_l);
         if sel.live_out == Some(orig_l) {
@@ -2205,23 +2262,23 @@ fn build_outlined_region<A: Allocator + Copy>(
     }
 
     if let Some(out_l) = sel.live_out
-        && local_map[out_l.index()].is_none()
+        && local_map.0[out_l.index()].is_none()
     {
-        local_map[out_l.index()] = Some(ret_local);
+        local_map.0[out_l.index()] = Some(ret_local);
     }
 
-    // Collect every local referenced inside `sel.blocks` (including DropFlag targets).
-    let mut needed: Vec<u8, A> = Vec::new_in(alloc);
-    needed.resize(n_locals, 0);
-    for &blk in sel.blocks.iter() {
+    // Collect every local referenced inside `sel.blocks.0` (including DropFlag targets).
+    let mut needed = guard(CapVec::<u8>::new(), alloc);
+    needed.0.resize(n_locals, 0);
+    for &blk in sel.blocks.0.iter() {
         let br = v.block(blk);
         for s in br.stmts.start..br.stmts.end {
-            mark_stmt_locals(v, v.stmt(Stmt(s)).kind, &mut needed);
+            mark_stmt_locals(v, v.stmt(Stmt(s)).kind, &mut needed.0);
         }
     }
     // Allocate non-DropFlag internal locals first, then DropFlag locals (order invariant: `of < l`).
     for i in 0..n_locals {
-        if needed[i] == 0 || local_map[i].is_some() {
+        if needed.0[i] == 0 || local_map.0[i].is_some() {
             continue;
         }
         let decl = v.local(Local(i as u32));
@@ -2238,37 +2295,37 @@ fn build_outlined_region<A: Allocator + Copy>(
         if v.place(v.local_place(Local(i as u32))).of_drop_type {
             b.mark_local_drop_type(new_l);
         }
-        local_map[i] = Some(new_l);
+        local_map.0[i] = Some(new_l);
     }
     for i in 0..n_locals {
-        if needed[i] == 0 || local_map[i].is_some() {
+        if needed.0[i] == 0 || local_map.0[i].is_some() {
             continue;
         }
         let decl = v.local(Local(i as u32));
         if let LocalKind::DropFlag(of) = decl.kind {
-            let mapped_of = local_map[of.index()].expect("drop-flag target was validated inside region");
+            let mapped_of = local_map.0[of.index()].expect("drop-flag target was validated inside region");
             let new_l = b.new_local(LocalDecl {
                 ty: decl.ty,
                 kind: LocalKind::DropFlag(mapped_of),
                 mutbl: decl.mutbl,
             });
-            local_map[i] = Some(new_l);
+            local_map.0[i] = Some(new_l);
         }
     }
 
     // 3. Origins (copy all origins so borrows/subsets stay valid).
-    let mut origin_map: Vec<Origin, A> = Vec::with_capacity_in(v.origins() as usize, alloc);
+    let mut origin_map = guard(CapVec::<Origin>::with_capacity(v.origins() as usize), alloc);
     for o in 0..v.origins() {
-        origin_map.push(b.origin(v.placeholder(Origin(o))));
+        origin_map.0.push(b.origin(v.placeholder(Origin(o))));
     }
 
-    // 4. Blocks: `sel.blocks[0]` is `sel.entry` -> becomes helper's `Block(0)`.
+    // 4. Blocks: `sel.blocks.0[0]` is `sel.entry` -> becomes helper's `Block(0)`.
     let n_blocks = v.blocks() as usize;
-    let mut block_map: Vec<Option<Block>, A> = Vec::new_in(alloc);
-    block_map.resize(n_blocks, None);
-    for &orig_b in sel.blocks.iter() {
+    let mut block_map = guard(CapVec::<Option<Block>>::new(), alloc);
+    block_map.0.resize(n_blocks, None);
+    for &orig_b in sel.blocks.0.iter() {
         let nb = b.new_block(v.block(orig_b).kind);
-        block_map[orig_b.index()] = Some(nb);
+        block_map.0[orig_b.index()] = Some(nb);
     }
 
     // If `SingleExit(X)`, allocate one helper return block so any edge to `X` jumps there and returns.
@@ -2279,7 +2336,7 @@ fn build_outlined_region<A: Allocator + Copy>(
     // If cleanup block inside `R` has `Goto(C)` (external cleanup), allocate a `Resume` cleanup block.
     let mut needs_resume_block = false;
     if let UnwindExit::Cleanup(c) = sel.unwind_exit {
-        for &orig_b in sel.blocks.iter() {
+        for &orig_b in sel.blocks.0.iter() {
             if v.block(orig_b).kind == BlockKind::Cleanup {
                 let br = v.block(orig_b);
                 let term = v.stmt(Stmt(br.stmts.end - 1)).kind;
@@ -2303,17 +2360,17 @@ fn build_outlined_region<A: Allocator + Copy>(
     };
 
     // Loan map (old loan -> new loan).
-    let mut loan_map: Vec<Option<Loan>, A> = Vec::new_in(alloc);
-    loan_map.resize(v.loans() as usize, None);
+    let mut loan_map = guard(CapVec::<Option<Loan>>::new(), alloc);
+    loan_map.0.resize(v.loans() as usize, None);
 
-    // 5. Fill each block in `sel.blocks`.
-    let mut op_buf: Vec<Operand, A> = Vec::new_in(alloc);
-    let mut case_buf: Vec<(u128, Block), A> = Vec::new_in(alloc);
+    // 5. Fill each block in `sel.blocks.0`.
+    let mut op_buf = guard(CapVec::<Operand>::new(), alloc);
+    let mut case_buf = guard(CapVec::<(u128, Block)>::new(), alloc);
     let mut last_span = Span::default();
 
-    for &orig_b in sel.blocks.iter() {
+    for &orig_b in sel.blocks.0.iter() {
         let br = v.block(orig_b);
-        let nb = block_map[orig_b.index()].unwrap();
+        let nb = block_map.0[orig_b.index()].unwrap();
         b.start(nb);
         for s in br.stmts.start..br.stmts.end {
             let row = v.stmt(Stmt(s));
@@ -2321,8 +2378,8 @@ fn build_outlined_region<A: Allocator + Copy>(
             // Skip StorageLive/StorageDead for args & return place in helper.
             match row.kind {
                 StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => {
-                    if let Some(nl) = local_map[l.index()]
-                        && nl.0 <= sel.live_ins.len() as u32
+                    if let Some(nl) = local_map.0[l.index()]
+                        && nl.0 <= sel.live_ins.0.len() as u32
                     {
                         continue;
                     }
@@ -2335,17 +2392,16 @@ fn build_outlined_region<A: Allocator + Copy>(
                 row.kind,
                 row.span,
                 br.kind,
-                &local_map,
-                &block_map,
-                &origin_map,
-                &mut loan_map,
+                &local_map.0,
+                &block_map.0,
+                &origin_map.0,
+                &mut loan_map.0,
                 exit_ret_block,
                 resume_block,
                 sel.exit,
                 sel.unwind_exit,
-                &mut op_buf,
-                &mut case_buf,
-                alloc,
+                &mut op_buf.0,
+                &mut case_buf.0,
             )?;
         }
     }
@@ -2366,7 +2422,7 @@ fn build_outlined_region<A: Allocator + Copy>(
 
     let region_body = b.finish()?;
     let _ = verify(&region_body)?;
-    let key = mono_region_key(owner, region_index, region_body.view(), tys, alloc)?;
+    let key = mono_region_key_in(owner, region_index, region_body.view(), tys)?;
 
     Ok(OutlinedRegion {
         key,
@@ -2378,7 +2434,7 @@ fn build_outlined_region<A: Allocator + Copy>(
         live_ins: live_in_locals,
         live_out: sel.live_out,
         stmts_outlined: sel.stmts_count,
-        blocks_outlined: sel.blocks.len() as u32,
+        blocks_outlined: sel.blocks.0.len() as u32,
         is_cold_suffix: sel.is_cold_suffix,
     })
 }
@@ -2388,37 +2444,37 @@ fn build_outlined_region<A: Allocator + Copy>(
 fn build_rewritten_thunk<A: Allocator + Copy>(
     v: Verified<'_>,
     tys: PTys<'_>,
-    selected: &[SelectedRegion<A>],
+    selected: &[SelectedRegion<'_>],
     regions: &[OutlinedRegion<A>],
-    alloc: A,
-) -> Result<Body<A>, OutlineError> {
+    backing: A,
+) -> Result<Body<A>, OutlineError> using alloc: Alloc<'_> {
     let body = v.body();
     let n_blocks = v.blocks() as usize;
     let n_locals = v.locals() as usize;
-    let mut b = BodyBuilder::new_with_types_and_overlay_in(tys, &body, alloc);
+    let mut b = BodyBuilder::new_with_types_and_overlay_in(tys, &body, backing);
 
     // Map blocks: keep all non-outlined blocks + each region's entry block (which becomes the call
     // block).
-    let mut is_in_any: Vec<u8, A> = Vec::new_in(alloc);
-    is_in_any.resize(n_blocks, 0);
-    let mut entry_of: Vec<Option<usize>, A> = Vec::new_in(alloc);
-    entry_of.resize(n_blocks, None);
+    let mut is_in_any = guard(CapVec::<u8>::new(), alloc);
+    is_in_any.0.resize(n_blocks, 0);
+    let mut entry_of = guard(CapVec::<Option<usize>>::new(), alloc);
+    entry_of.0.resize(n_blocks, None);
     for (r_idx, sel) in selected.iter().enumerate() {
-        for &blk in sel.blocks.iter() {
-            is_in_any[blk.index()] = 1;
+        for &blk in sel.blocks.0.iter() {
+            is_in_any.0[blk.index()] = 1;
         }
-        entry_of[sel.entry.index()] = Some(r_idx);
+        entry_of.0[sel.entry.index()] = Some(r_idx);
     }
 
     // Keep all original locals (preserves exact local kinds, DropFlags, and arg numbering).
-    let mut local_map: Vec<Option<Local>, A> = Vec::with_capacity_in(n_locals, alloc);
+    let mut local_map = guard(CapVec::<Option<Local>>::with_capacity(n_locals), alloc);
     for i in 0..n_locals {
         let decl = v.local(Local(i as u32));
         let new_l = b.new_local(decl);
         if v.place(v.local_place(Local(i as u32))).of_drop_type {
             b.mark_local_drop_type(new_l);
         }
-        local_map.push(Some(new_l));
+        local_map.0.push(Some(new_l));
     }
 
     // Allocate a unit temp local if any `SingleExit` region has `live_out == None`.
@@ -2435,84 +2491,84 @@ fn build_rewritten_thunk<A: Allocator + Copy>(
     };
 
     // Copy origins & known bounds.
-    let mut origin_map: Vec<Origin, A> = Vec::with_capacity_in(v.origins() as usize, alloc);
+    let mut origin_map = guard(CapVec::<Origin>::with_capacity(v.origins() as usize), alloc);
     for o in 0..v.origins() {
-        origin_map.push(b.origin(v.placeholder(Origin(o))));
+        origin_map.0.push(b.origin(v.placeholder(Origin(o))));
     }
     for (l, o) in body.local_origins() {
-        b.mentions(local_map[l.index()].unwrap(), origin_map[o.index()]);
+        b.mentions(local_map.0[l.index()].unwrap(), origin_map.0[o.index()]);
     }
     for (from, into) in body.known() {
-        b.known(origin_map[from.index()], origin_map[into.index()]);
+        b.known(origin_map.0[from.index()], origin_map.0[into.index()]);
     }
 
     // Allocate blocks for the thunk: Block(0) first!
-    let mut block_map: Vec<Option<Block>, A> = Vec::new_in(alloc);
-    block_map.resize(n_blocks, None);
+    let mut block_map = guard(CapVec::<Option<Block>>::new(), alloc);
+    block_map.0.resize(n_blocks, None);
     for blk in 0..n_blocks {
-        if is_in_any[blk] == 0 || entry_of[blk].is_some() {
+        if is_in_any.0[blk] == 0 || entry_of.0[blk].is_some() {
             let nb = b.new_block(v.block(Block(blk as u32)).kind);
-            block_map[blk] = Some(nb);
+            block_map.0[blk] = Some(nb);
         }
     }
 
     // Allocate synthetic return blocks for any `DirectReturn` region.
-    let mut direct_ret_blocks: Vec<Option<Block>, A> = Vec::new_in(alloc);
-    direct_ret_blocks.resize(selected.len(), None);
+    let mut direct_ret_blocks = guard(CapVec::<Option<Block>>::new(), alloc);
+    direct_ret_blocks.0.resize(selected.len(), None);
     for (r_idx, sel) in selected.iter().enumerate() {
         if matches!(sel.exit, ExitKind::DirectReturn) {
-            direct_ret_blocks[r_idx] = Some(b.new_block(BlockKind::Normal));
+            direct_ret_blocks.0[r_idx] = Some(b.new_block(BlockKind::Normal));
         }
     }
 
-    let mut loan_map: Vec<Option<Loan>, A> = Vec::new_in(alloc);
-    loan_map.resize(v.loans() as usize, None);
-    let mut op_buf: Vec<Operand, A> = Vec::new_in(alloc);
-    let mut case_buf: Vec<(u128, Block), A> = Vec::new_in(alloc);
+    let mut loan_map = guard(CapVec::<Option<Loan>>::new(), alloc);
+    loan_map.0.resize(v.loans() as usize, None);
+    let mut op_buf = guard(CapVec::<Operand>::new(), alloc);
+    let mut case_buf = guard(CapVec::<(u128, Block)>::new(), alloc);
 
     for blk in 0..n_blocks {
-        if let Some(r_idx) = entry_of[blk] {
+        if let Some(r_idx) = entry_of.0[blk] {
             let sel = &selected[r_idx];
             let reg = &regions[r_idx];
-            let nb = block_map[blk].unwrap();
+            let nb = block_map.0[blk].unwrap();
             let orig_br = v.block(Block(blk as u32));
             let call_span = v.stmt(Stmt(orig_br.stmts.start)).span;
 
             b.start(nb);
             let callee = b.callee(Callee::FnItem { key: reg.key, args: List::EMPTY });
-            op_buf.clear();
-            for &(li, by_copy) in sel.live_ins.iter() {
-                let p = b.local_place(local_map[li.index()].unwrap());
-                op_buf.push(if by_copy { Operand::Copy(p) } else { Operand::Move(p) });
+            op_buf.0.clear();
+            for &(li, by_copy) in sel.live_ins.0.iter() {
+                let p = b.local_place(local_map.0[li.index()].unwrap());
+                op_buf.0.push(if by_copy { Operand::Copy(p) } else { Operand::Move(p) });
             }
-            let args = b.operands(&op_buf);
+            let args = b.operands(&op_buf.0);
             let unwind = match sel.unwind_exit {
                 UnwindExit::None | UnwindExit::Continue => Unwind::Continue,
-                UnwindExit::Cleanup(c) => Unwind::Cleanup(block_map[c.index()].unwrap()),
+                UnwindExit::Cleanup(c) => Unwind::Cleanup(block_map.0[c.index()].unwrap()),
             };
             let (dest, target) = match sel.exit {
                 ExitKind::Diverge => (None, None),
                 ExitKind::DirectReturn => (
                     Some(b.local_place(Local(0))),
-                    direct_ret_blocks[r_idx],
+                    direct_ret_blocks.0[r_idx],
                 ),
                 ExitKind::SingleExit(x) => {
                     let dst_l = sel.live_out.unwrap_or_else(|| unit_dest.unwrap());
-                    (Some(b.local_place(dst_l)), Some(block_map[x.index()].unwrap()))
+                    (Some(b.local_place(dst_l)), Some(block_map.0[x.index()].unwrap()))
                 }
             };
             b.terminate(StmtKind::Call { callee, args, dest, target, unwind }, call_span);
-            if let Some(rb) = direct_ret_blocks[r_idx] {
+            if let Some(rb) = direct_ret_blocks.0[r_idx] {
                 b.start(rb);
                 b.terminate(StmtKind::Return, call_span);
             }
             continue;
         }
-        if is_in_any[blk] != 0 {
+        if is_in_any.0[blk] != 0 {
             continue;
         }
         let br = v.block(Block(blk as u32));
-        let nb = block_map[blk].unwrap();
+        let nb = block_map.0[blk].unwrap();
         b.start(nb);
         for s in br.stmts.start..br.stmts.end {
             let row = v.stmt(Stmt(s));
@@ -2522,17 +2578,16 @@ fn build_rewritten_thunk<A: Allocator + Copy>(
                 row.kind,
                 row.span,
                 br.kind,
-                &local_map,
-                &block_map,
-                &origin_map,
-                &mut loan_map,
+                &local_map.0,
+                &block_map.0,
+                &origin_map.0,
+                &mut loan_map.0,
                 None,
                 None,
                 ExitKind::DirectReturn,
                 UnwindExit::None,
-                &mut op_buf,
-                &mut case_buf,
-                alloc,
+                &mut op_buf.0,
+                &mut case_buf.0,
             )?;
         }
     }
@@ -2546,11 +2601,11 @@ fn build_rewritten_thunk<A: Allocator + Copy>(
 fn clone_body<A: Allocator + Copy>(
     v: Verified<'_>,
     tys: PTys<'_>,
-    alloc: A,
-) -> Result<Body<A>, OutlineError> {
-    let empty_sel: [SelectedRegion<A>; 0] = [];
+    backing: A,
+) -> Result<Body<A>, OutlineError> using alloc: Alloc<'_> {
+    let empty_sel: [SelectedRegion<'_>; 0] = [];
     let empty_reg: [OutlinedRegion<A>; 0] = [];
-    build_rewritten_thunk(v, tys, &empty_sel, &empty_reg, alloc)
+    build_rewritten_thunk(v, tys, &empty_sel, &empty_reg, backing)
 }
 
 fn mark_stmt_locals(v: Verified<'_>, kind: StmtKind, needed: &mut [u8]) {
@@ -2650,20 +2705,19 @@ fn remap_place<A: Allocator + Copy>(
     v: Verified<'_>,
     p: Place,
     local_map: &[Option<Local>],
-    alloc: A,
-) -> Place {
-    let mut chain: Vec<Place, A> = Vec::new_in(alloc);
+) -> Place using alloc: Alloc<'_> {
+    let mut chain = guard(CapVec::<Place>::new(), alloc);
     let mut cur = p;
     loop {
-        chain.push(cur);
+        chain.0.push(cur);
         match v.place(cur).parent {
             Some(up) => cur = up,
             None => break,
         }
     }
-    let root_row = v.place(*chain.last().unwrap());
+    let root_row = v.place(*chain.0.last().unwrap());
     let mut out = b.local_place(local_map[root_row.local.index()].unwrap());
-    for &step in chain.iter().rev().skip(1) {
+    for &step in chain.0.iter().rev().skip(1) {
         let row = v.place(step);
         let proj = match row.proj.unwrap() {
             Proj::Index(idx) => Proj::Index(local_map[idx.index()].unwrap()),
@@ -2698,11 +2752,10 @@ fn remap_operand<A: Allocator + Copy>(
     v: Verified<'_>,
     op: Operand,
     local_map: &[Option<Local>],
-    alloc: A,
-) -> Result<Operand, OutlineError> {
+) -> Result<Operand, OutlineError> using alloc: Alloc<'_> {
     Ok(match op {
-        Operand::Copy(p) => Operand::Copy(remap_place(b, v, p, local_map, alloc)),
-        Operand::Move(p) => Operand::Move(remap_place(b, v, p, local_map, alloc)),
+        Operand::Copy(p) => Operand::Copy(remap_place(b, v, p, local_map)),
+        Operand::Move(p) => Operand::Move(remap_place(b, v, p, local_map)),
         Operand::Const(c) => Operand::Const(remap_const(b, v, c)?),
     })
 }
@@ -2771,67 +2824,66 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
     resume_block: Option<Block>,
     exit: ExitKind,
     unwind_exit: UnwindExit,
-    op_buf: &mut Vec<Operand, A>,
-    case_buf: &mut Vec<(u128, Block), A>,
-    alloc: A,
-) -> Result<(), OutlineError> {
+    op_buf: &mut CapVec<Operand>,
+    case_buf: &mut CapVec<(u128, Block)>,
+) -> Result<(), OutlineError> using alloc: Alloc<'_> {
     let map_blk = |dst: Block| remap_target(dst, block_kind, block_map, exit_ret_block, resume_block, exit, unwind_exit);
     match kind {
         StmtKind::Assign { dest, value } => {
-            let ndest = remap_place(b, v, dest, local_map, alloc);
+            let ndest = remap_place(b, v, dest, local_map);
             match value {
                 Value::Borrow { kind: bkind, place, loan } => {
-                    let nplace = remap_place(b, v, place, local_map, alloc);
+                    let nplace = remap_place(b, v, place, local_map);
                     let orig_loan = v.loan(loan);
                     let norigin = origin_map[orig_loan.origin.index()];
                     let nloan = b.borrow(ndest, bkind, nplace, norigin, span);
                     loan_map[loan.index()] = Some(nloan);
                 }
                 Value::Use(op) => {
-                    let nop = remap_operand(b, v, op, local_map, alloc)?;
+                    let nop = remap_operand(b, v, op, local_map)?;
                     b.assign(ndest, Value::Use(nop), span);
                 }
                 Value::RawAddr { mutbl, place } => {
-                    let nplace = remap_place(b, v, place, local_map, alloc);
+                    let nplace = remap_place(b, v, place, local_map);
                     b.assign(ndest, Value::RawAddr { mutbl, place: nplace }, span);
                 }
                 Value::Binary { op, lhs, rhs } => {
-                    let nlhs = remap_operand(b, v, lhs, local_map, alloc)?;
-                    let nrhs = remap_operand(b, v, rhs, local_map, alloc)?;
+                    let nlhs = remap_operand(b, v, lhs, local_map)?;
+                    let nrhs = remap_operand(b, v, rhs, local_map)?;
                     b.assign(ndest, Value::Binary { op, lhs: nlhs, rhs: nrhs }, span);
                 }
                 Value::CheckedBinary { op, lhs, rhs } => {
-                    let nlhs = remap_operand(b, v, lhs, local_map, alloc)?;
-                    let nrhs = remap_operand(b, v, rhs, local_map, alloc)?;
+                    let nlhs = remap_operand(b, v, lhs, local_map)?;
+                    let nrhs = remap_operand(b, v, rhs, local_map)?;
                     b.assign(ndest, Value::CheckedBinary { op, lhs: nlhs, rhs: nrhs }, span);
                 }
                 Value::Unary { op, operand } => {
-                    let nop = remap_operand(b, v, operand, local_map, alloc)?;
+                    let nop = remap_operand(b, v, operand, local_map)?;
                     b.assign(ndest, Value::Unary { op, operand: nop }, span);
                 }
                 Value::Cast { kind: ckind, operand, ty } => {
-                    let nop = remap_operand(b, v, operand, local_map, alloc)?;
+                    let nop = remap_operand(b, v, operand, local_map)?;
                     b.assign(ndest, Value::Cast { kind: ckind, operand: nop, ty }, span);
                 }
                 Value::Aggregate { kind: akind, ty, operands } => {
                     op_buf.clear();
                     for op in v.ops(operands) {
-                        op_buf.push(remap_operand(b, v, op, local_map, alloc)?);
+                        op_buf.push(remap_operand(b, v, op, local_map)?);
                     }
                     let nops = b.operands(op_buf);
                     b.assign(ndest, Value::Aggregate { kind: akind, ty, operands: nops }, span);
                 }
                 Value::Repeat { operand, count } => {
-                    let nop = remap_operand(b, v, operand, local_map, alloc)?;
+                    let nop = remap_operand(b, v, operand, local_map)?;
                     let nc = remap_const(b, v, count)?;
                     b.assign(ndest, Value::Repeat { operand: nop, count: nc }, span);
                 }
                 Value::Len(p) => {
-                    let np = remap_place(b, v, p, local_map, alloc);
+                    let np = remap_place(b, v, p, local_map);
                     b.assign(ndest, Value::Len(np), span);
                 }
                 Value::Discriminant(p) => {
-                    let np = remap_place(b, v, p, local_map, alloc);
+                    let np = remap_place(b, v, p, local_map);
                     b.assign(ndest, Value::Discriminant(np), span);
                 }
                 Value::SizeOf(ty) => {
@@ -2845,17 +2897,17 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
                     b.assign(ndest, Value::ThreadLocalAddr(nc), span);
                 }
                 Value::OffsetOf { ty, fields_start, fields_len } => {
-                    let mut names: Vec<blaze_typeck::Name, A> = Vec::with_capacity_in(fields_len as usize, alloc);
+                    let mut names = guard(CapVec::<blaze_typeck::Name>::with_capacity(fields_len as usize), alloc);
                     for step in 0..fields_len {
-                        names.push(v.body().offset_of_field(fields_start, fields_len, step)?);
+                        names.0.push(v.body().offset_of_field(fields_start, fields_len, step)?);
                     }
-                    let (ns, nl) = b.new_offset_of_fields(&names);
+                    let (ns, nl) = b.new_offset_of_fields(&names.0);
                     b.assign(ndest, Value::OffsetOf { ty, fields_start: ns, fields_len: nl }, span);
                 }
                 Value::FormatArgs { template, args } => {
                     op_buf.clear();
                     for op in v.ops(args) {
-                        op_buf.push(remap_operand(b, v, op, local_map, alloc)?);
+                        op_buf.push(remap_operand(b, v, op, local_map)?);
                     }
                     let nops = b.operands(op_buf);
                     b.assign(ndest, Value::FormatArgs { template, args: nops }, span);
@@ -2873,29 +2925,29 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
             b.push(StmtKind::Activate(nl), span);
         }
         StmtKind::FakeRead(p) => {
-            let np = remap_place(b, v, p, local_map, alloc);
+            let np = remap_place(b, v, p, local_map);
             b.push(StmtKind::FakeRead(np), span);
         }
         StmtKind::SetDiscriminant { place, variant } => {
-            let np = remap_place(b, v, place, local_map, alloc);
+            let np = remap_place(b, v, place, local_map);
             b.push(StmtKind::SetDiscriminant { place: np, variant }, span);
         }
         StmtKind::Deinit(p) => {
-            let np = remap_place(b, v, p, local_map, alloc);
+            let np = remap_place(b, v, p, local_map);
             b.push(StmtKind::Deinit(np), span);
         }
         StmtKind::Defer(blk) => {
             b.push(StmtKind::Defer(map_blk(blk)), span);
         }
         StmtKind::Assume(op) => {
-            let nop = remap_operand(b, v, op, local_map, alloc)?;
+            let nop = remap_operand(b, v, op, local_map)?;
             b.push(StmtKind::Assume(nop), span);
         }
         StmtKind::Goto(dst) => {
             b.terminate(StmtKind::Goto(map_blk(dst)), span);
         }
         StmtKind::Switch { on, cases, otherwise } => {
-            let non = remap_operand(b, v, on, local_map, alloc)?;
+            let non = remap_operand(b, v, on, local_map)?;
             case_buf.clear();
             for (val, dst) in v.cases(cases) {
                 case_buf.push((val, map_blk(dst)));
@@ -2907,17 +2959,17 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
         StmtKind::Call { callee, args, dest, target, unwind } => {
             let ncallee = match v.callee(callee) {
                 Callee::Value(op) => {
-                    let nop = remap_operand(b, v, op, local_map, alloc)?;
+                    let nop = remap_operand(b, v, op, local_map)?;
                     b.callee(Callee::Value(nop))
                 }
                 other => b.callee(other),
             };
             op_buf.clear();
             for op in v.ops(args) {
-                op_buf.push(remap_operand(b, v, op, local_map, alloc)?);
+                op_buf.push(remap_operand(b, v, op, local_map)?);
             }
             let nargs = b.operands(op_buf);
-            let ndest = dest.map(|p| remap_place(b, v, p, local_map, alloc));
+            let ndest = dest.map(|p| remap_place(b, v, p, local_map));
             let ntarget = target.map(map_blk);
             let nunwind = remap_unwind(unwind, block_map, unwind_exit);
             b.terminate(
@@ -2926,16 +2978,16 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
             );
         }
         StmtKind::Drop { place, target, unwind } => {
-            let np = remap_place(b, v, place, local_map, alloc);
+            let np = remap_place(b, v, place, local_map);
             let ntarget = map_blk(target);
             let nunwind = remap_unwind(unwind, block_map, unwind_exit);
             b.terminate(StmtKind::Drop { place: np, target: ntarget, unwind: nunwind }, span);
         }
         StmtKind::Assert { cond, expected, kind: akind, msg, target, unwind } => {
-            let ncond = remap_operand(b, v, cond, local_map, alloc)?;
+            let ncond = remap_operand(b, v, cond, local_map)?;
             op_buf.clear();
             for op in v.ops(msg) {
-                op_buf.push(remap_operand(b, v, op, local_map, alloc)?);
+                op_buf.push(remap_operand(b, v, op, local_map)?);
             }
             let nmsg = b.operands(op_buf);
             let ntarget = map_blk(target);
@@ -2949,8 +3001,8 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
             b.terminate(StmtKind::Suspend { resume: map_blk(resume), cancel: map_blk(cancel) }, span);
         }
         StmtKind::Do { operand, dest, resume, cancel } => {
-            let nop = remap_operand(b, v, operand, local_map, alloc)?;
-            let ndest = remap_place(b, v, dest, local_map, alloc);
+            let nop = remap_operand(b, v, operand, local_map)?;
+            let ndest = remap_place(b, v, dest, local_map);
             b.terminate(
                 StmtKind::Do { operand: nop, dest: ndest, resume: map_blk(resume), cancel: map_blk(cancel) },
                 span,
@@ -2959,7 +3011,7 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
         StmtKind::InlineAsm { asm, operands, target, unwind } => {
             op_buf.clear();
             for op in v.ops(operands) {
-                op_buf.push(remap_operand(b, v, op, local_map, alloc)?);
+                op_buf.push(remap_operand(b, v, op, local_map)?);
             }
             let nops = b.operands(op_buf);
             let ntarget = target.map(map_blk);
@@ -2969,14 +3021,14 @@ fn emit_remapped_stmt<A: Allocator + Copy>(
         StmtKind::TailCall { callee, args } => {
             let ncallee = match v.callee(callee) {
                 Callee::Value(op) => {
-                    let nop = remap_operand(b, v, op, local_map, alloc)?;
+                    let nop = remap_operand(b, v, op, local_map)?;
                     b.callee(Callee::Value(nop))
                 }
                 other => b.callee(other),
             };
             op_buf.clear();
             for op in v.ops(args) {
-                op_buf.push(remap_operand(b, v, op, local_map, alloc)?);
+                op_buf.push(remap_operand(b, v, op, local_map)?);
             }
             let nargs = b.operands(op_buf);
             b.terminate(StmtKind::TailCall { callee: ncallee, args: nargs }, span);

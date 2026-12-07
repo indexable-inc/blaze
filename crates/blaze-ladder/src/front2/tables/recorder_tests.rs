@@ -7,11 +7,21 @@
 //! out of `read` it fails on `sort_compares`.
 
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::AVec;
+use blaze_own::cap::Vec;
+use crate::guarded::{Covariant, dedup_sorted};
 use blaze_scope::names_cells::NameCell;
+use blaze_scope::names_cells::CellSink as _;
+use blaze_surface::Namespace;
 
 use super::head_tests::a;
 use super::recorder::{ReadSink, Recorder, RecorderOpts, TableRead};
+use super::owned_reads::{OwnedRecorder, OwnedRecorderOpts, Owning, ReadOwners as _};
+use super::recorder::NamesInto;
+use crate::front2::heads::Want;
+
+const NAMES: [&str; 37] = [
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "Vec", "Option", "Result", "String", "Box", "Rc", "Arc", "Cell", "RefCell", "HashMap", "Iterator",
+];
 
 fn key(n: u32) -> ItemKey {
     let mut bytes = [0u8; 32];
@@ -65,16 +75,6 @@ fn a_hundred_thousand_reads_of_fifty_cells_keep_fifty() {
 /// keying derives a key per lookup, so the counter is the recorder's own.
 #[test]
 fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
-    use blaze_scope::names_cells::CellSink as _;
-    use blaze_surface::Namespace;
-
-    use super::owned_reads::{OwnedRecorder, OwnedRecorderOpts, Owning, ReadOwners as _};
-    use super::recorder::NamesInto;
-    use crate::front2::heads::Want;
-
-    const NAMES: [&str; 37] = [
-        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "Vec", "Option", "Result", "String", "Box", "Rc", "Arc", "Cell", "RefCell", "HashMap", "Iterator",
-    ];
     let read = |i: u32| -> (ItemKey, Namespace, &'static str) {
         let at = (i * 7 + i / 5) as usize % NAMES.len();
         // The module and namespace are functions of the name: 37 distinct reads in all.
@@ -106,8 +106,9 @@ fn ten_thousand_lookups_of_thirty_seven_names_derive_thirty_seven_keys() {
     }
     owned.leave();
     assert_eq!(owned.binding_keys_derived(), 37, "the owned recorder: one key a distinct read");
-    let mut kept: AVec<'_, TableRead> = AVec::new_in(a());
-    owned.reads_of(owner, &mut |one| kept.push(one)).expect("its reads");
+    let alloc = a();
+    let mut kept = Covariant::new(Vec::new(), alloc);
+    owned.reads_of(owner, &mut |one| with alloc = alloc { kept.push(one) }).expect("its reads");
     assert_eq!(&kept[..], &mine[..], "the owned recorder's cells equal the recorder's");
 }
 
@@ -125,16 +126,19 @@ fn a_mixed_tape_finishes_as_the_whole_tape_sorted() {
         if planted {
             r.plant_drop(dropped);
         }
-        let mut oracle: AVec<'_, TableRead> = AVec::new_in(a());
+        let alloc = a();
+        let mut oracle = Covariant::new(Vec::new(), alloc);
         for _ in 0..len {
             let read = read_of(tape.below(u64::from(pool), "read") as u32);
             r.read(read);
             if !(planted && read == TableRead::Names(dropped)) {
-                oracle.push(read);
+                with alloc = alloc {
+                    oracle.push(read);
+                }
             }
         }
         oracle.sort_unstable();
-        oracle.dedup();
+        dedup_sorted(&mut oracle);
         let (list, tally) = r.finish_tallied().expect("within the cap");
         assert_eq!(&list[..], &oracle[..], "the old recorder's list");
         assert_eq!(tally.kept as usize, oracle.len());

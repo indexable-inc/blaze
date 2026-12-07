@@ -11,6 +11,7 @@
 //!   get automatic split-borrow ergonomics without writing explicit view annotations.
 
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
 use blaze_typeck as tc;
 use blaze_typeck::{FieldView, ItemKey, Mutbl, PNode};
 
@@ -18,6 +19,7 @@ use super::super::body::lower_member;
 use super::super::check::{Records, check_body};
 use super::super::source::NamesSource;
 use super::super::spell::Spelling;
+use crate::guarded::{Covariant, guard};
 
 /// Hard bound on the number of transitive private inherent methods analyzed per body (rule 18).
 const MAX_INFER_METHODS: usize = 32;
@@ -128,7 +130,7 @@ struct NodeSummary<'a> {
     key: ItemKey,
     mutbl: Mutbl,
     direct: FieldView,
-    callee_uses: AVec<'a, (ItemKey, u16)>,
+    callee_uses: Covariant<'a, Vec<(ItemKey, u16)>>,
     escapes_whole: bool,
 }
 
@@ -145,7 +147,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     let owner_crate = r.store.fns.get(&owner).map(|f| f.lib.crate_prefix());
 
     // 1. Copy every explicit `FnHead::param_views` entry.
-    let mut infer_roots: AVec<'a, (ItemKey, ItemKey, Mutbl)> = AVec::new_in(alloc);
+    let mut work = guard(Vec::new(), alloc);
     for &k in callee_keys {
         let key = ItemKey(k);
         if let Some(f) = r.store.fns.get(&key) {
@@ -156,13 +158,14 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             }
         }
         if let Some((adt, mutbl)) = private_inherent_candidate(r, owner, owner_crate, key)
-            && !infer_roots.iter().any(|&(existing, _, _)| existing == key)
+            && !work.0.iter().any(|&(existing, _, _)| existing == key)
         {
-            infer_roots.push((key, adt, mutbl));
+            with alloc = alloc { work.0.push((key, adt, mutbl)) };
         }
     }
 
-    if infer_roots.is_empty() {
+    let root_count = work.0.len();
+    if root_count == 0 {
         out.sort_by_key(|&(k, idx, _)| (k, idx));
         out.dedup_by_key(|x| (x.0, x.1));
         return;
@@ -177,17 +180,13 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     }
 
     // 2. Worklist BFS over private inherent helpers on the same struct (bounded by `MAX_INFER_METHODS`).
-    let mut summaries: AVec<'a, NodeSummary<'a>> = AVec::new_in(alloc);
-    let mut work: AVec<'a, (ItemKey, ItemKey, Mutbl)> = AVec::new_in(alloc);
-    for &item in &infer_roots {
-        work.push(item);
-    }
+    let mut summaries = guard(Vec::<NodeSummary<'_>>::new(), alloc);
 
     let mut cursor = 0usize;
-    while cursor < work.len() && summaries.len() < MAX_INFER_METHODS {
-        let (method_key, struct_adt, mutbl) = work[cursor];
+    while cursor < work.0.len() && summaries.0.len() < MAX_INFER_METHODS {
+        let (method_key, struct_adt, mutbl) = work.0[cursor];
         cursor += 1;
-        if summaries.iter().any(|s| s.key == method_key) {
+        if summaries.0.iter().any(|s| s.key == method_key) {
             continue;
         }
 
@@ -202,46 +201,54 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
         };
 
         let Ok(body) = body_res else {
-            summaries.push(NodeSummary {
-                key: method_key,
-                mutbl,
-                direct: FieldView::EMPTY,
-                callee_uses: AVec::new_in(alloc),
-                escapes_whole: true,
-            });
+            with alloc = alloc {
+                summaries.0.push(NodeSummary {
+                    key: method_key,
+                    mutbl,
+                    direct: FieldView::EMPTY,
+                    callee_uses: Covariant::new(Vec::new(), alloc),
+                    escapes_whole: true,
+                });
+            }
             continue;
         };
 
         let lv = body.lowered.view();
         let Ok(spell) = Spelling::of(&lv) else {
-            summaries.push(NodeSummary {
-                key: method_key,
-                mutbl,
-                direct: FieldView::EMPTY,
-                callee_uses: AVec::new_in(alloc),
-                escapes_whole: true,
-            });
+            with alloc = alloc {
+                summaries.0.push(NodeSummary {
+                    key: method_key,
+                    mutbl,
+                    direct: FieldView::EMPTY,
+                    callee_uses: Covariant::new(Vec::new(), alloc),
+                    escapes_whole: true,
+                });
+            }
             continue;
         };
         let scope = body.scope(&spell);
         let Ok(done) = check_body(r, &body, &scope) else {
-            summaries.push(NodeSummary {
-                key: method_key,
-                mutbl,
-                direct: FieldView::EMPTY,
-                callee_uses: AVec::new_in(alloc),
-                escapes_whole: true,
-            });
+            with alloc = alloc {
+                summaries.0.push(NodeSummary {
+                    key: method_key,
+                    mutbl,
+                    direct: FieldView::EMPTY,
+                    callee_uses: Covariant::new(Vec::new(), alloc),
+                    escapes_whole: true,
+                });
+            }
             continue;
         };
         if !done.diags.is_empty() {
-            summaries.push(NodeSummary {
-                key: method_key,
-                mutbl,
-                direct: FieldView::EMPTY,
-                callee_uses: AVec::new_in(alloc),
-                escapes_whole: true,
-            });
+            with alloc = alloc {
+                summaries.0.push(NodeSummary {
+                    key: method_key,
+                    mutbl,
+                    direct: FieldView::EMPTY,
+                    callee_uses: Covariant::new(Vec::new(), alloc),
+                    escapes_whole: true,
+                });
+            }
             continue;
         }
 
@@ -253,33 +260,37 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
             if param_idx == 0
                 && let Some((c_adt, c_mutbl)) = private_inherent_candidate(r, owner, owner_crate, callee_k)
                 && c_adt == struct_adt
-                && work.len() < MAX_INFER_METHODS
-                && !work.iter().any(|&(wk, _, _)| wk == callee_k)
+                && work.0.len() < MAX_INFER_METHODS
+                && !work.0.iter().any(|&(wk, _, _)| wk == callee_k)
             {
-                work.push((callee_k, c_adt, c_mutbl));
+                with alloc = alloc { work.0.push((callee_k, c_adt, c_mutbl)) };
             }
         }
 
-        summaries.push(NodeSummary {
-            key: method_key,
-            mutbl,
-            direct: inf.direct,
-            callee_uses: inf.callee_uses,
-            escapes_whole: inf.escapes_whole,
-        });
+        with alloc = alloc {
+            summaries.0.push(NodeSummary {
+                key: method_key,
+                mutbl,
+                direct: inf.direct,
+                callee_uses: Covariant::new(Vec::from_slice(inf.callee_uses.as_slice()), alloc),
+                escapes_whole: inf.escapes_whole,
+            });
+        }
     }
 
     // 3. Deterministic Kleene fixed-point over collected private-method summaries.
+    let summaries = summaries.0.as_slice();
     let n = summaries.len();
-    let mut views: AVec<'a, FieldView> = AVec::with_capacity_in(n, alloc);
-    for s in &summaries {
+    let mut views = with alloc = alloc { guard(Vec::with_capacity(n), alloc) };
+    for s in summaries {
         let init = if s.escapes_whole {
             if s.mutbl == Mutbl::Mut { FieldView::WHOLE_MUT } else { FieldView::WHOLE_SHARED }
         } else {
             s.direct
         };
-        views.push(init);
+        with alloc = alloc { views.0.push(init) };
     }
+    let views = views.0.as_mut_slice();
 
     for _round in 0..=n.saturating_mul(2).max(1) {
         let mut changed = false;
@@ -288,7 +299,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
                 continue;
             }
             let mut next = views[i];
-            for &(callee_k, param_idx) in &summaries[i].callee_uses {
+            for &(callee_k, param_idx) in summaries[i].callee_uses.iter() {
                 // Case A: another inferred private helper in this SCC/worklist (param 0).
                 if param_idx == 0
                     && let Some(j) = summaries.iter().position(|s| s.key == callee_k)
@@ -322,7 +333,7 @@ pub(super) fn gather_callee_param_views<'n, 'a, S: NamesSource<'n>>(
     }
 
     // 4. Emit inferred non-whole views for all requested root callees.
-    for &(root_k, _, _) in &infer_roots {
+    for &(root_k, _, _) in &work.0[..root_count] {
         if let Some(i) = summaries.iter().position(|s| s.key == root_k) {
             let v = views[i];
             if !v.is_whole() {

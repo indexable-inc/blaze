@@ -2207,7 +2207,10 @@ pub(crate) fn lint_in_scratch<'a>(
     scratch: &mut Scratch<'a>,
     out: &mut Findings<'a>,
 ) -> Result<engine::PassDone, LintError> {
-    let mut done = engine::run_with(rules, unit, scratch, out)?;
+    let alloc = scratch.alloc;
+    let mut done = with alloc = alloc {
+        engine::run_with(rules, unit, scratch, out)?
+    };
     if rules.runs(Rule::VariantCount) {
         // One probe of the file's fact a unit.
         done.cost.add(Rule::VariantCount);
@@ -2218,9 +2221,7 @@ pub(crate) fn lint_in_scratch<'a>(
 }
 
 fn copy_children<'a>(scratch: &Scratch<'a>) -> AVec<'a, Scope> {
-    let mut children = AVec::with_capacity_in(scratch.children.len(), scratch.alloc);
-    children.extend_from_slice(&scratch.children);
-    children
+    AVec::from_slice_in(scratch.children(), scratch.alloc)
 }
 
 /// Lints one item of a file reusing `scratch`'s work buffers across calls: every rule of `rules`
@@ -2265,7 +2266,10 @@ pub fn lint_own_with<'a>(
     scratch: &mut Scratch<'a>,
     out: &mut Findings<'a>,
 ) -> Result<Linted<'a>, LintError> {
-    let mut done = engine::run_with(rules, &own.unit(scope), scratch, out)?;
+    let alloc = scratch.alloc;
+    let mut done = with alloc = alloc {
+        engine::run_with(rules, &own.unit(scope), scratch, out)?
+    };
     if rules.runs(Rule::VariantCount) {
         let variants = variants.ok_or(LintError::NoFact { rule: Rule::VariantCount })?;
         // One probe of the file's fact a unit.
@@ -2306,7 +2310,9 @@ pub fn lint_file_imports<'a>(
     out: &mut Findings<'a>,
 ) -> Result<Run, LintError> {
     let mut scratch = Scratch::new_in(alloc);
-    let done = engine::run_file_imports(full_text, scope, &mut scratch, out)?;
+    let done = with alloc = alloc {
+        engine::run_file_imports(full_text, scope, &mut scratch, out)?
+    };
     Ok(done.findings)
 }
 
@@ -2324,7 +2330,9 @@ pub fn unused_imports_for_range<'a>(
 ) -> Result<(), LintError> {
     let mut scratch = Scratch::new_in(alloc);
     let mut temp = Findings::new_in(alloc);
-    let done = engine::run_file_imports(full_text, scope, &mut scratch, &mut temp)?;
+    let done = with alloc = alloc {
+        engine::run_file_imports(full_text, scope, &mut scratch, &mut temp)?
+    };
     linted.cost.add_all(&done.cost);
     let map_span = |s: Span| -> Option<Span> {
         if s.start < base || s.end > end {

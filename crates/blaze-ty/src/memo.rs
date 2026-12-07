@@ -8,7 +8,9 @@
 //! lost entry is only work done again.
 
 use blaze_int::Int;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::hash;
 
@@ -20,14 +22,14 @@ struct Slot {
 }
 
 pub(crate) struct Memo<'a> {
-    slots: Vec<Slot, Alloc<'a>>,
+    slots: GuardedVec<'a, Slot>,
     gen_now: u32,
     len: usize,
 }
 
 impl<'a> Memo<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Memo<'a> {
-        Memo { slots: Vec::new_in(alloc), gen_now: 1, len: 0 }
+        Memo { slots: GuardedVec::new_in(alloc), gen_now: 1, len: 0 }
     }
 
     /// Forgets every entry.
@@ -106,13 +108,13 @@ const CACHE_SLOTS: usize = 4096;
 /// since nothing is inserted between its first walk's end and its second's start but the
 /// first's own result.
 pub(crate) struct Cache<'a> {
-    slots: Vec<Slot, Alloc<'a>>,
+    slots: GuardedVec<'a, Slot>,
     gen_now: u32,
 }
 
 impl<'a> Cache<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Cache<'a> {
-        Cache { slots: Vec::new_in(alloc), gen_now: 1 }
+        Cache { slots: GuardedVec::new_in(alloc), gen_now: 1 }
     }
 
     /// Forgets every entry.
@@ -151,8 +153,8 @@ impl Memo<'_> {
     /// Moves every entry to a table of `cap` slots.
     #[cold]
     fn grow_to(&mut self, cap: usize) {
-        let alloc = *self.slots.allocator();
-        let mut slots = Vec::new_in(alloc);
+        let alloc = self.slots.allocator();
+        let mut slots = GuardedVec::new_in(alloc);
         slots.resize(cap, Slot::default());
         let old = core::mem::replace(&mut self.slots, slots);
         let was = self.gen_now;

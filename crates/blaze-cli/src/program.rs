@@ -229,8 +229,15 @@ fn encode_launch_grants_wire_parts<'a>(
     is_remote_checkout: bool,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<Option<blaze_own::AString<'a>>, CliError> {
-    let mut joined: blaze_own::AVec<'_, blaze_own::AString<'_>> =
-        blaze_own::Vec::with_capacity_in(if raw_grants.is_empty() { launch_grants.len() } else { 0 }, alloc);
+    let joined = with alloc = alloc {
+        let mut joined = crate::guarded::Scratch::with_capacity(if raw_grants.is_empty() { launch_grants.len() } else { 0 });
+        if raw_grants.is_empty() {
+            for &(name, value) in launch_grants {
+                joined.push(crate::guarded::format_scratch(alloc, format_args!("{name}={value}")));
+            }
+        }
+        joined
+    };
     let mut flags = crate::Flags::empty();
     for &spec in grants_specs {
         flags.grants_specs.push(spec);
@@ -240,15 +247,8 @@ fn encode_launch_grants_wire_parts<'a>(
             flags.raw_grants.push(raw);
         }
     } else {
-        for &(name, value) in launch_grants {
-            let mut s = blaze_own::String::with_capacity_in(name.len().saturating_add(1).saturating_add(value.len()), alloc);
-            s.push_str(name);
-            s.push('=');
-            s.push_str(value);
-            joined.push(s);
-        }
         for item in joined.iter() {
-            flags.raw_grants.push(item.as_str());
+            flags.raw_grants.push(item.0.as_str());
         }
     }
     encode_grants_wire(&flags, is_remote_checkout, alloc)

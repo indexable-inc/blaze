@@ -21,6 +21,8 @@ use core::convert::Infallible;
 
 use blaze_own::{Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
 use crate::flags::Flags;
 use crate::fold::{AllInvariant, Engine, Hook, Step};
@@ -100,11 +102,11 @@ pub fn erase_regions<'a>(cx: &mut TyCx<'_>, ty: Ty, scratch: Alloc<'a>) -> Ty {
 #[derive(Debug)]
 pub struct TypeSet<'a> {
     /// Sorted strictly ascending by `member.key`.
-    members: Vec<TypeSetMember, Alloc<'a>>,
+    members: GuardedVec<'a, TypeSetMember>,
     /// Optional open row variable `..R`.
     tail: Option<RowVar>,
     /// Sorted strictly ascending list of erased keys proven absent from `tail` (`R: Lacks<K>`).
-    lacks: Vec<Ty, Alloc<'a>>,
+    lacks: GuardedVec<'a, Ty>,
 }
 
 /// Computed field placement in a canonical type-set struct layout.
@@ -128,9 +130,9 @@ impl<'a> TypeSet<'a> {
     /// Constructs an empty closed type set `{}`.
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
-            members: Vec::new_in(alloc),
+            members: GuardedVec::new_in(alloc),
             tail: None,
-            lacks: Vec::new_in(alloc),
+            lacks: GuardedVec::new_in(alloc),
         }
     }
 
@@ -143,7 +145,7 @@ impl<'a> TypeSet<'a> {
         lacks_raw: &[Ty],
         alloc: Alloc<'a>,
     ) -> Result<Self, TypeSetError> {
-        let mut members = Vec::with_capacity_in(raw_members.len(), alloc);
+        let mut members = GuardedVec::with_capacity_in(raw_members.len(), alloc);
         for &ty in raw_members {
             let key = erase_regions(cx, ty, alloc);
             members.push(TypeSetMember { key, ty });
@@ -155,7 +157,7 @@ impl<'a> TypeSet<'a> {
             }
         }
 
-        let mut lacks = Vec::with_capacity_in(lacks_raw.len(), alloc);
+        let mut lacks = GuardedVec::with_capacity_in(lacks_raw.len(), alloc);
         for &ty in lacks_raw {
             lacks.push(erase_regions(cx, ty, alloc));
         }
@@ -246,12 +248,12 @@ impl<'a> TypeSet<'a> {
                         return Err(TypeSetError::MissingLacksBound { row, member: key });
                     }
                 }
-                let mut members = Vec::with_capacity_in(self.members.len() + 1, alloc);
+                let mut members = GuardedVec::with_capacity_in(self.members.len() + 1, alloc);
                 members.extend_from_slice(&self.members[..pos]);
                 members.push(TypeSetMember { key, ty });
                 members.extend_from_slice(&self.members[pos..]);
 
-                let mut lacks = Vec::with_capacity_in(self.lacks.len(), alloc);
+                let mut lacks = GuardedVec::with_capacity_in(self.lacks.len(), alloc);
                 lacks.extend_from_slice(&self.lacks);
                 Ok(Self { members, tail: self.tail, lacks })
             }
@@ -263,7 +265,7 @@ impl<'a> TypeSet<'a> {
         if let (Some(lhs), Some(rhs)) = (self.tail, other.tail) {
             return Err(TypeSetError::BothOpen { lhs, rhs });
         }
-        let mut members = Vec::with_capacity_in(self.members.len() + other.members.len(), alloc);
+        let mut members = GuardedVec::with_capacity_in(self.members.len() + other.members.len(), alloc);
         let (mut i, mut j) = (0, 0);
         while i < self.members.len() && j < other.members.len() {
             let a = self.members[i];
@@ -282,7 +284,7 @@ impl<'a> TypeSet<'a> {
         members.extend_from_slice(&other.members[j..]);
 
         let tail = self.tail.or(other.tail);
-        let mut lacks = Vec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
+        let mut lacks = GuardedVec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
         lacks.extend_from_slice(&self.lacks);
         lacks.extend_from_slice(&other.lacks);
         lacks.sort_unstable();
@@ -290,13 +292,13 @@ impl<'a> TypeSet<'a> {
 
         // If one side was open, every explicit member from the other side must be proven lacked.
         if let Some(row) = self.tail {
-            for m in &other.members {
+            for m in other.members.iter() {
                 if self.lacks.binary_search(&m.key).is_err() {
                     return Err(TypeSetError::MissingLacksBound { row, member: m.key });
                 }
             }
         } else if let Some(row) = other.tail {
-            for m in &self.members {
+            for m in self.members.iter() {
                 if other.lacks.binary_search(&m.key).is_err() {
                     return Err(TypeSetError::MissingLacksBound { row, member: m.key });
                 }
@@ -327,7 +329,7 @@ impl<'a> TypeSet<'a> {
             return Err(TypeSetError::BothOpen { lhs, rhs });
         }
 
-        let mut residual = Vec::new_in(alloc);
+        let mut residual = GuardedVec::new_in(alloc);
         let (mut i, mut j) = (0, 0);
         while i < self.members.len() && j < concrete.members.len() {
             let p = self.members[i];
@@ -359,7 +361,7 @@ impl<'a> TypeSet<'a> {
         }
 
         if let Some(row) = self.tail {
-            for &forbidden in &self.lacks {
+            for &forbidden in self.lacks.iter() {
                 if residual.binary_search_by_key(&forbidden, |m| m.key).is_ok() {
                     return Err(TypeSetError::LacksViolated { row, member: forbidden });
                 }
@@ -369,7 +371,7 @@ impl<'a> TypeSet<'a> {
         Ok(Self {
             members: residual,
             tail: None,
-            lacks: Vec::new_in(alloc),
+            lacks: GuardedVec::new_in(alloc),
         })
     }
 
@@ -379,7 +381,7 @@ impl<'a> TypeSet<'a> {
         fields: &[(Ty, Ty, u32, u32)],
         alloc: Alloc<'a>,
     ) -> (Vec<FieldLayout, Alloc<'a>>, SetLayout) {
-        let mut order = Vec::with_capacity_in(fields.len(), alloc);
+        let mut order = GuardedVec::with_capacity_in(fields.len(), alloc);
         for &(key, ty, size, align) in fields {
             order.push((key, ty, size, align.max(1)));
         }
@@ -390,7 +392,7 @@ impl<'a> TypeSet<'a> {
         let mut out = Vec::with_capacity_in(order.len(), alloc);
         let mut offset = 0u32;
         let mut max_align = 1u32;
-        for (key, ty, size, align) in order {
+        for (key, ty, size, align) in order.iter().copied() {
             max_align = max_align.max(align);
             let rem = offset % align;
             if rem != 0 {

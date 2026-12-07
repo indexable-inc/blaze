@@ -36,7 +36,9 @@ fn a_read_of_never_coerced_ends_the_block() {
     w.func(1, "fmt", &[r_never], I32);
     let mut b = BodyBuf::new();
     let p = b.bind("p");
-    b.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(p);
+    }
     let p_e = b.local(p);
     let star = b.e(Expr::Unary { op: blaze_typeck::UnOp::Deref, operand: p_e });
     let root = b.block(&[], Some(star));
@@ -56,7 +58,9 @@ fn dead_wide_ref_reborrow_preserves_none_instead_of_thin_scalar() {
     w.func(1, "dead_wide_reborrow", &[PNode::Bool], I32);
     let mut b = BodyBuf::new();
     let c = b.bind("c");
-    b.params.push(c);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(c);
+    }
 
     // `return 7;`
     let seven = b.int(7, Some(IntSuffix::Int(IntTy::I32)));
@@ -66,7 +70,9 @@ fn dead_wide_ref_reborrow_preserves_none_instead_of_thin_scalar() {
     // Dead code: `let s: &str = if c { "hi" } else { return 0 };`
     let c_e = b.local(c);
     let hi = b.e(Expr::Lit(Lit::Str));
-    b.strs.push((hi, "hi"));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.strs.0.push((hi, "hi"));
+    }
     let zero = b.int(0, Some(IntSuffix::Int(IntTy::I32)));
     let ret0 = b.e(Expr::Return { value: Some(zero) });
     let if_expr = b.e(Expr::If { cond: c_e, then: hi, else_: Some(ret0) });

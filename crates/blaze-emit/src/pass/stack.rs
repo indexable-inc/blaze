@@ -225,7 +225,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// (the unwinder restored `sp` to its value at the call, lower by an open area). The two
     /// `sub`s are patched with the frame's size in `finish` ([`Pass::patch_restores`]).
     pub(super) fn restore_sp(&mut self) {
-        self.sp_fixes.push(self.here());
+        with alloc = self.scratch { self.sp_fixes.push(self.here()); }
         self.put(enc::sub_imm(X16, FP, 0, true));
         self.put(enc::sub_imm(X16, X16, 0, false));
         if self.most_align > 16 {
@@ -238,11 +238,16 @@ impl<A: Allocator> Pass<'_, '_, A> {
 
     /// Writes the frame's size `frame` into every [`Pass::restore_sp`].
     pub(super) fn patch_restores(&mut self, frame: u32) {
-        let fixes = core::mem::replace(&mut self.sp_fixes, blaze_own::AVec::new_in(self.scratch));
+        let scratch = self.scratch;
+        let fixes = with alloc = scratch {
+            super::scratch_vec(blaze_own::replace_linear(&mut self.sp_fixes, blaze_own::cap::Vec::new()))
+        };
         for &at in fixes.iter() {
             self.set(at, enc::sub_imm(X16, FP, frame >> 12, true));
             self.set(at + 4, enc::sub_imm(X16, X16, frame & 0xfff, false));
         }
-        self.sp_fixes = fixes;
+        with alloc = self.scratch {
+            blaze_own::replace_linear(&mut self.sp_fixes, blaze_own::LinearGuard::dismiss(fixes)).free();
+        }
     }
 }

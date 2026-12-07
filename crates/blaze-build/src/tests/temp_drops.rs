@@ -31,9 +31,11 @@ use super::{BodyBuf, Global, TestWorld, g_drops, g_lit, match_world, scrut_value
 fn match_expr(b: &mut BodyBuf, value: ExprId, pat: blaze_typeck::PatId, hit: u128, miss: u128) -> ExprId {
     let w = b.pat(Pat::Wild);
     let (one, two) = (b.int(hit, None), b.int(miss, None));
-    let start = b.arms.len() as u32;
-    b.arms.push(Arm { pat, guard: None, body: one });
-    b.arms.push(Arm { pat: w, guard: None, body: two });
+    let start = b.arms.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat, guard: None, body: one });
+        b.arms.0.push(Arm { pat: w, guard: None, body: two });
+    }
     b.e(Expr::Match { scrutinee: value, arms: List { start, len: 2 } })
 }
 

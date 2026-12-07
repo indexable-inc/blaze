@@ -24,35 +24,49 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             TyErr::Other(error) => error,
         };
         let n = sig.inputs.len();
-        let mut reprs = Vec::with_capacity_in(n, self.alloc);
-        let mut passes = Vec::with_capacity_in(n, self.alloc);
+        let mut reprs = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n), self.cap_alloc)
+        };
         for &t in sig.inputs.iter() {
             let g = self.ground_in(sig.types, t).map_err(sig_err)?;
             let repr = self.repr(g).map_err(sig_err)?;
-            reprs.push(repr);
-            passes.push(self.rust_pass(repr)?);
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+            }
+            with alloc = self.cap_alloc {
+                passes.0.push(self.rust_pass(repr)?);
+            }
         }
         let output = self.ground_in(sig.types, sig.output).map_err(sig_err)?;
         self.ret = self.repr(output).map_err(sig_err)?;
         self.ret_pass = self.rust_pass(self.ret)?;
-        let (params, rets) = self.sig_of(&passes, self.ret_pass);
-        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let (params, rets) = self.sig_of(&passes.0, self.ret_pass);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(own);
         let entry = self.create();
-        self.reached[entry.index()] = true;
+        self.reached.0[entry.index()] = true;
         self.begin(entry);
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            values.push(self.b.param(p.ty));
+        let mut values = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.0.len()), self.cap_alloc)
+        };
+        for p in params.0.iter() {
+            with alloc = self.cap_alloc {
+                values.0.push(self.b.param(p.ty));
+            }
         }
-        let mut next = values.iter().copied();
+        let mut next = values.0.iter().copied();
         if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
             self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
         }
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
         let mut fields = Vec::with_capacity_in(n, self.alloc);
         for k in 0..n {
-            fields.push(self.take_passed(reprs[k], passes[k], &mut next)?);
+            fields.push(self.take_passed(reprs.0[k], passes.0[k], &mut next)?);
         }
         match self.ret {
             // A zero-sized value: every field is zero-sized too, and nothing is written.
@@ -65,7 +79,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let at = self.temp(repr);
                 self.write_tag(tag, variant, at);
                 for (k, &v) in fields.iter().enumerate() {
-                    let (_, off, frepr) = self.layout_fields[first as usize + k];
+                    let (_, off, frepr) = self.layout_fields.0[first as usize + k];
                     self.store(v, frepr, (at.0, at.1 + off as i32))?;
                 }
                 self.ret_value(V::Place(at.0, at.1))?;
@@ -98,9 +112,10 @@ pub(crate) fn build_ctor_fn<A: Allocator + Copy>(
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(ctor, checked.types.view());
     with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            Walk::new(&body, &checked, subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.run_ctor_fn(variant, sig)?;

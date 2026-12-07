@@ -1,6 +1,6 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]` transactional item-Merkle
-//! code database (`blaze-code-db`) with **zero stored allocators** (`BrandedAlloc` /
-//! `UnmanagedVec` / `UnmanagedString` / `DropWith`).
+//! code database (`blaze-code-db`) with **zero stored allocators**. Internal capability
+//! containers use `using alloc`, with contextual teardown via `DropWith`.
 //!
 //! Built directly on [`bstd::block`] (TigerBeetle fixed-offset alternating superblock + ring WAL
 //! + append-only slab), [`blaze_item_merkle`] (`BZMN01` / `BZMT01`), [`blaze_file_items`],

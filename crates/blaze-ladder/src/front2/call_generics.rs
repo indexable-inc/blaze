@@ -35,11 +35,13 @@
 //! resolved bounds, `unread_below` and the trait-bounded parameters, or why none was filed.
 
 use blaze_flow_lower::{CallBounds, OutlivesType};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 use blaze_typeck::region_facts::{Outlives, RegionFacts, UnreadWhy};
 use blaze_typeck::regions::Region;
+
+use crate::guarded::{Covariant, dedup_sorted};
 
 use super::heads::FnHead;
 use super::reads::{Fact, FactKind, Read};
@@ -72,33 +74,36 @@ pub enum CallBoundsRefusal {
 
 /// One callee's bounds, owned.
 pub struct CallBoundsBuf<'a> {
-    outlives: AVec<'a, (OutlivesType, Region)>,
+    outlives: Covariant<'a, Vec<(OutlivesType, Region)>>,
     unread_below: u32,
     /// The parameters with a trait bound (the head's `bounds`, the container's and its own),
     /// sorted, once each: what such a bound implies on their lifetimes is not read.
-    trait_bounded: AVec<'a, u32>,
+    trait_bounded: Covariant<'a, Vec<u32>>,
 }
 
 /// Every callee's, sorted by checker key, and the rows read for them.
 pub struct CallBoundsTable<'a> {
-    rows: AVec<'a, (u128, CallBoundsBuf<'a>)>,
-    reads: AVec<'a, Read>,
+    rows: Covariant<'a, Vec<(u128, CallBoundsBuf<'a>)>>,
+    reads: Covariant<'a, Vec<Read>>,
 }
 
 impl<'a> CallBoundsTable<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> CallBoundsTable<'a> {
-        CallBoundsTable { rows: AVec::new_in(alloc), reads: AVec::new_in(alloc) }
+        CallBoundsTable {
+            rows: Covariant::new(Vec::new(), alloc),
+            reads: Covariant::new(Vec::new(), alloc),
+        }
     }
 
     /// The callee `item`'s, if filed.
     pub fn get(&self, item: tc::ItemKey) -> Option<CallBounds<'_>> {
         let at = self.rows.binary_search_by_key(&item.0, |(k, _)| *k).ok()?;
-        self.rows.get(at).map(|(_, b)| CallBounds { outlives: &b.outlives, unread_below: b.unread_below, trait_bounded: &b.trait_bounded })
+        self.rows.as_slice().get(at).map(|(_, b)| CallBounds { outlives: b.outlives.as_slice(), unread_below: b.unread_below, trait_bounded: b.trait_bounded.as_slice() })
     }
 
     /// One `BorrowHead` row (detail [`DETAIL`]) per callee asked, for the body's read list.
     pub fn reads(&self) -> &[Read] {
-        &self.reads
+        self.reads.as_slice()
     }
 
     /// Files the callee `k`'s answer (and its read row). `head`: its head, if made; `clauses`:
@@ -120,13 +125,19 @@ impl<'a> CallBoundsTable<'a> {
         let made = match (head, clauses) {
             (None, _) => Err(CallBoundsRefusal::NoHead),
             (_, None) => Err(CallBoundsRefusal::NoClauses),
-            (Some(h), Some(c)) => make(tc::ItemKey(k), &h.bounds, c, tys, regions, future, extra_outlives, alloc),
+            (Some(h), Some(c)) => with alloc = alloc {
+                make(tc::ItemKey(k), &h.bounds, c, tys, regions, future, extra_outlives)
+            },
         };
-        self.reads.push(call_bounds_read(k, made.as_ref().map_err(|e| *e)));
+        with alloc = self.reads.get().1 {
+            self.reads.push(call_bounds_read(k, made.as_ref().map_err(|e| *e)));
+        }
         if let Ok(buf) = made
             && self.rows.last().is_none_or(|(last, _)| *last < k)
         {
-            self.rows.push((k, buf));
+            with alloc = self.rows.get().1 {
+                self.rows.push((k, buf));
+            }
         }
     }
 }
@@ -154,7 +165,6 @@ fn subject(tys: tc::PTys<'_>, ty: tc::PTy, bounds: &[ParamBound], future: Option
     })
 }
 
-#[expect(clippy::too_many_arguments, reason = "one callee's facts")]
 fn make<'a>(
     item: tc::ItemKey,
     bounds: &[ParamBound],
@@ -163,8 +173,7 @@ fn make<'a>(
     regions: &dyn RegionFacts,
     future: Option<blaze_id::ItemKey>,
     extra_outlives: &[(u32, Region)],
-    alloc: Alloc<'a>,
-) -> Result<CallBoundsBuf<'a>, CallBoundsRefusal> {
+) -> Result<CallBoundsBuf<'a>, CallBoundsRefusal> using alloc: Alloc<'a> {
     let future = future.map(super::keys::checker_of);
     let declared = regions.outlives(item).map_err(|u| CallBoundsRefusal::Regions(u.why))?;
     // Every row the region facts give names a `T: 'r` clause of the list with its region.
@@ -177,7 +186,7 @@ fn make<'a>(
         }
     }
     let mut unread_below = 0u32;
-    let mut outlives = AVec::new_in(alloc);
+    let mut outlives = Covariant::new(Vec::new(), alloc);
     // Every `T: 'r` of the list, the inherited too: none is dropped.
     for (n, c) in clauses.iter().enumerate() {
         let tc::PClause::TypeOutlives { ty, region } = *c else { continue };
@@ -193,13 +202,13 @@ fn make<'a>(
         outlives.push((OutlivesType::Param(p), reg));
     }
     outlives.sort_unstable();
-    outlives.dedup();
-    let mut trait_bounded: AVec<'a, u32> = AVec::new_in(alloc);
+    dedup_sorted(&mut outlives);
+    let mut trait_bounded = Covariant::new(Vec::new(), alloc);
     for b in bounds.iter() {
         trait_bounded.push(b.param);
     }
     trait_bounded.sort_unstable();
-    trait_bounded.dedup();
+    dedup_sorted(&mut trait_bounded);
     Ok(CallBoundsBuf { outlives, unread_below, trait_bounded })
 }
 
@@ -325,7 +334,9 @@ mod tests {
         let mut tys = tc::PortableTys::new_in(a());
         let t = tys.intern(tc::PNode::Param(0)).unwrap();
         let clauses = [tc::PClause::TypeOutlives { ty: t, region: Region::Static }];
-        make(tc::ItemKey(G), &[], &clauses, tys.view(), facts, None, &[], a())
+        with alloc = a() {
+            make(tc::ItemKey(G), &[], &clauses, tys.view(), facts, None, &[])
+        }
     }
 
     #[test]
@@ -362,7 +373,9 @@ mod tests {
         let u = tys.intern(tc::PNode::Param(0)).unwrap();
         let r = tys.intern(tc::PNode::Ref(tc::Mutbl::Not, u)).unwrap();
         let clauses = [tc::PClause::TypeOutlives { ty: r, region: Region::Static }];
-        let b = make(tc::ItemKey(G), &[], &clauses, tys.view(), &Facts { outlives: Ok(&[]) }, None, &[], a()).expect("filed");
+        let b = with alloc = a() {
+            make(tc::ItemKey(G), &[], &clauses, tys.view(), &Facts { outlives: Ok(&[]) }, None, &[])
+        }.expect("filed");
         assert_eq!(b.unread_below, u32::MAX);
         assert!(b.outlives.is_empty());
     }

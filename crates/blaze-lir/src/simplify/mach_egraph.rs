@@ -1620,6 +1620,8 @@ const fn udiv_exact_magic(c: u64, bits: u32) -> Option<(u64, u64)> {
 
 /// Runs one deterministic round of AArch64-aware equality saturation rules over `eg`.
 fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
+    let wave_allocator = blaze_own::Erased::new(eg.alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut unions: Vec<(EId, EId), A> = Vec::new_in(eg.alloc);
     let num_classes = eg.classes.len();
 
@@ -1752,9 +1754,12 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                             unions.push((cid_e, zx));
                         }
                         // `Select(c, x + 1, x) <-> Add(x, Zext(c))` (lets M5 cost model choose `csinc` vs `add+zext`).
-                        let mut t_nodes: Vec<MachENode, A> = Vec::new_in(eg.alloc);
+                        let mut t_nodes = blaze_own::LinearGuard::new(
+                            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                            move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
+                        );
                         if let Some(cls) = eg.classes.get(to_idx(rt)) {
-                            t_nodes.extend_from_slice(cls.nodes.as_slice());
+                            with alloc = wave_alloc { t_nodes.extend_from_slice(cls.nodes.as_slice()) };
                         }
                         for &tn in t_nodes.as_slice() {
                             if let MachENode::Binary(Op::Add, x, y) = tn {
@@ -1773,9 +1778,12 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                         }
 
                         // Inspect condition class for `Not(c)` and `Icmp(cond, a, b)` -> `smin`/`smax`/`umin`/`umax`!
-                        let mut c_nodes: Vec<MachENode, A> = Vec::new_in(eg.alloc);
+                        let mut c_nodes = blaze_own::LinearGuard::new(
+                            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                            move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
+                        );
                         if let Some(cls) = eg.classes.get(to_idx(rc)) {
-                            c_nodes.extend_from_slice(cls.nodes.as_slice());
+                            with alloc = wave_alloc { c_nodes.extend_from_slice(cls.nodes.as_slice()) };
                         }
                         for &cn in c_nodes.as_slice() {
                             if eg.at_budget() {
@@ -2129,13 +2137,19 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                     }
 
                     // 3. Structural multi-node AArch64 machine rewrites.
-                    let mut a_nodes: Vec<MachENode, A> = Vec::new_in(eg.alloc);
-                    let mut b_nodes: Vec<MachENode, A> = Vec::new_in(eg.alloc);
+                    let mut a_nodes = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                        move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
+                    );
+                    let mut b_nodes = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                        move |v: blaze_own::cap::Vec<MachENode>| with alloc = wave_alloc { v.free() },
+                    );
                     if let Some(cls) = eg.classes.get(to_idx(ra)) {
-                        a_nodes.extend_from_slice(cls.nodes.as_slice());
+                        with alloc = wave_alloc { a_nodes.extend_from_slice(cls.nodes.as_slice()) };
                     }
                     if let Some(cls) = eg.classes.get(to_idx(rb)) {
-                        b_nodes.extend_from_slice(cls.nodes.as_slice());
+                        with alloc = wave_alloc { b_nodes.extend_from_slice(cls.nodes.as_slice()) };
                     }
 
                     // 3a. Rotate discovery: `(x >> k1) |/^/+ (x << k2)` where `k1 + k2 == bits` -> `Rotr(x, k1)`!
@@ -2180,7 +2194,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                     //     for `Add`, `Xor`, `And`, `Or`, `Mul`.
                     if matches!(op, Op::Add | Op::Xor | Op::And | Op::Or | Op::Mul) {
                         // `(x op c1) op c2 -> x op (c1 op c2)`.
-                        for &(inner_nodes, outer_c) in &[(&a_nodes, cb), (&b_nodes, ca)] {
+                        for &(inner_nodes, outer_c) in &[(a_nodes.as_slice(), cb), (b_nodes.as_slice(), ca)] {
                             if let Some(c2) = outer_c {
                                 for &in_n in inner_nodes.as_slice() {
                                     if eg.at_budget() {
@@ -2222,7 +2236,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                         // Reassociate shifted/rotated operand to outer RHS so `add+lsl` / `eor+ror` fuses!
                         // `(a op shift(b, k)) op c -> (a op c) op shift(b, k)`.
                         if matches!(op, Op::Add | Op::Xor | Op::Or | Op::And) {
-                            for &(inner_nodes, other_r) in &[(&a_nodes, rb), (&b_nodes, ra)] {
+                            for &(inner_nodes, other_r) in &[(a_nodes.as_slice(), rb), (b_nodes.as_slice(), ra)] {
                                 for &in_n in inner_nodes.as_slice() {
                                     if eg.at_budget() {
                                         break;
@@ -2282,7 +2296,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 }
                             }
                             // `Add(x, Zext(c)) <-> Select(c, x + 1, x)` (exposes AArch64 `csinc`!).
-                            for &(z_nodes, base_r) in &[(&b_nodes, ra), (&a_nodes, rb)] {
+                            for &(z_nodes, base_r) in &[(b_nodes.as_slice(), ra), (a_nodes.as_slice(), rb)] {
                                 for &zn in z_nodes.as_slice() {
                                     if let MachENode::Zext(c_i1) = zn
                                         && eg.class_ty_bits(c_i1) == Some((Ty::I1, 1))
@@ -2312,7 +2326,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                 }
                             }
                             // Distributive factoring: `(x * c) + (y * c) -> (x + y) * c`, `(x << k) + (y << k) -> (x + y) << k`.
-                            factor_add_sub(eg, cid_e, Op::Add, &a_nodes, &b_nodes, ty, bits, &mut unions);
+                            factor_add_sub(eg, cid_e, Op::Add, a_nodes.as_slice(), b_nodes.as_slice(), ty, bits, &mut unions);
                         }
                         Op::Sub => {
                             // Cancellation: `(x + y) - y -> x`, `x - (x - y) -> y`.
@@ -2332,7 +2346,7 @@ fn saturate_round<A: Allocator + Copy>(eg: &mut MachEGraph<A>) -> u32 {
                                     unions.push((cid_e, y));
                                 }
                             }
-                            factor_add_sub(eg, cid_e, Op::Sub, &a_nodes, &b_nodes, ty, bits, &mut unions);
+                            factor_add_sub(eg, cid_e, Op::Sub, a_nodes.as_slice(), b_nodes.as_slice(), ty, bits, &mut unions);
                         }
                         Op::And => {
                             // De Morgan: `(!x) & (!y) -> !(x | y)`.
@@ -2605,18 +2619,18 @@ fn factor_add_sub<A: Allocator + Copy>(
     eg: &mut MachEGraph<A>,
     cid_e: EId,
     op: Op,
-    a_nodes: &Vec<MachENode, A>,
-    b_nodes: &Vec<MachENode, A>,
+    a_nodes: &[MachENode],
+    b_nodes: &[MachENode],
     ty: Ty,
     bits: u32,
     unions: &mut Vec<(EId, EId), A>,
 ) {
-    for &an in a_nodes.as_slice() {
+    for &an in a_nodes {
         if eg.at_budget() {
             break;
         }
         if let MachENode::Binary(Op::Mul, x1, x2) = an {
-            for &bn in b_nodes.as_slice() {
+            for &bn in b_nodes {
                 if let MachENode::Binary(Op::Mul, y1, y2) = bn {
                     let common = if x2 == y2 {
                         Some((x1, y1, x2))
@@ -2638,7 +2652,7 @@ fn factor_add_sub<A: Allocator + Copy>(
                 }
             }
         } else if let MachENode::Binary(Op::Shl, x, k1) = an {
-            for &bn in b_nodes.as_slice() {
+            for &bn in b_nodes {
                 if let MachENode::Binary(Op::Shl, y, k2) = bn
                     && k1 == k2
                     && let Some(comb) = eg.add(MachENode::Binary(op, x, y), ty, bits)
@@ -2886,6 +2900,12 @@ fn lir_op_to_synth(op: Op) -> Option<SynthOp> {
     }
 }
 
+enum Frame {
+    Enter(EId),
+    FinishUnary { cid: EId, op: SynthOp },
+    FinishBinary { cid: EId, op: SynthOp },
+}
+
 /// Iterative post-order extraction of a small canonical pure bitvector DAG rooted at `root_cid`.
 /// Returns `None` if the DAG exceeds `MAX_DAG_OPS` ops or `MAX_DAG_INPUTS` inputs, or is trivial.
 fn extract_canonical_dag<A: Allocator + Copy>(
@@ -2894,6 +2914,8 @@ fn extract_canonical_dag<A: Allocator + Copy>(
     root_cid: EId,
     alloc: A,
 ) -> Option<CanonicalDag> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let (root_ty, bits) = eg.class_ty_bits(root_cid)?;
     if root_ty != Ty::I32 && root_ty != Ty::I64 {
         return None;
@@ -2902,14 +2924,15 @@ fn extract_canonical_dag<A: Allocator + Copy>(
     // Two-phase iterative traversal:
     // 1. Collect distinct leaves (`leaf_eids`) and internal nodes (`raw_nodes`) in post-order.
     //    Nodes reference either `Leaf(idx)` or `Internal(idx)` tagged in high bit (`0x80`).
-    enum Frame {
-        Enter(EId),
-        FinishUnary { cid: EId, op: SynthOp },
-        FinishBinary { cid: EId, op: SynthOp },
-    }
 
-    let mut stack: Vec<Frame, A> = Vec::with_capacity_in(16, alloc);
-    let mut results: Vec<u8, A> = Vec::with_capacity_in(16, alloc);
+    let mut stack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
+        move |v: blaze_own::cap::Vec<Frame>| with alloc = wave_alloc { v.free() },
+    );
+    let mut results = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
+        move |v: blaze_own::cap::Vec<u8>| with alloc = wave_alloc { v.free() },
+    );
     let mut visited_eids: [EId; MAX_DAG_INPUTS + MAX_DAG_OPS] = [NONE; MAX_DAG_INPUTS + MAX_DAG_OPS];
     let mut visited_refs: [u8; MAX_DAG_INPUTS + MAX_DAG_OPS] = [0; MAX_DAG_INPUTS + MAX_DAG_OPS];
     let mut visited_len = 0usize;
@@ -2926,7 +2949,7 @@ fn extract_canonical_dag<A: Allocator + Copy>(
     let mut active: [EId; MAX_DAG_OPS + 2] = [NONE; MAX_DAG_OPS + 2];
     let mut active_len = 0usize;
 
-    stack.push(Frame::Enter(root_cid));
+    with alloc = wave_alloc { stack.push(Frame::Enter(root_cid)) };
 
     while let Some(frame) = stack.pop() {
         match frame {
@@ -2941,7 +2964,7 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                     }
                 }
                 if let Some(tag) = found {
-                    results.push(tag);
+                    with alloc = wave_alloc { results.push(tag) };
                     continue;
                 }
                 // Guard against cycles.
@@ -2977,7 +3000,7 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                         set_at(&mut visited_eids, visited_len, r);
                         set_at(&mut visited_refs, visited_len, tag);
                         visited_len += 1;
-                        results.push(tag);
+                        with alloc = wave_alloc { results.push(tag) };
                     }
                     MachENode::Unary(op, a) if lir_op_to_synth(op).is_some() => {
                         let sop = lir_op_to_synth(op)?;
@@ -2986,8 +3009,8 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                         }
                         set_at(&mut active, active_len, r);
                         active_len += 1;
-                        stack.push(Frame::FinishUnary { cid: r, op: sop });
-                        stack.push(Frame::Enter(a));
+                        with alloc = wave_alloc { stack.push(Frame::FinishUnary { cid: r, op: sop }) };
+                        with alloc = wave_alloc { stack.push(Frame::Enter(a)) };
                     }
                     MachENode::Binary(op, a, b) if lir_op_to_synth(op).is_some() => {
                         let sop = lir_op_to_synth(op)?;
@@ -2996,9 +3019,9 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                         }
                         set_at(&mut active, active_len, r);
                         active_len += 1;
-                        stack.push(Frame::FinishBinary { cid: r, op: sop });
-                        stack.push(Frame::Enter(b));
-                        stack.push(Frame::Enter(a));
+                        with alloc = wave_alloc { stack.push(Frame::FinishBinary { cid: r, op: sop }) };
+                        with alloc = wave_alloc { stack.push(Frame::Enter(b)) };
+                        with alloc = wave_alloc { stack.push(Frame::Enter(a)) };
                     }
                     // Treat `Var`, `Select`, `Zext`, or unsupported ops as opaque external leaf inputs.
                     _ => {
@@ -3012,7 +3035,7 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                         set_at(&mut visited_eids, visited_len, r);
                         set_at(&mut visited_refs, visited_len, leaf_idx);
                         visited_len += 1;
-                        results.push(leaf_idx);
+                        with alloc = wave_alloc { results.push(leaf_idx) };
                     }
                 }
             }
@@ -3029,7 +3052,7 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                 set_at(&mut visited_eids, visited_len, cid);
                 set_at(&mut visited_refs, visited_len, tag);
                 visited_len += 1;
-                results.push(tag);
+                with alloc = wave_alloc { results.push(tag) };
             }
             Frame::FinishBinary { cid, op } => {
                 let b_tag = results.pop()?;
@@ -3045,7 +3068,7 @@ fn extract_canonical_dag<A: Allocator + Copy>(
                 set_at(&mut visited_eids, visited_len, cid);
                 set_at(&mut visited_refs, visited_len, tag);
                 visited_len += 1;
-                results.push(tag);
+                with alloc = wave_alloc { results.push(tag) };
             }
         }
     }
@@ -4132,8 +4155,13 @@ fn materialize_class<A: Allocator + Copy>(
     loc: u32,
     alloc: A,
 ) -> Option<u32> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut frames: Vec<MatFrame, A> = Vec::with_capacity_in(32, alloc);
-    let mut results: Vec<u32, A> = Vec::with_capacity_in(32, alloc);
+    let mut results = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(32) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     let mut active: Vec<EId, A> = Vec::with_capacity_in(32, alloc);
 
     let cleanup = |visiting: &mut [bool], active: &[EId]| {
@@ -4151,7 +4179,7 @@ fn materialize_class<A: Allocator + Copy>(
                 let ri = to_idx(root);
                 let existing = class_emitted.get(ri).copied().unwrap_or(NONE);
                 if existing != NONE {
-                    results.push(existing);
+                    with alloc = wave_alloc { results.push(existing) };
                     continue;
                 }
                 if at(visiting, ri) {
@@ -4192,12 +4220,12 @@ fn materialize_class<A: Allocator + Copy>(
                             return None;
                         }
                         set_at(class_emitted, ri, mapped);
-                        results.push(mapped);
+                        with alloc = wave_alloc { results.push(mapped) };
                     }
                     MachENode::Const(c) => {
                         let id = push_const(func, ty, ptr_bits, c, loc);
                         set_at(class_emitted, ri, id);
-                        results.push(id);
+                        with alloc = wave_alloc { results.push(id) };
                     }
                     MachENode::Unary(op, a) => {
                         set_at(visiting, ri, true);
@@ -4242,11 +4270,11 @@ fn materialize_class<A: Allocator + Copy>(
                         cleanup(visiting, active.as_slice());
                         return None;
                     }
-                    results.push(mapped);
+                    with alloc = wave_alloc { results.push(mapped) };
                 }
                 MachENode::Const(c) => {
                     let id = push_const(func, ty, ptr_bits, c, loc);
-                    results.push(id);
+                    with alloc = wave_alloc { results.push(id) };
                 }
                 MachENode::Unary(op, a) => {
                     frames.push(MatFrame::FinishUnary { memo: None, op, ty });
@@ -4291,7 +4319,7 @@ fn materialize_class<A: Allocator + Copy>(
                     let _ = active.pop();
                     set_at(class_emitted, ri, idx);
                 }
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
             MatFrame::FinishZext { memo, ty } => {
                 let Some(ma) = results.pop() else {
@@ -4311,7 +4339,7 @@ fn materialize_class<A: Allocator + Copy>(
                     let _ = active.pop();
                     set_at(class_emitted, ri, idx);
                 }
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
             MatFrame::FinishBinary { memo, op, ty } => {
                 let (Some(mb), Some(ma)) = (results.pop(), results.pop()) else {
@@ -4334,7 +4362,7 @@ fn materialize_class<A: Allocator + Copy>(
                     let _ = active.pop();
                     set_at(class_emitted, ri, idx);
                 }
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
             MatFrame::FinishIcmp { memo, cond } => {
                 let (Some(mb), Some(ma)) = (results.pop(), results.pop()) else {
@@ -4358,7 +4386,7 @@ fn materialize_class<A: Allocator + Copy>(
                     let _ = active.pop();
                     set_at(class_emitted, ri, idx);
                 }
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
             MatFrame::FinishSelect { memo, ty } => {
                 let (Some(mf), Some(mt), Some(mc)) = (results.pop(), results.pop(), results.pop())
@@ -4383,7 +4411,7 @@ fn materialize_class<A: Allocator + Copy>(
                     let _ = active.pop();
                     set_at(class_emitted, ri, idx);
                 }
-                results.push(idx);
+                with alloc = wave_alloc { results.push(idx) };
             }
         }
     }
@@ -4420,6 +4448,8 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
     mut is_hot: impl FnMut(u32) -> bool,
     alloc: A,
 ) -> Result<MachEGraphOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let ptr_bits = view.head.ptr_bits;
     if view.blocks() == 0 {
@@ -4429,16 +4459,19 @@ pub fn optimize_mach_egraph_hot<A: Allocator + Copy>(
         });
     }
 
-    let mut hot_blocks: Vec<bool, A> = Vec::new_in(alloc);
+    let mut hot_blocks = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<bool>| with alloc = wave_alloc { v.free() },
+    );
     if opts.hot_only {
-        hot_blocks.reserve(view.blocks());
+        with alloc = wave_alloc { hot_blocks.reserve(view.blocks()) };
         let mut any_hot = false;
         for b in 0..view.blocks() {
             let h = is_hot(to_u32(b));
             if h {
                 any_hot = true;
             }
-            hot_blocks.push(h);
+            with alloc = wave_alloc { hot_blocks.push(h) };
         }
         if !any_hot {
             return Ok(MachEGraphOutput {
@@ -5167,8 +5200,13 @@ mod tests {
         assert!(out.stats.cost_after < out.stats.cost_before);
 
         // Reject corrupted magic.
-        let mut bad_magic = Vec::with_capacity_in(bytes1.len(), alloc);
-        bad_magic.extend_from_slice(bytes1.as_slice());
+        let wave_allocator_bad_magic = blaze_own::Erased::new(alloc);
+        let wave_alloc_bad_magic = wave_allocator_bad_magic.handle();
+        let mut bad_magic = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_bad_magic { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_magic { v.free() },
+        );
+        with alloc = wave_alloc_bad_magic { bad_magic.extend_from_slice(bytes1.as_slice()) };
         bad_magic.as_mut_slice()[0] = b'X';
         assert_eq!(
             SuperoptCache::decode_bytes(bad_magic.as_slice(), alloc).unwrap_err(),
@@ -5176,8 +5214,13 @@ mod tests {
         );
 
         // Reject corrupted payload (BLAKE3 integrity seal mismatch).
-        let mut bad_payload = Vec::with_capacity_in(bytes1.len(), alloc);
-        bad_payload.extend_from_slice(bytes1.as_slice());
+        let wave_allocator_bad_payload = blaze_own::Erased::new(alloc);
+        let wave_alloc_bad_payload = wave_allocator_bad_payload.handle();
+        let mut bad_payload = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_bad_payload { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_payload { v.free() },
+        );
+        with alloc = wave_alloc_bad_payload { bad_payload.extend_from_slice(bytes1.as_slice()) };
         let mid = bad_payload.len() / 2;
         bad_payload.as_mut_slice()[mid] ^= 0x01;
         assert_eq!(
@@ -5186,8 +5229,13 @@ mod tests {
         );
 
         // Reject corrupted digest byte.
-        let mut bad_digest = Vec::with_capacity_in(bytes1.len(), alloc);
-        bad_digest.extend_from_slice(bytes1.as_slice());
+        let wave_allocator_bad_digest = blaze_own::Erased::new(alloc);
+        let wave_alloc_bad_digest = wave_allocator_bad_digest.handle();
+        let mut bad_digest = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_bad_digest { blaze_own::cap::Vec::with_capacity(bytes1.len()) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc_bad_digest { v.free() },
+        );
+        with alloc = wave_alloc_bad_digest { bad_digest.extend_from_slice(bytes1.as_slice()) };
         let last = bad_digest.len() - 1;
         bad_digest.as_mut_slice()[last] ^= 0x80;
         assert_eq!(

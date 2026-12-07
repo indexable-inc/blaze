@@ -49,10 +49,13 @@ pub use members::Members;
 use core::cell::{Cell, OnceCell, RefCell};
 
 use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
+use blaze_own::cap::Vec;
 use blaze_own::{ABTreeMap, ABox, ARc, AVec, Alloc, Box, BrandedAlloc, Bump, LinearGuard, Rc, with_brand};
 use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, ItemIndex, ItemKind, ProcKind, RecordBytes};
 
+use crate::guarded::{Guarded, dedup_sorted, guard};
 use crate::package_path::{NotPackagePath, PackagePath};
 use crate::resolve::{At, CrateNames};
 use crate::task::{MacroBody, MacroSrc};
@@ -1084,14 +1087,33 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    with alloc = alloc {
+        encode_in(names, heads, include_grain, effects)
+    }
+}
+
+fn sorted_keys<'b>(keys: impl ExactSizeIterator<Item = ItemKey>) -> Guarded<'b, Vec<ItemKey>> using alloc: Alloc<'b> {
+    let mut sorted = guard(Vec::with_capacity(keys.len()), alloc);
+    sorted.0.extend_from_iter(keys);
+    sorted.0.sort_unstable();
+    sorted
+}
+
+fn encode_in<'n, 'b, H: buckets::HeadNames>(
+    names: &'n CrateNames<'_>,
+    heads: &H,
+    include_grain: bool,
+    effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> using alloc: Alloc<'b> {
     let tables = &names.tables;
     if names.files.len() >= EXPANSION as usize {
         return Err(ItemsRecordError::TooBig { what: "a crate's files" });
     }
     let made_calls = names.expansions.values().filter(|e| e.made.is_some()).count();
-    let mut calls = AVec::with_capacity_in(made_calls, alloc);
-    calls.extend(names.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
-    calls.sort_unstable_by_key(|c| c.0);
+    let mut calls = guard(Vec::with_capacity(made_calls), alloc);
+    calls.0.extend_from_iter(names.expansions.iter().filter_map(|(k, e)| e.made.map(|m| (*k, m))));
+    calls.0.sort_unstable_by_key(|c| c.0);
+    let calls = calls.0.as_slice();
     if calls.len() >= EXPANSION as usize {
         return Err(ItemsRecordError::TooBig { what: "a crate's expansions" });
     }
@@ -1121,20 +1143,21 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
         .saturating_add(tables.texts.len())
         .saturating_add(tables.macros.len())
         .saturating_add(impls.len());
-    let mut modules: AVec<'b, ItemKey> = AVec::with_capacity_in(modules_cap, alloc);
+    let mut modules = guard(Vec::with_capacity(modules_cap), alloc);
     for m in names.tree.modules.iter() {
-        modules.push(m.key);
-        modules.extend(m.parent.map(|p| names.tree.modules[p].key));
+        modules.0.push(m.key);
+        modules.0.extend_from_iter(m.parent.map(|p| names.tree.modules[p].key));
     }
     for (k, m) in names.made.iter() {
-        modules.push(*k);
-        modules.extend(m.info.parent);
+        modules.0.push(*k);
+        modules.0.extend_from_iter(m.info.parent);
     }
-    modules.extend(tables.texts.values().map(|t| t.0.module));
-    modules.extend(tables.macros.values().map(|m| m.module));
-    modules.extend(impls.iter().map(|i| i.module));
-    modules.sort_unstable();
-    modules.dedup();
+    modules.0.extend_from_iter(tables.texts.values().map(|t| t.0.module));
+    modules.0.extend_from_iter(tables.macros.values().map(|m| m.module));
+    modules.0.extend_from_iter(impls.iter().map(|i| i.module));
+    modules.0.sort_unstable();
+    dedup_sorted(&mut modules.0);
+    let modules = modules.0.as_slice();
     let module_at = |m: ItemKey| -> Result<u32, ItemsRecordError> {
         modules.binary_search(&m).map(|i| i as u32).map_err(|_| ItemsRecordError::NotListed { module: m })
     };
@@ -1143,16 +1166,18 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     // Collect and sort all remaining table keys up front so `Strings` can pre-intern every string
     // in exact deterministic first-use order and materialize `strings.bytes` once at its exact
     // deduplicated byte length before any row buffer sits above it on the bump allocator.
-    let mut items: AVec<'b, ItemKey> = AVec::from_iter_in(tables.texts.keys().copied(), alloc);
-    items.sort_unstable();
-    let mut owners: AVec<'b, ItemKey> = AVec::from_iter_in(tables.members.keys().copied(), alloc);
-    owners.sort_unstable();
+    let items = sorted_keys(tables.texts.keys().copied());
+    let items = items.0.as_slice();
+    let owners = sorted_keys(tables.members.keys().copied());
+    let owners = owners.0.as_slice();
     let total_members: usize = tables.members.values().map(|list| list.len()).sum();
-    let mut langs: AVec<'b, (&'n str, ItemKey)> = AVec::from_iter_in(tables.langs.iter().map(|l| (l.name, l.key)), alloc);
-    langs.sort_unstable_by(|a, b| (a.0.as_bytes(), a.1).cmp(&(b.0.as_bytes(), b.1)));
-    langs.dedup();
-    let mut macros: AVec<'b, ItemKey> = AVec::from_iter_in(tables.macros.keys().copied(), alloc);
-    macros.sort_unstable();
+    let mut langs = guard(Vec::with_capacity(tables.langs.len()), alloc);
+    langs.0.extend_from_iter(tables.langs.iter().map(|l| (l.name, l.key)));
+    langs.0.sort_unstable_by(|a, b| (a.0.as_bytes(), a.1).cmp(&(b.0.as_bytes(), b.1)));
+    dedup_sorted(&mut langs.0);
+    let langs = langs.0.as_slice();
+    let macros = sorted_keys(tables.macros.keys().copied());
+    let macros = macros.0.as_slice();
     let atoms = names.cfg.atoms();
 
     let mut strings: Strings<'b, 'n> = Strings::new(alloc);
@@ -1319,7 +1344,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             .next_multiple_of(ALIGN)
     };
     let mut impl_rows = RecordBytes::with_capacity_in(impl_rows_cap, alloc);
-    let mut impl_row_of: HashMap<ItemKey, u32, Alloc<'b>> = HashMap::with_capacity_in(impls.len(), alloc);
+    let mut impl_row_of = guard(Map::with_capacity(impls.len()), alloc);
     if !impls.is_empty() {
         let dir_at = impl_rows.len();
         for _ in 0..9 {
@@ -1332,7 +1357,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
                 move |b| b.free(&balloc),
             );
             for (at, i) in impls.iter().enumerate() {
-                impl_row_of.insert(i.key, u32_of(at, "a crate's impls")?);
+                impl_row_of.0.insert(i.key, u32_of(at, "a crate's impls")?);
                 let (trait_path, self_path) = (strings.put(i.trait_path)?, strings.put(i.self_path)?);
                 let (head, arity) = i.head.byte();
                 let roots = (if i.trait_root.is_some() { ROOT_TRAIT } else { 0 }) | (if i.self_root.is_some() { ROOT_SELF } else { 0 });
@@ -1392,8 +1417,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             cols::ItemColsBuf::with_capacity_in(&balloc, items.len()),
             move |b| b.free(&balloc),
         );
-        let mut file_counts: AVec<'b, u32> = AVec::with_capacity_in(names.files.len(), alloc);
-        file_counts.resize(names.files.len(), 0);
+        let mut file_counts = guard(Vec::from_elem(0u32, names.files.len()), alloc);
         for key in items.iter() {
             let (it, at) = &tables.texts[key];
             if matches!(at, At::Expansion(_)) {
@@ -1410,7 +1434,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
             let (code, start, len) = place(Some(*at), it.text);
             if code < EXPANSION
                 && let Ok(file_idx) = usize::try_from(code)
-                && let Some(slot) = file_counts.get_mut(file_idx)
+                && let Some(slot) = file_counts.0.get_mut(file_idx)
             {
                 *slot = slot.checked_add(1).ok_or(ItemsRecordError::TooBig { what: "a file's items" })?;
             }
@@ -1469,7 +1493,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
                 len: u64::from(len),
                 header_start: u64::from(header.0),
                 header_len: u64::from(header.1),
-                impl_row: u64::from(impl_row_of.get(key).copied().unwrap_or(NONE)),
+                impl_row: u64::from(impl_row_of.0.get(key).copied().unwrap_or(NONE)),
                 abi_at: u64::from(abi.0),
                 abi_len: u64::from(abi.1),
             });
@@ -1487,37 +1511,36 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
         let l10 = cols::encode_opt_u64(buf.abi_ats(), 0, "item ABI offsets", alloc, &mut col_scratch, &mut item_rows)?;
         let l11 = cols::encode_opt_u64(buf.abi_lens(), 0, "item ABI lengths", alloc, &mut col_scratch, &mut item_rows)?;
         let l12 = if !names.files.is_empty() {
-            let mut offsets: AVec<'b, u32> = AVec::with_capacity_in(names.files.len().saturating_add(1), alloc);
+            let mut offsets = guard(Vec::with_capacity(names.files.len().saturating_add(1)), alloc);
             let mut total = 0u32;
-            offsets.push(0);
-            for &count in file_counts.iter() {
+            offsets.0.push(0);
+            for &count in file_counts.0.iter() {
                 total = total.checked_add(count).ok_or(ItemsRecordError::TooBig { what: "item file index" })?;
-                offsets.push(total);
+                offsets.0.push(total);
             }
             let total_usize = usize::try_from(total).map_err(|_| ItemsRecordError::TooBig { what: "item file index" })?;
-            let mut cursors: AVec<'b, u32> = AVec::with_capacity_in(names.files.len(), alloc);
-            if let Some(prefix) = offsets.get(..names.files.len()) {
-                cursors.extend_from_slice(prefix);
+            let mut cursors = guard(Vec::with_capacity(names.files.len()), alloc);
+            if let Some(prefix) = offsets.0.get(..names.files.len()) {
+                cursors.0.extend_from_slice(prefix);
             }
-            let mut indices: AVec<'b, u32> = AVec::with_capacity_in(total_usize, alloc);
-            indices.resize(total_usize, 0);
+            let mut indices = guard(Vec::from_elem(0u32, total_usize), alloc);
             for (idx, &code_u64) in buf.codes().iter().enumerate() {
                 if let Ok(code) = u32::try_from(code_u64)
                     && code < EXPANSION
                     && let Ok(file_idx) = usize::try_from(code)
-                    && let Some(cursor) = cursors.get_mut(file_idx)
+                    && let Some(cursor) = cursors.0.get_mut(file_idx)
                     && let Ok(pos) = usize::try_from(*cursor)
-                    && let Some(dst) = indices.get_mut(pos)
+                    && let Some(dst) = indices.0.get_mut(pos)
                 {
                     *dst = u32_of(idx, "item file index row")?;
                     *cursor = cursor.saturating_add(1);
                 }
             }
             let start_len = item_rows.len();
-            for &off in offsets.iter() {
+            for &off in offsets.0.iter() {
                 put32(&mut item_rows, off);
             }
-            for &row_idx in indices.iter() {
+            for &row_idx in indices.0.iter() {
                 put32(&mut item_rows, row_idx);
             }
             u32_of(item_rows.len().saturating_sub(start_len), "item file index")?
@@ -1778,7 +1801,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     }
     out.extend_from_slice(&strings.bytes);
     if include_grain {
-        grain::append(&mut out, names, &items)?;
+        grain::append(&mut out, names, items)?;
     }
     owners::append(&mut out, &mut owned)?;
     variants::append(&mut out, &tables.enums, alloc)?;

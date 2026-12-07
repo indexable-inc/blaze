@@ -30,7 +30,7 @@
 //! The literal-word form refuses all of it by name: it places no unwind entry.
 
 use core::alloc::Allocator;
-use alloc::vec::Vec;
+use blaze_own::{Erased, cap::Vec};
 
 use blaze_code::unwind::{Action, Frame, INST, Row};
 use blaze_lir::{Block, BlockKind, Op, Value, op::Operands};
@@ -51,19 +51,32 @@ struct Call {
 }
 
 /// The rows a function's calls make, kept in the record form's `Form`.
+#[blaze::linear]
 pub(crate) struct Rows<A: Allocator> {
-    calls: Vec<Call, A>,
+    calls: Vec<Call>,
     /// Per block: whether it is cleanup code (the module's doc).
-    cleanup: Vec<bool, A>,
+    cleanup: Vec<bool>,
     /// The resolved rows, in the order of their calls.
-    rows: Vec<Row, A>,
+    rows: Vec<Row>,
+    alloc: Erased<A>,
     /// The block being lowered ([`Pass::block_entry`]).
     current: usize,
 }
 
 impl<A: Allocator + Clone> Rows<A> {
     pub(crate) fn new_in(alloc: A) -> Rows<A> {
-        Rows { calls: Vec::new_in(alloc.clone()), cleanup: Vec::new_in(alloc.clone()), rows: Vec::new_in(alloc), current: 0 }
+        Rows { calls: Vec::new(), cleanup: Vec::new(), rows: Vec::new(), alloc: Erased::new(alloc), current: 0 }
+    }
+}
+
+impl<A: Allocator> Rows<A> {
+    #[blaze::consumes]
+    pub(crate) fn free(self) {
+        with alloc = self.alloc.handle() {
+            self.calls.free();
+            self.cleanup.free();
+            self.rows.free();
+        }
     }
 }
 
@@ -71,7 +84,7 @@ impl<A: Allocator + Clone> Rows<A> {
 pub(crate) fn into_record<A: Allocator>(rows: &Rows<A>, record: &mut Emitted<'_>) -> Result<(), EmitError> {
     record.frame = Frame::PLAIN.word().map_err(|_| EmitError::Record { why: "the frame word of the plain frame" })?;
     record.unwind_frame = Some(Frame::PLAIN);
-    for &row in &rows.rows {
+    for &row in rows.rows.iter() {
         record.unwind.push(row);
         record.pads.push(row.pad());
     }
@@ -126,19 +139,22 @@ impl<A: Allocator> Pass<'_, '_, A> {
             };
         };
         rows.cleanup.clear();
-        rows.cleanup.resize(blocks, false);
-        let mut todo: blaze_own::AVec<'_, Block> = blaze_own::AVec::new_in(self.scratch);
+        with alloc = rows.alloc.handle() { rows.cleanup.resize(blocks, false); }
+        let scratch = self.scratch;
+        let mut todo = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<Block>::new(), |v| {
+            with alloc = scratch { v.free(); }
+        });
         for b in 0..blocks {
             if matches!(view.block_kind(Block(b as u32)), BlockKind::Cleanup | BlockKind::Terminate) {
                 rows.cleanup[b] = true;
-                todo.push(Block(b as u32));
+                with alloc = scratch { todo.push(Block(b as u32)); }
             }
         }
         while let Some(block) = todo.pop() {
             successors(&view, view.terminator(block), |next| {
                 if !rows.cleanup[next.index()] {
                     rows.cleanup[next.index()] = true;
-                    todo.push(next);
+                    with alloc = scratch { todo.push(next); }
                 }
             });
         }
@@ -175,11 +191,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
     pub(super) fn call_row(&mut self, at: u32, blocks: Option<(Block, Block)>) {
         let Some(form) = self.record.as_deref_mut() else { return };
         let rows = &mut form.unwind;
-        match blocks {
+        with alloc = rows.alloc.handle() { match blocks {
             Some((_, landing)) => rows.calls.push(Call { at, landing: Some(landing) }),
             None if rows.cleanup.get(rows.current).copied().unwrap_or(false) => {}
             None => rows.calls.push(Call { at, landing: None }),
-        }
+        } }
     }
 
     /// After an `invoke`'s call and its results: the edge to the block it returns to.
@@ -217,7 +233,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         // `call_routine` ends with the `blr`.
         let at = self.here() - INST;
         if let Some(form) = self.record.as_deref_mut() {
-            form.unwind.calls.push(Call { at, landing: None });
+            with alloc = form.unwind.alloc.handle() { form.unwind.calls.push(Call { at, landing: None }); }
         }
     }
 
@@ -246,7 +262,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Row { start: call.at, len: INST, landing, action }
                 }
             };
-            rows.rows.push(row);
+            with alloc = rows.alloc.handle() { rows.rows.push(row); }
         }
         Ok(())
     }

@@ -11,16 +11,17 @@ use core::cmp::Ordering;
 use blaze_deflate::crc32;
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
 use blaze_own::{
-    AString, AVec, Alloc, String, Vec,
+    AString, AVec, Alloc, String, Vec, cap,
     planted::{NoPlant, Planted},
 };
 use blaze_zstd::{CompressOpts, ZstdLimits, compress_in, decompress_in};
 
 use crate::{
     ErrorKind, GitError, GitFile,
+    guarded::{Guarded, Scratch, guard},
     merkle::{B3Id, DualId, empty_tree_dual},
     plant::GitEnginePlant,
-    slab::{BGIX_MAGIC, BGOB_MAGIC, SlabCodec, SlabCompression, SlabPayload},
+    slab::{BGIX_MAGIC, BGOB_MAGIC, SlabCodec, SlabCompression, SlabPayload, slab_header},
 };
 
 /// Magic bytes for `BGWL` v1 append-only write-ahead log (`objects/wal.bgwl`).
@@ -147,27 +148,39 @@ pub struct EncodedRecordV2 {
 }
 
 /// Writes the 16-byte `BGOB` v2 file header into `out`.
-pub fn write_slab_v2_header<'a>(out: &mut AVec<'a, u8>) {
-    out.extend_from_slice(BGOB_MAGIC);
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+pub fn write_slab_v2_header(out: &mut cap::Vec<u8>) using alloc: Alloc<'_> {
+    out.extend_from_slice(&slab_header(2));
 }
 
 /// Appends one 8-byte-aligned `BGOB` v2 68-byte record into `out`.
 ///
 /// Shared by BOTH `BGOB` v2 immutable slabs AND `BGWL` v1 append-only WAL so compaction can copy
 /// verified records without re-hashing!
-pub fn encode_record_v2<'a>(
+pub fn encode_record_v2(
     id: DualId,
     kind: ObjectKind,
     body: &[u8],
     compression: SlabCompression,
     file_tag: GitFile,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) -> Result<EncodedRecordV2, GitError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<EncodedRecordV2, GitError> using alloc: Alloc<'_> {
     let offset = out.len() as u64;
+    encode_record(id, kind, body, compression, file_tag, offset, |bytes| {
+        with alloc = alloc {
+            out.extend_from_slice(bytes);
+        }
+    })
+}
+
+fn encode_record(
+    id: DualId,
+    kind: ObjectKind,
+    body: &[u8],
+    compression: SlabCompression,
+    file_tag: GitFile,
+    offset: u64,
+    mut write: impl FnMut(&[u8]),
+) -> Result<EncodedRecordV2, GitError> using alloc: Alloc<'_> {
     if offset >= (1u64 << 48) {
         return Err(GitError { file: file_tag, at: offset, kind: ErrorKind::BudgetExceeded });
     }
@@ -177,7 +190,7 @@ pub fn encode_record_v2<'a>(
         kind: ErrorKind::BudgetExceeded,
     })?;
 
-    let mut zstd_buf: Option<AVec<'a, u8>> = None;
+    let mut zstd_buf = None;
     let codec = match compression {
         SlabCompression::RawOnly => SlabCodec::Raw,
         SlabCompression::AutoZstd if body.len() >= 128 => {
@@ -212,14 +225,11 @@ pub fn encode_record_v2<'a>(
     crc.update(payload);
     hdr[64..68].copy_from_slice(&crc.finish().to_le_bytes());
 
-    let start = out.len();
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(payload);
-    let rec_len = out.len() - start;
+    let rec_len = hdr.len() + payload.len();
     let padded_rec_len = align8(rec_len);
-    for _ in rec_len..padded_rec_len {
-        out.push(0);
-    }
+    write(&hdr);
+    write(payload);
+    write(&[0; 7][..padded_rec_len - rec_len]);
 
     Ok(EncodedRecordV2 {
         id,
@@ -244,16 +254,32 @@ pub struct RecordV2<'b> {
 }
 
 /// Reads and CRC-verifies one `BGOB` v2 / `BGWL` v1 record starting at `offset` in `bytes`.
-pub fn read_record_v2_planted<'b, 'a, P: Planted<GitEnginePlant>>(
+pub fn read_record_v2_planted<'b, P: Planted<GitEnginePlant>>(
     bytes: &'b [u8],
     offset: u64,
     max_bytes: usize,
     file_tag: GitFile,
     skip_crc_plant: GitEnginePlant,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
+    out: &mut cap::Vec<u8>,
     plant: P,
-) -> Result<RecordV2<'b>, GitError> {
+) -> Result<RecordV2<'b>, GitError> using alloc: Alloc<'_> {
+    read_record(bytes, offset, max_bytes, file_tag, skip_crc_plant, plant, |decoded| {
+        with alloc = alloc {
+            out.clear();
+            out.extend_from_slice(decoded);
+        }
+    })
+}
+
+fn read_record<'b, P: Planted<GitEnginePlant>>(
+    bytes: &'b [u8],
+    offset: u64,
+    max_bytes: usize,
+    file_tag: GitFile,
+    skip_crc_plant: GitEnginePlant,
+    plant: P,
+    mut write: impl FnMut(&[u8]),
+) -> Result<RecordV2<'b>, GitError> using alloc: Alloc<'_> {
     let off = usize::try_from(offset).map_err(|_| GitError {
         file: file_tag,
         at: offset,
@@ -342,8 +368,7 @@ pub fn read_record_v2_planted<'b, 'a, P: Planted<GitEnginePlant>>(
             if dec.len() != raw_len as usize {
                 return Err(GitError { file: file_tag, at: offset, kind: ErrorKind::Malformed });
             }
-            out.clear();
-            out.extend_from_slice(&dec);
+            write(&dec);
             Ok(RecordV2 {
                 id: DualId { b3, sha1 },
                 kind,
@@ -362,25 +387,24 @@ pub fn read_record_v2_planted<'b, 'a, P: Planted<GitEnginePlant>>(
 pub struct SlabV2Writer<'a> {
     slab_id: u16,
     compression: SlabCompression,
-    buf: AVec<'a, u8>,
-    entries: AVec<'a, DualIndexEntry>,
+    buf: Guarded<'a, cap::Vec<u8>>,
+    entries: Scratch<'a, DualIndexEntry>,
     raw_bytes_total: u64,
     stored_bytes_total: u64,
-    alloc: Alloc<'a>,
 }
 
 impl<'a> SlabV2Writer<'a> {
-    pub fn new(slab_id: u16, compression: SlabCompression, alloc: Alloc<'a>) -> SlabV2Writer<'a> {
-        let mut buf = Vec::new_in(alloc);
-        write_slab_v2_header(&mut buf);
+    pub fn new(slab_id: u16, compression: SlabCompression) -> SlabV2Writer<'a>
+    using alloc: Alloc<'a> {
+        let mut buf = guard(cap::Vec::with_capacity(SLAB_V2_HEADER_LEN), alloc);
+        write_slab_v2_header(&mut buf.0);
         SlabV2Writer {
             slab_id,
             compression,
             buf,
-            entries: Vec::new_in(alloc),
+            entries: Scratch::new(),
             raw_bytes_total: 0,
             stored_bytes_total: 0,
-            alloc,
         }
     }
 
@@ -390,25 +414,20 @@ impl<'a> SlabV2Writer<'a> {
         kind: ObjectKind,
         body: &[u8],
     ) -> Result<DualIndexEntry, GitError> {
-        let rec = encode_record_v2(
-            id,
-            kind,
-            body,
-            self.compression,
-            GitFile::Slab,
-            self.alloc,
-            &mut self.buf,
-        )?;
-        self.raw_bytes_total = self.raw_bytes_total.saturating_add(u64::from(rec.raw_len));
-        self.stored_bytes_total = self.stored_bytes_total.saturating_add(u64::from(rec.stored_len));
-        let entry = DualIndexEntry {
-            id,
-            slab_id: self.slab_id,
-            offset: rec.offset,
-            raw_len: rec.raw_len,
-        };
-        self.entries.push(entry);
-        Ok(entry)
+        with alloc = self.buf.1 {
+            let rec =
+                encode_record_v2(id, kind, body, self.compression, GitFile::Slab, &mut self.buf.0)?;
+            self.raw_bytes_total = self.raw_bytes_total.saturating_add(u64::from(rec.raw_len));
+            self.stored_bytes_total = self.stored_bytes_total.saturating_add(u64::from(rec.stored_len));
+            let entry = DualIndexEntry {
+                id,
+                slab_id: self.slab_id,
+                offset: rec.offset,
+                raw_len: rec.raw_len,
+            };
+            self.entries.push(entry);
+            Ok(entry)
+        }
     }
 
     /// Appends raw pre-encoded 8-byte-aligned `BGOB` v2 record bytes copied directly from a
@@ -419,29 +438,31 @@ impl<'a> SlabV2Writer<'a> {
         raw_len: u32,
         record_bytes_aligned: &[u8],
     ) -> Result<DualIndexEntry, GitError> {
-        let offset = self.buf.len() as u64;
+        let offset = self.buf.0.len() as u64;
         if offset >= (1u64 << 48) {
             return Err(GitError { file: GitFile::Slab, at: offset, kind: ErrorKind::BudgetExceeded });
         }
-        self.buf.extend_from_slice(record_bytes_aligned);
+        let entry = DualIndexEntry { id, slab_id: self.slab_id, offset, raw_len };
+        with alloc = self.buf.1 {
+            self.buf.0.extend_from_slice(record_bytes_aligned);
+            self.entries.push(entry);
+        }
         self.raw_bytes_total = self.raw_bytes_total.saturating_add(u64::from(raw_len));
         self.stored_bytes_total =
             self.stored_bytes_total.saturating_add(record_bytes_aligned.len() as u64);
-        let entry = DualIndexEntry { id, slab_id: self.slab_id, offset, raw_len };
-        self.entries.push(entry);
         Ok(entry)
     }
 
     pub fn bytes(&self) -> &[u8] {
-        &self.buf
+        &self.buf.0
     }
 
     pub fn entries(&self) -> &[DualIndexEntry] {
         &self.entries
     }
 
-    pub fn into_parts(self) -> (AVec<'a, u8>, AVec<'a, DualIndexEntry>) {
-        (self.buf, self.entries)
+    pub fn into_parts(self) -> (Guarded<'a, cap::Vec<u8>>, Guarded<'a, cap::Vec<DualIndexEntry>>) {
+        (self.buf, self.entries.into_inner())
     }
 }
 
@@ -484,35 +505,46 @@ impl<'b> SlabV2Reader<'b> {
         alloc: Alloc<'a>,
         out: &mut AVec<'a, u8>,
     ) -> Result<RecordV2<'b>, GitError> {
-        self.read_at_planted(offset, max_bytes, alloc, out, NoPlant)
+        with alloc = alloc {
+            read_record(
+                self.bytes,
+                offset,
+                max_bytes,
+                GitFile::Slab,
+                GitEnginePlant::SkipSlabCrcCheck,
+                NoPlant,
+                |decoded| {
+                    out.clear();
+                    out.extend_from_slice(decoded);
+                },
+            )
+        }
     }
 
-    pub fn read_at_planted<'a, P: Planted<GitEnginePlant>>(
+    pub fn read_at_planted<P: Planted<GitEnginePlant>>(
         &self,
         offset: u64,
         max_bytes: usize,
-        alloc: Alloc<'a>,
-        out: &mut AVec<'a, u8>,
+        out: &mut cap::Vec<u8>,
         plant: P,
-    ) -> Result<RecordV2<'b>, GitError> {
+    ) -> Result<RecordV2<'b>, GitError> using alloc: Alloc<'_> {
         read_record_v2_planted(
             self.bytes,
             offset,
             max_bytes,
             GitFile::Slab,
             GitEnginePlant::SkipSlabCrcCheck,
-            alloc,
             out,
             plant,
         )
     }
 
     /// Scans all record headers in this `BGOB` v2 slab into `out`.
-    pub fn scan_headers<'a>(
+    pub fn scan_headers(
         &self,
         slab_id: u16,
-        out: &mut AVec<'a, DualIndexEntry>,
-    ) -> Result<(), GitError> {
+        out: &mut cap::Vec<DualIndexEntry>,
+    ) -> Result<(), GitError> using alloc: Alloc<'_> {
         let mut pos = SLAB_V2_HEADER_LEN;
         while pos < self.bytes.len() {
             if pos + RECORD_V2_HEADER_LEN > self.bytes.len() {
@@ -599,17 +631,16 @@ impl VerifiedDualIndex {
 }
 
 /// Encodes a `BGIX` v2 dual-key binary index from `entries` (deduplicating by `B3Id`).
-pub fn encode_dual_index<'a>(
+pub fn encode_dual_index(
     entries: &[DualIndexEntry],
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) -> Result<u32, GitError> {
+    out: &mut cap::Vec<u8>,
+) -> Result<u32, GitError> using alloc: Alloc<'_> {
     out.clear();
-    let mut by_b3: AVec<'a, DualIndexEntry> = Vec::with_capacity_in(entries.len(), alloc);
+    let mut by_b3 = Scratch::with_capacity(entries.len());
     by_b3.extend_from_slice(entries);
     by_b3.sort_unstable_by(|a, b| a.id.b3.cmp(&b.id.b3));
 
-    let mut unique: AVec<'a, DualIndexEntry> = Vec::with_capacity_in(by_b3.len(), alloc);
+    let mut unique: Scratch<'_, DualIndexEntry> = Scratch::with_capacity(by_b3.len());
     for e in by_b3.iter().copied() {
         if unique.last().is_some_and(|prev| prev.id.b3 == e.id.b3) {
             continue;
@@ -625,7 +656,7 @@ pub fn encode_dual_index<'a>(
     let n = unique.len();
 
     // Sort row indices by SHA-1 for the second fanout + binary-search table.
-    let mut sha1_order: AVec<'a, u32> = Vec::with_capacity_in(n, alloc);
+    let mut sha1_order = Scratch::with_capacity(n);
     for i in 0..n {
         sha1_order.push(i as u32);
     }
@@ -650,7 +681,7 @@ pub fn encode_dual_index<'a>(
         }
         out.extend_from_slice(&running.to_be_bytes());
     }
-    for e in &unique {
+    for e in unique.iter() {
         out.extend_from_slice(&e.id.b3.0);
     }
     for row_idx in 0..n {
@@ -667,15 +698,15 @@ pub fn encode_dual_index<'a>(
         }
         out.extend_from_slice(&running_s.to_be_bytes());
     }
-    for &row_idx in &sha1_order {
+    for &row_idx in sha1_order.iter() {
         out.extend_from_slice(&unique[row_idx as usize].id.sha1.0);
     }
-    for &row_idx in &sha1_order {
+    for &row_idx in sha1_order.iter() {
         out.extend_from_slice(&row_idx.to_le_bytes());
     }
 
     // 3. Dense 64-byte rows table: b3[32] | sha1[20] | packed_loc(u64 LE) | raw_len(u32 LE).
-    for e in &unique {
+    for e in unique.iter() {
         out.extend_from_slice(&e.id.b3.0);
         out.extend_from_slice(&e.id.sha1.0);
         let packed = (u64::from(e.slab_id) << 48) | (e.offset & 0x0000_FFFF_FFFF_FFFF);
@@ -901,10 +932,15 @@ fn verify_fanout(bytes: &[u8], fanout_off: usize, count: u32) -> Result<(), GitE
 
 /// Writes the 16-byte `BGWL` v1 WAL header into `out`.
 pub fn write_wal_header<'a>(base_index_crc: u32, out: &mut AVec<'a, u8>) {
-    out.extend_from_slice(BGWL_MAGIC);
-    out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&base_index_crc.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&wal_header(base_index_crc));
+}
+
+pub(crate) fn wal_header(base_index_crc: u32) -> [u8; WAL_HEADER_LEN] {
+    let mut header = [0; WAL_HEADER_LEN];
+    header[..4].copy_from_slice(BGWL_MAGIC);
+    header[4..8].copy_from_slice(&1u32.to_le_bytes());
+    header[8..12].copy_from_slice(&base_index_crc.to_le_bytes());
+    header
 }
 
 /// Appends one `BGOB` v2 record to a `BGWL` v1 WAL byte buffer.
@@ -916,7 +952,12 @@ pub fn append_wal_record<'a>(
     alloc: Alloc<'a>,
     wal_buf: &mut AVec<'a, u8>,
 ) -> Result<EncodedRecordV2, GitError> {
-    encode_record_v2(id, kind, body, compression, GitFile::Wal, alloc, wal_buf)
+    let offset = wal_buf.len() as u64;
+    with alloc = alloc {
+        encode_record(id, kind, body, compression, GitFile::Wal, offset, |bytes| {
+            wal_buf.extend_from_slice(bytes);
+        })
+    }
 }
 
 /// One scanned valid record location inside a `BGWL` v1 WAL.
@@ -1006,29 +1047,45 @@ impl<'b> WalReader<'b> {
         out: &mut AVec<'a, u8>,
         plant: P,
     ) -> Result<RecordV2<'b>, GitError> {
-        read_record_v2_planted(
-            self.bytes,
-            offset,
-            max_bytes,
-            GitFile::Wal,
-            GitEnginePlant::SkipWalCrcCheck,
-            alloc,
-            out,
-            plant,
-        )
+        with alloc = alloc {
+            read_record(
+                self.bytes,
+                offset,
+                max_bytes,
+                GitFile::Wal,
+                GitEnginePlant::SkipWalCrcCheck,
+                plant,
+                |decoded| {
+                    out.clear();
+                    out.extend_from_slice(decoded);
+                },
+            )
+        }
     }
 
     /// Scans and verifies every committed record in `WAL_HEADER_LEN..valid_len` (`NoPlant`).
     pub fn scan_records<'a>(&self, out: &mut AVec<'a, WalEntry>) -> Result<(), GitError> {
-        self.scan_records_planted(out, NoPlant)
+        self.visit_records(NoPlant, |entry| out.push(entry))
     }
 
     /// Scans and verifies every committed record in `WAL_HEADER_LEN..valid_len`, allowing a
     /// planted-bug control (`SkipWalCrcCheck`) in DST oracle controls.
-    pub fn scan_records_planted<'a, P: Planted<GitEnginePlant>>(
+    pub fn scan_records_planted<P: Planted<GitEnginePlant>>(
         &self,
-        out: &mut AVec<'a, WalEntry>,
+        out: &mut cap::Vec<WalEntry>,
         plant: P,
+    ) -> Result<(), GitError> using alloc: Alloc<'_> {
+        self.visit_records(plant, |entry| {
+            with alloc = alloc {
+                out.push(entry);
+            }
+        })
+    }
+
+    fn visit_records<P: Planted<GitEnginePlant>>(
+        &self,
+        plant: P,
+        mut visit: impl FnMut(WalEntry),
     ) -> Result<(), GitError> {
         let mut pos = WAL_HEADER_LEN;
         while pos < self.bytes.len() {
@@ -1082,7 +1139,7 @@ impl<'b> WalReader<'b> {
                     });
                 }
             }
-            out.push(WalEntry {
+            visit(WalEntry {
                 id: DualId { b3, sha1 },
                 kind,
                 offset: pos as u64,
@@ -1115,11 +1172,21 @@ pub fn compact_wal_to_slab_v2<'a>(
     new_slab_id: u16,
     alloc: Alloc<'a>,
 ) -> Result<CompactedWal<'a>, GitError> {
-    let mut wal_entries: AVec<'a, WalEntry> = Vec::new_in(alloc);
-    wal.scan_records(&mut wal_entries)?;
+    with alloc = alloc {
+        compact_wal(existing_index, wal, new_slab_id)
+    }
+}
 
-    let mut slab_writer = SlabV2Writer::new(new_slab_id, SlabCompression::RawOnly, alloc);
-    let mut all_entries: AVec<'a, DualIndexEntry> = Vec::new_in(alloc);
+fn compact_wal<'a>(
+    existing_index: Option<DualIndex<'_>>,
+    wal: WalReader<'_>,
+    new_slab_id: u16,
+) -> Result<CompactedWal<'a>, GitError> using alloc: Alloc<'a> {
+    let mut wal_entries = Scratch::new();
+    wal.scan_records_planted(&mut wal_entries, NoPlant)?;
+
+    let mut slab_writer = SlabV2Writer::new(new_slab_id, SlabCompression::RawOnly);
+    let mut all_entries = Scratch::new();
 
     if let Some(idx) = existing_index {
         all_entries.reserve(idx.len() as usize + wal_entries.len());
@@ -1136,7 +1203,7 @@ pub fn compact_wal_to_slab_v2<'a>(
 
     let wal_bytes = wal.committed_bytes();
     let mut objects_compacted = 0u32;
-    for e in &wal_entries {
+    for e in wal_entries.iter() {
         if existing_index.is_some_and(|idx| idx.lookup_b3(&e.id.b3).is_some()) {
             continue;
         }
@@ -1147,9 +1214,10 @@ pub fn compact_wal_to_slab_v2<'a>(
         objects_compacted += 1;
     }
 
-    let (slab_bytes, _) = slab_writer.into_parts();
-    let mut index_bytes = Vec::new_in(alloc);
-    let total_indexed = encode_dual_index(&all_entries, alloc, &mut index_bytes)?;
+    let slab_bytes = Vec::from_slice_in(slab_writer.bytes(), alloc);
+    drop(slab_writer);
+    let mut index_bytes = Scratch::new();
+    let total_indexed = encode_dual_index(&all_entries, &mut index_bytes)?;
     let new_index_crc = u32_le(&index_bytes, index_bytes.len() - 4);
     let mut fresh_wal_bytes = Vec::with_capacity_in(WAL_HEADER_LEN, alloc);
     write_wal_header(new_index_crc, &mut fresh_wal_bytes);
@@ -1157,7 +1225,7 @@ pub fn compact_wal_to_slab_v2<'a>(
     Ok(CompactedWal {
         new_slab_id,
         slab_bytes,
-        index_bytes,
+        index_bytes: Vec::from_slice_in(&index_bytes, alloc),
         fresh_wal_bytes,
         objects_compacted,
         total_indexed,

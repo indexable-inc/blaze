@@ -15,6 +15,7 @@
 //! tracked call: equal record bytes, caller placed at 2:5 then 5:5
 //! ```
 
+use blaze_code::place::At;
 use blaze_code::record::{OWN_CODE, PositionField, PositionPart, PositionRow, Space, Symbol, Target};
 use blaze_lir::{
     Flags, Op, Ty, View,
@@ -22,6 +23,7 @@ use blaze_lir::{
     func::{Conv, DataId, RefKind},
 };
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::{String, Vec};
 use blaze_tier::record::{BasicDeclares, RelocKind, Sealed, declare, encode as encode_bzcode10, read as read_record, seal};
 
 use crate::{
@@ -33,9 +35,26 @@ use crate::{
     tests::{ISA, callee, caller_of, one, sum_func},
 };
 
+struct SymbolWriter<'a> {
+    text: &'a mut String,
+    alloc: Alloc<'static>,
+}
+
+impl core::fmt::Write for SymbolWriter<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        with alloc = self.alloc { self.text.push_str(text); }
+        Ok(())
+    }
+}
+
 /// The symbol the tests give `of`: the hash of its `Debug` text.
 fn symbol(of: Outside) -> Symbol {
-    Symbol::of_name(&format!("{of:?}"))
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut text = blaze_own::LinearGuard::new(String::new(), |text| {
+        with alloc = alloc { text.free(); }
+    });
+    core::fmt::write(&mut SymbolWriter { text: &mut text, alloc }, format_args!("{of:?}")).expect("format symbol");
+    Symbol::of_name(text.as_str())
 }
 
 /// Every reference named by its place's symbol.
@@ -156,18 +175,28 @@ pub(crate) fn holds(func: View<'_>, isa: Isa) -> Option<(usize, usize)> {
     Some((sites, view.words()))
 }
 
+struct Tracked;
+
+const ITEM: u128 = 0x1234_5678_9abc_def0_ffe0_ddc0_bba0_9988;
+const CALLER: &str = "fn caller() -> u32 {\n    tracked()\n}\n";
+
+impl blaze_code::place::Words for Tracked {
+    fn word(&mut self, target: Target, call: bool) -> Result<u64, blaze_code::image::ImageError> {
+        assert!(call);
+        assert_eq!(target, Target { space: Space::Func, symbol: symbol(Outside::Func(0)) });
+        Ok(0x3000)
+    }
+
+    fn value(&mut self, target: Target) -> Result<u64, blaze_code::image::ImageError> {
+        panic!("the filename belongs to the caller's code, unexpected import {target:?}")
+    }
+}
+
 /// At the emitter boundary the hidden last argument of a tracked call is a pointer to a
 /// `Location` (blaze-build intrinsics.rs `location`). Plant the current coordinates in
 /// the input bytes: copying those numbers would make the two builds below differ.
 #[test]
 fn moving_the_untracked_caller_preserves_the_record() {
-    use blaze_code::{
-        image::ImageError,
-        place::{At, Words},
-    };
-
-    const ITEM: u128 = 0x1234_5678_9abc_def0_ffe0_ddc0_bba0_9988;
-    const CALLER: &str = "fn caller() -> u32 {\n    tracked()\n}\n";
     let coordinates = |source: &str, at: usize| {
         let before = &source[..at];
         let line = 1 + before.bytes().filter(|&b| b == b'\n').count() as u32;
@@ -199,7 +228,8 @@ fn moving_the_untracked_caller_preserves_the_record() {
         let (sealed, _) = sealed_of(func.view(), &ByPlace, ISA).expect("the untracked caller emits a record");
         encode(&sealed)
     };
-    let moved = format!("\n\n\n{CALLER}");
+    let mut moved = with alloc = Alloc::global() { String::from_str("\n\n\n") };
+    with alloc = Alloc::global() { moved.push_str(CALLER); }
     let bytes = build(CALLER);
     assert_eq!(&bytes[..], &build(&moved)[..], "adding three lines above the caller preserves every stored byte");
     let view = read_record(&bytes).expect("the stored caller reads");
@@ -209,36 +239,27 @@ fn moving_the_untracked_caller_preserves_the_record() {
     assert_eq!(view.position_slot(1), PositionRow { part: PositionPart::Relro, at: 20, item: ITEM, site, field: PositionField::Col });
     assert_eq!(&view.relro()[16..24], &[0; 8], "the record excludes the planted coordinates");
 
-    struct Tracked;
-    impl Words for Tracked {
-        fn word(&mut self, target: Target, call: bool) -> Result<u64, ImageError> {
-            assert!(call);
-            assert_eq!(target, Target { space: Space::Func, symbol: symbol(Outside::Func(0)) });
-            Ok(0x3000)
-        }
-        fn value(&mut self, target: Target) -> Result<u64, ImageError> {
-            panic!("the filename belongs to the caller's code, unexpected import {target:?}")
-        }
-    }
     let placed = |source: &str| {
-        let mut code = AVec::new_in(blaze_own::testing::heap().alloc());
-        code.resize(view.code().len(), 0);
-        let mut relro = AVec::new_in(blaze_own::testing::heap().alloc());
-        relro.resize(view.relro().len(), 0);
-        let mut values = AVec::new_in(blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut code = with alloc = alloc { Vec::from_elem(0, view.code().len()) };
+        let mut relro = with alloc = alloc { Vec::from_elem(0, view.relro().len()) };
+        let mut values = Vec::new();
         for i in 0..view.position_slots() {
             let row = view.position_slot(i);
             assert_eq!(row.item, ITEM);
             let call = source.find("fn caller").unwrap() + row.site as usize;
-            values.extend_from_slice(&row.field.value(coordinates(source, call)).to_le_bytes());
+            with alloc = alloc { values.extend_from_slice(&row.field.value(coordinates(source, call)).to_le_bytes()); }
         }
         let at = At { code: 0x1000, relro: 0x2000 };
         blaze_tier::record::place_resolved(&view, Symbol::of_name("caller"), at, &mut Tracked, &mut code, &mut relro, &values)
             .expect("the caller places against the current text");
-        (inst(&relro, 16), inst(&relro, 20))
+        let result = (inst(&relro, 16), inst(&relro, 20));
+        with alloc = alloc { code.free(); relro.free(); values.free(); }
+        result
     };
     assert_eq!(placed(CALLER), (2, 5));
     assert_eq!(placed(&moved), (5, 5));
+    with alloc = Alloc::global() { moved.free(); }
     println!("tracked call: equal record bytes, caller placed at 2:5 then 5:5");
 }
 

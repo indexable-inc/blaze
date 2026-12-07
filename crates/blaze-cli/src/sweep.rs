@@ -38,6 +38,7 @@ pub(crate) const REPLY_FILES: &str = "/blaze/facts/reply/";
 pub(crate) const SHIM_FILE: &str = "/blaze/facts/bin/blaze-fact-shim";
 pub(crate) const PINS_FILE: &str = "/blaze/facts/pins";
 pub(crate) const EXECUTOR_FILE: &str = "/blaze/facts/executor";
+const C_PROBE_RECORD_PREFIX: &[u8] = b"build-script/records/c-probe/";
 
 /// The command reads the pins once, however many question files share them. These are the
 /// same pins used by ScriptSetup::open before a script can receive a successful reply.
@@ -91,13 +92,12 @@ fn read_c_probe_reply_with(
     let Some((cx, dir)) = home else {
         return Ok(crate::engine_script_reads::NONE);
     };
-    const PREFIX: &[u8] = b"build-script/records/c-probe/";
     if key_hex.len() != 64 || !key_hex.is_ascii() {
         return Ok(crate::engine_script_reads::NONE);
     }
-    let mut path_buf = [0u8; PREFIX.len() + 64];
-    path_buf[..PREFIX.len()].copy_from_slice(PREFIX);
-    path_buf[PREFIX.len()..].copy_from_slice(key_hex.as_bytes());
+    let mut path_buf = [0u8; C_PROBE_RECORD_PREFIX.len() + 64];
+    path_buf[..C_PROBE_RECORD_PREFIX.len()].copy_from_slice(C_PROBE_RECORD_PREFIX);
+    path_buf[C_PROBE_RECORD_PREFIX.len()..].copy_from_slice(key_hex.as_bytes());
     let Ok(path_str) = core::str::from_utf8(&path_buf) else {
         return Ok(crate::engine_script_reads::NONE);
     };
@@ -120,8 +120,11 @@ fn read_c_probe_reply_with(
     let Ok(len) = usize::try_from(len_u64) else {
         return Ok(crate::engine_script_reads::NONE);
     };
-    let mut raw = blaze_own::AVec::new_in(alloc);
-    raw.resize(len, 0u8);
+    let mut raw = with alloc = alloc {
+        let mut raw = crate::guarded::Scratch::with_capacity(len);
+        raw.resize(len, 0u8);
+        raw
+    };
     // Accumulate until `len` bytes or a zero-length read proves EOF so short positional reads on
     // FUSE/network filesystems never truncate a valid record and spuriously invalidate the fact.
     let mut filled = 0usize;

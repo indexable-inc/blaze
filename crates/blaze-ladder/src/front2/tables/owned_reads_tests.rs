@@ -16,7 +16,8 @@
 //! as one recorder a head task kept) breaks (a) on the same fixture.
 
 use blaze_id::ItemKey as LibKey;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+use crate::guarded::{Covariant, dedup_sorted};
 
 use super::head::{ConstValues, SeededHeads, SeededHeadsOpts, StoreConsts, head_task, want_bytes};
 use super::head_tests::{CORE_AT, Src, a, cells, own_wants, world_of};
@@ -86,12 +87,12 @@ struct Counted<'r, S> {
     names: S,
     index: &'r Index<'static>,
     bump: blaze_own::Bump<'static>,
-    asked: AVec<'static, LibKey>,
+    asked: Covariant<'static, Vec<LibKey>>,
 }
 
 impl<S: crate::front2::source::NamesSource<'static>> ConstValues<'static> for Counted<'_, S> {
     fn eval(&mut self, store: &mut Store<'static>, keys: &mut Keys, c: LibKey) -> Result<(), ConstFail> {
-        self.asked.push(c);
+        with alloc = self.asked.get().1 { self.asked.push(c); }
         let prepared = blaze_scope::prepares::Prepares::new_in(self.bump);
         StoreConsts { names: self.names, index: self.index, prepared }.eval(store, keys, c)
     }
@@ -107,8 +108,8 @@ struct Run {
     /// What the constant evaluator lowered in the freezes' stores (head.rs `Frozen::eval_lowered`).
     eval_lowered: u32,
     /// Each cell lowered past its own wants: (cell, lowered, own), the source's per-cell count.
-    past_own: AVec<'static, (Want, u32, u32)>,
-    asked: AVec<'static, LibKey>,
+    past_own: Covariant<'static, Vec<(Want, u32, u32)>>,
+    asked: Covariant<'static, Vec<LibKey>>,
 }
 
 /// `order`'s cells frozen through ONE source and one owned recorder pair (each task entering
@@ -125,7 +126,7 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
     let lang = Recorder::new(RecorderOpts { alloc: g });
     let index = Index::from_source_in(eval_view.reading_into(&lang), LANG, a()).unwrap_or_else(|_| panic!("the fixture's lang index"));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
-    let mut consts = Counted { names: eval_view, index: &index, bump, asked: AVec::new_in(g) };
+    let mut consts = Counted { names: eval_view, index: &index, bump, asked: Covariant::new(Vec::new(), g) };
     // No receiver pointers looked up (as `plain`'s): the lookup's names reads are a job's, not a
     // cell's, and these runs compare cells' reads alone.
     let mut source = SeededHeads::new(SeededHeadsOpts { names: view, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: g, alloc: g, consts: Some(&mut consts), known: None, owners: Some(&both) });
@@ -139,10 +140,13 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
     }
     let own: u32 = source.cells().map(own_wants).sum();
     let (lowered, reentered, eval_lowered) = (source.lowered, source.reentered, source.eval_lowered);
-    let mut past_own: AVec<'static, (Want, u32, u32)> = AVec::new_in(g);
-    past_own.extend(source.lowered_each().filter(|(w, n)| *n > own_wants(*w)).map(|(w, n)| (w, n, own_wants(w))));
-    let mut made: AVec<'static, Want> = AVec::new_in(g);
-    made.extend(source.cells());
+    let (past_own, made) = with alloc = g {
+        let mut past_own = Covariant::new(Vec::new(), alloc);
+        past_own.extend_from_iter(source.lowered_each().filter(|(w, n)| *n > own_wants(*w)).map(|(w, n)| (w, n, own_wants(w))));
+        let mut made = Covariant::new(Vec::new(), alloc);
+        made.extend_from_iter(source.cells());
+        (past_own, made)
+    };
     drop(source);
     let mut reads = AVec::new_in(g);
     for w in made.iter().copied() {
@@ -150,8 +154,7 @@ fn shared(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, o
     }
     reads.sort_unstable_by_key(|(w, _, _)| want_bytes(*w));
     assert!(freeze.broken().is_none() && evals.broken().is_none(), "the recorders refused: {:?} {:?}", freeze.broken(), evals.broken());
-    let mut asked = AVec::new_in(g);
-    asked.extend_from_slice(&consts.asked);
+    let asked = consts.asked;
     Run { reads, lowered, own, reentered, eval_lowered, past_own, asked }
 }
 
@@ -179,7 +182,7 @@ fn plain(names: Src, sized: Option<LibKey>, frame: &'static blaze_mem::Frame, w:
     let eval_view = Tables::new(TablesOpts { records: names, impls: None, lang_crates: LANG, reads: &evals });
     let index = Index::from_source_in(eval_view, LANG, a()).unwrap_or_else(|_| panic!("the fixture's lang index"));
     let bump = frame.alloc(blaze_own::Erased::new(frame)).bump();
-    let mut consts = Counted { names: eval_view, index: &index, bump, asked: AVec::new_in(g) };
+    let mut consts = Counted { names: eval_view, index: &index, bump, asked: Covariant::new(Vec::new(), g) };
     let mut source = SeededHeads::new(SeededHeadsOpts { names: view, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: g, alloc: g, consts: Some(&mut consts), known: None, owners: None });
     let made = head_task(view, &mut source, w, tool(), g);
     assert!(made.failed.is_none(), "{w:?} alone failed");
@@ -198,8 +201,10 @@ fn a_cells_reads_are_its_own_from_a_shared_source() {
     let (names, sized, frame) = world_of(SHARED);
     let app = cells(names);
     assert!(app.len() >= 10, "the fixture's cells: {}", app.len());
-    let mut reversed: AVec<'static, Want> = AVec::new_in(a());
-    reversed.extend(app.iter().rev().copied());
+    let mut reversed = with alloc = a() {
+        Covariant::new(Vec::from_slice(&app), alloc)
+    };
+    reversed.reverse();
     let forward = shared(names, sized, frame, &app, Owning::Each);
     let backward = shared(names, sized, frame, &reversed, Owning::Each);
     let (mut names_reads, mut eval_reads) = (0usize, 0usize);
@@ -210,12 +215,15 @@ fn a_cells_reads_are_its_own_from_a_shared_source() {
         assert!(mine(&forward) == (n.clone(), e.clone()), "ORACLE: {w:?}'s reads from the source shared in key order differ from its reads alone");
         assert!(mine(&backward) == (n.clone(), e.clone()), "ORACLE: {w:?}'s reads from the source shared in reversed order differ from its reads alone");
         // No read dropped or invented: alone, every owner's list adds up to the plain set.
-        let mut union: AVec<'static, TableRead> = AVec::new_in(a());
-        for (_, n, _) in alone.reads.iter() {
-            union.extend_from_slice(n);
-        }
+        let mut union = with alloc = a() {
+            let mut union = Covariant::new(Vec::new(), alloc);
+            for (_, n, _) in alone.reads.iter() {
+                union.extend_from_slice(n);
+            }
+            union
+        };
         union.sort_unstable();
-        union.dedup();
+        dedup_sorted(&mut union);
         assert!(union[..] == plain(names, sized, frame, w)[..], "ORACLE: {w:?} alone: the owners' lists do not add up to the plain recorder's reads");
         names_reads += n.len();
         eval_reads += e.len();
@@ -267,18 +275,22 @@ fn one_source_lowers_each_head_and_evaluates_each_constant_once() {
     let (names, sized, frame) = world_of(SHARED);
     let app = cells(names);
     let run = shared(names, sized, frame, &app, Owning::Each);
-    let mut kept: AVec<'static, [u8; super::head::WANT_BYTES]> = AVec::new_in(a());
-    kept.extend(run.reads.iter().map(|(w, _, _)| want_bytes(*w)));
+    let mut kept = with alloc = a() {
+        let mut kept = Covariant::new(Vec::new(), alloc);
+        kept.extend_from_iter(run.reads.iter().map(|(w, _, _)| want_bytes(*w)));
+        kept
+    };
     let all = kept.len();
     kept.sort_unstable();
-    kept.dedup();
+    dedup_sorted(&mut kept);
     assert_eq!(kept.len(), all, "ORACLE: the shared source kept a cell twice (frozen twice); cells lowered past their own wants (cell, lowered, own): {:?}", &run.past_own[..]);
     assert!(run.lowered >= run.own, "ORACLE: the shared source lowered fewer wants than its cells' own ({} against {})", run.lowered, run.own);
-    let mut distinct: AVec<'static, LibKey> = AVec::new_in(a());
-    distinct.extend_from_slice(&run.asked);
+    let mut distinct = with alloc = a() {
+        Covariant::new(Vec::from_slice(&run.asked), alloc)
+    };
     distinct.sort_unstable();
-    distinct.dedup();
-    assert_eq!(run.asked.len(), distinct.len(), "ORACLE: the shared source evaluated a constant twice: {:?}", run.asked);
+    dedup_sorted(&mut distinct);
+    assert_eq!(run.asked.len(), distinct.len(), "ORACLE: the shared source evaluated a constant twice: {:?}", run.asked.as_slice());
     assert!(!distinct.is_empty(), "the fixture's `[u8; N]` asked no constant");
     // Today's: a source each.
     let (mut each_lowered, mut each_asked) = (0u32, 0usize);

@@ -17,7 +17,10 @@
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_manifest::layout::{Entry, Layout, Need, Pass};
+use blaze_own::{AString, Alloc, String as OwnString};
+use blaze_own::cap::{String, Vec};
+use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_run::plan::{Filter, Ignored};
 use blaze_run::report::Format;
 use bstd::Cx;
@@ -80,10 +83,9 @@ pub(crate) enum DoctestKind<'a> {
 }
 
 /// One extracted Rust doctest from a library source file.
-#[derive(Debug)]
 pub(crate) struct Doctest<'a> {
     /// Checkout-relative source file path (e.g. `"src/lib.rs"`).
-    pub(crate) file: AString<'a>,
+    pub(crate) file: Guarded<'a, String>,
     /// 1-based source line number of the opening fence.
     pub(crate) line: u32,
     /// Execution mode (`Run`, `NoRun`, `CompileFail`, `ShouldPanic`).
@@ -93,19 +95,17 @@ pub(crate) struct Doctest<'a> {
     /// Effective edition (fence override or crate default).
     pub(crate) edition: DoctestEdition,
     /// Raw code block lines (doc-comment markers stripped, `# ` lines not yet unhidden).
-    pub(crate) raw_code: AString<'a>,
+    pub(crate) raw_code: Guarded<'a, String>,
     /// Preprocessed Rust code (`# ` hidden lines unhidden, `##` unescaped).
-    pub(crate) code: AString<'a>,
+    pub(crate) code: Guarded<'a, String>,
     /// Whether the preprocessed code already defines `fn main` or `#![no_main]`.
     pub(crate) has_main: bool,
 }
 
 impl<'a> Doctest<'a> {
     /// Deterministic display name used for filtering and reporting (`<pkg>::<file>:<line>`).
-    pub(crate) fn display_name(&self, package: &str, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out = OwnString::new_in(alloc);
-        let _ = write!(out, "{package}::{}:{}", self.file.as_str(), self.line);
-        out
+    pub(crate) fn display_name(&self, package: &str, alloc: Alloc<'a>) -> Guarded<'a, String> {
+        format_scratch(alloc, format_args!("{package}::{}:{}", self.file.0.as_str(), self.line))
     }
 }
 
@@ -117,7 +117,7 @@ struct DocLine<'a> {
 
 /// One logical block of contiguous doc comments/attributes (all outer or all inner).
 struct DocBlock<'a> {
-    lines: AVec<'a, DocLine<'a>>,
+    lines: Scratch<'a, DocLine<'a>>,
 }
 
 /// Counts from running (or listing) extracted doctests.
@@ -190,9 +190,9 @@ pub(crate) fn extract_file<'a>(
     source: &str,
     default_edition: DoctestEdition,
     alloc: Alloc<'a>,
-) -> AVec<'a, Doctest<'a>> {
+) -> Scratch<'a, Doctest<'a>> {
     let blocks = collect_doc_blocks(source, alloc);
-    let mut out = OwnVec::new_in(alloc);
+    let mut out = with alloc = alloc { Scratch::new() };
     for block in blocks.iter() {
         extract_fenced_blocks(file_path, block, default_edition, &mut out, alloc);
     }
@@ -201,25 +201,27 @@ pub(crate) fn extract_file<'a>(
 
 /// Scans `source` lexically (skipping non-doc comments, strings, raw strings, and char literals)
 /// and collects contiguous doc comment / `#[doc = "..."]` blocks with exact 1-based line numbers.
-fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> AVec<'a, DocBlock<'a>> {
+fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBlock<'a>> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line: u32 = 1;
-    let mut blocks: AVec<'a, DocBlock<'a>> = OwnVec::new_in(alloc);
+    let mut blocks = with alloc = alloc { Scratch::new() };
     // Current contiguous doc block and whether it is inner (`//!`, `/*!`, `#![doc = ...]`).
     let mut cur: Option<(bool, DocBlock<'a>)> = None;
 
-    let flush = |cur: &mut Option<(bool, DocBlock<'a>)>, blocks: &mut AVec<'a, DocBlock<'a>>| {
+    let flush = |cur: &mut Option<(bool, DocBlock<'a>)>, blocks: &mut Vec<DocBlock<'a>>| {
         if let Some((_, block)) = cur.take()
             && !block.lines.is_empty()
         {
-            blocks.push(block);
+            with alloc = alloc {
+                blocks.push(block);
+            }
         }
     };
 
     let push_doc = |cur: &mut Option<(bool, DocBlock<'a>)>,
-                    blocks: &mut AVec<'a, DocBlock<'a>>,
+                    blocks: &mut Vec<DocBlock<'a>>,
                     inner: bool,
                     doc_line: u32,
                     text: &str| {
@@ -228,8 +230,10 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> AVec<'a, DocBlock<'
         {
             flush(cur, blocks);
         }
-        let (_, block) = cur.get_or_insert_with(|| (inner, DocBlock { lines: OwnVec::new_in(alloc) }));
-        block.lines.push(DocLine { line: doc_line, text: OwnString::from_str_in(text, alloc) });
+        let (_, block) = cur.get_or_insert_with(|| with alloc = alloc { (inner, DocBlock { lines: Scratch::new() }) });
+        with alloc = alloc {
+            block.lines.push(DocLine { line: doc_line, text: OwnString::from_str_in(text, alloc) });
+        }
     };
 
     while i < len {
@@ -370,7 +374,7 @@ fn scan_block_comment(bytes: &[u8], start: usize, mut line: u32) -> (usize, u32)
 
 fn push_block_comment_lines<'a>(
     cur: &mut Option<(bool, DocBlock<'a>)>,
-    blocks: &mut AVec<'a, DocBlock<'a>>,
+    blocks: &mut Vec<DocBlock<'a>>,
     inner: bool,
     start_line: u32,
     text: &str,
@@ -382,10 +386,12 @@ fn push_block_comment_lines<'a>(
         if let Some((_, block)) = cur.take()
             && !block.lines.is_empty()
         {
-            blocks.push(block);
+            with alloc = alloc {
+                blocks.push(block);
+            }
         }
     }
-    let (_, block) = cur.get_or_insert_with(|| (inner, DocBlock { lines: OwnVec::new_in(alloc) }));
+    let (_, block) = cur.get_or_insert_with(|| with alloc = alloc { (inner, DocBlock { lines: Scratch::new() }) });
     let mut line_no = start_line;
     for (idx, raw) in text.split('\n').enumerate() {
         let mut s = raw.strip_suffix('\r').unwrap_or(raw);
@@ -397,7 +403,9 @@ fn push_block_comment_lines<'a>(
         } else {
             s = s.strip_prefix(' ').unwrap_or(s);
         }
-        block.lines.push(DocLine { line: line_no, text: OwnString::from_str_in(s, alloc) });
+        with alloc = alloc {
+            block.lines.push(DocLine { line: line_no, text: OwnString::from_str_in(s, alloc) });
+        }
         line_no = line_no.saturating_add(1);
     }
 }
@@ -749,7 +757,7 @@ fn extract_fenced_blocks<'a>(
     file_path: &str,
     block: &DocBlock<'a>,
     default_edition: DoctestEdition,
-    out: &mut AVec<'a, Doctest<'a>>,
+    out: &mut Vec<Doctest<'a>>,
     alloc: Alloc<'a>,
 ) {
     // Strip common leading spaces across non-empty lines of the doc block (CommonMark/rustdoc).
@@ -774,7 +782,7 @@ fn extract_fenced_blocks<'a>(
         {
             let fence_line = block.lines[idx].line;
             idx += 1;
-            let mut raw_code = OwnString::new_in(alloc);
+            let mut raw_code = guard(String::new(), alloc);
             let mut closed = false;
             while idx < total {
                 let inner_raw = block.lines[idx].text.as_str();
@@ -784,31 +792,35 @@ fn extract_fenced_blocks<'a>(
                     idx += 1;
                     break;
                 }
-                if !raw_code.is_empty() {
-                    raw_code.push('\n');
+                with alloc = alloc {
+                    if !raw_code.0.is_empty() {
+                        raw_code.0.push('\n');
+                    }
+                    raw_code.0.push_str(inner_text);
                 }
-                raw_code.push_str(inner_text);
                 idx += 1;
             }
-            if !closed && raw_code.is_empty() {
+            if !closed && raw_code.0.is_empty() {
                 continue;
             }
             let attrs = parse_fence_info(info, alloc);
             if !attrs.is_rust {
                 continue;
             }
-            let code = preprocess_hidden_lines(raw_code.as_str(), alloc);
-            let has_main = contains_fn_main(code.as_str()) || contains_no_main_attr(code.as_str());
-            out.push(Doctest {
-                file: OwnString::from_str_in(file_path, alloc),
-                line: fence_line,
-                kind: attrs.kind,
-                ignore: attrs.ignore,
-                edition: attrs.edition.unwrap_or(default_edition),
-                raw_code,
-                code,
-                has_main,
-            });
+            let code = with alloc = alloc { preprocess_hidden_lines(raw_code.0.as_str()) };
+            let has_main = contains_fn_main(code.0.as_str()) || contains_no_main_attr(code.0.as_str());
+            with alloc = alloc {
+                out.push(Doctest {
+                    file: guard(String::from_str(file_path), alloc),
+                    line: fence_line,
+                    kind: attrs.kind,
+                    ignore: attrs.ignore,
+                    edition: attrs.edition.unwrap_or(default_edition),
+                    raw_code,
+                    code,
+                    has_main,
+                });
+            }
             continue;
         }
         idx += 1;
@@ -844,24 +856,24 @@ fn is_closing_fence(line: &str, fence_char: u8, min_len: usize) -> bool {
 }
 
 /// Unhides `# ` (and bare `#`) lines and unescapes `##` -> `#`, while preserving `#![...]` and `#[...]`.
-pub(crate) fn preprocess_hidden_lines<'a>(raw: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = OwnString::new_in(alloc);
+pub(crate) fn preprocess_hidden_lines<'a>(raw: &str) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    let mut out = guard(String::new(), alloc);
     for (idx, line) in raw.split('\n').enumerate() {
         if idx > 0 {
-            out.push('\n');
+            out.0.push('\n');
         }
         let trimmed = line.trim_start_matches([' ', '\t']);
         if let Some(rest) = trimmed.strip_prefix("##") {
             let indent = &line[..line.len() - trimmed.len()];
-            out.push_str(indent);
-            out.push('#');
-            out.push_str(rest);
+            out.0.push_str(indent);
+            out.0.push('#');
+            out.0.push_str(rest);
         } else if let Some(rest) = trimmed.strip_prefix("# ") {
-            out.push_str(rest);
+            out.0.push_str(rest);
         } else if trimmed == "#" {
             // Bare `#` becomes an empty line.
         } else {
-            out.push_str(line);
+            out.0.push_str(line);
         }
     }
     out
@@ -937,23 +949,23 @@ fn contains_no_std_attr(code: &str) -> bool {
 }
 
 /// Splits leading crate-level inner attributes (`#![...]`) from the remainder of `code`.
-fn split_crate_attrs<'a>(code: &str, alloc: Alloc<'a>) -> (AString<'a>, AString<'a>) {
-    let mut attrs = OwnString::new_in(alloc);
-    let mut body = OwnString::new_in(alloc);
+fn split_crate_attrs<'a>(code: &str) -> (Guarded<'a, String>, Guarded<'a, String>) using alloc: Alloc<'a> {
+    let mut attrs = guard(String::new(), alloc);
+    let mut body = guard(String::new(), alloc);
     let mut in_header = true;
     for line in code.split('\n') {
         let trimmed = line.trim();
         if in_header && (trimmed.is_empty() || trimmed.starts_with("#![")) {
             if trimmed.starts_with("#![") {
-                attrs.push_str(line);
-                attrs.push('\n');
+                attrs.0.push_str(line);
+                attrs.0.push('\n');
             }
         } else {
             in_header = false;
-            if !body.is_empty() {
-                body.push('\n');
+            if !body.0.is_empty() {
+                body.0.push('\n');
             }
-            body.push_str(line);
+            body.0.push_str(line);
         }
     }
     (attrs, body)
@@ -974,53 +986,53 @@ fn snippet_returns_result(body: &str) -> bool {
 
 /// Wraps `doctest` into a complete standalone Rust `src/main.rs` suitable for `blaze check`
 /// (`compile_fail` and `no_run` doctests), automatically adding `fn main()` when absent.
-pub(crate) fn wrap_for_check<'a>(doctest: &Doctest<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let (attrs, body) = split_crate_attrs(doctest.code.as_str(), alloc);
-    let mut out = OwnString::new_in(alloc);
-    out.push_str(attrs.as_str());
+pub(crate) fn wrap_for_check<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    let (attrs, body) = split_crate_attrs(doctest.code.0.as_str());
+    let mut out = guard(String::new(), alloc);
+    out.0.push_str(attrs.0.as_str());
     if doctest.has_main {
-        out.push_str(body.as_str());
-        if !out.as_str().ends_with('\n') {
-            out.push('\n');
+        out.0.push_str(body.0.as_str());
+        if !out.0.as_str().ends_with('\n') {
+            out.0.push('\n');
         }
         return out;
     }
-    let no_std = contains_no_std_attr(attrs.as_str());
-    let ret_result = !no_std && snippet_returns_result(body.as_str());
+    let no_std = contains_no_std_attr(attrs.0.as_str());
+    let ret_result = !no_std && snippet_returns_result(body.0.as_str());
     if ret_result {
-        out.push_str("#[allow(unused)]\nfn main() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> {\n");
+        out.0.push_str("#[allow(unused)]\nfn main() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> {\n");
     } else {
-        out.push_str("#[allow(unused)]\nfn main() {\n");
+        out.0.push_str("#[allow(unused)]\nfn main() {\n");
     }
-    for line in body.as_str().split('\n') {
-        out.push_str("    ");
-        out.push_str(line);
-        out.push('\n');
+    for line in body.0.as_str().split('\n') {
+        out.0.push_str("    ");
+        out.0.push_str(line);
+        out.0.push('\n');
     }
-    out.push_str("}\n");
+    out.0.push_str("}\n");
     out
 }
 
 /// Wraps `doctest` into a `src/lib.rs` with a single `#[test]` entry suitable for execution under
 /// Blaze's own `blaze test --lib` runner (`run` and `should_panic` doctests).
-pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let (attrs, body) = split_crate_attrs(doctest.code.as_str(), alloc);
+pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    let (attrs, body) = split_crate_attrs(doctest.code.0.as_str());
     let should_panic = matches!(doctest.kind, DoctestKind::ShouldPanic);
-    let mut out = OwnString::new_in(alloc);
-    out.push_str(attrs.as_str());
+    let mut out = guard(String::new(), alloc);
+    out.0.push_str(attrs.0.as_str());
     if doctest.has_main {
-        out.push_str("mod __blaze_dt {\n");
-        out.push_str("    #[allow(unused)]\n");
-        for line in body.as_str().split('\n') {
-            out.push_str("    ");
-            out.push_str(line);
-            out.push('\n');
+        out.0.push_str("mod __blaze_dt {\n");
+        out.0.push_str("    #[allow(unused)]\n");
+        for line in body.0.as_str().split('\n') {
+            out.0.push_str("    ");
+            out.0.push_str(line);
+            out.0.push('\n');
         }
-        out.push_str("    #[test]\n");
+        out.0.push_str("    #[test]\n");
         if should_panic {
-            out.push_str("    #[should_panic]\n");
+            out.0.push_str("    #[should_panic]\n");
         }
-        out.push_str(
+        out.0.push_str(
             "    fn __blaze_doctest() {\n\
              \x20       trait __BlazeTerm { fn __check(self); }\n\
              \x20       impl __BlazeTerm for () { fn __check(self) {} }\n\
@@ -1038,43 +1050,43 @@ pub(crate) fn wrap_for_test<'a>(doctest: &Doctest<'_>, alloc: Alloc<'a>) -> AStr
         return out;
     }
 
-    let no_std = contains_no_std_attr(attrs.as_str());
-    let ret_result = !no_std && snippet_returns_result(body.as_str());
-    out.push_str("#[test]\n");
+    let no_std = contains_no_std_attr(attrs.0.as_str());
+    let ret_result = !no_std && snippet_returns_result(body.0.as_str());
+    out.0.push_str("#[test]\n");
     if should_panic {
-        out.push_str("#[should_panic]\n");
+        out.0.push_str("#[should_panic]\n");
     }
-    out.push_str("#[allow(unused)]\nfn __blaze_doctest() {\n");
+    out.0.push_str("#[allow(unused)]\nfn __blaze_doctest() {\n");
     if ret_result {
-        out.push_str("    fn __body() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> {\n");
+        out.0.push_str("    fn __body() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>> {\n");
     } else {
-        out.push_str("    fn __body() {\n");
+        out.0.push_str("    fn __body() {\n");
     }
-    for line in body.as_str().split('\n') {
-        out.push_str("        ");
-        out.push_str(line);
-        out.push('\n');
+    for line in body.0.as_str().split('\n') {
+        out.0.push_str("        ");
+        out.0.push_str(line);
+        out.0.push('\n');
     }
-    out.push_str("    }\n");
+    out.0.push_str("    }\n");
     if ret_result {
-        out.push_str(
+        out.0.push_str(
             "    if let ::core::result::Result::Err(e) = __body() {\n\
              \x20       panic!(\"doctest returned Err({:?})\", e);\n\
              \x20   }\n",
         );
     } else {
-        out.push_str("    __body();\n");
+        out.0.push_str("    __body();\n");
     }
-    out.push_str("}\n");
+    out.0.push_str("}\n");
     out
 }
 
 /// Scans `source` for non-`#[cfg(test)]` external `mod <ident>;` declarations (with optional
 /// `#[path = "..."]`), returning `(ident, explicit_path)` pairs.
-fn scan_external_mods<'a>(source: &str, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, Option<AString<'a>>)> {
-    let mut out = OwnVec::new_in(alloc);
+fn scan_external_mods<'s, 'a>(source: &'s str) -> Scratch<'a, (&'s str, Option<&'s str>)> using alloc: Alloc<'a> {
+    let mut out = Scratch::new();
     let mut cfg_test_pending = false;
-    let mut path_pending: Option<AString<'a>> = None;
+    let mut path_pending = None;
     let mut in_block_comment = 0u32;
 
     for raw in source.lines() {
@@ -1113,7 +1125,7 @@ fn scan_external_mods<'a>(source: &str, alloc: Alloc<'a>) -> AVec<'a, (AString<'
                     if let Some(rest) = after_eq.strip_prefix('"')
                         && let Some(end) = rest.find('"')
                     {
-                        path_pending = Some(OwnString::from_str_in(&rest[..end], alloc));
+                        path_pending = Some(&rest[..end]);
                     }
                 }
             }
@@ -1138,7 +1150,7 @@ fn scan_external_mods<'a>(source: &str, alloc: Alloc<'a>) -> AVec<'a, (AString<'
             let ident = &rest[..ident_len];
             let tail = rest[ident_len..].trim_start();
             if !ident.is_empty() && tail.starts_with(';') && !cfg_test_pending {
-                out.push((OwnString::from_str_in(ident, alloc), path_pending.take()));
+                out.push((ident, path_pending.take()));
             } else {
                 path_pending = None;
             }
@@ -1170,9 +1182,7 @@ pub(crate) fn discover_lib_targets<'a>(
     manifest_path: Option<&str>,
     frame: &Frame,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, LibDoctestTarget<'a>>, CliError> {
-    use blaze_manifest::layout::{Entry, Layout, Need, Pass};
-
+) -> Result<Scratch<'a, LibDoctestTarget<'a>>, CliError> {
     let start = match manifest_path {
         Some(mp) => crate::units::manifest_start_dir(mp, frame)?,
         None => "",
@@ -1223,7 +1233,7 @@ pub(crate) fn discover_lib_targets<'a>(
         units
     };
 
-    let mut out = OwnVec::new_in(alloc);
+    let mut out = with alloc = alloc { Scratch::new() };
     for member in units.members.iter() {
         if !selected_packages.is_empty() && !selected_packages.contains(&member.name.as_str()) {
             continue;
@@ -1239,14 +1249,16 @@ pub(crate) fn discover_lib_targets<'a>(
             edition::Edition::Edition2024 => DoctestEdition::E2024,
         };
         let version = member.version.as_ref().map_or("0.0.0", |v| v.as_str());
-        out.push(LibDoctestTarget {
-            package: OwnString::from_str_in(member.name.as_str(), alloc),
-            version: OwnString::from_str_in(version, alloc),
-            crate_name: OwnString::from_str_in(lib.name.as_str(), alloc),
-            pkg_dir: OwnString::from_str_in(member.dir.as_str(), alloc),
-            lib_root: OwnString::from_str_in(lib.root.as_str(), alloc),
-            edition,
-        });
+        with alloc = alloc {
+            out.push(LibDoctestTarget {
+                package: OwnString::from_str_in(member.name.as_str(), alloc),
+                version: OwnString::from_str_in(version, alloc),
+                crate_name: OwnString::from_str_in(lib.name.as_str(), alloc),
+                pkg_dir: OwnString::from_str_in(member.dir.as_str(), alloc),
+                lib_root: OwnString::from_str_in(lib.root.as_str(), alloc),
+                edition,
+            });
+        }
     }
     out.sort_by(|a, b| a.package.as_str().cmp(b.package.as_str()));
     Ok(out)
@@ -1260,20 +1272,24 @@ pub(crate) fn collect_crate_sources<'a>(
     lib_root: &str,
     frame: &Frame,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, (AString<'a>, AString<'a>)>, CliError> {
-    let mut visited: AVec<'a, AString<'a>> = OwnVec::new_in(alloc);
-    let mut results: AVec<'a, (AString<'a>, AString<'a>)> = OwnVec::new_in(alloc);
-    let mut queue: AVec<'a, (AString<'a>, bool)> = OwnVec::new_in(alloc);
-    queue.push((OwnString::from_str_in(lib_root, alloc), true));
+) -> Result<Scratch<'a, (AString<'a>, AString<'a>)>, CliError> {
+    let mut visited: Scratch<'a, AString<'a>> = with alloc = alloc { Scratch::new() };
+    let mut results = with alloc = alloc { Scratch::new() };
+    let mut queue = with alloc = alloc { Scratch::new() };
+    with alloc = alloc {
+        queue.push((OwnString::from_str_in(lib_root, alloc), true));
+    }
 
     while let Some((file_rel, is_crate_or_mod_root)) = queue.pop() {
         if results.len() >= MAX_CRATE_FILES {
             break;
         }
-        if visited.iter().any(|v| v.as_str() == file_rel.as_str()) {
+        if visited.iter().any(|v| OwnString::as_str(v) == file_rel.as_str()) {
             continue;
         }
-        visited.push(OwnString::from_str_in(file_rel.as_str(), alloc));
+        with alloc = alloc {
+            visited.push(OwnString::from_str_in(file_rel.as_str(), alloc));
+        }
         let Ok(rel_path) = Path::new(file_rel.as_str()) else { continue };
         let mut bytes = bstd::mem::Bytes::new_in(frame, "doctest source file");
         let Ok(_) = root.read_all(cx, &rel_path, &mut bytes) else { continue };
@@ -1300,29 +1316,37 @@ pub(crate) fn collect_crate_sources<'a>(
             s
         };
 
-        let mods = scan_external_mods(source, alloc);
-        for (ident, explicit) in mods.iter() {
+        let mods = with alloc = alloc { scan_external_mods(source) };
+        for &(ident, explicit) in mods.iter() {
             if let Some(rel) = explicit {
-                let joined = join_rel(parent_dir, rel.as_str(), alloc);
+                let joined = join_rel(parent_dir, rel, alloc);
                 let is_mod_rs = joined.as_str().ends_with("/mod.rs") || joined.as_str() == "mod.rs";
-                queue.push((joined, is_mod_rs));
+                with alloc = alloc {
+                    queue.push((joined, is_mod_rs));
+                }
                 continue;
             }
-            let cand_file = join_rel(child_dir.as_str(), &format_ident_rs(ident.as_str(), alloc), alloc);
+            let cand_file = join_rel(child_dir.as_str(), &format_ident_rs(ident, alloc), alloc);
             if let Ok(p) = Path::new(cand_file.as_str())
                 && root.stat(cx, &p).ok().flatten().is_some_and(|m| !m.dir)
             {
-                queue.push((cand_file, false));
+                with alloc = alloc {
+                    queue.push((cand_file, false));
+                }
                 continue;
             }
-            let cand_mod = join_rel(child_dir.as_str(), &format_ident_mod_rs(ident.as_str(), alloc), alloc);
+            let cand_mod = join_rel(child_dir.as_str(), &format_ident_mod_rs(ident, alloc), alloc);
             if let Ok(p) = Path::new(cand_mod.as_str())
                 && root.stat(cx, &p).ok().flatten().is_some_and(|m| !m.dir)
             {
-                queue.push((cand_mod, true));
+                with alloc = alloc {
+                    queue.push((cand_mod, true));
+                }
             }
         }
-        results.push((file_rel, OwnString::from_str_in(source, alloc)));
+        with alloc = alloc {
+            results.push((file_rel, OwnString::from_str_in(source, alloc)));
+        }
     }
     results.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     Ok(results)
@@ -1493,13 +1517,16 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     let root = &located.root;
 
     let libs = discover_lib_targets(cx, root, selected_packages, flags.manifest_path, frame, alloc)?;
-    let mut cases: AVec<'_, (&LibDoctestTarget<'_>, Doctest<'_>)> = OwnVec::new_in(alloc);
+    let mut cases = with alloc = alloc { Scratch::new() };
     for lib in libs.iter() {
         let files = collect_crate_sources(cx, root, lib.lib_root.as_str(), frame, alloc)?;
         for (file_rel, source) in files.iter() {
-            let extracted = extract_file(file_rel.as_str(), source.as_str(), lib.edition, alloc);
-            for dt in extracted {
-                cases.push((lib, dt));
+            let mut extracted = extract_file(file_rel.as_str(), source.as_str(), lib.edition, alloc);
+            extracted.reverse();
+            while let Some(dt) = extracted.pop() {
+                with alloc = alloc {
+                    cases.push((lib, dt));
+                }
             }
         }
     }
@@ -1522,16 +1549,16 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     if test_args.list {
         for (lib, dt) in cases.iter() {
             let name = dt.display_name(lib.package.as_str(), alloc);
-            if !matches_name_filter(name.as_str(), &test_args) {
+            if !matches_name_filter(name.0.as_str(), &test_args) {
                 continue;
             }
             if test_args.ignored == Ignored::Only && !dt.ignore {
                 continue;
             }
             match test_args.format {
-                Format::Text => out.line(cx, format_args!("{}: doctest", name.as_str())).map_err(CliError::Out)?,
+                Format::Text => out.line(cx, format_args!("{}: doctest", name.0.as_str())).map_err(CliError::Out)?,
                 Format::Json => out
-                    .line(cx, format_args!("{{\"event\":\"listed\",\"path\":\"{}\",\"kind\":\"doctest\"}}", name.as_str()))
+                    .line(cx, format_args!("{{\"event\":\"listed\",\"path\":\"{}\",\"kind\":\"doctest\"}}", name.0.as_str()))
                     .map_err(CliError::Out)?,
             }
         }
@@ -1562,7 +1589,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
 
     for (idx, (lib, dt)) in cases.iter().enumerate() {
         let name = dt.display_name(lib.package.as_str(), alloc);
-        if !matches_name_filter(name.as_str(), &test_args) {
+        if !matches_name_filter(name.0.as_str(), &test_args) {
             summary.filtered = summary.filtered.saturating_add(1);
             continue;
         }
@@ -1606,11 +1633,11 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             }
             CaseVerdict::Failed(reason) => {
                 summary.failed = summary.failed.saturating_add(1);
-                report_case_failed(cx, out, test_args.format, name.as_str(), &reason)?;
+                report_case_failed(cx, out, test_args.format, name.0.as_str(), &reason)?;
             }
             CaseVerdict::NotRun(reason) => {
                 summary.not_run = summary.not_run.saturating_add(1);
-                report_case_not_run(cx, out, test_args.format, name.as_str(), &reason)?;
+                report_case_not_run(cx, out, test_args.format, name.0.as_str(), &reason)?;
             }
         }
     }
@@ -1718,10 +1745,10 @@ fn execute_single_doctest(
     let _manifest_guard = crate::units::ActiveManifestGuard::enter(Some(manifest_rel.as_str()), heap.shared());
     let is_check_only = matches!(dt.kind, DoctestKind::CompileFail { .. } | DoctestKind::NoRun);
     if is_check_only {
-        let src = wrap_for_check(dt, alloc);
+        let src = with alloc = alloc { wrap_for_check(dt) };
         let mut main_rel = OwnString::new_in(alloc);
         let _ = write!(main_rel, "{}/src/main.rs", case_rel.as_str());
-        if let Err(why) = publish_file(main_rel.as_str(), src.as_str().as_bytes()) {
+        if let Err(why) = publish_file(main_rel.as_str(), src.0.as_bytes()) {
             return CaseVerdict::NotRun(why);
         }
         let mut argv: std::vec::Vec<std::string::String> = std::vec::Vec::new();
@@ -1776,10 +1803,10 @@ fn execute_single_doctest(
             }
         }
     } else {
-        let src = wrap_for_test(dt, alloc);
+        let src = with alloc = alloc { wrap_for_test(dt) };
         let mut lib_rel = OwnString::new_in(alloc);
         let _ = write!(lib_rel, "{}/src/lib.rs", case_rel.as_str());
-        if let Err(why) = publish_file(lib_rel.as_str(), src.as_str().as_bytes()) {
+        if let Err(why) = publish_file(lib_rel.as_str(), src.0.as_bytes()) {
             return CaseVerdict::NotRun(why);
         }
         let mut argv: std::vec::Vec<std::string::String> = std::vec::Vec::new();
@@ -1989,31 +2016,31 @@ pub const R: &str = r#"/// ```\n/// let inside_raw = 1;\n/// ```"#;
 "##;
 
         let dts = extract_file("src/lib.rs", src, DoctestEdition::E2024, heap());
-        assert_eq!(dts.len(), 5, "expected 5 doctests, got {dts:?}");
+        assert_eq!(dts.len(), 5, "expected 5 doctests");
 
         assert_eq!(dts[0].line, 2);
         assert_eq!(dts[0].kind, DoctestKind::Run);
         assert!(!dts[0].ignore);
         assert_eq!(dts[0].edition, DoctestEdition::E2024);
-        assert_eq!(dts[0].code.as_str(), "let top = 1 + 1;\nassert_eq!(top, 2);");
+        assert_eq!(dts[0].code.0.as_str(), "let top = 1 + 1;\nassert_eq!(top, 2);");
 
         assert_eq!(dts[1].line, 8);
         assert_eq!(dts[1].kind, DoctestKind::CompileFail { expected_code: None });
         assert!(!dts[1].ignore);
-        assert!(dts[1].code.as_str().contains("let x: u32 = 1;"));
+        assert!(dts[1].code.0.as_str().contains("let x: u32 = 1;"));
 
         assert_eq!(dts[2].line, 15);
         assert_eq!(dts[2].kind, DoctestKind::NoRun);
-        assert_eq!(dts[2].code.as_str(), "loop {}");
+        assert_eq!(dts[2].code.0.as_str(), "loop {}");
 
         assert_eq!(dts[3].line, 23);
         assert_eq!(dts[3].kind, DoctestKind::ShouldPanic);
-        assert_eq!(dts[3].code.as_str(), "panic!(\"boom\");");
+        assert_eq!(dts[3].code.0.as_str(), "panic!(\"boom\");");
 
         assert_eq!(dts[4].line, 29);
         assert_eq!(dts[4].kind, DoctestKind::Run);
         assert_eq!(dts[4].edition, DoctestEdition::E2021);
-        assert_eq!(dts[4].code.as_str(), "let a = 1;");
+        assert_eq!(dts[4].code.0.as_str(), "let a = 1;");
     }
 
     #[test]
@@ -2041,7 +2068,7 @@ pub const R: &str = r#"/// ```\n/// let inside_raw = 1;\n/// ```"#;
 pub fn attrs() {}
 "#;
         let dts = extract_file("src/lib.rs", src, DoctestEdition::E2021, heap());
-        assert_eq!(dts.len(), 3, "text and sh blocks must be skipped: {dts:?}");
+        assert_eq!(dts.len(), 3, "text and sh blocks must be skipped");
 
         assert!(dts[0].ignore);
         assert_eq!(dts[0].kind, DoctestKind::Run);
@@ -2088,25 +2115,29 @@ pub fn wrap_cases() {}
 
         // Case 1: hidden `# ` unhidden, bare `#` becomes blank, `##` unescaped to `#`, `#![...]` hoisted, wrapped in `fn main()`.
         assert!(!dts[0].has_main);
-        assert!(dts[0].code.as_str().contains("use core::fmt::Debug;"));
-        assert!(dts[0].code.as_str().contains("#[allow(unused_variables)]"));
-        let wrapped_check = wrap_for_check(&dts[0], alloc);
-        assert!(wrapped_check.as_str().starts_with("#![allow(dead_code)]\n"), "{wrapped_check}");
-        assert!(wrapped_check.as_str().contains("fn main() {"), "{wrapped_check}");
-        assert!(wrapped_check.as_str().contains("use core::fmt::Debug;"), "{wrapped_check}");
+        assert!(dts[0].code.0.as_str().contains("use core::fmt::Debug;"));
+        assert!(dts[0].code.0.as_str().contains("#[allow(unused_variables)]"));
+        let wrapped_check = with alloc = alloc { wrap_for_check(&dts[0]) };
+        let wrapped_check = wrapped_check.0.as_str();
+        assert!(wrapped_check.starts_with("#![allow(dead_code)]\n"), "{wrapped_check}");
+        assert!(wrapped_check.contains("fn main() {"), "{wrapped_check}");
+        assert!(wrapped_check.contains("use core::fmt::Debug;"), "{wrapped_check}");
 
         // Case 2: explicit `fn main()` is NOT double-wrapped.
         assert!(dts[1].has_main);
-        let wrapped_main = wrap_for_check(&dts[1], alloc);
-        assert_eq!(wrapped_main.as_str().matches("fn main(").count(), 1, "{wrapped_main}");
-        let wrapped_main_test = wrap_for_test(&dts[1], alloc);
-        assert!(wrapped_main_test.as_str().contains("#[test]"), "{wrapped_main_test}");
-        assert!(wrapped_main_test.as_str().contains("__BlazeTerm::__check(main())"), "{wrapped_main_test}");
+        let wrapped_main = with alloc = alloc { wrap_for_check(&dts[1]) };
+        let wrapped_main = wrapped_main.0.as_str();
+        assert_eq!(wrapped_main.matches("fn main(").count(), 1, "{wrapped_main}");
+        let wrapped_main_test = with alloc = alloc { wrap_for_test(&dts[1]) };
+        let wrapped_main_test = wrapped_main_test.0.as_str();
+        assert!(wrapped_main_test.contains("#[test]"), "{wrapped_main_test}");
+        assert!(wrapped_main_test.contains("__BlazeTerm::__check(main())"), "{wrapped_main_test}");
 
         // Case 3: snippet ending with `Ok(())` gets Result-returning wrapper for `?`.
         assert!(!dts[2].has_main);
-        let wrapped_res = wrap_for_check(&dts[2], alloc);
-        assert!(wrapped_res.as_str().contains("fn main() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>>"), "{wrapped_res}");
+        let wrapped_res = with alloc = alloc { wrap_for_check(&dts[2]) };
+        let wrapped_res = wrapped_res.0.as_str();
+        assert!(wrapped_res.contains("fn main() -> ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error>>"), "{wrapped_res}");
     }
 
     #[test]
@@ -2122,6 +2153,12 @@ pub fn wrap_cases() {}
 
     #[test]
     fn scans_external_mod_declarations_and_skips_cfg_test_mods() {
+        with alloc = heap() {
+            assert_external_mod_scan();
+        }
+    }
+
+    fn assert_external_mod_scan() using alloc: Alloc<'_> {
         let src = r#"
 pub mod alpha;
 #[path = "custom/beta_impl.rs"]
@@ -2132,7 +2169,7 @@ pub(crate) mod gamma {
 #[cfg(test)]
 mod unit_tests;
 "#;
-        let mods = scan_external_mods(src, heap());
+        let mods = scan_external_mods(src);
         assert_eq!(mods.len(), 2, "expected alpha and beta only: {mods:?}");
         assert_eq!(mods[0].0.as_str(), "alpha");
         assert!(mods[0].1.is_none());

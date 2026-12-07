@@ -16,9 +16,11 @@
 use core::alloc::Allocator;
 
 use blaze_own::{
-    BrandedAlloc, DropWith, LinearGuard, UnmanagedSoa, UnmanagedVec, Vec, replace_linear, soa,
+    BrandedAlloc, DropWith, Erased, LinearGuard, replace_linear, soa,
     swap_linear,
 };
+
+use blaze_own::cap::{Soa, Vec};
 
 use super::dce::{Edge, Item, NONE, each};
 use crate::{
@@ -1452,14 +1454,15 @@ struct InEdge {
 /// Compact reachable CFG, dominators with O(1) Euler-tour timestamps, and incoming plain edges.
 #[blaze::linear]
 struct CompactCfg<'c, 'id> {
+    brand: core::marker::PhantomData<&'id mut &'id ()>,
     rpo: &'c [u32],
     idom: &'c [u32],
     dom_tins: &'c [u32],
     dom_touts: &'c [u32],
-    dom_preorder: UnmanagedVec<'id, u32>,
-    in_start: UnmanagedVec<'id, u32>,
-    in_edges: UnmanagedVec<'id, InEdge>,
-    targets_only: UnmanagedVec<'id, bool>,
+    dom_preorder: Vec<u32>,
+    in_start: Vec<u32>,
+    in_edges: Vec<InEdge>,
+    targets_only: Vec<bool>,
 }
 
 impl<'c, 'id> CompactCfg<'c, 'id> {
@@ -1468,15 +1471,17 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
         inner: &'c CfgAnalysis<A>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Self {
+        let scratch_allocator = Erased::new(alloc.alloc());
+        let scratch_alloc = scratch_allocator.handle();
         let blocks = view.blocks();
 
         let mut in_counts = LinearGuard::new(
-            UnmanagedVec::from_elem_in(alloc, 0u32, blocks + 1),
-            move |v| v.free(alloc),
+            with alloc = scratch_alloc { Vec::from_elem(0u32, blocks + 1) },
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
         let mut targets_only = LinearGuard::new(
-            UnmanagedVec::from_elem_in(alloc, true, blocks),
-            move |v| v.free(alloc),
+            with alloc = scratch_alloc { Vec::from_elem(true, blocks) },
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
         set_at(targets_only.as_mut_slice(), 0, false);
         for b in 0..blocks {
@@ -1522,13 +1527,13 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
         let in_start = in_counts;
         let total_in = to_idx(at(in_start.as_slice(), blocks, 0));
         let mut in_fill = LinearGuard::new(
-            UnmanagedVec::from_elem_in(alloc, 0u32, blocks),
-            move |v| v.free(alloc),
+            with alloc = scratch_alloc { Vec::from_elem(0u32, blocks) },
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
         let dummy = InEdge { pred: 0, ordinal: NONE, args_start: 0 };
         let mut in_edges = LinearGuard::new(
-            UnmanagedVec::from_elem_in(alloc, dummy, total_in),
-            move |v| v.free(alloc),
+            with alloc = scratch_alloc { Vec::from_elem(dummy, total_in) },
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
         for &b in inner.rpo.iter() {
             each(view, view.terminator(Block(b)), |item| {
@@ -1552,11 +1557,11 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
 
         let mut dom_preorder = LinearGuard::new(
             if inner.dom_settled && blocks > 0 {
-                UnmanagedVec::from_elem_in(alloc, NONE, inner.rpo.len())
+                with alloc = scratch_alloc { Vec::from_elem(NONE, inner.rpo.len()) }
             } else {
-                UnmanagedVec::new()
+                Vec::new()
             },
-            move |v| v.free(alloc),
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
         if inner.dom_settled && blocks > 0 {
             for &b in inner.rpo.iter() {
@@ -1568,6 +1573,7 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
         }
 
         Self {
+            brand: core::marker::PhantomData,
             rpo: inner.rpo.as_slice(),
             idom: inner.idom.as_slice(),
             dom_tins: inner.dom_tins(),
@@ -1581,11 +1587,13 @@ impl<'c, 'id> CompactCfg<'c, 'id> {
 
     #[blaze::consumes]
     fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let scratch_allocator = Erased::new(alloc.alloc());
+        let scratch_alloc = scratch_allocator.handle();
         let Self { dom_preorder, in_start, in_edges, targets_only, .. } = self;
-        let _targets = LinearGuard::new(targets_only, move |v| v.free(alloc));
-        let _edges = LinearGuard::new(in_edges, move |v| v.free(alloc));
-        let _start = LinearGuard::new(in_start, move |v| v.free(alloc));
-        dom_preorder.free(alloc);
+        let _targets = LinearGuard::new(targets_only, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        let _edges = LinearGuard::new(in_edges, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        let _start = LinearGuard::new(in_start, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        with alloc = scratch_alloc { dom_preorder.free(); }
     }
 
     #[inline]
@@ -1821,7 +1829,6 @@ soa! {
 /// Stores zero allocator (`#[blaze::linear]`): tear down with [`ValueInfo::free`] or
 /// [`DropWith::drop_with`] using the matching `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
-#[derive(Debug)]
 pub struct ValueInfo<'id> {
     inst_count: usize,
     block_count: usize,
@@ -1830,14 +1837,30 @@ pub struct ValueInfo<'id> {
     /// Per-block dominator Euler-tour timestamps and nearest-refinement dominator (empty if skipped).
     block_dom: BlockDomSoa<'id>,
     /// Bitset over instructions: bit `v` is set iff `v` has at least one refinement.
-    has_ref: UnmanagedVec<'id, u64>,
+    has_ref: Vec<u64>,
     /// Inverted CSR offsets keyed by instruction id (`inst_count + 1`, or empty if no refs).
-    val_ref_off: UnmanagedVec<'id, u32>,
+    val_ref_off: Vec<u32>,
     /// Inverted refinement entries grouped by `val`, sorted by ascending `tin`.
-    val_ref_entries: UnmanagedVec<'id, ValRefEntry>,
+    val_ref_entries: Vec<ValRefEntry>,
     /// Deterministic analysis work counter for complexity regression tests.
     #[cfg(test)]
     analyze_work: u64,
+}
+
+impl core::fmt::Debug for ValueInfo<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut d = f.debug_struct("ValueInfo");
+        d.field("inst_count", &self.inst_count)
+            .field("block_count", &self.block_count)
+            .field("insts", &self.insts)
+            .field("block_dom", &self.block_dom)
+            .field("has_ref", &self.has_ref.as_slice())
+            .field("val_ref_off", &self.val_ref_off.as_slice())
+            .field("val_ref_entries", &self.val_ref_entries.as_slice());
+        #[cfg(test)]
+        d.field("analyze_work", &self.analyze_work);
+        d.finish()
+    }
 }
 
 /// Fixed 16-slot stack-allocated DAG memoization table for [`eval_expr_at`] (zero heap alloc).
@@ -2209,8 +2232,8 @@ struct Analyzer<'v, 'a, 'c, 'id> {
     insts: InstExprSoa<'id>,
     inst_state: AnalyzeInstSoa<'id>,
     block_state: AnalyzeBlockSoa<'id>,
-    cur_entries: UnmanagedVec<'id, RefEntry>,
-    next_entries: UnmanagedVec<'id, RefEntry>,
+    cur_entries: Vec<RefEntry>,
+    next_entries: Vec<RefEntry>,
     /// Current monotonic round id (incremented at the start of every `run_round`).
     cur_round_id: u32,
     /// Minimum stamp that may still exist in `cur_entries` or `next_entries`.
@@ -2222,9 +2245,11 @@ struct Analyzer<'v, 'a, 'c, 'id> {
 impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
     #[blaze::consumes]
     fn into_insts<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) -> InstExprSoa<'id> {
+        let scratch_allocator = Erased::new(alloc.alloc());
+        let scratch_alloc = scratch_allocator.handle();
         let Self { insts, inst_state, block_state, cur_entries, next_entries, .. } = self;
-        let _next = LinearGuard::new(next_entries, move |v| v.free(alloc));
-        let _cur = LinearGuard::new(cur_entries, move |v| v.free(alloc));
+        let _next = LinearGuard::new(next_entries, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        let _cur = LinearGuard::new(cur_entries, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
         let _block = LinearGuard::new(block_state, move |v| v.free(alloc));
         inst_state.free(alloc);
         insts
@@ -3058,6 +3083,8 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
         widen_changed_params: bool,
         alloc: &BrandedAlloc<'id, A>,
     ) -> bool {
+        let scratch_allocator = Erased::new(alloc.alloc());
+        let scratch_alloc = scratch_allocator.handle();
         let mut changed = false;
         let mut work: u64 = 0;
         self.cur_round_id = self.cur_round_id.saturating_add(1);
@@ -3077,10 +3104,15 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
             blk_flags.fill(0);
         }
 
-        let raw_alloc = *alloc.alloc();
-        let mut param_acc: Vec<(ValFact, bool), A> = Vec::new_in(raw_alloc);
+        let mut param_acc = LinearGuard::new(
+            Vec::new(),
+            move |v: Vec<(ValFact, bool)>| with alloc = scratch_alloc { v.free() },
+        );
         // Reusable per-block buffer holding edge refinements computed ONCE per incoming edge.
-        let mut edge_refs_buf: Vec<EdgeRefinements, A> = Vec::new_in(raw_alloc);
+        let mut edge_refs_buf = LinearGuard::new(
+            Vec::new(),
+            move |v: Vec<EdgeRefinements>| with alloc = scratch_alloc { v.free() },
+        );
 
         for &b in self.cfg.rpo.iter() {
             work += 1;
@@ -3102,7 +3134,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     } else {
                         self.derive_edge_refinements(edge, &mut work)
                     };
-                    edge_refs_buf.push(er);
+                    with alloc = scratch_alloc { edge_refs_buf.push(er); }
                 }
             }
 
@@ -3212,7 +3244,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     set_at(ref_stamps, to_idx(entry.val), self.cur_round_id);
                 }
             }
-            self.next_entries.extend_from_slice(alloc, refs.entries());
+            with alloc = scratch_alloc { self.next_entries.extend_from_slice(refs.entries()); }
             let rlen = to_u32(refs.entries().len());
             let nrd = if rlen > 0 {
                 b
@@ -3249,7 +3281,7 @@ impl<'v, 'a, 'c, 'id> Analyzer<'v, 'a, 'c, 'id> {
                     let n_params = params.end - params.start;
                     param_acc.clear();
                     for _ in 0..n_params {
-                        param_acc.push((ValFact::UNKNOWN_ANY, false));
+                        with alloc = scratch_alloc { param_acc.push((ValFact::UNKNOWN_ANY, false)); }
                     }
                     for (ei, edge) in edges.iter().enumerate() {
                         let er_opt = edge_refs_buf.get(ei).filter(|er| !er.is_empty());
@@ -3363,6 +3395,8 @@ impl<'a, 'v, 'b, 'c, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>>
 impl<'id> ValueInfo<'id> {
     /// Runs unified abstract interpretation over `view` in branded allocator `alloc`.
     pub fn analyze<A: Allocator + Copy>(view: View<'_>, alloc: &BrandedAlloc<'id, A>) -> ValueInfo<'id> {
+        let scratch_allocator = Erased::new(alloc.alloc());
+        let scratch_alloc = scratch_allocator.handle();
         let len = view.len();
         let blocks = view.blocks();
 
@@ -3420,9 +3454,9 @@ impl<'id> ValueInfo<'id> {
                 block_count: blocks,
                 insts: LinearGuard::dismiss(insts),
                 block_dom: BlockDomSoa::new(),
-                has_ref: UnmanagedVec::new(),
-                val_ref_off: UnmanagedVec::new(),
-                val_ref_entries: UnmanagedVec::new(),
+                has_ref: Vec::new(),
+                val_ref_off: Vec::new(),
+                val_ref_entries: Vec::new(),
                 #[cfg(test)]
                 analyze_work: 0,
             };
@@ -3435,9 +3469,9 @@ impl<'id> ValueInfo<'id> {
                 block_count: blocks,
                 insts: LinearGuard::dismiss(insts),
                 block_dom: BlockDomSoa::new(),
-                has_ref: UnmanagedVec::new(),
-                val_ref_off: UnmanagedVec::new(),
-                val_ref_entries: UnmanagedVec::new(),
+                has_ref: Vec::new(),
+                val_ref_off: Vec::new(),
+                val_ref_entries: Vec::new(),
                 #[cfg(test)]
                 analyze_work: 0,
             };
@@ -3517,8 +3551,8 @@ impl<'id> ValueInfo<'id> {
                 insts: LinearGuard::dismiss(insts),
                 inst_state: LinearGuard::dismiss(inst_state),
                 block_state: LinearGuard::dismiss(block_state),
-                cur_entries: UnmanagedVec::new(),
-                next_entries: UnmanagedVec::new(),
+                cur_entries: Vec::new(),
+                next_entries: Vec::new(),
                 cur_round_id: 0,
                 min_active_round: 1,
                 work: 0,
@@ -3626,21 +3660,21 @@ impl<'id> ValueInfo<'id> {
         // pre-accumulated virtual dom-tree ancestor links (`parent_rel`).
         let mut has_ref = LinearGuard::new(
             if analyzer.cur_entries.is_empty() {
-                UnmanagedVec::new()
+                Vec::new()
             } else {
-                UnmanagedVec::from_elem_in(alloc, 0u64, len.div_ceil(64))
+                with alloc = scratch_alloc { Vec::from_elem(0u64, len.div_ceil(64)) }
             },
-            move |v| v.free(alloc),
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
         let mut val_ref_off = LinearGuard::new(
             if analyzer.cur_entries.is_empty() {
-                UnmanagedVec::new()
+                Vec::new()
             } else {
-                UnmanagedVec::from_elem_in(alloc, 0u32, len + 1)
+                with alloc = scratch_alloc { Vec::from_elem(0u32, len + 1) }
             },
-            move |v| v.free(alloc),
+            move |v: Vec<_>| with alloc = scratch_alloc { v.free() },
         );
-        let mut val_ref_entries = LinearGuard::new(UnmanagedVec::new(), move |v| v.free(alloc));
+        let mut val_ref_entries = LinearGuard::new(Vec::new(), move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
         if !analyzer.cur_entries.is_empty() {
             let cur_spans = analyzer.block_state.cur_spans();
             for &b in cfg.dom_preorder.iter() {
@@ -3668,10 +3702,10 @@ impl<'id> ValueInfo<'id> {
                 }
             }
             let total_refs = to_idx(at(val_ref_off.as_slice(), len, 0));
-            val_ref_entries.resize(alloc, total_refs, ValRefEntry::EMPTY);
+            with alloc = scratch_alloc { val_ref_entries.resize(total_refs, ValRefEntry::EMPTY); }
             let mut val_csr = LinearGuard::new(
-                UnmanagedSoa::<(u32, u32)>::from_elem_in(alloc, (0u32, NONE), len),
-                move |s| s.free(alloc),
+                with alloc = scratch_alloc { Soa::<(u32, u32)>::from_elem((0u32, NONE), len) },
+                move |s: Soa<(u32, u32)>| with alloc = scratch_alloc { s.free() },
             );
             let (val_fill, val_top) = val_csr.columns_mut();
             let widths = analyzer.insts.widths();
@@ -3765,10 +3799,12 @@ impl<'id> ValueInfo<'id> {
     /// Consumes `self`, freeing all owned SoA and CSR buffers in `alloc` (panic-safe).
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let scratch_allocator = Erased::new(alloc.alloc());
+        let scratch_alloc = scratch_allocator.handle();
         let Self { insts, block_dom, has_ref, val_ref_off, val_ref_entries, .. } = self;
-        let _entries = LinearGuard::new(val_ref_entries, move |v| v.free(alloc));
-        let _off = LinearGuard::new(val_ref_off, move |v| v.free(alloc));
-        let _has_ref = LinearGuard::new(has_ref, move |v| v.free(alloc));
+        let _entries = LinearGuard::new(val_ref_entries, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        let _off = LinearGuard::new(val_ref_off, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
+        let _has_ref = LinearGuard::new(has_ref, move |v: Vec<_>| with alloc = scratch_alloc { v.free() });
         let _block_dom = LinearGuard::new(block_dom, move |v| v.free(alloc));
         insts.free(alloc);
     }

@@ -1399,10 +1399,10 @@ mod tests {
     use crate::ids::{Ty, UintTy};
     use crate::print::{DefaultNames, Out, print};
 
-    struct StrOut<'a>(blaze_own::String<blaze_own::Alloc<'a>>);
-    impl Out for StrOut<'_> {
+    struct StrOut(blaze_own::FixedString<128>);
+    impl Out for StrOut {
         fn str(&mut self, s: &str) {
-            self.0.push_str(s);
+            assert!(self.0.try_push_str(s).is_ok(), "printed function exceeds buffer");
         }
     }
 
@@ -1613,7 +1613,7 @@ mod tests {
         let pure_fn = cx.tys.fn_ptr(sig, FnHeader::RUST.with_effects(EffectSet::PURE));
         let alloc_fn = cx.tys.fn_ptr(sig, FnHeader::RUST.with_effects(EffectSet::ALLOC));
 
-        let mut out = StrOut(blaze_own::String::new_in(a));
+        let mut out = StrOut(blaze_own::FixedString::new());
         print(&cx.tys, rust_fn.node(), &mut DefaultNames, &mut out);
         assert_eq!(out.0.as_str(), "fn(u32) -> u32");
 

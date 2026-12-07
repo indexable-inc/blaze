@@ -32,7 +32,9 @@ use blaze_expand::atoms::{ATOM, Atoms, AtomsBuilder, AtomsError, Checked};
 use blaze_expand::{Ctx, Edition, Produced, ReadAnswer, ReadKind, Reads, TokenOrigin, TokenStream};
 use blaze_ids::ContentId;
 use blaze_own::{AVec, Alloc, SharedAlloc};
+use blaze_own::cap::Vec as CapVec;
 use bstd::sync::Lock;
+use crate::guarded::{SharedGuarded, shared_guard};
 
 use super::{
     Corrupt, Cursor, DirStore, FilesError, Held, RecordError, RecordName, RecordPlant, SEAL_LEN, answer_into, answer_len, answer_of, answer_pieces,
@@ -41,7 +43,7 @@ use super::{
 
 /// A pending row's canonical bytes: one block of exactly their length in the allocator the
 /// command handed the results ([`open`]).
-type Bytes = blaze_own::Vec<u8, SharedAlloc<'static>>;
+type Bytes = SharedGuarded<'static, CapVec<u8>>;
 use crate::sandbox::{CALL_FILE, Package, answer_now, call_file_digest};
 
 /// The layout word a body starts with. 03: a kept answer's tokens are rows over the table's
@@ -841,8 +843,8 @@ impl CrateResults {
         // Another package of this name may have run the row: its reads are valued here, as a
         // table row's are (a call's own package's hold; a repeat inside one command is rare).
         for row in pending.rows[first..].iter().take_while(|row| row.key == *base) {
-            if list_holds(row.list.as_slice(), package, file, &self.valued).map_err(corrupt)?.holds {
-                return produced_of(row.list.as_slice(), row.answer.as_slice(), edition, alloc).map(Some).map_err(corrupt);
+            if list_holds(row.list.0.as_slice(), package, file, &self.valued).map_err(corrupt)?.holds {
+                return produced_of(row.list.0.as_slice(), row.answer.0.as_slice(), edition, alloc).map(Some).map_err(corrupt);
             }
         }
         Ok(None)
@@ -857,35 +859,43 @@ impl CrateResults {
         let mut list_len = 0usize;
         list_pieces(&produced.reads, |piece| list_len += piece.len()).map_err(|read| RecordError::Unkeepable { base, read })?;
         let mut list = self.sized(base, list_len)?;
-        list_pieces(&produced.reads, |piece| list.extend_from_slice(piece)).map_err(|read| RecordError::Unkeepable { base, read })?;
+        let alloc = self.alloc.local();
+        list_pieces(&produced.reads, |piece| {
+            with alloc = alloc { list.0.extend_from_slice(piece) }
+        }).map_err(|read| RecordError::Unkeepable { base, read })?;
         let mut answer = self.sized(base, answer_len(produced))?;
-        answer_pieces(produced, |piece| answer.extend_from_slice(piece));
+        answer_pieces(produced, |piece| {
+            with alloc = alloc { answer.0.extend_from_slice(piece) }
+        });
         self.insert_bytes(store, base, list, answer)
     }
 
     /// An empty buffer with room for exactly `len` bytes of `base`'s row, in the results'
     /// allocator; refused by name when it refuses.
     fn sized(&self, base: ContentId, len: usize) -> Result<Bytes, RecordError> {
-        Bytes::try_with_capacity_in(len, self.alloc).map_err(|_| RecordError::NoRoom { base, bytes: len })
+        let bytes = with alloc = self.alloc.local() {
+            CapVec::try_with_capacity(len).map_err(|_| RecordError::NoRoom { base, bytes: len })?
+        };
+        Ok(shared_guard(bytes, self.alloc))
     }
 
     /// [`CrateResults::insert`] of a read list and an answer already in canonical bytes.
     fn insert_bytes(&self, store: &DirStore, base: ContentId, list: Bytes, answer: Bytes) -> Result<(), RecordError> {
         for at in self.table.rows_of(&base) {
             let row = self.table.row(at);
-            if self.table.list(row.list) == list.as_slice() {
+            if self.table.list(row.list) == list.0.as_slice() {
                 // The found row is dense: compared in the loose form the run's answer is in.
                 let held = self.table.loose_answer(at).map_err(|Corrupt(what)| RecordError::Corrupt { base, what })?;
-                return if held.as_slice() == answer.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
+                return if held.as_slice() == answer.0.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
             }
         }
         let mut pending = self.pending(store)?;
-        let at = pending.rows.partition_point(|row| (row.key.0, row.list.as_slice()) < (base.0, list.as_slice()));
+        let at = pending.rows.partition_point(|row| (row.key.0, row.list.0.as_slice()) < (base.0, list.0.as_slice()));
         if let Some(row) = pending.rows.get(at)
             && row.key == base
-            && row.list.as_slice() == list.as_slice()
+            && row.list.0.as_slice() == list.0.as_slice()
         {
-            return if row.answer.as_slice() == answer.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
+            return if row.answer.0.as_slice() == answer.0.as_slice() { Ok(()) } else { Err(RecordError::TwoAnswers { base }) };
         }
         pending.rows.insert(at, New { key: base, list, answer });
         self.pending_rows.store(pending.rows.len() as u64, Ordering::Release);
@@ -908,7 +918,7 @@ impl CrateResults {
             }
         }
         for row in &pending.rows {
-            rows.push((&row.key.0, row.list.as_slice(), Answer::Loose(row.answer.as_slice())));
+            rows.push((&row.key.0, row.list.0.as_slice(), Answer::Loose(row.answer.0.as_slice())));
         }
         file_of(&self.krate, Some(&self.table.atoms()), &mut rows, self.alloc.local()).map(Some)
     }

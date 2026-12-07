@@ -10,7 +10,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use blaze_code::record::{Subject, Symbol as CodeSymbol, TrapKind, TrapSource};
 use blaze_core::{SharedMap, SharedSet};
 use blaze_tier::record::read as read_record;
-use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
+use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::cap::{Map as CapMap, Set as CapSet};
+use crate::guarded::{Guarded, Scratch, dedup_sorted, guard};
 use blaze_ladder::body_ids::{DeclaredList, Grant, make_lir_stub_entry};
 use blaze_ladder::code_records::{
     Builder, Callee, CodeClass, ForeignStatic, InstanceNames, emit_code_record_for_machine,
@@ -323,7 +325,7 @@ pub(crate) fn try_make_unified_with_cas<'m, 'n>(
     let mut head_keys: AVec<'_, ItemKey> = Vec::new_in(cat_alloc);
     collect_unified_head_keys(ir, &mut head_keys);
 
-    let mut owned_heads: AVec<'_, (ItemKey, SharedBytes)> = Vec::new_in(cat_alloc);
+    let mut owned_heads = with alloc = cat_alloc { Scratch::new() };
     let mut cat_builder = blaze_ladder::unified::UnifiedCatalogBuilder::new_in(cat_alloc);
     cat_builder.add_verified_body(ir);
     for &hk in head_keys.iter() {
@@ -332,7 +334,7 @@ pub(crate) fn try_make_unified_with_cas<'m, 'n>(
         } else if let Some((sf, recs)) = shared_heads
             && let Some(shared_bytes) = probe_shared_extended_head(sf, recs, hk)
         {
-            owned_heads.push((hk, shared_bytes));
+            with alloc = cat_alloc { owned_heads.push((hk, shared_bytes)); }
         }
     }
     for (hk, bytes) in owned_heads.iter() {
@@ -1132,8 +1134,8 @@ struct DecodedBlzlirCallee<'a> {
 struct BlzlirBodies<'r, 'a> {
     root_id: BodyId,
     root: &'r BuiltLir<Alloc<'a>>,
-    callees: AVec<'a, DecodedBlzlirCallee<'a>>,
-    by_id: Map<BodyId, usize, FixedState, Alloc<'a>>,
+    callees: Scratch<'a, DecodedBlzlirCallee<'a>>,
+    by_id: Guarded<'a, CapMap<BodyId, usize>>,
 }
 
 impl<'r, 'a> BlzlirBodies<'r, 'a> {
@@ -1144,62 +1146,56 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
         machine: ExportLtoMachine,
         scratch: Alloc<'a>,
     ) -> Self {
-        let root_id = BodyId(root_sym.0);
-        let mut callees: AVec<'a, DecodedBlzlirCallee<'a>> = Vec::new_in(scratch);
-        let mut by_id: Map<BodyId, usize, FixedState, Alloc<'a>> = Map::new(MapOpts {
-            hasher: FixedState,
-            alloc: scratch,
-            capacity: Some(16),
-        });
-        let mut visited: Set<[u8; 32], FixedState, Alloc<'a>> = Set::new(SetOpts {
-            hasher: FixedState,
-            alloc: scratch,
-            capacity: Some(32),
-        });
-        visited.insert(root_sym.0);
+        with alloc = scratch {
+            let root_id = BodyId(root_sym.0);
+            let mut callees = Scratch::new();
+            let mut by_id = guard(CapMap::with_capacity(16), alloc);
+            let mut visited = guard(CapSet::with_capacity(32), alloc);
+            visited.0.insert(root_sym.0);
 
-        // Bounded BFS over direct `BuiltCallee::Symbol` edges up to `TIER1_INLINE_POLICY.max_depth`.
-        let mut frontier: AVec<'a, (CodeSymbol, u8)> = Vec::new_in(scratch);
-        for callee in root.funcs.iter() {
-            if let BuiltCallee::Symbol(sym) = *callee
-                && visited.insert(sym.0)
-            {
-                frontier.push((sym, 1));
-            }
-        }
-        let mut head = 0usize;
-        while head < frontier.len() && callees.len() < MAX_TIER1_CALLEES_PER_FN {
-            let (sym, depth) = frontier[head];
-            head += 1;
-            let Some(entry) = cache.get(sym) else {
-                continue;
-            };
-            let Some(mut decoded) = decode_built_lir_in(entry.bytes.as_slice(), scratch) else {
-                continue;
-            };
-            if !decoded.func.view().data_positions.is_empty() {
-                continue;
-            }
-            if prepare_built_lir_in_place(&mut decoded, machine, scratch).is_err()
-                || blaze_lir::verify::verify_in(decoded.func.view(), scratch).is_err()
-            {
-                continue;
-            }
-            if depth < TIER1_INLINE_POLICY.max_depth {
-                for next in decoded.funcs.iter() {
-                    if let BuiltCallee::Symbol(next_sym) = *next
-                        && visited.insert(next_sym.0)
-                    {
-                        frontier.push((next_sym, depth.saturating_add(1)));
-                    }
+            // Bounded BFS over direct `BuiltCallee::Symbol` edges up to `TIER1_INLINE_POLICY.max_depth`.
+            let mut frontier = Scratch::new();
+            for callee in root.funcs.iter() {
+                if let BuiltCallee::Symbol(sym) = *callee
+                    && visited.0.insert(sym.0)
+                {
+                    frontier.push((sym, 1));
                 }
             }
-            let idx = callees.len();
-            callees.push(DecodedBlzlirCallee { sym, digest: entry.digest, built: decoded });
-            by_id.insert(BodyId(sym.0), idx);
-        }
+            let mut head = 0usize;
+            while head < frontier.len() && callees.len() < MAX_TIER1_CALLEES_PER_FN {
+                let (sym, depth) = frontier[head];
+                head += 1;
+                let Some(entry) = cache.get(sym) else {
+                    continue;
+                };
+                let Some(mut decoded) = decode_built_lir_in(entry.bytes.as_slice(), scratch) else {
+                    continue;
+                };
+                if !decoded.func.view().data_positions.is_empty() {
+                    continue;
+                }
+                if prepare_built_lir_in_place(&mut decoded, machine, scratch).is_err()
+                    || blaze_lir::verify::verify_in(decoded.func.view(), scratch).is_err()
+                {
+                    continue;
+                }
+                if depth < TIER1_INLINE_POLICY.max_depth {
+                    for next in decoded.funcs.iter() {
+                        if let BuiltCallee::Symbol(next_sym) = *next
+                            && visited.0.insert(next_sym.0)
+                        {
+                            frontier.push((next_sym, depth.saturating_add(1)));
+                        }
+                    }
+                }
+                let idx = callees.len();
+                callees.push(DecodedBlzlirCallee { sym, digest: entry.digest, built: decoded });
+                by_id.0.insert(BodyId(sym.0), idx);
+            }
 
-        Self { root_id, root, callees, by_id }
+            Self { root_id, root, callees, by_id }
+        }
     }
 
     #[inline]
@@ -1207,7 +1203,7 @@ impl<'r, 'a> BlzlirBodies<'r, 'a> {
         if id == self.root_id {
             return Some(self.root);
         }
-        let &idx = self.by_id.get(&id)?;
+        let &idx = self.by_id.0.get(&id)?;
         self.callees.get(idx).map(|c| &c.built)
     }
 }
@@ -1236,7 +1232,7 @@ impl Bodies for BlzlirBodies<'_, '_> {
             return None;
         };
         let cid = BodyId(sym.0);
-        let &cidx = self.by_id.get(&cid)?;
+        let &cidx = self.by_id.0.get(&cid)?;
         self.callees.get(cidx).map(|c| (cid, c.built.func.view()))
     }
 
@@ -1276,7 +1272,7 @@ impl Bodies for BlzlirBodies<'_, '_> {
     }
 }
 
-fn put_at_place<T: Copy>(vec: &mut AVec<'_, T>, place: usize, val: T, fill: T) {
+fn put_at_place<T: Copy>(vec: &mut blaze_own::cap::Vec<T>, place: usize, val: T, fill: T) using alloc: Alloc<'_> {
     if place >= vec.len() {
         vec.resize(place + 1, fill);
     }
@@ -1304,7 +1300,7 @@ fn emit_opt_code_record_with_cache_in<'a>(
     body_cache: Option<&BlzlirBodyCache>,
     machine: ExportLtoMachine,
     scratch: Alloc<'a>,
-) -> Option<([u8; 32], AVec<'a, u8>, AVec<'a, ([u8; 32], [u8; 32])>)> {
+) -> Option<([u8; 32], AVec<'a, u8>, Scratch<'a, ([u8; 32], [u8; 32])>)> {
     let mut built = decode_built_lir_in(blzlir_bytes, scratch)?;
     prepare_built_lir_in_place(&mut built, machine, scratch).ok()?;
     let verified_pre = blaze_lir::verify::verify_in(built.func.view(), scratch).ok()?;
@@ -1323,186 +1319,187 @@ fn emit_opt_code_record_with_cache_in<'a>(
         .map(|cache| BlzlirBodies::build(root_symbol, &built, cache, machine, scratch))
         .filter(|b| !b.callees.is_empty());
 
-    let mut funcs: AVec<'a, Callee<'_>> = Vec::with_capacity_in(built.funcs.len(), scratch);
-    for place in 0..built.funcs.len() {
-        funcs.push(resolve_built_callee(&built, place)?);
-    }
-    let mut statics: AVec<'a, ItemKey> = Vec::with_capacity_in(built.statics.len(), scratch);
-    statics.extend_from_slice(built.statics.as_slice());
-    let mut c_statics: AVec<'a, ForeignStatic<'_>> =
-        Vec::with_capacity_in(built.c_statics.len(), scratch);
-    for cs in built.c_statics.iter() {
-        let st = usize::try_from(cs.start).ok()?;
-        let end = st.checked_add(usize::try_from(cs.len).ok()?)?;
-        let cname = core::str::from_utf8(built.c_text.get(st..end)?).ok()?;
-        c_statics.push(ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
-    }
-    let mut vtables: AVec<'a, CodeSymbol> = Vec::with_capacity_in(built.vtables.len(), scratch);
-    vtables.extend_from_slice(built.vtables.as_slice());
-    let mut tls: AVec<'a, ItemKey> = Vec::with_capacity_in(built.tls.len(), scratch);
-    tls.extend_from_slice(built.tls.as_slice());
+    with alloc = scratch {
+        let mut funcs = Scratch::with_capacity(built.funcs.len());
+        for place in 0..built.funcs.len() {
+            funcs.push(resolve_built_callee(&built, place)?);
+        }
+        let mut statics = Scratch::with_capacity(built.statics.len());
+        statics.extend_from_slice(built.statics.as_slice());
+        let mut c_statics = Scratch::with_capacity(built.c_statics.len());
+        for cs in built.c_statics.iter() {
+            let st = usize::try_from(cs.start).ok()?;
+            let end = st.checked_add(usize::try_from(cs.len).ok()?)?;
+            let cname = core::str::from_utf8(built.c_text.get(st..end)?).ok()?;
+            c_statics.push(ForeignStatic { item: cs.item, name: cname, weak: cs.weak });
+        }
+        let mut vtables = Scratch::with_capacity(built.vtables.len());
+        vtables.extend_from_slice(built.vtables.as_slice());
+        let mut tls = Scratch::with_capacity(built.tls.len());
+        tls.extend_from_slice(built.tls.as_slice());
 
-    let mut inlined_callees: AVec<'a, ([u8; 32], [u8; 32])> = Vec::new_in(scratch);
-    let mut inlined_func: Option<blaze_lir::Func<Alloc<'a>>> = None;
+        let mut inlined_callees = Scratch::new();
+        let mut inlined_func: Option<blaze_lir::Func<Alloc<'a>>> = None;
 
-    if let Some(ref bodies) = bodies_opt {
-        let mut summaries: Map<BodyId, FnSummary, FixedState, Alloc<'a>> = Map::new(MapOpts {
-            hasher: FixedState,
-            alloc: scratch,
-            capacity: Some(bodies.callees.len().saturating_add(1)),
-        });
-        if let Ok(guided) = inline_guided_with_cache(
-            verified_pre.view(),
-            BodyId(root_symbol.0),
-            bodies,
-            &NoWeights,
-            TIER1_INLINE_POLICY,
-            &mut summaries,
-            scratch,
-        ) && !guided.read.is_empty()
-        {
-            let mut import_ok = true;
-            for imp in guided.imported_refs.iter() {
-                let Some(kind) = RefKind::from_word(imp.rec.kind) else {
-                    import_ok = false;
-                    break;
-                };
-                let Ok(place) = usize::try_from(imp.rec.place) else {
-                    import_ok = false;
-                    break;
-                };
-                let Some(src_built) = bodies.built_of(imp.source_body) else {
-                    import_ok = false;
-                    break;
-                };
-                let Some(src_rec) = src_built.func.view().refs.get(imp.source_ref.index()) else {
-                    import_ok = false;
-                    break;
-                };
-                if RefKind::from_word(src_rec.kind) != Some(kind) {
-                    import_ok = false;
-                    break;
-                }
-                let Ok(src_place) = usize::try_from(src_rec.place) else {
-                    import_ok = false;
-                    break;
-                };
-                match kind {
-                    RefKind::Func => {
-                        let Some(callee) = resolve_built_callee(src_built, src_place) else {
-                            import_ok = false;
-                            break;
-                        };
-                        put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])));
-                    }
-                    RefKind::Static => {
-                        let Some(&item) = src_built.statics.get(src_place) else {
-                            import_ok = false;
-                            break;
-                        };
-                        put_at_place(&mut statics, place, item, ItemKey(0));
-                        for cs in src_built.c_statics.iter() {
-                            if cs.item == item && !c_statics.iter().any(|e| e.item == item) {
-                                let Some(st) = usize::try_from(cs.start).ok() else {
-                                    import_ok = false;
-                                    break;
-                                };
-                                let Some(end) = usize::try_from(cs.len).ok().and_then(|l| st.checked_add(l)) else {
-                                    import_ok = false;
-                                    break;
-                                };
-                                let Some(cname) = src_built.c_text.get(st..end).and_then(|b| core::str::from_utf8(b).ok()) else {
-                                    import_ok = false;
-                                    break;
-                                };
-                                c_statics.push(ForeignStatic { item, name: cname, weak: cs.weak });
-                            }
-                        }
-                        if !import_ok {
-                            break;
-                        }
-                    }
-                    RefKind::Vtable => {
-                        let Some(&vsym) = src_built.vtables.get(src_place) else {
-                            import_ok = false;
-                            break;
-                        };
-                        put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]));
-                    }
-                    RefKind::Tls => {
-                        let Some(&item) = src_built.tls.get(src_place) else {
-                            import_ok = false;
-                            break;
-                        };
-                        put_at_place(&mut tls, place, item, ItemKey(0));
-                    }
-                    RefKind::Data => {
+        if let Some(ref bodies) = bodies_opt {
+            let mut summaries: Map<BodyId, FnSummary, FixedState, Alloc<'a>> = Map::new(MapOpts {
+                hasher: FixedState,
+                alloc: scratch,
+                capacity: Some(bodies.callees.len().saturating_add(1)),
+            });
+            if let Ok(guided) = inline_guided_with_cache(
+                verified_pre.view(),
+                BodyId(root_symbol.0),
+                bodies,
+                &NoWeights,
+                TIER1_INLINE_POLICY,
+                &mut summaries,
+                scratch,
+            ) && !guided.read.is_empty()
+            {
+                let mut import_ok = true;
+                for imp in guided.imported_refs.iter() {
+                    let Some(kind) = RefKind::from_word(imp.rec.kind) else {
+                        import_ok = false;
+                        break;
+                    };
+                    let Ok(place) = usize::try_from(imp.rec.place) else {
+                        import_ok = false;
+                        break;
+                    };
+                    let Some(src_built) = bodies.built_of(imp.source_body) else {
+                        import_ok = false;
+                        break;
+                    };
+                    let Some(src_rec) = src_built.func.view().refs.get(imp.source_ref.index()) else {
+                        import_ok = false;
+                        break;
+                    };
+                    if RefKind::from_word(src_rec.kind) != Some(kind) {
                         import_ok = false;
                         break;
                     }
-                }
-            }
-            if import_ok {
-                for &read_id in guided.read.iter() {
-                    if let Some(&cidx) = bodies.by_id.get(&read_id)
-                        && let Some(c) = bodies.callees.get(cidx)
-                    {
-                        inlined_callees.push((c.sym.0, c.digest));
+                    let Ok(src_place) = usize::try_from(src_rec.place) else {
+                        import_ok = false;
+                        break;
+                    };
+                    match kind {
+                        RefKind::Func => {
+                            let Some(callee) = resolve_built_callee(src_built, src_place) else {
+                                import_ok = false;
+                                break;
+                            };
+                            put_at_place(&mut funcs, place, callee, Callee::Symbol(CodeSymbol([0; 32])));
+                        }
+                        RefKind::Static => {
+                            let Some(&item) = src_built.statics.get(src_place) else {
+                                import_ok = false;
+                                break;
+                            };
+                            put_at_place(&mut statics, place, item, ItemKey(0));
+                            for cs in src_built.c_statics.iter() {
+                                if cs.item == item && !c_statics.iter().any(|e| e.item == item) {
+                                    let Some(st) = usize::try_from(cs.start).ok() else {
+                                        import_ok = false;
+                                        break;
+                                    };
+                                    let Some(end) = usize::try_from(cs.len).ok().and_then(|l| st.checked_add(l)) else {
+                                        import_ok = false;
+                                        break;
+                                    };
+                                    let Some(cname) = src_built.c_text.get(st..end).and_then(|b| core::str::from_utf8(b).ok()) else {
+                                        import_ok = false;
+                                        break;
+                                    };
+                                    c_statics.push(ForeignStatic { item, name: cname, weak: cs.weak });
+                                }
+                            }
+                            if !import_ok {
+                                break;
+                            }
+                        }
+                        RefKind::Vtable => {
+                            let Some(&vsym) = src_built.vtables.get(src_place) else {
+                                import_ok = false;
+                                break;
+                            };
+                            put_at_place(&mut vtables, place, vsym, CodeSymbol([0; 32]));
+                        }
+                        RefKind::Tls => {
+                            let Some(&item) = src_built.tls.get(src_place) else {
+                                import_ok = false;
+                                break;
+                            };
+                            put_at_place(&mut tls, place, item, ItemKey(0));
+                        }
+                        RefKind::Data => {
+                            import_ok = false;
+                            break;
+                        }
                     }
                 }
-                inlined_callees.sort_unstable();
-                inlined_callees.dedup();
-                inlined_func = Some(guided.func);
-            } else {
-                // Restore original tables cleanly if an imported ref failed resolution.
-                funcs.truncate(built.funcs.len());
-                statics.truncate(built.statics.len());
-                c_statics.truncate(built.c_statics.len());
-                vtables.truncate(built.vtables.len());
-                tls.truncate(built.tls.len());
+                if import_ok {
+                    for &read_id in guided.read.iter() {
+                        if let Some(&cidx) = bodies.by_id.0.get(&read_id)
+                            && let Some(c) = bodies.callees.get(cidx)
+                        {
+                            inlined_callees.push((c.sym.0, c.digest));
+                        }
+                    }
+                    inlined_callees.sort_unstable();
+                    dedup_sorted(&mut inlined_callees);
+                    inlined_func = Some(guided.func);
+                } else {
+                    // Restore original tables cleanly if an imported ref failed resolution.
+                    funcs.truncate(built.funcs.len());
+                    statics.truncate(built.statics.len());
+                    c_statics.truncate(built.c_statics.len());
+                    vtables.truncate(built.vtables.len());
+                    tls.truncate(built.tls.len());
+                }
             }
         }
-    }
 
-    let verified = match inlined_func.as_ref() {
-        Some(f) => blaze_lir::verify::verify_in(f.view(), scratch).ok()?,
-        None => verified_pre,
-    };
-    let post_unreachables = verified
-        .view()
-        .ops
-        .iter()
-        .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
-        .count();
-    let traps: &[TrapSource] =
-        if inlined_callees.is_empty() && orig_unreachables == post_unreachables {
-            built.traps.as_slice()
-        } else {
-            &[]
+        let verified = match inlined_func.as_ref() {
+            Some(f) => blaze_lir::verify::verify_in(f.view(), scratch).ok()?,
+            None => verified_pre,
         };
+        let post_unreachables = verified
+            .view()
+            .ops
+            .iter()
+            .filter(|&&op| Op::from_byte(op) == Some(Op::Unreachable))
+            .count();
+        let traps: &[TrapSource] =
+            if inlined_callees.is_empty() && orig_unreachables == post_unreachables {
+                built.traps.as_slice()
+            } else {
+                &[]
+            };
 
-    let names = InstanceNames {
-        funcs: funcs.as_slice(),
-        statics: statics.as_slice(),
-        c_statics: c_statics.as_slice(),
-        vtables: vtables.as_slice(),
-        tls: tls.as_slice(),
-    };
-    let (code, extra_declared) = emit_code_record_for_machine(
-        verified,
-        &names,
-        Routines::NONE,
-        traps,
-        machine,
-        scratch,
-    )
-    .ok()?;
-    if !extra_declared.is_empty() {
-        return None;
+        let names = InstanceNames {
+            funcs: funcs.as_slice(),
+            statics: statics.as_slice(),
+            c_statics: c_statics.as_slice(),
+            vtables: vtables.as_slice(),
+            tls: tls.as_slice(),
+        };
+        let (code, extra_declared) = emit_code_record_for_machine(
+            verified,
+            &names,
+            Routines::NONE,
+            traps,
+            machine,
+            scratch,
+        )
+        .ok()?;
+        if !extra_declared.is_empty() {
+            return None;
+        }
+        let _view = read_record(code.as_slice()).ok()?;
+        let record_id = blaze_blake3::hash(code.as_slice());
+        Some((record_id, code, inlined_callees))
     }
-    let _view = read_record(code.as_slice()).ok()?;
-    let record_id = blaze_blake3::hash(code.as_slice());
-    Some((record_id, code, inlined_callees))
 }
 
 fn emit_opt_code_record_in<'a>(

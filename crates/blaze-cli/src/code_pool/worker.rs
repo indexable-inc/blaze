@@ -2055,14 +2055,14 @@ fn suite_refused(tabled: ItemKey, why: &'static str) -> WalkError<RunError> {
 /// All `MakerStart::Direct(_)` tests in the same suite share ONE resident maker retargeted via
 /// `set_direct_entry`.
 pub(in crate::code_pool) struct SuiteMakersCache<M> {
-    kept: AVec<'static, (SuiteId, MakerKind, M)>,
+    kept: crate::guarded::Guarded<'static, blaze_own::cap::Vec<(SuiteId, MakerKind, M)>>,
     cap: usize,
     evicted: bool,
 }
 
 impl<M> SuiteMakersCache<M> {
     pub(in crate::code_pool) fn new(alloc: Alloc<'static>, cap: usize) -> Self {
-        Self { kept: Vec::new_in(alloc), cap: cap.max(1), evicted: false }
+        Self { kept: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc), cap: cap.max(1), evicted: false }
     }
 
     #[inline]
@@ -2072,7 +2072,7 @@ impl<M> SuiteMakersCache<M> {
 
     #[inline]
     pub(in crate::code_pool) fn len(&self) -> usize {
-        self.kept.len()
+        self.kept.0.len()
     }
 
     pub(in crate::code_pool) fn get_or_insert_with(
@@ -2086,30 +2086,31 @@ impl<M> SuiteMakersCache<M> {
         retarget_direct: impl Fn(&mut M, Option<ItemKey>, MakerStart) -> bool,
     ) -> Result<&mut M, WalkError<RunError>> {
         let kind = MakerKind::of(entry, start);
-        let found = self
-            .kept
+        let found = self.kept.0
             .iter()
             .position(|(kept_suite, kept_kind, _)| *kept_suite == suite && *kept_kind == kind);
         let at = match found {
             Some(at) => {
-                if at + 1 < self.kept.len()
-                    && let Some(tail) = self.kept.get_mut(at..)
+                if at + 1 < self.kept.0.len()
+                    && let Some(tail) = self.kept.0.get_mut(at..)
                 {
                     tail.rotate_left(1);
                 }
-                self.kept.len() - 1
+                self.kept.0.len() - 1
             }
             None => {
                 let maker = make()?;
-                if self.kept.len() >= self.cap {
-                    drop(self.kept.remove_shift(0));
+                if self.kept.0.len() >= self.cap {
+                    drop(self.kept.0.remove_shift(0));
                     self.evicted = true;
                 }
-                self.kept.push((suite, kind, maker));
-                self.kept.len() - 1
+                with alloc = self.kept.1 {
+                    self.kept.0.push((suite, kind, maker));
+                }
+                self.kept.0.len() - 1
             }
         };
-        let Some((_, _, maker)) = self.kept.get_mut(at) else {
+        let Some((_, _, maker)) = self.kept.0.get_mut(at) else {
             return Err(suite_refused(tabled, SUITE_ANOTHER_START));
         };
         if made_for(maker) != kind {
@@ -2128,14 +2129,21 @@ impl<M> SuiteMakersCache<M> {
         start: MakerStart,
     ) -> Option<&M> {
         let kind = MakerKind::of(entry, start);
-        self.kept
+        self.kept.0
             .iter()
             .find(|(kept_suite, kept_kind, _)| *kept_suite == suite && *kept_kind == kind)
             .map(|(_, _, maker)| maker)
     }
 
     pub(in crate::code_pool) fn forget(&mut self, suite: SuiteId) {
-        self.kept.retain(|(kept_suite, ..)| *kept_suite != suite);
+        let mut at = 0;
+        while at < self.kept.0.len() {
+            if self.kept.0[at].0 == suite {
+                drop(self.kept.0.remove_shift(at));
+            } else {
+                at += 1;
+            }
+        }
     }
 }
 
@@ -2190,9 +2198,11 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
         worker_frame.alloc(procs_relay.client(worker.0, wcx, clock, PROCS_WAIT, worker_frame));
     let procs = procs_relay.procs_for(procs_side, worker_procs);
 
-    let mut names_by_suite: AVec<'static, Option<NamesRecords<'w>>> =
-        Vec::with_capacity_in(suites.len(), tables);
-    names_by_suite.resize(suites.len(), None);
+    let mut names_by_suite = with alloc = tables {
+        let mut names = crate::guarded::Scratch::with_capacity(suites.len());
+        names.resize(suites.len(), None);
+        names
+    };
     let mut makers: SuiteMakersCache<SuiteWorkerMaker<'w>> =
         SuiteMakersCache::new(tables, SUITE_WORKER_MOST_MAKERS);
     let mut scratch: AVec<'static, u8> = Vec::new_in(tables);
@@ -2404,6 +2414,10 @@ mod tests {
     use blaze_ladder::run::Named;
     use blaze_own::testing::heap;
 
+    use super::super::unified::{
+        SCRATCH_TRIM_ABOVE, SCRATCH_TRIM_KEEP, UNIFIED_MONO_FRAME_RESERVE,
+        UNIFIED_SCRATCH_FRAME_RESERVE,
+    };
     use super::*;
 
     #[derive(Debug)]
@@ -2532,11 +2546,6 @@ mod tests {
 
     #[test]
     fn worker_scratch_reserves_exceed_trim_and_handle_large_bump_alloc() {
-        use super::super::unified::{
-            SCRATCH_TRIM_ABOVE, SCRATCH_TRIM_KEEP, UNIFIED_MONO_FRAME_RESERVE,
-            UNIFIED_SCRATCH_FRAME_RESERVE,
-        };
-
         assert!(TIER1_LIR_SCRATCH_RESERVE >= (512 << 20));
         assert!(UNIFIED_MONO_FRAME_RESERVE >= (512 << 20));
         assert!(UNIFIED_SCRATCH_FRAME_RESERVE >= (512 << 20));
@@ -2550,9 +2559,11 @@ mod tests {
             let erased = blaze_own::Erased::new(&frame);
             // Single-job allocation >20 MiB (and > SCRATCH_TRIM_ABOVE = 32 MiB) of u32s.
             let count = (40 << 20) / core::mem::size_of::<u32>();
-            let mut words: AVec<'_, u32> = Vec::with_capacity_in(count, erased.handle());
-            words.resize(count, 0xA5A5_5A5A);
-            assert_eq!(words[count - 1], 0xA5A5_5A5A);
+            with alloc = erased.handle() {
+                let mut words = crate::guarded::Scratch::with_capacity(count);
+                words.resize(count, 0xA5A5_5A5A_u32);
+                assert_eq!(words[count - 1], 0xA5A5_5A5A);
+            }
             assert!(frame.used() >= (40 << 20));
             assert!(frame.committed() > SCRATCH_TRIM_ABOVE);
         }

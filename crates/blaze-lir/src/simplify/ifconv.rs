@@ -1003,6 +1003,8 @@ fn emit_switch_head<A: Allocator + Copy>(
     func: &mut Func<A>,
     alloc: A,
 ) {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     // Inline each distinct arm's pure body once into `head`, stripping promise/hint flags so
     // speculative execution on untaken paths cannot introduce UB.
     for a_idx in 0..usize::from(sw.arm_count) {
@@ -1048,7 +1050,10 @@ fn emit_switch_head<A: Allocator + Copy>(
     };
 
     let j_params = view.params(Block(sw.join));
-    let mut merged: Vec<EmitVal, A> = Vec::with_capacity_in(j_params.len(), alloc);
+    let mut merged = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(j_params.len()) },
+        move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+    );
 
     for k in 0..j_params.len() {
         let default_val = resolve_val(val_map, at_u32(view.extra, sw.default_join_args_at + k));
@@ -1062,7 +1067,7 @@ fn emit_switch_head<A: Allocator + Copy>(
             }
         }
         if all_same {
-            merged.push(default_val);
+            with alloc = wave_alloc { merged.push(default_val) };
             continue;
         }
 
@@ -1115,13 +1120,13 @@ fn emit_switch_head<A: Allocator + Copy>(
             }
             acc
         };
-        merged.push(res);
+        with alloc = wave_alloc { merged.push(res) };
     }
 
     let jat = to_u32(ctx.func.extra.len());
     ctx.func.extra.push(sw.join);
     ctx.func.extra.push(to_u32(merged.len()));
-    for &v in &merged {
+    for &v in merged.iter() {
         push_emit_val(v, ctx.fixups, ctx.func);
     }
     push_inst(ctx.func, Op::Jump, Flags::NONE, Ty::NONE, jat);
@@ -1242,6 +1247,8 @@ fn apply_if_pattern<A: Allocator + Copy>(
     taken_by_block: &[u16],
     alloc: A,
 ) -> Result<AppliedPattern<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     let mut func = view.to_func_in(alloc);
@@ -1257,7 +1264,10 @@ fn apply_if_pattern<A: Allocator + Copy>(
 
     let mut val_map = filled(len, NONE, &alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-    let mut param_aliases: Vec<(usize, u32), A> = Vec::new_in(alloc);
+    let mut param_aliases = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(usize, u32)>| with alloc = wave_alloc { v.free() },
+    );
     let mut canonicalized = 0u32;
 
     let head = match pat {
@@ -1313,7 +1323,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         let incoming = at_u32(view.extra, br_arm_args_at + k);
                         let mapped = at_u32(&val_map, to_idx(incoming));
                         if mapped == NONE {
-                            param_aliases.push((a_params.start + k, incoming));
+                            with alloc = wave_alloc { param_aliases.push((a_params.start + k, incoming)) };
                         }
                         set_at(&mut val_map, a_params.start + k, mapped);
                     }
@@ -1351,7 +1361,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         let incoming = at_u32(view.extra, at + 3 + k);
                         let mapped = at_u32(&val_map, to_idx(incoming));
                         if mapped == NONE {
-                            param_aliases.push((t_params.start + k, incoming));
+                            with alloc = wave_alloc { param_aliases.push((t_params.start + k, incoming)) };
                         }
                         set_at(&mut val_map, t_params.start + k, mapped);
                     }
@@ -1366,7 +1376,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         let incoming = at_u32(view.extra, e_at + 2 + k);
                         let mapped = at_u32(&val_map, to_idx(incoming));
                         if mapped == NONE {
-                            param_aliases.push((e_params.start + k, incoming));
+                            with alloc = wave_alloc { param_aliases.push((e_params.start + k, incoming)) };
                         }
                         set_at(&mut val_map, e_params.start + k, mapped);
                     }
@@ -1392,7 +1402,10 @@ fn apply_if_pattern<A: Allocator + Copy>(
 
             let cond_new = at_u32(&val_map, to_idx(cond_old));
             let j_params = view.params(Block(join));
-            let mut merged_vals: Vec<(u32, Option<u32>), A> = Vec::with_capacity_in(t_args_old.len(), alloc);
+            let mut merged_vals = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(t_args_old.len()) },
+                move |v: blaze_own::cap::Vec<(u32, Option<u32>)>| with alloc = wave_alloc { v.free() },
+            );
             for k in 0..t_args_old.len() {
                 let tv_old = at_u32(&t_args_old, k);
                 let ev_old = at_u32(&e_args_old, k);
@@ -1400,9 +1413,9 @@ fn apply_if_pattern<A: Allocator + Copy>(
                 let ev = at_u32(&val_map, to_idx(ev_old));
                 if tv_old == ev_old || (tv != NONE && tv == ev) {
                     if tv == NONE {
-                        merged_vals.push((0, Some(tv_old)));
+                        with alloc = wave_alloc { merged_vals.push((0, Some(tv_old))) };
                     } else {
-                        merged_vals.push((tv, None));
+                        with alloc = wave_alloc { merged_vals.push((tv, None)) };
                     }
                     continue;
                 }
@@ -1417,7 +1430,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let id_c = push_iconst(&mut func, pty, id);
                     let masked_x = push_select(&mut func, pty, cond_new, x, id_c);
                     let upd = push_bin(&mut func, rop, Flags::NONE, pty, ev, masked_x);
-                    merged_vals.push((upd, None));
+                    with alloc = wave_alloc { merged_vals.push((upd, None)) };
                     canonicalized += 1;
                 } else if cond_new != NONE
                     && fixups.is_empty()
@@ -1426,7 +1439,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     let id_c = push_iconst(&mut func, pty, id);
                     let masked_x = push_select(&mut func, pty, cond_new, id_c, x);
                     let upd = push_bin(&mut func, rop, Flags::NONE, pty, tv, masked_x);
-                    merged_vals.push((upd, None));
+                    with alloc = wave_alloc { merged_vals.push((upd, None)) };
                     canonicalized += 1;
                 } else {
                     let sel_at = to_u32(func.extra.len());
@@ -1434,13 +1447,13 @@ fn apply_if_pattern<A: Allocator + Copy>(
                     push_mapped_val(&val_map, tv_old, &mut fixups, &mut func);
                     push_mapped_val(&val_map, ev_old, &mut fixups, &mut func);
                     let sel = push_inst(&mut func, Op::Select, Flags::NONE, pty, sel_at);
-                    merged_vals.push((sel, None));
+                    with alloc = wave_alloc { merged_vals.push((sel, None)) };
                 }
             }
             let jat = to_u32(func.extra.len());
             func.extra.push(join);
             func.extra.push(to_u32(merged_vals.len()));
-            for &(v, pending) in &merged_vals {
+            for &(v, pending) in merged_vals.iter() {
                 if let Some(old_val) = pending {
                     let pos = func.extra.len();
                     fixups.push(ValFixup::Extra { pos, old_val });
@@ -1478,7 +1491,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
         }
     }
 
-    for &(param_old, incoming_old) in &param_aliases {
+    for &(param_old, incoming_old) in param_aliases.iter() {
         let mapped = at_u32(&val_map, to_idx(incoming_old));
         set_at(&mut val_map, param_old, mapped);
     }
@@ -1487,14 +1500,17 @@ fn apply_if_pattern<A: Allocator + Copy>(
     let (d, d_taken) = if taken_by_block.is_empty() {
         (dead(func.view(), alloc)?, Vec::new_in(alloc))
     } else {
-        let mut func_taken: Vec<u16, A> = Vec::with_capacity_in(blocks, alloc);
+        let mut func_taken = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+            move |v: blaze_own::cap::Vec<u16>| with alloc = wave_alloc { v.free() },
+        );
         for b in 0..blocks {
             let bias = if to_u32(b) == head {
                 u16::MAX
             } else {
                 taken_by_block.get(b).copied().unwrap_or(u16::MAX)
             };
-            func_taken.push(bias);
+            with alloc = wave_alloc { func_taken.push(bias) };
         }
         let remapped = remap_taken_for_cleanup(&func.view(), &func_taken, true, alloc);
         (dead(func.view(), alloc)?, remapped)
@@ -1890,6 +1906,8 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     view: &View<'_>,
     alloc: A,
 ) -> Result<Option<Func<A>>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
 
@@ -1921,7 +1939,10 @@ fn balance_select_chains_once<A: Allocator + Copy>(
     let mut claimed = filled(len, false, &alloc);
     let mut skip = filled(len, false, &alloc);
     let mut rewrite_idx = filled(len, NONE, &alloc);
-    let mut rewrites: Vec<BalancedSelect, A> = Vec::new_in(alloc);
+    let mut rewrites = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<BalancedSelect>| with alloc = wave_alloc { v.free() },
+    );
 
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
@@ -1934,7 +1955,7 @@ fn balance_select_chains_once<A: Allocator + Copy>(
                 set_at(&mut skip, bs.s2, true);
                 set_at(&mut skip, bs.s3, true);
                 let ri = to_u32(rewrites.len());
-                rewrites.push(bs);
+                with alloc = wave_alloc { rewrites.push(bs) };
                 set_at(&mut rewrite_idx, bs.s1, ri);
             }
         }

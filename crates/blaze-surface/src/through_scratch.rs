@@ -27,9 +27,10 @@
 
 use core::mem;
 
-use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc, Vec};
+
+use crate::scratch::{ScratchMap, ScratchVec, scratch_map};
 
 use crate::kind::{Def, Visibility};
 use crate::through::{Asker, MAX_REACHED, Node, Passed, SeenFrom, Sources, Through, merge};
@@ -54,18 +55,18 @@ pub struct ThroughScratch<'a> {
     /// The allocator every buffer is in: the caller's, handed to [`ThroughScratch::new_in`].
     alloc: Alloc<'a>,
     /// Slot -> the source's key, in the order the walk reached them (slot 0: the asked source).
-    keys: AVec<'a, ItemKey>,
+    keys: ScratchVec<'a, ItemKey>,
     /// Key -> slot, filled only once more than [`LINEAR`] sources are reached; a lookup only.
-    index: Map<ItemKey, u32, FixedState, Alloc<'a>>,
+    index: ScratchMap<'a, ItemKey, u32>,
     /// Slot -> the node the world handed: EMPTY between walks. Its block is lent to each walk
     /// as the node list of that walk's world ([`Walk`]) and given back empty, so the lifetime
     /// here is never a world's (`'static` names no borrow: the vector holds no value).
     reached: AVec<'a, Reached<'static>>,
     /// The slot of each walked edge's source, node after node, resolved once when its node is
     /// walked (node `i`'s edges from `reached[i].first_edge`).
-    edge_slots: AVec<'a, u32>,
+    edge_slots: ScratchVec<'a, u32>,
     /// Slot -> its value so far in the fixpoint.
-    vals: AVec<'a, Option<Passed>>,
+    vals: ScratchVec<'a, Option<Passed>>,
     /// How many times a key was looked up among the reached sources, over the scratch's life:
     /// once per edge walked, never in the fixpoint (the counter test reads it).
     finds: u64,
@@ -81,11 +82,11 @@ impl<'a> ThroughScratch<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> ThroughScratch<'a> {
         ThroughScratch {
             alloc,
-            keys: Vec::new_in(alloc),
-            index: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
+            keys: ScratchVec::new_in(alloc),
+            index: scratch_map(alloc),
             reached: Vec::new_in(alloc),
-            edge_slots: Vec::new_in(alloc),
-            vals: Vec::new_in(alloc),
+            edge_slots: ScratchVec::new_in(alloc),
+            vals: ScratchVec::new_in(alloc),
             finds: 0,
             walks: 0,
             stale_values: false,
@@ -115,7 +116,7 @@ impl<'a> ThroughScratch<'a> {
 
     fn clear(&mut self) {
         self.keys.clear();
-        self.index.clear();
+        self.index.0.clear();
         self.edge_slots.clear();
         if !self.stale_values {
             self.vals.clear();
@@ -136,7 +137,7 @@ impl<'a> ThroughScratch<'a> {
     pub fn capacities(&self) -> [usize; 5] {
         [
             self.keys.capacity(),
-            self.index.capacity(),
+            self.index.0.capacity(),
             self.reached.capacity(),
             self.edge_slots.capacity(),
             self.vals.capacity(),
@@ -146,6 +147,7 @@ impl<'a> ThroughScratch<'a> {
 
 /// `v`'s block as an empty vector of the same values under another lifetime: what lends the
 /// scratch's node list to one walk and takes it back.
+/// The legacy vector supplies the raw-parts transfer used to keep the allocation across walks.
 fn relifetime<'a, 'x, 'y>(mut v: AVec<'a, Reached<'x>>) -> AVec<'a, Reached<'y>> {
     v.clear();
     let (ptr, _, capacity, alloc) = v.into_raw_parts_with_alloc();
@@ -184,23 +186,23 @@ impl<'w> Walk<'_, '_, 'w> {
             // Below MAX_REACHED, so it fits.
             return u32::try_from(at).ok();
         }
-        scratch.index.get(&key).copied()
+        scratch.index.0.get(&key).copied()
     }
 
     /// Numbers `key` as the next slot and keeps its node as the world handed it (nothing of it
     /// copied); `None` past u32 (never reached: the walk stops at MAX_REACHED first).
-    fn add(&mut self, key: ItemKey, node: Node<'w>) -> Option<u32> {
+    fn add(&mut self, key: ItemKey, node: Node<'w>) -> Option<u32> using alloc: Alloc<'_> {
         let scratch = &mut *self.scratch;
         let slot = u32::try_from(scratch.keys.len()).ok()?;
         scratch.keys.push(key);
         if scratch.keys.len() == LINEAR + 1 {
             // Past the linear scan's reach: index every key reached so far, once.
-            scratch.index.reserve(scratch.keys.len());
+            scratch.index.0.reserve(scratch.keys.len());
             for (i, k) in scratch.keys.iter().enumerate() {
-                scratch.index.insert(*k, u32::try_from(i).ok()?);
+                scratch.index.0.insert(*k, u32::try_from(i).ok()?);
             }
         } else if scratch.keys.len() > LINEAR + 1 {
-            scratch.index.insert(key, slot);
+            scratch.index.0.insert(key, slot);
         }
         let first_edge = self.edges;
         match node {
@@ -223,6 +225,16 @@ pub fn through_in<'w, W: Sources<'w>>(
     source: Def,
     scratch: &mut ThroughScratch<'_>,
 ) -> Result<Option<Passed>, Through<W::Stop>> {
+    with alloc = scratch.alloc {
+        walk_sources(sources, source, scratch)
+    }
+}
+
+fn walk_sources<'w, W: Sources<'w>>(
+    sources: &mut W,
+    source: Def,
+    scratch: &mut ThroughScratch<'_>,
+) -> Result<Option<Passed>, Through<W::Stop>> using alloc: Alloc<'_> {
     let first = sources.node(source).map_err(Through::Stop)?;
     if let Node::Value(v) = first {
         return Ok(v);

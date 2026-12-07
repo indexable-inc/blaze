@@ -25,9 +25,10 @@
 //! minimum; that each `dyld_chained_starts_in_segment` may sit 8-aligned.
 
 use blaze_code::record::Symbol;
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::cap::Map;
 use blaze_ids::Hasher;
-use blaze_own::{AString, AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::cap::{String, Vec as CapVec};
 
 use crate::bytes;
 use crate::commands::{self, Command, Commands, CommandsError, Header, Section, Segment, segment_size};
@@ -35,7 +36,7 @@ use crate::eh_out::EhSections;
 use crate::error::ExportError;
 use crate::input::DEFAULT_PRODUCER;
 pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
-use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
+use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, dedup_by};
 use crate::native_dylib::{
     DYLIB_VERSION, EXPORT_KIND_REGULAR, FLAT_LOOKUP, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
     MH_DYLDLINK, MH_DYLIB, MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError,
@@ -143,25 +144,25 @@ pub fn plan() -> Plan {
 /// The layout plan: the code starts past [`command_room`], 16-aligned. The room is fixed before
 /// the layout from the native image's libraries alone (`native_merge::libraries`), so the code's
 /// place depends on them, never on which optional segments the program has.
-pub fn plan_for(native_libraries: Option<&[AString<'_>]>) -> Plan {
+pub fn plan_for(native_libraries: Option<&[String]>) -> Plan {
     plan_for_with_sections(native_libraries, 0, 0)
 }
 
 /// [`plan_for`] reserving header room for `extra_const_sections` custom `section_64` headers in
 /// `__DATA_CONST` and `extra_data_sections` in `__DATA`.
-pub fn plan_for_with_sections(native_libraries: Option<&[AString<'_>]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
+pub fn plan_for_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
     Plan { page: PAGE, text_at: up(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16), const_head: 0 }
 }
 
 /// The layout plan for a Mach-O `MH_DYLIB` whose `LC_ID_DYLIB` carries `install_name`.
-pub fn plan_for_dylib(install_name: &str, native_libraries: Option<&[AString<'_>]>) -> Plan {
+pub fn plan_for_dylib(install_name: &str, native_libraries: Option<&[String]>) -> Plan {
     plan_for_dylib_with_sections(install_name, native_libraries, 0, 0)
 }
 
 /// [`plan_for_dylib`] reserving header room for custom `section_64` headers.
 pub fn plan_for_dylib_with_sections(
     install_name: &str,
-    native_libraries: Option<&[AString<'_>]>,
+    native_libraries: Option<&[String]>,
     extra_const_sections: usize,
     extra_data_sections: usize,
 ) -> Plan {
@@ -178,11 +179,11 @@ pub fn plan_for_dylib_with_sections(
 /// `Command::size` and `segment_size` the writer's bytes follow. `write_native` checks the list
 /// it builds against the room this kept, as a typed error in every build
 /// (`ExportError::HeaderRoom`).
-pub fn command_room(native_libraries: Option<&[AString<'_>]>) -> u64 {
+pub fn command_room(native_libraries: Option<&[String]>) -> u64 {
     command_room_with_sections(native_libraries, 0, 0)
 }
 
-pub fn command_room_with_sections(native_libraries: Option<&[AString<'_>]>, extra_const_sections: usize, extra_data_sections: usize) -> u64 {
+pub fn command_room_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> u64 {
     // __PAGEZERO, __TEXT, __DATA_CONST, __DATA and __LINKEDIT; the native image's two.
     let mut room = commands::HEADER
         + segment_size(0)
@@ -194,19 +195,19 @@ pub fn command_room_with_sections(native_libraries: Option<&[AString<'_>]>, extr
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
             + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
     }
-    tail(&Tail::default(), native_libraries.unwrap_or(&[]), |command| room += command.size());
+    tail(&Tail::default(), native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
     room
 }
 
 /// The dylib's header and load commands at their largest, in bytes (no `__PAGEZERO`, no
 /// `LC_LOAD_DYLINKER`, no `LC_MAIN`; adds `LC_ID_DYLIB` and `LC_DYLD_EXPORTS_TRIE`).
-pub fn command_room_dylib(install_name: &str, native_libraries: Option<&[AString<'_>]>) -> u64 {
+pub fn command_room_dylib(install_name: &str, native_libraries: Option<&[String]>) -> u64 {
     command_room_dylib_with_sections(install_name, native_libraries, 0, 0)
 }
 
 pub fn command_room_dylib_with_sections(
     install_name: &str,
-    native_libraries: Option<&[AString<'_>]>,
+    native_libraries: Option<&[String]>,
     extra_const_sections: usize,
     extra_data_sections: usize,
 ) -> u64 {
@@ -219,7 +220,7 @@ pub fn command_room_dylib_with_sections(
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
             + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
     }
-    tail_dylib(&Tail::default(), install_name, native_libraries.unwrap_or(&[]), |command| room += command.size());
+    tail_dylib(&Tail::default(), install_name, native_libraries.unwrap_or(&[]).iter().map(String::as_str), |command| room += command.size());
     room
 }
 
@@ -245,7 +246,7 @@ struct Tail {
 
 /// The executable's commands after its segments, in order: [`write_native`] builds them with
 /// the file's values and [`command_room`] with zeros, so the room is this list's size.
-fn tail<'n>(t: &Tail, libraries: &'n [AString<'_>], mut push: impl FnMut(Command<'n>)) {
+fn tail<'n>(t: &Tail, libraries: impl IntoIterator<Item = &'n str>, mut push: impl FnMut(Command<'n>)) {
     push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
     push(Command::Symtab { symoff: t.symtab_at, nsyms: t.n_local + t.n_undef, stroff: t.strtab.0, strsize: t.strtab.1 });
     // Local function symbols first (0..n_local), then undefined imports (n_local..n_local + n_undef),
@@ -271,7 +272,7 @@ fn tail<'n>(t: &Tail, libraries: &'n [AString<'_>], mut push: impl FnMut(Command
     // among all of them); timestamp 2, as ld64 writes it.
     push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: LIB_SYSTEM, timestamp: 2, current: LIB_SYSTEM_CURRENT, compat: LIB_SYSTEM_COMPAT });
     for path in libraries {
-        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path.as_str(), timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
+        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path, timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     }
     push(Command::LinkeditData { cmd: LC_FUNCTION_STARTS, off: t.starts.0, size: t.starts.1 });
     push(Command::LinkeditData { cmd: LC_CODE_SIGNATURE, off: t.signature.0, size: t.signature.1 });
@@ -280,7 +281,7 @@ fn tail<'n>(t: &Tail, libraries: &'n [AString<'_>], mut push: impl FnMut(Command
 /// The dylib's commands after its segments, in order (`LC_ID_DYLIB`, `LC_DYLD_CHAINED_FIXUPS`,
 /// `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_UUID`, `LC_BUILD_VERSION`,
 /// `LC_LOAD_DYLIB`s, `LC_FUNCTION_STARTS`, `LC_CODE_SIGNATURE`; no `LC_LOAD_DYLINKER` or `LC_MAIN`).
-fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: &'n [AString<'_>], mut push: impl FnMut(Command<'n>)) {
+fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: impl IntoIterator<Item = &'n str>, mut push: impl FnMut(Command<'n>)) {
     push(Command::Dylib { cmd: LC_ID_DYLIB, name: install_name, timestamp: 1, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     push(Command::LinkeditData { cmd: LC_DYLD_CHAINED_FIXUPS, off: t.fixups.0, size: t.fixups.1 });
     push(Command::LinkeditData { cmd: LC_DYLD_EXPORTS_TRIE, off: t.trie.0, size: t.trie.1 });
@@ -307,7 +308,7 @@ fn tail_dylib<'n>(t: &Tail, install_name: &'n str, libraries: &'n [AString<'_>],
     push(Command::BuildVersion { platform: PLATFORM_MACOS, minos: MIN_MACOS, sdk: MIN_MACOS });
     push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: LIB_SYSTEM, timestamp: 2, current: LIB_SYSTEM_CURRENT, compat: LIB_SYSTEM_COMPAT });
     for path in libraries {
-        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path.as_str(), timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
+        push(Command::Dylib { cmd: LC_LOAD_DYLIB, name: path, timestamp: 2, current: DYLIB_VERSION, compat: DYLIB_VERSION });
     }
     push(Command::LinkeditData { cmd: LC_FUNCTION_STARTS, off: t.starts.0, size: t.starts.1 });
     push(Command::LinkeditData { cmd: LC_CODE_SIGNATURE, off: t.signature.0, size: t.signature.1 });
@@ -422,33 +423,30 @@ pub(crate) struct ChainTooLarge {
 /// `fixups` are sorted by address, `slot` reads one as (image offset, what it becomes); `imports`
 /// holds each import row in order. Shared by the executable ([`write`]) and the native dylib
 /// (`native_dylib.rs`): one encoder of the format.
-pub(crate) fn chained_fixups<'a, 'n, F: Sync>(
+pub(crate) fn chained_fixups<'n, F: Sync>(
     fixups: &[F],
     slot: impl Fn(&F) -> (u64, Chain) + Sync,
     segs: &[ChainSeg],
     rows: ImportRows,
     imports: &[ChainImport<'n>],
-    alloc: Alloc<'a>,
-) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>), ChainTooLarge> {
-    chained_fixups_par(fixups, slot, segs, rows, imports, alloc, &SequentialExportRunner)
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainTooLarge> using alloc: Alloc<'_> {
+    chained_fixups_par(fixups, slot, segs, rows, imports, &SequentialExportRunner)
 }
 
 /// Parallel [`chained_fixups`]: encodes chained pointer values in parallel across `fixups` and
 /// fills each fixup segment's `dyld_chained_starts_in_segment` page-start table in parallel via
 /// `runner`. Output bytes are bit-for-bit identical to [`chained_fixups`] (Rule 25).
-pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
+pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     fixups: &[F],
     slot: impl Fn(&F) -> (u64, Chain) + Sync,
     segs: &[ChainSeg],
     rows: ImportRows,
     imports: &[ChainImport<'n>],
-    alloc: Alloc<'a>,
     runner: &R,
-) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>), ChainTooLarge> {
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>), ChainTooLarge> using alloc: Alloc<'_> {
     let slot_ref = &slot;
     let imports_len = imports.len();
-    let mut encoded: AVec<'_, Result<(u64, u64), ChainTooLarge>> = Vec::with_capacity_in(fixups.len(), alloc);
-    encoded.resize(fixups.len(), Ok((0, 0)));
+    let mut encoded = CapVec::from_elem(Ok((0, 0)), fixups.len());
     runner.for_each_chunk_mut(encoded.as_mut_slice(), 512, |start, chunk| {
         for (i, out_slot) in chunk.iter_mut().enumerate() {
             let k = start + i;
@@ -475,12 +473,14 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
             };
         }
     });
-    let mut slots: AVec<'a, (u64, u64)> = Vec::with_capacity_in(fixups.len(), alloc);
-    for entry in encoded {
+    let encoded = LinearGuard::new(encoded, move |v| v.drop_with(alloc));
+    let mut slots = LinearGuard::new(CapVec::with_capacity(fixups.len()), move |v| v.drop_with(alloc));
+    for &entry in encoded.iter() {
         slots.push(entry?);
     }
+    LinearGuard::dismiss(encoded).free();
 
-    let mut blob: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut blob = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     // `dyld_chained_fixups_header`, its offsets filled below.
     for _ in 0..7 {
         bytes::u32(&mut blob, 0);
@@ -503,8 +503,8 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
         fixup_hi: usize,
     }
     let segs_region_start = blob.len();
-    let mut seg_plans: AVec<'_, SegPlan> = Vec::new_in(alloc);
-    let mut seg_splits: AVec<'_, usize> = Vec::new_in(alloc);
+    let mut seg_plans = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut seg_splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     seg_splits.push(0);
     let mut cursor = segs_region_start;
     for (s, seg) in segs.iter().enumerate() {
@@ -535,8 +535,7 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
     // Fill every fixup segment's `dyld_chained_starts_in_segment` header & page starts in parallel.
     resize_zero(&mut blob, cursor);
     if !seg_plans.is_empty() {
-        let mut seg_done: AVec<'_, Option<()>> = Vec::with_capacity_in(seg_plans.len(), alloc);
-        seg_done.resize(seg_plans.len(), None);
+        let mut seg_done = CapVec::from_elem(None, seg_plans.len());
         let seg_plans_slice = seg_plans.as_slice();
         let seg_splits_slice = seg_splits.as_slice();
         let slots_slice = slots.as_slice();
@@ -576,7 +575,10 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
                 }
             });
         }
+        seg_done.free();
     }
+    LinearGuard::dismiss(seg_plans).free();
+    LinearGuard::dismiss(seg_splits).free();
 
     match rows {
         ImportRows::Plain => bytes::pad(&mut blob, 4),
@@ -634,7 +636,7 @@ pub(crate) fn chained_fixups_par<'a, 'n, F: Sync, R: ExportRunner>(
     };
     bytes::set32(&mut blob, 20, format);
     bytes::set32(&mut blob, 24, 0); // symbols_format: not compressed
-    Ok((blob, slots))
+    Ok((LinearGuard::dismiss(blob), LinearGuard::dismiss(slots)))
 }
 
 /// Returns `(lead, name_bytes)` for a Mach-O symbol table / chained-import name: strips
@@ -649,7 +651,7 @@ fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
 /// Resolves program import `import` locally when defined by the merged native image (`native.direct`)
 /// or when it names a Mach-O linker-synthesized symbol (`section$start$...`, `section$end$...`,
 /// `segment$...`, `___dso_handle`, `__mh_*_header`).
-fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_, '_>>, is_dylib: bool, import: u32) -> Option<u64> {
+fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_>>, is_dylib: bool, import: u32) -> Option<u64> {
     if let Some(target) = native.and_then(|m| {
         m.direct
             .binary_search_by_key(&import, |&(row, _)| row)
@@ -677,7 +679,7 @@ fn strip_macho_sym_prefix(name: &[u8]) -> &[u8] {
 fn any_undef_symbol(
     laid: &Laid<'_, '_>,
     kept: &[u32],
-    native: Option<&Merged<'_, '_>>,
+    native: Option<&Merged<'_>>,
     mut pred: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     for &k in kept {
@@ -710,13 +712,12 @@ fn any_undef_symbol(
 ///   `#[link(name = "iconv")]`).
 /// - Objective-C dylibs, frameworks, and unknown third-party dylibs are preserved whenever the
 ///   image has undefined imports, since ObjC classes may be looked up dynamically at runtime.
-fn dead_strip_libraries<'a>(
+fn dead_strip_libraries<'n>(
     laid: &Laid<'_, '_>,
     kept: &[u32],
-    native: Option<&Merged<'_, '_>>,
-    alloc: Alloc<'a>,
-) -> AVec<'a, AString<'a>> {
-    let mut out: AVec<'a, AString<'a>> = Vec::new_in(alloc);
+    native: Option<&'n Merged<'_>>,
+) -> CapVec<&'n str> using alloc: Alloc<'_> {
+    let mut out = CapVec::new();
     let Some(m) = native else {
         return out;
     };
@@ -755,7 +756,7 @@ fn dead_strip_libraries<'a>(
             _ => true,
         };
         if keep {
-            out.push(blaze_own::String::from_str_in(lib.as_str(), alloc));
+            out.push(lib.as_str());
         }
     }
     out
@@ -768,16 +769,14 @@ fn dead_strip_libraries<'a>(
 /// `libobjc.A.dylib`, frameworks); a native image's own imports (native_merge.rs) follow, by flat
 /// lookup (or ordinal 1 when all extra dylibs were dead-stripped), with their addends (`Addend64` rows then).
 /// Populates `active_libraries` with the live non-libSystem `LC_LOAD_DYLIB` install names.
-fn chained_par<'a, R: ExportRunner>(
+fn chained_par<'n, R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    native: Option<&Merged<'_, '_>>,
+    native: Option<&'n Merged<'_>>,
     is_dylib: bool,
     segs: &[Seg],
-    active_libraries: &mut AVec<'a, AString<'a>>,
-    alloc: Alloc<'a>,
     runner: &R,
-) -> Result<(AVec<'a, u8>, AVec<'a, (u64, u64)>, AVec<'a, u32>, AVec<'a, Option<u32>>), ExportError> {
-    let mut chain_segs: AVec<'a, ChainSeg> = Vec::with_capacity_in(segs.len(), alloc);
+) -> Result<(CapVec<u8>, CapVec<(u64, u64)>, CapVec<u32>, CapVec<Option<u32>>, CapVec<&'n str>), ExportError> using alloc: Alloc<'_> {
+    let mut chain_segs = LinearGuard::new(CapVec::with_capacity(segs.len()), move |v| v.drop_with(alloc));
     for seg in segs {
         chain_segs.push(ChainSeg { vm: seg.vm, vm_size: seg.vm_size, fixups: seg.fixups });
     }
@@ -785,9 +784,9 @@ fn chained_par<'a, R: ExportRunner>(
     // the rows left keep their order (`kept`, and each import's new row in `row_of`).
     // Pre-resolve into a `Sync` slice (`direct_of`) so the parallel fixup pass captures no `!Sync`
     // `Laid` reference and resolves each fixup in O(1).
-    let mut kept: AVec<'a, u32> = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut row_of: AVec<'a, Option<u32>> = Vec::with_capacity_in(laid.imports.len(), alloc);
-    let mut direct_of: AVec<'_, Option<u64>> = Vec::with_capacity_in(laid.imports.len(), alloc);
+    let mut kept = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    let mut row_of = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
+    let mut direct_of = LinearGuard::new(CapVec::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
     for k in 0..laid.imports.len() {
         let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::MAX })?;
         match resolve_direct_macho(laid, native, is_dylib, k_u32) {
@@ -807,8 +806,7 @@ fn chained_par<'a, R: ExportRunner>(
     let prog_fixups = laid.fixups.as_slice();
     let row_of_slice = row_of.as_slice();
     let direct_of_slice = direct_of.as_slice();
-    let mut prog_chains: AVec<'_, Result<(u64, Chain), ExportError>> = Vec::with_capacity_in(prog_fixups.len(), alloc);
-    prog_chains.resize(prog_fixups.len(), Ok((0, Chain::Bind { import: 0 })));
+    let mut prog_chains = CapVec::from_elem(Ok((0, Chain::Bind { import: 0 })), prog_fixups.len());
     runner.for_each_chunk_mut(prog_chains.as_mut_slice(), 512, |start, chunk| {
         let rebase = |target: u64| Chain::untagged(target).ok_or(ExportError::TooLarge { what: REBASE_TOO_FAR, len: target });
         for (i, slot) in chunk.iter_mut().enumerate() {
@@ -826,10 +824,16 @@ fn chained_par<'a, R: ExportRunner>(
             };
         }
     });
-    let mut all: AVec<'a, (u64, Chain)> = Vec::with_capacity_in(laid.fixups.len() + native.map_or(0, |m| m.fixups.len()), alloc);
-    for entry in prog_chains {
+    LinearGuard::dismiss(direct_of).free();
+    let prog_chains = LinearGuard::new(prog_chains, move |v| v.drop_with(alloc));
+    let mut all = LinearGuard::new(
+        CapVec::with_capacity(laid.fixups.len() + native.map_or(0, |m| m.fixups.len())),
+        move |v| v.drop_with(alloc),
+    );
+    for &entry in prog_chains.iter() {
         all.push(entry?);
     }
+    LinearGuard::dismiss(prog_chains).free();
     if let Some(m) = native {
         // Rebase native import ordinals when synthetic program imports left `kept` (so `m.fixups`'s
         // `first_row` counted `laid.imports.len() - m.direct.len()`, whereas `kept.len()` may be
@@ -850,7 +854,7 @@ fn chained_par<'a, R: ExportRunner>(
             }
         }
     }
-    *active_libraries = dead_strip_libraries(laid, &kept, native, alloc);
+    let active_libraries = LinearGuard::new(dead_strip_libraries(laid, &kept, native), move |v| v.drop_with(alloc));
     let (rows, count) = match native {
         None => (ImportRows::Plain, kept.len()),
         Some(m) => (ImportRows::Addend64, kept.len() + m.imports.len()),
@@ -860,7 +864,7 @@ fn chained_par<'a, R: ExportRunner>(
     } else {
         1
     };
-    let mut all_imports: AVec<'a, ChainImport<'_>> = Vec::with_capacity_in(count, alloc);
+    let mut all_imports = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
     for &k in kept.iter() {
         let Some(imp) = usize::try_from(k).ok().and_then(|idx| laid.imports.get(idx)) else {
             return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(k) });
@@ -877,9 +881,9 @@ fn chained_par<'a, R: ExportRunner>(
             all_imports.extend_from_slice(&m.imports);
         }
     }
-    let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, alloc, runner)
+    let (blob, slots) = chained_fixups_par(&all, |c: &(u64, Chain)| *c, &chain_segs, rows, &all_imports, runner)
         .map_err(|e| ExportError::TooLarge { what: e.what, len: e.len })?;
-    Ok((blob, slots, kept, row_of))
+    Ok((blob, slots, LinearGuard::dismiss(kept), LinearGuard::dismiss(row_of), LinearGuard::dismiss(active_libraries)))
 }
 
 /// One resolved symbol exported by a Mach-O `MH_DYLIB` (already prefixed with `_` for macOS C ABI,
@@ -931,8 +935,8 @@ fn sanitized_info(name: &str) -> (usize, bool) {
 /// Writes `laid` as a Mach-O executable into `out` (its contents replaced): the file, whole,
 /// signed. `identifier` is the signature's; `seed` joins the content in the file's `LC_UUID`
 /// (the profile's digest, or zeros). Returns the UUID.
-pub fn write<'a>(laid: &Laid<'_, '_>, eh: &EhSections<'_>, identifier: &str, seed: &[u8; 32], out: &mut AVec<'a, u8>, alloc: Alloc<'a>) -> Result<[u8; 16], ExportError> {
-    write_native(laid, eh, None, &[], identifier, seed, out, alloc)
+pub fn write(laid: &Laid<'_, '_>, eh: &EhSections, identifier: &str, seed: &[u8; 32], out: &mut CapVec<u8>) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native(laid, eh, None, &[], identifier, seed, out)
 }
 
 /// [`write`] with the program's native image merged (native_merge.rs) and optional local
@@ -941,75 +945,71 @@ pub fn write<'a>(laid: &Laid<'_, '_>, eh: &EhSections<'_>, identifier: &str, see
 /// `MH_HAS_TLV_DESCRIPTORS` when it has thread-locals. The layout's plan must be [`plan_for`]
 /// of the image's libraries: a header past the room it kept is `ExportError::HeaderRoom`.
 #[allow(clippy::too_many_arguments)]
-pub fn write_native<'a>(
+pub fn write_native(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
-) -> Result<[u8; 16], ExportError> {
+    out: &mut CapVec<u8>,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut times = ExportLinkTimes::default();
-    write_native_par(laid, eh, native, symbol_names, identifier, seed, out, alloc, &SequentialExportRunner, &mut times)
+    write_native_par(laid, eh, native, symbol_names, identifier, seed, out, &SequentialExportRunner, &mut times)
 }
 
 /// Parallel [`write_native`]: O(1) symbol name index, single exact reservation of `link` and `out`,
 /// parallel `__text` copy, and parallel 4 KiB ad-hoc SHA-256 page signing (bit-for-bit identical
 /// to [`write_native`], Rule 25).
 #[allow(clippy::too_many_arguments)]
-pub fn write_native_par<'a, R: ExportRunner>(
+pub fn write_native_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_native_with_producer_par(laid, eh, native, symbol_names, identifier, DEFAULT_PRODUCER, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native_with_producer_par(laid, eh, native, symbol_names, identifier, DEFAULT_PRODUCER, seed, out, runner, times)
 }
 
 /// Parallel [`write_native_par`] with an explicit compiler provenance string (`__TEXT,__blaze_ver`).
 #[allow(clippy::too_many_arguments)]
-pub fn write_native_with_producer_par<'a, R: ExportRunner>(
+pub fn write_native_with_producer_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
-    write_image_par(laid, None, eh, native, symbol_names, identifier, producer, OutputKind::Executable, seed, out, alloc, runner, times)
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_image_par(laid, None, eh, native, symbol_names, identifier, producer, OutputKind::Executable, seed, out, runner, times)
 }
 
 /// Direct-write variant of [`write_native_with_producer_par`] (`mold`-style): copies and relocates
 /// `__TEXT,__text` directly from `members` via `text_plan` into the final pre-sized `out` buffer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_native_with_producer_direct_par<'a, R: ExportRunner>(
+pub(crate) fn write_native_with_producer_direct_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     write_image_par(
         laid,
         Some((members, text_plan)),
@@ -1021,7 +1021,6 @@ pub(crate) fn write_native_with_producer_direct_par<'a, R: ExportRunner>(
         OutputKind::Executable,
         seed,
         out,
-        alloc,
         runner,
         times,
     )
@@ -1031,21 +1030,20 @@ pub(crate) fn write_native_with_producer_direct_par<'a, R: ExportRunner>(
 /// with `install_name`, `LC_DYLD_EXPORTS_TRIE` & `LC_SYMTAB` external defined symbols for
 /// `exports`, no `LC_MAIN` or `LC_LOAD_DYLINKER`, ad-hoc signed with `is_main = false`.
 #[allow(clippy::too_many_arguments)]
-pub fn write_dylib_par<'a, R: ExportRunner>(
+pub fn write_dylib_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     install_name: &str,
     exports: &[DylibExport<'_>],
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     write_image_par(
         laid,
         None,
@@ -1057,7 +1055,6 @@ pub fn write_dylib_par<'a, R: ExportRunner>(
         OutputKind::Dylib { install_name, exports },
         seed,
         out,
-        alloc,
         runner,
         times,
     )
@@ -1065,23 +1062,22 @@ pub fn write_dylib_par<'a, R: ExportRunner>(
 
 /// Direct-write variant of [`write_dylib_par`] (`mold`-style).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_dylib_direct_par<'a, R: ExportRunner>(
+pub(crate) fn write_dylib_direct_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     install_name: &str,
     exports: &[DylibExport<'_>],
     producer: &str,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     write_image_par(
         laid,
         Some((members, text_plan)),
@@ -1093,28 +1089,29 @@ pub(crate) fn write_dylib_direct_par<'a, R: ExportRunner>(
         OutputKind::Dylib { install_name, exports },
         seed,
         out,
-        alloc,
         runner,
         times,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_image_par<'a, R: ExportRunner>(
+const STRTAB_CHUNK_SYMS: usize = 512;
+const SLOT_CHUNK: usize = 2048;
+
+fn write_image_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
     text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
-    eh: &EhSections<'_>,
-    native: Option<&Merged<'_, '_>>,
+    eh: &EhSections,
+    native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     producer: &str,
     kind: OutputKind<'_>,
     seed: &[u8; 32],
-    out: &mut AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    out: &mut CapVec<u8>,
     runner: &R,
     times: &mut ExportLinkTimes,
-) -> Result<[u8; 16], ExportError> {
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let t_write = runner.now_ns();
     if producer.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "producer string" });
@@ -1140,7 +1137,7 @@ fn write_image_par<'a, R: ExportRunner>(
     let const_size = up(u64_of(laid.konst.len(), "__DATA_CONST")?, PAGE);
     let data_file = up(u64_of(laid.data.len(), "__DATA")?, PAGE);
     let mut file_end = text_size;
-    let mut segs: AVec<'_, Seg> = Vec::new_in(alloc);
+    let mut segs = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     if !is_dylib {
         segs.push(Seg { name: "__PAGEZERO", vm: 0, vm_size: BASE, file: 0, file_size: 0, prot: 0, flags: 0, fixups: false });
     }
@@ -1220,7 +1217,10 @@ fn write_image_par<'a, R: ExportRunner>(
         section("__unwind_info", "__TEXT", base, eh.unwind_info_at, u64_of(eh.unwind_info.len(), "__unwind_info")?, eh.unwind_info_at, 2, S_REGULAR),
         section(BLAZE_VER_SECTION, "__TEXT", base, ver_at, ver_len, ver_at, 0, S_REGULAR),
     ];
-    let mut const_sections: AVec<'_, Section<'_>> = Vec::with_capacity_in(DATA_CONST_SECTIONS + laid.placed_sections.len(), alloc);
+    let mut const_sections = LinearGuard::new(
+        CapVec::with_capacity(DATA_CONST_SECTIONS + laid.placed_sections.len()),
+        move |v| v.drop_with(alloc),
+    );
     {
         let mut cursor = laid.got_at + got_size;
         if n > 0 {
@@ -1241,7 +1241,10 @@ fn write_image_par<'a, R: ExportRunner>(
             }
         }
     }
-    let mut data_sections: AVec<'_, Section<'_>> = Vec::with_capacity_in(DATA_SECTIONS + laid.placed_sections.len(), alloc);
+    let mut data_sections = LinearGuard::new(
+        CapVec::with_capacity(DATA_SECTIONS + laid.placed_sections.len()),
+        move |v| v.drop_with(alloc),
+    );
     {
         let reg_data_len = laid.regular_data_end.saturating_sub(laid.data_at);
         if reg_data_len > 0 {
@@ -1261,9 +1264,9 @@ fn write_image_par<'a, R: ExportRunner>(
         OutputKind::Executable => &[],
         OutputKind::Dylib { exports, .. } => exports,
     };
-    let mut extdef_nsect: AVec<'_, u8> = Vec::with_capacity_in(dylib_exports.len(), alloc);
+    let mut extdef_nsect = LinearGuard::new(CapVec::with_capacity(dylib_exports.len()), move |v| v.drop_with(alloc));
     if !dylib_exports.is_empty() {
-        let mut sect_ranges: AVec<'_, (u64, u64)> = Vec::new_in(alloc);
+        let mut sect_ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         for seg in segs.iter() {
             match seg.name {
                 "__TEXT" => {
@@ -1308,31 +1311,36 @@ fn write_image_par<'a, R: ExportRunner>(
     }
 
     // `__LINKEDIT`'s pieces, at offsets from its start.
-    let mut active_libraries: AVec<'_, AString<'_>> = Vec::new_in(alloc);
-    let (fixups_blob, slots, kept_imports, import_row_of) = chained_par(
+    let chain_segments = LinearGuard::new(segs_with_linkedit(&segs, vm_end), move |v| v.drop_with(alloc));
+    let (fixups_blob, slots, kept_imports, import_row_of, active_libraries) = chained_par(
         laid,
         native,
         is_dylib,
-        &segs_with_linkedit(&segs, vm_end, alloc),
-        &mut active_libraries,
-        alloc,
+        &chain_segments,
         runner,
     )?;
-    let mut link: AVec<'_, u8> = Vec::new_in(alloc);
+    LinearGuard::dismiss(chain_segments).free();
+    let fixups_blob = LinearGuard::new(fixups_blob, move |v| v.drop_with(alloc));
+    let slots = LinearGuard::new(slots, move |v| v.drop_with(alloc));
+    let kept_imports = LinearGuard::new(kept_imports, move |v| v.drop_with(alloc));
+    let import_row_of = LinearGuard::new(import_row_of, move |v| v.drop_with(alloc));
+    let active_libraries = LinearGuard::new(active_libraries, move |v| v.drop_with(alloc));
+    let mut link = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let link_off = file_end;
     let fixups_at = u64_of(link.len(), "fixups offset")?;
     link.extend_from_slice(&fixups_blob);
     bytes::pad(&mut link, 8);
     let (trie_at, trie_len) = if is_dylib {
-        let mut trie_entries: AVec<'_, (&[u8], u64, u64)> = Vec::with_capacity_in(dylib_exports.len(), alloc);
+        let mut trie_entries = LinearGuard::new(CapVec::with_capacity(dylib_exports.len()), move |v| v.drop_with(alloc));
         for exp in dylib_exports {
             trie_entries.push((exp.name, EXPORT_KIND_REGULAR, exp.at));
         }
-        let trie = encode_export_trie(&trie_entries, alloc).map_err(|e| match e {
+        let trie = encode_export_trie(&trie_entries).map_err(|e| match e {
             TrieError::Shape { what, .. } => ExportError::InvalidExportName { what },
             TrieError::TooLarge { what, len } => ExportError::TooLarge { what, len },
             TrieError::Alloc => ExportError::TooLarge { what: "LC_DYLD_EXPORTS_TRIE allocation", len: u64::MAX },
         })?;
+        let trie = LinearGuard::new(trie, move |v| v.drop_with(alloc));
         let at = u64_of(link.len(), "exports trie offset")?;
         let len = u64_of(trie.len(), "exports trie length")?;
         link.extend_from_slice(&trie);
@@ -1342,15 +1350,15 @@ fn write_image_par<'a, R: ExportRunner>(
         (0u64, 0u64)
     };
     let starts_at = u64_of(link.len(), "function starts offset")?;
-    let mut homes: AVec<'_, u64> = Vec::with_capacity_in(laid.placed.len(), alloc);
+    let mut homes = LinearGuard::new(CapVec::with_capacity(laid.placed.len()), move |v| v.drop_with(alloc));
     for p in laid.placed.iter() {
         homes.push(p.at);
     }
     homes.sort_unstable();
-    homes.dedup();
+    dedup_by(&mut homes, |a, b| a == b);
     let mut last = 0u64;
     for &home in homes.iter() {
-        blaze_leb128::write_u64_in(&mut link, home - last);
+        bytes::uleb(&mut link, home - last);
         last = home;
     }
     link.push(0);
@@ -1360,10 +1368,10 @@ fn write_image_par<'a, R: ExportRunner>(
     // Parallelize `sanitized_info` scans over `symbol_names`, then build a deterministic O(1)
     // index (keeping the lexicographically smallest name on duplicate `Symbol`, matching
     // `sort_unstable + dedup_by_key` byte-for-byte — Rule 25) and resolve in placement order.
-    let mut local_syms: AVec<'_, (&str, usize, bool, u64)> = Vec::new_in(alloc);
+    let mut local_syms = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     let mut strtab_est = 2usize;
     if !symbol_names.is_empty() {
-        let mut sanitized: AVec<'_, (usize, bool)> = Vec::with_capacity_in(symbol_names.len(), alloc);
+        let mut sanitized = CapVec::with_capacity(symbol_names.len());
         sanitized.resize(symbol_names.len(), (0, false));
         runner.for_each_chunk_mut(sanitized.as_mut_slice(), 512, |start, chunk| {
             for (i, slot) in chunk.iter_mut().enumerate() {
@@ -1372,8 +1380,7 @@ fn write_image_par<'a, R: ExportRunner>(
                 }
             }
         });
-        let mut name_map: Map<Symbol, (&str, usize, bool), FixedState, Alloc<'a>> =
-            Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(symbol_names.len()) });
+        let mut name_map: Map<Symbol, (&str, usize, bool)> = Map::with_capacity(symbol_names.len());
         for (&(sym, name), &(slen, has_nul)) in symbol_names.iter().zip(sanitized.iter()) {
             if slen == 0 {
                 continue;
@@ -1396,13 +1403,15 @@ fn write_image_par<'a, R: ExportRunner>(
                 strtab_est = strtab_est.saturating_add(slen + 2);
             }
         }
+        name_map.free();
+        sanitized.free();
     }
     let n_local = local_syms.len();
     let n_extdef = dylib_exports.len();
     let n_undef = kept_imports.len();
-    let mut local_strx: AVec<'_, u32> = Vec::with_capacity_in(n_local, alloc);
-    let mut extdef_strx: AVec<'_, u32> = Vec::with_capacity_in(n_extdef, alloc);
-    let mut import_strx: AVec<'_, u32> = Vec::with_capacity_in(n_undef, alloc);
+    let mut local_strx = LinearGuard::new(CapVec::with_capacity(n_local), move |v| v.drop_with(alloc));
+    let mut extdef_strx = LinearGuard::new(CapVec::with_capacity(n_extdef), move |v| v.drop_with(alloc));
+    let mut import_strx = LinearGuard::new(CapVec::with_capacity(n_undef), move |v| v.drop_with(alloc));
     let mut strx = 2u32;
     for &(_name, slen, _has_nul, _value) in local_syms.iter() {
         local_strx.push(strx);
@@ -1533,7 +1542,6 @@ fn write_image_par<'a, R: ExportRunner>(
     }
 
     // Populate `strtab` in parallel chunks via `map_splits_mut`.
-    const STRTAB_CHUNK_SYMS: usize = 512;
     let local_strtab_end = extdef_strx
         .first()
         .or_else(|| import_strx.first())
@@ -1541,7 +1549,7 @@ fn write_image_par<'a, R: ExportRunner>(
         .unwrap_or(strtab_raw_len);
     if n_local > 0 {
         let num_chunks = n_local.div_ceil(STRTAB_CHUNK_SYMS);
-        let mut splits: AVec<'_, usize> = Vec::with_capacity_in(num_chunks + 1, alloc);
+        let mut splits = CapVec::with_capacity(num_chunks + 1);
         splits.push(0);
         for c in 1..num_chunks {
             let sym_i = c * STRTAB_CHUNK_SYMS;
@@ -1553,8 +1561,7 @@ fn write_image_par<'a, R: ExportRunner>(
             splits.push(off);
         }
         splits.push(local_strtab_end.saturating_sub(2));
-        let mut done: AVec<'_, Option<()>> = Vec::with_capacity_in(num_chunks, alloc);
-        done.resize(num_chunks, None);
+        let mut done: CapVec<Option<()>> = CapVec::from_elem(None, num_chunks);
         let local_syms_slice = local_syms.as_slice();
         if let Some(region) = link.get_mut(strtab_start + 2..strtab_start + local_strtab_end) {
             runner.map_splits_mut(region, splits.as_slice(), done.as_mut_slice(), |part_idx, slice| {
@@ -1591,6 +1598,8 @@ fn write_image_par<'a, R: ExportRunner>(
                 }
             });
         }
+        done.free();
+        splits.free();
     }
     let mut str_pos = strtab_start + local_strtab_end;
     for exp in dylib_exports {
@@ -1644,7 +1653,7 @@ fn write_image_par<'a, R: ExportRunner>(
     // The header and load commands, built first as a list (commands.rs): `ncmds` and
     // `sizeofcmds` are the list's, and the room `plan_for` / `plan_for_dylib` kept before the
     // code (`text_at`) is checked against it in every build.
-    let mut cmds = Commands::new(alloc);
+    let mut cmds = LinearGuard::new(Commands::new(), |cmds| cmds.free());
     for seg in segs.iter() {
         match seg.name {
             "__TEXT" => cmds.segment(segment(seg, base), text_sections),
@@ -1683,7 +1692,7 @@ fn write_image_par<'a, R: ExportRunner>(
         starts: (link_off + starts_at, starts_len),
         signature: (code_limit, sig_len),
     };
-    let libraries: &[AString<'_>] = active_libraries.as_slice();
+    let libraries = active_libraries.iter().copied();
     let (header, what_header) = match kind {
         OutputKind::Executable => {
             tail(&t, libraries, |command| cmds.push(command));
@@ -1699,7 +1708,9 @@ fn write_image_par<'a, R: ExportRunner>(
     let code_limit_usize = usize_of(code_limit, "the Mach-O pre-signature size")?;
     let link_off_usize = usize_of(link_off, "__LINKEDIT offset")?;
     out.reserve_exact(final_file_len);
-    let uuid_at = match cmds.write(out, header, laid.text_at) {
+    let written = cmds.write(out, header, laid.text_at);
+    LinearGuard::dismiss(cmds).free();
+    let uuid_at = match written {
         Ok(written) => written.uuid_at,
         Err(CommandsError::Room { need, room }) => return Err(ExportError::HeaderRoom { what: what_header, need, room }),
         Err(CommandsError::Field { what, value }) => return Err(ExportError::TooLarge { what, len: value }),
@@ -1717,7 +1728,7 @@ fn write_image_par<'a, R: ExportRunner>(
         let Some(text_dst) = out.get_mut(text_at_usize..text_at_usize + text_len_usize) else {
             return Err(ExportError::TooLarge { what: "__text output slice", len: laid.text_at + laid.text_len_bytes() });
         };
-        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, alloc, runner)?;
+        text_plan.emit_into_par(members, laid.imports.as_slice(), text_dst, runner)?;
         direct_reloc_ns = runner.now_ns().saturating_sub(t_reloc_emit);
         times.reloc_ns = times.reloc_ns.saturating_add(direct_reloc_ns);
     } else if !laid.text.is_empty() {
@@ -1779,10 +1790,9 @@ fn write_image_par<'a, R: ExportRunner>(
     if native.is_none() && written >= 512 {
         // `slots` is strictly sorted ascending by 8-byte aligned file offset `at < link_off`,
         // so partitioning `out[..link_off]` at chunk start offsets yields disjoint mutable slices.
-        const SLOT_CHUNK: usize = 2048;
         let active_slots = slots.get(..written).unwrap_or(&[]);
         let num_chunks = written.div_ceil(SLOT_CHUNK);
-        let mut splits: AVec<'_, usize> = Vec::with_capacity_in(num_chunks + 1, alloc);
+        let mut splits = LinearGuard::new(CapVec::with_capacity(num_chunks + 1), move |v| v.drop_with(alloc));
         splits.push(0);
         for c in 1..num_chunks {
             if let Some(&(slot_at, _)) = active_slots.get(c * SLOT_CHUNK) {
@@ -1790,7 +1800,7 @@ fn write_image_par<'a, R: ExportRunner>(
             }
         }
         splits.push(link_off_usize);
-        let mut done: AVec<'_, Option<Result<(), ExportError>>> = Vec::from_elem_in(None, num_chunks, alloc);
+        let mut done: CapVec<Option<Result<(), ExportError>>> = CapVec::from_elem(None, num_chunks);
         let splits_slice = splits.as_slice();
         if let Some(pre_link) = out.get_mut(..link_off_usize) {
             runner.map_splits_mut(pre_link, splits_slice, done.as_mut_slice(), |part_idx, slice| {
@@ -1809,9 +1819,9 @@ fn write_image_par<'a, R: ExportRunner>(
                 Ok(())
             });
         }
-        for res in done.into_iter().flatten() {
-            res?;
-        }
+        let result = done.iter().copied().flatten().try_for_each(|res| res);
+        done.free();
+        result?;
     } else if let Some(active_slots) = slots.get(..written) {
         for &(at, value) in active_slots {
             bytes::set64(out, usize_of(file_of(at), "chained fixup slot")?, value);
@@ -1823,7 +1833,7 @@ fn write_image_par<'a, R: ExportRunner>(
     // then parallel 4 KiB SHA-256 `LC_CODE_SIGNATURE`.
     let t_uuid = runner.now_ns();
     let hash_input = out.get(..code_limit_usize).unwrap_or(&[]);
-    let digest = parallel_blake3_seeded(UUID_DOMAIN, seed, hash_input, alloc, runner);
+    let digest = parallel_blake3_seeded(UUID_DOMAIN, seed, hash_input, runner);
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&digest[..16]);
     if let Some(dst) = out.get_mut(uuid_at..uuid_at + 16) {
@@ -1832,7 +1842,7 @@ fn write_image_par<'a, R: ExportRunner>(
     times.uuid_ns = runner.now_ns().saturating_sub(t_uuid);
 
     let t_sign = runner.now_ns();
-    sign::sign_par(out, identifier, text_size, !is_dylib, runner);
+    sign::sign_cap(out, identifier, text_size, !is_dylib, runner);
     if late
         && let Some(&(at, value)) = slots.last()
     {
@@ -1843,8 +1853,8 @@ fn write_image_par<'a, R: ExportRunner>(
 }
 
 /// The segments in load-command order with `__LINKEDIT` last, as the chained fixups count them.
-fn segs_with_linkedit<'a>(segs: &[Seg], end: u64, alloc: Alloc<'a>) -> AVec<'a, Seg> {
-    let mut all: AVec<'a, Seg> = Vec::with_capacity_in(segs.len() + 1, alloc);
+fn segs_with_linkedit(segs: &[Seg], end: u64) -> CapVec<Seg> using alloc: Alloc<'_> {
+    let mut all = CapVec::with_capacity(segs.len() + 1);
     all.extend_from_slice(segs);
     all.push(Seg { name: "__LINKEDIT", vm: end, vm_size: 0, file: 0, file_size: 0, prot: VM_PROT_READ, flags: 0, fixups: false });
     all
@@ -1857,7 +1867,7 @@ const CS_HASHTYPE_SHA256: u8 = 2;
 /// (`EhSections`, deduplicated `symbol_names`, and code-signature `identifier`) for
 /// [`SlotTable::from_laid`] and [`DeltaPlan::plan_from_laid`].
 pub fn macho_aux_digest(
-    eh: &EhSections<'_>,
+    eh: &EhSections,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
     alloc: Alloc<'_>,
@@ -1875,20 +1885,23 @@ pub fn macho_aux_digest(
     h.update(&u64::try_from(identifier.len()).unwrap_or(u64::MAX).to_le_bytes());
     h.update(identifier.as_bytes());
 
-    let mut canon: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(symbol_names.len(), alloc);
-    for &(sym, name) in symbol_names {
-        let (slen, _) = sanitized_info(name);
-        if slen > 0 {
-            canon.push((sym, name));
+    with alloc = alloc {
+        let mut canon = CapVec::with_capacity(symbol_names.len());
+        for &(sym, name) in symbol_names {
+            let (slen, _) = sanitized_info(name);
+            if slen > 0 {
+                canon.push((sym, name));
+            }
         }
-    }
-    canon.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    canon.dedup_by(|later, kept| later.0 == kept.0);
-    h.update(&u64::try_from(canon.len()).unwrap_or(u64::MAX).to_le_bytes());
-    for &(sym, name) in canon.iter() {
-        h.update(&sym.0);
-        h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
-        h.update(name.as_bytes());
+        canon.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        dedup_by(&mut canon, |later, kept| later.0 == kept.0);
+        h.update(&u64::try_from(canon.len()).unwrap_or(u64::MAX).to_le_bytes());
+        for &(sym, name) in canon.iter() {
+            h.update(&sym.0);
+            h.update(&u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+            h.update(name.as_bytes());
+        }
+        canon.free();
     }
     h.finish().0
 }
@@ -1937,7 +1950,7 @@ fn name16_eq(field: &[u8], expected: &[u8]) -> bool {
 }
 
 #[inline]
-fn mark_dirty_pages(start: usize, len: usize, page_bytes: usize, dirty_pages: &mut AVec<'_, usize>) {
+fn mark_dirty_pages(start: usize, len: usize, page_bytes: usize, dirty_pages: &mut CapVec<usize>) using alloc: Alloc<'_> {
     if len == 0 || page_bytes == 0 {
         return;
     }
@@ -2205,6 +2218,16 @@ pub fn try_patch_macho_in_place(
     uuid_seed: Option<&[u8; 32]>,
     alloc: Alloc<'_>,
 ) -> Result<PatchOutcome, ExportError> {
+    with alloc = alloc {
+        patch_macho_in_place(existing_image, plan, uuid_seed)
+    }
+}
+
+fn patch_macho_in_place(
+    existing_image: &mut [u8],
+    plan: &DeltaPlan<'_>,
+    uuid_seed: Option<&[u8; 32]>,
+) -> Result<PatchOutcome, ExportError> using alloc: Alloc<'_> {
     let parsed = match inspect_macho_for_patch(existing_image, plan) {
         Ok(p) => p,
         Err(reason) => return Ok(PatchOutcome::NeedFullLink { reason }),
@@ -2252,7 +2275,10 @@ pub fn try_patch_macho_in_place(
         return Ok(PatchOutcome::Patched { patched_fns: 0, rehashed_pages: 0 });
     }
 
-    let mut dirty_pages: AVec<'_, usize> = Vec::with_capacity_in(plan.patches_len().saturating_mul(2), alloc);
+    let mut dirty_pages = LinearGuard::new(
+        CapVec::with_capacity(plan.patches_len().saturating_mul(2)),
+        move |v| v.drop_with(alloc),
+    );
 
     // Overwrite ONLY the changed function slots inside `__TEXT,__text`.
     for idx in 0..plan.patches_len() {
@@ -2298,7 +2324,7 @@ pub fn try_patch_macho_in_place(
     // Deduplicate & sort touched 4 KiB page indices, then re-hash ONLY those `k` pages into the
     // `CS_CodeDirectory` SHA-256 slot table!
     dirty_pages.sort_unstable();
-    dirty_pages.dedup();
+    dedup_by(&mut dirty_pages, |a, b| a == b);
 
     for &page in dirty_pages.iter() {
         if page >= parsed.n_code_slots {
@@ -2357,6 +2383,7 @@ mod par_tests {
         Data, DataPlace, DataWord, Entry, Panic, Platform, RecordFunction, RecordsProgramIn, Tier,
     };
     use crate::tests::ThreadExportRunner;
+    use blaze_own::FixedString;
     use crate::{check, export_records_par};
 
     struct MachoTestDeclares;
@@ -2383,40 +2410,51 @@ mod par_tests {
         idx
     }
 
+    fn encode_test_record(record: Emitted<'_>) -> CapVec<u8> using alloc: Alloc<'_> {
+        let mut bytes = blaze_own::Vec::new_in(alloc);
+        encode(&seal(record).unwrap(), &mut bytes);
+        CapVec::from_slice(bytes.as_slice())
+    }
+
+    fn test_name(args: core::fmt::Arguments<'_>) -> FixedString<64> {
+        let mut name = FixedString::new();
+        name.write_fmt(args).unwrap();
+        name
+    }
+
     #[test]
     fn macho_write_native_par_is_byte_identical_across_worker_counts_with_fixups_eh_and_symtab() {
         let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            assert_macho_parallel_determinism();
+        }
+    }
+
+    fn assert_macho_parallel_determinism() using alloc: Alloc<'_> {
         let main_sym = Symbol::of_name("main");
         let pers_sym = Symbol::of_name("personality");
         let ro_sym = Symbol::of_name("ro_table");
         let rw_sym = Symbol::of_name("rw_table");
 
-        let mut records: AVec<'_, (Symbol, AVec<'static, u8>)> = Vec::new_in(alloc);
-        let mut owned_names: AVec<'_, (Symbol, AString<'static>)> = Vec::new_in(alloc);
+        let mut records = CapVec::new();
+        let mut owned_names = CapVec::new();
 
         // Personality (no frame)
         {
             let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
-            let mut enc = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut enc);
-            records.push((pers_sym, enc));
-            let mut name = AString::new_in(alloc);
-            name.push_str("rust_eh_personality");
-            owned_names.push((pers_sym, name));
+            records.push((pers_sym, encode_test_record(r)));
+            owned_names.push((pers_sym, test_name(format_args!("rust_eh_personality"))));
         }
 
         // 700 functions (> STRTAB_CHUNK_SYMS = 512) with C imports, landing pads, NUL-containing
         // and duplicate symbol names to exercise every parallel path in `eh_out` and `macho`.
         let num_fns = 700usize;
-        let mut sym_buf = AString::new_in(alloc);
         for idx in 0..num_fns {
             let sym = if idx == 0 {
                 main_sym
             } else {
-                sym_buf.clear();
-                let _ = write!(sym_buf, "m_fn_{idx}");
-                Symbol::of_name(sym_buf.as_str())
+                Symbol::of_name(test_name(format_args!("m_fn_{idx}")).as_str())
             };
             let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes());
@@ -2441,30 +2479,23 @@ mod par_tests {
                 r.unwind_frame = Some(Frame::PLAIN);
             }
             declare(&mut r, &MachoTestDeclares).unwrap();
-            let mut enc = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut enc);
-            records.push((sym, enc));
-            let mut owned = AString::new_in(alloc);
-            if idx % 17 == 0 {
-                let _ = write!(owned, "crate::mod\0_fn_{idx}");
+            records.push((sym, encode_test_record(r)));
+            let owned = if idx % 17 == 0 {
+                test_name(format_args!("crate::mod\0_fn_{idx}"))
             } else {
-                let _ = write!(owned, "crate::mod_fn_{idx}");
-            }
+                test_name(format_args!("crate::mod_fn_{idx}"))
+            };
             owned_names.push((sym, owned));
             if idx == 5 {
                 // Duplicate symbol with lexicographically smaller name to verify deterministic dedup.
-                let mut dup = AString::new_in(alloc);
-                dup.push_str("aaa_canonical_name");
-                owned_names.push((sym, dup));
+                owned_names.push((sym, test_name(format_args!("aaa_canonical_name"))));
             }
         }
 
         // Data items in BOTH `__DATA_CONST` (ReadOnly) and `__DATA` (Writable) with pointer fixups
         // across multiple 16 KiB pages so per-segment chained fixups run across multiple segments.
-        let mut ro_bytes: AVec<'_, u8> = Vec::with_capacity_in(32 * 1024, alloc);
-        ro_bytes.resize(32 * 1024, 0);
-        let mut rw_bytes: AVec<'_, u8> = Vec::with_capacity_in(32 * 1024, alloc);
-        rw_bytes.resize(32 * 1024, 0);
+        let ro_bytes = CapVec::from_elem(0u8, 32 * 1024);
+        let rw_bytes = CapVec::from_elem(0u8, 32 * 1024);
         let ro_words: [DataWord; 4] = core::array::from_fn(|p| DataWord {
             at: u32::try_from(p * 8192).unwrap(),
             target: Some(Target { space: Space::Func, symbol: main_sym }),
@@ -2494,11 +2525,11 @@ mod par_tests {
             },
         ];
 
-        let mut funcs: AVec<'_, RecordFunction<'_>> = Vec::with_capacity_in(records.len(), alloc);
+        let mut funcs = CapVec::with_capacity(records.len());
         for (s, b) in records.iter() {
             funcs.push(RecordFunction { symbol: *s, record: read_v2(b.as_slice()).unwrap(), tier: Tier::Fast });
         }
-        let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
+        let mut sym_names = CapVec::with_capacity(owned_names.len());
         for (s, n) in owned_names.iter() {
             sym_names.push((*s, n.as_str()));
         }
@@ -2520,13 +2551,13 @@ mod par_tests {
             producer: None,
         };
 
-        let mut seq_out = Vec::new_in(alloc);
+        let mut seq_out = blaze_own::Vec::new_in(alloc);
         let (seq_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut seq_out, alloc, &SequentialExportRunner)
             .expect("sequential Mach-O export");
         check::macho(&seq_out).expect("sequential Mach-O validates");
 
         for workers in [2usize, 4, 8] {
-            let mut par_out = Vec::new_in(alloc);
+            let mut par_out = blaze_own::Vec::new_in(alloc);
             let runner = ThreadExportRunner::new_forced(workers);
             let (par_exp, _) = export_records_par(&prog, Platform::MacosArm64, &mut par_out, alloc, &runner)
                 .expect("parallel Mach-O export");
@@ -2538,14 +2569,27 @@ mod par_tests {
             );
             check::macho(&par_out).expect("parallel Mach-O validates");
         }
+        funcs.free();
+        sym_names.free();
+        owned_names.free();
+        records.drop_with_fn(alloc, |(_, bytes)| bytes.drop_with(alloc));
+        ro_bytes.free();
+        rw_bytes.free();
     }
 
     #[test]
     fn macho_delta_patch_link_matches_full_rebuild_bit_for_bit_and_rejects_every_skip_reason() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            assert_macho_delta_matches_rebuild();
+        }
+    }
+
+    fn assert_macho_delta_matches_rebuild() using alloc: Alloc<'_> {
         use crate::eh_out::{eh_room, eh_sections};
         use crate::layout::{Member, lay_out};
 
-        fn make_fn_record<'a>(imm: u16, extra_nops: usize, call_target: Option<Symbol>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        fn make_fn_record(imm: u16, extra_nops: usize, call_target: Option<Symbol>) -> CapVec<u8> using alloc: Alloc<'_> {
             let mut r = Emitted::new_in(alloc);
             r.code.extend_from_slice(&0xA9BF_7BFDu32.to_le_bytes()); // stp fp, lr, [sp, #-16]!
             r.code.extend_from_slice(&0x9100_03FDu32.to_le_bytes()); // mov fp, sp
@@ -2567,21 +2611,18 @@ mod par_tests {
             r.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes()); // ret
             r.unwind_frame = Some(Frame::PLAIN);
             declare(&mut r, &MachoTestDeclares).unwrap();
-            let mut enc = Vec::new_in(alloc);
-            encode(&seal(r).unwrap(), &mut enc);
-            enc
+            encode_test_record(r)
         }
 
         fn build_full<'a, 'r>(
             syms: &[Symbol],
-            recs: &'r [AVec<'a, u8>],
+            recs: &'r [CapVec<u8>],
             data_items: &'r [Data<'r>],
             main_sym: Symbol,
             names: &[(Symbol, &str)],
             seed: &[u8; 32],
-            alloc: Alloc<'a>,
-        ) -> (Laid<'a, 'r>, [u8; 32], AVec<'a, u8>) {
-            let mut members: AVec<'_, Member<'r>> = Vec::with_capacity_in(recs.len(), alloc);
+        ) -> (Laid<'a, 'r>, [u8; 32], CapVec<u8>) using alloc: Alloc<'a> {
+            let mut members = CapVec::with_capacity(recs.len());
             for (s, b) in syms.iter().zip(recs.iter()) {
                 members.push(Member {
                     symbol: *s,
@@ -2589,16 +2630,17 @@ mod par_tests {
                     tier: Some(Tier::Fast),
                 });
             }
-            let tail = eh_room(&members, None, Platform::MacosArm64, alloc).unwrap();
+            let tail = eh_room(&members, None, Platform::MacosArm64).unwrap();
             let laid = lay_out(&members, data_items, main_sym, None, plan(), tail, alloc).unwrap();
-            let eh = eh_sections(&laid, &members, None, Platform::MacosArm64, alloc).unwrap();
+            let eh = eh_sections(&laid, &members, None, Platform::MacosArm64).unwrap();
             let aux = macho_aux_digest(&eh, names, "delta_test", alloc);
-            let mut img = Vec::new_in(alloc);
-            write_native(&laid, &eh, None, names, "delta_test", seed, &mut img, alloc).unwrap();
+            let mut img = CapVec::new();
+            write_native(&laid, &eh, None, names, "delta_test", seed, &mut img).unwrap();
+            eh.free();
+            members.free();
             (laid, aux, img)
         }
 
-        let alloc = blaze_own::testing::heap().alloc();
         let main_sym = Symbol::of_name("delta_main");
         let callee_sym = Symbol::of_name("delta_callee_target");
         let ro_sym = Symbol::of_name("delta_ro");
@@ -2606,10 +2648,9 @@ mod par_tests {
         // 200 distinct functions (~200+ KiB binary -> > 50 4 KiB CodeDirectory pages).
         let num_fns = 200usize;
         let target_idx = 100usize;
-        let mut syms: AVec<'_, Symbol> = Vec::with_capacity_in(num_fns, alloc);
-        let mut base_recs: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(num_fns, alloc);
-        let mut owned_names: AVec<'_, (Symbol, AString<'_>)> = Vec::with_capacity_in(num_fns, alloc);
-        let mut name_buf = AString::new_in(alloc);
+        let mut syms = CapVec::with_capacity(num_fns);
+        let mut base_recs = CapVec::with_capacity(num_fns);
+        let mut owned_names = CapVec::with_capacity(num_fns);
 
         for idx in 0..num_fns {
             let sym = if idx == 0 {
@@ -2617,17 +2658,13 @@ mod par_tests {
             } else if idx == 1 {
                 callee_sym
             } else {
-                name_buf.clear();
-                let _ = write!(name_buf, "delta_fn_{idx}");
-                Symbol::of_name(name_buf.as_str())
+                Symbol::of_name(test_name(format_args!("delta_fn_{idx}")).as_str())
             };
             syms.push(sym);
             // Each function ~160 bytes (32 NOPs + prologue/call/epilogue) so image spans 50+ 4 KiB pages.
             let call = if idx == 0 || idx == target_idx { Some(callee_sym) } else { None };
-            base_recs.push(make_fn_record(u16::try_from(idx + 1).unwrap(), 32, call, alloc));
-            let mut s = AString::new_in(alloc);
-            let _ = write!(s, "pkg::delta_fn_{idx}");
-            owned_names.push((sym, s));
+            base_recs.push(make_fn_record(u16::try_from(idx + 1).unwrap(), 32, call));
+            owned_names.push((sym, test_name(format_args!("pkg::delta_fn_{idx}"))));
         }
 
         let ro_bytes = [0u8; 64];
@@ -2644,38 +2681,36 @@ mod par_tests {
             outside: &[],
             place: DataPlace::ReadOnly,
         }];
-        let mut sym_names: AVec<'_, (Symbol, &str)> = Vec::with_capacity_in(owned_names.len(), alloc);
+        let mut sym_names = CapVec::with_capacity(owned_names.len());
         for (s, n) in owned_names.iter() {
             sym_names.push((*s, n.as_str()));
         }
 
         let seed = [0x3Cu8; 32];
-        let (base_laid, base_aux, base_img) = build_full(&syms, &base_recs, &data_items, main_sym, &sym_names, &seed, alloc);
+        let (base_laid, base_aux, base_img) = build_full(&syms, &base_recs, &data_items, main_sym, &sym_names, &seed);
         let base_facts = check::macho(&base_img).expect("baseline Mach-O valid");
         assert!(base_facts.pages >= 10, "expected >= 10 4 KiB code-signature pages (got {})", base_facts.pages);
 
         let prev_slots = SlotTable::from_laid(&base_laid, base_aux, alloc).expect("baseline SlotTable");
+        base_laid.free();
 
         // 1. Edit ONE function (`target_idx`, same size, different immediate): full rebuild vs delta patch!
-        let mut edited_recs: AVec<'_, AVec<'_, u8>> = Vec::with_capacity_in(base_recs.len(), alloc);
+        let mut edited_recs = CapVec::with_capacity(base_recs.len());
         for (i, b) in base_recs.iter().enumerate() {
             if i == target_idx {
-                edited_recs.push(make_fn_record(0xBEEF, 32, Some(callee_sym), alloc));
+                edited_recs.push(make_fn_record(0xBEEF, 32, Some(callee_sym)));
             } else {
-                let mut copy = Vec::with_capacity_in(b.len(), alloc);
-                copy.extend_from_slice(b.as_slice());
-                edited_recs.push(copy);
+                edited_recs.push(CapVec::from_slice(b.as_slice()));
             }
         }
-        let (edited_laid, edited_aux, full_rebuild_img) = build_full(&syms, &edited_recs, &data_items, main_sym, &sym_names, &seed, alloc);
+        let (edited_laid, edited_aux, full_rebuild_img) = build_full(&syms, &edited_recs, &data_items, main_sym, &sym_names, &seed);
         assert_ne!(base_img.as_slice(), full_rebuild_img.as_slice());
 
         let delta_plan = DeltaPlan::plan_from_laid(&prev_slots, &edited_laid, edited_aux, alloc)
             .expect("1-fn edit must produce a valid DeltaPlan");
         assert_eq!(delta_plan.patches_len(), 1, "only the 1 edited function should be patched");
 
-        let mut patched_img: AVec<'_, u8> = Vec::with_capacity_in(base_img.len(), alloc);
-        patched_img.extend_from_slice(base_img.as_slice());
+        let mut patched_img = CapVec::from_slice(base_img.as_slice());
         let outcome = try_patch_macho_in_place(patched_img.as_mut_slice(), &delta_plan, Some(&seed), alloc)
             .expect("delta patch should not error");
         match outcome {
@@ -2698,7 +2733,7 @@ mod par_tests {
 
         // 2. Direct `plan_changed_members` (zero full relayout) with a SHRUNK function body:
         //    pads trailing bytes in slot with ARM64 NOP (0xD503_201F) and rehashes ONLY touched pages!
-        let shrunk_rec = make_fn_record(0xCAFE, 20, Some(callee_sym), alloc);
+        let shrunk_rec = make_fn_record(0xCAFE, 20, Some(callee_sym));
         let shrunk_member = [Member {
             symbol: syms[target_idx],
             record: read_v2(shrunk_rec.as_slice()).unwrap(),
@@ -2722,8 +2757,7 @@ mod par_tests {
         for chunk in pbytes[usize::try_from(pslot.code_len).unwrap()..].chunks_exact(4) {
             assert_eq!(chunk, &0xD503_201Fu32.to_le_bytes());
         }
-        let mut shrunk_img: AVec<'_, u8> = Vec::with_capacity_in(base_img.len(), alloc);
-        shrunk_img.extend_from_slice(base_img.as_slice());
+        let mut shrunk_img = CapVec::from_slice(base_img.as_slice());
         let shrunk_outcome = try_patch_macho_in_place(shrunk_img.as_mut_slice(), &shrunk_plan, None, alloc)
             .expect("shrunk delta patch");
         match shrunk_outcome {
@@ -2742,24 +2776,23 @@ mod par_tests {
             PatchOutcome::NeedFullLink { reason: PatchSkipReason::MissingExistingImage }
         );
         // 3b. Bad magic -> HeaderOrLoadCommandMismatch
-        let mut bad_hdr: AVec<'_, u8> = Vec::with_capacity_in(base_img.len(), alloc);
-        bad_hdr.extend_from_slice(base_img.as_slice());
+        let mut bad_hdr = CapVec::from_slice(base_img.as_slice());
         bad_hdr[0] ^= 0xFF;
         assert_eq!(
             try_patch_macho_in_place(bad_hdr.as_mut_slice(), &delta_plan, None, alloc).unwrap(),
             PatchOutcome::NeedFullLink { reason: PatchSkipReason::HeaderOrLoadCommandMismatch }
         );
         // 3c. Function grew past its aligned slot -> FunctionGrewPastSlot
-        let grown_rec = make_fn_record(0xDEAD, 80, Some(callee_sym), alloc);
+        let grown_rec = make_fn_record(0xDEAD, 80, Some(callee_sym));
         let grown_member = [Member {
             symbol: syms[target_idx],
             record: read_v2(grown_rec.as_slice()).unwrap(),
             tier: Some(Tier::Fast),
         }];
-        let grown_err = DeltaPlan::plan_changed_members(&prev_slots, &grown_member, |_| None, |_| None, |_| None, alloc);
+        let grown_err = expect_patch_skip(DeltaPlan::plan_changed_members(&prev_slots, &grown_member, |_| None, |_| None, |_| None, alloc));
         assert!(matches!(
             grown_err,
-            Err(PatchSkipReason::FunctionGrewPastSlot { symbol, need, have })
+            PatchSkipReason::FunctionGrewPastSlot { symbol, need, have }
                 if symbol == syms[target_idx] && need > have
         ));
         // 3d. Unknown function -> FunctionSetChanged
@@ -2769,19 +2802,18 @@ mod par_tests {
             tier: Some(Tier::Fast),
         }];
         assert_eq!(
-            DeltaPlan::plan_changed_members(&prev_slots, &unknown_member, |_| None, |_| None, |_| None, alloc).err(),
-            Some(PatchSkipReason::FunctionSetChanged)
+            expect_patch_skip(DeltaPlan::plan_changed_members(&prev_slots, &unknown_member, |_| None, |_| None, |_| None, alloc)),
+            PatchSkipReason::FunctionSetChanged
         );
         // 3e. Aux/symtab digest changed -> DataOrSymtabChanged
         let mut diff_aux = edited_aux;
         diff_aux[0] ^= 0x01;
         assert_eq!(
-            DeltaPlan::plan_from_laid(&prev_slots, &edited_laid, diff_aux, alloc).err(),
-            Some(PatchSkipReason::DataOrSymtabChanged)
+            expect_patch_skip(DeltaPlan::plan_from_laid(&prev_slots, &edited_laid, diff_aux, alloc)),
+            PatchSkipReason::DataOrSymtabChanged
         );
         // 3f. Corrupted CodeDirectory magic -> SignatureMissing
-        let mut bad_sig: AVec<'_, u8> = Vec::with_capacity_in(base_img.len(), alloc);
-        bad_sig.extend_from_slice(base_img.as_slice());
+        let mut bad_sig = CapVec::from_slice(base_img.as_slice());
         // Locate SuperBlob magic `0xFADE_0CC0` at the tail and corrupt it.
         let sb_magic = sign::SUPER_BLOB.to_be_bytes();
         let sb_pos = bad_sig
@@ -2793,5 +2825,31 @@ mod par_tests {
             try_patch_macho_in_place(bad_sig.as_mut_slice(), &delta_plan, None, alloc).unwrap(),
             PatchOutcome::NeedFullLink { reason: PatchSkipReason::SignatureMissing }
         );
+        delta_plan.free();
+        shrunk_plan.free();
+        edited_laid.free();
+        edited_recs.drop_with_alloc_elems(alloc);
+        base_recs.drop_with_alloc_elems(alloc);
+        grown_rec.free();
+        shrunk_rec.free();
+        bad_sig.free();
+        bad_hdr.free();
+        shrunk_img.free();
+        patched_img.free();
+        full_rebuild_img.free();
+        base_img.free();
+        sym_names.free();
+        owned_names.free();
+        syms.free();
+    }
+
+    fn expect_patch_skip(result: Result<DeltaPlan<'_>, PatchSkipReason>) -> PatchSkipReason using alloc: Alloc<'_> {
+        match result {
+            Err(reason) => reason,
+            Ok(plan) => {
+                plan.free();
+                panic!("unexpected delta plan");
+            }
+        }
     }
 }

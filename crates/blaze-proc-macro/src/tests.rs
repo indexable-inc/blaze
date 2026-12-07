@@ -114,10 +114,8 @@ unsafe extern "C-unwind" fn mock_ts_from_str_expand(
     assert_eq!(reply.len(), 6, "unexpected TsFromStr reply length: {reply:?}");
     assert_eq!(reply[0], 0, "TsFromStr returned Err");
     assert_eq!(reply[1], 0, "TsFromStr returned None");
-    let mut out = Vec::with_capacity(6);
-    out.push(0u8); // Ok
-    out.push(0u8); // Some(handle)
-    out.extend_from_slice(&reply[2..6]);
+    let mut out = [0u8; 6];
+    out[2..].copy_from_slice(&reply[2..6]);
     // SAFETY: `out` is a valid buffer of length 6.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
     0
@@ -165,8 +163,8 @@ unsafe extern "C-unwind" fn mock_env_and_cwd_expand(
     let mut reply = vec![0u8; reply_len];
     // SAFETY: `reply` has `reply_len` writable bytes.
     unsafe { ((*cb).reply)((*cb).ctx, reply.as_mut_ptr()) };
-    let mut out = vec![0u8, 0u8];
-    out.extend_from_slice(&reply[2..6]);
+    let mut out = [0u8; 6];
+    out[2..].copy_from_slice(&reply[2..6]);
     // SAFETY: Valid `out` slice.
     unsafe { ((*cb).output)((*cb).ctx, out.as_ptr(), out.len()) };
     0
@@ -240,9 +238,8 @@ unsafe extern "C-unwind" fn mock_span_line_expand(
     _input: *const u8,
     _len: usize,
 ) -> u32 {
-    let mut req = Vec::with_capacity(5);
-    req.push(20u8); // Method::SpanLine
-    req.extend_from_slice(&2u32.to_le_bytes()); // CALL_SITE
+    let mut req = [20u8; 5]; // Method::SpanLine
+    req[1..].copy_from_slice(&2u32.to_le_bytes()); // CALL_SITE
     // SAFETY: Valid host callback table.
     let _ = unsafe { ((*cb).dispatch)((*cb).ctx, req.as_ptr(), req.len()) };
     0
@@ -893,7 +890,7 @@ fn a_fetched_package_s_macro_reads_its_own_manifest_and_nothing_above_it() {
     let dir = sandbox.var("CARGO_MANIFEST_DIR").ok().flatten().expect("CARGO_MANIFEST_DIR is given");
     let how = Open { dirflags: 0, oflags: 0, rights_base: 0, rights_inheriting: 0, fdflags: 0 };
     let fd = sandbox.open(ROOT_FD, format!("{dir}/Cargo.toml").as_bytes(), how).expect("not stopped").expect("the manifest opens");
-    let mut bytes = vec![0; 256];
+    let mut bytes = [0; 256];
     let n = sandbox.read(fd, &mut bytes).expect("not stopped").expect("it reads");
     assert_eq!(&bytes[..n], MANIFEST);
     let src = sandbox.open(ROOT_FD, format!("{dir}/src").as_bytes(), how).expect("not stopped").expect("the folder opens");

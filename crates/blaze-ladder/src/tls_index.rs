@@ -33,9 +33,11 @@ use blaze_build::tls::{SelfPointer, TlsError};
 use blaze_code::record::Symbol;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::ItemKey;
 
 use crate::code_records::{Callee, CodeRecordError, Declared, InstanceNames, KeyParts, RecordRun, make_entry};
+use crate::guarded::{Covariant, guard};
 use crate::place::PlaceError;
 use crate::run::RunError;
 use crate::seam::FrontEnd;
@@ -55,12 +57,12 @@ pub const ENDER_NAME: &str = "the thread-local ender";
 
 /// The run's numbering of its thread-locals: `order[i]` is the thread-local of index `i`.
 pub(crate) struct TlsVars {
-    order: Vec<ItemKey, Global>,
+    order: Covariant<'static, CapVec<ItemKey>>,
 }
 
 impl TlsVars {
     pub(crate) fn new() -> TlsVars {
-        TlsVars { order: Vec::new_in(Global) }
+        TlsVars { order: Covariant::new(CapVec::new(), Alloc::global()) }
     }
 
     /// How many thread-locals are numbered: the descriptor's `count` once
@@ -85,7 +87,9 @@ impl TlsVars {
         if next >= index::CAP {
             return Err(cap);
         }
-        self.order.push(key);
+        with alloc = self.order.get().1 {
+            self.order.push(key);
+        }
         u32::try_from(next).map_err(|_| RunError::TlsCap { thread_local: key, cap: index::CAP })
     }
 
@@ -99,19 +103,22 @@ impl TlsVars {
         program: &P,
         values: &[(ItemKey, DataRecord<Global>)],
     ) -> Result<(DataRecord<Global>, Vec<(ItemKey, DataRecord<Global>), Global>), RunError> {
-        let mut found: Vec<(ItemKey, &DataRecord<Global>), Global> = Vec::new_in(Global);
-        for (key, record) in values.iter().chain(program.static_records()) {
-            if program.static_item(*key).is_some_and(|s| s.thread_local) {
-                found.push((*key, record));
+        let alloc = Alloc::global();
+        let mut found = guard(CapVec::new(), alloc);
+        with alloc = alloc {
+            for (key, record) in values.iter().chain(program.static_records()) {
+                if program.static_item(*key).is_some_and(|s| s.thread_local) {
+                    found.0.push((*key, record));
+                }
             }
         }
-        found.sort_unstable_by_key(|f| f.0);
-        for pair in found.windows(2) {
+        found.0.sort_unstable_by_key(|f| f.0);
+        for pair in found.0.windows(2) {
             if pair[0].0 == pair[1].0 {
                 return Err(data_error(DataError::Twice { static_: pair[0].0 }));
             }
         }
-        self.parts_of(&found)
+        self.parts_of(found.0.as_slice())
     }
 
     /// [`image_parts`](TlsVars::image_parts) over the thread-locals' records, sorted by key and

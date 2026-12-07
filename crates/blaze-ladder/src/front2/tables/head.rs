@@ -62,10 +62,11 @@
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{self, ABSENT, Key, Kind, Name, Tool};
 use blaze_engine::CellId;
-use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc, Soa};
+use blaze_own::{AVec, Alloc, Soa, cap::Vec as CapVec};
+use blaze_hash::cap::{Map as CapMap, Set as CapSet};
+use crate::guarded::Covariant;
 use blaze_surface::{ItemKind, RecordBytes};
 use blaze_typeck::{ItemKey, PortableTys};
 
@@ -82,6 +83,10 @@ use crate::front2::head_record::{self, Head, HeadAt, HeadRecordError, HeadRef};
 use crate::front2::heads::{HeadError, HeadFrame, SeedFailed, Seeded, Store, Want};
 use crate::front2::keys::{Keys, MemberKind, checker_of, member_key_of};
 use crate::front2::project::head_digest::{digest_of_heads, want_heads};
+use crate::front2::keys::Origin;
+use crate::front2::project::head_digest::opaque_origin;
+
+const MAX_POOLED_STORES: usize = 16;
 use crate::front2::source::{MemberWant, NamesSource};
 use crate::front2::tables::owned_reads::ReadOwners;
 
@@ -1075,22 +1080,25 @@ fn text_edge_fingerprint(bytes: &[u8]) -> u64 {
 
 /// Allocator-generic core of [`FrozenImportCache`], also embedded inside [`SeededHeads`].
 struct FrozenImportCacheIn<'n, 'a> {
-    members: core::cell::RefCell<blaze_hash::HashMap<(u8, LibKey, ItemKey), AVec<'a, MemberText<'n>>, Alloc<'a>>>,
-    verified: core::cell::RefCell<blaze_hash::HashSet<VerifiedTextKey, Alloc<'a>>>,
+    // Kept on `#[may_dangle]` `Map`/`Vec` so `FrozenImportCache<'n>` can be borrowed for `'n`
+    // inside `BodyFrame<'n>::heads` (`&'n dyn HeadSeed<'n>`) without dropck requiring `'n` to
+    // strictly outlive the cache (`MemberText<'n>` is `Copy`).
+    members: core::cell::RefCell<blaze_hash::Map<(u8, LibKey, ItemKey), blaze_own::Vec<MemberText<'n>, Alloc<'a>>, blaze_hash::FixedState, Alloc<'a>>>,
+    verified: core::cell::RefCell<Covariant<'a, CapSet<VerifiedTextKey>>>,
     /// Cached `NamesSource::key_beginning` answers across frozen imports in this stretch/batch,
     /// eliminating repeated 3-table binary searches in `file_named_items` while preserving exact
     /// per-owner `NameCell::Beginning` read recording via `owner_beginning_reads` (Rule 21).
-    beginnings: core::cell::RefCell<blaze_hash::HashMap<[u8; 16], Option<LibKey>, Alloc<'a>>>,
+    beginnings: core::cell::RefCell<Covariant<'a, CapMap<[u8; 16], Option<LibKey>>>>,
     /// Optional stage-wide bounded cache of verified fn-text proofs shared across stretches.
     shared_verified: Option<&'n dyn VerifiedTextCache>,
     /// Tracks which container `LibKey`s have already emitted `NameCell::Members` for the currently
     /// freezing owner in `SeededHeads` (reset whenever the owner changes) so `with_members` hits
     /// record the container's member read at most once per owner (rule 21).
-    owner_member_reads: core::cell::RefCell<Option<(Want, blaze_hash::HashSet<LibKey, Alloc<'a>>)>>,
+    owner_member_reads: core::cell::RefCell<Option<(Want, Covariant<'a, CapSet<LibKey>>)>>,
     /// Tracks which 16-byte prefixes have already emitted `NameCell::Beginning` for the currently
     /// freezing owner in `SeededHeads` (reset whenever the owner changes) so `key_beginning` hits
     /// record each prefix read at most once per owner (rule 21).
-    owner_beginning_reads: core::cell::RefCell<Option<(Want, blaze_hash::HashSet<[u8; 16], Alloc<'a>>)>>,
+    owner_beginning_reads: core::cell::RefCell<Option<(Want, Covariant<'a, CapSet<[u8; 16]>>)>>,
     alloc: Alloc<'a>,
 }
 
@@ -1101,9 +1109,13 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
 
     fn with_shared_in(alloc: Alloc<'a>, shared_verified: Option<&'n dyn VerifiedTextCache>) -> Self {
         Self {
-            members: core::cell::RefCell::new(blaze_hash::HashMap::new_in(alloc)),
-            verified: core::cell::RefCell::new(blaze_hash::HashSet::new_in(alloc)),
-            beginnings: core::cell::RefCell::new(blaze_hash::HashMap::new_in(alloc)),
+            members: core::cell::RefCell::new(blaze_hash::Map::new(blaze_hash::MapOpts {
+                hasher: blaze_hash::FixedState,
+                alloc,
+                capacity: None,
+            })),
+            verified: core::cell::RefCell::new(Covariant::new(CapSet::new(), alloc)),
+            beginnings: core::cell::RefCell::new(Covariant::new(CapMap::new(), alloc)),
             shared_verified,
             owner_member_reads: core::cell::RefCell::new(None),
             owner_beginning_reads: core::cell::RefCell::new(None),
@@ -1114,10 +1126,10 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
     fn note_owner_beginning_read<N: NamesSource<'n>>(&self, names: N, owner: Want, first: [u8; 16]) {
         let mut slot = self.owner_beginning_reads.borrow_mut();
         let fresh = match slot.as_mut() {
-            Some((cur, set)) if *cur == owner => set.insert(first),
+            Some((cur, set)) if *cur == owner => { with alloc = self.alloc { set.insert(first); } false }
             _ => {
-                let mut set = blaze_hash::HashSet::new_in(self.alloc);
-                set.insert(first);
+                let mut set = Covariant::new(CapSet::new(), self.alloc);
+                with alloc = self.alloc { set.insert(first); }
                 *slot = Some((owner, set));
                 true
             }
@@ -1131,23 +1143,23 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
     }
 
     fn key_beginning<N: NamesSource<'n>>(&self, names: N, owner: Option<Want>, first: [u8; 16]) -> Option<LibKey> {
-        if let Some(&cached) = self.beginnings.borrow().get(&first) {
+        if let Some(&cached) = self.beginnings.borrow().get().0.get(&first) {
             if let Some(owner) = owner {
                 self.note_owner_beginning_read(names, owner, first);
             }
             return cached;
         }
         let found = names.key_beginning(first);
-        self.beginnings.borrow_mut().insert(first, found);
+        with alloc = self.alloc { self.beginnings.borrow_mut().insert(first, found); }
         if let Some(owner) = owner {
             let mut slot = self.owner_beginning_reads.borrow_mut();
             match slot.as_mut() {
                 Some((cur, set)) if *cur == owner => {
-                    set.insert(first);
+                    with alloc = self.alloc { set.insert(first); }
                 }
                 _ => {
-                    let mut set = blaze_hash::HashSet::new_in(self.alloc);
-                    set.insert(first);
+                    let mut set = Covariant::new(CapSet::new(), self.alloc);
+                    with alloc = self.alloc { set.insert(first); }
                     *slot = Some((owner, set));
                 }
             }
@@ -1158,10 +1170,10 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
     fn note_owner_member_read<N: NamesSource<'n>>(&self, names: N, owner: Want, container: LibKey) {
         let mut slot = self.owner_member_reads.borrow_mut();
         let fresh = match slot.as_mut() {
-            Some((cur, set)) if *cur == owner => set.insert(container),
+            Some((cur, set)) if *cur == owner => { with alloc = self.alloc { set.insert(container); } false }
             _ => {
-                let mut set = blaze_hash::HashSet::new_in(self.alloc);
-                set.insert(container);
+                let mut set = Covariant::new(CapSet::new(), self.alloc);
+                with alloc = self.alloc { set.insert(container); }
                 *slot = Some((owner, set));
                 true
             }
@@ -1197,11 +1209,11 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
                 let mut slot = self.owner_member_reads.borrow_mut();
                 match slot.as_mut() {
                     Some((cur, set)) if *cur == owner => {
-                        set.insert(cell.key());
+                        with alloc = self.alloc { set.insert(cell.key()); }
                     }
                     _ => {
-                        let mut set = blaze_hash::HashSet::new_in(self.alloc);
-                        set.insert(cell.key());
+                        let mut set = Covariant::new(CapSet::new(), self.alloc);
+                        with alloc = self.alloc { set.insert(cell.key()); }
                         *slot = Some((owner, set));
                     }
                 }
@@ -1224,12 +1236,12 @@ impl<'n, 'a> FrozenImportCacheIn<'n, 'a> {
         if let Some(shared) = self.shared_verified
             && shared.contains(entry)
         {
-            self.verified.borrow_mut().insert(entry);
+            with alloc = self.alloc { self.verified.borrow_mut().insert(entry); }
             return true;
         }
         let ok = head_record::verify_fn_text(text, want_len, text_prefix, want);
         if ok {
-            self.verified.borrow_mut().insert(entry);
+            with alloc = self.alloc { self.verified.borrow_mut().insert(entry); }
             if let Some(shared) = self.shared_verified {
                 shared.insert(entry);
             }
@@ -1274,20 +1286,18 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     cache: &FrozenImportCache<'n>,
     scratch: Alloc<'static>,
 ) -> Result<(), FreezeError> {
-    use crate::front2::keys::Origin;
-    use crate::front2::project::head_digest::opaque_origin;
 
     let head_ats = want_heads(src, cell, scratch);
     let tys_before = dst.tys.view().len_now();
     let mut heads: AVec<'static, (HeadAt, blaze_own::Box<Head<'n>, Alloc<'static>>)> = AVec::with_capacity_in(head_ats.len(), scratch);
-    let mut origins: AVec<'_, (ItemKey, head_record::OpaqueOrigin)> = AVec::new_in(scratch);
-    let mut refused_regions: AVec<'_, (HeadAt, head_record::Unlaid)> = AVec::new_in(scratch);
+    let mut origins = Covariant::new(CapVec::new(), scratch);
+    let mut refused_regions = Covariant::new(CapVec::new(), scratch);
     let origin = |key| opaque_origin(names, src_keys, src, key);
     for at in head_ats.iter().copied() {
         let rec = |error| FreezeError::Record { want: cell, at, error };
         let head_ref = head_record::from_store(src, at).map_err(rec)?;
         if let RecordedRegions::Refused(kind) = RecordedRegions::of(src, at, head_ref) {
-            refused_regions.push((at, kind));
+            with alloc = scratch { refused_regions.push((at, kind)); }
         }
         let text = head_ref.text();
         head_record::encode_in_process_into(head_ref, src.tys.view(), &origin, enc_scratch, buf).map_err(rec)?;
@@ -1299,7 +1309,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
             &mut |s| dst.locals.keep_text(s),
             &mut |_, _, _, _, _| true,
             &mut |key, orig| {
-                origins.push((key, orig));
+                with alloc = scratch { origins.push((key, orig)); }
                 Ok(())
             },
         )
@@ -1307,7 +1317,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
         if let (HeadAt::Opaque(k), Head::Opaque { key, fn_, index, .. }) = (at, &*decoded)
             && k == *key
         {
-            origins.push((*key, head_record::OpaqueOrigin { want: cell, owner: *fn_, index: *index }));
+            with alloc = scratch { origins.push((*key, head_record::OpaqueOrigin { want: cell, owner: *fn_, index: *index })); }
         }
         heads.push((at, decoded));
     }
@@ -1331,7 +1341,7 @@ pub(crate) fn transfer_cell_in_process<'n, N: NamesSource<'n>>(
     file_named_items(cell, dst, dst_keys, &heads, tys_before, &mut |first| cache.0.key_beginning(names, None, first))?;
     dst.file_heads(cell, heads.into_iter().map(|(at, h)| (at, blaze_own::Box::into_inner(h))))
         .map_err(|error| FreezeError::Head { want: cell, error })?;
-    for (at, kind) in refused_regions {
+    for &(at, kind) in refused_regions.iter() {
         dst.regions.file_unlaid(head_record::regions_key(at), kind, kind.name());
     }
     Ok(())
@@ -1473,8 +1483,8 @@ struct MemberText<'n> {
 
 /// The members of `cell`'s item (a trait's or an impl's; none for another item), filtered to
 /// only the members and texts needed by [`fn_text`] and [`file_keys`].
-fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> AVec<'a, MemberText<'n>> {
-    let mut out: AVec<'a, MemberText<'n>> = AVec::new_in(alloc);
+fn members_of<'n, 'a, N: NamesSource<'n>>(names: N, cell: Want, alloc: Alloc<'a>) -> blaze_own::Vec<MemberText<'n>, Alloc<'a>> {
+    let mut out = blaze_own::Vec::new_in(alloc);
     let container = checker_of(cell.key());
     match cell {
         Want::MemberFn(_, target_fn) => {
@@ -2080,10 +2090,12 @@ fn head_task_made<'a, H: HeadCells>(
     let out = frozen.meaning();
     let mut bytes = RecordBytes::with_capacity_in(frozen.bytes().len(), alloc);
     bytes.extend_from_slice(frozen.bytes());
-    let mut wants: AVec<'a, Want> = AVec::with_capacity_in(read.heads.len(), alloc);
-    wants.extend_from_slice(read.heads);
-    let mut values: AVec<'a, (CellId, ContentId)> = AVec::with_capacity_in(read.consts.len(), alloc);
-    values.extend(read.consts.iter().map(|(c, bits)| (const_value_cell(*c), const_value_digest(*bits))));
+    let (wants, values) = with alloc = alloc {
+        let wants = Covariant::new(CapVec::from_slice(read.heads), alloc);
+        let mut values = Covariant::new(CapVec::with_capacity(read.consts.len()), alloc);
+        values.extend_from_iter(read.consts.iter().map(|(c, bits)| (const_value_cell(*c), const_value_digest(*bits))));
+        (wants, values)
+    };
     let seen = reads_seen(&wants, source, alloc)?;
     let mut reads: AVec<'a, (CellId, ContentId)> = AVec::with_capacity_in(seen.len() + values.len(), alloc);
     reads.extend(seen.iter().map(|(w, c)| (cell_id(*w), *c)));
@@ -2097,7 +2109,7 @@ fn head_task_made<'a, H: HeadCells>(
 
 /// The kept frozen heads of one source, by cell, in the order first asked.
 struct Kept<'a> {
-    cells: AVec<'a, (Want, RecordBytes<'a>)>,
+    cells: Covariant<'a, CapVec<(Want, RecordBytes<'a>)>>,
 }
 
 impl<'a> Kept<'a> {
@@ -2106,7 +2118,7 @@ impl<'a> Kept<'a> {
             Some(at) => at,
             None => {
                 let bytes = make()?;
-                self.cells.push((want, bytes));
+                with alloc = self.cells.get().1 { self.cells.push((want, bytes)); }
                 self.cells.len() - 1
             }
         };
@@ -2134,7 +2146,7 @@ pub struct StoreHeadsOpts<'s, 'n, 'a, N> {
 
 impl<'s, 'n, 'a, N: NamesSource<'n>> StoreHeads<'s, 'n, 'a, N> {
     pub fn new(o: StoreHeadsOpts<'s, 'n, 'a, N>) -> StoreHeads<'s, 'n, 'a, N> {
-        StoreHeads { names: o.names, keys: o.keys, store: o.store, kept: Kept { cells: AVec::new_in(o.alloc) }, alloc: o.alloc }
+        StoreHeads { names: o.names, keys: o.keys, store: o.store, kept: Kept { cells: Covariant::new(CapVec::new(), o.alloc) }, alloc: o.alloc }
     }
 }
 
@@ -2176,7 +2188,7 @@ pub struct FrozenHeadsOpts<'n, 'a, N> {
 
 impl<'n, 'a, N: NamesSource<'n>> FrozenHeads<'n, 'a, N> {
     pub fn new(o: FrozenHeadsOpts<'n, 'a, N>) -> FrozenHeads<'n, 'a, N> {
-        FrozenHeads { names: o.names, sized: o.sized, pointers: o.pointers, frame: o.frame, scratch: o.scratch, kept: Kept { cells: AVec::new_in(o.alloc) }, alloc: o.alloc }
+        FrozenHeads { names: o.names, sized: o.sized, pointers: o.pointers, frame: o.frame, scratch: o.scratch, kept: Kept { cells: Covariant::new(CapVec::new(), o.alloc) }, alloc: o.alloc }
     }
 }
 
@@ -2224,7 +2236,7 @@ pub struct SeededHeads<'n, 'a, N> {
     /// Small LIFO pool of reset, empty [`PooledFrame`]s (`Box<Store>`, `Keys`, and frame vecs)
     /// reused across freezes in this source (bounded to 16 so deep dependency chains stay warm
     /// without hoarding memory).
-    free_stores: AVec<'a, PooledFrame<'n, 'a>>,
+    free_stores: Covariant<'a, CapVec<PooledFrame<'n, 'a>>>,
     /// Reusable head-record encoding buffers shared across all `export` calls in this source.
     enc_scratch: head_record::EncodeScratch<'a>,
     /// Reusable container-member and verified-fn-text cache shared across all frozen imports
@@ -2260,10 +2272,10 @@ pub struct SeededHeads<'n, 'a, N> {
     /// Each kept cell's index in `kept`, by its bytes ([`want_bytes`]): an ask is one probe, not
     /// a walk of every cell kept so far (a job of a large member keeps tens of thousands, and
     /// each ask walked them: quadratic in the job, lane H8).
-    at: Map<[u8; WANT_BYTES], usize, FixedState, Alloc<'a>>,
+    at: Covariant<'a, CapMap<[u8; WANT_BYTES], usize>>,
     /// Each failed cell's index in `failed`, by its bytes: the lookup of `failed`, which keeps
     /// the order.
-    failed_at: Map<[u8; WANT_BYTES], usize, FixedState, Alloc<'a>>,
+    failed_at: Covariant<'a, CapMap<[u8; WANT_BYTES], usize>>,
     alloc: Alloc<'a>,
 }
 
@@ -2477,7 +2489,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             kept: Soa::new_in(o.alloc),
             making: Soa::new_in(o.alloc),
             pending_claim: None,
-            free_stores: AVec::new_in(o.alloc),
+            free_stores: Covariant::new(CapVec::new(), o.alloc),
             enc_scratch: head_record::EncodeScratch::new_in(o.alloc),
             import_cache: FrozenImportCacheIn::new_in(o.alloc),
             failed: AVec::new_in(o.alloc),
@@ -2491,15 +2503,15 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             known: o.known,
             taken: 0,
             owners: o.owners,
-            at: Map::new(MapOpts { hasher: FixedState, alloc: o.alloc, capacity: None }),
-            failed_at: Map::new(MapOpts { hasher: FixedState, alloc: o.alloc, capacity: None }),
+            at: Covariant::new(CapMap::new(), o.alloc),
+            failed_at: Covariant::new(CapMap::new(), o.alloc),
             alloc: o.alloc,
         }
     }
 
     /// Cell `want` kept at the end of `kept` (its bytes pushed there just now): indexed.
     fn index_last(&mut self, want: Want) {
-        self.at.insert(want_bytes(want), self.kept.len() - 1);
+        with alloc = self.alloc { self.at.insert(want_bytes(want), self.kept.len() - 1); }
     }
 
     /// The cells frozen so far, in the order they were finished.
@@ -2552,7 +2564,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// alone (module docs of blaze-cli engine_heads_once.rs; failed_once_tests.rs): its own
     /// reads are its source's owners' (front2 tables/owned_reads.rs), entered as it.
     pub fn failure(&self, want: Want) -> Option<(CellFailure<'_>, &[Want])> {
-        let at = *self.failed_at.get(&want_bytes(want))?;
+        let at = *self.failed_at.get().0.get(&want_bytes(want))?;
         self.failure_at(at).map(|(_, failure, heads)| (failure, heads))
     }
 
@@ -2617,10 +2629,10 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// freeze runs inside another, so the stack is `making` and not the thread's.
     fn made(&mut self, want: Want) -> Result<usize, FreezeError> {
         let key = want_bytes(want);
-        if let Some(&at) = self.at.get(&key) {
+        if let Some(&at) = self.at.get().0.get(&key) {
             return Ok(at);
         }
-        if let Some(&at) = self.failed_at.get(&key) {
+        if let Some(&at) = self.failed_at.get().0.get(&key) {
             let unmade = self.failed[at].1;
             return Err(unmade.again(want));
         }
@@ -2683,7 +2695,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
         drop(guard);
         driven?;
         // The driver returns once `want`, the stack's bottom, is kept.
-        self.at.get(&key).copied().ok_or(FreezeError::Unfrozen { need: want })
+        self.at.get().0.get(&key).copied().ok_or(FreezeError::Unfrozen { need: want })
     }
 
     /// Acquires a clean [`MakingFrame`] from `self.free_stores` or allocates a new one.
@@ -2707,7 +2719,6 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
     /// Resets and returns a [`MakingFrame`]'s store, keys, and vec capacities to `self.free_stores`
     /// (up to 16 cached across calls in this `SeededHeads` batch).
     fn recycle_frame(&mut self, mut frame: MakingFrame<'n, 'a>) {
-        const MAX_POOLED_STORES: usize = 16;
         if self.free_stores.len() < MAX_POOLED_STORES {
             frame.store.reset(self.sized, self.pointers);
             frame.keys.clear();
@@ -2715,14 +2726,16 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             frame.const_stack.clear();
             frame.asked.clear();
             frame.noted.clear();
-            self.free_stores.push(PooledFrame {
-                store: frame.store,
-                keys: frame.keys,
-                stack: frame.stack,
-                const_stack: frame.const_stack,
-                asked: frame.asked,
-                noted: frame.noted,
-            });
+            with alloc = self.alloc {
+                self.free_stores.push(PooledFrame {
+                    store: frame.store,
+                    keys: frame.keys,
+                    stack: frame.stack,
+                    const_stack: frame.const_stack,
+                    asked: frame.asked,
+                    noted: frame.noted,
+                });
+            }
         }
     }
 
@@ -2907,7 +2920,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             };
             for (at, w) in making.iter().copied().enumerate() {
                 let heads = heads_of(w, at);
-                self.failed_at.insert(want_bytes(w), self.failed.len());
+                with alloc = self.alloc { self.failed_at.insert(want_bytes(w), self.failed.len()); }
                 self.failed.push((w, Unmade::Needs(first), heads));
             }
             return e;
@@ -2927,7 +2940,7 @@ impl<'n, 'a, N: NamesSource<'n>> SeededHeads<'n, 'a, N> {
             };
             asked.get_or_insert(unmade);
             let heads = heads_of(w, at);
-            self.failed_at.insert(want_bytes(w), self.failed.len());
+            with alloc = self.alloc { self.failed_at.insert(want_bytes(w), self.failed.len()); }
             self.failed.push((w, unmade, heads));
         }
         let answer = match asked {

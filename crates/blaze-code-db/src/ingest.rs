@@ -7,7 +7,7 @@
 //!   [`blaze_git::storage`] (`MemStore`, `encode_tree`, `encode_commit`), and
 //!   [`blaze_git::objects::TreeIter`] for lossless Git PACK v2 export/import with
 //!   `Blaze-Snapshot:` and `Blaze-Attestation:` commit trailers.
-//! - Zero stored allocators (`BrandedAlloc` / `UnmanagedVec` / `UnmanagedString` / `DropWith`).
+//! - Zero stored allocators, with allocation capabilities supplied at each boundary.
 
 #![blaze::sans_io]
 
@@ -28,8 +28,9 @@ use blaze_item_merkle::{
     TreeEntry, VerifiedItemNode, VerifiedModuleTree, canonicalize_surface_text, encode_item_node,
 };
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::planted::Planted;
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec};
 use blaze_surface::{Edition, ItemDetail, ItemKind as SurfaceItemKind};
 use bstd::block::BlockIoExt;
 
@@ -235,21 +236,23 @@ fn map_surface_kind(kind: SurfaceItemKind) -> Option<ItemKind> {
 struct ParsedItem<'id> {
     key: ItemKey,
     kind: ItemKind,
-    crate_name: UnmanagedString<'id>,
-    module_path: UnmanagedString<'id>,
-    item_name: UnmanagedString<'id>,
-    visibility: UnmanagedString<'id>,
-    impl_trait: UnmanagedString<'id>,
-    impl_self_ty: UnmanagedString<'id>,
+    crate_name: CompactString,
+    module_path: CompactString,
+    item_name: CompactString,
+    visibility: CompactString,
+    impl_trait: CompactString,
+    impl_self_ty: CompactString,
     disambiguator: u32,
     surface_bytes: UnmanagedVec<'id, u8>,
-    body_bytes: UnmanagedVec<'id, u8>,
-    raw_full_text: UnmanagedString<'id>,
+    body_bytes: CompactVec<u8>,
+    raw_full_text: CompactString,
 }
 
 impl<'id> ParsedItem<'id> {
     #[blaze::consumes]
     fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let ParsedItem {
             key: _,
             kind: _,
@@ -264,15 +267,15 @@ impl<'id> ParsedItem<'id> {
             body_bytes,
             raw_full_text,
         } = self;
-        let _g1 = LinearGuard::new(raw_full_text, move |s| s.free(alloc));
-        let _g2 = LinearGuard::new(body_bytes, move |v| v.free(alloc));
+        let _g1 = LinearGuard::new(raw_full_text, move |s| s.drop_with(handle));
+        let _g2 = LinearGuard::new(body_bytes, move |v| v.drop_with(handle));
         let _g3 = LinearGuard::new(surface_bytes, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(impl_self_ty, move |s| s.free(alloc));
-        let _g5 = LinearGuard::new(impl_trait, move |s| s.free(alloc));
-        let _g6 = LinearGuard::new(visibility, move |s| s.free(alloc));
-        let _g7 = LinearGuard::new(item_name, move |s| s.free(alloc));
-        let _g8 = LinearGuard::new(module_path, move |s| s.free(alloc));
-        crate_name.free(alloc);
+        let _g4 = LinearGuard::new(impl_self_ty, move |s| s.drop_with(handle));
+        let _g5 = LinearGuard::new(impl_trait, move |s| s.drop_with(handle));
+        let _g6 = LinearGuard::new(visibility, move |s| s.drop_with(handle));
+        let _g7 = LinearGuard::new(item_name, move |s| s.drop_with(handle));
+        let _g8 = LinearGuard::new(module_path, move |s| s.drop_with(handle));
+        crate_name.drop_with(handle);
     }
 }
 
@@ -284,18 +287,20 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ParsedItem<'i
 }
 
 #[blaze::linear]
-struct ParsedModule<'id> {
-    crate_name: UnmanagedString<'id>,
-    rel_path: UnmanagedString<'id>,
+struct ParsedModule {
+    crate_name: CompactString,
+    rel_path: CompactString,
     edition: u8,
-    inner_attrs: UnmanagedString<'id>,
-    ordered_prelude: UnmanagedString<'id>,
-    item_indices: UnmanagedVec<'id, usize>,
+    inner_attrs: CompactString,
+    ordered_prelude: CompactString,
+    item_indices: CompactVec<usize>,
 }
 
-impl<'id> ParsedModule<'id> {
+impl ParsedModule {
     #[blaze::consumes]
-    fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    fn free<'id, A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
         let ParsedModule {
             crate_name,
             rel_path,
@@ -304,15 +309,15 @@ impl<'id> ParsedModule<'id> {
             ordered_prelude,
             item_indices,
         } = self;
-        let _g1 = LinearGuard::new(item_indices, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(ordered_prelude, move |s| s.free(alloc));
-        let _g3 = LinearGuard::new(inner_attrs, move |s| s.free(alloc));
-        let _g4 = LinearGuard::new(rel_path, move |s| s.free(alloc));
-        crate_name.free(alloc);
+        let _g1 = LinearGuard::new(item_indices, move |v| v.drop_with(handle));
+        let _g2 = LinearGuard::new(ordered_prelude, move |s| s.drop_with(handle));
+        let _g3 = LinearGuard::new(inner_attrs, move |s| s.drop_with(handle));
+        let _g4 = LinearGuard::new(rel_path, move |s| s.drop_with(handle));
+        crate_name.drop_with(handle);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ParsedModule<'id> {
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ParsedModule {
     #[blaze::consumes]
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         self.free(cx);
@@ -325,37 +330,39 @@ fn parse_rust_file_into<'id, A: Allocator>(
     rel_path: &str,
     source: &str,
     edition: Edition,
-    items_out: &mut UnmanagedVec<'id, ParsedItem<'id>>,
+    items_out: &mut CompactVec<ParsedItem<'id>>,
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<ParsedModule<'id>, CodeDbError> {
+) -> Result<ParsedModule, CodeDbError> {
     validate_rel_path(rel_path)?;
 
-    let erased = Erased::new(alloc.alloc());
-    let handle = erased.handle();
+        let erased = Erased::new(alloc.alloc());
+        let handle = erased.handle();
     let mut scratch = OutlineScratch::new_in(handle);
     let outline = scratch.outline(source, edition, handle);
 
     let mut inner_attrs = LinearGuard::new(
-        UnmanagedString::new(),
-        move |s: UnmanagedString<'id>| s.free(alloc),
+        CompactString::new(),
+        move |s: CompactString| s.drop_with(handle),
     );
     for attr in outline.file_attrs() {
         let text = attr.range.of(source).trim();
         if !text.is_empty() {
             if !inner_attrs.is_empty() {
-                inner_attrs.try_push(alloc, '\n').map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { inner_attrs.try_push('\n') }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
-            inner_attrs.try_push_str(alloc, text).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { inner_attrs.try_push_str(text) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 
     let mut ordered_prelude = LinearGuard::new(
-        UnmanagedString::new(),
-        move |s: UnmanagedString<'id>| s.free(alloc),
+        CompactString::new(),
+        move |s: CompactString| s.drop_with(handle),
     );
     let mut item_indices = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<usize>| v.drop_with(handle),
     );
 
     for (_idx, item) in outline.children(None) {
@@ -377,10 +384,10 @@ fn parse_rust_file_into<'id, A: Allocator>(
             let trimmed = full_text.trim();
             if !trimmed.is_empty() {
                 if !ordered_prelude.is_empty() {
-                    ordered_prelude.try_push(alloc, '\n').map_err(|_| CodeDbError::AllocFailure)?;
+                    with alloc = handle { ordered_prelude.try_push('\n') }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
                 }
-                ordered_prelude
-                    .try_push_str(alloc, trimmed)
+                with alloc = handle { ordered_prelude.try_push_str(trimmed) }
                     .map_err(|_| CodeDbError::AllocFailure)?;
             }
             continue;
@@ -394,25 +401,25 @@ fn parse_rust_file_into<'id, A: Allocator>(
         let mut impl_trait_slice: &str = "";
         let mut impl_self_slice: &str = "";
         let mut impl_display_name = LinearGuard::new(
-            UnmanagedString::new(),
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            CompactString::new(),
+            move |s: CompactString| s.drop_with(handle),
         );
         let item_name_slice: &str = if merkle_kind == ItemKind::Impl {
             let (tr, sty) = extract_impl_header_names(item.text(source, item.signature));
             impl_trait_slice = tr;
             impl_self_slice = sty;
-            impl_display_name.try_push_str(alloc, "impl ").map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { impl_display_name.try_push_str("impl ") }
+                .map_err(|_| CodeDbError::AllocFailure)?;
             if !impl_trait_slice.is_empty() {
-                impl_display_name
-                    .try_push_str(alloc, impl_trait_slice)
+                with alloc = handle { impl_display_name.try_push_str(impl_trait_slice) }
                     .map_err(|_| CodeDbError::AllocFailure)?;
-                impl_display_name
-                    .try_push_str(alloc, " for ")
+                with alloc = handle { impl_display_name.try_push_str(" for ") }
                     .map_err(|_| CodeDbError::AllocFailure)?;
             }
-            impl_display_name
-                .try_push_str(alloc, if !impl_self_slice.is_empty() { impl_self_slice } else { "_" })
-                .map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle {
+                impl_display_name.try_push_str(if !impl_self_slice.is_empty() { impl_self_slice } else { "_" })
+            }
+            .map_err(|_| CodeDbError::AllocFailure)?;
             impl_display_name.as_str()
         } else if let Some(nr) = item.name {
             item.text(source, nr)
@@ -450,22 +457,23 @@ fn parse_rust_file_into<'id, A: Allocator>(
             canonicalize_surface_text(surface_raw.as_bytes(), alloc)?,
             move |v: UnmanagedVec<'id, u8>| v.free(alloc),
         );
-        let mut body_bytes = LinearGuard::new(
-            alloc_vec(alloc, body_raw.len())?,
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        let body_bytes = LinearGuard::new(
+            with alloc = handle { CompactVec::try_from_slice(body_raw.as_bytes()) }
+                .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<u8>| v.drop_with(handle),
         );
-        body_bytes
-            .try_extend_from_slice(alloc, body_raw.as_bytes())
-            .map_err(|_| CodeDbError::AllocFailure)?;
 
         let key = if merkle_kind == ItemKind::Impl && !impl_trait_slice.is_empty() {
             let mut key_name = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'id>| s.free(alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(handle),
             );
-            key_name.try_push_str(alloc, impl_trait_slice).map_err(|_| CodeDbError::AllocFailure)?;
-            key_name.try_push_str(alloc, "::for::").map_err(|_| CodeDbError::AllocFailure)?;
-            key_name.try_push_str(alloc, item_name_slice).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { key_name.try_push_str(impl_trait_slice) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { key_name.try_push_str("::for::") }
+                .map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { key_name.try_push_str(item_name_slice) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
             derive_item_key(
                 crate_name,
                 rel_path,
@@ -484,39 +492,39 @@ fn parse_rust_file_into<'id, A: Allocator>(
         };
 
         let s_crate = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, crate_name)
+            with alloc = handle { CompactString::try_from_str(crate_name) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
         let s_module = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, rel_path)
+            with alloc = handle { CompactString::try_from_str(rel_path) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
         let s_item = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, item_name_slice)
+            with alloc = handle { CompactString::try_from_str(item_name_slice) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
         let s_vis = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, vis_slice)
+            with alloc = handle { CompactString::try_from_str(vis_slice) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
         let s_trait = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, impl_trait_slice)
+            with alloc = handle { CompactString::try_from_str(impl_trait_slice) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
         let s_self_ty = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, impl_self_slice)
+            with alloc = handle { CompactString::try_from_str(impl_self_slice) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
         let s_raw = LinearGuard::new(
-            UnmanagedString::try_from_str_in(alloc, full_text)
+            with alloc = handle { CompactString::try_from_str(full_text) }
                 .map_err(|_| CodeDbError::AllocFailure)?,
-            move |s: UnmanagedString<'id>| s.free(alloc),
+            move |s: CompactString| s.drop_with(handle),
         );
 
         let parsed = ParsedItem {
@@ -535,21 +543,22 @@ fn parse_rust_file_into<'id, A: Allocator>(
         };
 
         let item_global_idx = items_out.len();
-        if let Err(r) = items_out.try_push(alloc, parsed) {
+        if let Err(r) = (with alloc = handle { items_out.try_push(parsed) }) {
             r.value.free(alloc);
             return Err(CodeDbError::AllocFailure);
         }
-        item_indices.try_push(alloc, item_global_idx).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle { item_indices.try_push(item_global_idx) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     let mod_crate = LinearGuard::new(
-        UnmanagedString::try_from_str_in(alloc, crate_name)
+        with alloc = handle { CompactString::try_from_str(crate_name) }
             .map_err(|_| CodeDbError::AllocFailure)?,
-        move |s: UnmanagedString<'id>| s.free(alloc),
+        move |s: CompactString| s.drop_with(handle),
     );
     let mod_rel = LinearGuard::new(
-        UnmanagedString::try_from_str_in(alloc, rel_path).map_err(|_| CodeDbError::AllocFailure)?,
-        move |s: UnmanagedString<'id>| s.free(alloc),
+        with alloc = handle { CompactString::try_from_str(rel_path) }.map_err(|_| CodeDbError::AllocFailure)?,
+        move |s: CompactString| s.drop_with(handle),
     );
     Ok(ParsedModule {
         crate_name: LinearGuard::dismiss(mod_crate),
@@ -706,20 +715,19 @@ fn find_top_level_eq(src: &str) -> Option<usize> {
 
 /// Discovers symbolic `(reader_idx, EdgeKind, target_idx)` edges across all parsed items in one
 /// token scan per item via `blaze_lex`.
-fn discover_symbolic_edges<'id, A: Allocator>(
-    items: &[ParsedItem<'id>],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, (usize, EdgeKind, usize)>, CodeDbError> {
+fn discover_symbolic_edges(
+    items: &[ParsedItem<'_>],
+) -> Result<CompactVec<(usize, EdgeKind, usize)>, CodeDbError> using alloc: Alloc<'_> {
     let mut edges = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, (usize, EdgeKind, usize)>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<(usize, EdgeKind, usize)>| v.drop_with(alloc),
     );
 
     // Collect significant `(kind, start, end)` tokens per item on the fly and match against known
     // item names in the workspace.
     let mut tok_buf = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, (TokenKind, usize, usize)>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<(TokenKind, usize, usize)>| v.drop_with(alloc),
     );
 
     for (reader_idx, item) in items.iter().enumerate() {
@@ -732,7 +740,7 @@ fn discover_symbolic_edges<'id, A: Allocator>(
                         && cand.item_name.as_str() == item.impl_self_ty.as_str()
                     {
                         edges
-                            .try_push(alloc, (reader_idx, EdgeKind::ImplTarget, target_idx))
+                            .try_push((reader_idx, EdgeKind::ImplTarget, target_idx))
                             .map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
@@ -744,7 +752,7 @@ fn discover_symbolic_edges<'id, A: Allocator>(
                         && cand.item_name.as_str() == item.impl_trait.as_str()
                     {
                         edges
-                            .try_push(alloc, (reader_idx, EdgeKind::TraitBound, target_idx))
+                            .try_push((reader_idx, EdgeKind::TraitBound, target_idx))
                             .map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
@@ -768,7 +776,7 @@ fn discover_symbolic_edges<'id, A: Allocator>(
             ) {
                 continue;
             }
-            tok_buf.try_push(alloc, (tok.kind, start, end)).map_err(|_| CodeDbError::AllocFailure)?;
+            tok_buf.try_push((tok.kind, start, end)).map_err(|_| CodeDbError::AllocFailure)?;
         }
 
         let toks = tok_buf.as_slice();
@@ -812,7 +820,7 @@ fn discover_symbolic_edges<'id, A: Allocator>(
                 };
                 if let Some(ek) = edge_kind {
                     edges
-                        .try_push(alloc, (reader_idx, ek, target_idx))
+                        .try_push((reader_idx, ek, target_idx))
                         .map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
@@ -835,25 +843,26 @@ fn discover_symbolic_edges<'id, A: Allocator>(
 
 /// Computes an iterative Kahn topological encoding order (callees/targets before callers/users)
 /// so every non-cyclic `MerkleEdge.target` carries the exact final [`NodeDigest`] of its target.
-fn topological_encode_order<'id, A: Allocator>(
+fn topological_encode_order(
     item_count: usize,
     sym_edges: &[(usize, EdgeKind, usize)],
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, usize>, CodeDbError> {
+) -> Result<CompactVec<usize>, CodeDbError> using alloc: Alloc<'_> {
     // Dependency edge: `reader` depends on `target` (`target` must be encoded before `reader`).
     let mut in_deg = LinearGuard::new(
-        alloc_vec(alloc, item_count)?,
-        move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        CompactVec::try_with_capacity(item_count)
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<u32>| v.drop_with(alloc),
     );
-    in_deg.try_resize(alloc, item_count, 0).map_err(|_| CodeDbError::AllocFailure)?;
+    in_deg.try_resize(item_count, 0).map_err(|_| CodeDbError::AllocFailure)?;
 
     let mut target_to_readers = LinearGuard::new(
-        alloc_vec(alloc, sym_edges.len())?,
-        move |v: UnmanagedVec<'id, (usize, usize)>| v.free(alloc),
+        CompactVec::try_with_capacity(sym_edges.len())
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<(usize, usize)>| v.drop_with(alloc),
     );
     for &(reader, _, target) in sym_edges {
         target_to_readers
-            .try_push(alloc, (target, reader))
+            .try_push((target, reader))
             .map_err(|_| CodeDbError::AllocFailure)?;
     }
     target_to_readers.sort_unstable();
@@ -874,24 +883,27 @@ fn topological_encode_order<'id, A: Allocator>(
     }
 
     let mut queue = LinearGuard::new(
-        alloc_vec(alloc, item_count)?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        CompactVec::try_with_capacity(item_count)
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc),
     );
     for (idx, &deg) in in_deg.as_slice().iter().enumerate() {
         if deg == 0 {
-            queue.try_push(alloc, idx).map_err(|_| CodeDbError::AllocFailure)?;
+            queue.try_push(idx).map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 
     let mut order = LinearGuard::new(
-        alloc_vec(alloc, item_count)?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        CompactVec::try_with_capacity(item_count)
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<usize>| v.drop_with(alloc),
     );
     let mut emitted = LinearGuard::new(
-        alloc_vec(alloc, item_count)?,
-        move |v: UnmanagedVec<'id, bool>| v.free(alloc),
+        CompactVec::try_with_capacity(item_count)
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<bool>| v.drop_with(alloc),
     );
-    emitted.try_resize(alloc, item_count, false).map_err(|_| CodeDbError::AllocFailure)?;
+    emitted.try_resize(item_count, false).map_err(|_| CodeDbError::AllocFailure)?;
 
     let mut head = 0usize;
     while order.len() < item_count {
@@ -908,7 +920,7 @@ fn topological_encode_order<'id, A: Allocator>(
                 }
             }
             if let Some((_, pick)) = best {
-                queue.try_push(alloc, pick).map_err(|_| CodeDbError::AllocFailure)?;
+                queue.try_push(pick).map_err(|_| CodeDbError::AllocFailure)?;
             } else {
                 break;
             }
@@ -919,7 +931,7 @@ fn topological_encode_order<'id, A: Allocator>(
             continue;
         }
         emitted[u] = true;
-        order.try_push(alloc, u).map_err(|_| CodeDbError::AllocFailure)?;
+        order.try_push(u).map_err(|_| CodeDbError::AllocFailure)?;
 
         let start = target_to_readers.as_slice().partition_point(|&(t, _)| t < u);
         for &(t, reader) in target_to_readers.as_slice().get(start..).unwrap_or(&[]) {
@@ -929,7 +941,7 @@ fn topological_encode_order<'id, A: Allocator>(
             if let Some(d) = in_deg.as_mut_slice().get_mut(reader) {
                 *d = d.saturating_sub(1);
                 if *d == 0 && !emitted[reader] {
-                    queue.try_push(alloc, reader).map_err(|_| CodeDbError::AllocFailure)?;
+                    queue.try_push(reader).map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
         }
@@ -942,28 +954,32 @@ fn topological_encode_order<'id, A: Allocator>(
 /// and `BZMD01` record into `tx`.
 fn stage_parsed_modules<'id, A: Allocator>(
     tx: &mut CodeDbTx<'id>,
-    modules: &[ParsedModule<'id>],
+    modules: &[ParsedModule],
     items: &[ParsedItem<'id>],
     alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, (ModuleDigest, TreeDigest)>, CodeDbError> {
+) -> Result<CompactVec<(ModuleDigest, TreeDigest)>, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let sym_edges = LinearGuard::new(
-        discover_symbolic_edges(items, alloc)?,
-        move |v: UnmanagedVec<'id, (usize, EdgeKind, usize)>| v.free(alloc),
+        with alloc = handle { discover_symbolic_edges(items) }?,
+        move |v: CompactVec<(usize, EdgeKind, usize)>| v.drop_with(handle),
     );
     let order = LinearGuard::new(
-        topological_encode_order(items.len(), sym_edges.as_slice(), alloc)?,
-        move |v: UnmanagedVec<'id, usize>| v.free(alloc),
+        with alloc = handle { topological_encode_order(items.len(), sym_edges.as_slice()) }?,
+        move |v: CompactVec<usize>| v.drop_with(handle),
     );
 
     let mut encoded_entries = LinearGuard::new(
-        alloc_vec(alloc, items.len())?,
-        move |v: UnmanagedVec<'id, Option<TreeEntry>>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(items.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<Option<TreeEntry>>| v.drop_with(handle),
     );
-    encoded_entries.try_resize(alloc, items.len(), None).map_err(|_| CodeDbError::AllocFailure)?;
+    with alloc = handle { encoded_entries.try_resize(items.len(), None) }
+        .map_err(|_| CodeDbError::AllocFailure)?;
 
     let mut edge_scratch = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, MerkleEdge>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<MerkleEdge>| v.drop_with(handle),
     );
 
     for &idx in order.as_slice() {
@@ -975,9 +991,10 @@ fn stage_parsed_modules<'id, A: Allocator>(
                 break;
             }
             if let Some(target_entry) = encoded_entries.as_slice().get(target).and_then(|o| *o) {
-                edge_scratch
-                    .try_push(alloc, MerkleEdge { edge_kind: ek, target: target_entry.node_digest })
-                    .map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle {
+                    edge_scratch.try_push(MerkleEdge { edge_kind: ek, target: target_entry.node_digest })
+                }
+                .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
 
@@ -1015,17 +1032,18 @@ fn stage_parsed_modules<'id, A: Allocator>(
     }
 
     let mut out = LinearGuard::new(
-        alloc_vec(alloc, modules.len())?,
-        move |v: UnmanagedVec<'id, (ModuleDigest, TreeDigest)>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(modules.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<(ModuleDigest, TreeDigest)>| v.drop_with(handle),
     );
 
     let mut mod_entries = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, TreeEntry>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<TreeEntry>| v.drop_with(handle),
     );
     let mut mod_ordered = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<ItemKey>| v.drop_with(handle),
     );
 
     for m in modules {
@@ -1033,8 +1051,10 @@ fn stage_parsed_modules<'id, A: Allocator>(
         mod_ordered.clear();
         for &item_idx in m.item_indices.as_slice() {
             if let Some(entry) = encoded_entries[item_idx] {
-                mod_entries.try_push(alloc, entry).map_err(|_| CodeDbError::AllocFailure)?;
-                mod_ordered.try_push(alloc, entry.key).map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { mod_entries.try_push(entry) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { mod_ordered.try_push(entry.key) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
         }
         let tree_bytes = LinearGuard::new(
@@ -1058,7 +1078,8 @@ fn stage_parsed_modules<'id, A: Allocator>(
         )?;
         let mod_bytes = LinearGuard::new(mod_bytes, move |v| v.free(alloc));
         tx.put_raw_record(RecordKind::Module, mod_digest.0, mod_bytes.as_slice(), alloc)?;
-        out.try_push(alloc, (mod_digest, tree_digest)).map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle { out.try_push((mod_digest, tree_digest)) }
+            .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     Ok(LinearGuard::dismiss(out))
@@ -1074,19 +1095,21 @@ pub fn import_rust_file<'id, A: Allocator>(
     edition: Edition,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<ImportedModule, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let mut items = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ParsedItem<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<ParsedItem<'id>>| v.drop_with_each(handle, alloc),
     );
     let parsed_mod = LinearGuard::new(
         parse_rust_file_into(crate_name, rel_path, source, edition, &mut items, alloc)?,
-        move |m: ParsedModule<'id>| m.free(alloc),
+        move |m: ParsedModule| m.free(alloc),
     );
     let item_count = items.len();
     let mods_slice = core::slice::from_ref(&*parsed_mod);
     let results = LinearGuard::new(
         stage_parsed_modules(tx, mods_slice, items.as_slice(), alloc)?,
-        move |v: UnmanagedVec<'id, (ModuleDigest, TreeDigest)>| v.free(alloc),
+        move |v: CompactVec<(ModuleDigest, TreeDigest)>| v.drop_with(handle),
     );
     let (module_digest, tree_digest) = results.as_slice()[0];
     Ok(ImportedModule { module_digest, tree_digest, item_count })
@@ -1101,21 +1124,23 @@ pub fn import_workspace<'id, A: Allocator>(
     opts: IngestOpts,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<SnapshotDigest, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let mut items = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ParsedItem<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<ParsedItem<'id>>| v.drop_with_each(handle, alloc),
     );
     let mut modules = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, ParsedModule<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<ParsedModule>| v.drop_with_each(handle, alloc),
     );
     let mut assets = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, SnapshotAssetRow<'_>>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<SnapshotAssetRow<'_>>| v.drop_with(handle),
     );
     let mut origins = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, SnapshotOriginRow<'_>>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<SnapshotOriginRow<'_>>| v.drop_with(handle),
     );
 
     let mut manifest_digest = ContentId([0u8; 32]);
@@ -1127,12 +1152,10 @@ pub fn import_workspace<'id, A: Allocator>(
             let (_, blob_rec) = encode_blob_record(file.bytes, alloc)?;
             let blob_rec = LinearGuard::new(blob_rec, move |v| v.free(alloc));
             tx.put_raw_record(RecordKind::Blob, orig_id.0, blob_rec.as_slice(), alloc)?;
-            origins
-                .try_push(
-                    alloc,
-                    SnapshotOriginRow { rel_path: file.rel_path, original_bytes_id: orig_id },
-                )
-                .map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle {
+                origins.try_push(SnapshotOriginRow { rel_path: file.rel_path, original_bytes_id: orig_id })
+            }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         }
 
         if file.rel_path.ends_with(".rs") {
@@ -1146,7 +1169,7 @@ pub fn import_workspace<'id, A: Allocator>(
                 &mut items,
                 alloc,
             )?;
-            if let Err(r) = modules.try_push(alloc, pm) {
+            if let Err(r) = (with alloc = handle { modules.try_push(pm) }) {
                 r.value.free(alloc);
                 return Err(CodeDbError::AllocFailure);
             }
@@ -1157,46 +1180,43 @@ pub fn import_workspace<'id, A: Allocator>(
             if file.rel_path == "Cargo.toml" {
                 manifest_digest = cid;
             }
-            assets
-                .try_push(
-                    alloc,
-                    SnapshotAssetRow {
-                        rel_path: file.rel_path,
-                        content_id: cid,
-                        byte_len: file.bytes.len() as u64,
-                    },
-                )
-                .map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle {
+                assets.try_push(SnapshotAssetRow {
+                    rel_path: file.rel_path,
+                    content_id: cid,
+                    byte_len: file.bytes.len() as u64,
+                })
+            }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 
     let mod_digests = LinearGuard::new(
         stage_parsed_modules(tx, modules.as_slice(), items.as_slice(), alloc)?,
-        move |v: UnmanagedVec<'id, (ModuleDigest, TreeDigest)>| v.free(alloc),
+        move |v: CompactVec<(ModuleDigest, TreeDigest)>| v.drop_with(handle),
     );
 
     let mut mod_rows = LinearGuard::new(
-        alloc_vec(alloc, modules.len())?,
-        move |v: UnmanagedVec<'id, SnapshotModuleRow<'_>>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(modules.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<SnapshotModuleRow<'_>>| v.drop_with(handle),
     );
     for (i, m) in modules.as_slice().iter().enumerate() {
         let (md, td) = mod_digests[i];
-        mod_rows
-            .try_push(
-                alloc,
-                SnapshotModuleRow {
-                    rel_path: m.rel_path.as_str(),
-                    module_digest: md,
-                    tree_digest: td,
-                },
-            )
-            .map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle {
+            mod_rows.try_push(SnapshotModuleRow {
+                rel_path: m.rel_path.as_str(),
+                module_digest: md,
+                tree_digest: td,
+            })
+        }
+        .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     // Build per-crate summary rows (unique crate names with root tree digest & module count).
     let mut crate_rows = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, SnapshotCrateRow<'_>>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<SnapshotCrateRow<'_>>| v.drop_with(handle),
     );
     for (i, m) in modules.as_slice().iter().enumerate() {
         let cname = m.crate_name.as_str();
@@ -1206,12 +1226,10 @@ pub fn import_workspace<'id, A: Allocator>(
             existing.module_count = existing.module_count.saturating_add(1);
         } else {
             let (_, td) = mod_digests[i];
-            crate_rows
-                .try_push(
-                    alloc,
-                    SnapshotCrateRow { crate_name: cname, root_tree: td, module_count: 1 },
-                )
-                .map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle {
+                crate_rows.try_push(SnapshotCrateRow { crate_name: cname, root_tree: td, module_count: 1 })
+            }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
 
@@ -1250,6 +1268,8 @@ pub fn render_module_source<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allo
     module_digest: ModuleDigest,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<UnmanagedString<'id>, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let mod_bytes = LinearGuard::new(
         db.read_record_with_tx(tx, RecordKind::Module, module_digest.as_bytes(), alloc)?,
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
@@ -1281,8 +1301,9 @@ pub fn render_module_source<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allo
 
     // Emit items in canonical source order from BZMD01 (and any extra items in BZMT01 sorted).
     let mut emitted = LinearGuard::new(
-        alloc_vec(alloc, mv.ordered_item_count())?,
-        move |v: UnmanagedVec<'id, ItemKey>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(mv.ordered_item_count()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<ItemKey>| v.drop_with(handle),
     );
 
     for i in 0..mv.ordered_item_count() {
@@ -1290,7 +1311,8 @@ pub fn render_module_source<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allo
             && let Some(entry) = tv.lookup(key)
         {
             render_single_item_into(db, tx, entry.node_digest, &mut out, alloc)?;
-            emitted.try_push(alloc, key).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { emitted.try_push(key) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
     for entry in tv.iter() {
@@ -1349,11 +1371,14 @@ pub fn push_hex32<'id, A: Allocator>(
     bytes: &[u8; 32],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<(), CodeDbError> {
-    for &b in bytes {
-        out.try_push(alloc, hex_char(b >> 4)).map_err(|_| CodeDbError::AllocFailure)?;
-        out.try_push(alloc, hex_char(b)).map_err(|_| CodeDbError::AllocFailure)?;
+    for ch in hex32_chars(bytes) {
+        out.try_push(alloc, ch).map_err(|_| CodeDbError::AllocFailure)?;
     }
     Ok(())
+}
+
+pub(crate) fn hex32_chars(bytes: &[u8; 32]) -> impl Iterator<Item = char> + '_ {
+    bytes.iter().flat_map(|&b| [hex_char(b >> 4), hex_char(b)])
 }
 
 /// Parses 64 hex characters into a 32-byte digest.
@@ -1458,7 +1483,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ExportedGitPa
 
 #[blaze::linear]
 struct OwnedFileBlob<'id> {
-    rel_path: UnmanagedString<'id>,
+    rel_path: CompactString,
     bytes: UnmanagedVec<'id, u8>,
 }
 
@@ -1467,7 +1492,8 @@ impl<'id> OwnedFileBlob<'id> {
     fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let OwnedFileBlob { rel_path, bytes } = self;
         let _g = LinearGuard::new(bytes, move |v| v.free(alloc));
-        rel_path.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        rel_path.drop_with(erased.handle());
     }
 }
 
@@ -1489,6 +1515,8 @@ pub fn export_snapshot_to_git_pack<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, 
     author: Signature<'_>,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<ExportedGitPack<'id>, CodeDbError> {
+    let erased = Erased::new(alloc.alloc());
+    let handle = erased.handle();
     let snap_bytes = LinearGuard::new(
         db.read_record_with_tx(tx, RecordKind::Snapshot, snapshot.as_bytes(), alloc)?,
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
@@ -1497,8 +1525,8 @@ pub fn export_snapshot_to_git_pack<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, 
 
     // Collect every workspace file (rendered Rust modules + non-Rust assets).
     let mut files = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, OwnedFileBlob<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<OwnedFileBlob<'id>>| v.drop_with_each(handle, alloc),
     );
     for m in sv.modules() {
         let rendered = LinearGuard::new(
@@ -1511,10 +1539,10 @@ pub fn export_snapshot_to_git_pack<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, 
         );
         bvec.try_extend_from_slice(alloc, rendered.as_bytes())
             .map_err(|_| CodeDbError::AllocFailure)?;
-        let rel = UnmanagedString::try_from_str_in(alloc, m.rel_path)
+        let rel = with alloc = handle { CompactString::try_from_str(m.rel_path) }
             .map_err(|_| CodeDbError::AllocFailure)?;
         let entry = OwnedFileBlob { rel_path: rel, bytes: LinearGuard::dismiss(bvec) };
-        if let Err(r) = files.try_push(alloc, entry) {
+        if let Err(r) = (with alloc = handle { files.try_push(entry) }) {
             r.value.free(alloc);
             return Err(CodeDbError::AllocFailure);
         }
@@ -1522,10 +1550,10 @@ pub fn export_snapshot_to_git_pack<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, 
     for a in sv.assets() {
         let content = read_asset_bytes(db, tx, a.content_id, alloc)?;
         let content = LinearGuard::new(content, move |v| v.free(alloc));
-        let rel = UnmanagedString::try_from_str_in(alloc, a.rel_path)
+        let rel = with alloc = handle { CompactString::try_from_str(a.rel_path) }
             .map_err(|_| CodeDbError::AllocFailure)?;
         let entry = OwnedFileBlob { rel_path: rel, bytes: LinearGuard::dismiss(content) };
-        if let Err(r) = files.try_push(alloc, entry) {
+        if let Err(r) = (with alloc = handle { files.try_push(entry) }) {
             r.value.free(alloc);
             return Err(CodeDbError::AllocFailure);
         }
@@ -1536,12 +1564,10 @@ pub fn export_snapshot_to_git_pack<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, 
         move |s: UnmanagedString<'id>| s.free(alloc),
     );
 
-    let erased = Erased::new(alloc.alloc());
-    let handle = erased.handle();
     let mut store = MemStore::new(handle);
 
     // Build nested Git trees bottom-up for every directory prefix.
-    let tree_oid = build_git_tree_for_prefix(&mut store, files.as_slice(), "", handle)?;
+    let tree_oid = with alloc = handle { build_git_tree_for_prefix(&mut store, files.as_slice(), "") }?;
 
     let mut commit_body = blaze_own::Vec::new_in(handle);
     encode_commit(tree_oid, &[], author, author, message.as_str(), &mut commit_body);
@@ -1579,10 +1605,11 @@ fn build_git_tree_for_prefix<'a, 'id>(
     store: &mut MemStore<'a>,
     files: &[OwnedFileBlob<'id>],
     dir_prefix: &str,
-    alloc: blaze_own::Alloc<'a>,
-) -> Result<Oid, CodeDbError> {
-    let mut entries = blaze_own::Vec::<TreeBuildEntry<'_>, _>::new_in(alloc);
-    let mut child_dirs = blaze_own::Vec::<&str, _>::new_in(alloc);
+) -> Result<Oid, CodeDbError> using alloc: Alloc<'a> {
+    let mut entries = LinearGuard::new(CompactVec::<TreeBuildEntry<'_>>::new(), move |v| {
+        v.drop_with(alloc)
+    });
+    let mut child_dirs = LinearGuard::new(CompactVec::<&str>::new(), move |v| v.drop_with(alloc));
 
     for f in files {
         let rest = if dir_prefix.is_empty() {
@@ -1607,11 +1634,11 @@ fn build_git_tree_for_prefix<'a, 'id>(
     }
 
     for sub in child_dirs.as_slice() {
-        let mut sub_prefix = blaze_own::String::new_in(alloc);
+        let mut sub_prefix = LinearGuard::new(CompactString::new(), move |s| s.drop_with(alloc));
         sub_prefix.push_str(dir_prefix);
         sub_prefix.push_str(sub);
         sub_prefix.push('/');
-        let sub_oid = build_git_tree_for_prefix(store, files, sub_prefix.as_str(), alloc)?;
+        let sub_oid = build_git_tree_for_prefix(store, files, sub_prefix.as_str())?;
         entries.push(TreeBuildEntry { mode: 0o040000, name: sub.as_bytes(), oid: sub_oid });
     }
 
@@ -1675,28 +1702,28 @@ pub fn import_git_pack_into_tx<'id, A: Allocator>(
 
     // Iterative stack-based walk over the Git tree hierarchy (zero recursion).
     let mut collected = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, OwnedFileBlob<'id>>| v.free_elements_with(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<OwnedFileBlob<'id>>| v.drop_with_each(handle, alloc),
     );
     let mut stack = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, (Oid, UnmanagedString<'id>)>| {
+        CompactVec::new(),
+        move |v: CompactVec<(Oid, CompactString)>| {
             let mut s = v;
             while let Some((_, p)) = s.pop() {
-                p.free(alloc);
+                p.drop_with(handle);
             }
-            s.free(alloc);
+            s.drop_with(handle);
         },
     );
-    let root_prefix = UnmanagedString::new();
-    if let Err(r) = stack.try_push(alloc, (tree_oid, root_prefix)) {
-        r.value.1.free(alloc);
+    let root_prefix = CompactString::new();
+    if let Err(r) = (with alloc = handle { stack.try_push((tree_oid, root_prefix)) }) {
+        r.value.1.drop_with(handle);
         return Err(CodeDbError::AllocFailure);
     }
 
     let mut steps = 0usize;
     while let Some((cur_tree, prefix)) = stack.pop() {
-        let prefix = LinearGuard::new(prefix, move |p: UnmanagedString<'id>| p.free(alloc));
+        let prefix = LinearGuard::new(prefix, move |p: CompactString| p.drop_with(handle));
         steps += 1;
         if steps > 100_000 {
             return Err(CodeDbError::GitPack { what: "git tree walk step budget exceeded" });
@@ -1708,13 +1735,11 @@ pub fn import_git_pack_into_tx<'id, A: Allocator>(
             return Err(CodeDbError::GitPack { what: "expected git tree object" });
         };
         // Copy tree bytes out so `scratch` can be reused for blobs.
-        let mut tree_copy = LinearGuard::new(
-            alloc_vec(alloc, scratch.len())?,
-            move |v: UnmanagedVec<'id, u8>| v.free(alloc),
+        let tree_copy = LinearGuard::new(
+            with alloc = handle { CompactVec::try_from_slice(scratch.as_slice()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<u8>| v.drop_with(handle),
         );
-        tree_copy
-            .try_extend_from_slice(alloc, scratch.as_slice())
-            .map_err(|_| CodeDbError::AllocFailure)?;
 
         let mut iter = TreeIter::new(cur_tree, tree_copy.as_slice());
         while let Some(entry) = iter
@@ -1724,19 +1749,22 @@ pub fn import_git_pack_into_tx<'id, A: Allocator>(
             let name =
                 core::str::from_utf8(entry.name).map_err(|_| CodeDbError::InvalidUtf8)?;
             let mut full = LinearGuard::new(
-                UnmanagedString::new(),
-                move |s: UnmanagedString<'id>| s.free(alloc),
+                CompactString::new(),
+                move |s: CompactString| s.drop_with(handle),
             );
             if !prefix.is_empty() {
-                full.try_push_str(alloc, prefix.as_str()).map_err(|_| CodeDbError::AllocFailure)?;
-                full.try_push(alloc, '/').map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { full.try_push_str(prefix.as_str()) }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
+                with alloc = handle { full.try_push('/') }
+                    .map_err(|_| CodeDbError::AllocFailure)?;
             }
-            full.try_push_str(alloc, name).map_err(|_| CodeDbError::AllocFailure)?;
+            with alloc = handle { full.try_push_str(name) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
 
             if entry.is_dir() {
                 let dir_path = LinearGuard::dismiss(full);
-                if let Err(r) = stack.try_push(alloc, (entry.oid, dir_path)) {
-                    r.value.1.free(alloc);
+                if let Err(r) = (with alloc = handle { stack.try_push((entry.oid, dir_path)) }) {
+                    r.value.1.drop_with(handle);
                     return Err(CodeDbError::AllocFailure);
                 }
             } else {
@@ -1756,7 +1784,7 @@ pub fn import_git_pack_into_tx<'id, A: Allocator>(
                     rel_path: LinearGuard::dismiss(full),
                     bytes: LinearGuard::dismiss(bvec),
                 };
-                if let Err(r) = collected.try_push(alloc, item) {
+                if let Err(r) = (with alloc = handle { collected.try_push(item) }) {
                     r.value.free(alloc);
                     return Err(CodeDbError::AllocFailure);
                 }
@@ -1765,21 +1793,20 @@ pub fn import_git_pack_into_tx<'id, A: Allocator>(
     }
 
     let mut ws_files = LinearGuard::new(
-        alloc_vec(alloc, collected.len())?,
-        move |v: UnmanagedVec<'id, WorkspaceFile<'_>>| v.free(alloc),
+        with alloc = handle { CompactVec::try_with_capacity(collected.len()) }
+            .map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<WorkspaceFile<'_>>| v.drop_with(handle),
     );
     for f in collected.as_slice() {
         let cname = infer_crate_name(f.rel_path.as_str(), default_crate_name);
-        ws_files
-            .try_push(
-                alloc,
-                WorkspaceFile {
-                    crate_name: cname,
-                    rel_path: f.rel_path.as_str(),
-                    bytes: f.bytes.as_slice(),
-                },
-            )
-            .map_err(|_| CodeDbError::AllocFailure)?;
+        with alloc = handle {
+            ws_files.try_push(WorkspaceFile {
+                crate_name: cname,
+                rel_path: f.rel_path.as_str(),
+                bytes: f.bytes.as_slice(),
+            })
+        }
+        .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     let snap = import_workspace(tx, ws_files.as_slice(), opts, alloc)?;

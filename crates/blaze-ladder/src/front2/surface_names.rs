@@ -11,7 +11,7 @@
 
 use core::cell::RefCell;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -21,6 +21,8 @@ use blaze_scope::surface::{BodyAt, BodyNames, FileSurface, Plant, file_surface, 
 use blaze_scope::task::MacroSrc;
 use blaze_surface::{Namespace, PathKind};
 
+use crate::guarded::Covariant;
+
 use super::source::{MacroAt, NamesSource};
 
 /// The finished names as the surface pass reads them. A macro's source is kept from the
@@ -28,18 +30,21 @@ use super::source::{MacroAt, NamesSource};
 /// [`EffectNames::source`] reads no record of its own.
 pub struct SurfaceNames<'n, 's, S> {
     names: S,
-    sources: RefCell<HashMap<ItemKey, MacroSrc<'n>, Alloc<'s>>>,
+    sources: RefCell<Covariant<'s, Map<ItemKey, MacroSrc<'n>>>>,
 }
 
 impl<'n, 's, S: NamesSource<'n>> SurfaceNames<'n, 's, S> {
     pub fn new(names: S, alloc: Alloc<'s>) -> SurfaceNames<'n, 's, S> {
-        SurfaceNames { names, sources: RefCell::new(HashMap::new_in(alloc)) }
+        SurfaceNames { names, sources: RefCell::new(Covariant::new(Map::new(), alloc)) }
     }
 
     /// The definition `at` names, its source kept.
     fn keep(&self, at: MacroAt<'n>) -> ItemKey {
         if let Some(src) = at.src {
-            self.sources.borrow_mut().insert(at.def.key, src);
+            let mut sources = self.sources.borrow_mut();
+            with alloc = sources.get().1 {
+                sources.insert(at.def.key, src);
+            }
         }
         at.def.key
     }
@@ -62,7 +67,7 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
     }
 
     fn source(&self, def: ItemKey) -> Option<MacroSrc<'n>> {
-        self.sources.borrow().get(&def).copied()
+        self.sources.borrow().get().0.get(&def).copied()
     }
 }
 

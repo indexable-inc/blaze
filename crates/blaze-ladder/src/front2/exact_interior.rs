@@ -35,8 +35,10 @@
 //! row says which it holds, so a plain auto goal resting on a superset `No` is the gap too.
 
 use blaze_flow_lower::{InteriorPart, Refusal, lower_async_witness};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_typeck as tc;
+
+use crate::guarded::Covariant;
 
 use super::body::Body;
 use super::borrows::{BorrowLangs, gather_facts};
@@ -54,7 +56,7 @@ pub enum BlockInterior<'a> {
 /// The exact interiors of one body's async blocks, by the block's expression id, in expression
 /// order.
 pub struct Exacts<'a> {
-    blocks: AVec<'a, (tc::ExprId, BlockInterior<'a>)>,
+    blocks: Covariant<'a, Vec<(tc::ExprId, BlockInterior<'a>)>>,
 }
 
 impl<'a> Exacts<'a> {
@@ -83,7 +85,7 @@ pub fn exact_interiors<'n, 'a, S: NamesSource<'n>>(
     let nested = NestedFacts::new(facts.read_by(&reader, r.store.tys.view()));
     let tys = body.tys.view(&r.store.tys)?;
     let view = body.typeck.view(tys);
-    let mut blocks = AVec::new_in(alloc);
+    let mut blocks = Covariant::new(Vec::new(), alloc);
     for (i, e) in exprs.iter().enumerate() {
         if !matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. }) {
             continue;
@@ -96,7 +98,9 @@ pub fn exact_interiors<'n, 'a, S: NamesSource<'n>>(
             Ok(parts) => BlockInterior::Exact(parts),
             Err(why) => BlockInterior::Refused(why),
         };
-        blocks.push((block, got));
+        with alloc = alloc {
+            blocks.push((block, got));
+        }
     }
     Ok(Some(Exacts { blocks }))
 }

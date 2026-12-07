@@ -102,12 +102,12 @@ pub(crate) struct FrozenCrate {
 }
 
 /// Inline word count for [`FrozenCrateBitset`]: 8 x 64 = 512 frozen crates in one cache line with
-/// zero heap/scratch allocation. Larger crate graphs spill into `AVec<'a, Cell<u64>>`.
+/// zero heap/scratch allocation. Larger crate graphs spill into a guarded vector.
 const INLINE_FROZEN_WORDS: usize = 8;
 
 enum FrozenWords<'a> {
     Inline([core::cell::Cell<u64>; INLINE_FROZEN_WORDS]),
-    Spilled(blaze_own::AVec<'a, core::cell::Cell<u64>>),
+    Spilled(crate::guarded::Scratch<'a, core::cell::Cell<u64>>),
 }
 
 /// Compact per-body bitset tracking which immutable frozen crates have already been touched during
@@ -125,11 +125,11 @@ impl<'a> FrozenCrateBitset<'a> {
         let words = if words_needed <= INLINE_FROZEN_WORDS {
             FrozenWords::Inline([const { core::cell::Cell::new(0) }; INLINE_FROZEN_WORDS])
         } else {
-            let mut vec = blaze_own::AVec::with_capacity_in(words_needed, alloc);
-            for _ in 0..words_needed {
-                vec.push(core::cell::Cell::new(0));
+            with alloc = alloc {
+                let mut words = crate::guarded::Scratch::with_capacity(words_needed);
+                words.extend_from_iter((0..words_needed).map(|_| core::cell::Cell::new(0)));
+                FrozenWords::Spilled(words)
             }
-            FrozenWords::Spilled(vec)
         };
         Self { words }
     }
@@ -989,21 +989,20 @@ mod tests {
         specs: &[CrateSpec],
         trees: &[TreeSpec],
         sysroot: [u32; 5],
-        alloc: blaze_own::Alloc<'a>,
-    ) -> blaze_own::AVec<'a, u8> {
-        let mut str_heap = blaze_own::AVec::new_in(alloc);
+    ) -> crate::guarded::Scratch<'a, u8> using alloc: blaze_own::Alloc<'a> {
+        let mut str_heap = crate::guarded::Scratch::new();
         let mut put_str = |s: &str| -> [u8; 8] {
             let off = u32::try_from(str_heap.len()).unwrap_or(u32::MAX);
             let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
-            str_heap.extend_from_slice(s.as_bytes());
+            with alloc = alloc { str_heap.extend_from_slice(s.as_bytes()); }
             let mut out = [0u8; 8];
             out[..4].copy_from_slice(&off.to_le_bytes());
             out[4..].copy_from_slice(&len.to_le_bytes());
             out
         };
 
-        let mut rows = blaze_own::AVec::with_capacity_in(specs.len().saturating_mul(ROW), alloc);
-        let mut deps = blaze_own::AVec::new_in(alloc);
+        let mut rows = crate::guarded::Scratch::with_capacity(specs.len().saturating_mul(ROW));
+        let mut deps = crate::guarded::Scratch::new();
         let mut dep_count = 0u32;
         for spec in specs {
             let start = rows.len();
@@ -1038,7 +1037,7 @@ mod tests {
             assert_eq!(rows.len().saturating_sub(start), ROW);
         }
 
-        let mut tree_bytes = blaze_own::AVec::with_capacity_in(trees.len().saturating_mul(TREE), alloc);
+        let mut tree_bytes = crate::guarded::Scratch::with_capacity(trees.len().saturating_mul(TREE));
         for tree in trees {
             tree_bytes.push(tree.origin);
             tree_bytes.push(tree.pack_kind);
@@ -1047,7 +1046,7 @@ mod tests {
             tree_bytes.extend_from_slice(&tree.files);
         }
 
-        let mut by_key = blaze_own::AVec::with_capacity_in(specs.len(), alloc);
+        let mut by_key = crate::guarded::Scratch::with_capacity(specs.len());
         for idx in 0..specs.len() {
             by_key.push(idx);
         }
@@ -1059,7 +1058,7 @@ mod tests {
             .saturating_add(tree_bytes.len())
             .saturating_add(specs.len().saturating_mul(4))
             .saturating_add(str_heap.len());
-        let mut out = blaze_own::AVec::with_capacity_in(total, alloc);
+        let mut out = crate::guarded::Scratch::with_capacity(total);
         out.extend_from_slice(b"BZCL");
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&[0u8; 2]);
@@ -1077,7 +1076,7 @@ mod tests {
         assert_eq!(deps.len(), usize::try_from(dep_count).unwrap_or(0).saturating_mul(DEP));
         out.extend_from_slice(&deps);
         out.extend_from_slice(&tree_bytes);
-        for &row in &by_key {
+        for &row in by_key.iter() {
             out.extend_from_slice(&u32::try_from(row).unwrap_or(u32::MAX).to_le_bytes());
         }
         out.extend_from_slice(&str_heap);
@@ -1085,13 +1084,13 @@ mod tests {
     }
 
     struct MapDigests<'a> {
-        cells: blaze_own::AVec<'a, (CellId, ContentId)>,
-        failed: blaze_own::AVec<'a, (Name, bool)>,
+        cells: crate::guarded::Scratch<'a, (CellId, ContentId)>,
+        failed: crate::guarded::Scratch<'a, (Name, bool)>,
     }
 
     impl CellDigests for MapDigests<'_> {
         fn cell(&self, id: &CellId) -> ContentId {
-            for &(cell, digest) in &self.cells {
+            for &(cell, digest) in self.cells.iter() {
                 if cell == *id {
                     return digest;
                 }
@@ -1100,7 +1099,7 @@ mod tests {
         }
 
         fn row_failed(&self, name: Name) -> Option<bool> {
-            for &(n, f) in &self.failed {
+            for &(n, f) in self.failed.iter() {
                 if n == name {
                     return Some(f);
                 }
@@ -1185,25 +1184,29 @@ mod tests {
             // Tree 2: Source (2) + Crate (1)
             TreeSpec { origin: 2, pack_kind: 1, name: [0xA2; 32], files: [0xB2; 32] },
         ];
-        let encoded = encode_crate_list(&specs, &trees, [0, NONE, NONE, NONE, NONE], alloc);
-        let opened = CrateList::open(&encoded);
+        let encoded = with alloc = alloc {
+            encode_crate_list(&specs, &trees, [0, NONE, NONE, NONE, NONE])
+        };
+        let opened = CrateList::open(encoded.as_slice());
         assert!(opened.is_ok(), "encoded test CrateList must open");
         let Ok(list) = opened else { return };
 
         let graph_name = Name::unit_graph();
         let graph = CellId { of: graph_name, cell: WHOLE };
-        let mut cells = blaze_own::AVec::new_in(alloc);
-        let mut failed = blaze_own::AVec::new_in(alloc);
-        cells.push((CellId { of: graph_name, cell: crate::engine_units::CRATE_CELLS }, ContentId([0xEE; 32])));
-        // Members and local path deps have `CELLS`.
-        cells.push((CellId { of: crate_scope_name(&keys[3]), cell: CELLS }, ContentId([0x33; 32])));
-        cells.push((CellId { of: crate_scope_name(&keys[4]), cell: CELLS }, ContentId([0x44; 32])));
-        // All crates' names rows stand unfailed; `no_tables` has a failed impl-tables row.
-        for (idx, &k) in keys.iter().enumerate() {
-            failed.push((crate_scope_name(&k), false));
-            failed.push((blaze_ladder::front2::buckets::impl_tables_name(k), idx == 2));
-        }
-        let view = MapDigests { cells, failed };
+        let view = with alloc = alloc {
+            let mut cells = crate::guarded::Scratch::with_capacity(3);
+            cells.push((CellId { of: graph_name, cell: crate::engine_units::CRATE_CELLS }, ContentId([0xEE; 32])));
+            // Members and local path deps have `CELLS`.
+            cells.push((CellId { of: crate_scope_name(&keys[3]), cell: CELLS }, ContentId([0x33; 32])));
+            cells.push((CellId { of: crate_scope_name(&keys[4]), cell: CELLS }, ContentId([0x44; 32])));
+            // All crates' names rows stand unfailed; `no_tables` has a failed impl-tables row.
+            let mut failed = crate::guarded::Scratch::with_capacity(keys.len() * 2);
+            for (idx, &k) in keys.iter().enumerate() {
+                failed.push((crate_scope_name(&k), false));
+                failed.push((blaze_ladder::front2::buckets::impl_tables_name(k), idx == 2));
+            }
+            MapDigests { cells, failed }
+        };
         let from = GrainsIn {
             graph_out: ContentId([0x01; 32]),
             stored: None,
@@ -1245,9 +1248,11 @@ mod tests {
         let new_digest = ContentId::of("test graph cell", b"v2");
         assert_ne!(old_digest, new_digest);
         let recorded_read = (locked_f.graph_cell, old_digest);
-        let mut after_cells = blaze_own::AVec::new_in(alloc);
-        after_cells.push((locked_f.graph_cell, new_digest));
-        let after_view = MapDigests { cells: after_cells, failed: blaze_own::AVec::new_in(alloc) };
+        let after_view = with alloc = alloc {
+            let mut cells = crate::guarded::Scratch::with_capacity(1);
+            cells.push((locked_f.graph_cell, new_digest));
+            MapDigests { cells, failed: crate::guarded::Scratch::new() }
+        };
         assert_ne!(
             after_view.cell(&recorded_read.0),
             recorded_read.1,

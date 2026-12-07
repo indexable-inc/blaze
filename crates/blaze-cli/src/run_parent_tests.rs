@@ -9,14 +9,17 @@
 //! The lazy parent's model program: `main` calls `a` and `b`, `a` calls `leaf`. An entry is its
 //! declared rows ([`ToyForm`]), its record the entry's bytes; the maker counts its calls.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
-use blaze_own::Vec;
-use blaze_ladder::body_ids::{BodyId, Read};
+use blaze_cas::plain::{Liveness, Settings as StoreSettings};
+use blaze_core::FileName;
+use blaze_core::sim::{Faults, Sim};
+use blaze_ladder::body_ids::{BodyId, DeclaredList, Make, Read, RowKind};
 use blaze_ladder::code_records::MemoryStore;
 use blaze_ladder::run::special::EntryForm as LineForm;
 use blaze_ladder::run::special::EntryLine;
+use blaze_own::Vec;
 use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::TASK_FRAME;
 use bstd::test::BUDGET;
@@ -24,6 +27,7 @@ use bstd::test::BUDGET;
 use super::*;
 use crate::run_ids::{Checked, Missing};
 use crate::start_list::Line;
+use crate::store::plain_place::{Facts, config, open};
 
 /// The certificate the tests' lists are written and replayed under (a planted one: no answer is
 /// behind it).
@@ -756,7 +760,7 @@ fn the_personality_is_named_before_the_first_publish() {
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
     let mut needs = Needs::new(alloc);
-    let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut kept = with alloc = alloc { CapScratch::new() };
     let mut out = wire_out(alloc);
     let head = ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut out).expect("the roots");
     assert_eq!(head.personality, Some(CodeSymbol(symbol_of(PERSONALITY).0)), "the roots' head names no routine");
@@ -809,7 +813,7 @@ fn a_list_under_todays_certificate_starts_cold() {
     calls.set(0);
     let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
     let mut needs = Needs::new(alloc);
-    let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut kept = with alloc = alloc { CapScratch::new() };
     let mut out = wire_out(alloc);
     let entry = ahead_of(Some(placed), &mut lazy, &mut needs, &mut kept, &mut out).expect("placed");
     assert_eq!(entry, line, "the list's head is not the one written");
@@ -1751,7 +1755,7 @@ fn ahead_of_closed_places_only_verified_closed_groups_with_fresh_head() {
     calls.set(0);
     let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
     let mut needs2 = Needs::new(alloc);
-    let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut kept = with alloc = alloc { CapScratch::new() };
     let mut out2 = wire_out(alloc);
     let head = ahead_of_closed(symbols, &closed, &mut lazy, &mut needs2, &mut kept, &mut out2).expect("ahead_of_closed");
     assert_eq!(starts.get(), 1, "ahead_of_closed must build today's fresh StartHead from roots");
@@ -1771,7 +1775,7 @@ fn ahead_of_closed_places_only_verified_closed_groups_with_fresh_head() {
     let empty_closed = crate::test_cache::VerifiedClosedContents::empty(alloc);
     let mut lazy3 = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: true, root: MAIN }, &mut folder, &mut store, builder(), alloc);
     let mut needs3 = Needs::new(alloc);
-    let mut kept3: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut kept3 = with alloc = alloc { CapScratch::new() };
     let mut out3 = wire_out(alloc);
     let _ = ahead_of_closed(symbols, &empty_closed, &mut lazy3, &mut needs3, &mut kept3, &mut out3).expect("empty closed");
     assert!(kept3.is_empty(), "empty VerifiedClosedContents must place zero groups");
@@ -2891,68 +2895,66 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
     }
 }
 
+struct OptFront<'t> {
+    inner: ToyFront<'t>,
+    opt_map: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
+    opt_values: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
+    hits: Cell<usize>,
+    probed: RefCell<std::vec::Vec<Symbol>>,
+}
+
+impl Publication for OptFront<'_> {
+    fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+        if let Some(vals) = self.opt_values.get(&symbol)
+            && blaze_tier::record::read(record).is_ok_and(|v| v.position_slots() != 0)
+        {
+            values.extend_from_slice(vals.as_slice());
+            return Ok(false);
+        }
+        self.inner.for_publication(symbol, record, no_personality, values)
+    }
+}
+
+impl<'t> Front for OptFront<'t> {
+    type Start = ToyStart;
+    type Ids = ToyIds;
+    type Maker = ToyMaker<'t>;
+
+    fn start(&mut self) -> Result<ToyStart, ParentError> {
+        self.inner.start()
+    }
+    fn ids(&mut self) -> Result<ToyIds, ParentError> {
+        self.inner.ids()
+    }
+    fn maker(&mut self, start: &ToyStart, ids: &ToyIds) -> Result<ToyMaker<'t>, ParentError> {
+        self.inner.maker(start, ids)
+    }
+    fn form(&self) -> &dyn Form {
+        self.inner.form()
+    }
+    fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
+        self.inner.record_of(entry)
+    }
+    fn statics_named(&self, entry: &[u8], out: &mut AVec<'_, Symbol>) -> Result<(), EntryError> {
+        self.inner.statics_named(entry, out)
+    }
+    fn each_vtable(&self, symbol: [u8; 32], entry: &[u8], each: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
+        self.inner.each_vtable(symbol, entry, each)
+    }
+    fn opt_record_for(&mut self, symbol: Symbol, _base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
+        self.probed.borrow_mut().push(symbol);
+        if let Some(bytes) = self.opt_map.get(&symbol.0) {
+            self.hits.set(self.hits.get() + 1);
+            out.extend_from_slice(bytes.as_slice());
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[test]
 fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_start_list() {
-    use core::cell::RefCell;
-
-    struct OptFront<'t> {
-        inner: ToyFront<'t>,
-        opt_map: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
-        opt_values: std::collections::BTreeMap<[u8; 32], std::vec::Vec<u8>>,
-        hits: Cell<usize>,
-        probed: RefCell<std::vec::Vec<Symbol>>,
-    }
-
-    impl Publication for OptFront<'_> {
-        fn for_publication(&mut self, symbol: [u8; 32], record: &[u8], no_personality: bool, values: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
-            if let Some(vals) = self.opt_values.get(&symbol)
-                && blaze_tier::record::read(record).is_ok_and(|v| v.position_slots() != 0)
-            {
-                values.extend_from_slice(vals.as_slice());
-                return Ok(false);
-            }
-            self.inner.for_publication(symbol, record, no_personality, values)
-        }
-    }
-
-    impl<'t> Front for OptFront<'t> {
-        type Start = ToyStart;
-        type Ids = ToyIds;
-        type Maker = ToyMaker<'t>;
-
-        fn start(&mut self) -> Result<ToyStart, ParentError> {
-            self.inner.start()
-        }
-        fn ids(&mut self) -> Result<ToyIds, ParentError> {
-            self.inner.ids()
-        }
-        fn maker(&mut self, start: &ToyStart, ids: &ToyIds) -> Result<ToyMaker<'t>, ParentError> {
-            self.inner.maker(start, ids)
-        }
-        fn form(&self) -> &dyn Form {
-            self.inner.form()
-        }
-        fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
-            self.inner.record_of(entry)
-        }
-        fn statics_named(&self, entry: &[u8], out: &mut AVec<'_, Symbol>) -> Result<(), EntryError> {
-            self.inner.statics_named(entry, out)
-        }
-        fn each_vtable(&self, symbol: [u8; 32], entry: &[u8], each: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
-            self.inner.each_vtable(symbol, entry, each)
-        }
-        fn opt_record_for(&mut self, symbol: Symbol, _base_key: CodeKey, out: &mut AVec<'_, u8>) -> bool {
-            self.probed.borrow_mut().push(symbol);
-            if let Some(bytes) = self.opt_map.get(&symbol.0) {
-                self.hits.set(self.hits.get() + 1);
-                out.extend_from_slice(bytes.as_slice());
-                true
-            } else {
-                false
-            }
-        }
-    }
-
     let io = Io::simulated(SimWorld::new(37, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
     let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
@@ -3039,7 +3041,7 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
     };
     let mut lazy = Lazy::new(&cx, front, crate::run_bytes::RunBytes::new(alloc), &mut store, builder(), alloc);
     let mut needs = Needs::new(alloc);
-    let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut kept = with alloc = alloc { CapScratch::new() };
     let mut out = wire_out(alloc);
 
     let _head = ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut out).expect("ahead_of");
@@ -3089,6 +3091,140 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
     );
 }
 
+const S_MAIN: u128 = 0x9100;
+const S_A: u128 = 0x9101;
+const S_B: u128 = 0x9102;
+const S_LEAF: u128 = 0x9103;
+const S_STATIC: u128 = 0x9199;
+
+fn snow_static_symbol() -> Symbol {
+    Symbol(blaze_ladder::symbols::static_symbol(ItemKey(S_STATIC)).0)
+}
+
+struct SnowForm;
+impl Form for SnowForm {
+    fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
+        let item = u128::from_le_bytes(entry[..16].try_into().expect("item"));
+        match item {
+            S_MAIN => {
+                out.push(ItemKey(S_A), &name_of(S_A));
+                out.push(ItemKey(S_B), &name_of(S_B));
+            }
+            S_A | S_B => {
+                out.push(ItemKey(S_LEAF), &name_of(S_LEAF));
+                out.push_static(ItemKey(S_STATIC));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+static SNOW_FORM: SnowForm = SnowForm;
+
+struct SnowStart {
+    root_name: [u8; 20],
+}
+impl Start for SnowStart {
+    fn head(&self) -> StartHead {
+        StartHead {
+            line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(symbol_of(S_MAIN).0) },
+            personality: None,
+        }
+    }
+    fn root_count(&self) -> usize {
+        1
+    }
+    fn root_row(&self, _: usize) -> (ItemKey, &[u8]) {
+        (ItemKey(S_MAIN), &self.root_name)
+    }
+    fn maker_entry(&self) -> Option<ItemKey> {
+        Some(ItemKey(S_MAIN))
+    }
+    fn special(&self, _: &CodeSymbol, _: &Builder, _: &mut dyn CodeStore, _: Alloc<'_>) -> Result<Option<SpecialMade>, ParentError> {
+        Ok(None)
+    }
+}
+
+struct SnowIds {
+    reads: [Read; 1],
+}
+impl BodyIds for SnowIds {
+    fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+        Some(BodyId {
+            key: blaze_ids::ContentId::of("snowball test body", &item.0.to_le_bytes()),
+            reads: &self.reads,
+        })
+    }
+    fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
+        (*fact == FACT).then_some(DIGEST)
+    }
+    fn crate_fact(&self, _: ItemKey) -> Option<Read> {
+        Some(self.reads[0])
+    }
+}
+impl Gate for SnowIds {
+    fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+        Checked::Clean.runs(item)
+    }
+}
+
+struct SnowMaker;
+impl Make for SnowMaker {
+    type Error = RunError;
+    type Grant = crate::code_pool::PoolGrant<Runnable>;
+    fn make(&mut self, _: &Self::Grant, tabled: ItemKey, _: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        entry.extend_from_slice(&tabled.0.to_le_bytes());
+        Ok(())
+    }
+    fn make_static(&mut self, _: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        entry.extend_from_slice(&item.0.to_le_bytes());
+        Ok(())
+    }
+    fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), RunError> {
+        Ok(())
+    }
+    fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, RunError> {
+        Ok(None)
+    }
+}
+
+struct SnowFront;
+impl Publication for SnowFront {
+    fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
+        Ok(false)
+    }
+}
+impl Front for SnowFront {
+    type Start = SnowStart;
+    type Ids = SnowIds;
+    type Maker = SnowMaker;
+    fn start(&mut self) -> Result<SnowStart, ParentError> {
+        Ok(SnowStart { root_name: name_of(S_MAIN) })
+    }
+    fn ids(&mut self) -> Result<SnowIds, ParentError> {
+        Ok(SnowIds { reads: [Read { fact: FACT, digest: DIGEST }] })
+    }
+    fn maker(&mut self, _: &SnowStart, _: &SnowIds) -> Result<SnowMaker, ParentError> {
+        Ok(SnowMaker)
+    }
+    fn form(&self) -> &dyn Form {
+        &SNOW_FORM
+    }
+    fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
+        Ok(entry)
+    }
+    fn statics_named(&self, entry: &[u8], out: &mut AVec<'_, Symbol>) -> Result<(), EntryError> {
+        let item = u128::from_le_bytes(entry[..16].try_into().expect("item"));
+        if item == S_A || item == S_B {
+            out.push(snow_static_symbol());
+        }
+        Ok(())
+    }
+    fn each_vtable(&self, _: [u8; 32], _: &[u8], _: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
+        Ok(())
+    }
+}
+
 /// Multi-run anti-snowball regression test (5 consecutive runs with speculative prefetching +
 /// `BPG1` PGO recording enabled):
 /// - Program graph: `MAIN` -> (`A`, `B`), `A` -> `LEAF`, `B` -> `LEAF`; both `A` and `B` reference
@@ -3104,146 +3240,6 @@ fn place_groups_loads_opt_records_including_positioned_and_preserves_canonical_s
 ///   4. Per-run total speculative compiles remain bounded by `<= spec_limit + 2 * need_rpcs`.
 #[test]
 fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() {
-    use blaze_cas::plain::{Liveness, Settings as StoreSettings};
-    use blaze_core::FileName;
-    use blaze_core::sim::{Faults, Sim};
-    use blaze_ladder::body_ids::{DeclaredList, Make, RowKind};
-    use crate::store::plain_place::{Facts, config, open};
-
-    const S_MAIN: u128 = 0x9100;
-    const S_A: u128 = 0x9101;
-    const S_B: u128 = 0x9102;
-    const S_LEAF: u128 = 0x9103;
-    const S_STATIC: u128 = 0x9199;
-
-    fn static_sym() -> Symbol {
-        Symbol(blaze_ladder::symbols::static_symbol(ItemKey(S_STATIC)).0)
-    }
-
-    struct SnowForm;
-    impl Form for SnowForm {
-        fn declared(&self, entry: &[u8], out: &mut DeclaredList<'_>) -> Result<(), EntryError> {
-            let item = u128::from_le_bytes(entry[..16].try_into().expect("item"));
-            match item {
-                S_MAIN => {
-                    out.push(ItemKey(S_A), &name_of(S_A));
-                    out.push(ItemKey(S_B), &name_of(S_B));
-                }
-                S_A | S_B => {
-                    out.push(ItemKey(S_LEAF), &name_of(S_LEAF));
-                    out.push_static(ItemKey(S_STATIC));
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-    static SNOW_FORM: SnowForm = SnowForm;
-
-    struct SnowStart {
-        root_name: [u8; 20],
-    }
-    impl Start for SnowStart {
-        fn head(&self) -> StartHead {
-            StartHead {
-                line: EntryLine { form: LineForm::Unit, symbol: CodeSymbol(symbol_of(S_MAIN).0) },
-                personality: None,
-            }
-        }
-        fn root_count(&self) -> usize {
-            1
-        }
-        fn root_row(&self, _: usize) -> (ItemKey, &[u8]) {
-            (ItemKey(S_MAIN), &self.root_name)
-        }
-        fn maker_entry(&self) -> Option<ItemKey> {
-            Some(ItemKey(S_MAIN))
-        }
-        fn special(&self, _: &CodeSymbol, _: &Builder, _: &mut dyn CodeStore, _: Alloc<'_>) -> Result<Option<SpecialMade>, ParentError> {
-            Ok(None)
-        }
-    }
-
-    struct SnowIds {
-        reads: [Read; 1],
-    }
-    impl BodyIds for SnowIds {
-        fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
-            Some(BodyId {
-                key: blaze_ids::ContentId::of("snowball test body", &item.0.to_le_bytes()),
-                reads: &self.reads,
-            })
-        }
-        fn today(&self, fact: &[u8; 32]) -> Option<[u8; 32]> {
-            (*fact == FACT).then_some(DIGEST)
-        }
-        fn crate_fact(&self, _: ItemKey) -> Option<Read> {
-            Some(self.reads[0])
-        }
-    }
-    impl Gate for SnowIds {
-        fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
-            Checked::Clean.runs(item)
-        }
-    }
-
-    struct SnowMaker;
-    impl Make for SnowMaker {
-        type Error = RunError;
-        type Grant = crate::code_pool::PoolGrant<Runnable>;
-        fn make(&mut self, _: &Self::Grant, tabled: ItemKey, _: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
-            entry.extend_from_slice(&tabled.0.to_le_bytes());
-            Ok(())
-        }
-        fn make_static(&mut self, _: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
-            entry.extend_from_slice(&item.0.to_le_bytes());
-            Ok(())
-        }
-        fn make_thread_local(&mut self, _: &Self::Grant, _: ItemKey, _: &mut AVec<'_, u8>) -> Result<(), RunError> {
-            Ok(())
-        }
-        fn verify(&mut self, _: ItemKey, _: &[u8], _: &[u8]) -> Result<Option<blaze_ladder::code_records::reads::Verdict>, RunError> {
-            Ok(None)
-        }
-    }
-
-    struct SnowFront;
-    impl Publication for SnowFront {
-        fn for_publication(&mut self, _: [u8; 32], _: &[u8], _: bool, _: &mut AVec<'_, u8>) -> Result<bool, ParentError> {
-            Ok(false)
-        }
-    }
-    impl Front for SnowFront {
-        type Start = SnowStart;
-        type Ids = SnowIds;
-        type Maker = SnowMaker;
-        fn start(&mut self) -> Result<SnowStart, ParentError> {
-            Ok(SnowStart { root_name: name_of(S_MAIN) })
-        }
-        fn ids(&mut self) -> Result<SnowIds, ParentError> {
-            Ok(SnowIds { reads: [Read { fact: FACT, digest: DIGEST }] })
-        }
-        fn maker(&mut self, _: &SnowStart, _: &SnowIds) -> Result<SnowMaker, ParentError> {
-            Ok(SnowMaker)
-        }
-        fn form(&self) -> &dyn Form {
-            &SNOW_FORM
-        }
-        fn record_of<'e>(&self, entry: &'e [u8]) -> Result<&'e [u8], EntryError> {
-            Ok(entry)
-        }
-        fn statics_named(&self, entry: &[u8], out: &mut AVec<'_, Symbol>) -> Result<(), EntryError> {
-            let item = u128::from_le_bytes(entry[..16].try_into().expect("item"));
-            if item == S_A || item == S_B {
-                out.push(static_sym());
-            }
-            Ok(())
-        }
-        fn each_vtable(&self, _: [u8; 32], _: &[u8], _: &mut dyn FnMut(Symbol, &[u8]) -> Result<(), ParentError>) -> Result<(), ParentError> {
-            Ok(())
-        }
-    }
-
     let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
     let heap = blaze_own::testing::heap();
@@ -3285,10 +3281,10 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
 
         let mut needs = Needs::new(alloc);
         let mut out = wire_out(alloc);
-        let mut kept = Vec::new_in(alloc);
 
         // Replay prior start_list if present (proving static S precedes A with zero StaticUnsent!).
         if let Some(ref sl_bytes) = saved_start_list {
+            let mut kept = with alloc = alloc { CapScratch::new() };
             let today = today_rows(sl_bytes.as_slice(), alloc);
             let _head = match ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut out) {
                 Ok(h) => h,
@@ -3386,7 +3382,7 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
             vec![symbol_of(S_MAIN).0, symbol_of(S_A).0],
             "run {run_idx}: start_list code rows must stay flat at [MAIN, A] (never snowballing B or LEAF)"
         );
-        let s_pos = lines.iter().position(|l| matches!(l, Line::Datum(r) if r.symbol == static_sym()));
+        let s_pos = lines.iter().position(|l| matches!(l, Line::Datum(r) if r.symbol == snow_static_symbol()));
         let a_pos = lines.iter().position(|l| matches!(l, Line::Code(r) if r.symbol == symbol_of(S_A)));
         assert!(
             s_pos.is_some() && s_pos < a_pos,

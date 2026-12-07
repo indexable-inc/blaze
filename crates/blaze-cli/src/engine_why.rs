@@ -666,7 +666,7 @@ mod tests {
         io
     }
 
-    fn run_query(io: &Io, query: WhyQuery<'_>) -> (Option<Status>, blaze_own::AString<'static>) {
+    fn run_query(io: &Io, query: WhyQuery<'_>) -> (Option<Status>, crate::guarded::Guarded<'static, blaze_own::cap::String>) {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
         let root = io.need_fs().expect("fs").root();
         let out = io.need_out().expect("out");
@@ -676,7 +676,9 @@ mod tests {
         let said = io
             .script(|host| {
                 let text = core::str::from_utf8(&host.out[before..]).expect("utf8 stdout");
-                blaze_own::AString::from_str_in(text, alloc)
+                with alloc = alloc {
+                    crate::guarded::guard(blaze_own::cap::String::from_str(text), alloc)
+                }
             })
             .expect("simulated world");
         (status, said)
@@ -688,7 +690,7 @@ mod tests {
 
         let (status, summary) = run_query(&io, WhyQuery::Summary { limit: DEFAULT_SUMMARY_TOP });
         assert_eq!(status, Some(Status::OK));
-        let s = summary.as_str();
+        let s = summary.0.as_str();
         assert!(s.contains("causal.v1"), "summary names schema: {s}");
         assert!(s.contains("a/src/lib.rs"), "summary names top root: {s}");
         assert!(s.contains("top_roots"), "summary includes top_roots section: {s}");
@@ -698,13 +700,13 @@ mod tests {
 
         let (top_status, top) = run_query(&io, WhyQuery::Top { limit: 5 });
         assert_eq!(top_status, Some(Status::OK));
-        assert!(top.as_str().contains("a/src/lib.rs"), "top roots includes root: {}", top.as_str());
-        assert!(top.as_str().contains("fanout_total"), "top roots includes fanout_total column: {}", top.as_str());
+        assert!(top.0.as_str().contains("a/src/lib.rs"), "top roots includes root: {}", top.0.as_str());
+        assert!(top.0.as_str().contains("fanout_total"), "top roots includes fanout_total column: {}", top.0.as_str());
 
         let (wasted_status, wasted) = run_query(&io, WhyQuery::Wasted { limit: 5 });
         assert_eq!(wasted_status, Some(Status::OK));
-        assert!(wasted.as_str().contains("overbroad_cells"), "wasted includes overbroad_cells: {}", wasted.as_str());
-        assert!(wasted.as_str().contains("names cell"), "wasted identifies overbroad names cell: {}", wasted.as_str());
+        assert!(wasted.0.as_str().contains("overbroad_cells"), "wasted includes overbroad_cells: {}", wasted.0.as_str());
+        assert!(wasted.0.as_str().contains("names cell"), "wasted identifies overbroad names cell: {}", wasted.0.as_str());
     }
 
     #[test]
@@ -713,7 +715,7 @@ mod tests {
 
         let (status, path_out) = run_query(&io, WhyQuery::Target("b/src/lib.rs::h"));
         assert_eq!(status, Some(Status::OK));
-        let text = path_out.as_str();
+        let text = path_out.0.as_str();
         assert!(text.contains("target: b/src/lib.rs::h"), "names target: {text}");
         assert!(text.contains("root: a/src/lib.rs"), "attributes root: {text}");
         assert!(text.contains("surface"), "names surface cell kind: {text}");
@@ -726,12 +728,12 @@ mod tests {
         // Leading `./` is normalized cleanly.
         let (dot_status, dot_out) = run_query(&io, WhyQuery::Target("./a/src/lib.rs"));
         assert_eq!(dot_status, Some(Status::OK));
-        assert!(dot_out.as_str().contains("target: a/src/lib.rs"), "matches ./ prefix: {}", dot_out.as_str());
+        assert!(dot_out.0.as_str().contains("target: a/src/lib.rs"), "matches ./ prefix: {}", dot_out.0.as_str());
 
         // An item untouched in the latest run returns `None` so caller falls back to `Kept`.
         let (untouched_status, untouched_out) = run_query(&io, WhyQuery::Target("c/src/lib.rs::untouched"));
         assert_eq!(untouched_status, None);
-        assert!(untouched_out.is_empty(), "no output on fallback: {}", untouched_out.as_str());
+        assert!(untouched_out.0.is_empty(), "no output on fallback: {}", untouched_out.0.as_str());
     }
 
     #[test]
@@ -741,13 +743,13 @@ mod tests {
         let (summary_status, summary_out) = run_query(&io, WhyQuery::Summary { limit: DEFAULT_SUMMARY_TOP });
         assert_eq!(summary_status, Some(Status::FAILED));
         assert!(
-            summary_out.as_str().contains("no causal provenance recorded yet"),
+            summary_out.0.as_str().contains("no causal provenance recorded yet"),
             "missing parquet explains how to generate it: {}",
-            summary_out.as_str()
+            summary_out.0.as_str()
         );
 
         let (target_status, target_out) = run_query(&io, WhyQuery::Target("a/src/lib.rs"));
         assert_eq!(target_status, None);
-        assert!(target_out.is_empty());
+        assert!(target_out.0.is_empty());
     }
 }

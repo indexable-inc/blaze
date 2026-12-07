@@ -15,7 +15,6 @@
 use core::alloc::Allocator;
 
 use blaze_lir::{Flags, Op, Ty, Value};
-use blaze_own::Vec;
 use blaze_typeck::env_fields::{Cover, cover, use_path};
 use blaze_typeck::{
     AdjustKind, AdtKind, Def, Expr, ExprId, LangItem, List, PNode, PTy, Pat, PatId, Stmt, UnOp,
@@ -34,12 +33,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         for f in self.pat_state.flags_mut() {
             *f &= !super::PAT_BODY_BOUND;
         }
-        let mut pat_stack: Vec<PatId, A> = Vec::new_in(self.alloc);
-        let mut expr_stack: Vec<ExprId, A> = Vec::new_in(self.alloc);
-        pat_stack.extend_from_slice(self.body.params);
-        expr_stack.push(self.body.root);
+        let mut pat_stack = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        let mut expr_stack = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            pat_stack.0.extend_from_slice(self.body.params);
+        }
+        with alloc = self.cap_alloc {
+            expr_stack.0.push(self.body.root);
+        }
         let mut steps = 0usize;
-        while let Some(e) = expr_stack.pop() {
+        while let Some(e) = expr_stack.0.pop() {
             steps += 1;
             if steps > self.body.exprs.len() + 1 {
                 return Err(malformed("a cycle among a body's expressions"));
@@ -67,15 +70,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 | Expr::Do(c)
                 | Expr::Defer(c)
                 | Expr::Become { value: c }
-                | Expr::AsyncBlock { body: c, .. } => expr_stack.push(c),
+                | Expr::AsyncBlock { body: c, .. } => with alloc = self.cap_alloc { expr_stack.0.push(c) },
                 Expr::Closure { params, body, .. } => {
                     let ps = self
                         .body
                         .pat_lists
                         .get(params.range())
                         .ok_or(malformed("a nested closure's parameters past `pat_lists`"))?;
-                    pat_stack.extend_from_slice(ps);
-                    expr_stack.push(body);
+                    with alloc = self.cap_alloc {
+                        pat_stack.0.extend_from_slice(ps);
+                    }
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(body);
+                    }
                 }
                 Expr::Block { stmts, tail, .. } => {
                     let ss = self
@@ -92,63 +99,101 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             .ok_or(malformed("a statement past `stmts`"))?
                         {
                             Stmt::Let { pat, init, else_, .. } => {
-                                pat_stack.push(pat);
-                                expr_stack.extend(init);
-                                expr_stack.extend(else_);
+                                with alloc = self.cap_alloc {
+                                    pat_stack.0.push(pat);
+                                }
+                                with alloc = self.cap_alloc {
+                                    expr_stack.0.extend_from_iter(init);
+                                }
+                                with alloc = self.cap_alloc {
+                                    expr_stack.0.extend_from_iter(else_);
+                                }
                             }
-                            Stmt::Expr { expr, .. } => expr_stack.push(expr),
+                            Stmt::Expr { expr, .. } => with alloc = self.cap_alloc { expr_stack.0.push(expr) },
                             Stmt::Item => {}
                         }
                     }
-                    expr_stack.extend(tail);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.extend_from_iter(tail);
+                    }
                 }
                 Expr::If { cond, then, else_ } => {
-                    expr_stack.push(cond);
-                    expr_stack.push(then);
-                    expr_stack.extend(else_);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(cond);
+                    }
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(then);
+                    }
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.extend_from_iter(else_);
+                    }
                 }
                 Expr::Let { pat, init } => {
-                    pat_stack.push(pat);
-                    expr_stack.push(init);
+                    with alloc = self.cap_alloc {
+                        pat_stack.0.push(pat);
+                    }
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(init);
+                    }
                 }
                 Expr::Match { scrutinee, arms } => {
-                    expr_stack.push(scrutinee);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(scrutinee);
+                    }
                     let list = self
                         .body
                         .arms
                         .get(arms.range())
                         .ok_or(malformed("a match's arms past `arms`"))?;
                     for arm in list {
-                        pat_stack.push(arm.pat);
-                        expr_stack.extend(arm.guard);
-                        expr_stack.push(arm.body);
+                        with alloc = self.cap_alloc {
+                            pat_stack.0.push(arm.pat);
+                        }
+                        with alloc = self.cap_alloc {
+                            expr_stack.0.extend_from_iter(arm.guard);
+                        }
+                        with alloc = self.cap_alloc {
+                            expr_stack.0.push(arm.body);
+                        }
                     }
                 }
-                Expr::Break { value, .. } | Expr::Return { value } => expr_stack.extend(value),
+                Expr::Break { value, .. } | Expr::Return { value } => with alloc = self.cap_alloc { expr_stack.0.extend_from_iter(value) },
                 Expr::Call { callee, args } => {
-                    expr_stack.push(callee);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(callee);
+                    }
                     let list = self
                         .body
                         .expr_lists
                         .get(args.range())
                         .ok_or(malformed("a call's arguments past `expr_lists`"))?;
-                    expr_stack.extend_from_slice(list);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.extend_from_slice(list);
+                    }
                 }
                 Expr::MethodCall { receiver, args, .. } => {
-                    expr_stack.push(receiver);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(receiver);
+                    }
                     let list = self
                         .body
                         .expr_lists
                         .get(args.range())
                         .ok_or(malformed("a method call's arguments past `expr_lists`"))?;
-                    expr_stack.extend_from_slice(list);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.extend_from_slice(list);
+                    }
                 }
                 Expr::Binary { lhs, rhs, .. }
                 | Expr::Assign { lhs, rhs }
                 | Expr::AssignOp { lhs, rhs, .. }
                 | Expr::Index { base: lhs, index: rhs } => {
-                    expr_stack.push(lhs);
-                    expr_stack.push(rhs);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(lhs);
+                    }
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.push(rhs);
+                    }
                 }
                 Expr::Tuple { elems } | Expr::Array { elems } | Expr::FormatArgs { args: elems, .. } => {
                     let list = self
@@ -156,7 +201,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         .expr_lists
                         .get(elems.range())
                         .ok_or(malformed("an expression list past `expr_lists`"))?;
-                    expr_stack.extend_from_slice(list);
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.extend_from_slice(list);
+                    }
                 }
                 Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
                     let inits = self
@@ -165,9 +212,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         .get(fields.range())
                         .ok_or(malformed("a struct literal's fields past `field_inits`"))?;
                     for fi in inits {
-                        expr_stack.push(fi.expr);
+                        with alloc = self.cap_alloc {
+                            expr_stack.0.push(fi.expr);
+                        }
                     }
-                    expr_stack.extend(base.expr());
+                    with alloc = self.cap_alloc {
+                        expr_stack.0.extend_from_iter(base.expr());
+                    }
                 }
                 Expr::Asm { operands, .. } => {
                     let ops = self
@@ -180,10 +231,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             blaze_typeck::AsmKind::In
                             | blaze_typeck::AsmKind::Out
                             | blaze_typeck::AsmKind::LateOut
-                            | blaze_typeck::AsmKind::Label => expr_stack.push(op.expr),
+                            | blaze_typeck::AsmKind::Label => with alloc = self.cap_alloc { expr_stack.0.push(op.expr) },
                             blaze_typeck::AsmKind::InOut | blaze_typeck::AsmKind::InLateOut => {
-                                expr_stack.push(op.expr);
-                                expr_stack.extend(op.out_expr);
+                                with alloc = self.cap_alloc {
+                                    expr_stack.0.push(op.expr);
+                                }
+                                with alloc = self.cap_alloc {
+                                    expr_stack.0.extend_from_iter(op.out_expr);
+                                }
                             }
                             blaze_typeck::AsmKind::Sym | blaze_typeck::AsmKind::Const => {}
                         }
@@ -192,7 +247,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
         }
         let mut pat_steps = 0usize;
-        while let Some(p) = pat_stack.pop() {
+        while let Some(p) = pat_stack.0.pop() {
             pat_steps += 1;
             if pat_steps > self.body.pats.len() + 1 {
                 return Err(malformed("a cycle among a body's patterns"));
@@ -200,8 +255,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             self.set_pat_flag(p.ix(), super::PAT_BODY_BOUND, true)
                 .ok_or(malformed("a pattern past `pats`"))?;
             match self.pat(p)? {
-                Pat::Bind { sub, .. } => pat_stack.extend(sub),
-                Pat::Ref { inner, .. } => pat_stack.push(inner),
+                Pat::Bind { sub, .. } => with alloc = self.cap_alloc { pat_stack.0.extend_from_iter(sub) },
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { pat_stack.0.push(inner) },
                 Pat::Tuple { elems, .. }
                 | Pat::TupleStruct { elems, .. }
                 | Pat::Slice { elems, .. }
@@ -211,7 +266,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         .pat_lists
                         .get(elems.range())
                         .ok_or(malformed("a pattern's elements past `pat_lists`"))?;
-                    pat_stack.extend_from_slice(list);
+                    with alloc = self.cap_alloc {
+                        pat_stack.0.extend_from_slice(list);
+                    }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self
@@ -220,7 +277,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         .get(fields.range())
                         .ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     for fp in fps {
-                        pat_stack.push(fp.pat);
+                        with alloc = self.cap_alloc {
+                            pat_stack.0.push(fp.pat);
+                        }
                     }
                 }
                 Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
@@ -315,8 +374,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 Expr::Field { base, .. } | Expr::TupleField { base, .. } => x = base,
                 Expr::Unary { op: UnOp::Deref, operand } => x = operand,
                 Expr::Index { base, index } => {
-                    self.work.push(Task::Discard);
-                    self.work.push(Task::Eval(index));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Discard);
+                        self.work.0.push(Task::Eval(index));
+                    }
                     x = base;
                 }
                 Expr::Local(_) => return Ok(()),
@@ -350,10 +411,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// reference peel, or-pattern of non-reading patterns) that matches unconditionally without
     /// touching a single byte of memory.
     pub(super) fn pat_does_not_read(&mut self, root: PatId, root_g: PTy) -> Result<bool, BuildError> {
-        let mut todo: Vec<(PatId, PTy), A> = Vec::new_in(self.alloc);
-        todo.push((root, root_g));
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push((root, root_g));
+        }
         let mut steps = 0usize;
-        while let Some((p, mut g)) = todo.pop() {
+        while let Some((p, mut g)) = todo.0.pop() {
             steps += 1;
             if steps > self.body.pats.len() + 1 {
                 return Err(malformed("a cycle among a body's patterns"));
@@ -378,7 +441,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let PNode::Ref(_, to) = self.ground_node(g).map_err(|error| Self::pat_ty_err(p, error))? else {
                         return Ok(false);
                     };
-                    todo.push((inner, to));
+                    with alloc = self.cap_alloc {
+                        todo.0.push((inner, to));
+                    }
                 }
                 Pat::Or { alts } => {
                     let list = self
@@ -387,7 +452,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         .get(alts.range())
                         .ok_or(malformed("an or-pattern past `pat_lists`"))?;
                     for &alt in list {
-                        todo.push((alt, g));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((alt, g));
+                        }
                     }
                 }
                 Pat::Path(_) => {
@@ -405,7 +472,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     };
                     let l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
                     let l_ix = usize::try_from(l).map_err(|_| malformed("a layout index past `usize`"))?;
-                    if let Some(Shape::Enum { id, .. }) = self.layouts.get(l_ix).map(|row| row.shape)
+                    if let Some(Shape::Enum { id, .. }) = self.layouts.0.get(l_ix).map(|row| row.shape)
                         && !matches!(self.ls.get(id).variants, Variants::Single { index } if index == variant)
                     {
                         return Ok(false);
@@ -426,7 +493,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let Some(variant) = Self::def_variant(self.pat_def(p)) else {
                             return Ok(false);
                         };
-                        if let Some(Shape::Enum { id, .. }) = self.layouts.get(l_ix).map(|row| row.shape)
+                        if let Some(Shape::Enum { id, .. }) = self.layouts.0.get(l_ix).map(|row| row.shape)
                             && !matches!(self.ls.get(id).variants, Variants::Single { index } if index == variant)
                         {
                             return Ok(false);
@@ -434,7 +501,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let (first, len, _) = self.variant_rows(l, variant)?;
                         (first, len)
                     } else {
-                        match self.layouts.get(l_ix).map(|row| row.shape) {
+                        match self.layouts.0.get(l_ix).map(|row| row.shape) {
                             Some(Shape::Fields { first, len }) => (first, len),
                             _ => return Ok(false),
                         }
@@ -457,10 +524,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             Some(r) if j >= r => n.checked_sub(subs.len() - j).ok_or(malformed("a pattern longer than its type"))?,
                             _ => j,
                         };
-                        let Some(&fg) = self.layout_field_tys.get(first + k) else {
+                        let Some(&fg) = self.layout_field_tys.0.get(first + k) else {
                             return Ok(false);
                         };
-                        todo.push((sub, fg));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((sub, fg));
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
@@ -480,7 +549,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let Some(v) = Self::def_variant(self.pat_def(p)) else {
                             return Ok(false);
                         };
-                        if let Some(Shape::Enum { id, .. }) = self.layouts.get(l_ix).map(|row| row.shape)
+                        if let Some(Shape::Enum { id, .. }) = self.layouts.0.get(l_ix).map(|row| row.shape)
                             && !matches!(self.ls.get(id).variants, Variants::Single { index } if index == v)
                         {
                             return Ok(false);
@@ -490,10 +559,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let (first, len, _) = self.variant_rows(l, variant)?;
                     let first = usize::try_from(first).map_err(|_| malformed("a field offset past `usize`"))?;
                     let len = usize::try_from(len).map_err(|_| malformed("a field count past `usize`"))?;
-                    let Some(names) = self.layout_fields.get(first..first + len) else {
+                    let Some(names) = self.layout_fields.0.get(first..first + len) else {
                         return Ok(false);
                     };
-                    let Some(tys) = self.layout_field_tys.get(first..first + len) else {
+                    let Some(tys) = self.layout_field_tys.0.get(first..first + len) else {
                         return Ok(false);
                     };
                     for fp in fps {
@@ -503,7 +572,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let Some(&fg) = tys.get(at) else {
                             return Ok(false);
                         };
-                        todo.push((fp.pat, fg));
+                        with alloc = self.cap_alloc {
+                            todo.0.push((fp.pat, fg));
+                        }
                     }
                 }
                 Pat::Slice { elems, rest } => {
@@ -520,12 +591,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             };
                             for (j, &sub) in subs.iter().enumerate() {
                                 let sg = if rest == Some(j) { self.rest_ty(sub)? } else { elem };
-                                todo.push((sub, sg));
+                                with alloc = self.cap_alloc {
+                                    todo.0.push((sub, sg));
+                                }
                             }
                         }
                         PNode::Slice(_) => {
                             if subs.len() == 1 && rest == Some(0) {
-                                todo.push((subs[0], g));
+                                with alloc = self.cap_alloc {
+                                    todo.0.push((subs[0], g));
+                                }
                             } else {
                                 return Ok(false);
                             }

@@ -12,6 +12,8 @@ use core::fmt;
 
 use blaze_own::{Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
 use crate::ids::{Arg, Mutability, Region, Ty};
 use crate::pat_ty::{ConstPatMember, ConstSetPatTy, IntInterval, IntPatTy, PatTyError};
@@ -167,20 +169,20 @@ impl fmt::Display for TypeDescError<'_> {
 /// Arena storing a compile-time `TypeDesc` tree cleanly without heap-allocated recursive enums.
 #[derive(Debug)]
 pub struct TypeDescArena<'a, 's> {
-    nodes: Vec<TypeDescNode<'s>, Alloc<'a>>,
-    children: Vec<DescId, Alloc<'a>>,
-    fields: Vec<FieldDesc<'s>, Alloc<'a>>,
-    const_members: Vec<ConstPatMember<'s>, Alloc<'a>>,
+    nodes: GuardedVec<'a, TypeDescNode<'s>>,
+    children: GuardedVec<'a, DescId>,
+    fields: GuardedVec<'a, FieldDesc<'s>>,
+    const_members: GuardedVec<'a, ConstPatMember<'s>>,
 }
 
 impl<'a, 's> TypeDescArena<'a, 's> {
     /// Creates an empty [`TypeDescArena`] backed by `alloc`.
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self {
-            nodes: Vec::new_in(alloc),
-            children: Vec::new_in(alloc),
-            fields: Vec::new_in(alloc),
-            const_members: Vec::new_in(alloc),
+            nodes: GuardedVec::new_in(alloc),
+            children: GuardedVec::new_in(alloc),
+            fields: GuardedVec::new_in(alloc),
+            const_members: GuardedVec::new_in(alloc),
         }
     }
 
@@ -299,9 +301,9 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         scratch: Alloc<'_>,
     ) -> Result<Ty, TypeDescError<'s>> {
         // Post-order iterative evaluation with memoized `Option<Ty>` per node.
-        let mut results: Vec<Option<Ty>, Alloc<'_>> = Vec::with_capacity_in(self.nodes.len(), scratch);
+        let mut results: GuardedVec<'_, Option<Ty>> = GuardedVec::with_capacity_in(self.nodes.len(), scratch);
         results.resize(self.nodes.len(), None);
-        let mut stack: Vec<(DescId, bool), Alloc<'_>> = Vec::with_capacity_in(16, scratch);
+        let mut stack: GuardedVec<'_, (DescId, bool)> = GuardedVec::with_capacity_in(16, scratch);
         stack.push((root, false));
         let mut visits = 0usize;
 
@@ -408,7 +410,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 }
                 TypeDescNode::Tuple { start, len } => {
                     let cs = self.child_slice(start, len, id)?;
-                    let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(cs.len(), scratch);
+                    let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(cs.len(), scratch);
                     for &c in cs {
                         let cidx = usize::try_from(c.0).map_err(|_| TypeDescError::InvalidNode(c))?;
                         let ty = results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(c))?;
@@ -422,7 +424,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 }
                 TypeDescNode::Record { start, len } => {
                     let fs = self.field_slice(start, len, id)?;
-                    let mut pairs: Vec<(&'s str, Ty), Alloc<'_>> = Vec::with_capacity_in(fs.len(), scratch);
+                    let mut pairs: GuardedVec<'_, (&'s str, Ty)> = GuardedVec::with_capacity_in(fs.len(), scratch);
                     for f in fs {
                         let fidx = usize::try_from(f.ty.0).map_err(|_| TypeDescError::InvalidNode(f.ty))?;
                         let ty = results.get(fidx).copied().flatten().ok_or(TypeDescError::InvalidNode(f.ty))?;
@@ -432,7 +434,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                         pairs.push((f.name, ty));
                     }
                     let rec = RecordTy::from_fields(cx, &pairs, scratch).map_err(TypeDescError::Record)?;
-                    let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(rec.len(), scratch);
+                    let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(rec.len(), scratch);
                     for rf in rec.fields() {
                         args.push(rf.ty.arg());
                     }
@@ -441,14 +443,14 @@ impl<'a, 's> TypeDescArena<'a, 's> {
                 }
                 TypeDescNode::Union { start, len } => {
                     let cs = self.child_slice(start, len, id)?;
-                    let mut mems: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(cs.len(), scratch);
+                    let mut mems: GuardedVec<'_, Ty> = GuardedVec::with_capacity_in(cs.len(), scratch);
                     for &c in cs {
                         let cidx = usize::try_from(c.0).map_err(|_| TypeDescError::InvalidNode(c))?;
                         let ty = results.get(cidx).copied().flatten().ok_or(TypeDescError::InvalidNode(c))?;
                         mems.push(ty);
                     }
                     let u = UnionTy::from_members(cx, &mems, scratch).map_err(TypeDescError::Union)?;
-                    let mut args: Vec<Arg, Alloc<'_>> = Vec::with_capacity_in(u.len(), scratch);
+                    let mut args: GuardedVec<'_, Arg> = GuardedVec::with_capacity_in(u.len(), scratch);
                     for m in u.members() {
                         args.push(m.ty.arg());
                     }
@@ -499,7 +501,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
         match self.node(root)? {
             TypeDescNode::Record { start, len } => {
                 let fs = self.field_slice(start, len, root)?;
-                let mut pairs: Vec<(&'s str, Ty), Alloc<'b>> = Vec::with_capacity_in(fs.len(), alloc);
+                let mut pairs: GuardedVec<'b, (&'s str, Ty)> = GuardedVec::with_capacity_in(fs.len(), alloc);
                 for f in fs {
                     let ty = self.eval_ty(cx, f.ty, ref_region, &lookup_struct_field, alloc)?;
                     pairs.push((f.name, ty));
@@ -509,7 +511,7 @@ impl<'a, 's> TypeDescArena<'a, 's> {
             }
             TypeDescNode::Union { start, len } => {
                 let cs = self.child_slice(start, len, root)?;
-                let mut mems: Vec<Ty, Alloc<'b>> = Vec::with_capacity_in(cs.len(), alloc);
+                let mut mems: GuardedVec<'b, Ty> = GuardedVec::with_capacity_in(cs.len(), alloc);
                 for &c in cs {
                     mems.push(self.eval_ty(cx, c, ref_region, &lookup_struct_field, alloc)?);
                 }

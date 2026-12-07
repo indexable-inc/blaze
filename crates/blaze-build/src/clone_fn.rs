@@ -36,13 +36,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         // The fields to clone, in order, and where `Self`'s layout holds each: a tuple's own,
         // a closure's its environment's inside its one field (closure.rs `capture_offsets`).
-        let mut fields: Vec<PTy, A> = Vec::new_in(self.alloc);
+        let mut fields = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let mut base = 0u32;
         let mut is_union = false;
         let held = match self.ground_node(me).map_err(sig_err)? {
             PNode::FnDef(..) | PNode::FnPtr(..) => None,
             PNode::Tuple(l) | PNode::Record(_, l) => {
-                fields.extend_from_slice(self.ground.view().list(l).map_err(past)?);
+                with alloc = self.cap_alloc {
+                    fields.0.extend_from_slice(self.ground.view().list(l).map_err(past)?);
+                }
                 Some(me)
             }
             PNode::Union(l) => {
@@ -54,8 +56,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let PNode::Tuple(l) = self.ground_node(parts.env).map_err(sig_err)? else {
                     return Err(malformed("a closure's environment that is not a tuple"));
                 };
-                fields.extend_from_slice(self.ground.view().list(l).map_err(past)?);
-                if !fields.is_empty() {
+                with alloc = self.cap_alloc {
+                    fields.0.extend_from_slice(self.ground.view().list(l).map_err(past)?);
+                }
+                if !fields.0.is_empty() {
                     let lc = self.layout(me).map_err(sig_err)?;
                     base = self.field_offset(lc, 0).map_err(|_| malformed("a closure type's layout without its one field, the environment"))?;
                 }
@@ -67,13 +71,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 if adt.kind != blaze_typeck::AdtKind::Struct || adt.variants.len() != 1 {
                     return Err(malformed("a builtin `clone` of an ADT that is not a struct"));
                 }
-                let mut a = blaze_own::Vec::new_in(self.alloc);
-                a.extend_from_slice(self.ground.view().list(adt_args).map_err(past)?);
-                for f in adt.fields.iter() {
-                    let g = crate::instance::ground(adt.types, f.ty, &a, self.ground, self.scratch, facts)?;
-                    fields.push(g);
+                let mut a = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+                with alloc = self.cap_alloc {
+                    a.0.extend_from_slice(self.ground.view().list(adt_args).map_err(past)?);
                 }
-                if fields.is_empty() { None } else { Some(me) }
+                for f in adt.fields.iter() {
+                    let g = crate::instance::ground(adt.types, f.ty, &a.0, self.ground, self.scratch, facts)?;
+                    with alloc = self.cap_alloc {
+                        fields.0.push(g);
+                    }
+                }
+                if fields.0.is_empty() { None } else { Some(me) }
             }
             _ => return Err(malformed("a builtin `clone` of a type whose `Clone` the language does not give")),
         };
@@ -84,28 +92,34 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.ret_pass = self.rust_pass(self.ret)?;
         let me_pass = self.rust_pass(Repr::Ptr)?;
         let (params, rets) = self.sig_of(&[me_pass], self.ret_pass);
-        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(own);
         let entry = self.create();
-        if let Some(slot) = self.reached.get_mut(entry.index()) {
+        if let Some(slot) = self.reached.0.get_mut(entry.index()) {
             *slot = true;
         }
         self.begin(entry);
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            values.push(self.b.param(p.ty));
+        let mut values = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.0.len()), self.cap_alloc)
+        };
+        for p in params.0.iter() {
+            with alloc = self.cap_alloc {
+                values.0.push(self.b.param(p.ty));
+            }
         }
-        let mut next = values.iter().copied();
+        let mut next = values.0.iter().copied();
         if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
             self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
         }
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
         let V::Scalar(at) = self.take_passed(Repr::Ptr, me_pass, &mut next)? else {
             return Err(malformed("a builtin `clone`'s `&self` not passed as a pointer"));
         };
         match held {
             Some(_) if !copy && is_union => self.clone_union(clone, at, me)?,
-            Some(held) if !copy => self.clone_fields(clone, at, held, base, &fields)?,
+            Some(held) if !copy => self.clone_fields(clone, at, held, base, &fields.0)?,
             _ => {
                 // `*self`: the bytes, whatever `Self` holds.
                 let ret = self.ret;
@@ -154,7 +168,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return self.ret_value(V::None);
         };
         let lh_idx = usize::try_from(lh).map_err(|_| malformed("a layout index past usize"))?;
-        let Shape::Enum { id, first, len } = self.layouts.get(lh_idx).ok_or(malformed("a layout index past layouts"))?.shape else {
+        let Shape::Enum { id, first, len } = self.layouts.0.get(lh_idx).ok_or(malformed("a layout index past layouts"))?.shape else {
             return Err(malformed("a union without an enum shape"));
         };
         let to = self.temp(self.ret);
@@ -165,12 +179,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let vrow = first
                         .checked_add(index)
                         .and_then(|k| usize::try_from(k).ok())
-                        .and_then(|k| self.layout_variants.get(k).copied())
+                        .and_then(|k| self.layout_variants.0.get(k).copied())
                         .ok_or(malformed("a variant past `layout_variants`"))?;
                     if vrow.1 == 1 {
                         let fidx = usize::try_from(vrow.0).map_err(|_| malformed("a field index past usize"))?;
-                        let &(_, off, frepr) = self.layout_fields.get(fidx).ok_or(malformed("a field past `layout_fields`"))?;
-                        let &ft = self.layout_field_tys.get(fidx).ok_or(malformed("a field past `layout_field_tys`"))?;
+                        let &(_, off, frepr) = self.layout_fields.0.get(fidx).ok_or(malformed("a field past `layout_fields`"))?;
+                        let &ft = self.layout_field_tys.0.get(fidx).ok_or(malformed("a field past `layout_field_tys`"))?;
                         let off_i32 = i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?;
                         let to_off = to.1.checked_add(off_i32).ok_or(malformed("a field offset past i32"))?;
                         let field = self.address((at, off_i32));
@@ -189,17 +203,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let join = self.create();
                 let none = self.create();
                 let cap = usize::try_from(len).map_err(|_| malformed("too many union variants"))?;
-                let mut cases = blaze_own::Vec::with_capacity_in(cap, self.alloc);
-                let mut arms = blaze_own::Vec::with_capacity_in(cap, self.alloc);
+                let mut cases = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(cap), self.cap_alloc)
+                };
+                let mut arms = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(cap), self.cap_alloc)
+                };
                 for v in 0..len {
                     let block = self.create();
-                    cases.push((self.discriminant_case(id, v)?, block));
-                    arms.push((v, block));
+                    with alloc = self.cap_alloc {
+                        cases.0.push((self.discriminant_case(id, v)?, block));
+                        arms.0.push((v, block));
+                    }
                 }
-                self.switch(d, none, &cases);
+                self.switch(d, none, &cases.0);
                 self.begin(none);
                 self.unreachable_of_enum(id, len, None)?;
-                for &(v, block) in arms.iter() {
+                for &(v, block) in arms.0.iter() {
                     self.begin(block);
                     if self.ls.variant(id, v).is_none() {
                         self.unreachable_of_enum(id, len, None)?;
@@ -208,12 +228,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let vrow = first
                         .checked_add(v)
                         .and_then(|k| usize::try_from(k).ok())
-                        .and_then(|k| self.layout_variants.get(k).copied())
+                        .and_then(|k| self.layout_variants.0.get(k).copied())
                         .ok_or(malformed("a variant past `layout_variants`"))?;
                     if vrow.1 == 1 {
                         let fidx = usize::try_from(vrow.0).map_err(|_| malformed("a field index past usize"))?;
-                        let &(_, off, frepr) = self.layout_fields.get(fidx).ok_or(malformed("a field past `layout_fields`"))?;
-                        let &ft = self.layout_field_tys.get(fidx).ok_or(malformed("a field past `layout_field_tys`"))?;
+                        let &(_, off, frepr) = self.layout_fields.0.get(fidx).ok_or(malformed("a field past `layout_fields`"))?;
+                        let &ft = self.layout_field_tys.0.get(fidx).ok_or(malformed("a field past `layout_field_tys`"))?;
                         let off_i32 = i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?;
                         let to_off = to.1.checked_add(off_i32).ok_or(malformed("a field offset past i32"))?;
                         let field = self.address((at, off_i32));
@@ -244,8 +264,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         let full = |_| malformed("the ground table is full");
         let lh = if fields.is_empty() { None } else { Some(self.layout(held).map_err(sig_err)?) };
-        let mut offs: Vec<(u32, Repr), A> = Vec::with_capacity_in(fields.len(), self.alloc);
-        let mark = self.vals.len();
+        let mut offs = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(fields.len()), self.cap_alloc)
+        };
+        let mark = self.vals.0.len();
         let ptr_pass = self.rust_pass(Repr::Ptr)?;
         for (j, &ft) in fields.iter().enumerate() {
             let l = lh.ok_or(malformed("a field of a type with no layout"))?;
@@ -259,14 +281,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let v = self.pop()?;
             let owned = self.owned_arg(frepr);
             self.push_val(v, owned);
-            offs.push((off, frepr));
+            with alloc = self.cap_alloc {
+                offs.0.push((off, frepr));
+            }
         }
         let v = match self.ret {
             Repr::None => V::None,
             repr @ Repr::Agg(_) => {
                 let to = self.temp(repr);
-                for (k, &(off, frepr)) in offs.iter().enumerate() {
-                    let v = self.vals[mark + k];
+                for (k, &(off, frepr)) in offs.0.iter().enumerate() {
+                    let v = self.vals.0[mark + k];
                     self.store(v, frepr, (to.0, to.1 + off as i32))?;
                 }
                 V::Place(to.0, to.1)
@@ -293,37 +317,47 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let PNode::Union(dst_l_list) = self.ground_node(dst).map_err(sig_err)? else {
             return Err(malformed("a builtin `from` whose `Self` is not a structural union"));
         };
-        let mut dst_members: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
-        dst_members.extend_from_slice(self.ground.view().list(dst_l_list).map_err(past)?);
+        let mut dst_members = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            dst_members.0.extend_from_slice(self.ground.view().list(dst_l_list).map_err(past)?);
+        }
         self.ret = self.repr(dst).map_err(sig_err)?;
         self.ret_pass = self.rust_pass(self.ret)?;
         let src_repr = self.repr(src).map_err(sig_err)?;
         let src_pass = self.rust_pass(src_repr)?;
         let (params, rets) = self.sig_of(&[src_pass], self.ret_pass);
-        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(own);
         let entry = self.create();
-        if let Some(slot) = self.reached.get_mut(entry.index()) {
+        if let Some(slot) = self.reached.0.get_mut(entry.index()) {
             *slot = true;
         }
         self.begin(entry);
-        let mut values = blaze_own::Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            values.push(self.b.param(p.ty));
+        let mut values = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.0.len()), self.cap_alloc)
+        };
+        for p in params.0.iter() {
+            with alloc = self.cap_alloc {
+                values.0.push(self.b.param(p.ty));
+            }
         }
-        let mut next = values.iter().copied();
+        let mut next = values.0.iter().copied();
         if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
             self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
         }
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
         let v = self.take_passed(src_repr, src_pass, &mut next)?;
         let mut inject_member: Option<u32> = None;
-        let mut src_members: blaze_own::Vec<PTy, A> = blaze_own::Vec::new_in(self.alloc);
+        let mut src_members = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         match self.ground_node(src).map_err(sig_err)? {
             PNode::Union(src_l_list) => {
-                src_members.extend_from_slice(self.ground.view().list(src_l_list).map_err(past)?);
-                if let [only] = src_members.as_slice() {
-                    let j = dst_members
+                with alloc = self.cap_alloc {
+                    src_members.0.extend_from_slice(self.ground.view().list(src_l_list).map_err(past)?);
+                }
+                if let [only] = src_members.0.as_slice() {
+                    let j = dst_members.0
                         .iter()
                         .position(|dm| dm == only)
                         .ok_or(malformed("a builtin `from` missing a source union member"))?;
@@ -331,7 +365,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             }
             _ => {
-                let j = dst_members
+                let j = dst_members.0
                     .iter()
                     .position(|&dm| dm == src)
                     .ok_or(malformed("a builtin `from` missing a source member"))?;
@@ -339,7 +373,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
         }
         if let Some(variant) = inject_member {
-            if dst_members.len() == 1 {
+            if dst_members.0.len() == 1 {
                 if variant != 0 {
                     return Err(malformed("a single-member union injection at a non-zero variant"));
                 }
@@ -354,7 +388,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         }
                         let first_idx = usize::try_from(first).map_err(|_| malformed("a union field index past `usize`"))?;
                         let &(_, field_off, field_repr) = self
-                            .layout_fields
+                            .layout_fields.0
                             .get(first_idx)
                             .ok_or(malformed("a union variant's field past `layout_fields`"))?;
                         let field_off_i32 = i32::try_from(field_off).map_err(|_| malformed("a union field offset past `i32`"))?;
@@ -375,7 +409,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     };
                     let src_at = self.place(v, src_repr)?;
                     let dst_at = self.temp(self.ret);
-                    self.remap_union(None, src_l, src_at, &src_members, dst_l, dst_at, &dst_members)?;
+                    self.remap_union(None, src_l, src_at, &src_members.0, dst_l, dst_at, &dst_members.0)?;
                     self.ret_value(V::Place(dst_at.0, dst_at.1))?;
                 }
                 _ => return Err(malformed("a multi-member union not held as an aggregate")),
@@ -410,26 +444,32 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let in_pass = self.rust_pass(in_repr)?;
         self.ret_pass = self.rust_pass(self.ret)?;
         let (params, rets) = self.sig_of(&[in_pass], self.ret_pass);
-        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(own);
         let entry = self.create();
-        if let Some(slot) = self.reached.get_mut(entry.index()) {
+        if let Some(slot) = self.reached.0.get_mut(entry.index()) {
             *slot = true;
         }
         self.begin(entry);
-        let mut values = blaze_own::Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
-            values.push(self.b.param(p.ty));
+        let mut values = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.0.len()), self.cap_alloc)
+        };
+        for p in params.0.iter() {
+            with alloc = self.cap_alloc {
+                values.0.push(self.b.param(p.ty));
+            }
         }
-        let mut next = values.iter().copied();
+        let mut next = values.0.iter().copied();
         if let Pass::Ref | Pass::Memory { .. } = self.ret_pass {
             self.sret = Some(next.next().ok_or(malformed("a result pointer without its value"))?);
         }
-        self.scope_marks.push(0);
+        with alloc = self.cap_alloc {
+            self.scope_marks.0.push(0);
+        }
         let v = self.take_passed(in_repr, in_pass, &mut next)?;
         let ptr = match in_repr {
             Repr::Ptr => self.scalar(v, Ty::PTR)?,
-            Repr::Agg(l) if self.layouts.get(l as usize).is_some_and(|row| row.size == 8) => {
+            Repr::Agg(l) if self.layouts.0.get(l as usize).is_some_and(|row| row.size == 8) => {
                 let p = self.place(v, in_repr)?;
                 let loaded = self.load(Repr::Ptr, p);
                 self.scalar(loaded, Ty::PTR)?
@@ -442,7 +482,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let addr = self.b.convert(Op::Expose, Flags::NONE, Ty::I64, ptr);
                 V::Scalar(self.resize(addr, Ty::I64, ty, false))
             }
-            Repr::Agg(l) if self.layouts.get(l as usize).is_some_and(|row| row.size == 8) => {
+            Repr::Agg(l) if self.layouts.0.get(l as usize).is_some_and(|row| row.size == 8) => {
                 let dst = self.temp(self.ret);
                 self.store(V::Scalar(ptr), Repr::Ptr, dst)?;
                 V::Place(dst.0, dst.1)
@@ -468,9 +508,10 @@ pub(crate) fn build_builtin_clone<A: Allocator + Copy>(
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(clone, checked.types.view());
     with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            Walk::new(&body, &checked, subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.run_builtin_clone(clone, copy)?;
@@ -488,9 +529,10 @@ pub(crate) fn build_builtin_from<A: Allocator + Copy>(
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(from, checked.types.view());
     with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            Walk::new(&body, &checked, subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.run_builtin_from()?;
@@ -509,9 +551,10 @@ pub(crate) fn build_builtin_fn_ptr<A: Allocator + Copy>(
     let checked = super::empty_record(subst.scratch);
     let body = super::empty_view(method, checked.types.view());
     with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            Walk::new(&body, &checked, subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.run_builtin_fn_ptr(sig)?;

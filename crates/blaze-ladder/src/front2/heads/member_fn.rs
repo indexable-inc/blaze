@@ -101,8 +101,9 @@ impl<'n> Store<'n> {
             other => return Err(Why::Program(format!("member fn {fn_:?} is filed as {other:?}, not as a fn of impl {ck:?}").into_boxed_str(), whole)),
         };
         let alloc = self.tys.alloc();
-        let ms = members(names, impl_, alloc).map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
-        for m in &ms {
+        let ms = with alloc = alloc { members(names, impl_) }
+            .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
+        for m in ms.0.iter() {
             if !matches!(m.detail, ItemDetail::Fn { .. }) || m.name != name {
                 continue;
             }

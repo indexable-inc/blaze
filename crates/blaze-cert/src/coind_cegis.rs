@@ -15,14 +15,18 @@
 //! Everything here is `#![no_std]`, `#![forbid(unsafe_code)]`, sans-IO, and explicitly allocated
 //! via [`Alloc`].
 
+use core::fmt::{self, Write};
+
 use blaze_int::{Int, idx, len32};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, format_in};
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvUnOp, BvVerdict, LratCert,
     PredId, prove_bv,
 };
 use crate::cic_ir::{CicBinOp, CicExpr, CicExprId, CicFn, CicTy, CicUnOp};
+use crate::guarded::{Guarded, format_scratch, guard};
 use crate::pcc::{
     EffectManifest, PccEnvelope, VerifiedArtifact, seal_bitvec_lrat, seal_coinductive_lrat,
     verify_pcc_envelope,
@@ -90,24 +94,23 @@ fn format_machine_spec_bytes<'a>(
     state_widths: &[(&str, u8)],
     event_widths: &[(&str, u8)],
     alloc: Alloc<'a>,
-) -> AString<'a> {
-    let mut out = format_in!(alloc, "coind:{name}|state:[");
-    for (i, &(field, width)) in state_widths.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+) -> Guarded<'a, String> {
+    let mut out = guard(String::new(), alloc);
+    with alloc = alloc {
+        out.0.push_str("coind:");
+        out.0.push_str(name);
+        for (prefix, widths) in [("|state:[", state_widths), ("|event:[", event_widths)] {
+            out.0.push_str(prefix);
+            for (i, &(field, width)) in widths.iter().enumerate() {
+                if i > 0 {
+                    out.0.push(',');
+                }
+                let part = format_scratch(alloc, format_args!("{field}:u{width}"));
+                out.0.push_str(part.0.as_str());
+            }
+            out.0.push(']');
         }
-        let part = format_in!(alloc, "{field}:u{width}");
-        out.push_str(part.as_str());
     }
-    out.push_str("]|event:[");
-    for (i, &(field, width)) in event_widths.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let part = format_in!(alloc, "{field}:u{width}");
-        out.push_str(part.as_str());
-    }
-    out.push(']');
     out
 }
 
@@ -116,19 +119,53 @@ fn add_named_vars<'a>(
     prefix: &str,
     widths: &[(&str, u8)],
     alloc: Alloc<'a>,
-) -> AVec<'a, BvId> {
-    let mut out = AVec::with_capacity_in(widths.len(), alloc);
+) -> Guarded<'a, Vec<BvId>> {
+    with alloc = alloc {
+        let mut out = guard(Vec::with_capacity(widths.len()), alloc);
+        append_named_vars(b, prefix, widths, &mut out.0);
+        out
+    }
+}
+
+fn append_named_vars(
+    b: &mut BvBuilder<'_>,
+    prefix: &str,
+    widths: &[(&str, u8)],
+    out: &mut Vec<BvId>,
+) using alloc: Alloc<'_> {
+    let mut full = guard(String::new(), alloc);
     for &(field, width) in widths {
-        if prefix.is_empty() {
-            let id = b.add_bv_var(field, width);
-            out.push(id);
+        let name = if prefix.is_empty() {
+            field
         } else {
-            let full = format_in!(alloc, "{prefix}{field}");
-            let id = b.add_bv_var(full.as_str(), width);
-            out.push(id);
+            full.0.clear();
+            full.0.push_str(prefix);
+            full.0.push_str(field);
+            full.0.as_str()
+        };
+        out.push(b.add_bv_var(name, width));
+    }
+}
+
+fn add_state_frames<'a>(
+    b: &mut BvBuilder<'_>,
+    widths: &[(&str, u8)],
+    count: u32,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, Vec<BvId>> {
+    let mut frames = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        for frame in 0..count {
+            let prefix = format_scratch(alloc, format_args!("s{frame}::"));
+            append_named_vars(b, prefix.0.as_str(), widths, &mut frames.0);
         }
     }
-    out
+    frames
+}
+
+fn state_frame(states: &[BvId], width: usize, frame: usize) -> &[BvId] {
+    let start = width * frame;
+    &states[start..start + width]
 }
 
 fn pred_and_all(b: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
@@ -149,8 +186,8 @@ fn extract_ce_param_values<'a>(
     ce: &BvCounterexample<'_>,
     params: &[(&str, u8)],
     alloc: Alloc<'a>,
-) -> Option<AVec<'a, u64>> {
-    let mut vals = AVec::with_capacity_in(params.len(), alloc);
+) -> Option<Guarded<'a, Vec<u64>>> {
+    let mut vals = with alloc = alloc { guard(Vec::with_capacity(params.len()), alloc) };
     for (pos, &(name, width)) in params.iter().enumerate() {
         let mask = bv_mask(width);
         let mut found: Option<u64> = None;
@@ -160,12 +197,15 @@ fn extract_ce_param_values<'a>(
                 break;
             }
         }
-        if let Some(v) = found {
-            vals.push(v);
+        let value = if let Some(v) = found {
+            v
         } else if pos < ce.bv_values.len() {
-            vals.push(ce.bv_values[pos].2 & mask);
+            ce.bv_values[pos].2 & mask
         } else {
             return None;
+        };
+        with alloc = alloc {
+            vals.0.push(value);
         }
     }
     Some(vals)
@@ -314,8 +354,8 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     // Phase 1: Initiation (`Init(s) => Inv(s)`).
     let mut init_b = BvBuilder::new_in(alloc);
     let init_state = add_named_vars(&mut init_b, "", state_widths, alloc);
-    let init_pred = sys.init(&mut init_b, init_state.as_slice());
-    let init_inv = sys.invariant(&mut init_b, init_state.as_slice());
+    let init_pred = sys.init(&mut init_b, init_state.0.as_slice());
+    let init_inv = sys.invariant(&mut init_b, init_state.0.as_slice());
     init_b.add_assume(init_pred);
     init_b.set_goal(init_inv);
 
@@ -334,9 +374,9 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
     let event = add_named_vars(&mut step_b, "ev::", event_widths, alloc);
     let next_state = add_named_vars(&mut step_b, "next::", state_widths, alloc);
 
-    let inv_s = sys.invariant(&mut step_b, state.as_slice());
-    let step_rel = sys.step(&mut step_b, state.as_slice(), event.as_slice(), next_state.as_slice());
-    let inv_next = sys.invariant(&mut step_b, next_state.as_slice());
+    let inv_s = sys.invariant(&mut step_b, state.0.as_slice());
+    let step_rel = sys.step(&mut step_b, state.0.as_slice(), event.0.as_slice(), next_state.0.as_slice());
+    let inv_next = sys.invariant(&mut step_b, next_state.0.as_slice());
     step_b.add_assume(inv_s);
     step_b.add_assume(step_rel);
     step_b.set_goal(inv_next);
@@ -352,15 +392,15 @@ pub fn prove_coinductive_invariant<'a, S: TransitionSystem>(
 
     // Phase 3: Seal both LRAT certificates into a canonical PCC envelope and verify it.
     let spec_desc = format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
-    let impl_desc = format_in!(alloc, "coind_transition_system:{sys_name}");
+    let impl_desc = format_scratch(alloc, format_args!("coind_transition_system:{sys_name}"));
     let manifest = EffectManifest::pure_total();
     let (init_cnf, init_lrat) = cert_cnf_lrat(&init_cert);
     let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
     let envelope = seal_coinductive_lrat(
         sys_name,
         manifest,
-        spec_desc.as_bytes(),
-        impl_desc.as_bytes(),
+        spec_desc.0.as_bytes(),
+        impl_desc.0.as_bytes(),
         init_cnf,
         init_lrat,
         step_cnf,
@@ -426,9 +466,9 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     let mut init_b = BvBuilder::new_in(alloc);
     let s_impl0 = add_named_vars(&mut init_b, "impl::", impl_widths, alloc);
     let s_spec0 = add_named_vars(&mut init_b, "spec::", spec_widths, alloc);
-    let init_i = spec.init_impl(&mut init_b, s_impl0.as_slice());
-    let init_s = spec.init_spec(&mut init_b, s_spec0.as_slice());
-    let rel0 = spec.relation(&mut init_b, s_impl0.as_slice(), s_spec0.as_slice());
+    let init_i = spec.init_impl(&mut init_b, s_impl0.0.as_slice());
+    let init_s = spec.init_spec(&mut init_b, s_spec0.0.as_slice());
+    let rel0 = spec.relation(&mut init_b, s_impl0.0.as_slice(), s_spec0.0.as_slice());
     init_b.add_assume(init_i);
     init_b.add_assume(init_s);
     init_b.set_goal(rel0);
@@ -450,12 +490,12 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     let next_impl = add_named_vars(&mut step_b, "next_impl::", impl_widths, alloc);
     let next_spec = add_named_vars(&mut step_b, "next_spec::", spec_widths, alloc);
 
-    let rel = spec.relation(&mut step_b, s_impl.as_slice(), s_spec.as_slice());
+    let rel = spec.relation(&mut step_b, s_impl.0.as_slice(), s_spec.0.as_slice());
     let step_i =
-        spec.step_impl(&mut step_b, s_impl.as_slice(), event.as_slice(), next_impl.as_slice());
+        spec.step_impl(&mut step_b, s_impl.0.as_slice(), event.0.as_slice(), next_impl.0.as_slice());
     let step_s =
-        spec.step_spec(&mut step_b, s_spec.as_slice(), event.as_slice(), next_spec.as_slice());
-    let rel_next = spec.relation(&mut step_b, next_impl.as_slice(), next_spec.as_slice());
+        spec.step_spec(&mut step_b, s_spec.0.as_slice(), event.0.as_slice(), next_spec.0.as_slice());
+    let rel_next = spec.relation(&mut step_b, next_impl.0.as_slice(), next_spec.0.as_slice());
 
     step_b.add_assume(rel);
     step_b.add_assume(step_i);
@@ -479,8 +519,8 @@ pub fn prove_transition_refinement<'a, R: RefinementSpec>(
     let envelope = seal_coinductive_lrat(
         ref_name,
         manifest,
-        spec_desc.as_bytes(),
-        impl_desc.as_bytes(),
+        spec_desc.0.as_bytes(),
+        impl_desc.0.as_bytes(),
         init_cnf,
         init_lrat,
         step_cnf,
@@ -818,33 +858,32 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         // Base step `base_depth = k - 1`:
         // `Init(s_0) && Step(s_0, e_0, s_1) && ... && Step(s_{k-2}, e_{k-2}, s_{k-1}) => Inv(s_{k-1})`.
         let mut base_b = BvBuilder::new_in(alloc);
-        let mut base_states: AVec<'a, AVec<'a, BvId>> = AVec::with_capacity_in(idx(k), alloc);
-        let mut s_idx: u32 = 0;
-        while s_idx < k {
-            let prefix = format_in!(alloc, "s{s_idx}::");
-            let sv = add_named_vars(&mut base_b, prefix.as_str(), state_widths, alloc);
-            base_states.push(sv);
-            s_idx += 1;
-        }
-        let init_pred = sys.init(&mut base_b, base_states[0].as_slice());
+        let base_states = add_state_frames(&mut base_b, state_widths, k, alloc);
+        let init_pred = sys.init(
+            &mut base_b,
+            state_frame(base_states.0.as_slice(), state_widths.len(), 0),
+        );
         base_b.add_assume(init_pred);
 
         let mut step_j: u32 = 0;
         while step_j < base_depth {
-            let ev_prefix = format_in!(alloc, "e{step_j}::");
-            let ev_vars = add_named_vars(&mut base_b, ev_prefix.as_str(), event_widths, alloc);
+            let ev_prefix = format_scratch(alloc, format_args!("e{step_j}::"));
+            let ev_vars = add_named_vars(&mut base_b, ev_prefix.0.as_str(), event_widths, alloc);
             let cur_s = idx(step_j);
             let nxt_s = idx(step_j + 1);
             let step_rel = sys.step(
                 &mut base_b,
-                base_states[cur_s].as_slice(),
-                ev_vars.as_slice(),
-                base_states[nxt_s].as_slice(),
+                state_frame(base_states.0.as_slice(), state_widths.len(), cur_s),
+                ev_vars.0.as_slice(),
+                state_frame(base_states.0.as_slice(), state_widths.len(), nxt_s),
             );
             base_b.add_assume(step_rel);
             step_j += 1;
         }
-        let base_goal = sys.invariant(&mut base_b, base_states[idx(base_depth)].as_slice());
+        let base_goal = sys.invariant(
+            &mut base_b,
+            state_frame(base_states.0.as_slice(), state_widths.len(), idx(base_depth)),
+        );
         base_b.set_goal(base_goal);
 
         match prove_bv(&base_b, opts, alloc) {
@@ -868,35 +907,26 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         // Induction step `k`:
         // `(AND_{j=0..k} Inv(s_j)) && (AND_{j=0..k} Step(s_j, e_j, s_{j+1})) => Inv(s_k)`.
         let mut ind_b = BvBuilder::new_in(alloc);
-        let num_ind_states = k + 1;
-        let mut ind_states: AVec<'a, AVec<'a, BvId>> =
-            AVec::with_capacity_in(idx(num_ind_states), alloc);
-        let mut is_idx: u32 = 0;
-        while is_idx < num_ind_states {
-            let prefix = format_in!(alloc, "s{is_idx}::");
-            let sv = add_named_vars(&mut ind_b, prefix.as_str(), state_widths, alloc);
-            ind_states.push(sv);
-            is_idx += 1;
-        }
+        let ind_states = add_state_frames(&mut ind_b, state_widths, k + 1, alloc);
 
         let mut j: u32 = 0;
         while j < k {
             let cur_s = idx(j);
             let nxt_s = idx(j + 1);
-            let inv_j = sys.invariant(&mut ind_b, ind_states[cur_s].as_slice());
+            let current = state_frame(ind_states.0.as_slice(), state_widths.len(), cur_s);
+            let next = state_frame(ind_states.0.as_slice(), state_widths.len(), nxt_s);
+            let inv_j = sys.invariant(&mut ind_b, current);
             ind_b.add_assume(inv_j);
-            let ev_prefix = format_in!(alloc, "e{j}::");
-            let ev_vars = add_named_vars(&mut ind_b, ev_prefix.as_str(), event_widths, alloc);
-            let step_j = sys.step(
-                &mut ind_b,
-                ind_states[cur_s].as_slice(),
-                ev_vars.as_slice(),
-                ind_states[nxt_s].as_slice(),
-            );
+            let ev_prefix = format_scratch(alloc, format_args!("e{j}::"));
+            let ev_vars = add_named_vars(&mut ind_b, ev_prefix.0.as_str(), event_widths, alloc);
+            let step_j = sys.step(&mut ind_b, current, ev_vars.0.as_slice(), next);
             ind_b.add_assume(step_j);
             j += 1;
         }
-        let ind_goal = sys.invariant(&mut ind_b, ind_states[idx(k)].as_slice());
+        let ind_goal = sys.invariant(
+            &mut ind_b,
+            state_frame(ind_states.0.as_slice(), state_widths.len(), idx(k)),
+        );
         ind_b.set_goal(ind_goal);
 
         match prove_bv(&ind_b, opts, alloc) {
@@ -906,13 +936,14 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
                 let (step_cnf, step_lrat) = cert_cnf_lrat(&step_cert);
                 let spec_desc =
                     format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
-                let impl_desc = format_in!(alloc, "coind_k_induction:{sys_name}:k={k}");
+                let impl_desc =
+                    format_scratch(alloc, format_args!("coind_k_induction:{sys_name}:k={k}"));
                 let manifest = EffectManifest::pure_total();
                 let envelope = seal_coinductive_lrat(
                     sys_name,
                     manifest,
-                    spec_desc.as_bytes(),
-                    impl_desc.as_bytes(),
+                    spec_desc.0.as_bytes(),
+                    impl_desc.0.as_bytes(),
                     base_cnf,
                     base_lrat,
                     step_cnf,
@@ -1101,13 +1132,13 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
     let event = add_named_vars(&mut b, "ev::", event_widths, alloc);
     let next_state = add_named_vars(&mut b, "next::", state_widths, alloc);
 
-    let inv_s = sys.invariant(&mut b, state.as_slice());
-    let done_s = sys.done(&mut b, state.as_slice());
+    let inv_s = sys.invariant(&mut b, state.0.as_slice());
+    let done_s = sys.done(&mut b, state.0.as_slice());
     let not_done_s = b.pred_not(done_s);
-    let step_rel = sys.step(&mut b, state.as_slice(), event.as_slice(), next_state.as_slice());
+    let step_rel = sys.step(&mut b, state.0.as_slice(), event.0.as_slice(), next_state.0.as_slice());
 
-    let rank_s = sys.rank(&mut b, state.as_slice());
-    let rank_next = sys.rank(&mut b, next_state.as_slice());
+    let rank_s = sys.rank(&mut b, state.0.as_slice());
+    let rank_next = sys.rank(&mut b, next_state.0.as_slice());
     let w_cur = b.term_width(rank_s);
     let w_nxt = b.term_width(rank_next);
     if w_cur == 0 || w_cur > 64 || w_cur != w_nxt {
@@ -1135,14 +1166,14 @@ pub fn prove_liveness_rank<'a, L: LivenessSpec>(
     };
 
     let spec_desc = format_machine_spec_bytes(sys_name, state_widths, event_widths, alloc);
-    let impl_desc = format_in!(alloc, "coind_liveness_rank:{sys_name}:u{w_cur}");
+    let impl_desc = format_scratch(alloc, format_args!("coind_liveness_rank:{sys_name}:u{w_cur}"));
     let manifest = EffectManifest::pure_total();
     let (cnf_text, lrat_text) = cert_cnf_lrat(&rank_cert);
     let envelope = seal_bitvec_lrat(
         sys_name,
         manifest,
-        spec_desc.as_bytes(),
-        impl_desc.as_bytes(),
+        spec_desc.0.as_bytes(),
+        impl_desc.0.as_bytes(),
         cnf_text,
         lrat_text,
         alloc,
@@ -1445,53 +1476,54 @@ fn cmp_op_rust_symbol(cmp: BvCmp) -> &'static str {
     }
 }
 
-fn format_node_rust<'b>(
+fn write_node_rust(
+    out: &mut impl Write,
     nodes: &[SynthExpr],
     node_id: u32,
     param_names: &[&str],
-    alloc: Alloc<'b>,
-) -> AString<'b> {
+) -> fmt::Result {
     let pos = idx(node_id);
     if pos >= nodes.len() {
-        return AString::from_str_in("0", alloc);
+        return out.write_str("0");
     }
     match nodes[pos] {
         SynthExpr::Var(i) => {
             let p = idx(i);
-            if p < param_names.len() {
-                AString::from_str_in(param_names[p], alloc)
+            if let Some(name) = param_names.get(p) {
+                out.write_str(name)
             } else {
-                format_in!(alloc, "p{i}")
+                write!(out, "p{i}")
             }
         }
-        SynthExpr::Const(v) => format_in!(alloc, "{v}"),
+        SynthExpr::Const(v) => write!(out, "{v}"),
         SynthExpr::Un(op, a) => {
-            let inner = format_node_rust(nodes, a, param_names, alloc);
-            match op {
-                BvUnOp::Not => format_in!(alloc, "(!{})", inner.as_str()),
-                BvUnOp::Neg => format_in!(alloc, "({}.wrapping_neg())", inner.as_str()),
-            }
+            let (prefix, suffix) = match op {
+                BvUnOp::Not => ("(!", ")"),
+                BvUnOp::Neg => ("(", ".wrapping_neg())"),
+            };
+            out.write_str(prefix)?;
+            write_node_rust(out, nodes, a, param_names)?;
+            out.write_str(suffix)
         }
         SynthExpr::Bin(op, a, c) => {
-            let lhs = format_node_rust(nodes, a, param_names, alloc);
-            let rhs = format_node_rust(nodes, c, param_names, alloc);
             let sym = bin_op_rust_symbol(op);
-            format_in!(alloc, "({} {sym} {})", lhs.as_str(), rhs.as_str())
+            out.write_char('(')?;
+            write_node_rust(out, nodes, a, param_names)?;
+            write!(out, " {sym} ")?;
+            write_node_rust(out, nodes, c, param_names)?;
+            out.write_char(')')
         }
         SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
-            let ls = format_node_rust(nodes, lhs, param_names, alloc);
-            let rs = format_node_rust(nodes, rhs, param_names, alloc);
-            let ts = format_node_rust(nodes, then_e, param_names, alloc);
-            let es = format_node_rust(nodes, else_e, param_names, alloc);
             let sym = cmp_op_rust_symbol(cmp);
-            format_in!(
-                alloc,
-                "if {} {sym} {} {{ {} }} else {{ {} }}",
-                ls.as_str(),
-                rs.as_str(),
-                ts.as_str(),
-                es.as_str()
-            )
+            out.write_str("if ")?;
+            write_node_rust(out, nodes, lhs, param_names)?;
+            write!(out, " {sym} ")?;
+            write_node_rust(out, nodes, rhs, param_names)?;
+            out.write_str(" { ")?;
+            write_node_rust(out, nodes, then_e, param_names)?;
+            out.write_str(" } else { ")?;
+            write_node_rust(out, nodes, else_e, param_names)?;
+            out.write_str(" }")
         }
     }
 }
@@ -1509,7 +1541,10 @@ impl<'a> SynthProgram<'a> {
 
     /// Render the synthesized program as clean, idiomatic Rust source.
     pub fn format_rust<'b>(&self, param_names: &[&str], alloc: Alloc<'b>) -> AString<'b> {
-        format_node_rust(self.nodes.as_slice(), self.root, param_names, alloc)
+        let mut out = AString::new_in(alloc);
+        write_node_rust(&mut out, self.nodes.as_slice(), self.root, param_names)
+            .expect("formatting into an owned string is infallible");
+        out
     }
 }
 
@@ -1613,7 +1648,10 @@ fn extract_minimal_program<'a>(
     width: u8,
     alloc: Alloc<'a>,
 ) -> SynthProgram<'a> {
-    let mut remap = AVec::from_elem_in(u32::MAX, pool.len(), alloc);
+    let mut remap_storage = with alloc = alloc {
+        guard(Vec::from_elem(u32::MAX, pool.len()), alloc)
+    };
+    let remap = &mut remap_storage.0;
     let mut nodes = AVec::new_in(alloc);
     let root_expr = match candidate {
         SynthExpr::Var(i) => SynthExpr::Var(i),
@@ -1650,43 +1688,45 @@ fn hash_signature(outs: &[u64]) -> u64 {
 }
 
 struct ObsEquivPool<'a> {
-    nodes: AVec<'a, SynthExpr>,
+    nodes: Guarded<'a, Vec<SynthExpr>>,
     /// Flat row-major matrix: candidate `c` owns `sig_data[c * stride .. (c + 1) * stride]`.
-    sig_data: AVec<'a, u64>,
+    sig_data: Guarded<'a, Vec<u64>>,
     stride: usize,
     /// Open-addressed hash table storing `candidate_idx + 1` (`0` = empty).
-    buckets: AVec<'a, u32>,
+    buckets: Guarded<'a, Vec<u32>>,
 }
 
 impl<'a> ObsEquivPool<'a> {
     fn new_in(stride: usize, alloc: Alloc<'a>) -> Self {
         let cap = 2048usize;
-        Self {
-            nodes: AVec::with_capacity_in(512, alloc),
-            sig_data: AVec::with_capacity_in(512usize.saturating_mul(stride), alloc),
-            stride,
-            buckets: AVec::from_elem_in(0u32, cap, alloc),
+        with alloc = alloc {
+            Self {
+                nodes: guard(Vec::with_capacity(512), alloc),
+                sig_data: guard(Vec::with_capacity(512usize.saturating_mul(stride)), alloc),
+                stride,
+                buckets: guard(Vec::from_elem(0u32, cap), alloc),
+            }
         }
     }
 
     fn sig_slice(&self, node_idx: usize) -> &[u64] {
         let start = node_idx * self.stride;
-        &self.sig_data[start..start + self.stride]
+        &self.sig_data.0[start..start + self.stride]
     }
 
     fn grow_buckets(&mut self, alloc: Alloc<'a>) {
-        let new_cap = self.buckets.len() * 2;
+        let new_cap = self.buckets.0.len() * 2;
         let mask = new_cap - 1;
-        let mut next = AVec::from_elem_in(0u32, new_cap, alloc);
-        let count = self.nodes.len();
+        let mut next = with alloc = alloc { guard(Vec::from_elem(0u32, new_cap), alloc) };
+        let count = self.nodes.0.len();
         let mut i = 0usize;
         while i < count {
             let h = hash_signature(self.sig_slice(i));
             let mut slot = h.truncate_to::<usize>() & mask;
-            while next[slot] != 0 {
+            while next.0[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
-            next[slot] = len32(i + 1).unwrap_or(u32::MAX);
+            next.0[slot] = len32(i + 1).unwrap_or(u32::MAX);
             i += 1;
         }
         self.buckets = next;
@@ -1696,22 +1736,26 @@ impl<'a> ObsEquivPool<'a> {
     /// Returns `true` if inserted, `false` if pruned as a duplicate.
     fn try_insert(&mut self, expr: SynthExpr, outs: &[u64], alloc: Alloc<'a>) -> bool {
         if self.stride == 0 {
-            self.nodes.push(expr);
+            with alloc = alloc {
+                self.nodes.0.push(expr);
+            }
             return true;
         }
-        if (self.nodes.len() + 1) * 2 >= self.buckets.len() {
+        if (self.nodes.0.len() + 1) * 2 >= self.buckets.0.len() {
             self.grow_buckets(alloc);
         }
-        let mask = self.buckets.len() - 1;
+        let mask = self.buckets.0.len() - 1;
         let h = hash_signature(outs);
         let mut slot = h.truncate_to::<usize>() & mask;
         loop {
-            let entry = self.buckets[slot];
+            let entry = self.buckets.0[slot];
             if entry == 0 {
-                let new_idx = self.nodes.len();
-                self.nodes.push(expr);
-                self.sig_data.extend_from_slice(outs);
-                self.buckets[slot] = len32(new_idx + 1).unwrap_or(u32::MAX);
+                let new_idx = self.nodes.0.len();
+                with alloc = alloc {
+                    self.nodes.0.push(expr);
+                    self.sig_data.0.extend_from_slice(outs);
+                }
+                self.buckets.0[slot] = len32(new_idx + 1).unwrap_or(u32::MAX);
                 return true;
             }
             let existing = idx(entry - 1);
@@ -1730,8 +1774,8 @@ fn eval_expr_across_corpus(
     num_params: usize,
     corpus_len: usize,
     pool: &ObsEquivPool<'_>,
-    scratch_outs: &mut AVec<'_, u64>,
-) {
+    scratch_outs: &mut Vec<u64>,
+) using alloc: Alloc<'_> {
     scratch_outs.clear();
     let mask = bv_mask(width);
     match expr {
@@ -1795,7 +1839,7 @@ fn passes_corpus(
     num_params: usize,
     corpus_len: usize,
     cand_outs: &[u64],
-    eval_env: &mut AVec<'_, u64>,
+    eval_env: &mut [u64],
 ) -> bool {
     let mut row = 0usize;
     while row < corpus_len {
@@ -1806,7 +1850,7 @@ fn passes_corpus(
             p += 1;
         }
         eval_env[num_params] = cand_outs[row];
-        if !eval_b.eval_pred(ens_pred, eval_env.as_slice(), &[]) {
+        if !eval_b.eval_pred(ens_pred, eval_env, &[]) {
             return false;
         }
         row += 1;
@@ -1830,11 +1874,11 @@ fn seed_initial_corpus<'a>(
     eval_b: &BvBuilder<'_>,
     req_pred: PredId,
     params: &[(&str, u8)],
-    eval_env: &mut AVec<'_, u64>,
+    eval_env: &mut [u64],
     alloc: Alloc<'a>,
-) -> (AVec<'a, u64>, usize) {
+) -> (Guarded<'a, Vec<u64>>, usize) {
     let num_params = params.len();
-    let mut corpus = AVec::new_in(alloc);
+    let mut corpus = guard(Vec::new(), alloc);
     let mut corpus_len = 0usize;
     let max_seeds = 2usize;
 
@@ -1859,20 +1903,21 @@ fn seed_initial_corpus<'a>(
         if corpus_len >= max_seeds {
             break;
         }
-        let mut row = AVec::with_capacity_in(num_params, alloc);
         let mut p = 0usize;
         while p < num_params {
             let mask = bv_mask(params[p].1);
             let val = pat[p % 4] & mask;
-            row.push(val);
             eval_env[p] = val;
             p += 1;
         }
         eval_env[num_params] = 0;
-        if eval_b.eval_pred(req_pred, eval_env.as_slice(), &[])
-            && !corpus_contains(corpus.as_slice(), num_params, corpus_len, row.as_slice())
+        let row = &eval_env[..num_params];
+        if eval_b.eval_pred(req_pred, eval_env, &[])
+            && !corpus_contains(corpus.0.as_slice(), num_params, corpus_len, row)
         {
-            corpus.extend_from_slice(row.as_slice());
+            with alloc = alloc {
+                corpus.0.extend_from_slice(row);
+            }
             corpus_len += 1;
         }
     }
@@ -1921,14 +1966,16 @@ fn test_and_maybe_store<'a>(
     num_params: usize,
     corpus_len: usize,
     pool: &mut ObsEquivPool<'a>,
-    scratch_outs: &mut AVec<'a, u64>,
-    eval_env: &mut AVec<'a, u64>,
+    scratch_outs: &mut Vec<u64>,
+    eval_env: &mut [u64],
     checked: &mut u32,
     pruned: &mut u32,
     alloc: Alloc<'a>,
 ) -> Option<SynthProgram<'a>> {
     *checked = checked.saturating_add(1);
-    eval_expr_across_corpus(expr, width, corpus, num_params, corpus_len, pool, scratch_outs);
+    with alloc = alloc {
+        eval_expr_across_corpus(expr, width, corpus, num_params, corpus_len, pool, scratch_outs);
+    }
     if passes_corpus(
         eval_b,
         ens_pred,
@@ -1938,7 +1985,7 @@ fn test_and_maybe_store<'a>(
         scratch_outs.as_slice(),
         eval_env,
     ) {
-        return Some(extract_minimal_program(pool.nodes.as_slice(), expr, width, alloc));
+        return Some(extract_minimal_program(pool.nodes.0.as_slice(), expr, width, alloc));
     }
     *pruned = pruned.saturating_add(1);
     if store_in_pool {
@@ -1958,12 +2005,15 @@ fn enumerate_candidate_for_corpus<'a>(
     ens_pred: PredId,
     corpus: &[u64],
     corpus_len: usize,
-    eval_env: &mut AVec<'a, u64>,
+    eval_env: &mut [u64],
     alloc: Alloc<'a>,
 ) -> RoundSearchResult<'a> {
     let num_params = params.len();
     let mut pool = ObsEquivPool::new_in(corpus_len, alloc);
-    let mut scratch_outs = AVec::with_capacity_in(corpus_len, alloc);
+    let mut scratch_storage = with alloc = alloc {
+        guard(Vec::with_capacity(corpus_len), alloc)
+    };
+    let scratch_outs = &mut scratch_storage.0;
     let mut checked: u32 = 0;
     let mut pruned: u32 = 0;
     let store_d0 = opts.max_depth >= 1;
@@ -1987,7 +2037,7 @@ fn enumerate_candidate_for_corpus<'a>(
                 num_params,
                 corpus_len,
                 &mut pool,
-                &mut scratch_outs,
+                scratch_outs,
                 eval_env,
                 &mut checked,
                 &mut pruned,
@@ -2014,7 +2064,7 @@ fn enumerate_candidate_for_corpus<'a>(
             num_params,
             corpus_len,
             &mut pool,
-            &mut scratch_outs,
+            scratch_outs,
             eval_env,
             &mut checked,
             &mut pruned,
@@ -2028,7 +2078,7 @@ fn enumerate_candidate_for_corpus<'a>(
         return RoundSearchResult { candidate: None, checked, pruned };
     }
 
-    let d0_end = pool.nodes.len();
+    let d0_end = pool.nodes.0.len();
 
     // ------------------------------------------------------------------------
     // Depth 1: Unary + Binary over Depth 0 atoms.
@@ -2047,7 +2097,7 @@ fn enumerate_candidate_for_corpus<'a>(
                 num_params,
                 corpus_len,
                 &mut pool,
-                &mut scratch_outs,
+                scratch_outs,
                 eval_env,
                 &mut checked,
                 &mut pruned,
@@ -2082,7 +2132,7 @@ fn enumerate_candidate_for_corpus<'a>(
                     num_params,
                     corpus_len,
                     &mut pool,
-                    &mut scratch_outs,
+                    scratch_outs,
                     eval_env,
                     &mut checked,
                     &mut pruned,
@@ -2100,7 +2150,7 @@ fn enumerate_candidate_for_corpus<'a>(
         return RoundSearchResult { candidate: None, checked, pruned };
     }
 
-    let d1_end = pool.nodes.len();
+    let d1_end = pool.nodes.0.len();
 
     // ------------------------------------------------------------------------
     // Depth 2a: `Ite` over Depth 0 comparisons and branches (finds `max`, `min`, clamping fast).
@@ -2139,7 +2189,7 @@ fn enumerate_candidate_for_corpus<'a>(
                             num_params,
                             corpus_len,
                             &mut pool,
-                            &mut scratch_outs,
+                            scratch_outs,
                             eval_env,
                             &mut checked,
                             &mut pruned,
@@ -2178,7 +2228,7 @@ fn enumerate_candidate_for_corpus<'a>(
                     num_params,
                     corpus_len,
                     &mut pool,
-                    &mut scratch_outs,
+                    scratch_outs,
                     eval_env,
                     &mut checked,
                     &mut pruned,
@@ -2197,7 +2247,7 @@ fn enumerate_candidate_for_corpus<'a>(
                         num_params,
                         corpus_len,
                         &mut pool,
-                        &mut scratch_outs,
+                        scratch_outs,
                         eval_env,
                         &mut checked,
                         &mut pruned,
@@ -2229,7 +2279,7 @@ fn enumerate_candidate_for_corpus<'a>(
                 num_params,
                 corpus_len,
                 &mut pool,
-                &mut scratch_outs,
+                scratch_outs,
                 eval_env,
                 &mut checked,
                 &mut pruned,
@@ -2270,17 +2320,21 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
     let mut eval_b = BvBuilder::new_in(alloc);
     let eval_param_ids = add_named_vars(&mut eval_b, "", params, alloc);
     let eval_res_id = eval_b.add_bv_var("__result", out_width);
-    let eval_req = spec.requires(&mut eval_b, eval_param_ids.as_slice());
-    let eval_ens = spec.ensures(&mut eval_b, eval_param_ids.as_slice(), eval_res_id);
+    let eval_req = spec.requires(&mut eval_b, eval_param_ids.0.as_slice());
+    let eval_ens = spec.ensures(&mut eval_b, eval_param_ids.0.as_slice(), eval_res_id);
 
-    let mut eval_env = AVec::from_elem_in(0u64, num_params + 1, alloc);
+    let mut eval_storage = with alloc = alloc {
+        guard(Vec::from_elem(0u64, num_params + 1), alloc)
+    };
+    let eval_env = eval_storage.0.as_mut_slice();
     let (mut corpus, mut corpus_len) =
-        seed_initial_corpus(&eval_b, eval_req, params, &mut eval_env, alloc);
+        seed_initial_corpus(&eval_b, eval_req, params, eval_env, alloc);
 
-    let mut param_names = AVec::with_capacity_in(num_params, alloc);
-    for &(pname, _) in params {
-        param_names.push(pname);
-    }
+    let param_names = with alloc = alloc {
+        let mut names = guard(Vec::with_capacity(num_params), alloc);
+        names.0.extend_from_iter(params.iter().map(|&(name, _)| name));
+        names
+    };
 
     let mut total_checked: u32 = 0;
     let mut total_pruned: u32 = 0;
@@ -2293,9 +2347,9 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
             opts,
             &eval_b,
             eval_ens,
-            corpus.as_slice(),
+            corpus.0.as_slice(),
             corpus_len,
-            &mut eval_env,
+            eval_env,
             alloc,
         );
         total_checked = total_checked.saturating_add(round.checked);
@@ -2309,22 +2363,23 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
         cegis_rounds = cegis_rounds.saturating_add(1);
         let mut verify_b = BvBuilder::new_in(alloc);
         let v_param_ids = add_named_vars(&mut verify_b, "", params, alloc);
-        let v_req = spec.requires(&mut verify_b, v_param_ids.as_slice());
-        let v_res = program.lower_to_bv(&mut verify_b, v_param_ids.as_slice());
-        let v_ens = spec.ensures(&mut verify_b, v_param_ids.as_slice(), v_res);
+        let v_req = spec.requires(&mut verify_b, v_param_ids.0.as_slice());
+        let v_res = program.lower_to_bv(&mut verify_b, v_param_ids.0.as_slice());
+        let v_ens = spec.ensures(&mut verify_b, v_param_ids.0.as_slice(), v_res);
         verify_b.add_assume(v_req);
         verify_b.set_goal(v_ens);
 
         match prove_bv(&verify_b, opts.bv_opts, alloc) {
             BvVerdict::Proved(cert) => {
-                let rust_source = program.format_rust(param_names.as_slice(), alloc);
-                let spec_desc = format_in!(alloc, "cegis_spec:{spec_name}:u{out_width}");
+                let rust_source = program.format_rust(param_names.0.as_slice(), alloc);
+                let spec_desc =
+                    format_scratch(alloc, format_args!("cegis_spec:{spec_name}:u{out_width}"));
                 let manifest = EffectManifest::pure_total();
                 let (cnf_text, lrat_text) = cert_cnf_lrat(&cert);
                 let envelope = seal_bitvec_lrat(
                     spec_name,
                     manifest,
-                    spec_desc.as_bytes(),
+                    spec_desc.0.as_bytes(),
                     rust_source.as_bytes(),
                     cnf_text,
                     lrat_text,
@@ -2361,17 +2416,19 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
                     };
                 };
                 if corpus_contains(
-                    corpus.as_slice(),
+                    corpus.0.as_slice(),
                     num_params,
                     corpus_len,
-                    ce_inputs.as_slice(),
+                    ce_inputs.0.as_slice(),
                 ) {
                     return SynthVerdict::NotFound {
                         candidates_checked: total_checked,
                         cegis_rounds,
                     };
                 }
-                corpus.extend_from_slice(ce_inputs.as_slice());
+                with alloc = alloc {
+                    corpus.0.extend_from_slice(ce_inputs.0.as_slice());
+                }
                 corpus_len += 1;
             }
             BvVerdict::BudgetExceeded { .. } | BvVerdict::Refused { .. } => {
@@ -2823,7 +2880,7 @@ fn lower_cic_pred(
 /// `#[blaze::synthesize]` functions without a hand-written Rust trait impl.
 pub struct DynamicBvSpec<'f, 's, 'a> {
     spec_fn: &'f CicFn<'s>,
-    params: AVec<'a, (&'s str, u8)>,
+    params: Guarded<'a, Vec<(&'s str, u8)>>,
     out_width: u8,
 }
 
@@ -2860,7 +2917,8 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
             ));
         }
 
-        let mut params = AVec::with_capacity_in(spec_fn.params.len(), alloc);
+        let raw_params = with alloc = alloc { Vec::with_capacity(spec_fn.params.len()) };
+        let mut params = guard(raw_params, alloc);
         for param in spec_fn.params.as_slice() {
             let Some(w) = param.ty.bit_width() else {
                 return Err(format_in!(
@@ -2879,16 +2937,18 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
                     param.name
                 ));
             }
-            params.push((param.name, w));
+            with alloc = alloc {
+                params.0.push((param.name, w));
+            }
         }
 
         // Trial-lower every `requires` and `ensures` clause once so `SynthSpec` lowering is
         // guaranteed total (Rule 3: no silent fallback; Rule 74: verify once).
         let mut trial_b = BvBuilder::new_in(alloc);
-        let trial_params = add_named_vars(&mut trial_b, "", params.as_slice(), alloc);
+        let trial_params = add_named_vars(&mut trial_b, "", params.0.as_slice(), alloc);
         let trial_res = trial_b.add_bv_var("__result", out_width);
         for &req_id in spec_fn.requires.as_slice() {
-            if lower_cic_pred(spec_fn, req_id, &mut trial_b, trial_params.as_slice(), None, 0)
+            if lower_cic_pred(spec_fn, req_id, &mut trial_b, trial_params.0.as_slice(), None, 0)
                 .is_none()
             {
                 return Err(format_in!(
@@ -2904,7 +2964,7 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
                 spec_fn,
                 ens_id,
                 &mut trial_b,
-                trial_params.as_slice(),
+                trial_params.0.as_slice(),
                 Some(trial_res),
                 0,
             )
@@ -2929,7 +2989,7 @@ impl<'f, 's, 'a> SynthSpec for DynamicBvSpec<'f, 's, 'a> {
     }
 
     fn params(&self) -> &[(&str, u8)] {
-        self.params.as_slice()
+        self.params.0.as_slice()
     }
 
     fn out_width(&self) -> u8 {

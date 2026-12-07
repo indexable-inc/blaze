@@ -49,7 +49,9 @@
 
 use blaze_expand::{Delim, TokenKind, cfg_predicate_at, lex};
 use blaze_ids::{ContentId, Hasher};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
+
+use crate::guarded::{Covariant, dedup_sorted};
 use blaze_scope::resolve::{At, Names};
 use blaze_surface::Edition;
 
@@ -217,7 +219,7 @@ pub struct ByPlace<'a> {
     pub own: u64,
     pub own_crate: u128,
     pub root: u128,
-    rows: AVec<'a, (u128, u128)>,
+    rows: Covariant<'a, Vec<(u128, u128)>>,
 }
 
 impl<'a> ByPlace<'a> {
@@ -227,7 +229,7 @@ impl<'a> ByPlace<'a> {
         let mut head = [0u8; 16];
         head.copy_from_slice(&key.0.0[..16]);
         let own_crate = u128::from_be_bytes(head);
-        let mut rows: AVec<'a, (u128, u128)> = AVec::new_in(alloc);
+        let mut rows = Covariant::new(Vec::new(), alloc);
         for (lib, _module, place) in names.items(krate) {
             let At::File(file) = place.at else { continue };
             let Some((text, outline)) = names.outline_at(place.krate, place.at) else { continue };
@@ -235,10 +237,12 @@ impl<'a> ByPlace<'a> {
             let chain = blaze_file_items::item_chain(outline, outline.item(place.item), text);
             let id = Hasher::new(PLACE_DOMAIN).part(source.path.as_bytes()).id(&chain).finish();
             let low = u64::from_le_bytes([id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7]]);
-            rows.push((checker_of(lib).0, (u128::from(SELF_PREFIX) << 64) | u128::from(low)));
+            with alloc = alloc {
+                rows.push((checker_of(lib).0, (u128::from(SELF_PREFIX) << 64) | u128::from(low)));
+            }
         }
         rows.sort_unstable();
-        rows.dedup();
+        dedup_sorted(&mut rows);
         ByPlace { own: (own_crate >> 64) as u64, own_crate, root: checker_of(names.root(krate)).0, rows }
     }
 }
@@ -333,18 +337,20 @@ fn moved<'v, V>(filed: &SharedReads<'_>, today: &SharedReads<'_>, replay: &mut i
 /// their reads: a body checked under two cfg outcomes). The in-memory form of the store's rows
 /// for this proof; the store files the same rows by the same keys.
 pub struct SharedRecords<'a, V> {
-    rows: AVec<'a, (ContentId, SharedReads<'a>, V)>,
+    rows: Covariant<'a, Vec<(ContentId, SharedReads<'a>, V)>>,
 }
 
 impl<'a, V> SharedRecords<'a, V> {
     pub fn new_in(alloc: Alloc<'a>) -> SharedRecords<'a, V> {
-        SharedRecords { rows: AVec::new_in(alloc) }
+        SharedRecords { rows: Covariant::new(Vec::new(), alloc) }
     }
 
     /// Files a record; its place keeps the rows sorted by key.
     pub fn file(&mut self, key: ContentId, reads: SharedReads<'a>, value: V) {
         let at = self.rows.partition_point(|(k, _, _)| k.0 <= key.0);
-        self.rows.insert_shift(at, (key, reads, value));
+        with alloc = self.rows.get().1 {
+            self.rows.insert_shift(at, (key, reads, value));
+        }
     }
 
     /// The record under `key` whose reads `today` answers alike (module docs: until a replay

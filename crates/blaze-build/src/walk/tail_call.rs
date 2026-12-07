@@ -63,14 +63,22 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let t = self.adjusted_ty(callee)?;
                 match self.node_at(callee, t)? {
                     PNode::FnPtr(..) => {
-                        self.work.push(Task::BecomeCall(call_e));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::BecomeCall(call_e));
+                        }
                         for &a in list.iter().rev() {
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                                self.work.push(Task::ArgCopy(a));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::ArgCopy(a));
+                                }
                             }
-                            self.work.push(Task::Eval(a));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Eval(a));
+                            }
                         }
-                        self.work.push(Task::Eval(callee));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Eval(callee));
+                        }
                         Ok(())
                     }
                     PNode::FnDef(item, fn_args) => {
@@ -84,18 +92,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             return refuse(BecomeRefusal::DynMethod);
                         }
                         let listed = self.legacy_listed(callee, item, list.len())?;
-                        self.work.push(Task::BecomeCall(call_e));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::BecomeCall(call_e));
+                        }
                         for (k, &a) in list.iter().enumerate().rev() {
                             if listed.iter().any(|&x| usize::try_from(x).ok() == Some(k)) {
                                 continue;
                             }
                             if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                                self.work.push(Task::ArgCopy(a));
+                                with alloc = self.cap_alloc {
+                                    self.work.0.push(Task::ArgCopy(a));
+                                }
                             }
-                            self.work.push(Task::Eval(a));
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::Eval(a));
+                            }
                         }
-                        self.work.push(Task::Discard);
-                        self.work.push(Task::Eval(callee));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::Discard);
+                            self.work.0.push(Task::Eval(callee));
+                        }
                         Ok(())
                     }
                     _ => refuse(BecomeRefusal::CalleeNotFn),
@@ -107,17 +123,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return refuse(BecomeRefusal::DynMethod);
                 }
                 let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
-                self.work.push(Task::BecomeCall(call_e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::BecomeCall(call_e));
+                }
                 for &a in list.iter().rev() {
                     if let Repr::Agg(_) = self.adjusted_repr(a)? {
-                        self.work.push(Task::ArgCopy(a));
+                        with alloc = self.cap_alloc {
+                            self.work.0.push(Task::ArgCopy(a));
+                        }
                     }
-                    self.work.push(Task::Eval(a));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::Eval(a));
+                    }
                 }
                 if let Repr::Agg(_) = self.adjusted_repr(receiver)? {
-                    self.work.push(Task::ArgCopy(receiver));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::ArgCopy(receiver));
+                    }
                 }
-                self.work.push(Task::Eval(receiver));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Eval(receiver));
+                }
                 Ok(())
             }
             _ => refuse(BecomeRefusal::NotACall),
@@ -127,7 +153,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Completes `Task::BecomeCall(e)` by resolving the callee and arguments and emitting a real
     /// `Op::TailCall` / `Op::TailCallIndirect`, or refusing by name ([`Self::emit_tail_call`]).
     pub(super) fn become_call(&mut self, e: ExprId) -> Result<(), BuildError> {
-        let mut list = Vec::new_in(self.alloc);
+        let mut list = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let (is_ptr, abi, instance_opt, declared) = match self.expr(e)? {
             Expr::Call { callee, args } => {
                 let written = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
@@ -137,7 +163,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let listed = self.legacy_listed(callee, item, written.len())?;
                         for (k, &a) in written.iter().enumerate() {
                             if !listed.iter().any(|&x| usize::try_from(x).ok() == Some(k)) {
-                                list.push(a);
+                                with alloc = self.cap_alloc {
+                                    list.0.push(a);
+                                }
                             }
                         }
                         let instance = Instance { item, args: fn_args };
@@ -152,7 +180,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let abi = pointer_abi(header.abi)
                             .ok_or_else(|| unsupported(e, "a fn pointer outside the Rust, rust-call and C-family calling conventions"))?;
                         for &a in written {
-                            list.push(a);
+                            with alloc = self.cap_alloc {
+                                list.0.push(a);
+                            }
                         }
                         let declared = if header.c_variadic {
                             let len = self.ground.view().list(sig_list).map_err(|_| malformed("a fn pointer past the ground table"))?.len();
@@ -166,10 +196,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                list.push(receiver);
+                with alloc = self.cap_alloc {
+                    list.0.push(receiver);
+                }
                 let args_slice = self.body.expr_lists.get(args.range()).ok_or(malformed("a call's arguments past `expr_lists`"))?;
                 for &a in args_slice {
-                    list.push(a);
+                    with alloc = self.cap_alloc {
+                        list.0.push(a);
+                    }
                 }
                 let instance = self.method_callee(e)?;
                 let item = instance.item;
@@ -184,24 +218,31 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
 
         let item_opt = instance_opt.map(|i| i.item);
-        let n = list.len();
-        let mut reprs = Vec::with_capacity_in(n + 1, self.alloc);
-        let mut passes = Vec::with_capacity_in(n + 1, self.alloc);
-        for (k, &a) in list.iter().enumerate() {
+        let n = list.0.len();
+        let (mut reprs, mut passes) = with alloc = self.cap_alloc {
+            (
+                super::guard(super::CapVec::with_capacity(n + 1), self.cap_alloc),
+                super::guard(super::CapVec::with_capacity(n + 1), self.cap_alloc),
+            )
+        };
+        for (k, &a) in list.0.iter().enumerate() {
             let t = self.adjusted_ty(a)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(a, error))?;
             let repr = self.repr_at(a, t)?;
-            reprs.push(repr);
-            passes.push(match declared {
+            let pass = match declared {
                 Some(d) if k >= d => self.unnamed_c_pass(a, g, repr)?,
                 _ => self.pass(g, repr, abi, item_opt)?,
-            });
+            };
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+                passes.0.push(pass);
+            }
         }
         // A "rust-call" callee written with its tuple whole (`become f(a, (b, c))`, a fn item, a
         // method or a pointer): its fields are the arguments, as on every call (walk.rs
         // `spread_tuple`, the one home), before a `#[track_caller]` location is appended.
         if abi == Abi::RustCall {
-            self.spread_tuple(&mut reprs, &mut passes)?;
+            self.spread_tuple(&mut reprs.0, &mut passes.0)?;
         }
         let ty = self.expr_ty(e)?;
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
@@ -209,7 +250,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let rpass = self.pass(g, rrepr, abi, item_opt)?;
 
         let lir_callee = if is_ptr {
-            let at = self.vals.len().checked_sub(reprs.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
+            let at = self.vals.0.len().checked_sub(reprs.0.len() + 1).ok_or(malformed("a call's pointer missing from the value stack (a build bug)"))?;
             let p = self.remove_val(at);
             let p = self.scalar(p, Ty::PTR)?;
             Callee::Pointer(p)
@@ -222,14 +263,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 if declared.is_some() {
                     return Err(malformed("a C-variadic fn that is `#[track_caller]` (E0737)"));
                 }
-                reprs.push(Repr::Ptr);
-                passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
+                with alloc = self.cap_alloc {
+                    reprs.0.push(Repr::Ptr);
+                    passes.0.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
+                }
                 self.push_val(V::Scalar(loc), None);
             }
             Callee::Direct(reference)
         };
 
-        self.emit_tail_call(e, lir_callee, &reprs, &passes, declared, rpass)
+        self.emit_tail_call(e, lir_callee, &reprs.0, &passes.0, declared, rpass)
     }
 
     /// Emits `Op::TailCall` / `Op::TailCallIndirect`, or refuses `become` call `e` by the first
@@ -253,7 +296,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         crate::abi::check_c_hfa_args(passes).map_err(|why| BuildError::CAbi { item: None, why })?;
         let (params, rets) = self.sig_of(passes, rpass);
         let (_, own_rets) = self.sig_of(&[], self.ret_pass);
-        if rets.as_slice() != own_rets.as_slice() {
+        if rets.0.as_slice() != own_rets.0.as_slice() {
             return refuse(BecomeRefusal::ReturnDiffers);
         }
         let need_sret = matches!(rpass, Pass::Ref | Pass::Memory { .. });
@@ -281,12 +324,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // 2. Match remaining indirect arguments in descending `(size, align)` order with best-fit
         //    so reordered or swapped aggregates (`become f(b, a)`) always find a valid assignment.
         let n = reprs.len();
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("a `become` call's arguments missing from the value stack (a build bug)"))?;
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("a `become` call's arguments missing from the value stack (a build bug)"))?;
         let mut ref_match: Vec<Option<Value>, A> = Vec::with_capacity_in(n, self.alloc);
         ref_match.resize(n, None);
-        let mut used: Vec<bool, A> = Vec::with_capacity_in(self.ref_params.len(), self.alloc);
-        used.resize(self.ref_params.len(), false);
-        let mut pending: Vec<(usize, u32, u8, bool), A> = Vec::new_in(self.alloc);
+        let mut used = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(self.ref_params.0.len()), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            used.0.resize(self.ref_params.0.len(), false);
+        }
+        let mut pending = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
 
         for (i, (&p, &repr)) in passes.iter().zip(reprs.iter()).enumerate() {
             let (need_size, need_align, is_mem) = match p {
@@ -299,8 +346,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             };
             // Fast path: direct forwarding of an incoming caller buffer at offset 0.
             let mut matched_self = false;
-            if let Some(&V::Place(src_ptr, 0)) = self.vals.get(base + i) {
-                for (used_slot, &(ptr, in_size, in_align)) in used.iter_mut().zip(self.ref_params.iter()) {
+            if let Some(&V::Place(src_ptr, 0)) = self.vals.0.get(base + i) {
+                for (used_slot, &(ptr, in_size, in_align)) in used.0.iter_mut().zip(self.ref_params.0.iter()) {
                     if !*used_slot && ptr == src_ptr && in_size >= need_size && in_align >= need_align {
                         *used_slot = true;
                         ref_match[i] = Some(ptr);
@@ -310,14 +357,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             }
             if !matched_self {
-                pending.push((i, need_size, need_align, is_mem));
+                with alloc = self.cap_alloc {
+                    pending.0.push((i, need_size, need_align, is_mem));
+                }
             }
         }
         // Sort remaining indirect args by descending `(need_size, need_align)` and pick best-fit.
-        pending.sort_unstable_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
-        for &(i, need_size, need_align, is_mem) in pending.iter() {
+        pending.0.sort_unstable_by(|a, b| (b.1, b.2).cmp(&(a.1, a.2)));
+        for &(i, need_size, need_align, is_mem) in pending.0.iter() {
             let mut best: Option<(usize, Value, u32, u8)> = None;
-            for (slot_idx, (&is_used, &(ptr, in_size, in_align))) in used.iter().zip(self.ref_params.iter()).enumerate() {
+            for (slot_idx, (&is_used, &(ptr, in_size, in_align))) in used.0.iter().zip(self.ref_params.0.iter()).enumerate() {
                 if !is_used && in_size >= need_size && in_align >= need_align {
                     let better = match best {
                         None => true,
@@ -331,19 +380,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let Some((slot_idx, ptr, _, _)) = best else {
                 return refuse(if is_mem { BecomeRefusal::MemoryArg } else { BecomeRefusal::RefArgUnmatched });
             };
-            used[slot_idx] = true;
+            used.0[slot_idx] = true;
             ref_match[i] = Some(ptr);
         }
 
-        let mut values = Vec::with_capacity_in(params.len(), self.alloc);
+        let mut values = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(params.0.len()), self.cap_alloc)
+        };
         if matches!(rpass, Pass::Ref | Pass::Memory { .. }) {
             let sret = self.sret.ok_or(malformed("an aggregate `become` result without its pointer"))?;
-            values.push(sret);
+            with alloc = self.cap_alloc {
+                values.0.push(sret);
+            }
         }
         let mut arg_temps: Vec<SlotId, A> = Vec::new_in(self.alloc);
         let mut ref_copies: Vec<(Repr, (Value, i32), Value), A> = Vec::new_in(self.alloc);
         for i in 0..n {
-            let v = *self.vals.get(base + i).ok_or(malformed("a `become` argument value missing"))?;
+            let v = *self.vals.0.get(base + i).ok_or(malformed("a `become` argument value missing"))?;
             let &pass = passes.get(i).ok_or(malformed("a `become` argument pass missing"))?;
             let &repr = reprs.get(i).ok_or(malformed("a `become` argument repr missing"))?;
             if matches!(pass, Pass::Ref | Pass::Memory { .. }) {
@@ -355,10 +408,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let mut src = self.place(v, repr)?;
                 if src == (dst_ptr, 0) {
                     // Zero-copy direct forwarding: argument already lives in its target buffer.
-                    values.push(dst_ptr);
+                    with alloc = self.cap_alloc {
+                        values.0.push(dst_ptr);
+                    }
                     continue;
                 }
-                if self.ref_params.iter().any(|&(rp, _, _)| rp == src.0) {
+                if self.ref_params.0.iter().any(|&(rp, _, _)| rp == src.0) {
                     let tmp = self.temp(repr);
                     self.copy(repr, src, tmp)?;
                     src = tmp;
@@ -366,7 +421,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 if let Some(slot) = self.whole_slot(src) {
                     arg_temps.push(slot);
                 }
-                values.push(dst_ptr);
+                with alloc = self.cap_alloc {
+                    values.0.push(dst_ptr);
+                }
                 ref_copies.push((repr, src, dst_ptr));
             } else {
                 if let V::Place(p, off) = v
@@ -374,7 +431,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 {
                     arg_temps.push(slot);
                 }
-                let _ = self.pass_arg_into(v, repr, pass, |x| values.push(x))?;
+                let cap_alloc = self.cap_alloc;
+                let _ = self.pass_arg_into(v, repr, pass, |x| with alloc = cap_alloc { values.0.push(x) })?;
             }
         }
         // Drop all active locals and parameters BEFORE transferring control (RFC 3407).
@@ -386,10 +444,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         for slot in arg_temps {
             self.end_temp_slot(slot);
         }
-        let sig = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let sig = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         match callee {
-            Callee::Direct(reference) => self.b.tail_call(Flags::NONE, reference, sig, &values),
-            Callee::Pointer(p) => self.b.tail_call_indirect(Flags::NONE, p, sig, &values),
+            Callee::Direct(reference) => self.b.tail_call(Flags::NONE, reference, sig, &values.0),
+            Callee::Pointer(p) => self.b.tail_call_indirect(Flags::NONE, p, sig, &values.0),
         }
         self.dead_block();
         self.push_val(V::None, None);

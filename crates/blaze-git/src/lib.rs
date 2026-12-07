@@ -58,6 +58,8 @@ pub mod wal;
 pub mod wire;
 pub mod worktree;
 
+mod guarded;
+
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]

@@ -1165,13 +1165,18 @@ fn lint_text_in(
     let view = blaze_surface::FileItemsView::read(items).map_err(|_| refused("its file's outline record holds no FileItems payload"))?;
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
-    let mut entries: blaze_own::AVec<'_, blaze_surface::Item> = blaze_own::AVec::with_capacity_in(view.len(), alloc);
-    entries.extend(view.items().map(|one| one.item));
+    let entries = with alloc = alloc {
+        let mut entries = crate::guarded::Scratch::with_capacity(view.len());
+        entries.extend_from_iter(view.items().map(|one| one.item));
+        entries
+    };
     let chain_of = |at: usize| work::stored_item_chain(view, blaze_surface::ItemIndex(at as u32));
     // 1. Each unit kept by its key (zero-copy slice from `prior`), or asked (linear merge over
     // sorted `units` and `prior`).
     let mut found: blaze_own::Vec<MergedFound<'_>, &Frame> = blaze_own::Vec::new_in(frame);
-    let mut asked: blaze_own::AVec<'_, AskedUnit> = blaze_own::AVec::new_in(alloc);
+    let mut asked: crate::guarded::Scratch<'_, AskedUnit> = with alloc = alloc {
+        crate::guarded::Scratch::new()
+    };
     if let Some(prior) = prior.filter(|prior| prior.under == *under) {
         let mut pu = 0usize;
         let mut pf = 0usize;
@@ -1193,11 +1198,13 @@ fn lint_text_in(
                     found.push(MergedFound::Kept { name: kept.name, chain: kept.chain, body });
                 }
             } else {
-                asked.push((unit.name, unit.place));
+                with alloc = alloc { asked.push((unit.name, unit.place)); }
             }
         }
     } else {
-        asked.extend(units.iter().map(|unit| (unit.name, unit.place)));
+        with alloc = alloc {
+            asked.extend_from_iter(units.iter().map(|unit| (unit.name, unit.place)));
+        }
     }
     // 2. The asked units linted. The same marks the outline's parts were keyed with (work.rs
     // `outline_file`): the file stands as its own crate root, as there (OWED there: a module
@@ -1208,7 +1215,7 @@ fn lint_text_in(
         let subject = crate::signature::file_subject(path);
         let marks = crate::lints::marks_in(crate::lints::FileIn::CrateRoot, text);
         let mut did: blaze_own::AVec<'_, Result<crate::lints::SparseUnit<Global>, Why>> = blaze_own::AVec::with_capacity_in(asked.len(), alloc);
-        crate::lints::lint_units_sparse::<crate::lints::Splitting, _>(cx, &entries, &chain_of, text, path, subject, &asked, rules, marks, alloc, Global, counts, &mut did)
+        crate::lints::lint_units_sparse::<crate::lints::Splitting, _>(cx, entries.as_slice(), &chain_of, text, path, subject, asked.as_slice(), rules, marks, alloc, Global, counts, &mut did)
             .map_err(|err| refused(err.as_str()))?;
         // 3. Each linted unit's findings, its item named for the profile and the tests.
         for one in did {

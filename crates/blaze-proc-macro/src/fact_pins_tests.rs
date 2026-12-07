@@ -11,27 +11,25 @@
 //! `test blaze-proc-macro: exit 0; 3 passed, 0 failed`.
 
 use blaze_build_script::key::CMode;
-use blaze_own::AString;
+use blaze_own::cap::String as CapString;
 use blaze_record::Digest;
 
 use crate::{
     fact_pins::{FactNow, UserlandText, command_spawn_setting, fact_now, linux_pinned_setting, pinned_setting, read_now},
+    guarded::{format_scratch, guard},
     script_sandbox::{Refusal, ScriptSandbox, SpawnRefusal, Tree},
     spawn_route::SpawnSetting,
     spawn_route_tests::{script, shim},
 };
 
-fn plist(product_version: &str, build_version: &str) -> String {
-    format!(
-        "<plist version=\"1.0\">\n<dict>\n\t<key>ProductBuildVersion</key>\n\t<string>{build_version}</string>\n\t<key>ProductVersion</key>\n\t<string>{product_version}</string>\n</dict>\n</plist>\n"
-    )
-}
-
 fn setting(product_version: &str, build_version: &str, darwin_release: &str) -> SpawnSetting {
     let alloc = blaze_own::testing::heap().alloc();
+    let plist = format_scratch(alloc, format_args!(
+        "<plist version=\"1.0\">\n<dict>\n\t<key>ProductBuildVersion</key>\n\t<string>{build_version}</string>\n\t<key>ProductVersion</key>\n\t<string>{product_version}</string>\n</dict>\n</plist>\n"
+    ));
     let text = UserlandText {
-        plist: AString::from_str_in(&plist(product_version, build_version), alloc),
-        darwin_release: AString::from_str_in(darwin_release, alloc),
+        plist,
+        darwin_release: with alloc = alloc { guard(CapString::from_str(darwin_release), alloc) },
     };
     pinned_setting("aarch64-apple-darwin", &text, alloc).unwrap_or_else(|e| panic!("{e}"))
 }

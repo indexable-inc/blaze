@@ -26,6 +26,8 @@
 //! `RootMarks::inherited` drops it, while the root's lint levels reach every file), carried in
 //! [`Scope::marks`] and so in every unit's key.
 
+use blaze_own::{Alloc, cap::Vec};
+
 use crate::engine::{Cand, K, Plan, Tok};
 use crate::{Arg, Rule, Scope, Span, Template, TestBits};
 
@@ -390,24 +392,29 @@ impl<'u> View<'u> {
 /// Where a module rule's findings go: candidates of its one template, filtered by test code
 /// with the rest at the pass's end.
 pub(crate) struct Sink<'s, 'a> {
-    pub(crate) cands: &'s mut blaze_own::AVec<'a, Cand>,
+    pub(crate) cands: &'s mut Vec<Cand>,
+    pub(crate) alloc: Alloc<'a>,
     pub(crate) template: Template,
 }
 
 impl Sink<'_, '_> {
     /// A finding of kind `kind` (an index of the rule's [`Module::kinds`]) at `range`.
     pub(crate) fn report(&mut self, range: Span, kind: u8) {
-        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::None });
+        self.report_arg(range, u32::from(kind));
     }
 
     /// A finding carrying a typed `u32` payload (e.g. a registry row index) at `range`.
     pub(crate) fn report_arg(&mut self, range: Span, arg: u32) {
-        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None });
+        with alloc = self.alloc {
+            self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(arg)), plan: Plan::None });
+        }
     }
 
     /// The same, with one mechanical fix: `edit` replaced by `text`.
     pub(crate) fn report_fixed(&mut self, range: Span, kind: u8, edit: Span, text: &'static str) {
-        self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
+        with alloc = self.alloc {
+            self.cands.push(Cand { template: self.template, range, arg: Some(Arg::Int(u32::from(kind))), plan: Plan::Replace { range: edit, text } });
+        }
     }
 }
 
@@ -418,9 +425,9 @@ pub(crate) fn run_residual(
     rules: &crate::RuleSet,
     saw: u64,
     view: &View<'_>,
-    cands: &mut blaze_own::AVec<'_, Cand>,
+    cands: &mut Vec<Cand>,
     cost: &mut crate::Cost,
-) {
+) using alloc: Alloc<'_> {
     let mut enabled_mods = rules.enabled_bits() & MODULE_RULES_MASK;
     // Bounded: one turn per enabled module rule (0 turns when none enabled).
     while enabled_mods != 0 {
@@ -429,89 +436,89 @@ pub(crate) fn run_residual(
         enabled_mods &= enabled_mods - 1;
     }
     if view.scope.query && rules.runs(Rule::QueryOption) {
-        let mut sink = Sink { cands, template: Template::QueryOption };
+        let mut sink = Sink { cands, alloc, template: Template::QueryOption };
         query_option::check_scoped_fn(view, &mut sink);
     }
     if (saw & crate::sequences::SAW_DIGEST) != 0 && rules.runs(Rule::RawKeyBytes) {
-        let mut sink = Sink { cands, template: Template::RawKeyBytes };
+        let mut sink = Sink { cands, alloc, template: Template::RawKeyBytes };
         raw_key_bytes::check(view, &mut sink);
     }
     if (saw & crate::sequences::SAW_DURATION) != 0 && rules.runs(Rule::FreestandingBound) {
-        let mut sink = Sink { cands, template: Template::FreestandingBound };
+        let mut sink = Sink { cands, alloc, template: Template::FreestandingBound };
         freestanding_bound::check_waits(view, &mut sink);
     }
     if rules.runs(Rule::SequentialFloatAccum) {
-        let mut sink = Sink { cands, template: Template::SequentialFloatAccum };
+        let mut sink = Sink { cands, alloc, template: Template::SequentialFloatAccum };
         sequential_float_accum::check(view, &mut sink);
     }
     if rules.runs(Rule::AssertInsteadOfRefinement) {
-        let mut sink = Sink { cands, template: Template::AssertInsteadOfRefinement };
+        let mut sink = Sink { cands, alloc, template: Template::AssertInsteadOfRefinement };
         assert_instead_of_refinement::check(view, &mut sink);
     }
     if rules.runs(Rule::RawThreadMath) {
-        let mut sink = Sink { cands, template: Template::RawThreadMath };
+        let mut sink = Sink { cands, alloc, template: Template::RawThreadMath };
         raw_thread_math::check(view, &mut sink);
     }
     if rules.runs(Rule::BranchDivergentInnerLoop) {
-        let mut sink = Sink { cands, template: Template::BranchDivergentInnerLoop };
+        let mut sink = Sink { cands, alloc, template: Template::BranchDivergentInnerLoop };
         branch_divergent_inner_loop::check(view, &mut sink);
     }
     if rules.runs(Rule::DynDispatchInHotLoop) {
-        let mut sink = Sink { cands, template: Template::DynDispatchInHotLoop };
+        let mut sink = Sink { cands, alloc, template: Template::DynDispatchInHotLoop };
         dyn_dispatch_in_hot_loop::check(view, &mut sink);
     }
     if rules.runs(Rule::AosHotTraversal) {
-        let mut sink = Sink { cands, template: Template::AosHotTraversal };
+        let mut sink = Sink { cands, alloc, template: Template::AosHotTraversal };
         aos_hot_traversal::check(view, &mut sink);
     }
     if rules.runs(Rule::VerifiedByConstruction) {
-        let mut sink = Sink { cands, template: Template::VerifiedByConstruction };
+        let mut sink = Sink { cands, alloc, template: Template::VerifiedByConstruction };
         verified_by_construction::check(view, &mut sink);
     }
     if rules.runs(Rule::ManualWireCodec) {
-        let mut sink = Sink { cands, template: Template::ManualWireCodec };
+        let mut sink = Sink { cands, alloc, template: Template::ManualWireCodec };
         manual_wire_codec::check(view, &mut sink);
     }
     if rules.runs(Rule::ManualStateMachine) {
-        let mut sink = Sink { cands, template: Template::ManualStateMachine };
+        let mut sink = Sink { cands, alloc, template: Template::ManualStateMachine };
         manual_state_machine::check(view, &mut sink);
     }
     if rules.runs(Rule::ManualCapThreading) {
-        let mut sink = Sink { cands, template: Template::ManualCapThreading };
+        let mut sink = Sink { cands, alloc, template: Template::ManualCapThreading };
         manual_cap_threading::check(view, &mut sink);
     }
     if rules.runs(Rule::NonLinearTransfer) {
-        let mut sink = Sink { cands, template: Template::NonLinearTransfer };
+        let mut sink = Sink { cands, alloc, template: Template::NonLinearTransfer };
         non_linear_transfer::check(view, &mut sink);
     }
     let has_mut_and_loop = (saw & (crate::sequences::SAW_MUT | crate::sequences::SAW_LOOP))
         == (crate::sequences::SAW_MUT | crate::sequences::SAW_LOOP);
     if has_mut_and_loop && rules.runs(Rule::ManualAnyAllFind) {
-        let mut sink = Sink { cands, template: Template::ManualAnyAllFind };
+        let mut sink = Sink { cands, alloc, template: Template::ManualAnyAllFind };
         manual_any_all_find::check(view, &mut sink);
     }
     if has_mut_and_loop && rules.runs(Rule::ManualMapFilterPush) {
-        let mut sink = Sink { cands, template: Template::ManualMapFilterPush };
+        let mut sink = Sink { cands, alloc, template: Template::ManualMapFilterPush };
         manual_map_filter_push::check(view, &mut sink);
     }
     if has_mut_and_loop && rules.runs(Rule::ManualFoldReduce) {
-        let mut sink = Sink { cands, template: Template::ManualFoldReduce };
+        let mut sink = Sink { cands, alloc, template: Template::ManualFoldReduce };
         manual_fold_reduce::check(view, &mut sink);
     }
     if has_mut_and_loop && rules.runs(Rule::TempVecBetweenLoops) {
-        let mut sink = Sink { cands, template: Template::TempVecBetweenLoops };
+        let mut sink = Sink { cands, alloc, template: Template::TempVecBetweenLoops };
         temp_vec_between_loops::check(view, &mut sink);
     }
     if (saw & crate::sequences::SAW_MUT) != 0 && rules.runs(Rule::ImpureCombinatorCapture) {
-        let mut sink = Sink { cands, template: Template::ImpureCombinatorCapture };
+        let mut sink = Sink { cands, alloc, template: Template::ImpureCombinatorCapture };
         impure_combinator_capture::check(view, &mut sink);
     }
     if (saw & crate::sequences::SAW_MATCH) != 0 && rules.runs(Rule::ManualOptionResultCombinator) {
-        let mut sink = Sink { cands, template: Template::ManualOptionResultCombinator };
+        let mut sink = Sink { cands, alloc, template: Template::ManualOptionResultCombinator };
         manual_option_result_combinator::check(view, &mut sink);
     }
     if view.saw_allow_attr && rules.runs(Rule::PreferExpectOverAllow) {
-        let mut sink = Sink { cands, template: Template::PreferExpectOverAllow };
+        let mut sink = Sink { cands, alloc, template: Template::PreferExpectOverAllow };
         prefer_expect_over_allow::check(view, &mut sink);
     }
 }
@@ -721,38 +728,86 @@ pub fn kind_of(template: Template, args: &[Arg]) -> Option<&'static str> {
 /// Helpers for a module rule's tests.
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloc::vec::Vec as StdVec;
+    use core::ops::{Deref, DerefMut};
 
-    use crate::{Findings, Rule, RuleSet, Scope, TestBits, Unit, lint};
+    use blaze_own::{FixedString, FixedVec};
+
+    use crate::{Finding, Findings, Rule, RuleSet, Scope, TestBits, Unit, lint, show_message};
 
     /// A file's root scope, not test code.
     pub(crate) const FILE: Scope = Scope::file(TestBits::NONE, false, false);
 
+    /// Ordered findings from a small rule fixture. Overflow fails the test.
+    #[derive(Debug)]
+    pub(crate) struct Rows<T>(FixedVec<T, 64>);
+
+    impl<T> Rows<T> {
+        pub(crate) fn new() -> Self {
+            Self(FixedVec::new())
+        }
+
+        pub(crate) fn from_iter(rows: impl IntoIterator<Item = T>) -> Self {
+            let mut fixed = FixedVec::new();
+            assert!(fixed.try_extend(rows).is_ok(), "too many findings for a rule fixture");
+            Self(fixed)
+        }
+
+        pub(crate) fn push(&mut self, row: T) {
+            assert!(self.0.push(row).is_ok(), "too many findings for a rule fixture");
+        }
+    }
+
+    impl<T> Deref for Rows<T> {
+        type Target = [T];
+
+        fn deref(&self) -> &[T] {
+            self.0.as_slice()
+        }
+    }
+
+    impl<T> DerefMut for Rows<T> {
+        fn deref_mut(&mut self) -> &mut [T] {
+            self.0.as_mut_slice()
+        }
+    }
+
+    impl<T: PartialEq, const N: usize> PartialEq<[T; N]> for Rows<T> {
+        fn eq(&self, expected: &[T; N]) -> bool {
+            self.0.as_slice() == expected
+        }
+    }
+
+    pub(crate) fn message(rules: &RuleSet, text: &str, out: &Findings<'_>, finding: &Finding) -> FixedString<1024> {
+        let mut message = FixedString::new();
+        show_message(rules, text, out, finding, &mut message);
+        assert!(!message.is_refused(), "diagnostic needs {} bytes", message.needed());
+        message
+    }
+
     /// What `rule` alone finds in `text` linted as one unit in `scope`: each finding's kind
     /// name and the text of its range.
-    pub(crate) fn found<'t>(rule: Rule, text: &'t str, scope: Scope) -> StdVec<(&'static str, &'t str)> {
+    pub(crate) fn found<'t>(rule: Rule, text: &'t str, scope: Scope) -> Rows<(&'static str, &'t str)> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut out = Findings::new_in(alloc);
         let unit = Unit { text, holes: &[], scope };
         match lint(&RuleSet::only(&[rule]), &unit, alloc, &mut out) {
-            Ok(_) => out
-                .list
-                .iter()
-                .map(|f| (super::kind_of(f.template, out.args_of(f)).unwrap_or("?"), f.range.of(text)))
-                .collect(),
+            Ok(_) => Rows::from_iter(out.list.iter().map(|finding| {
+                (super::kind_of(finding.template, out.args_of(finding)).unwrap_or("?"), finding.range.of(text))
+            })),
             Err(error) => panic!("lint refused {text:?}: {error:?}"),
         }
     }
 
     /// The kind names `rule` finds in `text` (a file's root scope).
-    pub(crate) fn kinds(rule: Rule, text: &str) -> StdVec<&'static str> {
-        found(rule, text, FILE).into_iter().map(|(kind, _)| kind).collect()
+    pub(crate) fn kinds(rule: Rule, text: &str) -> Rows<&'static str> {
+        Rows::from_iter(found(rule, text, FILE).iter().map(|&(kind, _)| kind))
     }
 
     /// `rule` finds nothing in each of `texts`: the accepted controls.
     pub(crate) fn none(rule: Rule, texts: &[&str]) {
         for text in texts {
-            assert_eq!(kinds(rule, text), StdVec::<&str>::new(), "{} fired on {text:?}", rule.name());
+            let hits = kinds(rule, text);
+            assert!(hits.is_empty(), "{} fired on {text:?}: {hits:?}", rule.name());
         }
     }
 }

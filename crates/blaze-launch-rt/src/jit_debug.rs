@@ -32,9 +32,11 @@ use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use blaze_own::{AVec, Alloc, Box, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 use blaze_run::InstanceKey;
 use blaze_tier::{Arch, InlineFrame, OUTERMOST, Position};
+
+use crate::guarded::{Guarded, guard};
 
 /// One placed function of a batch, as its record says.
 #[derive(Clone, Copy)]
@@ -220,10 +222,20 @@ fn size32(len: usize, what: &'static str) -> Result<u32, JitError> {
 }
 
 /// Writes the 4-byte length of the run starting at `at` (the length field itself) up to the end.
-fn patch_len(out: &mut AVec<'_, u8>, at: usize, what: &'static str) -> Result<(), JitError> {
+fn patch_len(out: &mut cap::Vec<u8>, at: usize, what: &'static str) -> Result<(), JitError> {
     let len = size32(out.len() - at - 4, what)?;
     out[at..at + 4].copy_from_slice(&len.to_le_bytes());
     Ok(())
+}
+
+fn uleb(out: &mut cap::Vec<u8>, value: u64) using alloc: Alloc<'_> {
+    let (bytes, len) = blaze_leb128::encode_u64(value);
+    out.extend_from_slice(&bytes[..len]);
+}
+
+fn ileb(out: &mut cap::Vec<u8>, value: i64) using alloc: Alloc<'_> {
+    let (bytes, len) = blaze_leb128::encode_i64(value);
+    out.extend_from_slice(&bytes[..len]);
 }
 
 /// Checks the batch: sorted, disjoint, non-empty, names without NUL, positions sorted and
@@ -257,25 +269,26 @@ fn check(batch: &[Code<'_>]) -> Result<(), JitError> {
 /// same batch and lines give the same bytes.
 pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, JitError> {
     check(batch)?;
-    let mut strtab: AVec<'a, u8> = Vec::new_in(alloc);
+    with alloc = alloc {
+    let mut strtab = guard(cap::Vec::new(), alloc);
     strtab.push(0);
-    let mut symtab: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut symtab = guard(cap::Vec::new(), alloc);
     symtab.extend_from_slice(&[0; c::SYM]);
-    let mut info: AVec<'a, u8> = Vec::new_in(alloc);
-    let mut line: AVec<'a, u8> = Vec::new_in(alloc);
-    let mut located: AVec<'a, (u32, Line)> = Vec::new_in(alloc);
-    let mut files: AVec<'a, u32> = Vec::new_in(alloc);
+    let mut info = guard(cap::Vec::new(), alloc);
+    let mut line = guard(cap::Vec::new(), alloc);
+    let mut located = guard(cap::Vec::new(), alloc);
+    let mut files = guard(cap::Vec::new(), alloc);
     for code in batch {
         // The symbol.
         let name_at = size32(strtab.len(), "string table")?;
         strtab.extend_from_slice(code.name);
         strtab.push(0);
-        u32le(&mut symtab, name_at);
+        symtab.extend_from_slice(&name_at.to_le_bytes());
         symtab.push(c::SYM_FUNC);
         symtab.push(0);
-        u16le(&mut symtab, 1);
-        u64le(&mut symtab, code.at);
-        u64le(&mut symtab, u64::from(code.len));
+        symtab.extend_from_slice(&1u16.to_le_bytes());
+        symtab.extend_from_slice(&code.at.to_le_bytes());
+        symtab.extend_from_slice(&u64::from(code.len).to_le_bytes());
 
         // Every row printed once, here (rule 71), and the files they name, sorted (rule 25).
         located.clear();
@@ -287,15 +300,22 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
             files.push(at.file);
         }
         files.sort_unstable();
-        files.dedup();
+        let mut unique = 0;
+        for read in 0..files.len() {
+            if unique == 0 || files[read] != files[unique - 1] {
+                files[unique] = files[read];
+                unique += 1;
+            }
+        }
+        files.truncate(unique);
 
         // The line table: DWARF 4 section 6.2.4's header, then the rows with standard opcodes.
         let unit = line.len();
         let stmt_list = size32(unit, ".debug_line")?;
-        u32le(&mut line, 0);
-        u16le(&mut line, 4);
+        line.extend_from_slice(&0u32.to_le_bytes());
+        line.extend_from_slice(&4u16.to_le_bytes());
         let header_len_at = line.len();
-        u32le(&mut line, 0);
+        line.extend_from_slice(&0u32.to_le_bytes());
         line.extend_from_slice(&[1, 1, 1]);
         line.push((-5i8) as u8);
         line.push(14);
@@ -311,52 +331,52 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         let header_len = size32(line.len() - header_len_at - 4, ".debug_line header")?;
         line[header_len_at..header_len_at + 4].copy_from_slice(&header_len.to_le_bytes());
         line.extend_from_slice(&[0, 9, c::DW_LNE_SET_ADDRESS]);
-        u64le(&mut line, code.at);
+        line.extend_from_slice(&code.at.to_le_bytes());
         let (mut pc, mut file, mut row, mut column) = (0u32, 1u64, 1i64, 0u32);
         for &(at, place) in located.iter() {
             if at > pc {
                 line.push(c::DW_LNS_ADVANCE_PC);
-                blaze_leb128::write_u64_in(&mut line, u64::from(at - pc));
+                uleb(&mut line, u64::from(at - pc));
                 pc = at;
             }
             let index = files.binary_search(&place.file).map_err(|_| JitError::NoFile { file: place.file })? as u64 + 1;
             if index != file {
                 line.push(c::DW_LNS_SET_FILE);
-                blaze_leb128::write_u64_in(&mut line, index);
+                uleb(&mut line, index);
                 file = index;
             }
             if i64::from(place.line) != row {
                 line.push(c::DW_LNS_ADVANCE_LINE);
-                blaze_leb128::write_i64_in(&mut line, i64::from(place.line) - row);
+                ileb(&mut line, i64::from(place.line) - row);
                 row = i64::from(place.line);
             }
             if place.column != column {
                 line.push(c::DW_LNS_SET_COLUMN);
-                blaze_leb128::write_u64_in(&mut line, u64::from(place.column));
+                uleb(&mut line, u64::from(place.column));
                 column = place.column;
             }
             line.push(c::DW_LNS_COPY);
         }
         if code.len > pc {
             line.push(c::DW_LNS_ADVANCE_PC);
-            blaze_leb128::write_u64_in(&mut line, u64::from(code.len - pc));
+            uleb(&mut line, u64::from(code.len - pc));
         }
         line.extend_from_slice(&[0, 1, c::DW_LNE_END_SEQUENCE]);
         patch_len(&mut line, unit, ".debug_line unit")?;
 
         // The compile unit.
         let cu = info.len();
-        u32le(&mut info, 0);
-        u16le(&mut info, 4);
-        u32le(&mut info, 0);
+        info.extend_from_slice(&0u32.to_le_bytes());
+        info.extend_from_slice(&4u16.to_le_bytes());
+        info.extend_from_slice(&0u32.to_le_bytes());
         info.push(8);
-        blaze_leb128::write_u64_in(&mut info, 1);
+        uleb(&mut info, 1);
         info.extend_from_slice(code.name);
         info.push(0);
-        u32le(&mut info, stmt_list);
-        u64le(&mut info, code.at);
-        u64le(&mut info, u64::from(code.len));
-        u16le(&mut info, c::DW_LANG_RUST);
+        info.extend_from_slice(&stmt_list.to_le_bytes());
+        info.extend_from_slice(&code.at.to_le_bytes());
+        info.extend_from_slice(&u64::from(code.len).to_le_bytes());
+        info.extend_from_slice(&c::DW_LANG_RUST.to_le_bytes());
         patch_len(&mut info, cu, ".debug_info unit")?;
     }
 
@@ -422,6 +442,7 @@ pub fn object<'a>(batch: &[Code<'_>], arch: Arch, lines: &impl Lines, alloc: All
         u64le(&mut out, entsize);
     }
     Ok(out)
+    }
 }
 
 /// GDB's `struct jit_code_entry`.
@@ -490,8 +511,8 @@ impl Jit {
     /// when the returned value is dropped.
     pub fn register<'a>(&self, object: AVec<'a, u8>, alloc: Alloc<'a>) -> Registered<'_, 'a> {
         let entry = CodeEntry { next: null_mut(), prev: null_mut(), symfile_addr: object.as_ptr(), symfile_size: object.len() as u64 };
-        let mut entry = Box::new_in(entry, alloc);
-        let this: *mut CodeEntry = &mut *entry;
+        let mut entry = with alloc = alloc { guard(cap::Box::new(entry), alloc) };
+        let this: *mut CodeEntry = &mut *entry.get_mut().0;
         let descriptor = __jit_debug_descriptor.0.get();
         // SAFETY: this thread holds the claim, the descriptor's one writer (`DescriptorCell`'s
         // `Sync`); every entry in its list is a live `Registered`'s box (unlinked on its drop),
@@ -519,7 +540,7 @@ impl Drop for Jit {
 
 /// A batch the debugger knows of; dropping it tells the debugger to forget it.
 pub struct Registered<'j, 'a> {
-    entry: Box<CodeEntry, Alloc<'a>>,
+    entry: Guarded<'a, cap::Box<CodeEntry>>,
     /// The bytes the entry names: kept until the entry is unlinked.
     _object: AVec<'a, u8>,
     _jit: &'j Jit,
@@ -527,7 +548,7 @@ pub struct Registered<'j, 'a> {
 
 impl Drop for Registered<'_, '_> {
     fn drop(&mut self) {
-        let this: *mut CodeEntry = &mut *self.entry;
+        let this: *mut CodeEntry = &mut *self.entry.get_mut().0;
         let descriptor = __jit_debug_descriptor.0.get();
         // SAFETY: as in `Jit::register`: the claim's thread (a `Registered` borrows the `!Sync`
         // `Jit`), and `this` is in the list (linked by `register`, unlinked only here).

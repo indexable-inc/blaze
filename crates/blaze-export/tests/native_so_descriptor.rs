@@ -14,7 +14,7 @@ use blaze_export::native_so::write;
 use blaze_native::Platform;
 use blaze_native::descriptor::{self, Descriptor, DescriptorError, MAGIC};
 use blaze_native::image::{Image, Placed, Region};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 
 const SONAME: &str = "libdescriptor-round-trip.so";
 const START: u64 = 0x1_0000;
@@ -139,13 +139,15 @@ fn descriptor_round_trips_through_w5() {
         .map(|k| shoff + 64 * k)
         .find(|&s| u32_at(&so, s + 4) == 1 && u64_at(&so, s + 16) == DATA)
         .expect("W5 writes a PROGBITS section at Data's address");
-    let mut cut: AVec<'static, u8> = Vec::new_in(alloc());
-    cut.extend_from_slice(&so);
-    cut[data + 32..data + 40].copy_from_slice(&40u64.to_le_bytes());
-    assert_eq!(
-        descriptor::read(&cut, Platform::LinuxArm64).map(|(d, _)| d),
-        Err(DescriptorError::Truncated { what: "the descriptor (`.data` shorter than 48 bytes)", at: DATA })
-    );
+    with alloc = alloc() {
+        let mut cut = cap::Vec::from_slice(&so);
+        cut[data + 32..data + 40].copy_from_slice(&40u64.to_le_bytes());
+        assert_eq!(
+            descriptor::read(&cut, Platform::LinuxArm64).map(|(d, _)| d),
+            Err(DescriptorError::Truncated { what: "the descriptor (`.data` shorter than 48 bytes)", at: DATA })
+        );
+        cut.free();
+    }
 
     // Control 2: the file ends where its section headers start.
     assert_eq!(

@@ -2,25 +2,27 @@
 //! Datalog fixpoint query engine (plus relational `select` filter / sort / top-K).
 //!
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
-//! (`BrandedAlloc` / `UnmanagedVec` / `DropWith`).
+//! (`BrandedAlloc` / capability-threaded collections / `DropWith`).
 //!
 //! - [`SnapshotColumns<'a, 'id>`]: Zero-copy columnar views (`items`, `params`, `fields`, `edges`,
 //!   `impls`, `attestations`) borrowing all `&'a str` names/types directly from [`TypedSnapshot`].
 //! - [`DatalogProgram`] + [`evaluate_datalog`]: Stratified semi-naive fixpoint engine with
 //!   explicit iteration & row budgets (Rule 18), negative-cycle rejection, and cycle termination.
-//! - [`DatalogResult<'id>`]: Packs ALL EDB + derived IDB relations into **one contiguous
-//!   `UnmanagedVec<'id, Row>`** with O(1) zero-copy slice lookup (`rows(pred)`) and relational
+//! - [`DatalogResult<'a, 'id>`]: Packs ALL EDB + derived IDB relations into **one contiguous
+//!   row buffer** with O(1) zero-copy slice lookup (`rows(pred)`) and relational
 //!   [`DatalogResult::select`] (filter / sort / top-K).
 
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;
+use core::marker::PhantomData;
 
 use blaze_item_merkle::{EdgeKind, ItemKind};
-use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
 
-use crate::format::{CodeDbError, CommandVerdict, alloc_vec};
+use crate::format::{CodeDbError, CommandVerdict};
 use crate::query::{AttestationSummary, GraphEdge, IndexedItem, TypedSnapshot};
 
 /// Built-in EDB predicate: `item(item_idx, item_kind, name_str, module_path_str)`.
@@ -646,15 +648,21 @@ impl DatalogLimits {
 ///
 /// Stores **no allocator** (`16` bytes on 64-bit).
 #[blaze::linear]
-#[derive(Debug)]
 pub struct StrInterner<'a, 'id> {
-    strings: UnmanagedVec<'id, &'a str>,
+    brand: PhantomData<fn(&'id ()) -> &'id ()>,
+    strings: CompactVec<&'a str>,
+}
+
+impl core::fmt::Debug for StrInterner<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StrInterner").field("strings", &self.strings.as_slice()).finish()
+    }
 }
 
 impl<'a, 'id> StrInterner<'a, 'id> {
     #[inline]
     pub const fn new() -> StrInterner<'a, 'id> {
-        StrInterner { strings: UnmanagedVec::new() }
+        StrInterner { brand: PhantomData, strings: CompactVec::new() }
     }
 
     /// Interns `s` (borrowing `&'a str` with zero string copies) and returns its [`StrId`].
@@ -663,13 +671,20 @@ impl<'a, 'id> StrInterner<'a, 'id> {
         s: &'a str,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<StrId, CodeDbError> {
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.intern_in(s)
+        }
+    }
+
+    fn intern_in(&mut self, s: &'a str) -> Result<StrId, CodeDbError> using alloc: Alloc<'_> {
         for (i, &existing) in self.strings.as_slice().iter().enumerate() {
             if existing == s {
                 return Ok(StrId(i as u32));
             }
         }
         let id = u32::try_from(self.strings.len()).map_err(|_| CodeDbError::LengthOverflow)?;
-        self.strings.try_push(alloc, s).map_err(|_| CodeDbError::AllocFailure)?;
+        self.strings.try_push(s).map_err(|_| CodeDbError::AllocFailure)?;
         Ok(StrId(id))
     }
 
@@ -686,7 +701,8 @@ impl<'a, 'id> StrInterner<'a, 'id> {
     #[inline]
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.strings.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        self.strings.drop_with(erased.handle());
     }
 }
 
@@ -743,15 +759,26 @@ pub struct SelectSpec<'a> {
 }
 
 /// Result of [`evaluate_datalog`]: packs ALL EDB + derived IDB relations into **one contiguous
-/// `UnmanagedVec<'id, Row>`** with O(1) zero-copy slice lookup and zero stored allocators.
+/// row buffer** with O(1) zero-copy slice lookup and zero stored allocators.
 #[blaze::linear]
-#[derive(Debug)]
 pub struct DatalogResult<'a, 'id> {
     pub iterations_run: u32,
     pub strata_count: u16,
-    relations: UnmanagedVec<'id, RelationMeta>,
-    rows: UnmanagedVec<'id, Row>,
+    relations: CompactVec<RelationMeta>,
+    rows: CompactVec<Row>,
     strings: StrInterner<'a, 'id>,
+}
+
+impl core::fmt::Debug for DatalogResult<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DatalogResult")
+            .field("iterations_run", &self.iterations_run)
+            .field("strata_count", &self.strata_count)
+            .field("relations", &self.relations.as_slice())
+            .field("rows", &self.rows.as_slice())
+            .field("strings", &self.strings)
+            .finish()
+    }
 }
 
 impl<'a, 'id> DatalogResult<'a, 'id> {
@@ -842,8 +869,10 @@ impl<'a, 'id> DatalogResult<'a, 'id> {
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
         let DatalogResult { iterations_run: _, strata_count: _, relations, rows, strings } = self;
         let _g1 = LinearGuard::new(strings, move |s| s.free(alloc));
-        let _g2 = LinearGuard::new(rows, move |v| v.free(alloc));
-        relations.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        let alloc_cap = erased.handle();
+        let _g2 = LinearGuard::new(rows, move |v| v.drop_with(alloc_cap));
+        relations.drop_with(alloc_cap);
     }
 }
 
@@ -869,8 +898,22 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
     limits: DatalogLimits,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<DatalogResult<'a, 'id>, CodeDbError> {
+    let branded_alloc = alloc;
+    let erased = Erased::new(branded_alloc.alloc());
+    with alloc = erased.handle() {
+        evaluate_datalog_in(columns, interner, rules, limits, branded_alloc)
+    }
+}
+
+fn evaluate_datalog_in<'a, 'id, A: Allocator>(
+    columns: &SnapshotColumns<'a, 'id>,
+    interner: StrInterner<'a, 'id>,
+    rules: &[Rule],
+    limits: DatalogLimits,
+    branded_alloc: &BrandedAlloc<'id, A>,
+) -> Result<DatalogResult<'a, 'id>, CodeDbError> using alloc: Alloc<'_> {
     let mut interner_guard =
-        LinearGuard::new(interner, move |s: StrInterner<'a, 'id>| s.free(alloc));
+        LinearGuard::new(interner, move |s: StrInterner<'a, 'id>| s.free(branded_alloc));
 
     // Validate rules: arity bounds, head must be positive and non-EDB, var bounds.
     for r in rules {
@@ -899,8 +942,8 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
 
     // Collect distinct predicate IDs (EDB + all IDB predicates mentioned in rules).
     let mut preds = LinearGuard::new(
-        UnmanagedVec::new(),
-        move |v: UnmanagedVec<'id, (PredId, u8)>| v.free(alloc),
+        CompactVec::new(),
+        move |v: CompactVec<(PredId, u8)>| v.drop_with(alloc),
     );
     let builtin_preds = [
         (EDB_ITEM, 4u8),
@@ -913,12 +956,12 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
         (EDB_ATTESTATION, 3u8),
     ];
     for p in builtin_preds {
-        preds.try_push(alloc, p).map_err(|_| CodeDbError::AllocFailure)?;
+        preds.try_push(p).map_err(|_| CodeDbError::AllocFailure)?;
     }
     for r in rules {
-        register_pred(&mut preds, r.head.pred, r.head.arity, alloc)?;
+        register_pred(&mut preds, r.head.pred, r.head.arity)?;
         for b in r.body_slice() {
-            register_pred(&mut preds, b.pred, b.arity, alloc)?;
+            register_pred(&mut preds, b.pred, b.arity)?;
         }
     }
 
@@ -926,10 +969,9 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
 
     // Stratification: assign stratum 0 to EDBs and relax strata for IDBs.
     let mut strata = LinearGuard::new(
-        alloc_vec(alloc, pred_count)?,
-        move |v: UnmanagedVec<'id, u16>| v.free(alloc),
+        CompactVec::try_from_elem(0, pred_count).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<u16>| v.drop_with(alloc),
     );
-    strata.try_resize(alloc, pred_count, 0).map_err(|_| CodeDbError::AllocFailure)?;
 
     let max_stratum_bound = u16::try_from(pred_count).map_err(|_| CodeDbError::LengthOverflow)?;
     for _ in 0..=pred_count {
@@ -969,26 +1011,26 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
 
     // Working per-predicate tables (`total` and `delta`), each sorted & deduplicated.
     let mut tables = LinearGuard::new(
-        alloc_vec(alloc, pred_count)?,
-        move |v: UnmanagedVec<'id, UnmanagedVec<'id, Row>>| v.free_elements_with(alloc),
+        CompactVec::try_with_capacity(pred_count).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<CompactVec<Row>>| v.drop_with_alloc_elems(alloc),
     );
     let mut deltas = LinearGuard::new(
-        alloc_vec(alloc, pred_count)?,
-        move |v: UnmanagedVec<'id, UnmanagedVec<'id, Row>>| v.free_elements_with(alloc),
+        CompactVec::try_with_capacity(pred_count).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<CompactVec<Row>>| v.drop_with_alloc_elems(alloc),
     );
     for _ in 0..pred_count {
-        if let Err(r) = tables.try_push(alloc, UnmanagedVec::new()) {
-            r.value.free(alloc);
+        if let Err(r) = tables.try_push(CompactVec::new()) {
+            r.value.drop_with(alloc);
             return Err(CodeDbError::AllocFailure);
         }
-        if let Err(r) = deltas.try_push(alloc, UnmanagedVec::new()) {
-            r.value.free(alloc);
+        if let Err(r) = deltas.try_push(CompactVec::new()) {
+            r.value.drop_with(alloc);
             return Err(CodeDbError::AllocFailure);
         }
     }
 
     // Populate built-in EDB relations directly from zero-copy `SnapshotColumns`.
-    populate_edbs(columns, &mut interner_guard, &mut tables, limits, alloc)?;
+    populate_edbs(columns, &mut interner_guard, &mut tables, limits)?;
 
     let mut total_row_count: usize = tables.as_slice().iter().map(|t| t.len()).sum();
     let mut iterations_run = 0u32;
@@ -1012,12 +1054,12 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
 
         // Round 0: full evaluation over all rules in this stratum to seed initial deltas.
         let mut next_deltas = LinearGuard::new(
-            alloc_vec(alloc, pred_count)?,
-            move |v: UnmanagedVec<'id, UnmanagedVec<'id, Row>>| v.free_elements_with(alloc),
+            CompactVec::try_with_capacity(pred_count).map_err(|_| CodeDbError::AllocFailure)?,
+            move |v: CompactVec<CompactVec<Row>>| v.drop_with_alloc_elems(alloc),
         );
         for _ in 0..pred_count {
-            if let Err(r) = next_deltas.try_push(alloc, UnmanagedVec::new()) {
-                r.value.free(alloc);
+            if let Err(r) = next_deltas.try_push(CompactVec::new()) {
+                r.value.drop_with(alloc);
                 return Err(CodeDbError::AllocFailure);
             }
         }
@@ -1050,7 +1092,6 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
                         deltas.as_slice(),
                         &mut next_deltas[h_idx],
                         limits.max_rows_per_relation,
-                        alloc,
                     )?;
                 } else {
                     // Semi-naive pass: for each positive body atom whose pred is in this stratum
@@ -1072,7 +1113,6 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
                                 deltas.as_slice(),
                                 &mut next_deltas[h_idx],
                                 limits.max_rows_per_relation,
-                                alloc,
                             )?;
                         }
                     }
@@ -1094,7 +1134,7 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
 
                 for &cand in next_deltas[p].as_slice() {
                     if tables[p].as_slice().binary_search(&cand).is_err() {
-                        deltas[p].try_push(alloc, cand).map_err(|_| CodeDbError::AllocFailure)?;
+                        deltas[p].try_push(cand).map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
                 if !deltas[p].is_empty() {
@@ -1113,7 +1153,7 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
                         });
                     }
                     tables[p]
-                        .try_extend_from_slice(alloc, deltas[p].as_slice())
+                        .try_extend_from_slice(deltas[p].as_slice())
                         .map_err(|_| CodeDbError::AllocFailure)?;
                     tables[p].sort_unstable();
                 }
@@ -1126,23 +1166,23 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
         }
     }
 
-    // Pack ALL EDB + IDB relations into ONE contiguous `UnmanagedVec<'id, Row>`!
+    // Pack ALL EDB + IDB relations into ONE contiguous row buffer.
     let mut flat_rows = LinearGuard::new(
-        alloc_vec(alloc, total_row_count)?,
-        move |v: UnmanagedVec<'id, Row>| v.free(alloc),
+        CompactVec::try_with_capacity(total_row_count).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<Row>| v.drop_with(alloc),
     );
     let mut rel_meta = LinearGuard::new(
-        alloc_vec(alloc, pred_count)?,
-        move |v: UnmanagedVec<'id, RelationMeta>| v.free(alloc),
+        CompactVec::try_with_capacity(pred_count).map_err(|_| CodeDbError::AllocFailure)?,
+        move |v: CompactVec<RelationMeta>| v.drop_with(alloc),
     );
     for (p, &(pred, arity)) in preds.as_slice().iter().enumerate() {
         let start = u32::try_from(flat_rows.len()).map_err(|_| CodeDbError::LengthOverflow)?;
         let len = u32::try_from(tables[p].len()).map_err(|_| CodeDbError::LengthOverflow)?;
         flat_rows
-            .try_extend_from_slice(alloc, tables[p].as_slice())
+            .try_extend_from_slice(tables[p].as_slice())
             .map_err(|_| CodeDbError::AllocFailure)?;
         rel_meta
-            .try_push(alloc, RelationMeta { pred, arity, start, len })
+            .try_push(RelationMeta { pred, arity, start, len })
             .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
@@ -1155,30 +1195,28 @@ pub fn evaluate_datalog<'a, 'id, A: Allocator>(
     })
 }
 
-fn populate_edbs<'a, 'id, A: Allocator>(
+fn populate_edbs<'a, 'id>(
     cols: &SnapshotColumns<'a, 'id>,
     interner: &mut StrInterner<'a, 'id>,
-    tables: &mut UnmanagedVec<'id, UnmanagedVec<'id, Row>>,
+    tables: &mut CompactVec<CompactVec<Row>>,
     limits: DatalogLimits,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), CodeDbError> {
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
     let snap = cols.snapshot;
 
     // 0: EDB_ITEM(item_idx, kind, name_str, mod_str) and 1: EDB_ITEM_PUB(item_idx)
     for (idx, it) in cols.items().iter().enumerate() {
         let idx_u32 = u32::try_from(idx).map_err(|_| CodeDbError::LengthOverflow)?;
         let meta = snap.item_meta(idx);
-        let name_id = interner.intern(meta.map_or("", |m| m.item_name), alloc)?;
-        let mod_id = interner.intern(meta.map_or("", |m| m.module_path), alloc)?;
+        let name_id = interner.intern_in(meta.map_or("", |m| m.item_name))?;
+        let mod_id = interner.intern_in(meta.map_or("", |m| m.module_path))?;
         tables[0]
             .try_push(
-                alloc,
                 Row::new4(Val::Item(idx_u32), Val::ItemKind(it.kind), Val::Str(name_id), Val::Str(mod_id)),
             )
             .map_err(|_| CodeDbError::AllocFailure)?;
         if meta.is_some_and(|m| m.visibility.starts_with("pub")) {
             tables[1]
-                .try_push(alloc, Row::new1(Val::Item(idx_u32)))
+                .try_push(Row::new1(Val::Item(idx_u32)))
                 .map_err(|_| CodeDbError::AllocFailure)?;
         }
     }
@@ -1187,14 +1225,13 @@ fn populate_edbs<'a, 'id, A: Allocator>(
     for i in 0..cols.param_count() {
         let item_idx = cols.param_item_idx[i];
         let pos = u32::from(cols.param_pos[i]);
-        let name_id = interner.intern(cols.param_name[i], alloc)?;
-        let ty_id = interner.intern(cols.param_type[i], alloc)?;
+        let name_id = interner.intern_in(cols.param_name[i])?;
+        let ty_id = interner.intern_in(cols.param_type[i])?;
         tables[2]
-            .try_push(alloc, Row::new3(Val::Item(item_idx), Val::Int(pos), Val::Str(name_id)))
+            .try_push(Row::new3(Val::Item(item_idx), Val::Int(pos), Val::Str(name_id)))
             .map_err(|_| CodeDbError::AllocFailure)?;
         tables[3]
             .try_push(
-                alloc,
                 Row::new4(Val::Item(item_idx), Val::Int(pos), Val::Str(name_id), Val::Str(ty_id)),
             )
             .map_err(|_| CodeDbError::AllocFailure)?;
@@ -1204,11 +1241,10 @@ fn populate_edbs<'a, 'id, A: Allocator>(
     for i in 0..cols.field_count() {
         let item_idx = cols.field_item_idx[i];
         let pos = u32::from(cols.field_pos[i]);
-        let name_id = interner.intern(cols.field_name[i], alloc)?;
-        let ty_id = interner.intern(cols.field_type[i], alloc)?;
+        let name_id = interner.intern_in(cols.field_name[i])?;
+        let ty_id = interner.intern_in(cols.field_type[i])?;
         tables[4]
             .try_push(
-                alloc,
                 Row::new4(Val::Item(item_idx), Val::Int(pos), Val::Str(name_id), Val::Str(ty_id)),
             )
             .map_err(|_| CodeDbError::AllocFailure)?;
@@ -1217,17 +1253,16 @@ fn populate_edbs<'a, 'id, A: Allocator>(
     // 5: EDB_EDGE(from_idx, edge_kind, to_idx)
     for e in cols.edges() {
         tables[5]
-            .try_push(alloc, Row::new3(Val::Item(e.from_idx), Val::EdgeKind(e.edge_kind), Val::Item(e.to_idx)))
+            .try_push(Row::new3(Val::Item(e.from_idx), Val::EdgeKind(e.edge_kind), Val::Item(e.to_idx)))
             .map_err(|_| CodeDbError::AllocFailure)?;
     }
 
     // 6: EDB_IMPL(impl_idx, target_idx, trait_str, self_ty_str)
     for i in 0..cols.impl_count() {
-        let tr_id = interner.intern(cols.impl_trait[i], alloc)?;
-        let sty_id = interner.intern(cols.impl_self_ty[i], alloc)?;
+        let tr_id = interner.intern_in(cols.impl_trait[i])?;
+        let sty_id = interner.intern_in(cols.impl_self_ty[i])?;
         tables[6]
             .try_push(
-                alloc,
                 Row::new4(
                     Val::Item(cols.impl_item_idx[i]),
                     Val::Item(cols.impl_target_idx[i]),
@@ -1246,7 +1281,6 @@ fn populate_edbs<'a, 'id, A: Allocator>(
                 let item_u32 = u32::try_from(item_idx).map_err(|_| CodeDbError::LengthOverflow)?;
                 tables[7]
                     .try_push(
-                        alloc,
                         Row::new3(Val::Item(item_u32), Val::Verdict(att.verdict), Val::Int(att_u32)),
                     )
                     .map_err(|_| CodeDbError::AllocFailure)?;
@@ -1266,16 +1300,15 @@ fn populate_edbs<'a, 'id, A: Allocator>(
 }
 
 /// Evaluates one rule using an iterative explicit-stack backtracking join (zero recursion!).
-fn eval_rule_into<'id, A: Allocator>(
+fn eval_rule_into(
     rule: &Rule,
     delta_atom_idx: Option<usize>,
     preds: &[(PredId, u8)],
-    tables: &[UnmanagedVec<'id, Row>],
-    deltas: &[UnmanagedVec<'id, Row>],
-    out: &mut UnmanagedVec<'id, Row>,
+    tables: &[CompactVec<Row>],
+    deltas: &[CompactVec<Row>],
+    out: &mut CompactVec<Row>,
     max_rows: usize,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), CodeDbError> {
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
     // Partition body into positive atoms first, then negated atoms (checked once positive vars
     // are bound!).
     let mut pos_order = [0usize; MAX_BODY_ATOMS];
@@ -1307,7 +1340,7 @@ fn eval_rule_into<'id, A: Allocator>(
         if check_negated(rule, &neg_order[..neg_len], &env, preds, tables)
             && let Some(row) = materialize_head(&rule.head, &env)
         {
-            out.try_push(alloc, row).map_err(|_| CodeDbError::AllocFailure)?;
+            out.try_push(row).map_err(|_| CodeDbError::AllocFailure)?;
         }
         return Ok(());
     }
@@ -1327,7 +1360,7 @@ fn eval_rule_into<'id, A: Allocator>(
                         what: "DatalogLimits::max_rows_per_relation exceeded",
                     });
                 }
-                out.try_push(alloc, row).map_err(|_| CodeDbError::AllocFailure)?;
+                out.try_push(row).map_err(|_| CodeDbError::AllocFailure)?;
             }
             depth -= 1;
             continue;
@@ -1423,12 +1456,12 @@ fn unify_atom(atom: &Atom, row: &Row, env: &mut [Option<Val>; MAX_RULE_VARS]) ->
     true
 }
 
-fn check_negated<'id>(
+fn check_negated(
     rule: &Rule,
     neg_indices: &[usize],
     env: &[Option<Val>; MAX_RULE_VARS],
     preds: &[(PredId, u8)],
-    tables: &[UnmanagedVec<'id, Row>],
+    tables: &[CompactVec<Row>],
 ) -> bool {
     for &ni in neg_indices {
         let atom = &rule.body[ni];
@@ -1469,12 +1502,11 @@ fn materialize_head(head: &Atom, env: &[Option<Val>; MAX_RULE_VARS]) -> Option<R
     Some(row)
 }
 
-fn register_pred<'id, A: Allocator>(
-    preds: &mut UnmanagedVec<'id, (PredId, u8)>,
+fn register_pred(
+    preds: &mut CompactVec<(PredId, u8)>,
     pred: PredId,
     arity: u8,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<(), CodeDbError> {
+) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
     for &(p, a) in preds.as_slice() {
         if p == pred {
             if a != arity {
@@ -1483,7 +1515,7 @@ fn register_pred<'id, A: Allocator>(
             return Ok(());
         }
     }
-    preds.try_push(alloc, (pred, arity)).map_err(|_| CodeDbError::AllocFailure)?;
+    preds.try_push((pred, arity)).map_err(|_| CodeDbError::AllocFailure)?;
     Ok(())
 }
 
@@ -1492,7 +1524,7 @@ fn pred_slot(preds: &[(PredId, u8)], pred: PredId) -> Option<usize> {
     preds.iter().position(|&(p, _)| p == pred)
 }
 
-fn dedup_rows<'id>(rows: &mut UnmanagedVec<'id, Row>) {
+fn dedup_rows(rows: &mut CompactVec<Row>) {
     let mut w = 0usize;
     for r in 0..rows.len() {
         let cur = rows[r];

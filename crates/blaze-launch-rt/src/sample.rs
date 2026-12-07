@@ -19,8 +19,10 @@
 //! of a stack is bounds-checked first ([`frame_ret_address`]); every suspend has its resume on every
 //! path; the period, the deadline and the maximum are a [`Plan`] the caller gives.
 
-use core::fmt;
+use core::{alloc::Allocator, fmt, ops::Deref};
 
+use blaze_own::cap::Vec;
+use blaze_own::{DropWith, Erased};
 use blaze_tier::sample::SampleEntry;
 
 pub mod clock;
@@ -41,6 +43,57 @@ mod attribute_tests;
 
 #[cfg(all(test, blaze_check))]
 mod ring_wait;
+
+#[inline]
+fn wrap_slots<T>(#[blaze::consumes] value: T) -> core::mem::ManuallyDrop<T> {
+    core::mem::ManuallyDrop::new(value)
+}
+
+/// Fixed sampler storage that owns the allocator supplied by the sampler's caller.
+/// The erased handle only borrows that allocator while filling or releasing the slots.
+struct Slots<T, A: Allocator> {
+    values: core::mem::ManuallyDrop<Vec<T>>,
+    allocator: Erased<A>,
+}
+
+impl<T, A: Allocator> Slots<T, A> {
+    fn try_new(
+        count: u32,
+        what: &'static str,
+        allocator: A,
+        mut init: impl FnMut() -> Result<T, SampleError>,
+    ) -> Result<Self, SampleError> {
+        let allocator = Erased::new(allocator);
+        let values = with alloc = allocator.handle() {
+            Vec::try_with_capacity(count as usize)
+                .map_err(|_| SampleError::Alloc { what, count: u64::from(count) })?
+        };
+        let mut slots = Self { values: wrap_slots(values), allocator };
+        with alloc = slots.allocator.handle() {
+            for _ in 0..count {
+                slots.values.push(init()?);
+            }
+        }
+        Ok(slots)
+    }
+}
+
+impl<T, A: Allocator> Deref for Slots<T, A> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.values.as_slice()
+    }
+}
+
+impl<T, A: Allocator> Drop for Slots<T, A> {
+    fn drop(&mut self) {
+        // SAFETY: `Drop::drop` runs at most once; `values` is taken out once and torn down
+        // via `DropWith<Alloc>` against `self.allocator`.
+        let values = unsafe { core::mem::ManuallyDrop::take(&mut self.values) };
+        values.drop_with(self.allocator.handle());
+    }
+}
 
 /// A thread's stack: `low..high`, as `sys::stack` gives it at the thread's start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

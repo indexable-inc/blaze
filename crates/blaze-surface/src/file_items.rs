@@ -30,7 +30,9 @@ use core::ops::Deref;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, Portable};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count, finish_with,
@@ -781,11 +783,17 @@ impl FileItems<'_> {
     /// where they are said to be, a range runs backwards or past its entry, a name is not in
     /// the text, or a message is not one.
     pub fn write<'a>(&self, alloc: Alloc<'a>) -> Result<RecordBytes<'a>, BuildError> {
+        with alloc = alloc {
+            self.write_record()
+        }
+    }
+
+    fn write_record<'a>(&self) -> Result<RecordBytes<'a>, BuildError> using alloc: Alloc<'a> {
         count(self.items.len(), "FileItems items")?;
         count(self.attrs.len(), "FileItems attrs")?;
         count(self.errors.len(), "FileItems errors")?;
         let mut names = Strings::new_in(alloc);
-        let mut rows = Vec::with_capacity_in(self.items.len(), alloc);
+        let mut rows = ScratchVec::with_capacity_in(self.items.len(), alloc);
         let mut flags = self.file_flags;
         for (at, item) in self.items.iter().enumerate() {
             let index = count(at, "FileItems items")?;
@@ -809,7 +817,7 @@ impl FileItems<'_> {
         // Where each attribute's range counts from (its entry's start, the file's for the file's
         // own): asked only of a cfg attribute, whose own bytes go into the names table after
         // every name, in the attributes' order (rule 25). A file with none makes no list.
-        let mut bases: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+        let mut bases: ScratchVec<'a, u32> = ScratchVec::new_in(alloc);
         if self.attrs.iter().any(|attr| keeps_text(attr.kind)) {
             bases.resize(self.attrs.len(), u32::MAX);
             for item in self.items.iter() {
@@ -817,7 +825,7 @@ impl FileItems<'_> {
             }
             bases[self.file_attrs.to_usize()].fill(0);
         }
-        let mut attrs = Vec::with_capacity_in(self.attrs.len(), alloc);
+        let mut attrs = ScratchVec::with_capacity_in(self.attrs.len(), alloc);
         for (at, attr) in self.attrs.iter().enumerate() {
             let index = count(at, "FileItems attrs")?;
             if !attr_is_sound(attr) {
@@ -837,7 +845,7 @@ impl FileItems<'_> {
         }
         let messages = core::str::from_utf8(self.messages)
             .map_err(|_| BuildError::BadIndex { table: "FileItems messages", index: 0 })?;
-        let mut errors = Vec::with_capacity_in(self.errors.len(), alloc);
+        let mut errors = ScratchVec::with_capacity_in(self.errors.len(), alloc);
         for (at, error) in self.errors.iter().enumerate() {
             if !forwards(error.range) || error.message.get(messages).is_none() {
                 return Err(BuildError::BadIndex { table: "FileItems errors", index: count(at, "FileItems errors")? });

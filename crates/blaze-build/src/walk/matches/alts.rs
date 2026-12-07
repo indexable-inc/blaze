@@ -60,23 +60,29 @@ const WORD: Repr = Repr::Int { ty: Ty::I32, signed: false };
 impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether pattern `root` holds an or-pattern, by a work list.
     pub(in super::super) fn has_or(&self, root: PatId) -> Result<bool, BuildError> {
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
-        while let Some(q) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(root);
+        }
+        while let Some(q) = todo.0.pop() {
             match self.pat(q)? {
                 Pat::Or { .. } => return Ok(true),
-                Pat::Bind { sub: Some(s), .. } => todo.push(s),
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Bind { sub: Some(s), .. } => with alloc = self.cap_alloc { todo.0.push(s) },
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
                     for &s in subs {
-                        todo.push(s);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(s);
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     for fp in fps {
-                        todo.push(fp.pat);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(fp.pat);
+                        }
                     }
                 }
                 _ => {}
@@ -93,10 +99,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     fn choose(&self, root: PatId, choice: &mut Vec<Choice, A>) -> Result<(), BuildError> {
         let kept = choice.len();
         let mut met = 0usize;
-        let mut todo: Vec<PatId, A> = Vec::new_in(self.alloc);
-        todo.push(root);
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(root);
+        }
         // Children are pushed last first, so they pop in written order.
-        while let Some(q) = todo.pop() {
+        while let Some(q) = todo.0.pop() {
             match self.pat(q)? {
                 Pat::Or { alts } => {
                     let list = self.body.pat_lists.get(alts.range()).ok_or(malformed("an or-pattern past `pat_lists`"))?;
@@ -111,20 +119,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         0
                     };
                     met += 1;
-                    todo.push(*list.get(j as usize).ok_or(malformed("an or-pattern of no alternatives"))?);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(*list.get(j as usize).ok_or(malformed("an or-pattern of no alternatives"))?);
+                    }
                 }
-                Pat::Bind { sub: Some(s), .. } => todo.push(s),
-                Pat::Ref { inner, .. } => todo.push(inner),
+                Pat::Bind { sub: Some(s), .. } => with alloc = self.cap_alloc { todo.0.push(s) },
+                Pat::Ref { inner, .. } => with alloc = self.cap_alloc { todo.0.push(inner) },
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } => {
                     let subs = self.body.pat_lists.get(elems.range()).ok_or(malformed("a pattern's elements past `pat_lists`"))?;
                     for &s in subs.iter().rev() {
-                        todo.push(s);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(s);
+                        }
                     }
                 }
                 Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
                     let fps = self.body.field_pats.get(fields.range()).ok_or(malformed("a struct pattern's fields past `field_pats`"))?;
                     for fp in fps.iter().rev() {
-                        todo.push(fp.pat);
+                        with alloc = self.cap_alloc {
+                            todo.0.push(fp.pat);
+                        }
                     }
                 }
                 _ => {}
@@ -160,7 +174,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let live = self.live;
         let (size, align) = self.size_align(WORD);
         let word = self.b.slot(size, align, SlotKind::Temp);
-        let chains = self.arm_blocks.len() as u32;
+        let chains = self.arm_blocks.0.len() as u32;
         let ranges_start = self.alt_ranges_mark();
         let mut choice: Vec<Choice, A> = Vec::new_in(self.alloc);
         let mut n = 0u32;
@@ -174,7 +188,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             let matched = self.create();
             let following = self.create();
-            self.arm_blocks.push(following);
+            with alloc = self.cap_alloc {
+                self.arm_blocks.0.push(following);
+            }
             let m_start = self.pending_mark();
             self.test_pat_chosen(root, at, matched, following, Some(choice.as_slice()))?;
             let m_end = self.pending_mark();
@@ -203,14 +219,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let a = self.b.slot_addr(word);
         let attrs = self.mem(WORD);
         let k = self.b.load(Ty::I32, Flags::NONE, a, 0, attrs);
-        let after = |w: &Self, j: u32| w.arm_blocks.get((chains + j) as usize).copied().ok_or(malformed("a guarded arm's chains past `arm_blocks`"));
+        let after = |w: &Self, j: u32| w.arm_blocks.0.get((chains + j) as usize).copied().ok_or(malformed("a guarded arm's chains past `arm_blocks`"));
         let last = n.checked_sub(1).ok_or(malformed("a guarded arm of no expansions"))?;
-        let mut cases: Vec<(u128, blaze_lir::Block), A> = Vec::new_in(self.alloc);
+        let mut cases = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         for j in 0..last {
-            cases.push((u128::from(j), after(self, j)?));
+            with alloc = self.cap_alloc {
+                cases.0.push((u128::from(j), after(self, j)?));
+            }
         }
         let default = after(self, last)?;
-        self.switch(k, default, &cases);
+        self.switch(k, default, &cases.0);
         Ok(())
     }
 

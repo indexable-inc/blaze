@@ -30,7 +30,7 @@ use core::ffi::{c_char, c_int};
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 use blaze_run::child::{Child, ChildError, Ending, SETUP, Spec, Step};
 use blaze_run::oscall::{Allowed, Observe, Op};
 use blaze_run::postings::FnName;
@@ -41,6 +41,7 @@ use blaze_run::{Nanos, TestId};
 use blaze_sys::posix::{io, proc, signal, thread, types::pid_t};
 use blaze_sys::{Errno, Fd, Path, Timespec};
 
+use crate::guarded::{Covariant, Guarded, guard};
 use crate::sys;
 
 /// The suite the zygote serves: the launcher with the suite's code placed.
@@ -294,18 +295,19 @@ pub fn run<'s, S: Suite>(
     sink: &mut dyn FnMut(&Finished<'_>),
 ) -> Result<(), DriverError<'s>> {
     no_frameworks()?;
+    with alloc = alloc {
     let mut pool = Pool::new(width, alloc).map_err(DriverError::Pool)?;
     for one in asked {
         pool.ask(one.row, one.test, one.budget).map_err(DriverError::Pool)?;
     }
-    let guard = Wake::new()?;
-    let wake = guard.ends;
+    let wake_guard = Wake::new()?;
+    let wake = wake_guard.ends;
 
     let mut gate = Gate::new();
     let mut effects: AVec<'_, Effect> = Vec::new_in(alloc);
-    let mut pipes: AVec<'_, Pipes> = Vec::new_in(alloc);
-    let mut polled: AVec<'_, io::PollFd> = Vec::new_in(alloc);
-    let mut polled_fds: AVec<'_, c_int> = Vec::new_in(alloc);
+    let mut pipes = guard(cap::Vec::new(), alloc);
+    let mut polled = guard(cap::Vec::new(), alloc);
+    let mut polled_fds = guard(cap::Vec::new(), alloc);
     let mut buf = [0u8; 64 * 1024];
     loop {
         let now = read_clock(clock)?;
@@ -407,7 +409,14 @@ pub fn run<'s, S: Suite>(
                 }
             }
         }
-        pipes.retain(|one| one.report >= 0 || one.output >= 0);
+        let mut kept = 0;
+        for at in 0..pipes.len() {
+            if pipes[at].report >= 0 || pipes[at].output >= 0 {
+                pipes.swap(kept, at);
+                kept += 1;
+            }
+        }
+        pipes.truncate(kept);
         loop {
             let reaped = match proc::wait_pid(-1, proc::WaitFlags::NO_HANG) {
                 Ok(Some(reaped)) => reaped,
@@ -424,6 +433,7 @@ pub fn run<'s, S: Suite>(
             };
             pool.exited(ChildId(pid as u32), status, now, &mut effects).map_err(DriverError::Pool)?;
         }
+    }
     }
 }
 
@@ -472,6 +482,17 @@ struct Running<'c, 's, 'a> {
     alloc: Alloc<'a>,
 }
 
+/// Owns the NUL-terminated strings and pointer table installed in POSIX `environ`.
+struct Environment<'a> {
+    _lines: Covariant<'a, cap::Vec<Guarded<'a, cap::Vec<u8>>>>,
+    texts: Guarded<'a, cap::Vec<*mut c_char>>,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    static mut environ: *mut *mut c_char;
+}
+
 static RUNNING: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 static REPORTING: AtomicBool = AtomicBool::new(false);
 static ROW: AtomicU32 = AtomicU32::new(0);
@@ -517,11 +538,12 @@ fn setup_failed(row: u32, step: &Step<'_>, errno: i32) -> ! {
 }
 
 fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report: c_int, output: c_int, alloc: Alloc<'a>) -> ! {
+    with alloc = alloc {
     ROW.store(row, Ordering::Relaxed);
     // Kept on `child_main`'s stack until `_exit` so POSIX `environ` points at live memory
     // without leaking.
-    let mut env_keep: Option<(AVec<'a, AVec<'a, u8>>, AVec<'a, *mut c_char>)> = None;
-    let mut temp_path: AVec<'a, u8> = Vec::new_in(alloc);
+    let mut env_keep: Option<Environment<'a>> = None;
+    let mut temp_path = guard(cap::Vec::new(), alloc);
     loop {
         let Some(step) = child.next() else { break };
         let failed = match step {
@@ -529,7 +551,7 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
             Step::Signals => signals(),
             Step::Descriptors => descriptors(report, output, alloc),
             Step::TempFolder { path } => {
-                temp_path = c_text(path, alloc);
+                temp_path = guard(c_text(path), alloc);
                 folder(path, alloc)
             }
             Step::Environment { vars, temp } => environment(vars, temp, alloc, &mut env_keep),
@@ -547,6 +569,7 @@ fn child_main<'a>(suite: &dyn Suite, row: u32, child: &mut Child<'_, 'a>, report
     suite.call(row);
     let _ = &env_keep;
     end(Ending::Returned)
+    }
 }
 
 /// The test's panic: its message and place, reported once; the child ends. Called by the
@@ -699,13 +722,14 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
     }
     #[cfg(target_os = "macos")]
     {
+        with alloc = alloc {
         let pid = thread::getpid();
         let need = match thread::proc_fd_list_capacity(pid) {
             Ok(n) => n,
             Err(err) => return Some(i32::from(err.raw())),
         };
         let room = need.saturating_add(16);
-        let mut list: AVec<'_, thread::proc_fdinfo> = Vec::with_capacity_in(room, alloc);
+        let mut list = guard(cap::Vec::with_capacity(room), alloc);
         for _ in 0..room {
             list.push(thread::proc_fdinfo { proc_fd: -1, proc_fdtype: 0 });
         }
@@ -720,49 +744,53 @@ fn close_above_three(alloc: Alloc<'_>) -> Option<i32> {
             }
         }
         return None;
+        }
     }
 }
 
 /// A NUL-terminated copy of `text` in `alloc`.
-fn c_text<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut out = Vec::with_capacity_in(text.len() + 1, alloc);
+fn c_text(text: &str) -> cap::Vec<u8> using alloc: Alloc<'_> {
+    let mut out = cap::Vec::with_capacity(text.len() + 1);
     out.extend_from_slice(text.as_bytes());
     out.push(0);
     out
 }
 
 fn folder(path: &str, alloc: Alloc<'_>) -> Option<i32> {
-    let path = c_text(path, alloc);
+    with alloc = alloc {
+    let path = guard(c_text(path), alloc);
     let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(path.as_slice()) else {
         return Some(i32::from(Errno::Inval.raw()));
     };
     proc::make_dir_mode(Path::new(cstr), 0o700).err().map(|err| i32::from(err.raw()))
+    }
 }
 
 fn environment<'a>(
     vars: &[(&str, &str)],
     temp: &str,
     alloc: Alloc<'a>,
-    keep: &mut Option<(AVec<'a, AVec<'a, u8>>, AVec<'a, *mut c_char>)>,
+    keep: &mut Option<Environment<'a>>,
 ) -> Option<i32> {
-    let mut lines: AVec<'a, AVec<'a, u8>> = Vec::with_capacity_in(vars.len() + 1, alloc);
-    let mut texts: AVec<'a, *mut c_char> = Vec::with_capacity_in(vars.len() + 2, alloc);
+    with alloc = alloc {
+    let mut lines = cap::Vec::with_capacity(vars.len() + 1);
+    let mut texts = cap::Vec::with_capacity(vars.len() + 2);
     let mut add = |name: &str, value: &str| {
-        let mut line: AVec<'a, u8> = Vec::with_capacity_in(name.len() + value.len() + 2, alloc);
+        let mut line = cap::Vec::with_capacity(name.len() + value.len() + 2);
         line.extend_from_slice(name.as_bytes());
         line.push(b'=');
         line.extend_from_slice(value.as_bytes());
         line.push(0);
         texts.push(line.as_mut_ptr().cast::<c_char>());
-        lines.push(line);
+        lines.push(guard(line, alloc));
     };
     for (name, value) in vars {
         add(name, value);
     }
     add("TMPDIR", temp);
     texts.push(core::ptr::null_mut());
-    let (_, table_vec) = keep.insert((lines, texts));
-    let table = table_vec.as_mut_ptr();
+    let kept = keep.insert(Environment { _lines: Covariant::new(lines, alloc), texts: guard(texts, alloc) });
+    let table = kept.texts.get_mut().0.as_mut_ptr();
     // SAFETY: the process is one thread; `table` and every entry live in `keep` on `child_main`'s
     // diverging stack frame until `_exit`.
     #[cfg(target_os = "macos")]
@@ -771,13 +799,11 @@ fn environment<'a>(
     }
     #[cfg(target_os = "linux")]
     {
-        unsafe extern "C" {
-            static mut environ: *mut *mut c_char;
-        }
         // SAFETY: as above.
         unsafe { environ = table };
     }
     None
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -791,8 +817,9 @@ unsafe extern "C" {
 fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
     #[cfg(target_os = "macos")]
     {
+        with alloc = alloc {
         let _ = temp;
-        let text = c_text(profile, alloc);
+        let text = guard(c_text(profile), alloc);
         let mut error: *mut c_char = core::ptr::null_mut();
         // SAFETY: a NUL-terminated profile in a live buffer; the process is one thread.
         let refused = unsafe { sandbox_init(text.as_ptr().cast::<c_char>(), 0, &mut error) };
@@ -807,6 +834,7 @@ fn sandbox(profile: &str, temp: &[u8], alloc: Alloc<'_>) -> Option<i32> {
             return Some(refused);
         }
         return None;
+        }
     }
     #[cfg(target_os = "linux")]
     {

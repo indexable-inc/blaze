@@ -48,9 +48,11 @@ fn z_world(w: &mut TestWorld) -> [PNode; 3] {
     w.strukt(91, "Z1", &[]);
     w.strukt(92, "Z2", &[]);
     w.strukt(93, "Z3", &[]);
-    w.drops.push((Z1, Z1_DROP));
-    w.drops.push((Z2, Z2_DROP));
-    w.drops.push((Z3, Z3_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((Z1, Z1_DROP));
+        w.drops.0.push((Z2, Z2_DROP));
+        w.drops.0.push((Z3, Z3_DROP));
+    }
     let to = w.ty(T);
     w.generic_func(20, "drop_in_place", 1, &[PNode::Ptr(Mutbl::Mut, to)], UNIT);
     w.drop_in_place = Some(DROP_IN_PLACE);
@@ -67,7 +69,9 @@ fn z_lit(b: &mut BodyBuf, name: &str) -> ExprId {
 fn glue_of(w: &TestWorld, ground: &mut PortableTys<'_>, t: PNode) -> (List, Built<Global>) {
     let mut gb = BodyBuf::new();
     let p = gb.bind("to_drop");
-    gb.params.push(p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        gb.params.0.push(p);
+    }
     let groot = gb.block(&[], None);
     let view = gb.view(DROP_IN_PLACE, groot);
     let mut cx = InferCtx::new_in(Alloc::global());
@@ -164,9 +168,11 @@ fn zero_sized_locals_fields_and_elements_drop_in_reverse_order() {
     let seven = b.int(7, None);
     let z = z_lit(&mut b, "Z3");
     let w_path = b.path("W");
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("n"), expr: seven });
-    b.field_inits.push(FieldInit { name: Name::of("z"), expr: z });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("n"), expr: seven });
+        b.field_inits.0.push(FieldInit { name: Name::of("z"), expr: z });
+    }
     let w_init = b.e(Expr::Struct { path: w_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let c_init = z_lit(&mut b, "Z2");
     let d_init = b.local(c);

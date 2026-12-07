@@ -24,8 +24,11 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ReadRoot, SourceOrigin, include_target};
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::{AString, Alloc};
 use blaze_surface::CallShape;
+
+use crate::guarded::guard;
 
 /// The file an include reads: its path in the reader's path space (the package's or the
 /// workspace's tree, as the texts hold it: `/0/crates/x/data.json`), and whether it lies
@@ -103,27 +106,29 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
             }
         };
         let mut up: usize = 0;
-        let mut segments = AVec::new_in(alloc);
+        let mut segments = guard(Vec::new(), alloc);
         for segment in rel_folder.split('/').chain(rel_written.split('/')) {
             match segment {
                 "" | "." => {}
                 ".." => {
-                    if segments.pop().is_none() {
+                    if segments.0.pop().is_none() {
                         up = up.checked_add(1)?;
                     }
                 }
-                name => segments.push(name),
+                name => with alloc = alloc {
+                    segments.0.push(name);
+                },
             }
         }
         // Must name a file beneath the reached ancestor, never an empty path or bare `..` chain.
-        if segments.is_empty() {
+        if segments.0.is_empty() {
             return None;
         }
         let outside_package = if up > 0 {
             true
         } else {
             let mut own = dir.split('/').filter(|segment| !segment.is_empty());
-            let mut ours = segments.iter();
+            let mut ours = segments.0.iter();
             loop {
                 match (own.next(), ours.next()) {
                     (None, _) => break false,
@@ -137,7 +142,7 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
         for _ in 0..up {
             path.push_str("/..");
         }
-        for segment in segments.iter() {
+        for segment in segments.0.iter() {
             path.push('/');
             path.push_str(segment);
         }

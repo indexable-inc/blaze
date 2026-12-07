@@ -59,7 +59,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// A block of `kind` (a landing block), noted as not yet reached.
     pub(super) fn landing_block(&mut self, kind: BlockKind) -> Block {
         let block = self.b.create_block(kind);
-        self.reached.push(false);
+        with alloc = self.cap_alloc {
+            self.reached.0.push(false);
+        }
         block
     }
 
@@ -88,7 +90,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 Callee::Pointer(p) => self.b.call_indirect(Flags::NONE, p, sig, values),
             });
         }
-        let below = self.scope_pats.len();
+        let below = self.scope_pats.0.len();
         if self.can_share_cleanup() && !waiting {
             return self.invoke_shared_cleanup(callee, sig, values, below);
         }
@@ -127,8 +129,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if n != 3 {
             return Err(malformed("a `catch_unwind` call not of three arguments"));
         }
-        let base = self.vals.len().checked_sub(3).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let (try_fn, data, catch_fn) = (self.vals[base], self.vals[base + 1], self.vals[base + 2]);
+        let base = self.vals.0.len().checked_sub(3).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let (try_fn, data, catch_fn) = (self.vals.0[base], self.vals.0[base + 1], self.vals.0[base + 2]);
         self.truncate_vals(base);
         let try_fn = self.scalar(try_fn, Ty::PTR)?;
         let data = self.scalar(data, Ty::PTR)?;

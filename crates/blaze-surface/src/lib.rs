@@ -71,6 +71,7 @@ mod module_scope;
 mod names;
 mod path;
 mod proof;
+mod scratch;
 mod shape;
 mod through;
 mod through_scratch;

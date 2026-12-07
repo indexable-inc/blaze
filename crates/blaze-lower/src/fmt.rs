@@ -7,7 +7,7 @@
 //! What stays for the checker: unused arguments, an index past the arguments, and the
 //! format specs' meaning (kept as ranges).
 
-use blaze_own::{AVec, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, PrefixEntryPoint, Step, SyntaxKind};
 
@@ -32,27 +32,42 @@ pub(crate) fn string_contents(text: &str) -> Option<(usize, usize)> {
 /// (rustc_builtin_macros format.rs, `rustc_parse_format::Parser`) and maps it back to the
 /// snippet only for spans. So `\u{e9}` is one char, and `\x7b` is a brace.
 pub(crate) struct TemplateValue<'a> {
-    pub(crate) value: blaze_own::AString<'a>,
-    /// `src[k]`: the offset, in the literal's contents, of the source char value byte `k` came
-    /// from; `src[value.len()]` is the contents' length.
-    pub(crate) src: AVec<'a, u32>,
+    buffers: LinearGuard<(TemplateBuffers, Alloc<'a>), fn((TemplateBuffers, Alloc<'a>))>,
     /// The first escape the literal's rules refuse, by its range in the contents (its value
     /// is left out of `value`).
     pub(crate) bad: Option<core::ops::Range<usize>>,
 }
 
+struct TemplateBuffers {
+    value: cap::String,
+    /// `src[k]`: the source offset of value byte `k`, with the contents' length at the end.
+    src: cap::Vec<u32>,
+}
+
+impl TemplateBuffers {
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self { value, src } = buffers;
+        value.drop_with(alloc);
+        src.drop_with(alloc);
+    }
+}
+
 /// [`TemplateValue`] of a string literal's `contents` (between its quotes); `raw` for
 /// `r".."` and `r#".."#`.
 pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Alloc<'a>) -> TemplateValue<'a> {
-    let mut value = blaze_own::AString::new_in(alloc);
-    let mut src: AVec<'a, u32> = Vec::new_in(alloc);
+    let mut buffers = LinearGuard::new(
+        (TemplateBuffers { value: cap::String::new(), src: cap::Vec::new() }, alloc),
+        TemplateBuffers::release as fn(_),
+    );
     let mut bad = None;
     let mut each = |r: core::ops::Range<usize>, c: Result<char, parser::unescape::EscapeError>| match c {
         Ok(c) => {
-            for _ in 0..c.len_utf8() {
-                src.push(idx(r.start));
+            with alloc = alloc {
+                for _ in 0..c.len_utf8() {
+                    buffers.0.src.push(idx(r.start));
+                }
+                buffers.0.value.push(c);
             }
-            value.push(c);
         }
         Err(e) if e.is_fatal() && bad.is_none() => bad = Some(r),
         // A warning (a skipped line's whitespace) has no value; a second refusal adds nothing.
@@ -63,8 +78,8 @@ pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Al
     } else {
         parser::unescape::unescape_str(contents, &mut each);
     }
-    src.push(idx(contents.len()));
-    TemplateValue { value, src, bad }
+    with alloc = alloc { buffers.0.src.push(idx(contents.len())) };
+    TemplateValue { buffers, bad }
 }
 
 /// The first token at or after `from` that is not trivia, in `lexed`.
@@ -106,14 +121,22 @@ impl Machine<'_, '_, '_, '_> {
         args: &[(Node, Range)],
         r: Range,
     ) -> Result<ExprId, Why> {
+        with alloc = self.scratch_allocator() { self.builtin_format_args_in(template, args, r) }
+    }
+
+    fn builtin_format_args_in(
+        &mut self,
+        template: Option<(ExprId, Range)>,
+        args: &[(Node, Range)],
+        r: Range,
+    ) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let Some((t, tr)) = template else { return Err(Why::NonStringTemplate) };
-        if !matches!(Expr::decode(self.out.exprs[t.0 as usize]), Ok(Expr::Lit(_))) {
+        if !matches!(Expr::decode(self.out.buffers.0.exprs[t.0 as usize]), Ok(Expr::Lit(_))) {
             return Err(Why::NonStringTemplate);
         }
         let Some((cs, ce)) = string_contents(tr.of(self.text())) else { return Err(Why::NonStringTemplate) };
         let template = Range::new(tr.start + idx(cs), tr.start + idx(ce));
-        let alloc = *self.vals.allocator();
-        let mut written: AVec<'_, Written> = Vec::new_in(alloc);
+        let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Written>| with alloc = alloc { v.free() });
         for &(node, range) in args {
             let a = FmtArg::decode(node).map_err(|_| Why::NonStringTemplate)?;
             written.push(Written { name: a.name, expr: a.expr, range });
@@ -125,12 +148,15 @@ impl Machine<'_, '_, '_, '_> {
     /// Lowers `format_args!(input)` (`input` the token tree's range, delimiters included).
     /// `Err` names why it is no builtin form: its template is not a string literal.
     pub(crate) fn format_args(&mut self, newline: bool, input: Range, r: Range) -> Result<ExprId, Why> {
+        with alloc = self.scratch_allocator() { self.format_args_in(newline, input, r) }
+    }
+
+    fn format_args_in(&mut self, newline: bool, input: Range, r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let pe = crate::parser_edition(self.edition);
         let inner = Range::new(input.start + 1, input.end.saturating_sub(1).max(input.start + 1));
         // The input's text, copied out of the machine's (which an expansion lowered here may
         // grow), and read by ranges of the machine's.
-        let alloc = *self.vals.allocator();
-        let mut owned = blaze_own::AString::new_in(alloc);
+        let mut owned = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
         owned.push_str(inner.of(self.text()));
         let of = |r: Range| &owned[(r.start - inner.start) as usize..(r.end - inner.start) as usize];
         // The template: the first token, a string, then `,` or the end.
@@ -146,7 +172,7 @@ impl Machine<'_, '_, '_, '_> {
         let template = Range::new(tok_start + idx(cs), tok_start + idx(ce));
         let mut at = inner.start + idx(lexed.text_start(first) + lexed.text_len(first));
         // The written arguments, each `, [name =] expr`.
-        let mut written: AVec<'_, Written> = Vec::new_in(alloc);
+        let mut written = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Written>| with alloc = alloc { v.free() });
         loop {
             let rest = Range::new(at, inner.end);
             let lexed = LexedStr::new(pe, of(rest));
@@ -175,7 +201,7 @@ impl Machine<'_, '_, '_, '_> {
             let output = PrefixEntryPoint::Expr.parse(sub_input.tokens());
             let base = self.open_container();
             crate::feed::feed(self, &sub, &output, expr_start);
-            let expr = self.vals[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| (ExprId(v.id), v.range));
+            let expr = self.vals.0[base..].iter().rev().find(|v| v.v == V::Expr).map(|v| (ExprId(v.id), v.range));
             self.close_container(base);
             // Where the expression ended: the token after the last it took.
             let taken = consumed(&output);
@@ -211,8 +237,7 @@ impl Machine<'_, '_, '_, '_> {
     /// `{` of an escape `\u{e9}` is no brace, and `\x7b` is one. The pieces keep the record's
     /// ranges in the template's SOURCE (front2 fmt_template.rs unescapes them), through the
     /// value's map back to the source.
-    fn format_args_of(&mut self, template: Range, raw: bool, written: &[Written], newline: bool, r: Range) -> Result<ExprId, Why> {
-        let alloc = *self.vals.allocator();
+    fn format_args_of(&mut self, template: Range, raw: bool, written: &[Written], newline: bool, r: Range) -> Result<ExprId, Why> using alloc: Alloc<'_> {
         let tv = template_value(template.of(self.text()), raw, alloc);
         let base = template.start;
         if let Some(bad) = &tv.bad {
@@ -221,12 +246,12 @@ impl Machine<'_, '_, '_, '_> {
             self.diag(DiagKind::Syntax, Range::new(base + idx(bad.start), base + idx(bad.end)));
         }
         // The source position of value byte `k`.
-        let at = |k: usize| base + tv.src[k];
-        let text = tv.value.as_str();
+        let at = |k: usize| base + tv.buffers.0.src[k];
+        let text = tv.buffers.0.value.as_str();
         let bytes = text.as_bytes();
         // The template's pieces, and the arguments it captures.
-        let mut pieces: AVec<'_, (Node, Range)> = Vec::new_in(alloc);
-        let mut captured: AVec<'_, (u64, NameIdx, ExprId, Range)> = Vec::new_in(alloc);
+        let mut pieces = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut captured = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u64, NameIdx, ExprId, Range)>| with alloc = alloc { v.free() });
         let mut next = 0u32;
         let mut i = 0usize;
         let mut run = 0usize;
@@ -328,7 +353,7 @@ impl Machine<'_, '_, '_, '_> {
             pieces.push((FmtPiece::Text(piece).encode(), template));
         }
         let pieces = self.put_rows_of(&pieces);
-        let mut args: AVec<'_, (Node, Range)> = Vec::new_in(alloc);
+        let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
         for w in written.iter() {
             args.push((FmtArg { name: w.name, expr: w.expr, captured: false }.encode(), w.range));
         }
@@ -348,13 +373,13 @@ impl Machine<'_, '_, '_, '_> {
     fn fmt_named(
         &mut self,
         written: &[Written],
-        captured: &mut AVec<'_, (u64, NameIdx, ExprId, Range)>,
+        captured: &mut cap::Vec<(u64, NameIdx, ExprId, Range)>,
         text: &str,
         wr: Range,
-    ) -> u32 {
+    ) -> u32 using alloc: Alloc<'_> {
         let spelled = text.strip_prefix("r#").unwrap_or(text);
         let hash = blaze_typeck::Name::of(spelled).0;
-        if let Some(at) = written.iter().position(|w| w.name.is_some_and(|n| self.out.names[n.0 as usize] == hash)) {
+        if let Some(at) = written.iter().position(|w| w.name.is_some_and(|n| self.out.buffers.0.names[n.0 as usize] == hash)) {
             return idx(at);
         }
         if let Some(at) = captured.iter().position(|c| c.0 == hash) {

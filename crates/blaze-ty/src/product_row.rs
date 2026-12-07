@@ -20,6 +20,8 @@ use core::fmt;
 
 use blaze_own::{AVec, Alloc};
 
+use crate::guarded::GuardedVec;
+
 use crate::cx::TyCx;
 use crate::ids::Ty;
 use crate::record_ty::RecordTy;
@@ -255,20 +257,20 @@ pub struct ProductLayout<'a> {
 #[derive(Debug)]
 pub struct ProductRow<'a, 's> {
     /// Strictly ascending by `slot.key`.
-    slots: AVec<'a, ProductSlot<'s>>,
+    slots: GuardedVec<'a, ProductSlot<'s>>,
     /// Optional open row variable `..R`.
     tail: Option<RowVar>,
     /// Sorted deduplicated keys proven absent from `tail` (`R: Lacks<K>`).
-    lacks: AVec<'a, SlotKey<'s>>,
+    lacks: GuardedVec<'a, SlotKey<'s>>,
 }
 
 impl<'a, 's> ProductRow<'a, 's> {
     /// Empty closed product `{}`.
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
-            slots: AVec::new_in(alloc),
+            slots: GuardedVec::new_in(alloc),
             tail: None,
-            lacks: AVec::new_in(alloc),
+            lacks: GuardedVec::new_in(alloc),
         }
     }
 
@@ -282,7 +284,7 @@ impl<'a, 's> ProductRow<'a, 's> {
         lacks_raw: &[SlotKey<'s>],
         alloc: Alloc<'a>,
     ) -> Result<Self, ProductRowError<'s>> {
-        let mut slots = AVec::with_capacity_in(raw.len(), alloc);
+        let mut slots = GuardedVec::with_capacity_in(raw.len(), alloc);
         for &(name_opt, ty) in raw {
             let erased_ty = erase_regions(cx, ty, alloc);
             let key = match name_opt {
@@ -305,7 +307,7 @@ impl<'a, 's> ProductRow<'a, 's> {
             }
         }
 
-        let mut lacks = AVec::with_capacity_in(lacks_raw.len(), alloc);
+        let mut lacks = GuardedVec::with_capacity_in(lacks_raw.len(), alloc);
         for &lk in lacks_raw {
             let norm = match lk {
                 SlotKey::Named(name) => SlotKey::Named(name),
@@ -321,7 +323,7 @@ impl<'a, 's> ProductRow<'a, 's> {
 
     /// Lifts a closed [`RecordTy`] directly into a [`ProductRow`] with zero loss of information.
     pub fn from_record(rec: &RecordTy<'_, 's>, tail: Option<RowVar>, alloc: Alloc<'a>) -> Self {
-        let mut slots = AVec::with_capacity_in(rec.len(), alloc);
+        let mut slots = GuardedVec::with_capacity_in(rec.len(), alloc);
         for f in rec.fields() {
             slots.push(ProductSlot {
                 key: SlotKey::Named(f.name),
@@ -329,12 +331,12 @@ impl<'a, 's> ProductRow<'a, 's> {
                 ty: f.ty,
             });
         }
-        Self { slots, tail, lacks: AVec::new_in(alloc) }
+        Self { slots, tail, lacks: GuardedVec::new_in(alloc) }
     }
 
     /// Lifts a [`TypeSet`] (including its open row tail and `Lacks` bounds) directly into a [`ProductRow`].
     pub fn from_type_set(set: &TypeSet<'_>, alloc: Alloc<'a>) -> Self {
-        let mut slots = AVec::with_capacity_in(set.len(), alloc);
+        let mut slots = GuardedVec::with_capacity_in(set.len(), alloc);
         for m in set.members() {
             slots.push(ProductSlot {
                 key: SlotKey::ByType(m.key),
@@ -342,7 +344,7 @@ impl<'a, 's> ProductRow<'a, 's> {
                 ty: m.ty,
             });
         }
-        let mut lacks = AVec::with_capacity_in(set.lacks_bounds().len(), alloc);
+        let mut lacks = GuardedVec::with_capacity_in(set.lacks_bounds().len(), alloc);
         for &k in set.lacks_bounds() {
             lacks.push(SlotKey::ByType(k));
         }
@@ -424,7 +426,7 @@ impl<'a, 's> ProductRow<'a, 's> {
                 {
                     return Err(ProductRowError::MissingLacksBound { row, slot: key });
                 }
-                let mut slots = AVec::with_capacity_in(self.slots.len() + 1, alloc);
+                let mut slots = GuardedVec::with_capacity_in(self.slots.len() + 1, alloc);
                 if let Some(before) = self.slots.get(..pos) {
                     slots.extend_from_slice(before);
                 }
@@ -432,7 +434,7 @@ impl<'a, 's> ProductRow<'a, 's> {
                 if let Some(after) = self.slots.get(pos..) {
                     slots.extend_from_slice(after);
                 }
-                let mut lacks = AVec::with_capacity_in(self.lacks.len(), alloc);
+                let mut lacks = GuardedVec::with_capacity_in(self.lacks.len(), alloc);
                 lacks.extend_from_slice(&self.lacks);
                 Ok(ProductRow { slots, tail: self.tail, lacks })
             }
@@ -451,11 +453,11 @@ impl<'a, 's> ProductRow<'a, 's> {
         if let (Some(lhs), Some(rhs)) = (self.tail, concrete.tail) {
             return Err(ProductRowError::BothOpen { lhs, rhs });
         }
-        let mut lhs_pairs = AVec::with_capacity_in(self.slots.len(), alloc);
+        let mut lhs_pairs = GuardedVec::with_capacity_in(self.slots.len(), alloc);
         for &s in self.slots.iter() {
             lhs_pairs.push((s.key, s));
         }
-        let mut rhs_pairs = AVec::with_capacity_in(concrete.slots.len(), alloc);
+        let mut rhs_pairs = GuardedVec::with_capacity_in(concrete.slots.len(), alloc);
         for &s in concrete.slots.iter() {
             rhs_pairs.push((s.key, s));
         }
@@ -485,12 +487,12 @@ impl<'a, 's> ProductRow<'a, 's> {
                 });
             }
         }
-        let mut residual = AVec::with_capacity_in(plan.rhs_only.len(), alloc);
+        let mut residual = GuardedVec::with_capacity_in(plan.rhs_only.len(), alloc);
         for &(_, cs) in plan.rhs_only.iter() {
             residual.push(cs);
         }
         Ok(self.tail.map(|row| {
-            (row, ProductRow { slots: residual, tail: None, lacks: AVec::new_in(alloc) })
+            (row, ProductRow { slots: residual, tail: None, lacks: GuardedVec::new_in(alloc) })
         }))
     }
 
@@ -502,11 +504,11 @@ impl<'a, 's> ProductRow<'a, 's> {
         fresh_tail: RowVar,
         alloc: Alloc<'b>,
     ) -> Result<OpenRowBindings<'b, 's>, ProductRowError<'s>> {
-        let mut lhs_pairs = AVec::with_capacity_in(self.slots.len(), alloc);
+        let mut lhs_pairs = GuardedVec::with_capacity_in(self.slots.len(), alloc);
         for &s in self.slots.iter() {
             lhs_pairs.push((s.key, s));
         }
-        let mut rhs_pairs = AVec::with_capacity_in(other.slots.len(), alloc);
+        let mut rhs_pairs = GuardedVec::with_capacity_in(other.slots.len(), alloc);
         for &s in other.slots.iter() {
             rhs_pairs.push((s.key, s));
         }
@@ -537,18 +539,18 @@ impl<'a, 's> ProductRow<'a, 's> {
             }
         }
 
-        let mut merged_lacks = AVec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
+        let mut merged_lacks = GuardedVec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
         merged_lacks.extend_from_slice(&self.lacks);
         merged_lacks.extend_from_slice(&other.lacks);
         merged_lacks.sort_unstable();
         merged_lacks.dedup();
 
         let make_row = |entries: &[(SlotKey<'s>, ProductSlot<'s>)], tail: Option<RowVar>, lacks: &[SlotKey<'s>]| {
-            let mut slots = AVec::with_capacity_in(entries.len(), alloc);
+            let mut slots = GuardedVec::with_capacity_in(entries.len(), alloc);
             for &(_, s) in entries {
                 slots.push(s);
             }
-            let mut lk = AVec::with_capacity_in(lacks.len(), alloc);
+            let mut lk = GuardedVec::with_capacity_in(lacks.len(), alloc);
             lk.extend_from_slice(lacks);
             ProductRow { slots, tail, lacks: lk }
         };
@@ -598,7 +600,7 @@ impl<'a, 's> ProductRow<'a, 's> {
         alloc: Alloc<'b>,
     ) -> ProductLayout<'b> {
         let n = self.slots.len();
-        let mut order: AVec<'b, (usize, u32, u32)> = AVec::with_capacity_in(n, alloc);
+        let mut order: GuardedVec<'b, (usize, u32, u32)> = GuardedVec::with_capacity_in(n, alloc);
         for (idx, s) in self.slots.iter().enumerate() {
             let (sz, al) = size_align(s.ty);
             let align = if al == 0 { 1 } else { al };

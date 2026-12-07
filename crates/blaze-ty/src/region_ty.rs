@@ -16,7 +16,9 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::ids::{ArgKind, Region, Ty};
 use crate::tys::{PredKind, TyKind, Tys};
@@ -266,9 +268,9 @@ pub enum RegionUseSite {
 /// proving whether values parameterized by a [`LexicalRegionId`] stay strictly within their
 /// lexical scope using an iterative work stack bounded by [`MAX_WALK_DEPTH`] and [`MAX_WALK_STEPS`].
 pub struct RegionAnalysis<'a> {
-    scopes: Vec<RegionScope, Alloc<'a>>,
-    nodes: Vec<RegionTyKind, Alloc<'a>>,
-    pool: Vec<RegionTyId, Alloc<'a>>,
+    scopes: GuardedVec<'a, RegionScope>,
+    nodes: GuardedVec<'a, RegionTyKind>,
+    pool: GuardedVec<'a, RegionTyId>,
     alloc: Alloc<'a>,
 }
 
@@ -276,9 +278,9 @@ impl<'a> RegionAnalysis<'a> {
     /// Creates an empty [`RegionAnalysis`] backed by `alloc`.
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
-            scopes: Vec::new_in(alloc),
-            nodes: Vec::new_in(alloc),
-            pool: Vec::new_in(alloc),
+            scopes: GuardedVec::new_in(alloc),
+            nodes: GuardedVec::new_in(alloc),
+            pool: GuardedVec::new_in(alloc),
             alloc,
         }
     }
@@ -508,7 +510,7 @@ impl<'a> RegionAnalysis<'a> {
         root: RegionTyId,
         mut check_region: impl FnMut(LexicalRegionId) -> Result<bool, RegionAnalysisError>,
     ) -> Result<bool, RegionAnalysisError> {
-        let mut stack: Vec<(RegionTyId, usize), Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
+        let mut stack: GuardedVec<'a, (RegionTyId, usize)> = GuardedVec::with_capacity_in(16, self.alloc);
         stack.push((root, 0));
         let mut steps: usize = 0;
 
@@ -561,7 +563,7 @@ impl<'a> RegionAnalysis<'a> {
 
     fn push_children(
         &self,
-        stack: &mut Vec<(RegionTyId, usize), Alloc<'a>>,
+        stack: &mut GuardedVec<'a, (RegionTyId, usize)>,
         start: u32,
         len: u32,
         next_depth: usize,
@@ -609,7 +611,7 @@ pub fn mentions_region_in_tys(
     target: Region,
     alloc: Alloc<'_>,
 ) -> Result<bool, RegionAnalysisError> {
-    let mut stack: Vec<(Ty, usize), Alloc<'_>> = Vec::with_capacity_in(16, alloc);
+    let mut stack: GuardedVec<'_, (Ty, usize)> = GuardedVec::with_capacity_in(16, alloc);
     stack.push((root, 0));
     let mut steps: usize = 0;
 

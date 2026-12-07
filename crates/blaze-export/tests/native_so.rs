@@ -21,7 +21,7 @@ use blaze_export::native_so::{SoError, write};
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Fixup, Image, Import, Placed, Region, TlsReloc};
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 
 const SONAME: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const START: u64 = 0x1_0000;
@@ -174,10 +174,10 @@ fn cstr(b: &[u8], at: usize) -> &[u8] {
 /// One program header: (type, flags, offset, vaddr, filesz, memsz).
 type Phdr = (u32, u32, u64, u64, u64, u64);
 
-fn phdrs(file: &[u8]) -> AVec<'static, Phdr> {
+fn phdrs(file: &[u8]) -> cap::Vec<Phdr> using alloc: Alloc<'_> {
     let phoff = u64_at(file, 32) as usize;
     let phnum = u16_at(file, 56) as usize;
-    let mut out: AVec<'static, Phdr> = Vec::new_in(alloc());
+    let mut out = cap::Vec::with_capacity(phnum);
     for k in 0..phnum {
         let p = phoff + 56 * k;
         out.push((u32_at(file, p), u32_at(file, p + 4), u64_at(file, p + 8), u64_at(file, p + 16), u64_at(file, p + 32), u64_at(file, p + 40)));
@@ -192,10 +192,10 @@ fn offset_of(ph: &[Phdr], v: u64) -> usize {
 }
 
 /// The dynamic section's entries.
-fn dynamic(file: &[u8], ph: &[Phdr]) -> AVec<'static, (u64, u64)> {
+fn dynamic(file: &[u8], ph: &[Phdr]) -> cap::Vec<(u64, u64)> using alloc: Alloc<'_> {
     let d = ph.iter().find(|p| p.0 == PT_DYNAMIC).expect("PT_DYNAMIC");
     let mut at = d.2 as usize;
-    let mut out: AVec<'static, (u64, u64)> = Vec::new_in(alloc());
+    let mut out = cap::Vec::new();
     loop {
         let (tag, val) = (u64_at(file, at), u64_at(file, at + 8));
         if tag == 0 {
@@ -261,60 +261,61 @@ fn gnu_lookup(file: &[u8], ph: &[Phdr], dynamic: &[(u64, u64)], name: &[u8]) -> 
 /// Prints: `native_so: DT_NEEDED [libc.so.6, libm.so.6], PT_TLS 8+8 at 0x30080, 6 relocations (2 relative), __blaze_native_v1 at 0x30000 by DT_GNU_HASH`
 #[test]
 fn so_shape() {
+    let alloc = alloc();
     let file = written(&image(true));
     assert_eq!(&file[..7], &[0x7F, b'E', b'L', b'F', 2, 1, 1], "ELF64 little-endian, version 1");
     assert_eq!((u16_at(&file, 16), u16_at(&file, 18)), (3, 183), "ET_DYN for EM_AARCH64");
-    let ph = phdrs(&file);
-    let d = dynamic(&file, &ph);
-    let strtab = offset_of(&ph, tag(&d, DT_STRTAB));
-    let mut needed: AVec<'static, &[u8]> = Vec::new_in(alloc());
-    for e in d.iter().filter(|e| e.0 == DT_NEEDED) {
-        needed.push(cstr(&file, strtab + e.1 as usize));
-    }
-    assert_eq!(needed[..], [&b"libc.so.6"[..], &b"libm.so.6"[..]]);
-    assert_eq!(cstr(&file, strtab + tag(&d, DT_SONAME) as usize), SONAME.as_bytes());
-    let tls = ph.iter().find(|p| p.0 == PT_TLS).expect("PT_TLS when ThreadData is non-empty");
-    assert_eq!((tls.3, tls.4, tls.5), (0x3_0080, 8, 16), "the template: .tdata then .tbss");
-    assert_eq!(u64_at(&file, tls.2 as usize), 7, "the template's file bytes hold .tdata's value");
+    with alloc = alloc {
+        let ph = phdrs(&file);
+        let d = dynamic(&file, &ph);
+        let strtab = offset_of(&ph, tag(&d, DT_STRTAB));
+        let needed = d.iter().filter(|e| e.0 == DT_NEEDED).map(|e| cstr(&file, strtab + e.1 as usize));
+        assert!(needed.eq([&b"libc.so.6"[..], &b"libm.so.6"[..]]));
+        assert_eq!(cstr(&file, strtab + tag(&d, DT_SONAME) as usize), SONAME.as_bytes());
+        let tls = ph.iter().find(|p| p.0 == PT_TLS).expect("PT_TLS when ThreadData is non-empty");
+        assert_eq!((tls.3, tls.4, tls.5), (0x3_0080, 8, 16), "the template: .tdata then .tbss");
+        assert_eq!(u64_at(&file, tls.2 as usize), 7, "the template's file bytes hold .tdata's value");
 
-    let rela = offset_of(&ph, tag(&d, DT_RELA));
-    let n = (tag(&d, DT_RELASZ) / 24) as usize;
-    let mut rows: AVec<'static, (u64, u64, u64, i64)> = Vec::new_in(alloc());
-    for k in 0..n {
-        let r = rela + 24 * k;
-        let info = u64_at(&file, r + 8);
-        rows.push((u64_at(&file, r), info >> 32, info & 0xFFFF_FFFF, u64_at(&file, r + 16) as i64));
-    }
-    let want: [(u64, u64, u64, i64); 6] = [
-        (0x3_0050, 0, 1027, 0x1_0000),
-        (0x3_0070, 0, 1027, 0x1_0004),
-        (0x2_0000, 1, 1025, 0),
-        (0x2_0008, 0, 1030, 0),
-        (0x2_0010, 0, 1031, 8),
-        (0x3_0058, 2, 257, 8),
-    ];
-    assert_eq!(rows[..], want);
-    assert_eq!(tag(&d, DT_RELACOUNT), 2);
-    for &(at, ..) in want.iter().chain([(0x3_0060, 0, 0, 0)].iter()) {
-        assert_eq!(u64_at(&file, offset_of(&ph, at)), 0, "the cell at {at:#x} holds 0 in the file");
-    }
-    let symtab = offset_of(&ph, tag(&d, DT_SYMTAB));
-    let weak = symtab + 24 * 2;
-    assert_eq!(cstr(&file, strtab + u32_at(&file, weak) as usize), b"weak_hook");
-    assert_eq!((file[weak + 4] >> 4, u16_at(&file, weak + 6)), (2, 0), "weak_hook: STB_WEAK, undefined");
+        let rela = offset_of(&ph, tag(&d, DT_RELA));
+        let n = (tag(&d, DT_RELASZ) / 24) as usize;
+        let rows = (0..n).map(|k| {
+            let r = rela + 24 * k;
+            let info = u64_at(&file, r + 8);
+            (u64_at(&file, r), info >> 32, info & 0xFFFF_FFFF, u64_at(&file, r + 16) as i64)
+        });
+        let want: [(u64, u64, u64, i64); 6] = [
+            (0x3_0050, 0, 1027, 0x1_0000),
+            (0x3_0070, 0, 1027, 0x1_0004),
+            (0x2_0000, 1, 1025, 0),
+            (0x2_0008, 0, 1030, 0),
+            (0x2_0010, 0, 1031, 8),
+            (0x3_0058, 2, 257, 8),
+        ];
+        assert!(rows.eq(want));
+        assert_eq!(tag(&d, DT_RELACOUNT), 2);
+        for &(at, ..) in want.iter().chain([(0x3_0060, 0, 0, 0)].iter()) {
+            assert_eq!(u64_at(&file, offset_of(&ph, at)), 0, "the cell at {at:#x} holds 0 in the file");
+        }
+        let symtab = offset_of(&ph, tag(&d, DT_SYMTAB));
+        let weak = symtab + 24 * 2;
+        assert_eq!(cstr(&file, strtab + u32_at(&file, weak) as usize), b"weak_hook");
+        assert_eq!((file[weak + 4] >> 4, u16_at(&file, weak + 6)), (2, 0), "weak_hook: STB_WEAK, undefined");
 
-    assert_eq!(gnu_lookup(&file, &ph, &d, b"__blaze_native_v1"), Some(0x3_0000));
-    assert_eq!(gnu_lookup(&file, &ph, &d, b"c_entry2"), Some(0x1_0004));
-    assert_eq!(gnu_lookup(&file, &ph, &d, b"c_tls"), Some(0), "a TLS export's value is its template offset");
-    assert_eq!(gnu_lookup(&file, &ph, &d, b"puts"), None, "an import is not a definition");
-    println!(
-        "native_so: DT_NEEDED [libc.so.6, libm.so.6], PT_TLS {}+{} at {:#x}, {} relocations ({} relative), __blaze_native_v1 at 0x30000 by DT_GNU_HASH",
-        tls.4,
-        tls.5 - tls.4,
-        tls.3,
-        rows.len(),
-        tag(&d, DT_RELACOUNT)
-    );
+        assert_eq!(gnu_lookup(&file, &ph, &d, b"__blaze_native_v1"), Some(0x3_0000));
+        assert_eq!(gnu_lookup(&file, &ph, &d, b"c_entry2"), Some(0x1_0004));
+        assert_eq!(gnu_lookup(&file, &ph, &d, b"c_tls"), Some(0), "a TLS export's value is its template offset");
+        assert_eq!(gnu_lookup(&file, &ph, &d, b"puts"), None, "an import is not a definition");
+        println!(
+            "native_so: DT_NEEDED [libc.so.6, libm.so.6], PT_TLS {}+{} at {:#x}, {} relocations ({} relative), __blaze_native_v1 at 0x30000 by DT_GNU_HASH",
+            tls.4,
+            tls.5 - tls.4,
+            tls.3,
+            n,
+            tag(&d, DT_RELACOUNT)
+        );
+        d.free();
+        ph.free();
+    }
 }
 
 /// `DF_STATIC_TLS` is set exactly when an initial-exec relocation (`TlsReloc::TpRel`) exists
@@ -324,8 +325,14 @@ fn so_shape() {
 fn static_tls_flag_follows_tp_rel() {
     let flags = |tp_rel: bool| {
         let file = written(&image(tp_rel));
-        let ph = phdrs(&file);
-        tag(&dynamic(&file, &ph), DT_FLAGS)
+        with alloc = alloc() {
+            let ph = phdrs(&file);
+            let entries = dynamic(&file, &ph);
+            let flags = tag(&entries, DT_FLAGS);
+            entries.free();
+            ph.free();
+            flags
+        }
     };
     let (without, with) = (flags(false), flags(true));
     assert_eq!(without & DF_STATIC_TLS, 0);
@@ -364,18 +371,20 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
     let mut img = image(false);
     img.libraries.clear();
     let file = written(&img);
-    let ph = phdrs(&file);
-    let d = dynamic(&file, &ph);
-    let strtab = offset_of(&ph, tag(&d, DT_STRTAB));
-    let mut needed: AVec<'static, &[u8]> = Vec::new_in(alloc());
-    for e in d.iter().filter(|e| e.0 == DT_NEEDED) {
-        needed.push(cstr(&file, strtab + usize::try_from(e.1).expect("DT_NEEDED offset")));
+    with alloc = alloc() {
+        let ph = phdrs(&file);
+        let entries = dynamic(&file, &ph);
+        let strtab = offset_of(&ph, tag(&entries, DT_STRTAB));
+        let needed = entries.iter().filter(|e| e.0 == DT_NEEDED).map(|e| cstr(&file, strtab + usize::try_from(e.1).expect("DT_NEEDED offset")));
+        assert!(needed.eq([&b"libc.so.6"[..], &b"libm.so.6"[..]]));
+        entries.free();
+        ph.free();
     }
-    assert_eq!(needed[..], [&b"libc.so.6"[..], &b"libm.so.6"[..]]);
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use core::ffi::{CStr, c_char, c_int, c_void};
+        use core::fmt::Write as _;
 
         const RTLD_NOW: c_int = 0x2;
         const RTLD_LOCAL: c_int = 0x0;
@@ -386,7 +395,9 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
             fn dlerror() -> *const c_char;
         }
 
-        let path = std::env::temp_dir().join(format!("blaze-native-so-libm-{}.so", std::process::id()));
+        let mut filename = blaze_own::FixedString::<64>::new();
+        write!(&mut filename, "blaze-native-so-libm-{}.so", std::process::id()).unwrap();
+        let path = std::env::temp_dir().join(filename.as_str());
         std::fs::write(&path, &file[..]).expect("write temp native .so");
         let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstr path");
         // SAFETY: `cpath` is a live NUL-terminated path to a valid ELF64 AArch64 shared object.
@@ -395,13 +406,12 @@ fn bare_linux_so_links_libm_for_rtld_local_dlsym() {
         if handle.is_null() {
             // SAFETY: `dlerror` returns null or a NUL-terminated string after a failed `dlopen`.
             let err = unsafe { dlerror() };
-            let msg = if err.is_null() {
-                String::from("(null)")
-            } else {
-                // SAFETY: non-null `dlerror` string.
-                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
-            };
-            panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: {msg}");
+            if err.is_null() {
+                panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: (null)");
+            }
+            // SAFETY: non-null `dlerror` string.
+            let msg = unsafe { CStr::from_ptr(err) };
+            panic!("dlopen(RTLD_NOW | RTLD_LOCAL) failed: {}", msg.to_string_lossy());
         }
 
         let lookup = |sym: &CStr| -> *mut c_void {

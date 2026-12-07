@@ -1428,6 +1428,35 @@ pub extern \"C-unwind\" fn main() -> i32 {
 /// look up the trait's declared method both when the trait method is NOT `#[track_caller]`
 /// (Case A, e.g. `<impl SpecFromIterNested for Vec>::from_iter`) and when it IS `#[track_caller]`
 /// on the trait declaration only (Case B, inherited without repeating the attribute on the impl).
+struct OnlyEntry<'s, 'a> {
+    seed: &'s MemoryStore<'a>,
+    keep: blaze_ladder::code_records::CodeKey,
+    extra: MemoryStore<'a>,
+}
+
+impl blaze_ladder::code_records::CodeStore for OnlyEntry<'_, '_> {
+    fn get(&self, key: blaze_ladder::code_records::CodeKey) -> Result<Option<&[u8]>, blaze_ladder::code_records::StoreError> {
+        if key == self.keep {
+            return self.seed.get(key);
+        }
+        self.extra.get(key)
+    }
+    fn put(&mut self, class: blaze_ladder::code_records::CodeClass, key: blaze_ladder::code_records::CodeKey, bytes: &[u8]) -> Result<(), blaze_ladder::code_records::StoreError> {
+        self.extra.put(class, key, bytes)
+    }
+    fn pointed(&self, key: blaze_ladder::code_records::CodeKey) -> Result<Option<blaze_ladder::code_records::CodeKey>, blaze_ladder::code_records::StoreError> {
+        if let Some(target) = self.seed.pointed(key)?
+            && target == self.keep
+        {
+            return Ok(Some(target));
+        }
+        self.extra.pointed(key)
+    }
+    fn point(&mut self, class: blaze_ladder::code_records::CodeClass, key: blaze_ladder::code_records::CodeKey, content: blaze_ladder::code_records::CodeKey) -> Result<(), blaze_ladder::code_records::StoreError> {
+        self.extra.point(class, key, content)
+    }
+}
+
 #[test]
 fn cold_typed_record_trait_impl_method_track_caller_and_inheritance() {
     use blaze_ladder::run::make_one::{FromRecord, Twin};
@@ -1527,33 +1556,6 @@ pub extern \"C-unwind\" fn main() -> i32 {
     // `call_tracked` directly from cached `Typed` records.
     let main_row = (0..walk.len()).find(|&r| walk.tabled(r) == main_key).expect("main row");
     let main_code_key = walk.key(main_row).expect("main code key");
-    struct OnlyEntry<'a> {
-        seed: &'a MemoryStore<'a>,
-        keep: blaze_ladder::code_records::CodeKey,
-        extra: MemoryStore<'a>,
-    }
-    impl blaze_ladder::code_records::CodeStore for OnlyEntry<'_> {
-        fn get(&self, key: blaze_ladder::code_records::CodeKey) -> Result<Option<&[u8]>, blaze_ladder::code_records::StoreError> {
-            if key == self.keep {
-                return self.seed.get(key);
-            }
-            self.extra.get(key)
-        }
-        fn put(&mut self, class: blaze_ladder::code_records::CodeClass, key: blaze_ladder::code_records::CodeKey, bytes: &[u8]) -> Result<(), blaze_ladder::code_records::StoreError> {
-            self.extra.put(class, key, bytes)
-        }
-        fn pointed(&self, key: blaze_ladder::code_records::CodeKey) -> Result<Option<blaze_ladder::code_records::CodeKey>, blaze_ladder::code_records::StoreError> {
-            if let Some(target) = self.seed.pointed(key)?
-                && target == self.keep
-            {
-                return Ok(Some(target));
-            }
-            self.extra.pointed(key)
-        }
-        fn point(&mut self, class: blaze_ladder::code_records::CodeClass, key: blaze_ladder::code_records::CodeKey, content: blaze_ladder::code_records::CodeKey) -> Result<(), blaze_ladder::code_records::StoreError> {
-            self.extra.point(class, key, content)
-        }
-    }
     let mut main_only_store = OnlyEntry { seed: &store, keep: main_code_key, extra: MemoryStore::new_in(alloc()) };
     let names2 = reader(&f);
     let checking2 = Maker::new(names2, Some(main_key), &b, alloc());

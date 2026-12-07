@@ -66,18 +66,24 @@ fn build_lir_fn<'a>(
     body: impl FnOnce(&mut Builder<Alloc<'a>, Full>, &[Value]),
 ) -> Result<Func<Alloc<'a>>, BuildError> {
     let mut b = Builder::<Alloc<'a>, Full>::new_in(64, alloc);
-    let mut sig_params: AVec<'a, Param> = AVec::with_capacity_in(params.len(), alloc);
+    let mut sig_params = blaze_own::LinearGuard::new(
+        with alloc = alloc { blaze_own::cap::Vec::with_capacity(params.len()) },
+        move |v: blaze_own::cap::Vec<Param>| with alloc = alloc { v.free() },
+    );
     for &ty in params {
-        sig_params.push(Param::of(ty));
+        with alloc = alloc { sig_params.push(Param::of(ty)) };
     }
     let sig = b.sig(Conv::C, Variadic::No, sig_params.as_slice(), &[Param::of(ret)]);
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut pvals: AVec<'a, Value> = AVec::with_capacity_in(params.len(), alloc);
+    let mut pvals = blaze_own::LinearGuard::new(
+        with alloc = alloc { blaze_own::cap::Vec::with_capacity(params.len()) },
+        move |v: blaze_own::cap::Vec<Value>| with alloc = alloc { v.free() },
+    );
     for &ty in params {
         let pv = b.param(ty);
-        pvals.push(pv);
+        with alloc = alloc { pvals.push(pv) };
     }
     body(&mut b, pvals.as_slice());
     b.finish_checked()

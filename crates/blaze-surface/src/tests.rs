@@ -6,6 +6,7 @@ use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey, NoItem};
 use blaze_sim::{Broke, Config, Tape};
 
+use crate::scratch::ScratchVec;
 use crate::testing::{Fact, MemSurface};
 use crate::{
     AnyItem, Binding, BindingState, Def, DefKind, Edition, FileItems, HasText, ItemIndex,
@@ -109,7 +110,8 @@ mod tool_attrs {
 #[test]
 fn a_key_index_answers_each_key_in_one_probe() {
     blaze_sim::check(Config::cases(300), |tape| {
-        let mut entries = Vec::new_in(blaze_own::testing::heap().alloc());
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut entries = ScratchVec::new_in(alloc);
         for n in 0..u8::try_from(tape.below(24, "keys")).expect("below 24") {
             let index = ItemIndex(small(tape, 50, "index"));
             let place = match tape.coin("expanded") {
@@ -117,7 +119,9 @@ fn a_key_index_answers_each_key_in_one_probe() {
                 true => Place::Expansion { expansion: ContentId([n; 32]), index },
             };
             let parent = tape.coin("has a parent").then(|| key(n.wrapping_add(100)));
-            entries.push(KeyEntry { key: key(n), place, parent });
+            with alloc = alloc {
+                entries.push(KeyEntry { key: key(n), place, parent });
+            }
         }
         let turn = usize::try_from(tape.below(25, "turn")).expect("below 25").min(entries.len());
         let write = |rows: &[KeyEntry]| {

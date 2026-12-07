@@ -24,7 +24,10 @@
 //! `test test_run::tests::on_linux_every_run_is_refused_for_want_of_a_sandbox ... ok`,
 //! `test test_run::tests::unbuilt_bodies_keep_the_not_run_line_per_test ... ok`.
 
-use blaze_own::{AVec, Alloc, Vec, VecDeque};
+use blaze_own::cap::VecDeque;
+use blaze_own::{AVec, Alloc, Vec};
+
+use crate::guarded::{Guarded, Scratch, guard};
 use blaze_run::head::ReadDigest;
 use blaze_run::plan::{Address, Config, Filter, Ignored};
 use blaze_run::postings::{FnName, ReadName};
@@ -63,7 +66,7 @@ fn id(i: usize) -> TestId {
     TestId(bytes)
 }
 
-fn put32(out: &mut AVec<'_, u8>, n: u32) {
+fn put32(out: &mut blaze_own::cap::Vec<u8>, n: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&n.to_le_bytes());
 }
 
@@ -71,30 +74,31 @@ fn put32(out: &mut AVec<'_, u8>, n: u32) {
 /// a 64-byte header (`BZTS`, version 1, the row count, the strings' place and length, the crate
 /// key at 32), 64-byte rows sorted by path, then the paths.
 fn tests_record(n: usize) -> &'static [u8] {
-    let g = Alloc::global();
-    let mut strings: AVec<'_, u8> = Vec::new_in(g);
-    let mut spans: AVec<'_, (u32, u32)> = Vec::new_in(g);
-    for i in 0..n {
-        let path = format!("m::t{i}");
-        spans.push((strings.len() as u32, path.len() as u32));
-        strings.extend_from_slice(path.as_bytes());
-    }
-    let mut out: AVec<'_, u8> = Vec::new_in(g);
-    out.extend_from_slice(b"BZTS");
-    put32(&mut out, 1);
-    put32(&mut out, n as u32);
-    put32(&mut out, (64 + 64 * n) as u32);
-    put32(&mut out, strings.len() as u32);
-    out.resize(32, 0);
-    out.extend_from_slice(&[0x7e; 32]);
-    for (i, (start, len)) in spans.iter().enumerate() {
-        out.extend_from_slice(&[0x50 + i as u8; 32]);
-        for word in [*start, *len, 0, 0, 0, 0, 0, 0] {
-            put32(&mut out, word);
+    with alloc = Alloc::global() {
+        let mut strings = crate::guarded::Scratch::new();
+        let mut spans = crate::guarded::Scratch::new();
+        for i in 0..n {
+            let path = format!("m::t{i}");
+            spans.push((strings.len() as u32, path.len() as u32));
+            strings.extend_from_slice(path.as_bytes());
         }
+        let mut out = crate::guarded::Scratch::new();
+        out.extend_from_slice(b"BZTS");
+        put32(&mut out, 1);
+        put32(&mut out, n as u32);
+        put32(&mut out, (64 + 64 * n) as u32);
+        put32(&mut out, strings.len() as u32);
+        out.resize(32, 0);
+        out.extend_from_slice(&[0x7e; 32]);
+        for (i, (start, len)) in spans.iter().enumerate() {
+            out.extend_from_slice(&[0x50 + i as u8; 32]);
+            for word in [*start, *len, 0, 0, 0, 0, 0, 0] {
+                put32(&mut out, word);
+            }
+        }
+        out.extend_from_slice(&strings);
+        blaze_scope::resolve::aligned(&out, blaze_own::testing::bump())
     }
-    out.extend_from_slice(&strings);
-    blaze_scope::resolve::aligned(&out, blaze_own::testing::bump())
 }
 
 /// What the zygote's channel and its reap carry.
@@ -122,22 +126,22 @@ struct SimChild {
 struct SimZygote<'t> {
     tape: &'t Tape,
     now: Nanos,
-    scripts: AVec<'static, Script>,
+    scripts: Scratch<'static, Script>,
     /// After how many results it dies.
     dies_after: Option<usize>,
     pool: Option<Pool<'static>>,
-    children: AVec<'static, SimChild>,
+    children: Scratch<'static, SimChild>,
     next_child: u32,
     width: u32,
     placed_at: Option<Nanos>,
     placed: bool,
-    channel: VecDeque<(Nanos, Item), Alloc<'static>>,
+    channel: Guarded<'static, VecDeque<(Nanos, Item)>>,
     last_sent: Nanos,
     reap: Option<(Nanos, Status)>,
     reaped: bool,
-    heard: AVec<'static, Item>,
+    heard: Scratch<'static, Item>,
     /// How many times each row was asked.
-    asks: AVec<'static, u32>,
+    asks: Scratch<'static, u32>,
     /// Results put on the channel.
     sent: usize,
     /// The second process starts later in the same plan batch (e.g. a cold launch).
@@ -148,26 +152,37 @@ struct SimZygote<'t> {
 }
 
 impl<'t> SimZygote<'t> {
-    fn new(tape: &'t Tape, scripts: AVec<'static, Script>, dies_after: Option<usize>) -> SimZygote<'t> {
+    fn from_scripts(tape: &'t Tape, scripts: &[Script]) -> SimZygote<'t> {
+        with alloc = Alloc::global() {
+            let mut input = Scratch::with_capacity(scripts.len());
+            input.extend_from_slice(scripts);
+            Self::new(tape, input, None)
+        }
+    }
+
+    fn new(tape: &'t Tape, scripts: Scratch<'static, Script>, dies_after: Option<usize>) -> SimZygote<'t> {
         let g = Alloc::global();
-        let mut asks = Vec::new_in(g);
-        asks.resize(scripts.len(), 0);
+        let asks = with alloc = g {
+            let mut asks = Scratch::with_capacity(scripts.len());
+            asks.resize(scripts.len(), 0);
+            asks
+        };
         SimZygote {
             tape,
             now: Nanos(0),
             scripts,
             dies_after,
             pool: None,
-            children: Vec::new_in(g),
+            children: with alloc = g { Scratch::new() },
             next_child: 100,
             width: 1,
             placed_at: None,
             placed: false,
-            channel: VecDeque::new_in(g),
+            channel: guard(VecDeque::new(), g),
             last_sent: Nanos(0),
             reap: None,
             reaped: false,
-            heard: Vec::new_in(g),
+            heard: with alloc = g { Scratch::new() },
             asks,
             sent: 0,
             stagger: false,
@@ -180,7 +195,9 @@ impl<'t> SimZygote<'t> {
     fn send(&mut self, at: Nanos, item: Item) {
         let when = at.after(Nanos(self.tape.below(5_000_000, "channel latency"))).max(self.last_sent);
         self.last_sent = when;
-        self.channel.push_back((when, item));
+        with alloc = self.channel.1 {
+            self.channel.0.push_back((when, item));
+        }
     }
 
     /// The process ends at `at` with `status`: its channel's end is sent, its reap drawn.
@@ -276,7 +293,7 @@ impl<'t> SimZygote<'t> {
                             Script::Pass if self.stagger => Some(t.after(Nanos(BUDGET.0 * 3 / 4))),
                             _ => Some(t.after(Nanos(1_000_000 + self.tape.below(BUDGET.0 / 2, "duration")))),
                         };
-                        self.children.push(SimChild { child, row, script, ends, killed: None, gone: false });
+                        with alloc = Alloc::global() { self.children.push(SimChild { child, row, script, ends, killed: None, gone: false }); }
                     }
                     // The hang ignores its stacks request.
                     PoolEffect::Stacks { .. } => {}
@@ -360,7 +377,7 @@ impl Zygotes for SimZygote<'_> {
 
     fn wait(&mut self, until: Nanos) -> Result<(), RunError> {
         for _ in 0..100_000 {
-            let message = self.channel.front().map(|(at, _)| *at);
+            let message = self.channel.0.front().map(|(at, _)| *at);
             let reap = self.reap.filter(|_| !self.reaped).map(|(at, _)| at);
             let heard = match (message, reap) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -369,16 +386,16 @@ impl Zygotes for SimZygote<'_> {
             let internal = self.next_internal();
             if let Some(at) = heard.filter(|at| *at <= until && internal.is_none_or(|internal| *at <= internal)) {
                 self.now = self.now.max(at);
-                while self.channel.front().is_some_and(|(at, _)| *at <= self.now) {
-                    if let Some((_, item)) = self.channel.pop_front() {
-                        self.heard.push(item);
+                while self.channel.0.front().is_some_and(|(at, _)| *at <= self.now) {
+                    if let Some((_, item)) = self.channel.0.pop_front() {
+                        with alloc = Alloc::global() { self.heard.push(item); }
                     }
                 }
                 if let Some((_, status)) = self.reap.filter(|(at, _)| !self.reaped && *at <= self.now) {
                     self.reaped = true;
                     // The reap lands anywhere in the batch: a pipe read and a `waitpid` race.
                     let place = self.tape.index(self.heard.len() + 1, "where the reap falls");
-                    self.heard.insert_shift(place, Item::Exited(status));
+                    with alloc = Alloc::global() { self.heard.insert_shift(place, Item::Exited(status)); }
                 }
                 return Ok(());
             }
@@ -534,16 +551,16 @@ fn request(tape: &Tape, plant: RunPlant) -> Result<(), Broke> {
     let g = Alloc::global();
     let n = 1 + tape.index(MOST_TESTS, "tests");
     let width = 1 + tape.index(4, "width") as u32;
-    let mut scripts: AVec<'static, Script> = Vec::new_in(g);
+    let mut scripts = with alloc = g { Scratch::new() };
     for _ in 0..n {
-        scripts.push(draw_script(tape));
+        with alloc = g { scripts.push(draw_script(tape)); }
     }
     let dies_after = match tape.coin("the zygote dies") {
         true => Some(tape.index(n, "results before it dies")),
         false => None,
     };
-    let failing: AVec<'static, usize> = {
-        let mut rows = Vec::new_in(g);
+    let failing = with alloc = g {
+        let mut rows = Scratch::new();
         for (i, script) in scripts.iter().enumerate() {
             if *script != Script::Pass {
                 rows.push(i);
@@ -599,7 +616,7 @@ fn a_siblings_timeout_does_not_cut_a_later_childs_allowance() {
     // 0.75 s and returns at 1.5 s, inside its own one-second allowance.
     control(SimConfig::cases(16), RunPlant::None, RunPlant::TickBeforeSibling, "the later child lost its own allowance", |tape, plant| {
         let g = Alloc::global();
-        let mut zygote = SimZygote::new(tape, Vec::from_slice_in(&[Script::Hang, Script::Pass], g), None);
+        let mut zygote = SimZygote::from_scripts(tape, &[Script::Hang, Script::Pass]);
         zygote.stagger = true;
         let mut runner = Runner::new(zygote, &config(2).plan, Host::Macos, g);
         runner.plant = plant;
@@ -620,8 +637,8 @@ fn control_a_runner_that_acts_on_the_exit_first_loses_a_result() {
 fn on_unsupported_host_every_run_is_refused_for_want_of_a_sandbox() {
     let tape = Tape::new(&[], blaze_sim::Tail::Calm, 1_000);
     let g = Alloc::global();
-    let mut scripts: AVec<'static, Script> = Vec::new_in(g);
-    scripts.resize(3, Script::Pass);
+    let mut scripts = with alloc = g { Scratch::new() };
+    with alloc = g { scripts.resize(3, Script::Pass); }
     let mut runner = Runner::new(SimZygote::new(&tape, scripts, None), &config(2).plan, Host::Other, g);
     let driven = drive(&mut runner, 2, 3).expect("the request ends");
     assert_eq!(runner.zygotes().starts, 0, "no zygote starts without a sandbox");

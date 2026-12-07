@@ -122,6 +122,31 @@ const _: fn() = || {
     assert_send_sync::<BlazeProbeChecker>();
 };
 
+struct PackOnlyTexts<'a> {
+    crates: &'a [blaze_world::ToolchainCrate<'a>],
+    packs: &'a [PackView<'a>],
+    frame: &'a Frame,
+}
+impl<'a> SourceTexts<'a> for PackOnlyTexts<'a> {
+    fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+        let u = self.crates.get(krate)?;
+        let rel = path.strip_prefix(u.shown_from)?;
+        let pack = self.packs.get(krate)?;
+        let entry = pack.find_entry(rel)?;
+        let bytes: &'a [u8] = match entry.read_in(self.frame).ok()? {
+            FileBytes::Borrowed(b) => b,
+            FileBytes::Owned(b) => self.frame.alloc_slice_copy(b.as_slice()),
+        };
+        core::str::from_utf8(bytes).ok()
+    }
+    fn read_data(&self, _krate: usize, _from: &str, _path: &str) -> Option<&'a [u8]> {
+        None
+    }
+    fn crate_env(&self, _krate: usize) -> Option<&CrateEnv<'a>> {
+        None
+    }
+}
+
 impl BlazeProbeChecker {
     pub(crate) fn new(
         store: PathBuf,
@@ -196,31 +221,6 @@ impl BlazeProbeChecker {
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
 
-        struct PackOnlyTexts<'a> {
-            crates: &'a [blaze_world::ToolchainCrate<'a>],
-            packs: &'a [PackView<'a>],
-            frame: &'a Frame,
-        }
-        impl<'a> SourceTexts<'a> for PackOnlyTexts<'a> {
-            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-                let u = self.crates.get(krate)?;
-                let rel = path.strip_prefix(u.shown_from)?;
-                let pack = self.packs.get(krate)?;
-                let entry = pack.find_entry(rel)?;
-                let bytes: &'a [u8] = match entry.read_in(self.frame).ok()? {
-                    FileBytes::Borrowed(b) => b,
-                    FileBytes::Owned(b) => self.frame.alloc_slice_copy(b.as_slice()),
-                };
-                core::str::from_utf8(bytes).ok()
-            }
-            fn read_data(&self, _krate: usize, _from: &str, _path: &str) -> Option<&'a [u8]> {
-                None
-            }
-            fn crate_env(&self, _krate: usize) -> Option<&CrateEnv<'a>> {
-                None
-            }
-        }
-
         let tc_crates = tc.crates();
         let texts = PackOnlyTexts { crates: tc_crates, packs: tc_packs, frame: &frame };
         let mut scanner = LibFeatures::new(LibFeaturesOpts { alloc });
@@ -233,12 +233,15 @@ impl BlazeProbeChecker {
             if !staged {
                 continue;
             }
-            let mut atoms: AVec<'_, (&str, Option<&str>)> = AVec::with_capacity_in(u.cfg.len() + u.features.len(), alloc);
-            atoms.extend_from_slice(u.cfg);
-            for &f in u.features {
-                atoms.push(("feature", Some(f)));
-            }
-            let cfg = Cfg::from_atoms(&atoms, alloc);
+            let atoms = with alloc = alloc {
+                let mut atoms = crate::guarded::Scratch::with_capacity(u.cfg.len() + u.features.len());
+                atoms.extend_from_slice(u.cfg);
+                for &f in u.features {
+                    atoms.push(("feature", Some(f)));
+                }
+                atoms
+            };
+            let cfg = Cfg::from_atoms(atoms.as_slice(), alloc);
             if let Err(err) = scanner.scan(&texts, idx, u.root, &cfg) {
                 return Err(std::format!("scanning library features of `{}` for `{target}`: {err}", u.name));
             }

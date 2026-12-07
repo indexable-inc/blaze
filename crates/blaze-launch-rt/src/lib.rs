@@ -67,6 +67,7 @@ pub mod code_unwind;
 pub mod control;
 pub mod drive;
 pub mod exec;
+pub(crate) mod guarded;
 #[cfg(unix)]
 pub mod fault;
 pub mod hot_blob;

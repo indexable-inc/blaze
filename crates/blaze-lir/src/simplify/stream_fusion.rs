@@ -340,11 +340,16 @@ fn fold_option_tags_and_branches<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<(Func<A>, u32, u32, bool), SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let len = view.len();
     let blocks = view.blocks();
-    let mut rewrites: Vec<TagRewrite, A> = Vec::with_capacity_in(len, alloc);
+    let mut rewrites = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<TagRewrite>| with alloc = wave_alloc { v.free() },
+    );
     for _ in 0..len {
-        rewrites.push(TagRewrite::None);
+        with alloc = wave_alloc { rewrites.push(TagRewrite::None) };
     }
 
     let mut tag_folds = 0u32;
@@ -660,6 +665,8 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<(Func<A>, bool), SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 3 || len == 0 {
@@ -908,12 +915,15 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         }
 
         let pred_emit = EmitVal::resolve(&val_map, dp.pred);
-        let mut merged_args: Vec<EmitVal, A> = Vec::with_capacity_in(dp.argc, alloc);
+        let mut merged_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(dp.argc) },
+            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+        );
         for k in 0..dp.argc {
             let tv = at(view.extra, dp.t_args_start + k);
             let fv = at(view.extra, dp.f_args_start + k);
             if tv == fv {
-                merged_args.push(EmitVal::resolve(&val_map, tv));
+                with alloc = wave_alloc { merged_args.push(EmitVal::resolve(&val_map, tv)) };
                 continue;
             }
             // Algebraic reduction canonicalization:
@@ -931,7 +941,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, fv), &mut fixups);
                 func.extra.push(masked);
                 let combined = push_inst(&mut func, acc_op, Flags::NONE, acc_ty, bin_at, loc);
-                merged_args.push(EmitVal::New(combined));
+                with alloc = wave_alloc { merged_args.push(EmitVal::New(combined)) };
             } else if let Some((acc_op, delta, acc_ty)) = match_masked_accum(&view, fv, tv) {
                 let z = push_zero_const(&mut func, acc_ty, loc);
                 let sel_at = to_u32(func.extra.len());
@@ -943,7 +953,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, tv), &mut fixups);
                 func.extra.push(masked);
                 let combined = push_inst(&mut func, acc_op, Flags::NONE, acc_ty, bin_at, loc);
-                merged_args.push(EmitVal::New(combined));
+                with alloc = wave_alloc { merged_args.push(EmitVal::New(combined)) };
             } else {
                 let ty = Ty(at(view.tys, to_idx(tv)));
                 let sel_at = to_u32(func.extra.len());
@@ -951,7 +961,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, tv), &mut fixups);
                 push_emit_val(&mut func, EmitVal::resolve(&val_map, fv), &mut fixups);
                 let sel = push_inst(&mut func, Op::Select, Flags::NONE, ty, sel_at, loc);
-                merged_args.push(EmitVal::New(sel));
+                with alloc = wave_alloc { merged_args.push(EmitVal::New(sel)) };
             }
         }
 
@@ -959,7 +969,7 @@ fn fold_one_pure_filter_diamond<A: Allocator + Copy>(
         let j_at = to_u32(func.extra.len());
         func.extra.push(dp.join_blk);
         func.extra.push(to_u32(merged_args.len()));
-        for &arg in &merged_args {
+        for &arg in merged_args.iter() {
             push_emit_val(&mut func, arg, &mut fixups);
         }
         let j = push_inst(&mut func, Op::Jump, Flags::NONE, Ty::NONE, j_at, loc);

@@ -22,10 +22,12 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use blaze_hash::HashMap;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Bump};
 use blaze_surface::{Binding, BindingState, Def, DefKind, Edition, Namespace, Visibility};
 
 use crate::crate_scope::Dep;
+use crate::guarded::{dedup_sorted, guard};
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
 use crate::resolve::Built;
@@ -325,10 +327,13 @@ pub(crate) fn facts_digest(facts: CrateFacts<'_>, alloc: Alloc<'_>) -> ContentId
     if (1..reaches.len()).all(|i| reaches.get(i - 1) < reaches.get(i)) {
         feed(&mut h, reaches);
     } else {
-        let mut set = AVec::from_iter_in(reaches.iter(), alloc);
-        set.sort_unstable();
-        set.dedup();
-        feed(&mut h, Reaches::Keys(set.as_slice()));
+        with alloc = alloc {
+            let mut set = guard(Vec::with_capacity(reaches.len()), alloc);
+            set.0.extend_from_iter(reaches.iter());
+            set.0.sort_unstable();
+            dedup_sorted(&mut set.0);
+            feed(&mut h, Reaches::Keys(set.0.as_slice()));
+        }
     }
     h.finish()
 }
@@ -354,12 +359,20 @@ pub fn encode_handed<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)
 /// The read list record of a solve of `here`: `handed`, each crate whose exports record it was
 /// given with that record's digest, and the questions it asked.
 pub(crate) fn encode<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>], alloc: Alloc<'b>) -> AVec<'b, u8> {
-    let mut handed = AVec::from_slice_in(handed, alloc);
-    handed.sort_unstable();
-    handed.dedup();
-    let mut asked = AVec::from_slice_in(asked, alloc);
-    asked.sort_unstable();
-    asked.dedup();
+    with alloc = alloc {
+        encode_in(here, handed, asked)
+    }
+}
+
+fn encode_in<'b>(here: CrateItemKey, handed: &[(CrateItemKey, ContentId)], asked: &[Question<'_>]) -> AVec<'b, u8> using alloc: Alloc<'b> {
+    let mut handed = guard(Vec::from_slice(handed), alloc);
+    handed.0.sort_unstable();
+    dedup_sorted(&mut handed.0);
+    let handed = handed.0.as_slice();
+    let mut asked = guard(Vec::from_slice(asked), alloc);
+    asked.0.sort_unstable();
+    dedup_sorted(&mut asked.0);
+    let asked = asked.0.as_slice();
     let mut out = AVec::with_capacity_in(48 + handed.len() * 64 + asked.len() * 80, alloc);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());

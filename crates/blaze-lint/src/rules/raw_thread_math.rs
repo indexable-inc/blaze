@@ -191,10 +191,8 @@ fn match_coord_stride(view: &View<'_>, k: usize, limit: usize) -> Option<usize> 
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
-    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint, show_message};
+    use crate::rules::tests::{FILE, found, message, none};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::RawThreadMath;
 
@@ -259,12 +257,10 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 2);
-        let mut msg0 = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[0], &mut msg0);
+        let msg0 = message(&only, src, &out, &out.list[0]);
         assert!(msg0.as_str().contains("gpu::Tiles"), "msg0: {}", msg0.as_str());
         assert!(msg0.as_str().contains("gpu::layout::Layout"), "msg0: {}", msg0.as_str());
-        let mut msg1 = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[1], &mut msg1);
+        let msg1 = message(&only, src, &out, &out.list[1]);
         assert!(msg1.as_str().contains("SharedWrite"), "msg1: {}", msg1.as_str());
         assert!(msg1.as_str().contains("SharedRead"), "msg1: {}", msg1.as_str());
     }

@@ -102,6 +102,8 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::guard;
 use blaze_typeck::{Adt, AdtKind, ExprId, FloatTy, IntTy, ItemKey, Name, PNode, PTy, PortableTys, UintTy};
 
 use crate::{BuildError, ground};
@@ -117,6 +119,9 @@ mod niche_table;
 pub const PTR_BYTES: u64 = 8;
 /// log2 of the pointer alignment.
 const PTR_ALIGN: u8 = 3;
+const MAX_TAIL_DEPTH: usize = 1024;
+/// The most types one interior-mutability decision visits (rule 18).
+const MAX_INTERIOR_MUT_TYPES: usize = 1 << 16;
 /// The largest size a layout may have: `isize::MAX` on a 64-bit target.
 pub const MAX_SIZE: u64 = i64::MAX as u64;
 
@@ -1608,13 +1613,16 @@ impl<A: Allocator + Clone> Layouts<A> {
         if let Some(id) = self.done(ty) {
             return Ok(id);
         }
-        let mut todo: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
-        todo.push(ty);
-        let walked = self.of_stack(&mut todo, cx);
+        let mut todo = with alloc = cx.scratch {
+            let mut todo = guard(CapVec::new(), cx.scratch);
+            todo.0.push(ty);
+            todo
+        };
+        let walked = self.of_stack(&mut todo.0, cx);
         if walked.is_err() {
             // A refusal caches nothing: the types still on the stack are marked busy, and a
             // later `of` must lay them out afresh (a missing record may be made by then).
-            for &t in todo.iter() {
+            for &t in todo.0.iter() {
                 if self.by_ty.get(t) == Some(BUSY) {
                     self.by_ty.set(t, NONE);
                 }
@@ -1626,8 +1634,8 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     /// `of`'s work stack: lays out the top of `todo` until it is empty, or stops at a refusal
     /// with the types being laid out still on it.
-    fn of_stack(&mut self, todo: &mut Vec<PTy, Alloc<'_>>, cx: &mut LayoutCx<'_, '_>) -> Result<(), LayoutError> {
-        let mut parts: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
+    fn of_stack(&mut self, todo: &mut CapVec<PTy>, cx: &mut LayoutCx<'_, '_>) -> Result<(), LayoutError> {
+        let mut parts = guard(CapVec::new(), cx.scratch);
         while let Some(&t) = todo.last() {
             if self.done(t).is_some() {
                 todo.pop();
@@ -1635,10 +1643,11 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             self.by_ty.set(t, BUSY);
             let err = |why| LayoutError { ty: t, why };
-            parts.clear();
-            self.parts(t, cx, &mut parts).map_err(err)?;
+            parts.0.clear();
+            let scratch = cx.scratch;
+            self.parts(t, cx, |p| with alloc = scratch { parts.0.push(p) }).map_err(err)?;
             let mut missing = None;
-            for &p in parts.iter() {
+            for &p in parts.0.iter() {
                 if self.done(p).is_none() {
                     if self.by_ty.get(p) == Some(BUSY) {
                         return Err(err(Refusal::Recursive));
@@ -1648,10 +1657,12 @@ impl<A: Allocator + Clone> Layouts<A> {
                 }
             }
             if let Some(p) = missing {
-                todo.push(p);
+                with alloc = cx.scratch {
+                    todo.push(p);
+                }
                 continue;
             }
-            let id = self.compute(t, cx, &parts).map_err(err)?;
+            let id = self.compute(t, cx, &parts.0).map_err(err)?;
             self.by_ty.set(t, id.0);
             todo.pop();
         }
@@ -1670,17 +1681,18 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// A coroutine is answered by its upvars alone (its saved locals are not parts here):
     /// TO BUILD when a static holds one.
     pub fn interior_mut(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<bool, LayoutError> {
-        /// The most types one decision visits (rule 18).
-        const MOST: usize = 1 << 16;
-        let mut todo: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
-        let mut seen: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
-        todo.push(ty);
-        while let Some(t) = todo.pop() {
-            match seen.binary_search(&t) {
+        let scratch = cx.scratch;
+        let mut todo = guard(CapVec::new(), scratch);
+        let mut seen = guard(CapVec::new(), scratch);
+        with alloc = scratch {
+            todo.0.push(ty);
+        }
+        while let Some(t) = todo.0.pop() {
+            match seen.0.binary_search(&t) {
                 Ok(_) => continue,
-                Err(at) => seen.insert(at, t),
+                Err(at) => with alloc = scratch { seen.0.insert_shift(at, t) },
             }
-            if seen.len() > MOST {
+            if seen.0.len() > MAX_INTERIOR_MUT_TYPES {
                 return Err(LayoutError { ty, why: Refusal::TooLarge });
             }
             let node = cx.ground.view().node(t).map_err(|_| LayoutError { ty: t, why: Refusal::Malformed("a type past the ground table") })?;
@@ -1689,7 +1701,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             {
                 return Ok(true);
             }
-            self.parts(t, cx, &mut todo).map_err(|why| LayoutError { ty: t, why })?;
+            self.parts(t, cx, |p| with alloc = scratch { todo.0.push(p) }).map_err(|why| LayoutError { ty: t, why })?;
         }
         Ok(false)
     }
@@ -1699,7 +1711,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// variants' fields one variant after another; nothing for a primitive.
     pub fn field_types(&mut self, ty: PTy, cx: &mut LayoutCx<'_, '_>, out: &mut Vec<PTy, A>) -> Result<(), LayoutError> {
         let from = out.len();
-        self.parts(ty, cx, out).map_err(|why| LayoutError { ty, why })?;
+        self.parts(ty, cx, |p| out.push(p)).map_err(|why| LayoutError { ty, why })?;
         for i in from..out.len() {
             self.of(out[i], cx)?;
         }
@@ -1751,12 +1763,13 @@ impl<A: Allocator + Clone> Layouts<A> {
             });
         }
 
-        let mut field_tys: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
-        self.parts(ty, cx, &mut field_tys).map_err(|why| LayoutError { ty, why })?;
+        let scratch = cx.scratch;
+        let mut field_tys = guard(CapVec::new(), scratch);
+        self.parts(ty, cx, |p| with alloc = scratch { field_tys.0.push(p) }).map_err(|why| LayoutError { ty, why })?;
 
         let mut row_bytes = 0u64;
         let mut max_align = 0u8;
-        for (idx, &fty) in field_tys.iter().enumerate() {
+        for (idx, &fty) in field_tys.0.iter().enumerate() {
             let flay_id = self.of(fty, cx)?;
             let flay = *self.get(flay_id);
             if flay.tail != Tail::Sized {
@@ -1783,27 +1796,33 @@ impl<A: Allocator + Clone> Layouts<A> {
                 is_zst,
             });
         }
-        let column_count = u32::try_from(field_tys.len())
+        let column_count = u32::try_from(field_tys.0.len())
             .map_err(|_| LayoutError { ty, why: Refusal::TooLarge })?;
         Ok(SoaPlan { ty, column_count, row_bytes, max_align })
     }
 
     /// The types `t` holds by value, whose layouts its own needs: in declaration order, an
     /// enum's variants one after another.
-    fn parts<B: Allocator>(&mut self, t: PTy, cx: &mut LayoutCx<'_, '_>, out: &mut Vec<PTy, B>) -> Result<(), Refusal> {
+    fn parts(&mut self, t: PTy, cx: &mut LayoutCx<'_, '_>, mut out: impl FnMut(PTy)) -> Result<(), Refusal> {
         let view = cx.ground.view();
         let node = view.node(t).map_err(|_| Refusal::Malformed("a type past the ground table"))?;
         match node {
-            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => out.extend_from_slice(view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?),
-            PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _) => out.push(e),
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
+                for &p in view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))? {
+                    out(p);
+                }
+            }
+            PNode::Array(e, _) | PNode::Slice(e) | PNode::Pat(e, _) => out(e),
             // A closure (codegen.md, "Closures and the Fn traits"): a struct of one field, its
             // environment, a fact of its identity grounded at the owner's arguments.
             PNode::Closure { owner, ordinal, args: l } => {
                 let facts = cx.facts;
                 let c = facts.closure(owner, ordinal).ok_or(Refusal::NoClosure { owner, ordinal })?;
-                let mut args: blaze_own::AVec<'_, PTy> = blaze_own::AVec::new_in(cx.scratch);
-                args.extend_from_slice(view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?);
-                out.push(ground(c.types, c.env, &args, cx.ground, cx.scratch, facts).map_err(Refusal::Ground)?);
+                let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = with alloc = cx.scratch {
+                    crate::guarded::guard(blaze_own::cap::Vec::from_slice(args), cx.scratch)
+                };
+                out(ground(c.types, c.env, args.0.as_slice(), cx.ground, cx.scratch, facts).map_err(Refusal::Ground)?);
             }
             // A coroutine's state (coroutine.rs): its upvars' tuple first, a fact of its
             // identity grounded at the owner's arguments; the rest is the pass's (`compute`).
@@ -1811,21 +1830,25 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let facts = cx.facts;
                 let of = crate::coroutine_of(view, t).ok_or(Refusal::Malformed("a coroutine node `coroutine_of` does not read"))?;
                 let c = facts.coroutine(of.owner, of.ordinal).ok_or(Refusal::NoCoroutine { owner: of.owner, ordinal: of.ordinal })?;
-                let mut args: blaze_own::AVec<'_, PTy> = blaze_own::AVec::new_in(cx.scratch);
-                args.extend_from_slice(view.list(of.owner_args).map_err(|_| Refusal::Malformed("a list past the ground table"))?);
-                out.push(ground(c.types, c.env, &args, cx.ground, cx.scratch, facts).map_err(Refusal::Ground)?);
+                let args = view.list(of.owner_args).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = with alloc = cx.scratch {
+                    crate::guarded::guard(blaze_own::cap::Vec::from_slice(args), cx.scratch)
+                };
+                out(ground(c.types, c.env, args.0.as_slice(), cx.ground, cx.scratch, facts).map_err(Refusal::Ground)?);
             }
             PNode::Adt(key, l) => {
                 let facts = cx.facts;
                 let adt = facts.adt(key).ok_or(Refusal::NoAdt(key))?;
-                let mut args: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
-                args.extend_from_slice(view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?);
-                if adt.generics as usize != args.len() {
+                let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                let args = with alloc = cx.scratch {
+                    guard(CapVec::from_slice(args), cx.scratch)
+                };
+                if adt.generics as usize != args.0.len() {
                     return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
                 }
                 for (i, f) in adt.fields.iter().enumerate() {
                     let named = |error| Refusal::FieldGround { adt: key, field: i as u32, name: f.name, error };
-                    out.push(ground(adt.types, f.ty, &args, cx.ground, cx.scratch, cx.facts).map_err(named)?);
+                    out(ground(adt.types, f.ty, &args.0, cx.ground, cx.scratch, cx.facts).map_err(named)?);
                 }
             }
             _ => {}
@@ -2168,13 +2191,14 @@ impl<A: Allocator + Clone> Layouts<A> {
         // while walking a deep struct chain like `crossbeam_epoch::Local`). Track visited `PTy`s
         // up to a generous depth bound so valid chains succeed regardless of initial table size
         // while malformed recursive tails are still rejected immediately.
-        const MAX_TAIL_DEPTH: usize = 1024;
-        let mut seen: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
+        let mut seen = guard(CapVec::new(), cx.scratch);
         for _ in 0..MAX_TAIL_DEPTH {
-            if seen.iter().any(|&q| q == p) {
+            if seen.0.contains(&p) {
                 return Err(Refusal::Malformed("a pointee tail that does not end"));
             }
-            seen.push(p);
+            with alloc = cx.scratch {
+                seen.0.push(p);
+            }
             let view = cx.ground.view();
             match view.node(p).map_err(|_| Refusal::Malformed("a type past the ground table"))? {
                 PNode::Str => return Ok(Some(Tail::Slice { stride: 1 })),
@@ -2191,11 +2215,13 @@ impl<A: Allocator + Clone> Layouts<A> {
                         return Ok(None);
                     }
                     let Some(last) = adt.fields.last() else { return Ok(None) };
-                    let mut args: Vec<PTy, Alloc<'_>> = Vec::new_in(cx.scratch);
-                    args.extend_from_slice(view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?);
+                    let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                    let args = with alloc = cx.scratch {
+                        guard(CapVec::from_slice(args), cx.scratch)
+                    };
                     let field = adt.fields.len() as u32 - 1;
                     let named = |error| Refusal::FieldGround { adt: key, field, name: last.name, error };
-                    p = ground(adt.types, last.ty, &args, cx.ground, cx.scratch, cx.facts).map_err(named)?;
+                    p = ground(adt.types, last.ty, &args.0, cx.ground, cx.scratch, cx.facts).map_err(named)?;
                 }
                 PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error => {
                     return Err(Refusal::Malformed("a pointee with no ground form"));

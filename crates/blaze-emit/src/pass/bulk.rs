@@ -132,16 +132,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Some(n) if n <= self.inline_most => {
                 self.ld(X9, a);
                 self.ld(X10, b);
-                let mut to_end: blaze_own::AVec<'_, u32> = blaze_own::AVec::new_in(self.scratch);
+                let scratch = self.scratch;
+                let mut to_end = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<u32>::new(), |v| {
+                    with alloc = scratch { v.free(); }
+                });
                 for (off, size) in pieces(n) {
                     // (`mem` takes `FAR`, `x16`, for an offset past its immediates, never `x0`, `x1`.)
                     self.mem(true, size, X0, X9, off as i32);
                     self.mem(true, size, X1, X10, off as i32);
                     self.put(enc::cmp(X0, X1));
-                    to_end.push(self.here());
+                    with alloc = scratch { to_end.push(self.here()); }
                     self.put(enc::b_cond(Cond::Ne, 0));
                 }
-                for at in to_end {
+                for &at in to_end.iter() {
                     self.land(at)?;
                 }
                 self.put(enc::rev(X0, X0));

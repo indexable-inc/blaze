@@ -26,7 +26,9 @@ use core::cell::RefCell;
 
 use blaze_build::layout::LayoutFacts;
 use blaze_build::{BuildError, Instance};
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
+use crate::guarded::{Covariant, guard};
 use blaze_typeck::{ItemKey, LangItem, List, PNode, PTy, PortableTys, ResolveError};
 
 use crate::fn_shim::past_ground;
@@ -279,7 +281,7 @@ pub(crate) struct Clones {
     copy: Option<ItemKey>,
     /// Ground `Self`, whether it is `Copy`, and the tabled fn whose world asked it (the one
     /// the built function's own calls resolve in), in the order met; a handful a build.
-    copies: RefCell<Vec<(PTy, bool, usize), Alloc<'static>>>,
+    copies: RefCell<Covariant<'static, Vec<(PTy, bool, usize)>>>,
 }
 
 impl Clones {
@@ -289,7 +291,7 @@ impl Clones {
         Ok(Clones {
             clone: program.lang_trait_fn(LangItem::Clone, "clone"),
             copy: program.lang_item(LangItem::Copy)?,
-            copies: RefCell::new(Vec::new_in(alloc)),
+            copies: RefCell::new(Covariant::new(Vec::new(), alloc)),
         })
     }
 
@@ -417,14 +419,18 @@ impl Clones {
             (PNode::Closure { owner, ordinal, args }, Some(copy)) => {
                 let c = facts.closure(owner, ordinal).ok_or(NoteError::Build(BuildError::ClosureOwnerUnchecked { owner, ordinal }))?;
                 let past = |_| NoteError::Build(BuildError::Malformed { what: "a list past the ground table" });
-                let a = blaze_own::Vec::from_slice_in(ground.view().list(args).map_err(past)?, alloc);
-                let env = blaze_build::ground(c.types, c.env, a.as_slice(), ground, alloc, facts).map_err(NoteError::Build)?;
+                let a = with alloc = alloc {
+                    guard(Vec::from_slice(ground.view().list(args).map_err(past)?), alloc)
+                };
+                let env = blaze_build::ground(c.types, c.env, a.0.as_slice(), ground, alloc, facts).map_err(NoteError::Build)?;
                 let PNode::Tuple(l) = ground.view().node(env).map_err(past)? else {
                     return Err(NoteError::Build(BuildError::Malformed { what: "a closure's environment that is not a tuple" }));
                 };
-                let fields = blaze_own::Vec::from_slice_in(ground.view().list(l).map_err(past)?, alloc);
+                let fields = with alloc = alloc {
+                    guard(Vec::from_slice(ground.view().list(l).map_err(past)?), alloc)
+                };
                 let mut all = true;
-                for &f in fields.as_slice() {
+                for &f in fields.0.as_slice() {
                     if !program.holds(caller, copy, f, ground).map_err(NoteError::Resolve)? {
                         all = false;
                         break;
@@ -434,7 +440,10 @@ impl Clones {
             }
             (_, Some(copy)) => program.holds(caller, copy, shim.me, ground).map_err(NoteError::Resolve)?,
         };
-        self.copies.borrow_mut().push((shim.me, copy, caller));
+        let mut copies = self.copies.borrow_mut();
+        with alloc = copies.get().1 {
+            copies.push((shim.me, copy, caller));
+        }
         Ok(())
     }
 
@@ -518,18 +527,16 @@ impl Clone for u32 {
 }
 ";
 
-    fn run_edition(front: NewFront<'static>, body: &str) -> Result<u8, blaze_own::String<blaze_own::Alloc<'static>>> {
+    fn run_edition(front: NewFront<'static>, body: &str) -> Result<u8, crate::run::RunError> {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut text = blaze_own::String::with_capacity_in(PRELUDE.len() + body.len(), alloc);
-        text.push_str(PRELUDE);
-        text.push_str(body);
-        let files = [SourceFile { path: "src/main.rs", text: text.as_str() }];
-        run(&files, "src/main.rs", None, front, blaze_own::testing::heap().shared()).map_err(|e| {
-            use core::fmt::Write as _;
-            let mut s = blaze_own::String::new_in(alloc);
-            let _ = write!(s, "{e}");
-            s
-        })
+        let text = with alloc = alloc {
+            let mut text = crate::guarded::guard(blaze_own::cap::String::with_capacity(PRELUDE.len() + body.len()), alloc);
+            text.0.push_str(PRELUDE);
+            text.0.push_str(body);
+            text
+        };
+        let files = [SourceFile { path: "src/main.rs", text: text.0.as_str() }];
+        run(&files, "src/main.rs", None, front, blaze_own::testing::heap().shared())
     }
 
     #[test]
@@ -564,7 +571,7 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         // 30 + 30 + 30 + 14 + 3 + 5 + 5 = 117
-        assert_eq!(got, Ok(117));
+        assert_eq!(got.unwrap(), 117);
     }
 
     #[test]
@@ -591,7 +598,7 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         // 10 + 7 + 10 + 12 = 39
-        assert_eq!(got, Ok(39));
+        assert_eq!(got.unwrap(), 39);
     }
 
     #[test]
@@ -612,7 +619,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(got, Ok(107));
+        assert_eq!(got.unwrap(), 107);
     }
 
     #[test]
@@ -647,7 +654,7 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(clone_res, Ok(84));
+        assert_eq!(clone_res.unwrap(), 84);
     }
 
     #[test]
@@ -759,6 +766,6 @@ pub extern \"C\" fn main() -> i32 {
 }
 ",
         );
-        assert_eq!(got, Ok(147));
+        assert_eq!(got.unwrap(), 147);
     }
 }

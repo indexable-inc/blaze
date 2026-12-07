@@ -6,7 +6,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, RecordBytes, Strings, Text, check_increasing, check_text, finish_with, index_of,
@@ -37,26 +39,28 @@ blaze_format::record! {
 /// source's, so it fixes the bytes; a later definition of a name shadows an earlier one.
 pub struct TextualEntry<'a> {
     module: ItemKey,
-    rows: AVec<'a, MacroRow>,
+    rows: ScratchVec<'a, MacroRow>,
     staging: Strings<'a>,
     alloc: Alloc<'a>,
 }
 
 impl<'a> TextualEntry<'a> {
     pub fn new_in(module: ItemKey, alloc: Alloc<'a>) -> TextualEntry<'a> {
-        TextualEntry { module, rows: AVec::new_in(alloc), staging: Strings::new_in(alloc), alloc }
+        TextualEntry { module, rows: ScratchVec::new_in(alloc), staging: Strings::new_in(alloc), alloc }
     }
 
     /// The next `macro_rules!` in textual order: its name and its [`crate::MacroDef`]'s item.
     pub fn push(&mut self, name: &str, def: ItemKey) -> Result<(), BuildError> {
         let name = self.staging.push(name, "TextualEntry strings")?;
-        self.rows.push(MacroRow { name, def: def.0 });
+        with alloc = self.alloc {
+            self.rows.push(MacroRow { name, def: def.0 });
+        }
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<RecordBytes<'a>, BuildError> {
         let mut strings = Strings::new_in(self.alloc);
-        for row in &mut self.rows {
+        for row in self.rows.iter_mut() {
             row.name = strings.moved(&self.staging, row.name, "TextualEntry strings")?;
         }
         let mut out =
@@ -131,7 +135,7 @@ pub struct ModuleFile<'a> {
     file: ContentId,
     path: Text,
     inline: Option<ItemIndex>,
-    absent: AVec<'a, Text>,
+    absent: ScratchVec<'a, Text>,
     staging: Strings<'a>,
     alloc: Alloc<'a>,
 }
@@ -149,13 +153,15 @@ impl<'a> ModuleFile<'a> {
     ) -> Result<ModuleFile<'a>, BuildError> {
         let mut staging = Strings::new_in(alloc);
         let path = staging.push(path, "ModuleFile strings")?;
-        Ok(ModuleFile { module, file, path, inline, absent: AVec::new_in(alloc), staging, alloc })
+        Ok(ModuleFile { module, file, path, inline, absent: ScratchVec::new_in(alloc), staging, alloc })
     }
 
     /// A candidate path read and found absent, relative as the module's path is.
     pub fn absent(&mut self, path: &str) -> Result<(), BuildError> {
         let path = self.staging.push(path, "ModuleFile strings")?;
-        self.absent.push(path);
+        with alloc = self.alloc {
+            self.absent.push(path);
+        }
         Ok(())
     }
 
@@ -165,7 +171,7 @@ impl<'a> ModuleFile<'a> {
         self.absent.dedup_by(|a, b| staging.of(*a) == staging.of(*b));
         let mut strings = Strings::new_in(self.alloc);
         let path = strings.moved(&self.staging, self.path, "ModuleFile strings")?;
-        for text in &mut self.absent {
+        for text in self.absent.iter_mut() {
             *text = strings.moved(&self.staging, *text, "ModuleFile strings")?;
         }
         let mut out =

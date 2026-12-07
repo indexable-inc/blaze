@@ -787,7 +787,11 @@ fn blocks_differential(
             let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), block_scopes: blaze_scope::surface::BlockScopes::Modules };
             // The differential's two solves take bytes and check them again: an oracle's path,
             // off the command's (`--block-scopes=bodies` only).
-            let deps = blaze_own::AVec::from_iter_in(job.deps.iter().map(|proof| proof.bytes()), alloc);
+            let deps = with alloc = alloc {
+                let mut deps = crate::guarded::Scratch::with_capacity(job.deps.len());
+                deps.extend_from_iter(job.deps.iter().map(|proof| proof.bytes()));
+                deps
+            };
             blaze_scope::crate_scope::block_scopes_modules_side(&job.input, &deps, job.sysroot, &texts, job.at, &par, Prepares::new_in(bump), bump, out)
                 .map_err(|error| blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: {error}"))
         });
@@ -834,7 +838,11 @@ fn blocks_differential(
             activity: job.board.map(|board| (board, job.clock)),
         };
         let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), block_scopes: blaze_scope::surface::BlockScopes::Modules };
-        let deps = blaze_own::AVec::from_iter_in(job.deps.iter().map(|proof| proof.bytes()), alloc);
+        let deps = with alloc = alloc {
+            let mut deps = crate::guarded::Scratch::with_capacity(job.deps.len());
+            deps.extend_from_iter(job.deps.iter().map(|proof| proof.bytes()));
+            deps
+        };
         match blaze_scope::crate_scope::block_scopes_bodies_side(&modules, &job.input, &deps, job.sysroot, &texts, job.at, &par, Prepares::new_in(bump), bump) {
             Ok(verdict) if verdict.agrees() => (BlocksTally::of(&verdict), None),
             Ok(verdict) => (BlocksTally::of(&verdict), Some(blaze_own::format_in!(job.kept, "{verdict}"))),
@@ -1082,11 +1090,14 @@ fn resolve_single_pass(
     // The crate's failed dependencies (each handed as an error record, engine_names.rs): a path
     // that fails behind one (written into it, or through a glob or import that failed into it)
     // waits on it, counted, never a finding (plan row A8, rule 19; blaze-scope waits_on.rs).
-    let mut failed_deps: blaze_own::AVec<'_, blaze_scope::waits_on::FailedDep<'_>> = blaze_own::AVec::new_in(alloc);
-    failed_deps.extend(job.input.deps.iter().filter_map(|(called, at)| {
-        let (key, name) = blaze_scope::crate_scope::error_record_crate(job.deps.get(*at)?.bytes())?;
-        Some(blaze_scope::waits_on::FailedDep { called: Some(*called), name, key })
-    }));
+    let failed_deps = with alloc = alloc {
+        let mut failed_deps = crate::guarded::Scratch::new();
+        failed_deps.extend_from_iter(job.input.deps.iter().filter_map(|(called, at)| {
+            let (key, name) = blaze_scope::crate_scope::error_record_crate(job.deps.get(*at)?.bytes())?;
+            Some(blaze_scope::waits_on::FailedDep { called: Some(*called), name, key })
+        }));
+        failed_deps
+    };
     let has_surface = !texts.read.borrow().is_empty() || !texts.unread.borrow().is_empty();
     let used_dep_prefixes = match (job.member, &done) {
         (true, Ok(done)) => {

@@ -304,9 +304,9 @@ struct DirEntry {
 /// the header, member directory, sorted [`MemberOffset`] index, and contiguous member payloads.
 pub(crate) struct Writer<'w> {
     header: Header,
-    payloads: AVec<'w, u8>,
-    dir: AVec<'w, DirEntry>,
-    offsets: AVec<'w, MemberOffset>,
+    payloads: crate::guarded::Scratch<'w, u8>,
+    dir: crate::guarded::Scratch<'w, DirEntry>,
+    offsets: crate::guarded::Scratch<'w, MemberOffset>,
     last: Option<u32>,
     alloc: Alloc<'w>,
 }
@@ -318,108 +318,127 @@ const COUNT_AT: usize = 8 + 32 + 32 + 8;
 
 impl<'w> Writer<'w> {
     pub(crate) fn new(header: &Header, alloc: Alloc<'w>) -> Writer<'w> {
-        Writer {
-            header: *header,
-            payloads: AVec::new_in(alloc),
-            dir: AVec::new_in(alloc),
-            offsets: AVec::new_in(alloc),
-            last: None,
-            alloc,
+        with alloc = alloc {
+            Writer {
+                header: *header,
+                payloads: crate::guarded::Scratch::new(),
+                dir: crate::guarded::Scratch::new(),
+                offsets: crate::guarded::Scratch::new(),
+                last: None,
+                alloc,
+            }
         }
     }
 
     /// One member, after every member before it in the crate list.
     pub(crate) fn member(&mut self, m: &Member<'_>) {
+        let alloc = self.alloc;
+        with alloc = alloc {
+            self.write_member(m);
+        }
+    }
+
+    fn write_member(&mut self, m: &Member<'_>) using alloc: Alloc<'_> {
         debug_assert!(self.last.is_none_or(|last| last < m.at), "members are written in the crate list's order");
         self.last = Some(m.at);
         let rel_start = self.payloads.len();
-        let into = &mut self.payloads;
-        fn count(into: &mut AVec<'_, u8>, n: usize) {
+        fn count(into: &mut blaze_own::cap::Vec<u8>, n: usize) using alloc: Alloc<'_> {
             into.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
         }
-        fn bytes(into: &mut AVec<'_, u8>, b: &[u8]) {
+        fn bytes(into: &mut blaze_own::cap::Vec<u8>, b: &[u8]) using alloc: Alloc<'_> {
             count(into, b.len());
             into.extend_from_slice(b);
         }
-        fn name(into: &mut AVec<'_, u8>, name: Name) {
+        fn name(into: &mut blaze_own::cap::Vec<u8>, name: Name) using alloc: Alloc<'_> {
             into.push(name.kind as u8);
             into.extend_from_slice(&name.subject.0);
         }
-        into.extend_from_slice(&m.at.to_le_bytes());
-        name(into, m.unit.name);
-        into.extend_from_slice(&m.unit.prefix);
-        into.push(u8::from(m.unit.test));
-        match &m.state {
-            MemberState::Held(held) => {
-                into.push(0u8);
-                name(into, held.names);
-                into.extend_from_slice(&held.names_out.0);
-                into.extend_from_slice(&held.row.0.0);
-                into.extend_from_slice(&held.uncovered.to_le_bytes());
-                count(into, held.named.len());
-                for label in held.named.iter() {
-                    bytes(into, label.as_bytes());
+        {
+            let into = &mut *self.payloads;
+            into.extend_from_slice(&m.at.to_le_bytes());
+            name(into, m.unit.name);
+            into.extend_from_slice(&m.unit.prefix);
+            into.push(u8::from(m.unit.test));
+            match &m.state {
+                MemberState::Held(held) => {
+                    into.push(0u8);
+                    name(into, held.names);
+                    into.extend_from_slice(&held.names_out.0);
+                    into.extend_from_slice(&held.row.0.0);
+                    into.extend_from_slice(&held.uncovered.to_le_bytes());
+                    count(into, held.named.len());
+                    for label in held.named.iter() {
+                        bytes(into, label.as_bytes());
+                    }
+                    count(into, held.held.len());
+                    for h in held.held.iter() {
+                        into.extend_from_slice(&h.file.to_le_bytes());
+                        name(into, h.slot);
+                        bytes(into, h.path);
+                        into.extend_from_slice(&h.entries.0);
+                    }
                 }
-                count(into, held.held.len());
-                for h in held.held.iter() {
-                    into.extend_from_slice(&h.file.to_le_bytes());
-                    name(into, h.slot);
-                    bytes(into, h.path);
-                    into.extend_from_slice(&h.entries.0);
+                MemberState::CutScope(cut) => {
+                    into.push(4u8);
+                    name(into, cut.names);
+                    into.extend_from_slice(&cut.names_out.0);
+                    name(into, cut.missing);
+                    into.push(u8::from(cut.missing_failed));
+                    count(into, cut.held.len());
+                    for h in cut.held.iter() {
+                        into.extend_from_slice(&h.file.to_le_bytes());
+                        name(into, h.slot);
+                        bytes(into, h.path);
+                        into.extend_from_slice(&h.entries.0);
+                    }
                 }
+                MemberState::Refused(RefusedWhy::ScopeFailed) => into.push(1u8),
+                MemberState::Refused(RefusedWhy::NoNamesTask) => into.push(2u8),
+                MemberState::Refused(RefusedWhy::Unstood) => into.push(3u8),
             }
-            MemberState::CutScope(cut) => {
-                into.push(4u8);
-                name(into, cut.names);
-                into.extend_from_slice(&cut.names_out.0);
-                name(into, cut.missing);
-                into.push(u8::from(cut.missing_failed));
-                count(into, cut.held.len());
-                for h in cut.held.iter() {
-                    into.extend_from_slice(&h.file.to_le_bytes());
-                    name(into, h.slot);
-                    bytes(into, h.path);
-                    into.extend_from_slice(&h.entries.0);
-                }
+            count(into, m.not_held.len());
+            for n in m.not_held.iter() {
+                name(into, *n);
             }
-            MemberState::Refused(RefusedWhy::ScopeFailed) => into.push(1u8),
-            MemberState::Refused(RefusedWhy::NoNamesTask) => into.push(2u8),
-            MemberState::Refused(RefusedWhy::Unstood) => into.push(3u8),
-        }
-        count(into, m.not_held.len());
-        for n in m.not_held.iter() {
-            name(into, *n);
-        }
 
-        let rel_len = self.payloads.len().saturating_sub(rel_start);
-        let rel_offset = u32::try_from(rel_start).unwrap_or(u32::MAX);
-        let len = u32::try_from(rel_len).unwrap_or(u32::MAX);
-        self.dir.push(DirEntry { at: m.at, rel_offset, len });
+            let rel_len = self.payloads.len().saturating_sub(rel_start);
+            let rel_offset = u32::try_from(rel_start).unwrap_or(u32::MAX);
+            let len = u32::try_from(rel_len).unwrap_or(u32::MAX);
+            self.dir.push(DirEntry { at: m.at, rel_offset, len });
 
-        // Index the member's own unit name, every held file outline, and every reached file outline.
-        self.offsets.push(MemberOffset { key: m.unit.name, at: m.at, offset: rel_offset, len });
-        match &m.state {
-            MemberState::Held(held) => {
-                for h in held.held.iter() {
-                    self.offsets.push(MemberOffset { key: h.slot, at: m.at, offset: rel_offset, len });
+            // Index the member's own unit name, every held file outline, and every reached file outline.
+            self.offsets.push(MemberOffset { key: m.unit.name, at: m.at, offset: rel_offset, len });
+            match &m.state {
+                MemberState::Held(held) => {
+                    for h in held.held.iter() {
+                        self.offsets.push(MemberOffset { key: h.slot, at: m.at, offset: rel_offset, len });
+                    }
                 }
-            }
-            MemberState::CutScope(cut) => {
-                for h in cut.held.iter() {
-                    self.offsets.push(MemberOffset { key: h.slot, at: m.at, offset: rel_offset, len });
+                MemberState::CutScope(cut) => {
+                    for h in cut.held.iter() {
+                        self.offsets.push(MemberOffset { key: h.slot, at: m.at, offset: rel_offset, len });
+                    }
                 }
+                MemberState::Refused(_) => {}
             }
-            MemberState::Refused(_) => {}
-        }
-        for &n in m.not_held.iter() {
-            self.offsets.push(MemberOffset { key: n, at: m.at, offset: rel_offset, len });
+            for &n in m.not_held.iter() {
+                self.offsets.push(MemberOffset { key: n, at: m.at, offset: rel_offset, len });
+            }
         }
     }
 
     /// The record's canonical deterministic bytes (rule 25).
     pub(crate) fn finish(mut self) -> AVec<'w, u8> {
         self.offsets.sort_unstable_by(|a, b| (a.key, a.at).cmp(&(b.key, b.at)));
-        self.offsets.dedup_by(|a, b| a.key == b.key && a.at == b.at);
+        let mut kept = 0;
+        for read in 0..self.offsets.len() {
+            let entry = self.offsets[read];
+            if kept == 0 || (self.offsets[kept - 1].key, self.offsets[kept - 1].at) != (entry.key, entry.at) {
+                self.offsets[kept] = entry;
+                kept += 1;
+            }
+        }
+        self.offsets.truncate(kept);
 
         let dir_bytes = self.dir.len().saturating_mul(MEMBER_DIR_ENTRY);
         let index_bytes = self.offsets.len().saturating_mul(MEMBER_OFFSET_ENTRY);
@@ -823,8 +842,8 @@ impl<'r> IndexedView<'r> {
 
     /// Batch `O(k log I)` lookup for `k` edited file or unit keys: locates all owning members via
     /// binary search, deduplicates by `at`, and decodes ONLY those distinct affected members.
-    pub fn lookup_members_by_keys(&self, keys: &[Name], alloc: Alloc<'r>) -> Result<AVec<'r, Member<'r>>, MembersRefused> {
-        let mut spans: AVec<'r, (u32, u32, u32)> = AVec::new_in(alloc);
+    pub fn lookup_members_by_keys(&self, keys: &[Name], alloc: Alloc<'r>) -> Result<crate::guarded::Scratch<'r, Member<'r>>, MembersRefused> {
+        let mut spans = with alloc = alloc { crate::guarded::Scratch::new() };
         let index_bytes = self.index_bytes();
         for &key in keys {
             let needle = encode_name_bytes(key);
@@ -835,17 +854,19 @@ impl<'r> IndexedView<'r> {
                     break;
                 }
                 let entry = decode_member_offset_entry(index_bytes, idx, self.index_start)?;
-                spans.push((entry.at, entry.offset, entry.len));
+                with alloc = alloc { spans.push((entry.at, entry.offset, entry.len)); }
                 idx += 1;
             }
         }
         spans.sort_unstable();
-        spans.dedup();
-        let mut out = AVec::with_capacity_in(spans.len(), alloc);
-        for &(at, offset, len) in spans.iter() {
-            out.push(self.decode_slice(offset, len, at, alloc)?);
+        crate::guarded::dedup_sorted(&mut spans);
+        with alloc = alloc {
+            let mut out = crate::guarded::Scratch::with_capacity(spans.len());
+            for &(at, offset, len) in spans.iter() {
+                out.push(self.decode_slice(offset, len, at, alloc)?);
+            }
+            Ok(out)
         }
-        Ok(out)
     }
 
     /// Looks up a member by its crate list index `at` in `O(log M)` via the sorted member
@@ -883,7 +904,7 @@ impl<'r> IndexedView<'r> {
 pub struct View<'r> {
     pub(crate) header: Header,
     /// Sorted by `at`, each once.
-    members: AVec<'r, Member<'r>>,
+    members: crate::guarded::Scratch<'r, Member<'r>>,
     /// Verified sorted [`MemberOffset`] index bytes borrowed from the record.
     index_bytes: &'r [u8],
     index_start: usize,
@@ -959,13 +980,15 @@ impl<'r> View<'r> {
         }
 
         // 3. Decode every member payload and verify exact slice agreement.
-        let mut members = AVec::with_capacity_in(indexed.member_count, alloc);
+        let mut members = with alloc = alloc {
+            crate::guarded::Scratch::with_capacity(indexed.member_count)
+        };
         for i in 0..indexed.member_count {
             let entry_pos = HEADER_LEN.saturating_add(i.saturating_mul(MEMBER_DIR_ENTRY));
             let Some((at, offset, len)) = decode_dir_entry(dir_bytes, i) else {
                 return Err(MembersRefused::IndexBounds { at: entry_pos });
             };
-            members.push(indexed.decode_slice(offset, len, at, alloc)?);
+            with alloc = alloc { members.push(indexed.decode_slice(offset, len, at, alloc)?); }
         }
         Ok(View {
             header: indexed.header,

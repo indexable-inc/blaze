@@ -456,9 +456,7 @@ mod tests {
 
     #[test]
     fn async_signal_safety_error_display_names_the_violation() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-        let mut buf = blaze_own::String::new_in(alloc);
+        let mut buf = blaze_own::FixedString::<128>::new();
 
         let cases = [
             (AsyncSignalSafetyError::AllocNotSignalSafe, "alloc"),

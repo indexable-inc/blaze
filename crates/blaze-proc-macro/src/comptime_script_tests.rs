@@ -24,7 +24,7 @@ use blaze_comptime_sys::{Fd, Limits as SysLimits, MAC, Os, Ret, Sys, SysOpts, Sy
 use blaze_expand::{CallPath, Edition, ProcCall, ProcKind, ProcLimit, ReadAnswer, lex};
 use blaze_ids::ContentId;
 use blaze_own::{
-    AString, AVec, Alloc, String as OwnString, Vec as OwnVec,
+    Alloc, String as OwnString, Vec as OwnVec,
     planted::{NoPlant, Planted},
 };
 use blaze_sim::{Broken, Config, Tape, check, controls};
@@ -59,7 +59,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn make_env<'a>(pairs: &[(&str, &str)], alloc: Alloc<'a>) -> Env<'a> {
-    let mut vars: AVec<'a, (AString<'a>, AString<'a>)> = OwnVec::new_in(alloc);
+    let mut vars = OwnVec::with_capacity_in(pairs.len(), alloc);
     for &(k, v) in pairs {
         vars.push((OwnString::from_str_in(k, alloc), OwnString::from_str_in(v, alloc)));
     }
@@ -1989,14 +1989,18 @@ fn traced_grant_backing_includes_step_a_deterministic_env() {
         backing
             .env_pairs
             .iter()
-            .find(|(k, _)| k.as_str() == name)
-            .map(|(_, v)| v.as_str())
+            .find(|(k, _)| k.0.as_str() == name)
+            .map(|(_, v)| v.0.as_str())
     };
     assert!(
         backing
             .env_pairs
             .windows(2)
-            .all(|w| w[0].0.as_str().as_bytes() < w[1].0.as_str().as_bytes()),
+            .all(|pair| {
+                let (left, _) = &pair[0];
+                let (right, _) = &pair[1];
+                left.0.as_bytes() < right.0.as_bytes()
+            }),
         "TracedGrantBacking::env_pairs must be strictly sorted and deduplicated"
     );
     for (k, v) in blaze_build_script::toolchain::DETERMINISTIC_SCRIPT_ENV {

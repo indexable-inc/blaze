@@ -13,7 +13,9 @@
 use std::{format, println};
 
 use blaze_own::testing::Counting;
-use blaze_own::{AVec, Alloc, Erased, Vec};
+use blaze_own::{Alloc, Erased};
+
+use crate::scratch::ScratchVec;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::tests::{K1, Plant, Reader, Spec, draw, heap, item, reference};
@@ -33,8 +35,14 @@ enum Held {
 /// each answer against a fresh scratch's (and the reference walk's, so the oracle is itself
 /// checked).
 fn held_agrees(tape: &Tape, held: Held) -> Result<(), Broke> {
+    with alloc = heap() {
+        check_held(tape, held)
+    }
+}
+
+fn check_held(tape: &Tape, held: Held) -> Result<(), Broke> using alloc: Alloc<'static> {
     let count = 2 + tape.below(3, "worlds") as usize;
-    let mut worlds: AVec<'static, AVec<'static, Spec>> = Vec::new_in(heap());
+    let mut worlds: ScratchVec<'static, ScratchVec<'static, Spec>> = ScratchVec::new_in(alloc);
     for _ in 0..count {
         worlds.push(draw(tape));
     }
@@ -75,12 +83,18 @@ fn a_held_scratch_answers_as_a_fresh_one() {
 /// Nine glob nodes, node `i` globbing nodes `i + 1` and `i + 2` (mod 9), node 8 also the value
 /// node 9; every edge written `repeat` times (the same source again: the same reached set), every
 /// chain `chain` modules long (the node, then modules no visibility names).
-fn ring(chain: u32, repeat: u32) -> AVec<'static, Spec> {
+fn ring(chain: u32, repeat: u32) -> ScratchVec<'static, Spec> {
+    with alloc = heap() {
+        ring_graph(chain, repeat)
+    }
+}
+
+fn ring_graph(chain: u32, repeat: u32) -> ScratchVec<'static, Spec> using alloc: Alloc<'static> {
     const NODES: u32 = 9;
-    let mut graph: AVec<'static, Spec> = Vec::new_in(heap());
+    let mut graph: ScratchVec<'static, Spec> = ScratchVec::new_in(alloc);
     for i in 0..NODES {
-        let mut edges: AVec<'static, GlobEdge> = Vec::new_in(heap());
-        let mut targets: AVec<'static, u32> = Vec::new_in(heap());
+        let mut edges: ScratchVec<'static, GlobEdge> = ScratchVec::new_in(alloc);
+        let mut targets: ScratchVec<'static, u32> = ScratchVec::new_in(alloc);
         targets.push((i + 1) % NODES);
         targets.push((i + 2) % NODES);
         if i == NODES - 1 {
@@ -91,7 +105,7 @@ fn ring(chain: u32, repeat: u32) -> AVec<'static, Spec> {
                 edges.push(GlobEdge { source: Def::module(item(to)), vis: Visibility::Public, expansion: 0 });
             }
         }
-        let mut modules: AVec<'static, blaze_id::ItemKey> = Vec::new_in(heap());
+        let mut modules: ScratchVec<'static, blaze_id::ItemKey> = ScratchVec::new_in(alloc);
         modules.push(item(i));
         for j in 1..chain {
             modules.push(item(500_000 + j));

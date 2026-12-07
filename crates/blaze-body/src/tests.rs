@@ -2,11 +2,14 @@
 //! [`VerifyError`] has a body that triggers exactly it, and the text and the record round trip.
 
 use blaze_own::testing::TestHeap;
-use blaze_own::{CollectIn as _, String};
+use blaze_own::cap::String;
+use blaze_own::{Alloc, Erased};
+use core::fmt;
 use blaze_typeck::{PNode, PTys, UintTy};
 
 use crate::body::{List, Mutbl, PTy};
 use crate::code::encode_stmt;
+use crate::guarded::{Owned, own};
 use crate::{
     Block, BlockKind, Body, BodyBuilder, ConstDecl, ConstKind, Local, LocalDecl, LocalKind, Place, Proj,
     Span, Stmt, StmtKind, Table, Unwind, VerifyError, encode, open, try_encode, verify, verify_ref,
@@ -16,22 +19,38 @@ fn parse(text: &str) -> Body<TestHeap> {
     crate::parse(text, TestHeap).unwrap_or_else(|e| panic!("{e:?} in:\n{text}"))
 }
 
-fn print(b: crate::BodyRef<'_>) -> String<TestHeap> {
-    let mut out = String::new_in(TestHeap);
-    crate::print(&b, &mut out).expect("a parsed body prints");
+struct TextSink<'a, 'alloc> {
+    text: &'a mut String,
+    backing: Alloc<'alloc>,
+}
+
+impl fmt::Write for TextSink<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.backing {
+            self.text.push_str(text);
+        }
+        Ok(())
+    }
+}
+
+fn print(b: crate::BodyRef<'_>) -> Owned<String, TestHeap> {
+    let mut out = own(String::new(), TestHeap);
+    let erased = Erased::new(&TestHeap);
+    let mut sink = TextSink { text: &mut out, backing: erased.handle() };
+    crate::print(&b, &mut sink).expect("a parsed body prints");
     out
 }
 
 fn refused(b: &Body<TestHeap>) -> VerifyError {
     match verify(b) {
-        Ok(_) => panic!("verify accepted:\n{}", print(b.view())),
+        Ok(_) => panic!("verify accepted:\n{}", print(b.view()).as_str()),
         Err(e) => e,
     }
 }
 
 fn accepted(b: &Body<TestHeap>) {
     if let Err(e) = verify(b) {
-        panic!("verify refused {e:?}:\n{}", print(b.view()));
+        panic!("verify refused {e:?}:\n{}", print(b.view()).as_str());
     }
 }
 
@@ -131,7 +150,7 @@ fn unwind_to_cleanup_verifies() {
     let one = v.local_place(Local(1));
     assert_eq!(drop, StmtKind::Drop { place: one, target: Block(4), unwind: Unwind::Terminate });
     assert_eq!(v.stmt(v.terminator(Block(4))).kind, StmtKind::Resume);
-    assert_eq!(print(b.view()), UNWIND);
+    assert_eq!(print(b.view()).as_str(), UNWIND);
 }
 
 #[test]
@@ -139,7 +158,7 @@ fn text_round_trips() {
     for text in [STRAIGHT, SWITCH, SUSPEND, UNWIND] {
         let b = parse(text);
         accepted(&b);
-        assert_eq!(print(b.view()), text);
+        assert_eq!(print(b.view()).as_str(), text);
     }
 }
 
@@ -150,7 +169,7 @@ fn record_round_trips() {
         let bytes = encode(&b.view(), TestHeap);
         let read = open(&bytes).expect("a written record opens");
         assert!(verify_ref(read).is_ok(), "the record of\n{text}is refused: {:?}", verify_ref(read).err());
-        assert_eq!(print(read), text);
+        assert_eq!(print(read).as_str(), text);
         assert_eq!(encode(&read, TestHeap).as_slice(), bytes.as_slice());
     }
 }
@@ -163,7 +182,7 @@ fn open_refuses_a_buffer_that_is_no_record() {
 #[test]
 fn bad_row() {
     let mut b = parse(BASE);
-    b.stmts[0].tag = 0;
+    b.columns.stmts[0].tag = 0;
     let want = crate::BadRow { table: Table::Stmts, row: 0, code: 0 };
     assert_eq!(refused(&b), VerifyError::BadRow(want));
 }
@@ -171,14 +190,14 @@ fn bad_row() {
 #[test]
 fn column_length() {
     let mut b = parse(BASE);
-    b.spans.truncate(3);
+    b.columns.spans.truncate(3);
     assert_eq!(refused(&b), VerifyError::ColumnLength { table: Table::Spans, len: 3, want: 4 });
 }
 
 #[test]
 fn out_of_range() {
     let mut b = parse(BASE);
-    b.stmts[2] = encode_stmt(StmtKind::Goto(Block(9)));
+    b.columns.stmts[2] = encode_stmt(StmtKind::Goto(Block(9)));
     let at = crate::Site { table: Table::Stmts, row: 2 };
     assert_eq!(refused(&b), VerifyError::OutOfRange { at, table: Table::Blocks, id: 9 });
 }
@@ -186,42 +205,42 @@ fn out_of_range() {
 #[test]
 fn local_place() {
     let mut b = parse(BASE);
-    b.local_places[1] = 0;
+    b.columns.local_places[1] = 0;
     assert_eq!(refused(&b), VerifyError::LocalPlace { local: Local(1) });
 }
 
 #[test]
 fn place_shape() {
     let mut b = parse(BASE);
-    b.places[3].depth = 2;
+    b.columns.places[3].depth = 2;
     assert_eq!(refused(&b), VerifyError::PlaceShape { place: crate::Place(3) });
 }
 
 #[test]
 fn no_blocks() {
     let mut b = parse("local _0: t0 return\nbb0:\n  return\n");
-    b.blocks.clear();
+    b.columns.blocks.clear();
     assert_eq!(refused(&b), VerifyError::NoBlocks);
 }
 
 #[test]
 fn empty_block() {
     let mut b = parse(BASE);
-    b.blocks[1].end = b.blocks[1].start;
+    b.columns.blocks[1].end = b.columns.blocks[1].start;
     assert_eq!(refused(&b), VerifyError::EmptyBlock { block: Block(1) });
 }
 
 #[test]
 fn block_range() {
     let mut b = parse(BASE);
-    b.blocks[1].end = 5;
+    b.columns.blocks[1].end = 5;
     assert_eq!(refused(&b), VerifyError::BlockRange { block: Block(1) });
 }
 
 #[test]
 fn stmt_block() {
     let mut b = parse(BASE);
-    b.stmt_block[0] = 1;
+    b.columns.stmt_block[0] = 1;
     assert_eq!(refused(&b), VerifyError::StmtBlock { stmt: Stmt(0) });
 }
 
@@ -234,14 +253,14 @@ fn entry_is_cleanup() {
 #[test]
 fn no_terminator() {
     let mut b = parse(BASE);
-    b.stmts[3] = encode_stmt(StmtKind::StorageDead(Local(2)));
+    b.columns.stmts[3] = encode_stmt(StmtKind::StorageDead(Local(2)));
     assert_eq!(refused(&b), VerifyError::NoTerminator { block: Block(1), last: Stmt(3) });
 }
 
 #[test]
 fn terminator_inside() {
     let mut b = parse(BASE);
-    b.stmts[0] = encode_stmt(StmtKind::Return);
+    b.columns.stmts[0] = encode_stmt(StmtKind::Return);
     assert_eq!(refused(&b), VerifyError::TerminatorInside { block: Block(0), stmt: Stmt(0) });
 }
 
@@ -324,7 +343,7 @@ bb1:
 #[test]
 fn cases_unsorted() {
     let mut b = parse(SWITCH);
-    b.cases.swap(0, 2);
+    b.columns.cases.swap(0, 2);
     assert_eq!(refused(&b), VerifyError::CasesUnsorted { stmt: Stmt(0) });
 }
 
@@ -385,13 +404,13 @@ fn intern_ty_overlays_what_the_record_lacks() {
 
     let built = overlay_built();
     accepted(&built);
-    assert_eq!(print(built.view()), OVERLAY);
+    assert_eq!(print(built.view()).as_str(), OVERLAY);
     let v = verify(&built).expect("accepted above");
     let record = PTys::flat(&LACKS, &[]);
     assert_eq!(v.ty(&record, PTy(2)), Ok(PNode::Tuple(List { start: 0, len: 2 })));
     assert_eq!(v.ty(&record, PTy(1)), Ok(PNode::Uint(UintTy::U32)));
     let entries = v.ty_list(&record, List { start: 0, len: 2 }).expect("the overlay's list");
-    assert_eq!(entries.iter().collect_in(TestHeap), [PTy(1), PTy(0)]);
+    assert!(entries.iter().eq([PTy(1), PTy(0)]));
 }
 
 /// `intern_ty` with no record table is refused by name, and the refusal is kept.
@@ -407,11 +426,11 @@ fn intern_ty_needs_the_record() {
 fn overlay_round_trips() {
     let b = parse(OVERLAY);
     accepted(&b);
-    assert_eq!(print(b.view()), OVERLAY);
+    assert_eq!(print(b.view()).as_str(), OVERLAY);
     let bytes = encode(&b.view(), TestHeap);
     let read = open(&bytes).expect("a written record opens");
     assert!(verify_ref(read).is_ok());
-    assert_eq!(print(read), OVERLAY);
+    assert_eq!(print(read).as_str(), OVERLAY);
     assert_eq!(encode(&read, TestHeap).as_slice(), bytes.as_slice());
     let tried = try_encode(&read, TestHeap).expect("far under 2 GiB");
     assert_eq!(tried.as_slice(), bytes.as_slice());
@@ -447,7 +466,7 @@ bb0:
 fn set_discriminant_and_deinit_round_trip() {
     let b = parse(SET_DISCR);
     accepted(&b);
-    assert_eq!(print(b.view()), SET_DISCR);
+    assert_eq!(print(b.view()).as_str(), SET_DISCR);
     let v = verify(&b).expect("accepted above");
     let one = v.local_place(Local(1));
     assert!(v.place(one).of_drop_type);
@@ -456,7 +475,7 @@ fn set_discriminant_and_deinit_round_trip() {
     let bytes = encode(&b.view(), TestHeap);
     let read = open(&bytes).expect("a written record opens");
     assert!(verify_ref(read).is_ok());
-    assert_eq!(print(read), SET_DISCR);
+    assert_eq!(print(read).as_str(), SET_DISCR);
 }
 
 /// A `deinit` or `setdiscr` of a place past the table is refused naming the row and the id:
@@ -466,10 +485,10 @@ fn set_discriminant_and_deinit_bad_place() {
     let at = crate::Site { table: Table::Stmts, row: 0 };
     let want = VerifyError::OutOfRange { at, table: Table::Places, id: 9 };
     let mut b = parse(SET_DISCR);
-    b.stmts[0] = encode_stmt(StmtKind::Deinit(Place(9)));
+    b.columns.stmts[0] = encode_stmt(StmtKind::Deinit(Place(9)));
     assert_eq!(refused(&b), want);
     let mut b = parse(SET_DISCR);
-    b.stmts[0] = encode_stmt(StmtKind::SetDiscriminant { place: Place(9), variant: 0 });
+    b.columns.stmts[0] = encode_stmt(StmtKind::SetDiscriminant { place: Place(9), variant: 0 });
     assert_eq!(refused(&b), want);
 }
 

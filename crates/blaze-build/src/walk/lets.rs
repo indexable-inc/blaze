@@ -42,14 +42,20 @@ pub(super) mod scope;
 impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether `if` condition `cond` holds a `let`: alone or as a link of an `&&` chain.
     pub(super) fn cond_has_let(&self, cond: ExprId) -> Result<bool, BuildError> {
-        let mut todo: Vec<ExprId, A> = Vec::new_in(self.alloc);
-        todo.push(cond);
-        while let Some(x) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(cond);
+        }
+        while let Some(x) = todo.0.pop() {
             match self.expr(x)? {
                 Expr::Let { .. } => return Ok(true),
                 Expr::Binary { op: BinOp::And, lhs, rhs } => {
-                    todo.push(lhs);
-                    todo.push(rhs);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(lhs);
+                    }
+                    with alloc = self.cap_alloc {
+                        todo.0.push(rhs);
+                    }
                 }
                 _ => {}
             }
@@ -71,25 +77,37 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let repr = self.expr_repr(e)?;
         let res = self.join_slot(repr);
         let temps = self.if_let_open(e, cond, links.len())?;
-        self.work.push(Task::IfThen { expr: e, else_, else_block, join, res });
-        if temps {
-            self.work.push(Task::TempScopeEnd { anchor: cond, value: then });
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::IfThen { expr: e, else_, else_block, join, res });
         }
-        self.work.push(Task::ScopeEnd { expr: then, adjusted: true });
-        self.work.push(Task::Eval(then));
+        if temps {
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::TempScopeEnd { anchor: cond, value: then });
+            }
+        }
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::ScopeEnd { expr: then, adjusted: true });
+            self.work.0.push(Task::Eval(then));
+        }
         self.push_links(&links, else_block)
     }
 
     /// The links of condition `cond` left to right: `a && b && c` is `(a && b) && c`.
     fn links_of(&self, cond: ExprId) -> Result<Vec<ExprId, A>, BuildError> {
         let mut links: Vec<ExprId, A> = Vec::new_in(self.alloc);
-        let mut todo: Vec<ExprId, A> = Vec::new_in(self.alloc);
-        todo.push(cond);
-        while let Some(x) = todo.pop() {
+        let mut todo = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            todo.0.push(cond);
+        }
+        while let Some(x) = todo.0.pop() {
             match self.expr(x)? {
                 Expr::Binary { op: BinOp::And, lhs, rhs } => {
-                    todo.push(rhs);
-                    todo.push(lhs);
+                    with alloc = self.cap_alloc {
+                        todo.0.push(rhs);
+                    }
+                    with alloc = self.cap_alloc {
+                        todo.0.push(lhs);
+                    }
                 }
                 _ => links.push(x),
             }
@@ -107,18 +125,24 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let t = self.adjusted_ty(init)?;
                         let g = self.ground_ty(t).map_err(|error| Self::ty_err(init, error))?;
                         if self.pat_does_not_read(pat, g)? {
-                            self.work.push(Task::LetLink { expr: x, fail, no_read: true });
-                            self.work.push(Task::PushNone);
+                            with alloc = self.cap_alloc {
+                                self.work.0.push(Task::LetLink { expr: x, fail, no_read: true });
+                                self.work.0.push(Task::PushNone);
+                            }
                             self.discard_uncaptured_place_effects(init)?;
                             continue;
                         }
                     }
-                    self.work.push(Task::LetLink { expr: x, fail, no_read: false });
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::LetLink { expr: x, fail, no_read: false });
+                    }
                     self.push_scrutinee(init)?;
                 }
                 _ => {
-                    self.work.push(Task::CondLink(fail));
-                    self.work.push(Task::Eval(x));
+                    with alloc = self.cap_alloc {
+                        self.work.0.push(Task::CondLink(fail));
+                        self.work.0.push(Task::Eval(x));
+                    }
                 }
             }
         }
@@ -141,11 +165,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let links = self.links_of(g)?;
         let temps = self.if_let_open(g, g, links.len())?;
         if temps {
-            self.work.push(Task::TempScopeEnd { anchor: g, value: body });
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::TempScopeEnd { anchor: g, value: body });
+            }
         }
-        self.work.push(Task::ScopeEnd { expr: body, adjusted: true });
-        self.work.push(Task::Eval(body));
-        self.work.push(Task::ArmMoves { from, alts });
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::ScopeEnd { expr: body, adjusted: true });
+            self.work.0.push(Task::Eval(body));
+            self.work.0.push(Task::ArmMoves { from, alts });
+        }
         self.push_links(&links, fail)
     }
 
@@ -159,21 +187,25 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         match self.expr(s)? {
             Expr::Local(p) if self.local_drops(p) && self.adjust_rows(init).is_empty() => {
-                self.work.push(Task::Place(s));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Place(s));
+                }
             }
             // An unsized scrutinee (`if let [a, b, c, d] = *chunk`, `let [head, ..] = *s else { .. }`,
             // or a deref of an unsized-tail struct/tuple): an unsized value is never copied, so
             // its place (`V::Unsized`) is what is tested (mirrors walk.rs `Expr::Match`).
             _ if self.is_place_expr(init)? && self.is_unsized_expr(init)? => {
-                self.work.push(Task::Place(init));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Place(init));
+                }
             }
             // A place behind a pointer that needs drop (`if let Reach::Hosted = self.reach`):
             // matched in place, nothing moved (walk/moves.rs `scrutinee_in_place`).
-            _ if self.scrutinee_in_place(init)? => self.work.push(Task::Place(init)),
+            _ if self.scrutinee_in_place(init)? => with alloc = self.cap_alloc { self.work.0.push(Task::Place(init)) },
             // A field of an owned local that needs drop (`if let Some(e) = self.failed`):
             // matched in place (walk/moves/field_scrutinee.rs).
-            _ if self.owned_field_scrutinee(init)?.is_some() => self.work.push(Task::Place(init)),
-            _ => self.work.push(Task::Eval(init)),
+            _ if self.owned_field_scrutinee(init)?.is_some() => with alloc = self.cap_alloc { self.work.0.push(Task::Place(init)) },
+            _ => with alloc = self.cap_alloc { self.work.0.push(Task::Eval(init)) },
         }
         Ok(())
     }
@@ -191,7 +223,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // A whole local keeps the place it has and is the root's owner: a by-value binding
         // moves its part out by the local's field flags (`if let Some(frame) = frame`; walk.rs
         // `scan_flags` gave them, walk/moves.rs `scan_local_scrutinee`), as a `match` arm does.
-        let m = self.matches.len() as u32;
+        let m = self.matches.0.len() as u32;
         let at = if no_read {
             self.no_read_at(init)?
         } else {
@@ -257,12 +289,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let t = self.adjusted_ty(init)?;
             let g = self.ground_ty(t).map_err(|error| Self::ty_err(init, error))?;
             if self.pat_does_not_read(pat, g)? {
-                self.work.push(Task::LetElse(s, true));
-                self.work.push(Task::PushNone);
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::LetElse(s, true));
+                    self.work.0.push(Task::PushNone);
+                }
                 return self.discard_uncaptured_place_effects(init);
             }
         }
-        self.work.push(Task::LetElse(s, false));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::LetElse(s, false));
+        }
         self.push_scrutinee(init)
     }
 
@@ -274,8 +310,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let Stmt::Let { pat, init: Some(init), else_: Some(els), .. } = stmt else {
             return Err(malformed("a `let`-`else` task on another statement"));
         };
-        let mark = *self.temp_marks.last().ok_or(malformed("a `let`-`else` outside a statement"))? as usize;
-        if self.scope_marks.last().is_some_and(|&m| m as usize > mark) {
+        let mark = *self.temp_marks.0.last().ok_or(malformed("a `let`-`else` outside a statement"))? as usize;
+        if self.scope_marks.0.last().is_some_and(|&m| m as usize > mark) {
             return Err(malformed("a drop scope left open inside a `let`-`else` initializer"));
         }
         let v = self.pop()?;
@@ -284,7 +320,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // joins the statement's temporaries with a word, and a binding by value moves its part
         // out of it. A local scrutinee keeps the place it has; a binding by value moves its
         // part out by the local's field flags (walk/moves.rs `scan_local_scrutinee`).
-        let m = self.matches.len() as u32;
+        let m = self.matches.0.len() as u32;
         let at = if no_read {
             self.no_read_at(init)?
         } else {
@@ -327,10 +363,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         // a `return` or `break` in it drops neither again; `let_else_end` puts them back for
         // the matched path, where they drop at the statement's end (`temp_end`).
         self.begin(fail);
-        let mut i = self.scope_pats.len();
+        let mut i = self.scope_pats.0.len();
         while i > mark {
             i -= 1;
-            match self.scope_pats[i] {
+            match self.scope_pats.0[i] {
                 h @ (Held::Rest { .. } | Held::Moved { .. }) => self.drop_held(h, false)?,
                 // An owned environment field is the body's outermost scope's, made before any
                 // statement: never this statement's entry.
@@ -344,11 +380,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if let Some(slot) = scrut_slot {
             self.end_temp_slot(slot);
         }
-        let from = self.let_else_held.len() as u32;
-        self.let_else_held.extend_from_slice(&self.scope_pats[mark..]);
-        self.scope_pats.truncate(mark);
-        self.work.push(Task::LetElseEnd(cont, from, els));
-        self.work.push(Task::Eval(els));
+        let from = self.let_else_held.0.len() as u32;
+        with alloc = self.cap_alloc {
+            self.let_else_held.0.extend_from_slice(&self.scope_pats.0[mark..]);
+        }
+        self.scope_pats.0.truncate(mark);
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::LetElseEnd(cont, from, els));
+            self.work.0.push(Task::Eval(els));
+        }
         Ok(())
     }
 
@@ -359,16 +399,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.pop()?;
         self.unreachable_of(TrapKind::LetElse, Some(els));
         self.begin(cont);
-        let mark = *self.temp_marks.last().ok_or(malformed("a `let`-`else` end outside its statement"))? as usize;
-        if self.scope_pats.len() != mark {
+        let mark = *self.temp_marks.0.last().ok_or(malformed("a `let`-`else` end outside its statement"))? as usize;
+        if self.scope_pats.0.len() != mark {
             return Err(malformed("a `let`-`else`'s `else` block left drop entries behind"));
         }
         let from = from as usize;
-        if from > self.let_else_held.len() {
+        if from > self.let_else_held.0.len() {
             return Err(malformed("a `let`-`else`'s entries set aside out of order"));
         }
-        self.scope_pats.extend_from_slice(&self.let_else_held[from..]);
-        self.let_else_held.truncate(from);
+        with alloc = self.cap_alloc {
+            self.scope_pats.0.extend_from_slice(&self.let_else_held.0[from..]);
+        }
+        self.let_else_held.0.truncate(from);
         Ok(())
     }
 }

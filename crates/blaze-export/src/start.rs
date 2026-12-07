@@ -19,7 +19,7 @@
 use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, RET, Reg, STP_FP_LR};
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_ids::Hasher;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode, read, seal};
 
 use crate::error::ExportError;
@@ -84,9 +84,10 @@ impl Declares for StartBound {
 }
 
 /// The start's `bzcode10` records, encoded, and the one the loader enters.
-pub struct Start<'a> {
+#[blaze::linear]
+pub struct Start {
     /// Each made record's symbol and encoded `bzcode10` bytes, read with [`blaze_tier::record::read`].
-    pub records: AVec<'a, (Symbol, AVec<'a, u8>)>,
+    pub records: Vec<(Symbol, Vec<u8>)>,
     /// What the file's entry is: a made record's symbol, or the program's `main` itself.
     pub entry: Symbol,
     /// On macOS, when the program uses Rust thread-locals, the `__mod_init_func` initializer
@@ -96,7 +97,12 @@ pub struct Start<'a> {
     pub tls_init: Option<Symbol>,
 }
 
-impl<'a> Start<'a> {
+impl Start {
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        free_records(self.records, alloc);
+    }
+
     /// The made records as `bzcode10` [`RecordView`]s to place, read in place.
     pub fn views(&self) -> impl Iterator<Item = (Symbol, RecordView<'_>)> {
         self.records.iter().map(|(symbol, bytes)| match read(bytes) {
@@ -104,6 +110,10 @@ impl<'a> Start<'a> {
             Err(_) => unreachable!("a start record was sealed and encoded by `start` just now"),
         })
     }
+}
+
+fn free_records(#[blaze::consumes] records: Vec<(Symbol, Vec<u8>)>, alloc: Alloc<'_>) {
+    records.drop_with_fn(alloc, |(_, bytes)| bytes.drop_with(alloc));
 }
 
 /// The symbol of a made start record: its own domain, so no program symbol can equal it.
@@ -149,24 +159,24 @@ fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> {
     u32::try_from(idx).map_err(|_| ExportError::TooLarge { what: "start target index", len: u64::MAX })
 }
 
-fn finish_start<'a>(symbol: Symbol, mut e: Emitted<'a>, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+fn finish_start(symbol: Symbol, mut e: Emitted<'_>) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
     e.relocs.sort_by_key(|r| (r.in_relro, r.at));
     declare(&mut e, &StartBound).map_err(|error| ExportError::Record { symbol, error })?;
     let sealed = seal(e).map_err(|error| ExportError::Record { symbol, error })?;
-    let mut out = Vec::new_in(alloc);
+    // The dependency's record encoder takes a vector with a stored allocator.
+    let mut out = blaze_own::Vec::new_in(alloc);
     encode(&sealed, &mut out);
-    Ok(out)
+    Ok(Vec::from_slice(&out))
 }
 
 /// AArch64 `bzcode10` start record from `insts`, GOT-pair sites `(at, target)`, and optional
 /// outside GOT-pair site `(at, name)`.
-fn made_a64<'a>(
+fn made_a64(
     symbol: Symbol,
     insts: &[u32],
     sites: &[(u32, Target)],
     outside: Option<(u32, &str)>,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, ExportError> {
+) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
     let mut e = Emitted::new_in(alloc);
     for &inst in insts {
         e.code.extend_from_slice(&inst.to_le_bytes());
@@ -181,17 +191,16 @@ fn made_a64<'a>(
         e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
         e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
     }
-    finish_start(symbol, e, alloc)
+    finish_start(symbol, e)
 }
 
 /// System V AMD64 (`x86_64`) `bzcode10` start record from raw code bytes and relocations.
-fn made_x64<'a>(
+fn made_x64(
     symbol: Symbol,
     code: &[u8],
     relocs: &[(u32, RelocKind, Target, i64)],
     outside: Option<(u32, RelocKind, &str, i64)>,
-    alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, ExportError> {
+) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
     let mut e = Emitted::new_in(alloc);
     e.code.extend_from_slice(code);
     for &(at, kind, target, addend) in relocs {
@@ -202,14 +211,14 @@ fn made_x64<'a>(
         let idx = push_outside(&mut e, name)?;
         e.relocs.push(Reloc { at, in_relro: false, kind, target: idx, addend });
     }
-    finish_start(symbol, e, alloc)
+    finish_start(symbol, e)
 }
 
 /// The thread-local startup initializer: calls `pthread_key_create(&DESC.key, ender)`, traps on
 /// failure (`KEY_CREATE_FAILED` on ARM64, `ud2` on x86-64), and on macOS writes
 /// `DESC.root = DESC.key * 8` (on Linux, `DESC.root` is statically initialized to the `PT_TLS`
 /// root offset with `ROOT_OWN` set).
-fn tls_init_record<'a>(symbol: Symbol, tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) -> Result<AVec<'a, u8>, ExportError> {
+fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
     let desc = static_target(tls.descriptor);
     let ender = func(tls.ender);
     match platform {
@@ -235,7 +244,7 @@ fn tls_init_record<'a>(symbol: Symbol, tls: TlsRuntime, platform: Platform, allo
                 RET,                   // 68
             ];
             let sites = [(8, desc), (16, ender), (44, desc)];
-            made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")), alloc)
+            made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")))
         }
         Platform::LinuxArm64 => {
             let code = [
@@ -254,7 +263,7 @@ fn tls_init_record<'a>(symbol: Symbol, tls: TlsRuntime, platform: Platform, allo
                 RET,                   // 48
             ];
             let sites = [(8, desc), (16, ender)];
-            made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")), alloc)
+            made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")))
         }
         Platform::LinuxX86_64 => {
             let code: [u8; 32] = [
@@ -273,7 +282,7 @@ fn tls_init_record<'a>(symbol: Symbol, tls: TlsRuntime, platform: Platform, allo
                 (7, RelocKind::Pc32, desc, -4),
                 (14, RelocKind::Pc32, ender, -4),
             ];
-            made_x64(symbol, &code, &relocs, Some((20, RelocKind::GotPc32, "pthread_key_create", -4)), alloc)
+            made_x64(symbol, &code, &relocs, Some((20, RelocKind::GotPc32, "pthread_key_create", -4)))
         }
     }
 }
@@ -281,15 +290,15 @@ fn tls_init_record<'a>(symbol: Symbol, tls: TlsRuntime, platform: Platform, allo
 /// Builds only the `tls_init` `bzcode10` record for a shared library (`export_records_dylib_par`),
 /// without any executable `main` wrapper or `_start` stub. Both Mach-O (`__mod_init_func`) and
 /// ELF (`DT_INIT_ARRAY`) run it automatically during `dlopen`.
-pub(crate) fn tls_init_only<'a>(tls: TlsRuntime, platform: Platform, alloc: Alloc<'a>) -> Result<(Symbol, AVec<'a, u8>), ExportError> {
+pub(crate) fn tls_init_only(tls: TlsRuntime, platform: Platform) -> Result<(Symbol, Vec<u8>), ExportError> using alloc: Alloc<'_> {
     let init_sym = start_symbol("tls_init");
-    let bytes = tls_init_record(init_sym, tls, platform, alloc)?;
+    let bytes = tls_init_record(init_sym, tls, platform)?;
     Ok((init_sym, bytes))
 }
 
 /// The AArch64 wrapper with dyld's (and `__libc_start_main`'s) C main signature, for the forms
 /// that need one; `None` for `CMain` with no `init` call, whose `main` is that already.
-fn wrapper_a64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ExportError> {
+fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Option<Vec<u8>>, ExportError> using alloc: Alloc<'_> {
     match (entry, init) {
         (Entry::CMain { .. }, None) => Ok(None),
         (Entry::CMain { main }, Some(init)) => {
@@ -310,12 +319,12 @@ fn wrapper_a64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 RET,             // 52
             ];
             let sites = [(16, func(init)), (36, func(main))];
-            made_a64(symbol, &code, &sites, None, alloc).map(Some)
+            made_a64(symbol, &code, &sites, None).map(Some)
         }
         (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code = [STP_FP_LR, MOV_FP_SP, ADRP_X16, LDR_X16, BLR_X16, MOV_W0_0, LDP_FP_LR, RET];
-            made_a64(symbol, &code, &[(8, func(main))], None, alloc).map(Some)
+            made_a64(symbol, &code, &[(8, func(main))], None).map(Some)
         }
         (Entry::RustMain { main }, Some(init)) => {
             let code = [
@@ -332,14 +341,14 @@ fn wrapper_a64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 RET,       // 40
             ];
             let sites = [(8, func(init)), (20, func(main))];
-            made_a64(symbol, &code, &sites, None, alloc).map(Some)
+            made_a64(symbol, &code, &sites, None).map(Some)
         }
         (Entry::LangStart { lang_start, main }, None) => {
             let code = [
                 STP_FP_LR, MOV_FP_SP, MOV_X2_X1, SXTW_X1_W0, ADRP_X0, LDR_X0, MOV_W3_0, ADRP_X16, LDR_X16, BLR_X16, LDP_FP_LR, RET,
             ];
             let sites = [(16, func(main)), (28, func(lang_start))];
-            made_a64(symbol, &code, &sites, None, alloc).map(Some)
+            made_a64(symbol, &code, &sites, None).map(Some)
         }
         (Entry::LangStart { lang_start, main }, Some(init)) => {
             let code = [
@@ -361,13 +370,13 @@ fn wrapper_a64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 RET,             // 60
             ];
             let sites = [(12, func(init)), (32, func(main)), (44, func(lang_start))];
-            made_a64(symbol, &code, &sites, None, alloc).map(Some)
+            made_a64(symbol, &code, &sites, None).map(Some)
         }
     }
 }
 
 /// System V AMD64 (`x86_64`) C-main wrapper for `entry`.
-fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Alloc<'a>) -> Result<Option<AVec<'a, u8>>, ExportError> {
+fn wrapper_x64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Option<Vec<u8>>, ExportError> using alloc: Alloc<'_> {
     match (entry, init) {
         (Entry::CMain { .. }, None) => Ok(None),
         (Entry::CMain { main }, Some(init)) => {
@@ -390,7 +399,7 @@ fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 (21, RelocKind::Pc32, func(init), -4),
                 (38, RelocKind::Pc32, func(main), -4),
             ];
-            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+            made_x64(symbol, &code, &relocs, None).map(Some)
         }
         (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
@@ -402,7 +411,7 @@ fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 0x5D, // pop rbp
                 0xC3, // ret
             ];
-            made_x64(symbol, &code, &[(5, RelocKind::Pc32, func(main), -4)], None, alloc).map(Some)
+            made_x64(symbol, &code, &[(5, RelocKind::Pc32, func(main), -4)], None).map(Some)
         }
         (Entry::RustMain { main }, Some(init)) => {
             let code: [u8; 18] = [
@@ -418,7 +427,7 @@ fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 (5, RelocKind::Pc32, func(init), -4),
                 (10, RelocKind::Pc32, func(main), -4),
             ];
-            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+            made_x64(symbol, &code, &relocs, None).map(Some)
         }
         (Entry::LangStart { lang_start, main }, None) => {
             let code: [u8; 26] = [
@@ -436,7 +445,7 @@ fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 (13, RelocKind::Pc32, func(main), -4),
                 (20, RelocKind::Pc32, func(lang_start), -4),
             ];
-            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+            made_x64(symbol, &code, &relocs, None).map(Some)
         }
         (Entry::LangStart { lang_start, main }, Some(init)) => {
             let code: [u8; 45] = [
@@ -459,7 +468,7 @@ fn wrapper_x64<'a>(symbol: Symbol, entry: Entry, init: Option<Symbol>, alloc: Al
                 (32, RelocKind::Pc32, func(main), -4),
                 (39, RelocKind::Pc32, func(lang_start), -4),
             ];
-            made_x64(symbol, &code, &relocs, None, alloc).map(Some)
+            made_x64(symbol, &code, &relocs, None).map(Some)
         }
     }
 }
@@ -473,13 +482,13 @@ pub fn main_of(entry: Entry) -> Symbol {
 }
 
 /// The `bzcode10` start records `entry` needs on `platform` (ARM64 macOS/Linux and x86-64 Linux).
-pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, alloc: Alloc<'a>) -> Result<Start<'a>, ExportError> {
-    let mut records: AVec<'a, (Symbol, AVec<'a, u8>)> = Vec::new_in(alloc);
+pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Result<Start, ExportError> using alloc: Alloc<'_> {
+    let mut records = LinearGuard::new(Vec::new(), move |records| free_records(records, alloc));
     let mut tls_init_mod = None;
     let mut wrapper_init = None;
     if let Some(tls) = tls {
         let init_sym = start_symbol("tls_init");
-        records.push((init_sym, tls_init_record(init_sym, tls, platform, alloc)?));
+        records.push((init_sym, tls_init_record(init_sym, tls, platform)?));
         match platform {
             Platform::MacosArm64 => tls_init_mod = Some(init_sym),
             Platform::LinuxArm64 | Platform::LinuxX86_64 => wrapper_init = Some(init_sym),
@@ -487,8 +496,8 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
     }
     let wrapper_symbol = start_symbol("wrapper");
     let wrapper_bytes = match platform {
-        Platform::MacosArm64 | Platform::LinuxArm64 => wrapper_a64(wrapper_symbol, entry, wrapper_init, alloc)?,
-        Platform::LinuxX86_64 => wrapper_x64(wrapper_symbol, entry, wrapper_init, alloc)?,
+        Platform::MacosArm64 | Platform::LinuxArm64 => wrapper_a64(wrapper_symbol, entry, wrapper_init)?,
+        Platform::LinuxX86_64 => wrapper_x64(wrapper_symbol, entry, wrapper_init)?,
     };
     let c_main = match wrapper_bytes {
         Some(bytes) => {
@@ -505,7 +514,7 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
                 MOV_X29_0, MOV_X30_0, MOV_X5_X0, LDR_X1_SP, ADD_X2_SP_8, MOV_X6_SP, ADRP_X0, LDR_X0, MOV_X3_0, MOV_X4_0, ADRP_X16,
                 LDR_X16, BLR_X16, BRK_0,
             ];
-            let bytes = made_a64(start_sym, &code, &[(24, func(c_main))], Some((40, "__libc_start_main")), alloc)?;
+            let bytes = made_a64(start_sym, &code, &[(24, func(c_main))], Some((40, "__libc_start_main")))?;
             records.push((start_sym, bytes));
             start_sym
         }
@@ -530,11 +539,10 @@ pub fn start<'a>(entry: Entry, tls: Option<TlsRuntime>, platform: Platform, allo
                 &code,
                 &[(23, RelocKind::Pc32, func(c_main), -4)],
                 Some((29, RelocKind::GotPc32, "__libc_start_main", -4)),
-                alloc,
             )?;
             records.push((start_sym, bytes));
             start_sym
         }
     };
-    Ok(Start { records, entry, tls_init: tls_init_mod })
+    Ok(Start { records: LinearGuard::dismiss(records), entry, tls_init: tls_init_mod })
 }

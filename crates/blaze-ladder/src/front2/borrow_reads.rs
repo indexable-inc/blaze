@@ -22,12 +22,14 @@
 //! a body whose types were not checked clean was not borrow checked and lists none.
 
 use blaze_flow_lower::{AdtFacts, BodyOut, CalleeFacts, FieldLead, FieldRegion, Region, RegionsUnread, SigLife, UnreadWhy, Variance};
-use blaze_own::{AVec, Alloc};
+use blaze_hash::cap::Map;
+use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
 
 use super::project::BodyVerdict;
 use super::reads::{Fact, FactKind, Read, ReadsError};
+use crate::guarded::guard;
 
 /// The domain of a [`FactKind::BorrowAdt`] answer.
 /// v3 (lane B11): an ADT's row also holds its fields' regions, its `Copy` impl's needs, and what
@@ -484,22 +486,24 @@ const CLAUSES_DOMAIN: &str = "blaze-ladder front2 borrow clauses v2";
 /// Hashes the full structural shape of a portable type `root` in `tys` using canonical DFS
 /// DAG memoization (table-index-independent, lossless across arbitrarily wide or deeply shared
 /// clause subjects, `O(unique nodes)`).
-fn hash_clause_ty<'a>(
+fn hash_clause_ty(
     tys: tc::PTys<'_>,
     root: tc::PTy,
     h: &mut StableHasher,
-    stack: &mut AVec<'a, tc::PTy>,
-    seen: &mut blaze_hash::Map<u32, u32, blaze_hash::FixedState, Alloc<'a>>,
-) {
+    stack: &mut Vec<tc::PTy>,
+    seen: &mut Map<u32, u32>,
+) using alloc: Alloc<'_> {
     stack.clear();
     seen.clear();
     let mut next_ord = 0u32;
     stack.push(root);
-    let push_list = |tys: tc::PTys<'_>, list: tc::List, stack: &mut AVec<'a, tc::PTy>, h: &mut StableHasher| {
+    let push_list = |tys: tc::PTys<'_>, list: tc::List, stack: &mut Vec<tc::PTy>, h: &mut StableHasher| {
         if let Ok(es) = tys.list(list) {
             h.u32(u32::try_from(es.len()).unwrap_or(u32::MAX));
-            for &e in es.iter().rev() {
-                stack.push(e);
+            with alloc = alloc {
+                for &e in es.iter().rev() {
+                    stack.push(e);
+                }
             }
         } else {
             h.tag(0xfd);
@@ -696,13 +700,14 @@ pub fn clauses_read(item: u128, regions: &dyn blaze_flow_lower::RegionFacts, tys
         Ok(cls) => {
             h.tag(1);
             h.u32(u32::try_from(cls.len()).unwrap_or(u32::MAX));
-            let mut stack: AVec<'_, tc::PTy> = AVec::new_in(alloc);
-            let mut seen: blaze_hash::Map<u32, u32, blaze_hash::FixedState, Alloc<'_>> =
-                blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None });
+            let mut stack = guard(Vec::new(), alloc);
+            let mut seen = guard(Map::new(), alloc);
             for cv in cls {
                 h.u32(cv.nth);
                 h.u32(cv.binders);
-                hash_clause_ty(tys, cv.col.ty(), &mut h, &mut stack, &mut seen);
+                with alloc = alloc {
+                    hash_clause_ty(tys, cv.col.ty(), &mut h, &mut stack.0, &mut seen.0);
+                }
                 h.u32(u32::try_from(cv.col.as_slice().len()).unwrap_or(u32::MAX));
                 for &r in cv.col.as_slice() {
                     region(&mut h, r);

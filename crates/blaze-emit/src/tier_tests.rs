@@ -28,7 +28,8 @@ use blaze_code::record::{Space, Symbol, Target};
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::eval::{self, Outcome, Val};
 use blaze_lir::{Block, Value, View};
-use blaze_own::{ABTreeMap, AString, AVec, Alloc, BTreeMap, Vec, format_in};
+use blaze_own::{Alloc, LinearGuard};
+use blaze_own::cap::{BTreeMap, String};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::record::{encode, place, read, seal};
 use blaze_tier::{
@@ -153,29 +154,78 @@ fn placed(e: Emitted<'static>, tier: TierName) -> Result<Executable, Broke> {
     Ok(exec)
 }
 
+fn free_reason(#[blaze::consumes] why: String) {
+    with alloc = Alloc::global() { why.free(); }
+}
+
+/// A cap string with its teardown attached, suitable for generic ordered-map keys.
+struct Reason(LinearGuard<String, fn(String)>);
+
+impl Reason {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq for Reason {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for Reason {}
+
+impl PartialOrd for Reason {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Reason {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+type GuardedTally = LinearGuard<Tally, fn(Tally)>;
+
 /// What a run could not compare, and what it did: per tier, and per (who, reason).
 struct Tally {
     /// Programs generated and verified.
     cases: u32,
-    compared: ABTreeMap<'static, TierName, u32>,
+    compared: BTreeMap<TierName, u32>,
     /// `(who, reason)`: "the evaluator" for a program no tier was compared on, else the tier.
-    not: ABTreeMap<'static, (&'static str, AString<'static>), u32>,
+    not: BTreeMap<(&'static str, Reason), u32>,
 }
 
 /// Who a program no tier was compared on is counted under.
 const EVALUATOR: &str = "the evaluator";
 
 impl Tally {
-    fn new() -> Tally {
-        Tally { cases: 0, compared: BTreeMap::new_in(Alloc::global()), not: BTreeMap::new_in(Alloc::global()) }
+    fn new() -> GuardedTally {
+        LinearGuard::new(
+            Tally { cases: 0, compared: BTreeMap::new(), not: BTreeMap::new() },
+            Tally::free as fn(Tally),
+        )
     }
 
-    fn not_compared(&mut self, who: &'static str, why: AString<'static>) {
-        *self.not.entry((who, why)).or_insert(0) += 1;
+    fn not_compared(&mut self, who: &'static str, why: String) {
+        let key = (who, Reason(LinearGuard::new(why, free_reason as fn(String))));
+        with alloc = Alloc::global() {
+            if let Some(count) = self.not.get_mut(&key) {
+                *count += 1;
+            } else {
+                self.not.insert(key, 1);
+            }
+        }
     }
 
     fn compared(&mut self, tier: TierName) {
-        *self.compared.entry(tier).or_insert(0) += 1;
+        if let Some(count) = self.compared.get_mut(&tier) {
+            *count += 1;
+        } else {
+            with alloc = Alloc::global() { self.compared.insert(tier, 1); }
+        }
     }
 
     fn compared_of(&self, tier: TierName) -> u32 {
@@ -194,40 +244,70 @@ impl Tally {
             println!("  {}: compared {} of {}", row.name.as_str(), self.compared_of(row.name), self.cases);
         }
         for ((who, why), n) in self.not.iter() {
-            println!("  not compared, {who}: {n} x {why}");
+            println!("  not compared, {who}: {n} x {}", why.as_str());
         }
     }
 }
 
+impl Tally {
+    #[blaze::consumes]
+    fn free(self) {
+        let Tally { compared, not, .. } = self;
+        with alloc = Alloc::global() {
+            compared.free();
+            not.free();
+        }
+    }
+}
+
+struct ReasonWriter<'a> {
+    text: &'a mut String,
+    alloc: Alloc<'static>,
+}
+
+impl core::fmt::Write for ReasonWriter<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        with alloc = self.alloc { self.text.push_str(text); }
+        Ok(())
+    }
+}
+
+fn reason_text(args: core::fmt::Arguments<'_>) -> String {
+    let mut text = blaze_own::LinearGuard::new(String::new(), |text| {
+        with alloc = Alloc::global() { text.free(); }
+    });
+    core::fmt::write(&mut ReasonWriter { text: &mut text, alloc: Alloc::global() }, args).expect("format reason");
+    blaze_own::LinearGuard::dismiss(text)
+}
+
 /// A tier's refusal as its count's reason: the reason without the instruction's number, so one
 /// form is one line.
-fn reason(error: TierError) -> AString<'static> {
+fn reason(error: TierError) -> String {
     match error {
-        TierError::Refused { what, .. } => format_in!(Alloc::global(), "refused: {what}"),
-        other => format_in!(Alloc::global(), "{other}"),
+        TierError::Refused { what, .. } => reason_text(format_args!("refused: {what}")),
+        other => reason_text(format_args!("{other}")),
     }
 }
 
 /// The evaluator's answer on `args`, or why the program is not compared.
-fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, AString<'static>> {
-    let g = Alloc::global();
+fn evaluated(view: View<'_>, args: &[Val]) -> Result<u64, String> {
     match eval::run_in(view, args, FUEL, Alloc::global()) {
-        Err(why) => Err(format_in!(g, "refused: {why}")),
+        Err(why) => Err(reason_text(format_args!("refused: {why}"))),
         Ok(Outcome::Returned(values)) => match values.first() {
             Some(Val::Int(it)) => Ok(*it as u64),
-            _ => Err(format_in!(g, "a return other than one integer")),
+            _ => Err(with alloc = Alloc::global() { String::from_str("a return other than one integer") }),
         },
         // A trap stops this process; traps are run in a child (tests.rs `traps_stop_with_sigtrap`).
-        Ok(Outcome::Trapped(_)) => Err(format_in!(g, "the run traps")),
-        Ok(Outcome::Undefined { why, .. }) => Err(format_in!(g, "undefined behaviour: {why}")),
-        Ok(Outcome::OutOfFuel) => Err(format_in!(g, "out of fuel")),
+        Ok(Outcome::Trapped(_)) => Err(with alloc = Alloc::global() { String::from_str("the run traps") }),
+        Ok(Outcome::Undefined { why, .. }) => Err(reason_text(format_args!("undefined behaviour: {why}"))),
+        Ok(Outcome::OutOfFuel) => Err(with alloc = Alloc::global() { String::from_str("out of fuel") }),
     }
 }
 
 /// One generated program run by every tier as machine code and by the
 /// evaluator: equal returns, or the case is broken. What it could not compare goes to `tally`.
 #[cfg(target_arch = "aarch64")]
-fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<Tally>) -> Result<(), Broke> {
+fn tiers_agree(tape: &Tape, machine: Machine, tally: &RefCell<GuardedTally>) -> Result<(), Broke> {
     let (func, args) = blaze_lir::random::flat(tape, &blaze_lir::random::BASELINE, std::alloc::Global).map_err(|why| Broke::Harness(format!("a generated program does not build: {why:?}")))?;
     let view = func.view();
     blaze_lir::verify(view).map_err(|why| Broke::Harness(format!("a generated program does not verify: {why}")))?;
@@ -326,7 +406,12 @@ fn sum_agrees_in_every_tier() {
         for n in ns {
             let want = match evaluated(view, &[Val::Int(u128::from(n))]) {
                 Ok(want) => want,
-                Err(why) => panic!("the evaluator did not answer sum({n}): {why}"),
+                Err(why) => {
+                    let why = blaze_own::LinearGuard::new(why, |why| {
+                        with alloc = Alloc::global() { why.free(); }
+                    });
+                    panic!("the evaluator did not answer sum({n}): {}", why.as_str());
+                }
             };
             assert_eq!(run::call(&exec, [n, 0, 0, 0]), want, "the {name} tier's sum({n})");
         }

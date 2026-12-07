@@ -101,7 +101,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether walk layout row `l` is a struct or tuple whose last field is unsized (its row in
     /// `layout_fields` holds the tail's offset and no representation).
     pub(super) fn has_unsized_tail(&self, l: u32) -> bool {
-        self.unsized_tails.contains(&l)
+        self.unsized_tails.0.contains(&l)
     }
 
     /// Projects a field of an unsized-tail struct, tuple, or record of ground type `parent_g`
@@ -174,13 +174,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !self.has_unsized_tail(l) {
             return Err(unsupported(base, "a field of an unsized place that is not a struct or tuple ending in a slice, `str` or `dyn`"));
         }
-        let Shape::Fields { first, len } = self.layouts[l as usize].shape else {
+        let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else {
             return Err(malformed("an unsized aggregate that is not a struct or a tuple"));
         };
         if at >= len {
             return Err(malformed("a field index past its aggregate's fields"));
         }
-        let (_, field_off, repr) = self.layout_fields[(first + at) as usize];
+        let (_, field_off, repr) = self.layout_fields.0[(first + at) as usize];
         let field_off = i32::try_from(field_off).map_err(|_| unsupported(e, "a field at 2 GiB or more"))?;
         let V::Unsized(w, woff) = self.pop()? else {
             return Err(malformed("an unsized field without its unsized place"));

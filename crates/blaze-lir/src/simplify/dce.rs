@@ -170,10 +170,15 @@ pub(crate) fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: 
 /// Per block, whether an edge path from the entry reaches it; a terminator with a `jump`
 /// choice (`jump[inst] != NONE`) has only that target as an edge. A work list.
 pub(super) fn reachable<A: Allocator + Copy>(view: &View<'_>, jump: &[u32], alloc: &A) -> Vec<bool, A> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let mut seen = filled(view.blocks(), false, alloc);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(view.blocks(), *alloc);
+    let mut work = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(view.blocks()) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     seen[0] = true;
-    work.push(0);
+    with alloc = wave_alloc { work.push(0) };
     while let Some(b) = work.pop() {
         let end = view.terminator(Block(b));
         let chosen = jump[end];
@@ -181,7 +186,7 @@ pub(super) fn reachable<A: Allocator + Copy>(view: &View<'_>, jump: &[u32], allo
             if let Item::Edge(edge) = item {
                 if (chosen == NONE || edge.ordinal == chosen) && !seen[edge.block as usize] {
                     seen[edge.block as usize] = true;
-                    work.push(edge.block);
+                    with alloc = wave_alloc { work.push(edge.block) };
                 }
             }
         });
@@ -310,6 +315,8 @@ pub(super) struct Edit<A: Allocator> {
 
 /// The function `view` with `edit` made, in `alloc`, verified.
 pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc: A) -> Result<Func<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     if !edit.block_kept[0] {
         return Err(SimplifyError::Refused { inst: 0, what: "a rewrite without the entry block" });
     }
@@ -360,8 +367,11 @@ pub(super) fn rebuild<A: Allocator + Copy>(view: View<'_>, edit: &Edit<A>, alloc
 
     // Coalescing path: merge `A -> Jump(B, args)` chains into single blocks.
     let mut merged_into_pred = filled(blocks, false, &alloc);
-    let mut resolved_stands = Vec::with_capacity_in(len, alloc);
-    resolved_stands.extend_from_slice(&edit.stands);
+    let mut resolved_stands = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(len) },
+        move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { resolved_stands.extend_from_slice(&edit.stands) };
 
     for a in 0..blocks {
         if !edit.block_kept[a] {

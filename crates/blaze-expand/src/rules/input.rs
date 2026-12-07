@@ -3,7 +3,9 @@
 //! fragment's parse reads a slice of them.
 
 use blaze_mem::frame::Frame;
-use blaze_own::Vec;
+use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 use parser::{PrefixEntryPoint, Step, SyntaxKind, T, Tokens};
 
 use super::{At, CallError, Def, DefTok, Engine, First, Msg, SITE, Style};
@@ -44,9 +46,9 @@ impl Level {
 /// A call's input as one flat array of tokens.
 pub(crate) struct View<'c, 'f> {
     call: &'c Call<'c>,
-    pub(crate) toks: Vec<Tok, &'f Frame>,
+    toks: Guarded<'f, CapVec<Tok>>,
     /// For a token that opens a group, the index of its close; else unused.
-    close: Vec<u32, &'f Frame>,
+    close: Guarded<'f, CapVec<u32>>,
     site: Edition,
     /// The parser's words of the window a fragment is parsed in, then [`Tokens::PAD`] words
     /// `EOF`: made for the window's tokens alone, so a parse costs by the fragment's length,
@@ -58,6 +60,12 @@ impl<'c, 'f> View<'c, 'f> {
     /// The tokens an arm of `style` matches: an attribute's arguments and item as two
     /// parenthesized groups, else the input.
     pub(crate) fn new_in(call: &'c Call<'c>, style: Style, frame: &'f Frame) -> View<'c, 'f> {
+        with alloc = Alloc::of(frame) {
+            Self::new(call, style, frame)
+        }
+    }
+
+    fn new(call: &'c Call<'c>, style: Style, frame: &'f Frame) -> View<'c, 'f> using alloc: Alloc<'f> {
         let input = call.input();
         let args = call.attr_args();
         let extra = match style {
@@ -65,44 +73,45 @@ impl<'c, 'f> View<'c, 'f> {
             _ => 0,
         };
         let len = input.len() + extra;
-        let mut toks = Vec::with_capacity_in(len, frame);
+        let mut token_storage = guard(CapVec::with_capacity(len), alloc);
+        let toks = &mut token_storage.0;
         let made = |kind| Tok { kind, src: Src::Made };
-        let stream = |toks: &mut Vec<Tok, &'f Frame>, stream: &TokenStream<'_>, args: bool| {
+
+        fn stream(toks: &mut CapVec<Tok>, stream: &TokenStream<'_>, args: bool) using alloc: Alloc<'_> {
             for (at, token) in stream.tokens().iter().enumerate() {
                 let at = crate::tokens::index(at);
                 let src = if args { Src::Args(at) } else { Src::Input(at) };
                 toks.push(Tok { kind: token.kind, src });
             }
-        };
+        }
         match style {
             Style::Attr => {
                 toks.push(made(TokenKind::Open(Delim::Paren)));
                 if let Some(args) = args {
-                    stream(&mut toks, args, true);
+                    stream(toks, args, true);
                 }
                 toks.push(made(TokenKind::Close(Delim::Paren)));
                 toks.push(made(TokenKind::Open(Delim::Paren)));
-                stream(&mut toks, input, false);
+                stream(toks, input, false);
                 toks.push(made(TokenKind::Close(Delim::Paren)));
             }
-            Style::FnLike | Style::Derive => stream(&mut toks, input, false),
+            Style::FnLike | Style::Derive => stream(toks, input, false),
         }
-        let mut close = Vec::with_capacity_in(toks.len(), frame);
-        close.resize(toks.len(), super::NONE);
-        let mut open = Vec::new_in(frame);
+        let mut close = guard(CapVec::from_elem(super::NONE, toks.len()), alloc);
+        let mut open = guard(CapVec::new(), alloc);
         for (at, tok) in toks.iter().enumerate() {
             match tok.kind {
-                TokenKind::Open(_) => open.push(at),
+                TokenKind::Open(_) => open.0.push(at),
                 TokenKind::Close(_) => {
-                    let start = open.pop().expect("the call's streams were checked balanced (`Checked`)");
-                    close[start] = crate::tokens::index(at);
+                    let start = open.0.pop().expect("the call's streams were checked balanced (`Checked`)");
+                    close.0[start] = crate::tokens::index(at);
                 }
                 _ => {}
             }
         }
         View {
             call,
-            toks,
+            toks: token_storage,
             close,
             site: call.site.edition,
             window: Vec::new_in(frame),
@@ -110,7 +119,7 @@ impl<'c, 'f> View<'c, 'f> {
     }
 
     pub(crate) fn len(&self) -> u32 {
-        crate::tokens::index(self.toks.len())
+        crate::tokens::index(self.toks.0.len())
     }
 
     /// The whole input: the top level.
@@ -119,12 +128,12 @@ impl<'c, 'f> View<'c, 'f> {
     }
 
     pub(crate) fn kind(&self, at: u32) -> TokenKind {
-        self.toks[at as usize].kind
+        self.toks.0[at as usize].kind
     }
 
     /// The close of the group opened at `at`.
     pub(crate) fn close_of(&self, at: u32) -> u32 {
-        self.close[at as usize]
+        self.close.0[at as usize]
     }
 
     /// The inside of the group opened at `at`.
@@ -141,7 +150,7 @@ impl<'c, 'f> View<'c, 'f> {
     }
 
     pub(crate) fn text(&self, at: u32) -> &'c str {
-        match self.toks[at as usize].src {
+        match self.toks.0[at as usize].src {
             Src::Input(i) => self.call.input().text_at(i as usize),
             Src::Args(i) => self.args().text_at(i as usize),
             Src::Made => "",
@@ -150,7 +159,7 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// [`View::text`] as bytes: what a match compares (a copy writes [`View::whole`]).
     pub(crate) fn bytes(&self, at: u32) -> &'c [u8] {
-        match self.toks[at as usize].src {
+        match self.toks.0[at as usize].src {
             Src::Input(i) => self.call.input().bytes_at(i as usize),
             Src::Args(i) => self.args().bytes_at(i as usize),
             Src::Made => b"",
@@ -159,7 +168,7 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// [`View::text`] as a [`WholeText`]: what a copy writes, with no UTF-8 check.
     pub(crate) fn whole(&self, at: u32) -> WholeText<'c> {
-        match self.toks[at as usize].src {
+        match self.toks.0[at as usize].src {
             Src::Input(i) => self.call.input().whole_at(i as usize),
             Src::Args(i) => self.args().whole_at(i as usize),
             Src::Made => WholeText::of(""),
@@ -171,7 +180,7 @@ impl<'c, 'f> View<'c, 'f> {
     }
 
     pub(crate) fn edition(&self, at: u32) -> Edition {
-        let (stream, i) = match self.toks[at as usize].src {
+        let (stream, i) = match self.toks.0[at as usize].src {
             Src::Input(i) => (self.call.input(), i),
             Src::Args(i) => (self.args(), i),
             Src::Made => return self.site,
@@ -181,7 +190,7 @@ impl<'c, 'f> View<'c, 'f> {
 
     /// The origin of the token at `at` where an output token or a diagnostic names it.
     pub(crate) fn origin(&self, at: u32) -> TokenOrigin {
-        match self.toks[at as usize].src {
+        match self.toks.0[at as usize].src {
             Src::Input(i) => TokenOrigin::Input(i),
             Src::Args(i) => TokenOrigin::AttrArgs(i),
             Src::Made => SITE,

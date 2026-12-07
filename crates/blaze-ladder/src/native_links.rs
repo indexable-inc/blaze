@@ -26,11 +26,13 @@ use blaze_hash::FixedState;
 use blaze_ids::producer::{Native, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 pub use blaze_native::Platform;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{AVec, Alloc, Bump};
 use blaze_scope::resolve::CrateNames;
 use blaze_surface::ItemIndex;
 
 use crate::front2::links::{CrateExport, CrateInit, CrateLinks, LinkDecl, LinkKind, LinksError, Modifiers, scope_links};
+use crate::guarded::{Covariant, guard};
 pub use crate::natives::Asked;
 use crate::natives::{CrateNative, NativeError, NativeInputs, NativeSummary, asked, native_key, native_layout, native_library};
 pub use blaze_native::libraries::{Library, LibraryKind, Linked, Source};
@@ -60,43 +62,51 @@ where
     match scope_links(c, bump) {
         Ok(links) => write_table(&links, out),
         Err(refused) => {
-            let mut words = AVec::new_in(bump.alloc());
-            write_words(&mut words, refused).map_err(|_| TableError::Alloc)?;
-            head(out, 1)?;
-            put_str(out, core::str::from_utf8(&words).map_err(|_| TableError::Alloc)?)
+            let alloc = bump.alloc();
+            let mut words = guard(String::new(), alloc);
+            with alloc = alloc {
+                write_words(&mut words.0, refused).map_err(|_| TableError::Alloc)?;
+            }
+            let mut append = |bytes: &[u8]| push_all(out, bytes);
+            head(&mut append, 1)?;
+            put_str(&mut append, words.0.as_str())
         }
     }
 }
 
 /// `links` as a state-0 table.
 pub fn write_table(links: &CrateLinks<'_>, out: &mut AVec<'_, u8>) -> Result<(), TableError> {
-    head(out, 0)?;
+    write_table_to(links, |bytes| push_all(out, bytes))
+}
+
+fn write_table_to(links: &CrateLinks<'_>, mut append: impl FnMut(&[u8]) -> Result<(), TableError>) -> Result<(), TableError> {
+    head(&mut append, 0)?;
     for n in [links.decls.len(), links.foreign.len(), links.exports.len(), links.inits.len()] {
-        put_u32(out, n)?;
+        put_u32(&mut append, n)?;
     }
     for d in links.decls.iter() {
-        put_str(out, d.name)?;
+        put_str(&mut append, d.name)?;
         let kind = match d.kind {
             LinkKind::Dylib => 0u8,
             LinkKind::Static => 1,
             LinkKind::Framework => 2,
         };
         let mods = u8::from(d.modifiers.whole_archive) | (u8::from(d.modifiers.verbatim) << 1);
-        push_all(out, &[kind, mods])?;
-        push_all(out, &d.block.0.to_le_bytes())?;
+        append(&[kind, mods])?;
+        append(&d.block.0.to_le_bytes())?;
     }
     for name in links.foreign.iter() {
-        put_str(out, name)?;
+        put_str(&mut append, name)?;
     }
     for e in links.exports.iter() {
-        put_str(out, e.name)?;
-        push_all(out, &e.item.0.0)?;
-        put_str(out, e.ident)?;
+        put_str(&mut append, e.name)?;
+        append(&e.item.0.0)?;
+        put_str(&mut append, e.ident)?;
     }
     for init in links.inits.iter() {
-        put_str(out, init.section)?;
-        push_all(out, &init.item.0.0)?;
-        push_all(out, &init.priority.unwrap_or(u32::MAX).to_le_bytes())?;
+        put_str(&mut append, init.section)?;
+        append(&init.item.0.0)?;
+        append(&init.priority.unwrap_or(u32::MAX).to_le_bytes())?;
     }
     Ok(())
 }
@@ -254,47 +264,48 @@ pub fn program_layout<'a>(
     native_layout(&NativeInputs { platform, producer, crates: &natives, installs }, seed, bump)
 }
 
-fn as_natives<'a>(crates: &'a [ProgramCrate<'a>], alloc: Alloc<'a>) -> Result<AVec<'a, CrateNative<'a>>, NativeError<'a>> {
-    let mut natives: AVec<'a, CrateNative<'a>> = AVec::try_with_capacity_in(crates.len(), alloc).map_err(|_| NativeError::Alloc)?;
-    for c in crates.iter() {
-        natives.try_push(CrateNative { package: c.package, outputs: c.outputs, links: c.links }).map_err(|_| NativeError::Alloc)?;
+fn as_natives<'a>(crates: &'a [ProgramCrate<'a>], alloc: Alloc<'a>) -> Result<Covariant<'a, Vec<CrateNative<'a>>>, NativeError<'a>> {
+    let mut natives = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc {
+        natives.try_reserve_exact(crates.len()).map_err(|_| NativeError::Alloc)?;
+        for c in crates.iter() {
+            natives.try_push(CrateNative { package: c.package, outputs: c.outputs, links: c.links }).map_err(|_| NativeError::Alloc)?;
+        }
     }
     Ok(natives)
 }
 
-fn head(out: &mut AVec<'_, u8>, state: u8) -> Result<(), TableError> {
-    push_all(out, &TABLE_MAGIC)?;
-    push_all(out, &TABLE_FORM.to_le_bytes())?;
-    push_all(out, &[state, 0])
+fn head(append: &mut impl FnMut(&[u8]) -> Result<(), TableError>, state: u8) -> Result<(), TableError> {
+    append(&TABLE_MAGIC)?;
+    append(&TABLE_FORM.to_le_bytes())?;
+    append(&[state, 0])
 }
 
 fn push_all(out: &mut AVec<'_, u8>, bytes: &[u8]) -> Result<(), TableError> {
-    out.try_reserve(bytes.len()).map_err(|_| TableError::Alloc)?;
-    out.extend_from_slice(bytes);
-    Ok(())
+    out.try_extend_from_slice(bytes).map_err(|_| TableError::Alloc)
 }
 
-fn put_u32(out: &mut AVec<'_, u8>, n: usize) -> Result<(), TableError> {
+fn put_u32(append: &mut impl FnMut(&[u8]) -> Result<(), TableError>, n: usize) -> Result<(), TableError> {
     let n = u32::try_from(n).map_err(|_| TableError::TooLong)?;
-    push_all(out, &n.to_le_bytes())
+    append(&n.to_le_bytes())
 }
 
-fn put_str(out: &mut AVec<'_, u8>, s: &str) -> Result<(), TableError> {
-    put_u32(out, s.len())?;
-    push_all(out, s.as_bytes())
+fn put_str(append: &mut impl FnMut(&[u8]) -> Result<(), TableError>, s: &str) -> Result<(), TableError> {
+    put_u32(append, s.len())?;
+    append(s.as_bytes())
 }
 
 /// A refusal's words, as `{:?}` prints the typed error (it names the crate and the item).
-fn write_words(out: &mut AVec<'_, u8>, refused: LinksError<'_>) -> core::fmt::Result {
-    struct Sink<'o, 'v>(&'o mut AVec<'v, u8>);
+fn write_words(out: &mut String, refused: LinksError<'_>) -> core::fmt::Result using alloc: Alloc<'_> {
+    struct Sink<'o, 'a>(&'o mut String, Alloc<'a>);
     impl core::fmt::Write for Sink<'_, '_> {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.0.try_reserve(s.len()).map_err(|_| core::fmt::Error)?;
-            self.0.extend_from_slice(s.as_bytes());
-            Ok(())
+            with alloc = self.1 {
+                self.0.try_push_str(s).map_err(|_| core::fmt::Error)
+            }
         }
     }
-    core::fmt::write(&mut Sink(out), format_args!("the crate's link table was refused (front2 links.rs): {refused:?}"))
+    core::fmt::write(&mut Sink(out, alloc), format_args!("the crate's link table was refused (front2 links.rs): {refused:?}"))
 }
 
 struct Reader<'b> {

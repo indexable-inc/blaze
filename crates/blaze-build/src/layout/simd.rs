@@ -66,9 +66,10 @@ impl<A: Allocator + Clone> Layouts<A> {
         let adt = facts.adt(key).ok_or(refuse(Refusal::NoAdt(key)))?;
         let field = adt.fields.first().ok_or(refuse(Refusal::Malformed("a `repr(simd)` type without a field")))?;
         let list = view.list(l).map_err(|_| refuse(Refusal::Malformed("a list past the ground table")))?;
-        let mut args: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::with_capacity_in(list.len(), cx.scratch);
-        args.extend_from_slice(list);
-        let array = ground(adt.types, field.ty, args.as_slice(), cx.ground, cx.scratch, facts).map_err(|e| refuse(Refusal::Ground(e)))?;
+        let args = with alloc = cx.scratch {
+            crate::guarded::guard(blaze_own::cap::Vec::from_slice(list), cx.scratch)
+        };
+        let array = ground(adt.types, field.ty, args.0.as_slice(), cx.ground, cx.scratch, facts).map_err(|e| refuse(Refusal::Ground(e)))?;
         let array = self.of(array, cx)?;
         let Fields::Array { elem, stride, count } = self.get(array).fields else {
             return Err(refuse(Refusal::Malformed("a laid-out vector whose field is not an array")));

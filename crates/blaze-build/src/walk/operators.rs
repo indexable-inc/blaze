@@ -147,27 +147,37 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 {
                     return Ok(false);
                 }
-                self.work.push(Task::OpCall(e));
-                self.work.push(Task::Ref);
-                self.work.push(Task::Place(rhs));
-                self.work.push(Task::Ref);
-                self.work.push(Task::Place(lhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::OpCall(e));
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::Place(rhs));
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::Place(lhs));
+                }
             }
             Expr::Binary { lhs, rhs, .. } => {
-                self.work.push(Task::OpCall(e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::OpCall(e));
+                }
                 self.push_operand_value(rhs)?;
                 self.push_operand_value(lhs)?;
             }
             Expr::Unary { op: UnOp::Neg | UnOp::Not, operand } => {
-                self.work.push(Task::OpCall(e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::OpCall(e));
+                }
                 self.push_operand_value(operand)?;
             }
             // The left place first, then the right value ([expr.compound-assign.trait]).
             Expr::AssignOp { lhs, rhs, .. } => {
-                self.work.push(Task::OpCall(e));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::OpCall(e));
+                }
                 self.push_operand_value(rhs)?;
-                self.work.push(Task::Ref);
-                self.work.push(Task::Place(lhs));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Ref);
+                    self.work.0.push(Task::Place(lhs));
+                }
             }
             _ => return Err(malformed("a callee's operator tasks on an expression that is no operator")),
         }
@@ -178,9 +188,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `Expr::MethodCall`): an aggregate is copied before a later operand can write it.
     fn push_operand_value(&mut self, a: ExprId) -> Result<(), BuildError> {
         if let Repr::Agg(_) = self.adjusted_repr(a)? {
-            self.work.push(Task::ArgCopy(a));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::ArgCopy(a));
+            }
         }
-        self.work.push(Task::Eval(a));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::Eval(a));
+        }
         Ok(())
     }
 
@@ -204,8 +218,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let mut row = Vec::new_in(self.alloc);
         row.extend_from_slice(self.ground.view().list(instance.args).map_err(|_| malformed("a callee's arguments past the ground table"))?);
         let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-        let mut reprs = Vec::with_capacity_in(2, self.alloc);
-        let mut passes = Vec::with_capacity_in(2, self.alloc);
+        let mut reprs = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(2), self.cap_alloc)
+        };
+        let mut passes = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(2), self.cap_alloc)
+        };
         let mut nodes = [None, None];
         let mut mismatch = operands.iter().flatten().count() != row.len();
         for (i, operand) in operands.iter().flatten().enumerate() {
@@ -223,8 +241,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 None => g,
             };
             let repr = self.repr(g).map_err(|error| Self::ty_err(a, error))?;
-            reprs.push(repr);
-            passes.push(self.pass(g, repr, abi, Some(item))?);
+            with alloc = self.cap_alloc {
+                reprs.0.push(repr);
+            }
+            with alloc = self.cap_alloc {
+                passes.0.push(self.pass(g, repr, abi, Some(item))?);
+            }
         }
         let refuse = |why| BuildError::Operator { expr: e, op, lhs: nodes[0], rhs: nodes[1], why };
         if mismatch {
@@ -237,7 +259,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let g = self.ground_ty(ty).map_err(|error| Self::ty_err(e, error))?;
         let rrepr = self.repr_at(e, ty)?;
         let rpass = self.pass(g, rrepr, abi, Some(item))?;
-        self.call_instance(Some(e), instance, &reprs, &passes, None, rrepr, rpass)?;
+        self.call_instance(Some(e), instance, &reprs.0, &passes.0, None, rrepr, rpass)?;
         if let PNode::Never = self.node_at(e, ty)? {
             self.pop_val();
             self.unreachable_of(TrapKind::AfterDivergingCall, Some(e));

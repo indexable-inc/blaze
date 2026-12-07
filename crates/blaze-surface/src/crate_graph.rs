@@ -33,7 +33,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterOpts, schema_of};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::column::RecordBytes;
 use crate::kind::Edition;
@@ -318,6 +320,14 @@ pub fn build_crate_graph<'a>(
     crates: &[CrateInput<'_>],
     alloc: Alloc<'a>,
 ) -> Result<RecordBytes<'a>, GraphError> {
+    with alloc = alloc {
+        build_graph(crates)
+    }
+}
+
+fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphError>
+    using alloc: Alloc<'a>
+{
     let n = crates.len();
     if n > MAX_CRATES {
         return Err(GraphError::TooManyCrates { count: n });
@@ -327,10 +337,10 @@ pub fn build_crate_graph<'a>(
         return Err(GraphError::TooManyEdges { count: edge_count });
     }
     // The crates by key: input places sorted by key, which sorts them by prefix as well.
-    let mut by_key: AVec<'a, u32> = Vec::with_capacity_in(n, alloc);
-    by_key.extend((0..n).map(|p| p as u32));
+    let mut by_key: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
+    by_key.extend_from_iter((0..n).map(|p| p as u32));
     by_key.sort_unstable_by_key(|&p| crates[p as usize].key);
-    for &p in &by_key {
+    for &p in by_key.iter() {
         let krate = crates[p as usize].key;
         if krate.prefix() == [0; 8] {
             return Err(GraphError::ReservedPrefix { krate });
@@ -345,7 +355,7 @@ pub fn build_crate_graph<'a>(
             return Err(GraphError::PrefixClash { first, second });
         }
     }
-    let mut rank = Vec::from_elem_in(0u32, n, alloc);
+    let mut rank = ScratchVec::from_elem_in(0u32, n, alloc);
     for (r, &p) in by_key.iter().enumerate() {
         rank[p as usize] = r as u32;
     }
@@ -356,8 +366,8 @@ pub fn build_crate_graph<'a>(
             .map(|r| by_key[r] as usize)
     };
     // Each edge's target, by input place, in each crate's run of `starts`.
-    let mut starts = Vec::from_elem_in(0usize, n + 1, alloc);
-    let mut targets: AVec<'a, u32> = Vec::with_capacity_in(edge_count, alloc);
+    let mut starts = ScratchVec::from_elem_in(0usize, n + 1, alloc);
+    let mut targets: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(edge_count, alloc);
     for (p, krate) in crates.iter().enumerate() {
         starts[p] = targets.len();
         for dep in krate.deps {
@@ -375,15 +385,15 @@ pub fn build_crate_graph<'a>(
     }
     starts[n] = targets.len();
     // Who depends on each crate, by input place: the reverse edges, as runs.
-    let mut rev_starts = Vec::from_elem_in(0usize, n + 1, alloc);
-    for &q in &targets {
+    let mut rev_starts = ScratchVec::from_elem_in(0usize, n + 1, alloc);
+    for &q in targets.iter() {
         rev_starts[q as usize + 1] += 1;
     }
     for q in 0..n {
         rev_starts[q + 1] += rev_starts[q];
     }
-    let mut rev_fill = rev_starts.clone();
-    let mut rev = Vec::from_elem_in(0u32, targets.len(), alloc);
+    let mut rev_fill = ScratchVec::from_slice_in(&rev_starts, alloc);
+    let mut rev = ScratchVec::from_elem_in(0u32, targets.len(), alloc);
     for p in 0..n {
         for &q in &targets[starts[p]..starts[p + 1]] {
             rev[rev_fill[q as usize]] = p as u32;
@@ -391,8 +401,8 @@ pub fn build_crate_graph<'a>(
         }
     }
     // Kahn's order, the ready crate of least key first: a bit per rank.
-    let mut remaining = Vec::from_elem_in(0usize, n, alloc);
-    let mut ready = Vec::from_elem_in(0u64, words_for(n), alloc);
+    let mut remaining = ScratchVec::from_elem_in(0usize, n, alloc);
+    let mut ready = ScratchVec::from_elem_in(0u64, words_for(n), alloc);
     for p in 0..n {
         remaining[p] = starts[p + 1] - starts[p];
         if remaining[p] == 0 {
@@ -401,8 +411,8 @@ pub fn build_crate_graph<'a>(
         }
     }
     const UNPLACED: u32 = u32::MAX;
-    let mut index = Vec::from_elem_in(UNPLACED, n, alloc);
-    let mut order: AVec<'a, u32> = Vec::with_capacity_in(n, alloc);
+    let mut index = ScratchVec::from_elem_in(UNPLACED, n, alloc);
+    let mut order: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
     for i in 0..n {
         let Some(word) = ready.iter().position(|&it| it != 0) else {
             let left = by_key.iter().find(|&&p| index[p as usize] == UNPLACED);
@@ -424,14 +434,14 @@ pub fn build_crate_graph<'a>(
         }
     }
     // The rows, the edges and the names, in index order.
-    let mut crate_rows: AVec<'a, CrateRow> = Vec::with_capacity_in(n, alloc);
-    let mut edge_rows: AVec<'a, EdgeRow> = Vec::with_capacity_in(edge_count, alloc);
-    let mut names: AVec<'a, u8> = Vec::new_in(alloc);
-    let mut slots: AVec<'a, usize> = Vec::new_in(alloc);
-    for &p in &order {
+    let mut crate_rows: ScratchVec<'a, CrateRow> = ScratchVec::with_capacity_in(n, alloc);
+    let mut edge_rows: ScratchVec<'a, EdgeRow> = ScratchVec::with_capacity_in(edge_count, alloc);
+    let mut names: ScratchVec<'a, u8> = ScratchVec::new_in(alloc);
+    let mut slots: ScratchVec<'a, usize> = ScratchVec::new_in(alloc);
+    for &p in order.iter() {
         let krate = &crates[p as usize];
         slots.clear();
-        slots.extend(0..krate.deps.len());
+        slots.extend_from_iter(0..krate.deps.len());
         let target_index = |slot: usize| index[targets[starts[p as usize] + slot] as usize];
         slots.sort_unstable_by(|&a, &b| {
             (krate.deps[a].name.as_bytes(), target_index(a))
@@ -453,7 +463,7 @@ pub fn build_crate_graph<'a>(
             edition: year_of(krate.edition),
             flags: krate.flags.bits(),
         });
-        for &slot in &slots {
+        for &slot in slots.iter() {
             let dep = &krate.deps[slot];
             edge_rows.push(EdgeRow {
                 name_at: names.len() as u32,
@@ -466,7 +476,7 @@ pub fn build_crate_graph<'a>(
     }
     // What each crate loads, its dependencies' rows before its own; and the transpose.
     let words = words_for(n);
-    let mut closure = Vec::from_elem_in(0u64, n * words, alloc);
+    let mut closure = ScratchVec::from_elem_in(0u64, n * words, alloc);
     for i in 0..n {
         let (done, rest) = closure.split_at_mut(i * words);
         let row = &mut rest[..words];
@@ -482,14 +492,14 @@ pub fn build_crate_graph<'a>(
             }
         }
     }
-    let mut dependents = Vec::from_elem_in(0u64, n * words, alloc);
+    let mut dependents = ScratchVec::from_elem_in(0u64, n * words, alloc);
     for i in 0..n {
         for j in (Members { words: &closure[i * words..(i + 1) * words], at: 0, bits: 0 }) {
             dependents[j.at() * words + i / 64] |= 1 << (i % 64);
         }
     }
-    let mut prefix_rows: AVec<'a, PrefixRow> = Vec::with_capacity_in(n, alloc);
-    prefix_rows.extend(by_key.iter().map(|&p| PrefixRow {
+    let mut prefix_rows: ScratchVec<'a, PrefixRow> = ScratchVec::with_capacity_in(n, alloc);
+    prefix_rows.extend_from_iter(by_key.iter().map(|&p| PrefixRow {
         prefix: crates[p as usize].key.prefix(),
         index: index[p as usize],
     }));

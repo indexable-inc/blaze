@@ -124,7 +124,14 @@ impl<'f> Bindings<'f> {
     /// How many values a node binds.
     fn bound(&self, binding: Binding) -> usize {
         let Binding::Nested { start, len } = binding else { return 1 };
-        let mut stack: Vec<(u32, u32, u32), &'f Frame> = Vec::new_in(*self.nodes.allocator());
+        with alloc = blaze_own::Alloc::of(*self.nodes.allocator()) {
+            self.bound_nested(start, len)
+        }
+    }
+
+    fn bound_nested(&self, start: u32, len: u32) -> usize using alloc: blaze_own::Alloc<'_> {
+        let mut storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let stack = &mut storage.0;
         stack.push((start, 0, len));
         let mut total = 0usize;
         while let Some((s, idx, n)) = stack.last_mut() {

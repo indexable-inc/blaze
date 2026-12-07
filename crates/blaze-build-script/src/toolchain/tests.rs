@@ -1,4 +1,5 @@
 use blaze_own::{AString, AVec, Vec};
+use crate::guarded::Scratch;
 use blaze_pins::CLANG_JSON as PIN;
 use blaze_unit_graph::UnitId;
 
@@ -115,11 +116,7 @@ fn a_depfile_lists_what_the_compile_read() {
     let text = "out/a.o: /pkg/a.c /SDK/usr/include/stdio.h \\\n  /SDK/usr/include/a\\ b.h\n";
     let mut reads: AVec<'_, AString<'_>> = Vec::new_in(alloc);
     depfile_reads(text, &mut reads, alloc);
-    let mut actual: AVec<'_, &str> = Vec::new_in(alloc);
-    for r in &reads {
-        actual.push(r.as_str());
-    }
-    assert_eq!(actual.as_slice(), ["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]);
+    assert!(reads.iter().map(|r| r.as_str()).eq(["/pkg/a.c", "/SDK/usr/include/stdio.h", "/SDK/usr/include/a b.h"]));
 }
 
 /// The digest is of the set read, not of the order the compiles finished in.
@@ -290,9 +287,11 @@ fn the_mode_decides_the_runner() {
 #[test]
 fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
     let alloc = blaze_own::testing::heap().alloc();
-    let collect = |flags: &'static str| -> AVec<'static, &'static str> {
-        let mut out = Vec::new_in(alloc);
-        for_each_nix_sysroot_candidate(flags, |dir| out.push(dir));
+    let collect = |flags: &'static str| {
+        let mut out = with alloc = alloc { Scratch::new() };
+        for_each_nix_sysroot_candidate(flags, |dir| {
+            with alloc = alloc { out.push(dir) }
+        });
         out
     };
 
@@ -320,9 +319,11 @@ fn nix_sysroot_candidates_parses_isystem_and_idirafter_flags() {
 #[test]
 fn nix_lib_candidates_parses_crt_and_library_flags() {
     let alloc = blaze_own::testing::heap().alloc();
-    let collect = |flags: &'static str| -> AVec<'static, &'static str> {
-        let mut out = Vec::new_in(alloc);
-        for_each_nix_lib_candidate(flags, |dir| out.push(dir));
+    let collect = |flags: &'static str| {
+        let mut out = with alloc = alloc { Scratch::new() };
+        for_each_nix_lib_candidate(flags, |dir| {
+            with alloc = alloc { out.push(dir) }
+        });
         out
     };
 
@@ -341,9 +342,11 @@ fn nix_lib_candidates_parses_crt_and_library_flags() {
 #[test]
 fn nix_dynamic_linker_and_rpath_flags_parse_raw_ld_and_wl_forms() {
     let alloc = blaze_own::testing::heap().alloc();
-    let rpaths = |flags: &'static str| -> AVec<'static, &'static str> {
-        let mut out = Vec::new_in(alloc);
-        for_each_nix_rpath_in_flags(flags, |dir| out.push(dir));
+    let rpaths = |flags: &'static str| {
+        let mut out = with alloc = alloc { Scratch::new() };
+        for_each_nix_rpath_in_flags(flags, |dir| {
+            with alloc = alloc { out.push(dir) }
+        });
         out
     };
 

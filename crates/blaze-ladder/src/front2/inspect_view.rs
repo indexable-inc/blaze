@@ -21,10 +21,13 @@ use core::alloc::Allocator;
 use core::fmt::Write as _;
 
 use blaze_file_items::{Bodies, Extensions, Outline, detect_blaze_extensions, outline_with_extensions};
-use blaze_hash::HashMap;
-use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_hash::cap::Map;
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
 use blaze_surface::{Attr, AttrKind, Item, ItemDetail, ItemIndex, ItemKind};
 use edition::PackageEdition;
+
+use crate::guarded::{Covariant, format_scratch, guard};
 
 use super::inspect::{
     Hint, InspectError, InspectOpts, LineIndex, clamp_char_boundary, decimal_digits,
@@ -228,10 +231,12 @@ pub fn collect_import_hints<A: Allocator + Copy>(
     let outline = outline_for_edition(source, edition, erased.handle());
 
     // Iterative stack over outline children (`None` = top-level, plus inline `mod` bodies).
-    let mut parents: OwnVec<Option<ItemIndex>, A> = OwnVec::new_in(alloc);
-    parents.push(None);
+    let output_erased = Erased::new(alloc);
+    let scratch = output_erased.handle();
+    let mut parents = guard(Vec::new(), scratch);
+    with alloc = scratch { parents.0.push(None) };
     let mut steps = 0usize;
-    while let Some(parent) = parents.pop() {
+    while let Some(parent) = parents.0.pop() {
         if steps >= MAX_SCAN_STEPS {
             break;
         }
@@ -242,7 +247,7 @@ pub fn collect_import_hints<A: Allocator + Copy>(
             }
             match item.detail {
                 ItemDetail::Mod { inline: true, .. } => {
-                    parents.push(Some(idx));
+                    with alloc = scratch { parents.0.push(Some(idx)) };
                 }
                 ItemDetail::Mod { inline: false, path } => {
                     if let Some(name_r) = item.name {
@@ -256,13 +261,13 @@ pub fn collect_import_hints<A: Allocator + Copy>(
                 }
                 ItemDetail::Use { tree: Some(tree_r) } => {
                     let tree_text = item.text(source, tree_r);
-                    let mut expanded = OwnVec::new_in(alloc);
-                    expand_use_tree(tree_text, &mut expanded, alloc);
-                    for entry in expanded.iter() {
+                    let mut expanded = guard(Vec::new(), scratch);
+                    expand_use_tree(tree_text, &mut expanded.0, scratch);
+                    for entry in expanded.0.iter() {
                         if !entry.path.is_empty() {
                             let mut segs = OwnVec::with_capacity_in(entry.path.len(), alloc);
-                            for seg in entry.path.iter() {
-                                segs.push(OwnString::from_str_in(seg.as_str(), alloc));
+                            for &seg in entry.path.iter() {
+                                segs.push(OwnString::from_str_in(seg, alloc));
                             }
                             use_paths.push(segs);
                         }
@@ -296,13 +301,17 @@ pub fn inspect_file_view<A: Allocator + Copy>(
     let total_lines = line_index.line_count(source);
     let outline = outline_for_edition(source, edition, parse_alloc);
 
-    let module_doc = extract_doc_from_slice(source, None, outline.file_attrs(), MAX_APPENDIX_DOC_CHARS, alloc);
+    let module_doc = with alloc = parse_alloc {
+        extract_doc_from_slice(source, None, outline.file_attrs(), MAX_APPENDIX_DOC_CHARS)
+    }.map(|doc| OwnString::from_str_in(doc.as_str(), alloc));
 
     // 1. Collect all outline items & local symbols from the target file.
-    let mut all_outline: OwnVec<OutlineEntry<A>, A> = OwnVec::new_in(alloc);
-    let mut use_ranges: OwnVec<(usize, usize), A> = OwnVec::new_in(alloc);
-    let mut local_defs: OwnVec<DefRecord<A>, A> = OwnVec::new_in(alloc);
-    let mut imports: OwnVec<UseBinding<A>, A> = OwnVec::new_in(alloc);
+    let output_erased = Erased::new(alloc);
+    let scratch = output_erased.handle();
+    let mut all_outline = guard(Vec::new(), scratch);
+    let mut use_ranges = guard(Vec::new(), scratch);
+    let mut local_defs = guard(Vec::new(), scratch);
+    let mut imports = guard(Vec::new(), scratch);
 
     collect_file_items(
         path,
@@ -311,11 +320,12 @@ pub fn inspect_file_view<A: Allocator + Copy>(
         &line_index,
         true,
         opts.max_inline_doc_chars,
-        &mut all_outline,
-        &mut local_defs,
-        &mut imports,
-        &mut use_ranges,
+        &mut all_outline.0,
+        &mut local_defs.0,
+        &mut imports.0,
+        &mut use_ranges.0,
         alloc,
+        scratch,
     );
 
     // 2. Resolve target slice (`WholeFile`, `Lines`, or `Item` matching ANY item kind).
@@ -323,7 +333,7 @@ pub fn inspect_file_view<A: Allocator + Copy>(
         InspectTarget::WholeFile => (LineRange { start: 1, end: total_lines }, None),
         InspectTarget::Lines(r) => (r.clamp(total_lines), None),
         InspectTarget::Item(wanted) => {
-            let found = find_outline_item(&all_outline, wanted).ok_or(InspectError::ItemNotFound)?;
+            let found = find_outline_item(all_outline.0.as_slice(), wanted).ok_or(InspectError::ItemNotFound)?;
             let range = LineRange { start: found.line, end: found.end_line }.clamp(total_lines);
             let fn_filter = if matches!(found.kind, "fn" | "method") { Some(wanted) } else { None };
             (range, fn_filter)
@@ -332,7 +342,8 @@ pub fn inspect_file_view<A: Allocator + Copy>(
 
     // Keep outline entries overlapping the viewed slice.
     let mut filtered_outline: OwnVec<OutlineEntry<A>, A> = OwnVec::new_in(alloc);
-    for entry in all_outline.into_iter() {
+    all_outline.0.as_mut_slice().reverse();
+    while let Some(entry) = all_outline.0.pop() {
         if view_range.overlaps(entry.line, entry.end_line) {
             filtered_outline.push(entry);
         }
@@ -375,9 +386,8 @@ pub fn inspect_file_view<A: Allocator + Copy>(
                 SemanticStatus::Complete { checked: 0 }
             }
             Err(err) => {
-                let mut raw = OwnString::new_in(alloc);
-                let _ = write!(raw, "{err}");
-                let reason = shorten_reason(raw.as_str(), alloc);
+                let raw = format_scratch(scratch, format_args!("{err}"));
+                let reason = shorten_reason(raw.0.as_str(), alloc);
                 SemanticStatus::Unavailable { reason }
             }
         }
@@ -392,9 +402,9 @@ pub fn inspect_file_view<A: Allocator + Copy>(
         for ctx in context_files {
             let ctx_outline = outline_for_edition(ctx.text, edition, parse_alloc);
             let ctx_lines = LineIndex::new(ctx.text, alloc);
-            let mut unused_outline = OwnVec::new_in(alloc);
-            let mut unused_imports = OwnVec::new_in(alloc);
-            let mut unused_uses = OwnVec::new_in(alloc);
+            let mut unused_outline = guard(Vec::new(), scratch);
+            let mut unused_imports = guard(Vec::new(), scratch);
+            let mut unused_uses = guard(Vec::new(), scratch);
             collect_file_items(
                 ctx.path,
                 ctx.text,
@@ -402,11 +412,12 @@ pub fn inspect_file_view<A: Allocator + Copy>(
                 &ctx_lines,
                 false,
                 opts.max_inline_doc_chars,
-                &mut unused_outline,
-                &mut all_defs,
-                &mut unused_imports,
-                &mut unused_uses,
+                &mut unused_outline.0,
+                &mut all_defs.0,
+                &mut unused_imports.0,
+                &mut unused_uses.0,
                 alloc,
+                scratch,
             );
         }
 
@@ -415,9 +426,9 @@ pub fn inspect_file_view<A: Allocator + Copy>(
             source,
             &line_index,
             view_range,
-            &use_ranges,
-            &imports,
-            &all_defs,
+            use_ranges.0.as_slice(),
+            imports.0.as_slice(),
+            all_defs.0.as_slice(),
             &mut inline_docs,
             &mut referenced_docs,
             alloc,
@@ -737,14 +748,14 @@ pub fn render_llm_json<A: Allocator + Copy>(view: &FileView<A>, alloc: A) -> Own
 // Internal outline, doc extraction, use-tree expansion, and symbol resolution
 // ============================================================================
 
-struct DefRecord<A: Allocator> {
-    short_name: OwnString<A>,
-    qualified_name: OwnString<A>,
+struct DefRecord<'src, 'mem> {
+    short_name: Covariant<'mem, String>,
+    qualified_name: Covariant<'mem, String>,
     kind: &'static str,
-    signature: OwnString<A>,
-    doc: OwnString<A>,
-    summary: OwnString<A>,
-    defined_file: OwnString<A>,
+    signature: Covariant<'mem, String>,
+    doc: Covariant<'mem, String>,
+    summary: Covariant<'mem, String>,
+    defined_file: &'src str,
     defined_line: u32,
     def_byte_start: usize,
     def_byte_end: usize,
@@ -752,9 +763,9 @@ struct DefRecord<A: Allocator> {
     is_method: bool,
 }
 
-struct UseBinding<A: Allocator> {
-    path: OwnVec<OwnString<A>, A>,
-    alias: OwnString<A>,
+struct UseBinding<'src, 'mem> {
+    path: Covariant<'mem, Vec<&'src str>>,
+    alias: &'src str,
 }
 
 fn outline_for_edition<'a>(source: &str, edition: PackageEdition, alloc: Alloc<'a>) -> Outline<'a> {
@@ -769,43 +780,47 @@ fn outline_for_edition<'a>(source: &str, edition: PackageEdition, alloc: Alloc<'
     outline_with_extensions(source, surf_ed, Bodies::Skipped, ext, alloc)
 }
 
+struct FrameItem<'mem> {
+    parent: Option<ItemIndex>,
+    container: Option<Covariant<'mem, String>>,
+    container_kind: Option<ItemKind>,
+    depth: u8,
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal collector threading output buffers")]
-fn collect_file_items<A: Allocator + Copy>(
-    file_path: &str,
-    source: &str,
+fn collect_file_items<'src, 'mem, A: Allocator + Copy>(
+    file_path: &'src str,
+    source: &'src str,
     outline: &Outline<'_>,
     line_index: &LineIndex<A>,
     is_local: bool,
     max_inline_doc_chars: usize,
-    out_outline: &mut OwnVec<OutlineEntry<A>, A>,
-    out_defs: &mut OwnVec<DefRecord<A>, A>,
-    out_imports: &mut OwnVec<UseBinding<A>, A>,
-    out_use_ranges: &mut OwnVec<(usize, usize), A>,
+    out_outline: &mut Vec<OutlineEntry<A>>,
+    out_defs: &mut Vec<DefRecord<'src, 'mem>>,
+    out_imports: &mut Vec<UseBinding<'src, 'mem>>,
+    out_use_ranges: &mut Vec<(usize, usize)>,
     alloc: A,
+    scratch: Alloc<'mem>,
 ) {
-    struct FrameItem<A: Allocator> {
-        parent: Option<ItemIndex>,
-        container: Option<OwnString<A>>,
-        container_kind: Option<ItemKind>,
-        depth: u8,
+    let mut work = guard(Vec::new(), scratch);
+    with alloc = scratch {
+        work.0.push(FrameItem { parent: None, container: None, container_kind: None, depth: 0 });
     }
-
-    let mut work: OwnVec<FrameItem<A>, A> = OwnVec::new_in(alloc);
-    work.push(FrameItem { parent: None, container: None, container_kind: None, depth: 0 });
+    let mut children = guard(Vec::new(), scratch);
+    let mut next_frames = guard(Vec::new(), scratch);
     let mut steps = 0usize;
 
-    while let Some(frame) = work.pop() {
+    while let Some(frame) = work.0.pop() {
         if steps >= MAX_SCAN_STEPS {
             break;
         }
         // Collect children in order so pushing nested containers preserves source order.
-        let mut children: OwnVec<(ItemIndex, Item), A> = OwnVec::new_in(alloc);
-        for (idx, item) in outline.children(frame.parent) {
-            children.push((idx, *item));
+        children.0.clear();
+        with alloc = scratch {
+            children.0.extend_from_iter(outline.children(frame.parent).map(|(idx, item)| (idx, *item)));
         }
-        let mut next_frames: OwnVec<FrameItem<A>, A> = OwnVec::new_in(alloc);
 
-        for &(idx, item) in children.iter() {
+        for &(idx, item) in children.0.iter() {
             steps += 1;
             if steps >= MAX_SCAN_STEPS {
                 break;
@@ -824,9 +839,9 @@ fn collect_file_items<A: Allocator + Copy>(
 
             if kind == ItemKind::Use {
                 if is_local {
-                    out_use_ranges.push((byte_start, byte_end));
+                    with alloc = scratch { out_use_ranges.push((byte_start, byte_end)) };
                     if let ItemDetail::Use { tree: Some(tree_r) } = item.detail {
-                        expand_use_tree(item.text(source, tree_r), out_imports, alloc);
+                        expand_use_tree(item.text(source, tree_r), out_imports, scratch);
                     }
                 }
                 continue;
@@ -836,17 +851,19 @@ fn collect_file_items<A: Allocator + Copy>(
                 continue;
             }
 
-            let sig = extract_clean_signature(source, &item, outline.attrs(&item), alloc);
-            let doc_opt = extract_doc_from_slice(source, Some(&item), outline.attrs(&item), MAX_APPENDIX_DOC_CHARS, alloc);
-            let summary_opt = doc_opt
-                .as_ref()
-                .map(|d| OwnString::from_str_in(first_summary_line(d.as_str(), max_inline_doc_chars), alloc));
+            let (sig, doc_opt) = with alloc = scratch {
+                (
+                    extract_clean_signature(source, &item, outline.attrs(&item)),
+                    extract_doc_from_slice(source, Some(&item), outline.attrs(&item), MAX_APPENDIX_DOC_CHARS),
+                )
+            };
+            let summary_opt = doc_opt.as_ref().map(|d| first_summary_line(d.as_str(), max_inline_doc_chars));
 
             let short_name = match kind {
-                ItemKind::Impl => OwnString::from_str_in(short_impl_target_type(sig.as_str()), alloc),
-                ItemKind::ExternBlock => OwnString::from_str_in("extern", alloc),
+                ItemKind::Impl => short_impl_target_type(sig.as_str()),
+                ItemKind::ExternBlock => "extern",
                 _ => match item.name {
-                    Some(nr) => OwnString::from_str_in(item.text(source, nr).trim(), alloc),
+                    Some(nr) => item.text(source, nr).trim(),
                     None => continue,
                 },
             };
@@ -855,81 +872,89 @@ fn collect_file_items<A: Allocator + Copy>(
                 frame.container_kind,
                 Some(ItemKind::Impl | ItemKind::Trait | ItemKind::Enum | ItemKind::Struct | ItemKind::Union)
             );
-            let qualified = if let Some(cont) = &frame.container
-                && !cont.is_empty()
-                && kind != ItemKind::Impl
-            {
-                let mut q = OwnString::with_capacity_in(cont.len() + 2 + short_name.len(), alloc);
-                q.push_str(cont.as_str());
-                q.push_str("::");
-                q.push_str(short_name.as_str());
-                q
-            } else {
-                OwnString::from_str_in(short_name.as_str(), alloc)
+            let qualified = with alloc = scratch {
+                if let Some(cont) = &frame.container
+                    && !cont.is_empty()
+                    && kind != ItemKind::Impl
+                {
+                    let mut q = Covariant::new(String::with_capacity(cont.len() + 2 + short_name.len()), alloc);
+                    q.push_str(cont.as_str());
+                    q.push_str("::");
+                    q.push_str(short_name);
+                    q
+                } else {
+                    Covariant::new(String::from_str(short_name), alloc)
+                }
             };
 
             let kind_str = display_kind(kind, is_member);
+            let output_alloc = alloc;
 
             // Outline includes top-level items plus methods/associated items inside impl/trait/mod (not struct fields).
             if is_local && !matches!(kind, ItemKind::Field | ItemKind::Variant) && frame.depth <= 1 {
-                out_outline.push(OutlineEntry {
-                    kind: kind_str,
-                    name: OwnString::from_str_in(qualified.as_str(), alloc),
-                    signature: OwnString::from_str_in(sig.as_str(), alloc),
-                    doc_summary: summary_opt.as_ref().map(|s| OwnString::from_str_in(s.as_str(), alloc)),
-                    line,
-                    end_line,
-                    depth: frame.depth,
-                });
+                with alloc = scratch {
+                    out_outline.push(OutlineEntry {
+                        kind: kind_str,
+                        name: OwnString::from_str_in(qualified.as_str(), output_alloc),
+                        signature: OwnString::from_str_in(sig.as_str(), output_alloc),
+                        doc_summary: summary_opt.map(|s| OwnString::from_str_in(s, output_alloc)),
+                        line,
+                        end_line,
+                        depth: frame.depth,
+                    });
+                }
             }
 
             // Index into DocIndex when it has a doc comment OR is a named cross-file type/fn/trait/method.
             let has_doc = doc_opt.as_ref().is_some_and(|d| !d.is_empty());
             let indexable_kind = !matches!(kind, ItemKind::Impl | ItemKind::ExternBlock | ItemKind::Field);
-            if indexable_kind && (has_doc || !is_local) && !short_name.is_empty() {
-                let doc = doc_opt.unwrap_or_else(|| OwnString::new_in(alloc));
-                let summary = summary_opt.unwrap_or_else(|| OwnString::new_in(alloc));
-                out_defs.push(DefRecord {
-                    short_name: OwnString::from_str_in(short_name.as_str(), alloc),
-                    qualified_name: OwnString::from_str_in(qualified.as_str(), alloc),
-                    kind: kind_str,
-                    signature: OwnString::from_str_in(sig.as_str(), alloc),
-                    doc,
-                    summary,
-                    defined_file: OwnString::from_str_in(file_path, alloc),
-                    defined_line: decl_line,
-                    def_byte_start: byte_start,
-                    def_byte_end: byte_end,
-                    is_local,
-                    is_method: kind == ItemKind::Function && matches!(frame.container_kind, Some(ItemKind::Impl | ItemKind::Trait)),
-                });
-            }
+            let index_item = indexable_kind && (has_doc || !is_local) && !short_name.is_empty();
 
             if matches!(kind, ItemKind::Impl | ItemKind::Trait | ItemKind::Enum | ItemKind::Module)
                 && frame.depth < 2
             {
-                let next_container = if kind == ItemKind::Module {
-                    None
-                } else {
-                    Some(OwnString::from_str_in(short_name.as_str(), alloc))
-                };
-                next_frames.push(FrameItem {
-                    parent: Some(idx),
-                    container: next_container,
-                    container_kind: Some(kind),
-                    depth: frame.depth.saturating_add(1),
-                });
+                with alloc = scratch {
+                    let container = (kind != ItemKind::Module)
+                        .then(|| Covariant::new(String::from_str(short_name), alloc));
+                    next_frames.0.push(FrameItem {
+                        parent: Some(idx),
+                        container,
+                        container_kind: Some(kind),
+                        depth: frame.depth.saturating_add(1),
+                    });
+                }
+            }
+
+            if index_item {
+                with alloc = scratch {
+                    let summary = Covariant::new(String::from_str(summary_opt.unwrap_or("")), alloc);
+                    let doc = doc_opt.unwrap_or_else(|| Covariant::new(String::new(), alloc));
+                    out_defs.push(DefRecord {
+                        short_name: Covariant::new(String::from_str(short_name), alloc),
+                        qualified_name: qualified,
+                        kind: kind_str,
+                        signature: sig,
+                        doc,
+                        summary,
+                        defined_file: file_path,
+                        defined_line: decl_line,
+                        def_byte_start: byte_start,
+                        def_byte_end: byte_end,
+                        is_local,
+                        is_method: kind == ItemKind::Function && matches!(frame.container_kind, Some(ItemKind::Impl | ItemKind::Trait)),
+                    });
+                }
             }
         }
 
         // Push nested frames in reverse so popping visits them in source order.
-        while let Some(nf) = next_frames.pop() {
-            work.push(nf);
+        while let Some(nf) = next_frames.0.pop() {
+            with alloc = scratch { work.0.push(nf) };
         }
     }
 
     if is_local {
-        out_outline.sort_by_key(|e| (e.line, e.depth));
+        out_outline.as_mut_slice().sort_by_key(|e| (e.line, e.depth));
     }
 }
 
@@ -961,8 +986,8 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     line_index: &LineIndex<A>,
     view_range: LineRange,
     use_ranges: &[(usize, usize)],
-    imports: &[UseBinding<A>],
-    defs: &[DefRecord<A>],
+    imports: &[UseBinding<'_, '_>],
+    defs: &[DefRecord<'_, '_>],
     out_inline: &mut OwnVec<InlineDoc, A>,
     out_symbols: &mut OwnVec<SymbolDoc<A>, A>,
     alloc: A,
@@ -975,45 +1000,47 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     // - `by_qualified`: exact `"Type::method"` or `"Enum::Variant"` or top-level name -> def index
     // - `by_short`: non-method top-level item name -> best def index (local beats external)
     // - `method_by_name`: method name -> Some(idx) if unambiguous across indexed defs, None if ambiguous
-    let mut by_qualified: HashMap<&str, usize, A> = HashMap::new_in(alloc);
-    let mut by_short: HashMap<&str, usize, A> = HashMap::new_in(alloc);
-    let mut method_by_name: HashMap<&str, Option<usize>, A> = HashMap::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let scratch = erased.handle();
+    let mut by_qualified = guard(Map::<&str, usize>::new(), scratch);
+    let mut by_short = guard(Map::<&str, usize>::new(), scratch);
+    let mut method_by_name = guard(Map::<&str, Option<usize>>::new(), scratch);
 
     for (idx, def) in defs.iter().enumerate() {
         let q = def.qualified_name.as_str();
-        match by_qualified.get(q).copied() {
+        match by_qualified.0.get(q).copied() {
             Some(prev) if !should_prefer_def(def, &defs[prev]) => {}
             _ => {
-                by_qualified.insert(q, idx);
+                with alloc = scratch { by_qualified.0.insert(q, idx) };
             }
         }
         if !def.is_method && def.kind != "variant" {
             let s = def.short_name.as_str();
-            match by_short.get(s).copied() {
+            match by_short.0.get(s).copied() {
                 Some(prev) if !should_prefer_def(def, &defs[prev]) => {}
                 _ => {
-                    by_short.insert(s, idx);
+                    with alloc = scratch { by_short.0.insert(s, idx) };
                 }
             }
         } else if def.is_method {
             let m = def.short_name.as_str();
-            match method_by_name.get(m).copied() {
+            match method_by_name.0.get(m).copied() {
                 None => {
-                    method_by_name.insert(m, Some(idx));
+                    with alloc = scratch { method_by_name.0.insert(m, Some(idx)) };
                 }
                 Some(Some(prev)) => {
                     // Two methods with the same name: prefer local if only one is local, else mark ambiguous.
                     let prev_def = &defs[prev];
                     if def.is_local && !prev_def.is_local {
-                        method_by_name.insert(m, Some(idx));
+                        with alloc = scratch { method_by_name.0.insert(m, Some(idx)) };
                     } else if !def.is_local && prev_def.is_local {
                         // keep local
-                    } else if def.defined_file.as_str() == prev_def.defined_file.as_str()
+                    } else if def.defined_file == prev_def.defined_file
                         && def.defined_line == prev_def.defined_line
                     {
                         // same definition
                     } else {
-                        method_by_name.insert(m, None);
+                        with alloc = scratch { method_by_name.0.insert(m, None) };
                     }
                 }
                 Some(None) => {}
@@ -1022,29 +1049,25 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     }
 
     // Map explicit `use ... as Alias` bindings to their resolved `DefRecord` index.
-    let mut import_alias: HashMap<&str, usize, A> = HashMap::new_in(alloc);
+    let mut import_alias = guard(Map::new(), scratch);
     for imp in imports {
-        let Some(last) = imp.path.last().map(OwnString::as_str) else { continue };
+        let Some(&last) = imp.path.last() else { continue };
         let candidate = imp
             .path
             .len()
             .checked_sub(2)
-            .and_then(|i| imp.path.get(i))
-            .and_then(|prev| {
-                let mut pair = OwnString::with_capacity_in(prev.len() + 2 + last.len(), alloc);
-                pair.push_str(prev.as_str());
-                pair.push_str("::");
-                pair.push_str(last);
-                by_qualified.get(pair.as_str()).copied()
+            .and_then(|i| imp.path.as_slice().get(i))
+            .and_then(|prev| with alloc = scratch {
+                qualified_index(&by_qualified.0, prev, last)
             })
-            .or_else(|| by_short.get(last).copied());
+            .or_else(|| by_short.0.get(last).copied());
         if let Some(def_idx) = candidate {
-            import_alias.insert(imp.alias.as_str(), def_idx);
+            with alloc = scratch { import_alias.0.insert(imp.alias, def_idx) };
         }
     }
 
     // Track `def_idx -> output symbol_index` so each symbol is deduplicated.
-    let mut emitted_map: HashMap<usize, usize, A> = HashMap::new_in(alloc);
+    let mut emitted_map = guard(Map::<usize, usize>::new(), scratch);
 
     let Some((slice_start, _)) = line_index.line_bounds(source, view_range.start) else { return };
     let Some((_, slice_end)) = line_index.line_bounds(source, view_range.end) else { return };
@@ -1056,6 +1079,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
     let mut prev_was_decl_kw = false;
     let mut steps = 0usize;
 
+    let mut segs = guard(Vec::new(), scratch);
     while i < slice_end && steps < MAX_SCAN_STEPS {
         steps += 1;
         let b = bytes[i];
@@ -1107,13 +1131,13 @@ fn resolve_slice_docs<A: Allocator + Copy>(
         }
         if is_ident_start(b) {
             let tok_start = i;
-            let mut segs: OwnVec<(usize, usize), A> = OwnVec::new_in(alloc);
+            segs.0.clear();
             loop {
                 let s_start = i;
                 while i < slice_end && is_ident_cont(bytes[i]) {
                     i += 1;
                 }
-                segs.push((s_start, i));
+                with alloc = scratch { segs.0.push((s_start, i)) };
                 // Check for `::` chaining (ignoring spaces only? standard Rust paths rarely split `::`, check exact `::`).
                 if bytes.get(i) == Some(&b':')
                     && bytes.get(i + 1) == Some(&b':')
@@ -1131,34 +1155,36 @@ fn resolve_slice_docs<A: Allocator + Copy>(
             // Skip tokens inside `use ...;` statements and declared item names right after `fn`/`struct`/etc.
             let in_use = use_ranges.iter().any(|&(us, ue)| tok_start >= us && tok_start < ue);
             if !in_use && !prev_was_decl_kw {
-                let resolved = resolve_token_path(
-                    source,
-                    &segs,
-                    prev_was_dot,
-                    followed_by_paren,
-                    &import_alias,
-                    &by_qualified,
-                    &by_short,
-                    &method_by_name,
-                    alloc,
-                );
+                let resolved = with alloc = scratch {
+                    resolve_token_path(
+                        source,
+                        segs.0.as_slice(),
+                        prev_was_dot,
+                        followed_by_paren,
+                        &import_alias.0,
+                        &by_qualified.0,
+                        &by_short.0,
+                        &method_by_name.0,
+                    )
+                };
                 if let Some(def_idx) = resolved {
                     let def = &defs[def_idx];
                     // Never show `@doc` for a symbol inside its own definition span in the same file.
-                    let is_self_def = def.defined_file.as_str() == target_path
+                    let is_self_def = def.defined_file == target_path
                         && tok_start >= def.def_byte_start
                         && tok_start < def.def_byte_end;
-                    if !is_self_def && (out_symbols.len() < MAX_REFERENCED_SYMBOLS || emitted_map.contains_key(&def_idx)) {
+                    if !is_self_def && (out_symbols.len() < MAX_REFERENCED_SYMBOLS || emitted_map.0.contains_key(&def_idx)) {
                         let (line_num, _) = line_index.line_col(source, tok_start);
-                        if let Some(&sym_idx) = emitted_map.get(&def_idx) {
-                            if let Some(sym) = out_symbols.get_mut(sym_idx)
-                                && sym.ref_lines.last().copied() != Some(line_num)
-                            {
-                                sym.ref_lines.push(line_num);
+                        if let Some(&sym_idx) = emitted_map.0.get(&def_idx) {
+                            if let Some(sym) = out_symbols.as_mut_slice().get_mut(sym_idx) {
+                                let ref_lines = &mut (*sym).ref_lines;
+                                if ref_lines.last().copied() != Some(line_num) {
+                                    ref_lines.push(line_num);
+                                }
                             }
                         } else {
                             let sym_idx = out_symbols.len();
-                            emitted_map.insert(def_idx, sym_idx);
+                            with alloc = scratch { emitted_map.0.insert(def_idx, sym_idx) };
                             let mut ref_lines = OwnVec::new_in(alloc);
                             ref_lines.push(line_num);
                             out_symbols.push(SymbolDoc {
@@ -1167,7 +1193,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                                 signature: OwnString::from_str_in(def.signature.as_str(), alloc),
                                 doc: OwnString::from_str_in(def.doc.as_str(), alloc),
                                 summary: OwnString::from_str_in(def.summary.as_str(), alloc),
-                                defined_file: OwnString::from_str_in(def.defined_file.as_str(), alloc),
+                                defined_file: OwnString::from_str_in(def.defined_file, alloc),
                                 defined_line: def.defined_line,
                                 ref_lines,
                             });
@@ -1177,7 +1203,7 @@ fn resolve_slice_docs<A: Allocator + Copy>(
                 }
             }
             prev_was_dot = false;
-            prev_was_decl_kw = segs.len() == 1
+            prev_was_decl_kw = segs.0.len() == 1
                 && source.get(tok_start..tok_end).is_some_and(|w| {
                     matches!(w, "fn" | "struct" | "enum" | "union" | "trait" | "type" | "const" | "static" | "mod")
                 });
@@ -1192,17 +1218,16 @@ fn resolve_slice_docs<A: Allocator + Copy>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal lookup over pre-built tables")]
-fn resolve_token_path<A: Allocator + Copy>(
+fn resolve_token_path(
     source: &str,
     segs: &[(usize, usize)],
     prev_was_dot: bool,
     followed_by_paren: bool,
-    import_alias: &HashMap<&str, usize, A>,
-    by_qualified: &HashMap<&str, usize, A>,
-    by_short: &HashMap<&str, usize, A>,
-    method_by_name: &HashMap<&str, Option<usize>, A>,
-    alloc: A,
-) -> Option<usize> {
+    import_alias: &Map<&str, usize>,
+    by_qualified: &Map<&str, usize>,
+    by_short: &Map<&str, usize>,
+    method_by_name: &Map<&str, Option<usize>>,
+) -> Option<usize> using alloc: Alloc<'_> {
     let first_pair = *segs.first()?;
     let first = source.get(first_pair.0..first_pair.1)?;
 
@@ -1238,18 +1263,24 @@ fn resolve_token_path<A: Allocator + Copy>(
     if let Some(prev_pair) = segs.len().checked_sub(2).and_then(|k| segs.get(k))
         && let Some(prev) = source.get(prev_pair.0..prev_pair.1)
     {
-        let mut pair = OwnString::with_capacity_in(prev.len() + 2 + last.len(), alloc);
-        pair.push_str(prev);
-        pair.push_str("::");
-        pair.push_str(last);
-        if let Some(&idx) = by_qualified.get(pair.as_str()) {
+        if let Some(idx) = qualified_index(by_qualified, prev, last) {
             return Some(idx);
         }
     }
     by_short.get(last).copied()
 }
 
-fn should_prefer_def<A: Allocator>(cand: &DefRecord<A>, existing: &DefRecord<A>) -> bool {
+fn qualified_index(by_qualified: &Map<&str, usize>, parent: &str, name: &str) -> Option<usize>
+using alloc: Alloc<'_>
+{
+    let mut pair = guard(String::with_capacity(parent.len() + 2 + name.len()), alloc);
+    pair.0.push_str(parent);
+    pair.0.push_str("::");
+    pair.0.push_str(name);
+    by_qualified.get(pair.0.as_str()).copied()
+}
+
+fn should_prefer_def(cand: &DefRecord<'_, '_>, existing: &DefRecord<'_, '_>) -> bool {
     if cand.is_local != existing.is_local {
         return cand.is_local;
     }
@@ -1278,12 +1309,11 @@ fn display_kind(kind: ItemKind, is_member: bool) -> &'static str {
     }
 }
 
-fn extract_clean_signature<A: Allocator>(
+fn extract_clean_signature<'mem>(
     source: &str,
     item: &Item,
     attrs: &[Attr],
-    alloc: A,
-) -> OwnString<A> {
+) -> Covariant<'mem, String> using alloc: Alloc<'mem> {
     let sig_file = item.in_file(item.signature);
     let sig_start = usize::try_from(sig_file.start).unwrap_or(0).min(source.len());
     let sig_end = usize::try_from(sig_file.end).unwrap_or(sig_start).min(source.len());
@@ -1320,7 +1350,7 @@ fn extract_clean_signature<A: Allocator>(
         .trim();
 
     // Collapse multi-line signatures into one clean readable line.
-    let mut out = OwnString::with_capacity_in(trimmed.len().min(160), alloc);
+    let mut out = Covariant::new(String::with_capacity(trimmed.len().min(160)), alloc);
     let mut prev_ws = false;
     for ch in trimmed.chars() {
         if ch.is_whitespace() {
@@ -1340,14 +1370,13 @@ fn extract_clean_signature<A: Allocator>(
     out
 }
 
-fn extract_doc_from_slice<A: Allocator>(
+fn extract_doc_from_slice<'mem>(
     source: &str,
     item: Option<&Item>,
     attrs: &[Attr],
     max_chars: usize,
-    alloc: A,
-) -> Option<OwnString<A>> {
-    let mut out = OwnString::new_in(alloc);
+) -> Option<Covariant<'mem, String>> using alloc: Alloc<'mem> {
+    let mut out = Covariant::new(String::new(), alloc);
     let mut chars = 0usize;
     let mut truncated = false;
 
@@ -1378,13 +1407,13 @@ fn extract_doc_from_slice<A: Allocator>(
     }
 }
 
-fn append_cleaned_doc_attr<A: Allocator>(
+fn append_cleaned_doc_attr(
     raw: &str,
-    out: &mut OwnString<A>,
+    out: &mut String,
     chars: &mut usize,
     max_chars: usize,
     truncated: &mut bool,
-) {
+) using alloc: Alloc<'_> {
     if let Some(rest) = raw.strip_prefix("///").or_else(|| raw.strip_prefix("//!")) {
         let line = rest.strip_prefix(' ').unwrap_or(rest).trim_end();
         push_doc_line(line, out, chars, max_chars, truncated);
@@ -1415,13 +1444,13 @@ fn append_cleaned_doc_attr<A: Allocator>(
     }
 }
 
-fn push_doc_line<A: Allocator>(
+fn push_doc_line(
     line: &str,
-    out: &mut OwnString<A>,
+    out: &mut String,
     chars: &mut usize,
     max_chars: usize,
     truncated: &mut bool,
-) {
+) using alloc: Alloc<'_> {
     if line.is_empty() && out.is_empty() {
         return;
     }
@@ -1465,23 +1494,26 @@ fn first_summary_line(doc: &str, max_chars: usize) -> &str {
     first_line.get(..byte_end).unwrap_or(first_line).trim_end()
 }
 
-/// Iteratively expands a Rust `use` tree (`foo::{a, b::{c as d, self}}`) into `(path, alias)`.
-fn expand_use_tree<A: Allocator + Copy>(
-    tree: &str,
-    out: &mut OwnVec<UseBinding<A>, A>,
-    alloc: A,
-) {
-    struct Entry<A: Allocator> {
-        prefix: OwnVec<OwnString<A>, A>,
-        rest_start: usize,
-        rest_end: usize,
-    }
+struct UseTreeEntry<'src, 'mem> {
+    prefix: Covariant<'mem, Vec<&'src str>>,
+    rest_start: usize,
+    rest_end: usize,
+}
 
-    let mut stack: OwnVec<Entry<A>, A> = OwnVec::new_in(alloc);
-    stack.push(Entry { prefix: OwnVec::new_in(alloc), rest_start: 0, rest_end: tree.len() });
+/// Iteratively expands a Rust `use` tree (`foo::{a, b::{c as d, self}}`) into `(path, alias)`.
+fn expand_use_tree<'src, 'mem>(
+    tree: &'src str,
+    out: &mut Vec<UseBinding<'src, 'mem>>,
+    scratch: Alloc<'mem>,
+) {
+    let mut stack = guard(Vec::new(), scratch);
+    with alloc = scratch {
+        stack.0.push(UseTreeEntry { prefix: Covariant::new(Vec::new(), alloc), rest_start: 0, rest_end: tree.len() });
+    }
+    let mut parts = guard(Vec::new(), scratch);
     let mut steps = 0usize;
 
-    while let Some(entry) = stack.pop() {
+    while let Some(entry) = stack.0.pop() {
         steps += 1;
         if steps > 4096 {
             break;
@@ -1489,8 +1521,7 @@ fn expand_use_tree<A: Allocator + Copy>(
         let s = tree.get(entry.rest_start..entry.rest_end).unwrap_or("").trim();
         if s.is_empty() || s == "*" {
             if !entry.prefix.is_empty() {
-                let alias = OwnString::from_str_in("*", alloc);
-                out.push(UseBinding { path: entry.prefix, alias });
+                with alloc = scratch { out.push(UseBinding { path: entry.prefix, alias: "*" }) };
             }
             continue;
         }
@@ -1499,12 +1530,13 @@ fn expand_use_tree<A: Allocator + Copy>(
             && let Some(close) = find_matching_brace_rel(s, open)
         {
             let head = s[..open].trim().trim_end_matches("::").trim();
-            let mut base = OwnVec::with_capacity_in(entry.prefix.len() + 4, alloc);
-            for p in entry.prefix.iter() {
-                base.push(OwnString::from_str_in(p.as_str(), alloc));
-            }
-            for seg in head.split("::").map(str::trim).filter(|p| !p.is_empty()) {
-                base.push(OwnString::from_str_in(seg, alloc));
+            let mut base = with alloc = scratch {
+                let mut base = guard(Vec::with_capacity(entry.prefix.len() + 4), alloc);
+                base.0.extend_from_slice(entry.prefix.as_slice());
+                base
+            };
+            with alloc = scratch {
+                base.0.extend_from_iter(head.split("::").map(str::trim).filter(|p| !p.is_empty()));
             }
             let inner = &s[open + 1..close];
             let inner_base_off = entry.rest_start
@@ -1516,29 +1548,27 @@ fn expand_use_tree<A: Allocator + Copy>(
                 + 1;
             let mut part_start = 0usize;
             let mut depth = 0u32;
-            let mut parts: OwnVec<(usize, usize), A> = OwnVec::new_in(alloc);
+            parts.0.clear();
             for (idx, b) in inner.bytes().enumerate() {
                 match b {
                     b'{' => depth = depth.saturating_add(1),
                     b'}' => depth = depth.saturating_sub(1),
                     b',' if depth == 0 => {
-                        parts.push((part_start, idx));
+                        with alloc = scratch { parts.0.push((part_start, idx)) };
                         part_start = idx + 1;
                     }
                     _ => {}
                 }
             }
-            parts.push((part_start, inner.len()));
-            for &(ps, pe) in parts.iter().rev() {
-                let mut cloned = OwnVec::with_capacity_in(base.len(), alloc);
-                for p in base.iter() {
-                    cloned.push(OwnString::from_str_in(p.as_str(), alloc));
+            with alloc = scratch { parts.0.push((part_start, inner.len())) };
+            for &(ps, pe) in parts.0.iter().rev() {
+                with alloc = scratch {
+                    stack.0.push(UseTreeEntry {
+                        prefix: Covariant::new(Vec::from_slice(base.0.as_slice()), alloc),
+                        rest_start: inner_base_off + ps,
+                        rest_end: inner_base_off + pe,
+                    });
                 }
-                stack.push(Entry {
-                    prefix: cloned,
-                    rest_start: inner_base_off + ps,
-                    rest_end: inner_base_off + pe,
-                });
             }
             continue;
         }
@@ -1551,13 +1581,12 @@ fn expand_use_tree<A: Allocator + Copy>(
         let mut full = entry.prefix;
         for seg in path_part.split("::").map(str::trim).filter(|p| !p.is_empty()) {
             if seg != "self" {
-                full.push(OwnString::from_str_in(seg, alloc));
+                with alloc = scratch { full.push(seg) };
             }
         }
-        let alias_str = explicit_alias.or_else(|| full.last().map(OwnString::as_str)).unwrap_or("");
+        let alias_str = explicit_alias.or_else(|| full.last().copied()).unwrap_or("");
         if !full.is_empty() && !alias_str.is_empty() && alias_str != "_" {
-            let alias = OwnString::from_str_in(alias_str, alloc);
-            out.push(UseBinding { path: full, alias });
+            with alloc = scratch { out.push(UseBinding { path: full, alias: alias_str }) };
         }
     }
 }

@@ -21,7 +21,9 @@ use blaze_git_fetch::{
     pkt::{self, Lines, Pkt},
     store::Commit,
 };
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::BuildKeyHasher;
+use blaze_hash::cap::Map;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{
     AString, AVec, Alloc, String, Vec,
     planted::{NoPlant, Planted},
@@ -29,6 +31,7 @@ use blaze_own::{
 
 use crate::{
     ErrorKind, GitError, GitFile,
+    guarded::{Scratch, guard},
     objects::TreeIter,
     pack_write::{PackWriteOpts, UnpackStats, unpack_pack_into_store_planted, write_pack_from_store_planted},
     plant::GitEnginePlant,
@@ -84,35 +87,33 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
     haves: &[Oid],
     deepen: Option<u32>,
     limits: WireLimits,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, Oid>,
-) -> Result<(), GitError> {
+    out: &mut CapVec<Oid>,
+) -> Result<(), GitError> using alloc: Alloc<'a> {
     out.clear();
-    let mut excluded: Map<Oid, (), BuildKeyHasher, Alloc<'a>> =
-        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(haves.len()) });
-    let mut obj_buf = Vec::new_in(alloc);
+    let mut excluded = guard(Map::with_capacity_and_hasher(haves.len(), BuildKeyHasher::default()), alloc);
+    let mut obj_buf = Scratch::new();
 
     // Mark all objects reachable from `haves` (walk commit ancestry + their root trees).
-    let mut have_stack: AVec<'a, Oid> = Vec::new_in(alloc);
+    let mut have_stack = Scratch::new();
     for &h in haves {
         if store.has_object(&h) {
             have_stack.push(h);
         }
     }
-    let mut excluded_trees: AVec<'a, Oid> = Vec::new_in(alloc);
+    let mut excluded_trees = Scratch::new();
     while let Some(oid) = have_stack.pop() {
-        if excluded.contains_key(&oid) {
+        if excluded.0.contains_key(&oid) {
             continue;
         }
-        excluded.insert(oid, ());
-        if excluded.len() as u32 > limits.most_objects {
+        excluded.0.insert(oid, ());
+        if excluded.0.len() as u32 > limits.most_objects {
             return Err(GitError {
                 file: GitFile::Wire,
                 at: 0,
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let Some(kind) = store.read_object(&oid, &mut obj_buf)? else {
+        let Some(kind) = store.read_object_into(&oid, &mut obj_buf)? else {
             continue;
         };
         match kind {
@@ -124,14 +125,14 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
                 })?;
                 excluded_trees.push(c.tree);
                 for p in c.parents() {
-                    if !excluded.contains_key(&p) {
+                    if !excluded.0.contains_key(&p) {
                         have_stack.push(p);
                     }
                 }
             }
             ObjectKind::Tag => {
                 let tag = parse_tag(oid, &obj_buf)?;
-                if !excluded.contains_key(&tag.object) {
+                if !excluded.0.contains_key(&tag.object) {
                     have_stack.push(tag.object);
                 }
             }
@@ -141,11 +142,11 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
     }
     // Walk excluded trees to mark excluded blobs/subtrees so incremental fetches/pushes are tiny!
     while let Some(tree_oid) = excluded_trees.pop() {
-        if excluded.contains_key(&tree_oid) {
+        if excluded.0.contains_key(&tree_oid) {
             continue;
         }
-        excluded.insert(tree_oid, ());
-        let Some(kind) = store.read_object(&tree_oid, &mut obj_buf)? else {
+        excluded.0.insert(tree_oid, ());
+        let Some(kind) = store.read_object_into(&tree_oid, &mut obj_buf)? else {
             continue;
         };
         if kind != ObjectKind::Tree {
@@ -157,42 +158,41 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
                 continue; // gitlink submodule
             }
             if e.is_dir() {
-                if !excluded.contains_key(&e.oid) {
+                if !excluded.0.contains_key(&e.oid) {
                     excluded_trees.push(e.oid);
                 }
             } else {
-                excluded.insert(e.oid, ());
+                excluded.0.insert(e.oid, ());
             }
         }
     }
 
     // Now walk `wants` (respecting `deepen`) and collect non-excluded objects!
-    let mut visited: Map<Oid, (), BuildKeyHasher, Alloc<'a>> =
-        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(64) });
-    let mut commit_queue: AVec<'a, (Oid, u32)> = Vec::new_in(alloc);
-    let mut tree_queue: AVec<'a, Oid> = Vec::new_in(alloc);
-    let mut commits_out: AVec<'a, Oid> = Vec::new_in(alloc);
-    let mut trees_out: AVec<'a, Oid> = Vec::new_in(alloc);
-    let mut blobs_out: AVec<'a, Oid> = Vec::new_in(alloc);
-    let mut tags_out: AVec<'a, Oid> = Vec::new_in(alloc);
+    let mut visited = guard(Map::with_capacity_and_hasher(64, BuildKeyHasher::default()), alloc);
+    let mut commit_queue = Scratch::new();
+    let mut tree_queue = Scratch::new();
+    let mut commits_out = Scratch::new();
+    let mut trees_out = Scratch::new();
+    let mut blobs_out = Scratch::new();
+    let mut tags_out = Scratch::new();
 
     for &w in wants {
         commit_queue.push((w, 1));
     }
 
     while let Some((oid, depth)) = commit_queue.pop() {
-        if excluded.contains_key(&oid) || visited.contains_key(&oid) {
+        if excluded.0.contains_key(&oid) || visited.0.contains_key(&oid) {
             continue;
         }
-        visited.insert(oid, ());
-        if visited.len() as u32 > limits.most_objects {
+        visited.0.insert(oid, ());
+        if visited.0.len() as u32 > limits.most_objects {
             return Err(GitError {
                 file: GitFile::Wire,
                 at: 0,
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let Some(kind) = store.read_object(&oid, &mut obj_buf)? else {
+        let Some(kind) = store.read_object_into(&oid, &mut obj_buf)? else {
             return Err(GitError {
                 file: GitFile::Wire,
                 at: 0,
@@ -211,7 +211,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
                 let allow_parents = deepen.is_none_or(|d| depth < d);
                 if allow_parents {
                     for p in c.parents() {
-                        if !excluded.contains_key(&p) && !visited.contains_key(&p) {
+                        if !excluded.0.contains_key(&p) && !visited.0.contains_key(&p) {
                             commit_queue.push((p, depth + 1));
                         }
                     }
@@ -220,7 +220,7 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
             ObjectKind::Tag => {
                 tags_out.push(oid);
                 let tag = parse_tag(oid, &obj_buf)?;
-                if !excluded.contains_key(&tag.object) && !visited.contains_key(&tag.object) {
+                if !excluded.0.contains_key(&tag.object) && !visited.0.contains_key(&tag.object) {
                     commit_queue.push((tag.object, depth));
                 }
             }
@@ -233,23 +233,22 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
         }
     }
 
-    let mut seen_trees: Map<Oid, (), BuildKeyHasher, Alloc<'a>> =
-        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(64) });
+    let mut seen_trees = guard(Map::with_capacity_and_hasher(64, BuildKeyHasher::default()), alloc);
     while let Some(tree_oid) = tree_queue.pop() {
-        if excluded.contains_key(&tree_oid) || seen_trees.contains_key(&tree_oid) {
+        if excluded.0.contains_key(&tree_oid) || seen_trees.0.contains_key(&tree_oid) {
             continue;
         }
-        seen_trees.insert(tree_oid, ());
+        seen_trees.0.insert(tree_oid, ());
         trees_out.push(tree_oid);
-        visited.insert(tree_oid, ());
-        if visited.len() as u32 > limits.most_objects {
+        visited.0.insert(tree_oid, ());
+        if visited.0.len() as u32 > limits.most_objects {
             return Err(GitError {
                 file: GitFile::Wire,
                 at: 0,
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let Some(kind) = store.read_object(&tree_oid, &mut obj_buf)? else {
+        let Some(kind) = store.read_object_into(&tree_oid, &mut obj_buf)? else {
             return Err(GitError {
                 file: GitFile::TreeObject(tree_oid),
                 at: 0,
@@ -268,13 +267,13 @@ pub fn collect_closure<'a, S: ObjectStore<'a> + ?Sized>(
             if e.mode == 0o160000 {
                 continue;
             }
-            if excluded.contains_key(&e.oid) || visited.contains_key(&e.oid) {
+            if excluded.0.contains_key(&e.oid) || visited.0.contains_key(&e.oid) {
                 continue;
             }
             if e.is_dir() {
                 tree_queue.push(e.oid);
             } else {
-                visited.insert(e.oid, ());
+                visited.0.insert(e.oid, ());
                 blobs_out.push(e.oid);
             }
         }
@@ -384,144 +383,146 @@ impl UploadPackServer {
             }
         }
 
-        match command {
-            Some(b"ls-refs") => {
-                let mut symrefs = false;
-                let mut peel = false;
-                let mut unborn = false;
-                let mut prefixes: AVec<'a, &str> = Vec::new_in(alloc);
-                loop {
-                    match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
-                        Pkt::Flush => break,
-                        Pkt::Data(arg) => {
-                            let t = pkt::text(arg);
-                            if t == b"symrefs" {
-                                symrefs = true;
-                            } else if t == b"peel" {
-                                peel = true;
-                            } else if t == b"unborn" {
-                                unborn = true;
-                            } else if let Some(pfx) = t.strip_prefix(b"ref-prefix ")
-                                && let Ok(s) = core::str::from_utf8(pfx)
-                            {
-                                prefixes.push(s);
+        with alloc = alloc {
+            match command {
+                Some(b"ls-refs") => {
+                    let mut symrefs = false;
+                    let mut peel = false;
+                    let mut unborn = false;
+                    let mut prefixes = Scratch::new();
+                    loop {
+                        match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+                            Pkt::Flush => break,
+                            Pkt::Data(arg) => {
+                                let t = pkt::text(arg);
+                                if t == b"symrefs" {
+                                    symrefs = true;
+                                } else if t == b"peel" {
+                                    peel = true;
+                                } else if t == b"unborn" {
+                                    unborn = true;
+                                } else if let Some(pfx) = t.strip_prefix(b"ref-prefix ")
+                                    && let Ok(s) = core::str::from_utf8(pfx)
+                                {
+                                    prefixes.push(s);
+                                }
+                            }
+                            Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
+                        }
+                    }
+                    Self::exec_ls_refs(store, symrefs, peel, unborn, &prefixes, alloc, out)
+                }
+                Some(b"fetch") => {
+                    let mut wants = Scratch::new();
+                    let mut haves = Scratch::new();
+                    let mut done = false;
+                    let mut wait_for_done = false;
+                    let mut deepen: Option<u32> = None;
+                    let mut ofs_delta = false;
+
+                    loop {
+                        match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+                            Pkt::Flush => break,
+                            Pkt::Data(arg) => {
+                                let t = pkt::text(arg);
+                                if let Some(hex) = t.strip_prefix(b"want ") {
+                                    if wants.len() >= limits.most_wants {
+                                        return Err(GitError {
+                                            file: GitFile::Wire,
+                                            at: lines.offset() as u64,
+                                            kind: ErrorKind::BudgetExceeded,
+                                        });
+                                    }
+                                    let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
+                                    wants.push(oid);
+                                } else if let Some(hex) = t.strip_prefix(b"have ") {
+                                    if haves.len() >= limits.most_haves {
+                                        return Err(GitError {
+                                            file: GitFile::Wire,
+                                            at: lines.offset() as u64,
+                                            kind: ErrorKind::BudgetExceeded,
+                                        });
+                                    }
+                                    let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
+                                    haves.push(oid);
+                                } else if t == b"done" {
+                                    done = true;
+                                } else if t == b"wait-for-done" {
+                                    wait_for_done = true;
+                                } else if t == b"ofs-delta" {
+                                    ofs_delta = true;
+                                } else if let Some(d_bytes) = t.strip_prefix(b"deepen ")
+                                    && let Ok(s) = core::str::from_utf8(d_bytes)
+                                    && let Ok(d) = s.parse::<u32>()
+                                {
+                                    deepen = Some(d.max(1));
+                                }
+                            }
+                            Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
+                        }
+                    }
+
+                    // Multi-round negotiation when client didn't send `done` yet.
+                    if !done {
+                        let mut common_haves = Scratch::new();
+                        for &h in haves.iter() {
+                            if store.has_object(&h) {
+                                common_haves.push(h);
                             }
                         }
-                        Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
-                    }
-                }
-                Self::exec_ls_refs(store, symrefs, peel, unborn, &prefixes, alloc, out)
-            }
-            Some(b"fetch") => {
-                let mut wants: AVec<'a, Oid> = Vec::new_in(alloc);
-                let mut haves: AVec<'a, Oid> = Vec::new_in(alloc);
-                let mut done = false;
-                let mut wait_for_done = false;
-                let mut deepen: Option<u32> = None;
-                let mut ofs_delta = false;
-
-                loop {
-                    match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
-                        Pkt::Flush => break,
-                        Pkt::Data(arg) => {
-                            let t = pkt::text(arg);
-                            if let Some(hex) = t.strip_prefix(b"want ") {
-                                if wants.len() >= limits.most_wants {
-                                    return Err(GitError {
-                                        file: GitFile::Wire,
-                                        at: lines.offset() as u64,
-                                        kind: ErrorKind::BudgetExceeded,
-                                    });
-                                }
-                                let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
-                                wants.push(oid);
-                            } else if let Some(hex) = t.strip_prefix(b"have ") {
-                                if haves.len() >= limits.most_haves {
-                                    return Err(GitError {
-                                        file: GitFile::Wire,
-                                        at: lines.offset() as u64,
-                                        kind: ErrorKind::BudgetExceeded,
-                                    });
-                                }
-                                let oid = Oid::parse_hex(hex).ok_or_else(|| pkt_err(lines.offset()))?;
-                                haves.push(oid);
-                            } else if t == b"done" {
-                                done = true;
-                            } else if t == b"wait-for-done" {
-                                wait_for_done = true;
-                            } else if t == b"ofs-delta" {
-                                ofs_delta = true;
-                            } else if let Some(d_bytes) = t.strip_prefix(b"deepen ")
-                                && let Ok(s) = core::str::from_utf8(d_bytes)
-                                && let Ok(d) = s.parse::<u32>()
-                            {
-                                deepen = Some(d.max(1));
-                            }
+                        pkt::data(b"acknowledgments\n", out).map_err(|_| pkt_err(0))?;
+                        if common_haves.is_empty() {
+                            pkt::data(b"NAK\n", out).map_err(|_| pkt_err(0))?;
+                            pkt::flush(out).map_err(|_| pkt_err(0))?;
+                            return Ok(());
                         }
-                        Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
-                    }
-                }
-
-                // Multi-round negotiation when client didn't send `done` yet.
-                if !done {
-                    let mut common_haves: AVec<'a, Oid> = Vec::new_in(alloc);
-                    for &h in &haves {
-                        if store.has_object(&h) {
-                            common_haves.push(h);
+                        for c in common_haves.iter() {
+                            pkt::line(&[b"ACK ", &c.hex(), b"\n"], out).map_err(|_| pkt_err(0))?;
                         }
-                    }
-                    pkt::data(b"acknowledgments\n", out).map_err(|_| pkt_err(0))?;
-                    if common_haves.is_empty() {
-                        pkt::data(b"NAK\n", out).map_err(|_| pkt_err(0))?;
-                        pkt::flush(out).map_err(|_| pkt_err(0))?;
-                        return Ok(());
-                    }
-                    for c in &common_haves {
-                        pkt::line(&[b"ACK ", &c.hex(), b"\n"], out).map_err(|_| pkt_err(0))?;
-                    }
-                    if wait_for_done {
-                        pkt::flush(out).map_err(|_| pkt_err(0))?;
-                        return Ok(());
-                    }
-                    pkt::data(b"ready\n", out).map_err(|_| pkt_err(0))?;
-                    pkt::delim(out).map_err(|_| pkt_err(0))?;
-                }
-
-                let mut closure = Vec::new_in(alloc);
-                collect_closure(store, &wants, &haves, deepen, limits, alloc, &mut closure)?;
-
-                let mut effective_opts = pack_opts;
-                effective_opts.use_ofs_delta = pack_opts.use_ofs_delta && ofs_delta;
-                let mut pack_bytes = Vec::new_in(alloc);
-                write_pack_from_store_planted(
-                    store,
-                    &closure,
-                    effective_opts,
-                    alloc,
-                    &mut pack_bytes,
-                    plant,
-                )?;
-
-                // Optional shallow-info section if `deepen` was requested.
-                if let Some(d) = deepen {
-                    let mut shallow_oids = Vec::new_in(alloc);
-                    collect_shallow_boundary(store, &wants, d, alloc, &mut shallow_oids)?;
-                    if !shallow_oids.is_empty() {
-                        pkt::data(b"shallow-info\n", out).map_err(|_| pkt_err(0))?;
-                        for s in shallow_oids {
-                            pkt::line(&[b"shallow ", &s.hex(), b"\n"], out)
-                                .map_err(|_| pkt_err(0))?;
+                        if wait_for_done {
+                            pkt::flush(out).map_err(|_| pkt_err(0))?;
+                            return Ok(());
                         }
+                        pkt::data(b"ready\n", out).map_err(|_| pkt_err(0))?;
                         pkt::delim(out).map_err(|_| pkt_err(0))?;
                     }
-                }
 
-                pkt::data(b"packfile\n", out).map_err(|_| pkt_err(0))?;
-                write_sideband(1, &pack_bytes, out)?;
-                pkt::flush(out).map_err(|_| pkt_err(0))?;
-                Ok(())
+                    let mut closure = Scratch::new();
+                    collect_closure(store, &wants, &haves, deepen, limits, &mut closure)?;
+
+                    let mut effective_opts = pack_opts;
+                    effective_opts.use_ofs_delta = pack_opts.use_ofs_delta && ofs_delta;
+                    let mut pack_bytes = Vec::new_in(alloc);
+                    write_pack_from_store_planted(
+                        store,
+                        &closure,
+                        effective_opts,
+                        alloc,
+                        &mut pack_bytes,
+                        plant,
+                    )?;
+
+                    // Optional shallow-info section if `deepen` was requested.
+                    if let Some(d) = deepen {
+                        let mut shallow_oids = Scratch::new();
+                        collect_shallow_boundary(store, &wants, d, &mut shallow_oids)?;
+                        if !shallow_oids.is_empty() {
+                            pkt::data(b"shallow-info\n", out).map_err(|_| pkt_err(0))?;
+                            for s in shallow_oids.iter() {
+                                pkt::line(&[b"shallow ", &s.hex(), b"\n"], out)
+                                    .map_err(|_| pkt_err(0))?;
+                            }
+                            pkt::delim(out).map_err(|_| pkt_err(0))?;
+                        }
+                    }
+
+                    pkt::data(b"packfile\n", out).map_err(|_| pkt_err(0))?;
+                    write_sideband(1, &pack_bytes, out)?;
+                    pkt::flush(out).map_err(|_| pkt_err(0))?;
+                    Ok(())
+                }
+                _ => Err(pkt_err(lines.offset())),
             }
-            _ => Err(pkt_err(lines.offset())),
         }
     }
 
@@ -573,9 +574,12 @@ impl UploadPackServer {
             }
         }
 
-        let mut refs = Vec::new_in(alloc);
-        store.list_refs("", alloc, &mut refs)?;
-        for r in &refs {
+        let refs = with alloc = alloc {
+            let mut refs = Scratch::new();
+            store.list_refs_into("", &mut refs)?;
+            refs
+        };
+        for r in refs.iter() {
             if !matches_prefix(r.name.as_str()) {
                 continue;
             }
@@ -586,27 +590,30 @@ impl UploadPackServer {
             let Some(oid) = resolved_oid else {
                 continue;
             };
-            let mut line = Vec::new_in(alloc);
-            line.extend_from_slice(&oid.hex());
-            line.push(b' ');
-            line.extend_from_slice(r.name.as_str().as_bytes());
-            if symrefs
-                && let RefTarget::Symbolic(sym) = &r.target
-            {
-                line.extend_from_slice(b" symref-target:");
-                line.extend_from_slice(sym.as_str().as_bytes());
-            }
-            if peel {
-                let peeled = match r.peeled {
-                    Some(p) => Some(p),
-                    None => peel_tag(store, oid, 8, alloc)?,
-                };
-                if let Some(p) = peeled {
-                    line.extend_from_slice(b" peeled:");
-                    line.extend_from_slice(&p.hex());
+            let line = with alloc = alloc {
+                let mut line = Scratch::new();
+                line.extend_from_slice(&oid.hex());
+                line.push(b' ');
+                line.extend_from_slice(r.name.as_str().as_bytes());
+                if symrefs
+                    && let RefTarget::Symbolic(sym) = &r.target
+                {
+                    line.extend_from_slice(b" symref-target:");
+                    line.extend_from_slice(sym.as_str().as_bytes());
                 }
-            }
-            line.push(b'\n');
+                if peel {
+                    let peeled = match r.peeled {
+                        Some(p) => Some(p),
+                        None => peel_tag(store, oid, 8, alloc)?,
+                    };
+                    if let Some(p) = peeled {
+                        line.extend_from_slice(b" peeled:");
+                        line.extend_from_slice(&p.hex());
+                    }
+                }
+                line.push(b'\n');
+                line
+            };
             pkt::data(&line, out).map_err(|_| pkt_err(0))?;
         }
         pkt::flush(out).map_err(|_| pkt_err(0))?;
@@ -618,22 +625,20 @@ fn collect_shallow_boundary<'a, S: ObjectStore<'a> + ?Sized>(
     store: &S,
     wants: &[Oid],
     deepen: u32,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, Oid>,
-) -> Result<(), GitError> {
-    let mut visited: Map<Oid, (), BuildKeyHasher, Alloc<'a>> =
-        Map::new(MapOpts { hasher: BuildKeyHasher::default(), alloc, capacity: Some(16) });
-    let mut stack: AVec<'a, (Oid, u32)> = Vec::new_in(alloc);
-    let mut buf = Vec::new_in(alloc);
+    out: &mut CapVec<Oid>,
+) -> Result<(), GitError> using alloc: Alloc<'a> {
+    let mut visited = guard(Map::with_capacity_and_hasher(16, BuildKeyHasher::default()), alloc);
+    let mut stack = Scratch::new();
+    let mut buf = Scratch::new();
     for &w in wants {
         stack.push((w, 1));
     }
     while let Some((oid, depth)) = stack.pop() {
-        if visited.contains_key(&oid) {
+        if visited.0.contains_key(&oid) {
             continue;
         }
-        visited.insert(oid, ());
-        let Some(ObjectKind::Commit) = store.read_object(&oid, &mut buf)? else {
+        visited.0.insert(oid, ());
+        let Some(ObjectKind::Commit) = store.read_object_into(&oid, &mut buf)? else {
             continue;
         };
         let c = Commit::parse(&buf).map_err(|(at, why)| GitError {
@@ -688,10 +693,13 @@ impl ReceivePackServer {
             pkt::data(b"# service=git-receive-pack\n", out).map_err(|_| pkt_err(0))?;
             pkt::flush(out).map_err(|_| pkt_err(0))?;
         }
-        let mut refs = Vec::new_in(alloc);
-        store.list_refs("", alloc, &mut refs)?;
+        let refs = with alloc = alloc {
+            let mut refs = Scratch::new();
+            store.list_refs_into("", &mut refs)?;
+            refs
+        };
         let mut emitted = 0usize;
-        for r in &refs {
+        for r in refs.iter() {
             let oid = match &r.target {
                 RefTarget::Direct(o) => Some(*o),
                 RefTarget::Symbolic(_) => store.resolve_ref(r.name.as_str())?,
@@ -742,165 +750,167 @@ impl ReceivePackServer {
     ) -> Result<PushHandled, GitError> {
         out.clear();
         let mut lines = Lines::new(request);
-        let mut updates: AVec<'a, RefUpdate<'a>> = Vec::new_in(alloc);
-        let mut want_report_status = false;
-        let mut want_sideband = false;
-        let mut want_atomic = false;
-        let mut any_non_delete = false;
+        with alloc = alloc {
+            let mut updates = Scratch::new();
+            let mut want_report_status = false;
+            let mut want_sideband = false;
+            let mut want_atomic = false;
+            let mut any_non_delete = false;
 
-        loop {
-            match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
-                Pkt::Flush => break,
-                Pkt::Data(line) => {
-                    if updates.len() >= limits.most_commands {
-                        return Err(GitError {
-                            file: GitFile::Wire,
-                            at: lines.offset() as u64,
-                            kind: ErrorKind::BudgetExceeded,
-                        });
-                    }
-                    let (cmd_part, caps_part) = match line.iter().position(|&b| b == 0) {
-                        Some(nul) => (&line[..nul], Some(pkt::text(&line[nul + 1..]))),
-                        None => (pkt::text(line), None),
-                    };
-                    if let Some(caps) = caps_part {
-                        for cap in caps.split(|&b| b == b' ') {
-                            match cap {
-                                b"report-status" | b"report-status-v2" => want_report_status = true,
-                                b"side-band-64k" => want_sideband = true,
-                                b"atomic" => want_atomic = true,
-                                _ => {}
+            loop {
+                match lines.expect_line().map_err(|_| pkt_err(lines.offset()))? {
+                    Pkt::Flush => break,
+                    Pkt::Data(line) => {
+                        if updates.len() >= limits.most_commands {
+                            return Err(GitError {
+                                file: GitFile::Wire,
+                                at: lines.offset() as u64,
+                                kind: ErrorKind::BudgetExceeded,
+                            });
+                        }
+                        let (cmd_part, caps_part) = match line.iter().position(|&b| b == 0) {
+                            Some(nul) => (&line[..nul], Some(pkt::text(&line[nul + 1..]))),
+                            None => (pkt::text(line), None),
+                        };
+                        if let Some(caps) = caps_part {
+                            for cap in caps.split(|&b| b == b' ') {
+                                match cap {
+                                    b"report-status" | b"report-status-v2" => want_report_status = true,
+                                    b"side-band-64k" => want_sideband = true,
+                                    b"atomic" => want_atomic = true,
+                                    _ => {}
+                                }
                             }
                         }
+                        // `<40-hex-old> <40-hex-new> <refname>`
+                        if cmd_part.len() < 83 || cmd_part[40] != b' ' || cmd_part[81] != b' ' {
+                            return Err(pkt_err(lines.offset()));
+                        }
+                        let old_oid =
+                            Oid::parse_hex(&cmd_part[0..40]).ok_or_else(|| pkt_err(lines.offset()))?;
+                        let new_oid =
+                            Oid::parse_hex(&cmd_part[41..81]).ok_or_else(|| pkt_err(lines.offset()))?;
+                        let ref_str = core::str::from_utf8(&cmd_part[82..])
+                            .map_err(|_| pkt_err(lines.offset()))?;
+                        if new_oid != ZERO_OID {
+                            any_non_delete = true;
+                        }
+                        let cas_old = if plant.has(GitEnginePlant::SkipCasOldOidCheck) {
+                            None
+                        } else {
+                            Some(old_oid)
+                        };
+                        updates.push(RefUpdate {
+                            name: String::from_str_in(ref_str, alloc),
+                            old: cas_old,
+                            new: new_oid,
+                        });
                     }
-                    // `<40-hex-old> <40-hex-new> <refname>`
-                    if cmd_part.len() < 83 || cmd_part[40] != b' ' || cmd_part[81] != b' ' {
-                        return Err(pkt_err(lines.offset()));
-                    }
-                    let old_oid =
-                        Oid::parse_hex(&cmd_part[0..40]).ok_or_else(|| pkt_err(lines.offset()))?;
-                    let new_oid =
-                        Oid::parse_hex(&cmd_part[41..81]).ok_or_else(|| pkt_err(lines.offset()))?;
-                    let ref_str = core::str::from_utf8(&cmd_part[82..])
-                        .map_err(|_| pkt_err(lines.offset()))?;
-                    if new_oid != ZERO_OID {
-                        any_non_delete = true;
-                    }
-                    let cas_old = if plant.has(GitEnginePlant::SkipCasOldOidCheck) {
-                        None
-                    } else {
-                        Some(old_oid)
-                    };
-                    updates.push(RefUpdate {
-                        name: String::from_str_in(ref_str, alloc),
-                        old: cas_old,
-                        new: new_oid,
+                    Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
+                }
+            }
+
+            let pack_slice = &request[lines.offset()..];
+            let mut handled = PushHandled::default();
+            let mut unpack_ok = true;
+            let mut unpack_err_msg: &[u8] = b"";
+
+            if !pack_slice.is_empty() {
+                if pack_slice.len() as u64 > limits.most_pack_bytes {
+                    return Err(GitError {
+                        file: GitFile::Wire,
+                        at: lines.offset() as u64,
+                        kind: ErrorKind::BudgetExceeded,
                     });
                 }
-                Pkt::Delim | Pkt::End => return Err(pkt_err(lines.offset())),
-            }
-        }
-
-        let pack_slice = &request[lines.offset()..];
-        let mut handled = PushHandled::default();
-        let mut unpack_ok = true;
-        let mut unpack_err_msg: &[u8] = b"";
-
-        if !pack_slice.is_empty() {
-            if pack_slice.len() as u64 > limits.most_pack_bytes {
-                return Err(GitError {
-                    file: GitFile::Wire,
-                    at: lines.offset() as u64,
-                    kind: ErrorKind::BudgetExceeded,
-                });
-            }
-            match unpack_pack_into_store_planted(pack_slice, store, limits.pack, alloc, plant) {
-                Ok(stats) => handled.unpack = stats,
-                Err(e) => {
-                    unpack_ok = false;
-                    unpack_err_msg = b"unpack error invalid packfile\n";
-                    handled.unpack_error = Some(e);
+                match unpack_pack_into_store_planted(pack_slice, store, limits.pack, alloc, plant) {
+                    Ok(stats) => handled.unpack = stats,
+                    Err(e) => {
+                        unpack_ok = false;
+                        unpack_err_msg = b"unpack error invalid packfile\n";
+                        handled.unpack_error = Some(e);
+                    }
+                }
+            } else if any_non_delete {
+                // Check whether every target OID already exists in `store` (e.g. creating a branch at
+                // an existing commit without sending a pack).
+                for u in updates.iter() {
+                    if u.new != ZERO_OID && !store.has_object(&u.new) {
+                        unpack_ok = false;
+                        unpack_err_msg = b"unpack error missing objects\n";
+                        break;
+                    }
                 }
             }
-        } else if any_non_delete {
-            // Check whether every target OID already exists in `store` (e.g. creating a branch at
-            // an existing commit without sending a pack).
-            for u in &updates {
-                if u.new != ZERO_OID && !store.has_object(&u.new) {
-                    unpack_ok = false;
-                    unpack_err_msg = b"unpack error missing objects\n";
-                    break;
-                }
-            }
-        }
 
-        let mut report_raw = Vec::new_in(alloc);
-        if unpack_ok {
-            pkt::data(b"unpack ok\n", &mut report_raw).map_err(|_| pkt_err(0))?;
-            let statuses = store.apply_ref_updates(&updates, want_atomic, alloc)?;
-            for (u, st) in updates.iter().zip(statuses.iter()) {
-                match st {
-                    RefUpdateStatus::Ok => {
-                        handled.updated_refs += 1;
-                        // If HEAD is unborn and points to a newly created branch, HEAD resolves automatically.
-                        // If repo had no HEAD yet, point HEAD at the first created branch.
-                        if store.read_head(alloc)?.is_none()
-                            && u.name.as_str().starts_with("refs/heads/")
-                            && u.new != ZERO_OID
-                        {
-                            store.write_head(&RefTarget::Symbolic(String::from_str_in(
-                                u.name.as_str(),
-                                alloc,
-                            )))?;
+            let mut report_raw = Vec::new_in(alloc);
+            if unpack_ok {
+                pkt::data(b"unpack ok\n", &mut report_raw).map_err(|_| pkt_err(0))?;
+                let statuses = store.apply_ref_updates(&updates, want_atomic, alloc)?;
+                for (u, st) in updates.iter().zip(statuses.iter()) {
+                    match st {
+                        RefUpdateStatus::Ok => {
+                            handled.updated_refs += 1;
+                            // If HEAD is unborn and points to a newly created branch, HEAD resolves automatically.
+                            // If repo had no HEAD yet, point HEAD at the first created branch.
+                            if store.read_head(alloc)?.is_none()
+                                && u.name.as_str().starts_with("refs/heads/")
+                                && u.new != ZERO_OID
+                            {
+                                store.write_head(&RefTarget::Symbolic(String::from_str_in(
+                                    u.name.as_str(),
+                                    alloc,
+                                )))?;
+                            }
+                            pkt::line(&[b"ok ", u.name.as_str().as_bytes(), b"\n"], &mut report_raw)
+                                .map_err(|_| pkt_err(0))?;
                         }
-                        pkt::line(&[b"ok ", u.name.as_str().as_bytes(), b"\n"], &mut report_raw)
+                        RefUpdateStatus::CasMismatch { .. } => {
+                            handled.rejected_refs += 1;
+                            pkt::line(
+                                &[b"ng ", u.name.as_str().as_bytes(), b" non-fast-forward or stale old oid\n"],
+                                &mut report_raw,
+                            )
                             .map_err(|_| pkt_err(0))?;
-                    }
-                    RefUpdateStatus::CasMismatch { .. } => {
-                        handled.rejected_refs += 1;
-                        pkt::line(
-                            &[b"ng ", u.name.as_str().as_bytes(), b" non-fast-forward or stale old oid\n"],
-                            &mut report_raw,
-                        )
-                        .map_err(|_| pkt_err(0))?;
-                    }
-                    RefUpdateStatus::InvalidName => {
-                        handled.rejected_refs += 1;
-                        pkt::line(
-                            &[b"ng ", u.name.as_str().as_bytes(), b" invalid ref name\n"],
-                            &mut report_raw,
-                        )
-                        .map_err(|_| pkt_err(0))?;
-                    }
-                    RefUpdateStatus::RejectedAtomic => {
-                        handled.rejected_refs += 1;
-                        pkt::line(
-                            &[b"ng ", u.name.as_str().as_bytes(), b" atomic push failed\n"],
-                            &mut report_raw,
-                        )
-                        .map_err(|_| pkt_err(0))?;
+                        }
+                        RefUpdateStatus::InvalidName => {
+                            handled.rejected_refs += 1;
+                            pkt::line(
+                                &[b"ng ", u.name.as_str().as_bytes(), b" invalid ref name\n"],
+                                &mut report_raw,
+                            )
+                            .map_err(|_| pkt_err(0))?;
+                        }
+                        RefUpdateStatus::RejectedAtomic => {
+                            handled.rejected_refs += 1;
+                            pkt::line(
+                                &[b"ng ", u.name.as_str().as_bytes(), b" atomic push failed\n"],
+                                &mut report_raw,
+                            )
+                            .map_err(|_| pkt_err(0))?;
+                        }
                     }
                 }
-            }
-        } else {
-            handled.rejected_refs = updates.len() as u32;
-            pkt::data(unpack_err_msg, &mut report_raw).map_err(|_| pkt_err(0))?;
-            for u in &updates {
-                pkt::line(&[b"ng ", u.name.as_str().as_bytes(), b" unpacker error\n"], &mut report_raw)
-                    .map_err(|_| pkt_err(0))?;
-            }
-        }
-        pkt::flush(&mut report_raw).map_err(|_| pkt_err(0))?;
-
-        if want_report_status {
-            if want_sideband {
-                write_sideband(1, &report_raw, out)?;
-                pkt::flush(out).map_err(|_| pkt_err(0))?;
             } else {
-                out.extend_from_slice(&report_raw);
+                handled.rejected_refs = updates.len() as u32;
+                pkt::data(unpack_err_msg, &mut report_raw).map_err(|_| pkt_err(0))?;
+                for u in updates.iter() {
+                    pkt::line(&[b"ng ", u.name.as_str().as_bytes(), b" unpacker error\n"], &mut report_raw)
+                        .map_err(|_| pkt_err(0))?;
+                }
             }
+            pkt::flush(&mut report_raw).map_err(|_| pkt_err(0))?;
+
+            if want_report_status {
+                if want_sideband {
+                    write_sideband(1, &report_raw, out)?;
+                    pkt::flush(out).map_err(|_| pkt_err(0))?;
+                } else {
+                    out.extend_from_slice(&report_raw);
+                }
+            }
+            Ok(handled)
         }
-        Ok(handled)
     }
 }
 
@@ -1169,74 +1179,76 @@ impl WireClient {
         out: &mut AVec<'a, u8>,
     ) -> Result<(), GitError> {
         out.clear();
-        let mut caps = Vec::new_in(alloc);
-        if advert.report_status {
-            caps.extend_from_slice(b"report-status");
-        }
-        if advert.sideband_64k {
+        with alloc = alloc {
+            let mut caps = Scratch::new();
+            if advert.report_status {
+                caps.extend_from_slice(b"report-status");
+            }
+            if advert.sideband_64k {
+                if !caps.is_empty() {
+                    caps.push(b' ');
+                }
+                caps.extend_from_slice(b"side-band-64k");
+            }
+            if advert.ofs_delta {
+                if !caps.is_empty() {
+                    caps.push(b' ');
+                }
+                caps.extend_from_slice(b"ofs-delta");
+            }
+            if atomic && advert.atomic {
+                if !caps.is_empty() {
+                    caps.push(b' ');
+                }
+                caps.extend_from_slice(b"atomic");
+            }
             if !caps.is_empty() {
                 caps.push(b' ');
             }
-            caps.extend_from_slice(b"side-band-64k");
-        }
-        if advert.ofs_delta {
-            if !caps.is_empty() {
-                caps.push(b' ');
-            }
-            caps.extend_from_slice(b"ofs-delta");
-        }
-        if atomic && advert.atomic {
-            if !caps.is_empty() {
-                caps.push(b' ');
-            }
-            caps.extend_from_slice(b"atomic");
-        }
-        if !caps.is_empty() {
-            caps.push(b' ');
-        }
-        caps.extend_from_slice(SERVER_AGENT);
+            caps.extend_from_slice(SERVER_AGENT);
 
-        let mut wants = Vec::new_in(alloc);
-        for (i, u) in updates.iter().enumerate() {
-            if !ref_name_safe(u.name.as_str()) {
-                return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed });
-            }
-            let old = u.old.unwrap_or(ZERO_OID);
-            if u.new != ZERO_OID {
-                wants.push(u.new);
-            }
-            if i == 0 {
-                pkt::line(
-                    &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\0", &caps, b"\n"],
-                    out,
-                )
-                .map_err(|_| pkt_err(0))?;
-            } else {
-                pkt::line(
-                    &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\n"],
-                    out,
-                )
-                .map_err(|_| pkt_err(0))?;
-            }
-        }
-        pkt::flush(out).map_err(|_| pkt_err(0))?;
-
-        if !wants.is_empty() {
-            let mut haves = Vec::new_in(alloc);
-            for r in &advert.refs {
-                if let Some(o) = r.oid {
-                    haves.push(o);
+            let mut wants = Scratch::new();
+            for (i, u) in updates.iter().enumerate() {
+                if !ref_name_safe(u.name.as_str()) {
+                    return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed });
+                }
+                let old = u.old.unwrap_or(ZERO_OID);
+                if u.new != ZERO_OID {
+                    wants.push(u.new);
+                }
+                if i == 0 {
+                    pkt::line(
+                        &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\0", &caps, b"\n"],
+                        out,
+                    )
+                    .map_err(|_| pkt_err(0))?;
+                } else {
+                    pkt::line(
+                        &[&old.hex(), b" ", &u.new.hex(), b" ", u.name.as_str().as_bytes(), b"\n"],
+                        out,
+                    )
+                    .map_err(|_| pkt_err(0))?;
                 }
             }
-            let mut closure = Vec::new_in(alloc);
-            collect_closure(store, &wants, &haves, None, limits, alloc, &mut closure)?;
-            let mut pack_bytes = Vec::new_in(alloc);
-            let mut opts = pack_opts;
-            opts.use_ofs_delta = pack_opts.use_ofs_delta && advert.ofs_delta;
-            write_pack_from_store_planted(store, &closure, opts, alloc, &mut pack_bytes, NoPlant)?;
-            out.extend_from_slice(&pack_bytes);
+            pkt::flush(out).map_err(|_| pkt_err(0))?;
+
+            if !wants.is_empty() {
+                let mut haves = Scratch::new();
+                for r in &advert.refs {
+                    if let Some(o) = r.oid {
+                        haves.push(o);
+                    }
+                }
+                let mut closure = Scratch::new();
+                collect_closure(store, &wants, &haves, None, limits, &mut closure)?;
+                let mut pack_bytes = Vec::new_in(alloc);
+                let mut opts = pack_opts;
+                opts.use_ofs_delta = pack_opts.use_ofs_delta && advert.ofs_delta;
+                write_pack_from_store_planted(store, &closure, opts, alloc, &mut pack_bytes, NoPlant)?;
+                out.extend_from_slice(&pack_bytes);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     /// Parses a `git-receive-pack` push response (`report-status`, raw or side-band-64k).
@@ -1497,19 +1509,19 @@ fn write_http_response<'a>(
 ) {
     out.clear();
     out.extend_from_slice(b"HTTP/1.1 ");
-    write_usize_dec(usize::from(status), out);
+    let mut digits = [0; 20];
+    out.extend_from_slice(format_usize_dec(usize::from(status), &mut digits));
     out.push(b' ');
     out.extend_from_slice(reason.as_bytes());
     out.extend_from_slice(b"\r\nContent-Type: ");
     out.extend_from_slice(content_type.as_bytes());
     out.extend_from_slice(b"\r\nCache-Control: no-cache\r\nContent-Length: ");
-    write_usize_dec(body.len(), out);
+    out.extend_from_slice(format_usize_dec(body.len(), &mut digits));
     out.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
     out.extend_from_slice(body);
 }
 
-fn write_usize_dec<'a>(mut n: usize, out: &mut AVec<'a, u8>) {
-    let mut buf = [0u8; 20];
+fn format_usize_dec(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
     let mut at = buf.len();
     loop {
         at -= 1;
@@ -1519,7 +1531,7 @@ fn write_usize_dec<'a>(mut n: usize, out: &mut AVec<'a, u8>) {
             break;
         }
     }
-    out.extend_from_slice(&buf[at..]);
+    &buf[at..]
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -188,12 +188,13 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
     where
         F: FnMut(u32, &mut dyn FnMut(u32)),
     {
-        let (succ_off, succ_data) = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(alloc, brand);
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+        let (succ_off, succ_data) = with_brand(|_brand| {
             // Pass 1: count deduplicated outgoing edges per block via O(1) per-block stamp.
             let mut scratch = LinearGuard::new(
-                UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (NONE, 0u32), blocks),
-                |s| s.free(&balloc),
+                with alloc = wave_alloc { blaze_own::cap::Soa::<(u32, u32)>::from_elem((NONE, 0u32), blocks) },
+                move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
             );
             let (last_seen, succ_deg) = scratch.columns_mut();
             let mut total_succ_edges: usize = 0;
@@ -254,6 +255,8 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
     /// For any two real blocks `a, b < view.blocks()`, `postdom.dominates(a, b)` is `true` iff
     /// `a` post-dominates `b` on all paths to function exit.
     pub fn build_postdom(view: &View<'_>, alloc: A) -> Self {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
         let orig_blocks = view.blocks();
         if orig_blocks == 0 {
             return Self::finish_from_succ_csr(
@@ -267,12 +270,11 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         let total_nodes = orig_blocks.saturating_add(1);
         let virtual_exit = usize_u32(orig_blocks);
 
-        let (succ_off, succ_data) = with_brand(|brand| {
-            let balloc = BrandedAlloc::new(alloc, brand);
+        let (succ_off, succ_data) = with_brand(|_brand| {
             // Pass 1: count reversed deduplicated edges per target node and count exits.
             let mut scratch = LinearGuard::new(
-                UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (NONE, 0u32), total_nodes),
-                |s| s.free(&balloc),
+                with alloc = wave_alloc { blaze_own::cap::Soa::<(u32, u32)>::from_elem((NONE, 0u32), total_nodes) },
+                move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
             );
             let (last_seen, rev_deg) = scratch.columns_mut();
             let mut total_rev_edges: usize = 0;
@@ -356,23 +358,31 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         succ_data: Vec<u32, A>,
         alloc: A,
     ) -> Self {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
         let root_ix = u32_ix(root);
 
         // Reusable per-block scratch buffer (RPO visited -> pred CSR deg/cur -> dom-child deg/cur).
-        let mut scratch = Vec::from_elem_in(0u32, blocks, alloc);
+        let mut scratch = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(0u32, blocks) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+        );
         let mut rpo: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
-        let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
+        let mut stack = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+            move |v: blaze_own::cap::Vec<(u32, usize)>| with alloc = wave_alloc { v.free() },
+        );
         if root_ix < blocks {
             set_at(&mut scratch, root_ix, 1);
-            stack.push((root, 0));
+            with alloc = wave_alloc { stack.push((root, 0)) };
             while let Some((b, next_i)) = stack.pop() {
                 let succs = csr_slice(&succ_off, &succ_data, u32_ix(b));
                 if let Some(&s) = succs.get(next_i) {
-                    stack.push((b, next_i.saturating_add(1)));
+                    with alloc = wave_alloc { stack.push((b, next_i.saturating_add(1))) };
                     let si = u32_ix(s);
                     if si < blocks && scratch.get(si).copied().unwrap_or(0) == 0 {
                         set_at(&mut scratch, si, 1);
-                        stack.push((s, 0));
+                        with alloc = wave_alloc { stack.push((s, 0)) };
                     }
                 } else {
                     rpo.push(b);
@@ -537,18 +547,18 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
             set_at(dom_level, root_ix, 0);
             set_at(dom_tin, root_ix, timer);
             timer = timer.saturating_add(1);
-            stack.push((root, 0));
+            with alloc = wave_alloc { stack.push((root, 0)) };
             while let Some((u, next_i)) = stack.pop() {
                 let ui = u32_ix(u);
                 let children = csr_slice(&dom_child_off, &dom_child_data, ui);
                 if let Some(&c) = children.get(next_i) {
-                    stack.push((u, next_i.saturating_add(1)));
+                    with alloc = wave_alloc { stack.push((u, next_i.saturating_add(1))) };
                     let ci = u32_ix(c);
                     let u_lvl = dom_level.get(ui).copied().unwrap_or(0);
                     set_at(dom_level, ci, u_lvl.saturating_add(1));
                     set_at(dom_tin, ci, timer);
                     timer = timer.saturating_add(1);
-                    stack.push((c, 0));
+                    with alloc = wave_alloc { stack.push((c, 0)) };
                 } else {
                     set_at(dom_tout, ui, timer);
                 }
@@ -572,6 +582,8 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
 
     /// Computes loop headers, irreducibility flags, and per-block loop nesting depth in `alloc`.
     pub fn loops(&self, alloc: A) -> LoopAnalysis<A> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
         let mut flags = Vec::from_elem_in(0u8, self.blocks, alloc);
         let mut depth = Vec::from_elem_in(0u32, self.blocks, alloc);
 
@@ -595,8 +607,14 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         }
 
         if self.blocks <= EXACT_LOOP_MAX_BLOCKS {
-            let mut stamp = Vec::from_elem_in(0u32, self.blocks, alloc);
-            let mut work: Vec<u32, A> = Vec::new_in(alloc);
+            let mut stamp = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(0u32, self.blocks) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
+            let mut work = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+            );
             let mut cur_stamp = 0u32;
 
             for &hdr in &self.rpo {
@@ -631,7 +649,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
                             if let Some(d) = depth.get_mut(pi) {
                                 *d = d.saturating_add(1);
                             }
-                            work.push(p);
+                            with alloc = wave_alloc { work.push(p) };
                         }
                     }
                 }
@@ -652,7 +670,7 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
                             if let Some(d) = depth.get_mut(pi) {
                                 *d = d.saturating_add(1);
                             }
-                            work.push(p);
+                            with alloc = wave_alloc { work.push(p) };
                         }
                     }
                 }
@@ -660,7 +678,10 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
         } else {
             // O(V + E) RPO-interval prefix-sum fallback for mega-functions (`blocks > 4096`).
             let rpo_len = self.rpo.len();
-            let mut max_latch_rank = Vec::from_elem_in(NONE, rpo_len, alloc);
+            let mut max_latch_rank = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(NONE, rpo_len) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for (rank, &b) in self.rpo.iter().enumerate() {
                 let rank_u32 = usize_u32(rank);
                 for &s in self.succs(b) {
@@ -674,7 +695,10 @@ impl<A: Allocator + Copy> CfgAnalysis<A> {
                     }
                 }
             }
-            let mut depth_diff = Vec::from_elem_in(0i32, rpo_len.saturating_add(1), alloc);
+            let mut depth_diff = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::from_elem(0i32, rpo_len.saturating_add(1)) },
+                move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+            );
             for (sr, &latch) in max_latch_rank.iter().enumerate() {
                 if latch != NONE {
                     if let Some(s) = depth_diff.get_mut(sr) {

@@ -7,6 +7,8 @@ use core::convert::Infallible;
 
 use blaze_own::{Alloc, Vec};
 
+use crate::guarded::GuardedVec;
+
 use crate::error::FoldError;
 use crate::fold::{AllInvariant, BoundTo, Engine, ReplaceBound, Resolve, Shift, ShiftIn, Subst, ctx_of};
 use crate::ids::{Const, List, Node, Pred, Region, Ty, Universe, Variance};
@@ -45,11 +47,11 @@ pub(crate) struct RelFrame {
 pub struct TyCx<'a> {
     pub tys: Tys<'a>,
     pub vars: Vars<'a>,
-    pub(crate) outlives: Vec<Outlives, Alloc<'a>>,
-    pub(crate) goals: Vec<Pred, Alloc<'a>>,
+    pub(crate) outlives: GuardedVec<'a, Outlives>,
+    pub(crate) goals: GuardedVec<'a, Pred>,
     pub(crate) eng: Engine<'a>,
     pub(crate) made: Memo<'a>,
-    pub(crate) rel: Vec<RelFrame, Alloc<'a>>,
+    pub(crate) rel: GuardedVec<'a, RelFrame>,
     pub(crate) rel_seen: Memo<'a>,
     pub(crate) tainted: bool,
     /// Set by relate when it binds or joins a variable.
@@ -66,11 +68,11 @@ impl<'a> TyCx<'a> {
         TyCx {
             tys,
             vars: Vars::new_in(alloc),
-            outlives: Vec::new_in(alloc),
-            goals: Vec::new_in(alloc),
+            outlives: GuardedVec::new_in(alloc),
+            goals: GuardedVec::new_in(alloc),
             eng: Engine::new_in(alloc),
             made: Memo::new_in(alloc),
-            rel: Vec::new_in(alloc),
+            rel: GuardedVec::new_in(alloc),
             rel_seen: Memo::new_in(alloc),
             tainted: false,
             bound: false,

@@ -58,7 +58,7 @@ use blaze_expand::{
     Delim, Edition, LitKind, ProcCall, ProcKind, Produced, Raw, Reads, Spacing, TokenKind,
     TokenOrigin, TokenStream, Transparency, lex,
 };
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
 
 /// Versioned digest domain used when caching pure comptime-patch expansions.
 pub const COMPTIME_PATCH_VERSION: &[u8] = b"blaze-comptime-patch-v5";
@@ -316,16 +316,15 @@ fn emit(plan: &Plan, input: &TokenStream<'_>) -> Option<String> {
 
 fn lex_to_produced<'a>(code: &str, edition: Edition, alloc: Alloc<'a>) -> Option<Produced<'a>> {
     let tokens = lex(code, edition, alloc).ok()?;
-    let mut origins = AVec::with_capacity_in(tokens.len(), alloc);
-    for _ in 0..tokens.len() {
-        origins.push(TokenOrigin::Made(Transparency::Transparent));
-    }
+    // Populate the owning fields required by blaze_expand::Produced directly.
+    let mut origins = blaze_own::Vec::with_capacity_in(tokens.len(), alloc);
+    origins.resize(tokens.len(), TokenOrigin::Made(Transparency::Transparent));
     Some(Produced {
         tokens,
         origins,
         reads: Reads::new_in(alloc),
-        diagnostics: AVec::new_in(alloc),
-        text: AVec::new_in(alloc),
+        diagnostics: blaze_own::Vec::new_in(alloc),
+        text: blaze_own::Vec::new_in(alloc),
     })
 }
 

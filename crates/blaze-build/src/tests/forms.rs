@@ -28,7 +28,9 @@ fn a_char_is_its_scalar_value_compared_and_cast() {
     let char_ty = b.types.intern(CHAR).expect("a type interns");
     let lit = |b: &mut BodyBuf, v: u128| {
         let e = b.e(Expr::Lit(Lit::Char));
-        b.lits.push((e, v));
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.lits.0.push((e, v));
+        }
         e
     };
     let (c, a) = (b.bind("c"), b.bind("a"));
@@ -89,7 +91,9 @@ fn a_c_string_literal_is_its_bytes_with_a_nul() {
     w.strukt(CSTR.0, "CStr", &[("inner", PNode::Slice(u8_))]);
     let _ = slice;
     w.generic_func(6, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((ItemKey(6), Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let mut b = BodyBuf::new();
     let u8_ty = b.types.intern(U8).expect("a type interns");
     let usize_ty = b.types.intern(USIZE).expect("a type interns");
@@ -98,7 +102,9 @@ fn a_c_string_literal_is_its_bytes_with_a_nul() {
     let pair = b.types.intern(PNode::Tuple(l)).expect("a type interns");
     let (s, t) = (b.bind("s"), b.bind("t"));
     let lit = b.e(Expr::Lit(Lit::CStr));
-    b.strs.push((lit, "ab"));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.strs.0.push((lit, "ab"));
+    }
     let s_e = b.local(s);
     let t_init = b.call("transmute", &[s_e]);
     let t_e = b.local(t);
@@ -141,14 +147,18 @@ fn offset_of_adds_each_steps_offset() {
     let _ = p;
     w.strukt(72, "S", &[("a", U8), ("b", U32), ("c", PNode::Adt(ItemKey(71), List::EMPTY))]);
     for k in [71, 72] {
-        w.reprs.push((ItemKey(k), ReprAttrs { c: true, ..ReprAttrs::RUST }));
+        with alloc = blaze_own::testing::heap().alloc() {
+            w.reprs.0.push((ItemKey(k), ReprAttrs { c: true, ..ReprAttrs::RUST }));
+        }
     }
     let mut b = BodyBuf::new();
     let s_ty = b.types.intern(PNode::Adt(ItemKey(72), List::EMPTY)).expect("a type interns");
     let path = |b: &mut BodyBuf, names: &[&str]| {
-        let start = b.segments.len() as u32;
+        let start = b.segments.0.len() as u32;
         for n in names {
-            b.segments.push(Segment { name: Name::of(n), generic_args: List::EMPTY, has_args: false });
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.segments.0.push(Segment { name: Name::of(n), generic_args: List::EMPTY, has_args: false });
+            }
         }
         b.e(Expr::OffsetOf { ty: s_ty, fields: List { start, len: names.len() as u32 } })
     };
@@ -168,7 +178,9 @@ const F64: PNode = PNode::Float(blaze_typeck::FloatTy::F64);
 
 fn f64_lit(b: &mut BodyBuf, x: f64) -> ExprId {
     let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F64))));
-    b.lits.push((e, u128::from(x.to_bits())));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.lits.0.push((e, u128::from(x.to_bits())));
+    }
     e
 }
 

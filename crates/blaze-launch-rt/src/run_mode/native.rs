@@ -6,7 +6,8 @@
 
 use blaze_launch::wire::run::Declared;
 use blaze_launch::wire::{List, RecordId};
-use blaze_own::{AVec, Vec};
+use blaze_own::{AVec, cap};
+use crate::guarded::{Guarded, guard};
 
 use super::{Act, Memory, RunMode, RunModeError};
 use crate::native_lib::{Loaded, NativeError, NativeLoad, NativeWordSlot, Natives};
@@ -18,7 +19,7 @@ pub(super) enum NativeState<'a> {
     /// The parent's `Native` named `record`; `slots[i]` is the local slot of its pair i and
     /// whether it was newly declared (needs stubbing) or already declared earlier in the run.
     /// The driver loads it on the [`Act::Native`] that followed.
-    Declared { record: RecordId, slots: AVec<'a, NativeWordSlot> },
+    Declared { record: RecordId, slots: Guarded<'a, cap::Vec<NativeWordSlot>> },
     Loaded(Loaded),
 }
 
@@ -36,10 +37,10 @@ impl<'a> RunMode<'a> {
         if !matches!(self.native, NativeState::Waiting) {
             return Err(RunModeError::Native(NativeError::Twice { record: library }));
         }
-        let mut slots: AVec<'a, NativeWordSlot> = Vec::new_in(self.alloc);
+        let mut slots = guard(cap::Vec::new(), self.alloc);
         for Declared { symbol, slot } in words.iter() {
             let (local, is_new) = self.declare_pair(symbol, slot)?;
-            slots.push(NativeWordSlot { slot: local, is_new });
+            with alloc = self.alloc { slots.get_mut().0.push(NativeWordSlot { slot: local, is_new }); }
         }
         self.native = NativeState::Declared { record: library, slots };
         out.push(Act::Native { record: library });
@@ -53,7 +54,7 @@ impl<'a> RunMode<'a> {
         let NativeState::Declared { record, slots } = &self.native else {
             return Err(RunModeError::NotBuilt { what: "an `Act::Native` with no `Native` declared before it" });
         };
-        let loaded = NativeLoad::start(*record, slots, natives, memory)?;
+        let loaded = NativeLoad::start(*record, slots.get().0.as_slice(), natives, memory)?;
         self.native = NativeState::Loaded(loaded);
         Ok(loaded)
     }

@@ -4,6 +4,23 @@
 //! function built by one builder calls a function built by the other (lib.rs, "Rust ABI" and
 //! "The C ABI").
 
+pub(crate) fn sig_scratch<'a>(
+    inputs: &[Pass],
+    ptr_facts: &[u8],
+    ret: Pass,
+    alloc: blaze_own::Alloc<'a>,
+) -> (
+    crate::guarded::Guarded<'a, blaze_own::cap::Vec<Param>>,
+    crate::guarded::Guarded<'a, blaze_own::cap::Vec<Param>>,
+) {
+    with alloc = alloc {
+        let mut params = crate::guarded::guard(blaze_own::cap::Vec::with_capacity(inputs.len() + 1), alloc);
+        let mut rets = crate::guarded::guard(blaze_own::cap::Vec::with_capacity(4), alloc);
+        fill_sig(inputs, ptr_facts, ret, |p| params.0.push(p), |r| rets.0.push(r));
+        (params, rets)
+    }
+}
+
 use core::alloc::Allocator;
 
 use blaze_lir::Ty;

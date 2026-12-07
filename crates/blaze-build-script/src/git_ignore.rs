@@ -6,16 +6,20 @@
 //! script's answer depend on who served the same checkout. The served answer therefore follows
 //! the checkout-only subset by design.
 
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::String;
 
 use crate::git::GitFiles;
+use crate::guarded::{Guarded, Scratch, guard};
 
 /// One rule of an ignore file, parsed once.
 struct Rule<'a> {
     negated: bool,
     only_directory: bool,
-    pattern: AString<'a>,
+    pattern: Guarded<'a, String>,
 }
+
+type Folder<'a> = (Guarded<'a, String>, Scratch<'a, Rule<'a>>);
 
 /// The ignore rules of one status computation (E2, 2026-11-20): `info/exclude` and each folder's
 /// `.gitignore`, every file read through [`GitFiles::read`] and parsed on its first ask, then
@@ -28,32 +32,30 @@ struct Rule<'a> {
 /// last matching line winning. A missing file is still asked (the reader records the absence)
 /// and kept as no rule. Held for one computation only: it is never a cache between commands.
 pub(crate) struct Ignores<'a> {
-    alloc: Alloc<'a>,
     /// `info/exclude`'s rules; `None` until first asked.
-    exclude: Option<AVec<'a, Rule<'a>>>,
+    exclude: Option<Scratch<'a, Rule<'a>>>,
     /// Each folder's `.gitignore` rules (empty: absent, or no rule), by the folder's path from
     /// the worktree's root (`""` the root), sorted by bytes.
-    folders: AVec<'a, (AString<'a>, AVec<'a, Rule<'a>>)>,
+    folders: Scratch<'a, Folder<'a>>,
     /// The ignore files read (a file absent counts): what the tests count.
     #[cfg_attr(not(test), allow(dead_code, reason = "read by the tests' read count (E2)"))]
     pub(crate) files_read: u32,
 }
 
 impl<'a> Ignores<'a> {
-    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
-        Ignores { alloc, exclude: None, folders: Vec::new_in(alloc), files_read: 0 }
+    pub(crate) fn new() -> Self using alloc: Alloc<'a> {
+        Ignores { exclude: None, folders: Scratch::new(), files_read: 0 }
     }
 
     /// The rules of the file `path`, read and parsed.
-    fn parse(&mut self, path: &str, files: &mut impl GitFiles) -> AVec<'a, Rule<'a>> {
-        let alloc = self.alloc;
-        let mut bytes = Vec::new_in(alloc);
-        let mut rules = Vec::new_in(alloc);
+    fn parse(&mut self, path: &str, files: &mut impl GitFiles) -> Scratch<'a, Rule<'a>> using alloc: Alloc<'a> {
+        let mut bytes = blaze_own::Vec::new_in(alloc);
+        let mut rules = Scratch::new();
         self.files_read = self.files_read.saturating_add(1);
         if files.read(path, &mut bytes) {
             for line in bytes.split(|byte| *byte == b'\n') {
                 if let Some((negated, pattern, only_directory)) = rule(line) {
-                    rules.push(Rule { negated, only_directory, pattern: String::from_str_in(pattern, alloc) });
+                    rules.push(Rule { negated, only_directory, pattern: guard(String::from_str(pattern), alloc) });
                 }
             }
         }
@@ -62,17 +64,18 @@ impl<'a> Ignores<'a> {
 
     /// Where the rules of the folder `base`'s `.gitignore` are in [`Self::folders`], read on
     /// the first ask.
-    fn folder(&mut self, work: &str, base: &str, files: &mut impl GitFiles) -> usize {
-        match self.folders.binary_search_by(|(known, _)| known.as_bytes().cmp(base.as_bytes())) {
+    fn folder(&mut self, work: &str, base: &str, files: &mut impl GitFiles) -> usize using alloc: Alloc<'a> {
+        match self.folders.binary_search_by(|(known, _)| known.0.as_bytes().cmp(base.as_bytes())) {
             Ok(at) => at,
             Err(at) => {
-                let mut ignore = join(work, base, self.alloc);
-                if !ignore.is_empty() {
-                    ignore.push('/');
+                let mut ignore = join(work, base);
+                if !ignore.0.is_empty() {
+                    ignore.0.push('/');
                 }
-                ignore.push_str(".gitignore");
-                let rules = self.parse(&ignore, files);
-                self.folders.insert_shift(at, (String::from_str_in(base, self.alloc), rules));
+                ignore.0.push_str(".gitignore");
+                let rules = self.parse(&ignore.0, files);
+                let base = guard(String::from_str(base), alloc);
+                self.folders.insert_shift(at, (base, rules));
                 at
             }
         }
@@ -80,14 +83,14 @@ impl<'a> Ignores<'a> {
 
     /// Whether `path` (from the worktree's root) is ignored by the repository's served ignore
     /// files, in git's precedence (the type's docs).
-    pub(crate) fn ignored(&mut self, work: &str, gitdir: &str, path: &str, directory: bool, files: &mut impl GitFiles) -> bool {
+    pub(crate) fn ignored(&mut self, work: &str, gitdir: &str, path: &str, directory: bool, files: &mut impl GitFiles) -> bool using alloc: Alloc<'a> {
         let mut answer = false;
         if self.exclude.is_none() {
-            let info = join(gitdir, "info/exclude", self.alloc);
-            let rules = self.parse(&info, files);
+            let info = join(gitdir, "info/exclude");
+            let rules = self.parse(&info.0, files);
             self.exclude = Some(rules);
         }
-        if let Some(value) = self.exclude.as_deref().and_then(|rules| last_of(rules, "", path, directory)) {
+        if let Some(value) = self.exclude.as_ref().and_then(|rules| last_of(rules, "", path, directory)) {
             answer = value;
         }
         let parent = path.rsplit_once('/').map_or("", |(base, _)| base);
@@ -111,19 +114,19 @@ fn last_of(rules: &[Rule<'_>], base: &str, path: &str, directory: bool) -> Optio
         if rule.only_directory && !directory {
             continue;
         }
-        if matches(&rule.pattern, base, path) {
+        if matches(&rule.pattern.0, base, path) {
             answer = Some(!rule.negated);
         }
     }
     answer
 }
 
-fn join<'a>(base: &str, name: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::from_str_in(base, alloc);
+fn join<'a>(base: &str, name: &str) -> Guarded<'a, String> using alloc: Alloc<'a> {
+    let mut out = guard(String::from_str(base), alloc);
     if !base.is_empty() && !name.is_empty() {
-        out.push('/');
+        out.0.push('/');
     }
-    out.push_str(name);
+    out.0.push_str(name);
     out
 }
 

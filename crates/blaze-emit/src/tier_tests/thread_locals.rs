@@ -140,7 +140,7 @@ fn both_tiers_give_each_thread_its_own_copy() {
             // lives, which outlives the scope.
             let f = unsafe { core::mem::transmute::<usize, extern "C" fn() -> u64>(entry) };
             gate.wait();
-            let counts: std::vec::Vec<u64> = (0..3).map(|_| f()).collect();
+            let counts: [u64; 3] = core::array::from_fn(|_| f());
             // SAFETY: the key was created by `Desc::leaked`.
             let table = unsafe { pthread_getspecific(key) } as usize;
             // Both threads alive here, so neither table is freed and reused for the other.

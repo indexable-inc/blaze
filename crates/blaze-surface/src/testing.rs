@@ -4,7 +4,9 @@
 
 use blaze_format::{Aligned, FormatError};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, NoItem};
-use blaze_own::{AVec, Alloc};
+use blaze_own::Alloc;
+
+use crate::scratch::ScratchVec;
 
 use crate::crate_graph::CrateGraphView;
 use crate::impl_index::NoImplsOfView;
@@ -60,8 +62,8 @@ impl Fact {
 /// the store's reader checks a segment once and hands out views with no check).
 pub struct MemSurface<'a> {
     krate: CrateItemKey,
-    records: AVec<'a, (Fact, ContentId, Aligned)>,
-    texts: AVec<'a, (ContentId, AVec<'a, u8>)>,
+    records: ScratchVec<'a, (Fact, ContentId, Aligned)>,
+    texts: ScratchVec<'a, (ContentId, ScratchVec<'a, u8>)>,
     alloc: Alloc<'a>,
 }
 
@@ -73,7 +75,7 @@ fn checked<T>(view: Result<T, FormatError>) -> T {
 impl<'a> MemSurface<'a> {
     /// An empty surface of the crate `krate`, its tables in `alloc`.
     pub fn new_in(krate: CrateItemKey, alloc: Alloc<'a>) -> MemSurface<'a> {
-        MemSurface { krate, records: AVec::new_in(alloc), texts: AVec::new_in(alloc), alloc }
+        MemSurface { krate, records: ScratchVec::new_in(alloc), texts: ScratchVec::new_in(alloc), alloc }
     }
 
     /// Holds `bytes`, a record of `fact`, under the key its view names (the file, the module,
@@ -98,16 +100,26 @@ impl<'a> MemSurface<'a> {
             }
             Fact::NoImplsOf => NoImplsOfView::read(&buffer)?.krate().0,
         };
-        self.records.retain(|(held, at, _)| (*held, *at) != (fact, key));
-        self.records.push((fact, key, buffer));
+        let existing = self.records.iter().position(|(held, at, _)| (*held, *at) == (fact, key));
+        if let Some(at) = existing {
+            self.records.remove_shift(at);
+        }
+        with alloc = self.alloc {
+            self.records.push((fact, key, buffer));
+        }
         Ok(())
     }
 
     /// Holds `text` as the text of the file with content `file`.
     pub fn insert_text(&mut self, file: ContentId, text: &str) {
-        self.texts.retain(|(at, _)| *at != file);
-        let bytes = AVec::from_slice_in(text.as_bytes(), self.alloc);
-        self.texts.push((file, bytes));
+        let existing = self.texts.iter().position(|(at, _)| *at == file);
+        if let Some(at) = existing {
+            self.texts.remove_shift(at);
+        }
+        let bytes = ScratchVec::from_slice_in(text.as_bytes(), self.alloc);
+        with alloc = self.alloc {
+            self.texts.push((file, bytes));
+        }
     }
 
     fn record(&self, fact: Fact, key: ContentId) -> Option<&[u8]> {

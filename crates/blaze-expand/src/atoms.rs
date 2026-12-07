@@ -43,6 +43,8 @@
 use core::fmt;
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 
 use crate::{
     error::StreamError,
@@ -302,11 +304,11 @@ struct Made {
 
 /// A table being written: each distinct (kind, text) interned once.
 pub struct AtomsBuilder<'b> {
-    made: AVec<'b, Made>,
-    text: AVec<'b, u8>,
+    made: Guarded<'b, CapVec<Made>>,
+    text: Guarded<'b, CapVec<u8>>,
     /// Open addressing over `made`: an atom's index plus one, 0 for an empty slot; a power of
     /// two long, at most half full.
-    slots: AVec<'b, u32>,
+    slots: Guarded<'b, CapVec<u32>>,
     /// The hash's seed, from the caller (rule 75). No output depends on it: an id is the
     /// atom's interning order, and [`AtomsBuilder::finish`] sorts by content.
     seed: u64,
@@ -360,32 +362,38 @@ impl<'b> AtomsBuilder<'b> {
 
     /// [`AtomsBuilder::new_in`] with a planted bug: what the form's control runs.
     pub fn planted(alloc: Alloc<'b>, seed: u64, plant: AtomPlant) -> AtomsBuilder<'b> {
-        AtomsBuilder { made: Vec::new_in(alloc), text: Vec::new_in(alloc), slots: Vec::new_in(alloc), seed, plant }
+        AtomsBuilder {
+            made: guard(CapVec::new(), alloc),
+            text: guard(CapVec::new(), alloc),
+            slots: guard(CapVec::new(), alloc),
+            seed,
+            plant,
+        }
     }
 
     /// How many distinct atoms were interned.
     pub fn len(&self) -> usize {
-        self.made.len()
+        self.made.0.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.made.is_empty()
+        self.made.0.is_empty()
     }
 
     fn text_of(&self, made: Made) -> &[u8] {
-        &self.text[wide(made.start)..wide(made.end)]
+        &self.text.0[wide(made.start)..wide(made.end)]
     }
 
     /// The slot `word`, `suffix_len` and `text` are in, or the empty one they go in.
     fn slot(&self, word: u32, suffix_len: u32, text: &[u8]) -> usize {
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.0.len() - 1;
         // The hash's low bits, cut to the table: a truncation is what is wanted.
         let mut at = usize::try_from(hash(self.seed, word, suffix_len, text) & u64::try_from(mask).unwrap_or(u64::MAX)).unwrap_or(0);
         loop {
-            match self.slots[at] {
+            match self.slots.0[at] {
                 0 => return at,
                 held => {
-                    let made = self.made[wide(held - 1)];
+                    let made = self.made.0[wide(held - 1)];
                     if made.word == word && made.suffix_len == suffix_len && self.text_of(made) == text {
                         return at;
                     }
@@ -396,14 +404,14 @@ impl<'b> AtomsBuilder<'b> {
     }
 
     /// Twice the slots (16 at first), every atom placed again.
-    fn grow(&mut self) {
-        let slots = (self.slots.len() * 2).max(16);
-        self.slots.clear();
-        self.slots.resize(slots, 0);
-        for index in 0..self.made.len() {
-            let made = self.made[index];
+    fn grow(&mut self) using alloc: Alloc<'_> {
+        let slots = (self.slots.0.len() * 2).max(16);
+        self.slots.0.clear();
+        self.slots.0.resize(slots, 0);
+        for index in 0..self.made.0.len() {
+            let made = self.made.0[index];
             let at = self.slot(made.word, made.suffix_len, self.text_of(made));
-            self.slots[at] = u32::try_from(index + 1).expect("`intern` refused an atom past 32 bits");
+            self.slots.0[at] = u32::try_from(index + 1).expect("`intern` refused an atom past 32 bits");
         }
     }
 
@@ -416,25 +424,31 @@ impl<'b> AtomsBuilder<'b> {
     /// [`AtomsBuilder::intern`] of text given as bytes that are a whole `str` (a stream's own
     /// [`TokenStream::bytes_at`]).
     fn intern_bytes(&mut self, kind: TokenKind, text: &[u8]) -> Result<u32, AtomsError> {
+        with alloc = self.made.1 {
+            self.intern_bytes_in(kind, text)
+        }
+    }
+
+    fn intern_bytes_in(&mut self, kind: TokenKind, text: &[u8]) -> Result<u32, AtomsError> using alloc: Alloc<'_> {
         let (word, suffix_len) = word_of(kind);
         let word = match self.plant {
             AtomPlant::None => word,
             AtomPlant::SpacingDropped => word & !SPACING_BITS,
         };
-        if (self.made.len() + 1) * 2 > self.slots.len() {
+        if (self.made.0.len() + 1) * 2 > self.slots.0.len() {
             self.grow();
         }
         let at = self.slot(word, suffix_len, text);
-        if let Some(index) = self.slots[at].checked_sub(1) {
+        if let Some(index) = self.slots.0[at].checked_sub(1) {
             return Ok(index);
         }
         // The id plus one is a slot's value, so the last id is `u32::MAX - 1`.
-        let id = u32::try_from(self.made.len()).ok().filter(|id| *id < u32::MAX).ok_or(AtomsError::TooLarge)?;
-        let start = u32::try_from(self.text.len()).map_err(|_| AtomsError::TooLarge)?;
+        let id = u32::try_from(self.made.0.len()).ok().filter(|id| *id < u32::MAX).ok_or(AtomsError::TooLarge)?;
+        let start = u32::try_from(self.text.0.len()).map_err(|_| AtomsError::TooLarge)?;
         let end = u32::try_from(text.len()).ok().and_then(|len| start.checked_add(len)).ok_or(AtomsError::TooLarge)?;
-        self.text.extend_from_slice(text);
-        self.made.push(Made { word, suffix_len, start, end });
-        self.slots[at] = id + 1;
+        self.text.0.extend_from_slice(text);
+        self.made.0.push(Made { word, suffix_len, start, end });
+        self.slots.0[at] = id + 1;
         Ok(id)
     }
 
@@ -450,42 +464,42 @@ impl<'b> AtomsBuilder<'b> {
     /// The table, its atoms sorted by (word, suffix_len, text): the same bytes whatever order
     /// the atoms were interned in.
     pub fn finish(self) -> Built<'b> {
-        let alloc = *self.made.allocator();
-        let mut order: AVec<'b, u32> = Vec::new_in(alloc);
-        order.reserve(self.made.len());
-        for index in 0..self.made.len() {
-            order.push(u32::try_from(index).expect("`intern` refused an atom past 32 bits"));
-        }
-        order.sort_unstable_by(|&a, &b| {
-            let (a, b) = (self.made[wide(a)], self.made[wide(b)]);
+        let mut order = self.first_use_order();
+        order.0.sort_unstable_by(|&a, &b| {
+            let (a, b) = (self.made.0[wide(a)], self.made.0[wide(b)]);
             (a.word, a.suffix_len).cmp(&(b.word, b.suffix_len)).then_with(|| self.text_of(a).cmp(self.text_of(b)))
         });
-        self.built(&order)
+        self.built(&order.0)
+    }
+
+    fn first_use_order(&self) -> Guarded<'b, CapVec<u32>> {
+        let alloc = self.made.1;
+        with alloc = alloc {
+            let mut order = guard(CapVec::with_capacity(self.len()), alloc);
+            for index in 0..self.len() {
+                order.0.push(u32::try_from(index).expect("`intern` refused an atom past 32 bits"));
+            }
+            order
+        }
     }
 
     /// The table, its atoms in the order they were interned: equal bytes for two writers only
     /// when their interning order is itself a function of the content.
     pub fn finish_first_use(self) -> Built<'b> {
-        let alloc = *self.made.allocator();
-        let mut order: AVec<'b, u32> = Vec::new_in(alloc);
-        order.reserve(self.made.len());
-        for index in 0..self.made.len() {
-            order.push(u32::try_from(index).expect("`intern` refused an atom past 32 bits"));
-        }
-        self.built(&order)
+        self.built(&self.first_use_order().0)
     }
 
     /// The table with atom `order[i]` (an interning id) at place `i`.
     fn built(&self, order: &[u32]) -> Built<'b> {
-        let alloc = *self.made.allocator();
+        let alloc = self.made.1;
         let mut atoms: AVec<'b, u8> = Vec::new_in(alloc);
         let mut text: AVec<'b, u8> = Vec::new_in(alloc);
         let mut ids: AVec<'b, u32> = Vec::new_in(alloc);
         atoms.reserve(order.len() * ATOM);
-        text.reserve(self.text.len());
+        text.reserve(self.text.0.len());
         ids.resize(order.len(), 0);
         for (place, &index) in order.iter().enumerate() {
-            let made = self.made[wide(index)];
+            let made = self.made.0[wide(index)];
             text.extend_from_slice(self.text_of(made));
             // The whole text is the builder's, which `intern` kept within 32 bits.
             let end = u32::try_from(text.len()).expect("`intern` refused text past 32 bits");
@@ -501,9 +515,11 @@ impl<'b> AtomsBuilder<'b> {
 #[cfg(test)]
 mod tests {
     use blaze_own::{AVec, Vec};
+    use blaze_own::cap::Vec as CapVec;
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{AtomPlant, Atoms, AtomsBuilder, AtomsError, Built};
+    use crate::guarded::guard;
     use crate::tokens::{Ctx, Delim, Edition, LitKind, Raw, Spacing, TokenKind, TokenStream};
 
     const SPACINGS: [Spacing; 3] = [Spacing::Alone, Spacing::Joint, Spacing::JointHidden];
@@ -543,16 +559,17 @@ mod tests {
     fn written(tokens: &[(TokenKind, &'static str)], backward: bool, seed: u64, plant: AtomPlant) -> Result<(Built<'static>, AVec<'static, u8>), Broke> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut builder = AtomsBuilder::planted(alloc, seed, plant);
-        let mut interned: AVec<'static, u32> = Vec::new_in(alloc);
-        interned.resize(tokens.len(), 0);
+        let mut interned = with alloc = alloc {
+            guard(CapVec::from_elem(0, tokens.len()), alloc)
+        };
         for step in 0..tokens.len() {
             let at = if backward { tokens.len() - 1 - step } else { step };
             let (kind, text) = tokens[at];
-            interned[at] = builder.intern(kind, text).map_err(|_| harness("an atom was not interned"))?;
+            interned.0[at] = builder.intern(kind, text).map_err(|_| harness("an atom was not interned"))?;
         }
         let built = builder.finish();
         let mut rows: AVec<'static, u8> = Vec::new_in(alloc);
-        built.rows(&interned, &mut rows);
+        built.rows(&interned.0, &mut rows);
         Ok((built, rows))
     }
 
@@ -562,15 +579,19 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let ctx = Ctx::root(Edition::E2021);
         let count = usize::try_from(tape.below(40, "tokens")).map_err(|_| harness("a count past the machine's word"))?;
-        let mut tokens: AVec<'static, (TokenKind, &'static str)> = Vec::new_in(alloc);
+        let mut tokens = with alloc = alloc {
+            guard(CapVec::with_capacity(count), alloc)
+        };
         let mut stream = TokenStream::new_in(alloc);
         for _ in 0..count {
             let (kind, text) = token(tape)?;
             stream.push(kind, text, ctx).map_err(|_| harness("a token was not pushed"))?;
-            tokens.push((kind, text));
+            with alloc = alloc {
+                tokens.0.push((kind, text));
+            }
         }
-        let (one, one_rows) = written(&tokens, false, 1, plant)?;
-        let (two, two_rows) = written(&tokens, true, tape.below(u64::MAX, "seed"), plant)?;
+        let (one, one_rows) = written(&tokens.0, false, 1, plant)?;
+        let (two, two_rows) = written(&tokens.0, true, tape.below(u64::MAX, "seed"), plant)?;
         let atoms = Atoms::of(&one.atoms, &one.text).map_err(|_| Broke::Oracle("the written table is refused".into()))?;
         let back = TokenStream::from_rows(&atoms, &one_rows, ctx, alloc).map_err(|_| Broke::Oracle("the written rows are refused".into()))?;
         if back != stream {
@@ -611,24 +632,22 @@ mod tests {
         assert_eq!(atoms.atom(2), None);
         assert_eq!(Atoms::of(&built.atoms[..built.atoms.len() - 1], &built.text).err(), Some(AtomsError::CutAtom { len: 23 }));
         assert_eq!(Atoms::of(&built.atoms, &built.text[..built.text.len() - 1]).err(), Some(AtomsError::TextNotUtf8));
-        let copy = |bytes: &[u8]| {
-            let mut out: AVec<'static, u8> = Vec::new_in(alloc);
-            out.extend_from_slice(bytes);
-            out
-        };
+        let copy = |bytes: &[u8]| with alloc = alloc { guard(CapVec::from_slice(bytes), alloc) };
         let mut longer = copy(&built.text);
-        longer.push(b'x');
-        assert_eq!(Atoms::of(&built.atoms, &longer).err(), Some(AtomsError::TextLeft { end: 5, len: 6 }));
+        with alloc = alloc {
+            longer.0.push(b'x');
+        }
+        assert_eq!(Atoms::of(&built.atoms, &longer.0).err(), Some(AtomsError::TextLeft { end: 5, len: 6 }));
         let ident = usize::try_from(built.ids[0]).expect("an id fits") * super::ATOM;
         let mut word = copy(&built.atoms);
-        word[ident] = 7;
-        assert!(matches!(Atoms::of(&word, &built.text).err(), Some(AtomsError::Word { .. })));
+        word.0[ident] = 7;
+        assert!(matches!(Atoms::of(&word.0, &built.text).err(), Some(AtomsError::Word { .. })));
         let mut suffix = copy(&built.atoms);
-        suffix[ident + 8] = 1;
-        assert!(matches!(Atoms::of(&suffix, &built.text).err(), Some(AtomsError::Suffix { .. })));
+        suffix.0[ident + 8] = 1;
+        assert!(matches!(Atoms::of(&suffix.0, &built.text).err(), Some(AtomsError::Suffix { .. })));
         let mut inside = copy(&built.atoms);
-        inside[ident + 4] = 4;
-        assert!(matches!(Atoms::of(&inside, &built.text).err(), Some(AtomsError::TextEnd { .. })));
+        inside.0[ident + 4] = 4;
+        assert!(matches!(Atoms::of(&inside.0, &built.text).err(), Some(AtomsError::TextEnd { .. })));
         let ctx = Ctx::root(Edition::E2021);
         assert_eq!(TokenStream::from_rows(&atoms, &rows[..5], ctx, alloc).err(), Some(AtomsError::CutRow { len: 5 }));
         assert_eq!(TokenStream::from_rows(&atoms, &[2, 0, 0, 0], ctx, alloc).err(), Some(AtomsError::NoSuchAtom { row: 0, id: 2 }));

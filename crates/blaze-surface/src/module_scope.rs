@@ -21,7 +21,9 @@ use core::mem::{align_of, offset_of, size_of};
 
 use blaze_format::{ALIGN, FormatError, HEADER_LEN, Record, Slice, Writer};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_increasing, check_text,
@@ -547,7 +549,15 @@ pub const GLOBS_DOMAIN: &str = "blaze surface globs 2";
 /// itself up to its crate's root: everything a lookup through its edges reads of it besides
 /// its names. A finished scope holds no undetermined binding, so there is none to digest.
 pub fn globs_digest(edges: &[GlobEdge], krate: CrateItemKey, chain: &[ItemKey], alloc: Alloc<'_>) -> ContentId {
-    let mut bytes = AVec::new_in(alloc);
+    with alloc = alloc {
+        digest_globs(edges, krate, chain)
+    }
+}
+
+fn digest_globs(edges: &[GlobEdge], krate: CrateItemKey, chain: &[ItemKey]) -> ContentId
+    using alloc: Alloc<'_>
+{
+    let mut bytes = ScratchVec::new_in(alloc);
     for e in edges {
         let (kind, shape) = e.source.kind.to_record();
         let (vis, vis_key) = e.vis.to_record();
@@ -571,7 +581,13 @@ pub const TEXTUAL_DOMAIN: &str = "blaze surface textual 2";
 /// `TextualEntry` or `TextualOut` read saw. One function for every answerer, so a read list
 /// written by one driver holds against another's answers.
 pub fn textual_digest<N: AsRef<str>>(defs: &[TextualDef<N>], alloc: Alloc<'_>) -> ContentId {
-    let mut bytes = AVec::new_in(alloc);
+    with alloc = alloc {
+        digest_textual(defs)
+    }
+}
+
+fn digest_textual<N: AsRef<str>>(defs: &[TextualDef<N>]) -> ContentId using alloc: Alloc<'_> {
+    let mut bytes = ScratchVec::new_in(alloc);
     for d in defs {
         let name = d.name.as_ref();
         bytes.extend_from_slice(&u64::try_from(name.len()).expect("a name fits a u64").to_le_bytes());
@@ -716,10 +732,18 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
     }
 
     fn write_sorted_with_buffer<'b>(&self, sort: bool, buf: &mut RecordBytes<'b>, alloc: Alloc<'b>) -> Result<(), BuildError> {
+        with alloc = alloc {
+            self.write_record(sort, buf)
+        }
+    }
+
+    fn write_record<'b>(&self, sort: bool, buf: &mut RecordBytes<'b>) -> Result<(), BuildError>
+        using alloc: Alloc<'b>
+    {
         let mut strings = Strings::new_in(alloc);
         let mut paths = PathTable::new_in(alloc);
-        let mut vis_keys: Vec<ContentId, Alloc<'b>> = Vec::new_in(alloc);
-        let intern_vis = |vis: Visibility, table: &mut Vec<ContentId, Alloc<'b>>| -> Result<(VisibilityTag, u16), BuildError> {
+        let mut vis_keys: ScratchVec<'b, ContentId> = ScratchVec::new_in(alloc);
+        let intern_vis = |vis: Visibility, table: &mut ScratchVec<'b, ContentId>| -> Result<(VisibilityTag, u16), BuildError> {
             let (tag, key) = vis.to_record();
             if tag == VisibilityTag::Public && key == ZERO {
                 return Ok((tag, NO_VIS_KEY));
@@ -730,11 +754,13 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
             }
             let idx = u16::try_from(table.len()).ok().filter(|&n| n < NO_VIS_KEY)
                 .ok_or(BuildError::TooLarge { table: "ModuleScope vis_keys" })?;
-            table.push(key);
+            with alloc = alloc {
+                table.push(key);
+            }
             Ok((tag, idx))
         };
 
-        let mut order = Vec::from_iter_in(0..self.bindings.len(), alloc);
+        let mut order = ScratchVec::from_iter_in(0..self.bindings.len(), alloc);
         let bindings = &self.bindings;
         let slot = |at: &usize| (bindings[*at].ns, bindings[*at].name.as_ref());
         if sort {
@@ -743,7 +769,7 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         if let Some(pair) = order.windows(2).find(|pair| slot(&pair[0]) == slot(&pair[1])) {
             return Err(BuildError::Twice { table: "ModuleScope bindings", key: bindings[pair[1]].binding.def.key.0 });
         }
-        let mut rows = Vec::with_capacity_in(order.len(), alloc);
+        let mut rows = ScratchVec::with_capacity_in(order.len(), alloc);
         for &at in order.iter() {
             let e = bindings[at];
             let (def, def_kind, shape) = def_parts(Some(e.binding.def));
@@ -765,18 +791,18 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
             });
         }
 
-        let mut errors = Vec::with_capacity_in(self.errors.len(), alloc);
+        let mut errors = ScratchVec::with_capacity_in(self.errors.len(), alloc);
         for error in self.errors.iter() {
             errors.push(error_row(error, &mut paths, &mut strings)?);
         }
-        let textual = textual_rows(&self.textual, &mut strings, alloc)?;
-        let macro_exports = textual_rows(&self.macro_exports, &mut strings, alloc)?;
+        let textual = textual_rows(&self.textual, &mut strings)?;
+        let macro_exports = textual_rows(&self.macro_exports, &mut strings)?;
 
-        let mut glob_order = Vec::from_iter_in(0..self.globs.len(), alloc);
+        let mut glob_order = ScratchVec::from_iter_in(0..self.globs.len(), alloc);
         if sort {
             glob_order.sort_unstable_by_key(|&i| self.globs.get(i).map(|g| g.source.key.0));
         }
-        let mut globs = Vec::with_capacity_in(glob_order.len(), alloc);
+        let mut globs = ScratchVec::with_capacity_in(glob_order.len(), alloc);
         for edge in glob_order.iter().filter_map(|&i| self.globs.get(i)) {
             let (source, def_kind, shape) = def_parts(Some(edge.source));
             let (vis, vis_key) = intern_vis(edge.vis, &mut vis_keys)?;
@@ -785,14 +811,14 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
         if let Some(pair) = globs.windows(2).find(|pair| pair[0].source == pair[1].source) {
             return Err(BuildError::Twice { table: "ModuleScope globs", key: pair[1].source });
         }
-        let mut marks = Vec::from_iter_in(self.marks.iter().map(|m| MarkRow { len: m.len, child: m.child.0 }), alloc);
+        let mut marks = ScratchVec::from_iter_in(self.marks.iter().map(|m| MarkRow { len: m.len, child: m.child.0 }), alloc);
         if sort {
             marks.sort_unstable_by_key(|m| m.child);
         }
         if let Some(pair) = marks.windows(2).find(|pair| pair[0].child == pair[1].child) {
             return Err(BuildError::Twice { table: "ModuleScope marks", key: pair[1].child });
         }
-        let mut traits = Vec::with_capacity_in(self.traits.len(), alloc);
+        let mut traits = ScratchVec::with_capacity_in(self.traits.len(), alloc);
         for t in self.traits.iter() {
             let (def, def_kind, shape) = def_parts(Some(t.def));
             let (vis, vis_key) = intern_vis(t.vis, &mut vis_keys)?;
@@ -843,9 +869,8 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<'_, N> {
 fn textual_rows<'b, N: AsRef<str>>(
     defs: &[TextualDef<N>],
     strings: &mut Strings<'_>,
-    alloc: Alloc<'b>,
-) -> Result<AVec<'b, TextualRow>, BuildError> {
-    let mut rows = AVec::with_capacity_in(defs.len(), alloc);
+) -> Result<ScratchVec<'b, TextualRow>, BuildError> using alloc: Alloc<'b> {
+    let mut rows = ScratchVec::with_capacity_in(defs.len(), alloc);
     for d in defs {
         rows.push(TextualRow { name: strings.push(d.name.as_ref(), TABLE)?, def: d.def.0, expansion: d.expansion, shapes: d.shapes, pad: 0 });
     }
@@ -1177,13 +1202,15 @@ mod prefix_probe {
             let names: Vec<String> = tape.vec(0..=40, "names", drawn_name);
             let spaces = [Namespace::Types, Namespace::Values, Namespace::Macros];
             let mut builder = ScopeBuilder::<&str>::new_in(ItemKey(ContentId([9; 32])), heap);
-            let mut bound: Vec<(Namespace, &str)> = Vec::new();
+            let mut bound = crate::scratch::ScratchVec::new_in(heap);
             for (n, name) in names.iter().enumerate() {
                 let ns = spaces[tape.index(3, "ns")];
                 if bound.contains(&(ns, name.as_str())) {
                     continue;
                 }
-                bound.push((ns, name.as_str()));
+                with alloc = heap {
+                    bound.push((ns, name.as_str()));
+                }
                 let key = ItemKey(ContentId([u8::try_from(n).expect("at most 40 names"); 32]));
                 let binding = Binding { def: Def { key, kind: DefKind::Other }, vis: Visibility::Public, origin: Origin::Declared, expansion: 0, state: BindingState::Determined };
                 builder.bindings.push(ScopeEntry { ns, name: name.as_str(), binding });
@@ -1191,10 +1218,9 @@ mod prefix_probe {
             let bytes = builder.write_sorted(true, heap).map_err(|why| Broke::Oracle(format!("{why:?}")))?;
             let buffer = AlignedIn::copy_from(&bytes, heap);
             let view = ScopeView::read(&buffer).map_err(|why| Broke::Oracle(format!("{why}")))?;
-            let mut queries: Vec<String> = tape.vec(0..=12, "queries", drawn_name);
-            queries.extend(names.iter().cloned());
+            let queries: Vec<String> = tape.vec(0..=12, "queries", drawn_name);
             for ns in spaces {
-                for query in &queries {
+                for query in queries.iter().chain(&names) {
                     let (fast, whole) = (view.get(ns, query), view.get_whole(ns, query));
                     if fast != whole {
                         return Err(Broke::Oracle(format!("{ns:?} {query:?}: prefix-first {fast:?}, whole {whole:?}")));

@@ -117,9 +117,17 @@ fn decompose_iv_int<A: Allocator + Copy>(
     start_depth: u32,
     alloc: A,
 ) -> Option<(u64, i64)> {
-    let mut frames: Vec<IvFrame, A> = Vec::with_capacity_in(16, alloc);
-    let mut vals: Vec<(u64, i64), A> = Vec::with_capacity_in(16, alloc);
-    frames.push(IvFrame::Eval { val, depth: start_depth });
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
+    let mut frames = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
+        move |v: blaze_own::cap::Vec<IvFrame>| with alloc = wave_alloc { v.free() },
+    );
+    let mut vals = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(16) },
+        move |v: blaze_own::cap::Vec<(u64, i64)>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { frames.push(IvFrame::Eval { val, depth: start_depth }) };
 
     while let Some(frame) = frames.pop() {
         match frame {
@@ -128,25 +136,25 @@ fn decompose_iv_int<A: Allocator + Copy>(
                     return None;
                 }
                 if cur == iv_inst {
-                    vals.push((1, 0));
+                    with alloc = wave_alloc { vals.push((1, 0)) };
                     continue;
                 }
                 let vi = to_idx(cur);
                 if let Some(c) = const_u64(view, vi) {
                     let ci = i64::try_from(c).ok()?;
-                    vals.push((0, ci));
+                    with alloc = wave_alloc { vals.push((0, ci)) };
                     continue;
                 }
                 match view.op(vi) {
                     Op::Zext | Op::Sext => {
-                        frames.push(IvFrame::Eval { val: at(view.data, vi), depth: depth + 1 });
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: at(view.data, vi), depth: depth + 1 }) };
                     }
                     Op::Mul => {
                         let idx = to_idx(at(view.data, vi));
                         let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        frames.push(IvFrame::CombineMul);
-                        frames.push(IvFrame::Eval { val: r, depth: depth + 1 });
-                        frames.push(IvFrame::Eval { val: l, depth: depth + 1 });
+                        with alloc = wave_alloc { frames.push(IvFrame::CombineMul) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
                     }
                     Op::Shl => {
                         let idx = to_idx(at(view.data, vi));
@@ -155,30 +163,30 @@ fn decompose_iv_int<A: Allocator + Copy>(
                         if shift >= 63 {
                             return None;
                         }
-                        frames.push(IvFrame::CombineShl(1u64 << shift));
-                        frames.push(IvFrame::Eval { val: l, depth: depth + 1 });
+                        with alloc = wave_alloc { frames.push(IvFrame::CombineShl(1u64 << shift)) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
                     }
                     Op::Add => {
                         let idx = to_idx(at(view.data, vi));
                         let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        frames.push(IvFrame::CombineAdd);
-                        frames.push(IvFrame::Eval { val: r, depth: depth + 1 });
-                        frames.push(IvFrame::Eval { val: l, depth: depth + 1 });
+                        with alloc = wave_alloc { frames.push(IvFrame::CombineAdd) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
                     }
                     Op::Sub => {
                         let idx = to_idx(at(view.data, vi));
                         let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        frames.push(IvFrame::CombineSub);
-                        frames.push(IvFrame::Eval { val: r, depth: depth + 1 });
-                        frames.push(IvFrame::Eval { val: l, depth: depth + 1 });
+                        with alloc = wave_alloc { frames.push(IvFrame::CombineSub) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
                     }
                     Op::Or => {
                         // Canonicalized disjoint-bit add: `Or(iv * 2^k, field_off)` where `0 <= field_off < 2^k`.
                         let idx = to_idx(at(view.data, vi));
                         let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
-                        frames.push(IvFrame::CombineOr);
-                        frames.push(IvFrame::Eval { val: r, depth: depth + 1 });
-                        frames.push(IvFrame::Eval { val: l, depth: depth + 1 });
+                        with alloc = wave_alloc { frames.push(IvFrame::CombineOr) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: r, depth: depth + 1 }) };
+                        with alloc = wave_alloc { frames.push(IvFrame::Eval { val: l, depth: depth + 1 }) };
                     }
                     _ => return None,
                 }
@@ -188,22 +196,22 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 let (sl, cl) = vals.pop()?;
                 if sr == 0 && cr >= 0 {
                     let factor = cr.cast_unsigned();
-                    vals.push((sl.checked_mul(factor)?, cl.checked_mul(cr)?));
+                    with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(cr)?)) };
                 } else if sl == 0 && cl >= 0 {
                     let factor = cl.cast_unsigned();
-                    vals.push((sr.checked_mul(factor)?, cr.checked_mul(cl)?));
+                    with alloc = wave_alloc { vals.push((sr.checked_mul(factor)?, cr.checked_mul(cl)?)) };
                 } else {
                     return None;
                 }
             }
             IvFrame::CombineShl(factor) => {
                 let (sl, cl) = vals.pop()?;
-                vals.push((sl.checked_mul(factor)?, cl.checked_mul(factor.cast_signed())?));
+                with alloc = wave_alloc { vals.push((sl.checked_mul(factor)?, cl.checked_mul(factor.cast_signed())?)) };
             }
             IvFrame::CombineAdd => {
                 let (sr, cr) = vals.pop()?;
                 let (sl, cl) = vals.pop()?;
-                vals.push((sl.checked_add(sr)?, cl.checked_add(cr)?));
+                with alloc = wave_alloc { vals.push((sl.checked_add(sr)?, cl.checked_add(cr)?)) };
             }
             IvFrame::CombineSub => {
                 let (sr, cr) = vals.pop()?;
@@ -211,15 +219,15 @@ fn decompose_iv_int<A: Allocator + Copy>(
                 if sr != 0 {
                     return None;
                 }
-                vals.push((sl, cl.checked_sub(cr)?));
+                with alloc = wave_alloc { vals.push((sl, cl.checked_sub(cr)?)) };
             }
             IvFrame::CombineOr => {
                 let (sr, cr) = vals.pop()?;
                 let (sl, cl) = vals.pop()?;
                 if sl > 0 && sl.is_power_of_two() && cl == 0 && sr == 0 && cr >= 0 && cr.cast_unsigned() < sl {
-                    vals.push((sl, cr));
+                    with alloc = wave_alloc { vals.push((sl, cr)) };
                 } else if sr > 0 && sr.is_power_of_two() && cr == 0 && sl == 0 && cl >= 0 && cl.cast_unsigned() < sr {
-                    vals.push((sr, cl));
+                    with alloc = wave_alloc { vals.push((sr, cl)) };
                 } else {
                     return None;
                 }
@@ -236,6 +244,8 @@ fn find_counted_loops<A: Allocator + Copy>(
     inst_block: &[u32],
     alloc: &A,
 ) -> Vec<CountedLoop<A>, A> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let mut loops: Vec<CountedLoop<A>, A> = Vec::new_in(*alloc);
     if blocks < 2 {
@@ -267,11 +277,14 @@ fn find_counted_loops<A: Allocator + Copy>(
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let mut latches: Vec<u32, A> = Vec::new_in(*alloc);
+        let mut latches = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         let mut pre_count = 0u32;
         for &p in preds.get(h).map(Vec::as_slice).unwrap_or(&[]) {
             if p >= header {
-                latches.push(p);
+                with alloc = wave_alloc { latches.push(p) };
             } else {
                 pre_count += 1;
             }
@@ -287,13 +300,16 @@ fn find_counted_loops<A: Allocator + Copy>(
 
         // Collect all blocks in this natural loop via backward walk from `latch` stopping at `header`.
         let mut loop_blocks: Vec<u32, A> = Vec::new_in(*alloc);
-        let mut work: Vec<u32, A> = Vec::new_in(*alloc);
+        let mut work = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         set_at(&mut in_loop, h, true);
         loop_blocks.push(header);
         if latch != header {
             set_at(&mut in_loop, to_idx(latch), true);
             loop_blocks.push(latch);
-            work.push(latch);
+            with alloc = wave_alloc { work.push(latch) };
         }
         let mut malformed = false;
         while let Some(cur) = work.pop() {
@@ -305,7 +321,7 @@ fn find_counted_loops<A: Allocator + Copy>(
                 if !at(&in_loop, to_idx(p)) {
                     set_at(&mut in_loop, to_idx(p), true);
                     loop_blocks.push(p);
-                    work.push(p);
+                    with alloc = wave_alloc { work.push(p) };
                 }
             }
             if malformed {
@@ -561,6 +577,8 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<SoaOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if blocks < 2 || len == 0 || view.slots.is_empty() {
@@ -656,8 +674,14 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         // non-volatile `Load`/`Store` (as address, NEVER stored value!) inside a counted loop
         // with one consistent `struct_stride >= 16` dividing `slot_size`.
         let mut stride: Option<u64> = None;
-        let mut fields: Vec<LocalFieldSpec, A> = Vec::new_in(alloc);
-        let mut accesses: Vec<LocalAosAccess, A> = Vec::new_in(alloc);
+        let mut fields = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<LocalFieldSpec>| with alloc = wave_alloc { v.free() },
+        );
+        let mut accesses = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<LocalAosAccess>| with alloc = wave_alloc { v.free() },
+        );
         let mut slot_ok = true;
 
         for inst in 0..v_len {
@@ -795,15 +819,15 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 fi
             } else {
                 let fi = fields.len();
-                fields.push(LocalFieldSpec {
+                with alloc = wave_alloc { fields.push(LocalFieldSpec {
                     offset: off_u32,
                     size: f_size,
                     ty: access_ty,
                     loaded: !is_store,
-                });
+                }) };
                 fi
             };
-            accesses.push(LocalAosAccess { inst, iv_inst, field_idx, is_store });
+            with alloc = wave_alloc { accesses.push(LocalAosAccess { inst, iv_inst, field_idx, is_store }) };
         }
 
         if !slot_ok {
@@ -818,12 +842,15 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
 
         // Partition fields into hot (loaded at least once) vs cold (never loaded -> stores elided).
         let mut field_to_col = filled(fields.len(), NONE, &alloc);
-        let mut hot_fields: Vec<LocalFieldSpec, A> = Vec::new_in(alloc);
+        let mut hot_fields = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<LocalFieldSpec>| with alloc = wave_alloc { v.free() },
+        );
         let mut hot_bytes = 0u64;
         for (fi, &f) in fields.iter().enumerate() {
             if f.loaded {
                 set_at(&mut field_to_col, fi, to_u32(hot_fields.len()));
-                hot_fields.push(f);
+                with alloc = wave_alloc { hot_fields.push(f) };
                 hot_bytes = hot_bytes.saturating_add(u64::from(f.size));
             }
         }
@@ -837,16 +864,19 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         }
 
         // Verify column sizes fit `u32` before mutating.
-        let mut col_sizes: Vec<(u32, u8), A> = Vec::with_capacity_in(hot_fields.len(), alloc);
+        let mut col_sizes = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(hot_fields.len()) },
+            move |v: blaze_own::cap::Vec<(u32, u8)>| with alloc = wave_alloc { v.free() },
+        );
         let mut sizes_ok = true;
-        for f in &hot_fields {
+        for f in hot_fields.iter() {
             let Some(col_bytes) = elem_count.checked_mul(f.size) else {
                 sizes_ok = false;
                 break;
             };
             let align_log2 = u8::try_from(f.size.trailing_zeros().min(u32::from(slot_rec.align)))
                 .unwrap_or(0);
-            col_sizes.push((col_bytes, align_log2));
+            with alloc = wave_alloc { col_sizes.push((col_bytes, align_log2)) };
         }
         if !sizes_ok {
             continue;
@@ -873,7 +903,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
         func.block_kinds.clear();
 
         let first_col_slot = to_u32(func.slots.len());
-        for &(col_bytes, align_log2) in &col_sizes {
+        for &(col_bytes, align_log2) in col_sizes.iter() {
             func.slots.push(crate::func::SlotRec {
                 size: col_bytes,
                 align: align_log2,
@@ -884,7 +914,10 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
 
         let mut val_map = filled(v_len, NONE, &alloc);
         let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
-        let mut col_bases: Vec<u32, A> = Vec::with_capacity_in(hot_fields.len(), alloc);
+        let mut col_bases = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(hot_fields.len()) },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         let mut loads_here = 0u32;
 
         for b in 0..v.blocks() {
@@ -903,7 +936,7 @@ pub fn rewrite_local_aos_to_soa<A: Allocator + Copy>(
                 for k in 0..hot_fields.len() {
                     let cs = first_col_slot.saturating_add(to_u32(k));
                     let addr = push_inst(&mut func, Op::SlotAddr, Flags::NONE, Ty::PTR, cs, 0, 0);
-                    col_bases.push(addr);
+                    with alloc = wave_alloc { col_bases.push(addr) };
                 }
             }
 

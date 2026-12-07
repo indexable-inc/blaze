@@ -14,12 +14,17 @@
 //!   chosen once up front with explicit timeouts and zero fallbacks (rule 3).
 
 use core::fmt;
-use core::fmt::Write as _;
 use core::time::Duration;
 
 use blaze_cli_spec::blaze_app::BLAZE_APP;
+#[cfg(feature = "fetch")]
+use blaze_http::driver::Fetched;
+#[cfg(feature = "fetch")]
+use blaze_http::{Kind, Request, mailbox};
 use blaze_own::fixed::FixedString;
-use blaze_own::{AString, AVec, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::{AString, Alloc, String as OwnString, Vec as OwnVec};
+use blaze_own::cap::String as CapString;
+use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
 use bstd::clock::Clock;
@@ -346,11 +351,8 @@ impl<'a> ServerUrl<'a> {
         self.is_ip_host
     }
 
-    pub(crate) fn endpoint_url_in<'b>(&self, endpoint: DeployEndpoint, alloc: Alloc<'b>) -> AString<'b> {
-        let mut out = OwnString::new_in(alloc);
-        out.push_str(self.base.as_str());
-        out.push_str(endpoint.path());
-        out
+    pub(crate) fn endpoint_url_in<'b>(&self, endpoint: DeployEndpoint, alloc: Alloc<'b>) -> Guarded<'b, CapString> {
+        format_scratch(alloc, format_args!("{}{}", self.base.as_str(), endpoint.path()))
     }
 }
 
@@ -380,11 +382,8 @@ impl<'a> DeployToken<'a> {
     }
 
     /// Formats the `Authorization` header value (`Bearer <token>`) in `alloc`.
-    pub(crate) fn bearer_header_value_in<'b>(&self, alloc: Alloc<'b>) -> AString<'b> {
-        let mut out = OwnString::new_in(alloc);
-        out.push_str("Bearer ");
-        out.push_str(self.inner.as_str());
-        out
+    pub(crate) fn bearer_header_value_in<'b>(&self, alloc: Alloc<'b>) -> Guarded<'b, CapString> {
+        format_scratch(alloc, format_args!("Bearer {}", self.inner.as_str()))
     }
 }
 
@@ -586,15 +585,15 @@ pub(crate) fn should_include_path(rel_path: &str) -> bool {
 
 /// One content-addressed file in a [`DeploySnapshot`].
 pub(crate) struct SnapshotFile<'a> {
-    pub(crate) path: AString<'a>,
+    pub(crate) path: Guarded<'a, CapString>,
     pub(crate) digest: FileDigest,
     pub(crate) size: u64,
-    pub(crate) bytes: AVec<'a, u8>,
+    pub(crate) bytes: Scratch<'a, u8>,
 }
 
 /// Deterministic, sorted, content-addressed source snapshot of a Rust/Blaze project.
 pub(crate) struct DeploySnapshot<'a> {
-    pub(crate) files: AVec<'a, SnapshotFile<'a>>,
+    pub(crate) files: Scratch<'a, SnapshotFile<'a>>,
     pub(crate) total_bytes: u64,
     pub(crate) manifest_digest: ManifestDigest,
 }
@@ -607,22 +606,23 @@ impl<'a> DeploySnapshot<'a> {
     /// - Refuses duplicate paths and enforces file-count / byte caps.
     /// - Computes the aggregate domain-separated BLAKE3 [`ManifestDigest`].
     pub(crate) fn from_entries_in(
-        raw_entries: AVec<'a, (AString<'a>, AVec<'a, u8>)>,
+        mut raw_entries: Scratch<'a, (Guarded<'a, CapString>, Scratch<'a, u8>)>,
         alloc: Alloc<'a>,
     ) -> Result<Self, DeployError> {
         if raw_entries.len() > MAX_DEPLOY_FILES {
             return Err(DeployError::TooManyFiles { count: raw_entries.len(), max: MAX_DEPLOY_FILES });
         }
-        let mut files = OwnVec::with_capacity_in(raw_entries.len(), alloc);
+        let mut files = with alloc = alloc { Scratch::with_capacity(raw_entries.len()) };
         let mut total_bytes: u64 = 0;
-        for (path, bytes) in raw_entries {
-            if !is_valid_relative_posix_path(path.as_str()) {
-                return Err(DeployError::InvalidSnapshotPath { path: owned_heap(path.as_str()) });
+        raw_entries.reverse();
+        while let Some((path, bytes)) = raw_entries.pop() {
+            if !is_valid_relative_posix_path(path.0.as_str()) {
+                return Err(DeployError::InvalidSnapshotPath { path: owned_heap(path.0.as_str()) });
             }
             let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             if size > MAX_DEPLOY_FILE_BYTES {
                 return Err(DeployError::FileTooLarge {
-                    path: owned_heap(path.as_str()),
+                    path: owned_heap(path.0.as_str()),
                     size,
                     max: MAX_DEPLOY_FILE_BYTES,
                 });
@@ -635,14 +635,14 @@ impl<'a> DeploySnapshot<'a> {
                 });
             }
             let digest = FileDigest::hash_bytes(bytes.as_slice());
-            files.push(SnapshotFile { path, digest, size, bytes });
+            with alloc = alloc { files.push(SnapshotFile { path, digest, size, bytes }); }
         }
 
-        files.sort_by(|a, b| a.path.as_str().as_bytes().cmp(b.path.as_str().as_bytes()));
+        files.sort_unstable_by(|a, b| a.path.0.as_str().as_bytes().cmp(b.path.0.as_str().as_bytes()));
 
         for pair in files.as_slice().windows(2) {
-            if pair[0].path.as_str() == pair[1].path.as_str() {
-                return Err(DeployError::DuplicatePath { path: owned_heap(pair[0].path.as_str()) });
+            if pair[0].path.0.as_str() == pair[1].path.0.as_str() {
+                return Err(DeployError::DuplicatePath { path: owned_heap(pair[0].path.0.as_str()) });
             }
         }
 
@@ -654,7 +654,7 @@ impl<'a> DeploySnapshot<'a> {
     pub(crate) fn root_cargo_toml(&self) -> Option<&[u8]> {
         self.files
             .iter()
-            .find(|f| f.path.as_str() == "Cargo.toml")
+            .find(|f| f.path.0.as_str() == "Cargo.toml")
             .map(|f| f.bytes.as_slice())
     }
 
@@ -671,7 +671,7 @@ fn compute_manifest_digest(sorted_files: &[SnapshotFile<'_>]) -> ManifestDigest 
     let count = u64::try_from(sorted_files.len()).unwrap_or(u64::MAX);
     hasher.update(&count.to_le_bytes());
     for file in sorted_files {
-        let path_bytes = file.path.as_str().as_bytes();
+        let path_bytes = file.path.0.as_str().as_bytes();
         let path_len = u64::try_from(path_bytes.len()).unwrap_or(u64::MAX);
         hasher.update(&path_len.to_le_bytes());
         hasher.update(path_bytes);
@@ -685,7 +685,7 @@ fn compute_manifest_digest(sorted_files: &[SnapshotFile<'_>]) -> ManifestDigest 
 pub(crate) fn parse_package_name_from_cargo_toml<'a>(
     toml_bytes: &[u8],
     alloc: Alloc<'a>,
-) -> Result<AString<'a>, DeployError> {
+) -> Result<Guarded<'a, CapString>, DeployError> {
     let text = core::str::from_utf8(toml_bytes).map_err(|_| DeployError::InvalidManifestToml {
         why: owned_heap("Cargo.toml is not valid UTF-8"),
     })?;
@@ -694,7 +694,7 @@ pub(crate) fn parse_package_name_from_cargo_toml<'a>(
             .get("package")
             .and_then(|pkg| pkg.get("name"))
             .and_then(|name| name.as_str())
-            .map(|s| OwnString::from_str_in(s, alloc))
+            .map(|name| with alloc = alloc { guard(CapString::from_str(name), alloc) })
     })
     .map_err(|err| DeployError::InvalidManifestToml {
         why: std::format!("{err}"),
@@ -743,8 +743,8 @@ pub(crate) fn resolve_deploy_token_in<'a>(
 // ===========================================================================
 
 /// One deduplicated blob scheduled for upload after `/_deploy/negotiate`.
-pub(crate) struct UploadPlan<'a> {
-    pub(crate) unique_blobs: AVec<'a, &'a SnapshotFile<'a>>,
+pub(crate) struct UploadPlan<'a, 's, 'data> {
+    pub(crate) unique_blobs: Scratch<'a, &'s SnapshotFile<'data>>,
     pub(crate) synced_files: usize,
     pub(crate) synced_bytes: u64,
 }
@@ -753,11 +753,11 @@ pub(crate) struct UploadPlan<'a> {
 ///
 /// Refuses any digest not present in `snapshot` loudly (rule 3) and deduplicates repeated
 /// digests so identical files are uploaded once in deterministic snapshot order.
-pub(crate) fn plan_upload_delta<'a>(
-    snapshot: &'a DeploySnapshot<'a>,
+pub(crate) fn plan_upload_delta<'a, 's, 'data>(
+    snapshot: &'s DeploySnapshot<'data>,
     missing: &[FileDigest],
     alloc: Alloc<'a>,
-) -> Result<UploadPlan<'a>, DeployError> {
+) -> Result<UploadPlan<'a, 's, 'data>, DeployError> {
     // Verify every digest the server requested actually exists in our snapshot.
     for &digest in missing {
         if snapshot.find_by_digest(digest).is_none() {
@@ -770,7 +770,8 @@ pub(crate) fn plan_upload_delta<'a>(
         }
     }
 
-    let mut unique_blobs: AVec<'a, &'a SnapshotFile<'a>> = OwnVec::new_in(alloc);
+    let mut unique_blobs: crate::guarded::Scratch<'_, &SnapshotFile<'_>> =
+        with alloc = alloc { crate::guarded::Scratch::new() };
     let mut synced_files: usize = 0;
     let mut synced_bytes: u64 = 0;
 
@@ -781,13 +782,19 @@ pub(crate) fn plan_upload_delta<'a>(
             continue;
         }
         synced_files += 1;
-        if !unique_blobs.iter().any(|existing| existing.digest == file.digest) {
+        if !unique_blobs.iter().any(|existing| (*existing).digest == file.digest) {
             synced_bytes = synced_bytes.saturating_add(file.size);
-            unique_blobs.push(file);
+            with alloc = alloc { unique_blobs.push(file); }
         }
     }
 
     Ok(UploadPlan { unique_blobs, synced_files, synced_bytes })
+}
+
+fn copy_bytes<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+    let mut copy = Scratch::with_capacity(bytes.len());
+    copy.extend_from_slice(bytes);
+    copy
 }
 
 /// Encodes Step 1 (`POST /_deploy/negotiate`) JSON payload deterministically:
@@ -796,7 +803,7 @@ pub(crate) fn encode_negotiate_request_in<'a>(
     app: &AppName,
     snapshot: &DeploySnapshot<'_>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, DeployError> {
+) -> Result<Scratch<'a, u8>, DeployError> {
     let mut out = OwnString::new_in(alloc);
     let mut w = JsonWriter::new_in(&mut out, alloc);
     let map_err = |err: bstd::json::StreamError| DeployError::Protocol {
@@ -813,7 +820,7 @@ pub(crate) fn encode_negotiate_request_in<'a>(
         let hex_str = core::str::from_utf8(&hex_arr).expect("hex digits are ASCII");
         w.event(&Event::StartMap).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("path"))).map_err(map_err)?;
-        w.event(&Event::Text(JsonStr::plain(file.path.as_str()))).map_err(map_err)?;
+        w.event(&Event::Text(JsonStr::plain(file.path.0.as_str()))).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("blake3"))).map_err(map_err)?;
         w.event(&Event::Text(JsonStr::plain(hex_str))).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("size"))).map_err(map_err)?;
@@ -824,9 +831,7 @@ pub(crate) fn encode_negotiate_request_in<'a>(
     w.event(&Event::EndMap).map_err(map_err)?;
     w.finish().map_err(map_err)?;
 
-    let mut bytes = OwnVec::with_capacity_in(out.len(), alloc);
-    bytes.extend_from_slice(out.as_bytes());
-    Ok(bytes)
+    Ok(with alloc = alloc { copy_bytes(out.as_bytes()) })
 }
 
 /// Encodes Step 2 (`POST /_deploy/upload`) JSON payload deterministically:
@@ -835,7 +840,7 @@ pub(crate) fn encode_upload_request_in<'a>(
     app: &AppName,
     blobs: &[&SnapshotFile<'_>],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, DeployError> {
+) -> Result<Scratch<'a, u8>, DeployError> {
     let mut out = OwnString::new_in(alloc);
     let mut w = JsonWriter::new_in(&mut out, alloc);
     let map_err = |err: bstd::json::StreamError| DeployError::Protocol {
@@ -864,9 +869,7 @@ pub(crate) fn encode_upload_request_in<'a>(
     w.event(&Event::EndMap).map_err(map_err)?;
     w.finish().map_err(map_err)?;
 
-    let mut bytes = OwnVec::with_capacity_in(out.len(), alloc);
-    bytes.extend_from_slice(out.as_bytes());
-    Ok(bytes)
+    Ok(with alloc = alloc { copy_bytes(out.as_bytes()) })
 }
 
 /// Encodes Step 3 (`POST /_deploy/build`) JSON payload deterministically:
@@ -876,7 +879,7 @@ pub(crate) fn encode_build_request_in<'a>(
     domain: &DeployDomain,
     snapshot: &DeploySnapshot<'_>,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, DeployError> {
+) -> Result<Scratch<'a, u8>, DeployError> {
     let mut out = OwnString::new_in(alloc);
     let mut w = JsonWriter::new_in(&mut out, alloc);
     let map_err = |err: bstd::json::StreamError| DeployError::Protocol {
@@ -900,7 +903,7 @@ pub(crate) fn encode_build_request_in<'a>(
         let hex_str = core::str::from_utf8(&hex_arr).expect("hex digits are ASCII");
         w.event(&Event::StartMap).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("path"))).map_err(map_err)?;
-        w.event(&Event::Text(JsonStr::plain(file.path.as_str()))).map_err(map_err)?;
+        w.event(&Event::Text(JsonStr::plain(file.path.0.as_str()))).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("blake3"))).map_err(map_err)?;
         w.event(&Event::Text(JsonStr::plain(hex_str))).map_err(map_err)?;
         w.event(&Event::Key(JsonStr::plain("size"))).map_err(map_err)?;
@@ -911,9 +914,7 @@ pub(crate) fn encode_build_request_in<'a>(
     w.event(&Event::EndMap).map_err(map_err)?;
     w.finish().map_err(map_err)?;
 
-    let mut bytes = OwnVec::with_capacity_in(out.len(), alloc);
-    bytes.extend_from_slice(out.as_bytes());
-    Ok(bytes)
+    Ok(with alloc = alloc { copy_bytes(out.as_bytes()) })
 }
 
 /// Extracts an `"error"` string field from a JSON error body, or falls back to trimmed UTF-8 text.
@@ -934,7 +935,7 @@ fn extract_error_reason(body: &[u8], alloc: Alloc<'_>) -> std::string::String {
 pub(crate) fn decode_negotiate_response_in<'a>(
     body: &[u8],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, FileDigest>, DeployError> {
+) -> Result<Scratch<'a, FileDigest>, DeployError> {
     let val = read_json_in(body, JsonLimits::SHIPPED, alloc).map_err(|err| DeployError::Protocol {
         endpoint: DeployEndpoint::Negotiate,
         detail: std::format!("invalid JSON in negotiate response: {err}"),
@@ -951,7 +952,7 @@ pub(crate) fn decode_negotiate_response_in<'a>(
             detail: owned_heap("negotiate response missing required `missing` array"),
         });
     };
-    let mut out = OwnVec::with_capacity_in(items.len(), alloc);
+    let mut out = with alloc = alloc { Scratch::with_capacity(items.len()) };
     for (idx, item) in items.iter().enumerate() {
         let Value::Text(hex) = item else {
             return Err(DeployError::Protocol {
@@ -963,7 +964,7 @@ pub(crate) fn decode_negotiate_response_in<'a>(
             endpoint: DeployEndpoint::Negotiate,
             detail: std::format!("negotiate `missing[{idx}]` is not a valid 64-char lowercase BLAKE3 hex digest: {err}"),
         })?;
-        out.push(digest);
+        with alloc = alloc { out.push(digest); }
     }
     Ok(out)
 }
@@ -1138,7 +1139,7 @@ pub(crate) struct DeployOutcome<'a> {
 pub(crate) enum DeployStep<'a> {
     /// Driver must POST `body` (`application/json`) to `endpoint` and feed the HTTP `(status, body)`
     /// back into [`DeployProtocol::on_response`].
-    Post { endpoint: DeployEndpoint, body: AVec<'a, u8> },
+    Post { endpoint: DeployEndpoint, body: Scratch<'a, u8> },
     /// Protocol completed cleanly.
     Done(DeployOutcome<'a>),
 }
@@ -1153,10 +1154,10 @@ enum ProtocolPhase {
 }
 
 /// Pure sans-IO state machine for the 3-step content-addressed deploy sync protocol.
-pub(crate) struct DeployProtocol<'a> {
+pub(crate) struct DeployProtocol<'a, 's, 'data> {
     app: AppName,
     domain: DeployDomain,
-    snapshot: &'a DeploySnapshot<'a>,
+    snapshot: &'s DeploySnapshot<'data>,
     alloc: Alloc<'a>,
     phase: ProtocolPhase,
     synced_files: usize,
@@ -1164,11 +1165,11 @@ pub(crate) struct DeployProtocol<'a> {
     uploaded_blobs: usize,
 }
 
-impl<'a> DeployProtocol<'a> {
+impl<'a, 's, 'data> DeployProtocol<'a, 's, 'data> {
     pub(crate) fn new(
         app: AppName,
         domain: DeployDomain,
-        snapshot: &'a DeploySnapshot<'a>,
+        snapshot: &'s DeploySnapshot<'data>,
         alloc: Alloc<'a>,
     ) -> Self {
         Self {
@@ -1259,41 +1260,36 @@ impl<'a> DeployProtocol<'a> {
 // ===========================================================================
 
 /// Formats a byte count cleanly (`0 B`, `512 B`, `3.1 KiB`, `2.4 MiB`, `1.2 GiB`).
-pub(crate) fn format_bytes_human_in<'a>(bytes: u64, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = OwnString::new_in(alloc);
+pub(crate) fn format_bytes_human_in<'a>(bytes: u64, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
     if bytes < KIB {
-        let _ = write!(out, "{bytes} B");
+        format_scratch(alloc, format_args!("{bytes} B"))
     } else if bytes < MIB {
         let tenths = (bytes * 10 + (KIB / 2)) / KIB;
-        let _ = write!(out, "{}.{} KiB", tenths / 10, tenths % 10);
+        format_scratch(alloc, format_args!("{}.{} KiB", tenths / 10, tenths % 10))
     } else if bytes < GIB {
         let tenths = (bytes * 10 + (MIB / 2)) / MIB;
-        let _ = write!(out, "{}.{} MiB", tenths / 10, tenths % 10);
+        format_scratch(alloc, format_args!("{}.{} MiB", tenths / 10, tenths % 10))
     } else {
         let tenths = (bytes * 10 + (GIB / 2)) / GIB;
-        let _ = write!(out, "{}.{} GiB", tenths / 10, tenths % 10);
+        format_scratch(alloc, format_args!("{}.{} GiB", tenths / 10, tenths % 10))
     }
-    out
 }
 
 /// Formats the concise live deploy summary line.
-pub(crate) fn format_deploy_summary_in<'a>(outcome: &DeployOutcome<'_>, alloc: Alloc<'a>) -> AString<'a> {
+pub(crate) fn format_deploy_summary_in<'a>(outcome: &DeployOutcome<'_>, alloc: Alloc<'a>) -> Guarded<'a, CapString> {
     let human = format_bytes_human_in(outcome.synced_bytes, alloc);
-    let mut out = OwnString::new_in(alloc);
-    let _ = write!(
-        out,
+    format_scratch(alloc, format_args!(
         "synced {}/{} files ({}) -> compiled & verified server-side -> live at {} [gen #{}, {} migrated]",
         outcome.synced_files,
         outcome.total_files,
-        human.as_str(),
+        human.0.as_str(),
         outcome.url.as_str(),
         outcome.generation,
         outcome.migrated_instances,
-    );
-    out
+    ))
 }
 
 /// Formats the `--dry-run` summary line (no network calls).
@@ -1303,21 +1299,18 @@ pub(crate) fn format_dry_run_in<'a>(
     server: &ServerUrl<'_>,
     snapshot: &DeploySnapshot<'_>,
     alloc: Alloc<'a>,
-) -> AString<'a> {
+) -> Guarded<'a, CapString> {
     let human = format_bytes_human_in(snapshot.total_bytes, alloc);
-    let mut out = OwnString::new_in(alloc);
-    let _ = write!(
-        out,
+    format_scratch(alloc, format_args!(
         "dry-run: https://{}.{} | {} files ({}, {} B) | manifest {} | server {}",
         app.as_str(),
         domain.as_str(),
         snapshot.files.len(),
-        human.as_str(),
+        human.0.as_str(),
         snapshot.total_bytes,
         snapshot.manifest_digest,
         server.as_str(),
-    );
-    out
+    ))
 }
 
 // ===========================================================================
@@ -1357,7 +1350,7 @@ fn read_file_bounded<'a>(
     dir: &Dir<ReadWrite>,
     rel: &Path,
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, u8>, DeployError> {
+) -> Result<Scratch<'a, u8>, DeployError> {
     let file = dir.open_read(cx, rel).map_err(DeployError::Fs)?;
     let len_u64 = file.len(cx).map_err(DeployError::Fs)?;
     if len_u64 > MAX_DEPLOY_FILE_BYTES {
@@ -1368,8 +1361,11 @@ fn read_file_bounded<'a>(
         });
     }
     let len = usize::try_from(len_u64).unwrap_or(usize::MAX);
-    let mut buf = OwnVec::with_capacity_in(len, alloc);
-    buf.resize(len, 0u8);
+    let mut buf = with alloc = alloc {
+        let mut buf = Scratch::with_capacity(len);
+        buf.resize(len, 0u8);
+        buf
+    };
     let mut filled = 0usize;
     while filled < len {
         let off = u64::try_from(filled).unwrap_or(u64::MAX);
@@ -1395,7 +1391,7 @@ fn read_project_snapshot<'a>(
     frame: &Frame,
     alloc: Alloc<'a>,
 ) -> Result<DeploySnapshot<'a>, DeployError> {
-    let mut paths: AVec<'a, Path> = OwnVec::new_in(alloc);
+    let mut paths = with alloc = alloc { crate::guarded::Scratch::new() };
 
     let walk_res = dir.walk(cx, None, WALK_LIMITS, frame, |entries, enter| -> Result<(), DeployError> {
         let is_root = entries.folder().is_none();
@@ -1432,7 +1428,7 @@ fn read_project_snapshot<'a>(
                             max: MAX_DEPLOY_FILE_BYTES,
                         });
                     }
-                    paths.push(path);
+                    with alloc = alloc { paths.push(path); }
                 }
                 EntryKind::Link
                 | EntryKind::Other
@@ -1453,7 +1449,7 @@ fn read_project_snapshot<'a>(
         }
     }
 
-    let mut raw_entries: AVec<'a, (AString<'a>, AVec<'a, u8>)> = OwnVec::with_capacity_in(paths.len(), alloc);
+    let mut raw_entries = with alloc = alloc { Scratch::with_capacity(paths.len()) };
     let mut running_total: u64 = 0;
     for rel in paths.iter() {
         let bytes = read_file_bounded(cx, dir, rel, alloc)?;
@@ -1464,7 +1460,9 @@ fn read_project_snapshot<'a>(
                 max: MAX_DEPLOY_TOTAL_BYTES,
             });
         }
-        raw_entries.push((OwnString::from_str_in(rel.as_str(), alloc), bytes));
+        with alloc = alloc {
+            raw_entries.push((guard(CapString::from_str(rel.as_str()), alloc), bytes));
+        }
     }
 
     let snapshot = DeploySnapshot::from_entries_in(raw_entries, alloc)?;
@@ -1477,36 +1475,36 @@ fn read_project_snapshot<'a>(
 /// HTTP reply from a single deploy endpoint exchange.
 struct HttpReply<'a> {
     status: u16,
-    body: AVec<'a, u8>,
+    body: Scratch<'a, u8>,
 }
 
 /// Transport abstraction chosen ONCE up front from [`ServerUrl`] (rule 3: no fallback).
-enum DeployTransport<'a> {
+enum DeployTransport<'a, 'data> {
     /// Plain `http://<ip>:<port>` directly over `bstd::requests::Http::over` + `bstd::net::Net`.
     BstdHttp {
         cx: &'a Cx,
         http: Http,
-        server: &'a ServerUrl<'a>,
-        token: Option<&'a DeployToken<'a>>,
+        server: &'a ServerUrl<'data>,
+        token: Option<&'a DeployToken<'data>>,
     },
     /// `https://...` or DNS hostname over `blaze-http` (`feature = "fetch"`).
     #[cfg(feature = "fetch")]
     BlazeHttp {
         handle: blaze_http::driver::Handle,
         shared: blaze_own::SharedAlloc<'static>,
-        server: &'a ServerUrl<'a>,
-        token: Option<&'a DeployToken<'a>>,
+        server: &'a ServerUrl<'data>,
+        token: Option<&'a DeployToken<'data>>,
         next_key: u64,
     },
 }
 
-impl<'a> DeployTransport<'a> {
+impl<'a, 'data> DeployTransport<'a, 'data> {
     fn open(
         cx: &'a Cx,
         net: Option<&Net>,
         clock: &Clock,
-        server: &'a ServerUrl<'a>,
-        token: Option<&'a DeployToken<'a>>,
+        server: &'a ServerUrl<'data>,
+        token: Option<&'a DeployToken<'data>>,
         heap: &'static blaze_own::Heap,
     ) -> Result<Self, DeployError> {
         // Choose transport ONCE up front from stated facts (rule 3).
@@ -1571,8 +1569,8 @@ impl<'a> DeployTransport<'a> {
         match self {
             DeployTransport::BstdHttp { cx, http, server, token } => {
                 let url_str = server.endpoint_url_in(endpoint, alloc);
-                let url = Url::parse(url_str.as_str()).map_err(|_| DeployError::InvalidServerUrl {
-                    url: owned_heap(url_str.as_str()),
+                let url = Url::parse(url_str.0.as_str()).map_err(|_| DeployError::InvalidServerUrl {
+                    url: owned_heap(url_str.0.as_str()),
                     why: "could not form endpoint URL",
                 })?;
                 let content_type = HttpHeader::new("content-type", "application/json").map_err(|err| {
@@ -1589,7 +1587,7 @@ impl<'a> DeployTransport<'a> {
                 })?;
                 let bearer_val = token.map(|t| t.bearer_header_value_in(alloc));
                 let auth_header = match bearer_val.as_ref() {
-                    Some(val) => Some(HttpHeader::new("authorization", val.as_str()).map_err(|_| {
+                    Some(val) => Some(HttpHeader::new("authorization", val.0.as_str()).map_err(|_| {
                         DeployError::Protocol {
                             endpoint,
                             detail: owned_heap("invalid authorization header"),
@@ -1621,15 +1619,11 @@ impl<'a> DeployTransport<'a> {
                 })?;
                 let mut resp_bytes = Bytes::new_in(&scratch, "blaze deploy HTTP response");
                 let response = http.request(cx, &req, &mut resp_bytes).map_err(|err| map_bstd_http_err(endpoint, err))?;
-                let mut out = OwnVec::with_capacity_in(resp_bytes.len(), alloc);
-                out.extend_from_slice(resp_bytes.as_slice());
+                let out = with alloc = alloc { copy_bytes(resp_bytes.as_slice()) };
                 Ok(HttpReply { status: response.status, body: out })
             }
             #[cfg(feature = "fetch")]
             DeployTransport::BlazeHttp { handle, shared, server, token, next_key } => {
-                use blaze_http::driver::Fetched;
-                use blaze_http::{Kind, Request, mailbox};
-
                 let url_str = server.endpoint_url_in(endpoint, alloc);
                 let key = *next_key;
                 *next_key = next_key.wrapping_add(1);
@@ -1648,12 +1642,12 @@ impl<'a> DeployTransport<'a> {
                     let bearer = t.bearer_header_value_in(alloc);
                     req_headers.push((
                         OwnString::from_str_in("authorization", *shared),
-                        OwnString::from_str_in(bearer.as_str(), *shared),
+                        OwnString::from_str_in(bearer.0.as_str(), *shared),
                     ));
                 }
                 let request = Request {
                     method: blaze_http::Method::Post,
-                    url: OwnString::from_str_in(url_str.as_str(), *shared),
+                    url: OwnString::from_str_in(url_str.0.as_str(), *shared),
                     range: None,
                     headers: req_headers,
                     body: OwnVec::from_slice_in(body, *shared),
@@ -1668,8 +1662,7 @@ impl<'a> DeployTransport<'a> {
                 match mailbox::answer("blaze deploy HTTP response", &answers, wait) {
                     Ok(Some((got_key, fetched))) if got_key == key => match fetched {
                         Fetched::Answered { status, body, .. } => {
-                            let mut out = OwnVec::with_capacity_in(body.len(), alloc);
-                            out.extend_from_slice(body.as_slice());
+                            let out = with alloc = alloc { copy_bytes(body.as_slice()) };
                             Ok(HttpReply { status, body: out })
                         }
                         Fetched::TimedOut => Err(DeployError::NetworkTimeout {
@@ -1712,8 +1705,8 @@ fn map_bstd_http_err(endpoint: DeployEndpoint, err: HttpError) -> DeployError {
 
 /// Drives [`DeployProtocol`] over `transport` in at most [`MAX_PROTOCOL_STEPS`] exchanges.
 fn drive_deploy<'a>(
-    protocol: &mut DeployProtocol<'a>,
-    transport: &mut DeployTransport<'_>,
+    protocol: &mut DeployProtocol<'a, '_, '_>,
+    transport: &mut DeployTransport<'_, '_>,
     alloc: Alloc<'a>,
 ) -> Result<DeployOutcome<'a>, DeployError> {
     let mut step = protocol.start()?;
@@ -1759,7 +1752,8 @@ pub(crate) fn command(
 
     let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len(), frame);
     argv.extend(args.each());
-    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), alloc) {
+    let spec = BLAZE_APP;
+    let parsed = match parse_in(&spec, argv.as_slice().get(1..).unwrap_or(&[]), alloc) {
         Ok(ParseOutcome::Matched(parsed)) => parsed,
         Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => return Ok(Status::OK),
         Err(error) => return Err(crate::parse_error_to_cli(error)),
@@ -1800,7 +1794,7 @@ pub(crate) fn command(
         read_project_snapshot(cx, &project_dir, project_label, frame, alloc).map_err(|e| box_err(e, heap))?;
 
     // Resolve and validate DNS-safe app name (`--app` flag or `[package] name` in `Cargo.toml`).
-    let inferred_name: Option<AString<'_>> = match app_flag {
+    let inferred_name = match app_flag {
         Some(_) => None,
         None => {
             let toml_bytes = snapshot.root_cargo_toml().ok_or_else(|| {
@@ -1810,7 +1804,7 @@ pub(crate) fn command(
         }
     };
     let raw_app = app_flag
-        .or_else(|| inferred_name.as_ref().map(AString::as_str))
+        .or_else(|| inferred_name.as_ref().map(|name| name.0.as_str()))
         .ok_or_else(|| box_err(DeployError::MissingPackageName, heap))?;
     let app = AppName::parse_normalized(raw_app).map_err(|err| {
         box_err(DeployError::InvalidAppName { raw: owned_heap(raw_app), err }, heap)
@@ -1818,17 +1812,23 @@ pub(crate) fn command(
 
     if dry_run {
         let line = format_dry_run_in(&app, &domain, &server, &snapshot, alloc);
-        out.line(cx, line.as_str())?;
+        let written = out.line(cx, line.0.as_str());
+        drop(line);
+        written?;
         return Ok(Status::OK);
     }
 
-    let mut transport =
-        DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap).map_err(|e| box_err(e, heap))?;
-    let mut protocol = DeployProtocol::new(app, domain, &snapshot, alloc);
-    let outcome = drive_deploy(&mut protocol, &mut transport, alloc).map_err(|e| box_err(e, heap))?;
+    let outcome = {
+        let mut transport =
+            DeployTransport::open(cx, net, clock, &server, token.as_ref(), heap).map_err(|e| box_err(e, heap))?;
+        let mut protocol = DeployProtocol::new(app, domain, &snapshot, alloc);
+        drive_deploy(&mut protocol, &mut transport, alloc).map_err(|e| box_err(e, heap))?
+    };
 
     let summary = format_deploy_summary_in(&outcome, alloc);
-    out.line(cx, summary.as_str())?;
+    let written = out.line(cx, summary.0.as_str());
+    drop(summary);
+    written?;
     Ok(Status::OK)
 }
 
@@ -1838,6 +1838,7 @@ pub(crate) fn command(
 
 #[cfg(test)]
 mod tests {
+    use core::fmt::Write as _;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -1941,88 +1942,98 @@ mod tests {
         assert!(!should_include_path("README.md"));
 
         // Order-independent deterministic hashing.
-        let mk_entry = |p: &str, body: &[u8]| {
-            (OwnString::from_str_in(p, alloc), OwnVec::from_slice_in(body, alloc))
-        };
-        let mut a_in = OwnVec::new_in(alloc);
-        a_in.push(mk_entry("src/main.rs", b"fn main() {}"));
-        a_in.push(mk_entry("Cargo.toml", b"[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\n"));
-        a_in.push(mk_entry("Cargo.lock", b"version = 4\n"));
-
-        let mut b_in = OwnVec::new_in(alloc);
-        b_in.push(mk_entry("Cargo.lock", b"version = 4\n"));
-        b_in.push(mk_entry("Cargo.toml", b"[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\n"));
-        b_in.push(mk_entry("src/main.rs", b"fn main() {}"));
-
-        let snap_a = DeploySnapshot::from_entries_in(a_in, alloc).expect("snap_a");
-        let snap_b = DeploySnapshot::from_entries_in(b_in, alloc).expect("snap_b");
+        let manifest = b"[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\n";
+        let snap_a = snapshot_fixture(&[
+            ("src/main.rs", b"fn main() {}"),
+            ("Cargo.toml", manifest),
+            ("Cargo.lock", b"version = 4\n"),
+        ], alloc);
+        let snap_b = snapshot_fixture(&[
+            ("Cargo.lock", b"version = 4\n"),
+            ("Cargo.toml", manifest),
+            ("src/main.rs", b"fn main() {}"),
+        ], alloc);
 
         assert_eq!(snap_a.manifest_digest, snap_b.manifest_digest);
         assert_eq!(snap_a.files.len(), 3);
-        assert_eq!(snap_a.files[0].path.as_str(), "Cargo.lock");
-        assert_eq!(snap_a.files[1].path.as_str(), "Cargo.toml");
-        assert_eq!(snap_a.files[2].path.as_str(), "src/main.rs");
+        assert_eq!(snap_a.files[0].path.0.as_str(), "Cargo.lock");
+        assert_eq!(snap_a.files[1].path.0.as_str(), "Cargo.toml");
+        assert_eq!(snap_a.files[2].path.0.as_str(), "src/main.rs");
         for (fa, fb) in snap_a.files.iter().zip(snap_b.files.iter()) {
-            assert_eq!(fa.path.as_str(), fb.path.as_str());
+            assert_eq!(fa.path.0.as_str(), fb.path.0.as_str());
             assert_eq!(fa.digest, fb.digest);
             assert_eq!(fa.size, fb.size);
         }
 
         // Package name extraction from Cargo.toml.
         let pkg = parse_package_name_from_cargo_toml(snap_a.root_cargo_toml().unwrap(), alloc).unwrap();
-        assert_eq!(pkg.as_str(), "demo_app");
-        assert_eq!(AppName::parse_normalized(pkg.as_str()).unwrap().as_str(), "demo-app");
+        assert_eq!(pkg.0.as_str(), "demo_app");
+        assert_eq!(AppName::parse_normalized(pkg.0.as_str()).unwrap().as_str(), "demo-app");
 
         // Changing 1 byte in 1 file changes only that file's digest and the aggregate manifest digest.
-        let mut c_in = OwnVec::new_in(alloc);
-        c_in.push(mk_entry("Cargo.lock", b"version = 4\n"));
-        c_in.push(mk_entry("Cargo.toml", b"[package]\nname = \"demo_app\"\nversion = \"0.1.0\"\n"));
-        c_in.push(mk_entry("src/main.rs", b"fn main() { }"));
-        let snap_c = DeploySnapshot::from_entries_in(c_in, alloc).expect("snap_c");
+        let snap_c = snapshot_fixture(&[
+            ("Cargo.lock", b"version = 4\n"),
+            ("Cargo.toml", manifest),
+            ("src/main.rs", b"fn main() { }"),
+        ], alloc);
         assert_ne!(snap_a.manifest_digest, snap_c.manifest_digest);
         assert_eq!(snap_a.files[0].digest, snap_c.files[0].digest);
         assert_eq!(snap_a.files[1].digest, snap_c.files[1].digest);
         assert_ne!(snap_a.files[2].digest, snap_c.files[2].digest);
     }
 
+    fn snapshot_fixture<'a>(entries: &[(&str, &[u8])], alloc: Alloc<'a>) -> DeploySnapshot<'a> {
+        let raw_entries = with alloc = alloc {
+            let mut raw = Scratch::with_capacity(entries.len());
+            for &(path, body) in entries {
+                let path = guard(CapString::from_str(path), alloc);
+                let mut bytes = Scratch::with_capacity(body.len());
+                bytes.extend_from_slice(body);
+                raw.push((path, bytes));
+            }
+            raw
+        };
+        DeploySnapshot::from_entries_in(raw_entries, alloc).expect("valid deploy snapshot")
+    }
+
     #[test]
     fn protocol_json_codec_and_negotiation_delta() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let mk_entry = |p: &str, body: &[u8]| {
-            (OwnString::from_str_in(p, alloc), OwnVec::from_slice_in(body, alloc))
-        };
-
-        let mut entries = OwnVec::new_in(alloc);
-        entries.push(mk_entry("Cargo.toml", b"[package]\nname = \"payments\"\n"));
-        entries.push(mk_entry("src/a.rs", b"pub const X: u32 = 1;"));
-        // Identical content to src/a.rs to verify blob deduplication!
-        entries.push(mk_entry("src/b.rs", b"pub const X: u32 = 1;"));
-        let snap = DeploySnapshot::from_entries_in(entries, alloc).unwrap();
+        let snap = snapshot_fixture(&[
+            ("Cargo.toml", b"[package]\nname = \"payments\"\n"),
+            ("src/a.rs", b"pub const X: u32 = 1;"),
+            // Identical content to src/a.rs to verify blob deduplication.
+            ("src/b.rs", b"pub const X: u32 = 1;"),
+        ], alloc);
         let app = AppName::parse_normalized("payments").unwrap();
         let domain = DeployDomain::parse(DEFAULT_DOMAIN).unwrap();
 
         // Case 1: Only the duplicate digest is missing -> uploads 1 blob, counts 2 synced files.
         let mut proto = DeployProtocol::new(app.clone(), domain.clone(), &snap, alloc);
-        let DeployStep::Post { endpoint, body } = proto.start().unwrap() else {
-            panic!("expected negotiate post");
-        };
-        assert_eq!(endpoint, DeployEndpoint::Negotiate);
-        let neg_json = core::str::from_utf8(body.as_slice()).unwrap();
-        assert!(neg_json.contains("\"app\":\"payments\""));
-        assert!(neg_json.contains("\"path\":\"Cargo.toml\""));
-        assert!(neg_json.contains("\"path\":\"src/a.rs\""));
+        {
+            let DeployStep::Post { endpoint, body } = proto.start().unwrap() else {
+                panic!("expected negotiate post");
+            };
+            assert_eq!(endpoint, DeployEndpoint::Negotiate);
+            let neg_json = core::str::from_utf8(body.as_slice()).unwrap();
+            assert!(neg_json.contains("\"app\":\"payments\""));
+            assert!(neg_json.contains("\"path\":\"Cargo.toml\""));
+            assert!(neg_json.contains("\"path\":\"src/a.rs\""));
+        }
 
         let shared_digest = snap.files[1].digest;
         let neg_reply = std::format!(r#"{{"missing":["{shared_digest}","{shared_digest}"]}}"#);
-        let DeployStep::Post { endpoint, body } = proto.on_response(200, neg_reply.as_bytes()).unwrap() else {
-            panic!("expected upload post");
-        };
-        assert_eq!(endpoint, DeployEndpoint::Upload);
-        let up_val = read_json_in(body.as_slice(), JsonLimits::SHIPPED, alloc).unwrap();
-        let Value::Map(ref up_map) = up_val else { panic!("expected map") };
-        let Some(Value::List(blobs)) = up_map.get("blobs") else { panic!("expected blobs list") };
-        assert_eq!(blobs.len(), 1, "identical missing blobs must be deduplicated");
+        {
+            let DeployStep::Post { endpoint, body } = proto.on_response(200, neg_reply.as_bytes()).unwrap() else {
+                panic!("expected upload post");
+            };
+            assert_eq!(endpoint, DeployEndpoint::Upload);
+            let up_val = read_json_in(body.as_slice(), JsonLimits::SHIPPED, alloc).unwrap();
+            let Value::Map(ref up_map) = up_val else { panic!("expected map") };
+            let Some(Value::List(blobs)) = up_map.get("blobs") else { panic!("expected blobs list") };
+            assert_eq!(blobs.len(), 1, "identical missing blobs must be deduplicated");
+        }
 
         let DeployStep::Post { endpoint, .. } = proto.on_response(200, br#"{"ok":true,"stored":1}"#).unwrap() else {
             panic!("expected build post");
@@ -2040,7 +2051,7 @@ mod tests {
         assert_eq!(outcome.migrated_instances, 4);
         let line = format_deploy_summary_in(&outcome, alloc);
         assert_eq!(
-            line.as_str(),
+            line.0.as_str(),
             "synced 2/3 files (21 B) -> compiled & verified server-side -> live at https://payments.app.ix.dev [gen #2, 4 migrated]"
         );
 
@@ -2099,13 +2110,13 @@ mod tests {
         let from_flag = resolve_deploy_token_in(Some("flag-tok-123"), Some("env-tok-456"), alloc)
             .expect("valid flag token")
             .expect("Some token");
-        assert!(from_flag.bearer_header_value_in(alloc).as_str() == "Bearer flag-tok-123");
+        assert!(from_flag.bearer_header_value_in(alloc).0.as_str() == "Bearer flag-tok-123");
 
         // Explicit `BLAZE_DEPLOY_TOKEN` used when flag is absent; blank env treated as unset.
         let from_env = resolve_deploy_token_in(None, Some("env-tok-456"), alloc)
             .expect("valid env token")
             .expect("Some token");
-        assert!(from_env.bearer_header_value_in(alloc).as_str() == "Bearer env-tok-456");
+        assert!(from_env.bearer_header_value_in(alloc).0.as_str() == "Bearer env-tok-456");
         assert!(resolve_deploy_token_in(None, Some("   "), alloc).expect("blank env").is_none());
         assert!(resolve_deploy_token_in(None, None, alloc).expect("unset").is_none());
 
@@ -2388,6 +2399,18 @@ mod tests {
         let _ = stream.flush();
     }
 
+    #[derive(Clone, Copy)]
+    struct TestObservedError;
+
+    impl bstd::error::Why for TestObservedError {
+        fn id(self) -> &'static str {
+            "test-observed-error: deploy CLI error formatted and asserted by localhost mock-server test"
+        }
+    }
+
+    const MOCK_DEPLOY_TOKEN: &str = "blaze-secret-token-xyz";
+    const MOCK_DEPLOY_BEARER: &str = "Bearer blaze-secret-token-xyz";
+
     #[test]
     fn localhost_mock_server_incremental_three_deploys() {
         // Real loopback TCP listener proves full wire HTTP/1.1 framing + incremental delta upload
@@ -2455,14 +2478,6 @@ mod tests {
 
         let server_url = std::format!("http://{addr}");
 
-        #[derive(Clone, Copy)]
-        struct TestObservedError;
-        impl bstd::error::Why for TestObservedError {
-            fn id(self) -> &'static str {
-                "test-observed-error: deploy CLI error formatted and asserted by localhost mock-server test"
-            }
-        }
-
         let run_deploy_with = |extra_args: &[&str], env_opt: Option<&Env>| -> Result<std::string::String, std::string::String> {
             let io: Io = bstd::test::native(proj_dir.as_path()).expect("native io over temp proj");
             let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
@@ -2476,9 +2491,13 @@ mod tests {
                 CaptureSink { buf: Arc::clone(&captured) },
                 heap.shared(),
             );
-            let mut argv_words: OwnVec<&str, Alloc<'static>> = OwnVec::new_in(heap.alloc());
-            argv_words.extend_from_slice(&["blaze", "deploy", "--server", server_url.as_str()]);
-            argv_words.extend_from_slice(extra_args);
+            let alloc = heap.alloc();
+            let argv_words = with alloc = alloc {
+                let mut words = crate::guarded::Scratch::with_capacity(4 + extra_args.len());
+                words.extend_from_slice(&["blaze", "deploy", "--server", server_url.as_str()]);
+                words.extend_from_slice(extra_args);
+                words
+            };
             let arg_list = ArgList::from_slices_in(argv_words.as_slice(), heap.shared());
             let args = Args::from_list(arg_list);
             match command(&cx, &args, &fs, env_opt, net.as_ref(), &clock, &out, heap) {
@@ -2550,11 +2569,9 @@ mod tests {
         assert!(err4_msg.contains("unsafe code violation"), "{err4_msg}");
 
         // Deploy 5-9: enforce Bearer token authentication on `/_deploy/{negotiate,upload,build}`!
-        const SECRET: &str = "blaze-secret-token-xyz";
-        const EXPECTED_BEARER: &str = "Bearer blaze-secret-token-xyz";
         {
             let mut st = state.lock().unwrap();
-            st.required_bearer = Some(EXPECTED_BEARER);
+            st.required_bearer = Some(MOCK_DEPLOY_BEARER);
             st.seen_auth_headers.clear();
         }
         // Rewrite `src/main.rs` via `bstd::fs` (zero extra `std::fs`) to a fresh safe body so upload triggers too.
@@ -2583,37 +2600,37 @@ mod tests {
 
         // 7. Valid `--token` -> sends `Authorization: Bearer <secret>` on negotiate, upload, AND build.
         state.lock().unwrap().seen_auth_headers.clear();
-        let out7 = run_deploy_with(&["--token", SECRET], None).expect("deploy with valid --token must succeed");
-        assert!(out7.contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.contains(SECRET), "{out7}");
+        let out7 = run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN], None).expect("deploy with valid --token must succeed");
+        assert!(out7.contains("https://demo-app.app.ix.dev [gen #4, 2 migrated]") && !out7.contains(MOCK_DEPLOY_TOKEN), "{out7}");
         {
             let st = state.lock().unwrap();
             assert!(st.seen_auth_headers.len() == 3, "expected negotiate + upload + build");
             assert!(st.seen_auth_headers[0].0.as_str() == "/_deploy/negotiate");
-            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
             assert!(st.seen_auth_headers[1].0.as_str() == "/_deploy/upload");
-            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
             assert!(st.seen_auth_headers[2].0.as_str() == "/_deploy/build");
-            assert!(st.seen_auth_headers[2].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[2].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
         }
 
         // 8. Valid explicit `BLAZE_DEPLOY_TOKEN` via `Env` (zero ambient env) -> sends Bearer on negotiate & build.
         state.lock().unwrap().seen_auth_headers.clear();
-        let vars = bstd::env::Vars::from_pairs_in(&[(BLAZE_DEPLOY_TOKEN, SECRET)], heap.shared());
+        let vars = bstd::env::Vars::from_pairs_in(&[(BLAZE_DEPLOY_TOKEN, MOCK_DEPLOY_TOKEN)], heap.shared());
         let env = Env::from_vars(vars);
         let out8 = run_deploy_with(&[], Some(&env)).expect("deploy with explicit BLAZE_DEPLOY_TOKEN must succeed");
-        assert!(out8.contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.contains(SECRET), "{out8}");
+        assert!(out8.contains("https://demo-app.app.ix.dev [gen #5, 2 migrated]") && !out8.contains(MOCK_DEPLOY_TOKEN), "{out8}");
         {
             let st = state.lock().unwrap();
             assert!(st.seen_auth_headers.len() == 2, "expected negotiate + build (0 missing blobs)");
             assert!(st.seen_auth_headers[0].0.as_str() == "/_deploy/negotiate");
-            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[0].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
             assert!(st.seen_auth_headers[1].0.as_str() == "/_deploy/build");
-            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(EXPECTED_BEARER));
+            assert!(st.seen_auth_headers[1].1.as_ref().map(OwnString::as_str) == Some(MOCK_DEPLOY_BEARER));
         }
 
         // 9. `--dry-run` with `--token` succeeds without network and NEVER prints the secret.
-        let out9 = run_deploy_with(&["--token", SECRET, "--dry-run"], None).expect("dry-run with token must succeed");
-        assert!(out9.contains("dry-run: https://demo-app.app.ix.dev") && !out9.contains(SECRET), "{out9}");
+        let out9 = run_deploy_with(&["--token", MOCK_DEPLOY_TOKEN, "--dry-run"], None).expect("dry-run with token must succeed");
+        assert!(out9.contains("dry-run: https://demo-app.app.ix.dev") && !out9.contains(MOCK_DEPLOY_TOKEN), "{out9}");
 
         // Clean up mock server and temp project directory.
         stop.store(true, Ordering::Relaxed);

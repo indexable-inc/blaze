@@ -1043,94 +1043,107 @@ fn encode_expansions_section<'a>(
     metered: &metered::Metered<'_>,
     kept: blaze_own::SharedAlloc<'static>,
 ) -> Result<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> {
-    let unwritten = |why: &str| Unwritten { crate_name: crate_name.into(), section: "expansions", why: why.into() };
     metered.with_scratch(|scratch| {
-        let alloc = scratch.alloc();
-        let g = Global;
-        let prepared = blaze_scope::expansion_records::prepare(names, alloc)
-            .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
-        let unique = prepared.unique();
-        let n_rec = unique.len();
-        let compress_chunk = |chunk: &[(&str, &[u8])]| -> Result<blaze_own::Vec<(ContentId, blaze_own::Vec<u8, _>), _>, Unwritten> {
-            let max_raw: usize = chunk.iter().map(|(text, col)| text.len().saturating_add(col.len())).max().unwrap_or(0);
-            // ZstdEncoder state (~512 KiB) + 3 growing scratch buffers: tight 4 MiB floor instead
-            // of 32 MiB per worker, scaling automatically for unusually large expansions.
-            let reserve = (4usize << 20).max(max_raw.saturating_mul(8).saturating_add(2 << 20));
-            let mut local = Frame::with_reserve(reserve, blaze_mem::Tag::Nameres)
-                .map_err(|error| unwritten(blaze_own::format_in!(g, "scratch frame: {error:?}").as_str()))?;
-            let result = {
-                let erased = blaze_own::Erased::new(&local);
-                let local_alloc = erased.bump().alloc();
-                blaze_scope::expansion_records::compress_chunk(chunk, local_alloc, g)
-                    .map_err(|error| unwritten(blaze_own::format_in!(local_alloc, "{error}").as_str()))
-            };
-            local.reset();
-            if local.committed() > SECTION_SCRATCH_TRIM_AT {
-                local.trim(SECTION_SCRATCH_KEEP);
-            }
-            result
+        with alloc = scratch.alloc() {
+            encode_expansions_in(cx, workers, names, crate_name, kept)
+        }
+    })
+}
+
+fn encode_expansions_in(
+    cx: &Cx,
+    workers: core::num::NonZeroU32,
+    names: &blaze_scope::resolve::CrateNames<'_>,
+    crate_name: &str,
+    kept: blaze_own::SharedAlloc<'static>,
+) -> Result<(blaze_own::Vec<u8, blaze_own::SharedAlloc<'static>>, crate::work::Extras, ContentId), Unwritten> using alloc: Alloc<'_> {
+    let unwritten = |why: &str| Unwritten { crate_name: crate_name.into(), section: "expansions", why: why.into() };
+    let g = Global;
+    let prepared = blaze_scope::expansion_records::prepare(names, alloc)
+        .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+    let unique = prepared.unique();
+    let n_rec = unique.len();
+    let compress_chunk = |chunk: &[(&str, &[u8])]| -> Result<blaze_own::Vec<(ContentId, blaze_own::Vec<u8, _>), _>, Unwritten> {
+        let max_raw: usize = chunk.iter().map(|(text, col)| text.len().saturating_add(col.len())).max().unwrap_or(0);
+        // ZstdEncoder state (~512 KiB) + 3 growing scratch buffers: tight 4 MiB floor instead
+        // of 32 MiB per worker, scaling automatically for unusually large expansions.
+        let reserve = (4usize << 20).max(max_raw.saturating_mul(8).saturating_add(2 << 20));
+        let mut local = Frame::with_reserve(reserve, blaze_mem::Tag::Nameres)
+            .map_err(|error| unwritten(blaze_own::format_in!(g, "scratch frame: {error:?}").as_str()))?;
+        let result = {
+            let erased = blaze_own::Erased::new(&local);
+            let local_alloc = erased.bump().alloc();
+            blaze_scope::expansion_records::compress_chunk(chunk, local_alloc, g)
+                .map_err(|error| unwritten(blaze_own::format_in!(local_alloc, "{error}").as_str()))
         };
-        let mut flat = blaze_own::Vec::with_capacity_in(n_rec, g);
-        let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
-        if par_workers > 1 && n_rec >= 128 {
-            let chunk_size = n_rec.div_ceil(par_workers).max(32);
-            let scope = cx.scope();
-            scope.narrow_workers(workers, bstd::task::Class::Foreground);
-            let mut jobs = blaze_own::AVec::new_in(alloc);
-            for chunk in unique.chunks(chunk_size) {
-                jobs.push(scope.may_overlap("names: compress expansion chunk", 256 << 10, move |_| {
+        local.reset();
+        if local.committed() > SECTION_SCRATCH_TRIM_AT {
+            local.trim(SECTION_SCRATCH_KEEP);
+        }
+        result
+    };
+    let mut flat = blaze_own::Vec::with_capacity_in(n_rec, g);
+    let par_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
+    if par_workers > 1 && n_rec >= 128 {
+        let chunk_size = n_rec.div_ceil(par_workers).max(32);
+        let scope = cx.scope();
+        scope.narrow_workers(workers, bstd::task::Class::Foreground);
+        let mut first_err: Option<Unwritten> = None;
+        {
+            let mut jobs = crate::guarded::Scratch::with_capacity(n_rec.div_ceil(chunk_size));
+            // Pop the handles in input order so the compressed rows stay ordered.
+            for chunk in unique.chunks(chunk_size).rev() {
+                let job = scope.may_overlap("names: compress expansion chunk", 256 << 10, move |_| {
                     Ok::<_, core::convert::Infallible>(compress_chunk(chunk))
-                }));
+                });
+                jobs.push(job);
             }
-            let mut first_err: Option<Unwritten> = None;
-            for job in jobs {
+            while let Some(job) = jobs.pop() {
                 match job.join(cx) {
                     Ok(Ok(part)) => flat.extend(part),
                     Ok(Err(err)) => { first_err.get_or_insert(err); }
                     Err(why) => { first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str())); }
                 }
             }
-            if let Err(why) = scope.join(cx) {
-                first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str()));
-            }
-            if let Some(err) = first_err {
-                return Err(err);
-            }
-        } else {
-            flat = compress_chunk(unique)?;
         }
-        let mut stored_keys = blaze_own::AVec::with_capacity_in(n_rec, alloc);
-        for (k, _) in flat.iter() {
-            stored_keys.push(*k);
+        if let Err(why) = scope.join(cx) {
+            first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str()));
         }
-        let (dir_bytes, order) = prepared
-            .finish_directory(&stored_keys, alloc)
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+    } else {
+        flat = compress_chunk(unique)?;
+    }
+    let mut stored_keys = crate::guarded::Scratch::with_capacity(n_rec);
+    stored_keys.extend_from_iter(flat.iter().map(|(key, _)| *key));
+    let (dir_bytes, order) = prepared
+        .finish_directory(&stored_keys, alloc)
+        .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+    let mut records = blaze_own::Vec::with_capacity_in(n_rec, g);
+    for &u in order.iter() {
+        if let Some(slot) = flat.get_mut(u) {
+            let (key, bytes) = core::mem::replace(slot, (ContentId::default(), blaze_own::Vec::new_in(g)));
+            records.push((key, bytes));
+        }
+    }
+    drop(flat);
+    let dir = blaze_scope::expansion_records::Directory::open(&dir_bytes[..])
+        .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+    let calls = u32::try_from(dir.len())
+        .map_err(|_| unwritten("more than a u32 of macro calls"))?;
+    let mut expansions_hash = blaze_ids::Hasher::new(EXPANSIONS_OUT_DOMAIN);
+    expansions_hash.update(&u64::from(calls).to_le_bytes());
+    for i in 0..dir.len() {
+        let entry = dir
+            .entry_at(i)
             .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
-        let mut records = blaze_own::Vec::with_capacity_in(n_rec, g);
-        for &u in order.iter() {
-            if let Some(slot) = flat.get_mut(u) {
-                let (key, bytes) = core::mem::replace(slot, (ContentId::default(), blaze_own::Vec::new_in(g)));
-                records.push((key, bytes));
-            }
-        }
-        drop(flat);
-        let dir = blaze_scope::expansion_records::Directory::open(&dir_bytes[..])
-            .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
-        let calls = u32::try_from(dir.len())
-            .map_err(|_| unwritten("more than a u32 of macro calls"))?;
-        let mut expansions_hash = blaze_ids::Hasher::new(EXPANSIONS_OUT_DOMAIN);
-        expansions_hash.update(&u64::from(calls).to_le_bytes());
-        for i in 0..dir.len() {
-            let entry = dir
-                .entry_at(i)
-                .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
-            expansions_hash.id(&entry.call.0).id(&entry.record);
-        }
-        let expansions_out = expansions_hash.finish();
-        let dir_kept = copy_to_kept(&dir_bytes[..], kept);
-        let extras = crate::work::Extras { records, calls, released: None };
-        Ok((dir_kept, extras, expansions_out))
-    })
+        expansions_hash.id(&entry.call.0).id(&entry.record);
+    }
+    let expansions_out = expansions_hash.finish();
+    let dir_kept = copy_to_kept(&dir_bytes[..], kept);
+    let extras = crate::work::Extras { records, calls, released: None };
+    Ok((dir_kept, extras, expansions_out))
 }
 
 struct TestsSection {
@@ -1766,7 +1779,7 @@ impl<'f> Maker<'f> {
 pub(crate) struct NamesWorld<'f> {
     world: World<'f>,
     /// Each crate's word for `public`, in world order (the crate list's `PUBLIC` flag).
-    crate_public: blaze_own::Vec<bool, Alloc<'static>>,
+    crate_public: crate::guarded::Scratch<'static, bool>,
     /// The command's heap (`FetchEnv::heap`): what the crate list's facts are worked out in
     /// ([`blaze_world::crate_list::ListFacts`]).
     heap: Alloc<'static>,
@@ -2354,8 +2367,10 @@ impl Names<'_> {
             }
         };
         blaze_world::crate_list::ListFacts::runs(made, &mut each);
-        let mut macros: blaze_own::Vec<[u8; 32], Alloc<'static>> = blaze_own::Vec::new_in(made.heap);
-        blaze_world::crate_list::ListFacts::macros(made, &mut |subject| macros.push(subject));
+        let mut macros = with alloc = made.heap { crate::guarded::Scratch::new() };
+        blaze_world::crate_list::ListFacts::macros(made, &mut |subject| {
+            with alloc = made.heap { macros.push(subject); }
+        });
         if !self.list.macros().eq(macros.iter().copied()) {
             tally.note(None, ListedFact::MacroSubjects, FactValue::Count(self.list.macros().count()), FactValue::Count(macros.len()));
         }
@@ -2384,14 +2399,14 @@ impl blaze_world::crate_list::ListFacts for NamesWorld<'_> {
 
     fn runs(&self, each: &mut dyn FnMut(blaze_world::crate_list::Run<'_>)) {
         let runs = self.script_runs(self.heap);
-        let mut producers: blaze_own::Vec<[u8; 32], Alloc<'static>> = blaze_own::Vec::new_in(self.heap);
+        let mut producers = with alloc = self.heap { crate::guarded::Scratch::new() };
         for (subject, script, side) in runs.iter() {
             producers.clear();
             // The plan's reads of the run (engine_scripts.rs `plan`): each `Script` run its
             // `links` closure reads, by the subject its side names.
             for (input, _, _) in blaze_proc_macro::script_unit::links_closure(self.graph, *script).iter() {
                 if let Some(producer) = crate::scripts::name_of(self.graph, *input, *side, self.heap) {
-                    producers.push(producer.subject.0);
+                    with alloc = self.heap { producers.push(producer.subject.0); }
                 }
             }
             let unit = &self.graph.units[script.index()];
@@ -2400,10 +2415,13 @@ impl blaze_world::crate_list::ListFacts for NamesWorld<'_> {
     }
 
     fn macros(&self, each: &mut dyn FnMut([u8; 32])) {
-        let mut subjects: blaze_own::Vec<[u8; 32], Alloc<'static>> = blaze_own::Vec::new_in(self.heap);
-        subjects.extend(crate::macros::macro_subjects(self.graph).map(|subject| subject.0));
+        let mut subjects = with alloc = self.heap {
+            let mut subjects = crate::guarded::Scratch::new();
+            subjects.extend_from_iter(crate::macros::macro_subjects(self.graph).map(|subject| subject.0));
+            subjects
+        };
         subjects.sort_unstable();
-        subjects.dedup();
+        crate::guarded::dedup_sorted(&mut subjects);
         for subject in subjects.iter() {
             each(*subject);
         }
@@ -2454,8 +2472,11 @@ pub(crate) fn world_with_mapped<'f>(
     let lock = lock.ok_or(NamesError::NoLock)?;
     let members = members.ok_or(NamesError::NoMembers)?;
     let heap: Alloc<'static> = env.heap.alloc();
-    let mut dirs: blaze_own::Vec<blaze_world::CheckoutPath<'_>, Alloc<'static>> = blaze_own::Vec::with_capacity_in(members.len(), heap);
-    dirs.extend(members.iter().map(|entry| blaze_world::CheckoutPath { id: entry.id, dir: entry.dir.as_str(), kind: entry.kind }));
+    let dirs = with alloc = heap {
+        let mut dirs = crate::guarded::Scratch::with_capacity(members.len());
+        dirs.extend_from_iter(members.iter().map(|entry| blaze_world::CheckoutPath { id: entry.id, dir: entry.dir.as_str(), kind: entry.kind }));
+        dirs
+    };
     let made = make_world(cx, root, graph_record, lock, &dirs, pre_mapped, pre_dirs, env, None)?;
     let list: &'static [u8] = {
         let _cx = cx.span("names: the crate list written");
@@ -2605,11 +2626,14 @@ fn make_world<'f>(
         let package = lock.package(graph.units[unit.0 as usize].package);
         matches!(package.source, LockSource::Registry { .. }) && matches!(package.checksum, blaze_manifest::lock::Checksum::Sha256(_))
     };
-    let mut crate_public: blaze_own::Vec<bool, Alloc<'static>> = blaze_own::Vec::with_capacity_in(world.crates.len(), heap);
-    crate_public.extend(world.crates.iter().map(|krate| match krate.origin {
-        blaze_world::Origin::Toolchain(_) => true,
-        blaze_world::Origin::Unit(unit) => from_archive(unit),
-    }));
+    let crate_public = with alloc = heap {
+        let mut flags = crate::guarded::Scratch::with_capacity(world.crates.len());
+        flags.extend_from_iter(world.crates.iter().map(|krate| match krate.origin {
+            blaze_world::Origin::Toolchain(_) => true,
+            blaze_world::Origin::Unit(unit) => from_archive(unit),
+        }));
+        flags
+    };
     let mut scripts = std::vec::Vec::new_in(Global);
     for (at, krate) in world.crates.iter().enumerate() {
         if let blaze_world::Script::Read { subject } = krate.script {

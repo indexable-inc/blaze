@@ -432,6 +432,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
     lookahead: u64,
     alloc: A,
 ) -> Result<PrefetchOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if lookahead == 0 || len < 4 || view.head.ptr_bits != 64 {
@@ -455,7 +457,10 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
     }
     let cfg = CfgAnalysis::build(&view, alloc);
 
-    let mut plans: Vec<LoopPrefetchPlan<A>, A> = Vec::new_in(alloc);
+    let mut plans = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<LoopPrefetchPlan<A>>| with alloc = wave_alloc { v.free() },
+    );
     let mut planned_body = filled(blocks, false, &alloc);
 
     for hdr_idx in 0..blocks {
@@ -629,14 +634,14 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         }
 
         set_at(&mut planned_body, body_i, true);
-        plans.push(LoopPrefetchPlan {
+        with alloc = wave_alloc { plans.push(LoopPrefetchPlan {
             body,
             iv,
             bound,
             lookahead_delta: lookahead.saturating_mul(step),
             strided,
             gathers,
-        });
+        }) };
     }
 
     if plans.is_empty() {

@@ -13,6 +13,7 @@ use blaze_sim::{Config, check};
 use crate::{
     ErrorKind,
     commit_graph::CommitGraph,
+    guarded::{Scratch, format_scratch},
     infect::{InfectBuilder, build_bgit_image_from_store, disinfect_from_store},
     merge::{
         BlobMerge, ConflictKind, ConflictStyle, MergeLimits, MergeOpts, MergeStatus,
@@ -29,7 +30,7 @@ use crate::{
     },
     storage::{
         MemStore, ObjectStore, RefStore, RefTarget, RefUpdate, Signature, TreeBuildEntry,
-        encode_commit, encode_tree,
+        encode_commit_into, encode_tree_into,
     },
     wire::{
         HttpParse, ReceivePackServer, Transport, UploadPackServer, WireClient, WireLimits,
@@ -50,9 +51,11 @@ fn mk_blob<'a>(store: &mut MemStore<'a>, data: &[u8]) -> Oid {
 }
 
 fn mk_tree<'a>(store: &mut MemStore<'a>, entries: &[TreeBuildEntry<'_>], alloc: Alloc<'a>) -> Oid {
-    let mut buf = Vec::new_in(alloc);
-    encode_tree(entries, alloc, &mut buf).expect("encode tree");
-    store.write_object(ObjectKind::Tree, &buf).expect("write tree")
+    with alloc = alloc {
+        let mut buf = Scratch::new();
+        encode_tree_into(entries, &mut buf).expect("encode tree");
+        store.write_object(ObjectKind::Tree, &buf).expect("write tree")
+    }
 }
 
 fn mk_commit<'a>(
@@ -63,10 +66,12 @@ fn mk_commit<'a>(
     msg: &str,
     alloc: Alloc<'a>,
 ) -> Oid {
-    let mut buf = Vec::new_in(alloc);
     let s = Signature { timestamp: ts, ..sig() };
-    encode_commit(tree, parents, s, s, msg, &mut buf);
-    store.write_object(ObjectKind::Commit, &buf).expect("write commit")
+    with alloc = alloc {
+        let mut buf = Scratch::new();
+        encode_commit_into(tree, parents, s, s, msg, &mut buf);
+        store.write_object(ObjectKind::Commit, &buf).expect("write commit")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -85,7 +90,7 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
             SlabCompression::AutoZstd
         };
         let mut writer = SlabWriter::new(0, mode, alloc);
-        let mut expected: Vec<(Oid, ObjectKind, Vec<u8, Alloc<'_>>), Alloc<'_>> = Vec::new_in(alloc);
+        let mut expected = with alloc = alloc { Scratch::with_capacity(count) };
 
         for i in 0..count {
             let kind = match tape.below(4, "kind") {
@@ -96,13 +101,19 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
             };
             let len = tape.int_in(0..=600, "len") as usize;
             let repeat = tape.coin("compressible");
-            let mut body = Vec::with_capacity_in(len, alloc);
-            for j in 0..len {
-                let b = if repeat { b'A' + ((j / 32) % 4) as u8 } else { ((i * 31 + j * 17) & 0xff) as u8 };
-                body.push(b);
+            with alloc = alloc {
+                let mut body = Scratch::with_capacity(len);
+                for j in 0..len {
+                    let b = if repeat {
+                        b'A' + ((j / 32) % 4) as u8
+                    } else {
+                        ((i * 31 + j * 17) & 0xff) as u8
+                    };
+                    body.push(b);
+                }
+                let entry = writer.append(kind, &body).expect("append");
+                expected.push((entry.oid, kind, body));
             }
-            let entry = writer.append(kind, &body).expect("append");
-            expected.push((entry.oid, kind, body));
         }
 
         let (mut slab_bytes, entries) = writer.into_parts();
@@ -114,7 +125,7 @@ fn run_slab_roundtrip_and_corruption<P: Planted<GitEnginePlant>>(plant: P) {
         let reader = SlabReader::parse(&slab_bytes).expect("parse slab");
         let mut scratch = Vec::new_in(alloc);
 
-        for (oid, kind, body) in &expected {
+        for (oid, kind, body) in expected.iter() {
             let loc = idx.lookup(oid).expect("lookup oid");
             assert_eq!(loc.raw_len as usize, body.len());
             let rec = reader
@@ -303,8 +314,11 @@ fn merge_blobs_ort_trees_lca_renames_and_crisscross() {
     assert_eq!(merged.stats.renames_detected, 1);
 
     // Verify merged tree has merged main.rs, renamed new.txt with theirs content, and untouched tree!
-    let mut tree_buf = Vec::new_in(alloc);
-    assert_eq!(store.read_object(&merged.tree, &mut tree_buf).unwrap(), Some(ObjectKind::Tree));
+    let tree_buf = with alloc = alloc {
+        let mut buf = Scratch::new();
+        assert_eq!(store.read_object_into(&merged.tree, &mut buf).unwrap(), Some(ObjectKind::Tree));
+        buf
+    };
     let mut iter = crate::objects::TreeIter::new(merged.tree, &tree_buf);
     let mut found_main = None;
     let mut found_new = None;
@@ -319,9 +333,11 @@ fn merge_blobs_ort_trees_lca_renames_and_crisscross() {
     }
     assert_eq!(found_untouched, Some(untouched_tree));
     assert_eq!(found_new, Some(ren_theirs));
-    let mut main_out = Vec::new_in(alloc);
-    store.read_object(&found_main.unwrap(), &mut main_out).unwrap();
-    assert_eq!(main_out.as_slice(), b"fn a_ours() {}\nfn b() {}\nfn c_theirs() {}\n");
+    with alloc = alloc {
+        let mut main_out = Scratch::new();
+        store.read_object_into(&found_main.unwrap(), &mut main_out).unwrap();
+        assert_eq!(main_out.as_slice(), b"fn a_ours() {}\nfn b() {}\nfn c_theirs() {}\n");
+    }
 
     // Fast-forward & AlreadyUpToDate checks.
     let ff = merge_commits(&mut store, Some(&graph), c_base, c_ours, MergeOpts::DEFAULT, alloc).unwrap();
@@ -363,12 +379,14 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     let b1 = mk_blob(&mut server, b"hello world from blaze git engine!\nrepeat line 1\nrepeat line 2\nrepeat line 3\nrepeat line 4\n");
     let b2 = mk_blob(&mut server, b"hello world from blaze git engine!\nrepeat line 1\nMODIFIED line 2\nrepeat line 3\nrepeat line 4\n");
     // Verify delta encoder compresses b1 -> b2 cleanly!
-    let mut delta = Vec::new_in(alloc);
-    let mut b1_bytes = Vec::new_in(alloc);
-    let mut b2_bytes = Vec::new_in(alloc);
-    server.read_object(&b1, &mut b1_bytes).unwrap();
-    server.read_object(&b2, &mut b2_bytes).unwrap();
-    assert!(encode_delta(&b1_bytes, &b2_bytes, alloc, &mut delta));
+    with alloc = alloc {
+        let mut delta = Scratch::new();
+        let mut b1_bytes = Scratch::new();
+        let mut b2_bytes = Scratch::new();
+        server.read_object_into(&b1, &mut b1_bytes).unwrap();
+        server.read_object_into(&b2, &mut b2_bytes).unwrap();
+        assert!(encode_delta(&b1_bytes, &b2_bytes, &mut delta));
+    }
 
     let t1 = mk_tree(&mut server, &[TreeBuildEntry { mode: 0o100644, name: b"f.txt", oid: b1 }], alloc);
     let c1 = mk_commit(&mut server, t1, &[], 1_700_000_010, "c1\n", alloc);
@@ -379,8 +397,11 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     server.set_ref("refs/heads/main", RefTarget::Direct(c2)).unwrap();
 
     // 1. PACK v2 + .idx v2 generation & validation by blaze-git-fetch::store::Idx!
-    let mut oids = Vec::new_in(alloc);
-    server.list_oids(&mut oids).unwrap();
+    let oids = with alloc = alloc {
+        let mut oids = Scratch::new();
+        server.list_oids_into(&mut oids).unwrap();
+        oids
+    };
     let mut pack_bytes = Vec::new_in(alloc);
     let written = write_pack_from_store_planted(
         &server,
@@ -533,14 +554,17 @@ fn run_pack_and_wire_roundtrip<P: Planted<GitEnginePlant>>(plant: P) {
     assert!(report.refs[0].ok);
 
     // 4. Smart HTTP chunked request parsing & routing!
-    let mut http_raw = Vec::new_in(alloc);
-    http_raw.extend_from_slice(
-        b"POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\nTransfer-Encoding: chunked\r\n\r\n",
-    );
-    let hex_len = std::format!("{:x}\r\n", ls_req.len());
-    http_raw.extend_from_slice(hex_len.as_bytes());
-    http_raw.extend_from_slice(&ls_req);
-    http_raw.extend_from_slice(b"\r\n0\r\n\r\n");
+    let hex_len = format_scratch(alloc, format_args!("{:x}\r\n", ls_req.len()));
+    let http_raw = with alloc = alloc {
+        let mut raw = Scratch::new();
+        raw.extend_from_slice(
+            b"POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: localhost\r\nGit-Protocol: version=2\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        raw.extend_from_slice(hex_len.0.as_bytes());
+        raw.extend_from_slice(&ls_req);
+        raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        raw
+    };
 
     let parsed = parse_http_request(&http_raw, 1 << 20, alloc).unwrap();
     let req = match parsed {
@@ -623,16 +647,20 @@ fn infect_and_disinfect_preserve_every_object_and_ref() {
 fn parallel_slab_records_and_chunked_pack_match_reference() {
     let alloc = test_alloc();
     let mut store = MemStore::new(alloc);
-    let mut oids = Vec::new_in(alloc);
-    for i in 0..24usize {
-        let mut body = Vec::new_in(alloc);
-        for _ in 0..20 {
-            body.extend_from_slice(b"compressible line repeated for zstd + delta testing ");
-            body.push(b'a' + (i % 26) as u8);
-            body.push(b'\n');
+    let mut oids = with alloc = alloc {
+        let mut oids = Scratch::with_capacity(24);
+        let mut body = Scratch::new();
+        for i in 0..24usize {
+            body.clear();
+            for _ in 0..20 {
+                body.extend_from_slice(b"compressible line repeated for zstd + delta testing ");
+                body.push(b'a' + (i % 26) as u8);
+                body.push(b'\n');
+            }
+            oids.push(store.write_object(ObjectKind::Blob, &body).unwrap());
         }
-        oids.push(store.write_object(ObjectKind::Blob, &body).unwrap());
-    }
+        oids
+    };
     oids.sort_unstable();
 
     // 1. Standalone `encode_slab_record_with_oid` must match `SlabWriter` byte-for-byte!
@@ -640,7 +668,7 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
     let mut par_bytes = Vec::new_in(alloc);
     crate::slab::write_slab_header(&mut par_bytes);
     let mut obj_buf = Vec::new_in(alloc);
-    for &oid in &oids {
+    for &oid in oids.iter() {
         let kind = store.read_object(&oid, &mut obj_buf).unwrap().unwrap();
         seq_writer.append_with_oid(oid, kind, &obj_buf).unwrap();
         crate::slab::encode_slab_record_with_oid(
@@ -662,7 +690,7 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
     let full = SlabIndex::parse(&idx_bytes, 1024).unwrap();
     let fast = SlabIndex::parse_header_fast(&idx_bytes, 1024).unwrap();
     assert_eq!(full.len(), fast.len());
-    for &oid in &oids {
+    for &oid in oids.iter() {
         assert_eq!(full.lookup(&oid), fast.lookup(&oid));
     }
 
@@ -695,11 +723,16 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
     )
     .unwrap();
     assert_eq!(stats.objects_unpacked as usize, oids.len());
-    let mut a_buf = Vec::new_in(alloc);
-    let mut b_buf = Vec::new_in(alloc);
-    for &oid in &oids {
-        assert_eq!(store.read_object(&oid, &mut a_buf).unwrap(), dst.read_object(&oid, &mut b_buf).unwrap());
-        assert_eq!(a_buf.as_slice(), b_buf.as_slice());
+    with alloc = alloc {
+        let mut a_buf = Scratch::new();
+        let mut b_buf = Scratch::new();
+        for &oid in oids.iter() {
+            assert_eq!(
+                store.read_object_into(&oid, &mut a_buf).unwrap(),
+                dst.read_object_into(&oid, &mut b_buf).unwrap()
+            );
+            assert_eq!(a_buf.as_slice(), b_buf.as_slice());
+        }
     }
 }
 
@@ -707,15 +740,14 @@ fn parallel_slab_records_and_chunked_pack_match_reference() {
 // 6. LazyVfs CoW overlay, O(dirty) status, write_tree, BGOV manifest, and NFSv3 wire protocol
 // ---------------------------------------------------------------------------
 
+use crate::{
+    FileStatus, UntrackedMode,
+    nfs3::Nfs3Conn,
+    vfs::{LazyVfs, ROOT_INO, VfsKind, VfsOpts, decode_overlay_status, encode_overlay_status},
+};
+
 #[test]
 fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
-    use crate::{
-        FileStatus, UntrackedMode,
-        nfs3::Nfs3Conn,
-        vfs::{
-            LazyVfs, ROOT_INO, VfsKind, VfsOpts, decode_overlay_status, encode_overlay_status,
-        },
-    };
 
     let alloc = test_alloc();
     let mut store = MemStore::new(alloc);
@@ -760,9 +792,11 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
 
     let (link_ino, link_attr) = vfs.lookup(ROOT_INO, "doc-link", &store).unwrap();
     assert_eq!(link_attr.kind, VfsKind::Symlink);
-    let mut link_out = Vec::new_in(alloc);
-    vfs.readlink(link_ino, &store, &mut link_out).unwrap();
-    assert_eq!(link_out.as_slice(), b"README.md");
+    with alloc = alloc {
+        let mut link_out = Scratch::new();
+        vfs.readlink_into(link_ino, &store, &mut link_out).unwrap();
+        assert_eq!(link_out.as_slice(), b"README.md");
+    }
 
     // 3. Copy-on-Write edit, revert-to-clean check, create, mkdir, remove, rename.
     let (src_ino, _) = vfs.lookup(ROOT_INO, "src", &store).unwrap();
@@ -808,8 +842,11 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
     // 5. `write_tree` materializes ONLY dirty subtrees (reuses `t_untouched` OID directly!).
     let new_root = vfs.write_tree(&mut store).unwrap();
     assert_ne!(new_root, root_tree);
-    let mut new_root_raw = Vec::new_in(alloc);
-    assert_eq!(store.read_object(&new_root, &mut new_root_raw).unwrap(), Some(ObjectKind::Tree));
+    let new_root_raw = with alloc = alloc {
+        let mut buf = Scratch::new();
+        assert_eq!(store.read_object_into(&new_root, &mut buf).unwrap(), Some(ObjectKind::Tree));
+        buf
+    };
     let mut found_untouched_oid = None;
     let mut iter = crate::objects::TreeIter::new(new_root, &new_root_raw);
     while let Some(te) = iter.next_entry().unwrap() {
@@ -821,30 +858,28 @@ fn lazy_vfs_cow_status_write_tree_and_nfs3_protocol_roundtrip() {
 
     // 6. SunRPC/XDR + MOUNTv3 + NFSv3 wire protocol round-trip over fragmented TCP (7-byte chunks).
     let mut conn = Nfs3Conn::new(alloc);
-    let mut rpc_req = Vec::new_in(alloc);
+    let mut rpc_req = with alloc = alloc { Scratch::new() };
     let mut push_call = |xid: u32, prog: u32, vers: u32, proc_id: u32, args: &[u8]| {
-        let mut body = Vec::new_in(alloc);
-        for w in [xid, 0u32, 2, prog, vers, proc_id, 0, 0, 0, 0] {
-            body.extend_from_slice(&w.to_be_bytes());
+        with alloc = alloc {
+            let mut body = Scratch::new();
+            for w in [xid, 0u32, 2, prog, vers, proc_id, 0, 0, 0, 0] {
+                body.extend_from_slice(&w.to_be_bytes());
+            }
+            body.extend_from_slice(args);
+            let rm = 0x8000_0000u32 | (body.len() as u32);
+            rpc_req.extend_from_slice(&rm.to_be_bytes());
+            rpc_req.extend_from_slice(&body);
         }
-        body.extend_from_slice(args);
-        let rm = 0x8000_0000u32 | (body.len() as u32);
-        rpc_req.extend_from_slice(&rm.to_be_bytes());
-        rpc_req.extend_from_slice(&body);
     };
 
     // Call 1: MOUNTv3 MNT("/")
-    let mut mnt_args = Vec::new_in(alloc);
-    mnt_args.extend_from_slice(&1u32.to_be_bytes());
-    mnt_args.extend_from_slice(b"/\0\0\0");
-    push_call(101, 100_005, 3, 1, &mnt_args);
+    push_call(101, 100_005, 3, 1, b"\0\0\0\x01/\0\0\0");
 
     // Call 2: NFSv3 READ on `new.txt` (fresh_ino)
-    let mut read_args = Vec::new_in(alloc);
-    read_args.extend_from_slice(&8u32.to_be_bytes());
-    read_args.extend_from_slice(&fresh_ino.to_be_bytes());
-    read_args.extend_from_slice(&0u64.to_be_bytes()); // offset
-    read_args.extend_from_slice(&64u32.to_be_bytes()); // count
+    let mut read_args = [0; 24];
+    read_args[..4].copy_from_slice(&8u32.to_be_bytes());
+    read_args[4..12].copy_from_slice(&fresh_ino.to_be_bytes());
+    read_args[20..].copy_from_slice(&64u32.to_be_bytes()); // count
     push_call(102, 100_003, 3, 6, &read_args);
 
     // Feed 7 bytes at a time to exercise TCP fragmentation!
@@ -942,17 +977,14 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
     assert!(matches!(d1, WorktreeSyncDecision::FastForward { new_commit, .. } if new_commit == c1));
 
     // 3. Filesystem-aware 3-way projection: local disk edited line1 of `shared.txt`, upstream edited line5!
-    let mut disk_shared = Vec::new_in(alloc);
-    disk_shared.extend_from_slice(b"line1_from_disk\nline2\nline3\nline4\nline5\n");
+    let disk_shared = b"line1_from_disk\nline2\nline3\nline4\nline5\n";
     let plan = plan_worktree_fs_update(
         &store,
         t0,
         t1,
         |rel| {
             if rel == "shared.txt" {
-                let mut b = Vec::new_in(alloc);
-                b.extend_from_slice(&disk_shared);
-                Some(DiskFile { mode: 0o100644, bytes: b })
+                Some(DiskFile { mode: 0o100644, bytes: Vec::from_slice_in(disk_shared, alloc) })
             } else {
                 None
             }
@@ -983,9 +1015,13 @@ fn worktree_bgwt_sync_auto_merge_auto_delete_and_fs_three_way_plan() {
         t1,
         |rel| {
             if rel == "shared.txt" {
-                let mut b = Vec::new_in(alloc);
-                b.extend_from_slice(b"line1\nline2\nline3\nline4\nline5_from_disk_conflict\n");
-                Some(DiskFile { mode: 0o100644, bytes: b })
+                Some(DiskFile {
+                    mode: 0o100644,
+                    bytes: Vec::from_slice_in(
+                        b"line1\nline2\nline3\nline4\nline5_from_disk_conflict\n",
+                        alloc,
+                    ),
+                })
             } else {
                 None
             }

@@ -270,10 +270,8 @@ fn parse_temp_vec_let<'u>(view: &View<'u>, let_idx: usize, limit: usize) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
-    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint, show_message};
+    use crate::rules::tests::{FILE, found, message, none};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::TempVecBetweenLoops;
 
@@ -334,8 +332,7 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
-        let mut msg = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("lazy iterator pipeline"), "msg: {}", msg.as_str());
     }
 

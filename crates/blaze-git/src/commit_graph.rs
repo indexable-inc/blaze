@@ -9,9 +9,12 @@
 #![blaze::sans_io]
 
 use blaze_git_fetch::Oid;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, cap::Vec};
 
-use crate::{ErrorKind, GitError, GitFile};
+use crate::{
+    ErrorKind, GitError, GitFile,
+    guarded::{Guarded, guard},
+};
 
 const PARENT_NONE: u32 = 0x7000_0000;
 const EDGE_MASK: u32 = 0x8000_0000;
@@ -200,15 +203,19 @@ impl<'b> CommitGraphLayer<'b> {
 
     /// Append global parent graph positions for `commit` into `out`.
     pub fn parents_of(&self, commit: &GraphCommit, out: &mut AVec<'_, u32>) {
+        self.visit_parents(commit, |pos| out.push(pos));
+    }
+
+    fn visit_parents(&self, commit: &GraphCommit, mut visit: impl FnMut(u32)) {
         if commit.parent1 == PARENT_NONE {
             return;
         }
-        out.push(commit.parent1);
+        visit(commit.parent1);
         if commit.parent2 == PARENT_NONE {
             return;
         }
         if commit.parent2 & EDGE_MASK == 0 {
-            out.push(commit.parent2);
+            visit(commit.parent2);
         } else if let Some((edge_off, edge_len)) = self.edge_off {
             let mut idx = (commit.parent2 & !EDGE_MASK) as usize;
             let max_entries = edge_len / 4;
@@ -217,7 +224,7 @@ impl<'b> CommitGraphLayer<'b> {
             while idx < max_entries && steps < 64 {
                 let raw = be32(self.bytes, edge_off + idx * 4);
                 let is_last = raw & EDGE_MASK != 0;
-                out.push(raw & !EDGE_MASK);
+                visit(raw & !EDGE_MASK);
                 if is_last {
                     break;
                 }
@@ -230,23 +237,25 @@ impl<'b> CommitGraphLayer<'b> {
 
 /// A monolithic or split commit-graph chain.
 pub struct CommitGraph<'b, 'a> {
-    layers: AVec<'a, CommitGraphLayer<'b>>,
+    layers: Guarded<'a, Vec<CommitGraphLayer<'b>>>,
     total: u32,
 }
 
 impl<'b, 'a> CommitGraph<'b, 'a> {
     /// Build from one or more ordered layers (oldest base layer first, newest tip layer last).
     pub fn from_layers(raw_layers: &[&'b [u8]], alloc: Alloc<'a>) -> Result<CommitGraph<'b, 'a>, GitError> {
-        let mut layers = Vec::with_capacity_in(raw_layers.len(), alloc);
-        let mut total = 0u32;
-        for &raw in raw_layers {
-            let layer = CommitGraphLayer::parse(raw, total)?;
-            total = total
-                .checked_add(layer.len())
-                .ok_or_else(|| err(0, ErrorKind::Malformed))?;
-            layers.push(layer);
+        with alloc = alloc {
+            let mut layers = guard(Vec::with_capacity(raw_layers.len()), alloc);
+            let mut total = 0u32;
+            for &raw in raw_layers {
+                let layer = CommitGraphLayer::parse(raw, total)?;
+                total = total
+                    .checked_add(layer.len())
+                    .ok_or_else(|| err(0, ErrorKind::Malformed))?;
+                layers.0.push(layer);
+            }
+            Ok(CommitGraph { layers, total })
         }
-        Ok(CommitGraph { layers, total })
     }
 
     #[inline]
@@ -256,7 +265,7 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
 
     /// Look up `oid` across layers (newest layer first, where recent commits live).
     pub fn lookup(&self, oid: &Oid) -> Option<GraphCommit> {
-        for layer in self.layers.iter().rev() {
+        for layer in self.layers.0.iter().rev() {
             if let Some(local) = layer.find_local(oid) {
                 return Some(layer.commit_at_local(local));
             }
@@ -269,7 +278,7 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
         if graph_pos >= self.total {
             return None;
         }
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        for (layer_idx, layer) in self.layers.0.iter().enumerate() {
             if graph_pos >= layer.base_offset && graph_pos < layer.base_offset + layer.len() {
                 let local = graph_pos - layer.base_offset;
                 return Some((layer_idx, layer.commit_at_local(local)));
@@ -283,7 +292,7 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
         if graph_pos >= self.total {
             return None;
         }
-        for layer in self.layers.iter() {
+        for layer in self.layers.0.iter() {
             if graph_pos >= layer.base_offset && graph_pos < layer.base_offset + layer.len() {
                 return Some(layer.oid_at_local(graph_pos - layer.base_offset));
             }
@@ -292,16 +301,24 @@ impl<'b, 'a> CommitGraph<'b, 'a> {
     }
 
     /// Append parent global graph positions for commit at `(layer_idx, commit)` into `out`.
-    pub fn parents_into(&self, layer_idx: usize, commit: &GraphCommit, out: &mut AVec<'_, u32>) {
-        if let Some(layer) = self.layers.get(layer_idx) {
-            layer.parents_of(commit, out);
+    pub fn parents_into(&self, layer_idx: usize, commit: &GraphCommit, out: &mut Vec<u32>)
+        using alloc: Alloc<'_>
+    {
+        if let Some(layer) = self.layers.0.get(layer_idx) {
+            layer.visit_parents(commit, |pos| {
+                with alloc = alloc {
+                    out.push(pos);
+                }
+            });
         }
     }
 }
 
 /// Parse `.git/objects/info/commit-graphs/commit-graph-chain` into ordered layer hashes.
-pub fn parse_graph_chain<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, Oid>, GitError> {
-    let mut out = Vec::new_in(alloc);
+pub fn parse_graph_chain<'a>(bytes: &[u8]) -> Result<Guarded<'a, Vec<Oid>>, GitError>
+    using alloc: Alloc<'a>
+{
+    let mut out = guard(Vec::new(), alloc);
     let text = core::str::from_utf8(bytes).map_err(|_| err(0, ErrorKind::Malformed))?;
     for line in text.lines() {
         let trimmed = line.trim();
@@ -309,7 +326,7 @@ pub fn parse_graph_chain<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, 
             continue;
         }
         let oid = Oid::parse_hex(trimmed.as_bytes()).ok_or_else(|| err(0, ErrorKind::Malformed))?;
-        out.push(oid);
+        out.0.push(oid);
     }
     Ok(out)
 }

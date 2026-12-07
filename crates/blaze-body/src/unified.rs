@@ -18,7 +18,10 @@
 #![blaze::sans_io]
 
 use blaze_format_core::{FormatError, Own, Placed, Record, Slice, Unfit, Writer, WriterOpts, open_as};
-use blaze_own::Vec;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, Erased, Vec};
+
+use crate::guarded::guard;
 use blaze_typeck::{ItemKey, List, Name, PNode, PTy, PTys, RecordSchema, StableHasher};
 use core::alloc::Allocator;
 use core::cell::Cell;
@@ -1124,7 +1127,11 @@ pub fn encode<A: Allocator + Copy>(input: &UnifiedInput<'_>, alloc: A) -> Result
     let root_body_col = Placed { at: root_at, len: 1 };
 
     // Write each sub-body's tables first, then a contiguous slice of `BodyRoot` headers.
-    let sub_bodies_col = write_sub_bodies(&mut out, input.sub_bodies, alloc)?;
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let sub_bodies_col = with alloc = cap_alloc {
+        write_sub_bodies(&mut out, input.sub_bodies)
+    }?;
 
     let refs = Placed::push(&mut out, input.refs);
     let ref_strings = Placed::push(&mut out, input.ref_strings);
@@ -1176,14 +1183,26 @@ pub fn encode_verified<A: Allocator + Copy>(
     v: VerifiedUnified<'_>,
     alloc: A,
 ) -> Result<Vec<u8, A>, UnifiedError> {
-    let mut sub_refs: Vec<BodyRef<'_>, A> = Vec::with_capacity_in(v.sub_bodies.len(), alloc);
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    with alloc = cap_alloc {
+        encode_verified_in(v, backing)
+    }
+}
+
+fn encode_verified_in<A: Allocator + Copy>(
+    v: VerifiedUnified<'_>,
+    backing: A,
+) -> Result<Vec<u8, A>, UnifiedError> using alloc: Alloc<'_> {
+    let mut sub_refs = guard(CapVec::with_capacity(v.sub_bodies.len()), alloc);
     for (idx, sb) in v.sub_bodies.iter().enumerate() {
         let sub_id = u32::try_from(idx).unwrap_or(u32::MAX);
-        sub_refs.push(body_of(sb, v.buffer).map_err(|err| UnifiedError::OpenBody { sub_body: Some(sub_id), err })?);
+        sub_refs.0.push(body_of(sb, v.buffer).map_err(|err| UnifiedError::OpenBody { sub_body: Some(sub_id), err })?);
     }
     let mut out = Writer::new(WriterOpts {
         schema: <UnifiedBodyRoot as Record>::SCHEMA,
-        alloc: Own(alloc),
+        alloc: Own(backing),
         capacity: None,
     });
     let ty_nodes = Placed::push(&mut out, v.tys.nodes);
@@ -1192,7 +1211,7 @@ pub fn encode_verified<A: Allocator + Copy>(
     let record_names = Placed::push(&mut out, v.tys.record_names);
     let root_at = write_root(&mut out, &v.root_body.body()).map_err(UnifiedError::EncodeBody)?;
     let root_body_col = Placed { at: root_at, len: 1 };
-    let sub_bodies_col = write_sub_bodies(&mut out, &sub_refs, alloc)?;
+    let sub_bodies_col = write_sub_bodies(&mut out, &sub_refs.0)?;
     let refs = Placed::push(&mut out, v.refs);
     let ref_strings = Placed::push(&mut out, v.ref_strings);
     let closures = Placed::push(&mut out, v.closures);
@@ -1241,8 +1260,7 @@ pub fn encode_verified<A: Allocator + Copy>(
 fn write_sub_bodies<A: Allocator>(
     out: &mut Writer<Own<A>>,
     bodies: &[BodyRef<'_>],
-    alloc: A,
-) -> Result<Placed, UnifiedError> {
+) -> Result<Placed, UnifiedError> using alloc: Alloc<'_> {
     if bodies.is_empty() {
         return Ok(Placed { at: 0, len: 0 });
     }
@@ -1272,9 +1290,9 @@ fn write_sub_bodies<A: Allocator>(
         asm_pieces: Placed,
         asm_ops: Placed,
     }
-    let mut placed: Vec<PlacedBody, A> = Vec::with_capacity_in(bodies.len(), alloc);
+    let mut placed = guard(CapVec::<PlacedBody>::with_capacity(bodies.len()), alloc);
     for b in bodies {
-        placed.push(PlacedBody {
+        placed.0.push(PlacedBody {
             ty_base: b.ty_base,
             list_base: b.list_base,
             locals: Placed::push(out, b.locals),
@@ -1307,7 +1325,7 @@ fn write_sub_bodies<A: Allocator>(
         p.slice_as::<T, i32>(at + off_u64)
             .map_err(|unfit| UnifiedError::EncodeBody(EncodeError::TooFar { table, unfit }))
     }
-    for pb in placed.iter() {
+    for pb in placed.0.iter() {
         let at = out.next::<BodyRoot>();
         let r = BodyRoot {
             version: crate::record::VERSION,

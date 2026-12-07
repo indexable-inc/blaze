@@ -30,10 +30,11 @@
 //! `updateTripleOSVersion`), so it is the declared userland's, never the build machine's.
 #![blaze::sans_io]
 
+use blaze_own::cap::String as CapString;
 use blaze_own::{AString, Alloc, String};
 use blaze_pins::{CLANG_PATH, RUSTC_LLVM};
 
-use crate::{facts::Pins, toolchain::scalar};
+use crate::{facts::Pins, guarded::{Guarded, guard}, toolchain::scalar};
 
 /// Where the guest sees the pinned C toolchain (`clang`, `clang++`, `llvm-ar`): the folder cc-rs
 /// and a script's `cc` find a C compiler in on macOS. It is the `InstalledDir` the fact prints.
@@ -216,15 +217,9 @@ pub fn fact_pins<'a, 't>(
     let (version, repository, revision) = clang_header(pin)?;
     let stem = triple_stem(target).ok_or(FactPinsError::NoTriple { target })?;
 
-    let mut text = String::new_in(alloc);
-    for part in ["clang version ", version, " (", repository, " ", revision, ")\nTarget: ", stem, userland.darwin_release] {
-        text.push_str(part);
-    }
-    for part in ["\nThread model: posix\nInstalledDir: ", clang_dir, "\n"] {
-        text.push_str(part);
-    }
+    let text = with alloc = alloc { clang_version_text(version, repository, revision, stem, userland.darwin_release, clang_dir) };
     Ok(OwnedPins {
-        clang_version_text: text,
+        clang_version_text: String::from_str_in(text.0.as_str(), alloc),
         macos_product_version: String::from_str_in(userland.product_version, alloc),
         macos_build_version: String::from_str_in(userland.build_version, alloc),
     })
@@ -238,16 +233,28 @@ pub fn linux_fact_pins<'a, 't>(pin: &'t str, target: &'t str, clang_dir: &str, a
     let (version, repository, revision) = clang_header(pin)?;
     let triple = linux_triple(target).ok_or(FactPinsError::NoTriple { target })?;
 
-    let mut text = String::new_in(alloc);
-    for part in ["clang version ", version, " (", repository, " ", revision, ")\nTarget: ", triple] {
-        text.push_str(part);
-    }
-    for part in ["\nThread model: posix\nInstalledDir: ", clang_dir, "\n"] {
-        text.push_str(part);
-    }
+    let text = with alloc = alloc { clang_version_text(version, repository, revision, triple, "", clang_dir) };
     Ok(OwnedPins {
-        clang_version_text: text,
+        clang_version_text: String::from_str_in(text.0.as_str(), alloc),
         macos_product_version: String::new_in(alloc),
         macos_build_version: String::new_in(alloc),
     })
+}
+
+fn clang_version_text<'a>(
+    version: &str,
+    repository: &str,
+    revision: &str,
+    target: &str,
+    release: &str,
+    clang_dir: &str,
+) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut text = guard(CapString::new(), alloc);
+    for part in [
+        "clang version ", version, " (", repository, " ", revision, ")\nTarget: ", target, release,
+        "\nThread model: posix\nInstalledDir: ", clang_dir, "\n",
+    ] {
+        text.0.push_str(part);
+    }
+    text
 }

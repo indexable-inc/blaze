@@ -19,7 +19,12 @@
 //! via [`Alloc`].
 
 use blaze_int::{idx, len32};
-use blaze_own::{AString, AVec, Alloc, format_in};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, format_in};
+
+use crate::report::format_counterexample;
+
+use crate::guarded::{Guarded, format_scratch, guard};
 
 use crate::bv_lrat::{
     BvBinOp, BvBuilder, BvCmp, BvCounterexample, BvId, BvOpts, BvVerdict, PredId, prove_bv,
@@ -43,9 +48,19 @@ enum ArrayNode {
 }
 
 struct BaseArray<'a> {
-    name: AString<'a>,
+    name: Guarded<'a, String>,
     elem_width: u8,
-    reads: AVec<'a, (BvId, BvId)>,
+    reads: Guarded<'a, Vec<(BvId, BvId)>>,
+}
+
+// Bind the element's allocator lifetime in the teardown callback as well.
+type BaseArrays<'a> = LinearGuard<
+    (Vec<BaseArray<'a>>, Alloc<'a>),
+    for<'b> fn((Vec<BaseArray<'b>>, Alloc<'b>)),
+>;
+
+fn release_bases<'a>(#[blaze::consumes] (bases, alloc): (Vec<BaseArray<'a>>, Alloc<'a>)) {
+    bases.drop_with(alloc);
 }
 
 /// Exact McCarthy functional array theory (`select` / `store`) with Ackermann congruence on top
@@ -55,8 +70,8 @@ struct BaseArray<'a> {
 /// `QF_ABV` bitvector problems backed by genuine LRAT proofs and counterexamples.
 pub struct ArrayTheory<'a> {
     alloc: Alloc<'a>,
-    bases: AVec<'a, BaseArray<'a>>,
-    nodes: AVec<'a, ArrayNode>,
+    bases: BaseArrays<'a>,
+    nodes: Guarded<'a, Vec<ArrayNode>>,
     ackermann_axioms: u32,
 }
 
@@ -66,8 +81,11 @@ impl<'a> ArrayTheory<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
-            bases: AVec::new_in(alloc),
-            nodes: AVec::new_in(alloc),
+            bases: LinearGuard::new(
+                (Vec::new(), alloc),
+                release_bases as for<'b> fn((Vec<BaseArray<'b>>, Alloc<'b>)),
+            ),
+            nodes: guard(Vec::new(), alloc),
             ackermann_axioms: 0,
         }
     }
@@ -82,23 +100,26 @@ impl<'a> ArrayTheory<'a> {
             (1..=64).contains(&elem_width),
             "ArrayTheory::fresh_array: elem_width must be in 1..=64"
         );
-        let base_id = count32(self.bases.len());
-        let owned_name = AString::from_str_in(name, self.alloc);
-        self.bases.push(BaseArray {
-            name: owned_name,
-            elem_width,
-            reads: AVec::new_in(self.alloc),
-        });
-        let node_id = count32(self.nodes.len());
-        self.nodes.push(ArrayNode::Base { base_id, idx_width, elem_width });
+        let base_id = count32(self.bases.0.len());
+        let node_id = count32(self.nodes.0.len());
+        with alloc = self.alloc {
+            self.bases.0.push(BaseArray {
+                name: guard(String::from_str(name), alloc),
+                elem_width,
+                reads: guard(Vec::new(), alloc),
+            });
+            self.nodes.0.push(ArrayNode::Base { base_id, idx_width, elem_width });
+        }
         ArrId(node_id)
     }
 
     /// Return the updated functional array `store(arr, store_idx, store_val)`.
     pub fn store(&mut self, arr: ArrId, store_idx: BvId, store_val: BvId) -> ArrId {
         let (idx_width, elem_width) = self.widths(arr);
-        let node_id = count32(self.nodes.len());
-        self.nodes.push(ArrayNode::Store { prev: arr, store_idx, store_val, idx_width, elem_width });
+        let node_id = count32(self.nodes.0.len());
+        with alloc = self.alloc {
+            self.nodes.0.push(ArrayNode::Store { prev: arr, store_idx, store_val, idx_width, elem_width });
+        }
         ArrId(node_id)
     }
 
@@ -109,10 +130,10 @@ impl<'a> ArrayTheory<'a> {
     ///   or introduces a fresh element variable `v_k` and adds Ackermann congruence
     ///   `(query_idx == idx_j) -> (v_k == v_j)` to `bv` for every prior read `(idx_j, v_j)`.
     pub fn select(&mut self, bv: &mut BvBuilder<'_>, arr: ArrId, query_idx: BvId) -> BvId {
-        let mut layers: AVec<'a, (BvId, BvId)> = AVec::new_in(self.alloc);
+        let mut layers = guard(Vec::new(), self.alloc);
         let mut cur = arr;
         let base_id = loop {
-            match self.nodes[idx(cur.0)] {
+            match self.nodes.0[idx(cur.0)] {
                 ArrayNode::Base { base_id, idx_width, .. } => {
                     assert_eq!(
                         bv.term_width(query_idx),
@@ -137,17 +158,19 @@ impl<'a> ArrayTheory<'a> {
                         elem_width,
                         "ArrayTheory::select: store element width mismatch"
                     );
-                    layers.push((store_idx, store_val));
+                    with alloc = self.alloc {
+                        layers.0.push((store_idx, store_val));
+                    }
                     cur = prev;
                 }
             }
         };
 
         let mut acc = self.select_base(bv, base_id, query_idx);
-        let mut layer_i = layers.len();
+        let mut layer_i = layers.0.len();
         while layer_i > 0 {
             layer_i -= 1;
-            let (store_idx, store_val) = layers[layer_i];
+            let (store_idx, store_val) = layers.0[layer_i];
             let hit = bv.cmp(BvCmp::Eq, query_idx, store_idx);
             acc = bv.bv_ite(hit, store_val, acc);
         }
@@ -173,7 +196,7 @@ impl<'a> ArrayTheory<'a> {
     }
 
     fn widths(&self, arr: ArrId) -> (u8, u8) {
-        match self.nodes[idx(arr.0)] {
+        match self.nodes.0[idx(arr.0)] {
             ArrayNode::Base { idx_width, elem_width, .. }
             | ArrayNode::Store { idx_width, elem_width, .. } => (idx_width, elem_width),
         }
@@ -181,26 +204,24 @@ impl<'a> ArrayTheory<'a> {
 
     fn select_base(&mut self, bv: &mut BvBuilder<'_>, base_id: u32, query_idx: BvId) -> BvId {
         let base_slot = idx(base_id);
-        for &(prev_idx, prev_val) in self.bases[base_slot].reads.as_slice() {
+        for &(prev_idx, prev_val) in self.bases.0[base_slot].reads.0.as_slice() {
             if prev_idx == query_idx {
                 return prev_val;
             }
         }
 
-        let prev_count = self.bases[base_slot].reads.len();
+        let prev_count = self.bases.0[base_slot].reads.0.len();
         let read_ordinal = count32(prev_count);
-        let elem_width = self.bases[base_slot].elem_width;
-        let var_name = format_in!(
+        let elem_width = self.bases.0[base_slot].elem_width;
+        let var_name = format_scratch(
             self.alloc,
-            "{}__read_{}",
-            self.bases[base_slot].name.as_str(),
-            read_ordinal
+            format_args!("{}__read_{}", self.bases.0[base_slot].name.0.as_str(), read_ordinal),
         );
-        let fresh_val = bv.add_bv_var(var_name.as_str(), elem_width);
+        let fresh_val = bv.add_bv_var(var_name.0.as_str(), elem_width);
 
         let mut j = 0usize;
         while j < prev_count {
-            let (prev_idx, prev_val) = self.bases[base_slot].reads[j];
+            let (prev_idx, prev_val) = self.bases.0[base_slot].reads.0[j];
             let same_idx = bv.cmp(BvCmp::Eq, query_idx, prev_idx);
             let same_val = bv.cmp(BvCmp::Eq, fresh_val, prev_val);
             let ack = bv.pred_implies(same_idx, same_val);
@@ -209,7 +230,9 @@ impl<'a> ArrayTheory<'a> {
             j += 1;
         }
 
-        self.bases[base_slot].reads.push((query_idx, fresh_val));
+        with alloc = self.alloc {
+            self.bases.0[base_slot].reads.0.push((query_idx, fresh_val));
+        }
         fresh_val
     }
 }
@@ -269,28 +292,6 @@ fn and_all(bv: &mut BvBuilder<'_>, preds: &[PredId]) -> PredId {
         i += 1;
     }
     acc
-}
-
-fn format_counterexample<'a>(ce: &BvCounterexample<'_>, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = AString::new_in(alloc);
-    for (i, entry) in ce.bv_values.as_slice().iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        let part = format_in!(alloc, "{}:u{}={}", entry.0.as_str(), entry.1, entry.2);
-        out.push_str(part.as_str());
-    }
-    for entry in ce.bool_values.as_slice() {
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        let part = format_in!(alloc, "{}:bool={}", entry.0.as_str(), entry.1);
-        out.push_str(part.as_str());
-    }
-    if out.is_empty() {
-        out.push_str("<empty counterexample>");
-    }
-    out
 }
 
 fn lookup_bv_value(ce: &BvCounterexample<'_>, name: &str) -> Option<u64> {
@@ -469,10 +470,12 @@ pub fn prove_mccarthy_read_over_write<'a>(alloc: Alloc<'a>) -> MemoryArrayReport
     let goal = and_all(&mut bv, &[law1, law2, law3]);
     bv.set_goal(goal);
 
-    let detail = format_in!(
+    let detail = format_scratch(
         alloc,
-        "64-bit McCarthy read-over-write + overwrite-shadow laws ({} Ackermann axioms)",
-        arrs.ackermann_axioms_emitted()
+        format_args!(
+            "64-bit McCarthy read-over-write + overwrite-shadow laws ({} Ackermann axioms)",
+            arrs.ackermann_axioms_emitted(),
+        ),
     );
     seal_and_audit_bv_proof(
         NAME,
@@ -481,7 +484,7 @@ pub fn prove_mccarthy_read_over_write<'a>(alloc: Alloc<'a>) -> MemoryArrayReport
         b"ArrayTheory::select+store(McCarthy+Ackermann)",
         &bv,
         array_proof_opts(),
-        detail.as_str(),
+        detail.0.as_str(),
         alloc,
     )
 }
@@ -512,10 +515,12 @@ pub fn prove_swap_involution_with_aliasing<'a>(alloc: Alloc<'a>) -> MemoryArrayR
     let goal = bv.cmp(BvCmp::Eq, lhs, rhs);
     bv.set_goal(goal);
 
-    let detail = format_in!(
+    let detail = format_scratch(
         alloc,
-        "32-bit swap(swap(A, i, j), i, j)[k] == A[k] including i == j aliasing ({} Ackermann axioms)",
-        arrs.ackermann_axioms_emitted()
+        format_args!(
+            "32-bit swap(swap(A, i, j), i, j)[k] == A[k] including i == j aliasing ({} Ackermann axioms)",
+            arrs.ackermann_axioms_emitted(),
+        ),
     );
     seal_and_audit_bv_proof(
         NAME,
@@ -524,7 +529,7 @@ pub fn prove_swap_involution_with_aliasing<'a>(alloc: Alloc<'a>) -> MemoryArrayR
         b"swap(A,i,j)=store(store(A,i,select(A,j)),j,select(A,i))",
         &bv,
         array_proof_opts(),
-        detail.as_str(),
+        detail.0.as_str(),
         alloc,
     )
 }

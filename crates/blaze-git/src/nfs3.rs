@@ -10,9 +10,11 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec as CapVec;
 
 use crate::{
+    guarded::{Guarded, Scratch, guard},
     storage::ObjectStore,
     vfs::{LazyVfs, ROOT_INO, VfsAttr, VfsError, VfsKind},
 };
@@ -94,29 +96,32 @@ const WRITE_VERF: [u8; 8] = *b"BGITVFS1";
 
 /// Sans-IO TCP record-marking framer for one SunRPC connection.
 pub struct Nfs3Conn<'a> {
-    rx_buf: AVec<'a, u8>,
+    rx_buf: Guarded<'a, CapVec<u8>>,
     rx_pos: usize,
-    assembled: AVec<'a, u8>,
-    alloc: Alloc<'a>,
+    assembled: Guarded<'a, CapVec<u8>>,
 }
 
 impl<'a> Nfs3Conn<'a> {
     pub fn new(alloc: Alloc<'a>) -> Nfs3Conn<'a> {
-        Nfs3Conn {
-            rx_buf: Vec::with_capacity_in(8192, alloc),
-            rx_pos: 0,
-            assembled: Vec::new_in(alloc),
-            alloc,
+        with alloc = alloc {
+            Nfs3Conn {
+                rx_buf: guard(CapVec::with_capacity(8192), alloc),
+                rx_pos: 0,
+                assembled: guard(CapVec::new(), alloc),
+            }
         }
     }
 
     /// Append raw bytes read from a TCP socket.
     pub fn feed_bytes(&mut self, bytes: &[u8]) {
-        if self.rx_pos > 0 && self.rx_pos == self.rx_buf.len() {
-            self.rx_buf.clear();
+        if self.rx_pos > 0 && self.rx_pos == self.rx_buf.0.len() {
+            self.rx_buf.0.clear();
             self.rx_pos = 0;
         }
-        self.rx_buf.extend_from_slice(bytes);
+        let alloc = self.rx_buf.1;
+        with alloc = alloc {
+            self.rx_buf.0.extend_from_slice(bytes);
+        }
     }
 
     /// Process all complete SunRPC TCP records currently buffered, appending framed replies to
@@ -128,18 +133,32 @@ impl<'a> Nfs3Conn<'a> {
         now_sec: u32,
         tx_out: &mut AVec<'a, u8>,
     ) -> Result<u32, ()> {
+        let alloc = self.rx_buf.1;
+        with alloc = alloc {
+            self.poll_records(vfs, store, now_sec, |bytes| tx_out.extend_from_slice(bytes))
+        }
+    }
+
+    fn poll_records(
+        &mut self,
+        vfs: &mut LazyVfs<'a>,
+        store: &impl ObjectStore<'a>,
+        now_sec: u32,
+        mut emit: impl FnMut(&[u8]),
+    ) -> Result<u32, ()> using alloc: Alloc<'a> {
         let mut handled = 0u32;
+        let mut reply_body = Scratch::new();
         loop {
-            let avail = self.rx_buf.len() - self.rx_pos;
+            let avail = self.rx_buf.0.len() - self.rx_pos;
             if avail < 4 {
                 break;
             }
             let hdr = u32::from_be_bytes(
-                self.rx_buf[self.rx_pos..self.rx_pos + 4].try_into().unwrap(),
+                self.rx_buf.0[self.rx_pos..self.rx_pos + 4].try_into().unwrap(),
             );
             let is_last = (hdr & 0x8000_0000) != 0;
             let frag_len = (hdr & 0x7fff_ffff) as usize;
-            if self.assembled.len().saturating_add(frag_len) > MOST_RPC_RECORD_BYTES {
+            if self.assembled.0.len().saturating_add(frag_len) > MOST_RPC_RECORD_BYTES {
                 return Err(());
             }
             if avail < 4 + frag_len {
@@ -149,49 +168,35 @@ impl<'a> Nfs3Conn<'a> {
             let frag_end = frag_start + frag_len;
             self.rx_pos = frag_end;
 
-            let mut reply_body = Vec::with_capacity_in(512, self.alloc);
-            if self.assembled.is_empty() && is_last {
+            let call = if self.assembled.0.is_empty() && is_last {
                 // Fast path: single-fragment record (99.9% of NFSv3 RPCs), zero copy!
-                handle_rpc_call(
-                    &self.rx_buf[frag_start..frag_end],
-                    vfs,
-                    store,
-                    now_sec,
-                    self.alloc,
-                    &mut reply_body,
-                );
+                &self.rx_buf.0[frag_start..frag_end]
             } else {
-                self.assembled.extend_from_slice(&self.rx_buf[frag_start..frag_end]);
+                self.assembled.0.extend_from_slice(&self.rx_buf.0[frag_start..frag_end]);
                 if !is_last {
                     continue;
                 }
-                handle_rpc_call(
-                    &self.assembled,
-                    vfs,
-                    store,
-                    now_sec,
-                    self.alloc,
-                    &mut reply_body,
-                );
-                self.assembled.clear();
-            }
+                self.assembled.0.as_slice()
+            };
+            handle_rpc_call(call, vfs, store, now_sec, &mut reply_body);
+            self.assembled.0.clear();
             if !reply_body.is_empty() {
                 let rm = 0x8000_0000u32 | (reply_body.len() as u32);
-                tx_out.extend_from_slice(&rm.to_be_bytes());
-                tx_out.extend_from_slice(&reply_body);
+                emit(&rm.to_be_bytes());
+                emit(&reply_body);
             }
             handled = handled.saturating_add(1);
         }
 
         // Compact consumed prefix when half-empty.
         if self.rx_pos > 0 {
-            if self.rx_pos == self.rx_buf.len() {
-                self.rx_buf.clear();
+            if self.rx_pos == self.rx_buf.0.len() {
+                self.rx_buf.0.clear();
                 self.rx_pos = 0;
             } else if self.rx_pos >= 65536 {
-                let rem = self.rx_buf.len() - self.rx_pos;
-                self.rx_buf.copy_within(self.rx_pos.., 0);
-                self.rx_buf.truncate(rem);
+                let rem = self.rx_buf.0.len() - self.rx_pos;
+                self.rx_buf.0.copy_within(self.rx_pos.., 0);
+                self.rx_buf.0.truncate(rem);
                 self.rx_pos = 0;
             }
         }
@@ -205,9 +210,8 @@ pub fn handle_rpc_call<'a>(
     vfs: &mut LazyVfs<'a>,
     store: &impl ObjectStore<'a>,
     now_sec: u32,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) {
+    out: &mut CapVec<u8>,
+) using alloc: Alloc<'a> {
     out.clear();
     let mut r = XdrReader::new(call);
     let Some(xid) = r.u32() else { return };
@@ -252,7 +256,7 @@ pub fn handle_rpc_call<'a>(
                 put_u32(out, 3);
                 return;
             }
-            handle_nfs3(xid, proc_id, &mut r, vfs, store, now_sec, alloc, out);
+            handle_nfs3(xid, proc_id, &mut r, vfs, store, now_sec, out);
         }
         _ => {
             write_rpc_reply_header(xid, ACCEPT_PROG_UNAVAIL, out);
@@ -260,7 +264,8 @@ pub fn handle_rpc_call<'a>(
     }
 }
 
-fn handle_mount3(xid: u32, proc_id: u32, r: &mut XdrReader<'_>, out: &mut AVec<'_, u8>) {
+fn handle_mount3(xid: u32, proc_id: u32, r: &mut XdrReader<'_>, out: &mut CapVec<u8>)
+using alloc: Alloc<'_> {
     match proc_id {
         MNT_PROC_NULL => {
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
@@ -302,9 +307,8 @@ fn handle_nfs3<'a>(
     vfs: &mut LazyVfs<'a>,
     store: &impl ObjectStore<'a>,
     now_sec: u32,
-    alloc: Alloc<'a>,
-    out: &mut AVec<'a, u8>,
-) {
+    out: &mut CapVec<u8>,
+) using alloc: Alloc<'a> {
     match proc_id {
         NFS_PROC_NULL => {
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
@@ -412,8 +416,8 @@ fn handle_nfs3<'a>(
                 return;
             };
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            let mut target = Vec::new_in(alloc);
-            match vfs.readlink(ino, store, &mut target) {
+            let mut target = Scratch::new();
+            match vfs.readlink_into(ino, store, &mut target) {
                 Ok(()) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(ino, store).ok());
@@ -441,8 +445,8 @@ fn handle_nfs3<'a>(
             };
             let clamped = (count as usize).min(1024 * 1024);
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
-            let mut data = Vec::new_in(alloc);
-            match vfs.read(ino, offset, clamped, store, &mut data) {
+            let mut data = Scratch::new();
+            match vfs.read_into(ino, offset, clamped, store, &mut data) {
                 Ok(eof) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(ino, store).ok());
@@ -968,16 +972,16 @@ const fn pad4(len: usize) -> usize {
 }
 
 #[inline]
-fn put_u32(out: &mut AVec<'_, u8>, v: u32) {
+fn put_u32(out: &mut CapVec<u8>, v: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
 #[inline]
-fn put_u64(out: &mut AVec<'_, u8>, v: u64) {
+fn put_u64(out: &mut CapVec<u8>, v: u64) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-fn put_opaque(out: &mut AVec<'_, u8>, data: &[u8]) {
+fn put_opaque(out: &mut CapVec<u8>, data: &[u8]) using alloc: Alloc<'_> {
     put_u32(out, data.len() as u32);
     out.extend_from_slice(data);
     let pad = (4 - (data.len() & 3)) & 3;
@@ -986,12 +990,12 @@ fn put_opaque(out: &mut AVec<'_, u8>, data: &[u8]) {
     }
 }
 
-fn put_fh(out: &mut AVec<'_, u8>, ino: u64) {
+fn put_fh(out: &mut CapVec<u8>, ino: u64) using alloc: Alloc<'_> {
     put_u32(out, 8);
     out.extend_from_slice(&ino.to_be_bytes());
 }
 
-fn write_rpc_reply_header(xid: u32, accept_stat: u32, out: &mut AVec<'_, u8>) {
+fn write_rpc_reply_header(xid: u32, accept_stat: u32, out: &mut CapVec<u8>) using alloc: Alloc<'_> {
     put_u32(out, xid);
     put_u32(out, RPC_REPLY);
     put_u32(out, MSG_ACCEPTED);
@@ -1000,7 +1004,7 @@ fn write_rpc_reply_header(xid: u32, accept_stat: u32, out: &mut AVec<'_, u8>) {
     put_u32(out, accept_stat);
 }
 
-fn put_fattr3(out: &mut AVec<'_, u8>, a: VfsAttr) {
+fn put_fattr3(out: &mut CapVec<u8>, a: VfsAttr) using alloc: Alloc<'_> {
     let ftype = match a.kind {
         VfsKind::File => NF3REG,
         VfsKind::Dir => NF3DIR,
@@ -1026,7 +1030,7 @@ fn put_fattr3(out: &mut AVec<'_, u8>, a: VfsAttr) {
     put_u32(out, 0); // ctime.nsec
 }
 
-fn put_post_op_attr(out: &mut AVec<'_, u8>, attr: Option<VfsAttr>) {
+fn put_post_op_attr(out: &mut CapVec<u8>, attr: Option<VfsAttr>) using alloc: Alloc<'_> {
     match attr {
         Some(a) => {
             put_u32(out, 1);
@@ -1036,7 +1040,7 @@ fn put_post_op_attr(out: &mut AVec<'_, u8>, attr: Option<VfsAttr>) {
     }
 }
 
-fn put_wcc_data(out: &mut AVec<'_, u8>, post: Option<VfsAttr>) {
+fn put_wcc_data(out: &mut CapVec<u8>, post: Option<VfsAttr>) using alloc: Alloc<'_> {
     put_u32(out, 0); // pre_op_attr = None
     put_post_op_attr(out, post);
 }

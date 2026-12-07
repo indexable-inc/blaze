@@ -690,7 +690,7 @@ fn build_record_bytes<'f, M: Machine, P: Planted<SdkPlant>>(
     (wall_before, pre, before): (u64, Result<(), (Read, Unseen)>, &[u8]),
     answer: &str,
     frame: &'f Frame,
-) -> Result<Vec<u8, &'f Frame>, Kept> {
+) -> Result<crate::guarded::Scratch<'f, u8>, Kept> {
     if let Err((read, Unseen { errno })) = pre {
         return Err(Kept::Unseen { read, errno });
     }
@@ -716,13 +716,15 @@ fn build_record_bytes<'f, M: Machine, P: Planted<SdkPlant>>(
     if !listed.answer_there {
         return Err(Kept::AnswerAbsent);
     }
-    let mut record = Vec::with_capacity_in(4 + 32 + 2 + answer.len() + after.len(), frame);
-    record.extend_from_slice(MAGIC);
-    record.extend_from_slice(&key.0);
-    record.extend_from_slice(&u16::try_from(answer.len()).unwrap_or(u16::MAX).to_le_bytes());
-    record.extend_from_slice(answer.as_bytes());
-    record.extend_from_slice(&after);
-    Ok(record)
+    with alloc = blaze_own::Alloc::of(frame) {
+        let mut record = crate::guarded::Scratch::with_capacity(4 + 32 + 2 + answer.len() + after.len());
+        record.extend_from_slice(MAGIC);
+        record.extend_from_slice(&key.0);
+        record.extend_from_slice(&u16::try_from(answer.len()).unwrap_or(u16::MAX).to_le_bytes());
+        record.extend_from_slice(answer.as_bytes());
+        record.extend_from_slice(&after);
+        Ok(record)
+    }
 }
 
 /// The record of `answer` written, when the reads before xcrun (`before`, from `wall_before`)

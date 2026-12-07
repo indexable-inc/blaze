@@ -829,11 +829,20 @@ fn push_bin<A: Allocator>(func: &mut Func<A>, op: Op, ty: Ty, a: u32, b: u32) ->
     push_inst(func, op, Flags::NONE, ty, idx)
 }
 
+#[derive(Clone, Copy)]
+struct UnrollPtrStream {
+    base: u32,
+    shift: u32,
+    init_ptr: EmitVal,
+}
+
 /// Unrolls an eligible scalar integer reduction loop 4x with 4 independent accumulators.
 pub fn unroll_scalar_loops<A: Allocator + Copy>(
     view: View<'_>,
     alloc: A,
 ) -> Result<UnrollOutput<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let Some(plan) = find_unrollable_loop(&view, alloc) else {
         return Ok(UnrollOutput { func: view.to_func_in(alloc), stats: UnrollStats::default() });
     };
@@ -845,9 +854,12 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
     let u_loop_blk = to_u32(insert_at + 1);
     let u_red_blk = to_u32(insert_at + 2);
 
-    let mut blk_map: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut blk_map = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks {
-        blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) });
+        with alloc = wave_alloc { with alloc = wave_alloc { blk_map.push(if b < insert_at { to_u32(b) } else { to_u32(b + 3) }) } };
     }
     let orig_header_new = match plan.shape {
         ScalarLoopShape::HeaderBody { header, .. } | ScalarLoopShape::SingleBlock { header, .. } => {
@@ -911,9 +923,12 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let enough = push_icmp_emit(&mut func, IntCond::Uge, EmitVal::New(rem_val), EmitVal::New(k4), &mut outer_fixups);
             let go_unroll = push_bin(&mut func, Op::And, Ty::I1, has_rem, enough);
 
-            let mut fb_args: Vec<EmitVal, A> = Vec::with_capacity_in(plan.pre_args.len(), alloc);
+            let mut fb_args = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for &a in &plan.pre_args {
-                fb_args.push(EmitVal::resolve(&val_map, a));
+                with alloc = wave_alloc { fb_args.push(EmitVal::resolve(&val_map, a)) };
             }
             push_br_emit(&mut func, EmitVal::New(go_unroll), u_pre_blk, &[], orig_header_new, &fb_args, &mut outer_fixups);
 
@@ -946,14 +961,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             }
             let use_ptr_iv = !plan.unit_loads.is_empty() && !needs_iv_u;
 
-            #[derive(Clone, Copy)]
-            struct UnrollPtrStream {
-                base: u32,
-                shift: u32,
-                init_ptr: EmitVal,
-            }
-            let mut ptr_streams: Vec<UnrollPtrStream, A> = Vec::with_capacity_in(plan.unit_loads.len(), alloc);
-            let mut load_stream_idx: Vec<usize, A> = Vec::with_capacity_in(plan.unit_loads.len(), alloc);
+            let mut ptr_streams = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.unit_loads.len()) },
+                move |v: blaze_own::cap::Vec<UnrollPtrStream>| with alloc = wave_alloc { v.free() },
+            );
+            let mut load_stream_idx = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.unit_loads.len()) },
+                move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+            );
             let mut p0_end = NONE;
             if use_ptr_iv {
                 let iv_init64 = if iv_starts_zero {
@@ -966,7 +981,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 };
                 for ul in &plan.unit_loads {
                     if let Some(si) = ptr_streams.iter().position(|s| s.base == ul.base && s.shift == ul.shift) {
-                        load_stream_idx.push(si);
+                        with alloc = wave_alloc { load_stream_idx.push(si) };
                     } else {
                         let base_emit = EmitVal::resolve(&val_map, ul.base);
                         let init_ptr = if iv_starts_zero {
@@ -981,8 +996,8 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                             EmitVal::New(push_bin_emit(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_emit, init_off, &mut outer_fixups))
                         };
                         let si = ptr_streams.len();
-                        ptr_streams.push(UnrollPtrStream { base: ul.base, shift: ul.shift, init_ptr });
-                        load_stream_idx.push(si);
+                        with alloc = wave_alloc { ptr_streams.push(UnrollPtrStream { base: ul.base, shift: ul.shift, init_ptr }) };
+                        with alloc = wave_alloc { load_stream_idx.push(si) };
                     }
                 }
                 if let Some(s0) = ptr_streams.first() {
@@ -1005,7 +1020,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let mut init_args: Vec<EmitVal, A> =
                 Vec::with_capacity_in(n_iv_params + plan.reductions.len() * UNROLL_FACTOR, alloc);
             if use_ptr_iv {
-                for s in &ptr_streams {
+                for s in ptr_streams.iter() {
                     init_args.push(s.init_ptr);
                 }
             } else {
@@ -1026,31 +1041,40 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // --- `u_loop`: 4x unrolled scalar loop with pointer-IV + breadth-first ILP! ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let mut ptr_params: Vec<u32, A> = Vec::with_capacity_in(ptr_streams.len(), alloc);
+            let mut ptr_params = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(ptr_streams.len()) },
+                move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+            );
             let iv0 = if use_ptr_iv {
                 for _ in 0..ptr_streams.len() {
-                    ptr_params.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0));
+                    with alloc = wave_alloc { ptr_params.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0)) };
                 }
                 NONE
             } else {
                 push_inst(&mut func, Op::Param, Flags::NONE, plan.iv_ty, 0)
             };
-            let mut acc_params: Vec<[u32; UNROLL_FACTOR], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+            let mut acc_params = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
+                move |v: blaze_own::cap::Vec<[u32; UNROLL_FACTOR]>| with alloc = wave_alloc { v.free() },
+            );
             for red in &plan.reductions {
                 let a0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                 if red.is_single_acc() {
-                    acc_params.push([a0, a0, a0, a0]);
+                    with alloc = wave_alloc { acc_params.push([a0, a0, a0, a0]) };
                 } else {
                     let a1 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let a2 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let a3 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    acc_params.push([a0, a1, a2, a3]);
+                    with alloc = wave_alloc { acc_params.push([a0, a1, a2, a3]) };
                 }
             }
 
-            let mut u_next_accs: Vec<[u32; UNROLL_FACTOR], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+            let mut u_next_accs = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
+                move |v: blaze_own::cap::Vec<[u32; UNROLL_FACTOR]>| with alloc = wave_alloc { v.free() },
+            );
             for _ in 0..plan.reductions.len() {
-                u_next_accs.push([NONE; UNROLL_FACTOR]);
+                with alloc = wave_alloc { u_next_accs.push([NONE; UNROLL_FACTOR]) };
             }
 
             let mut local_maps: [Vec<u32, A>; UNROLL_FACTOR] = [
@@ -1149,9 +1173,12 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // Emit replicated body expressions:
             let has_serial = plan.reductions.iter().any(|r| r.kind == RedKind::Serial);
             if has_serial {
-                let mut cur_serial: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut cur_serial = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
+                    move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+                );
                 for ridx in 0..plan.reductions.len() {
-                    cur_serial.push(acc_params.get(ridx).map_or(NONE, |row| row[0]));
+                    with alloc = wave_alloc { cur_serial.push(acc_params.get(ridx).map_or(NONE, |row| row[0])) };
                 }
                 for (u, lm) in local_maps.iter_mut().enumerate() {
                     if !use_ptr_iv {
@@ -1191,9 +1218,12 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     }
                 }
             } else {
-                let mut cur_fadd: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+                let mut cur_fadd = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
+                    move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+                );
                 for ridx in 0..plan.reductions.len() {
-                    cur_fadd.push(acc_params.get(ridx).map_or(NONE, |row| row[0]));
+                    with alloc = wave_alloc { cur_fadd.push(acc_params.get(ridx).map_or(NONE, |row| row[0])) };
                 }
                 for pair in [[0usize, 1usize], [2usize, 3usize]] {
                     for u in pair {
@@ -1275,7 +1305,10 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
 
             let mut back_args: Vec<EmitVal, A> =
                 Vec::with_capacity_in(n_iv_params + plan.reductions.len() * UNROLL_FACTOR, alloc);
-            let mut red_args: Vec<EmitVal, A> = Vec::with_capacity_in(plan.reductions.len() * UNROLL_FACTOR, alloc);
+            let mut red_args = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len() * UNROLL_FACTOR) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             let iv_next = if use_ptr_iv {
                 for &pn in &ptr_nexts {
                     back_args.push(EmitVal::New(pn));
@@ -1291,11 +1324,11 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                 if let Some(row) = u_next_accs.get(ridx) {
                     if red.is_single_acc() {
                         back_args.push(EmitVal::New(row[0]));
-                        red_args.push(EmitVal::New(row[0]));
+                        with alloc = wave_alloc { red_args.push(EmitVal::New(row[0])) };
                     } else {
                         for &v in row {
                             back_args.push(EmitVal::New(v));
-                            red_args.push(EmitVal::New(v));
+                            with alloc = wave_alloc { red_args.push(EmitVal::New(v)) };
                         }
                     }
                 }
@@ -1310,11 +1343,14 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             // --- `u_red`: tree-reduce associative accumulators (uses `u_end` from `u_pre`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
             func.block_kinds.push(block_kind_byte(BlockKind::Normal));
-            let mut reduced_vals: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
+            let mut reduced_vals = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
+                move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+            );
             for red in &plan.reductions {
                 if red.is_single_acc() {
                     let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
-                    reduced_vals.push(d0);
+                    with alloc = wave_alloc { reduced_vals.push(d0) };
                 } else {
                     let d0 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let d1 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
@@ -1322,18 +1358,21 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                     let d3 = push_inst(&mut func, Op::Param, Flags::NONE, red.ty, 0);
                     let c01 = push_bin(&mut func, red.op, red.ty, d0, d1);
                     let c23 = push_bin(&mut func, red.op, red.ty, d2, d3);
-                    reduced_vals.push(push_bin(&mut func, red.op, red.ty, c01, c23));
+                    with alloc = wave_alloc { reduced_vals.push(push_bin(&mut func, red.op, red.ty, c01, c23)) };
                 }
             }
 
-            let mut tail_args: Vec<EmitVal, A> = Vec::with_capacity_in(plan.pre_args.len(), alloc);
+            let mut tail_args = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for (pos, &pre_arg) in plan.pre_args.iter().enumerate() {
                 if pos == plan.iv_pos {
-                    tail_args.push(EmitVal::New(u_end));
+                    with alloc = wave_alloc { tail_args.push(EmitVal::New(u_end)) };
                 } else if let Some(ridx) = plan.reductions.iter().position(|r| r.param_pos == pos) {
-                    tail_args.push(EmitVal::New(at(&reduced_vals, ridx)));
+                    with alloc = wave_alloc { tail_args.push(EmitVal::New(at(&reduced_vals, ridx))) };
                 } else {
-                    tail_args.push(EmitVal::resolve(&val_map, pre_arg));
+                    with alloc = wave_alloc { tail_args.push(EmitVal::resolve(&val_map, pre_arg)) };
                 }
             }
             match plan.shape {
@@ -1381,20 +1420,26 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
             let cv = EmitVal::resolve(&val_map, at(view.extra, idx));
             let t_blk = at(&blk_map, to_idx(at(view.extra, idx + 1)));
             let t_argc = to_idx(at(view.extra, idx + 2));
-            let mut t_args: Vec<EmitVal, A> = Vec::with_capacity_in(t_argc, alloc);
+            let mut t_args = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(t_argc) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for k in 0..t_argc {
-                t_args.push(EmitVal::resolve(&val_map, at(view.extra, idx + 3 + k)));
+                with alloc = wave_alloc { with alloc = wave_alloc { t_args.push(EmitVal::resolve(&val_map, at(view.extra, idx + 3 + k))) } };
             }
             let e_at = idx + 3 + t_argc;
             let e_blk = at(&blk_map, to_idx(at(view.extra, e_at)));
             let e_argc = to_idx(at(view.extra, e_at + 1));
-            let mut e_args: Vec<EmitVal, A> = Vec::with_capacity_in(e_argc + plan.promoted_exits.len(), alloc);
+            let mut e_args = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(e_argc + plan.promoted_exits.len()) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for k in 0..e_argc {
-                e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k)));
+                with alloc = wave_alloc { e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k))) };
             }
             for &ridx in &plan.promoted_exits {
                 if let Some(red) = plan.reductions.get(ridx) {
-                    e_args.push(EmitVal::resolve(&val_map, red.update_inst));
+                    with alloc = wave_alloc { e_args.push(EmitVal::resolve(&val_map, red.update_inst)) };
                 }
             }
             let _ = exit;
@@ -1747,6 +1792,8 @@ fn rotate_cfg<A: Allocator + Copy>(view: View<'_>, alloc: A) -> RotateCfg<A> {
     RotateCfg { preds, inst_block }
 }
 
+use NotRotated as No;
+
 /// The plan for rotating the loop headed by block `h`, or why there is none. Every condition
 /// the rewrite ([`rewrite_rotation`]) relies on is checked here; it checks nothing again.
 fn plan_rotation<A: Allocator + Copy>(
@@ -1755,7 +1802,8 @@ fn plan_rotation<A: Allocator + Copy>(
     cfg: &RotateCfg<A>,
     alloc: A,
 ) -> Result<RotatePlan<A>, Refusal> {
-    use NotRotated as No;
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let no = |reason: NotRotated| Err(Refusal::Declined(reason));
     let preds: &[Vec<u32, A>] = &cfg.preds;
     let inst_block: &[u32] = &cfg.inst_block;
@@ -1767,13 +1815,16 @@ fn plan_rotation<A: Allocator + Copy>(
     let mut preheaders = 0usize;
     let mut preheader = 0u32;
     let mut has_self_loop = false;
-    let mut latch_blks: Vec<u32, A> = Vec::new_in(alloc);
+    let mut latch_blks = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for &p in h_preds {
         if p < header {
             preheaders += 1;
             preheader = p;
         } else if p > header {
-            latch_blks.push(p);
+            with alloc = wave_alloc { latch_blks.push(p) };
         } else {
             has_self_loop = true;
         }
@@ -1828,7 +1879,7 @@ fn plan_rotation<A: Allocator + Copy>(
     };
 
     let mut latches: Vec<(u32, usize), A> = Vec::with_capacity_in(latch_blks.len(), alloc);
-    for &lb in &latch_blks {
+    for &lb in latch_blks.iter() {
         let l_term = view.terminator(Block(lb));
         if view.op(l_term) != Op::Jump {
             return no(No::LatchNotJump);
@@ -1843,12 +1894,15 @@ fn plan_rotation<A: Allocator + Copy>(
     // The natural loop: backward reachability from the latches, stopping at `header`.
     let mut in_loop = filled(blocks, false, &alloc);
     set_at(&mut in_loop, h, true);
-    let mut work: Vec<u32, A> = Vec::with_capacity_in(blocks, alloc);
+    let mut work = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for &(lb, _) in &latches {
         let li = to_idx(lb);
         if !at(&in_loop, li) {
             set_at(&mut in_loop, li, true);
-            work.push(lb);
+            with alloc = wave_alloc { work.push(lb) };
         }
     }
     while let Some(cur) = work.pop() {
@@ -1857,7 +1911,7 @@ fn plan_rotation<A: Allocator + Copy>(
                 let pi = to_idx(p);
                 if !at(&in_loop, pi) {
                     set_at(&mut in_loop, pi, true);
-                    work.push(p);
+                    with alloc = wave_alloc { work.push(p) };
                 }
             }
         }
@@ -2078,6 +2132,8 @@ fn rewrite_rotation<A: Allocator + Copy>(
     plan: &RotatePlan<A>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
 
@@ -2115,22 +2171,28 @@ fn rewrite_rotation<A: Allocator + Copy>(
                                  val_map: &[u32],
                                  edge_args_at: usize,
                                  target_fixups: &mut Vec<ValFixup, A>| {
-        let mut edge_args: Vec<EmitVal, A> = Vec::with_capacity_in(n_params, alloc);
+        let mut edge_args = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n_params) },
+            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+        );
         for k in 0..n_params {
-            edge_args.push(EmitVal::resolve(val_map, at(view.extra, edge_args_at + k)));
+            with alloc = wave_alloc { edge_args.push(EmitVal::resolve(val_map, at(view.extra, edge_args_at + k))) };
         }
         let mut local_map = filled(len, NONE, &alloc);
         for (dst, &src) in local_map.iter_mut().zip(val_map.iter()) {
             *dst = src;
         }
-        let mut aliases: Vec<(u32, u32), A> = Vec::new_in(alloc);
+        let mut aliases = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
+        );
         let mut local_fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
         for (k, &arg) in edge_args.iter().enumerate() {
             match arg {
                 EmitVal::New(v) => set_at(&mut local_map, h_params.start + k, v),
                 EmitVal::Pending(old_arg) => {
                     set_at(&mut local_map, h_params.start + k, NONE);
-                    aliases.push((to_u32(h_params.start + k), old_arg));
+                    with alloc = wave_alloc { aliases.push((to_u32(h_params.start + k), old_arg)) };
                 }
             }
         }
@@ -2214,9 +2276,12 @@ fn rewrite_rotation<A: Allocator + Copy>(
                     let e_at = pidx + 3 + t_argc;
                     let e_blk = at(&blk_map, to_idx(at(view.extra, e_at)));
                     let e_argc = to_idx(at(view.extra, e_at + 1));
-                    let mut e_args: Vec<EmitVal, A> = Vec::with_capacity_in(e_argc, alloc);
+                    let mut e_args = blaze_own::LinearGuard::new(
+                        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(e_argc) },
+                        move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+                    );
                     for k in 0..e_argc {
-                        e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k)));
+                        with alloc = wave_alloc { e_args.push(EmitVal::resolve(&val_map, at(view.extra, e_at + 2 + k))) };
                     }
                     push_br_emit(&mut func, p_cond, t_blk, &[], e_blk, &e_args, target_fixups);
                 }
@@ -2593,6 +2658,8 @@ mod tests {
 
     #[test]
     fn scalar_unroll_4x_pointer_iv_and_breadth_first_interleave_arx_mix() {
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(
             Conv::C,
@@ -2653,10 +2720,13 @@ mod tests {
         assert_eq!(Ty(uv.tys[u_params.start]), Ty::PTR);
         assert_eq!(uv.block(Block(2)).filter(|&k| uv.op(k) == Op::Shl).count(), 0);
         assert_eq!(uv.block(Block(2)).filter(|&k| uv.op(k) == Op::PtrAdd).count(), 1);
-        let mut mul_idxs: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
+        let mut mul_idxs = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+        );
         for k in uv.block(Block(2)) {
             if uv.op(k) == Op::Mul {
-                mul_idxs.push(k);
+                with alloc = wave_alloc { mul_idxs.push(k) };
             }
         }
         assert_eq!(mul_idxs.len(), 4);

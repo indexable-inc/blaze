@@ -38,7 +38,10 @@
 
 use core::fmt;
 
-use blaze_own::{AVec, Alloc, Arena, FrameString, FrameVec};
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc, Arena};
+use crate::guarded::guard;
+use crate::literal::Buf;
 use blaze_tokens::{BuildError, NewToken, Origin, TokenRange, TokensBuilder};
 
 use crate::{
@@ -174,9 +177,18 @@ pub fn token_record<'b>(
     origins: &[TokenOrigin],
     maps: &OriginMaps<'_>,
 ) -> Result<&'b [u8], TokenRecordError> {
-    // The parser's words stay general (blaze-expand body.rs `parser_words`: a heap reaches it
-    // too), so they take the arena's erased handle.
-    let parser = parser_words(stream, arena.alloc());
+    with alloc = arena.alloc() {
+        token_record_in(arena, stream, origins, maps)
+    }
+}
+
+fn token_record_in<'b>(
+    arena: Arena<'b>,
+    stream: &TokenStream<'_>,
+    origins: &[TokenOrigin],
+    maps: &OriginMaps<'_>,
+) -> Result<&'b [u8], TokenRecordError> using alloc: Alloc<'_> {
+    let parser = parser_words(stream, alloc);
     let words = &parser.words[..parser.words.len() - parser::Tokens::PAD];
     let tokens = stream.tokens();
     assert_eq!(tokens.len(), origins.len(), "an expansion holds one origin per token");
@@ -185,47 +197,47 @@ pub fn token_record<'b>(
     let mut out = TokensBuilder::new();
     // The stream's context table in its order: each parent is a root or an earlier node, so
     // node `k` of the stream is node `k` of the record.
-    let mut ctxs: FrameVec<'b, blaze_tokens::Ctx> = FrameVec::with_capacity_in(&arena, stream.contexts().len());
+    let mut ctxs = guard(Vec::with_capacity(stream.contexts().len()), alloc);
     for node in stream.contexts() {
-        let parent = record_ctx(node.parent, &ctxs);
-        ctxs.push(&arena, out.context(arena, blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?);
+        let parent = record_ctx(node.parent, &ctxs.0);
+        ctxs.0.push(out.context(arena, blaze_tokens::CtxNode { parent, mark: record_mark(node.mark) })?);
     }
-    let made = Made { words, origins, maps, ctxs: &ctxs };
-    let mut spelled = FrameString::new();
+    let made = Made { words, origins, maps, ctxs: &ctxs.0 };
+    let mut spelled = Buf::new_in(alloc);
     // The record token each open invisible group starts at, the innermost last.
-    let mut open: FrameVec<'b, u32> = FrameVec::new();
-    let mut groups: FrameVec<'b, TokenRange> = FrameVec::new();
+    let mut open = guard(Vec::new(), alloc);
+    let mut groups = guard(Vec::new(), alloc);
     // A `'` waiting for its name: `words_of` makes the next token, whatever it is, its name.
     let mut quote: Option<usize> = None;
     for (at, token) in tokens.iter().enumerate() {
         if let Some(first) = quote.take() {
             spelled.clear();
-            spelled.push(&arena, '\'');
-            spell_token(stream, token, &mut |piece| spelled.push_str(&arena, piece));
-            made.push(arena, &mut out, first, token, &spelled)?;
+            spelled.push_char('\'');
+            spell_token(stream, token, &mut |piece| spelled.push_str(piece));
+            made.push(arena, &mut out, first, token, spelled.as_str())?;
             continue;
         }
         match token.kind {
             TokenKind::Punct { char: '\'', .. } => quote = Some(at),
-            TokenKind::Open(Delim::Invisible) => open.push(&arena, index(out.len())),
+            TokenKind::Open(Delim::Invisible) => open.0.push(index(out.len())),
             TokenKind::Close(Delim::Invisible) => {
-                let start = open.pop().ok_or(TokenRecordError::Group {
+                let start = open.0.pop().ok_or(TokenRecordError::Group {
                     token: index(at),
                     what: "an invisible group closed that no open delimiter began",
                 })?;
-                groups.push(&arena, TokenRange::new(start, index(out.len())));
+                groups.0.push(TokenRange::new(start, index(out.len())));
             }
             _ => {
                 spelled.clear();
-                spell_token(stream, token, &mut |piece| spelled.push_str(&arena, piece));
-                made.push(arena, &mut out, at, token, &spelled)?;
+                spell_token(stream, token, &mut |piece| spelled.push_str(piece));
+                made.push(arena, &mut out, at, token, spelled.as_str())?;
             }
         }
     }
     if let Some(at) = quote {
         return Err(TokenRecordError::LoneQuote { token: index(at) });
     }
-    if !open.is_empty() {
+    if !open.0.is_empty() {
         return Err(TokenRecordError::Group {
             token: index(tokens.len()),
             what: "an invisible group the stream leaves open",
@@ -235,8 +247,8 @@ pub fn token_record<'b>(
         return Err(TokenRecordError::Words { tokens: index(out.len()), words: index(words.len()) });
     }
     // Closed innermost first; the record takes them by start, an outer group first.
-    groups.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
-    for group in groups.iter() {
+    groups.0.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    for group in groups.0.iter() {
         out.group(arena, *group)?;
     }
     let record: &'b [u8] = out.finish(arena)?;

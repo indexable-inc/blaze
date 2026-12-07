@@ -16,12 +16,15 @@ use blaze_body_drops::{
     StructuralDropTree, StructuralField, StructuralProj,
 };
 use blaze_flow as fl;
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::drop_with::{
     BindingForm, BorrowState, ContextNeed, DropWithResolveError, ScopeBinding, TyId,
     resolve_drop_with_context,
 };
+
+use crate::guarded::{Covariant, Guarded, guard};
 
 /// Maximum number of generic parameters supported on a `DropWith` impl header.
 pub const MAX_IMPL_PARAMS: usize = 16;
@@ -421,29 +424,58 @@ pub fn resolve_all_needs<'a, 'p, F>(
 ) where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
-    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, out, alloc, 0);
-}
-
-fn push_unique_need(out: &mut AVec<'_, MatchedNeed>, store_tys: tc::PTys<'_>, need: MatchedNeed) {
-    let dup = out.iter().any(|prev| {
-        prev.kind == need.kind
-            && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
-            && prev.subst == need.subst
-    });
-    if !dup {
-        out.push(need);
+    with alloc = alloc {
+        resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, NeedSink::Stored(out), 0);
     }
 }
 
-fn resolve_all_needs_depth<'a, 'p, F>(
+pub(super) fn resolve_needs_in<'p, F>(
     lookup_impls: &F,
     store_tys: tc::PTys<'_>,
     body_tys: tc::PTys<'_>,
     self_ty: tc::PTy,
-    out: &mut AVec<'a, MatchedNeed>,
-    alloc: Alloc<'a>,
+    out: &mut Vec<MatchedNeed>,
+) using alloc: Alloc<'_>
+where
+    F: Fn(tc::Shape) -> &'p [ImplPattern],
+{
+    resolve_all_needs_depth(lookup_impls, store_tys, body_tys, self_ty, NeedSink::Capability(out), 0);
+}
+
+enum NeedSink<'s, 'a> {
+    Stored(&'s mut AVec<'a, MatchedNeed>),
+    Capability(&'s mut Vec<MatchedNeed>),
+}
+
+impl NeedSink<'_, '_> {
+    fn push_unique(&mut self, store_tys: tc::PTys<'_>, need: MatchedNeed) using alloc: Alloc<'_> {
+        let current = match self {
+            Self::Stored(out) => out.as_slice(),
+            Self::Capability(out) => out.as_slice(),
+        };
+        if current.iter().any(|prev| {
+            prev.kind == need.kind
+                && ptys_equal(store_tys, prev.base_pat, store_tys, need.base_pat, 0)
+                && prev.subst == need.subst
+        }) {
+            return;
+        }
+        match self {
+            Self::Stored(out) => out.push(need),
+            Self::Capability(out) => out.push(need),
+        }
+    }
+}
+
+fn resolve_all_needs_depth<'p, F>(
+    lookup_impls: &F,
+    store_tys: tc::PTys<'_>,
+    body_tys: tc::PTys<'_>,
+    self_ty: tc::PTy,
+    mut out: NeedSink<'_, '_>,
     depth: u32,
-) where
+) using alloc: Alloc<'_>
+where
     F: Fn(tc::Shape) -> &'p [ImplPattern],
 {
     if depth > MAX_DELEGATE_DEPTH {
@@ -461,7 +493,7 @@ fn resolve_all_needs_depth<'a, 'p, F>(
         // `Option<T>`, `Result<T, E>`, `(T, U)`), resolve through all delegated inner types and
         // intersect their candidate needs.
         if matches!(store_tys.node(pat.ctx_ty), Ok(tc::PNode::Param(_))) {
-            let mut acc: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+            let mut acc = guard(Vec::<MatchedNeed>::new(), alloc);
             let mut first = true;
             let mut ok = false;
             for del_pat in pat.delegates.into_iter().flatten() {
@@ -473,17 +505,16 @@ fn resolve_all_needs_depth<'a, 'p, F>(
                     ok = false;
                     break;
                 };
-                let mut inner_needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+                let mut inner_needs = guard(Vec::new(), alloc);
                 resolve_all_needs_depth(
                     lookup_impls,
                     store_tys,
                     body_tys,
                     inner_ty,
-                    &mut inner_needs,
-                    alloc,
+                    NeedSink::Capability(&mut inner_needs.0),
                     depth + 1,
                 );
-                if inner_needs.is_empty() {
+                if inner_needs.0.is_empty() {
                     ok = false;
                     break;
                 }
@@ -492,25 +523,27 @@ fn resolve_all_needs_depth<'a, 'p, F>(
                     first = false;
                     ok = true;
                 } else {
-                    let mut kept: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
-                    for a in acc.iter().copied() {
-                        if inner_needs.iter().any(|b| {
+                    let mut kept = 0;
+                    for read in 0..acc.0.len() {
+                        let a = acc.0[read];
+                        if inner_needs.0.iter().any(|b| {
                             a.kind == b.kind
                                 && ptys_equal(store_tys, a.base_pat, store_tys, b.base_pat, 0)
                         }) {
-                            kept.push(a);
+                            acc.0[kept] = a;
+                            kept += 1;
                         }
                     }
-                    acc = kept;
-                    if acc.is_empty() {
+                    acc.0.truncate(kept);
+                    if acc.0.is_empty() {
                         ok = false;
                         break;
                     }
                 }
             }
             if ok {
-                for n in acc.iter().copied() {
-                    push_unique_need(out, store_tys, n);
+                for n in acc.0.iter().copied() {
+                    out.push_unique(store_tys, n);
                 }
             }
             continue;
@@ -536,17 +569,16 @@ fn resolve_all_needs_depth<'a, 'p, F>(
                 delegates_ok = false;
                 break;
             };
-            let mut inner_needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+            let mut inner_needs = guard(Vec::new(), alloc);
             resolve_all_needs_depth(
                 lookup_impls,
                 store_tys,
                 body_tys,
                 inner_ty,
-                &mut inner_needs,
-                alloc,
+                NeedSink::Capability(&mut inner_needs.0),
                 depth + 1,
             );
-            let matched_inner = inner_needs.iter().any(|n| {
+            let matched_inner = inner_needs.0.iter().any(|n| {
                 n.kind == kind && ptys_equal(store_tys, n.base_pat, store_tys, base_pat, 0)
             });
             if !matched_inner {
@@ -555,7 +587,7 @@ fn resolve_all_needs_depth<'a, 'p, F>(
             }
         }
         if delegates_ok {
-            push_unique_need(out, store_tys, MatchedNeed { kind, base_pat, subst });
+            out.push_unique(store_tys, MatchedNeed { kind, base_pat, subst });
         }
     }
 }
@@ -569,8 +601,54 @@ pub fn select_need_for_candidates(
     body_tys: tc::PTys<'_>,
     scratch_bindings: &mut AVec<'_, ScopeBinding>,
 ) -> MultiResolveOutcome {
-    const MATCH_TY: TyId = TyId(1);
-    const OTHER_TY: TyId = TyId(0);
+    select_need(needs, |need| {
+        scratch_bindings.clear();
+        scratch_bindings.extend(scope_bindings(candidates, store_tys, body_tys, need));
+        resolve_drop_with_context(scratch_bindings.as_slice(), need.kind.to_context_need(MATCH_TY))
+    })
+}
+
+const MATCH_TY: TyId = TyId(1);
+const OTHER_TY: TyId = TyId(0);
+
+fn scope_bindings<'s>(
+    candidates: &'s [CandidateBinding],
+    store_tys: tc::PTys<'s>,
+    body_tys: tc::PTys<'s>,
+    need: &'s MatchedNeed,
+) -> impl Iterator<Item = ScopeBinding> + 's {
+    candidates.iter().map(move |c| ScopeBinding {
+        local: c.local,
+        ty: if binding_matches(need, store_tys, body_tys, c.base_ty) { MATCH_TY } else { OTHER_TY },
+        form: c.form,
+        initialized: c.initialized,
+        borrow: c.borrow,
+        depth: 0,
+    })
+}
+
+pub(super) fn select_need_in(
+    needs: &[MatchedNeed],
+    candidates: &[CandidateBinding],
+    store_tys: tc::PTys<'_>,
+    body_tys: tc::PTys<'_>,
+    scratch: &mut Vec<ScopeBinding>,
+) -> MultiResolveOutcome using alloc: Alloc<'_> {
+    select_need(needs, |need| {
+        scratch.clear();
+        with alloc = alloc {
+            for binding in scope_bindings(candidates, store_tys, body_tys, need) {
+                scratch.push(binding);
+            }
+        }
+        resolve_drop_with_context(scratch.as_slice(), need.kind.to_context_need(MATCH_TY))
+    })
+}
+
+fn select_need(
+    needs: &[MatchedNeed],
+    mut resolve: impl FnMut(&MatchedNeed) -> Result<tc::drop_with::ResolvedContext, DropWithResolveError>,
+) -> MultiResolveOutcome {
 
     let mut ok_match: Option<(usize, u32)> = None;
     let mut ambig: Option<(u32, u32)> = None;
@@ -578,19 +656,7 @@ pub fn select_need_for_candidates(
     let mut uninit: Option<u32> = None;
 
     for (idx, need) in needs.iter().enumerate() {
-        scratch_bindings.clear();
-        for c in candidates {
-            let matches_ty = binding_matches(need, store_tys, body_tys, c.base_ty);
-            scratch_bindings.push(ScopeBinding {
-                local: c.local,
-                ty: if matches_ty { MATCH_TY } else { OTHER_TY },
-                form: c.form,
-                initialized: c.initialized,
-                borrow: c.borrow,
-                depth: 0,
-            });
-        }
-        match resolve_drop_with_context(scratch_bindings.as_slice(), need.kind.to_context_need(MATCH_TY)) {
+        match resolve(need) {
             Ok(res) => {
                 if let Some((_, prev_local)) = ok_match {
                     return MultiResolveOutcome::Ambiguous { first: prev_local, second: res.local };
@@ -821,22 +887,24 @@ pub(crate) fn copy_ty_into_portable<'a>(
         None => src_tys.node(ty).ok()?,
     };
     let copy_list = |list: tc::List, dst: &mut tc::PortableTys<'a>| -> Option<tc::List> {
-        let mut items: AVec<'a, tc::PTy> = AVec::new_in(alloc);
-        match src_body {
-            Some(b) => {
-                let it = b.body().ty_list(&src_tys, list).ok()?;
-                for t in it.iter() {
-                    items.push(copy_ty_into_portable(src_body, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+        let mut items = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            match src_body {
+                Some(b) => {
+                    let it = b.body().ty_list(&src_tys, list).ok()?;
+                    for t in it.iter() {
+                        items.0.push(copy_ty_into_portable(src_body, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                    }
                 }
-            }
-            None => {
-                let sl = src_tys.list(list).ok()?;
-                for &t in sl {
-                    items.push(copy_ty_into_portable(None, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                None => {
+                    let sl = src_tys.list(list).ok()?;
+                    for &t in sl {
+                        items.0.push(copy_ty_into_portable(None, src_tys, t, subst_args, dst, alloc, depth + 1)?);
+                    }
                 }
             }
         }
-        dst.intern_list(items.as_slice()).ok()
+        dst.intern_list(items.0.as_slice()).ok()
     };
     let mapped = match node {
         tc::PNode::Param(i) | tc::PNode::ConstParam(i) => {
@@ -1154,52 +1222,52 @@ fn owned_place_ty(body: bd::Verified<'_>, place: bd::Place) -> Option<tc::PTy> {
 fn local_placeholders_in_flow<'a, A: core::alloc::Allocator + Copy>(
     flow: &fl::Flow<A>,
     local: fl::Local,
-    alloc: Alloc<'a>,
-) -> AVec<'a, fl::Origin> {
-    let mut out = AVec::new_in(alloc);
+) -> Guarded<'a, Vec<fl::Origin>>
+using alloc: Alloc<'a>
+{
+    let mut out = guard(Vec::new(), alloc);
     let o_count = flow.origins as usize;
     if o_count == 0 {
         return out;
     }
-    let mut seen = AVec::with_capacity_in(o_count, alloc);
-    seen.resize(o_count, false);
-    let mut stack = AVec::new_in(alloc);
+    let mut seen = guard(Vec::from_elem(false, o_count), alloc);
+    let mut stack = guard(Vec::new(), alloc);
     for &(l, o) in flow.local_origins.iter() {
-        if l == local && o.index() < o_count && !seen[o.index()] {
-            seen[o.index()] = true;
-            stack.push(o);
+        if l == local && o.index() < o_count && !seen.0[o.index()] {
+            seen.0[o.index()] = true;
+            stack.0.push(o);
         }
     }
-    while let Some(cur) = stack.pop() {
+    while let Some(cur) = stack.0.pop() {
         if flow.placeholder.get(cur.index()).copied().unwrap_or(false) {
-            out.push(cur);
+            out.0.push(cur);
         }
         for &(_, a, b) in flow.subsets.iter() {
-            if a == cur && b.index() < o_count && !seen[b.index()] {
-                seen[b.index()] = true;
-                stack.push(b);
-            } else if b == cur && a.index() < o_count && !seen[a.index()] {
-                seen[a.index()] = true;
-                stack.push(a);
+            if a == cur && b.index() < o_count && !seen.0[b.index()] {
+                seen.0[b.index()] = true;
+                stack.0.push(b);
+            } else if b == cur && a.index() < o_count && !seen.0[a.index()] {
+                seen.0[a.index()] = true;
+                stack.0.push(a);
             }
         }
         // Equate placeholder brands proven equal by mutual `known` outlives bounds (`a: b` and
         // `b: a`), while keeping distinct/one-way placeholders strictly incompatible.
         for &(a, b) in flow.known.iter() {
             if a == cur
-                && let Some(slot) = seen.get_mut(b.index())
+                && let Some(slot) = seen.0.get_mut(b.index())
                 && !*slot
                 && flow.known.iter().any(|&(x, y)| x == b && y == a)
             {
                 *slot = true;
-                stack.push(b);
+                stack.0.push(b);
             } else if b == cur
-                && let Some(slot) = seen.get_mut(a.index())
+                && let Some(slot) = seen.0.get_mut(a.index())
                 && !*slot
                 && flow.known.iter().any(|&(x, y)| x == b && y == a)
             {
                 *slot = true;
-                stack.push(a);
+                stack.0.push(a);
             }
         }
     }
@@ -1210,17 +1278,16 @@ fn brand_compatible_in_flow<A: core::alloc::Allocator + Copy>(
     flow: &fl::Flow<A>,
     dropped: fl::Local,
     cand: fl::Local,
-    alloc: Alloc<'_>,
-) -> bool {
-    let dp = local_placeholders_in_flow(flow, dropped, alloc);
-    if dp.is_empty() {
+) -> bool using alloc: Alloc<'_> {
+    let dp = local_placeholders_in_flow(flow, dropped);
+    if dp.0.is_empty() {
         return true;
     }
-    let cp = local_placeholders_in_flow(flow, cand, alloc);
-    if cp.is_empty() {
+    let cp = local_placeholders_in_flow(flow, cand);
+    if cp.0.is_empty() {
         return true;
     }
-    dp.iter().any(|o| cp.contains(o))
+    dp.0.iter().any(|o| cp.0.contains(o))
 }
 
 /// Checks whether the token range `lexed[start..end]` (the inside of `#[...]`) is a bare
@@ -1483,6 +1550,24 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
     is_closure: bool,
     alloc: Alloc<'a>,
 ) -> Result<BodyDropWithPlans<'a>, tc::ResolveError> {
+    with alloc = alloc {
+        compute_plans(program, fn_index, body, tys, proj, body_params, local_region_owners, is_closure)
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "front-end context, body, types, projected flow, explicit region owners, and closure flag")]
+fn compute_plans<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator + Copy>(
+    program: &P,
+    fn_index: usize,
+    body: bd::Verified<'_>,
+    tys: tc::PTys<'_>,
+    proj: &blaze_body_flow::Projected<A>,
+    body_params: &[tc::PatId],
+    local_region_owners: &[(tc::PatId, tc::PatId)],
+    is_closure: bool,
+) -> Result<BodyDropWithPlans<'a>, tc::ResolveError>
+using alloc: Alloc<'a>
+{
     let mut out = BodyDropWithPlans::empty_in(alloc);
     let Some((dw_tr, Some(dw_fn))) = program.drop_with_trait() else {
         return Ok(out);
@@ -1531,35 +1616,20 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
     let nb = body.blocks() as usize;
     let n_locals = body.locals() as usize;
     let words = n_locals.div_ceil(64);
-    let mut live_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    let mut cleanup_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    let mut cleanup_maybe_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    let mut cleanup_any_init_in: AVec<'a, AVec<'a, u64>> = AVec::with_capacity_in(nb, alloc);
-    let mut discr_in: AVec<'a, AVec<'a, KnownDiscr>> = AVec::with_capacity_in(nb, alloc);
-    for _ in 0..nb {
-        let mut r1 = AVec::with_capacity_in(words, alloc);
-        r1.resize(words, 0u64);
-        live_in.push(r1);
-        let mut r2 = AVec::with_capacity_in(words, alloc);
-        r2.resize(words, 0u64);
-        cleanup_init_in.push(r2);
-        let mut r3 = AVec::with_capacity_in(words, alloc);
-        r3.resize(words, 0u64);
-        cleanup_maybe_init_in.push(r3);
-        let mut r4 = AVec::with_capacity_in(words, alloc);
-        r4.resize(words, 0u64);
-        cleanup_any_init_in.push(r4);
-        let mut r5 = AVec::with_capacity_in(n_locals, alloc);
-        r5.resize(n_locals, KnownDiscr::Unreached);
-        discr_in.push(r5);
-    }
-    let mut reached = AVec::with_capacity_in(nb, alloc);
-    reached.resize(nb, false);
-    let mut cleanup_init_reached = AVec::with_capacity_in(nb, alloc);
-    cleanup_init_reached.resize(nb, false);
+    let rows = nb.checked_mul(words).expect("drop state size overflow");
+    let row = |block: usize| block * words..(block + 1) * words;
+    let discr_rows = nb.checked_mul(n_locals).expect("drop discr state size overflow");
+    let discr_row = |block: usize| block * n_locals..(block + 1) * n_locals;
+    let mut live_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut cleanup_init_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut cleanup_maybe_init_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut cleanup_any_init_in = Covariant::new(Vec::from_elem(0u64, rows), alloc);
+    let mut discr_in = Covariant::new(Vec::from_elem(KnownDiscr::Unreached, discr_rows), alloc);
+    let mut reached = Covariant::new(Vec::from_elem(false, nb), alloc);
+    let mut cleanup_init_reached = Covariant::new(Vec::from_elem(false, nb), alloc);
 
     // Precompute whether each local's type needs any Rust drop (cached once per local).
-    let mut local_needs_drop = AVec::with_capacity_in(n_locals, alloc);
+    let mut local_needs_drop = Covariant::new(Vec::with_capacity(n_locals), alloc);
     for l_idx in 0..n_locals {
         let l_ty = body.local(bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx))).ty;
         local_needs_drop.push(
@@ -1568,61 +1638,55 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
         );
     }
 
-    if let (Some(live0), Some(discr0), Some(r0)) =
-        (live_in.first_mut(), discr_in.first_mut(), reached.first_mut())
-    {
+    if nb > 0 {
+        let live0 = &mut live_in[row(0)];
         let arg_end = blaze_own::blaze_int::idx(body.args()).min(n_locals.saturating_sub(1));
         for l_idx in 1..=arg_end {
-            bit_set(live0.as_mut_slice(), l_idx);
+            bit_set(live0, l_idx);
         }
         for l_idx in 0..n_locals {
             if matches!(
                 body.local(bd::Local(blaze_own::blaze_int::Int::saturate::<u32>(l_idx))).kind,
                 bd::LocalKind::Arg(_)
             ) {
-                bit_set(live0.as_mut_slice(), l_idx);
+                bit_set(live0, l_idx);
             }
         }
-        discr0.fill(KnownDiscr::Unknown);
-        *r0 = true;
+        discr_in[discr_row(0)].fill(KnownDiscr::Unknown);
+        reached[0] = true;
     }
 
     // Forward dataflow for `live_in` (all blocks including `Cleanup`), `discr_in` (known enum
     // discriminants on `Switch` arms), and `cleanup_{init,maybe_init,any_init}_in`.
-    let mut work: AVec<'a, usize> = AVec::with_capacity_in(nb, alloc);
+    let mut work = Covariant::new(Vec::with_capacity(nb), alloc);
     if nb > 0 {
         work.push(0);
     }
-    let mut cur_live = AVec::with_capacity_in(words, alloc);
-    cur_live.resize(words, 0u64);
-    let mut cur_init = AVec::with_capacity_in(words, alloc);
-    cur_init.resize(words, 0u64);
-    let mut cur_maybe_init = AVec::with_capacity_in(words, alloc);
-    cur_maybe_init.resize(words, 0u64);
-    let mut cur_any_init = AVec::with_capacity_in(words, alloc);
-    cur_any_init.resize(words, 0u64);
-    let mut cur_discr: AVec<'a, KnownDiscr> = AVec::with_capacity_in(n_locals, alloc);
-    cur_discr.resize(n_locals, KnownDiscr::Unknown);
-    let mut discr_source: AVec<'a, Option<usize>> = AVec::with_capacity_in(n_locals, alloc);
-    discr_source.resize(n_locals, None);
-    let mut call_moved_whole: AVec<'a, u64> = AVec::with_capacity_in(words, alloc);
-    call_moved_whole.resize(words, 0u64);
-    let mut call_moved_fields: AVec<'a, (usize, u32)> = AVec::new_in(alloc);
+    let mut cur_live = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut cur_init = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut cur_maybe_init = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut cur_any_init = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut cur_discr = Covariant::new(Vec::from_elem(KnownDiscr::Unknown, n_locals), alloc);
+    let mut discr_source = Covariant::new(Vec::from_elem(None, n_locals), alloc);
+    let mut call_moved_whole = Covariant::new(Vec::from_elem(0u64, words), alloc);
+    let mut call_moved_fields = Covariant::new(Vec::<(usize, u32)>::new(), alloc);
 
     let max_steps = nb.saturating_mul(n_locals.saturating_add(4)).saturating_add(32);
     let mut steps = 0usize;
     let propagate_live = |sb: usize,
                           src: &[u64],
                           reached: &mut [bool],
-                          live_in: &mut [AVec<'a, u64>],
-                          work: &mut AVec<'a, usize>| {
-        let (Some(r), Some(dst)) = (reached.get_mut(sb), live_in.get_mut(sb)) else {
+                          live_in: &mut [u64],
+                          work: &mut Vec<usize>| {
+        let (Some(r), Some(dst)) = (reached.get_mut(sb), live_in.get_mut(row(sb))) else {
             return;
         };
         if !*r {
             *r = true;
             dst.copy_from_slice(src);
-            work.push(sb);
+            with alloc = alloc {
+                work.push(sb);
+            }
         } else {
             let mut changed = false;
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -1633,16 +1697,18 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                 }
             }
             if changed {
-                work.push(sb);
+                with alloc = alloc {
+                    work.push(sb);
+                }
             }
         }
     };
     let propagate_discr = |sb: usize,
                            src: &[KnownDiscr],
                            override_one: Option<(usize, KnownDiscr)>,
-                           discr_in: &mut [AVec<'a, KnownDiscr>],
-                           work: &mut AVec<'a, usize>| {
-        let Some(dst) = discr_in.get_mut(sb) else {
+                           discr_in: &mut [KnownDiscr],
+                           work: &mut Vec<usize>| {
+        let Some(dst) = discr_in.get_mut(discr_row(sb)) else {
             return;
         };
         let mut changed = false;
@@ -1658,7 +1724,9 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
             }
         }
         if changed {
-            work.push(sb);
+            with alloc = alloc {
+                work.push(sb);
+            }
         }
     };
     let propagate_cleanup_init = |sb: usize,
@@ -1666,15 +1734,15 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                                   src_maybe: &[u64],
                                   src_any: &[u64],
                                   init_reached: &mut [bool],
-                                  init_in: &mut [AVec<'a, u64>],
-                                  maybe_in: &mut [AVec<'a, u64>],
-                                  any_in: &mut [AVec<'a, u64>],
-                                  work: &mut AVec<'a, usize>| {
+                                  init_in: &mut [u64],
+                                  maybe_in: &mut [u64],
+                                  any_in: &mut [u64],
+                                  work: &mut Vec<usize>| {
         let (Some(ir), Some(dst_def), Some(dst_maybe), Some(dst_any)) = (
             init_reached.get_mut(sb),
-            init_in.get_mut(sb),
-            maybe_in.get_mut(sb),
-            any_in.get_mut(sb),
+            init_in.get_mut(row(sb)),
+            maybe_in.get_mut(row(sb)),
+            any_in.get_mut(row(sb)),
         ) else {
             return;
         };
@@ -1683,7 +1751,9 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
             dst_def.copy_from_slice(src_def);
             dst_maybe.copy_from_slice(src_maybe);
             dst_any.copy_from_slice(src_any);
-            work.push(sb);
+            with alloc = alloc {
+                work.push(sb);
+            }
         } else {
             let mut changed = false;
             for (d, &s) in dst_def.iter_mut().zip(src_def.iter()) {
@@ -1708,7 +1778,9 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                 }
             }
             if changed {
-                work.push(sb);
+                with alloc = alloc {
+                    work.push(sb);
+                }
             }
         }
     };
@@ -1719,23 +1791,23 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
             break;
         }
         let blk_row = body.block(bd::Block(blaze_own::blaze_int::Int::saturate::<u32>(b)));
-        if let Some(li_row) = live_in.get(b) {
-            cur_live.copy_from_slice(li_row.as_slice());
+        if let Some(li_row) = live_in.as_slice().get(row(b)) {
+            cur_live.copy_from_slice(li_row);
         }
-        if let Some(di_row) = discr_in.get(b) {
-            cur_discr.copy_from_slice(di_row.as_slice());
+        if let Some(di_row) = discr_in.as_slice().get(discr_row(b)) {
+            cur_discr.copy_from_slice(di_row);
         }
         discr_source.fill(None);
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        if is_cleanup && cleanup_init_reached.get(b).copied().unwrap_or(false) {
-            if let Some(r) = cleanup_init_in.get(b) {
-                cur_init.copy_from_slice(r.as_slice());
+        if is_cleanup && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false) {
+            if let Some(r) = cleanup_init_in.as_slice().get(row(b)) {
+                cur_init.copy_from_slice(r);
             }
-            if let Some(r) = cleanup_maybe_init_in.get(b) {
-                cur_maybe_init.copy_from_slice(r.as_slice());
+            if let Some(r) = cleanup_maybe_init_in.as_slice().get(row(b)) {
+                cur_maybe_init.copy_from_slice(r);
             }
-            if let Some(r) = cleanup_any_init_in.get(b) {
-                cur_any_init.copy_from_slice(r.as_slice());
+            if let Some(r) = cleanup_any_init_in.as_slice().get(row(b)) {
+                cur_any_init.copy_from_slice(r);
             }
         } else {
             cur_init.fill(0);
@@ -1749,10 +1821,10 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     let li = l.index();
                     if li < n_locals {
                         bit_set(cur_live.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
-                        if let Some(slot) = discr_source.get_mut(li) {
+                        if let Some(slot) = discr_source.as_mut_slice().get_mut(li) {
                             *slot = None;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1769,10 +1841,10 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                         bit_clear(cur_init.as_mut_slice(), li);
                         bit_clear(cur_maybe_init.as_mut_slice(), li);
                         bit_clear(cur_any_init.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
-                        if let Some(slot) = discr_source.get_mut(li) {
+                        if let Some(slot) = discr_source.as_mut_slice().get_mut(li) {
                             *slot = None;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1785,10 +1857,10 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                 bd::StmtKind::Assign { dest, value } => {
                     let dl = body.place(dest).local.index();
                     if dl < n_locals {
-                        if let Some(slot) = cur_discr.get_mut(dl) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(dl) {
                             *slot = KnownDiscr::Unknown;
                         }
-                        if let Some(slot) = discr_source.get_mut(dl) {
+                        if let Some(slot) = discr_source.as_mut_slice().get_mut(dl) {
                             *slot = None;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1802,7 +1874,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                         {
                             let sl = body.place(src).local.index();
                             if sl < n_locals
-                                && let Some(slot) = discr_source.get_mut(dl)
+                                && let Some(slot) = discr_source.as_mut_slice().get_mut(dl)
                             {
                                 *slot = Some(sl);
                             }
@@ -1816,7 +1888,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     {
                         let bl = body.place(place).local.index();
                         if bl < n_locals {
-                            if let Some(slot) = cur_discr.get_mut(bl) {
+                            if let Some(slot) = cur_discr.as_mut_slice().get_mut(bl) {
                                 *slot = KnownDiscr::Unknown;
                             }
                             for ds in discr_source.iter_mut() {
@@ -1830,7 +1902,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                 bd::StmtKind::SetDiscriminant { place, .. } | bd::StmtKind::Deinit(place) => {
                     let pl = body.place(place).local.index();
                     if pl < n_locals {
-                        if let Some(slot) = cur_discr.get_mut(pl) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(pl) {
                             *slot = KnownDiscr::Unknown;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1843,7 +1915,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                 bd::StmtKind::Goto(t) => {
                     propagate_live(t.index(), &cur_live, &mut reached, &mut live_in, &mut work);
                     propagate_discr(t.index(), &cur_discr, None, &mut discr_in, &mut work);
-                    if is_cleanup && cleanup_init_reached.get(b).copied().unwrap_or(false) {
+                    if is_cleanup && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false) {
                         propagate_cleanup_init(
                             t.index(),
                             &cur_init,
@@ -1861,7 +1933,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     let switched_enum = match on {
                         bd::Operand::Copy(p) | bd::Operand::Move(p) if body.place(p).proj.is_none() => {
                             let dl = body.place(p).local.index();
-                            discr_source.get(dl).copied().flatten()
+                            discr_source.as_slice().get(dl).copied().flatten()
                         }
                         _ => None,
                     };
@@ -2088,7 +2160,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     if let bd::Unwind::Cleanup(cb) = unwind {
                         let dropped_l = body.place(place).local.index();
                         let was_live = bit_get(cur_live.as_slice(), dropped_l);
-                        if local_needs_drop.get(dropped_l).copied().unwrap_or(false) {
+                        if local_needs_drop.as_slice().get(dropped_l).copied().unwrap_or(false) {
                             bit_clear(cur_live.as_mut_slice(), dropped_l);
                         }
                         propagate_live(cb.index(), &cur_live, &mut reached, &mut live_in, &mut work);
@@ -2152,14 +2224,14 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                             // A `!needs_drop` reference or `Copy` handle (`&BrandedAlloc`, `Alloc`)
                             // has its `Drop` elaborated to a no-op `Goto`, so it stays live and
                             // initialized for earlier parameters dropped later in the cleanup chain.
-                            if local_needs_drop.get(dropped_l).copied().unwrap_or(false) {
+                            if local_needs_drop.as_slice().get(dropped_l).copied().unwrap_or(false) {
                                 bit_clear(cur_live.as_mut_slice(), dropped_l);
                                 bit_clear(cur_init.as_mut_slice(), dropped_l);
                             }
                             bit_clear(cur_maybe_init.as_mut_slice(), dropped_l);
                             bit_clear(cur_any_init.as_mut_slice(), dropped_l);
                         }
-                        if cleanup_init_reached.get(b).copied().unwrap_or(false) {
+                        if cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false) {
                             propagate_cleanup_init(
                                 target.index(),
                                 &cur_init,
@@ -2189,14 +2261,14 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
 
     // Cache `DropWith` impl patterns per shape (calling `program.drop_with_impls` on demand).
     let store_tys = program.drop_with_types();
-    let mut cached_shapes: AVec<'a, (tc::Shape, u32, u32)> = AVec::new_in(alloc);
-    let mut cached_pats: AVec<'a, ImplPattern> = AVec::new_in(alloc);
+    let mut cached_shapes = Covariant::new(Vec::<(tc::Shape, u32, u32)>::new(), alloc);
+    let mut cached_pats = Covariant::new(Vec::<ImplPattern>::new(), alloc);
 
     // Pre-fetch shapes reachable from dropped linear places — walking BOTH generic type arguments
     // AND owned ADT fields (so composite structs/enums load their field ADTs' `DropWith` impls).
-    let mut shapes_to_load: AVec<'a, tc::Shape> = AVec::new_in(alloc);
-    let mut seen_adts: AVec<'a, tc::ItemKey> = AVec::new_in(alloc);
-    let mut ty_queue: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+    let mut shapes_to_load = Covariant::new(Vec::<tc::Shape>::new(), alloc);
+    let mut seen_adts = Covariant::new(Vec::<tc::ItemKey>::new(), alloc);
+    let mut ty_queue = Covariant::new(Vec::<tc::PTy>::new(), alloc);
     for s_idx in 0..body.stmts() {
         if let bd::StmtKind::Drop { place, .. } = body.stmt(bd::Stmt(s_idx)).kind
             && let Some(pty) = owned_place_ty(body, place)
@@ -2219,7 +2291,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
         if let Ok(node) = tv.node(cur_ty) {
             match node {
                 tc::PNode::Adt(adt_k, args) => {
-                    let mut arg_vec: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+                    let mut arg_vec = Covariant::new(Vec::<tc::PTy>::new(), alloc);
                     if let Ok(list) = tv.list(args) {
                         arg_vec.extend_from_slice(list);
                     }
@@ -2251,7 +2323,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     }
                 }
                 tc::PNode::Tuple(args) | tc::PNode::Record(_, args) => {
-                    let mut arg_vec: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+                    let mut arg_vec = Covariant::new(Vec::<tc::PTy>::new(), alloc);
                     if let Ok(list) = tv.list(args) {
                         arg_vec.extend_from_slice(list);
                     }
@@ -2283,7 +2355,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
             Ok(idx) => {
                 let (_, start, len) = cached_shapes[idx];
                 let s = start as usize;
-                cached_pats.get(s..s + len as usize).unwrap_or(&[])
+                cached_pats.as_slice().get(s..s + len as usize).unwrap_or(&[])
             }
             Err(_) => &[],
         }
@@ -2291,9 +2363,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
 
     // Copy every local's type & peeled base type into `out.tys` once so all pattern matching,
     // substitution, and structural teardown nodes live in one consistent `PTys` table.
-    let mut local_tree_ty: AVec<'a, Option<(tc::PTy, tc::PTy, BindingForm)>> =
-        AVec::with_capacity_in(n_locals, alloc);
-    local_tree_ty.resize(n_locals, None);
+    let mut local_tree_ty = Covariant::new(Vec::from_elem(None, n_locals), alloc);
     for l_idx in 1..n_locals {
         let l = bd::Local(l_idx as u32);
         if matches!(body.local(l).kind, bd::LocalKind::Arg(_) | bd::LocalKind::Binding(_)) {
@@ -2309,8 +2379,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
     // explicit region owner `PatId` from `Checked::local_region_owners` so `DropWith<C>`
     // disambiguates both normal drops and unwind cleanup drops of overwrite temporaries when
     // multiple regions of the same type coexist in scope.
-    let mut local_owner: AVec<'a, Option<tc::PatId>> = AVec::with_capacity_in(n_locals, alloc);
-    local_owner.resize(n_locals, None);
+    let mut local_owner = Covariant::new(Vec::from_elem(None, n_locals), alloc);
     for l_idx in 0..n_locals {
         let l = bd::Local(l_idx as u32);
         let pat = match body.local(l).kind {
@@ -2350,21 +2419,21 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
     }
 
     // Resolve each `StmtKind::Drop` statement across all blocks (normal + cleanup).
-    let mut candidates: AVec<'a, CandidateBinding> = AVec::new_in(alloc);
-    let mut scratch_bindings: AVec<'a, ScopeBinding> = AVec::new_in(alloc);
-    let mut needs_buf: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
+    let mut candidates = Covariant::new(Vec::<CandidateBinding>::new(), alloc);
+    let mut scratch_bindings = Covariant::new(Vec::<ScopeBinding>::new(), alloc);
+    let mut needs_buf = Covariant::new(Vec::<MatchedNeed>::new(), alloc);
 
     for b in 0..nb {
-        if !reached.get(b).copied().unwrap_or(false) {
+        if !reached.as_slice().get(b).copied().unwrap_or(false) {
             continue;
         }
         let blk_row = body.block(bd::Block(blaze_own::blaze_int::Int::saturate::<u32>(b)));
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        if let Some(li_row) = live_in.get(b) {
-            cur_live.copy_from_slice(li_row.as_slice());
+        if let Some(li_row) = live_in.as_slice().get(row(b)) {
+            cur_live.copy_from_slice(li_row);
         }
-        if let Some(di_row) = discr_in.get(b) {
-            cur_discr.copy_from_slice(di_row.as_slice());
+        if let Some(di_row) = discr_in.as_slice().get(discr_row(b)) {
+            cur_discr.copy_from_slice(di_row);
         }
         for s_idx in blk_row.stmts.start..blk_row.stmts.end {
             let stmt = bd::Stmt(s_idx);
@@ -2373,7 +2442,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     let li = l.index();
                     if li < n_locals {
                         bit_set(cur_live.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
                     }
@@ -2382,14 +2451,14 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     let li = l.index();
                     if li < n_locals {
                         bit_clear(cur_live.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
                     }
                 }
                 bd::StmtKind::Assign { dest, value } => {
                     let dl = body.place(dest).local.index();
-                    if let Some(slot) = cur_discr.get_mut(dl) {
+                    if let Some(slot) = cur_discr.as_mut_slice().get_mut(dl) {
                         *slot = KnownDiscr::Unknown;
                     }
                     if let bd::Value::Borrow {
@@ -2399,25 +2468,25 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     } = value
                     {
                         let bl = body.place(place).local.index();
-                        if let Some(slot) = cur_discr.get_mut(bl) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(bl) {
                             *slot = KnownDiscr::Unknown;
                         }
                     }
                 }
                 bd::StmtKind::SetDiscriminant { place, .. } | bd::StmtKind::Deinit(place) => {
                     let pl = body.place(place).local.index();
-                    if let Some(slot) = cur_discr.get_mut(pl) {
+                    if let Some(slot) = cur_discr.as_mut_slice().get_mut(pl) {
                         *slot = KnownDiscr::Unknown;
                     }
                 }
                 bd::StmtKind::Drop { place, .. } => {
                     let dropped_local = body.place(place).local;
                     if is_cleanup
-                        && cleanup_init_reached.get(b).copied().unwrap_or(false)
-                        && let Some(any_row) = cleanup_any_init_in.get(b)
+                        && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false)
+                        && let Some(any_row) = cleanup_any_init_in.as_slice().get(row(b))
                     {
                         let dl = dropped_local.index();
-                        if dl < n_locals && !bit_get(any_row.as_slice(), dl) {
+                        if dl < n_locals && !bit_get(any_row, dl) {
                             out.cleanup_uninit_drops.push(stmt);
                             continue;
                         }
@@ -2435,11 +2504,11 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                         continue;
                     }
                     if is_cleanup
-                        && cleanup_init_reached.get(b).copied().unwrap_or(false)
-                        && let Some(maybe_row) = cleanup_maybe_init_in.get(b)
+                        && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false)
+                        && let Some(maybe_row) = cleanup_maybe_init_in.as_slice().get(row(b))
                     {
                         let dl = dropped_local.index();
-                        if dl < n_locals && !bit_get(maybe_row.as_slice(), dl) {
+                        if dl < n_locals && !bit_get(maybe_row, dl) {
                             continue;
                         }
                     }
@@ -2468,7 +2537,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     }
                     let is_partial_open = top_dk == Some(fl::DropKind::Open);
                     let top_known_discr = if !is_cleanup && body.place(place).proj.is_none() {
-                        cur_discr.get(dropped_local.index()).copied().unwrap_or(KnownDiscr::Unknown)
+                        cur_discr.as_slice().get(dropped_local.index()).copied().unwrap_or(KnownDiscr::Unknown)
                     } else {
                         KnownDiscr::Unknown
                     };
@@ -2484,7 +2553,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                             _ => None,
                         }
                     };
-                    let pinned_region_pat = local_owner.get(dropped_local.index()).copied().flatten();
+                    let pinned_region_pat = local_owner.as_slice().get(dropped_local.index()).copied().flatten();
 
                     candidates.clear();
                     for l_idx in 1..n_locals {
@@ -2503,7 +2572,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                         if !bit_get(cur_live.as_slice(), l_idx) {
                             continue;
                         }
-                        let Some((_, base_ty, form)) = local_tree_ty.get(l_idx).copied().flatten() else {
+                        let Some((_, base_ty, form)) = local_tree_ty.as_slice().get(l_idx).copied().flatten() else {
                             continue;
                         };
                         // For parameters at scope exit, reverse declaration order drops later
@@ -2515,7 +2584,7 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                             && matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                             && l.0 > dropped_local.0
                             && form == BindingForm::Owned
-                            && local_needs_drop.get(l_idx).copied().unwrap_or(false)
+                            && local_needs_drop.as_slice().get(l_idx).copied().unwrap_or(false)
                         {
                             continue;
                         }
@@ -2523,7 +2592,6 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                             &proj.flow,
                             proj.flow_local(dropped_local),
                             proj.flow_local(l),
-                            alloc,
                         ) {
                             continue;
                         }
@@ -2539,10 +2607,10 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                                 false
                             }
                         } else if is_cleanup
-                            && cleanup_init_reached.get(b).copied().unwrap_or(false)
-                            && let Some(init_row) = cleanup_init_in.get(b)
+                            && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false)
+                            && let Some(init_row) = cleanup_init_in.as_slice().get(row(b))
                         {
-                            bit_get(init_row.as_slice(), l_idx)
+                            bit_get(init_row, l_idx)
                         } else {
                             matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                         };
@@ -2578,9 +2646,9 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                     let has_discr_narrow = !matches!(top_known_discr, KnownDiscr::Unreached | KnownDiscr::Unknown);
                     if !is_partial_open && !has_discr_narrow {
                         needs_buf.clear();
-                        resolve_all_needs(&lookup, store_tys, out.tys.view(), pty_tree, &mut needs_buf, alloc);
+                        resolve_needs_in(&lookup, store_tys, out.tys.view(), pty_tree, &mut needs_buf);
                         if !needs_buf.is_empty() {
-                            let plan_opt = match select_need_for_candidates(
+                            let plan_opt = match select_need_in(
                                 needs_buf.as_slice(),
                                 candidates.as_slice(),
                                 store_tys,
@@ -2588,11 +2656,12 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                                 &mut scratch_bindings,
                             ) {
                                 MultiResolveOutcome::Resolved { need_idx, local } => {
-                                    if let Some(matched) = needs_buf.get(need_idx).copied() {
+                                    if let Some(matched) = needs_buf.as_slice().get(need_idx).copied() {
                                         let ctx_local = bd::Local(local);
                                         let ctx_l_ty = body.local(ctx_local).ty;
                                         let (base_ty, form) = peel_binding_ty(tys, ctx_l_ty);
                                         let ctx_base_tree = local_tree_ty
+                                            .as_slice()
                                             .get(blaze_own::blaze_int::idx(local))
                                             .copied()
                                             .flatten()
@@ -2675,7 +2744,6 @@ fn compute_body_drop_with_plans_inner<'a, P: crate::seam::FrontEnd, A: core::all
                         top_flow_info.map(|(fs, fp)| (&proj.flow, &loan_facts.init, fs, fp)),
                         top_known_discr,
                         &mut out,
-                        alloc,
                         0,
                     )? {
                         StructuralBuild::NotDropWith => {}
@@ -2852,13 +2920,13 @@ fn build_structural_plan_node<'a, 'p, P, F, A>(
     ty: tc::PTy,
     candidates: &[CandidateBinding],
     local_tree_ty: &[Option<(tc::PTy, tc::PTy, BindingForm)>],
-    scratch_bindings: &mut AVec<'a, ScopeBinding>,
+    scratch_bindings: &mut Vec<ScopeBinding>,
     flow_ctx: Option<(&fl::Flow<A>, &fl::moves::Inits<A>, fl::Stmt, fl::Place)>,
     known_discr: KnownDiscr,
     out: &mut BodyDropWithPlans<'a>,
-    alloc: Alloc<'a>,
     depth: u32,
 ) -> Result<StructuralBuild, tc::ResolveError>
+using alloc: Alloc<'a>
 where
     P: crate::seam::FrontEnd,
     F: Fn(tc::Shape) -> &'p [ImplPattern],
@@ -2878,10 +2946,10 @@ where
     //    Skip when `node_is_open` or `has_discr_narrow` so partially-moved / arm-narrowed
     //    sub-composites decompose structurally.
     if !node_is_open && !has_discr_narrow {
-        let mut needs: AVec<'a, MatchedNeed> = AVec::new_in(alloc);
-        resolve_all_needs(lookup, store_tys, out.tys.view(), ty, &mut needs, alloc);
+        let mut needs = Covariant::new(Vec::<MatchedNeed>::new(), alloc);
+        resolve_needs_in(lookup, store_tys, out.tys.view(), ty, &mut needs);
         if !needs.is_empty() {
-            return match select_need_for_candidates(
+            return match select_need_in(
                 needs.as_slice(),
                 candidates,
                 store_tys,
@@ -2889,7 +2957,7 @@ where
                 scratch_bindings,
             ) {
                 MultiResolveOutcome::Resolved { need_idx, local } => {
-                    let Some(matched) = needs.get(need_idx).copied() else {
+                    let Some(matched) = needs.as_slice().get(need_idx).copied() else {
                         return Ok(StructuralBuild::Missing);
                     };
                     let Some((ctx_l_ty, ctx_base_ty, form)) = local_tree_ty.get(local as usize).copied().flatten() else {
@@ -2951,11 +3019,11 @@ where
     };
     match node {
         tc::PNode::Tuple(list) | tc::PNode::Record(_, list) => {
-            let mut elem_tys: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            let mut elem_tys = Covariant::new(Vec::<tc::PTy>::new(), alloc);
             if let Ok(sl) = out.tys.view().list(list) {
                 elem_tys.extend_from_slice(sl);
             }
-            let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+            let mut field_entries = Covariant::new(Vec::<StructuralField>::new(), alloc);
             for (fi, &fty) in elem_tys.iter().enumerate().rev() {
                 let fidx = fi as u32;
                 let (skip, maybe_flag, child_flow) = match flow_ctx {
@@ -2989,7 +3057,6 @@ where
                     child_flow,
                     KnownDiscr::Unknown,
                     out,
-                    alloc,
                     depth + 1,
                 )? {
                     StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -3041,7 +3108,6 @@ where
                 None,
                 KnownDiscr::Unknown,
                 out,
-                alloc,
                 depth + 1,
             )? {
                 StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -3113,7 +3179,7 @@ where
                     Ok(StructuralBuild::Node(node_id))
                 };
             }
-            let mut subst_args: AVec<'a, tc::PTy> = AVec::new_in(alloc);
+            let mut subst_args = Covariant::new(Vec::<tc::PTy>::new(), alloc);
             if let Ok(sl) = out.tys.view().list(adt_args) {
                 subst_args.extend_from_slice(sl);
             }
@@ -3148,7 +3214,7 @@ where
                 let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
                     return Ok(StructuralBuild::NotDropWith);
                 };
-                let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                let mut field_entries = Covariant::new(Vec::<StructuralField>::new(), alloc);
                 let mut saw_linear_field = false;
                 for (fi, f) in fields.iter().enumerate().rev() {
                     let fidx = fi as u32;
@@ -3197,7 +3263,6 @@ where
                         child_flow,
                         KnownDiscr::Unknown,
                         out,
-                        alloc,
                         depth + 1,
                     )? {
                         StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -3264,7 +3329,7 @@ where
                 let Ok(discr_ty) = out.tys.intern(discr_node) else {
                     return Ok(StructuralBuild::NotDropWith);
                 };
-                let mut arm_entries: AVec<'a, StructuralArm> = AVec::new_in(alloc);
+                let mut arm_entries = Covariant::new(Vec::<StructuralArm>::new(), alloc);
                 for (vi, variant) in info.variants.iter().enumerate() {
                     let v_idx = vi as u32;
                     let vflow = flow_ctx.map(|(flow, inits, fs, fp)| {
@@ -3292,7 +3357,7 @@ where
                     let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
                         return Ok(StructuralBuild::NotDropWith);
                     };
-                    let mut field_entries: AVec<'a, StructuralField> = AVec::new_in(alloc);
+                    let mut field_entries = Covariant::new(Vec::<StructuralField>::new(), alloc);
                     for (fi, f) in fields.iter().enumerate().rev() {
                         let fidx = fi as u32;
                         let (skip, maybe_flag, child_flow) = match vflow {
@@ -3342,7 +3407,6 @@ where
                             child_flow,
                             KnownDiscr::Unknown,
                             out,
-                            alloc,
                             depth + 1,
                         )? {
                             StructuralBuild::NotDropWith => return Ok(StructuralBuild::NotDropWith),
@@ -3752,12 +3816,13 @@ fn collect_open_parts<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
     bp: Option<bd::Place>,
     parent_kind: fl::DropKind,
     ty: tc::PTy,
-    prefix: &mut AVec<'a, blaze_body_drops::Field>,
-    field_buf: &mut AVec<'a, blaze_body_drops::Field>,
-    part_spans: &mut AVec<'a, (u32, u32, blaze_body_drops::PartState)>,
-    alloc: Alloc<'a>,
+    prefix: &mut Vec<blaze_body_drops::Field>,
+    field_buf: &mut Vec<blaze_body_drops::Field>,
+    part_spans: &mut Vec<(u32, u32, blaze_body_drops::PartState)>,
     depth: u32,
-) -> bool {
+) -> bool
+using alloc: Alloc<'a>
+{
     use blaze_body_drops::{Field, NeedsDrop, PartState};
     if depth > MAX_STRUCTURAL_DEPTH {
         return false;
@@ -3765,7 +3830,7 @@ fn collect_open_parts<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
     let Ok(node) = body.body().ty(&tys, ty) else {
         return false;
     };
-    let mut field_entries: AVec<'a, (u32, Option<tc::PTy>, Option<bd::Place>, bool)> = AVec::new_in(alloc);
+    let mut field_entries = Covariant::new(Vec::<(u32, Option<tc::PTy>, Option<bd::Place>, bool)>::new(), alloc);
     match node {
         tc::PNode::Tuple(l) | tc::PNode::Record(_, l) => {
             let Ok(entries) = body.body().ty_list(&tys, l) else {
@@ -3864,7 +3929,6 @@ fn collect_open_parts<'a, P: crate::seam::FrontEnd, A: core::alloc::Allocator>(
                     prefix,
                     field_buf,
                     part_spans,
-                    alloc,
                     depth + 1,
                 ) {
                     prefix.pop();
@@ -3950,264 +4014,266 @@ pub fn build_drop_with_body_if_needed<P: crate::seam::FrontEnd, A: core::alloc::
     // Phase 1: collect flat `Field` paths, `(field_start, field_end, PartState)` spans, and
     // `(variant, discr, part_start, part_end)` spans for every `fl::DropKind::Open` drop so we
     // hand real `DropState::Partial` / `DropState::Enum` to `blaze-body-drops::elaborate`.
-    let mut field_buf: AVec<'_, blaze_body_drops::Field> = AVec::new_in(scratch);
-    let mut part_spans: AVec<'_, (u32, u32, blaze_body_drops::PartState)> = AVec::new_in(scratch);
-    let mut variant_spans: AVec<'_, (u32, u128, u32, u32)> = AVec::new_in(scratch);
-    let mut prefix: AVec<'_, blaze_body_drops::Field> = AVec::new_in(scratch);
-    let mut drop_states: AVec<'_, (bd::Stmt, PreDropState)> = AVec::new_in(scratch);
+    let elab = with alloc = scratch {
+        let mut field_buf = Covariant::new(Vec::<blaze_body_drops::Field>::new(), scratch);
+        let mut part_spans = Covariant::new(Vec::<(u32, u32, blaze_body_drops::PartState)>::new(), scratch);
+        let mut variant_spans = Covariant::new(Vec::<(u32, u128, u32, u32)>::new(), scratch);
+        let mut prefix = Covariant::new(Vec::<blaze_body_drops::Field>::new(), scratch);
+        let mut drop_states = Covariant::new(Vec::<(bd::Stmt, PreDropState)>::new(), scratch);
 
-    for s_idx in 0..verified.stmts() {
-        let stmt = bd::Stmt(s_idx);
-        let bd::StmtKind::Drop { place, .. } = verified.stmt(stmt).kind else {
-            continue;
-        };
-        let (Some(fs), Some(fp)) = (proj.flow_stmt(stmt), proj.flow_place(place)) else {
-            continue;
-        };
-        let kind = fl::moves::drop_kind(&proj.flow, &inits, fs, fp);
-        let pre = match kind {
-            fl::DropKind::Static => PreDropState::Init,
-            fl::DropKind::Nothing => PreDropState::Uninit,
-            fl::DropKind::Flag => PreDropState::Maybe,
-            fl::DropKind::Open => {
-                // For `DropWithPlan::Structural`, `blaze-body-drops` already drops per-field from
-                // `dw_plans.tree()` and uses `DropState::Partial(_)` to suppress a whole-place
-                // drop flag (`elaborate.rs:609`).
-                if matches!(dw_plans.plan_for(stmt), DropWithPlan::Structural { .. }) {
-                    PreDropState::Partial { start: 0, end: 0 }
-                } else if let Some(pty) = owned_place_ty(verified, place)
-                    && let Ok(node) = verified.body().ty(&tys, pty)
-                {
-                    if let tc::PNode::Adt(adt_key, adt_args) = node
-                        && let Some(info) = program.adt(adt_key)
-                        && matches!(info.kind, tc::AdtKind::Enum)
+        for s_idx in 0..verified.stmts() {
+            let stmt = bd::Stmt(s_idx);
+            let bd::StmtKind::Drop { place, .. } = verified.stmt(stmt).kind else {
+                continue;
+            };
+            let (Some(fs), Some(fp)) = (proj.flow_stmt(stmt), proj.flow_place(place)) else {
+                continue;
+            };
+            let kind = fl::moves::drop_kind(&proj.flow, &inits, fs, fp);
+            let pre = match kind {
+                fl::DropKind::Static => PreDropState::Init,
+                fl::DropKind::Nothing => PreDropState::Uninit,
+                fl::DropKind::Flag => PreDropState::Maybe,
+                fl::DropKind::Open => {
+                    // For `DropWithPlan::Structural`, `blaze-body-drops` already drops per-field from
+                    // `dw_plans.tree()` and uses `DropState::Partial(_)` to suppress a whole-place
+                    // drop flag (`elaborate.rs:609`).
+                    if matches!(dw_plans.plan_for(stmt), DropWithPlan::Structural { .. }) {
+                        PreDropState::Partial { start: 0, end: 0 }
+                    } else if let Some(pty) = owned_place_ty(verified, place)
+                        && let Ok(node) = verified.body().ty(&tys, pty)
                     {
-                        if let Ok(repr) = program.repr(adt_key) {
-                            let (discr_node, width): (tc::PNode, u32) = match repr.int {
-                                Some(blaze_build::layout::IntRepr::Signed(it)) => {
-                                    let w = match it {
-                                        tc::IntTy::I8 => 8,
-                                        tc::IntTy::I16 => 16,
-                                        tc::IntTy::I32 => 32,
-                                        tc::IntTy::I64 | tc::IntTy::Isize => 64,
-                                        tc::IntTy::I128 => 128,
-                                    };
-                                    (tc::PNode::Int(it), w)
-                                }
-                                Some(blaze_build::layout::IntRepr::Unsigned(ut)) => {
-                                    let w = match ut {
-                                        tc::UintTy::U8 => 8,
-                                        tc::UintTy::U16 => 16,
-                                        tc::UintTy::U32 => 32,
-                                        tc::UintTy::U64 | tc::UintTy::Usize => 64,
-                                        tc::UintTy::U128 => 128,
-                                    };
-                                    (tc::PNode::Uint(ut), w)
-                                }
-                                None => (tc::PNode::Int(tc::IntTy::Isize), 64),
-                            };
-                            let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
-                            let discr_ty = find_node_in_body(verified, tys, discr_node).unwrap_or(bool_ty);
-                            let v_start = blaze_own::blaze_int::Int::saturate::<u32>(variant_spans.len());
-                            let mut all_ok = true;
-                            for (vi, variant) in info.variants.iter().enumerate() {
-                                let v_idx = blaze_own::blaze_int::Int::saturate::<u32>(vi);
-                                let vfp = child_flow_place(&proj.flow, fp, fl::Proj::Downcast(v_idx));
-                                let vkind = match vfp {
-                                    Some(q) => fl::moves::drop_kind(&proj.flow, &inits, fs, q),
-                                    None => fl::DropKind::Static,
+                        if let tc::PNode::Adt(adt_key, adt_args) = node
+                            && let Some(info) = program.adt(adt_key)
+                            && matches!(info.kind, tc::AdtKind::Enum)
+                        {
+                            if let Ok(repr) = program.repr(adt_key) {
+                                let (discr_node, width): (tc::PNode, u32) = match repr.int {
+                                    Some(blaze_build::layout::IntRepr::Signed(it)) => {
+                                        let w = match it {
+                                            tc::IntTy::I8 => 8,
+                                            tc::IntTy::I16 => 16,
+                                            tc::IntTy::I32 => 32,
+                                            tc::IntTy::I64 | tc::IntTy::Isize => 64,
+                                            tc::IntTy::I128 => 128,
+                                        };
+                                        (tc::PNode::Int(it), w)
+                                    }
+                                    Some(blaze_build::layout::IntRepr::Unsigned(ut)) => {
+                                        let w = match ut {
+                                            tc::UintTy::U8 => 8,
+                                            tc::UintTy::U16 => 16,
+                                            tc::UintTy::U32 => 32,
+                                            tc::UintTy::U64 | tc::UintTy::Usize => 64,
+                                            tc::UintTy::U128 => 128,
+                                        };
+                                        (tc::PNode::Uint(ut), w)
+                                    }
+                                    None => (tc::PNode::Int(tc::IntTy::Isize), 64),
                                 };
-                                if vkind == fl::DropKind::Nothing {
-                                    continue;
-                                }
-                                let vbp = child_body_downcast(verified, place, v_idx);
-                                let Ok(raw_d_opt) = program.discriminant(adt_key, v_idx) else {
-                                    all_ok = false;
-                                    break;
-                                };
-                                let raw_d = raw_d_opt.unwrap_or_else(|| i128::from(v_idx));
-                                let discr = raw_d.cast_unsigned() & mask;
-                                let f_start = blaze_own::blaze_int::idx(variant.fields.start);
-                                let f_len = blaze_own::blaze_int::idx(variant.fields.len);
-                                let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
-                                    all_ok = false;
-                                    break;
-                                };
-                                let p_start = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
-                                for (fi, f) in fields.iter().enumerate() {
-                                    let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
-                                    let cfp = vfp.and_then(|p| child_flow_place(&proj.flow, p, fl::Proj::Field(fidx)));
-                                    let ckind = match cfp {
+                                let mask = if width == 128 { u128::MAX } else { (1u128 << width) - 1 };
+                                let discr_ty = find_node_in_body(verified, tys, discr_node).unwrap_or(bool_ty);
+                                let v_start = blaze_own::blaze_int::Int::saturate::<u32>(variant_spans.len());
+                                let mut all_ok = true;
+                                for (vi, variant) in info.variants.iter().enumerate() {
+                                    let v_idx = blaze_own::blaze_int::Int::saturate::<u32>(vi);
+                                    let vfp = child_flow_place(&proj.flow, fp, fl::Proj::Downcast(v_idx));
+                                    let vkind = match vfp {
                                         Some(q) => fl::moves::drop_kind(&proj.flow, &inits, fs, q),
-                                        None => match vkind {
-                                            fl::DropKind::Nothing => fl::DropKind::Nothing,
-                                            fl::DropKind::Flag => fl::DropKind::Flag,
-                                            fl::DropKind::Static | fl::DropKind::Open => fl::DropKind::Static,
-                                        },
+                                        None => fl::DropKind::Static,
                                     };
-                                    if ckind == fl::DropKind::Nothing {
+                                    if vkind == fl::DropKind::Nothing {
                                         continue;
                                     }
-                                    let from_body = vbp.and_then(|p| child_body_field_ty(verified, p, fidx));
-                                    let cbp = from_body.map(|(q, _)| q);
-                                    let mapped = from_body.map(|(_, t)| t).or_else(|| {
-                                        resolve_adt_field_ty_in_body(verified, tys, info.types, f.ty, adt_args)
-                                    });
-                                    let nd = match mapped {
-                                        Some(mt) => {
-                                            classify_needs_drop_simple(program, fn_index, verified, tys, mt, scratch, 0)
-                                                != blaze_body_drops::NeedsDrop::No
-                                        }
-                                        None => {
-                                            classify_needs_drop_portable(program, fn_index, info.types, f.ty, scratch, 0)
-                                                != blaze_body_drops::NeedsDrop::No
-                                        }
+                                    let vbp = child_body_downcast(verified, place, v_idx);
+                                    let Ok(raw_d_opt) = program.discriminant(adt_key, v_idx) else {
+                                        all_ok = false;
+                                        break;
                                     };
-                                    let Some(fty) = mapped else {
-                                        if nd {
-                                            all_ok = false;
-                                            break;
-                                        }
-                                        continue;
+                                    let raw_d = raw_d_opt.unwrap_or_else(|| i128::from(v_idx));
+                                    let discr = raw_d.cast_unsigned() & mask;
+                                    let f_start = blaze_own::blaze_int::idx(variant.fields.start);
+                                    let f_len = blaze_own::blaze_int::idx(variant.fields.len);
+                                    let Some(fields) = info.fields.get(f_start..f_start + f_len) else {
+                                        all_ok = false;
+                                        break;
                                     };
-                                    prefix.clear();
-                                    prefix.push(blaze_body_drops::Field { index: fidx, ty: fty });
-                                    match ckind {
-                                        fl::DropKind::Nothing => {}
-                                        fl::DropKind::Static => {
-                                            if nd {
-                                                let s = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
-                                                field_buf.extend_from_slice(prefix.as_slice());
-                                                let e = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
-                                                part_spans.push((s, e, blaze_body_drops::PartState::Init));
-                                            }
+                                    let p_start = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                                    for (fi, f) in fields.iter().enumerate() {
+                                        let fidx = blaze_own::blaze_int::Int::saturate::<u32>(fi);
+                                        let cfp = vfp.and_then(|p| child_flow_place(&proj.flow, p, fl::Proj::Field(fidx)));
+                                        let ckind = match cfp {
+                                            Some(q) => fl::moves::drop_kind(&proj.flow, &inits, fs, q),
+                                            None => match vkind {
+                                                fl::DropKind::Nothing => fl::DropKind::Nothing,
+                                                fl::DropKind::Flag => fl::DropKind::Flag,
+                                                fl::DropKind::Static | fl::DropKind::Open => fl::DropKind::Static,
+                                            },
+                                        };
+                                        if ckind == fl::DropKind::Nothing {
+                                            continue;
                                         }
-                                        fl::DropKind::Flag => {
-                                            if nd {
-                                                let s = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
-                                                field_buf.extend_from_slice(prefix.as_slice());
-                                                let e = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
-                                                part_spans.push((s, e, blaze_body_drops::PartState::Maybe));
+                                        let from_body = vbp.and_then(|p| child_body_field_ty(verified, p, fidx));
+                                        let cbp = from_body.map(|(q, _)| q);
+                                        let mapped = from_body.map(|(_, t)| t).or_else(|| {
+                                            resolve_adt_field_ty_in_body(verified, tys, info.types, f.ty, adt_args)
+                                        });
+                                        let nd = match mapped {
+                                            Some(mt) => {
+                                                classify_needs_drop_simple(program, fn_index, verified, tys, mt, scratch, 0)
+                                                    != blaze_body_drops::NeedsDrop::No
                                             }
-                                        }
-                                        fl::DropKind::Open => {
-                                            if !collect_open_parts(
-                                                program,
-                                                fn_index,
-                                                verified,
-                                                tys,
-                                                &proj.flow,
-                                                &inits,
-                                                fs,
-                                                cfp,
-                                                cbp,
-                                                ckind,
-                                                fty,
-                                                &mut prefix,
-                                                &mut field_buf,
-                                                &mut part_spans,
-                                                scratch,
-                                                1,
-                                            ) {
+                                            None => {
+                                                classify_needs_drop_portable(program, fn_index, info.types, f.ty, scratch, 0)
+                                                    != blaze_body_drops::NeedsDrop::No
+                                            }
+                                        };
+                                        let Some(fty) = mapped else {
+                                            if nd {
                                                 all_ok = false;
                                                 break;
                                             }
+                                            continue;
+                                        };
+                                        prefix.clear();
+                                        prefix.push(blaze_body_drops::Field { index: fidx, ty: fty });
+                                        match ckind {
+                                            fl::DropKind::Nothing => {}
+                                            fl::DropKind::Static => {
+                                                if nd {
+                                                    let s = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                    field_buf.extend_from_slice(prefix.as_slice());
+                                                    let e = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                    part_spans.push((s, e, blaze_body_drops::PartState::Init));
+                                                }
+                                            }
+                                            fl::DropKind::Flag => {
+                                                if nd {
+                                                    let s = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                    field_buf.extend_from_slice(prefix.as_slice());
+                                                    let e = blaze_own::blaze_int::Int::saturate::<u32>(field_buf.len());
+                                                    part_spans.push((s, e, blaze_body_drops::PartState::Maybe));
+                                                }
+                                            }
+                                            fl::DropKind::Open => {
+                                                if !collect_open_parts(
+                                                    program,
+                                                    fn_index,
+                                                    verified,
+                                                    tys,
+                                                    &proj.flow,
+                                                    &inits,
+                                                    fs,
+                                                    cfp,
+                                                    cbp,
+                                                    ckind,
+                                                    fty,
+                                                    &mut prefix,
+                                                    &mut field_buf,
+                                                    &mut part_spans,
+                                                    1,
+                                                ) {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
+                                    if !all_ok {
+                                        break;
+                                    }
+                                    let p_end = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                                    if p_start < p_end {
+                                        variant_spans.push((v_idx, discr, p_start, p_end));
+                                    }
                                 }
+                                let v_end = blaze_own::blaze_int::Int::saturate::<u32>(variant_spans.len());
                                 if !all_ok {
-                                    break;
+                                    PreDropState::Maybe
+                                } else if v_start == v_end {
+                                    PreDropState::Uninit
+                                } else {
+                                    PreDropState::Enum { discr_ty, start: v_start, end: v_end }
                                 }
-                                let p_end = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
-                                if p_start < p_end {
-                                    variant_spans.push((v_idx, discr, p_start, p_end));
-                                }
-                            }
-                            let v_end = blaze_own::blaze_int::Int::saturate::<u32>(variant_spans.len());
-                            if !all_ok {
+                            } else {
                                 PreDropState::Maybe
-                            } else if v_start == v_end {
+                            }
+                        } else {
+                            let p_start = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                            prefix.clear();
+                            let ok = collect_open_parts(
+                                program,
+                                fn_index,
+                                verified,
+                                tys,
+                                &proj.flow,
+                                &inits,
+                                fs,
+                                Some(fp),
+                                Some(place),
+                                kind,
+                                pty,
+                                &mut prefix,
+                                &mut field_buf,
+                                &mut part_spans,
+                                0,
+                            );
+                            let p_end = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
+                            if !ok {
+                                PreDropState::Maybe
+                            } else if p_start == p_end {
                                 PreDropState::Uninit
                             } else {
-                                PreDropState::Enum { discr_ty, start: v_start, end: v_end }
+                                PreDropState::Partial { start: p_start, end: p_end }
                             }
-                        } else {
-                            PreDropState::Maybe
                         }
                     } else {
-                        let p_start = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
-                        prefix.clear();
-                        let ok = collect_open_parts(
-                            program,
-                            fn_index,
-                            verified,
-                            tys,
-                            &proj.flow,
-                            &inits,
-                            fs,
-                            Some(fp),
-                            Some(place),
-                            kind,
-                            pty,
-                            &mut prefix,
-                            &mut field_buf,
-                            &mut part_spans,
-                            scratch,
-                            0,
-                        );
-                        let p_end = blaze_own::blaze_int::Int::saturate::<u32>(part_spans.len());
-                        if !ok {
-                            PreDropState::Maybe
-                        } else if p_start == p_end {
-                            PreDropState::Uninit
-                        } else {
-                            PreDropState::Partial { start: p_start, end: p_end }
-                        }
+                        PreDropState::Maybe
                     }
-                } else {
-                    PreDropState::Maybe
                 }
-            }
+            };
+            drop_states.push((stmt, pre));
+        }
+        drop_states.sort_unstable_by_key(|&(s, _)| s.0);
+
+        // Phase 2: freeze `field_buf` -> build `parts` -> freeze `parts` -> build `variants`.
+        let field_slice = field_buf.as_slice();
+        let mut parts = Covariant::new(Vec::<blaze_body_drops::Part<'_>>::with_capacity(part_spans.len()), scratch);
+        for &(s, e, state) in part_spans.iter() {
+            parts.push(blaze_body_drops::Part {
+                path: field_slice
+                    .get(blaze_own::blaze_int::idx(s)..blaze_own::blaze_int::idx(e))
+                    .unwrap_or(&[]),
+                state,
+            });
+        }
+        let part_slice = parts.as_slice();
+        let mut variants = Covariant::new(
+            Vec::<blaze_body_drops::VariantDrop<'_>>::with_capacity(variant_spans.len()),
+            scratch,
+        );
+        for &(variant, discr, ps, pe) in variant_spans.iter() {
+            variants.push(blaze_body_drops::VariantDrop {
+                variant,
+                discr,
+                parts: part_slice
+                    .get(blaze_own::blaze_int::idx(ps)..blaze_own::blaze_int::idx(pe))
+                    .unwrap_or(&[]),
+            });
+        }
+
+        let drop_facts = DropWithBodyFacts {
+            body: verified,
+            tys,
+            bool_ty,
+            states: drop_states.as_slice(),
+            parts: part_slice,
+            variants: variants.as_slice(),
+            dw_plans: &dw_plans,
+            classify_needs_drop: |ty| classify_needs_drop_simple(program, fn_index, verified, tys, ty, scratch, 0),
         };
-        drop_states.push((stmt, pre));
+        blaze_body_drops::elaborate(verified, &drop_facts, scratch)
     }
-    drop_states.sort_unstable_by_key(|&(s, _)| s.0);
-
-    // Phase 2: freeze `field_buf` -> build `parts` -> freeze `parts` -> build `variants`.
-    let field_slice = field_buf.as_slice();
-    let mut parts: AVec<'_, blaze_body_drops::Part<'_>> = AVec::with_capacity_in(part_spans.len(), scratch);
-    for &(s, e, state) in part_spans.iter() {
-        parts.push(blaze_body_drops::Part {
-            path: field_slice
-                .get(blaze_own::blaze_int::idx(s)..blaze_own::blaze_int::idx(e))
-                .unwrap_or(&[]),
-            state,
-        });
-    }
-    let part_slice = parts.as_slice();
-    let mut variants: AVec<'_, blaze_body_drops::VariantDrop<'_>> =
-        AVec::with_capacity_in(variant_spans.len(), scratch);
-    for &(variant, discr, ps, pe) in variant_spans.iter() {
-        variants.push(blaze_body_drops::VariantDrop {
-            variant,
-            discr,
-            parts: part_slice
-                .get(blaze_own::blaze_int::idx(ps)..blaze_own::blaze_int::idx(pe))
-                .unwrap_or(&[]),
-        });
-    }
-
-    let drop_facts = DropWithBodyFacts {
-        body: verified,
-        tys,
-        bool_ty,
-        states: drop_states.as_slice(),
-        parts: part_slice,
-        variants: variants.as_slice(),
-        dw_plans: &dw_plans,
-        classify_needs_drop: |ty| classify_needs_drop_simple(program, fn_index, verified, tys, ty, scratch, 0),
-    };
-    let elab = blaze_body_drops::elaborate(verified, &drop_facts, scratch)
         .map_err(|err| blaze_build::BuildError::Malformed {
             what: match err {
                 blaze_body_drops::ElabError::Copy { .. } => "blaze-body-drops elaborate refused DropWith body: Copy",
@@ -4392,17 +4458,19 @@ mod tests {
             }
         };
 
-        let mut needs = AVec::new_in(alloc);
-        resolve_all_needs(&lookup, store.view(), store.view(), vec_buf, &mut needs, alloc);
-        assert_eq!(needs.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
+        let mut needs = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            resolve_needs_in(&lookup, store.view(), store.view(), vec_buf, &mut needs.0);
+            assert_eq!(needs.0.len(), 1, "Vec<Buf> must resolve DropWith<&Ctx>");
 
-        needs.clear();
-        resolve_all_needs(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs, alloc);
-        assert_eq!(needs.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
+            needs.0.clear();
+            resolve_needs_in(&lookup, store.view(), store.view(), vec_vec_buf, &mut needs.0);
+            assert_eq!(needs.0.len(), 1, "nested Vec<Vec<Buf>> must resolve DropWith<&Ctx>");
 
-        needs.clear();
-        resolve_all_needs(&lookup, store.view(), store.view(), vec_txn, &mut needs, alloc);
-        assert!(needs.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
+            needs.0.clear();
+            resolve_needs_in(&lookup, store.view(), store.view(), vec_txn, &mut needs.0);
+            assert!(needs.0.is_empty(), "Vec<Txn> (no DropWith on Txn) must NOT match");
+        }
     }
 
     #[test]
@@ -4425,7 +4493,7 @@ mod tests {
         let _ = b1.ret(span);
         let flow_none = b1.finish().expect("flow_none valid");
         assert!(
-            !brand_compatible_in_flow(&flow_none, fl::Local(1), fl::Local(2), alloc),
+            !with alloc = alloc { brand_compatible_in_flow(&flow_none, fl::Local(1), fl::Local(2)) },
             "distinct placeholder brands with no equality bound must be incompatible"
         );
 
@@ -4441,7 +4509,7 @@ mod tests {
         let _ = b2.ret(span);
         let flow_one_way = b2.finish().expect("flow_one_way valid");
         assert!(
-            !brand_compatible_in_flow(&flow_one_way, fl::Local(1), fl::Local(2), alloc),
+            !with alloc = alloc { brand_compatible_in_flow(&flow_one_way, fl::Local(1), fl::Local(2)) },
             "one-way outlives bound must NOT equate distinct invariant brands"
         );
 
@@ -4461,11 +4529,11 @@ mod tests {
         let _ = b3.ret(span);
         let flow_eq = b3.finish().expect("flow_eq valid");
         assert!(
-            brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(2), alloc),
+            with alloc = alloc { brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(2)) },
             "mutually equated placeholder brands must be compatible"
         );
         assert!(
-            !brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(3), alloc),
+            !with alloc = alloc { brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(3)) },
             "unrelated third brand must remain incompatible"
         );
     }

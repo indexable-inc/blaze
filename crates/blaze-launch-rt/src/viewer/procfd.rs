@@ -35,15 +35,20 @@ pub fn gather(pid: u32, alloc: Alloc<'_>) -> Result<Resources<'_>, ResourcesErro
 }
 
 #[cfg(target_os = "macos")]
-fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Result<(), ResourcesError> {
-    use blaze_own::AVec;
+mod macos_procfd {
+    use blaze_own::Alloc;
+    use blaze_own::cap::Vec;
+    use blaze_sys::Errno;
     use blaze_sys::posix::{
         net::{AF_INET, AF_INET6, IPPROTO_TCP},
         proc::{INI_IPV4, PROX_FDTYPE_SOCKET, PROX_FDTYPE_VNODE, VREG},
         thread::{proc_fd_list_capacity, proc_fd_socket_info, proc_fd_vnode_path, proc_fdinfo, proc_list_fds, socket_info},
     };
 
-    use super::resources::{End, Ip, Proto, Socket, TcpState};
+    use crate::guarded::guard;
+
+    use super::{Resources, ResourcesError, refused};
+    use super::super::resources::{End, Ip, Proto, Socket, TcpState};
 
     /// `IPPROTO_UDP` (netinet/in.h).
     const IPPROTO_UDP: i32 = 17;
@@ -81,47 +86,56 @@ fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Resul
         })
     }
 
-    let pid = facts.pid;
-    let listed = "proc_pidinfo(PROC_PIDLISTFDS)";
-    // The list's room from libproc's own first answer (the table and 20 spare); a descriptor
-    // opened between the two calls past the spare is not listed, as with any snapshot.
-    let room = proc_fd_list_capacity(raw).map_err(|errno| refused(listed, pid, errno))?;
-    let mut fds = AVec::from_elem_in(proc_fdinfo::default(), room, alloc);
-    let got = proc_list_fds(raw, &mut fds).map_err(|errno| refused(listed, pid, errno))?;
-    fds.truncate(got);
-    for fd in fds.iter() {
-        facts.fd_count = facts.fd_count.saturating_add(1);
-        match fd.proc_fdtype {
-            PROX_FDTYPE_SOCKET if facts.wants_socket() => match proc_fd_socket_info(raw, fd.proc_fd) {
-                Ok(info) => {
-                    if let Some(socket) = socket(&info.psi) {
-                        facts.push_socket(socket);
-                    }
+    pub(super) fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Result<(), ResourcesError> {
+        let pid = facts.pid;
+        let listed = "proc_pidinfo(PROC_PIDLISTFDS)";
+        // The list's room from libproc's own first answer (the table and 20 spare); a descriptor
+        // opened between the two calls past the spare is not listed, as with any snapshot.
+        let room = proc_fd_list_capacity(raw).map_err(|errno| refused(listed, pid, errno))?;
+        with alloc = alloc {
+            let mut fds = guard(Vec::from_elem(proc_fdinfo::default(), room), alloc);
+            let got = proc_list_fds(raw, &mut fds).map_err(|errno| refused(listed, pid, errno))?;
+            fds.truncate(got);
+            for fd in fds.iter() {
+                facts.fd_count = facts.fd_count.saturating_add(1);
+                match fd.proc_fdtype {
+                    PROX_FDTYPE_SOCKET if facts.wants_socket() => match proc_fd_socket_info(raw, fd.proc_fd) {
+                        Ok(info) => {
+                            if let Some(socket) = socket(&info.psi) {
+                                facts.push_socket(socket);
+                            }
+                        }
+                        Err(Errno::BadF) => {}
+                        Err(errno) => return Err(refused("proc_pidfdinfo(PROC_PIDFDSOCKETINFO)", pid, errno)),
+                    },
+                    PROX_FDTYPE_VNODE if facts.wants_file() => match proc_fd_vnode_path(raw, fd.proc_fd) {
+                        Ok(info) => {
+                            if info.pvip.vip_vi.vi_type == VREG {
+                                facts.push_file(info.pvip.path());
+                            }
+                        }
+                        Err(Errno::BadF) => {}
+                        Err(errno) => return Err(refused("proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)", pid, errno)),
+                    },
+                    _ => {}
                 }
-                Err(Errno::BadF) => {}
-                Err(errno) => return Err(refused("proc_pidfdinfo(PROC_PIDFDSOCKETINFO)", pid, errno)),
-            },
-            PROX_FDTYPE_VNODE if facts.wants_file() => match proc_fd_vnode_path(raw, fd.proc_fd) {
-                Ok(info) => {
-                    if info.pvip.vip_vi.vi_type == VREG {
-                        facts.push_file(info.pvip.path());
-                    }
-                }
-                Err(Errno::BadF) => {}
-                Err(errno) => return Err(refused("proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)", pid, errno)),
-            },
-            _ => {}
+            }
+            Ok(())
         }
     }
-    Ok(())
 }
+
+#[cfg(target_os = "macos")]
+use macos_procfd::gather_os;
 
 #[cfg(target_os = "linux")]
 fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Result<(), ResourcesError> {
     use core::fmt::Write as _;
     use std::{fs, io, os::unix::ffi::OsStrExt};
 
-    use blaze_own::{AString, AVec};
+    use blaze_own::{AVec, FixedString, cap::Vec};
+
+    use crate::guarded::guard;
 
     use super::resources::{FdLink, Proto, fd_link, proc_net_sockets};
 
@@ -133,56 +147,66 @@ fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Resul
         refused(call, pid, errno)
     }
 
-    let pid = facts.pid;
-    let mut path = AString::new_in(alloc);
-    let _ = write!(path, "/proc/{raw}/fd");
-    let listing = "opendir(/proc/<pid>/fd)";
-    let entries = fs::read_dir(path.as_str()).map_err(|error| io_refused(listing, pid, &error))?;
-    let mut links: AVec<'_, (u32, AVec<'_, u8>)> = AVec::new_in(alloc);
-    for entry in entries {
-        let entry = entry.map_err(|error| io_refused(listing, pid, &error))?;
-        let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
-        match fs::read_link(entry.path()) {
-            Ok(target) => links.push((fd, AVec::from_slice_in(target.as_os_str().as_bytes(), alloc))),
-            // Closed since the listing: no longer open.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_refused("readlink(/proc/<pid>/fd/<n>)", pid, &error)),
-        }
-    }
-    links.sort_unstable_by_key(|&(fd, _)| fd);
-    let mut wanted: AVec<'_, u64> = AVec::new_in(alloc);
-    for (_, target) in links.iter() {
-        if let FdLink::Socket(inode) = fd_link(target) {
-            wanted.push(inode);
-        }
-    }
-    wanted.sort_unstable();
-    wanted.dedup();
-    let mut sockets = AVec::new_in(alloc);
-    if !wanted.is_empty() {
-        let tables: [(&str, &'static str, Proto, bool); 4] = [
-            ("tcp", "read(/proc/<pid>/net/tcp)", Proto::Tcp, false),
-            ("tcp6", "read(/proc/<pid>/net/tcp6)", Proto::Tcp, true),
-            ("udp", "read(/proc/<pid>/net/udp)", Proto::Udp, false),
-            ("udp6", "read(/proc/<pid>/net/udp6)", Proto::Udp, true),
-        ];
-        for (table, call, proto, v6) in tables {
-            path.clear();
-            let _ = write!(path, "/proc/{raw}/net/{table}");
-            let bytes = match super::read_bounded(path.as_str(), MOST_TABLE_BYTES, alloc) {
-                Ok(bytes) => bytes,
-                // A kernel without IPv6 has no `6` tables: no socket is in them.
-                Err(error) if error.kind() == io::ErrorKind::NotFound && v6 => continue,
-                Err(error) => return Err(io_refused(call, pid, &error)),
+    with alloc = alloc {
+        let pid = facts.pid;
+        // A decimal i32 and the longest table name fit in this path.
+        let mut path = FixedString::<64>::new();
+        let _ = write!(path, "/proc/{raw}/fd");
+        let listing = "opendir(/proc/<pid>/fd)";
+        let entries = fs::read_dir(path.as_str()).map_err(|error| io_refused(listing, pid, &error))?;
+        let mut links = guard(Vec::new(), alloc);
+        for entry in entries {
+            let entry = entry.map_err(|error| io_refused(listing, pid, &error))?;
+            let Some(fd) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+                continue;
             };
-            proc_net_sockets(&bytes, proto, v6, &wanted, &mut sockets).map_err(|_| refused(call, pid, Errno::Inval))?;
+            match fs::read_link(entry.path()) {
+                Ok(target) => links.push((fd, guard(Vec::from_slice(target.as_os_str().as_bytes()), alloc))),
+                // Closed since the listing: no longer open.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_refused("readlink(/proc/<pid>/fd/<n>)", pid, &error)),
+            }
         }
+        links.sort_unstable_by_key(|&(fd, _)| fd);
+        let mut wanted = guard(Vec::new(), alloc);
+        for (_, target) in links.iter() {
+            if let FdLink::Socket(inode) = fd_link(target.get().0.as_slice()) {
+                wanted.push(inode);
+            }
+        }
+        wanted.sort_unstable();
+        let mut kept = usize::from(!wanted.is_empty());
+        for at in 1..wanted.len() {
+            if wanted[kept - 1] != wanted[at] {
+                wanted.swap(kept, at);
+                kept += 1;
+            }
+        }
+        wanted.truncate(kept);
+        let mut sockets = AVec::new_in(alloc);
+        if !wanted.is_empty() {
+            let tables: [(&str, &'static str, Proto, bool); 4] = [
+                ("tcp", "read(/proc/<pid>/net/tcp)", Proto::Tcp, false),
+                ("tcp6", "read(/proc/<pid>/net/tcp6)", Proto::Tcp, true),
+                ("udp", "read(/proc/<pid>/net/udp)", Proto::Udp, false),
+                ("udp6", "read(/proc/<pid>/net/udp6)", Proto::Udp, true),
+            ];
+            for (table, call, proto, v6) in tables {
+                path.clear();
+                let _ = write!(path, "/proc/{raw}/net/{table}");
+                let bytes = match super::read_bounded(path.as_str(), MOST_TABLE_BYTES, alloc) {
+                    Ok(bytes) => bytes,
+                    // A kernel without IPv6 has no `6` tables: no socket is in them.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && v6 => continue,
+                    Err(error) => return Err(io_refused(call, pid, &error)),
+                };
+                proc_net_sockets(&bytes, proto, v6, &wanted, &mut sockets).map_err(|_| refused(call, pid, Errno::Inval))?;
+            }
+        }
+        sockets.sort_unstable_by_key(|&(inode, _)| inode);
+        for (_, target) in links.iter() {
+            facts.add_linux_fd(target.get().0.as_slice(), &sockets);
+        }
+        Ok(())
     }
-    sockets.sort_unstable_by_key(|&(inode, _)| inode);
-    for (_, target) in links.iter() {
-        facts.add_linux_fd(target, &sockets);
-    }
-    Ok(())
 }

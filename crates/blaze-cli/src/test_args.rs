@@ -28,11 +28,13 @@
 
 #![cfg_attr(not(test), allow(dead_code, reason = "wired by the driver's lane: main.rs `command`'s test arm calls `parse` on the words after `--`"))]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_run::Nanos;
 use blaze_run::plan::{Config, FailFast, Filter, Ignored};
 use blaze_run::report::Format;
 use blaze_run::zygote::{self, PoolError, ProcessMode};
+
+use crate::guarded::Scratch;
 
 /// A test's bound when `--deadline` is not given (test.md, "One process per test": 60 s).
 pub(crate) const DEFAULT_DEADLINE: Nanos = Nanos(60_000_000_000);
@@ -98,10 +100,9 @@ impl<'w> TestTargetFilter<'w> {
 const TAKEN: &str = "FILTER, --exact, --skip, --ignored, --include-ignored, --list, --format json|pretty, --test-threads, --nocapture, --benches, --run-all, --deadline, --fail-fast, --no-fail-fast";
 
 /// `blaze test`'s arguments, parsed. Borrows the words (`'w`); the skip list is in `'a`.
-#[derive(Debug)]
 pub(crate) struct TestArgs<'w, 'a> {
     pub filter: Filter<'w>,
-    pub skip: AVec<'a, &'w str>,
+    pub skip: Scratch<'a, &'w str>,
     pub ignored: Ignored,
     pub benches: bool,
     pub run_all: bool,
@@ -251,7 +252,7 @@ fn once<'w, T>(slot: &mut Option<T>, value: T, flag: &'static str) -> Result<(),
 pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<TestArgs<'w, 'a>, TestArgsError<'w>> {
     let mut filter: Option<&'w str> = None;
     let mut exact = false;
-    let mut skip: AVec<'a, &'w str> = Vec::new_in(alloc);
+    let mut skip = with alloc = alloc { Scratch::new() };
     let (mut only_ignored, mut include_ignored) = (false, false);
     let (mut fail_fast, mut no_fail_fast) = (false, false);
     let (mut benches, mut run_all, mut list, mut nocapture) = (false, false, false, false);
@@ -277,7 +278,9 @@ pub(crate) fn parse<'w, 'a>(words: &'w [&'w str], alloc: Alloc<'a>) -> Result<Te
             },
             _ => {
                 if let Some(text) = value(words, &mut at, word, "--skip")? {
-                    skip.push(text);
+                    with alloc = alloc {
+                        skip.push(text);
+                    }
                 } else if let Some(text) = value(words, &mut at, word, "--format")? {
                     let chosen = match text {
                         "json" => Format::Json,
@@ -527,9 +530,8 @@ mod tests {
         assert_eq!(args.passed, words);
         // A refusal's words name the flag.
         let refused = parse(&["--shuffle"], alloc).map(|_| ()).unwrap_err();
-        let mut text = blaze_own::Vec::new_in(alloc);
-        core::fmt::write(&mut Utf8(&mut text), format_args!("{refused}")).unwrap_or_else(|_| panic!("a refusal's words"));
-        let text = core::str::from_utf8(text.as_slice()).unwrap_or_else(|_| panic!("UTF-8"));
+        let text = crate::guarded::format_scratch(alloc, format_args!("{refused}"));
+        let text = text.0.as_str();
         assert!(text.starts_with("`blaze test` does not take `--shuffle`"), "{text}");
     }
 
@@ -544,16 +546,6 @@ mod tests {
                 }
             }
             panic!("the words {words:?} gave the skip list {got:?}, which no row expects")
-        }
-    }
-
-    /// A `fmt::Write` into bytes.
-    struct Utf8<'v, 'a>(&'v mut blaze_own::AVec<'a, u8>);
-
-    impl core::fmt::Write for Utf8<'_, '_> {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.0.extend_from_slice(s.as_bytes());
-            Ok(())
         }
     }
 

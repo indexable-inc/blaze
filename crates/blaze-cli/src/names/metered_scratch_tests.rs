@@ -19,11 +19,12 @@
 //!   with r < 1 and C >= 2000; the control's scratch ran 0 calls; and the profile row of the
 //!   `Reset` run names `call scratch peak S over C calls`.
 
-use core::fmt::Write as _;
 
-use blaze_id::{CrateItemKey, ItemKey};
+use blaze_id::CrateItemKey;
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, Erased};
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, Erased};
+use crate::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
 use blaze_scope::graph::Sysroot;
 use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
 use blaze_surface::Edition;
@@ -53,9 +54,9 @@ impl<'a, 't: 'a> SourceTexts<'a> for Fixture<'t> {
 /// What one resolve of the fixture wrote and held.
 struct Ran<'o> {
     /// The crate's names record.
-    record: AVec<'o, u8>,
+    record: Guarded<'o, Vec<u8>>,
     /// Each expansion's call key, text and origin bytes, in call order.
-    texts: AVec<'o, u8>,
+    texts: Scratch<'o, u8>,
     expansions: usize,
     /// The crate frame's peak, measured before anything else is made in it.
     peak: usize,
@@ -63,7 +64,7 @@ struct Ran<'o> {
     scratch_peak: u64,
     scratch_calls: u64,
     /// The profile's row.
-    row: AString<'o>,
+    row: Guarded<'o, String>,
 }
 
 fn run<'o>(mode: CallScratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
@@ -92,24 +93,29 @@ fn run<'o>(mode: CallScratch, text: &str, out: Alloc<'o>) -> Ran<'o> {
     let bytes = metered.finish(Label::of(format_args!("fixture")));
     let krate = names.krate(0);
     let record = blaze_scope::names_record::encode(blaze_own::Arena::of(bump), krate).unwrap_or_else(|e| panic!("the names record: {e:?}"));
-    let record = AVec::from_slice_in(&record[..], out);
-    let mut made: AVec<'_, (ItemKey, &str, Option<&[u8]>)> = AVec::with_capacity_in(krate.expansions.len(), g);
-    made.extend(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));
+    let record = with alloc = out { guard(Vec::from_slice(&record[..]), out) };
+    let mut made = with alloc = g {
+        let mut made = Scratch::with_capacity(krate.expansions.len());
+        made.extend_from_iter(krate.expansions.iter().filter_map(|(call, e)| e.made.map(|m| (*call, m.text, m.origins.ok()))));
+        made
+    };
     made.sort_unstable_by_key(|(call, _, _)| *call);
-    let mut texts = AVec::new_in(out);
-    for (call, text, origins) in made.iter() {
-        texts.extend_from_slice(&call.0.0);
-        texts.extend_from_slice(text.as_bytes());
-        match origins {
-            Some(bytes) => {
-                texts.push(1);
-                texts.extend_from_slice(bytes);
+    let texts = with alloc = out {
+        let mut texts = Scratch::new();
+        for (call, text, origins) in made.iter() {
+            texts.extend_from_slice(&call.0.0);
+            texts.extend_from_slice(text.as_bytes());
+            match origins {
+                Some(bytes) => {
+                    texts.push(1);
+                    texts.extend_from_slice(bytes);
+                }
+                None => texts.push(0),
             }
-            None => texts.push(0),
         }
-    }
-    let mut row = AString::new_in(out);
-    write!(row, "{bytes}").unwrap_or_else(|e| panic!("the profile's row: {e}"));
+        texts
+    };
+    let row = format_scratch(out, format_args!("{bytes}"));
     Ran { record, texts, expansions: made.len(), peak, scratch_peak: bytes.scratch_peak, scratch_calls: bytes.scratch_calls, row }
 }
 
@@ -118,8 +124,9 @@ fn the_metered_call_scratch_resets_after_each_call() {
     let frame = Frame::new(Tag::Nameres).unwrap_or_else(|e| panic!("the test's frame: {e:?}"));
     let erased = Erased::new(&frame);
     let out = erased.handle();
-    let mut text = AString::new_in(out);
-    text.push_str(
+    let text = with alloc = out {
+        let mut text = guard(String::new(), out);
+        text.0.push_str(
         "#![no_core]
 pub trait Named { fn id() -> u32; }
 macro_rules! named {
@@ -130,18 +137,20 @@ macro_rules! named {
     };
 }
 ",
-    );
-    for at in 0..CALLS {
-        writeln!(text, "named!(S{at}, {at});").unwrap_or_else(|e| panic!("the fixture's text: {e}"));
-    }
-    let kept = run(CallScratch::Kept, text.as_str(), out);
-    let reset = run(CallScratch::Reset, text.as_str(), out);
+        );
+        for at in 0..CALLS {
+            format_into(&mut text.0, format_args!("named!(S{at}, {at});\n"));
+        }
+        text
+    };
+    let kept = run(CallScratch::Kept, text.0.as_str(), out);
+    let reset = run(CallScratch::Reset, text.0.as_str(), out);
     // The control ran no call in the scratch; the driver's ran every call in it.
     assert_eq!(kept.scratch_calls, 0, "the control's Metered runs no work in its scratch");
     assert!(reset.scratch_calls >= CALLS as u64, "every call ran in the scratch ({} of {CALLS})", reset.scratch_calls);
     assert!(kept.expansions >= CALLS, "every call expanded ({} of {CALLS})", kept.expansions);
     // Same bytes out (rule 25).
-    let record_equal = kept.record[..] == reset.record[..];
+    let record_equal = kept.record.0[..] == reset.record.0[..];
     let texts_equal = kept.texts[..] == reset.texts[..];
     let ratio = (reset.peak as u64 + reset.scratch_peak) as f64 / kept.peak as f64;
     std::println!(
@@ -154,7 +163,6 @@ macro_rules! named {
     assert!(reset.peak < kept.peak, "the call's work is gone from the crate's frame ({} B, the control's {} B)", reset.peak, kept.peak);
     assert!(ratio < 1.0, "the crate frame and the scratch together hold less than every call's work kept: ratio {ratio:.3}");
     // The profile's row names the scratch.
-    let mut named = AString::new_in(out);
-    write!(named, "call scratch peak {} over {} calls", reset.scratch_peak, reset.scratch_calls).unwrap_or_else(|e| panic!("the row's words: {e}"));
-    assert!(reset.row.as_str().contains(named.as_str()), "the row names the call scratch: {}", reset.row.as_str());
+    let named = format_scratch(out, format_args!("call scratch peak {} over {} calls", reset.scratch_peak, reset.scratch_calls));
+    assert!(reset.row.0.as_str().contains(named.0.as_str()), "the row names the call scratch: {}", reset.row.0.as_str());
 }

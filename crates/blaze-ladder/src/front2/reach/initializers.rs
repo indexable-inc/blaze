@@ -43,6 +43,7 @@ use std::alloc::Global;
 use std::vec::Vec;
 
 use blaze_lower::scoped::Prepares;
+use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, ItemKey};
 
@@ -52,11 +53,12 @@ use crate::front2::body::{Body, lower_fn, lower_member};
 use crate::front2::check::{Records, check_body};
 use crate::front2::spell::Spelling;
 use crate::front2::statics::MOST_STATICS;
+use crate::guarded::{Covariant, guard};
 
 /// The statics and constants whose initializers one walk has read.
 pub(super) struct Initializers {
     /// Every static and constant noted, sorted: each initializer read once (rule 77).
-    seen: Vec<ItemKey, Global>,
+    seen: Covariant<'static, CapVec<ItemKey>>,
     /// How many of the census's bodies were read for names already.
     bodies_read: usize,
     firsts_read: bool,
@@ -66,19 +68,19 @@ pub(super) struct Initializers {
 
 impl Initializers {
     pub(super) fn new() -> Initializers {
-        Initializers { seen: Vec::new_in(Global), bodies_read: 0, firsts_read: false, coerced: super::instances::Coerced::default() }
+        Initializers { seen: Covariant::new(CapVec::new(), Alloc::global()), bodies_read: 0, firsts_read: false, coerced: super::instances::Coerced::default() }
     }
 
     /// Notes each static and constant `c` names that is not noted yet, with the body that
     /// named it (`from`).
-    fn note(&mut self, from: ItemKey, c: &Checked<'_>, todo: &mut Vec<(ItemKey, ItemKey), Global>) {
+    fn note(&mut self, from: ItemKey, c: &Checked<'_>, todo: &mut CapVec<(ItemKey, ItemKey)>) using alloc: Alloc<'_> {
         for d in c.expr_defs.column::<1>().iter() {
             let k = match *d {
                 tc::Def::Static(k, _) | tc::Def::Const(k) => k,
                 _ => continue,
             };
             if let Err(at) = self.seen.binary_search(&k) {
-                self.seen.insert(at, k);
+                self.seen.insert_shift(at, k);
                 todo.push((from, k));
             }
         }
@@ -104,15 +106,21 @@ impl Initializers {
     where
         B: core::ops::Deref<Target = [(Body<'n>, Checked<'static>)]> + Extend<(Body<'n>, Checked<'static>)>,
     {
-        let mut todo: Vec<(ItemKey, ItemKey), Global> = Vec::new_in(Global);
+        let alloc = Alloc::global();
+        let mut todo = guard(CapVec::new(), alloc);
+        let todo = &mut todo.0;
         if !self.firsts_read {
             self.firsts_read = true;
             for c in firsts {
-                self.note(AMBIENT, c, &mut todo);
+                with alloc = alloc {
+                    self.note(AMBIENT, c, todo);
+                }
             }
         }
         for (body, c) in bodies.get(self.bodies_read..).unwrap_or(&[]) {
-            self.note(body.owner, c, &mut todo);
+            with alloc = alloc {
+                self.note(body.owner, c, todo);
+            }
         }
         self.bodies_read = bodies.len();
         let before = queue.len();
@@ -145,10 +153,12 @@ impl Initializers {
             };
             let c = checked;
             self.coerced.read(&c);
-            let mut more: Vec<(ItemKey, ItemKey), Global> = Vec::new_in(Global);
-            self.note(k, &c, &mut more);
-            more.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            todo.extend(more);
+            with alloc = alloc {
+                let mut more = guard(CapVec::new(), alloc);
+                self.note(k, &c, &mut more.0);
+                more.0.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+                todo.extend_from_slice(more.0.as_slice());
+            }
             // The body-owner rule (module docs): an initializer that writes a closure is its
             // closures' owner row.
             if !c.closures.is_empty() {

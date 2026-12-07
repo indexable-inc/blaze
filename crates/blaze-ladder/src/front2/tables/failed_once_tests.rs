@@ -20,7 +20,8 @@
 
 use core::fmt::Write as _;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::Covariant;
 use blaze_sim::{Broke, Config, Tape, check as sim_check, control};
 
 use super::head::{CellFailure, FailPlant, WANT_BYTES, head_task, want_bytes};
@@ -82,7 +83,7 @@ fn label(names: Src, w: Want) -> &'static str {
 
 /// One order's run: each cell's line, by its bytes; and the cells kept frozen and failed.
 struct Run {
-    lines: AVec<'static, ([u8; WANT_BYTES], &'static str, Text)>,
+    lines: Covariant<'static, Vec<([u8; WANT_BYTES], &'static str, Text)>>,
     frozen: usize,
     failed: usize,
 }
@@ -95,7 +96,7 @@ fn asked_in(names: Src, sized: Option<blaze_id::ItemKey>, frame: &'static blaze_
     let mut source = SeededHeads::new(SeededHeadsOpts { names: view, sized, pointers: crate::front2::receiver::Pointers::NOT_LOOKED_UP, frame, scratch: g, alloc: g, consts: None, known: None, owners: Some(&rec) });
     source.plant_failures(plant);
     // (cell, first answer, answer asked again)
-    let mut answers: AVec<'static, (Want, Text, Text)> = AVec::new_in(g);
+    let mut answers = Covariant::new(Vec::new(), g);
     for pass in 0..2 {
         for (at, w) in order.iter().copied().enumerate() {
             rec.enter(w);
@@ -111,7 +112,7 @@ fn asked_in(names: Src, sized: Option<blaze_id::ItemKey>, frame: &'static blaze_
                 }
             }
             match pass {
-                0 => answers.push((w, said, Text::new_in(g))),
+                0 => with alloc = g { answers.push((w, said, Text::new_in(g))) },
                 _ => answers[at].2 = said,
             }
         }
@@ -119,7 +120,7 @@ fn asked_in(names: Src, sized: Option<blaze_id::ItemKey>, frame: &'static blaze_
     if let Some(why) = rec.broken() {
         return Err(Broke::Harness(blaze_own::text::format(g, format_args!("the owned recorder refused: {why}")).as_str().into()));
     }
-    let mut lines: AVec<'static, ([u8; WANT_BYTES], &'static str, Text)> = AVec::new_in(g);
+    let mut lines = Covariant::new(Vec::new(), g);
     for (w, first, again) in answers.iter() {
         let mut line = Text::new_in(g);
         let _ = write!(line, "first {first}; again {again}; failure ");
@@ -154,7 +155,7 @@ fn asked_in(names: Src, sized: Option<blaze_id::ItemKey>, frame: &'static blaze_
             return Err(Broke::Harness(blaze_own::text::format(g, format_args!("the reads of {}: {why}", label(names, *w))).as_str().into()));
         }
         let _ = write!(line, " ]");
-        lines.push((want_bytes(*w), label(names, *w), line));
+        with alloc = g { lines.push((want_bytes(*w), label(names, *w), line)); }
     }
     lines.sort_unstable_by_key(|(at, _, _)| *at);
     Ok(Run { lines, frozen: source.kept_len(), failed: source.failed_len() })
@@ -164,8 +165,9 @@ fn asked_in(names: Src, sized: Option<blaze_id::ItemKey>, frame: &'static blaze_
 fn case(tape: &Tape, plant: FailPlant) -> Result<(), Broke> {
     let (names, sized, frame) = world_of(WORLD);
     let reference = cells(names);
-    let mut order: AVec<'static, Want> = AVec::new_in(a());
-    order.extend_from_slice(&reference);
+    let mut order = with alloc = a() {
+        Covariant::new(Vec::from_slice(&reference), alloc)
+    };
     tape.shuffle(&mut order[..], "the order the cells are asked in");
     let keyed = asked_in(names, sized, frame, &reference, plant)?;
     let shuffled = asked_in(names, sized, frame, &order, plant)?;

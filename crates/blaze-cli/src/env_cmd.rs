@@ -22,8 +22,30 @@ use blaze_env::{
     parse_latest_stable_json, plan_env_update, render_freshness_banner, render_shell_delta,
     render_shell_hook, validate_repo_env, verify_and_decode_lock, verify_artifact,
 };
-use blaze_own::{Box as OwnBox, Erased, FrameString, FrameVec, Heap, Vec as OwnVec};
-use blaze_text::{Shown, Writes};
+use blaze_own::{Box as OwnBox, Erased, FrameVec, Heap, Vec as OwnVec};
+use blaze_own::cap::String as CapString;
+use blaze_text::{Put, Shown, Writes};
+use crate::guarded::{Guarded, format_scratch, guard};
+
+struct EnvText<'a>(Guarded<'a, CapString>);
+
+impl<'a> EnvText<'a> {
+    fn new(arena: blaze_own::Arena<'a>) -> Self {
+        Self(guard(CapString::new(), arena.alloc()))
+    }
+
+    fn as_str(&self) -> &str {
+        self.0.0.as_str()
+    }
+}
+
+impl Put for EnvText<'_> {
+    fn put_str(&mut self, text: &str) {
+        with alloc = self.0.1 {
+            self.0.0.push_str(text);
+        }
+    }
+}
 use bstd::Cx;
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
@@ -163,10 +185,9 @@ fn blaze_home_path_str<'a>(env: Option<&Env>, arena: blaze_own::Arena<'a>) -> &'
     }
     match crate::user_home(env) {
         Ok(Some(home)) if !home.is_empty() => {
-            let mut s = FrameString::new();
-            s.push_str(&arena, home.trim_end_matches('/'));
-            s.push_str(&arena, "/.blaze");
-            return s.into_str();
+            let home = home.trim_end_matches('/');
+            let path = format_scratch(arena.alloc(), format_args!("{home}/.blaze"));
+            return arena.put_str(path.0.as_str());
         }
         Ok(_) => {}
         Err(e) => bstd::error::ignored(e, EnvIgnore::UnreadableUserHome),
@@ -300,8 +321,8 @@ pub(crate) fn maybe_warn_outdated_blaze(
         return;
     }
 
-    let mut banner = FrameString::new();
-    let wrote = render_freshness_banner(&status, err.is_terminal(), &mut banner.sink(&arena));
+    let mut banner = EnvText::new(arena);
+    let wrote = render_freshness_banner(&status, err.is_terminal(), &mut banner);
     if wrote {
         if let Err(io_err) = err.write(cx, banner.as_str()) {
             bstd::error::ignored(io_err, Ignore::OptionalFreshnessProbe);
@@ -318,12 +339,9 @@ fn synthesize_verified_artifact<'a>(
 ) -> Result<blaze_env::VerifiedArtifact<'a>, EnvError> {
     // Deterministic content-addressed receipt derived from canonical `(name, version, target)`
     // until remote release artifact bytes are downloaded by the network fetch driver.
-    let mut receipt = FrameString::new();
-    {
-        let mut s = receipt.sink(&arena);
-        s.str("BZBT01:").str(name).byte(b'@').str(version).byte(b':').show(&target);
-    }
-    let payload = receipt.into_str().as_bytes();
+    let mut receipt = EnvText::new(arena);
+    receipt.str("BZBT01:").str(name).byte(b'@').str(version).byte(b':').show(&target);
+    let payload = arena.put_str(receipt.as_str()).as_bytes();
     let candidate = CandidateArtifact {
         name,
         exact_version: version,
@@ -362,7 +380,8 @@ fn lock_repo_env<'a>(
     let verified_blaze =
         synthesize_verified_artifact("blaze", blaze_ver, host.platform, CapProfile::Workspace, arena)
             .map_err(|e| core_err(e, heap))?;
-    let mut verified_pkgs = FrameVec::new();
+    let alloc = arena.alloc();
+    let mut verified_pkgs = with alloc = alloc { crate::guarded::Scratch::new() };
     for spec in manifest.packages.as_slice() {
         let art = synthesize_verified_artifact(
             spec.name,
@@ -372,9 +391,9 @@ fn lock_repo_env<'a>(
             arena,
         )
         .map_err(|e| core_err(e, heap))?;
-        verified_pkgs
-            .try_push(&arena, art)
-            .map_err(|_| core_err(EnvError::AllocFailed, heap))?;
+        with alloc = alloc {
+            verified_pkgs.try_push(art).map_err(|_| core_err(EnvError::AllocFailed, heap))?;
+        }
     }
 
     let plan = plan_env_update(
@@ -438,8 +457,8 @@ pub(crate) fn run_update(
     );
 
     if check_only {
-        let mut line = FrameString::new();
-        if render_freshness_banner(&status, err.is_terminal(), &mut line.sink(&arena)) {
+        let mut line = EnvText::new(arena);
+        if render_freshness_banner(&status, err.is_terminal(), &mut line) {
             err.write(cx, line.as_str())?;
             return Ok(Status::FAILED);
         }
@@ -449,9 +468,9 @@ pub(crate) fn run_update(
 
     if read_opt_file(cx, &root, REPO_CONFIG_FILE, arena).is_some() {
         let locked = lock_repo_env(cx, &root, arena, heap)?;
-        let mut msg = FrameString::new();
+        let mut msg = EnvText::new(arena);
         {
-            let mut s = msg.sink(&arena);
+            let s = &mut msg;
             s.str("updated `blaze.lock` (blaze ")
                 .str(locked.lock().blaze_pin.exact_version)
                 .str(", ")
@@ -487,9 +506,9 @@ pub(crate) fn run_update(
         .map_err(|e| core_err(e, heap))?;
         let encoded = encode_lock(&sealed, arena).map_err(|e| core_err(e, heap))?;
         write_file_synced(cx, &hdir, GLOBAL_LOCK_FILE, encoded.as_str().as_bytes())?;
-        let mut msg = FrameString::new();
+        let mut msg = EnvText::new(arena);
         {
-            let mut s = msg.sink(&arena);
+            let s = &mut msg;
             s.str("updated `~/.blaze/env.lock` (blaze ")
                 .str(blaze_ver)
                 .str(", seal ")
@@ -537,18 +556,18 @@ pub(crate) fn run_env(
 
     match action {
         "init" => {
-            let mut starter = FrameString::new();
+            let mut starter = EnvText::new(arena);
             {
-                let mut s = starter.sink(&arena);
+                let s = &mut starter;
                 s.str("#[blaze::pure]\npub fn env(host: Target) -> Env {\n    Env::new()\n        .blaze(\"")
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n        .var(\"BLAZE_ENV_ACTIVE\", \"1\")\n}\n");
             }
             write_file_synced(cx, &root, REPO_CONFIG_FILE, starter.as_str().as_bytes())?;
             let locked = lock_repo_env(cx, &root, arena, heap)?;
-            let mut msg = FrameString::new();
+            let mut msg = EnvText::new(arena);
             {
-                let mut s = msg.sink(&arena);
+                let s = &mut msg;
                 s.str("initialized `blaze.rs` and sealed `blaze.lock` (digest ")
                     .show(&locked.lock_digest())
                     .byte(b')');
@@ -558,9 +577,9 @@ pub(crate) fn run_env(
         }
         "lock" | "update" => {
             let locked = lock_repo_env(cx, &root, arena, heap)?;
-            let mut msg = FrameString::new();
+            let mut msg = EnvText::new(arena);
             {
-                let mut s = msg.sink(&arena);
+                let s = &mut msg;
                 s.str("wrote `blaze.lock` (BLZENV01, manifest ")
                     .show(&locked.lock().manifest_digest)
                     .str(", seal ")
@@ -591,9 +610,9 @@ pub(crate) fn run_env(
             let validated = validate_repo_env(repo_kind, manifest_opt.as_ref(), lock_opt.as_ref())
                 .map_err(|e| core_err(e, heap))?;
 
-            let mut msg = FrameString::new();
+            let mut msg = EnvText::new(arena);
             {
-                let mut s = msg.sink(&arena);
+                let s = &mut msg;
                 match validated {
                     RepoValidation::NoRepoEnv => {
                         s.str("repo env: none (using global `~/.blaze/env.lock`)");
@@ -622,8 +641,8 @@ pub(crate) fn run_env(
             let shell = arg2
                 .and_then(ShellKind::parse)
                 .ok_or_else(|| msg_err("`blaze env hook` requires a shell: `bash`, `zsh`, or `fish`", heap))?;
-            let mut script = FrameString::new();
-            render_shell_hook(shell, &mut script.sink(&arena));
+            let mut script = EnvText::new(arena);
+            render_shell_hook(shell, &mut script);
             out.write(cx, script.as_str())?;
             Ok(Status::OK)
         }
@@ -684,8 +703,8 @@ pub(crate) fn run_env(
             )
             .map_err(|e| core_err(e, heap))?;
 
-            let mut script = FrameString::new();
-            render_shell_delta(&delta, shell, &mut script.sink(&arena));
+            let mut script = EnvText::new(arena);
+            render_shell_delta(&delta, shell, &mut script);
             out.write(cx, script.as_str())?;
             Ok(Status::OK)
         }
@@ -735,9 +754,9 @@ fn run_home_action(
 
     match action {
         "init" => {
-            let mut starter = FrameString::new();
+            let mut starter = EnvText::new(arena);
             {
-                let mut s = starter.sink(&arena);
+                let s = &mut starter;
                 s.str("#[blaze::pure]\npub fn home(host: Target) -> Home {\n    Home::new()\n        .blaze(\"")
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n        .shell(\"zsh\")\n}\n");
@@ -791,9 +810,9 @@ fn run_home_action(
             .map_err(|e| core_err(e, heap))?;
             let encoded = encode_lock(&sealed, arena).map_err(|e| core_err(e, heap))?;
             write_file_synced(cx, &home_dir, HOME_LOCK_FILE, encoded.as_str().as_bytes())?;
-            let mut msg = FrameString::new();
+            let mut msg = EnvText::new(arena);
             {
-                let mut s = msg.sink(&arena);
+                let s = &mut msg;
                 s.str("sealed `~/.blaze/home.lock` (digest ")
                     .show(&sealed.lock_digest())
                     .byte(b')');
@@ -809,8 +828,8 @@ fn run_home_action(
                 .map_err(|e| core_err(e, heap))?;
             let plan = diff_home_specs(plat, None, &spec, arena).map_err(|e| core_err(e, heap))?;
 
-            let mut summary = FrameString::new();
-            render_switch_summary(&plan, &mut summary.sink(&arena));
+            let mut summary = EnvText::new(arena);
+            render_switch_summary(&plan, &mut summary);
             out.write(cx, summary.as_str())?;
             if action == "diff" || dry_run {
                 return Ok(Status::OK);
@@ -830,9 +849,9 @@ fn run_home_action(
             let encoded = encode_ledger(&ledger, arena).map_err(|e| core_err(e, heap))?;
             write_file_synced(cx, &home_dir, HOME_LEDGER_FILE, encoded.as_str().as_bytes())?;
 
-            let mut line = FrameString::new();
+            let mut line = EnvText::new(arena);
             {
-                let mut s = line.sink(&arena);
+                let s = &mut line;
                 s.str("switched `blaze home` -> generation ")
                     .show(&rec.gen_id)
                     .str(" (closure ")
@@ -855,9 +874,9 @@ fn run_home_action(
             let rec = ledger.rollback(target).map_err(|e| core_err(e, heap))?;
             let encoded = encode_ledger(&ledger, arena).map_err(|e| core_err(e, heap))?;
             write_file_synced(cx, &home_dir, HOME_LEDGER_FILE, encoded.as_str().as_bytes())?;
-            let mut line = FrameString::new();
+            let mut line = EnvText::new(arena);
             {
-                let mut s = line.sink(&arena);
+                let s = &mut line;
                 s.str("rolled back `blaze home` -> generation ")
                     .show(&rec.gen_id)
                     .str(" (closure ")
@@ -868,13 +887,13 @@ fn run_home_action(
             Ok(Status::OK)
         }
         "status" => {
-            let mut line = FrameString::new();
+            let mut line = EnvText::new(arena);
             match read_opt_file(cx, &home_dir, HOME_LEDGER_FILE, arena)
                 .and_then(|raw| decode_ledger(raw, arena).ok())
                 .and_then(|l| l.current_record())
             {
                 Some(rec) => {
-                    let mut s = line.sink(&arena);
+                    let s = &mut line;
                     s.str("blaze home generation ")
                         .show(&rec.gen_id)
                         .str(" (")
@@ -884,7 +903,7 @@ fn run_home_action(
                         .byte(b')');
                 }
                 None => {
-                    line.push_str(&arena, "blaze home: no active generation (run `blaze home init && blaze home lock && blaze home switch`)");
+                    line.put_str("blaze home: no active generation (run `blaze home init && blaze home lock && blaze home switch`)");
                 }
             }
             out.line(cx, line.as_str())?;
@@ -928,14 +947,14 @@ pub(crate) fn run_os(
 
     match action {
         "init" => {
-            let mut starter = FrameString::new();
+            let mut starter = EnvText::new(arena);
             {
-                let mut s = starter.sink(&arena);
+                let s = &mut starter;
                 s.str("#[blaze::pure]\npub fn system(host: Target) -> System {\n    System::new(host)\n        .hostname(\"blaze-host\")\n        .blaze(\"")
                     .str(BLAZE_VERSION.trim())
                     .str("\")\n}\n");
             }
-            let starter_str = starter.into_str();
+            let starter_str = arena.put_str(starter.as_str());
             write_file_synced(cx, &root, SYSTEM_CONFIG_FILE, starter_str.as_bytes())?;
             let spec = eval_system_source(starter_str, host, PureEvalBudget::SHIPPED, arena)
                 .map_err(|e| core_err(e, heap))?;
@@ -971,8 +990,8 @@ pub(crate) fn run_os(
                 .map_err(|e| core_err(e, heap))?;
             let plan = diff_system_specs(None, &spec, arena).map_err(|e| core_err(e, heap))?;
 
-            let mut summary = FrameString::new();
-            render_switch_summary(&plan, &mut summary.sink(&arena));
+            let mut summary = EnvText::new(arena);
+            render_switch_summary(&plan, &mut summary);
             out.write(cx, summary.as_str())?;
             if action == "diff" || dry_run {
                 return Ok(Status::OK);
@@ -992,9 +1011,9 @@ pub(crate) fn run_os(
             let encoded = encode_ledger(&ledger, arena).map_err(|e| core_err(e, heap))?;
             write_file_synced(cx, &state_dir, SYSTEM_LEDGER_FILE, encoded.as_str().as_bytes())?;
 
-            let mut line = FrameString::new();
+            let mut line = EnvText::new(arena);
             {
-                let mut s = line.sink(&arena);
+                let s = &mut line;
                 s.str("switched `blazeOS` (")
                     .show(&rec.platform)
                     .str(") -> generation ")
@@ -1019,9 +1038,9 @@ pub(crate) fn run_os(
             let rec = ledger.rollback(target).map_err(|e| core_err(e, heap))?;
             let encoded = encode_ledger(&ledger, arena).map_err(|e| core_err(e, heap))?;
             write_file_synced(cx, &state_dir, SYSTEM_LEDGER_FILE, encoded.as_str().as_bytes())?;
-            let mut line = FrameString::new();
+            let mut line = EnvText::new(arena);
             {
-                let mut s = line.sink(&arena);
+                let s = &mut line;
                 s.str("rolled back `blazeOS` -> generation ")
                     .show(&rec.gen_id)
                     .str(" (closure ")
@@ -1041,9 +1060,9 @@ pub(crate) fn run_os(
                 return Ok(Status::OK);
             }
             let current = ledger.current_id();
-            let mut buf = FrameString::new();
+            let mut buf = EnvText::new(arena);
             {
-                let mut s = buf.sink(&arena);
+                let s = &mut buf;
                 for rec in ledger.records() {
                     if current == Some(rec.gen_id) {
                         s.str("* ");
@@ -1063,13 +1082,13 @@ pub(crate) fn run_os(
             Ok(Status::OK)
         }
         "status" => {
-            let mut line = FrameString::new();
+            let mut line = EnvText::new(arena);
             match read_opt_file(cx, &state_dir, SYSTEM_LEDGER_FILE, arena)
                 .and_then(|raw| decode_ledger(raw, arena).ok())
                 .and_then(|l| l.current_record())
             {
                 Some(rec) => {
-                    let mut s = line.sink(&arena);
+                    let s = &mut line;
                     s.str("blazeOS generation ")
                         .show(&rec.gen_id)
                         .str(" (")
@@ -1079,7 +1098,7 @@ pub(crate) fn run_os(
                         .byte(b')');
                 }
                 None => {
-                    line.push_str(&arena, "blazeOS: no active generation (run `blaze os init && blaze os switch`)");
+                    line.put_str("blazeOS: no active generation (run `blaze os init && blaze os switch`)");
                 }
             }
             out.line(cx, line.as_str())?;

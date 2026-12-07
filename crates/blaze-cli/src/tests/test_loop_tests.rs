@@ -28,6 +28,8 @@
 //! `test test_loop::tests::control_a_pass_for_a_test_not_run_is_caught ... ok`.
 
 use blaze_own::{AVec, Alloc, Vec};
+
+use crate::guarded::Scratch;
 use blaze_run::plan::{Address, Config, Exit, Filter, Ignored, Ran};
 use blaze_run::postings::{Ask, FnName};
 use blaze_run::report::Style;
@@ -61,14 +63,12 @@ fn asks_of(i: usize) -> [usize; 2] {
     [i % FNS, (i * 7 + 1) % FNS]
 }
 
-fn holders(f: usize) -> AVec<'static, usize> {
-    let mut out = Vec::new_in(Alloc::global());
-    for i in 0..TESTS {
-        if asks_of(i).contains(&f) {
-            out.push(i);
-        }
+fn holders(f: usize) -> Scratch<'static, usize> {
+    with alloc = Alloc::global() {
+        let mut out = Scratch::new();
+        out.extend_from_iter((0..TESTS).filter(|&i| asks_of(i).contains(&f)));
+        out
     }
-    out
 }
 
 fn address(i: usize, versions: &[u64; FNS]) -> Address {
@@ -81,7 +81,7 @@ fn address(i: usize, versions: &[u64; FNS]) -> Address {
     Address(bytes)
 }
 
-fn put32(out: &mut AVec<'_, u8>, n: u32) {
+fn put32(out: &mut blaze_own::cap::Vec<u8>, n: u32) using alloc: Alloc<'_> {
     out.extend_from_slice(&n.to_le_bytes());
 }
 
@@ -90,30 +90,31 @@ fn put32(out: &mut AVec<'_, u8>, n: u32) {
 /// 64-byte rows sorted by path (the item key, the path's place and length, no expected text, no
 /// ignore reason, no flags), then the paths.
 fn tests_record() -> &'static [u8] {
-    let g = Alloc::global();
-    let mut strings: AVec<'_, u8> = Vec::new_in(g);
-    let mut spans = [(0u32, 0u32); TESTS];
-    for (i, span) in spans.iter_mut().enumerate() {
-        let path = format!("m::t{i}");
-        *span = (strings.len() as u32, path.len() as u32);
-        strings.extend_from_slice(path.as_bytes());
-    }
-    let mut out: AVec<'_, u8> = Vec::new_in(g);
-    out.extend_from_slice(b"BZTS");
-    put32(&mut out, 1);
-    put32(&mut out, TESTS as u32);
-    put32(&mut out, (64 + 64 * TESTS) as u32);
-    put32(&mut out, strings.len() as u32);
-    out.resize(32, 0);
-    out.extend_from_slice(&[0x7e; 32]);
-    for (i, (start, len)) in spans.iter().enumerate() {
-        out.extend_from_slice(&[0x50 + i as u8; 32]);
-        for word in [*start, *len, 0, 0, 0, 0, 0, 0] {
-            put32(&mut out, word);
+    with alloc = Alloc::global() {
+        let mut strings = crate::guarded::Scratch::new();
+        let mut spans = [(0u32, 0u32); TESTS];
+        for (i, span) in spans.iter_mut().enumerate() {
+            let path = format!("m::t{i}");
+            *span = (strings.len() as u32, path.len() as u32);
+            strings.extend_from_slice(path.as_bytes());
         }
+        let mut out = crate::guarded::Scratch::new();
+        out.extend_from_slice(b"BZTS");
+        put32(&mut out, 1);
+        put32(&mut out, TESTS as u32);
+        put32(&mut out, (64 + 64 * TESTS) as u32);
+        put32(&mut out, strings.len() as u32);
+        out.resize(32, 0);
+        out.extend_from_slice(&[0x7e; 32]);
+        for (i, (start, len)) in spans.iter().enumerate() {
+            out.extend_from_slice(&[0x50 + i as u8; 32]);
+            for word in [*start, *len, 0, 0, 0, 0, 0, 0] {
+                put32(&mut out, word);
+            }
+        }
+        out.extend_from_slice(&strings);
+        blaze_scope::resolve::aligned(&out, blaze_own::testing::bump())
     }
-    out.extend_from_slice(&strings);
-    blaze_scope::resolve::aligned(&out, blaze_own::testing::bump())
 }
 
 /// An answer the runner owes the loop.
@@ -134,7 +135,7 @@ struct World {
     seen: [u64; FNS],
     head: Option<AVec<'static, u8>>,
     postings: Option<AVec<'static, u8>>,
-    store: AVec<'static, (Address, Slot, AVec<'static, u8>)>,
+    store: Scratch<'static, (Address, Slot, AVec<'static, u8>)>,
     fail: Option<usize>,
     hang: Option<usize>,
     unbuilt: Option<usize>,
@@ -151,7 +152,7 @@ impl World {
             seen: [1; FNS],
             head: None,
             postings: None,
-            store: Vec::new_in(g),
+            store: with alloc = g { Scratch::new() },
             fail: None,
             hang: None,
             unbuilt: None,
@@ -180,12 +181,12 @@ impl World {
 
 /// What one request did, as the runner saw it.
 struct Seen {
-    runs: AVec<'static, usize>,
-    ended: AVec<'static, usize>,
-    killed: AVec<'static, usize>,
-    not_run: AVec<'static, usize>,
-    flaky: AVec<'static, TestId>,
-    text: AVec<'static, u8>,
+    runs: Scratch<'static, usize>,
+    ended: Scratch<'static, usize>,
+    killed: Scratch<'static, usize>,
+    not_run: Scratch<'static, usize>,
+    flaky: Scratch<'static, TestId>,
+    text: Scratch<'static, u8>,
     status: Status,
 }
 
@@ -199,10 +200,13 @@ fn harness(error: LoopError) -> Broke {
     Broke::Harness(format!("the loop refused: {error}"))
 }
 
-fn sorted(values: &[usize]) -> AVec<'static, usize> {
-    let mut out = Vec::from_slice_in(values, Alloc::global());
-    out.sort_unstable();
-    out
+fn sorted(values: &[usize]) -> Scratch<'static, usize> {
+    with alloc = Alloc::global() {
+        let mut out = Scratch::with_capacity(values.len());
+        out.extend_from_slice(values);
+        out.sort_unstable();
+        out
+    }
 }
 
 /// One `blaze test` request against `world`, every answer and every run's end in an order the
@@ -225,12 +229,12 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
     let postings = world.postings.take();
     let (mut new_head, mut new_postings) = (None, None);
     let mut seen = Seen {
-        runs: Vec::new_in(g),
-        ended: Vec::new_in(g),
-        killed: Vec::new_in(g),
-        not_run: Vec::new_in(g),
-        flaky: Vec::new_in(g),
-        text: Vec::new_in(g),
+        runs: with alloc = g { Scratch::new() },
+        ended: with alloc = g { Scratch::new() },
+        killed: with alloc = g { Scratch::new() },
+        not_run: with alloc = g { Scratch::new() },
+        flaky: with alloc = g { Scratch::new() },
+        text: with alloc = g { Scratch::new() },
         status: Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false },
     };
     let mut status = None;
@@ -239,10 +243,10 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
         machine.plant = plant;
         let mut out: AVec<'_, Effect<'_>> = Vec::new_in(g);
         machine.begin(&mut out).map_err(harness)?;
-        let mut inbox: AVec<'_, Pending> = Vec::new_in(g);
-        inbox.push(Pending::Checked);
+        let mut inbox = with alloc = g { Scratch::new() };
+        with alloc = g { inbox.push(Pending::Checked) };
         // (test, started, ends; `None`: it never ends by itself)
-        let mut running: AVec<'_, (usize, Nanos, Option<Nanos>)> = Vec::new_in(g);
+        let mut running = with alloc = g { Scratch::new() };
         let mut now = Nanos(0);
         let mut steps = 0;
         loop {
@@ -254,21 +258,21 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
             effects.reverse();
             while let Some(effect) = effects.pop() {
                 match effect {
-                    Effect::Open { .. } => inbox.push(Pending::Opened),
-                    Effect::Moved { .. } => inbox.push(Pending::Moved),
-                    Effect::Look { test, .. } => inbox.push(Pending::Looked(index_of(test))),
+                    Effect::Open { .. } => with alloc = g { inbox.push(Pending::Opened) },
+                    Effect::Moved { .. } => with alloc = g { inbox.push(Pending::Moved) },
+                    Effect::Look { test, .. } => with alloc = g { inbox.push(Pending::Looked(index_of(test))) },
                     Effect::Run { test, .. } => {
                         let i = index_of(test);
-                        seen.runs.push(i);
+                        with alloc = g { seen.runs.push(i) };
                         if !world.runnable {
-                            inbox.push(Pending::CannotRun(i));
+                            with alloc = g { inbox.push(Pending::CannotRun(i)) };
                         } else if world.unbuilt == Some(i) {
-                            inbox.push(Pending::CannotBuild(i));
+                            with alloc = g { inbox.push(Pending::CannotBuild(i)) };
                         } else if world.hang == Some(i) {
-                            running.push((i, now, None));
+                            with alloc = g { running.push((i, now, None)) };
                         } else {
                             let micros = 1_000 * (1 + tape.index(5, "duration") as u64);
-                            running.push((i, now, Some(now.after(Nanos(micros * 1_000)))));
+                            with alloc = g { running.push((i, now, Some(now.after(Nanos(micros * 1_000))))) };
                         }
                     }
                     Effect::Kill { test, .. } => {
@@ -278,12 +282,12 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
                         };
                         running[at] = running[running.len() - 1];
                         running.pop();
-                        seen.killed.push(i);
-                        inbox.push(Pending::Killed(i));
+                        with alloc = g { seen.killed.push(i) };
+                        with alloc = g { inbox.push(Pending::Killed(i)) };
                     }
-                    Effect::File { address, slot, bytes, .. } => world.store.push((address, slot, bytes)),
-                    Effect::Flaky { finding, .. } => seen.flaky.push(finding.flaky.test),
-                    Effect::Print { text } => seen.text.extend_from_slice(&text),
+                    Effect::File { address, slot, bytes, .. } => with alloc = g { world.store.push((address, slot, bytes)) },
+                    Effect::Flaky { finding, .. } => with alloc = g { seen.flaky.push(finding.flaky.test) },
+                    Effect::Print { text } => with alloc = g { seen.text.extend_from_slice(&text) },
                     Effect::WriteHead { bytes, .. } => new_head = Some(bytes),
                     Effect::WritePostings { bytes, .. } => new_postings = Some(bytes),
                     Effect::Done { status: done } => status = Some(done),
@@ -311,10 +315,10 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
                         machine.step(event, now, &mut out).map_err(harness)?;
                     }
                     Pending::Moved => {
-                        let mut moved: AVec<'_, Ask> = Vec::new_in(g);
+                        let mut moved = with alloc = g { Scratch::new() };
                         for f in 0..FNS {
                             if world.versions[f] != world.seen[f] {
-                                moved.push(Ask::Fn(function(f)));
+                                with alloc = g { moved.push(Ask::Fn(function(f))) };
                             }
                         }
                         machine.step(Event::Moved { suite: SuiteId(0), moved: &moved }, now, &mut out).map_err(harness)?;
@@ -324,11 +328,11 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
                         machine.step(Event::Looked { test: id(i), found }, now, &mut out).map_err(harness)?;
                     }
                     Pending::CannotRun(i) => {
-                        seen.not_run.push(i);
+                        with alloc = g { seen.not_run.push(i) };
                         machine.step(Event::CannotRun { test: id(i), why: CannotRun::BodiesNotBuilt }, now, &mut out).map_err(harness)?;
                     }
                     Pending::CannotBuild(i) => {
-                        seen.not_run.push(i);
+                        with alloc = g { seen.not_run.push(i) };
                         let why = crate::test_drive::refusal_tests::missing_code();
                         let why = crate::test_drive::NotRunCause::Code(&why);
                         machine.step(Event::NotRun { suite: SuiteId(0), test: id(i), why }, now, &mut out).map_err(harness)?;
@@ -356,8 +360,8 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
             let deadline = machine.next_deadline();
             match (next_end, deadline) {
                 (Some(end), deadline) if deadline.is_none_or(|deadline| end <= deadline) => {
-                    let ending: AVec<'_, usize> = {
-                        let mut at: AVec<'_, usize> = Vec::new_in(g);
+                    let ending = with alloc = g {
+                        let mut at = Scratch::new();
                         for (k, run) in running.iter().enumerate() {
                             if run.2 == Some(end) {
                                 at.push(k);
@@ -370,7 +374,7 @@ fn request(tape: &Tape, world: &mut World, plant: Plant) -> Result<Seen, Broke> 
                     running[k] = running[running.len() - 1];
                     running.pop();
                     now = end;
-                    seen.ended.push(i);
+                    with alloc = g { seen.ended.push(i) };
                     let [a, b] = asks_of(i);
                     let asks = [Ask::Fn(function(a)), Ask::Fn(function(b))];
                     let exit = match world.fail == Some(i) {
@@ -477,10 +481,10 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     if fifth.killed.as_slice() != [hung] {
         return Err(Broke::Oracle(format!("the deadline: want m::t{hung} killed alone, got {:?}", fifth.killed.as_slice())));
     }
-    let mut others: AVec<'_, usize> = Vec::new_in(Alloc::global());
+    let mut others = with alloc = Alloc::global() { Scratch::new() };
     for i in moved.iter() {
         if *i != hung {
-            others.push(*i);
+            with alloc = Alloc::global() { others.push(*i) };
         }
     }
     if sorted(&fifth.ended).as_slice() != others.as_slice() {
@@ -499,7 +503,7 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     world.versions[k] += 1;
     let mut wanted = holders(k);
     if !wanted.contains(&hung) {
-        wanted.push(hung);
+        with alloc = Alloc::global() { wanted.push(hung); }
     }
     let sixth = request(tape, &mut world, plant)?;
     asked_exactly(&sixth, &wanted, "the tests asked while nothing builds")?;

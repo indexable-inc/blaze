@@ -12,7 +12,10 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::String as CapString;
 use blaze_own::{AString, AVec, Alloc, CloneIn as _, String, Vec};
+
+use crate::guarded::{Guarded, guard};
 
 use crate::native::Runner;
 
@@ -507,15 +510,12 @@ pub fn pinned_sysroot_env_var<'a>(target: &str, alloc: Alloc<'a>) -> AString<'a>
         PINNED_SYSROOT_ENV_PREFIX.len().saturating_add(target.len()),
         alloc,
     );
-    out.push_str(PINNED_SYSROOT_ENV_PREFIX);
-    for ch in target.chars() {
-        if ch == '-' {
-            out.push('_');
-        } else {
-            out.push(ch.to_ascii_uppercase());
-        }
-    }
+    out.extend(pinned_sysroot_env_chars(target));
     out
+}
+
+fn pinned_sysroot_env_chars(target: &str) -> impl Iterator<Item = char> + '_ {
+    PINNED_SYSROOT_ENV_PREFIX.chars().chain(target.chars().map(|ch| if ch == '-' { '_' } else { ch.to_ascii_uppercase() }))
 }
 
 /// Computes the default pinned sysroot path `<home>/.blaze/sysroots/<target>`. Sans-IO.
@@ -607,21 +607,19 @@ impl PinnedSysrootError<'_> {
         let mut out: AString<'a> = String::new_in(alloc);
         match *self {
             PinnedSysrootError::NoLocation { target } => {
-                let env_name = pinned_sysroot_env_var(target, alloc);
                 out.push_str("missing pinned sysroot for `");
                 out.push_str(target);
                 out.push_str("`: neither `");
-                out.push_str(env_name.as_str());
+                out.extend(pinned_sysroot_env_chars(target));
                 out.push_str("` nor `HOME` is set; install the verified sysroot at `~/.blaze/sysroots/");
                 out.push_str(target);
                 out.push_str("` or set `");
-                out.push_str(env_name.as_str());
+                out.extend(pinned_sysroot_env_chars(target));
                 out.push_str("` (");
                 out.push_str(CLANG_PATH);
                 out.push(')');
             }
             PinnedSysrootError::Missing { target, path, source } => {
-                let env_name = pinned_sysroot_env_var(target, alloc);
                 out.push_str("missing pinned sysroot for `");
                 out.push_str(target);
                 out.push_str("` at `");
@@ -631,7 +629,7 @@ impl PinnedSysrootError<'_> {
                 out.push_str("): install the verified sysroot at `~/.blaze/sysroots/");
                 out.push_str(target);
                 out.push_str("` or set `");
-                out.push_str(env_name.as_str());
+                out.extend(pinned_sysroot_env_chars(target));
                 out.push_str("` (");
                 out.push_str(CLANG_PATH);
                 out.push(')');
@@ -654,7 +652,6 @@ impl PinnedSysrootError<'_> {
                 out.push_str("); reinstall the verified sysroot");
             }
             PinnedSysrootError::Unpinned { target } => {
-                let env_name = pinned_sysroot_env_var(target, alloc);
                 out.push_str("no pinned sysroot SHA-256 in ");
                 out.push_str(CLANG_PATH);
                 out.push_str(" for `");
@@ -662,7 +659,7 @@ impl PinnedSysrootError<'_> {
                 out.push_str("`: pin its `sha256` under `cross_sysroots` and install the sysroot at `~/.blaze/sysroots/");
                 out.push_str(target);
                 out.push_str("` (or point `");
-                out.push_str(env_name.as_str());
+                out.extend(pinned_sysroot_env_chars(target));
                 out.push_str("` at it)");
             }
         }
@@ -730,42 +727,38 @@ pub fn format_pinned_cross_clang_cfg<'a>(
     shelf: Shelf<'_>,
     alloc: Alloc<'a>,
 ) -> AString<'a> {
-    let mut cfg: AString<'a> = String::new_in(alloc);
+    let cfg = with alloc = alloc { pinned_cross_clang_cfg(verified, shown, shelf) };
+    String::from_str_in(cfg.0.as_str(), alloc)
+}
 
-    let mut target_arg = String::from_str_in("--target=", alloc);
-    target_arg.push_str(verified.target());
-    push_cfg_quoted(&mut cfg, target_arg.as_str());
+fn pinned_cross_clang_cfg<'a>(
+    verified: &VerifiedPinnedSysroot<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut cfg = guard(CapString::new(), alloc);
+
+    push_cfg_quoted(&mut cfg.0, &["--target=", verified.target()]);
 
     if verified.target().contains("-apple-darwin") {
-        let mut min_ver = String::from_str_in("-mmacosx-version-min=", alloc);
-        min_ver.push_str(DARWIN_CROSS_MIN);
-        push_cfg_quoted(&mut cfg, min_ver.as_str());
+        push_cfg_quoted(&mut cfg.0, &["-mmacosx-version-min=", DARWIN_CROSS_MIN]);
     }
 
-    cfg.push_str("-resource-dir\n");
-    let resource_dir = shelf.resource_dir(alloc);
-    push_cfg_quoted(&mut cfg, resource_dir.as_str());
+    cfg.0.push_str("-resource-dir\n");
+    push_cfg_quoted(&mut cfg.0, &[shelf.dir, "/lib/clang/", shelf.clang_major]);
 
-    let mut sysroot_arg = String::from_str_in("--sysroot=", alloc);
-    sysroot_arg.push_str(linux_sysroot_prefix(verified.path()));
-    push_cfg_quoted(&mut cfg, sysroot_arg.as_str());
+    push_cfg_quoted(&mut cfg.0, &["--sysroot=", linux_sysroot_prefix(verified.path())]);
 
     if verified.target().contains("-linux-") {
-        cfg.push_str("-idirafter\n");
-        let mut inc = String::from_str_in(verified.path().trim_end_matches('/'), alloc);
-        inc.push_str("/include");
-        push_cfg_quoted(&mut cfg, inc.as_str());
+        cfg.0.push_str("-idirafter\n");
+        push_cfg_quoted(&mut cfg.0, &[verified.path().trim_end_matches('/'), "/include"]);
     }
 
     for (guest, host) in shown.iter() {
-        let mut map = String::from_str_in("-ffile-prefix-map=", alloc);
-        map.push_str(host);
-        map.push('=');
-        map.push_str(guest);
-        push_cfg_quoted(&mut cfg, map.as_str());
+        push_cfg_quoted(&mut cfg.0, &["-ffile-prefix-map=", host, "=", guest]);
     }
 
-    cfg.push_str("-Wno-unused-command-line-argument\n");
+    cfg.0.push_str("-Wno-unused-command-line-argument\n");
     cfg
 }
 
@@ -790,24 +783,15 @@ pub struct Shelf<'s> {
 }
 
 impl<'s> Shelf<'s> {
-    fn path<'a>(&self, rest: &str, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out: AString<'a> = String::new_in(alloc);
-        out.push_str(self.dir);
-        out.push('/');
-        out.push_str(rest);
-        out
-    }
     /// The programs a native script may start: `clang` (also as `clang++`) and `llvm-ar`.
     pub fn programs<'a>(&self, alloc: Alloc<'a>) -> [AString<'a>; 3] {
-        [self.path("bin/clang", alloc), self.path("bin/clang++", alloc), self.path("bin/llvm-ar", alloc)]
+        ["bin/clang", "bin/clang++", "bin/llvm-ar"].map(|program| join_output(&[self.dir, "/", program], alloc))
     }
     /// clang's resource dir (builtin headers such as `stdarg.h`): `<dir>/lib/clang/<major>`,
     /// what the shelf's `clang -print-resource-dir` prints. The shelf's clang binary finds it
     /// itself; libclang loaded in a script's process (bindgen) does not, so it is named.
     pub fn resource_dir<'a>(&self, alloc: Alloc<'a>) -> AString<'a> {
-        let mut out = self.path("lib/clang/", alloc);
-        out.push_str(self.clang_major);
-        out
+        join_output(&[self.dir, "/lib/clang/", self.clang_major], alloc)
     }
 }
 
@@ -881,9 +865,9 @@ pub fn linux_sysroot_prefix(sdk: &str) -> &str {
 
 /// Appends `text` as a double-quoted Clang config-file token (escaping `\` and `"`), followed by
 /// a newline.
-fn push_cfg_quoted<'a>(out: &mut AString<'a>, text: &str) {
+fn push_cfg_quoted(out: &mut CapString, parts: &[&str]) using alloc: Alloc<'_> {
     out.push('"');
-    for ch in text.chars() {
+    for ch in parts.iter().flat_map(|part| part.chars()) {
         if ch == '\\' || ch == '"' {
             out.push('\\');
         }
@@ -913,78 +897,60 @@ pub fn format_linux_clang_cfg<'a>(
     shelf: Shelf<'_>,
     alloc: Alloc<'a>,
 ) -> AString<'a> {
-    let mut cfg: AString<'a> = String::new_in(alloc);
+    let cfg = with alloc = alloc { linux_clang_cfg(sdk, link, shown, shelf) };
+    String::from_str_in(cfg.0.as_str(), alloc)
+}
 
-    cfg.push_str("-resource-dir\n");
-    let resource_dir = shelf.resource_dir(alloc);
-    push_cfg_quoted(&mut cfg, resource_dir.as_str());
+fn linux_clang_cfg<'a>(
+    sdk: &str,
+    link: LinuxClangLink<'_>,
+    shown: &[(&str, &str)],
+    shelf: Shelf<'_>,
+) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut cfg = guard(CapString::new(), alloc);
 
-    let mut sysroot_arg = String::from_str_in("--sysroot=", alloc);
-    sysroot_arg.push_str(linux_sysroot_prefix(sdk));
-    push_cfg_quoted(&mut cfg, sysroot_arg.as_str());
+    cfg.0.push_str("-resource-dir\n");
+    push_cfg_quoted(&mut cfg.0, &[shelf.dir, "/lib/clang/", shelf.clang_major]);
+
+    push_cfg_quoted(&mut cfg.0, &["--sysroot=", linux_sysroot_prefix(sdk)]);
 
     for (guest, host) in shown.iter() {
-        let mut map = String::from_str_in("-ffile-prefix-map=", alloc);
-        map.push_str(host);
-        map.push('=');
-        map.push_str(guest);
-        push_cfg_quoted(&mut cfg, map.as_str());
+        push_cfg_quoted(&mut cfg.0, &["-ffile-prefix-map=", host, "=", guest]);
     }
 
     if let Some(gcc_dir) = link.gcc_lib_dir {
-        let mut gcc_flag = String::from_str_in("--gcc-install-dir=", alloc);
-        gcc_flag.push_str(gcc_dir);
-        push_cfg_quoted(&mut cfg, gcc_flag.as_str());
-
-        let mut b_flag = String::from_str_in("-B", alloc);
-        b_flag.push_str(gcc_dir);
-        push_cfg_quoted(&mut cfg, b_flag.as_str());
-
-        let mut l_flag = String::from_str_in("-L", alloc);
-        l_flag.push_str(gcc_dir);
-        push_cfg_quoted(&mut cfg, l_flag.as_str());
+        push_cfg_quoted(&mut cfg.0, &["--gcc-install-dir=", gcc_dir]);
+        push_cfg_quoted(&mut cfg.0, &["-B", gcc_dir]);
+        push_cfg_quoted(&mut cfg.0, &["-L", gcc_dir]);
     }
 
     if let Some(lib_dir) = link.lib_dir {
-        let mut b_flag = String::from_str_in("-B", alloc);
-        b_flag.push_str(lib_dir);
-        push_cfg_quoted(&mut cfg, b_flag.as_str());
-
-        let mut l_flag = String::from_str_in("-L", alloc);
-        l_flag.push_str(lib_dir);
-        push_cfg_quoted(&mut cfg, l_flag.as_str());
+        push_cfg_quoted(&mut cfg.0, &["-B", lib_dir]);
+        push_cfg_quoted(&mut cfg.0, &["-L", lib_dir]);
 
         if link.embed_runtime_paths {
-            let mut rpath_flag = String::from_str_in("-Wl,-rpath,", alloc);
-            rpath_flag.push_str(lib_dir);
-            push_cfg_quoted(&mut cfg, rpath_flag.as_str());
+            push_cfg_quoted(&mut cfg.0, &["-Wl,-rpath,", lib_dir]);
 
             for extra_rpath in link.rpaths {
                 if *extra_rpath != lib_dir {
-                    let mut extra_flag = String::from_str_in("-Wl,-rpath,", alloc);
-                    extra_flag.push_str(extra_rpath);
-                    push_cfg_quoted(&mut cfg, extra_flag.as_str());
+                    push_cfg_quoted(&mut cfg.0, &["-Wl,-rpath,", extra_rpath]);
                 }
             }
             if let Some(dyn_linker) = link.dynamic_linker {
-                let mut dyn_flag = String::from_str_in("-Wl,--dynamic-linker=", alloc);
-                dyn_flag.push_str(dyn_linker);
-                push_cfg_quoted(&mut cfg, dyn_flag.as_str());
+                push_cfg_quoted(&mut cfg.0, &["-Wl,--dynamic-linker=", dyn_linker]);
             }
         }
         if link.gcc_lib_dir.is_none() {
-            cfg.push_str("-rtlib=compiler-rt\n");
-            cfg.push_str("--unwindlib=none\n");
+            cfg.0.push_str("-rtlib=compiler-rt\n");
+            cfg.0.push_str("--unwindlib=none\n");
         }
     }
 
     if let Some(ld_lld) = link.ld_lld {
-        let mut ld_flag = String::from_str_in("-fuse-ld=", alloc);
-        ld_flag.push_str(ld_lld);
-        push_cfg_quoted(&mut cfg, ld_flag.as_str());
+        push_cfg_quoted(&mut cfg.0, &["-fuse-ld=", ld_lld]);
     }
 
-    cfg.push_str("-Wno-unused-command-line-argument\n");
+    cfg.0.push_str("-Wno-unused-command-line-argument\n");
     cfg
 }
 
@@ -1054,15 +1020,8 @@ pub const DETERMINISTIC_SCRIPT_ENV: [(&str, &str); 5] = [
 /// package are mapped, the debug folder is `.`; `-MD` leaves each object's header list beside
 /// it ([`depfile_reads`]), which the runner reads into the read list and removes. Sorted by name.
 pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AString<'a>)> {
-    let text = |parts: &[&str]| {
-        let mut out: AString<'a> = String::new_in(alloc);
-        for part in parts {
-            out.push_str(part);
-        }
-        out
-    };
+    let text = |parts: &[&str]| join_output(parts, alloc);
     let [clang, clangxx, ar] = c.shelf.programs(alloc);
-    let resource_dir = c.shelf.resource_dir(alloc);
     let mut env: AVec<'a, (AString<'a>, AString<'a>)> = Vec::new_in(alloc);
     let mut put = |k: &str, v: AString<'a>| env.push((text(&[k]), v));
     match c.sysroot_kind {
@@ -1080,7 +1039,7 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
             ]);
             put("AR", ar);
             // D112 N5: libclang in the script's process finds no builtin headers by itself.
-            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", resource_dir.as_str()]));
+            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["-isysroot ", c.sysroot, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
             put("CC", clang);
             put("CFLAGS", flags.clone_in(alloc));
             put("CXX", clangxx);
@@ -1096,7 +1055,7 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
             let flags = text(&["-fdebug-compilation-dir=. -MD -Wno-unused-command-line-argument"]);
             let sysroot_prefix = linux_sysroot_prefix(c.sysroot);
             put("AR", ar);
-            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix, " -resource-dir ", resource_dir.as_str()]));
+            put("BINDGEN_EXTRA_CLANG_ARGS", text(&["--sysroot=", sysroot_prefix, " -resource-dir ", c.shelf.dir, "/lib/clang/", c.shelf.clang_major]));
             put("CC", clang);
             if let Some(cfg_path) = c.linux_clang_cfg {
                 put("CCC_OVERRIDE_OPTIONS", linux_clang_override_options(cfg_path, alloc));
@@ -1114,6 +1073,15 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
     env
 }
 
+// Assemble strings directly in the representation the public toolchain APIs return.
+fn join_output<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = String::with_capacity_in(parts.iter().map(|part| part.len()).sum(), alloc);
+    for part in parts {
+        out.push_str(part);
+    }
+    out
+}
+
 /// The files a Makefile-form dependency file (clang's `-MD`) names as read, in order, into
 /// `out`: every word after the first `:`, line continuations joined, `\ ` an escaped space.
 /// What it misses: module maps and the SDK's `.tbd` stubs a link reads, and anything libclang
@@ -1121,28 +1089,31 @@ pub fn c_env<'a>(c: &CInputs<'_>, alloc: Alloc<'a>) -> AVec<'a, (AString<'a>, AS
 /// the key.
 pub fn depfile_reads<'a>(text: &str, out: &mut AVec<'a, AString<'a>>, alloc: Alloc<'a>) {
     let Some(colon) = text.find(": ") else { return };
-    let mut word: AString<'a> = String::new_in(alloc);
-    let mut chars = text[colon + 1..].chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some('\n') => {}
-                Some('\r') => {
-                    chars.next_if_eq(&'\n');
+    let mut word = guard(CapString::new(), alloc);
+    with alloc = alloc {
+        let mut chars = text[colon + 1..].chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next() {
+                    Some('\n') => {}
+                    Some('\r') => {
+                        chars.next_if_eq(&'\n');
+                    }
+                    Some(other) => word.0.push(other),
+                    None => {}
+                },
+                ' ' | '\t' | '\n' | '\r' => {
+                    if !word.0.is_empty() {
+                        out.push(String::from_str_in(word.0.as_str(), alloc));
+                        word.0.clear();
+                    }
                 }
-                Some(other) => word.push(other),
-                None => {}
-            },
-            ' ' | '\t' | '\n' | '\r' => {
-                if !word.is_empty() {
-                    out.push(core::mem::replace(&mut word, String::new_in(alloc)));
-                }
+                other => word.0.push(other),
             }
-            other => word.push(other),
         }
     }
-    if !word.is_empty() {
-        out.push(word);
+    if !word.0.is_empty() {
+        out.push(String::from_str_in(word.0.as_str(), alloc));
     }
 }
 

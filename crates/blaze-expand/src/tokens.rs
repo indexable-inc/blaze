@@ -7,7 +7,10 @@
 //! context is pushed once (an equal one is found and reused), so a stream is canonical by
 //! construction.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
+use crate::literal::Buf;
 
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 
@@ -162,11 +165,16 @@ pub(crate) fn push_text(
     text: &str,
     which: Table,
 ) -> Result<Text, StreamError> {
-    let too_large = StreamError::TooLarge { table: which };
-    let at = u32::try_from(table.len()).map_err(|_| too_large)?;
-    let len = u32::try_from(text.len()).map_err(|_| too_large)?;
-    at.checked_add(len).ok_or(too_large)?;
+    let range = text_range(table.len(), text.len(), which)?;
     table.extend_from_slice(text.as_bytes());
+    Ok(range)
+}
+
+pub(crate) fn text_range(start: usize, len: usize, which: Table) -> Result<Text, StreamError> {
+    let too_large = StreamError::TooLarge { table: which };
+    let at = u32::try_from(start).map_err(|_| too_large)?;
+    let len = u32::try_from(len).map_err(|_| too_large)?;
+    at.checked_add(len).ok_or(too_large)?;
     Ok(Text { at, len })
 }
 
@@ -432,19 +440,48 @@ impl<'t> WholeText<'t> {
 }
 
 /// A flat token stream: tokens, their text and their contexts, in the allocator it was made in.
-#[derive(Clone, Debug)]
 pub struct TokenStream<'a> {
-    tokens: AVec<'a, Token>,
-    text: AVec<'a, u8>,
-    contexts: AVec<'a, CtxNode>,
+    tables: Guarded<'a, TokenTables>,
+}
+
+struct TokenTables {
+    tokens: CapVec<Token>,
+    text: CapVec<u8>,
+    contexts: CapVec<CtxNode>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for TokenTables {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { tokens, text, contexts } = self;
+        tokens.drop_with(alloc);
+        text.drop_with(alloc);
+        contexts.drop_with(alloc);
+    }
+}
+
+impl Clone for TokenStream<'_> {
+    fn clone(&self) -> Self {
+        self.clone_in(self.allocator())
+    }
+}
+
+impl core::fmt::Debug for TokenStream<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TokenStream")
+            .field("tokens", &self.tokens())
+            .field("text", &self.text_table())
+            .field("contexts", &self.contexts())
+            .finish()
+    }
 }
 
 impl<'b> PartialEq<TokenStream<'b>> for TokenStream<'_> {
     /// Equal tokens, text and contexts, wherever each stream is allocated.
     fn eq(&self, other: &TokenStream<'b>) -> bool {
-        self.tokens[..] == other.tokens[..]
-            && self.text[..] == other.text[..]
-            && self.contexts[..] == other.contexts[..]
+        self.tokens() == other.tokens()
+            && self.text_table() == other.text_table()
+            && self.contexts() == other.contexts()
     }
 }
 
@@ -452,20 +489,20 @@ impl Eq for TokenStream<'_> {}
 
 impl<'a> TokenStream<'a> {
     pub fn tokens(&self) -> &[Token] {
-        &self.tokens
+        &self.tables.0.tokens
     }
 
     pub fn len(&self) -> usize {
-        self.tokens.len()
+        self.tables.0.tokens.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
+        self.tables.0.tokens.is_empty()
     }
 
     /// The text table every token's [`Text`] is a range of.
     pub fn text_table(&self) -> &[u8] {
-        &self.text
+        &self.tables.0.text
     }
 
     /// A token's text: the table read as the one `str` it is, with no UTF-8 check, and cut at
@@ -473,15 +510,15 @@ impl<'a> TokenStream<'a> {
     /// [`Token`] is plain data: one made by hand, or another stream's, is refused with a panic,
     /// never read off a character).
     pub fn text_of(&self, token: &Token) -> &str {
-        // SAFETY: `self.text` is always one whole UTF-8 `str`. It is private to this module
+        // SAFETY: the text table is always one whole UTF-8 `str`. It is private to this module
         // and changes only so: `push_bytes` (private; its one caller is `push_whole`, which
-        // takes a `WholeText`, made only from a `&str`) and `push_joined` (two `&str`s through
-        // `push_text`) append whole `str`s; `truncate` cuts only at a character's start (it
+        // takes a `WholeText`, made only from a `&str`) and `push_joined` (two `&str`s)
+        // append whole `str`s; `truncate` cuts only at a character's start (it
         // asserts so) or past the end; `clear` empties it; `new_in` starts it empty and
         // `clone_in` copies another stream's table, itself one `str`. Nothing else in this
         // crate or outside it reaches the field. A whole `str` cut at character boundaries is
         // a whole `str`, and `str` indexing below checks both bounds and boundaries.
-        let table = unsafe { core::str::from_utf8_unchecked(&self.text) };
+        let table = unsafe { core::str::from_utf8_unchecked(self.text_table()) };
         let (at, len) = (token.text.at as usize, token.text.len as usize);
         table
             .get(at..at + len)
@@ -490,16 +527,16 @@ impl<'a> TokenStream<'a> {
 
     /// The text of the token at `at`.
     pub fn text_at(&self, at: usize) -> &str {
-        self.text_of(&self.tokens[at])
+        self.text_of(&self.tokens()[at])
     }
 
     pub fn contexts(&self) -> &[CtxNode] {
-        &self.contexts
+        &self.tables.0.contexts
     }
 
     /// The node of a context that is not a root.
     pub fn node(&self, ctx: Ctx) -> Option<CtxNode> {
-        ctx.node().and_then(|at| self.contexts.get(at as usize)).copied()
+        ctx.node().and_then(|at| self.contexts().get(at as usize)).copied()
     }
 
     /// The edition a token of `ctx` is read in: its innermost mark's edition (including
@@ -563,7 +600,7 @@ impl<'a> TokenStream<'a> {
     /// The index of the delimiter that closes the group opened at `open`.
     pub fn close_of(&self, open: usize) -> Option<usize> {
         let mut depth = 0u32;
-        for (at, token) in self.tokens.iter().enumerate().skip(open) {
+        for (at, token) in self.tokens().iter().enumerate().skip(open) {
             match token.kind {
                 TokenKind::Open(_) => depth += 1,
                 TokenKind::Close(_) => {
@@ -581,39 +618,45 @@ impl<'a> TokenStream<'a> {
 
     /// The first token at which the delimiters do not pair up, if any.
     pub(crate) fn unbalanced(&self) -> Option<u32> {
-        let mut open = Vec::new_in(self.allocator());
-        for (at, token) in self.tokens.iter().enumerate() {
+        with alloc = self.allocator() {
+            self.unbalanced_in()
+        }
+    }
+
+    fn unbalanced_in(&self) -> Option<u32> using alloc: Alloc<'_> {
+        let mut open = guard(CapVec::new(), alloc);
+        for (at, token) in self.tokens().iter().enumerate() {
             match token.kind {
-                TokenKind::Open(delim) => open.push(delim),
+                TokenKind::Open(delim) => open.0.push(delim),
                 TokenKind::Close(delim) => {
-                    if open.pop() != Some(delim) {
+                    if open.0.pop() != Some(delim) {
                         return Some(index(at));
                     }
                 }
                 _ => {}
             }
         }
-        (!open.is_empty()).then(|| index(self.tokens.len()))
+        (!open.0.is_empty()).then(|| index(self.len()))
     }
 
     /// Whether a context of the table is this stream's own expansion's ([`MarkOf::This`]).
     pub fn has_own_marks(&self) -> bool {
-        self.contexts.iter().any(|node| node.mark.of == MarkOf::This)
+        self.contexts().iter().any(|node| node.mark.of == MarkOf::This)
     }
 
     /// The stream's canonical bytes: equal streams, and only they, give equal bytes.
     pub fn encode<S: Sink>(&self, out: &mut S) {
-        out.put(&index(self.tokens.len()).to_be_bytes());
-        for token in &self.tokens {
+        out.put(&index(self.len()).to_be_bytes());
+        for token in self.tokens() {
             token.kind.encode(out);
             // The text's bytes, as `text_of(token).as_bytes()` are: no `str` is needed here.
             let (at, len) = (token.text.at as usize, token.text.len as usize);
             out.put(&token.text.len.to_be_bytes());
-            out.put(&self.text[at..at + len]);
+            out.put(&self.text_table()[at..at + len]);
             out.put(&token.ctx.0.to_be_bytes());
         }
-        out.put(&index(self.contexts.len()).to_be_bytes());
-        for node in &self.contexts {
+        out.put(&index(self.contexts().len()).to_be_bytes());
+        for node in self.contexts() {
             node.encode(out);
         }
     }
@@ -622,25 +665,27 @@ impl<'a> TokenStream<'a> {
 impl<'a> TokenStream<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> TokenStream<'a> {
         TokenStream {
-            tokens: Vec::new_in(alloc),
-            text: Vec::new_in(alloc),
-            contexts: Vec::new_in(alloc),
+            tables: guard(TokenTables { tokens: CapVec::new(), text: CapVec::new(), contexts: CapVec::new() }, alloc),
         }
     }
 
     /// The allocator the stream's tables are in.
     pub fn allocator(&self) -> Alloc<'a> {
-        *self.tokens.allocator()
+        self.tables.1
     }
 
     /// The same stream in `alloc`, each table sized once to its length (no growth, so nothing
     /// is left behind in a bump allocator): how a stream made in a call's scratch is kept
     /// (blaze-scope resolve.rs `expand_decls`). Equal to `self` ([`PartialEq`]).
     pub fn clone_in<'b>(&self, alloc: Alloc<'b>) -> TokenStream<'b> {
-        TokenStream {
-            tokens: Vec::from_slice_in(&self.tokens[..], alloc),
-            text: Vec::from_slice_in(&self.text[..], alloc),
-            contexts: Vec::from_slice_in(&self.contexts[..], alloc),
+        with alloc = alloc {
+            TokenStream {
+                tables: guard(TokenTables {
+                    tokens: CapVec::from_slice(self.tokens()),
+                    text: CapVec::from_slice(self.text_table()),
+                    contexts: CapVec::from_slice(self.contexts()),
+                }, alloc),
+            }
         }
     }
 
@@ -665,27 +710,27 @@ impl<'a> TokenStream<'a> {
         ctx: Ctx,
     ) -> Result<(), StreamError> {
         if let Some(at) = ctx.node()
-            && at as usize >= self.contexts.len()
+            && at as usize >= self.contexts().len()
         {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
-        u32::try_from(self.tokens.len() + 1)
+        u32::try_from(self.len() + 1)
             .map_err(|_| StreamError::TooLarge { table: Table::Tokens })?;
-        let too_large = StreamError::TooLarge { table: Table::Text };
-        let at = u32::try_from(self.text.len()).map_err(|_| too_large)?;
-        let len = u32::try_from(text.len()).map_err(|_| too_large)?;
-        at.checked_add(len).ok_or(too_large)?;
-        if !text.is_empty() {
-            self.text.extend_from_slice(text);
+        let range = text_range(self.text_table().len(), text.len(), Table::Text)?;
+        with alloc = self.allocator() {
+            let tables = &mut self.tables.0;
+            if !text.is_empty() {
+                tables.text.extend_from_slice(text);
+            }
+            tables.tokens.push(Token { kind, text: range, ctx });
         }
-        self.tokens.push(Token { kind, text: Text { at, len }, ctx });
         Ok(())
     }
 
     /// The text of the token at `at` as bytes, for a copy or a comparison.
     pub(crate) fn bytes_at(&self, at: usize) -> &[u8] {
-        let text = self.tokens[at].text;
-        &self.text[text.at as usize..text.at as usize + text.len as usize]
+        let text = self.tokens()[at].text;
+        &self.text_table()[text.at as usize..text.at as usize + text.len as usize]
     }
 
     /// The text of the token at `at` as a [`WholeText`], for a copy ([`TokenStream::push_whole`]).
@@ -695,8 +740,10 @@ impl<'a> TokenStream<'a> {
 
     /// Room for `tokens` more tokens and `text` more bytes of text.
     pub(crate) fn reserve(&mut self, tokens: usize, text: usize) {
-        self.tokens.reserve(tokens);
-        self.text.reserve(text);
+        with alloc = self.allocator() {
+            self.tables.0.tokens.reserve(tokens);
+            self.tables.0.text.reserve(text);
+        }
     }
 
     /// [`TokenStream::push`] of a token whose text is `head` then `tail`: a literal's inside
@@ -709,16 +756,21 @@ impl<'a> TokenStream<'a> {
         ctx: Ctx,
     ) -> Result<(), StreamError> {
         if let Some(at) = ctx.node()
-            && at as usize >= self.contexts.len()
+            && at as usize >= self.contexts().len()
         {
             return Err(StreamError::NoSuchContext { ctx: ctx.0 });
         }
-        u32::try_from(self.tokens.len() + 1)
+        u32::try_from(self.len() + 1)
             .map_err(|_| StreamError::TooLarge { table: Table::Tokens })?;
-        let first = push_text(&mut self.text, head, Table::Text)?;
-        let second = push_text(&mut self.text, tail, Table::Text)?;
-        let text = Text { at: first.at, len: first.len + second.len };
-        self.tokens.push(Token { kind, text, ctx });
+        with alloc = self.allocator() {
+            let tables = &mut self.tables.0;
+            let first = text_range(tables.text.len(), head.len(), Table::Text)?;
+            tables.text.extend_from_slice(head.as_bytes());
+            let second = text_range(tables.text.len(), tail.len(), Table::Text)?;
+            tables.text.extend_from_slice(tail.as_bytes());
+            let text = Text { at: first.at, len: first.len + second.len };
+            tables.tokens.push(Token { kind, text, ctx });
+        }
         Ok(())
     }
 
@@ -758,18 +810,20 @@ impl<'a> TokenStream<'a> {
     /// The context `node`: an equal one of the table, or a new one.
     pub fn context(&mut self, node: CtxNode) -> Result<Ctx, StreamError> {
         if let Some(at) = node.parent.node()
-            && at as usize >= self.contexts.len()
+            && at as usize >= self.contexts().len()
         {
             return Err(StreamError::NoSuchContext { ctx: node.parent.0 });
         }
-        if let Some(at) = self.contexts.iter().position(|it| *it == node) {
+        if let Some(at) = self.contexts().iter().position(|it| *it == node) {
             return Ctx::of_node(index(at));
         }
         let ctx = Ctx::of_node(
-            u32::try_from(self.contexts.len())
+            u32::try_from(self.contexts().len())
                 .map_err(|_| StreamError::TooLarge { table: Table::Contexts })?,
         )?;
-        self.contexts.push(node);
+        with alloc = self.allocator() {
+            self.tables.0.contexts.push(node);
+        }
         Ok(ctx)
     }
 
@@ -780,21 +834,24 @@ impl<'a> TokenStream<'a> {
         ctx: Ctx,
     ) -> Result<Ctx, StreamError> {
         let Some(mut node_at) = ctx.node() else { return Ok(ctx) };
-        let mut marks: AVec<'a, Mark> = AVec::new_in(*self.contexts.allocator());
+        let alloc = self.allocator();
+        let mut marks = guard(CapVec::new(), alloc);
         let mut cur = ctx;
         let root = loop {
-            if marks.len() > from.contexts.len() {
+            if marks.0.len() > from.contexts().len() {
                 return Err(StreamError::NoSuchContext { ctx: cur.0 });
             }
             let node =
-                *from.contexts.get(node_at as usize).ok_or(StreamError::NoSuchContext { ctx: cur.0 })?;
-            marks.push(node.mark);
+                *from.contexts().get(node_at as usize).ok_or(StreamError::NoSuchContext { ctx: cur.0 })?;
+            with alloc = alloc {
+                marks.0.push(node.mark);
+            }
             cur = node.parent;
             let Some(next) = cur.node() else { break cur };
             node_at = next;
         };
         let mut parent = root;
-        while let Some(mark) = marks.pop() {
+        while let Some(mark) = marks.0.pop() {
             parent = self.context(CtxNode { parent, mark })?;
         }
         Ok(parent)
@@ -806,7 +863,7 @@ impl<'a> TokenStream<'a> {
         from: &TokenStream<'_>,
         at: usize,
     ) -> Result<(), StreamError> {
-        let token = from.tokens[at];
+        let token = from.tokens()[at];
         let ctx = self.import_ctx(from, token.ctx)?;
         self.push_whole(token.kind, from.whole_at(at), ctx)
     }
@@ -834,12 +891,16 @@ impl<'a> TokenStream<'a> {
         fill: &mut dyn FnMut(usize, Token, &mut TokenStream<'a>) -> Result<bool, E>,
     ) -> Result<TokenStream<'a>, E> {
         let alloc = self.allocator();
-        let mut out = TokenStream {
-            tokens: Vec::with_capacity_in(self.tokens.len(), alloc),
-            text: Vec::with_capacity_in(self.text.len(), alloc),
-            contexts: Vec::from_slice_in(&self.contexts[..], alloc),
+        let mut out = with alloc = alloc {
+            TokenStream {
+                tables: guard(TokenTables {
+                    tokens: CapVec::with_capacity(self.len()),
+                    text: CapVec::with_capacity(self.text_table().len()),
+                    contexts: CapVec::from_slice(self.contexts()),
+                }, alloc),
+            }
         };
-        for (at, token) in self.tokens.iter().enumerate() {
+        for (at, token) in self.tokens().iter().enumerate() {
             if !fill(at, *token, &mut out)? {
                 out.push_whole(token.kind, self.whole_at(at), token.ctx)?;
             }
@@ -851,7 +912,7 @@ impl<'a> TokenStream<'a> {
     /// [`MarkOf::Outer`] of `key`. An expansion's tokens are sealed so before they are the
     /// input of another call.
     pub fn seal(&mut self, key: ContentId) {
-        for node in self.contexts.iter_mut() {
+        for node in self.tables.0.contexts.iter_mut() {
             if node.mark.of == MarkOf::This {
                 node.mark.of = MarkOf::Outer(key);
             }
@@ -860,22 +921,23 @@ impl<'a> TokenStream<'a> {
 
     /// Sets the spacing of the token at `at`.
     pub(crate) fn set_spacing(&mut self, at: usize, spacing: Spacing) {
-        let token = &mut self.tokens[at];
+        let token = &mut self.tables.0.tokens[at];
         token.kind = token.kind.with_spacing(spacing);
     }
 
     pub(crate) fn clear(&mut self) {
-        self.tokens.clear();
-        self.text.clear();
-        self.contexts.clear();
+        let tables = &mut self.tables.0;
+        tables.tokens.clear();
+        tables.text.clear();
+        tables.contexts.clear();
     }
 
     /// Where the stream's three tables end now, for [`TokenStream::truncate`].
     pub(crate) fn mark(&self) -> StreamMark {
         StreamMark {
-            tokens: self.tokens.len(),
-            text: self.text.len(),
-            contexts: self.contexts.len(),
+            tokens: self.len(),
+            text: self.text_table().len(),
+            contexts: self.contexts().len(),
         }
     }
 
@@ -884,19 +946,20 @@ impl<'a> TokenStream<'a> {
     /// A context made since is one only a token pushed since can name: a context is pushed
     /// once, before the first token of it.
     pub(crate) fn truncate(&mut self, mark: StreamMark) {
-        if mark.tokens >= self.tokens.len() {
+        if mark.tokens >= self.len() {
             return;
         }
         // The table stays one whole `str` ([`TokenStream::text_of`] reads it unchecked): it is
         // cut only at a character's start or past its end. A mark of this stream, taken between
         // pushes, always is; a byte of 0b10xx_xxxx is inside a character.
         assert!(
-            self.text.get(mark.text).is_none_or(|&byte| byte & 0xC0 != 0x80),
+            self.text_table().get(mark.text).is_none_or(|&byte| byte & 0xC0 != 0x80),
             "a token stream is cut back only to a mark of its own (`TokenStream::mark`), taken between pushes"
         );
-        self.tokens.truncate(mark.tokens);
-        self.text.truncate(mark.text);
-        self.contexts.truncate(mark.contexts);
+        let tables = &mut self.tables.0;
+        tables.tokens.truncate(mark.tokens);
+        tables.text.truncate(mark.text);
+        tables.contexts.truncate(mark.contexts);
     }
 }
 
@@ -937,8 +1000,18 @@ pub(crate) fn lex_placed<'a>(
     text: &str,
     edition: Edition,
     alloc: Alloc<'a>,
-    mut places: Option<&mut AVec<'_, (u32, u32)>>,
+    places: Option<&mut AVec<'_, (u32, u32)>>,
 ) -> Result<TokenStream<'a>, LexError> {
+    with alloc = alloc {
+        lex_placed_in(text, edition, places)
+    }
+}
+
+fn lex_placed_in<'a>(
+    text: &str,
+    edition: Edition,
+    mut places: Option<&mut AVec<'_, (u32, u32)>>,
+) -> Result<TokenStream<'a>, LexError> using alloc: Alloc<'a> {
     use parser::SyntaxKind::{
         INNER_DOC_COMMENT, L_BRACK, L_CURLY, L_PAREN, LIFETIME_IDENT, OUTER_DOC_COMMENT, R_BRACK,
         R_CURLY, R_PAREN, UNDERSCORE,
@@ -952,9 +1025,9 @@ pub(crate) fn lex_placed<'a>(
     let ctx = Ctx::root(edition);
     let mut out = TokenStream::new_in(alloc);
     // The groups open, the innermost last.
-    let mut open: AVec<'a, Delim> = AVec::new_in(alloc);
+    let mut open = guard(CapVec::new(), alloc);
     // A literal's text with `\r\n` read as `\n`, or a doc comment's quoted: rare, so one buffer.
-    let mut scratch = blaze_own::AString::new_in(alloc);
+    let mut scratch = Buf::new_in(alloc);
     let mut last: Pending = None;
     let mut offset = 0usize;
     for i in 0..lexed.len() {
@@ -976,14 +1049,14 @@ pub(crate) fn lex_placed<'a>(
         };
         // A closer closes the innermost group it matches and every group inside that one; one
         // that matches none is a punctuation token.
-        let depth = closes.and_then(|delim| open.iter().rev().position(|it| *it == delim));
+        let depth = closes.and_then(|delim| open.0.iter().rev().position(|it| *it == delim));
         if let Some(delim) = opens {
             joined_to(&mut out, &mut last, start);
-            open.push(delim);
+            open.0.push(delim);
             out.open(delim, ctx)?;
         } else if let Some(depth) = depth {
             for _ in 0..=depth {
-                let delim = open.pop().ok_or(refused)?;
+                let delim = open.0.pop().ok_or(refused)?;
                 joined_to(&mut out, &mut last, start);
                 out.close(delim, ctx)?;
             }
@@ -1038,7 +1111,7 @@ pub(crate) fn lex_placed<'a>(
         place_new(&mut places, out.len(), start, offset)?;
     }
     // A group the text leaves open is closed at its end.
-    while let Some(delim) = open.pop() {
+    while let Some(delim) = open.0.pop() {
         joined_to(&mut out, &mut last, 0usize);
         out.close(delim, ctx)?;
     }
@@ -1154,7 +1227,7 @@ fn raw_str_hashes(text: &str) -> u8 {
 /// it is not a doc comment's text.
 fn doc_comment(
     out: &mut TokenStream<'_>,
-    scratch: &mut blaze_own::AString<'_>,
+    scratch: &mut Buf<'_>,
     token: &str,
     followed_by_lf: bool,
     inner: bool,
@@ -1205,10 +1278,10 @@ pub fn lex_inside<'a>(
     edition: Edition,
     alloc: Alloc<'a>,
 ) -> Result<TokenStream<'a>, LexError> {
-    let mut group = blaze_own::AString::new_in(alloc);
-    group.push('(');
+    let mut group = Buf::new_in(alloc);
+    group.push_char('(');
     group.push_str(text);
-    group.push(')');
+    group.push_char(')');
     let whole = lex(group.as_str(), edition, alloc)?;
     Ok(whole.copy_in(1..whole.len() - 1, alloc)?)
 }
@@ -1365,6 +1438,7 @@ mod text_tests {
     use blaze_sim::{Config, Tape};
 
     use super::*;
+    use crate::atoms::{Atoms, AtomsBuilder};
 
     /// Texts of one to four bytes a character, a long one past a [`Buffered`] feed among them.
     const PIECES: [&str; 6] = ["a", "é", "日本", "🦀", "r#x", ""];
@@ -1441,8 +1515,6 @@ mod text_tests {
     /// [`WholeText::of`].
     #[test]
     fn every_push_path_keeps_the_table_one_str() {
-        use crate::atoms::{Atoms, AtomsBuilder};
-
         blaze_sim::check(Config::cases(if cfg!(miri) { 4 } else { 128 }), |tape| {
             let alloc = blaze_own::testing::heap().alloc();
             let ctx = Ctx::root(Edition::ALL[tape.index(Edition::ALL.len(), "edition")]);
@@ -1453,7 +1525,7 @@ mod text_tests {
             // What each token of `stream` reads back, kept beside it.
             let mut want: AVec<'_, AVec<'_, u8>> = AVec::new_in(alloc);
             // Marks taken and not yet cut below, each with the token count then.
-            let mut marks: AVec<'_, (StreamMark, usize)> = AVec::new_in(alloc);
+            let mut marks = guard(CapVec::new(), alloc);
             let ident = TokenKind::Ident { raw: Raw::No, spacing: Spacing::Alone };
             for _ in 0..tape.index(if cfg!(miri) { 16 } else { 120 }, "steps") {
                 let drawn_text = piece_text(tape, alloc);
@@ -1510,20 +1582,20 @@ mod text_tests {
                         stream.push_from(&other, at).expect(small);
                         want.push(AVec::from_slice_in(&other_texts[at][..], alloc));
                     }
-                    9 => marks.push((stream.mark(), want.len())),
-                    10 if marks.is_empty() => continue,
+                    9 => with alloc = alloc { marks.0.push((stream.mark(), want.len())) },
+                    10 if marks.0.is_empty() => continue,
                     10 => {
-                        let back = tape.index(marks.len(), "mark");
-                        let (mark, len) = marks[back];
+                        let back = tape.index(marks.0.len(), "mark");
+                        let (mark, len) = marks.0[back];
                         stream.truncate(mark);
                         want.truncate(len);
                         // The marks taken after it are past the end now: dropped, as a caller's are.
-                        marks.truncate(back + 1);
+                        marks.0.truncate(back + 1);
                     }
                     _ => {
                         stream.clear();
                         want.clear();
-                        marks.clear();
+                        marks.0.clear();
                     }
                 }
                 reads_back(&stream, &want, PATHS[path]);

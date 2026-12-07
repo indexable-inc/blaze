@@ -29,7 +29,7 @@
 //! no record holds (rule 71), and the record would move with every line added above the enum.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::{Arg, Edit, Finding, Findings, Fix, LintError, Run, Span, Template, Unit, count};
 
@@ -59,7 +59,7 @@ const ROOT: u64 = 0;
 /// One enum of the file that has a count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct EnumFact {
-    /// Its name, in [`Variants::names`].
+    /// Its name, in [`VariantTables::names`].
     name: Run,
     count: u32,
     /// The chain of inline `mod`s it is in, as a hash of their names ([`mix`]).
@@ -85,14 +85,33 @@ struct Site {
 /// A file's enums with counts and its counting sites: the fact `variant-count` reads, gathered
 /// once per file ([`Variants::gather`]).
 pub struct Variants<'a> {
-    enums: AVec<'a, EnumFact>,
-    names: AVec<'a, u8>,
-    /// In file order.
-    sites: AVec<'a, Site>,
+    tables: TablesGuard<'a>,
     /// Bit `c` is set when some enum in `enums` has `count == c` (`c < 64`).
     count_mask: u64,
     /// Whether some enum in `enums` has `count >= 64`.
     has_large: bool,
+}
+
+#[blaze::linear]
+struct VariantTables {
+    enums: Vec<EnumFact>,
+    names: Vec<u8>,
+    /// In file order.
+    sites: Vec<Site>,
+}
+
+// The public owner releases all three tables through the one allocator used to gather them.
+type TablesGuard<'a> = LinearGuard<(VariantTables, Alloc<'a>), fn((VariantTables, Alloc<'a>))>;
+
+impl VariantTables {
+    fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
+        let (Self { enums, names, sites }, alloc) = owned;
+        with alloc = alloc {
+            enums.free();
+            names.free();
+            sites.free();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,10 +229,9 @@ fn int_value(lit: &str) -> Option<IntLiteral> {
 impl<'a> Variants<'a> {
     /// No enum, no site: what a file without the word `enum` has.
     pub fn new_in(alloc: Alloc<'a>) -> Variants<'a> {
+        let tables = VariantTables { enums: Vec::new(), names: Vec::new(), sites: Vec::new() };
         Variants {
-            enums: AVec::new_in(alloc),
-            names: AVec::new_in(alloc),
-            sites: AVec::new_in(alloc),
+            tables: LinearGuard::new((tables, alloc), VariantTables::release as fn(_)),
             count_mask: 0,
             has_large: false,
         }
@@ -222,6 +240,12 @@ impl<'a> Variants<'a> {
     /// The fact of the whole file `text`: one lex of it, its tables and scratch in `alloc`. A
     /// file without the bytes `enum` has no enum to count, so it is not lexed.
     pub fn gather(text: &str, alloc: Alloc<'a>) -> Result<Variants<'a>, LintError> {
+        with alloc = alloc {
+            Self::gather_in(text)
+        }
+    }
+
+    fn gather_in(text: &str) -> Result<Self, LintError> using alloc: Alloc<'a> {
         if u32::try_from(text.len()).is_err() {
             return Err(LintError::TooLong { len: text.len() });
         }
@@ -229,9 +253,9 @@ impl<'a> Variants<'a> {
         if !text.contains("enum") {
             return Ok(made);
         }
-        let toks = lex(text, alloc);
-        let mut frames: AVec<'_, Frame> = AVec::new_in(alloc);
-        let mut open: AVec<'_, Open> = AVec::new_in(alloc);
+        let toks = LinearGuard::new(lex(text), move |toks| toks.drop_with(alloc));
+        let mut frames = LinearGuard::new(Vec::<Frame>::new(), move |frames| frames.drop_with(alloc));
+        let mut open = LinearGuard::new(Vec::<Open>::new(), move |open| open.drop_with(alloc));
         let mut pending = Pending::None;
         let root = Frame { f: F::Block, module: ROOT, in_block: false, quiet: false };
         let word = |t: T| &text[t.start as usize..t.end as usize];
@@ -259,10 +283,10 @@ impl<'a> Variants<'a> {
                 }
                 G::Int if !top.quiet => {
                     if let Some(site) = site_at(text, &toks, i, top) {
-                        if count(made.sites.len())? >= MAX_SITES {
+                        if count(made.tables.0.sites.len())? >= MAX_SITES {
                             return Err(LintError::Capped { what: "variant-count sites in one file", cap: MAX_SITES });
                         }
-                        made.sites.push(site);
+                        made.tables.0.sites.push(site);
                     }
                 }
                 G::P(b';') => pending = Pending::None,
@@ -338,13 +362,13 @@ impl<'a> Variants<'a> {
                         let e = open[at as usize];
                         let total = e.count + u32::from(e.named);
                         if !e.skip && total >= MIN_COUNT {
-                            if count(made.enums.len())? >= MAX_ENUMS {
+                            if count(made.tables.0.enums.len())? >= MAX_ENUMS {
                                 return Err(LintError::Capped { what: "variant-count enums in one file", cap: MAX_ENUMS });
                             }
-                            let from = count(made.names.len())?;
-                            made.names.extend_from_slice(e.name.of(text).as_bytes());
-                            let name = Run { from, to: count(made.names.len())? };
-                            made.enums.push(EnumFact {
+                            let from = count(made.tables.0.names.len())?;
+                            made.tables.0.names.extend_from_slice(e.name.of(text).as_bytes());
+                            let name = Run { from, to: count(made.tables.0.names.len())? };
+                            made.tables.0.enums.push(EnumFact {
                                 name,
                                 count: total,
                                 module: e.module,
@@ -369,9 +393,9 @@ impl<'a> Variants<'a> {
     /// workers read the one fact gathered for the file ([`VariantsView`]).
     pub fn view(&self) -> VariantsView<'_> {
         VariantsView {
-            enums: &self.enums,
-            names: &self.names,
-            sites: &self.sites,
+            enums: &self.tables.0.enums,
+            names: &self.tables.0.names,
+            sites: &self.tables.0.sites,
             count_mask: self.count_mask,
             has_large: self.has_large,
         }
@@ -543,8 +567,8 @@ impl<'a> VariantsView<'a> {
 }
 
 /// The significant tokens of `text`: no whitespace, no comment.
-fn lex<'a>(text: &str, alloc: Alloc<'a>) -> AVec<'a, T> {
-    let mut toks = AVec::with_capacity_in(text.len() / 5 + 8, alloc);
+fn lex(text: &str) -> Vec<T> using alloc: Alloc<'_> {
+    let mut toks = Vec::with_capacity(text.len() / 5 + 8);
     let mut pos = 0u32;
     for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let (start, end) = (pos, pos + token.len);

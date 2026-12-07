@@ -64,9 +64,11 @@ fn let_takes_struct_variant_reference_and_rest_patterns_apart() {
     let two = u32_lit(&mut b, 2);
     let three = u32_lit(&mut b, 3);
     let b_init = b.tuple(&[two, three]);
-    let start = b.field_inits.len() as u32;
-    b.field_inits.push(FieldInit { name: Name::of("a"), expr: one_ });
-    b.field_inits.push(FieldInit { name: Name::of("b"), expr: b_init });
+    let start = b.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_inits.0.push(FieldInit { name: Name::of("a"), expr: one_ });
+        b.field_inits.0.push(FieldInit { name: Name::of("b"), expr: b_init });
+    }
     let s_init = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     stmts.push(let_stmt(s, s_init));
 
@@ -76,9 +78,11 @@ fn let_takes_struct_variant_reference_and_rest_patterns_apart() {
     let skip = b.pat(Pat::Wild);
     let cs = b.pats_list(&[c, skip]);
     let c_tuple = b.pat(Pat::Tuple { elems: cs, rest: None });
-    let fstart = b.field_pats.len() as u32;
-    b.field_pats.push(FieldPat { name: Name::of("a"), pat: a });
-    b.field_pats.push(FieldPat { name: Name::of("b"), pat: c_tuple });
+    let fstart = b.field_pats.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.field_pats.0.push(FieldPat { name: Name::of("a"), pat: a });
+        b.field_pats.0.push(FieldPat { name: Name::of("b"), pat: c_tuple });
+    }
     let sp_path = b.path("S");
     let s_pat = b.pat(Pat::Struct { path: sp_path, fields: List { start: fstart, len: 2 }, rest: false });
     let s_use = b.local(s);

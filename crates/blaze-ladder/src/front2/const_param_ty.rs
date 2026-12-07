@@ -58,7 +58,9 @@
 //! - the feature gate (E0658 without `adt_const_params` / `unsized_const_params`): front2
 //!   reads no crate's `#![feature]` list (no `NamesSource` question answers it).
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+
+use crate::guarded::guard;
 use blaze_typeck::{Mutbl, PNode, PTy, PortableTys};
 
 /// The most nodes [`admits`] visits for one parameter's type (rule 18: a bounded work list).
@@ -143,10 +145,17 @@ pub(super) fn value_has_node(want: Option<&PNode>) -> bool {
 /// list (no recursion): `Ok(())`, or the first node that refuses it. `alloc` holds the work
 /// list for the call.
 pub(super) fn admits(tys: &PortableTys<'_>, t: PTy, alloc: Alloc<'_>) -> Result<(), NotConstParamTy> {
+    with alloc = alloc {
+        admits_in(tys, t)
+    }
+}
+
+fn admits_in(tys: &PortableTys<'_>, t: PTy) -> Result<(), NotConstParamTy> using alloc: Alloc<'_> {
     let view = tys.view();
     // Each entry: a type, and whether it stands right behind a `&` (where `str` and `[T]`
     // are admitted).
-    let mut todo: AVec<'_, (PTy, bool)> = AVec::new_in(alloc);
+    let mut todo = guard(Vec::new(), alloc);
+    let todo = &mut todo.0;
     todo.push((t, false));
     let mut seen = 0u32;
     while let Some((t, behind_ref)) = todo.pop() {

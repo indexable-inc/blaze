@@ -48,14 +48,14 @@ use super::{build_program_shape, report_build_activity};
 /// [`JitRootsCommitted`] as proof before launcher emission.
 pub(super) struct JitRootBudget<'a> {
     today: crate::start_list::Today,
-    extra_keys: AVec<'a, blaze_cas::Key>,
+    extra_keys: crate::guarded::Scratch<'a, blaze_cas::Key>,
 }
 
 /// Proof token returned once [`JitRootBudget`] has rooted JIT boot tables.
 pub(super) struct JitRootsCommitted(());
 
 impl<'a> JitRootBudget<'a> {
-    pub(super) fn new(today: crate::start_list::Today, extra_keys: AVec<'a, blaze_cas::Key>) -> Self {
+    pub(super) fn new(today: crate::start_list::Today, extra_keys: crate::guarded::Scratch<'a, blaze_cas::Key>) -> Self {
         Self { today, extra_keys }
     }
 
@@ -96,10 +96,11 @@ pub(super) fn plan_jit_build_pgo_warmup<'a>(
     if hot_map.is_empty() {
         return Ok(Vec::new_in(alloc));
     }
-    let mut weights: AVec<'a, ([u8; 32], u64)> = Vec::with_capacity_in(hot_map.len(), alloc);
-    for (&sym, &weight) in hot_map.iter() {
-        weights.push((sym, weight));
-    }
+    let weights = with alloc = alloc {
+        let mut weights = crate::guarded::Scratch::with_capacity(hot_map.len());
+        weights.extend_from_iter(hot_map.iter().map(|(&sym, &weight)| (sym, weight)));
+        weights
+    };
     Ok(blaze_run::pgo_warmup::plan_pgo_warmup(
         weights.as_slice(),
         &|_| false,
@@ -253,10 +254,10 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     let scratch = Scratch::new_in(heap.alloc());
     let row_scratch = Frame::with_reserve(WALK_ROW_SCRATCH_FRAME, bstd::mem::Tag::Other)
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;
-    let outcomes: AVec<'_, RowOutcome> = Vec::new_in(heap.alloc());
-    let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
-    dep_typed_program.extend_from_slice(budget.extra_keys.as_slice());
-    let dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let outcomes = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    let mut dep_typed_program = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    with alloc = heap.alloc() { dep_typed_program.extend_from_slice(budget.extra_keys.as_slice()); }
+    let dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
 
     let closed_crates_digest =
         crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
@@ -301,7 +302,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         next_row: 0,
         lent,
         codes,
-        row_lir_keys: Vec::new_in(heap.shared()),
+        row_lir_keys: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
         pending_typed_batches: Vec::new_in(heap.shared()),
         pending_body_ir_puts: Vec::new_in(heap.shared()),
         dep_typed_program,
@@ -507,9 +508,9 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     let mut scratch = Scratch::new_in(heap.alloc());
     let mut row_scratch = Frame::with_reserve(WALK_ROW_SCRATCH_FRAME, bstd::mem::Tag::Other)
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;
-    let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
-    dep_typed_program.extend_from_slice(budget.extra_keys.as_slice());
-    let dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let mut dep_typed_program = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    with alloc = heap.alloc() { dep_typed_program.extend_from_slice(budget.extra_keys.as_slice()); }
+    let dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
 
     let closed_crates_digest =
         crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
@@ -625,7 +626,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                 Ok((Stepped::Made(key), _, _, _)) => {
                     compiled += 1;
                     if let Some(hit_key) = unified.take_hit_program_bzir() {
-                        dep_typed_program.push(hit_key);
+                        with alloc = heap.alloc() { dep_typed_program.push(hit_key); }
                     }
                     let made_bytes = serial_made_buf.as_slice();
                     let _ = record_verified_made(
@@ -951,11 +952,10 @@ pub(super) fn build_jit_program<'f>(
         let pgo_key = crate::pgo_store::pgo_ptr_key(build_shape);
 
         let lent = standing.lent;
-        let mut extra_keys: AVec<'_, blaze_cas::Key> = Vec::new_in(alloc);
+        let mut extra_keys = with alloc = alloc { crate::guarded::Scratch::new() };
         let pgo_bytes_cas = match crate::pgo_store::load_pgo(lent, &pgo_key) {
             Ok(Some((pgo_rec_key, bytes))) => {
-                extra_keys.push(pgo_key);
-                extra_keys.push(pgo_rec_key);
+                with alloc = alloc { extra_keys.extend_from_slice(&[pgo_key, pgo_rec_key]); }
                 Some(bytes)
             }
             Ok(None) => None,

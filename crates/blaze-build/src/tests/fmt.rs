@@ -214,19 +214,25 @@ impl Adts for FmtAdts<'_> {
 /// The pinned template encoding (module doc): `"a{}b"` is `[1, b'a', 0xC0, 1, b'b', 0]`.
 #[test]
 fn the_template_is_encoded_as_the_pinned_library_reads_it() {
-    let mut out = blaze_own::Vec::new_in(Global);
-    crate::walk::fmt_encode_text_for_tests("a", &mut out);
-    out.push(0xC0);
-    crate::walk::fmt_encode_text_for_tests("b", &mut out);
-    crate::walk::fmt_encode_text_for_tests("", &mut out);
-    out.push(0);
-    assert_eq!(out.as_slice(), &[1, b'a', 0xC0, 1, b'b', 0]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc {
+        crate::walk::fmt_encode_text_for_tests("a", &mut out.0);
+        out.0.push(0xC0);
+        crate::walk::fmt_encode_text_for_tests("b", &mut out.0);
+        crate::walk::fmt_encode_text_for_tests("", &mut out.0);
+        out.0.push(0);
+    }
+    assert_eq!(out.0.as_slice(), &[1, b'a', 0xC0, 1, b'b', 0]);
     // 200 bytes: past the one-byte form, `0x80` and a little-endian `u16` length.
     let long = "x".repeat(200);
-    let mut out = blaze_own::Vec::new_in(Global);
-    crate::walk::fmt_encode_text_for_tests(&long, &mut out);
-    assert_eq!(&out[..3], &[0x80, 200, 0]);
-    assert_eq!(out.len(), 203);
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    with alloc = alloc {
+        crate::walk::fmt_encode_text_for_tests(&long, &mut out.0);
+    }
+    assert_eq!(&out.0[..3], &[0x80, 200, 0]);
+    assert_eq!(out.0.len(), 203);
 }
 
 /// ```text
@@ -260,7 +266,9 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
     let t_param = w.ty(PNode::Param(0));
     w.generic_func(NEW_DISPLAY.0, "new_display", 1, &[PNode::Ref(Mutbl::Not, t_param)], PNode::Adt(ARGUMENT, List::EMPTY));
     w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u32_ = w.ty(U32);
     let world = FmtWorld { w, u32_ };
 
@@ -342,14 +350,18 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
     // new_display<T>, at [u32].
     let mut c = BodyBuf::new();
     let xp = c.bind("x");
-    c.params.push(xp);
+    with alloc = blaze_own::testing::heap().alloc() {
+        c.params.0.push(xp);
+    }
     let path = c.path("Argument");
     let x_e = c.local(xp);
     let value = c.call("transmute", &[x_e]);
     let one = c.int(1, None);
-    let start = c.field_inits.len() as u32;
-    c.field_inits.push(FieldInit { name: Name::of("value"), expr: value });
-    c.field_inits.push(FieldInit { name: Name::of("code"), expr: one });
+    let start = c.field_inits.0.len() as u32;
+    with alloc = blaze_own::testing::heap().alloc() {
+        c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
+        c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: one });
+    }
     let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
     let croot = c.block(&[], Some(lit));
     let u32_g = ground.intern(U32).expect("a type interns");
@@ -399,7 +411,9 @@ fn format_args_reads_a_width_from_an_argument() {
     let usize_w = w.ty(USIZE);
     w.func(FROM_USIZE.0, "from_usize", &[PNode::Ref(Mutbl::Not, usize_w)], PNode::Adt(ARGUMENT, List::EMPTY));
     w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u32_ = w.ty(U32);
     let world = FmtWorld { w, u32_ };
 
@@ -491,14 +505,18 @@ fn format_args_reads_a_width_from_an_argument() {
     let ctor = |code: u128| {
         let mut c = BodyBuf::new();
         let xp = c.bind("x");
-        c.params.push(xp);
+        with alloc = blaze_own::testing::heap().alloc() {
+            c.params.0.push(xp);
+        }
         let path = c.path("Argument");
         let x_e = c.local(xp);
         let value = c.call("transmute", &[x_e]);
         let k = c.int(code, None);
-        let start = c.field_inits.len() as u32;
-        c.field_inits.push(FieldInit { name: Name::of("value"), expr: value });
-        c.field_inits.push(FieldInit { name: Name::of("code"), expr: k });
+        let start = c.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
+            c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
+        }
         let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
         let croot = c.block(&[], Some(lit));
         (c, croot)
@@ -537,7 +555,9 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
     let usize_w = w.ty(USIZE);
     w.func(FROM_USIZE.0, "from_usize", &[PNode::Ref(Mutbl::Not, usize_w)], PNode::Adt(ARGUMENT, List::EMPTY));
     w.generic_func(TRANSMUTE.0, "transmute", 2, &[PNode::Param(0)], PNode::Param(1));
-    w.intrinsics.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.intrinsics.0.push((TRANSMUTE, Intrinsic::Table(crate::intrinsics::Which::Transmute)));
+    }
     let u32_ = w.ty(U32);
     let world = FmtWorld { w, u32_ };
 
@@ -643,14 +663,18 @@ fn format_args_reads_a_width_from_a_borrowed_usize() {
     let ctor = |code: u128| {
         let mut c = BodyBuf::new();
         let xp = c.bind("x");
-        c.params.push(xp);
+        with alloc = blaze_own::testing::heap().alloc() {
+            c.params.0.push(xp);
+        }
         let path = c.path("Argument");
         let x_e = c.local(xp);
         let value = c.call("transmute", &[x_e]);
         let k = c.int(code, None);
-        let start = c.field_inits.len() as u32;
-        c.field_inits.push(FieldInit { name: Name::of("value"), expr: value });
-        c.field_inits.push(FieldInit { name: Name::of("code"), expr: k });
+        let start = c.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            c.field_inits.0.push(FieldInit { name: Name::of("value"), expr: value });
+            c.field_inits.0.push(FieldInit { name: Name::of("code"), expr: k });
+        }
         let lit = c.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
         let croot = c.block(&[], Some(lit));
         (c, croot)

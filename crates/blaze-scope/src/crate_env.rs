@@ -75,9 +75,11 @@ pub fn fetched_seen<'d>(source: &blaze_manifest::lock::LockSource<'_>, dir: &'d 
         blaze_manifest::lock::LockSource::Registry { .. } | blaze_manifest::lock::LockSource::Path => Ok(SeenRoot::Package),
     }
 }
+use blaze_own::cap::Vec;
 use blaze_own::{AString, AVec, Alloc, BString, Bump};
 use blaze_unit_graph::{PackageMetaVars, UnitGraph, UnitKind};
 
+use crate::guarded::{dedup_sorted, guard};
 use crate::units::{Origin, UnitCrates};
 
 /// Every name cargo sets for every crate it compiles (the cargo book's list for crates), sorted:
@@ -651,18 +653,30 @@ impl<'a> UnitCrates<'a> {
 /// by the refusal of a name that cannot be one of a list ([`CrateEnvError::BinName`]). The one
 /// source of [`EnvFacts::bin_exes`] for a unit (this file's `env_of`, blaze-world list.rs).
 pub fn package_bins<'a>(graph: &UnitGraph<'_>, package: blaze_manifest::lock::LockId, krate: &'a str, alloc: Bump<'a>) -> Result<BinNames<'a>, CrateEnvError<'a>> {
-    let mut names: AVec<'_, &str> = AVec::new_in(alloc.alloc());
+    let bump = alloc;
+    with alloc = bump.alloc() {
+        package_bins_in(graph, package, krate, bump)
+    }
+}
+
+fn package_bins_in<'a>(
+    graph: &UnitGraph<'_>,
+    package: blaze_manifest::lock::LockId,
+    krate: &'a str,
+    bump: Bump<'a>,
+) -> Result<BinNames<'a>, CrateEnvError<'a>> using alloc: Alloc<'_> {
+    let mut names = guard(Vec::new(), alloc);
     for unit in graph.units.iter().filter(|unit| unit.package == package && !unit.for_host) {
         if let UnitKind::Bin(name) = &unit.kind {
-            names.push(name.as_str());
+            names.0.push(name.as_str());
         }
     }
-    names.sort_unstable();
-    names.dedup();
-    let mut joined = BString::new_in(alloc);
-    for name in names.iter() {
+    names.0.sort_unstable();
+    dedup_sorted(&mut names.0);
+    let mut joined = BString::new_in(bump);
+    for &name in names.0.iter() {
         if name.is_empty() || name.contains('\n') {
-            let name = alloc.alloc_str(name);
+            let name = bump.alloc_str(name);
             return Err(CrateEnvError::BinName { krate, name });
         }
         if !joined.is_empty() {

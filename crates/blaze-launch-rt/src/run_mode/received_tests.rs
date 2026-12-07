@@ -8,6 +8,8 @@ use blaze_launch::wire::run::{BYTES_HELD_MOST, BYTES_PART_MOST, Declared, Down, 
 use blaze_launch::wire::{List, RecordId};
 use blaze_launch::{Slot, Tier};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap;
+use crate::guarded::{Guarded, guard};
 
 use super::super::{Act, Event, RecordSource, RunMode, RunModeError};
 use super::{Received, SentRefused};
@@ -28,13 +30,13 @@ impl RecordSource for NoFiles {
 /// A store of one record, read as the file path reads.
 struct OneFile {
     id: RecordId,
-    bytes: std::vec::Vec<u8>,
+    bytes: Guarded<'static, cap::Vec<u8>>,
 }
 
 impl RecordSource for OneFile {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
         match id == self.id {
-            true => Ok(&self.bytes),
+            true => Ok(self.bytes.get().0.as_slice()),
             false => Err(RunModeError::Missing { record: id, errno: 2 }),
         }
     }
@@ -72,13 +74,27 @@ fn refusal(error: RunModeError) -> (RecordId, SentRefused) {
 #[test]
 fn n_records_are_held_as_their_ids_name_with_no_file() {
     let mut received = Received::new(alloc());
-    let records: std::vec::Vec<std::vec::Vec<u8>> = (0..12u8).map(|n| record(n, 100 + 37 * usize::from(n))).collect();
-    for bytes in &records {
+    let allocator = alloc();
+    let records = guard(with alloc = allocator {
+        let mut records = cap::Vec::with_capacity(12);
+        records.extend_from_iter((0..12u8).map(|n| {
+            let bytes = record(n, 100 + 37 * usize::from(n));
+            guard(with alloc = allocator {
+                let mut owned = cap::Vec::with_capacity(bytes.len());
+                owned.extend_from_iter(bytes);
+                owned
+            }, allocator)
+        }));
+        records
+    }, allocator);
+    for bytes in records.get().0.iter() {
+        let bytes = bytes.get().0.as_slice();
         send(&mut received, id_of(bytes), bytes, 64).expect("a record sent in order is held");
         assert!(received.assembling().is_none(), "a whole record is not being assembled");
     }
     let mut scratch = std::vec::Vec::new();
-    for bytes in &records {
+    for bytes in records.get().0.iter() {
+        let bytes = bytes.get().0.as_slice();
         let got = received.bytes_of(id_of(bytes), &NoFiles, &mut scratch).expect("a sent record is read with no file");
         assert_eq!(got, &bytes[..], "the bytes held are the bytes sent");
         assert_eq!(id_of(got), id_of(bytes), "they hash to the id the child asks by");
@@ -95,6 +111,7 @@ fn n_records_are_held_as_their_ids_name_with_no_file() {
 #[test]
 fn each_breach_is_refused_by_name() {
     let good = record(1, 300);
+    let good = good.as_slice();
     let id = id_of(&good);
 
     // A planted wrong digest: the bytes of `good` sent under another record's id.
@@ -152,7 +169,8 @@ fn each_breach_is_refused_by_name() {
 #[test]
 fn a_run_reads_its_records_one_way() {
     let bytes = record(3, 90);
-    let file = OneFile { id: id_of(&bytes), bytes: bytes.clone() };
+    let bytes = bytes.as_slice();
+    let file = OneFile { id: id_of(&bytes), bytes: guard(with alloc = alloc() { cap::Vec::from_slice(bytes) }, alloc()) };
     let mut received = Received::new(alloc());
     let mut scratch = std::vec::Vec::new();
     assert_eq!(received.bytes_of(file.id, &file, &mut scratch).expect("the file path reads"), &bytes[..]);
@@ -169,6 +187,7 @@ fn a_run_reads_its_records_one_way() {
 fn the_wire_refuses_a_record_cut_short_and_takes_a_whole_one() {
     let part = BYTES_PART_MOST as usize;
     let bytes = record(7, 2 * part + 5);
+    let bytes = bytes.as_slice();
     let id = id_of(&bytes);
     let total = bytes.len() as u64;
     let pairs = [Declared { symbol: WireSymbol([4; 32]), slot: Slot(2) }];

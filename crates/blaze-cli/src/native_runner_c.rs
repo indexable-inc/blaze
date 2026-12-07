@@ -66,6 +66,7 @@ use blaze_proc_macro::clang_shelf::{EnsureClangShelfOpts, ShelfMode, TlsCertPlac
 use blaze_proc_macro::native_c::Laid;
 use blaze_proc_macro::native_c_tasks::{self, COMPILE_DEADLINE, CTasksSetting};
 use blaze_proc_macro::native_setting::{LinuxLinkInputs, OwnedNativeSetting, command_native_setting_with_link};
+use blaze_text::{PutDisplay as _, Writes as _};
 use blaze_world::crate_list::CrateList;
 use bstd::cx::Cx;
 use bstd::mem::Frame;
@@ -220,10 +221,11 @@ impl LinuxSysrootPin {
         host: &str,
         alloc: Alloc<'a>,
     ) -> Result<(), blaze_proc_macro::native_setting::NativeSettingError<'a>> {
-        let mut rpaths: AVec<'a, &str> = Vec::with_capacity_in(self.rpaths.len(), alloc);
-        for rpath in self.rpaths.iter() {
-            rpaths.push(rpath.as_str());
-        }
+        let rpaths = with alloc = alloc {
+            let mut rpaths = crate::guarded::Scratch::with_capacity(self.rpaths.len());
+            rpaths.extend_from_iter(self.rpaths.iter().map(|rpath| rpath.as_str()));
+            rpaths
+        };
         let link = LinuxLinkInputs {
             lib_dir: self.lib_dir.as_deref(),
             dynamic_linker: self.dynamic_linker.as_deref(),
@@ -666,8 +668,11 @@ pub(crate) fn built_for<'s, 'm: 's>(
         }
     };
     let demand = c_tasks::script_demand(&outputs, alloc);
-    let mut demand_text: AVec<'_, &str> = Vec::with_capacity_in(demand.len(), alloc);
-    demand_text.extend(demand.iter().map(|d| d.as_str()));
+    let demand_text = with alloc = alloc {
+        let mut text = crate::guarded::Scratch::with_capacity(demand.len());
+        text.extend_from_iter(demand.iter().map(|d| d.as_str()));
+        text
+    };
     let (compiler, sdk_key) = {
         let setup = c.setup(&cx, scratch)?;
         (setup.compiler, setup.sdk_key)
@@ -697,14 +702,20 @@ pub(crate) fn built_for<'s, 'm: 's>(
     // `/deps/zstd`), found and keyed before anything is laid: a hit lays nothing.
     let named = c_tasks::dep_roots(&outputs, &roots, alloc);
     let mut graph_links: Option<AVec<'_, (AString<'_>, AString<'_>, AString<'_>)>> = None;
-    let mut deps: AVec<'_, DepTree<'_, 's, '_>> = Vec::with_capacity_in(named.len(), alloc);
-    for guest in named.iter().copied() {
-        deps.push(dep_tree(c.checkout_root, list, producers, guest, &mut graph_links, alloc, scratch)?);
-    }
-    let mut dep_keys: AVec<'_, (&str, [u8; 32])> = Vec::with_capacity_in(deps.len(), alloc);
-    dep_keys.extend(deps.iter().map(|dep| (dep.guest, dep.digest)));
+    let deps = with alloc = alloc {
+        let mut deps = crate::guarded::Scratch::with_capacity(named.len());
+        for guest in named.iter().copied() {
+            deps.push(dep_tree(c.checkout_root, list, producers, guest, &mut graph_links, alloc, scratch)?);
+        }
+        deps
+    };
+    let mut dep_keys = with alloc = alloc {
+        let mut keys = crate::guarded::Scratch::with_capacity(deps.len());
+        keys.extend_from_iter(deps.iter().map(|dep| (dep.guest, dep.digest)));
+        keys
+    };
     dep_keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
-    let key = c_tasks_built::built_key(script.out, &toolchain, pinned, &demand_text, &dep_keys, tree_digest);
+    let key = c_tasks_built::built_key(script.out, &toolchain, pinned, demand_text.as_slice(), dep_keys.as_slice(), tree_digest);
 
     // One get: the built record, read in place.
     let held = store.get(&cx, Key(key)).map_err(|e| {
@@ -777,19 +788,21 @@ pub(crate) fn built_for<'s, 'm: 's>(
         digest: setup.sdk_digest,
         name: "the Linux host GCC C++ runtime",
     });
-    let mut sdk_rpaths: AVec<'_, Laid<'_>> = Vec::with_capacity_in(setup.setting.sdk_rpaths.len(), alloc);
-    for host in setup.setting.sdk_rpaths.iter() {
-        sdk_rpaths.push(Laid {
+    let sdk_rpaths = with alloc = alloc {
+        let mut paths = crate::guarded::Scratch::with_capacity(setup.setting.sdk_rpaths.len());
+        paths.extend_from_iter(setup.setting.sdk_rpaths.iter().map(|host| Laid {
             guest: GUEST_SDK_RPATH,
             host: host.as_str(),
             digest: setup.sdk_digest,
             name: "a Linux host libc rpath root",
-        });
-    }
-    let mut sdk_extra_reads: AVec<'_, &str> = Vec::with_capacity_in(setup.setting.sdk_extra_reads.len(), alloc);
-    for path in setup.setting.sdk_extra_reads.iter() {
-        sdk_extra_reads.push(path.as_str());
-    }
+        }));
+        paths
+    };
+    let sdk_extra_reads = with alloc = alloc {
+        let mut reads = crate::guarded::Scratch::with_capacity(setup.setting.sdk_extra_reads.len());
+        reads.extend_from_iter(setup.setting.sdk_extra_reads.iter().map(|path| path.as_str()));
+        reads
+    };
     let setting = CTasksSetting {
         clang: setup.clang.as_str(),
         shelf: Laid { guest: GUEST_SHELF, host: setup_shelf, digest: setup.compiler, name: "the pinned clang's shelf" },
@@ -813,14 +826,13 @@ pub(crate) fn built_for<'s, 'm: 's>(
         && let Err(why) = pin.verify_unchanged(crate::graph::TRIPLE, alloc)
     {
         let text = blaze_text::text_in(scratch, |out| {
-            use blaze_text::PutDisplay as _;
             out.put_display(&why)
         });
         return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
     }
     let mut on = OnCStore::new(store, &cx, setup.linux_pin.is_some(), alloc);
     let trees = trees.unwrap_or(native_c_tasks::TreeTools { tools: &[], keys: &[], os_build: "" });
-    let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, &demand_text, &toolchain, &trees, &mut on, alloc);
+    let ran_tasks = native_c_tasks::run_tasks(&setting, package, &outputs, &sources, roots, demand_text.as_slice(), &toolchain, &trees, &mut on, alloc);
     let run = match ran_tasks {
         Ok(run) => run,
         Err(error) => {
@@ -845,14 +857,12 @@ pub(crate) fn built_for<'s, 'm: 's>(
     {
         on.discard();
         let text = blaze_text::text_in(scratch, |out| {
-            use blaze_text::PutDisplay as _;
             out.put_display(&why)
         });
         return Err(CTaskWhy::Built { words: crate::work::held_str(text.as_str(), scratch) });
     }
     let store = on.flush().map_err(|e| {
         let text = blaze_text::text_in(scratch, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
             out.str("the store: ").put_display(&e)
         });
         let words = crate::work::held_str(text.as_str(), scratch);

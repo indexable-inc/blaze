@@ -42,7 +42,6 @@ use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use blaze_drive as drive;
-use blaze_hash::HashMap;
 use blaze_ids::Hasher;
 use blaze_impls::{ImplLookupError, ImplRead, ImplRecords, Probe, RecordKind, candidates_in, inherent_candidates_in};
 use blaze_own::{AVec, Alloc};
@@ -1701,20 +1700,20 @@ enum Held<'a> {
 /// body checked through one [`TableSet`]. Decodes each crate's `NoImplsOfView` once per stretch
 /// (invalidated on [`TableSet::put`]) and caches per-trait and per-bucket-mark holder lists.
 struct AnyFilterCache<'a> {
-    linked: AVec<'a, (CrateItemKey, usize)>,
-    krate_ids: AVec<'a, (u128, [u8; 16])>,
-    all_unread_reads: AVec<'a, BucketRead>,
-    unread_positions: AVec<'a, usize>,
-    by_trait_mark: blaze_hash::HashMap<u64, AVec<'a, usize>, Alloc<'a>>,
-    by_bucket_mark: blaze_hash::HashMap<u64, AVec<'a, usize>, Alloc<'a>>,
-    traits: blaze_hash::HashMap<LibKey, CachedTraitAny<'a>, Alloc<'a>>,
+    linked: Covariant<'a, CapVec<(CrateItemKey, usize)>>,
+    krate_ids: Covariant<'a, CapVec<(u128, [u8; 16])>>,
+    all_unread_reads: Covariant<'a, CapVec<BucketRead>>,
+    unread_positions: Covariant<'a, CapVec<usize>>,
+    by_trait_mark: Covariant<'a, Map<u64, Covariant<'a, CapVec<usize>>>>,
+    by_bucket_mark: Covariant<'a, Map<u64, Covariant<'a, CapVec<usize>>>>,
+    traits: Covariant<'a, Map<LibKey, CachedTraitAny<'a>>>,
 }
 
 struct CachedTraitAny<'a> {
     name: ProbeName,
-    crates: AVec<'a, CrateItemKey>,
-    indexes: AVec<'a, usize>,
-    reads: AVec<'a, BucketRead>,
+    crates: Covariant<'a, CapVec<CrateItemKey>>,
+    indexes: Covariant<'a, CapVec<usize>>,
+    reads: Covariant<'a, CapVec<BucketRead>>,
 }
 
 /// The impl tables of a set of crates as ONE reader reads them: the [`ImplRecords`] the reader
@@ -1724,7 +1723,7 @@ pub struct TableSet<'a> {
     held: Held<'a>,
     notes: RefCell<AVec<'a, ImplRead>>,
     hashes: RefCell<blaze_own::BTreeMap<surface::BucketKey, surface::BucketHash, Alloc<'a>>>,
-    probes: RefCell<HashMap<ProbeKey, ProbeName, Alloc<'a>>>,
+    probes: RefCell<Covariant<'a, Map<ProbeKey, ProbeName>>>,
     probe_derivations: Cell<usize>,
     any_cache: RefCell<Option<AnyFilterCache<'a>>>,
     alloc: Alloc<'a>,
@@ -1817,7 +1816,7 @@ impl<'a> TableSet<'a> {
             held,
             notes: RefCell::new(AVec::new_in(alloc)),
             hashes: RefCell::new(blaze_own::BTreeMap::new_in(alloc)),
-            probes: RefCell::new(HashMap::new_in(alloc)),
+            probes: RefCell::new(Covariant::new(Map::new(), alloc)),
             probe_derivations: Cell::new(0),
             any_cache: RefCell::new(None),
             alloc,
@@ -1829,32 +1828,39 @@ impl<'a> TableSet<'a> {
             return Ok(());
         }
         let alloc = self.alloc;
-        let mut linked_copy = AVec::with_capacity_in(linked.len(), alloc);
-        linked_copy.extend_from_slice(linked);
-        let mut krate_ids = AVec::with_capacity_in(linked.len(), alloc);
-        let mut all_unread_reads = AVec::with_capacity_in(linked.len(), alloc);
-        let mut unread_positions = AVec::new_in(alloc);
-        let mut by_trait_mark: blaze_hash::HashMap<u64, AVec<'a, usize>, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
-        let mut by_bucket_mark: blaze_hash::HashMap<u64, AVec<'a, usize>, Alloc<'a>> = blaze_hash::HashMap::new_in(alloc);
+        let linked_copy = with alloc = alloc {
+            Covariant::new(CapVec::from_slice(linked), alloc)
+        };
+        let mut krate_ids = with alloc = alloc { Covariant::new(CapVec::with_capacity(linked.len()), alloc) };
+        let mut all_unread_reads = with alloc = alloc { Covariant::new(CapVec::with_capacity(linked.len()), alloc) };
+        let mut unread_positions = Covariant::new(CapVec::new(), alloc);
+        let mut by_trait_mark = Covariant::new(Map::new(), alloc);
+        let mut by_bucket_mark = Covariant::new(Map::new(), alloc);
         for (pos, &(key, _)) in linked.iter().enumerate() {
             let filter = read_no_impls_of(self, key)?;
             let krate_id = first16(key.0);
-            krate_ids.push((krate_id, krate_id.to_be_bytes()));
+            with alloc = alloc { krate_ids.push((krate_id, krate_id.to_be_bytes())); }
             let has_unread = filter.has_unread();
-            all_unread_reads.push(BucketRead {
-                krate: krate_id,
-                bucket: ProbeName::UNREAD.fact,
-                answer: u64::from(has_unread),
-            });
+            with alloc = alloc {
+                all_unread_reads.push(BucketRead {
+                    krate: krate_id,
+                    bucket: ProbeName::UNREAD.fact,
+                    answer: u64::from(has_unread),
+                });
+            }
             if has_unread {
-                unread_positions.push(pos);
+                with alloc = alloc { unread_positions.push(pos); }
             } else {
                 for &mark in filter.trait_marks() {
-                    by_trait_mark.entry(mark).or_insert_with(|| AVec::new_in(alloc)).push(pos);
+                    with alloc = alloc {
+                        by_trait_mark.entry(mark).or_insert_with(|| Covariant::new(CapVec::new(), alloc)).push(pos);
+                    }
                 }
             }
             for &bmark in filter.bucket_marks() {
-                by_bucket_mark.entry(bmark).or_insert_with(|| AVec::new_in(alloc)).push(pos);
+                with alloc = alloc {
+                    by_bucket_mark.entry(bmark).or_insert_with(|| Covariant::new(CapVec::new(), alloc)).push(pos);
+                }
             }
         }
         *self.any_cache.borrow_mut() = Some(AnyFilterCache {
@@ -1864,7 +1870,7 @@ impl<'a> TableSet<'a> {
             unread_positions,
             by_trait_mark,
             by_bucket_mark,
-            traits: blaze_hash::HashMap::new_in(alloc),
+            traits: Covariant::new(Map::new(), alloc),
         });
         Ok(())
     }
@@ -1889,9 +1895,9 @@ impl<'a> TableSet<'a> {
         for &(_, krate_bytes) in cache.krate_ids.iter() {
             out_reads.push(TableRead::Impls { krate: krate_bytes, bucket: cell });
         }
-        if let Some(positions) = cache.by_bucket_mark.get(&hash.mark()) {
+        if let Some(positions) = cache.by_bucket_mark.get().0.get(&hash.mark()) {
             for &pos in positions.iter() {
-                if let Some(&pair) = cache.linked.get(pos) {
+                if let Some(&pair) = cache.linked.as_slice().get(pos) {
                     out_holders.push(pair);
                 }
             }
@@ -1926,14 +1932,14 @@ impl<'a> TableSet<'a> {
             let alloc = self.alloc;
             let mut guard = self.any_cache.borrow_mut();
             if let Some(cache) = guard.as_mut() {
-                let mut reads = AVec::with_capacity_in(cache.linked.len(), alloc);
+                let mut reads = with alloc = alloc { Covariant::new(CapVec::with_capacity(cache.linked.len()), alloc) };
                 for &(krate_id, _) in cache.krate_ids.iter() {
-                    reads.push(BucketRead { krate: krate_id, bucket: name.fact, answer: 0 });
+                    with alloc = alloc { reads.push(BucketRead { krate: krate_id, bucket: name.fact, answer: 0 }); }
                 }
-                let marked: &[usize] = cache.by_trait_mark.get(&mark).map_or(&[], |v| v.as_slice());
+                let marked: &[usize] = cache.by_trait_mark.get().0.get(&mark).map_or(&[], |v| v.as_slice());
                 let unread: &[usize] = cache.unread_positions.as_slice();
-                let mut crates = AVec::with_capacity_in(unread.len() + marked.len(), alloc);
-                let mut indexes = AVec::with_capacity_in(unread.len() + marked.len(), alloc);
+                let mut crates = with alloc = alloc { Covariant::new(CapVec::with_capacity(unread.len() + marked.len()), alloc) };
+                let mut indexes = with alloc = alloc { Covariant::new(CapVec::with_capacity(unread.len() + marked.len()), alloc) };
                 let (mut ui, mut mi) = (0usize, 0usize);
                 while ui < unread.len() || mi < marked.len() {
                     let pos = match (unread.get(ui), marked.get(mi)) {
@@ -1960,22 +1966,24 @@ impl<'a> TableSet<'a> {
                         }
                         (None, None) => break,
                     };
-                    if let Some(row) = reads.get_mut(pos) {
+                    if let Some(row) = reads.as_mut_slice().get_mut(pos) {
                         row.answer = 1;
                     }
-                    if let Some(&(key, krate)) = cache.linked.get(pos) {
-                        crates.push(key);
-                        indexes.push(krate);
+                    if let Some(&(key, krate)) = cache.linked.as_slice().get(pos) {
+                        with alloc = alloc { crates.push(key); }
+                        with alloc = alloc { indexes.push(krate); }
                     }
                 }
-                cache.traits.insert(lib_trait, CachedTraitAny { name, crates, indexes, reads });
+                with alloc = alloc {
+                    cache.traits.insert(lib_trait, CachedTraitAny { name, crates, indexes, reads });
+                }
             }
         }
         let guard = self.any_cache.borrow();
         let Some(cache) = guard.as_ref() else {
             return Err(TablesReadError::NoCrateKey { krate: 0 });
         };
-        let Some(entry) = cache.traits.get(&lib_trait) else {
+        let Some(entry) = cache.traits.get().0.get(&lib_trait) else {
             return Err(TablesReadError::NoCrateKey { krate: 0 });
         };
         Ok(f(&cache.krate_ids, entry.name, &entry.crates, &entry.indexes, &entry.reads))
@@ -1986,10 +1994,12 @@ impl<'a> TableSet<'a> {
             return ProbeName::UNREAD;
         }
         let mut probes = self.probes.borrow_mut();
-        *probes.entry(ProbeKey(probe)).or_insert_with(|| {
-            self.probe_derivations.set(self.probe_derivations.get() + 1);
-            ProbeName::of(probe)
-        })
+        with alloc = self.alloc {
+            *probes.entry(ProbeKey(probe)).or_insert_with(|| {
+                self.probe_derivations.set(self.probe_derivations.get() + 1);
+                ProbeName::of(probe)
+            })
+        }
     }
 
     /// Stable names derived in the stretch. The unread-impl probe has a constant name.
@@ -2209,7 +2219,7 @@ pub(super) struct TablesCache {
     /// Whether the current body touched `TablesCache` base reads (roots `0..n` + `UNREAD`).
     body_used_base: bool,
     /// Traits whose `Home::Any` filter reads the current body touched (deduped via `BodyReplay`).
-    body_used_traits: AVec<'static, ItemKey>,
+    body_used_traits: Covariant<'static, CapVec<ItemKey>>,
     /// All linked crates in index order (`(crate_key, crate_index)`).
     linked_crates: AVec<'static, (CrateItemKey, usize)>,
     /// First 16 bytes of each linked crate's key, aligned 1:1 with `linked_crates`, for O(K)
@@ -2239,7 +2249,7 @@ pub(super) struct TablesCache {
     /// Per trait (keyed by checker `ItemKey`), the linked crates whose `NoImplsOf` filter may
     /// hold the trait, its 16-byte `Probe::Trait` cell for replay, plus the `Probe::Trait`
     /// fact row for every linked crate.
-    trait_any_filter: HashMap<ItemKey, TraitAnyFilter, Alloc<'static>>,
+    trait_any_filter: Covariant<'static, Map<ItemKey, TraitAnyFilter>>,
 }
 
 struct TraitAnyFilter {
@@ -2260,7 +2270,7 @@ impl TablesCache {
             initialized: false,
             bulk_enabled: true,
             body_used_base: false,
-            body_used_traits: AVec::new_in(alloc),
+            body_used_traits: Covariant::new(CapVec::new(), alloc),
             linked_crates: AVec::new_in(alloc),
             krate_bytes: AVec::new_in(alloc),
             linked_mask: 0,
@@ -2270,7 +2280,7 @@ impl TablesCache {
             preplaced_base_cells: AVec::new_in(alloc),
             preplaced_base_foreign_wide: None,
             preplaced_base_all_wide: None,
-            trait_any_filter: HashMap::new_in(alloc),
+            trait_any_filter: Covariant::new(Map::new(), alloc),
         }
     }
 
@@ -2279,7 +2289,7 @@ impl TablesCache {
     }
 
     pub(super) fn trait_reads_for(&self, trait_: ItemKey) -> &[BucketRead] {
-        self.trait_any_filter.get(&trait_).map_or(&[], |entry| &entry.reads)
+        self.trait_any_filter.get().0.get(&trait_).map_or(&[], |entry| &entry.reads)
     }
 }
 
@@ -2484,7 +2494,7 @@ impl BucketIndex {
                 .find_map(|(&(_, idx), &kb)| (idx == 0).then_some(kb));
             if let Some(own_kb) = own_kb {
                 for &trait_ in cache.body_used_traits.iter() {
-                    let Some(entry) = cache.trait_any_filter.get(&trait_) else {
+                    let Some(entry) = cache.trait_any_filter.get().0.get(&trait_) else {
                         continue;
                     };
                     let read = TableRead::Impls { krate: own_kb, bucket: entry.probe_cell };
@@ -2522,7 +2532,7 @@ impl BucketIndex {
         let base_cells = &cache.preplaced_base_cells;
         let krate_bytes = &cache.krate_bytes;
         for &trait_ in cache.body_used_traits.iter() {
-            let Some(entry) = cache.trait_any_filter.get_mut(&trait_) else {
+            let Some(entry) = (&mut *cache.trait_any_filter).get_mut(&trait_) else {
                 continue;
             };
             if entry.preplaced_reads.is_none() {
@@ -2628,11 +2638,11 @@ impl BucketIndex {
             && cache.initialized
             && cache.trait_any_filter.contains_key(&trait_)
         {
-            cache.body_used_traits.push(trait_);
+            with alloc = cache.body_used_traits.get().1 { cache.body_used_traits.push(trait_); }
             return;
         }
         let Some(cache) = self.tables_cache.as_ref().filter(|c| c.initialized) else { return };
-        let Some(entry) = cache.trait_any_filter.get(&trait_) else { return };
+        let Some(entry) = cache.trait_any_filter.get().0.get(&trait_) else { return };
         let probe_cell = entry.probe_cell;
         let probes = self.table_reads.get_or_insert_with(|| BucketReadUnion::new(work_alloc));
         let probe_id = probes.id(u128::from_be_bytes(probe_cell));
@@ -2748,7 +2758,7 @@ impl BucketIndex {
             initialized: true,
             bulk_enabled,
             body_used_base: bulk_enabled,
-            body_used_traits: AVec::new_in(cache_alloc),
+            body_used_traits: Covariant::new(CapVec::new(), cache_alloc),
             linked_crates,
             krate_bytes,
             linked_mask,
@@ -2758,7 +2768,7 @@ impl BucketIndex {
             preplaced_base_cells: AVec::new_in(cache_alloc),
             preplaced_base_foreign_wide: None,
             preplaced_base_all_wide: None,
-            trait_any_filter: HashMap::new_in(cache_alloc),
+            trait_any_filter: Covariant::new(Map::new(), cache_alloc),
         });
         Ok(())
     }
@@ -2800,9 +2810,9 @@ impl BucketIndex {
             reads.extend_from_slice(cached_reads);
             TraitAnyFilter { probe_cell: name.cell, crates, indexes, reads, preplaced_reads: None }
         })?;
-        cache.trait_any_filter.insert(trait_, entry);
+        with alloc = cache_alloc { cache.trait_any_filter.insert(trait_, entry); }
         if bulk_enabled {
-            cache.body_used_traits.push(trait_);
+            with alloc = cache.body_used_traits.get().1 { cache.body_used_traits.push(trait_); }
         }
         if let Some(r) = self.body_replay.as_mut() {
             r.any_traits_recorded.insert(trait_);
@@ -2877,7 +2887,7 @@ impl BucketIndex {
         let mut indexes: AVec<'static, usize> = AVec::new_in(alloc);
         if let (true, Some(t), Some(lib_t)) = (uses_any_filter, trait_, lib_trait) {
             self.ensure_trait_any_filter(names, t, lib_t, tables, alloc)?;
-            if let Some(entry) = self.tables_cache.as_ref().and_then(|c| c.trait_any_filter.get(&t)) {
+            if let Some(entry) = self.tables_cache.as_ref().and_then(|c| c.trait_any_filter.get().0.get(&t)) {
                 crates.reserve(entry.crates.len());
                 indexes.reserve(entry.indexes.len());
                 crates.extend_from_slice(&entry.crates);

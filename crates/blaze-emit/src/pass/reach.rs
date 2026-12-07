@@ -70,7 +70,7 @@
 
 use blaze_lir::View;
 use blaze_lir::func::NONE;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
 use super::{Label, Pass, Patch};
 use crate::{
@@ -113,7 +113,7 @@ pub(crate) struct Far<'s> {
     scratch: Alloc<'s>,
     /// Indices into the pass's patches of the short fields whose target was not placed when
     /// they were emitted, in emission order (so in deadline order).
-    pending: AVec<'s, u32>,
+    pending: Vec<u32>,
     /// The first entry of `pending` an island or a placed block has not settled.
     head: usize,
     /// The most bytes the unsettled entries' veneers take (an overestimate: an entry settled by
@@ -121,7 +121,7 @@ pub(crate) struct Far<'s> {
     owed: u64,
     /// The literal words' copies placed in islands (the literal-word form), appended to the
     /// fixups after the pool's own.
-    pub(super) fixups: AVec<'s, Fixup>,
+    pub(super) fixups: Vec<Fixup>,
     /// The most bytes the function's own data takes after the code: each row and 15 bytes of
     /// alignment.
     data_bound: u64,
@@ -130,7 +130,17 @@ pub(crate) struct Far<'s> {
 impl<'s> Far<'s> {
     pub(crate) fn new(reach: Reach, view: View<'_>, scratch: Alloc<'s>) -> Far<'s> {
         let data_bound = view.datas.iter().map(|rec| u64::from(rec.bytes_len) + 15).sum();
-        Far { reach, scratch, pending: AVec::new_in(scratch), head: 0, owed: 0, fixups: AVec::new_in(scratch), data_bound }
+        Far { reach, scratch, pending: Vec::new(), head: 0, owed: 0, fixups: Vec::new(), data_bound }
+    }
+}
+
+impl Far<'_> {
+    #[blaze::consumes]
+    pub(super) fn free(self) {
+        with alloc = self.scratch {
+            self.pending.free();
+            self.fixups.free();
+        }
     }
 }
 
@@ -173,7 +183,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
             Label::Literal(_) | Label::Word(_) | Label::Data(_) => false,
         };
         if !placed {
-            self.far.pending.push(index);
+            with alloc = self.far.scratch { self.far.pending.push(index); }
             self.far.owed += owed_of(to);
         }
     }
@@ -198,7 +208,9 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
     pub(super) fn own_data_addr(&mut self, index: u32) {
         match self.far.reach == Reach::Islands && self.far.data_bound >= MARGIN {
             true => {
-                self.patches.push(Patch { at: self.here(), field: Field::Far32, to: Label::Data(index) });
+                with alloc = self.scratch {
+                    self.patches.push(Patch { at: self.here(), field: Field::Far32, to: Label::Data(index) });
+                }
                 self.far_adr(X9);
             }
             false => self.put_to(enc::adr(X9, 0), Field::Adr, Label::Data(index)),
@@ -269,7 +281,8 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
             self.put(enc::b(0));
         }
         // The literal words copied into this island: (what, where), one copy each.
-        let mut copies: AVec<'_, (Label, u32)> = AVec::new_in(self.far.scratch);
+        let scratch = self.far.scratch;
+        let mut copies = with alloc = scratch { super::scratch_vec(Vec::<(Label, u32)>::new()) };
         while self.far.head < self.far.pending.len() {
             let index = self.far.pending[self.far.head];
             let patch = self.patches[index as usize];
@@ -292,7 +305,9 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                     // in `rd` and branches back to the instruction after the use site.
                     let rd = self.word_at(patch.at) & 31;
                     let veneer = self.here();
-                    self.patches.push(Patch { at: veneer, field: Field::Far32, to: Label::Data(row) });
+                    with alloc = scratch {
+                        self.patches.push(Patch { at: veneer, field: Field::Far32, to: Label::Data(row) });
+                    }
                     self.far_adr(rd);
                     let back = Field::Imm26.patch(enc::b(0), i64::from(patch.at) + 4 - i64::from(self.here())).ok_or(too_far)?;
                     self.put(back);
@@ -305,8 +320,10 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                         None => {
                             let at = self.word_copy();
                             let place = self.fixups[literal as usize].place;
-                            self.far.fixups.push(Fixup { at, place });
-                            copies.push((patch.to, at));
+                            with alloc = scratch {
+                                self.far.fixups.push(Fixup { at, place });
+                                copies.push((patch.to, at));
+                            }
                             at
                         }
                     };
@@ -319,7 +336,7 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
                             let at = self.word_copy();
                             let to = self.words[word as usize];
                             self.relocs.push(Reloc { at, to, addend: 0 });
-                            copies.push((patch.to, at));
+                            with alloc = scratch { copies.push((patch.to, at)); }
                             at
                         }
                     };

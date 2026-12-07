@@ -39,6 +39,8 @@ use blaze_format::{FormatError, Part, Record, SchemaHash, Slice, Writer, WriterO
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_own::{AVec, Alloc};
 
+use crate::scratch::ScratchVec;
+
 use crate::column::RecordBytes;
 use crate::crate_graph::slice_field;
 use crate::impl_row::{ImplFlags, ImplRow};
@@ -382,10 +384,10 @@ impl<'a> CrateImpls<'a> {
         dirty_buckets: &[BucketHash],
         alloc: Alloc<'a>,
     ) -> Result<CrateImpls<'a>, ImplIndexError> {
-        let mut items: AVec<'a, ReuseBucket<'b>> = AVec::with_capacity_in(reused.len(), alloc);
-        for &(hash, key, id, rows, bytes) in reused {
-            items.push(ReuseBucket { hash, key, id, rows, bytes });
-        }
+        let items = ScratchVec::from_iter_in(
+            reused.iter().map(|&(hash, key, id, rows, bytes)| ReuseBucket { hash, key, id, rows, bytes }),
+            alloc,
+        );
         build_impl_index_with_reuse(krate, dirty_rows, &items, dirty_buckets, alloc)
     }
 }
@@ -492,13 +494,25 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
     #[cfg(not(test))]
     let skip_dirty = false;
 
-    let mut dirty_sorted: AVec<'a, BucketHash> = AVec::with_capacity_in(dirty_buckets.len(), alloc);
-    dirty_sorted.extend(dirty_buckets.iter().copied());
+    with alloc = alloc {
+        build_impl_records(krate, dirty_rows, reused, dirty_buckets, skip_dirty)
+    }
+}
+
+fn build_impl_records<'a, 'b>(
+    krate: CrateItemKey,
+    dirty_rows: &[ImplRow],
+    reused: &[ReuseBucket<'b>],
+    dirty_buckets: &[BucketHash],
+    skip_dirty: bool,
+) -> Result<CrateImpls<'a>, ImplIndexError> using alloc: Alloc<'a> {
+    let mut dirty_sorted: ScratchVec<'a, BucketHash> = ScratchVec::with_capacity_in(dirty_buckets.len(), alloc);
+    dirty_sorted.extend_from_iter(dirty_buckets.iter().copied());
     dirty_sorted.sort_unstable();
     dirty_sorted.dedup();
 
     // Sort and filter eligible reused buckets by BucketHash.
-    let mut kept_reused: AVec<'a, ReuseBucket<'b>> = AVec::with_capacity_in(reused.len(), alloc);
+    let mut kept_reused: ScratchVec<'a, ReuseBucket<'b>> = ScratchVec::with_capacity_in(reused.len(), alloc);
     for &rb in reused {
         if rb.rows == 0 {
             continue;
@@ -509,13 +523,13 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
         kept_reused.push(rb);
     }
     kept_reused.sort_unstable_by_key(|rb| rb.hash);
-    kept_reused.dedup_by_key(|rb| rb.hash);
+    kept_reused.dedup_by(|a, b| a.hash == b.hash);
 
     // The rows by impl key: a key given twice is refused whole, whichever row came first.
-    let mut sorted: AVec<'a, ImplRow> = AVec::with_capacity_in(dirty_rows.len(), alloc);
-    sorted.extend(dirty_rows.iter().copied());
+    let mut sorted: ScratchVec<'a, ImplRow> = ScratchVec::with_capacity_in(dirty_rows.len(), alloc);
+    sorted.extend_from_iter(dirty_rows.iter().copied());
     sorted.sort_unstable();
-    let mut kept: AVec<'a, ImplRow> = AVec::with_capacity_in(dirty_rows.len(), alloc);
+    let mut kept: ScratchVec<'a, ImplRow> = ScratchVec::with_capacity_in(dirty_rows.len(), alloc);
     let mut refused: AVec<'a, ImplIndexError> = AVec::new_in(alloc);
     for group in sorted.chunk_by(|a, b| a.impl_ == b.impl_) {
         match group {
@@ -530,16 +544,16 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
     drop(sorted);
     let rows = &kept[..];
     // Every row with its bucket, by the bucket's hash and then the impl's key.
-    let mut keyed: AVec<'a, (BucketHash, BucketKey, ImplRow)> =
-        AVec::with_capacity_in(rows.len(), alloc);
-    keyed.extend(rows.iter().map(|row| {
+    let mut keyed: ScratchVec<'a, (BucketHash, BucketKey, ImplRow)> =
+        ScratchVec::with_capacity_in(rows.len(), alloc);
+    keyed.extend_from_iter(rows.iter().map(|row| {
         let key = BucketKey::of(row);
         (key.hash(), key, *row)
     }));
     keyed.sort_unstable_by(|a, b| (a.0, a.2.impl_).cmp(&(b.0, b.2.impl_)));
 
     // Group dirty rows into (hash, key, range_start, range_end) runs while checking hash clashes.
-    let mut groups: AVec<'a, (BucketHash, BucketKey, usize, usize)> = AVec::new_in(alloc);
+    let mut groups: ScratchVec<'a, (BucketHash, BucketKey, usize, usize)> = ScratchVec::new_in(alloc);
     let mut start = 0;
     while start < keyed.len() {
         let (hash, key, first) = keyed[start];
@@ -559,26 +573,28 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
 
     let est_buckets = groups.len().saturating_add(kept_reused.len());
     let mut buckets: AVec<'a, Bucket<'a>> = AVec::with_capacity_in(est_buckets, alloc);
-    let mut entries: AVec<'a, DirEntry> = AVec::with_capacity_in(est_buckets, alloc);
-    let mut stored: AVec<'a, StoredRow> = AVec::new_in(alloc);
-    let mut traits: AVec<'a, u64> = AVec::with_capacity_in(est_buckets, alloc);
+    let mut entries: ScratchVec<'a, DirEntry> = ScratchVec::with_capacity_in(est_buckets, alloc);
+    let mut stored: ScratchVec<'a, StoredRow> = ScratchVec::new_in(alloc);
+    let mut traits: ScratchVec<'a, u64> = ScratchVec::with_capacity_in(est_buckets, alloc);
     let mut unread = Unread { trait_: 0, blind: 0 };
     let mut total_rows = 0usize;
 
-    let mut emit_reused = |rb: ReuseBucket<'b>,
+    let emit_reused = |rb: ReuseBucket<'b>,
                            buckets: &mut AVec<'a, Bucket<'a>>,
-                           entries: &mut AVec<'a, DirEntry>,
-                           traits: &mut AVec<'a, u64>,
+                           entries: &mut ScratchVec<'a, DirEntry>,
+                           traits: &mut ScratchVec<'a, u64>,
                            unread: &mut Unread,
                            total_rows: &mut usize| {
         let mut bytes = RecordBytes::with_capacity_in(rb.bytes.len(), alloc);
         bytes.extend_from_slice(rb.bytes);
         let (kind, _, _) = rb.key.parts();
-        entries.push(DirEntry { hash: rb.hash.0, bucket: rb.id, rows: rb.rows, kind });
-        buckets.push(Bucket { id: rb.id, hash: rb.hash, key: rb.key, bytes });
-        if let Some(trait_) = rb.key.trait_() {
-            traits.push(trait_mark(trait_));
+        with alloc = alloc {
+            entries.push(DirEntry { hash: rb.hash.0, bucket: rb.id, rows: rb.rows, kind });
+            if let Some(trait_) = rb.key.trait_() {
+                traits.push(trait_mark(trait_));
+            }
         }
+        buckets.push(Bucket { id: rb.id, hash: rb.hash, key: rb.key, bytes });
         match rb.key {
             BucketKey::UnreadTrait { .. } => unread.trait_ = unread.trait_.saturating_add(rb.rows),
             BucketKey::Blind => unread.blind = unread.blind.saturating_add(rb.rows),
@@ -622,7 +638,7 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
         let (hash, key, gstart, gend) = groups[gi];
         gi += 1;
         stored.clear();
-        stored.extend(keyed[gstart..gend].iter().map(|(_, _, row)| StoredRow {
+        stored.extend_from_iter(keyed[gstart..gend].iter().map(|(_, _, row)| StoredRow {
             impl_: row.impl_.0,
             header: row.header,
             flags: row.flags.bits(),
@@ -655,8 +671,8 @@ fn build_impl_index_with_reuse_inner<'a, 'b>(
 
     traits.sort_unstable();
     traits.dedup();
-    let mut marks: AVec<'a, u64> = AVec::with_capacity_in(entries.len(), alloc);
-    marks.extend(entries.iter().map(|entry| BucketHash(entry.hash).mark()));
+    let mut marks: ScratchVec<'a, u64> = ScratchVec::with_capacity_in(entries.len(), alloc);
+    marks.extend_from_iter(entries.iter().map(|entry| BucketHash(entry.hash).mark()));
     marks.sort_unstable();
     marks.dedup();
 
@@ -965,18 +981,24 @@ mod reuse_tests {
 
     fn reuse_matches_full(tape: &Tape, plant: DeltaPlant) -> Result<(), Broke> {
         let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            check_reuse(tape, plant)
+        }
+    }
+
+    fn check_reuse(tape: &Tape, plant: DeltaPlant) -> Result<(), Broke> using alloc: Alloc<'_> {
         let krate = CrateItemKey(ContentId([0x42; 32]));
         let n = 2 + tape.index(12, "rows");
-        let mut before = AVec::with_capacity_in(n, alloc);
+        let mut before = ScratchVec::with_capacity_in(n, alloc);
         for i in 0..n {
             before.push(draw_row(tape, krate, (i + 1) as u8));
         }
         let base = build_impl_index(krate, &before, alloc).map_err(|e| Broke::Oracle(std::format!("base: {e}")))?;
 
         // Apply a random edit: mutate at least one row (or delete/add) so dirty_buckets is non-empty.
-        let mut after = AVec::with_capacity_in(n + 2, alloc);
-        after.extend(before.iter().copied());
-        let mut dirty: AVec<'_, BucketHash> = AVec::new_in(alloc);
+        let mut after = ScratchVec::with_capacity_in(n + 2, alloc);
+        after.extend_from_iter(before.iter().copied());
+        let mut dirty: ScratchVec<'_, BucketHash> = ScratchVec::new_in(alloc);
         let victim = tape.index(after.len(), "victim");
         dirty.push(BucketKey::of(&after[victim]).hash());
         if tape.bool("mutate") && after.len() > 1 {
@@ -999,14 +1021,14 @@ mod reuse_tests {
 
         // Build full reference and incremental reuse from only dirty rows + previous buckets.
         let full = build_impl_index(krate, &after, alloc).map_err(|e| Broke::Oracle(std::format!("full: {e}")))?;
-        let mut dirty_rows = AVec::new_in(alloc);
+        let mut dirty_rows = ScratchVec::new_in(alloc);
         for &row in after.iter() {
             let h = BucketKey::of(&row).hash();
             if dirty.binary_search(&h).is_ok() {
                 dirty_rows.push(row);
             }
         }
-        let mut reused: AVec<'_, ReuseBucket<'_>> = AVec::with_capacity_in(base.buckets.len(), alloc);
+        let mut reused: ScratchVec<'_, ReuseBucket<'_>> = ScratchVec::with_capacity_in(base.buckets.len(), alloc);
         let base_dir = DirectoryView::read(&base.directory).map_err(|e| Broke::Oracle(std::format!("dir: {e}")))?;
         for b in base.buckets.iter() {
             let hit = base_dir.lookup(b.hash).ok_or_else(|| Broke::Oracle(std::string::String::from("missing hit")))?;

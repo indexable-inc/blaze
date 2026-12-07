@@ -2,7 +2,7 @@
 //! file), a pc's inline chain naming each spliced body, and the descriptor's list as a debugger
 //! would walk it.
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 use blaze_run::InstanceKey;
 use blaze_tier::{Arch, InlineFrame, OUTERMOST, Position};
 
@@ -82,14 +82,14 @@ fn section<'o>(obj: &'o [u8], name: &[u8]) -> (&'o [u8], u64, u32) {
 type Read<'o> = (u64, &'o [u8], i64, u64);
 
 /// Runs the line program of the unit at `unit`, appending its rows; gives the next unit's offset.
-fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut AVec<'_, Read<'o>>) -> usize {
+fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut cap::Vec<Read<'o>>) -> usize using alloc: Alloc<'_> {
     let end = unit + 4 + u32_at(line, unit) as usize;
     assert_eq!(u16_at(line, unit + 4), 4, "DWARF 4");
     let program = unit + 10 + u32_at(line, unit + 6) as usize;
     let mut at = unit + 10 + 6 + 12;
     assert_eq!(line[at], 0, "no include directories");
     at += 1;
-    let mut files: AVec<'_, &[u8]> = Vec::new_in(Alloc::global());
+    let mut files = cap::Vec::new();
     while line[at] != 0 {
         let name = cstr(line, at);
         files.push(name);
@@ -122,6 +122,7 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut AVec<'_, Read<'o>>) -> us
             other => panic!("opcode {other}"),
         }
     }
+    files.free();
     end
 }
 
@@ -133,6 +134,8 @@ fn run_unit<'o>(line: &'o [u8], unit: usize, out: &mut AVec<'_, Read<'o>>) -> us
 /// name. Prints "jit_debug: the object names symbols and lines".
 #[test]
 fn the_object_names_symbols_and_lines() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
     let frames = [InlineFrame { parent: OUTERMOST, instance: B, call_lo: 12, call_hi: 15 }];
     let first = [pos(0, OUTERMOST, 0), pos(8, 0, 20), pos(16, OUTERMOST, 33)];
     let second = [pos(0, OUTERMOST, 0)];
@@ -156,7 +159,7 @@ fn the_object_names_symbols_and_lines() {
     }
 
     let (line, _, _) = section(&obj, b".debug_line");
-    let mut rows: AVec<'_, Read<'_>> = Vec::new_in(Alloc::global());
+    let mut rows = cap::Vec::new();
     let next = run_unit(line, 0, &mut rows);
     run_unit(line, next, &mut rows);
     let want: [Read<'_>; 6] = [
@@ -168,6 +171,7 @@ fn the_object_names_symbols_and_lines() {
         (0x1108, b"", 0, 0),
     ];
     assert_eq!(rows.as_slice(), &want[..]);
+    rows.free();
     let (info, _, _) = section(&obj, b".debug_info");
     assert_eq!(cstr(info, 4 + 2 + 4 + 1 + 1), b"alpha", "the first unit is alpha's");
 
@@ -179,6 +183,7 @@ fn the_object_names_symbols_and_lines() {
     let overlapping = [batch[0], Code { at: 0x101c, ..batch[1] }];
     assert_eq!(object(&overlapping, Arch::Arm64, &Texts, Alloc::global()).err(), Some(JitError::Unsorted { at: 0x101c }));
     println!("jit_debug: the object names symbols and lines");
+    }
 }
 
 /// A pc in code C was spliced into (C into B at 40..44, B into the function A at 12..15) gives

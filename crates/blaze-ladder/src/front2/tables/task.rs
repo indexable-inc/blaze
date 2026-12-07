@@ -38,7 +38,9 @@ use blaze_drive::cells::Cell;
 use blaze_drive::key::{ABSENT, Kind, Name};
 use blaze_engine::{CellId, Done, Made, SVec, Task};
 use blaze_id::{ContentId, ItemKey};
-use blaze_own::{AString, AVec, Alloc, SharedAlloc};
+use blaze_own::{AString, AVec, Alloc, SharedAlloc, cap::Vec as CapVec};
+use blaze_hash::cap::{Map as CapMap, Set as CapSet};
+use crate::guarded::Covariant;
 use blaze_scope::names_cells::NameCell;
 use blaze_surface::ItemKind;
 
@@ -2276,7 +2278,7 @@ fn collect_body_reads<'v, 'n, 'w>(
     // Deduplicate `facts.rows` by `(row.fact.key, is_impl_or_opaque)` before `fact_read` /
     // `observed.read_once_hint`: `Head`, `Predicates`, `Adt`, `TraitDef`, `Attrs`, `BorrowAdt`,
     // and `BorrowHead` for one item all map to the same `TableRead::Head { item, part: 0 }`.
-    let mut seen_fact_keys: blaze_hash::HashSet<(u128, bool), Alloc<'w>> = blaze_hash::HashSet::new_in(alloc);
+    let mut seen_fact_keys = Covariant::new(CapSet::new(), alloc);
     for (i, one) in reached.iter().enumerate() {
         recorder.checking(Some("the verdict's dependency facts"));
         let (verdict, borrows) = &one.got;
@@ -2290,7 +2292,7 @@ fn collect_body_reads<'v, 'n, 'w>(
                 continue;
             }
             let is_impl_or_opaque = matches!(row.fact.kind, FactKind::ImplHeader | FactKind::Opaque);
-            if !seen_fact_keys.insert((row.fact.key, is_impl_or_opaque)) {
+            if !(with alloc = alloc { seen_fact_keys.insert((row.fact.key, is_impl_or_opaque)) }) {
                 continue;
             }
             // By the records, unrecorded: which cell holds a fact is the plan's, not the body's.
@@ -2322,9 +2324,9 @@ fn collect_body_reads<'v, 'n, 'w>(
     // THE CONTROL'S INSTRUMENT: the cell of each head the body's own store holds, beside the
     // read list (tests: every one must be in it; the store makes a head only when asked).
     recorder.checking(Some("the body's held head list"));
-    let mut held_keys: AVec<'_, u128> = AVec::new_in(alloc);
+    let mut held_keys = Covariant::new(CapVec::new(), alloc);
     if sorted_report {
-        world.each_held_head(&mut |k| held_keys.push(k));
+        world.each_held_head(&mut |k| with alloc = alloc { held_keys.push(k) });
     }
     let mut held: AVec<'w, (TableRead, u128)> = AVec::with_capacity_in(held_keys.len(), alloc);
     for &k in held_keys.iter() {
@@ -2673,13 +2675,13 @@ fn impls_name(view: Tables<'_, '_>, krate: [u8; 16]) -> Result<Name, TaskError> 
 /// Clearing changes only the amount of work: every miss uses the same canonical `cell_id`.
 pub struct ReadIds<'t, 'n, 'a> {
     tables: Tables<'t, 'n>,
-    ids: blaze_hash::HashMap<TableRead, Option<CellId>, Alloc<'a>>,
+    ids: Covariant<'a, CapMap<TableRead, Option<CellId>>>,
     /// Per crate (its key's first sixteen bytes), its impl-tables task's name ([`impls_name`]):
     /// one hash per crate, answered directly without populating or evicting `ids`.
-    impl_names: blaze_hash::HashMap<[u8; 16], Name, Alloc<'a>>,
+    impl_names: Covariant<'a, CapMap<[u8; 16], Name>>,
     /// Per crate (its key's first eight bytes), its `CrateScope` task's name for `NameCell::Root`,
     /// answered directly without populating or evicting `ids`.
-    scope_names: blaze_hash::HashMap<[u8; 8], Name, Alloc<'a>>,
+    scope_names: Covariant<'a, CapMap<[u8; 8], Name>>,
     made: u64,
     hits: u64,
 }
@@ -2690,9 +2692,9 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
     pub fn new(tables: Tables<'t, 'n>, alloc: Alloc<'a>) -> Self {
         Self {
             tables,
-            ids: blaze_hash::HashMap::new_in(alloc),
-            impl_names: blaze_hash::HashMap::new_in(alloc),
-            scope_names: blaze_hash::HashMap::new_in(alloc),
+            ids: Covariant::new(CapMap::new(), alloc),
+            impl_names: Covariant::new(CapMap::new(), alloc),
+            scope_names: Covariant::new(CapMap::new(), alloc),
             made: 0,
             hits: 0,
         }
@@ -2705,7 +2707,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                     self.hits += 1;
                     return Ok(Some(CellId { of: Name::new(Kind::ImplBucket, ABSENT), cell: Cell(bucket) }));
                 }
-                let of = match self.impl_names.get(&krate) {
+                let of = match self.impl_names.get().0.get(&krate) {
                     Some(&of) => {
                         self.hits += 1;
                         of
@@ -2715,7 +2717,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                         if self.impl_names.len() == Self::LIMIT {
                             self.impl_names.clear();
                         }
-                        self.impl_names.insert(krate, of);
+                        with alloc = self.impl_names.get().1 { self.impl_names.insert(krate, of); }
                         self.made += 1;
                         of
                     }
@@ -2727,7 +2729,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                     self.hits += 1;
                     return Ok(None);
                 }
-                let of = match self.scope_names.get(&krate) {
+                let of = match self.scope_names.get().0.get(&krate) {
                     Some(&of) => {
                         self.hits += 1;
                         of
@@ -2745,7 +2747,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
                         if self.scope_names.len() == Self::LIMIT {
                             self.scope_names.clear();
                         }
-                        self.scope_names.insert(krate, of);
+                        with alloc = self.scope_names.get().1 { self.scope_names.insert(krate, of); }
                         self.made += 1;
                         of
                     }
@@ -2754,7 +2756,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
             }
             _ => {}
         }
-        if let Some(id) = self.ids.get(&read) {
+        if let Some(id) = self.ids.get().0.get(&read) {
             self.hits += 1;
             return Ok(*id);
         }
@@ -2762,7 +2764,7 @@ impl<'t, 'n, 'a> ReadIds<'t, 'n, 'a> {
         if self.ids.len() == Self::LIMIT {
             self.ids.clear();
         }
-        self.ids.insert(read, id);
+        with alloc = self.ids.get().1 { self.ids.insert(read, id); }
         self.made += u64::from(id.is_some());
         Ok(id)
     }

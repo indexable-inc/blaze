@@ -38,7 +38,10 @@
 //! body's inputs until that list is empty.
 
 use blaze_ids::ContentId;
-use blaze_own::{AVec, Alloc};
+use blaze_hash::cap::Set;
+use blaze_own::{AVec, Alloc, cap::Vec};
+
+use crate::guarded::guard;
 use blaze_typeck as tc;
 use blaze_typeck::{BodyPath, Question, Segment, StableHasher};
 
@@ -247,18 +250,20 @@ impl<'a> BodyReads<'a> {
     pub fn digest(&self, alloc: Alloc<'_>) -> ContentId {
         // One allocation: the reach byte, then per row its fact (25), the answer flag (1) and
         // the answer (a `u64`, 8): 34. Capacity changes no byte hashed.
-        let mut bytes: AVec<'_, u8> = AVec::with_capacity_in(1 + self.rows.len() * 34, alloc);
-        bytes.push(match self.reach {
-            Reach::Whole => 1,
-            Reach::Asked => 2,
-            Reach::NotChecked => 3,
-        });
-        for row in self.rows.iter() {
-            bytes.extend_from_slice(&row.fact.bytes());
-            bytes.push(u8::from(row.answer.is_some()));
-            bytes.extend_from_slice(&row.answer.unwrap_or(0).to_le_bytes());
+        with alloc = alloc {
+            let mut bytes = guard(Vec::with_capacity(1 + self.rows.len() * 34), alloc);
+            bytes.0.push(match self.reach {
+                Reach::Whole => 1,
+                Reach::Asked => 2,
+                Reach::NotChecked => 3,
+            });
+            for row in self.rows.iter() {
+                bytes.0.extend_from_slice(&row.fact.bytes());
+                bytes.0.push(u8::from(row.answer.is_some()));
+                bytes.0.extend_from_slice(&row.answer.unwrap_or(0).to_le_bytes());
+            }
+            ContentId::of(READS_DOMAIN, bytes.0.as_slice())
         }
-        ContentId::of(READS_DOMAIN, &bytes)
     }
 }
 
@@ -420,7 +425,7 @@ pub fn facts_with_buckets<'a>(
     let mut bucket_facts = super::buckets::BucketReadUnion::new(alloc);
     let mut cached_sight: Option<super::buckets::Sight<'_>> = None;
     let mut unread_added = false;
-    let mut traits_added: blaze_hash::HashSet<tc::ItemKey, Alloc<'a>> = blaze_hash::HashSet::new_in(alloc);
+    let mut traits_added = guard(Set::new(), alloc);
     for (i, &q) in questions.iter().enumerate() {
         let answer = answers.and_then(|all| all.get(i).copied());
         rows.push(Read { fact: fact_of(q, module, paths, segments)?, answer });
@@ -453,7 +458,8 @@ pub fn facts_with_buckets<'a>(
                             unread_added = true;
                             rows.extend(unread.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
                         }
-                        if traits_added.insert(trait_) {
+                        let new_trait = with alloc = alloc { traits_added.0.insert(trait_) };
+                        if new_trait {
                             rows.extend(trait_filter.iter().filter(|bucket| sight.sees_read(bucket) && bucket_facts.keep_fact(bucket)).map(bucket_row));
                         }
                     }

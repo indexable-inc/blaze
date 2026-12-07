@@ -17,7 +17,7 @@
 
 use blaze_deflate::crc32;
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
-use blaze_hash::{BuildKeyHasher, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_own::{
     AVec, Alloc, String, Vec,
     planted::{NoPlant, Planted},
@@ -26,6 +26,7 @@ use blaze_zstd::{CompressOpts, ZstdLimits, compress_in, decompress_in};
 
 use crate::{
     ErrorKind, GitError, GitFile,
+    guarded::{Scratch, guard},
     plant::GitEnginePlant,
     storage::{ObjectStore, RefEntry, RefTarget},
 };
@@ -130,10 +131,14 @@ pub struct EncodedSlabRecord {
 
 /// Writes the 16-byte `BGOB` v1 file header into `out`.
 pub fn write_slab_header<'a>(out: &mut AVec<'a, u8>) {
-    out.extend_from_slice(BGOB_MAGIC);
-    out.extend_from_slice(&1u32.to_le_bytes()); // version 1
-    out.extend_from_slice(&0u32.to_le_bytes()); // flags
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    out.extend_from_slice(&slab_header(1));
+}
+
+pub(crate) fn slab_header(version: u32) -> [u8; SLAB_HEADER_LEN] {
+    let mut header = [0; SLAB_HEADER_LEN];
+    header[..4].copy_from_slice(BGOB_MAGIC);
+    header[4..8].copy_from_slice(&version.to_le_bytes());
+    header
 }
 
 /// Encodes one standalone 8-byte-aligned `BGOB` v1 object record into `out` (appending).
@@ -149,13 +154,29 @@ pub fn encode_slab_record_with_oid<'a>(
     alloc: Alloc<'a>,
     out: &mut AVec<'a, u8>,
 ) -> Result<EncodedSlabRecord, GitError> {
+    let offset = out.len();
+    with alloc = alloc {
+        encode_slab_record(oid, kind, body, compression, offset, |bytes| {
+            out.extend_from_slice(bytes);
+        })
+    }
+}
+
+fn encode_slab_record(
+    oid: Oid,
+    kind: ObjectKind,
+    body: &[u8],
+    compression: SlabCompression,
+    offset: usize,
+    mut write: impl FnMut(&[u8]),
+) -> Result<EncodedSlabRecord, GitError> using alloc: Alloc<'_> {
     let raw_len = u32::try_from(body.len()).map_err(|_| GitError {
         file: GitFile::Slab,
-        at: out.len() as u64,
+        at: offset as u64,
         kind: ErrorKind::BudgetExceeded,
     })?;
 
-    let mut zstd_buf: Option<AVec<'a, u8>> = None;
+    let mut zstd_buf = None;
     let codec = match compression {
         SlabCompression::RawOnly => SlabCodec::Raw,
         SlabCompression::AutoZstd if body.len() >= 128 => {
@@ -172,7 +193,7 @@ pub fn encode_slab_record_with_oid<'a>(
     let payload: &[u8] = zstd_buf.as_deref().unwrap_or(body);
     let stored_len = u32::try_from(payload.len()).map_err(|_| GitError {
         file: GitFile::Slab,
-        at: out.len() as u64,
+        at: offset as u64,
         kind: ErrorKind::BudgetExceeded,
     })?;
 
@@ -188,14 +209,10 @@ pub fn encode_slab_record_with_oid<'a>(
     crc.update(payload);
     hdr[32..36].copy_from_slice(&crc.finish().to_le_bytes());
 
-    let start = out.len();
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(payload);
-    let rec_len = out.len() - start;
-    let padded_rec_len = align8(rec_len);
-    for _ in rec_len..padded_rec_len {
-        out.push(0);
-    }
+    let rec_len = hdr.len() + payload.len();
+    write(&hdr);
+    write(payload);
+    write(&[0; 7][..align8(rec_len) - rec_len]);
 
     Ok(EncodedSlabRecord { oid, raw_len, stored_len })
 }
@@ -204,8 +221,8 @@ pub fn encode_slab_record_with_oid<'a>(
 pub struct SlabWriter<'a> {
     slab_id: u16,
     compression: SlabCompression,
-    buf: AVec<'a, u8>,
-    entries: AVec<'a, SlabIndexEntry>,
+    buf: Scratch<'a, u8>,
+    entries: Scratch<'a, SlabIndexEntry>,
     raw_bytes_total: u64,
     stored_bytes_total: u64,
     alloc: Alloc<'a>,
@@ -213,13 +230,16 @@ pub struct SlabWriter<'a> {
 
 impl<'a> SlabWriter<'a> {
     pub fn new(slab_id: u16, compression: SlabCompression, alloc: Alloc<'a>) -> SlabWriter<'a> {
-        let mut buf = Vec::new_in(alloc);
-        write_slab_header(&mut buf);
+        let (buf, entries) = with alloc = alloc {
+            let mut buf = Scratch::with_capacity(SLAB_HEADER_LEN);
+            buf.extend_from_slice(&slab_header(1));
+            (buf, Scratch::new())
+        };
         SlabWriter {
             slab_id,
             compression,
             buf,
-            entries: Vec::new_in(alloc),
+            entries,
             raw_bytes_total: 0,
             stored_bytes_total: 0,
             alloc,
@@ -247,19 +267,22 @@ impl<'a> SlabWriter<'a> {
                 kind: ErrorKind::BudgetExceeded,
             });
         }
-        let rec = encode_slab_record_with_oid(
-            oid,
-            kind,
-            body,
-            self.compression,
-            self.alloc,
-            &mut self.buf,
-        )?;
+        let alloc = self.alloc;
+        let compression = self.compression;
+        let rec = with alloc = alloc {
+            encode_slab_record(oid, kind, body, compression, offset as usize, |bytes| {
+                with alloc = alloc {
+                    self.buf.extend_from_slice(bytes);
+                }
+            })
+        }?;
         self.raw_bytes_total = self.raw_bytes_total.saturating_add(u64::from(rec.raw_len));
         self.stored_bytes_total = self.stored_bytes_total.saturating_add(u64::from(rec.stored_len));
 
         let entry = SlabIndexEntry { oid, slab_id: self.slab_id, offset, raw_len: rec.raw_len };
-        self.entries.push(entry);
+        with alloc = alloc {
+            self.entries.push(entry);
+        }
         Ok(entry)
     }
 
@@ -280,7 +303,7 @@ impl<'a> SlabWriter<'a> {
     }
 
     pub fn into_parts(self) -> (AVec<'a, u8>, AVec<'a, SlabIndexEntry>) {
-        (self.buf, self.entries)
+        (Vec::from_slice_in(&self.buf, self.alloc), Vec::from_slice_in(&self.entries, self.alloc))
     }
 }
 
@@ -520,13 +543,23 @@ pub fn encode_slab_index<'a>(
     alloc: Alloc<'a>,
     out: &mut AVec<'a, u8>,
 ) -> Result<u32, GitError> {
+    with alloc = alloc {
+        encode_slab_index_into(entries, out)
+    }
+}
+
+fn encode_slab_index_into(
+    entries: &[SlabIndexEntry],
+    out: &mut AVec<'_, u8>,
+) -> Result<u32, GitError> using alloc: Alloc<'_> {
     out.clear();
-    let mut sorted: AVec<'a, SlabIndexEntry> = Vec::with_capacity_in(entries.len(), alloc);
-    sorted.extend_from_slice(entries);
-    sorted.sort_by(|a, b| a.oid.cmp(&b.oid));
+    let mut order = Scratch::with_capacity(entries.len());
+    order.extend_from_iter(0..entries.len());
+    order.sort_unstable_by_key(|&i| (entries[i].oid, i));
     // Deduplicate keeping the first occurrence of each OID.
-    let mut unique: AVec<'a, SlabIndexEntry> = Vec::with_capacity_in(sorted.len(), alloc);
-    for e in sorted.iter().copied() {
+    let mut unique: Scratch<'_, SlabIndexEntry> = Scratch::with_capacity(order.len());
+    for &i in order.iter() {
+        let e = entries[i];
         if unique.last().is_some_and(|prev| prev.oid == e.oid) {
             continue;
         }
@@ -556,14 +589,14 @@ pub fn encode_slab_index<'a>(
         out.extend_from_slice(&running.to_be_bytes());
     }
 
-    for e in &unique {
+    for e in unique.iter() {
         out.extend_from_slice(&e.oid.0);
     }
-    for e in &unique {
+    for e in unique.iter() {
         let packed = (u64::from(e.slab_id) << 48) | (e.offset & 0x0000_FFFF_FFFF_FFFF);
         out.extend_from_slice(&packed.to_le_bytes());
     }
-    for e in &unique {
+    for e in unique.iter() {
         out.extend_from_slice(&e.raw_len.to_le_bytes());
     }
 
@@ -715,12 +748,24 @@ pub fn encode_reftable<'a>(
     alloc: Alloc<'a>,
     out: &mut AVec<'a, u8>,
 ) -> Result<(), GitError> {
+    with alloc = alloc {
+        encode_reftable_into(head, refs, out)
+    }
+}
+
+fn encode_reftable_into(
+    head: Option<&RefTarget<'_>>,
+    refs: &[RefEntry<'_>],
+    out: &mut AVec<'_, u8>,
+) -> Result<(), GitError> using alloc: Alloc<'_> {
     out.clear();
-    let mut order: AVec<'a, usize> = Vec::with_capacity_in(refs.len(), alloc);
+    let mut order = Scratch::with_capacity(refs.len());
     for i in 0..refs.len() {
         order.push(i);
     }
-    order.sort_by(|&a, &b| refs[a].name.as_str().cmp(refs[b].name.as_str()));
+    order.sort_unstable_by(|&a, &b| {
+        refs[a].name.as_str().cmp(refs[b].name.as_str()).then_with(|| a.cmp(&b))
+    });
 
     let count = u32::try_from(order.len()).map_err(|_| GitError {
         file: GitFile::RefTable,
@@ -754,8 +799,8 @@ pub fn encode_reftable<'a>(
         }
     }
 
-    let mut offsets: AVec<'a, u32> = Vec::with_capacity_in(order.len(), alloc);
-    for idx in order {
+    let mut offsets = Scratch::with_capacity(order.len());
+    for &idx in order.iter() {
         let entry_off = u32::try_from(out.len()).map_err(|_| GitError {
             file: GitFile::RefTable,
             at: out.len() as u64,
@@ -790,7 +835,7 @@ pub fn encode_reftable<'a>(
     }
 
     // BGRF v2 trailing O(log R) binary-search offset table (`[u32; count]`) right before CRC-32.
-    for off in offsets {
+    for off in offsets.iter() {
         out.extend_from_slice(&off.to_le_bytes());
     }
 
@@ -1179,20 +1224,49 @@ pub fn encode_commit_graph<'a>(
     alloc: Alloc<'a>,
     out: &mut AVec<'a, u8>,
 ) -> Result<u32, GitError> {
+    with alloc = alloc {
+        encode_commit_graph_into(
+            commits.len(),
+            |index| {
+                let commit = &commits[index];
+                GraphCommit {
+                    oid: commit.oid,
+                    tree: commit.tree,
+                    commit_time: commit.commit_time,
+                    parents: &commit.parents,
+                }
+            },
+            out,
+        )
+    }
+}
+
+struct GraphCommit<'a> {
+    oid: Oid,
+    tree: Oid,
+    commit_time: u64,
+    parents: &'a [Oid],
+}
+
+fn encode_commit_graph_into<'a>(
+    commit_count: usize,
+    commit_at: impl Fn(usize) -> GraphCommit<'a>,
+    out: &mut AVec<'_, u8>,
+) -> Result<u32, GitError> using alloc: Alloc<'_> {
     out.clear();
-    if commits.is_empty() {
+    if commit_count == 0 {
         return Ok(0);
     }
 
     // Sort indices by commit OID and deduplicate.
-    let mut order: AVec<'a, usize> = Vec::with_capacity_in(commits.len(), alloc);
-    for i in 0..commits.len() {
+    let mut order = Scratch::with_capacity(commit_count);
+    for i in 0..commit_count {
         order.push(i);
     }
-    order.sort_by(|&a, &b| commits[a].oid.cmp(&commits[b].oid));
-    let mut unique: AVec<'a, usize> = Vec::with_capacity_in(order.len(), alloc);
-    for idx in order {
-        if unique.last().is_some_and(|&prev| commits[prev].oid == commits[idx].oid) {
+    order.sort_unstable_by_key(|&i| (commit_at(i).oid, i));
+    let mut unique = Scratch::with_capacity(order.len());
+    for &idx in order.iter() {
+        if unique.last().is_some_and(|&prev| commit_at(prev).oid == commit_at(idx).oid) {
             continue;
         }
         unique.push(idx);
@@ -1203,21 +1277,18 @@ pub fn encode_commit_graph<'a>(
         kind: ErrorKind::BudgetExceeded,
     })?;
 
-    let mut pos_by_oid: Map<Oid, u32, BuildKeyHasher, Alloc<'a>> = Map::new(MapOpts {
-        hasher: BuildKeyHasher::default(),
-        alloc,
-        capacity: Some(unique.len()),
-    });
+    let mut pos_by_oid =
+        guard(Map::with_capacity_and_hasher(unique.len(), BuildKeyHasher::default()), alloc);
     for (gpos, &src_idx) in unique.iter().enumerate() {
-        pos_by_oid.insert(commits[src_idx].oid, gpos as u32);
+        pos_by_oid.0.insert(commit_at(src_idx).oid, gpos as u32);
     }
 
     // Compute exact topological generation numbers iteratively (explicit stack, no recursion).
-    let mut gens: AVec<'a, u32> = Vec::with_capacity_in(unique.len(), alloc);
+    let mut gens = Scratch::with_capacity(unique.len());
     for _ in 0..unique.len() {
         gens.push(0);
     }
-    let mut stack: AVec<'a, (u32, bool)> = Vec::new_in(alloc);
+    let mut stack = Scratch::new();
     for start in 0..count {
         if gens[start as usize] != 0 {
             continue;
@@ -1227,11 +1298,11 @@ pub fn encode_commit_graph<'a>(
             if gens[node as usize] != 0 {
                 continue;
             }
-            let c = &commits[unique[node as usize]];
+            let c = commit_at(unique[node as usize]);
             if !expanded {
                 stack.push((node, true));
-                for p in &c.parents {
-                    if let Some(&p_pos) = pos_by_oid.get(p)
+                for p in c.parents {
+                    if let Some(&p_pos) = pos_by_oid.0.get(p)
                         && gens[p_pos as usize] == 0
                     {
                         stack.push((p_pos, false));
@@ -1239,8 +1310,8 @@ pub fn encode_commit_graph<'a>(
                 }
             } else {
                 let mut max_p = 0u32;
-                for p in &c.parents {
-                    if let Some(&p_pos) = pos_by_oid.get(p) {
+                for p in c.parents {
+                    if let Some(&p_pos) = pos_by_oid.0.get(p) {
                         max_p = max_p.max(gens[p_pos as usize]);
                     }
                 }
@@ -1251,15 +1322,15 @@ pub fn encode_commit_graph<'a>(
     }
 
     // Build EDGE chunk if any commit has >= 3 parents.
-    let mut edge_chunk: AVec<'a, u8> = Vec::new_in(alloc);
-    let mut cdat_chunk: AVec<'a, u8> = Vec::with_capacity_in(unique.len() * 36, alloc);
+    let mut edge_chunk = Scratch::new();
+    let mut cdat_chunk = Scratch::with_capacity(unique.len() * 36);
     for (gpos, &src_idx) in unique.iter().enumerate() {
-        let c = &commits[src_idx];
+        let c = commit_at(src_idx);
         cdat_chunk.extend_from_slice(&c.tree.0);
 
-        let mut p_indices: AVec<'a, u32> = Vec::with_capacity_in(c.parents.len(), alloc);
-        for p in &c.parents {
-            if let Some(&p_pos) = pos_by_oid.get(p) {
+        let mut p_indices = Scratch::with_capacity(c.parents.len());
+        for p in c.parents {
+            if let Some(&p_pos) = pos_by_oid.0.get(p) {
                 p_indices.push(p_pos);
             }
         }
@@ -1318,15 +1389,15 @@ pub fn encode_commit_graph<'a>(
     let mut running = 0u32;
     let mut idx = 0usize;
     for b in 0..256usize {
-        while idx < unique.len() && usize::from(commits[unique[idx]].oid.0[0]) <= b {
+        while idx < unique.len() && usize::from(commit_at(unique[idx]).oid.0[0]) <= b {
             running += 1;
             idx += 1;
         }
         out.extend_from_slice(&running.to_be_bytes());
     }
     // OIDL
-    for &src_idx in &unique {
-        out.extend_from_slice(&commits[src_idx].oid.0);
+    for &src_idx in unique.iter() {
+        out.extend_from_slice(&commit_at(src_idx).oid.0);
     }
     // CDAT + EDGE
     out.extend_from_slice(&cdat_chunk);
@@ -1345,10 +1416,19 @@ pub fn build_commit_graph_from_store<'a, S: ObjectStore<'a> + ?Sized>(
     alloc: Alloc<'a>,
     out: &mut AVec<'a, u8>,
 ) -> Result<u32, GitError> {
+    with alloc = alloc {
+        build_commit_graph_from_store_into(store, out)
+    }
+}
+
+fn build_commit_graph_from_store_into<'a, S: ObjectStore<'a> + ?Sized>(
+    store: &S,
+    out: &mut AVec<'a, u8>,
+) -> Result<u32, GitError> using alloc: Alloc<'a> {
     let mut oids = Vec::new_in(alloc);
     store.list_oids(&mut oids)?;
     let mut obj_buf = Vec::new_in(alloc);
-    let mut commits: AVec<'a, GraphCommitInput<'a>> = Vec::new_in(alloc);
+    let mut commits = Scratch::new();
     for oid in oids {
         let Some(kind) = store.read_object(&oid, &mut obj_buf)? else {
             continue;
@@ -1361,16 +1441,21 @@ pub fn build_commit_graph_from_store<'a, S: ObjectStore<'a> + ?Sized>(
             at,
             kind: ErrorKind::CommitParse(why),
         })?;
-        let mut parents = Vec::new_in(alloc);
-        for p in parsed.parents() {
-            parents.push(p);
-        }
-        commits.push(GraphCommitInput {
+        let mut parents = Scratch::new();
+        parents.extend_from_iter(parsed.parents());
+        commits.push((
             oid,
-            tree: parsed.tree,
-            commit_time: u64::try_from(parsed.committed).unwrap_or(0),
+            parsed.tree,
+            u64::try_from(parsed.committed).unwrap_or(0),
             parents,
-        });
+        ));
     }
-    encode_commit_graph(&commits, alloc, out)
+    encode_commit_graph_into(
+        commits.len(),
+        |index| {
+            let (oid, tree, commit_time, parents) = &commits[index];
+            GraphCommit { oid: *oid, tree: *tree, commit_time: *commit_time, parents }
+        },
+        out,
+    )
 }

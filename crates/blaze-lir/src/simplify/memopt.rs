@@ -650,7 +650,12 @@ mod tests {
         assert!(after_sroa.slots.is_empty(), "12B SeqOp local slot must be eliminated by SROA");
 
         let view = after_sroa.view();
-        let mut stores: Vec<(u32, u32, i32), _> = Vec::new_in(alloc);
+        let wave_allocator_stores = blaze_own::Erased::new(alloc);
+        let wave_alloc_stores = wave_allocator_stores.handle();
+        let mut stores = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_stores { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<(u32, u32, i32)>| with alloc = wave_alloc_stores { v.free() },
+        );
         for inst in 0..view.len() {
             let op = view.op(inst);
             assert_ne!(op, Op::Memcpy, "no Op::Memcpy may remain after scalarize + sroa");
@@ -661,7 +666,7 @@ mod tests {
                 let val = at_u32(view.extra, at);
                 let ptr = at_u32(view.extra, at.saturating_add(1));
                 let off = at_u32(view.extra, at.saturating_add(2)).cast_signed();
-                stores.push((val, ptr, off));
+                with alloc = wave_alloc_stores { stores.push((val, ptr, off)) };
             }
         }
         assert_eq!(

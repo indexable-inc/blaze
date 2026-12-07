@@ -53,16 +53,18 @@ use blaze_body::{
     Value,
 };
 use blaze_build::abi::Pass;
-use blaze_build::instance::each_child;
 use blaze_build::intrinsics::Which;
 use blaze_build::layout::{Layout, Niche, Tail};
 use blaze_code::record::Symbol;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Ty as LirTy;
 use blaze_lir::func::Ext;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_typeck::{Abi, FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys, UintTy};
+use parser::{Edition, LexedStr, SyntaxKind};
 
+use crate::guarded::Covariant;
 use crate::symbols::{NAME_MOST_BYTES, NAME_MOST_NODES};
 
 /// BLAKE3 domain for canonicalized function instance symbols (distinct from `symbols::FN_DOMAIN`
@@ -752,11 +754,27 @@ impl CanonTy {
 }
 
 /// Result of canonicalizing an instance's generic arguments.
-#[derive(Debug, PartialEq, Eq)]
 pub struct CanonicalArgs<'a> {
-    args: AVec<'a, CanonTy>,
+    args: Covariant<'a, CapVec<CanonTy>>,
     canonicalized_count: usize,
 }
+
+impl core::fmt::Debug for CanonicalArgs<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CanonicalArgs")
+            .field("args", &self.args.as_slice())
+            .field("canonicalized_count", &self.canonicalized_count)
+            .finish()
+    }
+}
+
+impl PartialEq for CanonicalArgs<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice() && self.canonicalized_count == other.canonicalized_count
+    }
+}
+
+impl Eq for CanonicalArgs<'_> {}
 
 impl<'a> CanonicalArgs<'a> {
     /// The canonicalized generic arguments, in parameter order.
@@ -809,43 +827,45 @@ pub fn canonicalize_args<'a>(
     if usage.len() != args.len() {
         return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
     }
-    let mut out: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
-    let mut canonicalized_count = 0usize;
-    for (&u, &arg) in usage.iter().zip(args.iter()) {
-        let ct = match u.level() {
-            CanonLevel::Unused => CanonTy::Unused,
-            CanonLevel::OpaquePtr => {
-                if arg.kind == ParamKind::Type && arg.thin_pointee {
-                    CanonTy::OpaqueThin
-                } else {
-                    CanonTy::Concrete(arg.ty)
-                }
-            }
-            CanonLevel::LayoutOnly => {
-                if arg.kind == ParamKind::Type && !arg.needs_drop {
-                    match arg.layout {
-                        Some(shape) => CanonTy::Layout(shape),
-                        None => CanonTy::Concrete(arg.ty),
+    with alloc = alloc {
+        let mut out = Covariant::new(CapVec::with_capacity(args.len()), alloc);
+        let mut canonicalized_count = 0usize;
+        for (&u, &arg) in usage.iter().zip(args.iter()) {
+            let ct = match u.level() {
+                CanonLevel::Unused => CanonTy::Unused,
+                CanonLevel::OpaquePtr => {
+                    if arg.kind == ParamKind::Type && arg.thin_pointee {
+                        CanonTy::OpaqueThin
+                    } else {
+                        CanonTy::Concrete(arg.ty)
                     }
-                } else {
-                    CanonTy::Concrete(arg.ty)
                 }
-            }
-            CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
-                if arg.kind == ParamKind::Type && arg.thin_pointee {
-                    CanonTy::OpaqueThin
-                } else {
-                    CanonTy::Concrete(arg.ty)
+                CanonLevel::LayoutOnly => {
+                    if arg.kind == ParamKind::Type && !arg.needs_drop {
+                        match arg.layout {
+                            Some(shape) => CanonTy::Layout(shape),
+                            None => CanonTy::Concrete(arg.ty),
+                        }
+                    } else {
+                        CanonTy::Concrete(arg.ty)
+                    }
                 }
+                CanonLevel::WitnessRef | CanonLevel::WitnessByVal => {
+                    if arg.kind == ParamKind::Type && arg.thin_pointee {
+                        CanonTy::OpaqueThin
+                    } else {
+                        CanonTy::Concrete(arg.ty)
+                    }
+                }
+                CanonLevel::Concrete => CanonTy::Concrete(arg.ty),
+            };
+            if ct.is_canonicalized() {
+                canonicalized_count += 1;
             }
-            CanonLevel::Concrete => CanonTy::Concrete(arg.ty),
-        };
-        if ct.is_canonicalized() {
-            canonicalized_count += 1;
+            out.push(ct);
         }
-        out.push(ct);
+        Ok(CanonicalArgs { args: out, canonicalized_count })
     }
-    Ok(CanonicalArgs { args: out, canonicalized_count })
 }
 
 /// Re-canonicalizes an already canonicalized argument slice under `usage`.
@@ -860,34 +880,36 @@ pub fn canonicalize_canon<'a>(
     if usage.len() != canon.len() {
         return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: canon.len() });
     }
-    let mut out: AVec<'a, CanonTy> = Vec::with_capacity_in(canon.len(), alloc);
-    let mut canonicalized_count = 0usize;
-    for (&u, &ct) in usage.iter().zip(canon.iter()) {
-        let next = match (u.level(), ct) {
-            (CanonLevel::Unused, _) => CanonTy::Unused,
-            (CanonLevel::OpaquePtr, CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_)) => {
-                CanonTy::OpaqueThin
+    with alloc = alloc {
+        let mut out = Covariant::new(CapVec::with_capacity(canon.len()), alloc);
+        let mut canonicalized_count = 0usize;
+        for (&u, &ct) in usage.iter().zip(canon.iter()) {
+            let next = match (u.level(), ct) {
+                (CanonLevel::Unused, _) => CanonTy::Unused,
+                (CanonLevel::OpaquePtr, CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_)) => {
+                    CanonTy::OpaqueThin
+                }
+                (CanonLevel::OpaquePtr, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
+                (CanonLevel::LayoutOnly, CanonTy::Layout(shape)) => CanonTy::Layout(shape),
+                (CanonLevel::LayoutOnly, CanonTy::Unused) => CanonTy::Layout(LayoutShape::UNIT),
+                (CanonLevel::LayoutOnly, CanonTy::OpaqueThin) => CanonTy::OpaqueThin,
+                (CanonLevel::LayoutOnly, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
+                (
+                    CanonLevel::WitnessRef | CanonLevel::WitnessByVal,
+                    CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_),
+                ) => CanonTy::OpaqueThin,
+                (CanonLevel::WitnessRef | CanonLevel::WitnessByVal, CanonTy::Concrete(ty)) => {
+                    CanonTy::Concrete(ty)
+                }
+                (CanonLevel::Concrete, other) => other,
+            };
+            if next.is_canonicalized() {
+                canonicalized_count += 1;
             }
-            (CanonLevel::OpaquePtr, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
-            (CanonLevel::LayoutOnly, CanonTy::Layout(shape)) => CanonTy::Layout(shape),
-            (CanonLevel::LayoutOnly, CanonTy::Unused) => CanonTy::Layout(LayoutShape::UNIT),
-            (CanonLevel::LayoutOnly, CanonTy::OpaqueThin) => CanonTy::OpaqueThin,
-            (CanonLevel::LayoutOnly, CanonTy::Concrete(ty)) => CanonTy::Concrete(ty),
-            (
-                CanonLevel::WitnessRef | CanonLevel::WitnessByVal,
-                CanonTy::OpaqueThin | CanonTy::Unused | CanonTy::Layout(_),
-            ) => CanonTy::OpaqueThin,
-            (CanonLevel::WitnessRef | CanonLevel::WitnessByVal, CanonTy::Concrete(ty)) => {
-                CanonTy::Concrete(ty)
-            }
-            (CanonLevel::Concrete, other) => other,
-        };
-        if next.is_canonicalized() {
-            canonicalized_count += 1;
+            out.push(next);
         }
-        out.push(next);
+        Ok(CanonicalArgs { args: out, canonicalized_count })
     }
-    Ok(CanonicalArgs { args: out, canonicalized_count })
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,8 +1052,8 @@ pub struct AdtDefInput<'a> {
 
 /// Flat CSR result of [`analyze_adt_graph`].
 pub struct AdtGraphSummary<'a> {
-    keys: AVec<'a, (ItemKey, u32, u32, bool)>,
-    uses: AVec<'a, AdtParamUse>,
+    keys: Covariant<'a, CapVec<(ItemKey, u32, u32, bool)>>,
+    uses: Covariant<'a, CapVec<AdtParamUse>>,
 }
 
 impl<'a> AdtGraphSummary<'a> {
@@ -1064,17 +1086,19 @@ pub fn analyze_adt_fields<'a>(
         }
         return Ok(out);
     }
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
-    for &field_ty in input.field_tys {
-        walk_adt_field_ty(
-            field_ty,
-            WalkCtx::ByValue,
-            input.tys,
-            facts,
-            None,
-            &mut out,
-            &mut stack,
-        )?;
+    with alloc = alloc {
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        for &field_ty in input.field_tys {
+            walk_adt_field_ty(
+                field_ty,
+                WalkCtx::ByValue,
+                input.tys,
+                facts,
+                None,
+                &mut out,
+                &mut stack,
+            )?;
+        }
     }
     Ok(out)
 }
@@ -1086,72 +1110,74 @@ pub fn analyze_adt_graph<'a>(
     external_facts: &dyn AnalysisFacts,
     alloc: Alloc<'a>,
 ) -> Result<AdtGraphSummary<'a>, PolyError> {
-    let mut keys: AVec<'a, (ItemKey, u32, u32, bool)> = Vec::with_capacity_in(adts.len(), alloc);
-    let mut total_params: usize = 0;
-    for a in adts {
-        if a.param_count > MAX_GENERIC_PARAMS {
-            return Err(PolyError::TooManyParams { count: a.param_count });
-        }
-        total_params += a.param_count as usize;
-    }
-    let mut uses: AVec<'a, AdtParamUse> = Vec::with_capacity_in(total_params, alloc);
-    uses.resize(total_params, AdtParamUse::Unused);
-
-    // Build deterministic index sorted by ItemKey so lookups are O(log N) and order-independent.
-    let mut sorted_order: AVec<'_, (ItemKey, usize)> = Vec::with_capacity_in(adts.len(), alloc);
-    for (idx, a) in adts.iter().enumerate() {
-        sorted_order.push((a.key, idx));
-    }
-    sorted_order.sort_unstable_by_key(|row| row.0);
-
-    let mut offset: u32 = 0;
-    for &(key, orig_idx) in sorted_order.iter() {
-        let a = &adts[orig_idx];
-        keys.push((key, offset, a.param_count, a.has_drop_impl));
-        if external_facts.non_null() == Some(key) && a.param_count > 0 {
-            uses[offset as usize] = AdtParamUse::OpaquePtr;
-        }
-        offset += a.param_count;
-    }
-
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
-    let mut scratch_out: AVec<'_, AdtParamUse> = Vec::new_in(alloc);
-
-    for _iter in 0..MAX_FIXED_POINT_ITERS {
-        let mut changed = false;
-        for (pos, &(key, orig_idx)) in sorted_order.iter().enumerate() {
-            if external_facts.phantom_data() == Some(key) || external_facts.non_null() == Some(key) {
-                continue;
+    with alloc = alloc {
+        let mut keys = Covariant::new(CapVec::with_capacity(adts.len()), alloc);
+        let mut total_params: usize = 0;
+        for a in adts {
+            if a.param_count > MAX_GENERIC_PARAMS {
+                return Err(PolyError::TooManyParams { count: a.param_count });
             }
+            total_params += a.param_count as usize;
+        }
+        let mut uses = Covariant::new(CapVec::with_capacity(total_params), alloc);
+        uses.resize(total_params, AdtParamUse::Unused);
+
+        // Build deterministic index sorted by ItemKey so lookups are O(log N) and order-independent.
+        let mut sorted_order = Covariant::new(CapVec::with_capacity(adts.len()), alloc);
+        for (idx, a) in adts.iter().enumerate() {
+            sorted_order.push((a.key, idx));
+        }
+        sorted_order.sort_unstable_by_key(|row| row.0);
+
+        let mut offset: u32 = 0;
+        for &(key, orig_idx) in sorted_order.iter() {
             let a = &adts[orig_idx];
-            let (_, start, len, _) = keys[pos];
-            let start = start as usize;
-            let len = len as usize;
-            scratch_out.clear();
-            scratch_out.extend_from_slice(&uses[start..start + len]);
-            let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
-            for &field_ty in a.field_tys {
-                walk_adt_field_ty(
-                    field_ty,
-                    WalkCtx::ByValue,
-                    a.tys,
-                    external_facts,
-                    Some(&graph_lookup),
-                    &mut scratch_out,
-                    &mut stack,
-                )?;
+            keys.push((key, offset, a.param_count, a.has_drop_impl));
+            if external_facts.non_null() == Some(key) && a.param_count > 0 {
+                uses[offset as usize] = AdtParamUse::OpaquePtr;
             }
-            for i in 0..len {
-                if uses[start + i].join_assign(scratch_out[i]) {
-                    changed = true;
+            offset += a.param_count;
+        }
+
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        let mut scratch_out = Covariant::new(CapVec::new(), alloc);
+
+        for _iter in 0..MAX_FIXED_POINT_ITERS {
+            let mut changed = false;
+            for (pos, &(key, orig_idx)) in sorted_order.iter().enumerate() {
+                if external_facts.phantom_data() == Some(key) || external_facts.non_null() == Some(key) {
+                    continue;
+                }
+                let a = &adts[orig_idx];
+                let (_, start, len, _) = keys[pos];
+                let start = start as usize;
+                let len = len as usize;
+                scratch_out.clear();
+                scratch_out.extend_from_slice(&uses[start..start + len]);
+                let graph_lookup = AdtGraphView { keys: keys.as_slice(), uses: uses.as_slice() };
+                for &field_ty in a.field_tys {
+                    walk_adt_field_ty(
+                        field_ty,
+                        WalkCtx::ByValue,
+                        a.tys,
+                        external_facts,
+                        Some(&graph_lookup),
+                        &mut scratch_out,
+                        &mut stack,
+                    )?;
+                }
+                for i in 0..len {
+                    if uses[start + i].join_assign(scratch_out[i]) {
+                        changed = true;
+                    }
                 }
             }
+            if !changed {
+                return Ok(AdtGraphSummary { keys, uses });
+            }
         }
-        if !changed {
-            return Ok(AdtGraphSummary { keys, uses });
-        }
+        Err(PolyError::IterationCap { cap: MAX_FIXED_POINT_ITERS })
     }
-    Err(PolyError::IterationCap { cap: MAX_FIXED_POINT_ITERS })
 }
 
 struct AdtGraphView<'a> {
@@ -1174,8 +1200,8 @@ fn walk_adt_field_ty(
     facts: &dyn AnalysisFacts,
     graph: Option<&AdtGraphView<'_>>,
     out: &mut [AdtParamUse],
-    stack: &mut AVec<'_, (PTy, WalkCtx)>,
-) -> Result<(), PolyError> {
+    stack: &mut CapVec<(PTy, WalkCtx)>,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     stack.clear();
     stack.push((root, root_ctx));
     let mut visited: usize = 0;
@@ -1608,128 +1634,130 @@ pub fn analyze_body<'a>(
     local_use.resize(param_count as usize, ParamUse::NONE);
     let mut call_edges: AVec<'a, CallEdge> = Vec::new_in(alloc);
     let mut edge_args: AVec<'a, PTy> = Vec::new_in(alloc);
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
-    let mut proj_buf: AVec<'_, Proj> = Vec::new_in(alloc);
+    with alloc = alloc {
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        let mut proj_buf = Covariant::new(CapVec::new(), alloc);
 
-    let mut cx = BodyWalkCx {
-        body,
-        tys,
-        facts,
-        local_use: local_use.as_mut_slice(),
-        call_edges: &mut call_edges,
-        edge_args: &mut edge_args,
-        stack: &mut stack,
-        proj_buf: &mut proj_buf,
-    };
+        let mut cx = BodyWalkCx {
+            body,
+            tys,
+            facts,
+            local_use: local_use.as_mut_slice(),
+            call_edges: &mut call_edges,
+            edge_args: &mut edge_args,
+            stack: &mut stack,
+            proj_buf: &mut proj_buf,
+        };
 
-    // 1. Walk all locals (return place, arguments, bindings, temporaries).
-    let arg_count = body.args();
-    for l_idx in 0..body.locals() {
-        let decl = body.local(Local(l_idx))?;
-        let is_sig_local = l_idx <= arg_count;
-        if is_sig_local && abi != Abi::Rust {
-            // Non-Rust ABI (e.g. extern "C" AAPCS64 HFA) depends on concrete struct fields.
-            cx.walk_ty(decl.ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::NON_RUST_ABI)?;
-        } else {
-            cx.walk_ty(decl.ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        }
-    }
-
-    // 2. Walk all constants declared in the body.
-    for c_idx in 0..body.consts() {
-        let decl = body.konst(blaze_body::Const(c_idx))?;
-        match decl.kind {
-            ConstKind::Scalar { .. }
-            | ConstKind::Bytes { .. }
-            | ConstKind::CStr { .. }
-            | ConstKind::StaticAddr(_) => {
+        // 1. Walk all locals (return place, arguments, bindings, temporaries).
+        let arg_count = body.args();
+        for l_idx in 0..body.locals() {
+            let decl = body.local(Local(l_idx))?;
+            let is_sig_local = l_idx <= arg_count;
+            if is_sig_local && abi != Abi::Rust {
+                // Non-Rust ABI (e.g. extern "C" AAPCS64 HFA) depends on concrete struct fields.
+                cx.walk_ty(decl.ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::NON_RUST_ABI)?;
+            } else {
                 cx.walk_ty(decl.ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
             }
-            ConstKind::Param(p_idx) => {
-                cx.mark_param(p_idx, ParamUse::CONST_PARAM)?;
-            }
-            ConstKind::Item { key: _, args } => {
-                // Generic const item (e.g. `<T as Trait>::CONST`): value depends on concrete args.
-                cx.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-            }
-            ConstKind::FnItem { key, args } => {
-                cx.record_edge(key, args, false)?;
-            }
-            ConstKind::Promoted(_) | ConstKind::Anon(_) => {
-                // CRITICAL SOUNDNESS GUARD: inline `const { ... }` blocks (e.g. core's
-                // `TypeId::of::<T>()` and `type_name::<T>()`) and promoted constants may mention
-                // ANY generic parameter of the enclosing item even when `decl.ty` does not!
-                cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+        }
+
+        // 2. Walk all constants declared in the body.
+        for c_idx in 0..body.consts() {
+            let decl = body.konst(blaze_body::Const(c_idx))?;
+            match decl.kind {
+                ConstKind::Scalar { .. }
+                | ConstKind::Bytes { .. }
+                | ConstKind::CStr { .. }
+                | ConstKind::StaticAddr(_) => {
+                    cx.walk_ty(decl.ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                }
+                ConstKind::Param(p_idx) => {
+                    cx.mark_param(p_idx, ParamUse::CONST_PARAM)?;
+                }
+                ConstKind::Item { key: _, args } => {
+                    // Generic const item (e.g. `<T as Trait>::CONST`): value depends on concrete args.
+                    cx.walk_list(args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                }
+                ConstKind::FnItem { key, args } => {
+                    cx.record_edge(key, args, false)?;
+                }
+                ConstKind::Promoted(_) | ConstKind::Anon(_) => {
+                    // CRITICAL SOUNDNESS GUARD: inline `const { ... }` blocks (e.g. core's
+                    // `TypeId::of::<T>()` and `type_name::<T>()`) and promoted constants may mention
+                    // ANY generic parameter of the enclosing item even when `decl.ty` does not!
+                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                }
             }
         }
-    }
 
-    // 3. Walk all statements and terminators.
-    for s_idx in 0..body.stmts() {
-        let row = body.stmt(Stmt(s_idx))?;
-        match row.kind {
-            StmtKind::Assign { dest, value } => {
-                cx.visit_place(dest, PlaceUse::ByValue)?;
-                cx.visit_value(value)?;
-            }
-            StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Activate(_) => {}
-            StmtKind::FakeRead(place) | StmtKind::Deinit(place) => {
-                cx.visit_place(place, PlaceUse::ProjOnly)?;
-            }
-            StmtKind::SetDiscriminant { place, .. } => {
-                let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
-                cx.walk_ty(pty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            }
-            StmtKind::Defer(_)
-            | StmtKind::Goto(_)
-            | StmtKind::Return
-            | StmtKind::Unreachable
-            | StmtKind::Resume
-            | StmtKind::Terminate
-            | StmtKind::Cancelled
-            | StmtKind::Suspend { .. } => {}
-            StmtKind::Assume(cond) => {
-                cx.visit_operand(cond)?;
-            }
-            StmtKind::Do { operand, dest, .. } => {
-                let eff_ty = cx.visit_operand(operand)?;
-                cx.walk_ty(eff_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-                cx.visit_place(dest, PlaceUse::ByValue)?;
-            }
-            StmtKind::Switch { on, .. } => {
-                cx.visit_operand(on)?;
-            }
-            StmtKind::Call { callee, args, dest, .. } => {
-                cx.visit_callee(callee)?;
-                for op_idx in args.start..args.end {
-                    let op = body.operand(op_idx)?;
-                    cx.visit_operand(op)?;
+        // 3. Walk all statements and terminators.
+        for s_idx in 0..body.stmts() {
+            let row = body.stmt(Stmt(s_idx))?;
+            match row.kind {
+                StmtKind::Assign { dest, value } => {
+                    cx.visit_place(dest, PlaceUse::ByValue)?;
+                    cx.visit_value(value)?;
                 }
-                if let Some(d) = dest {
-                    cx.visit_place(d, PlaceUse::ByValue)?;
+                StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::Activate(_) => {}
+                StmtKind::FakeRead(place) | StmtKind::Deinit(place) => {
+                    cx.visit_place(place, PlaceUse::ProjOnly)?;
                 }
-            }
-            StmtKind::TailCall { callee, args } => {
-                cx.visit_callee(callee)?;
-                for op_idx in args.start..args.end {
-                    let op = body.operand(op_idx)?;
-                    cx.visit_operand(op)?;
+                StmtKind::SetDiscriminant { place, .. } => {
+                    let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
+                    cx.walk_ty(pty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                 }
-            }
-            StmtKind::Drop { place, .. } => {
-                let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
-                cx.walk_drop_ty(pty)?;
-            }
-            StmtKind::Assert { cond, msg, .. } => {
-                cx.visit_operand(cond)?;
-                for op_idx in msg.start..msg.end {
-                    let op = body.operand(op_idx)?;
-                    cx.visit_operand(op)?;
+                StmtKind::Defer(_)
+                | StmtKind::Goto(_)
+                | StmtKind::Return
+                | StmtKind::Unreachable
+                | StmtKind::Resume
+                | StmtKind::Terminate
+                | StmtKind::Cancelled
+                | StmtKind::Suspend { .. } => {}
+                StmtKind::Assume(cond) => {
+                    cx.visit_operand(cond)?;
                 }
-            }
-            StmtKind::InlineAsm { .. } => {
-                // Inline asm templates/constraints can reference const params or specific registers.
-                cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                StmtKind::Do { operand, dest, .. } => {
+                    let eff_ty = cx.visit_operand(operand)?;
+                    cx.walk_ty(eff_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                    cx.visit_place(dest, PlaceUse::ByValue)?;
+                }
+                StmtKind::Switch { on, .. } => {
+                    cx.visit_operand(on)?;
+                }
+                StmtKind::Call { callee, args, dest, .. } => {
+                    cx.visit_callee(callee)?;
+                    for op_idx in args.start..args.end {
+                        let op = body.operand(op_idx)?;
+                        cx.visit_operand(op)?;
+                    }
+                    if let Some(d) = dest {
+                        cx.visit_place(d, PlaceUse::ByValue)?;
+                    }
+                }
+                StmtKind::TailCall { callee, args } => {
+                    cx.visit_callee(callee)?;
+                    for op_idx in args.start..args.end {
+                        let op = body.operand(op_idx)?;
+                        cx.visit_operand(op)?;
+                    }
+                }
+                StmtKind::Drop { place, .. } => {
+                    let pty = cx.visit_place(place, PlaceUse::ProjOnly)?;
+                    cx.walk_drop_ty(pty)?;
+                }
+                StmtKind::Assert { cond, msg, .. } => {
+                    cx.visit_operand(cond)?;
+                    for op_idx in msg.start..msg.end {
+                        let op = body.operand(op_idx)?;
+                        cx.visit_operand(op)?;
+                    }
+                }
+                StmtKind::InlineAsm { .. } => {
+                    // Inline asm templates/constraints can reference const params or specific registers.
+                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                }
             }
         }
     }
@@ -1752,8 +1780,8 @@ struct BodyWalkCx<'b, 'r, 'f, 's, 'e> {
     local_use: &'s mut [ParamUse],
     call_edges: &'s mut AVec<'e, CallEdge>,
     edge_args: &'s mut AVec<'e, PTy>,
-    stack: &'s mut AVec<'e, (PTy, WalkCtx)>,
-    proj_buf: &'s mut AVec<'e, Proj>,
+    stack: &'s mut CapVec<(PTy, WalkCtx)>,
+    proj_buf: &'s mut CapVec<Proj>,
 }
 
 impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
@@ -1788,7 +1816,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
         ctx: WalkCtx,
         layout_flag: ParamUse,
         concrete_flag: ParamUse,
-    ) -> Result<(), PolyError> {
+    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
         let items = self.body.ty_list(&self.tys, list)?;
         for t in items.iter() {
             self.walk_ty(t, ctx, layout_flag, concrete_flag)?;
@@ -1802,7 +1830,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
         root_ctx: WalkCtx,
         layout_flag: ParamUse,
         concrete_flag: ParamUse,
-    ) -> Result<(), PolyError> {
+    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
         self.stack.clear();
         self.stack.push((root, root_ctx));
         let mut visited: usize = 0;
@@ -1967,7 +1995,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
     ///   `Concrete` if unknown);
     /// - ADTs without `has_drop_impl`: drops only `ByValue` params (e.g. `Option<T>` drops `T`,
     ///   `NonNull<T>` does not).
-    fn walk_drop_ty(&mut self, root: PTy) -> Result<(), PolyError> {
+    fn walk_drop_ty(&mut self, root: PTy) -> Result<(), PolyError> using alloc: Alloc<'_> {
         self.stack.clear();
         self.stack.push((root, WalkCtx::ByValue));
         let mut visited: usize = 0;
@@ -2140,7 +2168,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
     /// Resolves `place`'s projection chain, records any layout/stride usage caused by projections
     /// (such as `Proj::Index`, `Proj::Field`, `Proj::Downcast`) and by-value access, and returns
     /// the resulting `PTy` of `place`.
-    fn visit_place(&mut self, place: Place, mode: PlaceUse) -> Result<PTy, PolyError> {
+    fn visit_place(&mut self, place: Place, mode: PlaceUse) -> Result<PTy, PolyError> using alloc: Alloc<'_> {
         self.proj_buf.clear();
         let mut cur = place;
         let mut depth: u32 = 0;
@@ -2223,14 +2251,14 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
         Ok(ty)
     }
 
-    fn visit_operand(&mut self, op: Operand) -> Result<PTy, PolyError> {
+    fn visit_operand(&mut self, op: Operand) -> Result<PTy, PolyError> using alloc: Alloc<'_> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.visit_place(p, PlaceUse::ByValue),
             Operand::Const(c) => Ok(self.body.konst(c)?.ty),
         }
     }
 
-    fn visit_value(&mut self, value: Value) -> Result<(), PolyError> {
+    fn visit_value(&mut self, value: Value) -> Result<(), PolyError> using alloc: Alloc<'_> {
         match value {
             Value::Use(op) => {
                 let _ = self.visit_operand(op)?;
@@ -2385,7 +2413,7 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
         Ok(())
     }
 
-    fn visit_callee(&mut self, callee_id: blaze_body::CalleeId) -> Result<(), PolyError> {
+    fn visit_callee(&mut self, callee_id: blaze_body::CalleeId) -> Result<(), PolyError> using alloc: Alloc<'_> {
         match self.body.callee(callee_id)? {
             Callee::FnItem { key, args } => {
                 self.record_edge(key, args, false)?;
@@ -2444,11 +2472,11 @@ impl<'e> BodyWalkCx<'_, '_, '_, '_, 'e> {
 /// Flat CSR result of [`propagate_call_graph`]: final transitive [`ParamUse`] per function.
 pub struct PropagatedUsage<'a> {
     /// Sorted by `ItemKey`: `(item, start, len)`.
-    index: AVec<'a, (ItemKey, u32, u32)>,
+    index: Covariant<'a, CapVec<(ItemKey, u32, u32)>>,
     /// Per-input-function slice range `(start, len)` in `usage`, matching the `analyses` slice order.
-    by_order: AVec<'a, (u32, u32)>,
+    by_order: Covariant<'a, CapVec<(u32, u32)>>,
     /// Flat array of converged [`ParamUse`] values.
-    usage: AVec<'a, ParamUse>,
+    usage: Covariant<'a, CapVec<ParamUse>>,
     /// Iterations taken to reach fixpoint.
     pub iterations: u32,
 }
@@ -2491,64 +2519,49 @@ pub fn propagate_call_graph<'a, 't>(
     for a in analyses {
         total_params += a.local_use.len();
     }
-    let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(total_params, alloc);
-    let mut by_order: AVec<'a, (u32, u32)> = Vec::with_capacity_in(analyses.len(), alloc);
-    let mut index: AVec<'a, (ItemKey, u32, u32)> = Vec::with_capacity_in(analyses.len(), alloc);
+    with alloc = alloc {
+        let mut usage = Covariant::new(CapVec::with_capacity(total_params), alloc);
+        let mut by_order = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
+        let mut index = Covariant::new(CapVec::with_capacity(analyses.len()), alloc);
 
-    for a in analyses {
-        let start = usage.len() as u32;
-        let len = a.local_use.len() as u32;
-        usage.extend_from_slice(a.local_use.as_slice());
-        by_order.push((start, len));
-        index.push((a.item, start, len));
-    }
-    index.sort_unstable_by_key(|row| row.0);
+        for a in analyses {
+            let start = usage.len() as u32;
+            let len = a.local_use.len() as u32;
+            usage.extend_from_slice(a.local_use.as_slice());
+            by_order.push((start, len));
+            index.push((a.item, start, len));
+        }
+        index.sort_unstable_by_key(|row| row.0);
 
-    let mut stack: AVec<'_, (PTy, WalkCtx, bool)> = Vec::new_in(alloc);
-    let mut next_caller: AVec<'_, ParamUse> = Vec::new_in(alloc);
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        let mut next_caller = Covariant::new(CapVec::new(), alloc);
 
-    for iter in 0..MAX_FIXED_POINT_ITERS {
-        let mut changed = false;
-        for (caller_idx, caller) in analyses.iter().enumerate() {
-            if caller.call_edges.is_empty() {
-                continue;
-            }
-            let (c_start, c_len) = by_order[caller_idx];
-            let c_start = c_start as usize;
-            let c_len = c_len as usize;
-            next_caller.clear();
-            next_caller.extend_from_slice(&usage[c_start..c_start + c_len]);
-            let caller_tys = tys_of(caller_idx);
+        for iter in 0..MAX_FIXED_POINT_ITERS {
+            let mut changed = false;
+            for (caller_idx, caller) in analyses.iter().enumerate() {
+                if caller.call_edges.is_empty() {
+                    continue;
+                }
+                let (c_start, c_len) = by_order[caller_idx];
+                let c_start = c_start as usize;
+                let c_len = c_len as usize;
+                next_caller.clear();
+                next_caller.extend_from_slice(&usage[c_start..c_start + c_len]);
+                let caller_tys = tys_of(caller_idx);
 
-            for edge in caller.call_edges.iter() {
-                let edge_args = caller.edge_arg_slice(edge);
-                let callee_slice = index
-                    .binary_search_by_key(&edge.callee, |row| row.0)
-                    .ok()
-                    .map(|pos| {
-                        let (_, s, l) = index[pos];
-                        &usage[s as usize..(s + l) as usize]
-                    });
+                for edge in caller.call_edges.iter() {
+                    let edge_args = caller.edge_arg_slice(edge);
+                    let callee_slice = index
+                        .binary_search_by_key(&edge.callee, |row| row.0)
+                        .ok()
+                        .map(|pos| {
+                            let (_, s, l) = index[pos];
+                            &usage[s as usize..(s + l) as usize]
+                        });
 
-                match callee_slice {
-                    None => {
-                        // External / unanalyzed callee: every param in its args must stay Concrete.
-                        for &arg_ty in edge_args {
-                            propagate_arg_ty(
-                                arg_ty,
-                                WalkCtx::Concrete,
-                                false,
-                                ParamUse::BY_VALUE,
-                                ParamUse::UNANALYZED_CALLEE,
-                                caller_tys,
-                                facts,
-                                &mut next_caller,
-                                &mut stack,
-                            )?;
-                        }
-                    }
-                    Some(callee_uses) => {
-                        if callee_uses.len() != edge_args.len() {
+                    match callee_slice {
+                        None => {
+                            // External / unanalyzed callee: every param in its args must stay Concrete.
                             for &arg_ty in edge_args {
                                 propagate_arg_ty(
                                     arg_ty,
@@ -2562,82 +2575,99 @@ pub fn propagate_call_graph<'a, 't>(
                                     &mut stack,
                                 )?;
                             }
-                            continue;
                         }
-                        for (&arg_ty, &callee_u) in edge_args.iter().zip(callee_uses.iter()) {
-                            match callee_u.level() {
-                                CanonLevel::Unused => {
-                                    // Callee ignores this arg (e.g. PhantomData): does not escalate caller.
-                                }
-                                CanonLevel::OpaquePtr => {
-                                    propagate_arg_ty(
-                                        arg_ty,
-                                        WalkCtx::BehindThinPtr,
-                                        false,
-                                        ParamUse::OPAQUE_PTR,
-                                        ParamUse::UNANALYZED_CALLEE,
-                                        caller_tys,
-                                        facts,
-                                        &mut next_caller,
-                                        &mut stack,
-                                    )?;
-                                }
-                                CanonLevel::LayoutOnly => {
-                                    // Callee requires `!needs_drop(arg_ty)` to canonicalize.
-                                    // Therefore any ADT with `has_drop_impl == true` inside `arg_ty`
-                                    // (outside pointers) will keep the callee concrete -> promote
-                                    // its params to Concrete!
-                                    let layout_bits =
-                                        ParamUse::from_bits(callee_u.bits() & ParamUse::LAYOUT_MASK.bits());
-                                    propagate_arg_ty(
-                                        arg_ty,
-                                        WalkCtx::ByValue,
-                                        true,
-                                        if layout_bits.is_empty() { ParamUse::BY_VALUE } else { layout_bits },
-                                        ParamUse::UNANALYZED_CALLEE,
-                                        caller_tys,
-                                        facts,
-                                        &mut next_caller,
-                                        &mut stack,
-                                    )?;
-                                }
-                                CanonLevel::WitnessRef | CanonLevel::WitnessByVal | CanonLevel::Concrete => {
-                                    let concrete_bits =
-                                        ParamUse::from_bits(callee_u.bits() & ParamUse::CONCRETE_MASK.bits());
-                                    let flag = if concrete_bits.is_empty() {
-                                        ParamUse::UNANALYZED_CALLEE
-                                    } else {
-                                        concrete_bits
-                                    };
+                        Some(callee_uses) => {
+                            if callee_uses.len() != edge_args.len() {
+                                for &arg_ty in edge_args {
                                     propagate_arg_ty(
                                         arg_ty,
                                         WalkCtx::Concrete,
                                         false,
                                         ParamUse::BY_VALUE,
-                                        flag,
+                                        ParamUse::UNANALYZED_CALLEE,
                                         caller_tys,
                                         facts,
                                         &mut next_caller,
                                         &mut stack,
                                     )?;
                                 }
+                                continue;
+                            }
+                            for (&arg_ty, &callee_u) in edge_args.iter().zip(callee_uses.iter()) {
+                                match callee_u.level() {
+                                    CanonLevel::Unused => {
+                                        // Callee ignores this arg (e.g. PhantomData): does not escalate caller.
+                                    }
+                                    CanonLevel::OpaquePtr => {
+                                        propagate_arg_ty(
+                                            arg_ty,
+                                            WalkCtx::BehindThinPtr,
+                                            false,
+                                            ParamUse::OPAQUE_PTR,
+                                            ParamUse::UNANALYZED_CALLEE,
+                                            caller_tys,
+                                            facts,
+                                            &mut next_caller,
+                                            &mut stack,
+                                        )?;
+                                    }
+                                    CanonLevel::LayoutOnly => {
+                                        // Callee requires `!needs_drop(arg_ty)` to canonicalize.
+                                        // Therefore any ADT with `has_drop_impl == true` inside `arg_ty`
+                                        // (outside pointers) will keep the callee concrete -> promote
+                                        // its params to Concrete!
+                                        let layout_bits =
+                                            ParamUse::from_bits(callee_u.bits() & ParamUse::LAYOUT_MASK.bits());
+                                        propagate_arg_ty(
+                                            arg_ty,
+                                            WalkCtx::ByValue,
+                                            true,
+                                            if layout_bits.is_empty() { ParamUse::BY_VALUE } else { layout_bits },
+                                            ParamUse::UNANALYZED_CALLEE,
+                                            caller_tys,
+                                            facts,
+                                            &mut next_caller,
+                                            &mut stack,
+                                        )?;
+                                    }
+                                    CanonLevel::WitnessRef | CanonLevel::WitnessByVal | CanonLevel::Concrete => {
+                                        let concrete_bits =
+                                            ParamUse::from_bits(callee_u.bits() & ParamUse::CONCRETE_MASK.bits());
+                                        let flag = if concrete_bits.is_empty() {
+                                            ParamUse::UNANALYZED_CALLEE
+                                        } else {
+                                            concrete_bits
+                                        };
+                                        propagate_arg_ty(
+                                            arg_ty,
+                                            WalkCtx::Concrete,
+                                            false,
+                                            ParamUse::BY_VALUE,
+                                            flag,
+                                            caller_tys,
+                                            facts,
+                                            &mut next_caller,
+                                            &mut stack,
+                                        )?;
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            for i in 0..c_len {
-                if usage[c_start + i].join_assign(next_caller[i]) {
-                    changed = true;
+                for i in 0..c_len {
+                    if usage[c_start + i].join_assign(next_caller[i]) {
+                        changed = true;
+                    }
                 }
             }
+            if !changed {
+                return Ok(PropagatedUsage { index, by_order, usage, iterations: iter + 1 });
+            }
         }
-        if !changed {
-            return Ok(PropagatedUsage { index, by_order, usage, iterations: iter + 1 });
-        }
+        Err(PolyError::IterationCap { cap: MAX_FIXED_POINT_ITERS })
     }
-    Err(PolyError::IterationCap { cap: MAX_FIXED_POINT_ITERS })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2650,8 +2680,8 @@ fn propagate_arg_ty(
     tys: PTys<'_>,
     facts: &dyn AnalysisFacts,
     out: &mut [ParamUse],
-    stack: &mut AVec<'_, (PTy, WalkCtx, bool)>,
-) -> Result<(), PolyError> {
+    stack: &mut CapVec<(PTy, WalkCtx, bool)>,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     stack.clear();
     stack.push((root, root_ctx, check_drop_adts));
     let mut visited: usize = 0;
@@ -2826,43 +2856,73 @@ pub fn encode_canonical_instance(
     scratch: Alloc<'_>,
     out: &mut AVec<'_, u8>,
 ) -> Result<(), PolyError> {
-    out.extend_from_slice(&item.0.to_le_bytes());
-    out.extend_from_slice(&(canon.len() as u32).to_le_bytes());
+    with alloc = scratch {
+        encode_canonical_instance_in(item, canon, ground, out)
+    }
+}
+
+// Keep appending to the caller's buffer at the public boundary while symbol hashing uses scratch.
+trait CanonicalBytes: core::ops::DerefMut<Target = [u8]> {
+    fn append(&mut self, bytes: &[u8], alloc: Alloc<'_>);
+}
+
+impl CanonicalBytes for AVec<'_, u8> {
+    fn append(&mut self, bytes: &[u8], _alloc: Alloc<'_>) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+impl CanonicalBytes for CapVec<u8> {
+    fn append(&mut self, bytes: &[u8], alloc: Alloc<'_>) {
+        with alloc = alloc {
+            self.extend_from_slice(bytes);
+        }
+    }
+}
+
+fn encode_canonical_instance_in(
+    item: ItemKey,
+    canon: &[CanonTy],
+    ground: PTys<'_>,
+    #[blaze::consumes] out: &mut impl CanonicalBytes,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    out.append(&item.0.to_le_bytes(), alloc);
+    out.append(&(canon.len() as u32).to_le_bytes(), alloc);
 
     // Collect concrete PTys in argument order to share one forest across all concrete args.
-    let mut concrete_tys: AVec<'_, PTy> = Vec::new_in(scratch);
+    let mut concrete_tys = Covariant::new(CapVec::new(), alloc);
     for &ct in canon {
         match ct {
-            CanonTy::Unused => out.push(0),
-            CanonTy::OpaqueThin => out.push(1),
+            CanonTy::Unused => out.append(&[0], alloc),
+            CanonTy::OpaqueThin => out.append(&[1], alloc),
             CanonTy::Layout(shape) => {
-                out.push(2);
-                out.extend_from_slice(&shape.size.to_le_bytes());
-                out.extend_from_slice(&shape.align.to_le_bytes());
-                out.push(shape.abi as u8);
-                out.push(u8::from(shape.uninhabited));
+                out.append(&[2], alloc);
+                out.append(&shape.size.to_le_bytes(), alloc);
+                out.append(&shape.align.to_le_bytes(), alloc);
+                out.append(&[shape.abi as u8], alloc);
+                out.append(&[u8::from(shape.uninhabited)], alloc);
                 match shape.niche {
-                    None => out.push(0),
+                    None => out.append(&[0], alloc),
                     Some(n) => {
-                        out.push(1);
-                        out.extend_from_slice(&n.offset.to_le_bytes());
-                        out.push(n.scalar_bytes);
-                        out.extend_from_slice(&n.valid_start.to_le_bytes());
-                        out.extend_from_slice(&n.valid_end.to_le_bytes());
+                        out.append(&[1], alloc);
+                        out.append(&n.offset.to_le_bytes(), alloc);
+                        out.append(&[n.scalar_bytes], alloc);
+                        out.append(&n.valid_start.to_le_bytes(), alloc);
+                        out.append(&n.valid_end.to_le_bytes(), alloc);
                     }
                 }
             }
             CanonTy::Concrete(pty) => {
-                out.push(3);
+                out.append(&[3], alloc);
                 let idx = concrete_tys.len() as u32;
-                out.extend_from_slice(&idx.to_le_bytes());
+                out.append(&idx.to_le_bytes(), alloc);
                 concrete_tys.push(pty);
             }
         }
     }
 
     if !concrete_tys.is_empty() {
-        encode_ground_forest(concrete_tys.as_slice(), ground, scratch, out)?;
+        encode_ground_forest(concrete_tys.as_slice(), ground, out)?;
     }
     Ok(())
 }
@@ -2874,9 +2934,11 @@ pub fn canonical_fn_symbol(
     ground: PTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<Symbol, PolyError> {
-    let mut bytes: AVec<'_, u8> = Vec::new_in(scratch);
-    encode_canonical_instance(item, canon, ground, scratch, &mut bytes)?;
-    Ok(canonical_symbol_of_bytes(bytes.as_slice()))
+    with alloc = scratch {
+        let mut bytes = Covariant::new(CapVec::new(), alloc);
+        encode_canonical_instance_in(item, canon, ground, &mut *bytes)?;
+        Ok(canonical_symbol_of_bytes(bytes.as_slice()))
+    }
 }
 
 /// Computes the [`Symbol`] directly from [`encode_canonical_instance`]'s bytes.
@@ -2899,25 +2961,27 @@ pub fn witness_fn_symbol(
     let arg_slice = ground
         .list(erased_args)
         .map_err(|_| PolyError::NotGround { what: "witness erased_args past ground table" })?;
-    let mut bytes: AVec<'_, u8> = Vec::new_in(scratch);
-    if !arg_slice.is_empty() {
-        encode_ground_forest(arg_slice, ground, scratch, &mut bytes)?;
-    }
-    h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
-    h.update(&(bounds.len() as u32).to_le_bytes());
-    for b in bounds {
-        h.update(&b.param_index.to_le_bytes());
-        h.update(&b.principal.0.to_le_bytes());
-        let b_args = ground
-            .list(b.args)
-            .map_err(|_| PolyError::NotGround { what: "witness bound args past ground table" })?;
-        bytes.clear();
-        if !b_args.is_empty() {
-            encode_ground_forest(b_args, ground, scratch, &mut bytes)?;
+    with alloc = scratch {
+        let mut bytes = Covariant::new(CapVec::new(), alloc);
+        if !arg_slice.is_empty() {
+            encode_ground_forest(arg_slice, ground, &mut *bytes)?;
         }
         h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+        h.update(&(bounds.len() as u32).to_le_bytes());
+        for b in bounds {
+            h.update(&b.param_index.to_le_bytes());
+            h.update(&b.principal.0.to_le_bytes());
+            let b_args = ground
+                .list(b.args)
+                .map_err(|_| PolyError::NotGround { what: "witness bound args past ground table" })?;
+            bytes.clear();
+            if !b_args.is_empty() {
+                encode_ground_forest(b_args, ground, &mut *bytes)?;
+            }
+            h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes.as_slice());
+        }
+        Ok(Symbol(h.finish().0))
     }
-    Ok(Symbol(h.finish().0))
 }
 
 /// Computes a deterministic [`ContentId`] digest of a function's [`ParamUse`] summary.
@@ -3045,13 +3109,13 @@ pub fn canonicalize_instance_to_ground<'a>(
     if !canon.is_changed() {
         return Ok(None);
     }
-    let mut reps: AVec<'_, PTy> = Vec::with_capacity_in(args.len(), scratch);
+    let mut reps = Covariant::new(with alloc = scratch { CapVec::with_capacity(args.len()) }, scratch);
     let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
     let mut changed_any = false;
     for (&ct, &orig) in canon.as_slice().iter().zip(args.iter()) {
         if orig.kind == ParamKind::Const {
             // Never replace a const generic argument (`PNode::ConstValue`) with a type node.
-            reps.push(orig.ty);
+            with alloc = scratch { reps.push(orig.ty) }
             out_canon.push(CanonTy::Concrete(orig.ty));
             continue;
         }
@@ -3060,12 +3124,12 @@ pub fn canonicalize_instance_to_ground<'a>(
                 if rep != orig.ty {
                     changed_any = true;
                 }
-                reps.push(rep);
+                with alloc = scratch { reps.push(rep) }
                 out_canon.push(ct);
             }
             None => {
                 // Exotic layout shape (e.g. align > 16 or interior niche): conservatively keep concrete.
-                reps.push(orig.ty);
+                with alloc = scratch { reps.push(orig.ty) }
                 out_canon.push(CanonTy::Concrete(orig.ty));
             }
         }
@@ -3118,7 +3182,7 @@ pub fn canonicalize_instance_key<'a>(
     alloc: Alloc<'a>,
 ) -> Result<CanonicalInstance<'a>, PolyError> {
     let raw = canonicalize_args(usage, args, scratch)?;
-    let mut reps: AVec<'_, PTy> = Vec::with_capacity_in(args.len(), scratch);
+    let mut reps = Covariant::new(with alloc = scratch { CapVec::with_capacity(args.len()) }, scratch);
     let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
     let mut is_canonicalized = false;
     let mut lir_signature_invariant = true;
@@ -3126,7 +3190,7 @@ pub fn canonicalize_instance_key<'a>(
 
     for (&ct, &orig) in raw.as_slice().iter().zip(args.iter()) {
         if orig.kind == ParamKind::Const {
-            reps.push(orig.ty);
+            with alloc = scratch { reps.push(orig.ty) }
             out_canon.push(CanonTy::Concrete(orig.ty));
             continue;
         }
@@ -3149,12 +3213,12 @@ pub fn canonicalize_instance_key<'a>(
                 if rep != orig.ty {
                     rep_changed = true;
                 }
-                reps.push(rep);
+                with alloc = scratch { reps.push(rep) }
                 out_canon.push(ct);
             }
             None => {
                 // Exotic layout shape (align > 16 or interior niche): keep concrete.
-                reps.push(orig.ty);
+                with alloc = scratch { reps.push(orig.ty) }
                 out_canon.push(CanonTy::Concrete(orig.ty));
             }
         }
@@ -3190,8 +3254,6 @@ pub fn poly_body_text_digest(
     abi: blaze_build::Abi,
     scratch: Alloc<'_>,
 ) -> Result<ContentId, PolyError> {
-    use parser::{Edition, LexedStr};
-
     let mut h = Hasher::new(POLY_TEXT_DOMAIN);
     let abi_tag: u8 = match abi {
         blaze_build::Abi::Rust => 0,
@@ -3208,12 +3270,14 @@ pub fn poly_body_text_digest(
         h.update(&pos.to_le_bytes());
     }
     // Digest signature input & output types structurally (table-index-independent, Rule 25).
-    let mut sig_tys: AVec<'_, PTy> = Vec::with_capacity_in(sig.inputs.len() + 1, scratch);
-    sig_tys.extend_from_slice(sig.inputs);
-    sig_tys.push(sig.output);
-    let mut sig_bytes: AVec<'_, u8> = Vec::new_in(scratch);
-    encode_sig_types_structural(sig_tys.as_slice(), sig.types, scratch, &mut sig_bytes)?;
-    h.part(sig_bytes.as_slice());
+    with alloc = scratch {
+        let mut sig_tys = Covariant::new(CapVec::with_capacity(sig.inputs.len() + 1), alloc);
+        sig_tys.extend_from_slice(sig.inputs);
+        sig_tys.push(sig.output);
+        let mut sig_bytes = Covariant::new(CapVec::new(), alloc);
+        encode_sig_types_structural(sig_tys.as_slice(), sig.types, &mut sig_bytes)?;
+        h.part(sig_bytes.as_slice());
+    }
 
     match impl_header {
         None => {
@@ -3248,6 +3312,13 @@ pub fn poly_body_text_digest(
 /// Maximum non-trivia tokens scanned by [`analyze_witness_free_text`] (Rule 18).
 pub const MAX_WITNESS_FREE_TOKENS: usize = 4_096;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SigInputKind {
+    Other,
+    ThinPtr { param: usize, is_raw: bool },
+    Phantom { param: usize },
+}
+
 /// Pure, sans-IO, worker-order-independent witness-free polymorphization analysis (`Unused` and
 /// `OpaquePtr` only — NEVER `LayoutOnly`) derived strictly from a generic function's immutable
 /// resolved signature (`FnSig`), declared [`Abi`], and item source text (`text`).
@@ -3269,8 +3340,6 @@ pub fn analyze_witness_free_text<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, ParamUse>, PolyError> {
-    use parser::{Edition, LexedStr, SyntaxKind};
-
     let param_count_u32 = sig.parent_count.saturating_add(sig.own_count);
     if param_count_u32 == 0 {
         return Ok(Vec::new_in(alloc));
@@ -3306,15 +3375,8 @@ pub fn analyze_witness_free_text<'a>(
         usage.push(init);
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SigInputKind {
-        Other,
-        ThinPtr { param: usize, is_raw: bool },
-        Phantom { param: usize },
-    }
-
     // 1. Walk resolved `FnSig` inputs and output strictly without reading any worker-loaded ADTs.
-    let mut input_kinds: AVec<'_, SigInputKind> = Vec::with_capacity_in(sig.inputs.len(), scratch);
+    let mut input_kinds = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for &in_ty in sig.inputs {
         let kind = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
             PNode::Ref(_, inner) => match sig.types.node(inner).map_err(|_| PolyError::Ty(TyError::NotInRecord(inner)))? {
@@ -3342,8 +3404,8 @@ pub fn analyze_witness_free_text<'a>(
             }
             _ => SigInputKind::Other,
         };
-        input_kinds.push(kind);
-        witness_free_walk_sig_ty(in_ty, sig.types, phantom_data, true, &mut usage, scratch)?;
+        with alloc = scratch { input_kinds.push(kind) }
+        with alloc = scratch { witness_free_walk_sig_ty(in_ty, sig.types, phantom_data, true, &mut usage) }?;
     }
 
     let output_thin_ptr: Option<(usize, bool)> =
@@ -3360,7 +3422,7 @@ pub fn analyze_witness_free_text<'a>(
         };
     // Walk `sig.output` with `allow_phantom = false`: returning `PhantomData<T>` can unify a
     // callee's generic type parameter with `T` via return-type inference without naming `T`.
-    witness_free_walk_sig_ty(sig.output, sig.types, phantom_data, false, &mut usage, scratch)?;
+    with alloc = scratch { witness_free_walk_sig_ty(sig.output, sig.types, phantom_data, false, &mut usage) }?;
 
     if !usage[parent_count..].iter().any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(usage);
@@ -3368,7 +3430,7 @@ pub fn analyze_witness_free_text<'a>(
 
     // 2. Lex immutable item text into bounded non-trivia tokens (Rule 18).
     let lexed = LexedStr::new(Edition::Edition2024, text);
-    let mut toks: AVec<'_, (&str, SyntaxKind)> = Vec::new_in(scratch);
+    let mut toks = Covariant::new(CapVec::new(), scratch);
     for i in 0..lexed.len() {
         let kind = lexed.kind(i);
         if !kind.is_trivia() {
@@ -3376,7 +3438,7 @@ pub fn analyze_witness_free_text<'a>(
                 fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
                 return Ok(usage);
             }
-            toks.push((lexed.text(i), kind));
+            with alloc = scratch { toks.push((lexed.text(i), kind)) }
         }
     }
     if toks.len() < 4 || toks.last().map(|(t, _)| *t) != Some("}") {
@@ -3428,11 +3490,11 @@ pub fn analyze_witness_free_text<'a>(
     pos += 2; // past `fn <name>`
 
     // Extract own generic parameter names, declaration indices, and inline bound spans from `<...>`.
-    let mut own_params: AVec<'_, OwnGenericParam<'_>> = Vec::with_capacity_in(own_count, scratch);
+    let mut own_params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
     let mut gen_span: Option<(usize, usize)> = None;
     if pos < toks.len() && toks[pos].0 == "<" {
         let gen_start = pos;
-        let Some(gen_end) = parse_own_generic_names(toks.as_slice(), gen_start, &mut own_params) else {
+        let Some(gen_end) = (with alloc = scratch { parse_own_generic_names(toks.as_slice(), gen_start, &mut own_params) }) else {
             fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
             return Ok(usage);
         };
@@ -3471,8 +3533,8 @@ pub fn analyze_witness_free_text<'a>(
         return Ok(usage);
     };
 
-    let mut param_pats: AVec<'_, WitnessParamPat<'_>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
-    if !extract_param_patterns(&toks[pos + 1..params_end], &mut param_pats) || param_pats.len() != sig.inputs.len() {
+    let mut param_pats = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    if !(with alloc = scratch { extract_param_patterns(&toks[pos + 1..params_end], &mut param_pats) }) || param_pats.len() != sig.inputs.len() {
         fill_concrete(&mut usage, ParamUse::UNANALYZED_CALLEE);
         return Ok(usage);
     }
@@ -3807,8 +3869,6 @@ pub fn analyze_witness_free_plan<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<WitnessFreePlan<'a>, PolyError> {
-    use parser::{Edition, LexedStr, SyntaxKind};
-
     let param_count_u32 = sig.parent_count.saturating_add(sig.own_count);
     if param_count_u32 == 0 {
         return Ok(WitnessFreePlan::Usage {
@@ -3847,14 +3907,14 @@ pub fn analyze_witness_free_plan<'a>(
 
     // 1. Lex immutable item text into bounded non-trivia tokens (Rule 18).
     let lexed = LexedStr::new(Edition::Edition2024, text);
-    let mut toks: AVec<'_, (&str, SyntaxKind)> = Vec::new_in(scratch);
+    let mut toks = Covariant::new(CapVec::new(), scratch);
     for i in 0..lexed.len() {
         let kind = lexed.kind(i);
         if !kind.is_trivia() {
             if toks.len() >= MAX_WITNESS_FREE_TOKENS {
                 return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
             }
-            toks.push((lexed.text(i), kind));
+            with alloc = scratch { toks.push((lexed.text(i), kind)) }
         }
     }
     if toks.len() < 4 || toks.last().map(|(t, _)| *t) != Some("}") {
@@ -3904,11 +3964,11 @@ pub fn analyze_witness_free_plan<'a>(
     }
     pos += 2;
 
-    let mut own_params: AVec<'_, OwnGenericParam<'_>> = Vec::with_capacity_in(own_count, scratch);
+    let mut own_params = Covariant::new(with alloc = scratch { CapVec::with_capacity(own_count) }, scratch);
     let mut gen_span: Option<(usize, usize)> = None;
     if tok_slice.get(pos).map(|(t, _)| *t) == Some("<") {
         let gen_start = pos;
-        let Some(gen_end) = parse_own_generic_names(tok_slice, gen_start, &mut own_params) else {
+        let Some(gen_end) = (with alloc = scratch { parse_own_generic_names(tok_slice, gen_start, &mut own_params) }) else {
             return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
         };
         gen_span = Some((gen_start, gen_end));
@@ -3923,8 +3983,8 @@ pub fn analyze_witness_free_plan<'a>(
     let Some(param_toks) = tok_slice.get(pos + 1..params_end) else {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     };
-    let mut param_pats: AVec<'_, WitnessParamPat<'_>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
-    if !extract_param_patterns(param_toks, &mut param_pats) || param_pats.len() != sig.inputs.len() {
+    let mut param_pats = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
+    if !(with alloc = scratch { extract_param_patterns(param_toks, &mut param_pats) }) || param_pats.len() != sig.inputs.len() {
         return Ok(concrete_plan(ParamUse::UNANALYZED_CALLEE));
     }
     let body_end = tok_slice.len() - 1;
@@ -3945,17 +4005,15 @@ pub fn analyze_witness_free_plan<'a>(
     let impl_lexed = impl_header
         .filter(|h| !h.is_empty() && parent_count > 0)
         .map(|hdr| LexedStr::new(Edition::Edition2024, hdr));
-    let mut impl_toks: AVec<'_, (&str, SyntaxKind)> = Vec::new_in(scratch);
-    let mut parent_params: AVec<'_, OwnGenericParam<'_>> = Vec::with_capacity_in(parent_count, scratch);
+    let mut impl_toks = Covariant::new(CapVec::new(), scratch);
+    let mut parent_params = Covariant::new(with alloc = scratch { CapVec::with_capacity(parent_count) }, scratch);
     let mut impl_gen_span: Option<(usize, usize)> = None;
     let mut impl_where_start: Option<usize> = None;
     if let Some(ref lexed_hdr) = impl_lexed {
-        if let Some((g_span, w_start)) = parse_impl_header_params(
-            lexed_hdr,
-            parent_count,
-            &mut impl_toks,
-            &mut parent_params,
-        ) {
+        let params = with alloc = scratch {
+            parse_impl_header_params(lexed_hdr, parent_count, &mut impl_toks, &mut parent_params)
+        };
+        if let Some((g_span, w_start)) = params {
             impl_gen_span = g_span;
             impl_where_start = w_start;
         } else {
@@ -3963,7 +4021,7 @@ pub fn analyze_witness_free_plan<'a>(
             parent_params.clear();
         }
     }
-    let impl_where_toks = impl_where_start.and_then(|s| impl_toks.get(s..));
+    let impl_where_toks = impl_where_start.and_then(|s| impl_toks.as_slice().get(s..));
 
     // 3. Structural recognizers for high-impact pure-layout / pointer-metadata / drop-wrapper /
     //    slice & raw-pointer `impl<T>` helpers.
@@ -4882,7 +4940,7 @@ fn analyze_witness_free_pure_layout<'a>(
     // Walk signature inputs and output to see how each own param appears (direct `Param(p)`,
     // `*const/*mut Param(p)`, or tuple of direct `Param(p)`s). Any other appearance stays Concrete.
     let tys = sig.types;
-    let mut input_param: AVec<'_, Option<(usize, bool)>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
+    let mut input_param = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for &in_ty in sig.inputs {
         let kind = match tys.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
             PNode::Param(p) => {
@@ -4916,7 +4974,7 @@ fn analyze_witness_free_pure_layout<'a>(
                 None
             }
         };
-        input_param.push(kind);
+        with alloc = scratch { input_param.push(kind) }
     }
     match tys.node(sig.output).map_err(|_| PolyError::Ty(TyError::NotInRecord(sig.output)))? {
         PNode::Param(p) => {
@@ -5062,9 +5120,9 @@ fn analyze_witness_free_pure_layout<'a>(
 fn parse_impl_header_params<'t>(
     lexed: &'t parser::LexedStr<'t>,
     parent_count: usize,
-    impl_toks: &mut AVec<'_, (&'t str, parser::SyntaxKind)>,
-    parent_params: &mut AVec<'_, OwnGenericParam<'t>>,
-) -> Option<(Option<(usize, usize)>, Option<usize>)> {
+    impl_toks: &mut CapVec<(&'t str, parser::SyntaxKind)>,
+    parent_params: &mut CapVec<OwnGenericParam<'t>>,
+) -> Option<(Option<(usize, usize)>, Option<usize>)> using alloc: Alloc<'_> {
     impl_toks.clear();
     parent_params.clear();
     for i in 0..lexed.len() {
@@ -5215,6 +5273,12 @@ fn is_slice_self_as_ptr(inner: &[(&str, parser::SyntaxKind)], t_name: &str) -> b
     false
 }
 
+enum BodyFormMatch {
+    Standard,
+    TransmutePtr(usize),
+    VecLenAssume { param_idx: usize },
+}
+
 /// Unified 4-tier (`Unused` / `OpaquePtr` / `LayoutOnly` / `Concrete`) witness-free analyzer for
 /// `impl<T>` methods (`0..parent_count`) and ADT-carrying generic functions using immutable
 /// `impl` header tokens + ADT `AdtParamUse` summaries (`facts`).
@@ -5305,12 +5369,12 @@ fn analyze_witness_free_impl_and_adts<'a>(
         .and_then(|rel| header_after_params.get(rel + 1..));
 
     let mut usage: AVec<'a, ParamUse> = Vec::with_capacity_in(param_count, alloc);
-    let mut param_names: AVec<'_, Option<&str>> = Vec::with_capacity_in(param_count, scratch);
+    let mut param_names = Covariant::new(with alloc = scratch { CapVec::with_capacity(param_count) }, scratch);
     for p in 0..param_count {
         usage.push(ParamUse::NONE);
         if p < parent_count {
             if let Some(pp) = parent_params.get(p) {
-                param_names.push(pp.name);
+                with alloc = scratch { param_names.push(pp.name) }
                 let Some(t_name) = pp.name else {
                     usage[p] |= ParamUse::CONST_PARAM;
                     continue;
@@ -5340,13 +5404,13 @@ fn analyze_witness_free_impl_and_adts<'a>(
                     usage[p] |= ParamUse::UNANALYZED_CALLEE;
                 }
             } else {
-                param_names.push(None);
+                with alloc = scratch { param_names.push(None) }
                 usage[p] |= ParamUse::UNANALYZED_CALLEE;
             }
         } else {
             let own_idx = p - parent_count;
             if let Some(op) = own_params.get(own_idx) {
-                param_names.push(op.name);
+                with alloc = scratch { param_names.push(op.name) }
                 let Some(t_name) = op.name else {
                     usage[p] |= ParamUse::CONST_PARAM;
                     continue;
@@ -5370,7 +5434,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
                     usage[p] |= ParamUse::UNANALYZED_CALLEE;
                 }
             } else {
-                param_names.push(None);
+                with alloc = scratch { param_names.push(None) }
                 usage[p] |= ParamUse::UNANALYZED_CALLEE;
             }
         }
@@ -5389,7 +5453,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
 
     // 3. ADT-aware signature walk over `sig.inputs` (`check_drop = true`) and `sig.output` (`false`).
     let mut adt_deps: AVec<'a, ItemKey> = Vec::new_in(alloc);
-    let mut input_adts: AVec<'_, Option<(ItemKey, bool, bool)>> = Vec::with_capacity_in(sig.inputs.len(), scratch);
+    let mut input_adts = Covariant::new(with alloc = scratch { CapVec::with_capacity(sig.inputs.len()) }, scratch);
     for (k, &in_ty) in sig.inputs.iter().enumerate() {
         let adt_info = match sig.types.node(in_ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(in_ty)))? {
             PNode::Adt(adt_k, _) => {
@@ -5405,26 +5469,20 @@ fn analyze_witness_free_impl_and_adts<'a>(
             },
             _ => None,
         };
-        input_adts.push(adt_info);
+        with alloc = scratch { input_adts.push(adt_info) }
         if matches!(param_pats.get(k), Some(WitnessParamPat::Complex)) {
             mark_all_params_in_ty(in_ty, sig.types, ParamUse::UNANALYZED_CALLEE, &mut usage, scratch)?;
         } else {
-            witness_free_walk_sig_ty_with_facts(in_ty, sig.types, true, facts, &mut usage, &mut adt_deps, scratch)?;
+            with alloc = scratch { witness_free_walk_sig_ty_with_facts(in_ty, sig.types, true, facts, &mut usage, &mut adt_deps) }?;
         }
     }
-    witness_free_walk_sig_ty_with_facts(sig.output, sig.types, false, facts, &mut usage, &mut adt_deps, scratch)?;
+    with alloc = scratch { witness_free_walk_sig_ty_with_facts(sig.output, sig.types, false, facts, &mut usage, &mut adt_deps) }?;
 
     if !usage.iter().any(|u| u.level() != CanonLevel::Concrete) {
         return Ok(None);
     }
 
     // 4. Verify `inner` against strictly whitelisted zero-arbitrary-callee body forms.
-    enum BodyFormMatch {
-        Standard,
-        TransmutePtr(usize),
-        VecLenAssume { param_idx: usize },
-    }
-
     let matched = if has_macro {
         if is_whitelisted_matches_macro(inner, param_pats, sig) {
             Some(BodyFormMatch::Standard)
@@ -5541,8 +5599,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
     facts: &dyn AnalysisFacts,
     usage: &mut [ParamUse],
     adt_deps: &mut AVec<'a, ItemKey>,
-    scratch: Alloc<'_>,
-) -> Result<(), PolyError> {
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum SigCtx {
         Phantom,
@@ -5551,7 +5608,7 @@ fn witness_free_walk_sig_ty_with_facts<'a>(
         Concrete,
     }
 
-    let mut stack: AVec<'_, (PTy, SigCtx, bool)> = Vec::with_capacity_in(16, scratch);
+    let mut stack = Covariant::new(CapVec::with_capacity(16), alloc);
     stack.push((root, SigCtx::ByValue, root_check_drop));
     let mut visited = 0usize;
     let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
@@ -6435,6 +6492,17 @@ fn is_direct_tuple_return_var(
     elem_i == out_elems.len()
 }
 
+/// Adapts the capability vector to the portable type table's child visitor.
+struct TypeChildren<'a, 'v>(&'v mut CapVec<PTy>, Alloc<'a>);
+
+impl Extend<PTy> for TypeChildren<'_, '_> {
+    fn extend<I: IntoIterator<Item = PTy>>(&mut self, iter: I) {
+        with alloc = self.1 {
+            self.0.extend_from_iter(iter);
+        }
+    }
+}
+
 fn mark_all_params_in_ty(
     root: PTy,
     tys: PTys<'_>,
@@ -6442,44 +6510,46 @@ fn mark_all_params_in_ty(
     usage: &mut [ParamUse],
     scratch: Alloc<'_>,
 ) -> Result<(), PolyError> {
-    let mut stack: AVec<'_, PTy> = Vec::with_capacity_in(16, scratch);
-    let mut children: AVec<'_, PTy> = Vec::new_in(scratch);
-    stack.push(root);
-    let mut visited = 0usize;
-    let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
-    while let Some(ty) = stack.pop() {
-        visited += 1;
-        if visited > MAX_TYPE_WALK_NODES {
-            return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
-        }
-        let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
-        match node {
-            PNode::Param(i) => {
-                let idx = blaze_own::blaze_int::idx(i);
-                let Some(slot) = usage.get_mut(idx) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
-                };
-                *slot |= flag;
+    with alloc = scratch {
+        let mut stack = Covariant::new(CapVec::with_capacity(16), alloc);
+        let mut children = Covariant::new(CapVec::new(), alloc);
+        stack.push(root);
+        let mut visited = 0usize;
+        let param_count_u32 = blaze_own::blaze_int::Int::saturate::<u32>(usage.len());
+        while let Some(ty) = stack.pop() {
+            visited += 1;
+            if visited > MAX_TYPE_WALK_NODES {
+                return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
             }
-            PNode::ConstParam(i) => {
-                let idx = blaze_own::blaze_int::idx(i);
-                let Some(slot) = usage.get_mut(idx) else {
-                    return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
-                };
-                *slot |= ParamUse::CONST_PARAM;
-            }
-            _ => {
-                children.clear();
-                if tys.children_of(node, &mut children).is_ok() {
-                    for &c in children.iter() {
-                        stack.push(c);
+            let node = tys.node(ty).map_err(|_| PolyError::Ty(TyError::NotInRecord(ty)))?;
+            match node {
+                PNode::Param(i) => {
+                    let idx = blaze_own::blaze_int::idx(i);
+                    let Some(slot) = usage.get_mut(idx) else {
+                        return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                    };
+                    *slot |= flag;
+                }
+                PNode::ConstParam(i) => {
+                    let idx = blaze_own::blaze_int::idx(i);
+                    let Some(slot) = usage.get_mut(idx) else {
+                        return Err(PolyError::ParamOutOfRange { index: i, param_count: param_count_u32 });
+                    };
+                    *slot |= ParamUse::CONST_PARAM;
+                }
+                _ => {
+                    children.clear();
+                    if tys.children_of(node, &mut TypeChildren(&mut children, alloc)).is_ok() {
+                        for &c in children.iter() {
+                            stack.push(c);
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
-}
+    }
 
 fn witness_free_walk_sig_ty(
     root: PTy,
@@ -6487,9 +6557,8 @@ fn witness_free_walk_sig_ty(
     phantom_data: Option<ItemKey>,
     allow_phantom: bool,
     usage: &mut [ParamUse],
-    scratch: Alloc<'_>,
-) -> Result<(), PolyError> {
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::with_capacity_in(16, scratch);
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    let mut stack = Covariant::new(CapVec::with_capacity(16), alloc);
     stack.push((root, WalkCtx::ByValue));
     let mut visited: usize = 0;
     while let Some((ty, ctx)) = stack.pop() {
@@ -6731,8 +6800,8 @@ fn is_trivial_inline_bounds(suffix: &[(&str, parser::SyntaxKind)]) -> bool {
 fn parse_own_generic_names<'t>(
     toks: &[(&'t str, parser::SyntaxKind)],
     open_angle: usize,
-    out: &mut AVec<'_, OwnGenericParam<'t>>,
-) -> Option<usize> {
+    out: &mut CapVec<OwnGenericParam<'t>>,
+) -> Option<usize> using alloc: Alloc<'_> {
     use parser::SyntaxKind;
 
     if toks.get(open_angle).map(|(t, _)| *t) != Some("<") {
@@ -6822,8 +6891,8 @@ enum WitnessParamPat<'t> {
 
 fn extract_param_patterns<'t>(
     params: &[(&'t str, parser::SyntaxKind)],
-    out: &mut AVec<'_, WitnessParamPat<'t>>,
-) -> bool {
+    out: &mut CapVec<WitnessParamPat<'t>>,
+) -> bool using alloc: Alloc<'_> {
     let mut start: usize = 0;
     let mut paren: usize = 0;
     let mut bracket: usize = 0;
@@ -7104,12 +7173,11 @@ fn is_safe_ptr_cast_chain(
 fn encode_sig_types_structural(
     roots: &[PTy],
     tys: PTys<'_>,
-    scratch: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<(), PolyError> {
+    out: &mut CapVec<u8>,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     let roots_len = u32::try_from(roots.len()).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
     out.extend_from_slice(&roots_len.to_le_bytes());
-    let mut stack: AVec<'_, PTy> = Vec::with_capacity_in(roots.len(), scratch);
+    let mut stack = Covariant::new(CapVec::with_capacity(roots.len()), alloc);
     for &r in roots.iter().rev() {
         stack.push(r);
     }
@@ -7256,7 +7324,7 @@ fn encode_sig_types_structural(
 
 /// A list unread is an error, never a sentinel length in the key (rule 21: a sentinel made two
 /// different signatures one digest).
-fn push_sig_list(l: List, tys: PTys<'_>, stack: &mut AVec<'_, PTy>, out: &mut AVec<'_, u8>) -> Result<(), PolyError> {
+fn push_sig_list(l: List, tys: PTys<'_>, stack: &mut CapVec<PTy>, out: &mut CapVec<u8>) -> Result<(), PolyError> using alloc: Alloc<'_> {
     let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
     let len = u32::try_from(items.len()).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
     out.extend_from_slice(&len.to_le_bytes());
@@ -7337,263 +7405,265 @@ pub fn analyze_checked_body<'a>(
         return Ok(FnAnalysis { item, param_count, local_use, call_edges, edge_args });
     }
 
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
-    let checked_tys = checked.types.view();
+    with alloc = alloc {
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+        let checked_tys = checked.types.view();
 
-    // 1. Walk signature inputs & output (in `sig.types`) for layout and implicit drop glue.
-    {
-        let mut sig_cx = CheckedWalkCx {
-            tys: sig.types,
+        // 1. Walk signature inputs & output (in `sig.types`) for layout and implicit drop glue.
+        {
+            let mut sig_cx = CheckedWalkCx {
+                tys: sig.types,
+                facts,
+                local_use: local_use.as_mut_slice(),
+                call_edges: &mut call_edges,
+                edge_args: &mut edge_args,
+                stack: &mut stack,
+                record_edges: false,
+            };
+            for &inp in sig.inputs {
+                sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                sig_cx.walk_drop_ty(inp)?;
+            }
+            sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            sig_cx.walk_drop_ty(sig.output)?;
+        }
+
+        let mut cx = CheckedWalkCx {
+            tys: checked_tys,
             facts,
             local_use: local_use.as_mut_slice(),
             call_edges: &mut call_edges,
             edge_args: &mut edge_args,
             stack: &mut stack,
-            record_edges: false,
+            record_edges: true,
         };
-        for &inp in sig.inputs {
-            sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            sig_cx.walk_drop_ty(inp)?;
+
+        // 2. Walk every local binding, pattern, and expression type (layout + implicit drop glue).
+        for &ty in checked.local_ty.iter() {
+            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            cx.walk_drop_ty(ty)?;
         }
-        sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        sig_cx.walk_drop_ty(sig.output)?;
-    }
+        for &ty in checked.pat_ty.iter() {
+            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            cx.walk_drop_ty(ty)?;
+        }
+        for &ty in checked.expr_ty.iter() {
+            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            cx.walk_drop_ty(ty)?;
+        }
 
-    let mut cx = CheckedWalkCx {
-        tys: checked_tys,
-        facts,
-        local_use: local_use.as_mut_slice(),
-        call_edges: &mut call_edges,
-        edge_args: &mut edge_args,
-        stack: &mut stack,
-        record_edges: true,
-    };
-
-    // 2. Walk every local binding, pattern, and expression type (layout + implicit drop glue).
-    for &ty in checked.local_ty.iter() {
-        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        cx.walk_drop_ty(ty)?;
-    }
-    for &ty in checked.pat_ty.iter() {
-        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        cx.walk_drop_ty(ty)?;
-    }
-    for &ty in checked.expr_ty.iter() {
-        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        cx.walk_drop_ty(ty)?;
-    }
-
-    // 3. Walk every HIR expression for value ops, casts, indexing, offset_of, const blocks, asm, etc.
-    for (idx, &expr) in view.exprs.iter().enumerate() {
-        let expr_ty = checked.expr_ty.get(idx).copied();
-        match expr {
-            blaze_typeck::Expr::ConstBlock { .. }
-            | blaze_typeck::Expr::Asm { .. }
-            | blaze_typeck::Expr::Closure { .. }
-            | blaze_typeck::Expr::AsyncBlock { .. }
-            | blaze_typeck::Expr::Await(_)
-            | blaze_typeck::Expr::Do(_)
-            | blaze_typeck::Expr::Defer(_) => {
-                cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
-            }
-            blaze_typeck::Expr::FormatArgs { .. } => {
-                cx.mark_all_params(ParamUse::TRAIT_DISPATCH);
-            }
-            blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
-                if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
-                    let is_ptr_cmp = matches!(
-                        op,
-                        blaze_typeck::BinOp::Eq
-                            | blaze_typeck::BinOp::Ne
-                            | blaze_typeck::BinOp::Lt
-                            | blaze_typeck::BinOp::Le
-                            | blaze_typeck::BinOp::Gt
-                            | blaze_typeck::BinOp::Ge
-                    ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
-                    if is_ptr_cmp {
-                        if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
-                            cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
+        // 3. Walk every HIR expression for value ops, casts, indexing, offset_of, const blocks, asm, etc.
+        for (idx, &expr) in view.exprs.iter().enumerate() {
+            let expr_ty = checked.expr_ty.get(idx).copied();
+            match expr {
+                blaze_typeck::Expr::ConstBlock { .. }
+                | blaze_typeck::Expr::Asm { .. }
+                | blaze_typeck::Expr::Closure { .. }
+                | blaze_typeck::Expr::AsyncBlock { .. }
+                | blaze_typeck::Expr::Await(_)
+                | blaze_typeck::Expr::Do(_)
+                | blaze_typeck::Expr::Defer(_) => {
+                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                }
+                blaze_typeck::Expr::FormatArgs { .. } => {
+                    cx.mark_all_params(ParamUse::TRAIT_DISPATCH);
+                }
+                blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
+                    if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
+                        let is_ptr_cmp = matches!(
+                            op,
+                            blaze_typeck::BinOp::Eq
+                                | blaze_typeck::BinOp::Ne
+                                | blaze_typeck::BinOp::Lt
+                                | blaze_typeck::BinOp::Le
+                                | blaze_typeck::BinOp::Gt
+                                | blaze_typeck::BinOp::Ge
+                        ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
+                        if is_ptr_cmp {
+                            if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
+                                cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
+                            }
+                        } else {
+                            cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                         }
-                    } else {
-                        cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                     }
                 }
-            }
-            blaze_typeck::Expr::Unary { op, operand } => {
-                if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
-                    match op {
-                        blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
-                            cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        }
-                        blaze_typeck::UnOp::Deref => {
-                            if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
-                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                blaze_typeck::Expr::Unary { op, operand } => {
+                    if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
+                        match op {
+                            blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
+                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            }
+                            blaze_typeck::UnOp::Deref => {
+                                if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
+                                    cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                                }
                             }
                         }
                     }
                 }
-            }
-            blaze_typeck::Expr::Cast { operand, .. } => {
-                let src_ty = checked.expr_ty.get(operand.ix()).copied();
-                let is_ptr_or_addr = |t: PTy| {
-                    matches!(
-                        checked_tys.node(t),
-                        Ok(PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Uint(UintTy::Usize) | PNode::Int(IntTy::Isize))
-                    )
-                };
-                if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
-                    if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
-                        cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    } else {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                    }
-                }
-            }
-            blaze_typeck::Expr::Index { base, .. } => {
-                if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
-                    match checked_tys.node(base_ty) {
-                        Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
-                            cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        _ => {
-                            cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                blaze_typeck::Expr::Cast { operand, .. } => {
+                    let src_ty = checked.expr_ty.get(operand.ix()).copied();
+                    let is_ptr_or_addr = |t: PTy| {
+                        matches!(
+                            checked_tys.node(t),
+                            Ok(PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Uint(UintTy::Usize) | PNode::Int(IntTy::Isize))
+                        )
+                    };
+                    if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
+                        if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
+                            cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        } else {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                         }
                     }
                 }
-            }
-            blaze_typeck::Expr::OffsetOf { .. } => {
-                cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
-            }
-            blaze_typeck::Expr::Repeat { len, .. } => {
-                if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
-                    cx.mark_param(p, ParamUse::CONST_PARAM)?;
-                } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
-                    cx.mark_all_params(ParamUse::CONST_PARAM);
-                }
-            }
-            blaze_typeck::Expr::Call { callee, .. } => {
-                if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
-                    && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
-                {
-                    cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-            }
-            blaze_typeck::Expr::Missing
-            | blaze_typeck::Expr::Lit(_)
-            | blaze_typeck::Expr::Local(_)
-            | blaze_typeck::Expr::Path(_)
-            | blaze_typeck::Expr::Paren(_)
-            | blaze_typeck::Expr::Block { .. }
-            | blaze_typeck::Expr::If { .. }
-            | blaze_typeck::Expr::Let { .. }
-            | blaze_typeck::Expr::Match { .. }
-            | blaze_typeck::Expr::Loop { .. }
-            | blaze_typeck::Expr::Break { .. }
-            | blaze_typeck::Expr::Continue { .. }
-            | blaze_typeck::Expr::Return { .. }
-            | blaze_typeck::Expr::Become { .. }
-            | blaze_typeck::Expr::MethodCall { .. }
-            | blaze_typeck::Expr::Field { .. }
-            | blaze_typeck::Expr::TupleField { .. }
-            | blaze_typeck::Expr::Assign { .. }
-            | blaze_typeck::Expr::Ref { .. }
-            | blaze_typeck::Expr::OutRef { .. }
-            | blaze_typeck::Expr::RawRef { .. }
-            | blaze_typeck::Expr::Tuple { .. }
-            | blaze_typeck::Expr::Array { .. }
-            | blaze_typeck::Expr::Struct { .. }
-            | blaze_typeck::Expr::Record { .. }
-            | blaze_typeck::Expr::Underscore => {}
-        }
-    }
-
-    // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, etc.).
-    {
-        let adj_exprs = checked.adjusts.column::<0>();
-        let adj_kinds = checked.adjusts.column::<1>();
-        let adj_tys = checked.adjusts.column::<2>();
-        for row in 0..checked.adjusts.len() {
-            let e = adj_exprs[row];
-            let kind = adj_kinds[row];
-            let dst = adj_tys[row];
-            match kind {
-                blaze_typeck::AdjustKind::Unsize => {
-                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                blaze_typeck::Expr::Index { base, .. } => {
+                    if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
+                        match checked_tys.node(base_ty) {
+                            Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
+                                cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
+                            }
+                            _ => {
+                                cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                            }
+                        }
                     }
-                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
                 }
-                blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
-                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                blaze_typeck::Expr::OffsetOf { .. } => {
+                    cx.mark_all_params(ParamUse::UNANALYZED_CALLEE);
+                }
+                blaze_typeck::Expr::Repeat { len, .. } => {
+                    if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
+                        cx.mark_param(p, ParamUse::CONST_PARAM)?;
+                    } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
+                        cx.mark_all_params(ParamUse::CONST_PARAM);
                     }
-                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
                 }
-                blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
-                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-                blaze_typeck::AdjustKind::Deref { overloaded: None } => {
-                    // Builtin `&T -> *const T`, `&mut T -> &T`, and `&Box<T> -> &T` coercions
-                    // lower as one or more `Deref(None)` adjustments immediately followed by
-                    // `Borrow` on the same expression: pure pointer dereference/reborrow that
-                    // never loads `T` by value.
-                    let mut scan = row + 1;
-                    while scan < checked.adjusts.len()
-                        && adj_exprs[scan] == e
-                        && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
+                blaze_typeck::Expr::Call { callee, .. } => {
+                    if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
+                        && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
                     {
-                        scan += 1;
+                        cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
-                    let followed_by_borrow = scan < checked.adjusts.len()
-                        && adj_exprs[scan] == e
-                        && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
-                    if followed_by_borrow {
-                        cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-                    } else {
+                }
+                blaze_typeck::Expr::Missing
+                | blaze_typeck::Expr::Lit(_)
+                | blaze_typeck::Expr::Local(_)
+                | blaze_typeck::Expr::Path(_)
+                | blaze_typeck::Expr::Paren(_)
+                | blaze_typeck::Expr::Block { .. }
+                | blaze_typeck::Expr::If { .. }
+                | blaze_typeck::Expr::Let { .. }
+                | blaze_typeck::Expr::Match { .. }
+                | blaze_typeck::Expr::Loop { .. }
+                | blaze_typeck::Expr::Break { .. }
+                | blaze_typeck::Expr::Continue { .. }
+                | blaze_typeck::Expr::Return { .. }
+                | blaze_typeck::Expr::Become { .. }
+                | blaze_typeck::Expr::MethodCall { .. }
+                | blaze_typeck::Expr::Field { .. }
+                | blaze_typeck::Expr::TupleField { .. }
+                | blaze_typeck::Expr::Assign { .. }
+                | blaze_typeck::Expr::Ref { .. }
+                | blaze_typeck::Expr::OutRef { .. }
+                | blaze_typeck::Expr::RawRef { .. }
+                | blaze_typeck::Expr::Tuple { .. }
+                | blaze_typeck::Expr::Array { .. }
+                | blaze_typeck::Expr::Struct { .. }
+                | blaze_typeck::Expr::Record { .. }
+                | blaze_typeck::Expr::Underscore => {}
+            }
+        }
+
+        // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, etc.).
+        {
+            let adj_exprs = checked.adjusts.column::<0>();
+            let adj_kinds = checked.adjusts.column::<1>();
+            let adj_tys = checked.adjusts.column::<2>();
+            for row in 0..checked.adjusts.len() {
+                let e = adj_exprs[row];
+                let kind = adj_kinds[row];
+                let dst = adj_tys[row];
+                match kind {
+                    blaze_typeck::AdjustKind::Unsize => {
+                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                        }
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                    }
+                    blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
+                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                        }
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                    }
+                    blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
+                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    }
+                    blaze_typeck::AdjustKind::Deref { overloaded: None } => {
+                        // Builtin `&T -> *const T`, `&mut T -> &T`, and `&Box<T> -> &T` coercions
+                        // lower as one or more `Deref(None)` adjustments immediately followed by
+                        // `Borrow` on the same expression: pure pointer dereference/reborrow that
+                        // never loads `T` by value.
+                        let mut scan = row + 1;
+                        while scan < checked.adjusts.len()
+                            && adj_exprs[scan] == e
+                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
+                        {
+                            scan += 1;
+                        }
+                        let followed_by_borrow = scan < checked.adjusts.len()
+                            && adj_exprs[scan] == e
+                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
+                        if followed_by_borrow {
+                            cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
+                        } else {
+                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                    }
+                    blaze_typeck::AdjustKind::NeverToAny
+                    | blaze_typeck::AdjustKind::Borrow { .. }
+                    | blaze_typeck::AdjustKind::UnsafeFnPointer
+                    | blaze_typeck::AdjustKind::MutToConstPointer
+                    | blaze_typeck::AdjustKind::UnionInject { .. }
+                    | blaze_typeck::AdjustKind::UnionWiden
+                    | blaze_typeck::AdjustKind::RecordProject
+                    | blaze_typeck::AdjustKind::UniformityWiden => {
                         cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
                 }
-                blaze_typeck::AdjustKind::NeverToAny
-                | blaze_typeck::AdjustKind::Borrow { .. }
-                | blaze_typeck::AdjustKind::UnsafeFnPointer
-                | blaze_typeck::AdjustKind::MutToConstPointer
-                | blaze_typeck::AdjustKind::UnionInject { .. }
-                | blaze_typeck::AdjustKind::UnionWiden
-                | blaze_typeck::AdjustKind::RecordProject
-                | blaze_typeck::AdjustKind::UniformityWiden => {
-                    cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
             }
         }
-    }
 
-    // 5. Walk associated type projections and non-Sized trait obligations (`checked.selected`).
-    for proj in checked.selected.iter() {
-        if proj.name.is_some() || !proj.global_env {
-            cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+        // 5. Walk associated type projections and non-Sized trait obligations (`checked.selected`).
+        for proj in checked.selected.iter() {
+            if proj.name.is_some() || !proj.global_env {
+                cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+            }
         }
-    }
 
-    // 6. Walk generic const arguments (`checked.const_args`, `checked.pat_const_args`).
-    for &list in checked.const_args.column::<1>() {
-        cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-    }
-    for &list in checked.pat_const_args.column::<1>() {
-        cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-    }
+        // 6. Walk generic const arguments (`checked.const_args`, `checked.pat_const_args`).
+        for &list in checked.const_args.column::<1>() {
+            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+        }
+        for &list in checked.pat_const_args.column::<1>() {
+            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+        }
 
-    // 7. Walk resolved callees (`checked.callees`): classify intrinsics, flag trait methods,
-    //    record direct generic calls for interprocedural propagation.
-    {
-        let items = checked.callees.column::<1>();
-        let arg_lists = checked.callees.column::<2>();
-        for row in 0..checked.callees.len() {
-            cx.visit_callee_item(items[row], arg_lists[row])?;
+        // 7. Walk resolved callees (`checked.callees`): classify intrinsics, flag trait methods,
+        //    record direct generic calls for interprocedural propagation.
+        {
+            let items = checked.callees.column::<1>();
+            let arg_lists = checked.callees.column::<2>();
+            for row in 0..checked.callees.len() {
+                cx.visit_callee_item(items[row], arg_lists[row])?;
+            }
         }
     }
 
@@ -7606,7 +7676,7 @@ struct CheckedWalkCx<'r, 'f, 's, 'e> {
     local_use: &'s mut [ParamUse],
     call_edges: &'s mut AVec<'e, CallEdge>,
     edge_args: &'s mut AVec<'e, PTy>,
-    stack: &'s mut AVec<'e, (PTy, WalkCtx)>,
+    stack: &'s mut CapVec<(PTy, WalkCtx)>,
     record_edges: bool,
 }
 
@@ -7625,7 +7695,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         }
     }
 
-    fn record_edge(&mut self, callee: ItemKey, args: List, is_drop_edge: bool) -> Result<(), PolyError> {
+    fn record_edge(&mut self, callee: ItemKey, args: List, is_drop_edge: bool) -> Result<(), PolyError> using alloc: Alloc<'_> {
         let list = self.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
         if list.is_empty() {
             return Ok(());
@@ -7655,7 +7725,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         Ok(())
     }
 
-    fn visit_callee_item(&mut self, key: ItemKey, args: List) -> Result<(), PolyError> {
+    fn visit_callee_item(&mut self, key: ItemKey, args: List) -> Result<(), PolyError> using alloc: Alloc<'_> {
         if let Some(which) = self.facts.intrinsic_which(key) {
             match IntrinsicClass::of(which) {
                 IntrinsicClass::NoTypeDependence => {
@@ -7696,7 +7766,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         ctx: WalkCtx,
         layout_flag: ParamUse,
         concrete_flag: ParamUse,
-    ) -> Result<(), PolyError> {
+    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
         let items = self.tys.list(list).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(list)))?;
         for &t in items {
             self.walk_ty(t, ctx, layout_flag, concrete_flag)?;
@@ -7710,7 +7780,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         root_ctx: WalkCtx,
         layout_flag: ParamUse,
         concrete_flag: ParamUse,
-    ) -> Result<(), PolyError> {
+    ) -> Result<(), PolyError> using alloc: Alloc<'_> {
         self.stack.clear();
         self.stack.push((root, root_ctx));
         let mut visited: usize = 0;
@@ -7892,7 +7962,7 @@ impl<'e> CheckedWalkCx<'_, '_, '_, 'e> {
         Ok(())
     }
 
-    fn walk_drop_ty(&mut self, root: PTy) -> Result<(), PolyError> {
+    fn walk_drop_ty(&mut self, root: PTy) -> Result<(), PolyError> using alloc: Alloc<'_> {
         self.stack.clear();
         self.stack.push((root, WalkCtx::ByValue));
         let mut visited: usize = 0;
@@ -8327,19 +8397,67 @@ pub fn analyze_witness_plan<'a>(
     local_use.resize(param_count as usize, ParamUse::NONE);
     let mut call_edges: AVec<'a, CallEdge> = Vec::new_in(alloc);
     let mut edge_args: AVec<'a, PTy> = Vec::new_in(alloc);
-    let mut stack: AVec<'_, (PTy, WalkCtx)> = Vec::new_in(alloc);
     let mut embed_stack: AVec<'_, (PTy, bool)> = Vec::new_in(alloc);
     let mut ground_stack: AVec<'_, PTy> = Vec::new_in(alloc);
+    let mut raw_bounds: AVec<'a, WitnessBoundSpec> = Vec::new_in(alloc);
+    let mut bound_arg_tys: AVec<'a, PTy> = Vec::new_in(alloc);
+    let mut consulted_traits: AVec<'a, ItemKey> = Vec::new_in(alloc);
     let checked_tys = checked.types.view();
 
-    // 1. Walk signature inputs & output (`sig.types`).
-    {
-        for &inp in sig.inputs {
-            mark_compound_embedded_params(sig.types, inp, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+    with alloc = alloc {
+        let mut stack = Covariant::new(CapVec::new(), alloc);
+
+        // 1. Walk signature inputs & output (`sig.types`).
+        {
+            for &inp in sig.inputs {
+                mark_compound_embedded_params(sig.types, inp, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            }
+            mark_compound_embedded_params(sig.types, sig.output, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            let mut sig_cx = CheckedWalkCx {
+                tys: sig.types,
+                facts,
+                local_use: local_use.as_mut_slice(),
+                call_edges: &mut call_edges,
+                edge_args: &mut edge_args,
+                stack: &mut stack,
+                record_edges: false,
+            };
+            for &inp in sig.inputs {
+                sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                sig_cx.walk_drop_ty(inp)?;
+            }
+            sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            sig_cx.walk_drop_ty(sig.output)?;
         }
-        mark_compound_embedded_params(sig.types, sig.output, facts, local_use.as_mut_slice(), &mut embed_stack)?;
-        let mut sig_cx = CheckedWalkCx {
-            tys: sig.types,
+
+        // Collect direct `Expr::Call { callee, .. }` callee expression indices so `FnDef` types of
+        // directly called trait methods are validated by the witness callee pass rather than treated
+        // as escaped fn-item values.
+        let mut direct_call_callees: AVec<'_, u32> = Vec::new_in(alloc);
+        for &expr in view.exprs.iter() {
+            if let blaze_typeck::Expr::Call { callee, .. } = expr {
+                direct_call_callees.push(callee.0);
+            }
+        }
+        direct_call_callees.sort_unstable();
+        direct_call_callees.dedup();
+
+        // 2. Walk locals, patterns, and non-callee expression types.
+        for &ty in checked.local_ty.iter() {
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        }
+        for &ty in checked.pat_ty.iter() {
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        }
+        for (idx, &ty) in checked.expr_ty.iter().enumerate() {
+            let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
+            if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+                continue;
+            }
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+        }
+        let mut cx = CheckedWalkCx {
+            tys: checked_tys,
             facts,
             local_use: local_use.as_mut_slice(),
             call_edges: &mut call_edges,
@@ -8347,309 +8465,265 @@ pub fn analyze_witness_plan<'a>(
             stack: &mut stack,
             record_edges: false,
         };
-        for &inp in sig.inputs {
-            sig_cx.walk_ty(inp, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-            sig_cx.walk_drop_ty(inp)?;
-        }
-        sig_cx.walk_ty(sig.output, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        sig_cx.walk_drop_ty(sig.output)?;
-    }
 
-    // Collect direct `Expr::Call { callee, .. }` callee expression indices so `FnDef` types of
-    // directly called trait methods are validated by the witness callee pass rather than treated
-    // as escaped fn-item values.
-    let mut direct_call_callees: AVec<'_, u32> = Vec::new_in(alloc);
-    for &expr in view.exprs.iter() {
-        if let blaze_typeck::Expr::Call { callee, .. } = expr {
-            direct_call_callees.push(callee.0);
+        for &ty in checked.local_ty.iter() {
+            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            cx.walk_drop_ty(ty)?;
         }
-    }
-    direct_call_callees.sort_unstable();
-    direct_call_callees.dedup();
-
-    // 2. Walk locals, patterns, and non-callee expression types.
-    for &ty in checked.local_ty.iter() {
-        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
-    }
-    for &ty in checked.pat_ty.iter() {
-        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
-    }
-    for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-        let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
-        if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
-            continue;
+        for &ty in checked.pat_ty.iter() {
+            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            cx.walk_drop_ty(ty)?;
         }
-        mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
-    }
-    let mut cx = CheckedWalkCx {
-        tys: checked_tys,
-        facts,
-        local_use: local_use.as_mut_slice(),
-        call_edges: &mut call_edges,
-        edge_args: &mut edge_args,
-        stack: &mut stack,
-        record_edges: false,
-    };
-
-    for &ty in checked.local_ty.iter() {
-        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        cx.walk_drop_ty(ty)?;
-    }
-    for &ty in checked.pat_ty.iter() {
-        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        cx.walk_drop_ty(ty)?;
-    }
-    for (idx, &ty) in checked.expr_ty.iter().enumerate() {
-        let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
-        if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
-            continue;
+        for (idx, &ty) in checked.expr_ty.iter().enumerate() {
+            let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
+            if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
+                continue;
+            }
+            cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+            cx.walk_drop_ty(ty)?;
         }
-        cx.walk_ty(ty, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        cx.walk_drop_ty(ty)?;
-    }
 
-    // 3. Walk HIR expressions for value ops, casts, indexing, repeats, non-FnDef calls.
-    for (idx, &expr) in view.exprs.iter().enumerate() {
-        let expr_ty = checked.expr_ty.get(idx).copied();
-        match expr {
-            blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
-                if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
-                    let is_ptr_cmp = matches!(
-                        op,
-                        blaze_typeck::BinOp::Eq
-                            | blaze_typeck::BinOp::Ne
-                            | blaze_typeck::BinOp::Lt
-                            | blaze_typeck::BinOp::Le
-                            | blaze_typeck::BinOp::Gt
-                            | blaze_typeck::BinOp::Ge
-                    ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
-                    if is_ptr_cmp {
-                        if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
-                            cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
+        // 3. Walk HIR expressions for value ops, casts, indexing, repeats, non-FnDef calls.
+        for (idx, &expr) in view.exprs.iter().enumerate() {
+            let expr_ty = checked.expr_ty.get(idx).copied();
+            match expr {
+                blaze_typeck::Expr::Binary { op, lhs, .. } | blaze_typeck::Expr::AssignOp { op, lhs, .. } => {
+                    if let Some(&lhs_ty) = checked.expr_ty.get(lhs.ix()) {
+                        let is_ptr_cmp = matches!(
+                            op,
+                            blaze_typeck::BinOp::Eq
+                                | blaze_typeck::BinOp::Ne
+                                | blaze_typeck::BinOp::Lt
+                                | blaze_typeck::BinOp::Le
+                                | blaze_typeck::BinOp::Gt
+                                | blaze_typeck::BinOp::Ge
+                        ) && matches!(checked_tys.node(lhs_ty), Ok(PNode::Ptr(..) | PNode::Ref(..)));
+                        if is_ptr_cmp {
+                            if let Ok(PNode::Ptr(_, pointee) | PNode::Ref(_, pointee)) = checked_tys.node(lhs_ty) {
+                                cx.walk_ty(pointee, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::VALUE_OP)?;
+                            }
+                        } else {
+                            cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                         }
-                    } else {
-                        cx.walk_ty(lhs_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                     }
                 }
-            }
-            blaze_typeck::Expr::Unary { op, operand } => {
-                if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
-                    match op {
-                        blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
-                            cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        }
-                        blaze_typeck::UnOp::Deref => {
-                            if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
-                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                blaze_typeck::Expr::Unary { op, operand } => {
+                    if let Some(&op_ty) = checked.expr_ty.get(operand.ix()) {
+                        match op {
+                            blaze_typeck::UnOp::Neg | blaze_typeck::UnOp::Not => {
+                                cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            }
+                            blaze_typeck::UnOp::Deref => {
+                                if !matches!(checked_tys.node(op_ty), Ok(PNode::Ptr(..) | PNode::Ref(..))) {
+                                    cx.walk_ty(op_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                                }
                             }
                         }
                     }
                 }
-            }
-            blaze_typeck::Expr::Cast { operand, .. } => {
-                let src_ty = checked.expr_ty.get(operand.ix()).copied();
-                let is_ptr_or_addr = |t: PTy| {
-                    matches!(
-                        checked_tys.node(t),
-                        Ok(PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Uint(UintTy::Usize) | PNode::Int(IntTy::Isize))
-                    )
-                };
-                if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
-                    if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
-                        cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                        cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    } else {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
-                    }
-                }
-            }
-            blaze_typeck::Expr::Index { base, .. } => {
-                if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
-                    match checked_tys.node(base_ty) {
-                        Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
-                            cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
-                        }
-                        _ => {
-                            cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                blaze_typeck::Expr::Cast { operand, .. } => {
+                    let src_ty = checked.expr_ty.get(operand.ix()).copied();
+                    let is_ptr_or_addr = |t: PTy| {
+                        matches!(
+                            checked_tys.node(t),
+                            Ok(PNode::Ptr(..) | PNode::Ref(..) | PNode::FnPtr(..) | PNode::Uint(UintTy::Usize) | PNode::Int(IntTy::Isize))
+                        )
+                    };
+                    if let (Some(src), Some(dst)) = (src_ty, expr_ty) {
+                        if is_ptr_or_addr(src) && is_ptr_or_addr(dst) {
+                            cx.walk_ty(src, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        } else {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
+                            cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)?;
                         }
                     }
                 }
-            }
-            blaze_typeck::Expr::Repeat { len, .. } => {
-                if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
-                    cx.mark_param(p, ParamUse::CONST_PARAM)?;
-                } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
-                    cx.mark_all_params(ParamUse::CONST_PARAM);
-                }
-            }
-            blaze_typeck::Expr::Call { callee, .. } => {
-                if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
-                    && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
-                {
-                    cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, `Deref -> Borrow`).
-    {
-        let adj_exprs = checked.adjusts.column::<0>();
-        let adj_kinds = checked.adjusts.column::<1>();
-        let adj_tys = checked.adjusts.column::<2>();
-        for row in 0..checked.adjusts.len() {
-            let e = adj_exprs[row];
-            let kind = adj_kinds[row];
-            let dst = adj_tys[row];
-            match kind {
-                blaze_typeck::AdjustKind::Unsize => {
-                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                blaze_typeck::Expr::Index { base, .. } => {
+                    if let Some(&base_ty) = checked.expr_ty.get(base.ix()) {
+                        match checked_tys.node(base_ty) {
+                            Ok(PNode::Slice(elem) | PNode::Array(elem, _)) => {
+                                cx.walk_ty(elem, WalkCtx::ByValue, ParamUse::SIZE_ALIGN, ParamUse::UNANALYZED_CALLEE)?;
+                            }
+                            _ => {
+                                cx.walk_ty(base_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                            }
+                        }
                     }
-                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
                 }
-                blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
-                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                blaze_typeck::Expr::Repeat { len, .. } => {
+                    if let Ok(PNode::ConstParam(p)) = view.types.node(len) {
+                        cx.mark_param(p, ParamUse::CONST_PARAM)?;
+                    } else if !matches!(view.types.node(len), Ok(PNode::ConstValue { .. })) {
+                        cx.mark_all_params(ParamUse::CONST_PARAM);
                     }
-                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
                 }
-                blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
-                    if let Some(&src) = checked.expr_ty.get(e.ix()) {
-                        cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                    }
-                    cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
-                blaze_typeck::AdjustKind::Deref { overloaded: None } => {
-                    let mut scan = row + 1;
-                    while scan < checked.adjusts.len()
-                        && adj_exprs[scan] == e
-                        && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
+                blaze_typeck::Expr::Call { callee, .. } => {
+                    if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
+                        && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
                     {
-                        scan += 1;
+                        cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
-                    let followed_by_borrow = scan < checked.adjusts.len()
-                        && adj_exprs[scan] == e
-                        && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
-                    if followed_by_borrow {
-                        cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
-                    } else {
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Walk adjustments (`Unsize`, overloaded `Deref`, fn-ptr reification, `Deref -> Borrow`).
+        {
+            let adj_exprs = checked.adjusts.column::<0>();
+            let adj_kinds = checked.adjusts.column::<1>();
+            let adj_tys = checked.adjusts.column::<2>();
+            for row in 0..checked.adjusts.len() {
+                let e = adj_exprs[row];
+                let kind = adj_kinds[row];
+                let dst = adj_tys[row];
+                match kind {
+                    blaze_typeck::AdjustKind::Unsize => {
+                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                        }
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNSIZED_META)?;
+                    }
+                    blaze_typeck::AdjustKind::Deref { overloaded: Some(_) } => {
+                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                        }
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                    }
+                    blaze_typeck::AdjustKind::ReifyFnPointer | blaze_typeck::AdjustKind::ClosureFnPointer => {
+                        if let Some(&src) = checked.expr_ty.get(e.ix()) {
+                            cx.walk_ty(src, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                        cx.walk_ty(dst, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    }
+                    blaze_typeck::AdjustKind::Deref { overloaded: None } => {
+                        let mut scan = row + 1;
+                        while scan < checked.adjusts.len()
+                            && adj_exprs[scan] == e
+                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Deref { overloaded: None })
+                        {
+                            scan += 1;
+                        }
+                        let followed_by_borrow = scan < checked.adjusts.len()
+                            && adj_exprs[scan] == e
+                            && matches!(adj_kinds[scan], blaze_typeck::AdjustKind::Borrow { .. });
+                        if followed_by_borrow {
+                            cx.walk_ty(dst, WalkCtx::BehindThinPtr, ParamUse::OPAQUE_PTR, ParamUse::UNANALYZED_CALLEE)?;
+                        } else {
+                            cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                    }
+                    blaze_typeck::AdjustKind::NeverToAny
+                    | blaze_typeck::AdjustKind::Borrow { .. }
+                    | blaze_typeck::AdjustKind::UnsafeFnPointer
+                    | blaze_typeck::AdjustKind::MutToConstPointer
+                    | blaze_typeck::AdjustKind::UnionInject { .. }
+                    | blaze_typeck::AdjustKind::UnionWiden
+                    | blaze_typeck::AdjustKind::RecordProject
+                    | blaze_typeck::AdjustKind::UniformityWiden => {
                         cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
                 }
-                blaze_typeck::AdjustKind::NeverToAny
-                | blaze_typeck::AdjustKind::Borrow { .. }
-                | blaze_typeck::AdjustKind::UnsafeFnPointer
-                | blaze_typeck::AdjustKind::MutToConstPointer
-                | blaze_typeck::AdjustKind::UnionInject { .. }
-                | blaze_typeck::AdjustKind::UnionWiden
-                | blaze_typeck::AdjustKind::RecordProject
-                | blaze_typeck::AdjustKind::UniformityWiden => {
-                    cx.walk_ty(dst, WalkCtx::ByValue, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-                }
             }
         }
-    }
 
-    // 5. Associated-type projections (`proj.name.is_some()`) force Concrete because the projected
-    //    type can vary per concrete instantiation; plain trait-bound checks (`proj.name.is_none()`)
-    //    are validated by the callee walk below.
-    for proj in checked.selected.iter() {
-        if proj.name.is_some() {
-            cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+        // 5. Associated-type projections (`proj.name.is_some()`) force Concrete because the projected
+        //    type can vary per concrete instantiation; plain trait-bound checks (`proj.name.is_none()`)
+        //    are validated by the callee walk below.
+        for proj in checked.selected.iter() {
+            if proj.name.is_some() {
+                cx.walk_list(proj.args, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+            }
         }
-    }
 
-    // 6. Generic const arguments force Concrete.
-    for &list in checked.const_args.column::<1>() {
-        cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-    }
-    for &list in checked.pat_const_args.column::<1>() {
-        cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-    }
-
-    // 7. Classify every callee (`checked.callees` + direct `Expr::Call` `FnDef`s).
-    let mut raw_bounds: AVec<'a, WitnessBoundSpec> = Vec::new_in(alloc);
-    let mut bound_arg_tys: AVec<'a, PTy> = Vec::new_in(alloc);
-    let mut consulted_traits: AVec<'a, ItemKey> = Vec::new_in(alloc);
-
-    let mut visit_witness_callee = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
-                                    callee_item: ItemKey,
-                                    arg_list: List|
-     -> Result<(), PolyError> {
-        if facts.intrinsic_which(callee_item).is_some() {
-            return cx.visit_callee_item(callee_item, arg_list);
+        // 6. Generic const arguments force Concrete.
+        for &list in checked.const_args.column::<1>() {
+            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
         }
-        let items = checked_tys
-            .list(arg_list)
-            .map_err(|_| PolyError::Ty(TyError::ListNotInRecord(arg_list)))?;
-        if items.is_empty() {
-            return Ok(());
+        for &list in checked.pat_const_args.column::<1>() {
+            cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
         }
-        if let Some(trait_key) = facts.trait_of_method(callee_item) {
-            let mut witness_ok = false;
-            if facts.trait_method_direct_witness_ok(callee_item)
-                && let Ok(PNode::Param(p)) = checked_tys.node(items[0])
-                && (p as usize) < param_count as usize
-            {
-                let mut tail_ground = true;
-                for &tail_ty in items.iter().skip(1) {
-                    if !is_strictly_ground_ty(checked_tys, tail_ty, &mut ground_stack)? {
-                        tail_ground = false;
-                        break;
-                    }
+
+        // 7. Classify every callee (`checked.callees` + direct `Expr::Call` `FnDef`s).
+        let mut visit_witness_callee = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
+                                        callee_item: ItemKey,
+                                        arg_list: List|
+         -> Result<(), PolyError> {
+            with alloc = alloc {
+                if facts.intrinsic_which(callee_item).is_some() {
+                    return cx.visit_callee_item(callee_item, arg_list);
                 }
-                if tail_ground
-                    && let Ok(shape) = blaze_build::vtable::Shape::of(trait_key, |t| facts.object_trait(t), alloc)
-                    && let Some((_, false)) = shape.slot_info(callee_item)
+                let items = checked_tys
+                    .list(arg_list)
+                    .map_err(|_| PolyError::Ty(TyError::ListNotInRecord(arg_list)))?;
+                if items.is_empty() {
+                    return Ok(());
+                }
+                if let Some(trait_key) = facts.trait_of_method(callee_item) {
+                    let mut witness_ok = false;
+                    if facts.trait_method_direct_witness_ok(callee_item)
+                        && let Ok(PNode::Param(p)) = checked_tys.node(items[0])
+                        && (p as usize) < param_count as usize
+                    {
+                        let mut tail_ground = true;
+                        for &tail_ty in items.iter().skip(1) {
+                            if !is_strictly_ground_ty(checked_tys, tail_ty, &mut ground_stack)? {
+                                tail_ground = false;
+                                break;
+                            }
+                        }
+                        if tail_ground
+                            && let Ok(shape) = blaze_build::vtable::Shape::of(trait_key, |t| facts.object_trait(t), alloc)
+                            && let Some((_, false)) = shape.slot_info(callee_item)
+                        {
+                            if !consulted_traits.contains(&trait_key) {
+                                consulted_traits.push(trait_key);
+                            }
+                            let tail = &items[1..];
+                            let already = raw_bounds.iter().any(|b| {
+                                b.param_index == p
+                                    && b.trait_ == trait_key
+                                    && b.args_len as usize == tail.len()
+                                    && &bound_arg_tys[b.args_start as usize..(b.args_start + b.args_len) as usize] == tail
+                            });
+                            if !already {
+                                let start = bound_arg_tys.len() as u32;
+                                bound_arg_tys.extend_from_slice(tail);
+                                raw_bounds.push(WitnessBoundSpec {
+                                    param_index: p,
+                                    trait_: trait_key,
+                                    args_start: start,
+                                    args_len: tail.len() as u32,
+                                });
+                            }
+                            cx.mark_param(p, ParamUse::WITNESS_REF)?;
+                            witness_ok = true;
+                        }
+                    }
+                    if !witness_ok {
+                        cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
+                    }
+                    return Ok(());
+                }
+                // Any non-trait generic callee whose args mention a generic param conservatively stays Concrete.
+                cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                Ok(())
+            }
+        };
+
+        {
+            let items = checked.callees.column::<1>();
+            let arg_lists = checked.callees.column::<2>();
+            for row in 0..checked.callees.len() {
+                visit_witness_callee(&mut cx, items[row], arg_lists[row])?;
+            }
+            for &callee_idx in direct_call_callees.iter() {
+                if let Some(&ty) = checked.expr_ty.get(callee_idx as usize)
+                    && let Ok(PNode::FnDef(k, l)) = checked_tys.node(ty)
                 {
-                    if !consulted_traits.contains(&trait_key) {
-                        consulted_traits.push(trait_key);
-                    }
-                    let tail = &items[1..];
-                    let already = raw_bounds.iter().any(|b| {
-                        b.param_index == p
-                            && b.trait_ == trait_key
-                            && b.args_len as usize == tail.len()
-                            && &bound_arg_tys[b.args_start as usize..(b.args_start + b.args_len) as usize] == tail
-                    });
-                    if !already {
-                        let start = bound_arg_tys.len() as u32;
-                        bound_arg_tys.extend_from_slice(tail);
-                        raw_bounds.push(WitnessBoundSpec {
-                            param_index: p,
-                            trait_: trait_key,
-                            args_start: start,
-                            args_len: tail.len() as u32,
-                        });
-                    }
-                    cx.mark_param(p, ParamUse::WITNESS_REF)?;
-                    witness_ok = true;
+                    visit_witness_callee(&mut cx, k, l)?;
                 }
-            }
-            if !witness_ok {
-                cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
-            }
-            return Ok(());
-        }
-        // Any non-trait generic callee whose args mention a generic param conservatively stays Concrete.
-        cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
-        Ok(())
-    };
-
-    {
-        let items = checked.callees.column::<1>();
-        let arg_lists = checked.callees.column::<2>();
-        for row in 0..checked.callees.len() {
-            visit_witness_callee(&mut cx, items[row], arg_lists[row])?;
-        }
-        for &callee_idx in direct_call_callees.iter() {
-            if let Some(&ty) = checked.expr_ty.get(callee_idx as usize)
-                && let Ok(PNode::FnDef(k, l)) = checked_tys.node(ty)
-            {
-                visit_witness_callee(&mut cx, k, l)?;
             }
         }
     }
@@ -8723,15 +8797,15 @@ impl CanonStats {
 /// addressing keyed by canonical [`Symbol`]).
 pub struct CanonTable<'a> {
     alloc: Alloc<'a>,
-    symbols: AVec<'a, Symbol>,
+    symbols: Covariant<'a, CapVec<Symbol>>,
     /// Open-addressing slots over `symbols`: `0` empty, else `row + 1`.
-    slots: AVec<'a, u32>,
+    slots: Covariant<'a, CapVec<u32>>,
     stats: CanonStats,
 }
 
 impl<'a> CanonTable<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> CanonTable<'a> {
-        CanonTable { alloc, symbols: Vec::new_in(alloc), slots: Vec::new_in(alloc), stats: CanonStats::default() }
+        CanonTable { alloc, symbols: Covariant::new(CapVec::new(), alloc), slots: Covariant::new(CapVec::new(), alloc), stats: CanonStats::default() }
     }
 
     /// Canonicalizes `(item, args)` under `usage` and interns its canonical [`Symbol`].
@@ -8749,7 +8823,7 @@ impl<'a> CanonTable<'a> {
         let sym = canonical_fn_symbol(item, canon.as_slice(), ground, scratch)?;
         self.stats.total_instances += 1;
         self.stats.collapsed_params += canon.canonicalized_count();
-        let is_new = self.insert_symbol(sym);
+        let is_new = with alloc = self.alloc { self.insert_symbol(sym) };
         if is_new {
             self.stats.unique_canonical += 1;
         } else {
@@ -8768,7 +8842,7 @@ impl<'a> CanonTable<'a> {
         self.symbols.len()
     }
 
-    fn insert_symbol(&mut self, sym: Symbol) -> bool {
+    fn insert_symbol(&mut self, sym: Symbol) -> bool using alloc: Alloc<'_> {
         if (self.symbols.len() + 1) * 2 > self.slots.len() {
             let new_len = (self.slots.len() * 2).max(16);
             self.slots.clear();
@@ -8826,23 +8900,22 @@ struct ForestFrame {
 fn encode_ground_forest(
     top: &[PTy],
     ground: PTys<'_>,
-    scratch: Alloc<'_>,
-    out: &mut AVec<'_, u8>,
-) -> Result<(), PolyError> {
-    out.extend_from_slice(&(top.len() as u32).to_le_bytes());
+    #[blaze::consumes] out: &mut impl CanonicalBytes,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    out.append(&(top.len() as u32).to_le_bytes(), alloc);
     let count_at = out.len();
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out.append(&0u32.to_le_bytes(), alloc);
     let base = out.len();
 
-    let mut spans: AVec<'_, (u32, u32)> = Vec::new_in(scratch);
-    let mut by_bytes: AVec<'_, u32> = Vec::new_in(scratch);
-    let mut memo: AVec<'_, (PTy, u32)> = Vec::new_in(scratch);
-    let mut by_ty: AVec<'_, u32> = Vec::new_in(scratch);
-    let mut node_buf: AVec<'_, u8> = Vec::new_in(scratch);
-    let mut frames: AVec<'_, ForestFrame> = Vec::new_in(scratch);
-    let mut kids: AVec<'_, PTy> = Vec::new_in(scratch);
-    let mut done: AVec<'_, u32> = Vec::new_in(scratch);
-    let mut refs: AVec<'_, u32> = Vec::with_capacity_in(top.len(), scratch);
+    let mut spans = Covariant::new(CapVec::new(), alloc);
+    let mut by_bytes = Covariant::new(CapVec::new(), alloc);
+    let mut memo = Covariant::new(CapVec::new(), alloc);
+    let mut by_ty = Covariant::new(CapVec::new(), alloc);
+    let mut node_buf = Covariant::new(CapVec::new(), alloc);
+    let mut frames = Covariant::new(CapVec::new(), alloc);
+    let mut kids = Covariant::new(CapVec::new(), alloc);
+    let mut done = Covariant::new(CapVec::new(), alloc);
+    let mut refs = Covariant::new(CapVec::with_capacity(top.len()), alloc);
 
     for &root in top {
         if let Some(existing) = lookup_memo(&memo, &by_ty, root) {
@@ -8883,7 +8956,7 @@ fn encode_ground_forest(
     let count = spans.len() as u32;
     out[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
     for &r in refs.iter() {
-        out.extend_from_slice(&r.to_le_bytes());
+        out.append(&r.to_le_bytes(), alloc);
     }
     Ok(())
 }
@@ -8891,16 +8964,16 @@ fn encode_ground_forest(
 fn open_forest_node(
     ty: PTy,
     ground: PTys<'_>,
-    node_buf: &mut AVec<'_, u8>,
-    frames: &mut AVec<'_, ForestFrame>,
-    kids: &mut AVec<'_, PTy>,
-    done: &AVec<'_, u32>,
-) -> Result<(), PolyError> {
+    node_buf: &mut CapVec<u8>,
+    frames: &mut CapVec<ForestFrame>,
+    kids: &mut CapVec<PTy>,
+    done: &CapVec<u32>,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     let node = ground.node(ty).map_err(|_| PolyError::NotGround { what: "a type past the ground table" })?;
     node_buf.clear();
     encode_pnode_head(node, node_buf)?;
     let kids_at = kids.len();
-    each_child(ground, node, kids).map_err(|_| PolyError::NotGround { what: "a type's list past the ground table" })?;
+    ground.children_of(node, &mut TypeChildren(kids, alloc)).map_err(|_| PolyError::NotGround { what: "a type's list past the ground table" })?;
     let kids_len = kids.len() - kids_at;
     frames.push(ForestFrame {
         ty,
@@ -8912,7 +8985,7 @@ fn open_forest_node(
     Ok(())
 }
 
-fn encode_pnode_head(node: PNode, out: &mut AVec<'_, u8>) -> Result<(), PolyError> {
+fn encode_pnode_head(node: PNode, out: &mut CapVec<u8>) -> Result<(), PolyError> using alloc: Alloc<'_> {
     match node {
         PNode::Bool => out.push(0),
         PNode::Char => out.push(1),
@@ -9005,7 +9078,7 @@ fn hash_slot(h: u64, len: usize) -> usize {
     ((h ^ (h >> 31)) as usize) & (len - 1)
 }
 
-fn ensure_slots(slots: &mut AVec<'_, u32>, rows: usize, hash_of: impl Fn(usize) -> u64) {
+fn ensure_slots(slots: &mut CapVec<u32>, rows: usize, hash_of: impl Fn(usize) -> u64) using alloc: Alloc<'_> {
     if (rows + 1) * 2 <= slots.len() {
         return;
     }
@@ -9040,7 +9113,7 @@ fn lookup_memo(memo: &[(PTy, u32)], by_ty: &[u32], ty: PTy) -> Option<u32> {
     }
 }
 
-fn insert_memo(memo: &mut AVec<'_, (PTy, u32)>, by_ty: &mut AVec<'_, u32>, ty: PTy, id: u32) {
+fn insert_memo(memo: &mut CapVec<(PTy, u32)>, by_ty: &mut CapVec<u32>, ty: PTy, id: u32) using alloc: Alloc<'_> {
     ensure_slots(by_ty, memo.len(), |row| pty_hash(memo[row].0));
     let mask = by_ty.len() - 1;
     let mut at = hash_slot(pty_hash(ty), by_ty.len());
@@ -9058,12 +9131,12 @@ fn insert_memo(memo: &mut AVec<'_, (PTy, u32)>, by_ty: &mut AVec<'_, u32>, ty: P
 }
 
 fn write_forest_node(
-    spans: &mut AVec<'_, (u32, u32)>,
-    by_bytes: &mut AVec<'_, u32>,
+    spans: &mut CapVec<(u32, u32)>,
+    by_bytes: &mut CapVec<u32>,
     node_bytes: &[u8],
-    out: &mut AVec<'_, u8>,
+    #[blaze::consumes] out: &mut impl CanonicalBytes,
     base: usize,
-) -> Result<u32, PolyError> {
+) -> Result<u32, PolyError> using alloc: Alloc<'_> {
     let found = {
         let written = &out[base..];
         let rows = spans.as_slice();
@@ -9090,7 +9163,7 @@ fn write_forest_node(
             if row as u32 >= NAME_MOST_NODES || start + node_bytes.len() > NAME_MOST_BYTES {
                 return Err(PolyError::ForestTooLarge { nodes: row as u32 + 1, bytes: start + node_bytes.len() });
             }
-            out.extend_from_slice(node_bytes);
+            out.append(node_bytes, alloc);
             spans.push((start as u32, node_bytes.len() as u32));
             by_bytes[slot] = row as u32 + 1;
             Ok(row as u32)
@@ -9860,6 +9933,22 @@ mod tests {
         assert!(prop.get(fn_ext_caller).unwrap()[0].contains(ParamUse::UNANALYZED_CALLEE));
     }
 
+    struct MiniLayoutFacts;
+    impl LayoutFacts for MiniLayoutFacts {
+        fn adt(&self, _key: ItemKey) -> Option<Adt<'_>> {
+            None
+        }
+        fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+            Err(Missing { item: key })
+        }
+        fn discriminant(&self, key: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> {
+            Err(Missing { item: key })
+        }
+        fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
+            Err(Missing { item: key })
+        }
+    }
+
     /// Determinism & idempotency tests:
     /// 1. `canonicalize(canonicalize(x)) == canonicalize(x)` for all 4 lattice levels & concrete args.
     /// 2. Two `PortableTys` tables with completely different `PTy(u32)` indices produce byte-identical
@@ -9910,9 +9999,11 @@ mod tests {
 
         // 1. Determinism across distinct PortableTys tables (Rule 25).
         let mut bytes1: AVec<'_, u8> = Vec::new_in(alloc);
-        let mut bytes2: AVec<'_, u8> = Vec::new_in(alloc);
+        let mut bytes2 = Covariant::new(CapVec::new(), alloc);
         encode_canonical_instance(fn_key, c1.as_slice(), g1.view(), alloc, &mut bytes1).unwrap();
-        encode_canonical_instance(fn_key, c2.as_slice(), g2.view(), alloc, &mut bytes2).unwrap();
+        with alloc = alloc {
+            encode_canonical_instance_in(fn_key, c2.as_slice(), g2.view(), &mut *bytes2).unwrap();
+        }
         assert_eq!(bytes1.as_slice(), bytes2.as_slice());
         assert_eq!(canonical_symbol_of_bytes(&bytes1), canonical_symbol_of_bytes(&bytes2));
 
@@ -9926,21 +10017,6 @@ mod tests {
         assert_eq!(c1.as_slice(), c1_lifted.as_slice());
 
         // 3. Native integration with `blaze_build::layout::Layouts::of` + `canonical_representative_pty`!
-        struct MiniLayoutFacts;
-        impl LayoutFacts for MiniLayoutFacts {
-            fn adt(&self, _key: ItemKey) -> Option<Adt<'_>> {
-                None
-            }
-            fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-                Err(Missing { item: key })
-            }
-            fn discriminant(&self, key: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> {
-                Err(Missing { item: key })
-            }
-            fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
-                Err(Missing { item: key })
-            }
-        }
         let mut layouts = Layouts::new_in(alloc);
         let mut g3 = PortableTys::new_in(alloc);
         let l_u64 = g3.intern(PNode::Uint(UintTy::U64)).unwrap();
@@ -10396,10 +10472,12 @@ mod tests {
         assert_ne!(d40_a, d40_b);
 
         let fn_key = ItemKey(0x8301);
-        let mut out_a: AVec<'_, u8> = Vec::new_in(alloc);
-        let mut out_b: AVec<'_, u8> = Vec::new_in(alloc);
-        encode_canonical_instance(fn_key, &[CanonTy::Concrete(d40_a)], g1.view(), alloc, &mut out_a).unwrap();
-        encode_canonical_instance(fn_key, &[CanonTy::Concrete(d40_b)], g2.view(), alloc, &mut out_b).unwrap();
+        let mut out_a = Covariant::new(CapVec::new(), alloc);
+        let mut out_b = Covariant::new(CapVec::new(), alloc);
+        with alloc = alloc {
+            encode_canonical_instance_in(fn_key, &[CanonTy::Concrete(d40_a)], g1.view(), &mut *out_a).unwrap();
+            encode_canonical_instance_in(fn_key, &[CanonTy::Concrete(d40_b)], g2.view(), &mut *out_b).unwrap();
+        }
 
         assert_eq!(out_a.as_slice(), out_b.as_slice());
         assert_eq!(canonical_symbol_of_bytes(&out_a), canonical_symbol_of_bytes(&out_b));
@@ -11861,10 +11939,73 @@ mod tests {
         let _ = bool_ty;
     }
 
+    const UNUSED_1: [AdtParamUse; 1] = [AdtParamUse::Unused];
+    const OPAQUE_1: [AdtParamUse; 1] = [AdtParamUse::OpaquePtr];
+    const BYVAL_1: [AdtParamUse; 1] = [AdtParamUse::ByValue];
+
+    struct ImplTestFacts {
+        phantom: ItemKey,
+        idx: ItemKey,
+        nonnull: ItemKey,
+        vec: ItemKey,
+        option: ItemKey,
+        md: ItemKey,
+        outer: ItemKey,
+    }
+    impl AnalysisFacts for ImplTestFacts {
+        fn phantom_data(&self) -> Option<ItemKey> { Some(self.phantom) }
+        fn non_null(&self) -> Option<ItemKey> { Some(self.nonnull) }
+        fn manually_drop(&self) -> Option<ItemKey> { Some(self.md) }
+        fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
+            if adt == self.idx {
+                Some((&UNUSED_1, false))
+            } else if adt == self.nonnull {
+                Some((&OPAQUE_1, false))
+            } else if adt == self.vec {
+                Some((&OPAQUE_1, true))
+            } else if adt == self.option || adt == self.md {
+                Some((&BYVAL_1, false))
+            } else if adt == self.outer {
+                Some((&UNUSED_1, false))
+            } else {
+                None
+            }
+        }
+        fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
+            (adt == self.idx && field_name == "0") || (adt == self.vec && field_name == "len")
+        }
+    }
+
+    fn impl_test_sig<'a>(
+        types: PTys<'a>,
+        parent_count: u32,
+        own_count: u32,
+        self_param: bool,
+        inputs: &'a [PTy],
+        output: PTy,
+    ) -> blaze_typeck::FnSig<'a> {
+        blaze_typeck::FnSig {
+            types,
+            parent_count,
+            own_count,
+            declared_count: own_count,
+            self_param,
+            inputs,
+            output,
+            header: blaze_typeck::FnPtrHeader::RUST,
+            c_variadic: false,
+            legacy_const_generics: &[],
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+            param_views: &[],
+        }
+    }
+
     #[test]
     fn impl_parent_param_witness_free_canon_and_soundness_controls() {
-        use blaze_build::Abi;
-
         let frame = test_frame();
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -11901,41 +12042,6 @@ mod tests {
         let ref_outer_p0 = t.intern(PNode::Ref(Mutbl::Not, outer_p0)).unwrap();
         let t_view = t.view();
 
-        struct ImplTestFacts {
-            phantom: ItemKey,
-            idx: ItemKey,
-            nonnull: ItemKey,
-            vec: ItemKey,
-            option: ItemKey,
-            md: ItemKey,
-            outer: ItemKey,
-        }
-        impl AnalysisFacts for ImplTestFacts {
-            fn phantom_data(&self) -> Option<ItemKey> { Some(self.phantom) }
-            fn non_null(&self) -> Option<ItemKey> { Some(self.nonnull) }
-            fn manually_drop(&self) -> Option<ItemKey> { Some(self.md) }
-            fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
-                const UNUSED_1: [AdtParamUse; 1] = [AdtParamUse::Unused];
-                const OPAQUE_1: [AdtParamUse; 1] = [AdtParamUse::OpaquePtr];
-                const BYVAL_1: [AdtParamUse; 1] = [AdtParamUse::ByValue];
-                if adt == self.idx {
-                    Some((&UNUSED_1, false))
-                } else if adt == self.nonnull {
-                    Some((&OPAQUE_1, false))
-                } else if adt == self.vec {
-                    Some((&OPAQUE_1, true))
-                } else if adt == self.option || adt == self.md {
-                    Some((&BYVAL_1, false))
-                } else if adt == self.outer {
-                    Some((&UNUSED_1, false))
-                } else {
-                    None
-                }
-            }
-            fn adt_field_is_primitive(&self, adt: ItemKey, field_name: &str) -> bool {
-                (adt == self.idx && field_name == "0") || (adt == self.vec && field_name == "len")
-            }
-        }
         let facts = ImplTestFacts {
             phantom: phantom_k,
             idx: idx_k,
@@ -11966,34 +12072,6 @@ mod tests {
         };
         let _ = mk_impl_sig;
 
-        fn mk_sig<'a>(
-            types: PTys<'a>,
-            parent_count: u32,
-            own_count: u32,
-            self_param: bool,
-            inputs: &'a [PTy],
-            output: PTy,
-        ) -> blaze_typeck::FnSig<'a> {
-            blaze_typeck::FnSig {
-                types,
-                parent_count,
-                own_count,
-                declared_count: own_count,
-                self_param,
-                inputs,
-                output,
-                header: blaze_typeck::FnPtrHeader::RUST,
-                c_variadic: false,
-                legacy_const_generics: &[],
-                using_params: &[],
-                explicit_empty_using: false,
-                return_region: None,
-                return_regions: &[],
-                param_regions: &[],
-                param_views: &[],
-            }
-        }
-
         // Ground types for canonical symbol equality checks.
         let mut g = PortableTys::new_in(alloc);
         let g_u8 = g.intern(PNode::Uint(UintTy::U8)).unwrap();
@@ -12011,14 +12089,14 @@ mod tests {
 
         // Helper: canonicalize a batch of concrete instantiations and count unique symbols + hits.
         let measure_sharing = |fn_key: ItemKey, usage: &[ParamUse], args_batch: &[ArgInfo], g: &mut PortableTys<'_>| -> (usize, usize) {
-            let mut seen: AVec<'_, Symbol> = Vec::new_in(alloc);
+            let mut seen = Covariant::new(CapVec::new(), alloc);
             let mut canonical_hits = 0usize;
             for &arg in args_batch {
                 let ci = canonicalize_instance_key(fn_key, usage, &[arg], g, alloc, alloc).unwrap();
                 if seen.contains(&ci.symbol) {
                     canonical_hits += 1;
                 } else {
-                    seen.push(ci.symbol);
+                    with alloc = alloc { seen.push(ci.symbol) }
                 }
             }
             (seen.len(), canonical_hits)
@@ -12026,11 +12104,11 @@ mod tests {
 
         // 1. `impl<Tag> Idx<Tag>` (`Unused`): `raw(self)`, `from_raw(u32)`, `is_zero(&self)`.
         let in_idx = [idx_p0];
-        let s_idx_raw = mk_sig(t_view, 1, 0, true, &in_idx, u32_ty);
+        let s_idx_raw = impl_test_sig(t_view, 1, 0, true, &in_idx, u32_ty);
         let WitnessFreePlan::Usage { usage: u_idx, adt_deps: deps_idx, can_canon: c_idx, .. } =
             analyze_witness_free_plan(
                 &s_idx_raw,
-                Abi::Rust,
+                blaze_build::Abi::Rust,
                 true,
                 "pub const fn raw(self) -> u32 { self.0 }",
                 Some("impl<Tag> Idx<Tag>"),
@@ -12058,10 +12136,10 @@ mod tests {
         assert_eq!(hits_idx, 2, "Idx<Tag>::raw must achieve canonical_hits == 2");
 
         let in_u32 = [u32_ty];
-        let s_idx_from = mk_sig(t_view, 1, 0, false, &in_u32, idx_p0);
+        let s_idx_from = impl_test_sig(t_view, 1, 0, false, &in_u32, idx_p0);
         let WitnessFreePlan::Usage { usage: u_from, can_canon: c_from, .. } = analyze_witness_free_plan(
             &s_idx_from,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn from_raw(n: u32) -> Self { Self(n, PhantomData) }",
             Some("impl<Tag> Idx<Tag>"),
@@ -12076,10 +12154,10 @@ mod tests {
         assert!(c_from && u_from[0].level() == CanonLevel::Unused);
 
         let in_ref_idx = [ref_idx_p0];
-        let s_idx_zero = mk_sig(t_view, 1, 0, true, &in_ref_idx, bool_ty);
+        let s_idx_zero = impl_test_sig(t_view, 1, 0, true, &in_ref_idx, bool_ty);
         let WitnessFreePlan::Usage { usage: u_zero, can_canon: c_zero, .. } = analyze_witness_free_plan(
             &s_idx_zero,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn is_zero(&self) -> bool { self.0 == 0 }",
             Some("impl<Tag> Idx<Tag>"),
@@ -12095,10 +12173,10 @@ mod tests {
 
         // 2. `impl<T> NonNull<T>::as_ptr` & `impl<T> Vec<T>::{len, as_ptr}` (`OpaquePtr`).
         let in_nn = [nonnull_p0];
-        let s_nn = mk_sig(t_view, 1, 0, true, &in_nn, ptr_mut_p0);
+        let s_nn = impl_test_sig(t_view, 1, 0, true, &in_nn, ptr_mut_p0);
         let WitnessFreePlan::Usage { usage: u_nn, can_canon: c_nn, .. } = analyze_witness_free_plan(
             &s_nn,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn as_ptr(self) -> *mut T { unsafe { mem::transmute::<Self, *mut T>(self) } }",
             Some("impl<T: ?Sized> NonNull<T>"),
@@ -12125,10 +12203,10 @@ mod tests {
         assert_eq!(hits_nn, 2);
 
         let in_ref_vec = [ref_vec_p0];
-        let s_vec_len = mk_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
+        let s_vec_len = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
         let WitnessFreePlan::Usage { usage: u_vlen, can_canon: c_vlen, .. } = analyze_witness_free_plan(
             &s_vec_len,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn len(&self) -> usize { self.len }",
             Some("impl<T> Vec<T>"),
@@ -12154,10 +12232,10 @@ mod tests {
         assert_eq!(uniq_vlen, 1, "Vec<T>::len must collapse all thin T (even Drop) to 1 symbol");
         assert_eq!(hits_vlen, 2);
 
-        let s_vec_ptr = mk_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
+        let s_vec_ptr = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
         let WitnessFreePlan::Usage { usage: u_vptr, can_canon: c_vptr, .. } = analyze_witness_free_plan(
             &s_vec_ptr,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn as_ptr(&self) -> *const T { self.ptr }",
             Some("impl<T> Vec<T>"),
@@ -12173,10 +12251,10 @@ mod tests {
 
         // `impl<T> [T]`: `len` / `as_ptr` -> `SliceThinElem` (`&[()]` rep, zero false NOALIAS|READONLY).
         let in_slice = [ref_slice_p0];
-        let s_slice_len = mk_sig(t_view, 1, 0, true, &in_slice, usize_ty);
+        let s_slice_len = impl_test_sig(t_view, 1, 0, true, &in_slice, usize_ty);
         let plan_sl_len = analyze_witness_free_plan(
             &s_slice_len,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn len(&self) -> usize { ptr::metadata(self) }",
             Some("impl<T> [T]"),
@@ -12186,10 +12264,10 @@ mod tests {
         )
         .unwrap();
         assert!(plan_sl_len == WitnessFreePlan::SliceThinElem);
-        let s_slice_ptr = mk_sig(t_view, 1, 0, true, &in_slice, ptr_const_p0);
+        let s_slice_ptr = impl_test_sig(t_view, 1, 0, true, &in_slice, ptr_const_p0);
         let plan_sl_ptr = analyze_witness_free_plan(
             &s_slice_ptr,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn as_ptr(&self) -> *const T { self as *const [T] as *const T }",
             Some("impl<T> [T]"),
@@ -12202,14 +12280,14 @@ mod tests {
 
         // 3. `impl<T> Option<T>::is_some` & `impl<T> ManuallyDrop<T>::{new, into_inner}` (`LayoutOnly`).
         let in_ref_opt = [ref_option_p0];
-        let s_opt_some = mk_sig(t_view, 1, 0, true, &in_ref_opt, bool_ty);
+        let s_opt_some = impl_test_sig(t_view, 1, 0, true, &in_ref_opt, bool_ty);
         for body_src in [
             "pub const fn is_some(&self) -> bool { matches!(*self, Some(_)) }",
             "pub const fn is_some(&self) -> bool { match self { Some(_) => true, None => false } }",
         ] {
             let WitnessFreePlan::Usage { usage: u_opt, can_canon: c_opt, .. } = analyze_witness_free_plan(
                 &s_opt_some,
-                Abi::Rust,
+                blaze_build::Abi::Rust,
                 true,
                 body_src,
                 Some("impl<T> Option<T>"),
@@ -12323,10 +12401,10 @@ mod tests {
 
         // `ManuallyDrop<T>::new` & `ManuallyDrop<T>::into_inner` -> `LayoutOnly`!
         let in_p0 = [p0];
-        let s_md_new = mk_sig(t_view, 1, 0, false, &in_p0, md_p0);
+        let s_md_new = impl_test_sig(t_view, 1, 0, false, &in_p0, md_p0);
         let WitnessFreePlan::Usage { usage: u_md_new, can_canon: c_md_new, .. } = analyze_witness_free_plan(
             &s_md_new,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn new(value: T) -> ManuallyDrop<T> { ManuallyDrop { value } }",
             Some("impl<T> ManuallyDrop<T>"),
@@ -12352,10 +12430,10 @@ mod tests {
         assert_eq!(hits_md, 1);
 
         let in_md = [md_p0];
-        let s_md_into = mk_sig(t_view, 1, 0, false, &in_md, p0);
+        let s_md_into = impl_test_sig(t_view, 1, 0, false, &in_md, p0);
         let WitnessFreePlan::Usage { usage: u_md_into, can_canon: c_md_into, .. } = analyze_witness_free_plan(
             &s_md_into,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub const fn into_inner(slot: ManuallyDrop<T>) -> T { slot.value }",
             Some("impl<T> ManuallyDrop<T>"),
@@ -12371,10 +12449,10 @@ mod tests {
 
         // 4. Soundness Negative Controls: MUST stay Concrete (`can_canon == false`, `unique_symbols == 2`)!
         // (a) `impl<T>` with `TypeId::of::<T>()` reflection:
-        let s_impl_tid = mk_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
+        let s_impl_tid = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, usize_ty);
         let WitnessFreePlan::Usage { usage: u_tid, can_canon: c_tid, .. } = analyze_witness_free_plan(
             &s_impl_tid,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub fn tid(&self) -> usize { core::any::TypeId::of::<T>() as usize }",
             Some("impl<T> Vec<T>"),
@@ -12401,7 +12479,7 @@ mod tests {
         // (b) `impl<T: MyTrait>` with trait method call on `T`:
         let WitnessFreePlan::Usage { usage: u_trait, can_canon: c_trait, .. } = analyze_witness_free_plan(
             &s_opt_some,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub fn check(&self) -> bool { match self { Some(x) => x.is_valid(), None => false } }",
             Some("impl<T: MyTrait> Option<T>"),
@@ -12427,10 +12505,10 @@ mod tests {
 
         // (c) By-value `Vec<T>` (`has_drop_impl == true`) MUST stay Concrete (custom Drop::drop):
         let in_vec_val = [vec_p0];
-        let s_vec_consume = mk_sig(t_view, 1, 0, true, &in_vec_val, usize_ty);
+        let s_vec_consume = impl_test_sig(t_view, 1, 0, true, &in_vec_val, usize_ty);
         let WitnessFreePlan::Usage { usage: u_vdrop, can_canon: c_vdrop, .. } = analyze_witness_free_plan(
             &s_vec_consume,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub fn consume(self) -> usize { self.len }",
             Some("impl<T> Vec<T>"),
@@ -12446,10 +12524,10 @@ mod tests {
 
         // (d) Non-primitive field comparison (`Outer<T>(Sneaky<T>)` with `self.0 == 0`):
         let in_outer = [ref_outer_p0];
-        let s_outer = mk_sig(t_view, 1, 0, true, &in_outer, bool_ty);
+        let s_outer = impl_test_sig(t_view, 1, 0, true, &in_outer, bool_ty);
         let WitnessFreePlan::Usage { can_canon: c_outer, .. } = analyze_witness_free_plan(
             &s_outer,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub fn check(&self) -> bool { self.0 == 0 }",
             Some("impl<T> Outer<T>"),
@@ -12465,10 +12543,10 @@ mod tests {
 
         // (e) `impl<T> Option<T>` drop-by-value with `needs_drop`:
         let in_opt_val = [option_p0];
-        let s_opt_drop = mk_sig(t_view, 1, 0, true, &in_opt_val, unit);
+        let s_opt_drop = impl_test_sig(t_view, 1, 0, true, &in_opt_val, unit);
         let WitnessFreePlan::Usage { usage: u_odrop, .. } = analyze_witness_free_plan(
             &s_opt_drop,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "pub fn discard(self) { let _ = self; }",
             Some("impl<T> Option<T>"),
@@ -12495,10 +12573,10 @@ mod tests {
         // (f) Multi-hop field projection (`&self.lock.data`, e.g. `ReentrantLockGuard<'_, T>::deref`)
         // on an `OpaquePtr` wrapper MUST stay Concrete (auto-deref through `&Inner<T>` computes
         // `Inner<T>`'s field offset and fails with `Refusal::NoSize` under `OpaqueThin`):
-        let s_multi_hop = mk_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
+        let s_multi_hop = impl_test_sig(t_view, 1, 0, true, &in_ref_vec, ptr_const_p0);
         let WitnessFreePlan::Usage { usage: u_mhop, can_canon: c_mhop, .. } = analyze_witness_free_plan(
             &s_multi_hop,
-            Abi::Rust,
+            blaze_build::Abi::Rust,
             true,
             "fn deref(&self) -> &T { &self.lock.data }",
             Some("impl<T: ?Sized> ReentrantLockGuard<'_, T>"),

@@ -6,7 +6,7 @@
 
 use core::time::Duration;
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_sim::{Config as SimConfig, Tape};
 
 use super::*;
@@ -94,22 +94,21 @@ fn a_viewer_arms_the_timer_and_is_sent_the_snapshots() {
     assert!(pump.ticking());
     assert_eq!(pump.next_deadline(), Some(MS * 3), "armed at once: the first drain is now");
     let asked = pump.take_actions();
-    let texts: AVec<'_, &str> = {
-        let mut texts = AVec::new_in(alloc());
+    with alloc = alloc() {
+        let mut texts = crate::guarded::guard(Vec::new(), alloc);
         for action in asked.iter() {
             if let Action::SendText { to: ConnId(1), text } = action {
                 texts.push(text.as_str());
             }
         }
-        texts
-    };
-    assert_eq!(
-        texts.as_slice(),
-        [
-            r#"{"type":"runs","runs":[{"id":"run-a","pid":7,"package":"demo","alive":true,"started_ms":5,"stats":{"cap":1024,"pushed":10,"popped":10,"dropped":0,"shadow_overflows":0,"unwound_spans":0},"slots":{"1":"a","2":"b"}}]}"#,
-            r#"{"type":"builds","builds":[]}"#,
-        ]
-    );
+        assert_eq!(
+            texts.as_slice(),
+            [
+                r#"{"type":"runs","runs":[{"id":"run-a","pid":7,"package":"demo","alive":true,"started_ms":5,"stats":{"cap":1024,"pushed":10,"popped":10,"dropped":0,"shadow_overflows":0,"unwound_spans":0},"slots":{"1":"a","2":"b"}}]}"#,
+                r#"{"type":"builds","builds":[]}"#,
+            ]
+        );
+    }
 }
 
 #[test]
@@ -121,7 +120,7 @@ fn the_ring_advancing_sends_one_frame_per_tick() {
     pump.advance(Duration::ZERO);
     assert_eq!(frames(&pump.take_actions()), 0);
     assert_eq!(pump.next_deadline(), Some(TICK));
-    let Some(run) = pump.runs.get_mut(0) else { panic!("run-a is tracked") };
+    let Some(run) = pump.runs.get_mut().0.get_mut(0) else { panic!("run-a is tracked") };
     run.ring.push(3);
     pump.advance(TICK);
     let asked = pump.take_actions();
@@ -132,7 +131,7 @@ fn the_ring_advancing_sends_one_frame_per_tick() {
     assert_eq!(bytes.get(16..24), Some(&10u64.to_le_bytes()[..]), "the first event after the backlog");
     assert_eq!(pump.next_deadline(), Some(TICK * 2));
     // A full drain ticks again at once.
-    if let Some(run) = pump.runs.get_mut(0) {
+    if let Some(run) = pump.runs.get_mut().0.get_mut(0) {
         run.ring.push(300);
     }
     pump.advance(TICK * 2);
@@ -154,7 +153,7 @@ fn the_last_viewer_leaving_disarms_the_timer() {
     assert!(!pump.ticking());
     assert_eq!(pump.next_deadline(), None);
     pump.take_actions();
-    if let Some(run) = pump.runs.get_mut(0) {
+    if let Some(run) = pump.runs.get_mut().0.get_mut(0) {
         run.ring.push(5);
     }
     pump.advance(TICK * 10);
@@ -230,59 +229,62 @@ fn a_ring_that_does_not_attach_is_retried_then_reported() {
 /// and a run is not ended; nothing sent to viewers while there are none; no deadline before
 /// the clock.
 fn history(tape: &Tape) {
-    let mut pump: Pump<'_, Queue> = Pump::new(config(), Duration::ZERO, alloc());
-    let mut now = Duration::ZERO;
-    let mut next_conn = 0u64;
-    let mut conns: AVec<'_, ConnId> = AVec::new_in(alloc());
-    let mut pids = 0u32;
-    for _ in 0..tape.below(64, "steps") {
-        match tape.below(7, "event") {
-            0 => {
-                next_conn += 1;
-                pump.viewer_joined(ConnId(next_conn));
-                conns.push(ConnId(next_conn));
-            }
-            1 => {
-                if !conns.is_empty() {
-                    let at = usize::try_from(tape.below(u64::try_from(conns.len()).unwrap_or(1), "who")).unwrap_or(0);
-                    let conn = conns.remove_swap(at.min(conns.len() - 1));
-                    pump.viewer_left(conn);
+    with alloc = alloc() {
+        let mut pump: Pump<'_, Queue> = Pump::new(config(), Duration::ZERO, alloc);
+        let mut now = Duration::ZERO;
+        let mut next_conn = 0u64;
+        let mut conns = crate::guarded::guard(Vec::<ConnId>::new(), alloc);
+        let mut pids = 0u32;
+        for _ in 0..tape.below(64, "steps") {
+            match tape.below(7, "event") {
+                0 => {
+                    next_conn += 1;
+                    pump.viewer_joined(ConnId(next_conn));
+                    conns.push(ConnId(next_conn));
+                }
+                1 => {
+                    if !conns.is_empty() {
+                        let len = conns.len();
+                        let at = usize::try_from(tape.below(u64::try_from(len).unwrap_or(1), "who")).unwrap_or(0);
+                        let conn = conns.remove_swap(at.min(len - 1));
+                        pump.viewer_left(conn);
+                    }
+                }
+                2 => {
+                    pids += 1;
+                    let mut name = blaze_own::AString::new_in(alloc);
+                    let _ = core::fmt::Write::write_fmt(&mut name, format_args!("r{pids}"));
+                    let mut text = blaze_own::AString::new_in(alloc);
+                    let _ = core::fmt::Write::write_fmt(&mut text, format_args!("pid={pids}\n"));
+                    let meta = RunMeta::parse(Some(text.as_str()), name.as_str(), 0, alloc);
+                    pump.attached(name.as_str(), Queue { waiting: 0, pushed: 0 }, meta);
+                }
+                3 => {
+                    if pids > 0 {
+                        pump.exited(u32::try_from(tape.below(u64::from(pids), "pid")).unwrap_or(0) + 1);
+                    }
+                }
+                4 => {
+                    let events = tape.below(600, "events");
+                    for run in pump.runs.get_mut().0.iter_mut() {
+                        run.ring.push(events);
+                    }
+                }
+                5 => pump.dir_changed(),
+                _ => {
+                    now += MS * u32::try_from(tape.below(40, "ms")).unwrap_or(0);
+                    pump.advance(now);
                 }
             }
-            2 => {
-                pids += 1;
-                let mut name = blaze_own::AString::new_in(alloc());
-                let _ = core::fmt::Write::write_fmt(&mut name, format_args!("r{pids}"));
-                let mut text = blaze_own::AString::new_in(alloc());
-                let _ = core::fmt::Write::write_fmt(&mut text, format_args!("pid={pids}\n"));
-                let meta = RunMeta::parse(Some(text.as_str()), name.as_str(), 0, alloc());
-                pump.attached(name.as_str(), Queue { waiting: 0, pushed: 0 }, meta);
+            let watched = pump.viewers() > 0 && pump.runs.get().0.iter().any(|run| !run.ended);
+            assert_eq!(pump.ticking(), watched, "the timer is armed exactly while a viewer watches a run");
+            if let Some(at) = pump.next_deadline() {
+                assert!(at >= now, "no deadline is before the clock");
             }
-            3 => {
-                if pids > 0 {
-                    pump.exited(u32::try_from(tape.below(u64::from(pids), "pid")).unwrap_or(0) + 1);
-                }
+            let asked = pump.take_actions();
+            if pump.viewers() == 0 {
+                assert_eq!(frames(&asked), 0, "no frame with no viewer");
             }
-            4 => {
-                let events = tape.below(600, "events");
-                for run in pump.runs.iter_mut() {
-                    run.ring.push(events);
-                }
-            }
-            5 => pump.dir_changed(),
-            _ => {
-                now += MS * u32::try_from(tape.below(40, "ms")).unwrap_or(0);
-                pump.advance(now);
-            }
-        }
-        let watched = pump.viewers() > 0 && pump.runs.iter().any(|run| !run.ended);
-        assert_eq!(pump.ticking(), watched, "the timer is armed exactly while a viewer watches a run");
-        if let Some(at) = pump.next_deadline() {
-            assert!(at >= now, "no deadline is before the clock");
-        }
-        let asked = pump.take_actions();
-        if pump.viewers() == 0 {
-            assert_eq!(frames(&asked), 0, "no frame with no viewer");
         }
     }
 }

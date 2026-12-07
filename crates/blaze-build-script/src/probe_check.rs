@@ -35,9 +35,11 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::String as CapString;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
 use blaze_pins::{COMMIT_HASH, RUSTC_V};
 
+use crate::guarded::{Scratch, dedup_sorted, guard};
 use crate::probe_ask::{self, Ask, Compile, Snippet, classify};
 
 const QUESTION_DOMAIN: &str = "blaze build-script probe question";
@@ -217,31 +219,41 @@ pub fn read_line<'a, 's>(args: &[&'s str], alloc: Alloc<'a>) -> Result<Line<'a, 
             Ok(Line::Print { what, target })
         }
         Ask::Compile(mut compile) => {
-            let mut kept: AVec<'a, (u8, &'s str)> = Vec::with_capacity_in(compile.flags.len(), alloc);
-            for &(letter, value) in compile.flags.iter() {
-                let refuse = |why: Why| Err(Refused { at: at_of(args, value), why });
-                match letter {
-                    b'C' => {
-                        let key = value.split_once('=').map_or(value, |(key, _)| key);
-                        if CODEGEN_KEPT.iter().any(|(kept, _)| *kept == key) {
-                            kept.push((letter, value));
-                        } else if !CODEGEN_DROPPED.iter().any(|(dropped, _)| *dropped == key) {
-                            return refuse(Why::Codegen);
-                        }
-                    }
-                    b'Z' if value == "unstable-options" => kept.push((letter, value)),
-                    b'Z' => return refuse(Why::Unstable),
-                    b'A' | b'W' | b'D' | b'F' | b'O' => kept.push((letter, value)),
-                    // Named in DROPPED.
-                    b'g' | b'L' | b'l' => {}
-                    b'e' => return refuse(Why::Extern),
-                    b's' => return refuse(Why::Sysroot),
-                    _ => return refuse(Why::Line(probe_ask::Why::UnknownFlag)),
+            let mut kept = 0;
+            for read in 0..compile.flags.len() {
+                let flag = compile.flags[read];
+                if keep_flag(args, flag)? {
+                    compile.flags[kept] = flag;
+                    kept += 1;
                 }
             }
-            compile.flags = kept;
+            compile.flags.truncate(kept);
             Ok(Line::Compile(compile))
         }
+    }
+}
+
+fn keep_flag(args: &[&str], (letter, value): (u8, &str)) -> Result<bool, Refused> {
+    let refuse = |why| Err(Refused { at: at_of(args, value), why });
+    match letter {
+        b'C' => {
+            let key = value.split_once('=').map_or(value, |(key, _)| key);
+            if CODEGEN_KEPT.iter().any(|(kept, _)| *kept == key) {
+                Ok(true)
+            } else if CODEGEN_DROPPED.iter().any(|(dropped, _)| *dropped == key) {
+                Ok(false)
+            } else {
+                refuse(Why::Codegen)
+            }
+        }
+        b'Z' if value == "unstable-options" => Ok(true),
+        b'Z' => refuse(Why::Unstable),
+        b'A' | b'W' | b'D' | b'F' | b'O' => Ok(true),
+        // Named in DROPPED.
+        b'g' | b'L' | b'l' => Ok(false),
+        b'e' => refuse(Why::Extern),
+        b's' => refuse(Why::Sysroot),
+        _ => refuse(Why::Line(probe_ask::Why::UnknownFlag)),
     }
 }
 
@@ -383,13 +395,14 @@ fn stem(path: &str) -> &str {
 /// each once: a superset of the literal names `env!` and `option_env!` read. Returns `None` when
 /// the snippet holds more than [`MOST_NAMES`] quoted names.
 pub fn needed_env_names<'a, 's>(source: &'s [u8], alloc: Alloc<'a>) -> Option<AVec<'a, &'s str>> {
-    quoted_names(source, alloc)
+    let names = with alloc = alloc { quoted_names(source) }?;
+    Some(Vec::from_slice_in(names.as_slice(), alloc))
 }
 
 /// The names the snippet holds in quotes (`"NAME"`, an identifier between two quotes), sorted,
 /// each once: a superset of the literal names `env!` and `option_env!` read.
-fn quoted_names<'a, 's>(source: &'s [u8], alloc: Alloc<'a>) -> Option<AVec<'a, &'s str>> {
-    let mut names: AVec<'a, &'s str> = Vec::new_in(alloc);
+fn quoted_names<'a, 's>(source: &'s [u8]) -> Option<Scratch<'a, &'s str>> using alloc: Alloc<'a> {
+    let mut names = Scratch::new();
     for (at, _) in source.iter().enumerate().filter(|(_, b)| **b == b'"') {
         let start = at + 1;
         let mut end = start;
@@ -402,7 +415,7 @@ fn quoted_names<'a, 's>(source: &'s [u8], alloc: Alloc<'a>) -> Option<AVec<'a, &
         }
     }
     names.sort_unstable();
-    names.dedup();
+    dedup_sorted(&mut names);
     (names.len() <= MOST_NAMES).then_some(names)
 }
 
@@ -445,20 +458,20 @@ pub fn probe<'a, 's>(line: Line<'a, 's>, args: &[&'s str], source: &'s [u8], chi
     // A name from a file has `-` read as `_` (and may not start with `-`); a given one is as given.
     let valid = if explicit { valid_name(name) } else { !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') };
     if !valid {
-        let mut stderr = String::new_in(alloc);
-        stderr.push_str("error: invalid crate name: `");
-        stderr.push_str(name);
-        stderr.push_str("`\n");
+        let stderr = with alloc = alloc {
+            let mut text = guard(CapString::new(), alloc);
+            text.0.push_str("error: invalid crate name: `");
+            text.0.push_str(name);
+            text.0.push_str("`\n");
+            String::from_str_in(text.0.as_str(), alloc)
+        };
         return Ok(Probe::Rejected { stderr });
     }
     let crate_name = if source.windows(b"crate_name".len()).any(|w| w == b"crate_name") { CrateName::Keyed(name) } else { CrateName::Plain(name) };
-    let Some(names) = quoted_names(source, alloc) else {
+    let Some(names) = (with alloc = alloc { quoted_names(source) }) else {
         return Err(Refused { at: line.input_at, why: Why::Names });
     };
-    let mut env: AVec<'a, (&'s str, Option<&'s str>)> = Vec::with_capacity_in(names.len(), alloc);
-    for name in names.iter() {
-        env.push((*name, child.var(name)));
-    }
+    let env = Vec::from_iter_in(names.iter().map(|&name| (name, child.var(name))), alloc);
     let target = line.target_or(child.host);
     Ok(Probe::Asks(Question::Compile(CompileProbe { line, source, target, edition, crate_name, bootstrap, env })))
 }
@@ -633,12 +646,17 @@ pub struct Malformed {
 /// A record: the kind (0 accepted, 1 rejected, 2 printed), then for 1 and 2 the text's length
 /// (u32 little-endian) and its UTF-8 bytes. Nothing else: the key names the question.
 pub fn encode<'a>(stored: &Stored<'_>, alloc: Alloc<'a>) -> AVec<'a, u8> {
+    let bytes = with alloc = alloc { encode_record(stored) };
+    Vec::from_slice_in(bytes.as_slice(), alloc)
+}
+
+fn encode_record<'a>(stored: &Stored<'_>) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let (kind, text) = match stored {
         Stored::Accepted => (0u8, None),
         Stored::Rejected { first } => (1, Some(*first)),
         Stored::Printed { text } => (2, Some(*text)),
     };
-    let mut out = Vec::with_capacity_in(5 + text.map_or(0, str::len), alloc);
+    let mut out = Scratch::with_capacity(5 + text.map_or(0, str::len));
     out.push(kind);
     if let Some(text) = text {
         out.extend_from_slice(&(text.len() as u32).to_le_bytes());
@@ -674,14 +692,12 @@ pub struct Exit<'a> {
 }
 
 fn exit<'a>(code: i32, stdout: &[u8], stderr: &[u8], alloc: Alloc<'a>) -> Exit<'a> {
-    let mut out = Vec::with_capacity_in(stdout.len(), alloc);
-    out.extend_from_slice(stdout);
-    let mut err = Vec::with_capacity_in(stderr.len() + 1, alloc);
-    err.extend_from_slice(stderr);
-    if !err.is_empty() && !err.ends_with(b"\n") {
-        err.push(b'\n');
+    let newline = (!stderr.is_empty() && !stderr.ends_with(b"\n")).then_some(b'\n');
+    Exit {
+        code,
+        stdout: Vec::from_slice_in(stdout, alloc),
+        stderr: Vec::from_iter_in(stderr.iter().copied().chain(newline), alloc),
     }
-    Exit { code, stdout: out, stderr: err }
 }
 
 impl Stored<'_> {
@@ -723,7 +739,10 @@ impl<E: core::fmt::Display> core::fmt::Display for Stop<'_, E> {
 /// stored once and whose [`ProbeAnswer::Unknown`] stops the script, stored never.
 pub fn answer<'a, C: ProbeChecker + ?Sized, R: ProbeRecords + ?Sized>(probe: &Probe<'_, '_>, checker: &C, records: &mut R, alloc: Alloc<'a>) -> Result<Exit<'a>, Stop<'a, R::Error>> {
     let question = match probe {
-        Probe::Version { verbose, host } => return Ok(exit(0, crate::probe::version(*verbose, host, alloc).as_bytes(), b"", alloc)),
+        Probe::Version { verbose, host } => {
+            let text = with alloc = alloc { crate::probe::version_text(*verbose, host) };
+            return Ok(exit(0, text.0.as_bytes(), b"", alloc));
+        }
         Probe::Rejected { stderr } => return Ok(exit(1, b"", stderr.as_bytes(), alloc)),
         Probe::Asks(question) => question,
     };
@@ -755,8 +774,8 @@ pub fn answer<'a, C: ProbeChecker + ?Sized, R: ProbeRecords + ?Sized>(probe: &Pr
         }
         (Question::Compile(_), ProbeAnswer::Printed(_)) | (Question::Print(_), ProbeAnswer::Checked(_)) => return Err(Stop::Unknown { key, cause: Cause::Mismatched }),
     };
-    let bytes = encode(&stored, alloc);
-    records.put(&key, &bytes).map_err(|why| Stop::Write { key, why })?;
+    let bytes = with alloc = alloc { encode_record(&stored) };
+    records.put(&key, bytes.as_slice()).map_err(|why| Stop::Write { key, why })?;
     Ok(stored.exit(alloc))
 }
 
@@ -764,8 +783,10 @@ pub fn answer<'a, C: ProbeChecker + ?Sized, R: ProbeRecords + ?Sized>(probe: &Pr
 pub mod fake {
     use core::cell::Cell;
 
+    use blaze_own::cap::Vec as CapVec;
     use blaze_own::{AVec, Alloc, String, Vec};
 
+    use crate::guarded::{Guarded, Scratch, guard};
     use super::{Cause, CheckerId, Checked, ProbeAnswer, ProbeChecker, ProbeKey, ProbeRecords, Question};
 
     /// What a fake row answers.
@@ -812,10 +833,7 @@ pub mod fake {
                 return incomplete("no fake row");
             };
             let checked = |errors: u32, first: Option<&str>, read: Option<&str>| {
-                let mut env_read: AVec<'a, _> = Vec::new_in(alloc);
-                if let Some(name) = read {
-                    env_read.push(String::from_str_in(name, alloc));
-                }
+                let env_read = Vec::from_iter_in(read.map(|name| String::from_str_in(name, alloc)), alloc);
                 ProbeAnswer::Checked(Checked { errors, first: first.map(|first| String::from_str_in(first, alloc)), env_read })
             };
             match row.verdict {
@@ -840,15 +858,14 @@ pub mod fake {
 
     /// Records in memory, counted: `hits` reads that found a record, `writes` records written.
     pub struct MemRecords<'a> {
-        pub rows: AVec<'a, (ProbeKey, AVec<'a, u8>)>,
+        rows: Guarded<'a, CapVec<(ProbeKey, Scratch<'a, u8>)>>,
         pub hits: Cell<u32>,
         pub writes: u32,
-        alloc: Alloc<'a>,
     }
 
     impl<'a> MemRecords<'a> {
         pub fn new(alloc: Alloc<'a>) -> MemRecords<'a> {
-            MemRecords { rows: Vec::new_in(alloc), hits: Cell::new(0), writes: 0, alloc }
+            MemRecords { rows: guard(CapVec::new(), alloc), hits: Cell::new(0), writes: 0 }
         }
     }
 
@@ -856,21 +873,22 @@ pub mod fake {
         type Error = Twice;
 
         fn get<'b>(&self, key: &ProbeKey, alloc: Alloc<'b>) -> Result<Option<AVec<'b, u8>>, Twice> {
-            Ok(self.rows.iter().find(|(have, _)| have == key).map(|(_, bytes)| {
+            Ok(self.rows.0.iter().find(|(have, _)| have == key).map(|(_, bytes)| {
                 self.hits.set(self.hits.get() + 1);
-                let mut out = Vec::with_capacity_in(bytes.len(), alloc);
-                out.extend_from_slice(bytes);
-                out
+                Vec::from_slice_in(bytes.as_slice(), alloc)
             }))
         }
 
         fn put(&mut self, key: &ProbeKey, bytes: &[u8]) -> Result<(), Twice> {
-            if let Some((_, held)) = self.rows.iter().find(|(have, _)| have == key) {
+            if let Some((_, held)) = self.rows.0.iter().find(|(have, _)| have == key) {
                 return if held[..] == *bytes { Ok(()) } else { Err(Twice(*key)) };
             }
-            let mut held = Vec::with_capacity_in(bytes.len(), self.alloc);
-            held.extend_from_slice(bytes);
-            self.rows.push((*key, held));
+            let alloc = self.rows.1;
+            with alloc = alloc {
+                let mut held = Scratch::with_capacity(bytes.len());
+                held.extend_from_slice(bytes);
+                self.rows.0.push((*key, held));
+            }
             self.writes += 1;
             Ok(())
         }

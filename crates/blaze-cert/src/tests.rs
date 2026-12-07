@@ -13,6 +13,7 @@ use std::println;
 use std::string::String;
 use std::vec::Vec as StdVec;
 
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
 use blaze_solve::assembly::{Clause, EnvId, Goal};
 use blaze_solve::eval::{Answer, Solver, Stats};
@@ -27,6 +28,7 @@ use blaze_solve::witness::{Emit, NoDerivation};
 
 use crate::check::{CheckError, Checker};
 use crate::derivation::{Builder, Builtin, By, FormatError, StepId, View};
+use crate::guarded::guard;
 use crate::questions::Questions;
 use crate::{Today, today};
 
@@ -55,16 +57,19 @@ pub(crate) fn fixture_with<E: Emit>(text: &str, extra: &str, emit: E) -> Fx<E> {
     let f = parse_file(text).unwrap_or_else(|e| panic!("the fixture: {e}"));
     let x = parse_file(extra).unwrap_or_else(|e| panic!("the extra decls: {e}"));
     let [case] = f.cases.as_slice() else { panic!("{} cases, want one", f.cases.len()) };
-    let mut decls: StdVec<(u32, &DeclA)> = StdVec::new();
-    decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
-    decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
-    decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
-    // Last, so every declaration before keeps its place.
-    decls.extend(x.decls.iter().map(|(l, d)| (*l, d)));
-    let world = World::build(&decls).unwrap_or_else(|e| panic!("the world: {e}"));
+    let alloc = alloc();
+    let world = with alloc = alloc {
+        let mut decls = guard(CapVec::<(u32, &DeclA)>::new(), alloc);
+        decls.0.extend_from_iter(prelude.decls.iter().map(|(l, d)| (*l, d)));
+        decls.0.extend_from_iter(f.decls.iter().map(|(l, d)| (*l, d)));
+        decls.0.extend_from_iter(case.decls.iter().map(|(l, d)| (*l, d)));
+        // Last, so every declaration before keeps its place.
+        decls.0.extend_from_iter(x.decls.iter().map(|(l, d)| (*l, d)));
+        World::build(decls.0.as_slice()).unwrap_or_else(|e| panic!("the world: {e}"))
+    };
     let mut tys = TestTys::new();
     let mut vars = HashMap::new();
-    let mut solver = Solver::with_emit_in(alloc(), emit);
+    let mut solver = Solver::with_emit_in(alloc, emit);
     let sc = Scope { params: &case.params, bound: &[] };
     let mut cl: StdVec<Clause> = StdVec::new();
     {
@@ -72,10 +77,12 @@ pub(crate) fn fixture_with<E: Emit>(text: &str, extra: &str, emit: E) -> Fx<E> {
         for p in &case.env {
             world.names.pred(&mut a, sc, case.line, p, &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
         }
-        let sized: StdVec<bool> = case.params.iter().map(|_| false).collect();
-        world.names.case_sized(&mut a, case.line, &sized, &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
+        with alloc = alloc {
+            let sized = guard(CapVec::from_elem(false, case.params.len()), alloc);
+            world.names.case_sized(&mut a, case.line, sized.0.as_slice(), &mut cl).unwrap_or_else(|e| panic!("the env: {e}"));
+        }
     }
-    let mut reads: Vec<Read, Alloc<'static>> = Vec::new_in(alloc());
+    let mut reads: Vec<Read, Alloc<'static>> = Vec::new_in(alloc);
     let env = solver.env(&mut tys, &world, &cl, &mut reads).unwrap_or_else(|s| panic!("the env: {s:?}"));
     Fx { world, case: case.clone(), tys, vars, solver, env }
 }
@@ -145,23 +152,26 @@ pub(crate) fn imp(label: &str) -> Def {
 
 /// A derivation's bytes from `rows` (goal index, by, nested rows) and back-edges closed after.
 pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u32, u32)]) -> StdVec<u8> {
-    let mut b = Builder::new_in(alloc());
+    let alloc = alloc();
+    let mut b = Builder::new_in(alloc);
     for (g, row) in rows {
         let goal = fx.goal(*g);
         let id = match row {
-            Row::By(by, nested) => {
-                let nested: StdVec<StepId> = nested.iter().map(|&n| StepId(n)).collect();
-                let args: StdVec<Ty> = by.args.iter().map(|&u| fx.uint(u)).collect();
+            Row::By(by, nested) => with alloc = alloc {
+                let mut children = guard(CapVec::with_capacity(nested.len()), alloc);
+                children.0.extend_from_iter(nested.iter().copied().map(StepId));
+                let mut args = guard(CapVec::with_capacity(by.args.len()), alloc);
+                args.0.extend_from_iter(by.args.iter().map(|&u| fx.uint(u)));
                 let by = match by.kind {
-                    K::Impl(l) => By::Impl { impl_: imp(l), args: &args },
-                    K::Normalize(l) => By::Normalize { impl_: imp(l), args: &args },
+                    K::Impl(l) => By::Impl { impl_: imp(l), args: args.0.as_slice() },
+                    K::Normalize(l) => By::Normalize { impl_: imp(l), args: args.0.as_slice() },
                     K::Env(c) => By::Env { clause: c },
                     K::Builtin(r) => By::Builtin(r),
                     K::Auto => By::Auto,
                     K::Object(i) => By::Object { bound: i },
                 };
-                b.push(&fx.tys, goal, by, &nested)
-            }
+                b.push(&fx.tys, goal, by, children.0.as_slice())
+            },
             Row::Back => b.back_edge(&fx.tys, goal),
         };
         id.unwrap_or_else(|e| panic!("{e}"));
@@ -169,7 +179,7 @@ pub(crate) fn bytes<E: Emit>(fx: &mut Fx<E>, rows: &[(usize, Row)], closes: &[(u
     for &(s, t) in closes {
         b.close_cycle(StepId(s), StepId(t)).unwrap_or_else(|e| panic!("{e}"));
     }
-    let mut out: Vec<u8, Alloc<'static>> = Vec::new_in(alloc());
+    let mut out: Vec<u8, Alloc<'static>> = Vec::new_in(alloc);
     b.finish(&mut out).unwrap_or_else(|e| panic!("{e}"));
     out.iter().copied().collect()
 }

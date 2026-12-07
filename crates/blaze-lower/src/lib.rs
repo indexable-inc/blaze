@@ -571,7 +571,6 @@ impl SpelledWords<'_> {
 /// blaze-expand's lexer refuses (an unterminated literal) is `None` too: the parser's lexer then
 /// reads it, and its error tokens are the parse's, exactly as for any text that does not lex.
 fn spelled_words<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Option<SpelledWords<'a>> {
-    use blaze_expand::{Raw, TokenKind, TokenStream};
     if !text.contains("$crate") {
         return None;
     }
@@ -581,25 +580,28 @@ fn spelled_words<'a>(text: &str, edition: Edition, alloc: Alloc<'a>) -> Option<S
     if places.len() != tokens.len() {
         return None;
     }
-    let mut folded = TokenStream::new_in(alloc);
+    let mut folded = blaze_expand::TokenStream::new_in(alloc);
     // Each folded token's bytes in `text`.
-    let mut spans: AVec<'a, (u32, u32)> = AVec::with_capacity_in(tokens.len(), alloc);
+    let mut spans = blaze_own::LinearGuard::new(
+        with alloc = alloc { blaze_own::cap::Vec::with_capacity(tokens.len()) },
+        move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = alloc { v.free() },
+    );
     let mut i = 0;
     while i < tokens.len() {
         let t = tokens[i];
-        if let TokenKind::Punct { char: '$', .. } = t.kind
+        if let blaze_expand::TokenKind::Punct { char: '$', .. } = t.kind
             && let Some(next) = tokens.get(i + 1)
-            && let TokenKind::Ident { raw: Raw::No, spacing } = next.kind
+            && let blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, spacing } = next.kind
             && lexed.text_of(next) == "crate"
             && places[i].1 == places[i + 1].0
         {
-            folded.push(TokenKind::Ident { raw: Raw::No, spacing }, "$crate", t.ctx).ok()?;
-            spans.push((places[i].0, places[i + 1].1));
+            folded.push(blaze_expand::TokenKind::Ident { raw: blaze_expand::Raw::No, spacing }, "$crate", t.ctx).ok()?;
+            with alloc = alloc { spans.push((places[i].0, places[i + 1].1)) };
             i += 2;
             continue;
         }
         folded.push(t.kind, lexed.text_of(&t), t.ctx).ok()?;
-        spans.push(places[i]);
+        with alloc = alloc { spans.push(places[i]) };
         i += 1;
     }
     let pw = blaze_expand::parser_words(&folded, alloc);

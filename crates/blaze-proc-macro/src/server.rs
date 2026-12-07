@@ -28,8 +28,10 @@ use blaze_expand::{
     Spacing, Text, TokenKind, TokenOrigin, TokenStream, Transparency, lex,
 };
 use blaze_own::{AVec, Alloc};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 
 use crate::{
+    guarded::{Guarded, guard},
     protocol::Method,
     wire::{Malformed, Reader, Writer},
 };
@@ -229,8 +231,8 @@ pub struct Server {
     /// Whether each token of the input, and of the attribute's arguments, was written in the
     /// file holding the call: a root context, no expansion made it. Only such a token's
     /// `file` is the call's.
-    written_input: AVec<'static, bool>,
-    written_attr: AVec<'static, bool>,
+    written_input: Guarded<'static, CapVec<bool>>,
+    written_attr: Guarded<'static, CapVec<bool>>,
     /// Whether the call's path was written in the file holding the call: only then is that
     /// file `call_site`'s and `mixed_site`'s.
     call_path: CallPath,
@@ -390,13 +392,16 @@ impl Server {
             Err(why) => Err(why),
         };
         let written = |stream: &TokenStream<'_>| {
-            let mut out = AVec::with_capacity_in(stream.tokens().len(), scratch);
-            for token in stream.tokens() {
-                out.push(token.ctx.root_edition().is_some());
+            with alloc = scratch {
+                let mut out = guard(CapVec::with_capacity(stream.tokens().len()), scratch);
+                for token in stream.tokens() {
+                    out.0.push(token.ctx.root_edition().is_some());
+                }
+                out
             }
-            out
         };
-        let (written_input, written_attr) = (written(input), attr.map_or_else(|| AVec::new_in(scratch), written));
+        let written_input = written(input);
+        let written_attr = attr.map_or_else(|| guard(CapVec::new(), scratch), written);
         let mut server = Server {
             edition,
             limits,
@@ -471,10 +476,10 @@ impl Server {
     /// made call's site, or a call whose file the host does not answer is refused by name.
     fn file_of(&self, span: SpanData) -> Result<Sym, ServerError> {
         match span.place {
-            Place::Input { lo, .. } if self.written_input.get(lo as usize) != Some(&true) => {
+            Place::Input { lo, .. } if self.written_input.0.get(lo as usize) != Some(&true) => {
                 return Err(ServerError::FileOfMadeToken);
             }
-            Place::Attr { lo, .. } if self.written_attr.get(lo as usize) != Some(&true) => {
+            Place::Attr { lo, .. } if self.written_attr.0.get(lo as usize) != Some(&true) => {
                 return Err(ServerError::FileOfMadeToken);
             }
             Place::Input { .. } | Place::Attr { .. } => {}
@@ -538,11 +543,13 @@ impl Server {
                     // proc macros as cooked `LitKind::Str` literals (`escape_debug()`).
                     let (kind, sym) = match kind {
                         LitKind::DocStrRaw(_) => {
-                            let mut escaped = blaze_own::AString::new_in(self.scratch);
-                            for ch in body.escape_debug() {
-                                escaped.push(ch);
+                            let mut escaped = guard(CapString::new(), self.scratch);
+                            with alloc = self.scratch {
+                                for ch in body.escape_debug() {
+                                    escaped.0.push(ch);
+                                }
                             }
-                            (LitKind::Str, self.sym(escaped.as_str())?)
+                            (LitKind::Str, self.sym(escaped.0.as_str())?)
                         }
                         other => (other, self.sym(body)?),
                     };
@@ -1102,17 +1109,17 @@ impl Server {
         };
         let ctx = Ctx::root(self.edition);
         let origin = |spans: &[SpanData], span: SpanId| spans[span as usize - 1].hygiene;
-        let mut closes: Vec<SpanId, Global> = Vec::new_in(Global);
+        let mut closes = guard(CapVec::new(), alloc);
         for tok in toks.iter() {
             match *tok {
                 Tok::Open { delim, open, close, .. } => {
                     tokens.open(delim, ctx).map_err(ProduceError::Stream)?;
                     origins.push(origin(&self.spans, open));
-                    closes.push(close);
+                    with alloc = alloc { closes.0.push(close) };
                 }
                 Tok::Close { delim } => {
                     tokens.close(delim, ctx).map_err(ProduceError::Stream)?;
-                    let close = closes.pop().unwrap_or(CALL_SITE);
+                    let close = closes.0.pop().unwrap_or(CALL_SITE);
                     origins.push(origin(&self.spans, close));
                 }
                 Tok::Ident { sym, raw, span } => {
@@ -1135,10 +1142,13 @@ impl Server {
                         body = rest;
                     }
                     let suffix = suffix.map_or("", |it| self.sym_text(it));
-                    let mut text = String::with_capacity(body.len() + suffix.len());
-                    text.push_str(body);
-                    text.push_str(suffix);
-                    tokens.literal(kind, &text, suffix.len() as u32, ctx).map_err(ProduceError::Stream)?;
+                    let text = with alloc = alloc {
+                        let mut text = guard(CapString::with_capacity(body.len() + suffix.len()), alloc);
+                        text.0.push_str(body);
+                        text.0.push_str(suffix);
+                        text
+                    };
+                    tokens.literal(kind, text.0.as_str(), suffix.len() as u32, ctx).map_err(ProduceError::Stream)?;
                     origins.push(origin(&self.spans, span));
                 }
             }
@@ -1318,15 +1328,17 @@ mod tests {
         let (server, alloc) = start_server(src, ProcKind::Derive);
 
         // Collect (LitKind, body) for every literal imported into the proc-macro server stream.
-        let mut lits = blaze_own::AVec::new_in(alloc);
-        for tok in &server.input {
-            if let Tok::Literal { kind, sym, suffix, .. } = *tok {
-                assert!(suffix.is_none());
-                lits.push((kind, server.sym_text(sym)));
+        let mut lits = super::guard(super::CapVec::new(), alloc);
+        with alloc = alloc {
+            for tok in &server.input {
+                if let Tok::Literal { kind, sym, suffix, .. } = *tok {
+                    assert!(suffix.is_none());
+                    lits.0.push((kind, server.sym_text(sym)));
+                }
             }
         }
         assert_eq!(
-            lits.as_slice(),
+            lits.0.as_slice(),
             &[
                 (LitKind::Str, " hello \\\"world\\\""),
                 (LitKind::Str, " it\\'s a \\\\n backslash"),

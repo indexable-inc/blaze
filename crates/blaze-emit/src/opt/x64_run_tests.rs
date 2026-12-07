@@ -12,7 +12,8 @@ use blaze_lir::{
     func::{BlockKind, Conv},
     verify,
 };
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use blaze_own::cap::Vec;
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::{Arch, Emitted, Machine, Names, Os, Outside, RelocKind, RoutinePlaces, Tier};
 
@@ -227,15 +228,15 @@ fn agrees_on(f: &blaze_lir::Func<Alloc<'static>>, what: &str, pairs: &[(u64, u64
 }
 
 /// Edge values of each width, as pairs.
-fn edge_pairs(width: u32) -> AVec<'static, (u64, u64)> {
+fn edge_pairs(width: u32) -> Vec<(u64, u64)> {
     let alloc = test_alloc();
     let m = mask(width);
     let min = 1u64 << (width - 1);
     let vals = [0, 1, 2, 3, m, m - 1, min, min - 1, min + 1, 0x5a5a_5a5a_5a5a_5a5a & m, m >> 1];
-    let mut out = Vec::with_capacity_in(vals.len() * vals.len(), alloc);
+    let mut out = with alloc = alloc { Vec::with_capacity(vals.len() * vals.len()) };
     for &a in &vals {
         for &b in &vals {
-            out.push((a, b));
+            with alloc = alloc { out.push((a, b)); }
         }
     }
     out
@@ -275,6 +276,7 @@ fn x64_overflow_ops_match_evaluator() {
             let f = b.finish_checked().unwrap();
             agrees_on(&f, op.name(), pairs.as_slice(), width);
         }
+        with alloc = alloc { pairs.free(); }
     }
 }
 
@@ -304,6 +306,7 @@ fn x64_saturating_ops_match_evaluator() {
             let f = b.finish_checked().unwrap();
             agrees_on(&f, op.name(), pairs.as_slice(), width);
         }
+        with alloc = alloc { pairs.free(); }
     }
 }
 
@@ -317,9 +320,9 @@ fn x64_stack_parameters_are_read() {
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     b.begin(entry);
-    let mut ps: AVec<'static, Value> = Vec::with_capacity_in(9, alloc);
+    let mut ps: Vec<Value> = with alloc = alloc { Vec::with_capacity(9) };
     for _ in 0..9 {
-        ps.push(b.param(Ty::I64));
+        with alloc = alloc { ps.push(b.param(Ty::I64)); }
     }
     let mut acc = ps[0];
     for (k, &p) in ps.iter().enumerate().skip(1) {
@@ -327,6 +330,7 @@ fn x64_stack_parameters_are_read() {
         let t = b.binary(Op::Mul, Flags::NONE, p, w);
         acc = b.binary(Op::Add, Flags::NONE, acc, t);
     }
+    with alloc = alloc { ps.free(); }
     b.ret(&[acc]);
     let f = b.finish_checked().unwrap();
     let emitted = Optimizer::standalone().emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc).expect("emit");
@@ -397,7 +401,7 @@ fn x64_atomics_match_model() {
         };
         let k = 0x9e37_79b9_7f4a_7c15u64;
         let pairs = edge_pairs(width);
-        let run = |f: &blaze_lir::Func<Alloc<'static>>, what: &str, model: &dyn Fn(u64, u64) -> (u64, u64)| {
+        let run = |f: &blaze_lir::Func<Alloc<'static>>, what: &dyn core::fmt::Display, model: &dyn Fn(u64, u64) -> (u64, u64)| {
             let emitted = Optimizer::standalone()
                 .emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc)
                 .unwrap_or_else(|e| panic!("{what}: emit: {e:?}"));
@@ -414,8 +418,7 @@ fn x64_atomics_match_model() {
             let got = b.atomic_rmw(kind, seq, p, y, attrs);
             finish(&mut b, p, got);
             let f = b.finish_checked().unwrap();
-            let what = std::format!("atomic_rmw {kind:?}");
-            run(&f, &what, &|x, y| (x, rmw_model(kind, x, y, width)));
+            run(&f, &format_args!("atomic_rmw {kind:?}"), &|x, y| (x, rmw_model(kind, x, y, width)));
         }
         for matching in [true, false] {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -431,13 +434,13 @@ fn x64_atomics_match_model() {
             finish(&mut b, p, got);
             let f = b.finish_checked().unwrap();
             let m = mask(width);
-            let what = std::format!("cmpxchg matching={matching}");
-            run(&f, &what, &|x, y| {
+            run(&f, &format_args!("cmpxchg matching={matching}"), &|x, y| {
                 let expected = if matching { x } else { x ^ y };
                 let ok = x == expected;
                 (x.wrapping_add(u64::from(ok)) & m, if ok { y } else { x })
             });
         }
+        with alloc = alloc { pairs.free(); }
     }
 }
 
@@ -497,6 +500,14 @@ fn x64_i128_ops_match_evaluator() {
         Op(Op),
         Cmp(IntCond),
     }
+    impl core::fmt::Display for Kind {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            match self {
+                Self::Cmp(cond) => write!(f, "icmp {cond:?}"),
+                Self::Op(op) => f.write_str(op.name()),
+            }
+        }
+    }
     let kinds = [
         Kind::Cmp(IntCond::Eq),
         Kind::Cmp(IntCond::Ne),
@@ -511,7 +522,7 @@ fn x64_i128_ops_match_evaluator() {
     ];
     let mut pairs = edge_pairs(64);
     for p in [(0, 64), (u64::MAX, 63), (1, 127), (0x8000_0000_0000_0001, 65), (7, 128), (u64::MAX, 200)] {
-        pairs.push(p);
+        with alloc = alloc { pairs.push(p); }
     }
     for kind in &kinds {
         let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -525,17 +536,18 @@ fn x64_i128_ops_match_evaluator() {
         let (hx, hy) = (b.binary(Op::Shl, Flags::NONE, wx, sixty_four), b.binary(Op::Shl, Flags::NONE, wy, sixty_four));
         let a = b.binary(Op::Or, Flags::NONE, wx, hy);
         let c = b.binary(Op::Or, Flags::NONE, wy, hx);
-        let (what, r) = match *kind {
+        let what = kind;
+        let r = match *kind {
             Kind::Cmp(cond) => {
                 let hit = b.icmp(cond, a, c);
-                (std::format!("icmp {cond:?}"), b.convert(Op::Zext, Flags::NONE, Ty::I64, hit))
+                b.convert(Op::Zext, Flags::NONE, Ty::I64, hit)
             }
             Kind::Op(op) => {
                 let amount = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) { wy } else { c };
                 let r = b.binary(op, Flags::NONE, a, amount);
                 let hi = b.binary(Op::Lshr, Flags::NONE, r, sixty_four);
                 let (lo, hi) = (b.convert(Op::Trunc, Flags::NONE, Ty::I64, r), b.convert(Op::Trunc, Flags::NONE, Ty::I64, hi));
-                (std::string::String::from(op.name()), b.binary(Op::Xor, Flags::NONE, lo, hi))
+                b.binary(Op::Xor, Flags::NONE, lo, hi)
             }
         };
         b.ret(&[r]);
@@ -556,6 +568,7 @@ fn x64_i128_ops_match_evaluator() {
             assert_eq!(call(&exec, [xv, yv, 0, 0]), want, "{what} x={xv:#x} y={yv:#x}");
         }
     }
+    with alloc = alloc { pairs.free(); }
 }
 
 /// `shuffle` of two 128-bit vectors at each lane width, with identity, broadcast, reversed,
@@ -570,13 +583,15 @@ fn x64_shuffle_matches_rule() {
         let ty = Ty::vector(elem, lanes).unwrap();
         let n = lanes;
         let n_usize = usize::try_from(n).expect("lanes fit usize");
-        let mut masks: [AVec<'static, u32>; 5] = core::array::from_fn(|_| Vec::with_capacity_in(n_usize, alloc));
+        let mut masks: [Vec<u32>; 5] = with alloc = alloc { core::array::from_fn(|_| Vec::with_capacity(n_usize)) };
         for i in 0..n {
-            masks[0].push(i);
-            masks[1].push(1);
-            masks[2].push(n - 1 - i);
-            masks[3].push(if i % 2 == 0 { i } else { n + i });
-            masks[4].push((i * 3 + 1) % (2 * n));
+            with alloc = alloc {
+                masks[0].push(i);
+                masks[1].push(1);
+                masks[2].push(n - 1 - i);
+                masks[3].push(if i % 2 == 0 { i } else { n + i });
+                masks[4].push((i * 3 + 1) % (2 * n));
+            }
         }
         for mask in &masks {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
@@ -604,12 +619,16 @@ fn x64_shuffle_matches_rule() {
             let mut both = [0u8; 32];
             both[..16].copy_from_slice(&a);
             both[16..].copy_from_slice(&bb);
-            let mut want: AVec<'static, u8> = Vec::with_capacity_in(16, alloc);
+            let mut want: Vec<u8> = with alloc = alloc { Vec::with_capacity(16) };
             for &k in mask.iter() {
                 let ki = usize::try_from(k).expect("lane fits usize");
-                want.extend_from_slice(&both[ki * w..(ki + 1) * w]);
+                with alloc = alloc { want.extend_from_slice(&both[ki * w..(ki + 1) * w]); }
             }
             assert_eq!(out.as_slice(), want.as_slice(), "{lanes} lanes, mask {:?}", mask.as_slice());
+            with alloc = alloc { want.free(); }
+        }
+        for mask in masks {
+            with alloc = alloc { mask.free(); }
         }
     }
 }
@@ -788,6 +807,7 @@ fn x64_bitrev_matches_evaluator() {
         let f = b.finish_checked().unwrap();
         let pairs = edge_pairs(width);
         agrees_on(&f, "bitrev", pairs.as_slice(), width);
+        with alloc = alloc { pairs.free(); }
     }
 }
 
@@ -803,9 +823,9 @@ fn x64_reduce_of_64_bit_vector_reads_its_lanes() {
         let half = Ty::vector(elem, 64 / bits).unwrap();
         let lane_ty = Ty::int(bits).unwrap();
         let n = 64 / bits;
-        let mut mask: AVec<'static, u32> = Vec::with_capacity_in(usize::try_from(n).expect("n fits usize"), alloc);
+        let mut mask: Vec<u32> = with alloc = alloc { Vec::with_capacity(usize::try_from(n).expect("n fits usize")) };
         for i in 0..n {
-            mask.push(2 * i);
+            with alloc = alloc { mask.push(2 * i); }
         }
         // `reduce_umax` is built for byte lanes only (`pmaxub`).
         let umax: &[Op] = if bits == 8 { &[Op::ReduceUmax] } else { &[] };
@@ -829,11 +849,11 @@ fn x64_reduce_of_64_bit_vector_reads_its_lanes() {
             let a: [u8; 16] = [0x81, 0x7f, 0x13, 0xf0, 0x55, 0xaa, 0x01, 0xfe, 0x33, 0xcc, 0x0f, 0xf1, 0x80, 0x02, 0x44, 0xbb];
             let bb = [0xffu8; 16];
             let w = usize::try_from(bits / 8).expect("lane width fits usize");
-            let mut lanes: AVec<'static, u64> = Vec::with_capacity_in(mask.len(), alloc);
+            let mut lanes: Vec<u64> = with alloc = alloc { Vec::with_capacity(mask.len()) };
             for &k in mask.iter() {
                 let ki = usize::try_from(k).expect("lane index fits usize");
                 let val = a[ki * w..(ki + 1) * w].iter().rev().fold(0u64, |v, &x| (v << 8) | u64::from(x));
-                lanes.push(val);
+                with alloc = alloc { lanes.push(val); }
             }
             let m = (1u64 << bits) - 1;
             let want = match op {
@@ -843,8 +863,10 @@ fn x64_reduce_of_64_bit_vector_reads_its_lanes() {
                 Op::ReduceXor => lanes.iter().fold(0, |v, &x| v ^ x),
                 _ => lanes.iter().copied().max().unwrap(),
             };
+            with alloc = alloc { lanes.free(); }
             assert_eq!(call(&exec, [addr_u64(a.as_ptr()), addr_u64(bb.as_ptr()), 0, 0]), want, "{} at {bits} bits", op.name());
         }
+        with alloc = alloc { mask.free(); }
     }
 }
 

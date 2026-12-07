@@ -32,7 +32,8 @@
 
 use core::cell::{Cell, RefCell};
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
+use crate::guarded::Covariant;
 
 use super::super::heads::{Seeded, Store, Want};
 use super::super::keys::Keys;
@@ -203,13 +204,13 @@ pub const MOST_CELLS: usize = 1 << 20;
 /// differs per group is only how a body's NEED becomes a cell (head.rs `cell_of` through that
 /// group's names): a body reads the table through a [`TableView`] of its own names.
 pub struct FrozenTable<'a> {
-    cells: AVec<'a, (Want, AVec<'a, u8>)>,
+    cells: Covariant<'a, Vec<(Want, Covariant<'a, Vec<u8>>)>>,
 }
 
 // SAFETY: the table is read by every worker of a request at once (blaze-cli engine_seeds.rs
 // `RequestTable`). What keeps an `Alloc` handle from being `Sync` is that allocating or freeing
 // through it from two threads at once races on its header; a `&FrozenTable` reaches the
-// handles only through `AVec`'s shared methods (`iter`, `len`, a slice index, `binary_search`:
+// handles only through the vector's shared methods (`iter`, `len`, a slice index, `binary_search`:
 // this file's `bytes_of`, `iter`, `len`, `view`), none of which allocates or frees. Growing or
 // dropping the table takes `&mut` or ownership, so one thread. `Want` and `u8` are plain data.
 unsafe impl Sync for FrozenTable<'_> {}
@@ -237,17 +238,22 @@ impl<'a> FrozenTable<'a> {
     /// Every cell `freezing` froze, copied into `alloc`.
     pub fn of<'n, N: NamesSource<'n>>(freezing: &Freezing<'n, '_, N>, alloc: Alloc<'a>) -> Result<FrozenTable<'a>, TableError> {
         let mut heads = freezing.heads.borrow_mut();
-        let mut wants: AVec<'a, Want> = AVec::new_in(alloc);
-        wants.extend(heads.cells());
+        let mut wants = Covariant::new(Vec::new(), alloc);
+        with alloc = alloc {
+            wants.extend_from_iter(heads.cells());
+        }
         if wants.len() > MOST_CELLS {
             return Err(TableError::Full { cells: wants.len() });
         }
-        let mut cells: AVec<'a, (Want, AVec<'a, u8>)> = AVec::with_capacity_in(wants.len(), alloc);
+        let mut cells = with alloc = alloc {
+            Covariant::new(Vec::with_capacity(wants.len()), alloc)
+        };
         for w in wants.iter().copied() {
             let frozen = heads.frozen(w).map_err(TableError::Freeze)?;
-            let mut bytes: AVec<'a, u8> = AVec::with_capacity_in(frozen.bytes().len(), alloc);
-            bytes.extend_from_slice(frozen.bytes());
-            cells.push((w, bytes));
+            with alloc = alloc {
+                let bytes = Covariant::new(Vec::from_slice(frozen.bytes()), alloc);
+                cells.push((w, bytes));
+            }
         }
         cells.sort_unstable_by(|a, b| want_bytes(a.0).cmp(&want_bytes(b.0)));
         Ok(FrozenTable { cells })
@@ -257,15 +263,16 @@ impl<'a> FrozenTable<'a> {
     /// header), copied into `alloc`: the request's table from its head tasks' records. A cell
     /// handed twice with equal bytes is kept once; with other bytes it is refused (rule 21).
     pub fn from_frozen<'b>(each: impl Iterator<Item = &'b [u8]>, alloc: Alloc<'a>) -> Result<FrozenTable<'a>, TableError> {
-        let mut cells: AVec<'a, (Want, AVec<'a, u8>)> = AVec::new_in(alloc);
+        let mut cells = Covariant::new(Vec::new(), alloc);
         for bytes in each {
             if cells.len() == MOST_CELLS {
                 return Err(TableError::Full { cells: MOST_CELLS + 1 });
             }
             let want = FrozenHead::read(bytes).map_err(TableError::Read)?.want();
-            let mut copy: AVec<'a, u8> = AVec::with_capacity_in(bytes.len(), alloc);
-            copy.extend_from_slice(bytes);
-            cells.push((want, copy));
+            with alloc = alloc {
+                let copy = Covariant::new(Vec::from_slice(bytes), alloc);
+                cells.push((want, copy));
+            }
         }
         cells.sort_unstable_by(|a, b| want_bytes(a.0).cmp(&want_bytes(b.0)).then_with(|| a.1[..].cmp(&b.1[..])));
         for two in cells.windows(2) {
@@ -273,7 +280,14 @@ impl<'a> FrozenTable<'a> {
                 return Err(TableError::Twice { cell: two[0].0 });
             }
         }
-        cells.dedup_by(|a, b| a.0 == b.0);
+        let mut kept = 0;
+        for read in 0..cells.len() {
+            if kept == 0 || cells[kept - 1].0 != cells[read].0 {
+                cells.swap(kept, read);
+                kept += 1;
+            }
+        }
+        cells.truncate(kept);
         Ok(FrozenTable { cells })
     }
 

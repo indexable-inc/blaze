@@ -28,11 +28,12 @@
 use core::alloc::{Allocator, Layout};
 use core::ptr::NonNull;
 
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::{Range, RowIdx, ScopeId, View};
 use blaze_mem::Frame;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, cap::{RawBuf, Vec}};
+use crate::guarded::Covariant;
 use blaze_scope::crate_roots::TextMarks;
 use super::source::NamesSource;
 use blaze_surface::{ItemDetail, Rename, UseForm};
@@ -464,45 +465,48 @@ struct RawBlock {
 /// retags a `Unique` pointer that live `&'n [T]` / `&'n str` slices borrow from.
 struct BodyArena {
     alloc: Alloc<'static>,
-    blocks: blaze_own::Vec<RawBlock, Alloc<'static>>,
+    blocks: Covariant<'static, Vec<RawBlock>>,
 }
 
 impl BodyArena {
     fn new_in(alloc: Alloc<'static>) -> Self {
-        Self { alloc, blocks: blaze_own::Vec::new_in(alloc) }
-    }
-
-    fn freeze_vec<'n, T: Copy>(&mut self, v: blaze_own::Vec<T, Alloc<'static>>) -> &'n [T] {
-        let (ptr, len, cap, alloc) = v.into_raw_parts_with_alloc();
-        if len == 0 {
-            if cap > 0 && core::mem::size_of::<T>() > 0 {
-                if let Ok(layout) = Layout::array::<T>(cap) {
-                    // SAFETY: `ptr` was allocated by `alloc` with `Layout::array::<T>(cap)` and is
-                    // no longer owned by `v` after `into_raw_parts_with_alloc`.
-                    unsafe { alloc.deallocate(ptr.cast::<u8>(), layout) };
-                }
-            }
-            return &[];
-        }
-        if cap > 0 && core::mem::size_of::<T>() > 0 {
-            if let Ok(layout) = Layout::array::<T>(cap) {
-                self.blocks.push(RawBlock { ptr: ptr.cast::<u8>(), layout });
-            }
-        }
-        // SAFETY: `ptr` points to `len` initialized `Copy` values owned by `self.blocks` (or
-        // dangling for a ZST) and remains valid and immutable until `BodyArena::clear` / `Drop`
-        // runs strictly after every map/head borrowing `'n` from this `Locals` has been cleared
-        // or dropped (`Locals::end_body_reuse` / `Locals::clear`).
-        unsafe { core::slice::from_raw_parts(ptr.as_ptr(), len) }
+        Self { alloc, blocks: Covariant::new(Vec::new(), alloc) }
     }
 
     fn alloc_slice_copy<'n, T: Copy>(&mut self, values: &[T]) -> &'n [T] {
         if values.is_empty() {
             return &[];
         }
-        let mut v = blaze_own::Vec::with_capacity_in(values.len(), self.alloc);
-        v.extend_from_slice(values);
-        self.freeze_vec(v)
+        let ptr = with alloc = self.alloc { self.reserve_slice::<T>(values.len()) };
+        // SAFETY: the aligned buffer holds at least `values.len()` elements. The copy initializes
+        // those elements. No borrowers survive the arena's teardown.
+        unsafe {
+            ptr.as_ptr().copy_from_nonoverlapping(values.as_ptr(), values.len());
+            core::slice::from_raw_parts(ptr.as_ptr(), values.len())
+        }
+    }
+
+    fn alloc_slice_fill<'n, T: Copy>(&mut self, len: usize, value: T) -> &'n mut [T] {
+        let ptr = with alloc = self.alloc { self.reserve_slice::<T>(len) };
+        // SAFETY: the newly allocated buffer is unique. Initialize each slot before exposing
+        // the slice. No borrowers survive the arena's teardown.
+        unsafe {
+            for i in 0..len {
+                ptr.as_ptr().add(i).write(value);
+            }
+            core::slice::from_raw_parts_mut(ptr.as_ptr(), len)
+        }
+    }
+
+    fn reserve_slice<T>(&mut self, len: usize) -> NonNull<T> using alloc: Alloc<'_> {
+        if len == 0 || core::mem::size_of::<T>() == 0 {
+            return NonNull::dangling();
+        }
+        self.blocks.reserve(1);
+        let (ptr, capacity) = RawBuf::<T>::with_capacity(len).into_raw_parts();
+        let layout = Layout::array::<T>(capacity).expect("allocated body slice layout");
+        self.blocks.push(RawBlock { ptr: ptr.cast::<u8>(), layout });
+        ptr
     }
 
     fn alloc_str<'n>(&mut self, text: &str) -> &'n str {
@@ -515,7 +519,7 @@ impl BodyArena {
     }
 
     fn clear(&mut self) {
-        for block in self.blocks.drain(..) {
+        while let Some(block) = self.blocks.pop() {
             // SAFETY: every `RawBlock` in `self.blocks` was allocated by `self.alloc` with
             // `block.layout` and is deallocated at most once here.
             unsafe { self.alloc.deallocate(block.ptr, block.layout) };
@@ -524,7 +528,7 @@ impl BodyArena {
 
     fn reset_in(&mut self, alloc: Alloc<'static>) {
         self.clear();
-        self.blocks = blaze_own::Vec::new_in(alloc);
+        self.blocks = Covariant::new(Vec::new(), alloc);
         self.alloc = alloc;
     }
 }
@@ -540,23 +544,23 @@ impl Drop for BodyArena {
 /// stretch reuse, detached back to zero-capacity shells in `heads_alloc` on `end_body_reuse`).
 pub struct Locals<'n> {
     frame: &'n Frame,
-    bodies: HashMap<ItemKey, BodyLocals<'n>, Alloc<'static>>,
-    heads: HashMap<ItemKey, LocalHead<'n>, Alloc<'static>>,
+    bodies: Covariant<'static, Map<ItemKey, BodyLocals<'n>>>,
+    heads: Covariant<'static, Map<ItemKey, LocalHead<'n>>>,
     /// The fns and statics of `extern` blocks declared in bodies, by checker key: each one's
     /// block's ABI and its safety ([`super::foreign_locals`]). Each is in `heads` too.
-    foreign: HashMap<ItemKey, LocalForeign<'n>, Alloc<'static>>,
+    foreign: Covariant<'static, Map<ItemKey, LocalForeign<'n>>>,
     /// The anonymous constants written in a body that name its items ([`super::anon::Ask::in_body`]),
     /// by checker key: the body and the block the expression is written in. A name in the
     /// constant's own body continues there ([`Locals::find`]), as a local item's does; the
     /// constant is no item, so it is not in `heads`.
-    anons: HashMap<ItemKey, (ItemKey, u32), Alloc<'static>>,
+    anons: Covariant<'static, Map<ItemKey, (ItemKey, u32)>>,
     /// Head-level anonymous constants that may declare items or invoke macros inside a block,
     /// mapped back to the enclosing library item whose `blaze-scope` block modules hold them.
-    head_anons: HashMap<ItemKey, HeadAnon<'n>, Alloc<'static>>,
+    head_anons: Covariant<'static, Map<ItemKey, HeadAnon<'n>>>,
     /// Each block module (`__blaze_block_*`) owned by a lowered body, mapping the block module's
     /// library key back to its enclosing body's checker key: what `type_name` prints items
     /// declared in that block (`struct LocalStruct;` in `fn outer`) under (`crate::outer::LocalStruct`).
-    block_owners: HashMap<LibKey, ItemKey, Alloc<'static>>,
+    block_owners: Covariant<'static, Map<LibKey, ItemKey>>,
     /// Per-body slice/string backing storage; declared AFTER every map above so maps drop before
     /// `arena` deallocates its blocks.
     arena: BodyArena,
@@ -578,12 +582,12 @@ impl<'n> Locals<'n> {
     pub fn new(frame: &'n Frame, alloc: Alloc<'static>) -> Locals<'n> {
         Locals {
             frame,
-            bodies: HashMap::new_in(alloc),
-            heads: HashMap::new_in(alloc),
-            foreign: HashMap::new_in(alloc),
-            anons: HashMap::new_in(alloc),
-            head_anons: HashMap::new_in(alloc),
-            block_owners: HashMap::new_in(alloc),
+            bodies: Covariant::new(Map::new(), alloc),
+            heads: Covariant::new(Map::new(), alloc),
+            foreign: Covariant::new(Map::new(), alloc),
+            anons: Covariant::new(Map::new(), alloc),
+            head_anons: Covariant::new(Map::new(), alloc),
+            block_owners: Covariant::new(Map::new(), alloc),
             arena: BodyArena::new_in(alloc),
             planted: super::scope_table::Planted::None,
             body_scopes: None,
@@ -607,12 +611,12 @@ impl<'n> Locals<'n> {
     /// checking a body over a stretch-reused [`super::heads::Store`], so local items allocate
     /// zero bytes into the stretch `frame` or `HEADS_STRETCH_FRAME`.
     pub(super) fn begin_body_reuse(&mut self, work: Alloc<'static>) {
-        self.bodies = HashMap::new_in(work);
-        self.heads = HashMap::new_in(work);
-        self.foreign = HashMap::new_in(work);
-        self.anons = HashMap::new_in(work);
-        self.head_anons = HashMap::new_in(work);
-        self.block_owners = HashMap::new_in(work);
+        self.bodies = Covariant::new(Map::new(), work);
+        self.heads = Covariant::new(Map::new(), work);
+        self.foreign = Covariant::new(Map::new(), work);
+        self.anons = Covariant::new(Map::new(), work);
+        self.head_anons = Covariant::new(Map::new(), work);
+        self.block_owners = Covariant::new(Map::new(), work);
         self.arena.reset_in(work);
         self.planted = super::scope_table::Planted::None;
         self.body_scopes = None;
@@ -622,12 +626,12 @@ impl<'n> Locals<'n> {
     /// container back to a zero-capacity shell in `heads_alloc` strictly before `BODY_SCRATCH`
     /// resets.
     pub(super) fn end_body_reuse(&mut self, heads_alloc: Alloc<'static>) {
-        self.bodies = HashMap::new_in(heads_alloc);
-        self.heads = HashMap::new_in(heads_alloc);
-        self.foreign = HashMap::new_in(heads_alloc);
-        self.anons = HashMap::new_in(heads_alloc);
-        self.head_anons = HashMap::new_in(heads_alloc);
-        self.block_owners = HashMap::new_in(heads_alloc);
+        self.bodies = Covariant::new(Map::new(), heads_alloc);
+        self.heads = Covariant::new(Map::new(), heads_alloc);
+        self.foreign = Covariant::new(Map::new(), heads_alloc);
+        self.anons = Covariant::new(Map::new(), heads_alloc);
+        self.head_anons = Covariant::new(Map::new(), heads_alloc);
+        self.block_owners = Covariant::new(Map::new(), heads_alloc);
         self.arena.reset_in(heads_alloc);
         self.planted = super::scope_table::Planted::None;
         self.body_scopes = None;
@@ -643,7 +647,9 @@ impl<'n> Locals<'n> {
     /// ([`super::anon::file_asked`]). Its key says both ([`super::anon::Ask::in_body`]), so one
     /// key is never filed at two places.
     pub(super) fn file_anon(&mut self, key: ItemKey, owner: ItemKey, scope: u32) {
-        self.anons.insert(key, (owner, scope));
+        with alloc = self.arena.alloc {
+            self.anons.insert(key, (owner, scope));
+        }
     }
 
     /// Files the head-level anonymous constant `key` as originating from `owner` in its enclosing
@@ -654,12 +660,14 @@ impl<'n> Locals<'n> {
             (Some(exp), Some(t)) => Some((exp.call, &*self.frame.alloc_str(t), exp.root_call_offset)),
             _ => None,
         };
-        self.head_anons.insert(key, HeadAnon { owner_item: owner.item, expr_offset: owner.offset, expr_len: owner.len, prefix, expansion, edits });
+        with alloc = self.arena.alloc {
+            self.head_anons.insert(key, HeadAnon { owner_item: owner.item, expr_offset: owner.offset, expr_len: owner.len, prefix, expansion, edits });
+        }
     }
 
     /// The enclosing library item alignment of a head-level anonymous constant, if any.
     pub(super) fn head_anon(&self, key: ItemKey) -> Option<HeadAnon<'n>> {
-        self.head_anons.get(&key).copied()
+        self.head_anons.get().0.get(&key).copied()
     }
 
     /// Plants the scope table's bug for every body kept after this (tests only:
@@ -676,7 +684,7 @@ impl<'n> Locals<'n> {
     /// Where the names written in block `scope` of the body `owner` are read
     /// (super::scope_table); `None` when the body kept no local items.
     pub fn scope_at(&self, owner: ItemKey, scope: u32) -> Option<super::scope_table::ScopeAt> {
-        self.bodies.get(&owner)?.scopes.get(scope as usize).copied()
+        self.bodies.get().0.get(&owner)?.scopes.get(scope as usize).copied()
     }
 
     /// The local item whose checker key is `key`, when an `extern` block in a body declares
@@ -684,7 +692,7 @@ impl<'n> Locals<'n> {
     /// other item. The code builder asks this of a callee with no body (with the `#[lang]`
     /// and `#[link_name]` of its head's text, [`Locals::head`]).
     pub fn foreign(&self, key: ItemKey) -> Option<LocalForeign<'n>> {
-        self.foreign.get(&key).copied()
+        self.foreign.get().0.get(&key).copied()
     }
 
     /// A copy of `text` kept in the command's frame (an anonymous constant's item text,
@@ -701,17 +709,17 @@ impl<'n> Locals<'n> {
 
     /// The local item whose checker key is `key`.
     pub fn head(&self, key: ItemKey) -> Option<&LocalHead<'n>> {
-        self.heads.get(&key)
+        self.heads.get().0.get(&key)
     }
 
     /// The local items of the body `owner`.
     pub fn body(&self, owner: ItemKey) -> Option<&BodyLocals<'n>> {
-        self.bodies.get(&owner)
+        self.bodies.get().0.get(&owner)
     }
 
     /// The body (`ItemKey`) whose lowered block owns the block module `module`.
     pub fn block_owner(&self, module: LibKey) -> Option<ItemKey> {
-        self.block_owners.get(&module).copied()
+        self.block_owners.get().0.get(&module).copied()
     }
 
     /// The body whose row `gap` names, and that row, when the gap names a row by its body's
@@ -748,7 +756,6 @@ impl<'n> Locals<'n> {
         // not read has no text for the body's item either.
         let crate_key = names.crate_key(at.krate).ok_or(HeadError::NoText(at.item))?;
         let parent = Self::parent(crate_key, at);
-        let body_alloc = self.arena.alloc;
         // The body's blocks as the names library made them modules: the same scan of the same
         // text, so the same keys (`blaze_scope::blocks::block_modules`). A local fn's, const's
         // or static's own body is the library's item of its block's module when its blocks
@@ -764,11 +771,10 @@ impl<'n> Locals<'n> {
             .map_err(|r| bad(Why::Unsupported(r.form(), whole)))?;
         // The blocks whose module is known to exist: one that binds a kept item's name, and
         // the blocks around it.
-        let mut known: blaze_own::AVec<'_, bool> = blaze_own::AVec::new_in(alloc);
-        known.resize(nested.blocks.len(), false);
-        let mut parents: blaze_own::Vec<Option<u32>, Alloc<'static>> = blaze_own::Vec::with_capacity_in(scopes, body_alloc);
-        parents.resize(scopes, None);
-        let mut rows: blaze_own::Vec<Row<'n>, Alloc<'static>> = blaze_own::Vec::new_in(body_alloc);
+        let mut known = Covariant::new(Vec::new(), alloc);
+        with alloc = alloc { known.resize(nested.blocks.len(), false); }
+        let parents = self.arena.alloc_slice_fill(scopes, None);
+        let mut rows: Covariant<'_, Vec<Row<'n>>> = Covariant::new(Vec::new(), alloc);
         for (s, slot) in parents.iter_mut().enumerate() {
             let scope = view.scope(ScopeId(s as u32)).map_err(|b| bad(Why::from(b)))?;
             *slot = scope.parent.map(|p| p.0);
@@ -853,7 +859,9 @@ impl<'n> Locals<'n> {
                             _ => None,
                         };
                         let path: &'n [&'n str] = self.arena.alloc_slice_copy(&leaf.segments);
-                        rows.push(Row { scope: s as u32, kind, name: bound, key: parent, range, path, abs: leaf.abs, first_mark, module: None });
+                        with alloc = alloc {
+                            rows.push(Row { scope: s as u32, kind, name: bound, key: parent, range, path, abs: leaf.abs, first_mark, module: None });
+                        }
                     }
                     continue;
                 }
@@ -896,10 +904,16 @@ impl<'n> Locals<'n> {
                         };
                         let ordinal = rows.iter().filter(|r| r.kind == kind && r.name == d.name).count() as u32;
                         let key = super::nested_exports::local_key(crate_key, parent, kind.tag(), d.name, ordinal);
-                        rows.push(Row { scope: s as u32, kind, name: d.name, key, range, path: &[], abs: false, first_mark: None, module: None });
+                        with alloc = alloc {
+                            rows.push(Row { scope: s as u32, kind, name: d.name, key, range, path: &[], abs: false, first_mark: None, module: None });
+                        }
                         let ck = keys.local(key, kind).map_err(HeadError::Key)?;
-                        self.heads.insert(ck, LocalHead { lib: key, kind, text: d.text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied: from.is_none(), marks });
-                        self.foreign.insert(ck, LocalForeign { kind: d.kind, abi, safe: d.safe, wasm_import: d.wasm_import });
+                        with alloc = self.arena.alloc {
+                            self.heads.insert(ck, LocalHead { lib: key, kind, text: d.text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied: from.is_none(), marks });
+                        }
+                        with alloc = self.arena.alloc {
+                            self.foreign.insert(ck, LocalForeign { kind: d.kind, abi, safe: d.safe, wasm_import: d.wasm_import });
+                        }
                     }
                     continue;
                 }
@@ -938,7 +952,9 @@ impl<'n> Locals<'n> {
                         b = nested.blocks[here as usize].parent;
                     }
                 }
-                rows.push(Row { scope: s as u32, kind, name, key: parent, range, path: &[], abs: false, first_mark: None, module: in_module });
+                with alloc = alloc {
+                    rows.push(Row { scope: s as u32, kind, name, key: parent, range, path: &[], abs: false, first_mark: None, module: in_module });
+                }
                 // The key: derived from the body's, by kind, name and ordinal among the rows
                 // before it of the same kind and name (text order: no dependence on which body
                 // was checked first).
@@ -947,28 +963,33 @@ impl<'n> Locals<'n> {
                 let key = super::nested_exports::local_key(crate_key, parent, kind.tag(), name, ordinal);
                 rows[last].key = key;
                 let ck = keys.local(key, kind).map_err(HeadError::Key)?;
-                self.heads.insert(ck, LocalHead { lib: key, kind, text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied, marks });
-            }
-        }
-        let parents: &'n [Option<u32>] = self.arena.freeze_vec(parents);
-        let rows: &'n [Row<'n>] = self.arena.freeze_vec(rows);
-        let mut blocks: blaze_own::Vec<BlockModule, Alloc<'static>> = blaze_own::Vec::new_in(body_alloc);
-        if let Some(ms) = modules.as_ref() {
-            for (b, block) in nested.blocks.iter().enumerate() {
-                if let (Some(true), Some(module)) = (known.get(b).copied(), ms.modules.get(b).copied().flatten()) {
-                    blocks.push(BlockModule { open: block.open, close: block.close, module });
+                with alloc = self.arena.alloc {
+                    self.heads.insert(ck, LocalHead { lib: key, kind, text, module: at.module, names_at, enclosing: at.owner, scope: s as u32, range, copied, marks });
                 }
             }
         }
-        let blocks: &'n [BlockModule] = self.arena.freeze_vec(blocks);
+        let rows: &'n [Row<'n>] = self.arena.alloc_slice_copy(&rows);
+        let mut blocks = Covariant::new(Vec::new(), alloc);
+        if let Some(ms) = modules.as_ref() {
+            for (b, block) in nested.blocks.iter().enumerate() {
+                if let (Some(true), Some(module)) = (known.get().0.get(b).copied(), ms.modules.get(b).copied().flatten()) {
+                    with alloc = alloc { blocks.push(BlockModule { open: block.open, close: block.close, module }); }
+                }
+            }
+        }
+        let blocks: &'n [BlockModule] = self.arena.alloc_slice_copy(&blocks);
         let scopes: &'n [super::scope_table::ScopeAt] = self.arena.alloc_slice_copy(&table.scopes);
         for scope in scopes.iter() {
             if let Some(m) = scope.own() {
-                self.block_owners.insert(m, at.owner);
+                with alloc = self.arena.alloc {
+                    self.block_owners.insert(m, at.owner);
+                }
             }
         }
         for block in blocks.iter() {
-            self.block_owners.insert(block.module, at.owner);
+            with alloc = self.arena.alloc {
+                self.block_owners.insert(block.module, at.owner);
+            }
         }
         let names_of_blocks = match self.body_scopes {
             None => super::scope_table::BlockNames::Modules,
@@ -977,7 +998,9 @@ impl<'n> Locals<'n> {
                 Err(why) => return Err(bad(Why::Unsupported(why.form(), whole))),
             },
         };
-        self.bodies.insert(at.owner, BodyLocals { parents, rows, blocks, scopes, names_of_blocks });
+        with alloc = self.arena.alloc {
+            self.bodies.insert(at.owner, BodyLocals { parents, rows, blocks, scopes, names_of_blocks });
+        }
         Ok(())
     }
 
@@ -1012,7 +1035,7 @@ impl<'n> Locals<'n> {
                 Some(body),
             );
         }
-        let Some(ha) = self.head_anons.get(&owner).copied() else {
+        let Some(ha) = self.head_anons.get().0.get(&owner).copied() else {
             return (None, None);
         };
         if let Some((call_key, exp_text, _)) = ha.expansion {
@@ -1020,18 +1043,17 @@ impl<'n> Locals<'n> {
                 return (None, None);
             };
             let block_count = exp_blocks.nested.blocks.len();
-            let mut exp_modules: blaze_own::AVec<'a, Option<LibKey>> = blaze_own::AVec::with_capacity_in(block_count, alloc);
-            exp_modules.resize(block_count, None);
+            let mut exp_modules = Covariant::new(Vec::new(), alloc);
+            with alloc = alloc { exp_modules.resize(block_count, None); }
             for (b, block) in exp_blocks.nested.blocks.iter().enumerate() {
                 let Some(ordinal) = exp_blocks.ordinals.get(b).copied().flatten() else { continue };
                 let outer = match block.parent {
                     None | Some(0) => Some(call_key),
-                    Some(p) => usize::try_from(p).ok().and_then(|idx| exp_modules.get(idx)).copied().flatten(),
+                    Some(p) => usize::try_from(p).ok().and_then(|idx| exp_modules.get().0.get(idx)).copied().flatten(),
                 };
                 let name = blaze_scope::expanded_blocks::expansion_block_name(call_key, ordinal, alloc);
-                if let Some(slot) = exp_modules.get_mut(b) {
-                    *slot = outer.map(|o| blaze_scope::task::key_of(crate_key, o, "mod", name.as_str(), 0));
-                }
+                exp_modules.as_mut_slice()[b] =
+                    outer.map(|o| blaze_scope::task::key_of(crate_key, o, "mod", name.as_str(), 0));
             }
             let wrap = blaze_scope::expanded_blocks::WRAP_OPEN;
             let wrapped_offset = wrap.saturating_add(ha.expr_offset);
@@ -1044,7 +1066,7 @@ impl<'n> Locals<'n> {
                 .skip(1)
                 .rev()
                 .find(|(_, b)| b.open < wrapped_offset && wrapped_end < b.close)
-                .and_then(|(idx, _)| exp_modules.get(idx).copied().flatten());
+                .and_then(|(idx, _)| exp_modules.get().0.get(idx).copied().flatten());
             let mut mapped: blaze_own::AVec<'a, Option<LibKey>> = blaze_own::AVec::with_capacity_in(nested.blocks.len(), alloc);
             let mut any = false;
             for blk in nested.blocks.iter() {
@@ -1052,7 +1074,7 @@ impl<'n> Locals<'n> {
                     super::anon::orig_offset(ha.edits, blk.open - ha.prefix)
                         .and_then(|rel| wrapped_offset.checked_add(rel))
                         .and_then(|target_open| exp_blocks.nested.blocks.binary_search_by_key(&target_open, |b| b.open).ok())
-                        .and_then(|idx| exp_modules.get(idx).copied().flatten())
+                        .and_then(|idx| exp_modules.get().0.get(idx).copied().flatten())
                 } else {
                     enclosing_module
                 };
@@ -1067,7 +1089,7 @@ impl<'n> Locals<'n> {
                 let owner_mod = if block == 0 {
                     call_key
                 } else {
-                    usize::try_from(block).ok().and_then(|idx| exp_modules.get(idx)).copied().flatten()?
+                    usize::try_from(block).ok().and_then(|idx| exp_modules.get().0.get(idx)).copied().flatten()?
                 };
                 Some(blaze_scope::task::key_of(crate_key, owner_mod, "MacroCall", "", n))
             };
@@ -1167,7 +1189,7 @@ impl<'n> Locals<'n> {
         if names.seeded_text_of(item).is_some_and(|it| same(it.text)) {
             return Some(item);
         }
-        if let Some(h) = self.heads.get(&owner).or_else(|| self.heads.get(&checker_of(item))) {
+        if let Some(h) = self.heads.get().0.get(&owner).or_else(|| self.heads.get().0.get(&checker_of(item))) {
             return self.library_twin(names, h, text);
         }
         library_item_or_member(names, keys, item, owner, text)
@@ -1178,7 +1200,7 @@ impl<'n> Locals<'n> {
     /// twin key and the subslice of `text` aligned with that twin's scanned text (with leading
     /// comments/whitespace adjusted to match `blaze-file-items::nested::scan`).
     pub(super) fn local_head_owner<S: NamesSource<'n>>(&self, names: S, key: ItemKey, text: &'n str) -> Option<(LibKey, &'n str)> {
-        let h = self.heads.get(&key)?;
+        let h = self.heads.get().0.get(&key)?;
         let twin = self.library_twin(names, h, text)?;
         let stripped = strip_leading_trivia(text);
         let aligned = if let Some(it) = names.seeded_text_of(twin) {
@@ -1204,7 +1226,7 @@ impl<'n> Locals<'n> {
         if !matches!(h.kind, LocalKind::Fn | LocalKind::Const | LocalKind::Static) {
             return None;
         }
-        let name = self.bodies.get(&h.enclosing)?.rows.iter().find(|r| r.key == h.lib)?.name;
+        let name = self.bodies.get().0.get(&h.enclosing)?.rows.iter().find(|r| r.key == h.lib)?.name;
         let segments = [name];
         let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &segments };
         let found = names.walk(h.names_at, blaze_surface::Namespace::Values, written).ok()?.whole(1)?;
@@ -1241,7 +1263,7 @@ impl<'n> Locals<'n> {
         // Each step out leaves a local item's body or a body's anonymous constant: at most as
         // many steps as there are of both.
         for _ in 0..=self.heads.len() + self.anons.len() {
-            if let Some(b) = self.bodies.get(&body) {
+            if let Some(b) = self.bodies.get().0.get(&body) {
                 let mut s = at;
                 // A chain is at most as long as the body's blocks.
                 for _ in 0..=b.parents.len() {
@@ -1258,9 +1280,9 @@ impl<'n> Locals<'n> {
                     s = b.parents.get(here as usize).copied().flatten();
                 }
             }
-            let (enclosing, scope) = match self.heads.get(&body) {
+            let (enclosing, scope) = match self.heads.get().0.get(&body) {
                 Some(h) => (h.enclosing, h.scope),
-                None => *self.anons.get(&body)?,
+                None => *self.anons.get().0.get(&body)?,
             };
             body = enclosing;
             at = Some(scope);
@@ -1271,7 +1293,7 @@ impl<'n> Locals<'n> {
     /// The local item's head, if `key` is one: its kind's outline entry, text and the module
     /// its head's names are read at ([`LocalHead::names_at`]: its block's).
     pub fn head_of(&self, key: LibKey) -> Option<Result<(ItemDetail, &'n str, LibKey), HeadError>> {
-        let h = self.heads.get(&checker_of(key))?;
+        let h = self.heads.get().0.get(&checker_of(key))?;
         Some(match h.kind.detail() {
             Some(d) => Ok((d, h.text, h.names_at)),
             None => Err(HeadError::Item(key, Why::Unsupported(h.kind.form(), h.range))),

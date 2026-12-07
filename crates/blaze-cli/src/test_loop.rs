@@ -36,6 +36,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use crate::guarded::{Scratch, dedup_sorted};
 use blaze_run::head::{self, Head, HeadError, HeadRow, ReadDigest};
 use blaze_run::plan::{self, Address, Asked, Config, Exit, Failure, Kept, Last, Outcome, Plan, PlanError, Ran};
 use blaze_run::postings::{self, Ask, Postings, PostingsError, ReadName};
@@ -325,13 +326,13 @@ struct Current<'a, 'r> {
     /// The tests record's rows, in row (path) order.
     asked: AVec<'a, Asked<'r>>,
     /// (test id, row), sorted by id.
-    by_id: AVec<'a, (TestId, u32)>,
+    by_id: Scratch<'a, (TestId, u32)>,
     head: Head<'r>,
     postings: Postings<'r>,
     plan: Plan<'a, 'r>,
-    changes: AVec<'a, Change>,
-    pool: AVec<'a, Ask>,
-    reads: AVec<'a, (ReadName, ReadDigest)>,
+    changes: Scratch<'a, Change>,
+    pool: Scratch<'a, Ask>,
+    reads: Scratch<'a, (ReadName, ReadDigest)>,
 }
 
 impl<'r> Current<'_, 'r> {
@@ -365,7 +366,7 @@ impl<'r> Current<'_, 'r> {
     }
 
     /// The run's asks and reads, kept for the new head.
-    fn keep_asks(&mut self, ended: &TestEnded<'_>) -> (usize, usize) {
+    fn keep_asks(&mut self, ended: &TestEnded<'_>) -> (usize, usize) using alloc: Alloc<'_> {
         let start = self.pool.len();
         self.pool.extend_from_slice(ended.asks);
         self.reads.extend_from_slice(ended.reads);
@@ -471,7 +472,7 @@ pub(crate) struct TestLoop<'a, 'r> {
     current: Option<Current<'a, 'r>>,
     /// The finished live plan's (test, inventory ordinal) index. The ordinal orders package,
     /// target and path independently, including when one package name prefixes another.
-    inventory_rows: Option<AVec<'a, (TestId, u32)>>,
+    inventory_rows: Option<Scratch<'a, (TestId, u32)>>,
     entries: AVec<'a, Entry<'r>>,
     /// Per-entry owned detail strings for `Outcome::Passed { kept: Err(_), .. }` (indexed by
     /// entry index in `entries`), attached right before calling `report::summary_with`.
@@ -546,10 +547,12 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         if asked.len() != owners.len() {
             return Err(LoopError::Ids { suite: pool, ids: owners.len(), rows: asked.len() });
         }
-        let mut by_id = Vec::with_capacity_in(asked.len(), self.alloc);
+        let mut by_id = with alloc = self.alloc { Scratch::with_capacity(asked.len()) };
         for (row, one) in asked.iter().enumerate() {
             let row = u32::try_from(row).map_err(|_| ReportError::TooMany { count: asked.len() })?;
-            by_id.push((one.test, row));
+            with alloc = self.alloc {
+                by_id.push((one.test, row));
+            }
         }
         by_id.sort_unstable();
         for pair in by_id.windows(2) {
@@ -567,7 +570,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         self.current = Some(Current {
             suite: pool, owners: Some(owners), suite_heads: Some(suite_heads), asked, by_id,
             plan: Plan::new(config, self.alloc)?, head: Head::EMPTY, postings,
-            changes: Vec::new_in(self.alloc), pool: Vec::new_in(self.alloc), reads: Vec::new_in(self.alloc),
+            changes: with alloc = self.alloc { Scratch::new() },
+            pool: with alloc = self.alloc { Scratch::new() },
+            reads: with alloc = self.alloc { Scratch::new() },
         });
         self.decide(moved, now, out)
     }
@@ -660,7 +665,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             return Err(LoopError::Ids { suite, ids: ids.len(), rows: record.len() });
         }
         let mut asked: AVec<'a, Asked<'r>> = Vec::with_capacity_in(record.len(), self.alloc);
-        let mut by_id: AVec<'a, (TestId, u32)> = Vec::with_capacity_in(record.len(), self.alloc);
+        let mut by_id = with alloc = self.alloc { Scratch::with_capacity(record.len()) };
         for (at, id) in ids.iter().enumerate() {
             let Some(row) = record.row(at).map_err(|error| LoopError::Tests { suite, error })? else {
                 return Err(LoopError::Ids { suite, ids: ids.len(), rows: at });
@@ -671,7 +676,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 tests_record::ShouldPanic::WithMessage(text) => plan::ShouldPanic::WithText(text),
             };
             asked.push(Asked { test: *id, path: row.path, ignore: row.ignore, should_panic, bench: row.bench });
-            by_id.push((*id, at as u32));
+            with alloc = self.alloc {
+                by_id.push((*id, at as u32));
+            }
         }
         by_id.sort_unstable();
         for pair in by_id.windows(2) {
@@ -701,9 +708,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             head,
             postings,
             plan,
-            changes: Vec::new_in(self.alloc),
-            pool: Vec::new_in(self.alloc),
-            reads: Vec::new_in(self.alloc),
+            changes: with alloc = self.alloc { Scratch::new() },
+            pool: with alloc = self.alloc { Scratch::new() },
+            reads: with alloc = self.alloc { Scratch::new() },
         });
         if has_head {
             self.phase = Phase::Moving(suite);
@@ -789,25 +796,29 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                             && matches!(row.kept.last, Last::Passed { .. })
                             && let Ok(owner) = u32::try_from(idx)
                         {
-                            current.changes.push(Change {
-                                suite: SuiteId(owner),
-                                test,
-                                last: Some(head::unsettle(row.kept.last)),
-                                micros: row.kept.micros,
-                                asks: None,
-                            });
+                            with alloc = alloc {
+                                current.changes.push(Change {
+                                    suite: SuiteId(owner),
+                                    test,
+                                    last: Some(head::unsettle(row.kept.last)),
+                                    micros: row.kept.micros,
+                                    asks: None,
+                                });
+                            }
                         }
                     }
                 } else if let Some(row) = current.head.row(test)
                     && matches!(row.kept.last, Last::Passed { .. })
                 {
-                    current.changes.push(Change {
-                        suite: current.suite,
-                        test,
-                        last: Some(head::unsettle(row.kept.last)),
-                        micros: row.kept.micros,
-                        asks: None,
-                    });
+                    with alloc = alloc {
+                        current.changes.push(Change {
+                            suite: current.suite,
+                            test,
+                            last: Some(head::unsettle(row.kept.last)),
+                            micros: row.kept.micros,
+                            asks: None,
+                        });
+                    }
                 }
             }
         }
@@ -830,7 +841,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             };
             if last != Some(row.kept.last) {
                 let owner = current.owner(test)?;
-                current.changes.push(Change { suite: owner, test, last, micros: row.kept.micros, asks: None });
+                with alloc = self.alloc {
+                    current.changes.push(Change { suite: owner, test, last, micros: row.kept.micros, asks: None });
+                }
             }
         }
         match plant {
@@ -885,7 +898,9 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             plan::Effect::Unsettle { test } => {
                 if let Some(row) = current.head_row(test)? {
                     let owner = current.owner(test)?;
-                    current.changes.push(Change { suite: owner, test, last: Some(head::unsettle(row.kept.last)), micros: row.kept.micros, asks: None });
+                    with alloc = alloc {
+                        current.changes.push(Change { suite: owner, test, last: Some(head::unsettle(row.kept.last)), micros: row.kept.micros, asks: None });
+                    }
                 }
             }
             plan::Effect::File { test } => {
@@ -893,9 +908,11 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 let Some(ended) = ended.filter(|ended| ended.test == test) else { return Err(LoopError::NoAddress { test }) };
                 let Some(address) = ended.address else { return Err(LoopError::NoAddress { test }) };
                 let pass = Verdict::Pass(Passed { run, micros: ended.ran.micros, kept: Ok(()) });
-                let asks = current.keep_asks(ended);
+                let asks = with alloc = alloc { current.keep_asks(ended) };
                 let owner = current.owner(test)?;
-                current.changes.push(Change { suite: owner, test, last: Some(Last::Passed { address }), micros: ended.ran.micros, asks: Some(asks) });
+                with alloc = alloc {
+                    current.changes.push(Change { suite: owner, test, last: Some(Last::Passed { address }), micros: ended.ran.micros, asks: Some(asks) });
+                }
                 file(owner, test, address, &ended.held, &pass, alloc, out, &mut self.flaky)?;
             }
             plan::Effect::Report { test, outcome } => {
@@ -910,9 +927,11 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                         } else {
                             out.push(Effect::Print { text });
                         }
-                        let asks = current.keep_asks(ended);
+                        let asks = with alloc = alloc { current.keep_asks(ended) };
                         let owner = current.owner(test)?;
-                        current.changes.push(Change { suite: owner, test, last: Some(Last::Failed), micros: ended.ran.micros, asks: Some(asks) });
+                        with alloc = alloc {
+                            current.changes.push(Change { suite: owner, test, last: Some(Last::Failed), micros: ended.ran.micros, asks: Some(asks) });
+                        }
                         // Filed BESIDE any pass at its address; a kill before the marks were read
                         // has no address and is reported only.
                         if let Some(address) = ended.address {
@@ -922,9 +941,11 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                     }
                     (Outcome::Failed { .. }, None) => return Err(LoopError::Verdict { test }),
                     (Outcome::Passed { kept: Err(why), .. }, Some(ended)) => {
-                        let asks = current.keep_asks(ended);
+                        let asks = with alloc = alloc { current.keep_asks(ended) };
                         let owner = current.owner(test)?;
-                        current.changes.push(Change { suite: owner, test, last: Some(Last::NotKept(why)), micros: ended.ran.micros, asks: Some(asks) });
+                        with alloc = alloc {
+                            current.changes.push(Change { suite: owner, test, last: Some(Last::NotKept(why)), micros: ended.ran.micros, asks: Some(asks) });
+                        }
                         if let Some(detail) = ended.detail.not_kept_detail
                             && !detail.is_empty()
                         {
@@ -950,17 +971,20 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         self.filtered += current.plan.filtered_out();
         self.fail_fast_skipped = self.fail_fast_skipped.saturating_add(current.plan.fail_fast_skipped());
         if current.owners.is_some() {
-            let mut changes = Vec::with_capacity_in(current.changes.len(), self.alloc);
-            for change in &current.changes {
-                changes.push((change.suite, *change));
-            }
+            let mut changes = with alloc = self.alloc {
+                let mut changes = Scratch::with_capacity(current.changes.len());
+                changes.extend_from_iter(current.changes.iter().map(|change| (change.suite, *change)));
+                changes
+            };
             changes.sort_unstable_by_key(|(suite, change)| (*suite, change.test));
             for group in changes.chunk_by(|a, b| a.0 == b.0) {
                 let Some(&(owner, _)) = group.first() else { continue };
                 current.suite = owner;
                 current.head = current.head_of(owner);
                 current.changes.clear();
-                current.changes.extend(group.iter().map(|(_, change)| *change));
+                with alloc = self.alloc {
+                    current.changes.extend_from_iter(group.iter().map(|(_, change)| *change));
+                }
                 write_records(&mut current, self.alloc, out)?;
             }
             self.details.sort_unstable_by_key(|(row, _)| *row);
@@ -1203,33 +1227,35 @@ impl<'a, 'r> TestLoop<'a, 'r> {
     /// The failed and not-run tests grouped by cause, the largest group first: one line per
     /// cause with its count and its first [`PATHS_SHOWN`] paths, at most [`GROUPS_SHOWN`] causes.
     fn groups(&self, out: &mut AVec<'a, u8>) -> Result<(), LoopError> {
-        let colour = self.config.style.colour;
-        let mut not_run: AVec<'_, (&str, &str)> = Vec::with_capacity_in(self.not_run.len() + self.not_built.len(), self.alloc);
-        for row in &self.not_run {
-            not_run.push((row.why, row.path));
-        }
-        for row in &self.not_built {
-            not_run.push((row.group.as_str(), row.path));
-        }
-        let mut failed: AVec<'_, (&str, &str)> = Vec::new_in(self.alloc);
-        for entry in &self.entries {
-            if let Outcome::Failed { why, .. } = entry.outcome {
-                failed.push((failure_group(why), entry.path));
+        with alloc = self.alloc {
+            let colour = self.config.style.colour;
+            let mut not_run = Scratch::with_capacity(self.not_run.len() + self.not_built.len());
+            for row in &self.not_run {
+                not_run.push((row.why, row.path));
             }
-        }
-        for (label, mut rows) in [("NOT RUN", not_run), ("FAILED", failed)] {
-            if rows.is_empty() {
-                continue;
+            for row in &self.not_built {
+                not_run.push((row.group.as_str(), row.path));
             }
-            rows.sort_unstable();
-            let mut causes: AVec<'_, (usize, &str, &[(&str, &str)])> = Vec::new_in(self.alloc);
-            for group in rows.chunk_by(|a, b| a.0 == b.0) {
-                let Some(&(cause, _)) = group.first() else { continue };
-                causes.push((group.len(), cause, group));
+            let mut failed = Scratch::new();
+            for entry in &self.entries {
+                if let Outcome::Failed { why, .. } = entry.outcome {
+                    failed.push((failure_group(why), entry.path));
+                }
             }
-            // Causes are distinct, so the order is total.
-            causes.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-            write_groups(&mut Text(&mut *out), label, colour, rows.len(), &causes).map_err(|_| LoopError::Report(ReportError::Write))?;
+            for (label, mut rows) in [("NOT RUN", not_run), ("FAILED", failed)] {
+                if rows.is_empty() {
+                    continue;
+                }
+                rows.sort_unstable();
+                let mut causes = Scratch::new();
+                for group in rows.chunk_by(|a, b| a.0 == b.0) {
+                    let Some(&(cause, _)) = group.first() else { continue };
+                    causes.push((group.len(), cause, group));
+                }
+                // Causes are distinct, so the order is total.
+                causes.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+                write_groups(&mut Text(&mut *out), label, colour, rows.len(), &causes).map_err(|_| LoopError::Report(ReportError::Write))?;
+            }
         }
         Ok(())
     }
@@ -1461,91 +1487,94 @@ fn file<'a>(
 /// Writes the suite's new head and postings: every old row that did not move, every row that
 /// did, and the reads they ask (a read's newest digest wins).
 fn write_records<'a>(current: &mut Current<'_, '_>, alloc: Alloc<'a>, out: &mut AVec<'_, Effect<'a>>) -> Result<(), LoopError> {
-    let suite = current.suite;
-    current.changes.sort_by_key(|change| change.test);
-    let mut all: AVec<'_, Ask> = Vec::new_in(alloc);
-    let mut spec: AVec<'_, (TestId, Last, u64, usize, usize)> = Vec::new_in(alloc);
-    let mut olds = current.head.rows().peekable();
-    let mut next_change = 0;
-    loop {
-        let old = olds.peek().copied();
-        let change = current.changes.get(next_change).copied();
-        let (row, change) = match (old, change) {
-            (None, None) => break,
-            (Some(row), Some(change)) if row.kept.test == change.test => {
-                olds.next();
-                next_change += 1;
-                (Some(row), Some(change))
-            }
-            (Some(row), Some(change)) if row.kept.test < change.test => {
-                olds.next();
-                (Some(row), None)
-            }
-            (Some(row), None) => {
-                olds.next();
-                (Some(row), None)
-            }
-            (_, Some(change)) => {
-                next_change += 1;
-                (None, Some(change))
-            }
-        };
-        let start = all.len();
-        let (test, last, micros) = match (row, change) {
-            (_, Some(Change { last: None, .. })) => continue,
-            (_, Some(Change { test, last: Some(last), micros, .. })) => (test, last, micros),
-            (Some(row), None) => (row.kept.test, row.kept.last, row.kept.micros),
-            (None, None) => break,
-        };
-        match (change.and_then(|change| change.asks), row) {
-            (Some((from, len)), _) => all.extend_from_slice(&current.pool[from..from + len]),
-            (None, Some(row)) => {
-                for ask in current.head.asks(row) {
-                    all.push(ask);
+    with alloc = alloc {
+        let suite = current.suite;
+        current.changes.sort_by_key(|change| change.test);
+        let mut all = Scratch::new();
+        let mut spec = Scratch::new();
+        let mut olds = current.head.rows().peekable();
+        let mut next_change = 0;
+        loop {
+            let old = olds.peek().copied();
+            let change = current.changes.get(next_change).copied();
+            let (row, change) = match (old, change) {
+                (None, None) => break,
+                (Some(row), Some(change)) if row.kept.test == change.test => {
+                    olds.next();
+                    next_change += 1;
+                    (Some(row), Some(change))
                 }
+                (Some(row), Some(change)) if row.kept.test < change.test => {
+                    olds.next();
+                    (Some(row), None)
+                }
+                (Some(row), None) => {
+                    olds.next();
+                    (Some(row), None)
+                }
+                (_, Some(change)) => {
+                    next_change += 1;
+                    (None, Some(change))
+                }
+            };
+            let start = all.len();
+            let (test, last, micros) = match (row, change) {
+                (_, Some(Change { last: None, .. })) => continue,
+                (_, Some(Change { test, last: Some(last), micros, .. })) => (test, last, micros),
+                (Some(row), None) => (row.kept.test, row.kept.last, row.kept.micros),
+                (None, None) => break,
+            };
+            match (change.and_then(|change| change.asks), row) {
+                (Some((from, len)), _) => all.extend_from_slice(&current.pool[from..from + len]),
+                (None, Some(row)) => {
+                    for ask in current.head.asks(row) {
+                        all.push(ask);
+                    }
+                }
+                // An unsettled row with no old row cannot be: an unsettle names a head row.
+                (None, None) => return Err(LoopError::UnknownTest { test }),
             }
-            // An unsettled row with no old row cannot be: an unsettle names a head row.
-            (None, None) => return Err(LoopError::UnknownTest { test }),
+            spec.push((test, last, micros, start, all.len() - start));
         }
-        spec.push((test, last, micros, start, all.len() - start));
-    }
-    let mut rows: AVec<'_, HeadRow<'_>> = Vec::with_capacity_in(spec.len(), alloc);
-    let mut pairs: AVec<'_, (Ask, TestId)> = Vec::with_capacity_in(all.len(), alloc);
-    for (test, last, micros, start, len) in spec.iter().copied() {
-        let asks = &all[start..start + len];
-        rows.push(HeadRow { test, last, micros, asks });
-        for ask in asks {
-            pairs.push((*ask, test));
+        let mut rows = Scratch::with_capacity(spec.len());
+        let mut pairs = Scratch::with_capacity(all.len());
+        for (test, last, micros, start, len) in spec.iter().copied() {
+            let asks = &all[start..start + len];
+            rows.push(HeadRow { test, last, micros, asks });
+            for ask in asks {
+                pairs.push((*ask, test));
+            }
         }
-    }
-    // The reads: this request's first (newest), then the head's; one per name; only those asked.
-    let mut reads: AVec<'_, (ReadName, u8, ReadDigest)> = Vec::new_in(alloc);
-    for (name, digest) in current.reads.iter() {
-        reads.push((*name, 0, *digest));
-    }
-    for (name, digest) in current.head.reads() {
-        reads.push((name, 1, digest));
-    }
-    reads.sort_unstable();
-    reads.dedup_by(|later, first| later.0 == first.0);
-    let mut asked_reads: AVec<'_, ReadName> = Vec::new_in(alloc);
-    for ask in all.iter() {
-        if let Ask::Read(name) = ask {
-            asked_reads.push(*name);
+        // The reads: this request's first (newest), then the head's; one per name; only those asked.
+        let mut reads = Scratch::new();
+        for (name, digest) in current.reads.iter() {
+            reads.push((*name, 0u8, *digest));
         }
-    }
-    asked_reads.sort_unstable();
-    asked_reads.dedup();
-    let mut kept_reads: AVec<'_, (ReadName, ReadDigest)> = Vec::with_capacity_in(reads.len(), alloc);
-    for (name, _, digest) in reads.iter() {
-        if asked_reads.binary_search(name).is_ok() {
-            kept_reads.push((*name, *digest));
+        for (name, digest) in current.head.reads() {
+            reads.push((name, 1, digest));
         }
+        reads.sort_unstable();
+        let mut asked_reads = Scratch::new();
+        for ask in all.iter() {
+            if let Ask::Read(name) = ask {
+                asked_reads.push(*name);
+            }
+        }
+        asked_reads.sort_unstable();
+        dedup_sorted(&mut asked_reads);
+        let mut kept_reads = Scratch::with_capacity(reads.len());
+        let mut previous = None;
+        for (name, _, digest) in reads.iter() {
+            if previous != Some(*name) && asked_reads.binary_search(name).is_ok() {
+                kept_reads.push((*name, *digest));
+            }
+            previous = Some(*name);
+        }
+        let head_bytes = head::encode(&rows, &kept_reads, alloc).map_err(|error| LoopError::Head { suite, error })?;
+        let postings_bytes = postings::encode(&pairs, alloc).map_err(|error| LoopError::Postings { suite, error })?;
+        out.push(Effect::WriteHead { suite, bytes: head_bytes });
+        out.push(Effect::WritePostings { suite, bytes: postings_bytes });
     }
-    let head_bytes = head::encode(&rows, &kept_reads, alloc).map_err(|error| LoopError::Head { suite, error })?;
-    let postings_bytes = postings::encode(&pairs, alloc).map_err(|error| LoopError::Postings { suite, error })?;
-    out.push(Effect::WriteHead { suite, bytes: head_bytes });
-    out.push(Effect::WritePostings { suite, bytes: postings_bytes });
     Ok(())
 }
 

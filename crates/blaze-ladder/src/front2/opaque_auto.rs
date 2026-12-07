@@ -44,9 +44,10 @@ use std::boxed::Box;
 use std::format;
 
 use blaze_flow_lower::InteriorPart;
-use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
 use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, CoroutineFacts, Hidden, ItemKey, List, PNode, PTy, PTys, PortableTys};
 
@@ -57,6 +58,7 @@ use super::exact_interior::{BlockInterior, Exacts, exact_interiors};
 use super::source::NamesSource;
 use super::spell::Spelling;
 use super::world_items::Gap;
+use crate::guarded::{Covariant, dedup_sorted, guard};
 
 /// The most defining bodies one work list checks (rule 18).
 pub const MOST_DEFINES: u32 = 256;
@@ -64,9 +66,9 @@ pub const MOST_DEFINES: u32 = 256;
 /// One defining body's filed facts, their types in [`HiddenTable`]'s table.
 struct Row<'a> {
     /// Each opaque it defines and its hidden type (`Checked::hidden`, copied).
-    hidden: Vec<(ItemKey, PTy), Alloc<'a>>,
+    hidden: Covariant<'a, CapVec<(ItemKey, PTy)>>,
     /// Each block or async closure's call future, by its owner-relative coroutine ordinal.
-    coroutines: Vec<(u32, PTy, FiledInterior), Alloc<'a>>,
+    coroutines: Covariant<'a, CapVec<(u32, PTy, FiledInterior)>>,
 }
 
 /// What a filed coroutine row's interior is.
@@ -121,17 +123,17 @@ pub struct HiddenTable<'a> {
     /// Every filed type, copied out of its defining record's table (only what the rows reach).
     tys: PortableTys<'a>,
     /// By the defining fn's checker key.
-    rows: HashMap<ItemKey, Row<'a>, Alloc<'a>>,
+    rows: Covariant<'a, Map<ItemKey, Row<'a>>>,
     /// Reverse index from each filed opaque's key to the defining fn's checker key in `rows`
     /// (needed for TAIT opaques whose owner in `Store::opaques` is the type alias, not the
     /// `#[define_opaque(..)]` defining fn).
-    opaque_owner: HashMap<ItemKey, ItemKey, Alloc<'a>>,
+    opaque_owner: Covariant<'a, Map<ItemKey, ItemKey>>,
     /// Memo of each crate's `#[define_opaque(..)]` defining fns for TAIT reveal.
     pub(super) definers: super::tait::Definers<'a>,
     /// The opaques the running check reads the hidden type of (its own leak list, sorted).
-    leaking: Vec<ItemKey, Alloc<'a>>,
+    leaking: Covariant<'a, CapVec<ItemKey>>,
     /// The defining fns on the work list while [`define`] runs.
-    defining: Vec<ItemKey, Alloc<'a>>,
+    defining: Covariant<'a, CapVec<ItemKey>>,
     /// The opaque a body checked by the work list stopped on, not filed yet.
     wanted: Option<ItemKey>,
     /// The cycle a body checked by the work list stopped on (`opaque`, the body asking): the
@@ -168,11 +170,11 @@ impl<'a> HiddenTable<'a> {
         HiddenTable {
             alloc,
             tys: PortableTys::new_in(alloc),
-            rows: HashMap::new_in(alloc),
-            opaque_owner: HashMap::new_in(alloc),
+            rows: Covariant::new(Map::new(), alloc),
+            opaque_owner: Covariant::new(Map::new(), alloc),
             definers: super::tait::Definers::new_in(alloc),
-            leaking: Vec::new_in(alloc),
-            defining: Vec::new_in(alloc),
+            leaking: Covariant::new(CapVec::new(), alloc),
+            defining: Covariant::new(CapVec::new(), alloc),
             wanted: None,
             cycle: None,
         }
@@ -204,8 +206,14 @@ impl<'a> HiddenTable<'a> {
     /// The running check's leak list (the check loop sets it before each round's world).
     pub fn set_leaking(&mut self, leaks: &[ItemKey]) {
         self.leaking.clear();
-        for &k in leaks {
-            self.leaking.push(k);
+        with alloc = self.alloc {
+            self.leaking.extend_from_slice(leaks);
+        }
+    }
+
+    fn push_defining(&mut self, owner: ItemKey) {
+        with alloc = self.alloc {
+            self.defining.push(owner);
         }
     }
 
@@ -221,7 +229,7 @@ impl<'a> HiddenTable<'a> {
         if !seen {
             return HiddenAnswer::Opaque;
         }
-        let row = self.rows.get(&owner).or_else(|| self.opaque_owner.get(&filed).and_then(|definer| self.rows.get(definer)));
+        let row = (*self.rows).get(&owner).or_else(|| (*self.opaque_owner).get(&filed).and_then(|definer| (*self.rows).get(definer)));
         match row.and_then(|row| row.hidden.iter().find(|h| h.0 == filed)) {
             Some(&(_, ty)) => HiddenAnswer::Known(Hidden { ty, types: self.tys.view() }),
             None => HiddenAnswer::NoneGiven,
@@ -232,7 +240,7 @@ impl<'a> HiddenTable<'a> {
     /// or the candidate tuple marked [`tc::InteriorIs::Superset`] where flow was refused.
     /// Structural auto-trait selection requires the exact row.
     pub fn coroutine(&self, owner: ItemKey, ordinal: u32) -> CoroutineAnswer<'_> {
-        let Some(row) = self.rows.get(&owner) else { return CoroutineAnswer::Unfiled };
+        let Some(row) = (*self.rows).get(&owner) else { return CoroutineAnswer::Unfiled };
         let Some(&(_, output, interior)) = row.coroutines.iter().find(|c| c.0 == ordinal) else { return CoroutineAnswer::NoOrdinal };
         let (interior, is) = match interior {
             FiledInterior::Exact(t) => (t, tc::InteriorIs::Exact),
@@ -252,13 +260,13 @@ impl<'a> HiddenTable<'a> {
         &self, owner: ItemKey, scratch: Alloc<'_>, mut put: impl FnMut(super::reads::Fact, u64),
     ) -> Result<(), tc::CheckError> {
         use super::reads::{Fact, FactKind};
-        let Some(row) = self.rows.get(&owner) else { return Ok(()) };
+        let Some(row) = (*self.rows).get(&owner) else { return Ok(()) };
         let types = self.tys.view();
-        for &(opaque, ty) in &row.hidden {
+        for &(opaque, ty) in row.hidden.iter() {
             let digest = Hidden { ty, types }.answer_digest(scratch)?;
             put(Fact { kind: FactKind::Opaque, key: opaque.0, detail: 0 }, digest);
         }
-        for &(ordinal, output, interior) in &row.coroutines {
+        for &(ordinal, output, interior) in row.coroutines.iter() {
             // The answer `coroutine` gives, digested as the reader's list digests it: a
             // superset record is a read too, and its digest differs from the exact one's
             // (blaze-typeck world.rs `InteriorIs`), so a repaired flow enters its readers again.
@@ -274,12 +282,12 @@ impl<'a> HiddenTable<'a> {
     }
 
     fn gives(&self, owner: ItemKey, opaque: ItemKey) -> bool {
-        self.rows.get(&owner).is_some_and(|row| row.hidden.iter().any(|h| h.0 == opaque))
+        (*self.rows).get(&owner).is_some_and(|row| row.hidden.iter().any(|h| h.0 == opaque))
     }
 
     /// Other bodies may read a coroutine even when its owner defines no opaque.
     fn wants(&self, owner: ItemKey, exprs: &[tc::Expr], done: &Checked<'_>) -> bool {
-        if let Some(row) = self.rows.get(&owner) {
+        if let Some(row) = (*self.rows).get(&owner) {
             // Only a newly checked producer can supply more precise facts. A read of its
             // existing row does no flow work.
             return row.coroutines.iter().any(|&(_, _, interior)| !interior.is_exact());
@@ -295,15 +303,7 @@ impl<'a> HiddenTable<'a> {
     /// flow was refused: exact_interior.rs's module doc).
     fn file_row(
         &mut self, body: &tc::BodyView<'_>, head: &super::heads::FnHead<'_>, done: &Checked<'_>, exacts: Option<&Exacts<'_>>,
-    ) -> Result<(), HiddenFail> {
-        let owner = body.owner;
-        let from = done.types.view();
-        // The roots: each hidden type, then each async block's output and its interior (the
-        // superset, one root, or the exact interior's parts, one root each).
-        let mut roots: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(done.hidden.len(), self.alloc);
-        for &(_, t) in done.hidden.iter() {
-            roots.push(t);
-        }
+    ) -> Result<(), HiddenFail> using alloc: Alloc<'a> {
         #[derive(Clone, Copy)]
         enum InteriorRoots<'r> {
             Checked,
@@ -313,7 +313,13 @@ impl<'a> HiddenTable<'a> {
             /// The check's tuple, no superset: the captured places are not known.
             CapturesUnknown,
         }
-        let mut blocks = Vec::new_in(self.alloc);
+        let owner = body.owner;
+        let from = done.types.view();
+        // The roots: each hidden type, then each async block's output and its interior (the
+        // superset, one root, or the exact interior's parts, one root each).
+        let mut roots = Covariant::new(CapVec::with_capacity(done.hidden.len()), alloc);
+        let mut blocks = Covariant::new(CapVec::new(), alloc);
+        roots.extend_from_iter(done.hidden.iter().map(|&(_, t)| t));
         for i in 0..body.exprs.len() {
             let e = tc::ExprId(i as u32);
             if let Some((at, output, interior)) = done.coroutine_at(body, e).map_err(HiddenFail::Coroutine)? {
@@ -340,12 +346,12 @@ impl<'a> HiddenTable<'a> {
                 }
             }
         }
-        let copied = copy_reached(from, &roots, &mut self.tys, self.alloc, body, head).map_err(|why| HiddenFail::Copy { owner, why })?;
-        let mut hidden = Vec::with_capacity_in(done.hidden.len(), self.alloc);
+        let copied = copy_reached(from, &roots, &mut self.tys, body, head).map_err(|why| HiddenFail::Copy { owner, why })?;
+        let mut hidden = Covariant::new(CapVec::with_capacity(done.hidden.len()), alloc);
         for (i, &(k, _)) in done.hidden.iter().enumerate() {
             hidden.push((k, copied[i]));
         }
-        let mut coroutines = Vec::with_capacity_in(blocks.len(), self.alloc);
+        let mut coroutines = Covariant::new(CapVec::with_capacity(blocks.len()), alloc);
         for &(at, first, source) in blocks.iter() {
             let interior = match source {
                 InteriorRoots::Superset => FiledInterior::Superset(copied[first + 1]),
@@ -357,9 +363,9 @@ impl<'a> HiddenTable<'a> {
         }
         // A later flow result may complete an earlier check. Its owner, output and opaque
         // definitions still belong to the same snapshot. An exact witness never regresses.
-        if let Some(prior) = self.rows.get(&owner) {
+        if let Some(prior) = (*self.rows).get(&owner) {
             let changed = HiddenFail::Copy { owner, why: "two checks of the same owner gave different coroutine or opaque facts" };
-            if prior.hidden != hidden || prior.coroutines.len() != coroutines.len() {
+            if prior.hidden.as_slice() != hidden.as_slice() || prior.coroutines.len() != coroutines.len() {
                 return Err(changed);
             }
             for (&(old_at, old_output, previous), (at, output, next)) in prior.coroutines.iter().zip(coroutines.iter_mut()) {
@@ -381,7 +387,7 @@ impl<'a> HiddenTable<'a> {
                 }
             }
         }
-        for &(k, _) in &hidden {
+        for &(k, _) in hidden.iter() {
             self.opaque_owner.insert(k, owner);
         }
         self.rows.insert(owner, Row { hidden, coroutines });
@@ -390,9 +396,10 @@ impl<'a> HiddenTable<'a> {
 
     /// The exact interior is a set for structural auto traits. Two callers file that
     /// set in the same order even when their tables interned its elements differently.
-    fn exact_tuple(&mut self, owner: ItemKey, parts: &[InteriorPart], tys: &[PTy]) -> Result<PTy, HiddenFail> {
+    fn exact_tuple(&mut self, owner: ItemKey, parts: &[InteriorPart], tys: &[PTy]) -> Result<PTy, HiddenFail> using alloc: Alloc<'_> {
         let full = || HiddenFail::Copy { owner, why: "the hidden types' table is full" };
-        let mut elems: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(parts.len(), self.alloc);
+        let mut elems = guard(CapVec::with_capacity(parts.len()), alloc);
+        let elems = &mut elems.0;
         for (p, &t) in parts.iter().zip(tys) {
             elems.push(match p.wrap {
                 Some(m) => self.tys.intern(PNode::Ref(m, t)).map_err(|_| full())?,
@@ -401,20 +408,21 @@ impl<'a> HiddenTable<'a> {
         }
         if elems.len() > 1 {
             let types = self.tys.view();
-            let mut ordered = Vec::with_capacity_in(elems.len(), self.alloc);
-            for &ty in &elems {
+            let mut ordered = guard(CapVec::with_capacity(elems.len()), alloc);
+            let ordered = &mut ordered.0;
+            for &ty in elems.iter() {
                 let digest = Hidden { ty, types }.answer_digest(self.alloc).map_err(HiddenFail::Coroutine)?;
                 ordered.push((digest, ty));
             }
             ordered.sort_unstable();
-            ordered.dedup();
+            dedup_sorted(ordered);
             if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                 return Err(HiddenFail::Copy { owner, why: "distinct coroutine interior types have one content digest" });
             }
             elems.clear();
-            elems.extend(ordered.iter().map(|&(_, ty)| ty));
+            elems.extend_from_iter(ordered.iter().map(|&(_, ty)| ty));
         }
-        let list = self.tys.intern_list(&elems).map_err(|_| full())?;
+        let list = self.tys.intern_list(elems).map_err(|_| full())?;
         self.tys.intern(PNode::Tuple(list)).map_err(|_| full())
     }
 }
@@ -538,7 +546,10 @@ pub(crate) fn file<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, body: &Bo
     let head = r.store.fns.get(&owner).ok_or_else(|| gap(owner, HiddenFail::Copy {
         owner, why: "missing function head for the coroutine owner's generic arguments",
     }))?;
-    r.store.hidden.file_row(&body.typeck.view(tc::PTys::EMPTY), head, done, exacts.as_ref()).map_err(|f| gap(owner, f))
+    with alloc = r.store.hidden.alloc {
+        r.store.hidden.file_row(&body.typeck.view(tc::PTys::EMPTY), head, done, exacts.as_ref())
+    }
+    .map_err(|f| gap(owner, f))
 }
 
 /// After a round of `owner`'s check stopped with `error`: whether the round is to run again
@@ -605,7 +616,7 @@ pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_
         return Err(HiddenFail::Cycle { opaque: owner, asked_by: owner, shown: shown(r, owner) });
     }
     let saved_defining_len = r.store.hidden.defining.len();
-    r.store.hidden.defining.push(owner);
+    r.store.hidden.push_defining(owner);
     let mut got = Err(HiddenFail::TooMany { opaque: owner, most: MOST_DEFINES });
     for _ in 0..MOST_DEFINES {
         if r.store.closures.has_owner(owner) && r.store.hidden.filed(owner) {
@@ -627,14 +638,12 @@ pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_
                     break;
                 }
                 (None, Some(w)) => {
-                    let mut stack: Vec<ItemKey, Alloc<'static>> = r.store.hidden.new_leaks();
-                    stack.push(w);
-                    if let Err(err) = run(r, &mut stack, true) {
+                    if let Err(err) = define_work(r, w, true) {
                         got = Err(err);
                         break;
                     }
                     r.store.hidden.defining.truncate(saved_defining_len);
-                    r.store.hidden.defining.push(owner);
+                    r.store.hidden.push_defining(owner);
                 }
                 (None, None) => {
                     got = Err(HiddenFail::Defining { opaque: owner, owner, shown: shown(r, owner), why });
@@ -650,13 +659,20 @@ pub(crate) fn define_owner_for_reveal<'n, S: NamesSource<'n>>(r: &mut Records<'_
 }
 
 fn define_with<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), HiddenFail> {
-    let mut stack: Vec<ItemKey, Alloc<'static>> = r.store.hidden.new_leaks();
-    stack.push(opaque);
-    let got = run(r, &mut stack, allow_alias);
+    let got = define_work(r, opaque, allow_alias);
     r.store.hidden.defining.clear();
     r.store.hidden.wanted = None;
     r.store.hidden.cycle = None;
     got
+}
+
+fn define_work<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(), HiddenFail> {
+    let alloc = r.store.hidden.alloc;
+    let mut stack = guard(CapVec::new(), alloc);
+    with alloc = alloc {
+        stack.0.push(opaque);
+        run(r, &mut stack.0, allow_alias)
+    }
 }
 
 fn definer_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, opaque: ItemKey, allow_alias: bool) -> Result<(ItemKey, ItemKey), HiddenFail> {
@@ -678,7 +694,7 @@ fn definer_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, opaque: ItemKey, a
     Ok((filed, owner))
 }
 
-fn run<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, stack: &mut Vec<ItemKey, Alloc<'static>>, allow_alias: bool) -> Result<(), HiddenFail> {
+fn run<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, stack: &mut CapVec<ItemKey>, allow_alias: bool) -> Result<(), HiddenFail> using alloc: Alloc<'_> {
     for _ in 0..MOST_DEFINES {
         let Some(&opaque) = stack.last() else { return Ok(()) };
         let (filed, owner) = definer_of(r, opaque, allow_alias)?;
@@ -694,7 +710,7 @@ fn run<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, stack: &mut Vec<ItemK
         r.store.hidden.defining.clear();
         for &o in stack.iter() {
             if let Ok((_, w)) = definer_of(r, o, allow_alias) {
-                r.store.hidden.defining.push(w);
+                r.store.hidden.push_defining(w);
             }
         }
         match check_defining(r, opaque, owner)? {
@@ -790,20 +806,17 @@ fn check_defining<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, opaque: It
 /// coroutine row and arguments so a reader can retrieve its facts. A hole or an error type is refused:
 /// a clean record holds none (`CheckError::UnknownInCleanBody`).
 fn copy_reached<'a>(
-    from: PTys<'_>, roots: &[PTy], out: &mut PortableTys<'a>, alloc: Alloc<'a>,
+    from: PTys<'_>, roots: &[PTy], out: &mut PortableTys<'a>,
     body: &tc::BodyView<'_>, head: &super::heads::FnHead<'_>,
-) -> Result<Vec<PTy, Alloc<'a>>, &'static str> {
+) -> Result<Covariant<'a, CapVec<PTy>>, &'static str> using alloc: Alloc<'a> {
     const PAST: &str = "a type past its record's table";
     const FULL: &str = "the hidden types' table is full";
     let n = from.len();
-    let mut seen: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        seen.push(false);
-    }
-    let mut work: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(roots.len(), alloc);
-    for &t in roots {
-        work.push(t);
-    }
+    let mut seen = guard(CapVec::with_capacity(n), alloc);
+    seen.0.resize(n, false);
+    let seen = &mut seen.0;
+    let mut work = guard(CapVec::from_slice(roots), alloc);
+    let work = &mut work.0;
     while let Some(t) = work.pop() {
         let at = t.0 as usize;
         match seen.get(at) {
@@ -815,16 +828,17 @@ fn copy_reached<'a>(
         let node = from.node(t).map_err(|_| PAST)?;
         // A nested future becomes a coroutine carrying `owner_args`, never its own output/interior.
         if !matches!(node, PNode::Future(..)) {
-            from.children_of(node, &mut work).map_err(|_| PAST)?;
+            super::types::type_children_into(from, node, work).map_err(|_| PAST)?;
         }
     }
-    let mut mapped: Vec<Option<PTy>, Alloc<'a>> = Vec::with_capacity_in(n, alloc);
-    for _ in 0..n {
-        mapped.push(None);
-    }
-    let mut kids: Vec<PTy, Alloc<'a>> = Vec::new_in(alloc);
+    let mut mapped = guard(CapVec::with_capacity(n), alloc);
+    mapped.0.resize(n, None);
+    let mapped = &mut mapped.0;
+    let mut kids = guard(CapVec::new(), alloc);
+    let kids = &mut kids.0;
     let generics = head.parent + head.own;
-    let mut params = Vec::with_capacity_in(generics as usize, alloc);
+    let mut params = guard(CapVec::with_capacity(generics as usize), alloc);
+    let params = &mut params.0;
     for i in 0..generics {
         let is_const = head.consts.iter().any(|&(index, _)| index == i);
         let param = if is_const { PNode::ConstParam(i) } else { PNode::Param(i) };
@@ -888,7 +902,7 @@ fn copy_reached<'a>(
         };
         mapped[i] = Some(out.intern(copied).map_err(|_| FULL)?);
     }
-    let mut got = Vec::with_capacity_in(roots.len(), alloc);
+    let mut got = Covariant::new(CapVec::with_capacity(roots.len()), alloc);
     for &t in roots {
         got.push(mapped.get(t.0 as usize).copied().flatten().ok_or(PAST)?);
     }
@@ -996,12 +1010,7 @@ fn main() {}
         assert_eq!(d.code, "E0277", "{bad:?}");
     }
 
-    /// The same `Rc<u8>` occurs in both async bodies. Only a value that still
-    /// belongs to the future at suspension can prevent moving it to another thread. Before
-    /// flow, both a sendable candidate tuple and one containing `Rc` leave the obligation open.
-    #[test]
-    fn an_async_fns_send_bound_waits_for_its_exact_interior() {
-        const SOURCE: &str = r#"
+    const EXACT_INTERIOR_SOURCE: &str = r#"
 use std::rc::Rc;
 fn require_send<T: Send>(_: T) {}
 fn require_unit_output<F: std::future::Future<Output = ()>>(_: F) {}
@@ -1042,9 +1051,15 @@ fn pinned() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
 fn boxed() -> Box<dyn std::future::Future<Output = ()> + Send> { Box::new(bytes_only()) }
 fn main() {}
 "#;
+
+    /// The same `Rc<u8>` occurs in both async bodies. Only a value that still
+    /// belongs to the future at suspension can prevent moving it to another thread. Before
+    /// flow, both a sendable candidate tuple and one containing `Rc` leave the obligation open.
+    #[test]
+    fn an_async_fns_send_bound_waits_for_its_exact_interior() {
         let alloc = blaze_own::testing::heap().alloc();
         let tc = fixture_toolchain();
-        let files = [("/witness/src/main.rs".to_owned(), SOURCE.to_owned())];
+        let files = [("/witness/src/main.rs".to_owned(), EXACT_INTERIOR_SOURCE.to_owned())];
         let user = UserCrate {
             name: "witness", dir: "/witness/", root: "/witness/src/main.rs", files: &files,
             edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"), panic: blaze_build::Panic::Unwind,
@@ -1054,7 +1069,7 @@ fn main() {}
         let inputs = Inputs::new(&user, &tc).expect("fixture crate");
         let crates = inputs.crates();
         let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
-        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let sources = [SourceFile { path: "src/main.rs", text: EXACT_INTERIOR_SOURCE }];
         let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fixture world");
         let bodies = world.bodies(alloc);
         let body = |name: &str| {
@@ -1072,7 +1087,9 @@ fn main() {}
         let producer = world.check_then(body("dropped_before"), Stalls::Gap, alloc, |r, lowered, done| {
             let view = lowered.typeck.view(blaze_typeck::PTys::EMPTY);
             let head = r.store.fns.get(&view.owner).expect("the defining fn's signature");
-            provisional.file_row(&view, head, done, None).expect("file without flow facts");
+            with alloc = provisional.alloc {
+                provisional.file_row(&view, head, done, None).expect("file without flow facts");
+            }
             let (ordinal, ..) = done.coroutine_at(&view, view.root).expect("the root block's facts").expect("an async fn");
             root_coroutine = Some((view.owner, ordinal));
         });
@@ -1082,7 +1099,9 @@ fn main() {}
         let bytes = world.check_then(body("bytes_only"), Stalls::Gap, alloc, |r, lowered, done| {
             let view = lowered.typeck.view(blaze_typeck::PTys::EMPTY);
             let head = r.store.fns.get(&view.owner).expect("the defining fn's signature");
-            provisional.file_row(&view, head, done, None).expect("file without flow facts");
+            with alloc = provisional.alloc {
+                provisional.file_row(&view, head, done, None).expect("file without flow facts");
+            }
             let (ordinal, ..) = done.coroutine_at(&view, view.root).expect("the root block's facts").expect("an async fn");
             bytes_coroutine = Some((view.owner, ordinal));
         });

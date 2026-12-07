@@ -40,6 +40,7 @@
 //!      (the parameters move into the future; their drop order is the `let`s')
 //! ```
 
+use blaze_own::{Alloc, LinearGuard, cap::Vec};
 use blaze_surface::Range;
 
 use crate::form::*;
@@ -57,7 +58,7 @@ impl Machine<'_, '_, '_, '_> {
     /// A path to a lang item, read by the body.
     fn lang_path(&mut self, lang: LangItem, r: Range) -> PathIdx {
         self.out.langs |= lang.bit();
-        let segments = List { start: idx(self.out.rows.len()), len: 0 };
+        let segments = List { start: idx(self.out.buffers.0.rows.len()), len: 0 };
         let p = PathRef { segments, absolute: false, scope: Some(self.scope()), lang: Some(lang) };
         self.put_path(p, r)
     }
@@ -65,14 +66,14 @@ impl Machine<'_, '_, '_, '_> {
     fn lang_call(&mut self, lang: LangItem, args: &[ExprId], r: Range) -> ExprId {
         let path = self.lang_path(lang, r);
         let callee = self.put_expr(Expr::Path(path), r);
-        let start = idx(self.out.ids.len());
-        self.out.ids.extend(args.iter().map(|a| a.0));
+        let start = idx(self.out.buffers.0.ids.len());
+        with alloc = self.allocator() { self.out.buffers.0.ids.extend_from_iter(args.iter().map(|a| a.0)) };
         self.put_expr(Expr::Call { callee, args: List { start, len: idx(args.len()) } }, r)
     }
 
     /// An expression naming a binding made here: a local with a path of no segments.
     pub(crate) fn hygienic_local(&mut self, pat: PatId, r: Range) -> ExprId {
-        let segments = List { start: idx(self.out.rows.len()), len: 0 };
+        let segments = List { start: idx(self.out.buffers.0.rows.len()), len: 0 };
         let path = self.put_path(PathRef { segments, absolute: false, scope: Some(self.scope()), lang: None }, r);
         self.put_expr(Expr::Local { pat, path }, r)
     }
@@ -89,23 +90,25 @@ impl Machine<'_, '_, '_, '_> {
         if elems.is_empty() {
             return self.put_pat(Pat::Path(path), r);
         }
-        let start = idx(self.out.ids.len());
-        self.out.ids.extend(elems.iter().map(|p| p.0));
+        let start = idx(self.out.buffers.0.ids.len());
+        with alloc = self.allocator() { self.out.buffers.0.ids.extend_from_iter(elems.iter().map(|p| p.0)) };
         self.put_pat(Pat::TupleStruct { path, elems: List { start, len: idx(elems.len()) }, rest: None }, r)
     }
 
     fn arms(&mut self, arms: &[Arm], r: Range) -> List {
-        let start = idx(self.out.rows.len());
+        let start = idx(self.out.buffers.0.rows.len());
         for a in arms {
-            self.out.rows.push(a.encode());
-            self.out.row_ranges.push(r);
+            with alloc = self.allocator() {
+                self.out.buffers.0.rows.push(a.encode());
+                self.out.buffers.0.row_ranges.push(r);
+            }
         }
         List { start, len: idx(arms.len()) }
     }
 
     fn block_of(&mut self, stmts: &[StmtId], tail: Option<ExprId>, kind: BlockKind, r: Range) -> ExprId {
-        let start = idx(self.out.ids.len());
-        self.out.ids.extend(stmts.iter().map(|s| s.0));
+        let start = idx(self.out.buffers.0.ids.len());
+        with alloc = self.allocator() { self.out.buffers.0.ids.extend_from_iter(stmts.iter().map(|s| s.0)) };
         let scope = self.scope();
         self.put_expr(Expr::Block { stmts: List { start, len: idx(stmts.len()) }, tail, scope, kind }, r)
     }
@@ -113,27 +116,27 @@ impl Machine<'_, '_, '_, '_> {
     /// Recognizes `for pat in col_root.indices() { .. }` where `pat` is a binding pattern and
     /// `head` is a zero-arg `.indices()` call on a local container `col_root`.
     fn detect_for_indices(&self, pat: PatId, head: ExprId) -> Option<PatId> {
-        let pat_node = self.out.pats.get(pat.0 as usize).copied()?;
+        let pat_node = self.out.buffers.0.pats.get(pat.0 as usize).copied()?;
         if !matches!(Pat::decode(pat_node), Ok(Pat::Bind { .. })) {
             return None;
         }
         let indices_name = blaze_typeck::Name::of("indices").0;
         let mut cur = head;
         for _ in 0..8 {
-            let expr = Expr::decode(self.out.exprs.get(cur.0 as usize).copied()?).ok()?;
+            let expr = Expr::decode(self.out.buffers.0.exprs.get(cur.0 as usize).copied()?).ok()?;
             match expr {
                 Expr::Paren(inner) => cur = inner,
                 Expr::MethodCall { row, .. } => {
-                    let m = MethodCall::decode(self.out.rows.get(row.0 as usize).copied()?).ok()?;
+                    let m = MethodCall::decode(self.out.buffers.0.rows.get(row.0 as usize).copied()?).ok()?;
                     if m.args.len != 0 {
                         return None;
                     }
-                    if self.out.names.get(m.name.0 as usize).copied() != Some(indices_name) {
+                    if self.out.buffers.0.names.get(m.name.0 as usize).copied() != Some(indices_name) {
                         return None;
                     }
                     let mut recv = m.receiver;
                     for _ in 0..8 {
-                        let r_expr = Expr::decode(self.out.exprs.get(recv.0 as usize).copied()?).ok()?;
+                        let r_expr = Expr::decode(self.out.buffers.0.exprs.get(recv.0 as usize).copied()?).ok()?;
                         match r_expr {
                             Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => recv = inner,
                             Expr::Local { pat: col_root, .. } => return Some(col_root),
@@ -150,7 +153,7 @@ impl Machine<'_, '_, '_, '_> {
 
     /// `for PAT in HEAD BODY`; the user's `break`s and `continue`s target `inner_loop`.
     pub(crate) fn for_loop(&mut self, pat: PatId, head: ExprId, body: ExprId, cost: LoopCost, r: Range) -> ForParts {
-        let head_r = self.out.expr_ranges[head.0 as usize];
+        let head_r = self.out.buffers.0.expr_ranges[head.0 as usize];
         let loop_source = match self.detect_for_indices(pat, head) {
             Some(col_root) => LoopSource::ForIndices { pat, col_root },
             None => LoopSource::ForLoop,
@@ -163,7 +166,7 @@ impl Machine<'_, '_, '_, '_> {
         };
         let none = self.lang_variant_pat(LangItem::OptionNone, &[], r);
         // `Some(PAT) => BODY`
-        let pat_r = self.out.pat_ranges[pat.0 as usize];
+        let pat_r = self.out.buffers.0.pat_ranges[pat.0 as usize];
         let some = self.lang_variant_pat(LangItem::OptionSome, &[pat], pat_r);
         // `mut iter`
         let iter = self.hygienic_bind("iter", true, head_r);
@@ -176,8 +179,8 @@ impl Machine<'_, '_, '_, '_> {
         let stmt = self.put_stmt(Stmt::Expr { expr: inner, semi: false });
         let loop_body = self.block_of(&[stmt], None, BlockKind::Plain, r);
         let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: loop_source, cost }, r);
-        if let Ok(Expr::Break { value, .. }) = Expr::decode(self.out.exprs[break_.0 as usize]) {
-            self.out.exprs[break_.0 as usize] = Expr::Break { value, target: Some(inner_loop) }.encode();
+        if let Ok(Expr::Break { value, .. }) = Expr::decode(self.out.buffers.0.exprs[break_.0 as usize]) {
+            self.out.buffers.0.exprs[break_.0 as usize] = Expr::Break { value, target: Some(inner_loop) }.encode();
         }
         // `match IntoIterator::into_iter(HEAD) { mut iter => loop { .. } }`
         let into_iter = self.lang_call(LangItem::IntoIterIntoIter, &[head], head_r);
@@ -194,7 +197,7 @@ impl Machine<'_, '_, '_, '_> {
         let if_ = self.put_expr(Expr::If { cond, then: body, else_: Some(else_) }, r);
         let block = self.block_of(&[], Some(if_), BlockKind::Plain, r);
         let lp = self.put_expr(Expr::Loop { body: block, source: LoopSource::While, cost }, r);
-        self.out.exprs[break_.0 as usize] = Expr::Break { value: None, target: Some(lp) }.encode();
+        self.out.buffers.0.exprs[break_.0 as usize] = Expr::Break { value: None, target: Some(lp) }.encode();
         lp
     }
 
@@ -254,15 +257,17 @@ impl Machine<'_, '_, '_, '_> {
         let mut n = 0;
         for (field, e) in [("start", lo), ("end", hi)] {
             if let Some(e) = e {
-                let er = self.out.expr_ranges[e.0 as usize];
+                let er = self.out.buffers.0.expr_ranges[e.0 as usize];
                 inits[n] = FieldInit { name: self.synth_name(field, er), expr: e, shorthand: false };
                 n += 1;
             }
         }
-        let start = idx(self.out.rows.len());
+        let start = idx(self.out.buffers.0.rows.len());
         for init in &inits[..n] {
-            self.out.rows.push(init.encode());
-            self.out.row_ranges.push(r);
+            with alloc = self.allocator() {
+                self.out.buffers.0.rows.push(init.encode());
+                self.out.buffers.0.row_ranges.push(r);
+            }
         }
         self.put_expr(Expr::Struct { path, fields: List { start, len: idx(n) }, base: StructBase::None }, r)
     }
@@ -297,15 +302,19 @@ impl Machine<'_, '_, '_, '_> {
     /// An `async fn`'s body: its parameters (`pats`, the written patterns) become the coroutine's
     /// moved arguments. Returns the body's root and the fn's parameter patterns, in `ids`.
     pub(crate) fn async_fn(&mut self, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) {
-        let mut stmts: blaze_own::AVec<'_, StmtId> = blaze_own::Vec::new_in(*self.vals.allocator());
-        let mut params: blaze_own::AVec<'_, u32> = blaze_own::Vec::new_in(*self.vals.allocator());
+        with alloc = self.scratch_allocator() { self.async_fn_in(pats, body, r) }
+    }
+
+    fn async_fn_in(&mut self, pats: &[u32], body: ExprId, r: Range) -> (ExprId, List) using alloc: Alloc<'_> {
+        let mut stmts = LinearGuard::new(Vec::new(), move |v: Vec<StmtId>| with alloc = alloc { v.free() });
+        let mut params = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         for (n, &orig) in pats.iter().enumerate() {
             let Some(orig) = unopt(orig).map(PatId) else {
                 params.push(NONE);
                 continue;
             };
-            let pr = self.out.pat_ranges[orig.0 as usize];
-            let simple = match Pat::decode(self.out.pats[orig.0 as usize]) {
+            let pr = self.out.buffers.0.pat_ranges[orig.0 as usize];
+            let simple = match Pat::decode(self.out.buffers.0.pats[orig.0 as usize]) {
                 Ok(Pat::Bind { ann: BindAnn { by_ref: None, .. }, name, sub: None, .. }) => Some(name),
                 _ => None,
             };
@@ -320,7 +329,7 @@ impl Machine<'_, '_, '_, '_> {
                 }
                 // `PAT: T` => `__argN: T`, then `let mut __argN = __argN; let PAT = __argN;`.
                 None => {
-                    let mut text = blaze_own::String::new_in(*self.vals.allocator());
+                    let mut text = blaze_own::String::new_in(self.scratch_allocator());
                     let _ = core::fmt::Write::write_fmt(&mut text, format_args!("__arg{n}"));
                     let param = self.hygienic_bind(text.as_str(), false, pr);
                     let moved = self.hygienic_bind(text.as_str(), true, pr);
@@ -362,8 +371,11 @@ impl Machine<'_, '_, '_, '_> {
     /// walked breadth first (a node's children consecutive), the patterns made from the last
     /// node back, so every pattern is written after its children.
     pub(crate) fn destructuring_assign(&mut self, lhs: ExprId, rhs: ExprId) -> Expr {
-        let alloc = *self.vals.allocator();
-        let mut nodes: blaze_own::AVec<'_, Assignee> = blaze_own::Vec::new_in(alloc);
+        with alloc = self.scratch_allocator() { self.destructuring_assign_in(lhs, rhs) }
+    }
+
+    fn destructuring_assign_in(&mut self, lhs: ExprId, rhs: ExprId) -> Expr using alloc: Alloc<'_> {
+        let mut nodes = LinearGuard::new(Vec::new(), move |v: Vec<Assignee>| with alloc = alloc { v.free() });
         nodes.push(self.assignee(lhs, Within::Other));
         let mut i = 0;
         while i < nodes.len() {
@@ -378,8 +390,8 @@ impl Machine<'_, '_, '_, '_> {
                 let kid = match n.shape {
                     // The struct expression's field rows (`put_rows(f, ROW_FIELD_INIT)`): one that
                     // does not read back is a bug of the lowering, never a field skipped.
-                    Shape::Struct { .. } => FieldInit::decode(self.out.rows[at]).expect("a field initializer row the lowering wrote").expr,
-                    _ => ExprId(self.out.ids[at]),
+                    Shape::Struct { .. } => FieldInit::decode(self.out.buffers.0.rows[at]).expect("a field initializer row the lowering wrote").expr,
+                    _ => ExprId(self.out.buffers.0.ids[at]),
                 };
                 let mut a = self.assignee(kid, within);
                 a.index = k;
@@ -389,12 +401,12 @@ impl Machine<'_, '_, '_, '_> {
             nodes[i].kids = idx(nodes.len()) - first;
             i += 1;
         }
-        let mut pats: blaze_own::AVec<'_, PatId> = blaze_own::Vec::new_in(alloc);
+        let mut pats = LinearGuard::new(Vec::new(), move |v: Vec<PatId>| with alloc = alloc { v.free() });
         pats.resize(nodes.len(), PatId(0));
-        let mut kids: blaze_own::AVec<'_, u32> = blaze_own::Vec::new_in(alloc);
+        let mut kids = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         for i in (0..nodes.len()).rev() {
             let n = nodes[i];
-            let er = self.out.expr_ranges[n.expr.0 as usize];
+            let er = self.out.buffers.0.expr_ranges[n.expr.0 as usize];
             let below = &nodes[n.first as usize..(n.first + n.kids) as usize];
             let below_pats = &pats[n.first as usize..(n.first + n.kids) as usize];
             kids.clear();
@@ -428,34 +440,36 @@ impl Machine<'_, '_, '_, '_> {
                     self.put_pat(Pat::TupleStruct { path, elems, rest }, er)
                 }
                 Shape::Struct { path, rest } => {
-                    let start = idx(self.out.rows.len());
+                    let start = idx(self.out.buffers.0.rows.len());
                     for (k, p) in below.iter().zip(below_pats) {
-                        let init = FieldInit::decode(self.out.rows[(n.src.start + k.index) as usize])
+                        let init = FieldInit::decode(self.out.buffers.0.rows[(n.src.start + k.index) as usize])
                             .expect("a field initializer row the lowering wrote");
-                        let kr = self.out.expr_ranges[k.expr.0 as usize];
-                        self.out.rows.push(FieldPat { name: init.name, pat: *p, shorthand: false }.encode());
-                        self.out.row_ranges.push(kr);
+                        let kr = self.out.buffers.0.expr_ranges[k.expr.0 as usize];
+                        with alloc = self.allocator() {
+                            self.out.buffers.0.rows.push(FieldPat { name: init.name, pat: *p, shorthand: false }.encode());
+                            self.out.buffers.0.row_ranges.push(kr);
+                        }
                     }
-                    let fields = List { start, len: idx(self.out.rows.len()) - start };
+                    let fields = List { start, len: idx(self.out.buffers.0.rows.len()) - start };
                     self.put_pat(Pat::Struct { path, fields, rest }, er)
                 }
             };
             pats[i] = pat;
         }
         // The `let`, then each place's assignment, in the order written: a preorder walk.
-        let mut stmts: blaze_own::AVec<'_, u32> = blaze_own::Vec::new_in(alloc);
+        let mut stmts = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         stmts.push(self.put_stmt(Stmt::Let { pat: pats[0], ty: None, init: Some(rhs), else_: None }).0);
-        let mut stack: blaze_own::AVec<'_, u32> = blaze_own::Vec::new_in(alloc);
+        let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<u32>| with alloc = alloc { v.free() });
         stack.push(0);
         while let Some(i) = stack.pop() {
             let n = nodes[i as usize];
             if let Shape::Place = n.shape {
-                let er = self.out.expr_ranges[n.expr.0 as usize];
+                let er = self.out.buffers.0.expr_ranges[n.expr.0 as usize];
                 let value = self.hygienic_local(pats[i as usize], er);
                 let assign = self.put_expr(Expr::Assign { lhs: n.expr, rhs: value }, er);
                 stmts.push(self.put_stmt(Stmt::Expr { expr: assign, semi: true }).0);
             }
-            stack.extend((n.first..n.first + n.kids).rev());
+            stack.extend_from_iter((n.first..n.first + n.kids).rev());
         }
         // The assignee is not a value (the Reference, "Assignee expressions"): its own nodes (the
         // tuple, the struct, a tuple struct's callee path, `_`, `..`, every parenthesis around a
@@ -464,21 +478,21 @@ impl Machine<'_, '_, '_, '_> {
         // builder's scans) see no value there; a place is kept, read by its assignment alone.
         for n in nodes.iter() {
             let mut cur = n.outer;
-            for _ in 0..=self.out.exprs.len() {
+            for _ in 0..=self.out.buffers.0.exprs.len() {
                 if cur == n.expr {
                     break;
                 }
-                let Ok(Expr::Paren(inner)) = Expr::decode(self.out.exprs[cur.0 as usize]) else { break };
-                self.out.exprs[cur.0 as usize] = Expr::Missing.encode();
+                let Ok(Expr::Paren(inner)) = Expr::decode(self.out.buffers.0.exprs[cur.0 as usize]) else { break };
+                self.out.buffers.0.exprs[cur.0 as usize] = Expr::Missing.encode();
                 cur = inner;
             }
             if matches!(n.shape, Shape::Place) {
                 continue;
             }
-            if let Ok(Expr::Call { callee, .. }) = Expr::decode(self.out.exprs[n.expr.0 as usize]) {
-                self.out.exprs[callee.0 as usize] = Expr::Missing.encode();
+            if let Ok(Expr::Call { callee, .. }) = Expr::decode(self.out.buffers.0.exprs[n.expr.0 as usize]) {
+                self.out.buffers.0.exprs[callee.0 as usize] = Expr::Missing.encode();
             }
-            self.out.exprs[n.expr.0 as usize] = Expr::Missing.encode();
+            self.out.buffers.0.exprs[n.expr.0 as usize] = Expr::Missing.encode();
         }
         let stmts = self.put_ids_of(&stmts);
         Expr::Block { stmts, tail: None, scope: self.scope(), kind: BlockKind::Plain }
@@ -489,8 +503,8 @@ impl Machine<'_, '_, '_, '_> {
         let mut cur = e;
         let mut shape = Shape::Place;
         let mut src = List { start: 0, len: 0 };
-        for _ in 0..=self.out.exprs.len() {
-            match Expr::decode(self.out.exprs[cur.0 as usize]) {
+        for _ in 0..=self.out.buffers.0.exprs.len() {
+            match Expr::decode(self.out.buffers.0.exprs[cur.0 as usize]) {
                 Ok(Expr::Paren(inner)) => {
                     cur = inner;
                     continue;
@@ -498,13 +512,13 @@ impl Machine<'_, '_, '_, '_> {
                 Ok(Expr::Tuple { elems }) => (shape, src) = (Shape::Tuple, elems),
                 Ok(Expr::Array { elems }) => (shape, src) = (Shape::Slice, elems),
                 Ok(Expr::Call { callee, args }) => {
-                    if let Ok(Expr::Path(path)) = Expr::decode(self.out.exprs[callee.0 as usize]) {
+                    if let Ok(Expr::Path(path)) = Expr::decode(self.out.buffers.0.exprs[callee.0 as usize]) {
                         (shape, src) = (Shape::TupleStruct(path), args);
                     }
                 }
                 Ok(Expr::Underscore) => shape = Shape::Wild,
                 Ok(Expr::Struct { path, fields, base }) => {
-                    let range_full = PathRef::decode(self.out.paths[path.0 as usize])
+                    let range_full = PathRef::decode(self.out.buffers.0.paths[path.0 as usize])
                         .is_ok_and(|p| p.lang == Some(LangItem::RangeFull));
                     if range_full && fields.len == 0 {
                         // `..`: a rest only among a tuple's, a slice's or a tuple struct's.
@@ -518,7 +532,7 @@ impl Machine<'_, '_, '_, '_> {
                             StructBase::Expr(b) => {
                                 // rustc: "functional record updates are not allowed in
                                 // destructuring assignments".
-                                let br = self.out.expr_ranges[b.0 as usize];
+                                let br = self.out.buffers.0.expr_ranges[b.0 as usize];
                                 self.diag(DiagKind::FruInDestructuringAssignment, br);
                                 true
                             }

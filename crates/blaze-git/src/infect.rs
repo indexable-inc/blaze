@@ -13,10 +13,12 @@
 
 use blaze_git_fetch::{Oid, PackLimits, store as git_store};
 use blaze_memchr::memchr;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::String;
+use blaze_own::{AString, AVec, Alloc, String as OutputString, Vec as OutputVec};
 
 use crate::{
     ErrorKind, GitError, GitFile,
+    guarded::{Scratch, guard},
     pack_write::{PackWriteOpts, unpack_pack_into_store, write_pack_from_store, write_pack_index_v2},
     refs::{HeadFile, parse_head, parse_loose_ref, ref_name_safe},
     slab::{
@@ -63,7 +65,7 @@ impl<'a> InfectBuilder<'a> {
 
     /// Ingests one loose `.git/objects/<aa>/<bb...>` file, verifying its zlib stream and SHA-1 OID.
     pub fn feed_loose_object(&mut self, oid: Oid, compressed_bytes: &[u8]) -> Result<(), GitError> {
-        let mut whole = Vec::new_in(self.alloc);
+        let mut whole = OutputVec::new_in(self.alloc);
         let (kind, body_start) =
             git_store::loose(compressed_bytes, &oid, self.limits.most_object, self.alloc, &mut whole)
                 .map_err(|(at, why)| GitError {
@@ -89,7 +91,7 @@ impl<'a> InfectBuilder<'a> {
     pub fn feed_head(&mut self, head_bytes: &[u8]) -> Result<(), GitError> {
         match parse_head(head_bytes)? {
             HeadFile::Symbolic(sym) => {
-                self.store.write_head(&RefTarget::Symbolic(String::from_str_in(sym, self.alloc)))
+                self.store.write_head(&RefTarget::Symbolic(OutputString::from_str_in(sym, self.alloc)))
             }
             HeadFile::Detached(oid) => self.store.write_head(&RefTarget::Direct(oid)),
         }
@@ -124,7 +126,7 @@ impl<'a> InfectBuilder<'a> {
     /// entry of the same name.
     pub fn feed_loose_ref(&mut self, ref_name: &str, bytes: &[u8]) -> Result<(), GitError> {
         let target = match parse_loose_ref(bytes)? {
-            HeadFile::Symbolic(sym) => RefTarget::Symbolic(String::from_str_in(sym, self.alloc)),
+            HeadFile::Symbolic(sym) => RefTarget::Symbolic(OutputString::from_str_in(sym, self.alloc)),
             HeadFile::Detached(oid) => RefTarget::Direct(oid),
         };
         self.store.set_ref(ref_name, target)
@@ -153,14 +155,23 @@ pub fn build_bgit_image_from_store<'a, S: RepoStore<'a> + ?Sized>(
     compression: SlabCompression,
     alloc: Alloc<'a>,
 ) -> Result<InfectedImage<'a>, GitError> {
-    let mut oids = Vec::new_in(alloc);
-    store.list_oids(&mut oids)?;
+    with alloc = alloc {
+        build_bgit_image(store, compression)
+    }
+}
+
+fn build_bgit_image<'a, S: RepoStore<'a> + ?Sized>(
+    store: &S,
+    compression: SlabCompression,
+) -> Result<InfectedImage<'a>, GitError> using alloc: Alloc<'a> {
+    let mut oids = Scratch::new();
+    store.list_oids_into(&mut oids)?;
 
     let mut slab = SlabWriter::new(0, compression, alloc);
-    let mut obj_buf = Vec::new_in(alloc);
-    for oid in &oids {
-        if let Some(kind) = store.read_object(oid, &mut obj_buf)? {
-            slab.append_with_oid(*oid, kind, &obj_buf)?;
+    let mut obj_buf = Scratch::new();
+    for oid in oids.iter() {
+        if let Some(kind) = store.read_object_into(oid, &mut obj_buf)? {
+            slab.append_with_oid(*oid, kind, obj_buf.as_slice())?;
         }
     }
 
@@ -168,17 +179,17 @@ pub fn build_bgit_image_from_store<'a, S: RepoStore<'a> + ?Sized>(
     let stored_slab_bytes = slab.stored_bytes_total();
     let (slab_bytes, entries) = slab.into_parts();
 
-    let mut index_bytes = Vec::new_in(alloc);
+    let mut index_bytes = OutputVec::new_in(alloc);
     let unique_objects_out = encode_slab_index(&entries, alloc, &mut index_bytes)?;
 
     let head = store.read_head(alloc)?;
-    let mut refs = Vec::new_in(alloc);
-    store.list_refs("", alloc, &mut refs)?;
+    let mut refs = Scratch::new();
+    store.list_refs_into("", &mut refs)?;
     let refs_out = refs.len() as u32;
-    let mut reftable_bytes = Vec::new_in(alloc);
-    encode_reftable(head.as_ref(), &refs, alloc, &mut reftable_bytes)?;
+    let mut reftable_bytes = OutputVec::new_in(alloc);
+    encode_reftable(head.as_ref(), refs.as_slice(), alloc, &mut reftable_bytes)?;
 
-    let mut commit_graph_bytes = Vec::new_in(alloc);
+    let mut commit_graph_bytes = OutputVec::new_in(alloc);
     let commits_in_graph = build_commit_graph_from_store(store, alloc, &mut commit_graph_bytes)?;
 
     Ok(InfectedImage {
@@ -215,57 +226,72 @@ pub fn disinfect_from_store<'a, S: RepoStore<'a> + ?Sized>(
     pack_opts: PackWriteOpts,
     alloc: Alloc<'a>,
 ) -> Result<DisinfectedGit<'a>, GitError> {
-    let mut oids = Vec::new_in(alloc);
-    store.list_oids(&mut oids)?;
+    with alloc = alloc {
+        export_git_files(store, pack_opts)
+    }
+}
 
-    let mut pack_bytes = Vec::new_in(alloc);
-    let written = write_pack_from_store(store, &oids, pack_opts, alloc, &mut pack_bytes)?;
-    let mut idx_bytes = Vec::new_in(alloc);
+fn export_git_files<'a, S: RepoStore<'a> + ?Sized>(
+    store: &S,
+    pack_opts: PackWriteOpts,
+) -> Result<DisinfectedGit<'a>, GitError> using alloc: Alloc<'a> {
+    let mut oids = Scratch::new();
+    store.list_oids_into(&mut oids)?;
+
+    let mut pack_bytes = OutputVec::new_in(alloc);
+    let written = write_pack_from_store(store, oids.as_slice(), pack_opts, alloc, &mut pack_bytes)?;
+    let mut idx_bytes = OutputVec::new_in(alloc);
     write_pack_index_v2(&pack_bytes, &written, alloc, &mut idx_bytes)?;
 
-    let mut head_bytes = String::new_in(alloc);
+    let mut head = guard(String::new(), alloc);
     match store.read_head(alloc)? {
         Some(RefTarget::Symbolic(sym)) => {
-            head_bytes.push_str("ref: ");
-            head_bytes.push_str(sym.as_str());
-            head_bytes.push('\n');
+            head.0.push_str("ref: ");
+            head.0.push_str(sym.as_str());
+            head.0.push('\n');
         }
         Some(RefTarget::Direct(oid)) => {
             let hex = oid.hex();
-            head_bytes.push_str(core::str::from_utf8(&hex).expect("ascii"));
-            head_bytes.push('\n');
+            head.0.push_str(core::str::from_utf8(&hex).expect("ascii"));
+            head.0.push('\n');
         }
         None => {
-            head_bytes.push_str("ref: refs/heads/main\n");
+            head.0.push_str("ref: refs/heads/main\n");
         }
     }
 
-    let mut refs = Vec::new_in(alloc);
-    store.list_refs("", alloc, &mut refs)?;
-    let mut packed_refs_bytes = String::new_in(alloc);
-    packed_refs_bytes.push_str("# pack-refs with: peeled fully-peeled sorted \n");
-    for r in &refs {
+    let mut refs = Scratch::new();
+    store.list_refs_into("", &mut refs)?;
+    let mut packed = guard(String::new(), alloc);
+    packed.0.push_str("# pack-refs with: peeled fully-peeled sorted \n");
+    for r in refs.iter() {
         let oid = match &r.target {
             RefTarget::Direct(o) => Some(*o),
             RefTarget::Symbolic(_) => store.resolve_ref(r.name.as_str())?,
         };
         if let Some(oid) = oid {
             let hex = oid.hex();
-            packed_refs_bytes.push_str(core::str::from_utf8(&hex).expect("ascii"));
-            packed_refs_bytes.push(' ');
-            packed_refs_bytes.push_str(r.name.as_str());
-            packed_refs_bytes.push('\n');
+            packed.0.push_str(core::str::from_utf8(&hex).expect("ascii"));
+            packed.0.push(' ');
+            packed.0.push_str(r.name.as_str());
+            packed.0.push('\n');
             if let Some(peeled) = r.peeled {
                 let phex = peeled.hex();
-                packed_refs_bytes.push('^');
-                packed_refs_bytes.push_str(core::str::from_utf8(&phex).expect("ascii"));
-                packed_refs_bytes.push('\n');
+                packed.0.push('^');
+                packed.0.push_str(core::str::from_utf8(&phex).expect("ascii"));
+                packed.0.push('\n');
             }
         }
     }
 
-    let mut commit_graph_bytes = Vec::new_in(alloc);
+    let mut commit_graph_bytes = OutputVec::new_in(alloc);
     let _ = build_commit_graph_from_store(store, alloc, &mut commit_graph_bytes)?;
 
-    Ok(DisinfectedGit { pack_bytes, idx_bytes, head_bytes, packed_refs_bytes, commit_graph_bytes })
+    Ok(DisinfectedGit {
+        pack_bytes,
+        idx_bytes,
+        head_bytes: OutputString::from_str_in(head.0.as_str(), alloc),
+        packed_refs_bytes: OutputString::from_str_in(packed.0.as_str(), alloc),
+        commit_graph_bytes,
+    })
 }

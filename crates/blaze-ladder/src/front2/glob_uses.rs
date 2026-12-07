@@ -44,12 +44,13 @@ use blaze_id::CrateItemKey;
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::Range;
 use blaze_lower::block_uses::BlockUse;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, cap::Vec};
 use blaze_surface::{Rename, UseForm};
 use blaze_typeck::ItemKey;
 
 use super::locals::{BodyLocals, LocalGap, LocalKind, LocalNs, Locals, Row};
 use super::source::NamesSource;
+use crate::guarded::Covariant;
 use crate::resolve::{Kind, Ns, Paths, ResolveError, Target};
 
 /// The name a glob import's row is kept under ([`Row::name`]): no identifier, so no lookup by
@@ -225,10 +226,10 @@ fn start_of<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, module: LibKey, uses: 
             continue;
         }
         depth = uses[at].depth;
-        let mut group: AVec<'a, (&UseAt<'a>, Start<'a>)> = AVec::new_in(alloc);
+        let mut group = Covariant::new(Vec::new(), alloc);
         while at < uses.len() && uses[at].depth == depth {
             if let (None, Some(s)) = (uses[at].bound, &uses[at].start) {
-                group.push((&uses[at], s.again(alloc)));
+                with alloc = alloc { group.push((&uses[at], s.again(alloc))) };
             }
             at += 1;
         }
@@ -268,9 +269,10 @@ pub fn lookup<'n, 'a, S: NamesSource<'n>>(paths: &Paths<S>, module: LibKey, uses
                 Ok(_) | Err(_) => return Err(LocalGap { item: u.item, form: NAMED_TARGET, range: u.range }),
             }
         }
-        let mut globs: AVec<'a, (&UseAt<'a>, Start<'a>)> = AVec::new_in(alloc);
+        let mut globs = Covariant::new(Vec::new(), alloc);
         for u in block.iter().filter(|u| u.bound.is_none()) {
-            globs.push((u, start_of(paths, module, uses, u, alloc)?));
+            let start = start_of(paths, module, uses, u, alloc)?;
+            with alloc = alloc { globs.push((u, start)) };
         }
         if let Some(hit) = through(paths, &globs, name, ns, alloc)? {
             return Ok(Some(hit));
@@ -368,7 +370,7 @@ where
     if is_head(name) {
         return Ok(None);
     }
-    let mut uses: AVec<'a, UseAt<'a>> = AVec::new_in(alloc);
+    let mut uses = Covariant::new(Vec::new(), alloc);
     let mut has_glob_or_direct = false;
     let explicit_is_use = explicit.is_some_and(|e| e.kind == LocalKind::Use);
     let mut body = owner;
@@ -404,21 +406,21 @@ where
             // `HirKind::Class` from `HirKind::*` still answers `Ns::Value`. Keep named `use`
             // bindings alongside globs so `lookup` applies per-namespace shadowing.
             for row in b.rows.iter().filter(|r| r.scope == here && r.kind == LocalKind::Use && r.name == name) {
-                let mut written: AVec<'a, &'a str> = AVec::new_in(alloc);
-                written.extend_from_slice(row.path);
-                uses.push(UseAt { depth, bound: Some(name), start: row_start(paths.names, locals, module, body, row, alloc)?, written, item: row.key, range: row.range });
+                let written = copy(row.path, alloc);
+                let start = row_start(paths.names, locals, module, body, row, alloc)?;
+                with alloc = alloc { uses.push(UseAt { depth, bound: Some(name), start, written, item: row.key, range: row.range }) };
             }
         }
         if let Some(binding) = super::scope_table::direct_name_in(b, here, name, ns, depth, alloc, paths.names, b.names_of_blocks)? {
-            uses.push(binding);
+            with alloc = alloc { uses.push(binding) };
             has_glob_or_direct = true;
             ended = true;
             break;
         }
         for row in b.rows.iter().filter(|r| r.scope == here && is_glob(r)) {
-            let mut written: AVec<'a, &'a str> = AVec::new_in(alloc);
-            written.extend_from_slice(row.path);
-            uses.push(UseAt { depth, bound: None, start: row_start(paths.names, locals, module, body, row, alloc)?, written, item: row.key, range: row.range });
+            let written = copy(row.path, alloc);
+            let start = row_start(paths.names, locals, module, body, row, alloc)?;
+            with alloc = alloc { uses.push(UseAt { depth, bound: None, start, written, item: row.key, range: row.range }) };
             has_glob_or_direct = true;
         }
         at = b.parents.get(here as usize).copied().flatten();
@@ -477,13 +479,13 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
     // The body's scope table (super::scope_table), built at the first `use` whose path starts
     // with an item of a block.
     let mut table: Option<super::scope_table::ScopeTable<'a>> = None;
-    let mut uses: AVec<'a, UseAt<'a>> = AVec::new_in(alloc);
+    let mut uses = Covariant::new(Vec::new(), alloc);
     // (the name a named import binds, its path, whether from the root): what a later `use`
     // path may start with.
     // (.., and the crate its first segment `$crate` names: [`Start::dollar`]).
-    let mut named: AVec<'a, (&'a str, AVec<'a, &'a str>, bool, Option<CrateItemKey>)> = AVec::new_in(alloc);
+    let mut named = Covariant::new(Vec::new(), alloc);
     // Each import's (its `use`'s index, where shown, its first segment's `$crate`).
-    let mut leaves_of: AVec<'a, (usize, Range, Option<CrateItemKey>)> = AVec::new_in(alloc);
+    let mut leaves_of = Covariant::new(Vec::new(), alloc);
     for (i, u) in block_uses.iter().enumerate() {
         // Where the `use` is shown in the body's item, for a refusal's words.
         let range: Range = u.shown;
@@ -514,12 +516,17 @@ pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
                 UseForm::Glob => None,
             };
             if let Some(b) = bound {
-                named.push((b, copy(&leaf.segments, alloc), leaf.abs, dollar));
+                with alloc = alloc {
+                    let path = Covariant::new(Vec::from_slice(&leaf.segments), alloc);
+                    named.push((b, path, leaf.abs, dollar));
+                };
             }
             // `::a::*` is read from the global root, whatever the blocks declare.
             let start = leaf.abs.then(|| Start { abs: true, at: module, path: copy(&leaf.segments, alloc), dollar: None });
-            uses.push(UseAt { depth: u.depth, bound, start, written: copy(&leaf.segments, alloc), item, range });
-            leaves_of.push((i, range, dollar));
+            with alloc = alloc {
+                uses.push(UseAt { depth: u.depth, bound, start, written: copy(&leaf.segments, alloc), item, range });
+                leaves_of.push((i, range, dollar));
+            }
         }
     }
     // Each import's start, where its own path says it (the module doc).

@@ -30,9 +30,11 @@
 use core::fmt;
 
 use blaze_expand::seen::SeenRoot;
+use blaze_own::cap::String;
 use blaze_own::{AString, AVec, Alloc};
 
 use crate::env::DepMetadata;
+use crate::guarded::{Scratch, dedup_sorted, guard};
 
 /// Where a reading script finds the tree a producer was served: `/deps/<links>`.
 pub const DEPS_ROOT: &str = "/deps";
@@ -50,28 +52,23 @@ pub enum Sight<'r> {
     Native { root: &'r str },
 }
 
-impl Sight<'_> {
+impl<'r> Sight<'r> {
     /// Writes where this run sees the tree `mount` names (no trailing `/`).
     pub fn seen_at(&self, mount: DepMount<'_>, out: &mut AString<'_>) {
+        for part in self.parts(mount) {
+            out.push_str(part);
+        }
+    }
+
+    fn parts<'a>(&self, mount: DepMount<'a>) -> [&'a str; 4]
+    where
+        'r: 'a,
+    {
         match (*self, mount) {
-            (Sight::Wasm, DepMount::Out { at, .. }) => out.push_str(at.trim_end_matches('/')),
-            (Sight::Wasm, DepMount::Tree { links }) => {
-                out.push_str(DEPS_ROOT);
-                out.push('/');
-                out.push_str(links);
-            }
-            (Sight::Native { root }, DepMount::Out { links, .. }) => {
-                out.push_str(root.trim_end_matches('/'));
-                out.push('/');
-                out.push_str(links);
-                out.push_str("/out");
-            }
-            (Sight::Native { root }, DepMount::Tree { links }) => {
-                out.push_str(root.trim_end_matches('/'));
-                out.push('/');
-                out.push_str(links);
-                out.push_str("/package");
-            }
+            (Sight::Wasm, DepMount::Out { at, .. }) => [at.trim_end_matches('/'), "", "", ""],
+            (Sight::Wasm, DepMount::Tree { links }) => [DEPS_ROOT, "/", links, ""],
+            (Sight::Native { root }, DepMount::Out { links, .. }) => [root.trim_end_matches('/'), "/", links, "/out"],
+            (Sight::Native { root }, DepMount::Tree { links }) => [root.trim_end_matches('/'), "/", links, "/package"],
         }
     }
 }
@@ -144,42 +141,45 @@ pub fn plan<'s, 'a>(producers: &[Producer<'s>], deps: &[DepMetadata<'s>], alloc:
 /// one resolution of a `links` metadata value (D112, brief N8); [`plan`] is its wasm form. The
 /// mounts are the same for every sight; only the values' text differs.
 pub fn plan_seen<'s, 'a>(sight: Sight<'_>, producers: &[Producer<'s>], deps: &[DepMetadata<'s>], alloc: Alloc<'a>) -> Result<DepPlan<'s, 'a>, DepPathError<'s>> {
-    let mut values: AVec<'a, AString<'a>> = AVec::with_capacity_in(deps.len(), alloc);
-    let mut mounts: AVec<'a, DepMount<'s>> = AVec::new_in(alloc);
+    with alloc = alloc { plan_with_alloc(sight, producers, deps) }
+}
+
+fn plan_with_alloc<'s, 'a>(sight: Sight<'_>, producers: &[Producer<'s>], deps: &[DepMetadata<'s>]) -> Result<DepPlan<'s, 'a>, DepPathError<'s>> using alloc: Alloc<'a> {
+    let mut values = AVec::with_capacity_in(deps.len(), alloc);
+    let mut mounts = Scratch::new();
+    let mut out = guard(String::new(), alloc);
     for dep in deps {
         let producer = producers
             .iter()
             .find(|p| p.links == dep.links)
             .ok_or(DepPathError::NoProducer { links: dep.links, key: dep.key })?;
-        let mut out = AString::new_in(alloc);
         if !dep.value.starts_with('/') {
-            out.push_str(dep.value);
-        } else {
-            let joined = dep.value.split(':').all(|part| part.starts_with('/'));
-            let mut first = true;
-            for part in dep.value.split(':') {
-                // A `:` inside one absolute path (`/a:b`) is not a join: the whole is one path.
-                let part = if joined { part } else { dep.value };
-                if !first {
-                    out.push(':');
-                }
-                first = false;
-                mounts.push(one_path(sight, producer, dep, part, &mut out)?);
-                if !joined {
-                    break;
-                }
+            values.push(AString::from_str_in(dep.value, alloc));
+            continue;
+        }
+        out.0.clear();
+        let joined = dep.value.split(':').all(|part| part.starts_with('/'));
+        for (index, part) in dep.value.split(':').enumerate() {
+            // A `:` inside one absolute path (`/a:b`) is part of the path.
+            let part = if joined { part } else { dep.value };
+            if index != 0 {
+                out.0.push(':');
+            }
+            mounts.push(one_path(sight, producer, dep, part, &mut out.0)?);
+            if !joined {
+                break;
             }
         }
-        values.push(out);
+        values.push(AString::from_str_in(out.0.as_str(), alloc));
     }
     mounts.sort_unstable();
-    mounts.dedup();
-    Ok(DepPlan { values, mounts })
+    dedup_sorted(&mut mounts);
+    Ok(DepPlan { values, mounts: AVec::from_slice_in(mounts.as_slice(), alloc) })
 }
 
 /// Writes the one absolute `path` of `dep` as a run of `sight` sees it and says what serves
 /// it: its tree, and its place in that tree kept as written.
-fn one_path<'s>(sight: Sight<'_>, producer: &Producer<'s>, dep: &DepMetadata<'s>, path: &'s str, out: &mut AString<'_>) -> Result<DepMount<'s>, DepPathError<'s>> {
+fn one_path<'s>(sight: Sight<'_>, producer: &Producer<'s>, dep: &DepMetadata<'s>, path: &'s str, out: &mut String) -> Result<DepMount<'s>, DepPathError<'s>> using alloc: Alloc<'_> {
     let climbs = |rest: &str| rest.split('/').any(|part| part == "..");
     let (mount, rest) = if let Some(rest) = under(path, producer.out_dir) {
         (DepMount::Out { links: producer.links, at: producer.out_dir }, rest)
@@ -191,7 +191,9 @@ fn one_path<'s>(sight: Sight<'_>, producer: &Producer<'s>, dep: &DepMetadata<'s>
     if climbs(rest) {
         return Err(DepPathError::Climbs { links: dep.links, key: dep.key, path });
     }
-    sight.seen_at(mount, out);
+    for part in sight.parts(mount) {
+        out.push_str(part);
+    }
     if !rest.is_empty() {
         out.push('/');
         out.push_str(rest);
@@ -215,10 +217,6 @@ mod tests {
 
     const ZSTD_OUT: &str = "/target/debug/build/zstd-sys-0123456789abcdef/out";
 
-    fn texts<'v>(plan: &'v DepPlan<'_, '_>) -> std::vec::Vec<&'v str> {
-        plan.values.iter().map(|v| v.as_str()).collect()
-    }
-
     /// The cargo book, "The links Manifest Key": "the values [of `cargo::metadata`] are passed
     /// to the build scripts of dependent packages as `DEP_<LINKS>_<KEY>`". A path under the
     /// producer's OUT_DIR is passed as written and that OUT_DIR is mounted at it; a path under
@@ -230,14 +228,19 @@ mod tests {
     fn a_dependency_s_paths_are_served_where_the_reader_looks() {
         let alloc = blaze_own::testing::heap().alloc();
         let producers = [Producer { links: "zstd", seen: SeenRoot::Package, out_dir: ZSTD_OUT }];
-        let include = std::format!("{ZSTD_OUT}/include");
+        let include = with alloc = alloc {
+            let mut include = guard(String::from_str(ZSTD_OUT), alloc);
+            include.0.push_str("/include");
+            include
+        };
+        let include = include.0.as_str();
         let deps = [
-            DepMetadata { links: "zstd", key: "include", value: include.as_str() },
+            DepMetadata { links: "zstd", key: "include", value: include },
             DepMetadata { links: "zstd", key: "root", value: "/package/zstd/lib" },
             DepMetadata { links: "zstd", key: "conf", value: "fips" },
         ];
         let plan = plan(&producers, &deps, alloc).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(texts(&plan), [include.as_str(), "/deps/zstd/zstd/lib", "fips"]);
+        assert!(plan.values.iter().map(|v| v.as_str()).eq([include, "/deps/zstd/zstd/lib", "fips"]));
         assert_eq!(plan.mounts[..], [DepMount::Out { links: "zstd", at: ZSTD_OUT }, DepMount::Tree { links: "zstd" }]);
 
         let system = [DepMetadata { links: "zstd", key: "include", value: "/usr/include" }];
@@ -261,7 +264,7 @@ mod tests {
         let producers = [Producer { links: "sys", seen, out_dir: "/target/debug/build/sys-00/out" }];
         let deps = [DepMetadata { links: "sys", key: "include", value: "/workspace/crates/sys/a:/workspace/crates/sys/b" }];
         let plan = plan(&producers, &deps, alloc).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(texts(&plan), ["/deps/sys/crates/sys/a:/deps/sys/crates/sys/b"]);
+        assert!(plan.values.iter().map(|v| v.as_str()).eq(["/deps/sys/crates/sys/a:/deps/sys/crates/sys/b"]));
         assert_eq!(plan.mounts[..], [DepMount::Tree { links: "sys" }]);
         // A dependency's `/package` is not a member's tree.
         let wrong = [DepMetadata { links: "sys", key: "root", value: "/package/x" }];

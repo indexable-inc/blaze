@@ -995,10 +995,7 @@ fn drawing<'a>(
         written(&mut line, &plain, shown.view)?;
         return Ok(line);
     }
-    let mut absolute = AString::new_in(alloc);
-    absolute.push_str(shown.root);
-    absolute.push_str("/");
-    absolute.push_str(path);
+    let absolute = crate::guarded::format_scratch(alloc, format_args!("{}/{path}", shown.root));
     let others = [Mark { start: secondary.map_or(0, |it| it.0), end: secondary.map_or(0, |it| it.1), label: "" }];
     // The fix drawn as a preview, and applied by `blaze check --fix <id>` (D70).
     let edits = [fix.map_or(Edit { start, end, insert: "" }, |(edit, _)| edit)];
@@ -1012,7 +1009,7 @@ fn drawing<'a>(
         secondary: if secondary.is_some() { &others } else { &[] },
         fix: if fix.is_some() { &edits } else { &[] },
     };
-    let sources = [Source { shown: path, absolute: absolute.as_str(), text, first_line: 0 }];
+    let sources = [Source { shown: path, absolute: absolute.0.as_str(), text, first_line: 0 }];
     let ids = [id];
     let input = Input { findings: core::slice::from_ref(&finding), sources: &sources, link: LINK_FILE, fixes: Fixes::Command, ids: &ids };
     let mut drawn = AString::new_in(alloc);

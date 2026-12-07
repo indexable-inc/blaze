@@ -33,6 +33,7 @@ pub mod coind_cegis;
 pub mod derivation;
 pub mod emit;
 pub mod flow_soundness_proofs;
+pub(crate) mod guarded;
 pub mod lang_safety;
 pub mod lean_auto;
 pub mod lean_kernel;
@@ -40,6 +41,7 @@ pub mod memory_and_array_proofs;
 pub mod opt_gate;
 pub mod pcc;
 pub mod questions;
+mod report;
 
 #[cfg(test)]
 mod emit_tests;

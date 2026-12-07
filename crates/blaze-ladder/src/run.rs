@@ -25,7 +25,9 @@ use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, Stati
 pub use blaze_build::OverflowChecks;
 pub use blaze_build::Panic;
 use blaze_emit::{Code, EmitError, Isa, Os, Via};
-use blaze_own::Alloc;
+use blaze_hash::cap::{Map, Set};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
+use blaze_own::{Alloc, LinearGuard};
 use blaze_typeck::{
     Adt, CheckError, DiagCode, ExprId, ItemKey, LangItem, List, Mutbl, PNode, PTy, PatId, PortableTys,
     ResolveError,
@@ -40,6 +42,10 @@ use crate::refusal::{NOT_YET, Refusal, RefusalRule, SourceFile};
 use crate::place::{self, Body, Entry, PlaceError, Target, VtableImage, VtableWord};
 use crate::tls_index::{self, TlsVars};
 use crate::class_chain::class_chain;
+use crate::guarded::{Covariant, dedup_sorted, guard};
+use crate::code_records::{Callee, CodeRecordError, Declared, InstanceNames};
+use crate::code_records::reads::{Verdict, verify};
+use crate::symbols::{encode_instance_into, fn_symbol_of_name, vtable_symbol};
 
 /// Unified sans-IO parallel closure scheduler, worker epoch reset policy, and shared typing.
 pub mod closure;
@@ -558,14 +564,14 @@ const MOST_HELD_COROUTINES: usize = 4096;
 /// A closure whose owner did not check has no row: the builder refuses it, naming it.
 pub struct ClosureTable {
     tys: PortableTys<'static>,
-    rows: Vec<(ItemKey, u32, Result<(blaze_build::FnTrait, PTy, PTy), BuildError>), Alloc<'static>>,
+    rows: Covariant<'static, CapVec<(ItemKey, u32, Result<(blaze_build::FnTrait, PTy, PTy), BuildError>)>>,
 }
 
 impl ClosureTable {
     /// An empty table; `alloc` holds its types and its rows for the build or evaluator that
     /// keeps it.
     pub fn new(alloc: Alloc<'static>) -> ClosureTable {
-        ClosureTable { tys: PortableTys::new_in(alloc), rows: Vec::new_in(alloc) }
+        ClosureTable { tys: PortableTys::new_in(alloc), rows: Covariant::new(CapVec::new(), alloc) }
     }
 
     /// `alloc` holds the table's types for the build that keeps it, and each closure's scratch.
@@ -592,9 +598,11 @@ impl ClosureTable {
             return;
         }
         let at = self.rows.partition_point(|r| r.0 < owner);
-        for ordinal in 0..count {
-            let facts = blaze_build::layout::closure_facts(body, checked, ordinal, generics, &mut self.tys, scratch);
-            self.rows.insert(at + ordinal as usize, (owner, ordinal, facts));
+        with alloc = self.rows.get().1 {
+            for ordinal in 0..count {
+                let facts = blaze_build::layout::closure_facts(body, checked, ordinal, generics, &mut self.tys, scratch);
+                self.rows.insert_shift(at + ordinal as usize, (owner, ordinal, facts));
+            }
         }
     }
 
@@ -890,10 +898,9 @@ fn eval_consts<P: FrontEnd>(
     program: &P,
     checked: &[Option<Checked<'static>>],
     ground: &mut PortableTys<'_>,
-    static_instances: &mut blaze_hash::HashMap<InstanceKey, Instance, Alloc<'static>>,
-    static_vtables: &mut blaze_hash::HashMap<VtableKey, VtableRef, Alloc<'static>>,
-    alloc: Alloc<'static>,
-) -> Result<Vec<(ItemKey, DataRecord<Global>), Global>, RunError> {
+    static_instances: &mut Map<InstanceKey, Instance>,
+    static_vtables: &mut Map<VtableKey, VtableRef>,
+) -> Result<Vec<(ItemKey, DataRecord<Global>), Global>, RunError> using alloc: Alloc<'static> {
     let mut world = FrontConsts { program, checked, store: Vec::new_in(Global) };
     let mut layout = Layouts::new_in(alloc);
     let mut codes = Codes::new_in(alloc);
@@ -930,9 +937,13 @@ fn eval_consts<P: FrontEnd>(
             });
         };
         if matches!(function.kind, FnKind::Static) {
-            static_instances.extend(record.fns.iter().map(|named| (named.key, named.instance)));
+            for named in &record.fns {
+                static_instances.insert(named.key, named.instance);
+            }
         }
-        static_vtables.extend(record.vtables.iter().map(|named| (named.key, named.vtable)));
+        for named in &record.vtables {
+            static_vtables.insert(named.key, named.vtable);
+        }
         let mut allocs = Vec::with_capacity_in(record.data.allocs.len(), Global);
         for a in record.data.allocs.iter() {
             let mut bytes = Vec::with_capacity_in(a.bytes.len(), Global);
@@ -1383,12 +1394,23 @@ pub struct Built {
     reached: u32,
     /// Each fn instance a static points at, sorted by key, and its slot ([`static_fn_slots`]):
     /// placement writes the slot's thunk into the static's word.
-    static_fns: blaze_own::Vec<(InstanceKey, place::StaticFnPlace), Global>,
+    static_fns: GlobalSlots<(InstanceKey, place::StaticFnPlace)>,
     /// Each vtable a static points at, sorted by key, and its table index in `vtables`:
     /// placement writes the table's address into the static's word.
-    static_vtables: blaze_own::Vec<(VtableKey, u32), Global>,
+    static_vtables: GlobalSlots<(VtableKey, u32)>,
     /// Each slot's function path, by slot: what a trap's line names (crate::trap).
     paths: Vec<Box<str, Global>, Global>,
+}
+
+// Global slot tables can outlive the build allocator and cross threads.
+type GlobalSlots<T> = LinearGuard<CapVec<T>, fn(CapVec<T>)>;
+
+fn global_slots<T>() -> GlobalSlots<T> {
+    fn free<T>(#[blaze::consumes] slots: CapVec<T>) {
+        with alloc = Alloc::global() { slots.free() };
+    }
+
+    LinearGuard::new(CapVec::new(), free::<T> as fn(CapVec<T>))
 }
 
 impl Built {
@@ -1444,19 +1466,22 @@ fn static_image<P: FrontEnd>(
     values: &[(ItemKey, DataRecord<Global>)],
     refused: Option<&mut Vec<(Box<str>, Box<str>), Global>>,
 ) -> Result<(Option<StaticImage<Global>>, Option<TlsVars>), RunError> {
-    let mut keys = Vec::new_in(Global);
+    let alloc = Alloc::global();
+    let mut keys = guard(CapVec::new(), alloc);
     // `eval_consts`'s records (a front's tabled statics; front2 tables none) and the front end's own
     // (front2's, `static_records`): never both for one front.
-    for (key, _) in values.iter().chain(program.static_records()) {
-        if program.static_item(*key).is_some_and(|s| s.thread_local) {
-            keys.push(*key);
+    with alloc = alloc {
+        for (key, _) in values.iter().chain(program.static_records()) {
+            if program.static_item(*key).is_some_and(|s| s.thread_local) {
+                keys.0.push(*key);
+            }
         }
     }
     // A key with two records stays twice in neither list: `image_parts` refuses it by name.
-    keys.sort_unstable();
-    keys.dedup();
+    keys.0.sort_unstable();
+    dedup_sorted(&mut keys.0);
     let mut vars = TlsVars::new();
-    for &key in keys.iter() {
+    for &key in keys.0.iter() {
         vars.index_of(key)?;
     }
     let parts = match vars.is_empty() {
@@ -1483,13 +1508,16 @@ fn static_image<P: FrontEnd>(
     if let Some(out) = refused {
         let shown = |k: ItemKey| program.item_named(k).unwrap_or_else(|| format!("{:#x}", k.0).into_boxed_str());
         for _ in 0..=plain.len() {
-            let mut placed: Vec<ItemKey, Global> = Vec::with_capacity_in(plain.len(), Global);
-            placed.extend(plain.iter().map(|p| p.0));
-            placed.sort_unstable();
+            let mut placed = with alloc = alloc {
+                let mut placed = guard(CapVec::with_capacity(plain.len()), alloc);
+                placed.0.extend_from_iter(plain.iter().map(|p| p.0));
+                placed
+            };
+            placed.0.sort_unstable();
             let before = plain.len();
             plain.retain(|(key, record)| {
                 let dangling = record.allocs.iter().flat_map(|a| a.relocs.iter()).find_map(|r| match r.target {
-                    DataTarget::Static(t) if placed.binary_search(&t).is_err() => Some(t),
+                    DataTarget::Static(t) if placed.0.binary_search(&t).is_err() => Some(t),
                     _ => None,
                 });
                 match dangling {
@@ -1955,11 +1983,11 @@ fn build_vtable_in_tables<P: FrontEnd>(
 ) -> Result<u32, RunError> {
     let fail = |why| RunError::Vtable { function: caller_name(), principal: want.principal, why };
     let full = || fail(VtableFail::Build(BuildError::Malformed { what: "the ground table is full" }));
-    let mut stack: blaze_own::Vec<VtableRef, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-    stack.push(want);
-    while let Some(&t) = stack.last() {
+    let mut stack = guard(CapVec::new(), alloc);
+    with alloc = alloc { stack.0.push(want) };
+    while let Some(&t) = stack.0.last() {
         if tables.refs.contains(&t) {
-            stack.pop();
+            stack.0.pop();
             continue;
         }
         let shape = Shape::of(t.principal, |k| program.object_trait(k), alloc).map_err(|e| fail(VtableFail::Shape(e)))?;
@@ -1977,17 +2005,17 @@ fn build_vtable_in_tables<P: FrontEnd>(
             },
         };
         let glue_item = glue.map(|g| g.item);
-        let mut targs: blaze_own::Vec<PTy, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
-        targs.extend_from_slice(ground.view().list(t.args).map_err(|_| full())?);
-        let table = Vtable::build(&shape, t.concrete, &targs, size, align, glue, ground, adts, alloc, Global)
+        let args = ground.view().list(t.args).map_err(|_| full())?;
+        let targs = guard(with alloc = alloc { CapVec::from_slice(args) }, alloc);
+        let table = Vtable::build(&shape, t.concrete, &targs.0, size, align, glue, ground, adts, alloc, Global)
             .map_err(|e| fail(VtableFail::Build(e)))?;
         let mut pushed_super = false;
         for &(_, to) in table.relocs.iter() {
             if let VtableTarget::Super(sup) = to
                 && !tables.refs.contains(&sup)
-                && stack.scan_for(&sup).is_none()
+                && !stack.0.contains(&sup)
             {
-                stack.push(sup);
+                with alloc = alloc { stack.0.push(sup) };
                 pushed_super = true;
             }
         }
@@ -2038,7 +2066,7 @@ fn build_vtable_in_tables<P: FrontEnd>(
         }
         tables.refs.push(t);
         tables.images.push(VtableImage { bytes: table.bytes, words });
-        stack.pop();
+        stack.0.pop();
     }
     match tables.refs.iter().position(|r| *r == want) {
         Some(n) => u32::try_from(n).map_err(|_| RunError::TooManyInstances),
@@ -2362,8 +2390,8 @@ struct BuildState<'a, 'c, P: FrontEnd> {
     image: Option<StaticImage<Global>>,
     tls_vars: Option<TlsVars>,
     tls_rows: u32,
-    foreign_static_fns: blaze_own::Vec<(InstanceKey, blaze_own::String<Alloc<'static>>), Alloc<'static>>,
-    static_vtables: blaze_own::Vec<(VtableKey, u32), Global>,
+    foreign_static_fns: Covariant<'static, CapVec<(InstanceKey, Covariant<'static, CapString>)>>,
+    static_vtables: GlobalSlots<(VtableKey, u32)>,
     bodies: Vec<Body, Global>,
     args: Vec<PTy, Global>,
     const_needs: crate::front2::const_at::Needs<Global>,
@@ -2447,22 +2475,23 @@ fn finish_code_record<'d>(
     func: blaze_lir::Verified<'_>,
     names: &crate::code_records::InstanceNames<'_>,
     routines: crate::front2::builtins_shim::Routines<'d>,
-    reaches: &'d [(ItemKey, blaze_own::AVec<'static, u8>)],
+    reaches: &'d [(ItemKey, Covariant<'static, CapVec<u8>>)],
     built_vtables: &[VtableRef],
     ground: &mut PortableTys<'_>,
     alloc: Alloc<'static>,
 ) -> Result<(), RunError> {
-    use crate::code_records::{CodeRecordError, Declared};
     let fail = |error| RunError::CodeRecord { function: function_name(), error };
     // A census walk (`RecordRun::census`): the instance's LIR and names go to the census,
     // which emits them itself; no record is made. The walk goes on to the slots it filled.
     if let Some(seen) = run.seen.as_deref_mut() {
         let function = format!("{}", function_name());
-        let mut reached = blaze_own::Vec::with_capacity_in(reaches.len(), alloc);
-        for (tabled, bytes) in reaches.iter() {
-            reached.push(Declared { tabled: *tabled, name: &bytes[..] });
+        let mut reached = guard(with alloc = alloc { CapVec::with_capacity(reaches.len()) }, alloc);
+        with alloc = alloc {
+            for (tabled, bytes) in reaches.iter() {
+                reached.0.push(Declared { tabled: *tabled, name: &bytes[..] });
+            }
         }
-        let declares = crate::code_records::instance_declares(&reached, names, built_vtables, ground.view(), &routines, alloc).map_err(fail)?;
+        let declares = crate::code_records::instance_declares(&reached.0, names, built_vtables, ground.view(), &routines, alloc).map_err(fail)?;
         let instance = crate::code_records::SeenInstance {
             function: &function,
             symbol: parts.symbol,
@@ -2531,14 +2560,16 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         let keyer = FrontAdts(program, self.entry.unwrap_or(0), &self.consts, &self.langs, &self.checked_bodies);
         // A survey seeds every non-generic fn with a checked body, by key (the program's order,
         // never the asking's); a generic one is met at the instances built bodies call it at.
-        let mut seeds = blaze_own::Vec::new_in(self.alloc);
-        for c in 0..program.fn_count() {
-            if Some(c) != self.entry && program.function(c).body.is_some() && self.checked_bodies.checked[c].is_some() && !is_generic_fn(program, c) {
-                seeds.push((program.function(c).key, c));
+        let mut seeds = guard(CapVec::new(), self.alloc);
+        with alloc = self.alloc {
+            for c in 0..program.fn_count() {
+                if Some(c) != self.entry && program.function(c).body.is_some() && self.checked_bodies.checked[c].is_some() && !is_generic_fn(program, c) {
+                    seeds.0.push((program.function(c).key, c));
+                }
             }
         }
-        seeds.sort_unstable_by_key(|s| s.0);
-        for (item, c) in seeds {
+        seeds.0.sort_unstable_by_key(|s| s.0);
+        for &(item, c) in seeds.0.iter() {
             let instance = Instance { item, args: List::EMPTY };
             let key = match instance_key_with(program, self.checked_bodies.checked, &self.clones, program.code_of(c), c, instance, &mut self.ground, &keyer, self.alloc) {
                 Ok(k) => k,
@@ -2555,7 +2586,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
     }
 
     #[inline(never)]
-    fn seed_static_fns(&mut self, static_instances: &blaze_hash::HashMap<InstanceKey, Instance, Alloc<'static>>) -> Result<(), RunError> {
+    fn seed_static_fns(&mut self, static_instances: &Map<InstanceKey, Instance>) -> Result<(), RunError> {
         // A build that runs: each fn a static points at is reached as the entry is (a static's fn
         // pointer is called through the static, which no walk step sees). The transient image's key
         // is the evaluator's key, so resolve it to the instance and normalize it exactly as the
@@ -2565,10 +2596,10 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             return Ok(());
         };
         let program = &*self.program;
-        let mut canonical = blaze_hash::HashMap::new_in(self.alloc);
+        let mut canonical = guard(Map::new(), self.alloc);
         for reloc in &mut image.relocs {
             let ImageTarget::Fn(key) = reloc.target else { continue };
-            let reached_key = match canonical.get(&key) {
+            let reached_key = match canonical.0.get(&key) {
                 Some(&known) => known,
                 None => {
                     let target = if program.evaluates_at_args() {
@@ -2585,15 +2616,17 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                     let Some(c) = program.fn_index(tabled) else { continue };
                     if program.function(c).kind == FnKind::Foreign {
                         if let Err(at) = self.foreign_static_fns.binary_search_by_key(&key, |f| f.0) {
-                            self.foreign_static_fns.insert_shift(at, (key, blaze_own::String::from_str_in(program.function(c).symbol, self.alloc)));
+                            let name = with alloc = self.alloc { CapString::from_str(program.function(c).symbol) };
+                            let name = Covariant::new(name, self.alloc);
+                            with alloc = self.alloc { self.foreign_static_fns.insert_shift(at, (key, name)) };
                         }
-                        canonical.insert(key, key);
+                        with alloc = self.alloc { canonical.0.insert(key, key) };
                         key
                     } else {
                         let facts = FrontAdts(program, c, &self.consts, &self.langs, &self.checked_bodies);
                         let normalized = instance_key_with(program, self.checked_bodies.checked, &self.clones, program.code_of(c), c, instance, &mut self.ground, &facts, self.alloc)?;
                         self.reached.slot(instance, c, normalized)?;
-                        canonical.insert(key, normalized);
+                        with alloc = self.alloc { canonical.0.insert(key, normalized) };
                         normalized
                     }
                 }
@@ -2607,29 +2640,29 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
     fn seed_static_vtables(
         &mut self,
         caller_i: usize,
-        eval_vtables: &blaze_hash::HashMap<VtableKey, VtableRef, Alloc<'static>>,
+        eval_vtables: &Map<VtableKey, VtableRef>,
     ) -> Result<(), RunError> {
         // Each vtable a static points at (`ImageTarget::Vtable`): built into `tables` (reaching its
         // method and drop-glue instances into `reached`) so placement can write its address into the
         // static image.
-        let mut keys_todo = blaze_own::Vec::new_in(self.alloc);
+        let mut keys_todo = guard(CapVec::new(), self.alloc);
         if let Some(image) = self.image.as_ref() {
             for reloc in &image.relocs {
                 if let ImageTarget::Vtable(key) = reloc.target
-                    && keys_todo.scan_for(&key).is_none()
+                    && !keys_todo.0.contains(&key)
                 {
-                    keys_todo.push(key);
+                    with alloc = self.alloc { keys_todo.0.push(key) };
                 }
             }
         }
-        keys_todo.sort_unstable();
+        keys_todo.0.sort_unstable();
         let checked = self.checked_bodies.checked;
         let clones = &self.clones;
         let alloc = self.alloc;
         let key_of = |program: &P, c: usize, instance: Instance, ground: &mut PortableTys<'_>, facts: &dyn LayoutFacts| {
             instance_key_with(program, checked, clones, program.code_of(c), c, instance, ground, facts, alloc)
         };
-        for key in keys_todo {
+        for &key in keys_todo.0.iter() {
             let want = if self.program.evaluates_at_args() {
                 self.program.const_vtable_ref(key, &mut self.ground, alloc)
             } else {
@@ -2664,7 +2697,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                     Err(e) => return Err(e),
                 }
             };
-            self.static_vtables.push((key, table_idx));
+            with alloc = Alloc::global() { self.static_vtables.push((key, table_idx)) };
         }
         Ok(())
     }
@@ -2751,16 +2784,18 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         }
         if !self.const_needs.is_empty() {
             let named = self.program.function(i).named();
-            let mut need_tys: blaze_own::AVec<'_, PTy> = blaze_own::AVec::new_in(self.alloc);
-            for (_, a) in self.const_needs.iter() {
-                need_tys.extend_from_slice(a);
+            let mut need_tys = guard(CapVec::new(), self.alloc);
+            with alloc = self.alloc {
+                for (_, a) in self.const_needs.iter() {
+                    need_tys.0.extend_from_slice(a);
+                }
             }
-            need_tys.sort_unstable();
-            need_tys.dedup();
-            let mut laid_for_const: blaze_own::AVec<'static, blaze_build::CoroutineOf> = blaze_own::AVec::new_in(self.alloc);
-            if !need_tys.is_empty() {
+            need_tys.0.sort_unstable();
+            dedup_sorted(&mut need_tys.0);
+            let mut laid_for_const = None;
+            if !need_tys.0.is_empty() {
                 let facts = FrontAdts(&*self.program, i, &self.consts, &self.langs, &self.checked_bodies);
-                let coro_roots = match crate::front2::coroutine_needs::referenced_coroutines(&mut self.ground, &need_tys, &facts, self.alloc) {
+                let coro_roots = match crate::front2::coroutine_needs::referenced_coroutines(&mut self.ground, &need_tys.0, &facts, self.alloc) {
                     Ok(roots) => roots,
                     Err(error) => {
                         filed(&mut self.survey, RunError::Build { function: named, error, range: None })?;
@@ -2769,7 +2804,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 };
                 if !coro_roots.is_empty() {
                     match lay_states::lay_only(&*self.program, &self.consts, &self.langs, &mut self.checked_bodies, &self.query_cache, &mut self.ground, &mut self.layouts, i, &coro_roots, self.alloc) {
-                        Ok(lay_states::LaidOnly::Done(recorded)) => laid_for_const = recorded,
+                        Ok(lay_states::LaidOnly::Done(recorded)) => laid_for_const = Some(recorded),
                         Ok(lay_states::LaidOnly::Unchecked(owner)) => {
                             filed(&mut self.survey, lay_states::unchecked_owner(&*self.program, i, owner))?;
                             return Ok(true);
@@ -2788,7 +2823,9 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 &mut self.checked_bodies.const_at,
                 crate::front2::const_at::BuildFacts::new(&self.checked_bodies.closures, &self.checked_bodies.coroutines),
             );
-            lay_states::forget_laid_in(&self.checked_bodies.coroutines, &laid_for_const, self.ground.view());
+            if let Some(laid) = laid_for_const {
+                lay_states::forget_laid_in(&self.checked_bodies.coroutines, &laid, self.ground.view());
+            }
             if let Err(refusal) = pull_res {
                 let item = refusal.need.item();
                 let path = self.program.item_named(item);
@@ -2806,8 +2843,6 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         run: &mut crate::code_records::RecordRun<'_>,
         record_key: &mut Option<(crate::code_records::KeyParts, crate::code_records::CodeKey)>,
     ) -> Result<bool, RunError> {
-        use crate::code_records::CodeRecordError;
-        use crate::code_records::reads::{Verdict, verify};
         let Some((_, key)) = record_key.as_ref().map(|(_, k)| ((), *k)) else {
             return Ok(false);
         };
@@ -2829,18 +2864,18 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 Ok(false)
             }
             Verdict::Holds => {
-                let mut declared = blaze_own::Vec::new_in(self.alloc);
+                let mut declared = guard(CapVec::new(), self.alloc);
                 entry
                     .each_declared(
                         |d| {
                             let (item, args) = crate::symbols::decode_instance(d.name, &mut self.ground, self.alloc).map_err(CodeRecordError::Symbol)?;
-                            declared.push((d.tabled, Instance { item, args }));
+                            with alloc = self.alloc { declared.0.push((d.tabled, Instance { item, args })) };
                             Ok(())
                         },
                         CodeRecordError::Entry,
                     )
                     .map_err(fail)?;
-                for &(tabled, callee) in declared.iter() {
+                for &(tabled, callee) in declared.0.iter() {
                     let c = program.fn_index(tabled).ok_or_else(|| fail(CodeRecordError::NoTabledFn { tabled }))?;
                     // A builtin clone's key holds its `Self: Copy`, asked in this fn's world.
                     if let Some(Err(e)) = self.clones.owner(program, &world, i, callee, &mut self.ground, self.alloc) {
@@ -2953,7 +2988,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
 
     #[inline(never)]
     fn pull_coro_constants(&mut self, missing: &[(ItemKey, List)]) -> Result<Option<ItemKey>, RunError> {
-        let mut owner_args_buf: blaze_own::AVec<'_, PTy> = blaze_own::AVec::new_in(self.alloc);
+        let mut owner_args_buf = guard(CapVec::new(), self.alloc);
         for &(owner, owner_args_list) in missing {
             let Some(ci) = self.program.fn_index(owner) else {
                 return Ok(Some(owner));
@@ -2961,34 +2996,35 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             let (Some((obody, _)), Some(odone)) = (self.program.function(ci).body, self.checked_bodies.checked.get(ci).and_then(Option::as_ref)) else {
                 continue;
             };
-            owner_args_buf.clear();
-            owner_args_buf.extend_from_slice(
-                self.ground
-                    .view()
-                    .list(owner_args_list)
-                    .map_err(|_| RunError::Build { function: self.program.function(ci).named(), error: BuildError::Malformed { what: "a coroutine owner's arguments past the ground table" }, range: None })?,
-            );
+            owner_args_buf.0.clear();
+            let args = self.ground
+                .view()
+                .list(owner_args_list)
+                .map_err(|_| RunError::Build { function: self.program.function(ci).named(), error: BuildError::Malformed { what: "a coroutine owner's arguments past the ground table" }, range: None })?;
+            with alloc = self.alloc { owner_args_buf.0.extend_from_slice(args) };
             let oview = obody.view(self.program.body_types(ci));
             let ofacts = FrontAdts(&*self.program, ci, &self.consts, &self.langs, &self.checked_bodies);
-            crate::front2::const_at::needs_of(&oview, odone, &owner_args_buf, &mut self.ground, &ofacts, self.alloc, &mut self.const_needs)
+            crate::front2::const_at::needs_of(&oview, odone, &owner_args_buf.0, &mut self.ground, &ofacts, self.alloc, &mut self.const_needs)
                 .map_err(|error| RunError::Build { function: self.program.function(ci).named(), error, range: None })?;
             if self.const_needs.is_empty() {
                 continue;
             }
-            let mut need_tys: blaze_own::AVec<'_, PTy> = blaze_own::AVec::new_in(self.alloc);
-            for (_, a) in self.const_needs.iter() {
-                need_tys.extend_from_slice(a);
+            let mut need_tys = guard(CapVec::new(), self.alloc);
+            with alloc = self.alloc {
+                for (_, a) in self.const_needs.iter() {
+                    need_tys.0.extend_from_slice(a);
+                }
             }
-            need_tys.sort_unstable();
-            need_tys.dedup();
-            let mut laid_for_const: blaze_own::AVec<'static, blaze_build::CoroutineOf> = blaze_own::AVec::new_in(self.alloc);
-            if !need_tys.is_empty() {
+            need_tys.0.sort_unstable();
+            dedup_sorted(&mut need_tys.0);
+            let mut laid_for_const = None;
+            if !need_tys.0.is_empty() {
                 let ofacts = FrontAdts(&*self.program, ci, &self.consts, &self.langs, &self.checked_bodies);
-                let coro_roots = crate::front2::coroutine_needs::referenced_coroutines(&mut self.ground, &need_tys, &ofacts, self.alloc)
+                let coro_roots = crate::front2::coroutine_needs::referenced_coroutines(&mut self.ground, &need_tys.0, &ofacts, self.alloc)
                     .map_err(|error| RunError::Build { function: self.program.function(ci).named(), error, range: None })?;
                 if !coro_roots.is_empty() {
                     match lay_states::lay_only(&*self.program, &self.consts, &self.langs, &mut self.checked_bodies, &self.query_cache, &mut self.ground, &mut self.layouts, ci, &coro_roots, self.alloc)? {
-                        lay_states::LaidOnly::Done(recorded) => laid_for_const = recorded,
+                        lay_states::LaidOnly::Done(recorded) => laid_for_const = Some(recorded),
                         lay_states::LaidOnly::Unchecked(u) => return Ok(Some(u)),
                     }
                 }
@@ -3000,7 +3036,9 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 &mut self.checked_bodies.const_at,
                 crate::front2::const_at::BuildFacts::new(&self.checked_bodies.closures, &self.checked_bodies.coroutines),
             );
-            lay_states::forget_laid_in(&self.checked_bodies.coroutines, &laid_for_const, self.ground.view());
+            if let Some(laid) = laid_for_const {
+                lay_states::forget_laid_in(&self.checked_bodies.coroutines, &laid, self.ground.view());
+            }
             if let Err(refusal) = pull_res {
                 let item = refusal.need.item();
                 let path = self.program.item_named(item);
@@ -3433,28 +3471,28 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         built: &BuiltLir,
         out: &StepTargets,
     ) -> Result<(), RunError> {
-        use crate::code_records::{Callee, CodeRecordError, InstanceNames};
-        use crate::symbols::{encode_instance, fn_symbol_of_name, vtable_symbol};
         let program = &*self.program;
         let alloc = self.alloc;
         let name = || program.function(i).named();
         let fail = |error| RunError::CodeRecord { function: name(), error };
         let sym = |e| fail(CodeRecordError::Symbol(e));
         // Each instance the record reaches by slot: its tabled fn and its name.
-        let mut reaches = blaze_own::Vec::new_in(alloc);
-        let name_of = |n: u32, reaches: &mut blaze_own::Vec<(ItemKey, blaze_own::AVec<'static, u8>), Alloc<'static>>| -> Result<blaze_code::record::Symbol, RunError> {
+        let mut reaches = guard(CapVec::new(), alloc);
+        let name_of = |n: u32, reaches: &mut CapVec<(ItemKey, Covariant<'static, CapVec<u8>>)>| -> Result<blaze_code::record::Symbol, RunError> {
             let callee = self.reached.instances[n as usize];
             let tabled = program.function(self.reached.tabled[n as usize]).key;
-            let mut bytes = blaze_own::Vec::new_in(alloc);
-            encode_instance(callee.item, callee.args, self.ground.view(), alloc, &mut bytes).map_err(sym)?;
+            let mut bytes = Covariant::new(CapVec::new(), alloc);
+            with alloc = alloc {
+                encode_instance_into(callee.item, callee.args, self.ground.view(), &mut bytes)
+            }.map_err(sym)?;
             let symbol = fn_symbol_of_name(&bytes);
-            reaches.push((tabled, bytes));
+            with alloc = alloc { reaches.push((tabled, bytes)) };
             Ok(symbol)
         };
         let mut funcs: blaze_own::AVec<'_, Callee<'_>> = blaze_own::Vec::with_capacity_in(out.targets.len(), alloc);
         for target in out.targets.iter() {
             match target {
-                Target::Slot(n) => funcs.push(Callee::Symbol(name_of(*n, &mut reaches)?)),
+                Target::Slot(n) => funcs.push(Callee::Symbol(name_of(*n, &mut reaches.0)?)),
                 Target::Symbol(c_name) => funcs.push(Callee::C(&**c_name)),
                 // A stub's words (crate::stub) are in a stub's own body only, never a built one's.
                 Target::Stops | Target::Stop => {
@@ -3464,35 +3502,35 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         }
         // The methods and drop glue of each vtable the body names, and of the tables above
         // it, by a work list.
-        let mut todo = blaze_own::Vec::new_in(alloc);
-        todo.extend_from_slice(&out.table_of);
-        let mut seen = blaze_own::Vec::new_in(alloc);
-        while let Some(t) = todo.pop() {
-            if seen.contains(&t) {
+        let mut todo = guard(with alloc = alloc { CapVec::from_slice(&out.table_of) }, alloc);
+        let mut seen = guard(CapVec::new(), alloc);
+        while let Some(t) = todo.0.pop() {
+            if seen.0.contains(&t) {
                 continue;
             }
-            seen.push(t);
+            with alloc = alloc { seen.0.push(t) };
             for &(_, word) in self.tables.images[t as usize].words.iter() {
                 match word {
                     VtableWord::Slot(n) => {
-                        name_of(n, &mut reaches)?;
+                        name_of(n, &mut reaches.0)?;
                     }
-                    VtableWord::Table(above) => todo.push(above),
+                    VtableWord::Table(above) => with alloc = alloc { todo.0.push(above) },
                 }
             }
         }
-        let mut vtables = blaze_own::Vec::with_capacity_in(built.vtables.len(), alloc);
+        let mut vtables = guard(with alloc = alloc { CapVec::with_capacity(built.vtables.len()) }, alloc);
         for &table in built.vtables.iter() {
-            vtables.push(vtable_symbol(table, self.ground.view(), alloc).map_err(sym)?);
+            let symbol = vtable_symbol(table, self.ground.view(), alloc).map_err(sym)?;
+            with alloc = alloc { vtables.0.push(symbol) };
         }
         // The soft-float routines after the instance's own references, as run/make_one.rs
         // binds them: `make_entry` declares those the emitter says the record calls.
         let routines = self.bound.bind(&mut funcs).map_err(fail)?;
-        let mut c_statics: blaze_own::Vec<crate::code_records::ForeignStatic<'_>, _> = blaze_own::Vec::new_in(alloc);
+        let mut c_statics = guard(CapVec::new(), alloc);
         for &s in built.statics.iter() {
             if let Some(c) = program.foreign_static(s) {
                 let weak = program.static_item(s).is_some_and(|st| st.extern_weak);
-                c_statics.push(crate::code_records::ForeignStatic { item: s, name: c, weak });
+                with alloc = alloc { c_statics.0.push(crate::code_records::ForeignStatic { item: s, name: c, weak }) };
             }
         }
         if run.seen.is_none() {
@@ -3503,8 +3541,8 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 run.reads.ask_resolve(called, resolved, self.ground.view(), alloc);
             }
         }
-        let names = InstanceNames { funcs: &funcs, statics: &built.statics, c_statics: &c_statics, vtables: &vtables, tls: &built.thread_locals };
-        finish_code_record(run, parts, key, &name, built.func.verified(), &names, routines, &reaches, &built.vtables, &mut self.ground, alloc)
+        let names = InstanceNames { funcs: &funcs, statics: &built.statics, c_statics: &c_statics.0, vtables: &vtables.0, tls: &built.thread_locals };
+        finish_code_record(run, parts, key, &name, built.func.verified(), &names, routines, &reaches.0, &built.vtables, &mut self.ground, alloc)
     }
 
     #[inline(never)]
@@ -3656,11 +3694,15 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         if let Some(counts) = counts.as_deref_mut() {
             counts.built = self.bodies.len();
             counts.tried = self.reached.instances.len();
-            let mut met = blaze_hash::HashMap::new_in(self.alloc);
-            met.extend(self.reached.instances.iter().map(|i| (i.item, ())));
+            let mut met = guard(Set::new(), self.alloc);
+            with alloc = self.alloc {
+                for instance in &self.reached.instances {
+                    met.0.insert(instance.item);
+                }
+            }
             for c in 0..self.program.fn_count() {
                 let f = self.program.function(c);
-                if f.body.is_some() && self.checked_bodies.checked[c].is_some() && is_generic_fn(&*self.program, c) && !met.contains_key(&f.key) {
+                if f.body.is_some() && self.checked_bodies.checked[c].is_some() && is_generic_fn(&*self.program, c) && !met.0.contains(&f.key) {
                     counts.no_instance.push(format!("{}", f.named()).into_boxed_str());
                 }
             }
@@ -3672,8 +3714,8 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         // A build that runs: each fn a static points at gets its slot (a stub's when the walk did
         // not reach it), before the getter's slot.
         let static_fns = match (self.image.as_ref(), self.survey.stubs.as_mut()) {
-            (Some(image), Some(stubs)) => static_fn_slots(image, &self.reached.keys, &self.foreign_static_fns, stubs, &mut self.bodies, self.alloc, g)?,
-            _ => blaze_own::Vec::new_in(g),
+            (Some(image), Some(stubs)) => static_fn_slots(image, &self.reached.keys, &self.foreign_static_fns, stubs, &mut self.bodies, self.alloc)?,
+            _ => global_slots(),
         };
         let (getter, ender) = self.emit_tls_helpers(main)?;
         let main_name = self.program.function(main).named();
@@ -3723,9 +3765,11 @@ fn build_from<P: FrontEnd>(
         let program_mut = &mut *program;
         let program_ref = &*program_mut;
         let mut ground = PortableTys::new_in(alloc);
-        let mut static_instances = blaze_hash::HashMap::new_in(alloc);
-        let mut eval_vtables = blaze_hash::HashMap::new_in(alloc);
-        let consts = eval_consts(program_ref, &checked, &mut ground, &mut static_instances, &mut eval_vtables, alloc)?;
+        let mut static_instances = guard(Map::new(), alloc);
+        let mut eval_vtables = guard(Map::new(), alloc);
+        let consts = with alloc = alloc {
+            eval_consts(program_ref, &checked, &mut ground, &mut static_instances.0, &mut eval_vtables.0)
+        }?;
         let langs = BackLangs::of(program_ref)?;
         // `Clone::clone` at a tuple, closure, fn item or fn pointer: built (clone_shim.rs).
         let clones = crate::clone_shim::Clones::of(program_ref, alloc).map_err(RunError::Lang)?;
@@ -3774,8 +3818,8 @@ fn build_from<P: FrontEnd>(
             image,
             tls_vars,
             tls_rows,
-            foreign_static_fns: blaze_own::Vec::new_in(alloc),
-            static_vtables: blaze_own::Vec::new_in(g),
+            foreign_static_fns: Covariant::new(CapVec::new(), alloc),
+            static_vtables: global_slots(),
             bodies: Vec::with_capacity_in(fn_count, g),
             args: Vec::new_in(g),
             const_needs: crate::front2::const_at::Needs::new_in(g),
@@ -3791,10 +3835,10 @@ fn build_from<P: FrontEnd>(
             state.seed_survey_instances()?;
         }
         if state.survey.stubs.is_some() {
-            state.seed_static_fns(&static_instances)?;
+            state.seed_static_fns(&static_instances.0)?;
         }
         if let Some(caller_i) = entry {
-            state.seed_static_vtables(caller_i, &eval_vtables)?;
+            state.seed_static_vtables(caller_i, &eval_vtables.0)?;
         }
         while let Some(&instance) = state.reached.instances.get(state.at) {
             state.at += 1;
@@ -3969,34 +4013,34 @@ fn build_from<P: FrontEnd>(
 /// slot: the slot the walk built it in (`keys` by slot), else a slot of its own at the end of
 /// `bodies` holding a stub with [`RunError::StaticFn`] (the image names it by key alone, so the
 /// walk cannot build it: it stops the program only if called through the static).
-fn static_fn_slots<A: core::alloc::Allocator + Copy>(
-    image: &StaticImage<A>,
+fn static_fn_slots(
+    image: &StaticImage<Global>,
     keys: &[Option<InstanceKey>],
-    foreign_fns: &[(InstanceKey, blaze_own::String<Alloc<'_>>)],
+    foreign_fns: &[(InstanceKey, Covariant<'_, CapString>)],
     stubs: &mut Stubs,
     bodies: &mut Vec<Body, Global>,
     tmp: Alloc<'_>,
-    out_alloc: A,
-) -> Result<blaze_own::Vec<(InstanceKey, place::StaticFnPlace), A>, RunError> {
-    let mut by_key: blaze_own::Vec<(InstanceKey, u32), Alloc<'_>> = blaze_own::Vec::with_capacity_in(keys.len(), tmp);
+) -> Result<GlobalSlots<(InstanceKey, place::StaticFnPlace)>, RunError> {
+    let mut by_key = guard(with alloc = tmp { CapVec::with_capacity(keys.len()) }, tmp);
     for (slot, key) in keys.iter().enumerate() {
         if let Some(key) = key {
-            by_key.push((*key, u32::try_from(slot).map_err(|_| RunError::TooManyInstances)?));
+            let slot = u32::try_from(slot).map_err(|_| RunError::TooManyInstances)?;
+            with alloc = tmp { by_key.0.push((*key, slot)) };
         }
     }
     // The first slot of a key, as `Reached::slot` gives it.
-    by_key.sort_by_key(|k| k.0);
-    by_key.dedup_by_key(|k| k.0);
-    let mut out: blaze_own::Vec<(InstanceKey, place::StaticFnPlace), A> = blaze_own::Vec::new_in(out_alloc);
+    by_key.0.sort_unstable();
+    let mut out: GlobalSlots<(InstanceKey, place::StaticFnPlace)> = global_slots();
     for r in image.relocs.iter() {
         let ImageTarget::Fn(key) = r.target else { continue };
         let Err(at) = out.binary_search_by_key(&key, |f| f.0) else { continue };
         let dest = if let Some((_, sym)) = foreign_fns.binary_search_by_key(&key, |f| f.0).ok().and_then(|fi| foreign_fns.get(fi)) {
             place::StaticFnPlace::Symbol(sym.as_str().into())
         } else {
-            let slot = match by_key.binary_search_by_key(&key, |k| k.0) {
-                Ok(found) => by_key.get(found).map(|k| k.1).ok_or(RunError::TooManyInstances)?,
-                Err(_) => {
+            let first = by_key.0.partition_point(|entry| entry.0 < key);
+            let slot = match by_key.0.get(first) {
+                Some(&(found, slot)) if found == key => slot,
+                _ => {
                     let slot = bodies.len();
                     // The static whose bytes hold the word: the last whose first byte is at or before it.
                     let static_ = image.statics.iter().filter(|s| s.1 <= r.at).max_by_key(|s| s.1).map(|s| s.0);
@@ -4008,7 +4052,7 @@ fn static_fn_slots<A: core::alloc::Allocator + Copy>(
             };
             place::StaticFnPlace::Slot(slot)
         };
-        out.insert_shift(at, (key, dest));
+        with alloc = Alloc::global() { out.insert_shift(at, (key, dest)) };
     }
     Ok(out)
 }
@@ -4040,8 +4084,8 @@ mod missing_record_retry_tests {
         withhold_discriminant: bool,
         can_fill: bool,
         left_out_why: Option<&'static str>,
-        asked: RefCell<blaze_own::AVec<'static, (AskedKind, ItemKey)>>,
-        filled: blaze_own::AVec<'static, (AskedKind, ItemKey)>,
+        asked: RefCell<Covariant<'static, CapVec<(AskedKind, ItemKey)>>>,
+        filled: Covariant<'static, CapVec<(AskedKind, ItemKey)>>,
         make_asked_calls: usize,
         alloc: Alloc<'static>,
     }
@@ -4056,8 +4100,8 @@ mod missing_record_retry_tests {
                 withhold_discriminant: false,
                 can_fill: true,
                 left_out_why: None,
-                asked: RefCell::new(blaze_own::AVec::new_in(alloc)),
-                filled: blaze_own::AVec::new_in(alloc),
+                asked: RefCell::new(Covariant::new(CapVec::new(), alloc)),
+                filled: Covariant::new(CapVec::new(), alloc),
                 make_asked_calls: 0,
                 alloc,
             }
@@ -4065,8 +4109,8 @@ mod missing_record_retry_tests {
 
         fn note_missing(&self, kind: AskedKind, item: ItemKey) -> Missing {
             let mut asked = self.asked.borrow_mut();
-            if asked.scan_for(&(kind, item)).is_none() {
-                asked.push((kind, item));
+            if !asked.contains(&(kind, item)) {
+                with alloc = self.alloc { asked.push((kind, item)) };
             }
             Missing { item }
         }
@@ -4092,17 +4136,19 @@ mod missing_record_retry_tests {
         }
         fn make_asked(&mut self, _i: usize) -> Result<bool, RunError> {
             self.make_asked_calls += 1;
-            let pending = core::mem::replace(self.asked.get_mut(), blaze_own::AVec::new_in(self.alloc));
+            let pending = self.asked.get_mut();
             if !self.can_fill || pending.is_empty() {
+                pending.clear();
                 return Ok(false);
             }
             let mut added = false;
             for entry in pending.iter().copied() {
-                if self.filled.scan_for(&entry).is_none() {
-                    self.filled.push(entry);
+                if !self.filled.contains(&entry) {
+                    with alloc = self.alloc { self.filled.push(entry) };
                     added = true;
                 }
             }
+            pending.clear();
             Ok(added)
         }
         fn sig(&self, i: usize) -> FnSig<'_> { FrontEnd::sig(&self.inner, i) }
@@ -4146,13 +4192,13 @@ mod missing_record_retry_tests {
             FrontEnd::normalize(&self.inner, trait_, name, args, ground)
         }
         fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
-            if self.withhold_repr && self.filled.scan_for(&(AskedKind::Repr, key)).is_none() {
+            if self.withhold_repr && !self.filled.contains(&(AskedKind::Repr, key)) {
                 return Err(self.note_missing(AskedKind::Repr, key));
             }
             FrontEnd::repr(&self.inner, key)
         }
         fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
-            if self.withhold_valid_range && self.filled.scan_for(&(AskedKind::ValidRange, key)).is_none() {
+            if self.withhold_valid_range && !self.filled.contains(&(AskedKind::ValidRange, key)) {
                 return Err(self.note_missing(AskedKind::ValidRange, key));
             }
             FrontEnd::valid_range(&self.inner, key)
@@ -4161,7 +4207,7 @@ mod missing_record_retry_tests {
         fn static_item(&self, key: ItemKey) -> Option<StaticItem> { FrontEnd::static_item(&self.inner, key) }
         fn foreign_static(&self, key: ItemKey) -> Option<&str> { FrontEnd::foreign_static(&self.inner, key) }
         fn discriminant(&self, adt: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
-            if self.withhold_discriminant && self.filled.scan_for(&(AskedKind::Discriminant, adt)).is_none() {
+            if self.withhold_discriminant && !self.filled.contains(&(AskedKind::Discriminant, adt)) {
                 return Err(self.note_missing(AskedKind::Discriminant, adt));
             }
             FrontEnd::discriminant(&self.inner, adt, variant)
@@ -4328,15 +4374,17 @@ pub extern \"C\" fn main() -> i32 {
         lazy.withhold_discriminant = true;
         let main_i = lazy.entry().expect("main entry");
         let main_key = lazy.function(main_i).key;
-        let mut name = blaze_own::Vec::new_in(alloc);
+        let mut name = guard(CapVec::new(), alloc);
         let ground = PortableTys::new_in(alloc);
-        crate::symbols::encode_instance(main_key, List::EMPTY, ground.view(), alloc, &mut name).expect("encode main");
+        with alloc = alloc {
+            crate::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut name.0)
+        }.expect("encode main");
 
         let mut state = make_one::MakerState::new(&lazy, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
         let mut entry = blaze_own::Vec::new_in(alloc);
-        make_one::make_instance(&mut lazy, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name, &mut entry)
+        make_one::make_instance(&mut lazy, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
             .expect("make_instance retries MissingRecord/NoAdt and succeeds");
         assert!(lazy.make_asked_calls >= 3, "expected make_one retries for repr, valid_range, and discriminant, got {}", lazy.make_asked_calls);
         assert!(lazy.filled.iter().any(|(k, _)| *k == AskedKind::Repr));
@@ -4351,13 +4399,15 @@ pub extern \"C\" fn main() -> i32 {
         unfillable.can_fill = false;
         let main_i = unfillable.entry().expect("main entry");
         let main_key = unfillable.function(main_i).key;
-        let mut name = blaze_own::Vec::new_in(alloc);
-        crate::symbols::encode_instance(main_key, List::EMPTY, ground.view(), alloc, &mut name).expect("encode main");
+        name.0.clear();
+        with alloc = alloc {
+            crate::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut name.0)
+        }.expect("encode main");
         let mut state = make_one::MakerState::new(&unfillable, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
-        let mut entry = blaze_own::Vec::new_in(alloc);
-        let err = make_one::make_instance(&mut unfillable, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name, &mut entry)
+        entry.clear();
+        let err = make_one::make_instance(&mut unfillable, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
             .expect_err("unfillable MissingRecord must fail cleanly");
         assert_eq!(unfillable.make_asked_calls, 1, "must stop after make_asked returns Ok(false)");
         assert!(
@@ -4372,13 +4422,15 @@ pub extern \"C\" fn main() -> i32 {
         left.left_out_why = Some("adt head refused");
         let main_i = left.entry().expect("main entry");
         let main_key = left.function(main_i).key;
-        let mut name = blaze_own::Vec::new_in(alloc);
-        crate::symbols::encode_instance(main_key, List::EMPTY, ground.view(), alloc, &mut name).expect("encode main");
+        name.0.clear();
+        with alloc = alloc {
+            crate::symbols::encode_instance_into(main_key, List::EMPTY, ground.view(), &mut name.0)
+        }.expect("encode main");
         let mut state = make_one::MakerState::new(&left, main_key, isa(), OverflowChecks::Off, blaze_build::UbChecks::Off, blaze_build::Panic::Abort, alloc)
             .expect("MakerState::new");
         let mut checks = make_one::CheckCount::default();
-        let mut entry = blaze_own::Vec::new_in(alloc);
-        let err = make_one::make_instance(&mut left, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name, &mut entry)
+        entry.clear();
+        let err = make_one::make_instance(&mut left, &mut make_one::SecondCheck, &mut state, &mut checks, main_key, &name.0, &mut entry)
             .expect_err("left_out ADT must report LeftOut");
         assert_eq!(left.make_asked_calls, 0, "left_out ADT must not invoke make_asked");
         assert!(

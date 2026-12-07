@@ -107,7 +107,7 @@ impl<'a> CachedFiles<'a> {
 }
 
 struct WrittenCell<'a> {
-    path: OwnString<Alloc<'a>>,
+    path: crate::guarded::Guarded<'a, blaze_own::cap::String>,
     is_stateful: bool,
 }
 
@@ -115,12 +115,12 @@ struct ReplDriver<'id, 'a> {
     session: ReplSession<'id>,
     committed_cells: OwnVec<CommittedCell<'a>, Alloc<'a>>,
     cached_files: CachedFiles<'a>,
-    session_rel: OwnString<Alloc<'a>>,
+    session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>,
     dir_initialized: bool,
 }
 
 impl<'id, 'a> ReplDriver<'id, 'a> {
-    fn new(session_rel: OwnString<Alloc<'a>>, raw_alloc: Alloc<'a>) -> Self {
+    fn new(session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>, raw_alloc: Alloc<'a>) -> Self {
         Self {
             session: ReplSession::new(ReplEdition::Rust2024),
             committed_cells: OwnVec::new_in(raw_alloc),
@@ -140,7 +140,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         if self.dir_initialized {
             let root = fs.root();
             for cell in self.committed_cells.iter() {
-                remove_cell_file(cx, &root, self.session_rel.as_str(), cell.turn, *alloc.alloc());
+                remove_cell_file(cx, &root, self.session_rel.0.as_str(), cell.turn, *alloc.alloc());
             }
         }
         self.committed_cells.clear();
@@ -155,11 +155,11 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
     ) -> Result<Dir<ReadWrite>, OwnString<Alloc<'a>>> {
         let root = fs.root();
         if !self.dir_initialized {
-            let src_rel = join_rel(self.session_rel.as_str(), "src", raw_alloc);
-            ensure_dirs(cx, &root, src_rel.as_str(), raw_alloc)?;
+            let src_rel = join_rel(self.session_rel.0.as_str(), "src", raw_alloc);
+            ensure_dirs(cx, &root, src_rel.0.as_str(), raw_alloc)?;
             self.dir_initialized = true;
         }
-        let session_path = Path::new(self.session_rel.as_str())
+        let session_path = Path::new(self.session_rel.0.as_str())
             .map_err(|_| OwnString::from_str_in("invalid MCP session path", raw_alloc))?;
         Ok(root.subdir(&session_path))
     }
@@ -234,8 +234,9 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         for c in self.committed_cells.iter() {
             cand_committed.push(c.clone_in(raw_alloc));
         }
-        let mut active_turns: OwnVec<u64, Alloc<'a>> = OwnVec::new_in(raw_alloc);
-        let mut written_cells: OwnVec<WrittenCell<'a>, Alloc<'a>> = OwnVec::new_in(raw_alloc);
+        let (mut active_turns, mut written_cells) = with alloc = raw_alloc {
+            (crate::guarded::Scratch::new(), crate::guarded::Scratch::new())
+        };
         let mut last_cargo_toml: Option<OwnString<Alloc<'a>>> = None;
         let mut last_defs_rs: Option<OwnString<Alloc<'a>>> = None;
         let mut last_state_rt_rs: Option<OwnString<Alloc<'a>>> = None;
@@ -279,7 +280,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             if let Some(ref rc) = staged.rendered {
                 let turn = rc.turn;
                 let cell_rel = format_cell_rel(turn, raw_alloc);
-                if let Err(msg) = write_file(cx, &session_dir, cell_rel.as_str(), rc.cell_rs.as_str(), raw_alloc) {
+                if let Err(msg) = write_file(cx, &session_dir, cell_rel.0.as_str(), rc.cell_rs.as_str(), raw_alloc) {
                     staged.free(alloc);
                     candidate.free(alloc);
                     units.free_elements_with(alloc);
@@ -293,8 +294,10 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                         alloc,
                     );
                 }
-                written_cells.push(WrittenCell { path: cell_rel, is_stateful });
-                active_turns.push(turn);
+                with alloc = raw_alloc {
+                    written_cells.push(WrittenCell { path: cell_rel, is_stateful });
+                    active_turns.push(turn);
+                }
                 last_cargo_toml = Some(OwnString::from_str_in(rc.cargo_toml.as_str(), raw_alloc));
                 last_defs_rs = Some(OwnString::from_str_in(rc.defs_rs.as_str(), raw_alloc));
                 last_state_rt_rs = Some(OwnString::from_str_in(rc.state_rt_rs.as_str(), raw_alloc));
@@ -329,12 +332,15 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         }
         units.free_elements_with(alloc);
 
-        let mut replay_turns: OwnVec<u64, Alloc<'a>> = OwnVec::new_in(raw_alloc);
-        for old in self.committed_cells.iter() {
-            if cand_committed.iter().any(|c| c.turn == old.turn) {
-                replay_turns.push(old.turn);
+        let replay_turns = with alloc = raw_alloc {
+            let mut turns = crate::guarded::Scratch::new();
+            for old in self.committed_cells.iter() {
+                if cand_committed.iter().any(|c| c.turn == old.turn) {
+                    turns.push(old.turn);
+                }
             }
-        }
+            turns
+        };
 
         if let Some(ref toml) = last_cargo_toml
             && let Err(msg) =
@@ -391,7 +397,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
         // Execute incrementally in-process via `engine_start::command` (zero subprocess spawning).
         let capture = CapturePair::new(heap);
-        let argv = ["blaze", "run", "--quiet", self.session_rel.as_str()];
+        let argv = ["blaze", "run", "--quiet", self.session_rel.0.as_str()];
         let arg_list = bstd::args::ArgList::from_slices_in(&argv, heap.shared());
         let synthetic_args = Args::from_list(arg_list);
         let run_res = engine_start::command(
@@ -487,13 +493,13 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
         for written in written_cells.iter() {
             if !written.is_stateful {
-                remove_rel_file(cx, &session_dir, written.path.as_str());
+                remove_rel_file(cx, &session_dir, written.path.0.as_str());
             }
         }
         let root = fs.root();
         for old in self.committed_cells.iter() {
             if !cand_committed.iter().any(|c| c.turn == old.turn) {
-                remove_cell_file(cx, &root, self.session_rel.as_str(), old.turn, raw_alloc);
+                remove_cell_file(cx, &root, self.session_rel.0.as_str(), old.turn, raw_alloc);
             }
         }
 
@@ -547,7 +553,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 if self.dir_initialized {
                     let root = fs.root();
                     for cell in self.committed_cells.iter() {
-                        remove_cell_file(cx, &root, self.session_rel.as_str(), cell.turn, raw_alloc);
+                        remove_cell_file(cx, &root, self.session_rel.0.as_str(), cell.turn, raw_alloc);
                     }
                 }
                 self.committed_cells.clear();
@@ -615,47 +621,12 @@ fn elapsed_ms(phases: &Phases, started: Instant) -> u64 {
     phases.since(started) / 1_000_000
 }
 
-fn join_rel<'a>(base: &str, tail: &str, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-    let mut out = OwnString::with_capacity_in(base.len() + 1 + tail.len(), alloc);
-    out.push_str(base);
-    out.push('/');
-    out.push_str(tail);
-    out
+fn join_rel<'a>(base: &str, tail: &str, alloc: Alloc<'a>) -> crate::guarded::Guarded<'a, blaze_own::cap::String> {
+    crate::guarded::format_scratch(alloc, format_args!("{base}/{tail}"))
 }
 
-fn format_cell_rel<'a>(turn: u64, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-    let mut out = OwnString::from_str_in("src/cell_", alloc);
-    push_u64(&mut out, turn);
-    out.push_str(".rs");
-    out
-}
-
-fn push_u64<A: core::alloc::Allocator>(out: &mut OwnString<A>, mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    if n == 0 {
-        out.push('0');
-        return;
-    }
-    while n > 0 {
-        i -= 1;
-        buf[i] = match n % 10 {
-            0 => b'0',
-            1 => b'1',
-            2 => b'2',
-            3 => b'3',
-            4 => b'4',
-            5 => b'5',
-            6 => b'6',
-            7 => b'7',
-            8 => b'8',
-            _ => b'9',
-        };
-        n /= 10;
-    }
-    for &b in &buf[i..] {
-        out.push(char::from(b));
-    }
+fn format_cell_rel<'a>(turn: u64, alloc: Alloc<'a>) -> crate::guarded::Guarded<'a, blaze_own::cap::String> {
+    crate::guarded::format_scratch(alloc, format_args!("src/cell_{turn}.rs"))
 }
 
 fn ensure_dirs<'a>(
@@ -664,22 +635,26 @@ fn ensure_dirs<'a>(
     rel: &str,
     alloc: Alloc<'a>,
 ) -> Result<(), OwnString<Alloc<'a>>> {
-    let mut prefix = OwnString::with_capacity_in(rel.len(), alloc);
+    let mut prefix = with alloc = alloc {
+        crate::guarded::guard(blaze_own::cap::String::with_capacity(rel.len()), alloc)
+    };
     for seg in rel.split('/') {
         if seg.is_empty() {
             continue;
         }
-        if !prefix.is_empty() {
-            prefix.push('/');
+        with alloc = alloc {
+            if !prefix.0.is_empty() {
+                prefix.0.push('/');
+            }
+            prefix.0.push_str(seg);
         }
-        prefix.push_str(seg);
-        let seg_path = Path::new(prefix.as_str())
+        let seg_path = Path::new(prefix.0.as_str())
             .map_err(|_| OwnString::from_str_in("invalid MCP directory path", alloc))?;
         match root.make_dir_unsynced(cx, &seg_path, Unsynced::No) {
             Ok(_) => {}
             Err(e) if e.kind == FsKind::Exists => {}
             Err(e) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "failed to create MCP dir `{}`: {e}", prefix.as_str());
+                let msg = bstd::mem::format_in!(cx.frame(), "failed to create MCP dir `{}`: {e}", prefix.0.as_str());
                 return Err(OwnString::from_str_in(msg.as_str(), alloc));
             }
         }
@@ -734,13 +709,13 @@ fn remove_rel_file(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str) {
 
 fn remove_cell_file(cx: &Cx, root: &Dir<ReadWrite>, session_rel: &str, turn: u64, alloc: Alloc<'_>) {
     let cell_rel = format_cell_rel(turn, alloc);
-    let full_rel = join_rel(session_rel, cell_rel.as_str(), alloc);
-    remove_rel_file(cx, root, full_rel.as_str());
+    let full_rel = join_rel(session_rel, cell_rel.0.as_str(), alloc);
+    remove_rel_file(cx, root, full_rel.0.as_str());
 }
 
 fn cleanup_written_cells(cx: &Cx, session_dir: &Dir<ReadWrite>, written: &[WrittenCell<'_>]) {
     for cell in written {
-        remove_rel_file(cx, session_dir, cell.path.as_str());
+        remove_rel_file(cx, session_dir, cell.path.0.as_str());
     }
 }
 
@@ -779,8 +754,8 @@ fn error_eval_response<'id, 'a>(
 /// Returns `Ok(false)` on clean EOF.
 fn read_bounded_line<R: std::io::BufRead>(
     reader: &mut R,
-    out: &mut OwnVec<u8, Alloc<'_>>,
-) -> std::io::Result<bool> {
+    out: &mut blaze_own::cap::Vec<u8>,
+) -> std::io::Result<bool> using alloc: Alloc<'_> {
     out.clear();
     let max_keep = MAX_MESSAGE_BYTES + 1;
     let mut saw_any = false;
@@ -868,20 +843,22 @@ fn run_over_reader<R: std::io::BufRead>(
 ) -> Result<Status, CliError> {
     let raw_alloc = heap.alloc();
     let session_id = rng.next_u64();
-    let mut session_rel = OwnString::from_str_in(".blaze/mcp-sessions/s-", raw_alloc);
-    push_u64(&mut session_rel, session_id);
+    let session_rel = crate::guarded::format_scratch(raw_alloc, format_args!(".blaze/mcp-sessions/s-{session_id}"));
 
     let outcome = with_brand(|brand| {
         let alloc = BrandedAlloc::new(raw_alloc, brand);
         let mut core = McpCore::new();
         let mut repl = LinearGuard::new(
-            ReplDriver::new(OwnString::from_str_in(session_rel.as_str(), raw_alloc), raw_alloc),
+            ReplDriver::new(with alloc = raw_alloc {
+                crate::guarded::guard(blaze_own::cap::String::from_str(session_rel.0.as_str()), raw_alloc)
+            }, raw_alloc),
             |r| r.free(&alloc),
         );
-        let mut line_buf: OwnVec<u8, Alloc<'_>> = OwnVec::with_capacity_in(4096, raw_alloc);
+        let mut line_buf = with alloc = raw_alloc { crate::guarded::Scratch::with_capacity(4096) };
 
         loop {
-            match read_bounded_line(reader, &mut line_buf) {
+            let read = with alloc = raw_alloc { read_bounded_line(reader, &mut line_buf) };
+            match read {
                 Ok(false) => break Ok(Status::OK),
                 Ok(true) => {}
                 Err(io_err) => {
@@ -974,7 +951,7 @@ fn run_over_reader<R: std::io::BufRead>(
         }
     });
 
-    match Path::new(session_rel.as_str()) {
+    match Path::new(session_rel.0.as_str()) {
         Ok(path) => {
             if let Err(e) = fs.root().remove_dir_all_unsynced(
                 cx,
@@ -1015,16 +992,24 @@ mod tests {
             )
             .as_bytes(),
         );
-        let mut line = OwnVec::new_in(alloc);
-        let mut replies: OwnVec<OwnString<Alloc<'_>>, Alloc<'_>> = OwnVec::new_in(alloc);
+        let (mut line, mut replies) = with alloc = alloc {
+            (crate::guarded::Scratch::new(), crate::guarded::Scratch::new())
+        };
         with_brand(|brand| {
             let balloc = BrandedAlloc::new(alloc, brand);
             let mut core = McpCore::new();
-            while read_bounded_line(&mut cursor, &mut line).expect("read") {
+            loop {
+                let read = with alloc = alloc { read_bounded_line(&mut cursor, &mut line) };
+                if !read.expect("read") {
+                    break;
+                }
                 match core.step(line.as_slice(), &balloc) {
                     no @ Step::NoReply => no.free(&balloc),
                     Step::Reply(r) => {
-                        replies.push(OwnString::from_str_in(r.as_str(), alloc));
+                        with alloc = alloc {
+                            let text = blaze_own::cap::String::from_str(r.as_str());
+                            replies.push(crate::guarded::guard(text, alloc));
+                        }
                         r.free(&balloc);
                     }
                     Step::CallEval { id, code, .. } => {
@@ -1041,8 +1026,8 @@ mod tests {
             }
         });
         bstd::test::assert_eq!(replies.len(), 2);
-        assert!(replies[0].as_str().contains("\"protocolVersion\":\"2025-03-26\""));
-        assert!(replies[1].as_str().contains("\"blaze_eval\""));
-        assert!(replies[1].as_str().contains("\"blaze_rpc\""));
+        assert!(replies[0].0.as_str().contains("\"protocolVersion\":\"2025-03-26\""));
+        assert!(replies[1].0.as_str().contains("\"blaze_eval\""));
+        assert!(replies[1].0.as_str().contains("\"blaze_rpc\""));
     }
 }

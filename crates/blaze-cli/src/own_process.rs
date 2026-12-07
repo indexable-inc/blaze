@@ -91,6 +91,7 @@ use bstd::procs::{
 };
 
 use crate::boot_image::{SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT, OptOverride, opt_digest_of};
+use crate::guarded::Scratch;
 use crate::code_pool::{
     BLZLIR02_MAGIC, BlzlirBodyCache, CachedLirTierPool, CachedLirWork, CodePool, CompileError,
     CompileRequest, CompileSuccess, DepBodyIrPool, DepBodyIrRecord, PoolClock, RunCratesSource,
@@ -125,6 +126,8 @@ enum Ignore {
     WarmBootImageOptional,
     /// An optional opt or `BLZLIR02` CAS lookup/put failed; execution continues at `-O0`.
     OptionalOptCas,
+    /// An OSR request needs the baseline code record as input.
+    OsrSourceUnavailable,
     /// Withdrawing speculative in-flight walk jobs when switching modes or after the child exited.
     WithdrawInFlight,
 }
@@ -136,6 +139,7 @@ impl bstd::error::Why for Ignore {
             Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
             Ignore::WarmBootImageOptional => "warm-boot-image-optional: building, loading, or materializing the optional BZBI01 warm-boot slab failed; the run proceeds via the standard lazy start-list path",
             Ignore::OptionalOptCas => "optional-opt-cas: reading or writing an optional opt or BLZLIR02 cache record failed; the function runs at -O0 without it",
+            Ignore::OsrSourceUnavailable => "osr-source-unavailable: the baseline code record could not be read, so this OSR request ends and the active loop continues",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
         }
     }
@@ -890,7 +894,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         };
         let mut needs = Needs::new(alloc);
         let mut ahead = wire_out(alloc);
-        let mut placed = Vec::new_in(alloc);
+        let mut placed = with alloc = alloc { Scratch::new() };
         let boot_geom = match crate::boot_image::Geometry::for_host() {
             Ok(geom) => Some(geom),
             Err(why) => {
@@ -1003,7 +1007,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     };
                     let name_buf = img_key.file_name();
                     if let Ok(name) = core::str::from_utf8(&name_buf) {
-                        placed.extend(rows.groups());
+                        with alloc = alloc {
+                            placed.extend_from_iter(rows.groups());
+                        }
                         // Rule 74 `verify-once`: `find_and_materialize` validates the `BZBI01` slab
                         // once and returns its proof-carrying `ImageView` for all subsequent checks.
                         let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, img_key) {
@@ -1050,7 +1056,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             base_keys.insert(row.symbol.0, row.key.0.0);
                         }
                         let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-                        let mut opt_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                        let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
                         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                         for group in placed.iter() {
                             let row = group.code();
@@ -1077,7 +1083,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     ) {
                                         let rec_id = blaze_blake3::hash(opt_bytes);
                                         pre_opt_cas_keys.push((p, r));
-                                        opt_sig_entries.push((row.symbol.0, rec_id));
+                                        with alloc = alloc {
+                                            opt_sig_entries.push((row.symbol.0, rec_id));
+                                        }
                                         pre_opt.insert(
                                             row.symbol.0,
                                             OptOverride { record_id: rec_id, code_bytes: opt_bytes, values },
@@ -1206,7 +1214,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             let mut hit_head = None;
             if let Some(geom) = boot_geom {
                 let closed_groups = if closed.is_empty() {
-                    Vec::new_in(alloc)
+                    with alloc = alloc { Scratch::new() }
                 } else {
                     crate::boot_image::filter_standing_groups(symbols.closed_groups(&closed), alloc)
                 };
@@ -1348,7 +1356,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                             Ok((ptr, rec)) => {
                                                 record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                                 needs.load_boot_image_groups(&view, combined_groups.iter().copied()).map_err(OwnError::Parent)?;
-                                                placed.extend_from_slice(closed_groups.as_slice());
+                                                with alloc = alloc {
+                                                    placed.extend_from_slice(closed_groups.as_slice());
+                                                }
                                                 lazy.note_boot_image_loaded(placed.as_slice());
                                                 lazy.note_boot_image_overlay_loaded(unchanged_ws.as_slice());
                                                 boot_image_keys.push((overlay_key.root_id(), ptr, rec));
@@ -1423,7 +1433,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     base_keys.insert(row.symbol.0, row.key.0.0);
                                 }
                                 let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-                                let mut opt_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                                let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
                                 let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                                 for g in closed_groups.iter() {
                                     let row = g.code();
@@ -1450,7 +1460,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                             ) {
                                                 let rec_id = blaze_blake3::hash(opt_bytes);
                                                 pre_opt_cas_keys.push((p, r));
-                                                opt_sig_entries.push((row.symbol.0, rec_id));
+                                                with alloc = alloc {
+                                                    opt_sig_entries.push((row.symbol.0, rec_id));
+                                                }
                                                 pre_opt.insert(
                                                     row.symbol.0,
                                                     OptOverride {
@@ -1502,7 +1514,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                                     Ok((ptr, rec)) => {
                                                         record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                                         needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
-                                                        placed.extend_from_slice(closed_groups.as_slice());
+                                                        with alloc = alloc {
+                                                            placed.extend_from_slice(closed_groups.as_slice());
+                                                        }
                                                         lazy.note_boot_image_loaded(placed.as_slice());
                                                         boot_image_keys.push((closed_key.root_id(), ptr, rec));
                                                         boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
@@ -1535,7 +1549,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             {
                                 record_loaded_slot_flags(&view, &mut tier_table, &brand_alloc);
                                 needs.load_boot_image(&view, closed_groups.as_slice()).map_err(OwnError::Parent)?;
-                                placed.extend_from_slice(closed_groups.as_slice());
+                                with alloc = alloc {
+                                    placed.extend_from_slice(closed_groups.as_slice());
+                                }
                                 lazy.note_boot_image_loaded(placed.as_slice());
                                 boot_image_keys.push((closed_key.root_id(), ptr, rec));
                                 boot_image_path = Some(bstd::mem::format_in!(frame, "{}/{name}", store.as_str()));
@@ -1956,13 +1972,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && let Some(geom) = boot_geom
     {
         let mut opt_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
-        let mut opt_sig_entries: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+        let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
         tier_table.for_each_promoted(|sym, prom| {
             if let Some(values) =
                 resolve_opt_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
             {
-                opt_sig_entries.push((sym, prom.record_id));
+                with alloc = alloc {
+                    opt_sig_entries.push((sym, prom.record_id));
+                }
                 opt_overrides.insert(
                     sym,
                     OptOverride { record_id: prom.record_id, code_bytes: prom.code_bytes, values },
@@ -1990,7 +2008,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     {
                         let rec_id = blaze_blake3::hash(opt_bytes);
                         opt_cas_keys.push((ptr, rec));
-                        opt_sig_entries.push((sym, rec_id));
+                        with alloc = alloc {
+                            opt_sig_entries.push((sym, rec_id));
+                        }
                         opt_overrides.insert(
                             sym,
                             OptOverride { record_id: rec_id, code_bytes: opt_bytes, values },
@@ -2133,11 +2153,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     );
                     match crate::boot_image::load_cas(lent, closed_key) {
                         Ok(Some((ptr, rec, existing))) => {
-                            let mut closed_sig: AVec<'_, ([u8; 32], [u8; 32])> = Vec::new_in(alloc);
+                            let mut closed_sig = with alloc = alloc { Scratch::new() };
                             for g in closed_groups.iter() {
                                 let sym = g.code().symbol.0;
                                 if let Some(ov) = opt_overrides.get(&sym) {
-                                    closed_sig.push((sym, ov.record_id));
+                                    with alloc = alloc {
+                                        closed_sig.push((sym, ov.record_id));
+                                    }
                                 }
                             }
                             let closed_opt_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
@@ -2405,9 +2427,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             walked.push(pgo_key);
             walked.push(rec_key);
         } else {
-            let mut call_counts: AVec<'_, ([u8; 32], u32)> = Vec::new_in(alloc);
+            let mut call_counts = with alloc = alloc { Scratch::new() };
             tier_table.for_each_heat(|sym, calls| {
-                call_counts.push((sym, calls));
+                with alloc = alloc {
+                    call_counts.push((sym, calls));
+                }
             });
             match crate::pgo_store::record_jit_pgo_call_counts(
                 lent,
@@ -3733,14 +3757,16 @@ fn load_opt_cas_for_machine_with_deps<'m, D: Driver>(
         let Some(deps) = decode_opt_inlined_deps_in(held.bytes, alloc) else {
             return Ok(None);
         };
-        let mut pairs: AVec<'_, ([u8; 32], [u8; 32])> = Vec::with_capacity_in(deps.len(), alloc);
+        let mut pairs = with alloc = alloc { Scratch::with_capacity(deps.len()) };
         for d in deps.iter() {
             if base_key_of(&d.callee_sym) != Some(d.callee_base_key) {
                 // Rule 21 invalidation: at least one inlined callee changed since this opt record
                 // was compiled -> refuse stale record and force fresh Tier-1 recompilation!
                 return Ok(None);
             }
-            pairs.push((d.callee_sym, d.callee_lir_digest));
+            with alloc = alloc {
+                pairs.push((d.callee_sym, d.callee_lir_digest));
+            }
         }
         let inlined_ptr =
             opt_ptr_key_with_inlined(symbol, base_code_key, isa, host_features, pairs.as_slice());
@@ -4442,7 +4468,7 @@ fn compile_osr_ready_payload<'r, 'a, 'm, F: Front, StoreD: Driver>(
     };
     let mut fast_buf = bstd::mem::Bytes::new_in(&fast_frame, "fast code record for mid-loop OSR");
     if let Err(why) = lazy.read_record(&fast_rec_id, &mut fast_buf) {
-        bstd::error::ignored(why, Ignore::OptionalOptCas);
+        bstd::error::ignored(why, Ignore::OsrSourceUnavailable);
         return None;
     }
 

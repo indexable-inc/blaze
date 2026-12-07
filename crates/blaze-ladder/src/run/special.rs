@@ -44,6 +44,7 @@ use blaze_emit::Isa;
 use blaze_ids::{ContentId, Hasher};
 use blaze_lir::func::RefKind;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{ItemKey, List, PTys};
 
 use crate::body_ids::DeclaredList;
@@ -56,7 +57,8 @@ use crate::front2::program::run_entry::{EntryRefusal, root_main};
 use crate::front2::program::{Front2Refusal, StartOf, start_of};
 use crate::front2::source::NamesSource;
 use crate::front2::start::{Entry2, rust_start};
-use crate::symbols::{SymbolError, encode_instance, fn_symbol_of_name, tls_getter_symbol};
+use crate::guarded::Covariant;
+use crate::symbols::{SymbolError, encode_instance_into, fn_symbol_of_name, tls_getter_symbol};
 use crate::tls_index::{ENDER_NAME, ender_parts, make_ender_entry, tls_ender_symbol};
 
 /// One test's roots (`blaze test`: the test fn as a `fn()` entry, under the same lazy parent).
@@ -251,7 +253,7 @@ pub struct Roots<'a> {
     /// instance's (row 0's).
     pub entry: Symbol,
     rows: DeclaredList<'a>,
-    symbols: AVec<'a, Symbol>,
+    symbols: Covariant<'a, CapVec<Symbol>>,
     /// Whether the entry is the shim, rows 0 and 1 its callees (`lang_start::<T>`, `main`).
     shim: bool,
     /// The personality routine's instance symbol, its row the last ([`run_roots`]); `None`
@@ -366,7 +368,7 @@ fn roots_with<'n, 'a, S: NamesSource<'n>>(
     // The `sized` trait is the implied bound of a head's own type parameters; `main` declares
     // none (`rust_start` refuses one that does), so its head needs no lookup of it.
     let mut store = Store::new(None, frame, tables);
-    let mut table = RootTable { rows: DeclaredList::new_in(alloc), symbols: Vec::new_in(alloc), name: Vec::new_in(alloc), alloc };
+    let mut table = RootTable::new(alloc);
     let (form, entry, shim) = match start {
         StartOf::Exported(Entry2::Hosted(lib)) => (EntryForm::Hosted, table.push("the hosted entry", checker_of(lib), List::EMPTY, store.tys.view())?, false),
         StartOf::Exported(Entry2::CMain(lib)) => (EntryForm::CMain, table.push("the exported `main`", checker_of(lib), List::EMPTY, store.tys.view())?, false),
@@ -397,13 +399,22 @@ fn roots_with<'n, 'a, S: NamesSource<'n>>(
 /// The root rows as [`roots`] fills them.
 struct RootTable<'a> {
     rows: DeclaredList<'a>,
-    symbols: AVec<'a, Symbol>,
+    symbols: Covariant<'a, CapVec<Symbol>>,
     /// The instance name being encoded, reused.
-    name: AVec<'a, u8>,
+    name: Covariant<'a, CapVec<u8>>,
     alloc: Alloc<'a>,
 }
 
 impl<'a> RootTable<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            rows: DeclaredList::new_in(alloc),
+            symbols: Covariant::new(CapVec::new(), alloc),
+            name: Covariant::new(CapVec::new(), alloc),
+            alloc,
+        }
+    }
+
     /// The instance `item` at `args` (ground in `ground`) as the next row: its symbol. `what`
     /// names it in a refusal.
     fn push(&mut self, what: &'static str, item: ItemKey, args: List, ground: PTys<'_>) -> Result<Symbol, RootsError> {
@@ -414,11 +425,13 @@ impl<'a> RootTable<'a> {
     /// row: its symbol. Used for synthetic shim roots such as the test report shim.
     fn push_as(&mut self, what: &'static str, tabled: ItemKey, item: ItemKey, args: List, ground: PTys<'_>) -> Result<Symbol, RootsError> {
         self.name.clear();
-        encode_instance(item, args, ground, self.alloc, &mut self.name).map_err(|error| RootsError::Symbol { what, error })?;
-        let symbol = fn_symbol_of_name(&self.name);
-        self.rows.push(tabled, &self.name);
-        self.symbols.push(symbol);
-        Ok(symbol)
+        with alloc = self.alloc {
+            encode_instance_into(item, args, ground, &mut self.name).map_err(|error| RootsError::Symbol { what, error })?;
+            let symbol = fn_symbol_of_name(&self.name);
+            self.rows.push(tabled, &self.name);
+            self.symbols.push(symbol);
+            Ok(symbol)
+        }
     }
 
     /// The roots of a Rust start: `lang_start::<T>` (row 0) and `main` (row 1), `T` from

@@ -4,6 +4,9 @@
 
 use super::*;
 use blaze_drive::profile::Profile;
+use blaze_drive::view::{Full, ViewPlan as _};
+use blaze_world::Side;
+use blaze_world::crate_list::{CrateList, HEADER_LEN, NONE, ROW, TEST, VERSION};
 use bstd::io::{Io, Limits, SimWorld};
 
 /// One crate of the table: its key's byte (the whole key that byte, so its prefix too), name,
@@ -1511,6 +1514,17 @@ fn a_constructor_is_keyed_and_gated_by_its_adts_head_task() {
     assert!(matches!(bare.runnable(ctor), Err(NotRunnable::NoRow(_))), "control: no `Signature` part, no row (`hold nothing`)");
 }
 
+/// Member row for the minimal `BZCL` v9 fixture with no deps, packs, or scripts.
+struct MemberRowSpec<'a> {
+    key_byte: u8,
+    name: &'a str,
+    pkg: &'a str,
+    dir: &'a str,
+    root: &'a str,
+    side: Side,
+    is_test: bool,
+}
+
 /// Regression test for D191 `ViewOfAnotherUnit` when a workspace library is compiled on BOTH
 /// `Side::Target` and `Side::Macro` (a library a workspace proc-macro crate depends on) as well as
 /// `test = true`, plus the residual collision path where two member units share every `MemberView`
@@ -1520,99 +1534,88 @@ fn a_constructor_is_keyed_and_gated_by_its_adts_head_task() {
 /// `ViewKey::of_member` hashed only `(root, name, test)`) reproduces `RunIdsError::ViewOfAnotherUnit`.
 #[test]
 fn target_and_macro_side_member_units_get_distinct_views_and_walk_without_clash() {
-    use blaze_drive::view::{Full, ViewPlan as _};
-    use blaze_world::Side;
-    use blaze_world::crate_list::{CrateList, HEADER_LEN, NONE, ROW, TEST, VERSION};
-
-    // Minimal valid `BZCL` v9 encoder for member rows with no deps/packs/scripts, verified by
-    // `CrateList::open` below.
-    struct RowSpec<'a> {
-        key_byte: u8,
-        name: &'a str,
-        pkg: &'a str,
-        dir: &'a str,
-        root: &'a str,
-        side: Side,
-        is_test: bool,
-    }
     let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
     let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
 
-    let encode_list = |specs: &[RowSpec<'_>]| -> blaze_own::AVec<'_, u8> {
-        let mut str_heap = blaze_own::AVec::new_in(alloc);
-        let mut put_str = |s: &str| -> [u8; 8] {
-            let off = u32::try_from(str_heap.len()).unwrap();
-            let len = u32::try_from(s.len()).unwrap();
-            str_heap.extend_from_slice(s.as_bytes());
-            let mut out = [0u8; 8];
-            out[..4].copy_from_slice(&off.to_le_bytes());
-            out[4..].copy_from_slice(&len.to_le_bytes());
-            out
-        };
-        let mut rows = blaze_own::AVec::with_capacity_in(specs.len() * ROW, alloc);
-        for spec in specs {
-            let start = rows.len();
-            rows.extend_from_slice(&[spec.key_byte; 32]); // key
-            rows.extend_from_slice(&put_str(spec.name)); // name
-            rows.extend_from_slice(&put_str(spec.root)); // root
-            rows.extend_from_slice(&put_str("/0/")); // shown_from
-            rows.extend_from_slice(&0u32.to_le_bytes()); // deps start
-            rows.extend_from_slice(&0u32.to_le_bytes()); // deps count
-            rows.push(match spec.side {
-                Side::Target => 0,
-                Side::Macro => 1,
-            });
-            // MEMBER = 4, TEST = 16
-            rows.push(4u8 | if spec.is_test { TEST } else { 0 });
-            rows.extend_from_slice(&[0u8; 34]); // no script
-            // EnvFacts at offset 100
-            rows.extend_from_slice(&put_str(spec.name)); // crate_name
-            rows.extend_from_slice(&put_str(spec.pkg)); // package
-            rows.extend_from_slice(&put_str("0.1.0")); // version
-            rows.extend_from_slice(&put_str("")); // bin
-            rows.extend_from_slice(&put_str(spec.dir)); // member dir
-            // ENV_PACKAGE (1) | ENV_MEMBER (16) = 17
-            rows.extend_from_slice(&[17u8, 0, 0, 0]);
-            for _ in 0..8 {
-                rows.extend_from_slice(&put_str("")); // meta
+    let encode_list = |specs: &[MemberRowSpec<'_>]| -> crate::guarded::Scratch<'_, u8> {
+        with alloc = alloc {
+            let mut str_heap = crate::guarded::Scratch::new();
+            let mut put_str = |s: &str| -> [u8; 8] {
+                let off = u32::try_from(str_heap.len()).unwrap();
+                let len = u32::try_from(s.len()).unwrap();
+                with alloc = alloc {
+                    str_heap.extend_from_slice(s.as_bytes());
+                }
+                let mut out = [0u8; 8];
+                out[..4].copy_from_slice(&off.to_le_bytes());
+                out[4..].copy_from_slice(&len.to_le_bytes());
+                out
+            };
+            let mut rows = crate::guarded::Scratch::with_capacity(specs.len() * ROW);
+            for spec in specs {
+                let start = rows.len();
+                rows.extend_from_slice(&[spec.key_byte; 32]); // key
+                rows.extend_from_slice(&put_str(spec.name)); // name
+                rows.extend_from_slice(&put_str(spec.root)); // root
+                rows.extend_from_slice(&put_str("/0/")); // shown_from
+                rows.extend_from_slice(&0u32.to_le_bytes()); // deps start
+                rows.extend_from_slice(&0u32.to_le_bytes()); // deps count
+                rows.push(match spec.side {
+                    Side::Target => 0,
+                    Side::Macro => 1,
+                });
+                // MEMBER = 4, TEST = 16
+                rows.push(4u8 | if spec.is_test { TEST } else { 0 });
+                rows.extend_from_slice(&[0u8; 34]); // no script
+                // EnvFacts at offset 100
+                rows.extend_from_slice(&put_str(spec.name)); // crate_name
+                rows.extend_from_slice(&put_str(spec.pkg)); // package
+                rows.extend_from_slice(&put_str("0.1.0")); // version
+                rows.extend_from_slice(&put_str("")); // bin
+                rows.extend_from_slice(&put_str(spec.dir)); // member dir
+                // ENV_PACKAGE (1) | ENV_MEMBER (16) = 17
+                rows.extend_from_slice(&[17u8, 0, 0, 0]);
+                for _ in 0..8 {
+                    rows.extend_from_slice(&put_str("")); // meta
+                }
+                rows.extend_from_slice(&put_str("")); // bin_exes
+                assert_eq!(rows.len() - start, ROW);
             }
-            rows.extend_from_slice(&put_str("")); // bin_exes
-            assert_eq!(rows.len() - start, ROW);
+            let mut by_key = crate::guarded::Scratch::with_capacity(specs.len());
+            by_key.extend_from_iter(0..specs.len());
+            by_key.sort_unstable_by_key(|&i| [specs[i].key_byte; 32]);
+            let mut out = crate::guarded::Scratch::with_capacity(HEADER_LEN + rows.len() + specs.len() * 4 + str_heap.len());
+            out.extend_from_slice(b"BZCL");
+            out.extend_from_slice(&VERSION.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&u32::try_from(specs.len()).unwrap().to_le_bytes()); // n
+            out.extend_from_slice(&0u32.to_le_bytes()); // d
+            out.extend_from_slice(&u32::try_from(str_heap.len()).unwrap().to_le_bytes()); // heap
+            for _ in 0..5 {
+                out.extend_from_slice(&NONE.to_le_bytes()); // sysroot
+            }
+            for _ in 0..6 {
+                out.extend_from_slice(&0u32.to_le_bytes()); // t, c, m, u, q, p
+            }
+            assert_eq!(out.len(), HEADER_LEN);
+            out.extend_from_slice(&rows);
+            for &idx in by_key.iter() {
+                out.extend_from_slice(&u32::try_from(idx).unwrap().to_le_bytes());
+            }
+            out.extend_from_slice(&str_heap);
+            out
         }
-        let mut by_key = blaze_own::AVec::with_capacity_in(specs.len(), alloc);
-        by_key.extend(0..specs.len());
-        by_key.sort_unstable_by_key(|&i| [specs[i].key_byte; 32]);
-        let mut out = blaze_own::AVec::with_capacity_in(HEADER_LEN + rows.len() + specs.len() * 4 + str_heap.len(), alloc);
-        out.extend_from_slice(b"BZCL");
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&u32::try_from(specs.len()).unwrap().to_le_bytes()); // n
-        out.extend_from_slice(&0u32.to_le_bytes()); // d
-        out.extend_from_slice(&u32::try_from(str_heap.len()).unwrap().to_le_bytes()); // heap
-        for _ in 0..5 {
-            out.extend_from_slice(&NONE.to_le_bytes()); // sysroot
-        }
-        for _ in 0..6 {
-            out.extend_from_slice(&0u32.to_le_bytes()); // t, c, m, u, q, p
-        }
-        assert_eq!(out.len(), HEADER_LEN);
-        out.extend_from_slice(&rows);
-        for idx in by_key {
-            out.extend_from_slice(&u32::try_from(idx).unwrap().to_le_bytes());
-        }
-        out.extend_from_slice(&str_heap);
-        out
     };
 
     let encoded = encode_list(&[
-        RowSpec { key_byte: 0x11, name: "blaze_int", pkg: "blaze-int", dir: "crates/blaze-int", root: "/0/crates/blaze-int/src/lib.rs", side: Side::Target, is_test: false },
-        RowSpec { key_byte: 0x22, name: "blaze_int", pkg: "blaze-int", dir: "crates/blaze-int", root: "/0/crates/blaze-int/src/lib.rs", side: Side::Macro, is_test: false },
-        RowSpec { key_byte: 0x33, name: "blaze_int", pkg: "blaze-int", dir: "crates/blaze-int", root: "/0/crates/blaze-int/src/lib.rs", side: Side::Target, is_test: true },
+        MemberRowSpec { key_byte: 0x11, name: "blaze_int", pkg: "blaze-int", dir: "crates/blaze-int", root: "/0/crates/blaze-int/src/lib.rs", side: Side::Target, is_test: false },
+        MemberRowSpec { key_byte: 0x22, name: "blaze_int", pkg: "blaze-int", dir: "crates/blaze-int", root: "/0/crates/blaze-int/src/lib.rs", side: Side::Macro, is_test: false },
+        MemberRowSpec { key_byte: 0x33, name: "blaze_int", pkg: "blaze-int", dir: "crates/blaze-int", root: "/0/crates/blaze-int/src/lib.rs", side: Side::Target, is_test: true },
         // Residual collision: two distinct crates sharing every MemberView field (e.g. Lib + Example).
-        RowSpec { key_byte: 0x44, name: "dup", pkg: "dup", dir: "crates/dup", root: "/0/crates/dup/src/lib.rs", side: Side::Target, is_test: false },
-        RowSpec { key_byte: 0x55, name: "dup", pkg: "dup", dir: "crates/dup", root: "/0/crates/dup/src/lib.rs", side: Side::Target, is_test: false },
+        MemberRowSpec { key_byte: 0x44, name: "dup", pkg: "dup", dir: "crates/dup", root: "/0/crates/dup/src/lib.rs", side: Side::Target, is_test: false },
+        MemberRowSpec { key_byte: 0x55, name: "dup", pkg: "dup", dir: "crates/dup", root: "/0/crates/dup/src/lib.rs", side: Side::Target, is_test: false },
     ]);
     let list = bstd::test::expect_ok(CrateList::open(&encoded));
 

@@ -4734,15 +4734,14 @@ impl WaveInputs<'_, '_> {
 #[cfg(test)]
 mod proc_macro_reads_tests {
     use super::*;
+    use blaze_world::crate_list::{HEADER_LEN, NONE, ROW, VERSION};
 
-    fn encode_test_list<'a>(alloc: blaze_own::Alloc<'a>) -> blaze_own::AVec<'a, u8> {
-        use blaze_world::crate_list::{HEADER_LEN, NONE, ROW, VERSION};
-
-        let mut str_heap = blaze_own::AVec::new_in(alloc);
+    fn encode_test_list<'a>() -> crate::guarded::Scratch<'a, u8> using alloc: blaze_own::Alloc<'a> {
+        let mut str_heap = crate::guarded::Scratch::new();
         let mut put_str = |s: &str| -> [u8; 8] {
             let off = u32::try_from(str_heap.len()).unwrap();
             let len = u32::try_from(s.len()).unwrap();
-            str_heap.extend_from_slice(s.as_bytes());
+            with alloc = alloc { str_heap.extend_from_slice(s.as_bytes()); }
             let mut out = [0u8; 8];
             out[..4].copy_from_slice(&off.to_le_bytes());
             out[4..].copy_from_slice(&len.to_le_bytes());
@@ -4752,7 +4751,7 @@ mod proc_macro_reads_tests {
             (0x11u8, "askama_macros", "askama_macros", "0.15.6", 1u8), // PROC_MACRO = 1
             (0x22u8, "askama", "askama", "0.15.6", 0u8),
         ];
-        let mut rows = blaze_own::AVec::with_capacity_in(specs.len() * ROW, alloc);
+        let mut rows = crate::guarded::Scratch::with_capacity(specs.len() * ROW);
         for &(key_byte, name, pkg, version, flags) in &specs {
             let start = rows.len();
             rows.extend_from_slice(&[key_byte; 32]); // key
@@ -4776,7 +4775,7 @@ mod proc_macro_reads_tests {
             rows.extend_from_slice(&put_str("")); // bin_exes
             assert_eq!(rows.len() - start, ROW);
         }
-        let mut out = blaze_own::AVec::with_capacity_in(HEADER_LEN + rows.len() + specs.len() * 4 + str_heap.len(), alloc);
+        let mut out = crate::guarded::Scratch::with_capacity(HEADER_LEN + rows.len() + specs.len() * 4 + str_heap.len());
         out.extend_from_slice(b"BZCL");
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&[0, 0]);
@@ -4803,8 +4802,8 @@ mod proc_macro_reads_tests {
     #[test]
     fn macro_module_input_and_proc_macro_source_key_cover_module_state() {
         let heap = blaze_own::testing::heap();
-        let bytes = encode_test_list(heap.alloc());
-        let list = blaze_world::crate_list::CrateList::open(&bytes).expect("valid test CrateList");
+        let bytes = with alloc = heap.alloc() { encode_test_list() };
+        let list = blaze_world::crate_list::CrateList::open(bytes.as_slice()).expect("valid test CrateList");
         let mm = Name::new(Kind::MacroModule, crate::macros::subject_of("askama_macros", "0.15.6"));
         let task = Name::new(Kind::CrateScope, ContentId([0x11; 32]));
         let failed_out = work::failed_out();

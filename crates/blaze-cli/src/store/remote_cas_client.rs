@@ -36,7 +36,10 @@ use blaze_fetch::remote_cas::{
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
-use blaze_own::{Brand, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::cap::Vec;
+use blaze_own::{Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec, with_brand};
+
+use crate::guarded::guard;
 use blaze_text::{Put, Show, Writes};
 
 use crate::CliError;
@@ -1532,11 +1535,11 @@ impl<'id> RemoteCasClient<'id> {
                 UnmanagedVec::new(),
                 move |v: UnmanagedVec<'id, u8>| v.free(alloc),
             );
-            let mut spans = LinearGuard::new(
-                UnmanagedVec::try_with_capacity_in(alloc, recs.len())
-                    .map_err(|_| RemoteCasClientError::AllocFailure)?,
-                move |v: UnmanagedVec<'id, ([u8; 32], usize, usize)>| v.free(alloc),
-            );
+            let erased = Erased::new(alloc.alloc());
+            let scratch = erased.handle();
+            let mut spans = with alloc = scratch {
+                guard(Vec::try_with_capacity(recs.len()).map_err(|_| RemoteCasClientError::AllocFailure)?, alloc)
+            };
             for rec in recs {
                 let start = flat_payloads.len();
                 let found = sink.read_record(&rec.key, &mut flat_payloads, alloc)?;
@@ -1544,28 +1547,26 @@ impl<'id> RemoteCasClient<'id> {
                     return Err(RemoteCasClientError::MissingBatchRecord);
                 }
                 let end = flat_payloads.len();
-                spans
-                    .try_push(alloc, (rec.key, start, end))
-                    .map_err(|_| RemoteCasClientError::AllocFailure)?;
+                with alloc = scratch {
+                    spans.0.try_push((rec.key, start, end)).map_err(|_| RemoteCasClientError::AllocFailure)?;
+                }
             }
 
             let req_wire = {
                 let flat_slice = flat_payloads.as_slice();
-                let mut items = LinearGuard::new(
-                    UnmanagedVec::try_with_capacity_in(alloc, spans.len())
-                        .map_err(|_| RemoteCasClientError::AllocFailure)?,
-                    move |v: UnmanagedVec<'id, BatchPushItem<'_>>| v.free(alloc),
-                );
-                for &(key, start, end) in spans.as_slice() {
+                let mut items = with alloc = scratch {
+                    guard(Vec::try_with_capacity(spans.0.len()).map_err(|_| RemoteCasClientError::AllocFailure)?, alloc)
+                };
+                for &(key, start, end) in spans.0.as_slice() {
                     let payload = flat_slice
                         .get(start..end)
                         .ok_or(RemoteCasClientError::MissingBatchRecord)?;
-                    items
-                        .try_push(alloc, BatchPushItem { key, payload })
-                        .map_err(|_| RemoteCasClientError::AllocFailure)?;
+                    with alloc = scratch {
+                        items.0.try_push(BatchPushItem { key, payload }).map_err(|_| RemoteCasClientError::AllocFailure)?;
+                    }
                 }
                 LinearGuard::new(
-                    encode_push_batch_req(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
+                    encode_push_batch_req(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
                         .map_err(RemoteCasClientError::Cas)?,
                     move |v: UnmanagedVec<'id, u8>| v.free(alloc),
                 )
@@ -1629,17 +1630,17 @@ pub(crate) fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
         UnmanagedVec::new(),
         move |v: UnmanagedVec<'id, u8>| v.free(alloc),
     );
-    let mut spans = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, cap)
-            .map_err(|_| RemoteCasClientError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, ([u8; 32], usize, usize)>| v.free(alloc),
-    );
+    let erased = Erased::new(alloc.alloc());
+    let scratch = erased.handle();
+    let mut spans = with alloc = scratch {
+        guard(Vec::try_with_capacity(cap).map_err(|_| RemoteCasClientError::AllocFailure)?, alloc)
+    };
 
     for &key in keys {
-        if spans.len() >= MAX_BATCH_KEYS {
+        if spans.0.len() >= MAX_BATCH_KEYS {
             break;
         }
-        if spans.as_slice().iter().any(|&(seen, _, _)| seen == key) {
+        if spans.0.as_slice().iter().any(|&(seen, _, _)| seen == key) {
             continue;
         }
         let start = flat_payloads.len();
@@ -1657,34 +1658,31 @@ pub(crate) fn encode_branch_seed_pack<'id, S: LocalCasRecordSink, A: Allocator>(
             flat_payloads.truncate(start);
             continue;
         }
-        spans
-            .try_push(alloc, (key, start, end))
-            .map_err(|_| RemoteCasClientError::AllocFailure)?;
+        with alloc = scratch {
+            spans.0.try_push((key, start, end)).map_err(|_| RemoteCasClientError::AllocFailure)?;
+        }
     }
 
     let flat_slice = flat_payloads.as_slice();
-    let mut items = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, spans.len())
-            .map_err(|_| RemoteCasClientError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, BatchRespItem<'_>>| v.free(alloc),
-    );
-    for &(key, start, end) in spans.as_slice() {
+    let mut items = with alloc = scratch {
+        guard(Vec::try_with_capacity(spans.0.len()).map_err(|_| RemoteCasClientError::AllocFailure)?, alloc)
+    };
+    for &(key, start, end) in spans.0.as_slice() {
         let payload = flat_slice
             .get(start..end)
             .ok_or(RemoteCasClientError::MissingBatchRecord)?;
-        items
-            .try_push(
-                alloc,
+        with alloc = scratch {
+            items.0.try_push(
                 BatchRespItem {
                     key,
                     status: BatchItemStatus::Found,
                     signature_verified,
                     payload,
                 },
-            )
-            .map_err(|_| RemoteCasClientError::AllocFailure)?;
+            ).map_err(|_| RemoteCasClientError::AllocFailure)?;
+        }
     }
-    encode_pull_batch_resp(items.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
+    encode_pull_batch_resp(items.0.as_slice(), MAX_BATCH_PAYLOAD_BYTES, alloc)
         .map_err(RemoteCasClientError::Cas)
 }
 
@@ -1809,8 +1807,8 @@ pub(crate) struct RemoteCasSession<'id> {
     seed_ingested: bool,
     transport: HttpRemoteCasTransport,
     client: RemoteCasClient<'id>,
-    produced: UnmanagedVec<'id, ProducedRecord>,
-    branch_seed_keys: UnmanagedVec<'id, [u8; 32]>,
+    produced: Vec<ProducedRecord>,
+    branch_seed_keys: Vec<[u8; 32]>,
 }
 
 impl<'id> RemoteCasSession<'id> {
@@ -1877,8 +1875,8 @@ impl<'id> RemoteCasSession<'id> {
             seed_ingested: false,
             transport,
             client,
-            produced: UnmanagedVec::new(),
-            branch_seed_keys: UnmanagedVec::new(),
+            produced: Vec::new(),
+            branch_seed_keys: Vec::new(),
         })
     }
 
@@ -1913,7 +1911,10 @@ impl<'id> RemoteCasSession<'id> {
         if self.branch_seed_keys.as_slice().iter().any(|&k| k == key) {
             return;
         }
-        let _ = self.branch_seed_keys.try_push(alloc, key);
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            let _ = self.branch_seed_keys.try_push(key);
+        }
     }
 
     /// Runs before planning: ingests `BLAZE_BRANCH_SEED_PACK` (or joins `BootSeedPrefetch`) into
@@ -2051,7 +2052,10 @@ impl<'id> RemoteCasSession<'id> {
             return;
         }
         let rec = ProducedRecord { key, namespace: self.endpoint.mode.namespace(), byte_len };
-        let _ = self.produced.try_push(alloc, rec);
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            let _ = self.produced.try_push(rec);
+        }
     }
 
     /// At the end of a green check/test/build:
@@ -2115,8 +2119,11 @@ impl<'id> RemoteCasSession<'id> {
 
     #[blaze::consumes]
     pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.produced.free(alloc);
-        self.branch_seed_keys.free(alloc);
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.produced.free();
+            self.branch_seed_keys.free();
+        }
         self.client.free(alloc);
     }
 }

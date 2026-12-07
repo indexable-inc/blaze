@@ -1,0 +1,98 @@
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+
+use blaze_own::{Alloc, DropWith, LinearGuard};
+
+// Accept any allocator lifetime in the teardown callback so the guard stays covariant in 'a.
+type Cleanup<'a, T> = LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>;
+
+pub(crate) struct Guarded<'a, T>(Cleanup<'a, T>);
+
+impl<'a, T> Guarded<'a, T> {
+    pub(crate) fn get(&self) -> &(T, Alloc<'a>) {
+        &self.0
+    }
+
+    pub(crate) fn get_mut(#[blaze::consumes] &mut self) -> &mut (T, Alloc<'a>) {
+        &mut self.0
+    }
+
+    pub(crate) fn dismiss(#[blaze::consumes] self) -> (T, Alloc<'a>) {
+        LinearGuard::dismiss(self.0)
+    }
+}
+
+impl<T> Deref for Guarded<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0.0
+    }
+}
+
+impl<T> DerefMut for Guarded<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0.0
+    }
+}
+
+pub(crate) fn guard<'a, T: for<'b> DropWith<Alloc<'b>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, T> {
+    fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
+        value.drop_with(alloc);
+    }
+    Guarded(LinearGuard::new((value, alloc), release::<T> as for<'b> fn((T, Alloc<'b>))))
+}
+
+#[cfg(unix)]
+pub(crate) fn format<'a>(alloc: Alloc<'a>, args: core::fmt::Arguments<'_>) -> Guarded<'a, blaze_own::cap::String> {
+    struct Writer<'a, 'b> {
+        text: &'a mut blaze_own::cap::String,
+        alloc: Alloc<'b>,
+    }
+
+    impl core::fmt::Write for Writer<'_, '_> {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            with alloc = self.alloc { self.text.push_str(text); }
+            Ok(())
+        }
+    }
+
+    let mut text = guard(blaze_own::cap::String::new(), alloc);
+    let _ = core::fmt::write(&mut Writer { text: &mut text, alloc }, args);
+    text
+}
+
+// A teardown function pointer mentioning T would make owners invariant in the
+// lifetimes of their elements. Wrapping in ManuallyDrop keeps both T and 'a
+// covariant while shielding enclosing structs from transitive linearity.
+#[cfg(unix)]
+pub(crate) struct Covariant<'a, T: for<'b> DropWith<Alloc<'b>>>(ManuallyDrop<(T, Alloc<'a>)>);
+
+#[cfg(unix)]
+impl<'a, T: for<'b> DropWith<Alloc<'b>>> Covariant<'a, T> {
+    pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+        Self(ManuallyDrop::new((value, alloc)))
+    }
+
+    pub(crate) fn get(&self) -> &(T, Alloc<'a>) {
+        &self.0
+    }
+
+    pub(crate) fn get_mut(#[blaze::consumes] &mut self) -> &mut (T, Alloc<'a>) {
+        &mut self.0
+    }
+}
+
+#[cfg(unix)]
+impl<T: for<'b> DropWith<Alloc<'b>>> Drop for Covariant<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: `Drop::drop` runs at most once, so `(value, alloc)` is taken out once and
+        // torn down via `DropWith<Alloc>`.
+        let (value, alloc) = unsafe { ManuallyDrop::take(&mut self.0) };
+        value.drop_with(alloc);
+    }
+}
+

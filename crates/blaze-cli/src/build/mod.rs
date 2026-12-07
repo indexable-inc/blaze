@@ -60,6 +60,7 @@ use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
 use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
+use crate::guarded::format_into;
 use crate::graph::TargetTriple;
 use crate::phases::Phases;
 use crate::{CliError, run_names, run_package};
@@ -411,14 +412,14 @@ fn load_export_pgo<D: blaze_core::Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::plain_place::StoreAlloc>,
     build_shape: blaze_ids::ContentId,
     prefetched_ext_pgo: Option<&[u8]>,
-    dep_typed_program: &mut AVec<'_, blaze_cas::Key>,
+    dep_typed_program: &mut crate::guarded::Scratch<'_, blaze_cas::Key>,
     heap: &'static blaze_own::Heap,
 ) -> Result<Option<AVec<'static, u8>>, CliError> {
     let pgo_ptr_key = crate::pgo_store::pgo_ptr_key(build_shape);
     let existing = match crate::pgo_store::load_pgo(lent, &pgo_ptr_key) {
         Ok(Some((pgo_rec_key, pgo_bytes))) => {
-            dep_typed_program.push(pgo_ptr_key);
-            dep_typed_program.push(pgo_rec_key);
+            with alloc = heap.alloc() { dep_typed_program.push(pgo_ptr_key); }
+            with alloc = heap.alloc() { dep_typed_program.push(pgo_rec_key); }
             Some(pgo_bytes)
         }
         Ok(None) => None,
@@ -658,9 +659,9 @@ fn export_program<'f>(
     let scratch = Scratch::new_in(heap.alloc());
     let row_scratch = Frame::with_reserve(WALK_ROW_SCRATCH_FRAME, bstd::mem::Tag::Other)
         .map_err(|_| box_err(ExportCliError::Frame, heap))?;
-    let outcomes: AVec<'_, RowOutcome> = Vec::new_in(heap.alloc());
-    let mut dep_typed_program: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
-    let dep_typed_toolchain: AVec<'_, blaze_cas::Key> = Vec::new_in(heap.alloc());
+    let outcomes = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    let mut dep_typed_program = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
+    let dep_typed_toolchain = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let persisted_pgo = load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?;
     drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
@@ -705,7 +706,7 @@ fn export_program<'f>(
         heap.shared(),
     );
 
-    let row_lir_keys: Vec<Option<[u8; 32]>, SharedAlloc<'static>> = Vec::new_in(heap.shared());
+    let row_lir_keys = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
     let pending_body_ir_puts: Vec<DepBodyIrRecord, SharedAlloc<'static>> =
@@ -968,8 +969,8 @@ fn export_program<'f>(
     drop(walk);
     let has_late_tls = !assembled.late_tls_program_roots.is_empty() || !assembled.late_tls_toolchain_roots.is_empty();
     if has_late_tls {
-        dep_typed_program.extend_from_slice(assembled.late_tls_program_roots.as_slice());
-        dep_typed_toolchain.extend_from_slice(assembled.late_tls_toolchain_roots.as_slice());
+        with alloc = heap.alloc() { dep_typed_program.extend_from_slice(assembled.late_tls_program_roots.as_slice()); }
+        with alloc = heap.alloc() { dep_typed_toolchain.extend_from_slice(assembled.late_tls_toolchain_roots.as_slice()); }
     }
 
     let lto_hot = lto_phase.lto_hot_symbols.len();
@@ -1025,7 +1026,8 @@ fn export_program<'f>(
         let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
         let slot_pair = linked
             .slot_path
-            .as_deref()
+            .as_ref()
+            .map(|path| path.0.as_str())
             .zip(linked.next_slot_table_bytes.as_deref());
         let phases_ref: &Phases = &*phases;
         let shared = heap.shared();
@@ -1208,6 +1210,8 @@ fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: Expor
     );
 }
 
+const SLOW_STAGE_NS: u64 = 2_000_000_000;
+
 /// Prints the concise one-line summary to `out`, detailed metrics to `err` when `--stats` is set,
 /// and a single concise stderr phase line whenever `!stats` and any stage exceeded 2 seconds.
 #[expect(clippy::too_many_arguments, reason = "build summary renderer takes summary, top stats, wall time, streams, and scratch frame")]
@@ -1223,30 +1227,31 @@ fn print_summary(
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
     let erased = Erased::new(frame);
-    let mut summary_line = String::new_in(erased.handle());
-    {
-        use core::fmt::Write as _;
-        let _ = write!(
-            summary_line,
+    let alloc = erased.handle();
+    let mut summary_line = crate::guarded::format_scratch(
+        alloc,
+        format_args!(
             "built {} ({} bytes, {} functions",
             summary.output, summary.exported.len, summary.exported.functions
-        );
+        ),
+    );
+    with alloc = alloc {
         if summary.stubs > 0 {
-            let _ = write!(summary_line, ", {} stubs", summary.stubs);
+            format_into(&mut summary_line.0, format_args!(", {} stubs", summary.stubs));
         }
-        let _ = write!(summary_line, ", {} data", summary.data_count);
+        format_into(&mut summary_line.0, format_args!(", {} data", summary.data_count));
         if summary.tls_count > 0 {
-            let _ = write!(summary_line, ", {} tls", summary.tls_count);
+            format_into(&mut summary_line.0, format_args!(", {} tls", summary.tls_count));
         }
         if let DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages } = summary.delta_report {
-            let _ = write!(
-                summary_line,
-                ", patched {patched_fns}/{total_fns} functions, {touched_pages} pages re-signed"
+            format_into(
+                &mut summary_line.0,
+                format_args!(", patched {patched_fns}/{total_fns} functions, {touched_pages} pages re-signed"),
             );
         }
-        let _ = write!(summary_line, ", {wall_ms} ms)");
+        format_into(&mut summary_line.0, format_args!(", {wall_ms} ms)"));
     }
-    out.line(cx, format_args!("{}", summary_line.as_str()))?;
+    out.line(cx, format_args!("{}", summary_line.0.as_str()))?;
     if stats {
         let mut report = String::new_in(erased.handle());
         let _ = summary.exported.report(&mut report);
@@ -1361,7 +1366,6 @@ fn print_summary(
             }
         }
     } else {
-        const SLOW_STAGE_NS: u64 = 2_000_000_000;
         let pt = summary.phase_times;
         if pt.front_ns >= SLOW_STAGE_NS
             || pt.walk_ns >= SLOW_STAGE_NS

@@ -16,7 +16,9 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Record, Slice, Writer, WriterOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc};
+
+use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, NONE, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count, finish_with,
@@ -372,24 +374,34 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
         info: &ModuleInfo<N>,
         alloc: Alloc<'b>,
     ) -> Result<RecordBytes<'b>, BuildError> {
+        with alloc = alloc {
+            self.write_record(module, info)
+        }
+    }
+
+    fn write_record<'b>(
+        &self,
+        module: ItemKey,
+        info: &ModuleInfo<N>,
+    ) -> Result<RecordBytes<'b>, BuildError> using alloc: Alloc<'b> {
         let mut strings = Strings::new_in(alloc);
         let mut paths = PathTable::new_in(alloc);
         let name = text_or_none(info.name.as_ref(), &mut strings)?;
 
-        let mut items = Vec::with_capacity_in(self.items.len(), alloc);
+        let mut items = ScratchVec::with_capacity_in(self.items.len(), alloc);
         for it in self.items.iter() {
             let name = strings.push(it.name.as_ref(), TABLE)?;
             let (vis, vis_path) = vis_row(&it.vis, &mut paths, &mut strings, TABLE)?;
             let (kind, shapes) = it.def.kind.to_record();
             items.push(ItemRow { name, vis_path, key: it.def.key.0, ns: it.ns, kind, shapes, vis });
         }
-        let mut mods = Vec::with_capacity_in(self.mods.len(), alloc);
+        let mut mods = ScratchVec::with_capacity_in(self.mods.len(), alloc);
         for m in self.mods.iter() {
             let name = strings.push(m.name.as_ref(), TABLE)?;
             let (vis, vis_path) = vis_row(&m.vis, &mut paths, &mut strings, TABLE)?;
             mods.push(ModRow { name, vis_path, pos: m.pos, module: m.module.0, vis, macro_use: m.macro_use, pad: 0 });
         }
-        let mut uses = Vec::with_capacity_in(self.uses.len(), alloc);
+        let mut uses = ScratchVec::with_capacity_in(self.uses.len(), alloc);
         for u in self.uses.iter() {
             let path = paths.push(&u.path, &mut strings, TABLE)?;
             let (form, rename_tag, rename, types_only) = match u.leaf {
@@ -402,8 +414,8 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
             let (vis, vis_path) = vis_row(&u.vis, &mut paths, &mut strings, TABLE)?;
             uses.push(UseRow { rename, path, vis_path, pos: u.pos, form, rename_tag, types_only, vis });
         }
-        let mut externs = Vec::with_capacity_in(self.extern_crates.len(), alloc);
-        let mut macro_use_names = Vec::new_in(alloc);
+        let mut externs = ScratchVec::with_capacity_in(self.extern_crates.len(), alloc);
+        let mut macro_use_names = ScratchVec::new_in(alloc);
         for ec in self.extern_crates.iter() {
             let (target_tag, target) = match &ec.target {
                 ExternTarget::Dep(name) => (ExternTargetTag::Dep, strings.push(name.as_ref(), TABLE)?),
@@ -436,12 +448,12 @@ impl<N: AsRef<str>> DeclsBuilder<'_, N> {
                 macro_use,
             });
         }
-        let mut rules = Vec::with_capacity_in(self.macro_rules.len(), alloc);
+        let mut rules = ScratchVec::with_capacity_in(self.macro_rules.len(), alloc);
         for mr in self.macro_rules.iter() {
             let name = strings.push(mr.name.as_ref(), TABLE)?;
             rules.push(RulesRow { name, pos: mr.pos, def: mr.def.0, export: mr.export, shapes: mr.shapes, pad2: 0 });
         }
-        let mut calls = Vec::with_capacity_in(self.calls.len(), alloc);
+        let mut calls = ScratchVec::with_capacity_in(self.calls.len(), alloc);
         for c in self.calls.iter() {
             let path = paths.push(&c.path, &mut strings, TABLE)?;
             let item = match c.item {

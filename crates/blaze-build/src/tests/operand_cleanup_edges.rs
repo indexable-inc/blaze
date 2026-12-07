@@ -374,7 +374,9 @@ fn operand_cleanup_a_waiting_borrow_is_not_dropped() {
     w.func(37, "poke", &[r, I32], UNIT);
     let mut b = BodyBuf::new();
     let v = b.bind("v");
-    b.params.push(v);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(v);
+    }
     let ve = b.local(v);
     let fc = b.call("f", &[]);
     let call = b.call("poke", &[ve, fc]);
@@ -418,7 +420,9 @@ fn literal_world(panic: crate::Panic) -> (TestWorld, PNode, PNode) {
     w.func(1, "main", &[], UNIT);
     let g = g_world(&mut w);
     w.strukt(K_KEY, "K", &[("x", I32)]);
-    w.drops.push((ItemKey(K_KEY), H_DROP));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.drops.0.push((ItemKey(K_KEY), H_DROP));
+    }
     let k = PNode::Adt(ItemKey(K_KEY), List::EMPTY);
     w.strukt(S_KEY, "S", &[("g", g), ("k", k), ("n", I32)]);
     w.enum_(E3_KEY, &[("V", CtorKind::Tuple, &[("0", g), ("1", k), ("2", I32)])]);
@@ -435,9 +439,11 @@ fn k_lit(b: &mut BodyBuf, v: u128) -> ExprId {
 /// `name { fields.. }`, with `..base` when given.
 fn struct_lit(b: &mut BodyBuf, name: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
     let path = b.path(name);
-    let start = b.field_inits.len() as u32;
+    let start = b.field_inits.0.len() as u32;
     for &(n, expr) in fields {
-        b.field_inits.push(FieldInit { name: Name::of(n), expr });
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of(n), expr });
+        }
     }
     let base = match base {
         Some(x) => blaze_typeck::StructBase::Expr(x),

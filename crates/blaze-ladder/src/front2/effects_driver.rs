@@ -21,10 +21,13 @@ use blaze_effects::check::{
 };
 use blaze_effects::facts::{Answer, EffectFacts, RowFrom, Shape, StaticKind, Target, Unseen};
 use blaze_effects::marks::{ItemRow, MarkError};
-use blaze_effects::scan::{BoundArg, Cause, Op, ScanError, scan};
+use blaze_effects::scan::{Cause, Op, ScanError, scan};
 use blaze_effects::solve::{Known, SolveError, Solver, Source, Summary};
 use blaze_effects::{EffectError, EffectSet};
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::Vec as CapVec;
+
+use crate::guarded::{Covariant, guard};
 use blaze_typeck::{BodyView, Checked, FnPtrHeader, ItemKey, List, Mutbl, PNode, PTy, PTys};
 
 /// Maximum wrapper indirections (`PNode::Pat`, `PNode::Ref`, `PNode::Param`) peeled in one type
@@ -1444,9 +1447,10 @@ where
         ItemRow::Malformed(err) => return EffectCheckOutcome::Malformed(err),
     }
 
-    let mut root_bound_args: AVec<'a, BoundArg<EffectInst>> = Vec::new_in(alloc);
-    root_bound_args.extend_from_slice(solver.bound_args(root));
-    for ba in root_bound_args.iter() {
+    let root_bound_args = with alloc = alloc {
+        guard(CapVec::from_slice(solver.bound_args(root)), alloc)
+    };
+    for ba in root_bound_args.0.iter() {
         if let Target::Body(inst) | Target::Allocator(inst) = ba.value {
             match solver.solve(inst, &mut src) {
                 Ok(Answer::Have(())) => {}
@@ -1456,7 +1460,7 @@ where
         }
     }
 
-    let arg_violations = match check_bound_args(&root_bound_args, |i| solver.summary(i), alloc) {
+    let arg_violations = match check_bound_args(root_bound_args.0.as_slice(), |i| solver.summary(i), alloc) {
         Ok(vs) => vs,
         Err(unsolved) => return EffectCheckOutcome::Error(EffectCheckError::UnsolvedBoundArg(unsolved)),
     };
@@ -2211,16 +2215,18 @@ bb1:
     struct TestBodies<'a> {
         root: EffectInst,
         tys: PortableTys<'a>,
-        parsed: AVec<'a, (EffectInst, Body<Alloc<'a>>)>,
+        parsed: Covariant<'a, CapVec<(EffectInst, Body<Alloc<'a>>)>>,
         ask_count: u32,
     }
 
     impl<'a> TestBodies<'a> {
         fn new(root: EffectInst, entries: &[(EffectInst, &str)], alloc: Alloc<'a>) -> Self {
-            let mut parsed = Vec::new_in(alloc);
-            for &(inst, text) in entries {
-                let body = parse(text, alloc).expect("test body parses");
-                parsed.push((inst, body));
+            let mut parsed = Covariant::new(CapVec::new(), alloc);
+            with alloc = alloc {
+                for &(inst, text) in entries {
+                    let body = parse(text, alloc).expect("test body parses");
+                    parsed.push((inst, body));
+                }
             }
             Self { root, tys: make_types(alloc), parsed, ask_count: 0 }
         }
@@ -2329,17 +2335,9 @@ bb1:
         let f = &findings[0];
         assert_eq!(f.word, EffectSet::STATE);
         assert_eq!(f.span, Span { lo: 0, hi: 8 });
-        let chain_bodies: AVec<'_, EffectInst> = {
-            let mut v = Vec::new_in(alloc);
-            for s in f.chain.iter() {
-                v.push(s.body);
-            }
-            v
-        };
-        assert_eq!(
-            chain_bodies.as_slice(),
-            &[EffectInst::item(K_OUTER), EffectInst::item(K_BUMP), EffectInst::item(K_CELL_SET)]
-        );
+        assert!(f.chain.iter().map(|s| s.body).eq([
+            EffectInst::item(K_OUTER), EffectInst::item(K_BUMP), EffectInst::item(K_CELL_SET),
+        ]));
         assert_eq!(f.chain.last().map(|s| s.witness.cause), Some(Cause::Op(Op::SharedToMut)));
         assert!(f.message.as_str().contains("outer"), "msg: {}", f.message.as_str());
         assert!(f.message.as_str().contains("bump"), "msg: {}", f.message.as_str());

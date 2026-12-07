@@ -47,6 +47,7 @@ pub mod surface;
 // D189 step 4: a body's block scopes solved as the body's own.
 pub mod body_scope;
 pub mod graph;
+pub(crate) mod guarded;
 pub mod include_place;
 pub mod left_reads;
 // The library features a toolchain crate declares for one cfg (the build-script probe's E0635).

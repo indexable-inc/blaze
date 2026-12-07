@@ -115,7 +115,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             return Err(BuildError::NoLangFn { expr: None, name: CANNOT_UNWIND_FN });
         }
         let block = self.b.create_block(BlockKind::Terminate);
-        self.reached.push(false);
+        with alloc = self.cap_alloc {
+            self.reached.0.push(false);
+        }
         self.terminate = Some(block);
         Ok(block)
     }

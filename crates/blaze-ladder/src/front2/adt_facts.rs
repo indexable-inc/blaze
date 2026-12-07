@@ -20,13 +20,16 @@
 //! The core is sans-IO: [`AdtFactsInput`] is filled by the driver (borrows.rs
 //! `adt_facts_of`), then [`AdtFactsInput::solve`] makes the [`AdtFactsTable`].
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::cap::Vec;
+use blaze_own::Alloc;
 use blaze_typeck as tc;
 use tc::StableHasher;
 use tc::regions::{Arity, Region};
 
+use crate::guarded::{Covariant, guard};
+
 use super::adt_outlives::{Mode, OutlivesBuf, OutlivesRefusal, Required, Requirements, declared, requirements_of};
-use super::adt_variance::{AdtLang, LaidError, LaidNode, Solving, VarianceOf, VarianceRefusal, constrain_field, lang_variances, lay_out};
+use super::adt_variance::{AdtLang, LaidError, LaidNode, Scratch, Solving, VarianceOf, VarianceRefusal, constrain_field_into, lang_variances, lay_out_into};
 use super::borrows_unmade::AdtUnmade;
 
 /// The version of the facts' form and rules: in every domain below, so a change of either
@@ -105,16 +108,22 @@ enum DeclKind<'s> {
 /// [`AdtFactsInput::declared_type`] and [`AdtFactsInput::declared_region`]; or
 /// [`AdtFactsInput::refused`].
 pub struct AdtFactsInput<'s, 'a> {
-    rows: AVec<'a, InRow>,
-    fields: AVec<'a, FieldIn<'s>>,
-    decls: AVec<'a, Decl<'s>>,
-    laid: AVec<'a, LaidNode>,
+    rows: Covariant<'a, Vec<InRow>>,
+    fields: Covariant<'a, Vec<FieldIn<'s>>>,
+    decls: Covariant<'a, Vec<Decl<'s>>>,
+    laid: Covariant<'a, Vec<LaidNode>>,
     alloc: Alloc<'a>,
 }
 
 impl<'s, 'a> AdtFactsInput<'s, 'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        AdtFactsInput { rows: AVec::new_in(alloc), fields: AVec::new_in(alloc), decls: AVec::new_in(alloc), laid: AVec::new_in(alloc), alloc }
+        AdtFactsInput {
+            rows: Covariant::new(Vec::new(), alloc),
+            fields: Covariant::new(Vec::new(), alloc),
+            decls: Covariant::new(Vec::new(), alloc),
+            laid: Covariant::new(Vec::new(), alloc),
+            alloc,
+        }
     }
 
     /// Begins ADT `key`: `lifetimes` lifetime parameters, `generics` others, `lang`.
@@ -127,7 +136,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         h.u32(generics);
         let at = self.fields.len() as u32;
         let refused = (self.rows.len() >= MOST_ADTS).then_some(AdtFactsRefusal::TooMany);
-        self.rows.push(InRow { key, lang, lifetimes, generics, fields: (at, at), input: h, refused, orefused: None });
+        with alloc = self.alloc {
+            self.rows.push(InRow { key, lang, lifetimes, generics, fields: (at, at), input: h, refused, orefused: None });
+        }
     }
 
     /// ADT `key` has no facts, for `why`.
@@ -137,7 +148,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         h.u128(key);
         h.tag(0xff);
         let at = self.fields.len() as u32;
-        self.rows.push(InRow { key, lang: AdtLang::Plain, lifetimes: 0, generics: 0, fields: (at, at), input: h, refused: Some(why), orefused: None });
+        with alloc = self.alloc {
+            self.rows.push(InRow { key, lang: AdtLang::Plain, lifetimes: 0, generics: 0, fields: (at, at), input: h, refused: Some(why), orefused: None });
+        }
     }
 
     /// Lays `ty` over `col` for the ADT begun last, its nodes and column hashed into its input
@@ -150,7 +163,10 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         };
         let lo = self.laid.len();
         let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
-        if let Err(e) = lay_out(tys, ty, arity, len, &mut self.laid, self.alloc) {
+        let laid = with alloc = self.alloc {
+            lay_out_into(tys, ty, arity, len, Scratch::Capability(&mut self.laid))
+        };
+        if let Err(e) = laid {
             self.laid.truncate(lo);
             return Some(Err(AdtFactsRefusal::Laid(e)));
         }
@@ -184,7 +200,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         let Some(row) = self.rows.last_mut() else { return };
         match laid {
             Ok((laid, col)) => {
-                fields.push(FieldIn { laid, col });
+                with alloc = self.alloc {
+                    fields.push(FieldIn { laid, col });
+                }
                 row.fields.1 = fields.len() as u32;
             }
             Err(why) => row.refused = Some(why),
@@ -205,7 +223,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
             Ok((laid, col)) => {
                 hash_region(&mut row.input, region);
                 let seq = decls.len() as u32;
-                decls.push(Decl { owner: row.key, seq, kind: DeclKind::Type { laid, col, region } });
+                with alloc = self.alloc {
+                    decls.push(Decl { owner: row.key, seq, kind: DeclKind::Type { laid, col, region } });
+                }
             }
             Err(why) => row.orefused = Some(why),
         }
@@ -232,61 +252,79 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         hash_region(&mut row.input, short);
         let owner = row.key;
         let seq = self.decls.len() as u32;
-        self.decls.push(Decl { owner, seq, kind: DeclKind::Region { long, short } });
+        with alloc = self.alloc {
+            self.decls.push(Decl { owner, seq, kind: DeclKind::Region { long, short } });
+        }
     }
 
     /// The facts of every ADT given.
-    pub fn solve(mut self) -> AdtFactsTable<'a> {
+    pub fn solve(self) -> AdtFactsTable<'a> {
         let alloc = self.alloc;
+        with alloc = alloc {
+            self.solve_inner()
+        }
+    }
+
+    fn solve_inner(mut self) -> AdtFactsTable<'a> using alloc: Alloc<'a> {
         self.rows.sort_unstable_by_key(|r| r.key);
-        self.rows.dedup_by_key(|r| r.key);
+        let mut kept = 0;
+        for read in 0..self.rows.len() {
+            let row = self.rows[read];
+            if kept == 0 || self.rows[kept - 1].key != row.key {
+                self.rows[kept] = row;
+                kept += 1;
+            }
+        }
+        self.rows.truncate(kept);
         self.decls.sort_unstable_by_key(|d| (d.owner, d.seq));
         let n = self.rows.len();
         // Each ADT's edges: the given ADTs its fields name, sorted, no repeats.
-        let mut edge_at: AVec<'a, (u32, u32)> = AVec::with_capacity_in(n, alloc);
-        let mut edges: AVec<'a, u32> = AVec::new_in(alloc);
+        let mut edge_at = guard(Vec::with_capacity(n), alloc);
+        let mut edges = guard(Vec::new(), alloc);
         for row in self.rows.iter() {
-            let lo = edges.len();
-            for f in self.fields.get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
-                for l in self.laid.get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]) {
+            let lo = edges.0.len();
+            for f in self.fields.as_slice().get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
+                for l in self.laid.as_slice().get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]) {
                     if let tc::PNode::Adt(k, _) = l.node
                         && let Ok(at) = self.rows.binary_search_by_key(&k.0, |r| r.key)
                     {
-                        edges.push(at as u32);
+                        edges.0.push(at as u32);
                     }
                 }
             }
-            edges[lo..].sort_unstable();
+            edges.0[lo..].sort_unstable();
             let mut w = lo;
-            for i in lo..edges.len() {
-                if i == lo || edges[i] != edges[w - 1] {
-                    edges[w] = edges[i];
+            for i in lo..edges.0.len() {
+                if i == lo || edges.0[i] != edges.0[w - 1] {
+                    let edge = edges.0[i];
+                    edges.0[w] = edge;
                     w += 1;
                 }
             }
-            edges.truncate(w);
-            edge_at.push((lo as u32, edges.len() as u32));
+            edges.0.truncate(w);
+            edge_at.0.push((lo as u32, edges.0.len() as u32));
         }
         let mut table = AdtFactsTable {
-            rows: AVec::with_capacity_in(n, alloc),
-            variances: AVec::new_in(alloc),
-            params: AVec::new_in(alloc),
-            regions: AVec::new_in(alloc),
+            rows: Covariant::new(Vec::with_capacity(n), alloc),
+            variances: Covariant::new(Vec::new(), alloc),
+            params: Covariant::new(Vec::new(), alloc),
+            regions: Covariant::new(Vec::new(), alloc),
         };
         for row in self.rows.iter() {
             let input = row.input.finish();
             table.rows.push(FactsRow { key: row.key, input, state: RowState::Pending, at: (0, 0), ostate: RowState::Pending, oat: ((0, 0), (0, 0)), result: 0 });
         }
-        let groups = tarjan(&edge_at, &edges, alloc);
-        let mut ctx: AVec<'a, Solving> = AVec::new_in(alloc);
-        let mut next: AVec<'a, Solving> = AVec::new_in(alloc);
+        let groups = tarjan(&edge_at.0, &edges.0);
+        let mut ctx = guard(Vec::new(), alloc);
+        let mut next = guard(Vec::new(), alloc);
         for g in groups.groups.iter() {
             let members = &groups.members[g.0 as usize..g.1 as usize];
-            let group_key = self.group_key(members, &edge_at, &edges, &table);
-            self.solve_variances(members, &mut table, &mut ctx, &mut next);
+            let group_key = self.group_key(members, &edge_at.0, &edges.0, &table);
+            self.solve_variances(members, &mut table, &mut ctx.0, &mut next.0);
             self.solve_outlives(members, &mut table);
             for &m in members.iter() {
-                table.rows[m as usize].result = table.result_digest(m as usize, group_key);
+                let result = table.result_digest(m as usize, group_key);
+                table.rows[m as usize].result = result;
             }
         }
         table
@@ -316,12 +354,13 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
     /// The variances of a group: the fixed point from all-bivariant down (Jacobi rounds: each
     /// round reads the last round's answers). A member whose constraints cannot be taken is
     /// refused and the rounds start again without it: at most one restart per member.
-    fn solve_variances(&self, members: &[u32], table: &mut AdtFactsTable<'a>, ctx: &mut AVec<'a, Solving>, next: &mut AVec<'a, Solving>) {
+    fn solve_variances(&self, members: &[u32], table: &mut AdtFactsTable<'a>, ctx: &mut Vec<Solving>, next: &mut Vec<Solving>) using alloc: Alloc<'a> {
         for &m in members.iter() {
             let row = &self.rows[m as usize];
-            let lo = table.variances.len() as u32;
+            let len = table.variances.len();
+            let lo = len as u32;
             let slots = row.lifetimes.saturating_add(row.generics);
-            table.variances.resize(table.variances.len() + slots as usize, Solving::Bi);
+            table.variances.resize(len + slots as usize, Solving::Bi);
             let t = &mut table.rows[m as usize];
             t.at = (lo, lo + slots);
             t.state = match row.refused {
@@ -375,9 +414,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                         Ok(None) => {}
                     }
                     let look = Look { rows: &self.rows, table: &*table };
-                    for f in self.fields.get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
-                        let laid = self.laid.get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]);
-                        if let Err(why) = constrain_field(laid, f.col, row.lifetimes, row.generics, &look, ctx, &mut next[from..]) {
+                    for f in self.fields.as_slice().get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
+                        let laid = self.laid.as_slice().get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]);
+                        if let Err(why) = constrain_field_into(laid, f.col, row.lifetimes, row.generics, &look, Scratch::Capability(&mut *ctx), &mut next[from..]) {
                             failed = Some((m, why));
                             break;
                         }
@@ -426,14 +465,13 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
     /// The outlives requirements of a group (declared and inferred): the fixed point from the
     /// empty set up (Jacobi rounds; the sets only grow), a member that cannot be read refused
     /// and the rounds started again without it.
-    fn solve_outlives(&self, members: &[u32], table: &mut AdtFactsTable<'a>) {
-        let alloc = self.alloc;
-        let mut old: AVec<'a, OutlivesBuf<'a>> = AVec::with_capacity_in(members.len(), alloc);
-        let mut new: AVec<'a, OutlivesBuf<'a>> = AVec::with_capacity_in(members.len(), alloc);
+    fn solve_outlives(&self, members: &[u32], table: &mut AdtFactsTable<'a>) using alloc: Alloc<'a> {
+        let mut old = guard(Vec::with_capacity(members.len()), alloc);
+        let mut new = guard(Vec::with_capacity(members.len()), alloc);
         let mut most_rounds = 2u32;
         for &m in members.iter() {
-            old.push(OutlivesBuf::new_in(alloc));
-            new.push(OutlivesBuf::new_in(alloc));
+            old.0.push(OutlivesBuf::new_in(alloc));
+            new.0.push(OutlivesBuf::new_in(alloc));
             let row = &self.rows[m as usize];
             // Each round adds at least one requirement, of at most this many.
             let regions = row.lifetimes.saturating_add(1);
@@ -444,7 +482,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
             };
         }
         'restart: for _ in 0..=members.len() {
-            for b in old.iter_mut() {
+            for b in old.0.iter_mut() {
                 b.clear();
             }
             let mut rounds = 0;
@@ -460,9 +498,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                 rounds += 1;
                 let mut failed = None;
                 {
-                    let look = OLook { rows: &self.rows, table: &*table, members, old: &old };
+                    let look = OLook { rows: &self.rows, table: &*table, members, old: &old.0 };
                     for (j, &m) in members.iter().enumerate() {
-                        let out = &mut new[j];
+                        let out = &mut new.0[j];
                         out.clear();
                         if table.rows[m as usize].ostate != RowState::Solving {
                             continue;
@@ -471,13 +509,13 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                         for d in self.decls_of(row.key).iter() {
                             match d.kind {
                                 DeclKind::Type { laid, col, region } => {
-                                    declared(self.laid.get(laid.0 as usize..laid.1 as usize).unwrap_or(&[]), col, region, out);
+                                    declared(self.laid.as_slice().get(laid.0 as usize..laid.1 as usize).unwrap_or(&[]), col, region, out);
                                 }
                                 DeclKind::Region { long, short } => out.region(long, short),
                             }
                         }
-                        for f in self.fields.get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
-                            let laid = self.laid.get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]);
+                        for f in self.fields.as_slice().get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
+                            let laid = self.laid.as_slice().get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]);
                             if let Err(why) = requirements_of(laid, f.col, Mode::Adt, &look, out) {
                                 failed = Some((m, why));
                                 break;
@@ -492,7 +530,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
                     table.rows[m as usize].ostate = RowState::Refused(AdtFactsRefusal::Outlives(why));
                     continue 'restart;
                 }
-                let moved = old.iter().zip(new.iter()).any(|(o, n)| o.params.as_slice() != n.params.as_slice() || o.regions.as_slice() != n.regions.as_slice());
+                let moved = old.0.iter().zip(new.0.iter()).any(|(o, n)| o.params.as_slice() != n.params.as_slice() || o.regions.as_slice() != n.regions.as_slice());
                 core::mem::swap(&mut old, &mut new);
                 if !moved {
                     break 'restart;
@@ -504,9 +542,9 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
             match t.ostate {
                 RowState::Solving | RowState::Made => {
                     let p = table.params.len() as u32;
-                    table.params.extend_from_slice(&old[j].params);
+                    table.params.extend_from_slice(&old.0[j].params);
                     let r = table.regions.len() as u32;
-                    table.regions.extend_from_slice(&old[j].regions);
+                    table.regions.extend_from_slice(&old.0[j].regions);
                     t.oat = ((p, table.params.len() as u32), (r, table.regions.len() as u32));
                     t.ostate = RowState::Made;
                 }
@@ -520,7 +558,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
     fn decls_of(&self, key: u128) -> &[Decl<'s>] {
         let lo = self.decls.partition_point(|d| d.owner < key);
         let hi = self.decls.partition_point(|d| d.owner <= key);
-        self.decls.get(lo..hi).unwrap_or(&[])
+        self.decls.as_slice().get(lo..hi).unwrap_or(&[])
     }
 }
 
@@ -535,13 +573,13 @@ impl VarianceOf for Look<'_, '_> {
     fn variance(&self, adt: u128, index: u32) -> Result<Solving, VarianceRefusal> {
         let unsolved = VarianceRefusal::Unsolved { adt, index };
         let at = self.rows.binary_search_by_key(&adt, |r| r.key).map_err(|_| unsolved)?;
-        let t = self.table.rows.get(at).ok_or(unsolved)?;
+        let t = self.table.rows.as_slice().get(at).ok_or(unsolved)?;
         match t.state {
             RowState::Made | RowState::Solving => {
                 if index >= t.at.1 - t.at.0 {
                     return Err(unsolved);
                 }
-                self.table.variances.get((t.at.0 + index) as usize).copied().ok_or(unsolved)
+                self.table.variances.as_slice().get((t.at.0 + index) as usize).copied().ok_or(unsolved)
             }
             RowState::Pending | RowState::Refused(_) => Err(unsolved),
         }
@@ -563,7 +601,7 @@ impl Required for OLook<'_, '_> {
         let at = self.rows.binary_search_by_key(&adt, |r| r.key).map_err(|_| unsolved)?;
         match self.members.binary_search(&(at as u32)) {
             Ok(j) => {
-                let t = self.table.rows.get(at).ok_or(unsolved)?;
+                let t = self.table.rows.as_slice().get(at).ok_or(unsolved)?;
                 let b = self.old.get(j).ok_or(unsolved)?;
                 match t.ostate {
                     RowState::Solving => Ok(Requirements { params: &b.params, regions: &b.regions }),
@@ -600,16 +638,16 @@ struct FactsRow {
 
 /// The facts of a set of ADTs, by checker key: a record of the computation, read in place.
 pub struct AdtFactsTable<'a> {
-    rows: AVec<'a, FactsRow>,
-    variances: AVec<'a, Solving>,
-    params: AVec<'a, (u32, Region)>,
-    regions: AVec<'a, (Region, Region)>,
+    rows: Covariant<'a, Vec<FactsRow>>,
+    variances: Covariant<'a, Vec<Solving>>,
+    params: Covariant<'a, Vec<(u32, Region)>>,
+    regions: Covariant<'a, Vec<(Region, Region)>>,
 }
 
 impl<'a> AdtFactsTable<'a> {
     fn row(&self, adt: u128) -> Option<&FactsRow> {
         let at = self.rows.binary_search_by_key(&adt, |r| r.key).ok()?;
-        self.rows.get(at)
+        self.rows.as_slice().get(at)
     }
 
     /// The variance of each of `adt`'s parameters, lifetimes first then its other generics in
@@ -617,7 +655,7 @@ impl<'a> AdtFactsTable<'a> {
     pub fn variances(&self, adt: u128) -> Option<&[Solving]> {
         let r = self.row(adt)?;
         match r.state {
-            RowState::Made => self.variances.get(r.at.0 as usize..r.at.1 as usize),
+            RowState::Made => self.variances.as_slice().get(r.at.0 as usize..r.at.1 as usize),
             RowState::Pending | RowState::Solving | RowState::Refused(_) => None,
         }
     }
@@ -629,7 +667,10 @@ impl<'a> AdtFactsTable<'a> {
         match r.ostate {
             RowState::Made => {
                 let ((p0, p1), (r0, r1)) = r.oat;
-                Some(Requirements { params: self.params.get(p0 as usize..p1 as usize)?, regions: self.regions.get(r0 as usize..r1 as usize)? })
+                Some(Requirements {
+                    params: self.params.as_slice().get(p0 as usize..p1 as usize)?,
+                    regions: self.regions.as_slice().get(r0 as usize..r1 as usize)?,
+                })
             }
             RowState::Pending | RowState::Solving | RowState::Refused(_) => None,
         }
@@ -666,7 +707,7 @@ impl<'a> AdtFactsTable<'a> {
     }
 
     fn result_digest(&self, at: usize, group_key: u64) -> u64 {
-        let Some(t) = self.rows.get(at) else { return 0 };
+        let Some(t) = self.rows.as_slice().get(at) else { return 0 };
         let mut h = StableHasher::new(RESULT_DOMAIN);
         h.u32(ADT_FACTS_VERSION);
         h.u64(group_key);
@@ -723,14 +764,14 @@ pub enum ImpliedRefusal {
 /// the ADT facts are computed ([`ImpliedInput::adts`] names the ADTs they need), then answered
 /// by [`ImpliedInput::solve`].
 pub struct ImpliedInput<'a> {
-    laid: AVec<'a, LaidNode>,
-    cols: AVec<'a, Region>,
+    laid: Covariant<'a, Vec<LaidNode>>,
+    cols: Covariant<'a, Vec<Region>>,
     /// Each piece: its range in `laid`, its range in `cols`.
-    pieces: AVec<'a, ((u32, u32), (u32, u32))>,
+    pieces: Covariant<'a, Vec<((u32, u32), (u32, u32))>>,
     refused: Option<ImpliedRefusal>,
     /// Per item a piece was read of (the fn, its impl), in the order first given: what was
     /// read of it ([`ImpliedInput::reads`]).
-    whos: AVec<'a, (u128, StableHasher)>,
+    whos: Covariant<'a, Vec<(u128, StableHasher)>>,
     alloc: Alloc<'a>,
 }
 
@@ -742,7 +783,14 @@ const IMPLIED_DOMAIN: &str = "blaze-ladder front2 implied v1";
 
 impl<'a> ImpliedInput<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        ImpliedInput { laid: AVec::new_in(alloc), cols: AVec::new_in(alloc), pieces: AVec::new_in(alloc), refused: None, whos: AVec::new_in(alloc), alloc }
+        ImpliedInput {
+            laid: Covariant::new(Vec::new(), alloc),
+            cols: Covariant::new(Vec::new(), alloc),
+            pieces: Covariant::new(Vec::new(), alloc),
+            refused: None,
+            whos: Covariant::new(Vec::new(), alloc),
+            alloc,
+        }
     }
 
     /// A type the fn assumes well-formed whose column was not read, of item `who`: the
@@ -765,7 +813,9 @@ impl<'a> ImpliedInput<'a> {
                 let mut h = StableHasher::new(IMPLIED_DOMAIN);
                 h.u32(ADT_FACTS_VERSION);
                 h.u128(who);
-                self.whos.push((who, h));
+                with alloc = self.alloc {
+                    self.whos.push((who, h));
+                }
                 self.whos.len() - 1
             }
         }
@@ -781,7 +831,10 @@ impl<'a> ImpliedInput<'a> {
         }
         let lo = self.laid.len();
         let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
-        if let Err(e) = lay_out(tys, ty, arity, len, &mut self.laid, self.alloc) {
+        let laid = with alloc = self.alloc {
+            lay_out_into(tys, ty, arity, len, Scratch::Capability(&mut self.laid))
+        };
+        if let Err(e) = laid {
             self.laid.truncate(lo);
             h.tag(0xfd);
             self.refused = Some(ImpliedRefusal::Laid(e));
@@ -797,8 +850,10 @@ impl<'a> ImpliedInput<'a> {
             hash_region(h, r);
         }
         let c0 = self.cols.len();
-        self.cols.extend_from_slice(col);
-        self.pieces.push(((lo as u32, self.laid.len() as u32), (c0 as u32, self.cols.len() as u32)));
+        with alloc = self.alloc {
+            self.cols.extend_from_slice(col);
+            self.pieces.push(((lo as u32, self.laid.len() as u32), (c0 as u32, self.cols.len() as u32)));
+        }
     }
 
     /// Each item a piece was read of, and the digest of what was read: one `BorrowHead` row
@@ -823,8 +878,8 @@ impl<'a> ImpliedInput<'a> {
             return Err(why);
         }
         for &((l0, l1), (c0, c1)) in self.pieces.iter() {
-            let laid = self.laid.get(l0 as usize..l1 as usize).unwrap_or(&[]);
-            let col = self.cols.get(c0 as usize..c1 as usize).unwrap_or(&[]);
+            let laid = self.laid.as_slice().get(l0 as usize..l1 as usize).unwrap_or(&[]);
+            let col = self.cols.as_slice().get(c0 as usize..c1 as usize).unwrap_or(&[]);
             table.implied(laid, col, out).map_err(ImpliedRefusal::Outlives)?;
         }
         Ok(())
@@ -835,20 +890,23 @@ impl<'a> ImpliedInput<'a> {
 /// `members`, the groups in the order Tarjan emits them, every group after the groups it
 /// reaches.
 struct Groups<'a> {
-    members: AVec<'a, u32>,
-    groups: AVec<'a, (u32, u32)>,
+    members: Covariant<'a, Vec<u32>>,
+    groups: Covariant<'a, Vec<(u32, u32)>>,
 }
 
 const UNSEEN: u32 = u32::MAX;
 
-fn tarjan<'a>(edge_at: &[(u32, u32)], edges: &[u32], alloc: Alloc<'a>) -> Groups<'a> {
+fn tarjan<'a>(edge_at: &[(u32, u32)], edges: &[u32]) -> Groups<'a> using alloc: Alloc<'a> {
     let n = edge_at.len();
-    let mut index: AVec<'a, u32> = AVec::from_elem_in(UNSEEN, n, alloc);
-    let mut low: AVec<'a, u32> = AVec::from_elem_in(0, n, alloc);
-    let mut on: AVec<'a, bool> = AVec::from_elem_in(false, n, alloc);
-    let mut stack: AVec<'a, u32> = AVec::new_in(alloc);
-    let mut calls: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
-    let mut out = Groups { members: AVec::new_in(alloc), groups: AVec::new_in(alloc) };
+    let mut index = Covariant::new(Vec::from_elem(UNSEEN, n), alloc);
+    let mut low = Covariant::new(Vec::from_elem(0u32, n), alloc);
+    let mut on = Covariant::new(Vec::from_elem(false, n), alloc);
+    let mut stack = Covariant::new(Vec::new(), alloc);
+    let mut calls = Covariant::new(Vec::new(), alloc);
+    let mut out = Groups {
+        members: Covariant::new(Vec::new(), alloc),
+        groups: Covariant::new(Vec::new(), alloc),
+    };
     let mut next = 0u32;
     for root in 0..n as u32 {
         if index[root as usize] != UNSEEN {
@@ -875,13 +933,15 @@ fn tarjan<'a>(edge_at: &[(u32, u32)], edges: &[u32], alloc: Alloc<'a>) -> Groups
                     on[w as usize] = true;
                     calls.push((w, edge_at[w as usize].0));
                 } else if on[w as usize] {
-                    low[v as usize] = low[v as usize].min(index[w as usize]);
+                    let node_low = low[v as usize].min(index[w as usize]);
+                    low[v as usize] = node_low;
                 }
                 continue;
             }
             calls.pop();
             if let Some(&(p, _)) = calls.last() {
-                low[p as usize] = low[p as usize].min(low[v as usize]);
+                let parent_low = low[p as usize].min(low[v as usize]);
+                low[p as usize] = parent_low;
             }
             if low[v as usize] == index[v as usize] {
                 let lo = out.members.len();

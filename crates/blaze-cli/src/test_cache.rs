@@ -43,6 +43,7 @@ use blaze_run::TestId;
 use blaze_scope::tests_record::{ShouldPanic, TestRow};
 use blaze_typeck::ItemKey;
 
+use crate::guarded::{Scratch, dedup_sorted};
 use crate::run_ids::RunIds;
 use crate::run_names::TestUnit;
 use crate::store::plain_place::StoreAlloc;
@@ -107,10 +108,10 @@ pub(crate) struct SuiteDigests {
 /// [`compute_suite_digests_with_ctx`] avoids O(suites × total_files) `root.places` scans and
 /// redundant `root.units` sorting while producing byte-for-byte identical [`SuiteDigests`].
 pub(crate) struct SuiteDigestContext<'a> {
-    settled_units: Option<AVec<'a, (blaze_drive::Name, Option<ContentId>)>>,
+    settled_units: Option<Scratch<'a, (blaze_drive::Name, Option<ContentId>)>>,
     /// Sorted by `(unit_subject, file_name)` for O(log F) lookup of files owned by each workspace
     /// crate's root unit.
-    places_by_unit: AVec<'a, ([u8; 32], blaze_drive::Name)>,
+    places_by_unit: Scratch<'a, ([u8; 32], blaze_drive::Name)>,
 }
 
 impl<'a> SuiteDigestContext<'a> {
@@ -122,24 +123,24 @@ impl<'a> SuiteDigestContext<'a> {
         let Some(root) = engine_root.filter(|root| {
             standing_errors == 0 && root.owed_tasks.is_empty() && root.owed_cells.is_empty()
         }) else {
-            return SuiteDigestContext { settled_units: None, places_by_unit: Vec::new_in(alloc) };
+            return SuiteDigestContext { settled_units: None, places_by_unit: with alloc = alloc { Scratch::new() } };
         };
-        let mut unit_names: AVec<'_, blaze_drive::Name> = Vec::with_capacity_in(root.units.len(), alloc);
-        unit_names.extend_from_slice(root.units.as_slice());
-        unit_names.sort_unstable();
-        unit_names.dedup();
-        let mut settled_units: AVec<'a, (blaze_drive::Name, Option<ContentId>)> =
-            Vec::with_capacity_in(unit_names.len(), alloc);
-        for &u in unit_names.iter() {
-            settled_units.push((u, root.files.get(&u).copied().flatten()));
+        with alloc = alloc {
+            let mut unit_names = Scratch::with_capacity(root.units.len());
+            unit_names.extend_from_slice(root.units.as_slice());
+            unit_names.sort_unstable();
+            dedup_sorted(&mut unit_names);
+            let mut settled_units = Scratch::with_capacity(unit_names.len());
+            for &u in unit_names.iter() {
+                settled_units.push((u, root.files.get(&u).copied().flatten()));
+            }
+            let mut places_by_unit = Scratch::with_capacity(root.places.len());
+            for (&file_name, place) in root.places.iter() {
+                places_by_unit.push((place.unit.subject.0, file_name));
+            }
+            places_by_unit.sort_unstable();
+            SuiteDigestContext { settled_units: Some(settled_units), places_by_unit }
         }
-        let mut places_by_unit: AVec<'a, ([u8; 32], blaze_drive::Name)> =
-            Vec::with_capacity_in(root.places.len(), alloc);
-        for (&file_name, place) in root.places.iter() {
-            places_by_unit.push((place.unit.subject.0, file_name));
-        }
-        places_by_unit.sort_unstable();
-        SuiteDigestContext { settled_units: Some(settled_units), places_by_unit }
     }
 }
 

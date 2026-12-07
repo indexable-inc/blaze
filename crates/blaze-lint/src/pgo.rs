@@ -4,7 +4,7 @@
 //! Pure, deterministic, `#![no_std]`, zero `unsafe`, explicit-allocator only.
 
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap::Vec};
 
 use crate::{Findings, Level, Levels, Rule, Span};
 
@@ -76,8 +76,9 @@ impl HotSite {
 }
 
 /// Sorted lookup table of profiled hot sites in an explicit allocator.
-pub struct PgoHints<'a> {
-    sites: AVec<'a, HotSite>,
+#[blaze::linear]
+pub struct PgoHints {
+    sites: Vec<HotSite>,
     max_ppm: u32,
 }
 
@@ -88,26 +89,35 @@ pub struct HeatInfo {
     pub share_ppm: u32,
 }
 
-impl<'a> PgoHints<'a> {
+impl PgoHints {
     /// Builds a sorted, deduplicated [`PgoHints`] table from raw observations.
     /// Duplicate `symbol_hash` entries keep the larger `(share_ppm, weight)`.
-    pub fn from_sites(raw: &[HotSite], alloc: Alloc<'a>) -> PgoHints<'a> {
-        let mut sites = AVec::with_capacity_in(raw.len(), alloc);
-        sites.extend_from_slice(raw);
+    pub fn from_sites(raw: &[HotSite]) -> PgoHints using alloc: Alloc<'_> {
+        let mut sites = Vec::from_slice(raw);
         sites.sort_unstable_by(|a, b| {
             a.symbol_hash
                 .cmp(&b.symbol_hash)
                 .then_with(|| b.share_ppm.cmp(&a.share_ppm))
                 .then_with(|| b.weight.cmp(&a.weight))
         });
-        sites.dedup_by_key(|s| s.symbol_hash);
+        let mut unique = 0;
         let mut max_ppm = 0u32;
-        for s in sites.iter() {
-            if s.share_ppm > max_ppm {
-                max_ppm = s.share_ppm;
+        for at in 0..sites.len() {
+            let site = sites[at];
+            if unique == 0 || sites[unique - 1].symbol_hash != site.symbol_hash {
+                sites[unique] = site;
+                unique += 1;
+                max_ppm = max_ppm.max(site.share_ppm);
             }
         }
+        sites.truncate(unique);
         PgoHints { sites, max_ppm }
+    }
+
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { sites, .. } = self;
+        sites.free();
     }
 
     #[inline]
@@ -258,15 +268,14 @@ fn enclosing_fn(fn_spans: &[FnSpan], pos: u32) -> Option<FnSpan> {
 /// Maps every finding in `findings` to its historical profile heat, applies `policy`, drops
 /// suppressed findings, and returns them sorted by priority:
 /// `(Error before Advice, heat DESC, is_perf DESC, share_ppm DESC, range.start ASC, index ASC)`.
-pub fn rank_findings<'a>(
+pub fn rank_findings(
     findings: &Findings<'_>,
     base_levels: &Levels,
     fn_spans: &[FnSpan],
-    hints: &PgoHints<'_>,
+    hints: &PgoHints,
     policy: PgoPolicy,
-    alloc: Alloc<'a>,
-) -> AVec<'a, RankedFinding> {
-    let mut out = AVec::with_capacity_in(findings.list.len(), alloc);
+) -> Vec<RankedFinding> using alloc: Alloc<'_> {
+    let mut out = Vec::with_capacity(findings.list.len());
     for (idx, f) in findings.list.iter().enumerate() {
         let rule = f.rule();
         let base = base_levels.of(rule);
@@ -427,13 +436,12 @@ pub struct JitAdvice {
 /// Evaluates live JIT & LIR-analysis observations against PGO heat hints to produce deterministic,
 /// impact-ranked performance lints (e.g., `AoS -> SoA`, cold error splitting, heap promotion,
 /// async frame coloring, divisor specialization, and gather prefetching).
-pub fn suggest_from_jit<'a>(
+pub fn suggest_from_jit(
     observations: &[JitObservation],
-    hints: &PgoHints<'_>,
+    hints: &PgoHints,
     min_heat: Heat,
-    alloc: Alloc<'a>,
-) -> AVec<'a, JitAdvice> {
-    let mut out = AVec::new_in(alloc);
+) -> Vec<JitAdvice> using alloc: Alloc<'_> {
+    let mut out = Vec::new();
     for &obs in observations {
         let HeatInfo { heat, share_ppm } = hints.heat_of(obs.symbol_hash);
         if heat < min_heat {
@@ -580,17 +588,16 @@ fn is_atomic_type(word: &str) -> bool {
 
 /// Single-pass token scanner that combines PGO hotness (`fn_spans` + `hints`) with lightweight
 /// structural patterns to suggest Blaze's high-performance stdlib primitives automatically.
-pub fn suggest_from_pgo<'a>(
+pub fn suggest_from_pgo(
     text: &str,
     fn_spans: &[FnSpan],
-    hints: &PgoHints<'_>,
+    hints: &PgoHints,
     min_heat: Heat,
-    alloc: Alloc<'a>,
-) -> AVec<'a, PgoAdvice> {
-    let mut out = AVec::new_in(alloc);
+) -> Vec<PgoAdvice> using alloc: Alloc<'_> {
+    let mut out = Vec::new();
     let mut pos = 0u32;
     let mut brace_depth = 0u32;
-    let mut loop_depths = AVec::<u32>::new_in(alloc);
+    let mut loop_depths = Vec::<u32>::new();
     let mut pending_loop = false;
     let mut in_struct = false;
     let mut struct_brace_depth = 0u32;
@@ -748,6 +755,7 @@ pub fn suggest_from_pgo<'a>(
         }
     }
 
+    loop_depths.free();
     out.sort_unstable_by(|a, b| {
         b.heat
             .cmp(&a.heat)

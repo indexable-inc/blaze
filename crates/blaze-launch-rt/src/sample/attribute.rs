@@ -36,8 +36,10 @@
 use core::fmt;
 
 use blaze_code::record::Symbol;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{AVec, Alloc, Vec, cap};
 use blaze_tier::sample::{EdgeRow, Profile, ProfileRow, SampleEntry, Startup};
+
+use crate::guarded::{Guarded, guard};
 
 /// The bytes from a function's entry in which x29 still names the caller's frame: the prologue's
 /// `stp x29, x30, [sp, #-n]!` and `mov x29, sp` (blaze-emit's prologue, every tier's).
@@ -62,6 +64,7 @@ pub struct Range {
 
 /// The placed ranges of one sampling pass, sorted by `low`, none empty, none overlapping.
 pub struct Placed<'a> {
+    // Keep ownership of the caller's buffer so validation also works in a full arena.
     ranges: AVec<'a, Range>,
 }
 
@@ -171,9 +174,10 @@ pub(crate) fn attribute_with<'a>(
     alloc: Alloc<'a>,
     plant: Plant,
 ) -> Result<(Profile<'a>, Summary), AttributeError> {
+    with alloc = alloc {
     let mut summary = Summary::default();
-    let mut leaves: AVec<'a, Symbol> = Vec::with_capacity_in(entries.len(), alloc);
-    let mut pairs: AVec<'a, (Symbol, Symbol)> = Vec::with_capacity_in(entries.len(), alloc);
+    let mut leaves = guard(cap::Vec::with_capacity(entries.len()), alloc);
+    let mut pairs = guard(cap::Vec::with_capacity(entries.len()), alloc);
     for entry in entries {
         let Some(leaf) = placed.find(entry.pc) else {
             summary.outside += 1;
@@ -210,6 +214,7 @@ pub(crate) fn attribute_with<'a>(
         profile.edges.push(EdgeRow { caller, callee, samples });
     }
     Ok((profile, summary))
+    }
 }
 
 /// A row's count as the record's `u32`, refused by name past it.
@@ -222,13 +227,13 @@ fn count(len: usize, symbol: Symbol, caller: Option<Symbol>) -> Result<u32, Attr
 pub struct FirstCalls<'a> {
     order: AVec<'a, Symbol>,
     /// The symbols in `order`, sorted: the uniqueness check (the order itself is the record).
-    seen: AVec<'a, Symbol>,
+    seen: Guarded<'a, cap::Vec<Symbol>>,
     closed: bool,
 }
 
 impl<'a> FirstCalls<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> FirstCalls<'a> {
-        FirstCalls { order: Vec::new_in(alloc), seen: Vec::new_in(alloc), closed: false }
+        FirstCalls { order: Vec::new_in(alloc), seen: guard(cap::Vec::new(), alloc), closed: false }
     }
 
     /// `symbol` was called for the first time in this run, as far as the caller knows; a symbol
@@ -237,8 +242,9 @@ impl<'a> FirstCalls<'a> {
         if self.closed {
             return;
         }
-        if let Err(at) = self.seen.binary_search(&symbol) {
-            self.seen.insert_shift(at, symbol);
+        let (seen, alloc) = self.seen.get_mut();
+        if let Err(at) = seen.binary_search(&symbol) {
+            with alloc = *alloc { seen.insert_shift(at, symbol); }
             self.order.push(symbol);
         }
     }

@@ -48,8 +48,10 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use blaze_code::eh::{self, EhError, Entry, Placed};
 use blaze_code::unwind::{self, UnwindError};
-use blaze_own::{AVec, SharedAlloc, Vec};
+use blaze_own::{AVec, Alloc, DropWith, SharedAlloc, Vec, cap};
 use blaze_tier::Emitted;
+
+use crate::guarded::guard;
 
 /// How many times a reader re-counts itself when the writer flipped sides under it. A flip
 /// happens once an edit, so this is never reached unless a writer edits in a tight loop while a
@@ -169,16 +171,25 @@ pub fn find(spans: &[Span], pc: u64) -> Option<Span> {
 /// Puts `span` in `spans` at its place: refused when it is empty, overlaps a neighbour, or the
 /// array is at its capacity (it never grows: the reader's side must not move).
 pub fn insert<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, span: Span) -> Result<(), RegError> {
+    let at = insertion_at(spans.as_slice(), spans.capacity(), span)?;
+    if at == spans.len() {
+        spans.push(span);
+    } else {
+        spans.insert_shift(at, span);
+    }
+    Ok(())
+}
+
+fn insertion_at(spans: &[Span], capacity: usize, span: Span) -> Result<usize, RegError> {
     if span.code_lo >= span.code_hi || span.eh_len == 0 {
         return Err(RegError::Empty { code_lo: span.code_lo, code_hi: span.code_hi });
     }
     // Fast path for monotonic bump allocation (`Region::Area`): O(1) append with zero shifting.
     if spans.last().is_none_or(|before| before.code_hi <= span.code_lo) {
-        if spans.len() == spans.capacity() {
-            return Err(RegError::Full { cap: spans.capacity() });
+        if spans.len() == capacity {
+            return Err(RegError::Full { cap: capacity });
         }
-        spans.push(span);
-        return Ok(());
+        return Ok(spans.len());
     }
     let at = spans.partition_point(|other| other.code_lo < span.code_lo);
     if let Some(next) = spans.get(at)
@@ -191,15 +202,31 @@ pub fn insert<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, span: Span) -
     {
         return Err(RegError::Overlaps { code_lo: span.code_lo, other_lo: before.code_lo });
     }
-    if spans.len() == spans.capacity() {
-        return Err(RegError::Full { cap: spans.capacity() });
+    if spans.len() == capacity {
+        return Err(RegError::Full { cap: capacity });
     }
-    spans.insert_shift(at, span);
+    Ok(at)
+}
+
+fn insert_cap(spans: &mut cap::Vec<Span>, span: Span) -> Result<(), RegError> using alloc: Alloc<'_> {
+    let at = insertion_at(spans.as_slice(), spans.capacity(), span)?;
+    if at == spans.len() {
+        spans.push(span);
+    } else {
+        spans.insert_shift(at, span);
+    }
     Ok(())
 }
 
 /// Takes the span starting at `code_lo` out of `spans`.
 pub fn remove<A: core::alloc::Allocator>(spans: &mut Vec<Span, A>, code_lo: u64) -> Result<Span, RegError> {
+    match spans.binary_search_by_key(&code_lo, |span| span.code_lo) {
+        Ok(at) => Ok(spans.remove_shift(at)),
+        Err(_) => Err(RegError::NotRegistered { code_lo }),
+    }
+}
+
+fn remove_cap(spans: &mut cap::Vec<Span>, code_lo: u64) -> Result<Span, RegError> {
     match spans.binary_search_by_key(&code_lo, |span| span.code_lo) {
         Ok(at) => Ok(spans.remove_shift(at)),
         Err(_) => Err(RegError::NotRegistered { code_lo }),
@@ -228,7 +255,9 @@ enum SpareState {
 /// The placed records, read by a throw on any thread and written by one [`Writer`] (the module
 /// says how).
 pub struct Registry {
-    sides: [UnsafeCell<Vec<Span, SharedAlloc<'static>>>; 2],
+    sides: [UnsafeCell<core::mem::ManuallyDrop<cap::Vec<Span>>>; 2],
+    /// A shared capability preserves the registry's `Send` contract across allocator teardown.
+    alloc: SharedAlloc<'static>,
     /// State of the non-live side relative to the live side; only accessed by the one writer.
     spare_state: UnsafeCell<SpareState>,
     /// The side readers read: 0 or 1.
@@ -245,16 +274,42 @@ pub struct Registry {
 // and only the side no reader is on (the module's protocol: a reader reads a side only after
 // counting itself on it and seeing `current` still name it, and the writer edits the side
 // `current` does not name and drains a side before its next edit of it); everything else is
-// atomics. `Vec<Span, SharedAlloc>` itself is `Send + Sync`.
+// atomics. The vectors and the shared allocator are themselves `Send + Sync`.
 unsafe impl Sync for Registry {}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        for side in &mut self.sides {
+            // SAFETY: `Drop::drop` runs at most once; each side's `cap::Vec<Span>` is taken once
+            // and torn down via `DropWith<Alloc>`.
+            let spans = unsafe { core::mem::ManuallyDrop::take(side.get_mut()) };
+            spans.drop_with(self.alloc.local());
+        }
+    }
+}
+
+#[inline]
+fn wrap_side<T>(#[blaze::consumes] value: T) -> core::mem::ManuallyDrop<T> {
+    core::mem::ManuallyDrop::new(value)
+}
 
 impl Registry {
     /// A registry for at most `cap` records, its two arrays in `alloc` (which must outlive the
     /// process's use of it: the system's unwinder keeps the finder for the process).
     pub fn new_in(cap: usize, alloc: SharedAlloc<'static>) -> Result<Registry, RegError> {
-        let side = || Vec::try_with_capacity_in(cap, alloc).map_err(|_| RegError::Alloc { cap });
+        let shared = alloc;
+        let local = alloc.local();
+        with alloc = local {
+        let first = guard(cap::Vec::try_with_capacity(cap).map_err(|_| RegError::Alloc { cap })?, local);
+        let second = guard(cap::Vec::try_with_capacity(cap).map_err(|_| RegError::Alloc { cap })?, local);
+        let (first, _) = first.dismiss();
+        let (second, _) = second.dismiss();
         Ok(Registry {
-            sides: [UnsafeCell::new(side()?), UnsafeCell::new(side()?)],
+            sides: [
+                UnsafeCell::new(wrap_side(first)),
+                UnsafeCell::new(wrap_side(second)),
+            ],
+            alloc: shared,
             spare_state: UnsafeCell::new(SpareState::Synced),
             current: AtomicUsize::new(0),
             readers: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -262,6 +317,7 @@ impl Registry {
             missed: AtomicU64::new(0),
             cap,
         })
+        }
     }
 
     pub fn cap(&self) -> usize {
@@ -321,9 +377,10 @@ impl Writer<'_> {
         &mut self,
         code_lo: u64,
         next_state: SpareState,
-        change: impl FnOnce(&mut Vec<Span, SharedAlloc<'static>>) -> Result<T, RegError>,
+        change: impl FnOnce(&mut cap::Vec<Span>, Alloc<'static>) -> Result<T, RegError>,
     ) -> Result<T, RegError> {
         let registry = self.registry;
+        with alloc = registry.alloc.local() {
         let live = registry.current.load(Ordering::SeqCst) & 1;
         let spare = live ^ 1;
         // SAFETY: the live side is only read here (readers read it too); this writer is the only
@@ -342,10 +399,10 @@ impl Writer<'_> {
             // last edit, and that edit succeeded on `live`, so replaying it here cannot be
             // refused; a refusal means the two sides drifted apart, a registry bug.
             SpareState::Behind(PendingEdit::Add(span)) => {
-                insert(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
+                insert_cap(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
             }
             SpareState::Behind(PendingEdit::Remove(prev_lo)) => {
-                remove(next, prev_lo)
+                remove_cap(next, prev_lo)
                     .expect("unwind_reg spare-is-live-minus-one-edit: replaying a remove the live side took");
             }
             SpareState::Desynced => {
@@ -355,7 +412,7 @@ impl Writer<'_> {
             }
         }
         *spare_state = SpareState::Synced;
-        let out = change(next)?;
+        let out = change(next, registry.alloc.local())?;
         *spare_state = next_state;
         registry.current.store(spare, Ordering::SeqCst);
         let mut spins = 0u32;
@@ -367,22 +424,23 @@ impl Writer<'_> {
             core::hint::spin_loop();
         }
         Ok(out)
+        }
     }
 
     /// Applies an arbitrary closure edit (used by unit tests); falls back to one sync copy next.
     #[cfg(test)]
-    fn edit<T>(&mut self, code_lo: u64, change: impl FnOnce(&mut Vec<Span, SharedAlloc<'static>>) -> Result<T, RegError>) -> Result<T, RegError> {
+    fn edit<T>(&mut self, code_lo: u64, change: impl FnOnce(&mut cap::Vec<Span>, Alloc<'static>) -> Result<T, RegError>) -> Result<T, RegError> {
         self.run_edit(code_lo, SpareState::Desynced, change)
     }
 
     /// Internal table-only add (without calling OS unwinder registration).
     fn add_table(&mut self, span: Span) -> Result<(), RegError> {
-        self.run_edit(span.code_lo, SpareState::Behind(PendingEdit::Add(span)), |spans| insert(spans, span))
+        self.run_edit(span.code_lo, SpareState::Behind(PendingEdit::Add(span)), |spans, alloc| with alloc = alloc { insert_cap(spans, span) })
     }
 
     /// Internal table-only remove (without calling OS unwinder deregistration).
     fn remove_table(&mut self, code_lo: u64) -> Result<Span, RegError> {
-        self.run_edit(code_lo, SpareState::Behind(PendingEdit::Remove(code_lo)), |spans| remove(spans, code_lo))
+        self.run_edit(code_lo, SpareState::Behind(PendingEdit::Remove(code_lo)), |spans, _| remove_cap(spans, code_lo))
     }
 
     /// Registers `span`: from the return, a throw through its code finds its entry.

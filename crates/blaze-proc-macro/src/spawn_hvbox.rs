@@ -38,13 +38,14 @@ use blaze_core::{
     wait::{Clock as _, Deadline},
 };
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, Alloc, String, Vec, cap::String as CapString};
 use blaze_spawn::{Executor, Files, Malformed, NoSandbox, SpawnAnswer, SpawnRefused, SpawnRequest};
 use bstd::{
     fs::{Content, Durable},
     mem::{Bytes, TASK_FRAME},
     path::Path as BPath,
 };
+use crate::guarded::{Guarded, guard};
 
 /// The runner's hvbox executor: the helper's absolute path (the command's setting, never
 /// `PATH`), the command's scratch folder (absolute) where the request and answer files are
@@ -398,11 +399,11 @@ impl HvboxExecutor<'_> {
     }
 
     /// `<scratch>/<name>`, in `alloc`.
-    fn under_scratch<'a>(&self, name: &KeyFile, alloc: Alloc<'a>) -> AString<'a> {
-        let mut at = String::with_capacity_in(self.scratch.len() + 1 + 68, alloc);
-        at.push_str(self.scratch.trim_end_matches('/'));
-        at.push('/');
-        at.push_str(name.as_str());
+    fn under_scratch<'a>(&self, name: &KeyFile) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+        let mut at = guard(CapString::with_capacity(self.scratch.len() + 1 + 68), alloc);
+        at.0.push_str(self.scratch.trim_end_matches('/'));
+        at.0.push('/');
+        at.0.push_str(name.as_str());
         at
     }
 
@@ -473,7 +474,7 @@ impl Executor for HvboxExecutor<'_> {
         let key = request.key(alloc);
         let request_name = key_file(key, KeyFileEnd::Request);
         let answer_name = key_file(key, KeyFileEnd::Answer);
-        let mut encoded: AVec<'a, u8> = Vec::new_in(alloc);
+        let mut encoded = Vec::new_in(alloc);
         request.encode(&mut encoded);
 
         // The request file written, and an answer left by an earlier spawn of this key removed.
@@ -503,16 +504,16 @@ impl Executor for HvboxExecutor<'_> {
         // The helper: absolute path, empty environment, its own process group (killed whole at
         // the deadline). `Sandbox::Off` because the helper IS the sandbox: it runs no user code
         // on the host, only inside its VM.
-        let request_at = self.under_scratch(&request_name, alloc);
-        let answer_at = self.under_scratch(&answer_name, alloc);
+        let request_at = with alloc = alloc { self.under_scratch(&request_name) };
+        let answer_at = with alloc = alloc { self.under_scratch(&answer_name) };
         let command = Command {
             program: PathBuf::from(helper),
             args: vec![
                 OsString::from("spawn"),
                 OsString::from("--request"),
-                OsString::from(request_at.as_str()),
+                OsString::from(request_at.0.as_str()),
                 OsString::from("--answer"),
-                OsString::from(answer_at.as_str()),
+                OsString::from(answer_at.0.as_str()),
             ],
             env: Default::default(),
             dir: PathBuf::from(scratch),
@@ -629,7 +630,7 @@ impl Executor for HvboxExecutor<'_> {
                 status: 0,
                 last_line: words(
                     alloc,
-                    format_args!("the hvbox helper exited 0 and its answer {} could not be read: {e}", answer_at.as_str()),
+                    format_args!("the hvbox helper exited 0 and its answer {} could not be read: {e}", answer_at.0.as_str()),
                 ),
             });
         }
@@ -638,7 +639,7 @@ impl Executor for HvboxExecutor<'_> {
             Self::refused(
                 program,
                 alloc,
-                format_args!("{}: the hvbox helper's answer is malformed: {}", answer_at.as_str(), what.as_str()),
+                format_args!("{}: the hvbox helper's answer is malformed: {}", answer_at.0.as_str(), what.as_str()),
             )
         })
     }

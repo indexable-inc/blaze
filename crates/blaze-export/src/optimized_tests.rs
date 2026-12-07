@@ -5,13 +5,18 @@
 
 use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_native::Platform as NativePlatform;
+use blaze_native::descriptor::{self, Descriptor, MAGIC};
+use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
+use blaze_native::layout::Layout;
+use blaze_own::{AVec, Alloc, Vec, cap::Vec as CapVec};
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode,
     read, seal,
 };
 
-use crate::check;
+use crate::check::{self, CheckError};
+use crate::error::ExportError;
 use crate::export::{
     DeltaResult, export_records, export_records_par, export_records_par_macho_delta,
     export_records_par_with_slots,
@@ -22,6 +27,8 @@ use crate::input::{
 };
 use crate::layout::{Member, lay_out};
 use crate::macho;
+use crate::{elf, native_so};
+use crate::plant::{self, Plant};
 use crate::tests::ThreadExportRunner;
 
 const STP: u32 = 0xA9BF_7BFD;
@@ -39,6 +46,10 @@ const NOP: u32 = 0xD503_201F;
 const BL_0: u32 = 0x9400_0000;
 const LDR_XZR_X16: u32 = 0xF940_021F;
 const BR_X16: u32 = 0xD61F_0200;
+const B_0: u32 = 0x1400_0000;
+const MOV_W0_1: u32 = 0x5280_0020;
+const MOV_W0_2: u32 = 0x5280_0040;
+const MOV_W0_3: u32 = 0x5280_0060;
 
 fn sym(name: &str) -> Symbol {
     Symbol::of_name(name)
@@ -128,9 +139,11 @@ fn records_prog<'r>(
 /// Exports `bzcode10` records both sequentially and in parallel, checking byte-for-byte determinism.
 fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Platform) -> (AVec<'static, u8>, AVec<'static, u8>) {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut v2s: AVec<'_, RecordFunction<'_>> = Vec::new_in(alloc);
-    for &(name, bytes) in named {
-        v2s.push(RecordFunction { symbol: sym(name), record: read(bytes).unwrap(), tier: Tier::Fast });
+    let mut v2s: CapVec<RecordFunction<'_>> = CapVec::new();
+    with alloc = alloc {
+        for &(name, bytes) in named {
+            v2s.push(RecordFunction { symbol: sym(name), record: read(bytes).unwrap(), tier: Tier::Fast });
+        }
     }
     let program = records_prog("tiny", &v2s, data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None);
     let mut seq = Vec::new_in(alloc);
@@ -138,6 +151,9 @@ fn export_seq_and_par(named: &[(&str, &[u8])], data: &[Data<'_>], platform: Plat
     let mut par = Vec::new_in(alloc);
     let runner = ThreadExportRunner::new_forced(4);
     export_records_par(&program, platform, &mut par, alloc, &runner).unwrap();
+    with alloc = alloc {
+        v2s.free();
+    }
     (seq, par)
 }
 
@@ -237,6 +253,7 @@ fn branch_calls_are_direct_and_c_names_get_one_stub() {
         "optimized: main calls second by bl, exit by bl to its stub at {stub:#x}, which reads the GOT word at {:#x}; {} bind",
         laid.got_at, facts.binds
     );
+    with alloc = alloc { laid.free() };
 }
 
 /// A loop's poll (`adrp x16, poll@PAGE; ldr xzr, [x16, poll@PAGEOFF]`, its relocations naming
@@ -262,6 +279,7 @@ fn polls_are_removed_and_their_page_is_not_bound() {
     assert_eq!((at(laid.entry + 4), at(laid.entry + 8)), (NOP, NOP));
     assert_eq!(laid.imports.len(), 0);
     println!("optimized: the poll is two nops and its page is not bound ({} imports)", laid.imports.len());
+    with alloc = alloc { laid.free() };
 }
 
 /// Rust `Space::Tls` exported from `bzcode10` records via `export_records` and `export_records_par`
@@ -327,10 +345,6 @@ fn optimized_equals_export_with_rust_tls() {
 /// patches the `b` tail-call displacement to `hot_c`'s exact address in valid Mach-O & ELF outputs.
 #[test]
 fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
-    const B_0: u32 = 0x1400_0000;
-    const MOV_W0_1: u32 = 0x5280_0020;
-    const MOV_W0_2: u32 = 0x5280_0040;
-    const MOV_W0_3: u32 = 0x5280_0060;
     let alloc = blaze_own::testing::heap().alloc();
 
     // `main` (cold entry) calls `hot_a` and `cold_err`.
@@ -371,8 +385,8 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     let hot = [sym("hot_a"), sym("hot_b"), sym("hot_c")];
     let profile = Profile { digest: [0x5A; 32], hot: &hot };
     let laid = lay_out(&members, &[], sym("main"), Some(profile), macho::plan(), 0, alloc).unwrap();
-    let syms: Vec<Symbol, _> = {
-        let mut v = Vec::new_in(alloc);
+    let syms: CapVec<Symbol> = with alloc = alloc {
+        let mut v = CapVec::new();
         for p in laid.placed.iter() {
             v.push(p.symbol);
         }
@@ -384,6 +398,9 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     assert_eq!(syms[2], sym("hot_b"));
     assert!(syms[3] == sym("main") || syms[3] == sym("cold_err"));
     assert!(syms[4] == sym("main") || syms[4] == sym("cold_err"));
+    with alloc = alloc {
+        syms.free();
+    }
 
     // Verify the `b` tail-call instruction in `hot_a` reaches `hot_c` directly!
     let ha_at = laid.placed[0].at;
@@ -392,6 +409,7 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
     assert_eq!(b_word >> 26, 0b000101, "tail call must remain an unconditional `b` (not `bl`)");
     let imm26 = (((b_word & 0x03FF_FFFF) as i32) << 6) >> 6;
     assert_eq!((ha_at as i64 + i64::from(imm26) * 4) as u64, hc_at);
+    with alloc = alloc { laid.free() };
 
     // Export both Mach-O and ELF images with this PGO profile and check both!
     let fs = [
@@ -445,8 +463,6 @@ fn pgo_c3_hot_chain_clustering_and_tail_call_branch26() {
 /// - `Entry::RustMain`, `Entry::LangStart`, and Variant II `PT_TLS` + `tls_init`!
 #[test]
 fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
-    use crate::elf;
-
     let alloc = blaze_own::testing::heap().alloc();
     let st = Target { space: Space::Static, symbol: sym("ANSWER") };
     let vt = Target { space: Space::Vtable, symbol: sym("VTABLE") };
@@ -532,6 +548,7 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
     let exit_got = rip_target(exit_stub + 2);
     let exit_idx = laid.imports.iter().position(|it| it.name == "exit").unwrap();
     assert_eq!(exit_got, laid.got_at + 8 * u64::try_from(exit_idx).unwrap());
+    with alloc = alloc { laid.free() };
 
     // Full ELF64 export: determinism across repeat + reversed input order + parallel runner.
     let fs = [
@@ -598,10 +615,6 @@ fn x86_64_elf_export_is_deterministic_and_structurally_valid() {
 /// 4. An AArch64 relocation (`Branch26`) fed into a `Platform::LinuxX86_64` export.
 #[test]
 fn x86_64_planted_bugs_are_caught_by_elf_checker() {
-    use crate::check::CheckError;
-    use crate::error::ExportError;
-    use crate::plant::{self, Plant};
-
     let alloc = blaze_own::testing::heap().alloc();
     let mut m = Emitted::new_in(alloc);
     m.code.extend_from_slice(&[0x31, 0xC0, 0xC3]); // xor eax, eax; ret
@@ -633,8 +646,9 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
     );
 
     // Control 3: Corrupted PT_INTERP path (swap `/lib64/ld-linux-x86-64.so.2` -> `/lib/ld-linux-aarch64.so.1`).
-    let mut bad_interp = Vec::new_in(alloc);
-    bad_interp.extend_from_slice(&clean);
+    let mut bad_interp = with alloc = alloc {
+        CapVec::from_slice(&clean)
+    };
     let needle = b"/lib64/ld-linux-x86-64.so.2";
     let at = bad_interp.windows(needle.len()).position(|w| w == needle).expect("interp in clean x86-64 ELF");
     bad_interp[at..at + 6].copy_from_slice(b"/lib32");
@@ -642,6 +656,9 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
         matches!(check::elf_x86_64(&bad_interp), Err(CheckError::Field { what: "PT_INTERP's dynamic linker path", .. })),
         "corrupted PT_INTERP must be caught"
     );
+    with alloc = alloc {
+        bad_interp.free();
+    }
 
     // Control 4: AArch64 `Branch26` relocation rejected on `Platform::LinuxX86_64`.
     let mut arm_fn = Emitted::new_in(alloc);
@@ -660,12 +677,6 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
 /// and round-trips its BNL2 descriptor via `blaze_native::descriptor::read(..., Platform::LinuxX86_64)`.
 #[test]
 fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
-    use blaze_native::Platform as NativePlatform;
-    use blaze_native::descriptor::{self, Descriptor, MAGIC};
-    use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
-    use blaze_native::layout::Layout;
-    use crate::{elf, native_so};
-
     let alloc = blaze_own::testing::heap().alloc();
     let page = Layout::LINUX_X86_64.page; // 0x1000
     let text_at = page; // 0x1000
@@ -749,7 +760,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     // Verify `.rela.dyn` contains x86-64 relocation codes (RELATIVE=8, GLOB_DAT=6, 64=1, TPOFF64=18).
     let shoff = usize::try_from(u64::from_le_bytes(so[40..48].try_into().unwrap())).unwrap();
     let shnum = usize::from(u16::from_le_bytes([so[60], so[61]]));
-    let mut rel_types = Vec::new_in(alloc);
+    let mut rel_types = CapVec::new();
     for s in 0..shnum {
         let h = shoff + s * 64;
         let kind = u32::from_le_bytes(so[h + 4..h + 8].try_into().unwrap());
@@ -760,7 +771,9 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
             let mut cur = off;
             while cur < off + sz {
                 let info = u64::from_le_bytes(so[cur + 8..cur + 16].try_into().unwrap());
-                rel_types.push(info & 0xFFFF_FFFF);
+                with alloc = alloc {
+                    rel_types.push(info & 0xFFFF_FFFF);
+                }
                 cur += 24;
             }
         }
@@ -769,4 +782,7 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
         rel_types.as_slice(),
         &[elf::R_X86_64_RELATIVE, elf::R_X86_64_GLOB_DAT, elf::R_X86_64_TPOFF64, elf::R_X86_64_64]
     );
+    with alloc = alloc {
+        rel_types.free();
+    }
 }

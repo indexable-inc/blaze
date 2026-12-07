@@ -155,7 +155,7 @@ fn inline_sends_each_named_record_once_and_files_none() {
         let mut store = MemoryStore::new_in(alloc);
         let mut lazy = Lazy::new(&cx, toy(), Chosen::of(Delivery::Inline, RecordsDir { cx: &cx, dir: &home }, alloc), &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut sent).expect("the head");
         needs.serve(&mut lazy, &hub_inbox(), &mut sent).expect("served inline");
     }
@@ -175,7 +175,7 @@ fn inline_sends_each_named_record_once_and_files_none() {
         let mut store = MemoryStore::new_in(alloc);
         let mut lazy = Lazy::new(&cx, toy(), Chosen::of(Delivery::Files, RecordsDir { cx: &cx, dir: &dir }, alloc), &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut filed).expect("the head");
         needs.serve(&mut lazy, &hub_inbox(), &mut filed).expect("served from files");
     }
@@ -197,7 +197,7 @@ fn first_inline(cx: &Cx, front: ToyFront<'_>, store: &mut MemoryStore<'_>, inbox
     let mut out = std::vec::Vec::new();
     let mut lazy = Lazy::new(cx, front, RunBytes::new(alloc), store, builder(), alloc);
     let mut needs = Needs::new(alloc);
-    let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+    let mut kept = with alloc = alloc { CapScratch::new() };
     let head = ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut out).expect("the head");
     needs.serve(&mut lazy, inbox, &mut out).expect("run 1 served");
     let lines = needs.first().lines().collect();
@@ -241,7 +241,7 @@ fn an_inline_replay_finds_every_group_through_the_stores_pointers() {
         let start_list::Held::Today(today) = start_list::read(list.as_slice(), alloc).expect("the list reads").under(&TODAY) else { panic!("today's list read as another's") };
         let mut lazy = Lazy::new(&cx, toy(), RunBytes::new(alloc), &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut second).expect("placed");
         let kept_lines: std::vec::Vec<Line> = kept.iter().flat_map(|group| group.view().lines()).collect();
         assert_eq!(kept_lines, lines, "a group was left out with its entries in the store");
@@ -271,7 +271,7 @@ fn an_inline_replay_finds_every_group_through_the_stores_pointers() {
     let control_lines: std::vec::Vec<Line> = {
         let mut lazy = Lazy::new(&cx, toy(), RecordsDir { cx: &cx, dir: &dir }, &mut bare, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(None, &mut lazy, &mut needs, &mut kept, &mut filed).expect("the head");
         needs.serve(&mut lazy, &hub_inbox(), &mut filed).expect("served from files");
         needs.first().lines().collect()
@@ -282,7 +282,7 @@ fn an_inline_replay_finds_every_group_through_the_stores_pointers() {
         let start_list::Held::Today(today) = start_list::read(list.as_slice(), alloc).expect("the list reads").under(&TODAY) else { panic!("today's list read as another's") };
         let mut lazy = Lazy::new(&cx, toy(), RunBytes::new(alloc), &mut bare, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut third).expect("placed");
         let kept_codes: std::vec::Vec<Symbol> = kept.iter().map(|group| group.code().symbol).collect();
         assert_eq!(kept_codes, [symbol_of(HUB), symbol_of(LEAF)], "with no pointers a group with data was kept");
@@ -324,7 +324,7 @@ fn an_inline_replay_finds_a_vtables_datum_through_its_carrier() {
         let start_list::Held::Today(today) = start_list::read(list.as_slice(), alloc).expect("the list reads").under(&TODAY) else { panic!("today's list read as another's") };
         let mut lazy = Lazy::new(&cx, toy(), RunBytes::new(alloc), &mut store, builder(), alloc);
         let mut needs = Needs::new(alloc);
-        let mut kept: AVec<'_, TodayGroup<'_>> = Vec::new_in(alloc);
+        let mut kept = with alloc = alloc { CapScratch::new() };
         ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut second).expect("placed");
         let kept_lines: std::vec::Vec<Line> = kept.iter().flat_map(|group| group.view().lines()).collect();
         assert_eq!(kept_lines, lines, "dyn's group was left out with its carrier in the store");

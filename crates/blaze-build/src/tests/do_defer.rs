@@ -191,13 +191,15 @@ fn defer_runs_in_lifo_order_on_break_from_labeled_block() {
     let d3 = defer_push_digit(&mut b, log, 3);
     let write_4 = push_digit_stmt(&mut b, log, 4);
     let brk = b.e(Expr::Break { value: None, target: labeled });
-    let start = b.stmt_lists.len() as u32;
+    let start = b.stmt_lists.0.len() as u32;
     for s in [d2, d3, write_4, Stmt::Expr { expr: brk, semi: true }] {
-        let id = blaze_typeck::StmtId(b.stmts.len() as u32);
-        b.stmts.push(s);
-        b.stmt_lists.push(id);
+        let id = blaze_typeck::StmtId(b.stmts.0.len() as u32);
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.stmts.0.push(s);
+            b.stmt_lists.0.push(id);
+        }
     }
-    let stmts = blaze_typeck::List { start, len: b.stmt_lists.len() as u32 - start };
+    let stmts = blaze_typeck::List { start, len: b.stmt_lists.0.len() as u32 - start };
     b.set(labeled, Expr::Block { stmts, tail: None, scope: blaze_typeck::ScopeId(0) });
 
     let write_5 = push_digit_stmt(&mut b, log, 5);
@@ -268,8 +270,10 @@ fn defer_runs_in_lifo_order_on_early_return() {
     let mut hb = BodyBuf::new();
     let out_p = hb.bind("out");
     let early_p = hb.bind("early");
-    hb.params.push(out_p);
-    hb.params.push(early_p);
+    with alloc = blaze_own::testing::heap().alloc() {
+        hb.params.0.push(out_p);
+        hb.params.0.push(early_p);
+    }
     let hd1 = defer_push_deref_digit(&mut hb, out_p, 1);
     let hd2 = defer_push_deref_digit(&mut hb, out_p, 2);
     let early_use = hb.local(early_p);

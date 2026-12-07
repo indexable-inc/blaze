@@ -68,9 +68,11 @@ use blaze_native::descriptor::{self, DescriptorError, Names};
 use blaze_native::layout::{self, LAYOUT_VERSION, Layout, LayoutError};
 use blaze_native::libraries::{self, Library, LibraryError, LibraryKind, Linked, Source};
 use blaze_native::resolve::{self, Input, InputKind, Origin, ResolveError, Wanted};
-use blaze_own::{AVec, Alloc, BVec, Bump};
+use blaze_own::cap::Vec;
+use blaze_own::{AVec, Alloc, Arena, Bump};
 
 use crate::front2::links::{CrateLinks, LinkKind};
+use crate::guarded::{Covariant, dedup_sorted, guard};
 
 /// The FORMAT number of the native library record: the form of its bytes (a Mach-O `MH_DYLIB`
 /// with the `__blaze_native_v1` descriptor of NATIVE.md 3.4). A change to that form says so here.
@@ -173,7 +175,7 @@ pub struct NativeSummary {
 /// The key of the program's native library (NATIVE.md 3.1), computed before any work.
 pub(crate) fn native_key<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<ContentId, NativeError<'a>> {
     let line = link_line(inputs, alloc)?;
-    let linked = bind(&line.libraries, inputs.installs, alloc)?;
+    let linked = with alloc = alloc { bind(&line.libraries, inputs.installs)? };
     let roots = sorted_names(inputs.crates, |links| links.foreign.as_slice(), alloc)?;
     let rust = export_names(inputs.crates, alloc)?;
     Ok(key_of(inputs, &line, &linked, &roots, &rust))
@@ -183,13 +185,18 @@ pub(crate) fn native_key<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) ->
 /// install name comes from: the caller reads each SDK stub ([`Source::Stub`]) and hands the
 /// libraries back resolved in [`NativeInputs::installs`] (whose own value is not read here).
 pub(crate) fn asked<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<AVec<'a, Asked<'a>>, NativeError<'a>> {
-    link_line(inputs, alloc).map(|line| line.libraries)
+    let line = link_line(inputs, alloc)?;
+    let mut libraries = AVec::new_in(alloc);
+    libraries.try_extend_from_slice(&line.libraries).map_err(|_| NativeError::Alloc)?;
+    Ok(libraries)
 }
 
 /// Each library asked, resolved: as it came (Linux's sonames) or from `installs` (an SDK
 /// stub's), deduplicated by install name, in link order.
-fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>], alloc: Alloc<'a>) -> Result<AVec<'a, Linked<'a>>, NativeError<'a>> {
-    let mut linked: AVec<'a, Linked<'a>> = AVec::try_with_capacity_in(asked.len(), alloc).map_err(|_| NativeError::Alloc)?;
+fn bind<'a>(asked: &[Asked<'a>], installs: &[Linked<'a>]) -> Result<Covariant<'a, Vec<Linked<'a>>>, NativeError<'a>>
+using alloc: Alloc<'a> {
+    let mut linked = Covariant::new(Vec::<Linked<'a>>::new(), alloc);
+    linked.try_reserve_exact(asked.len()).map_err(|_| NativeError::Alloc)?;
     for one in asked {
         let library = match one.source {
             Source::Linked(library) => library,
@@ -224,7 +231,7 @@ fn native_layout_parts<'a>(
     let alloc = bump.alloc();
     let platform = inputs.platform;
     let line = link_line(inputs, alloc)?;
-    let linked = bind(&line.libraries, inputs.installs, alloc)?;
+    let linked = with alloc = alloc { bind(&line.libraries, inputs.installs)? };
     let root_names = sorted_names(inputs.crates, |links| links.foreign.as_slice(), alloc)?;
     let rust_names = export_names(inputs.crates, alloc)?;
     let key = key_of(inputs, &line, &linked, &root_names, &rust_names);
@@ -232,15 +239,17 @@ fn native_layout_parts<'a>(
     let rust = mangled(platform, &rust_names, bump)?;
     let libraries: &'a [Linked<'a>] = bump.alloc_slice_copy(&linked);
 
-    let LinkLine { inputs: listed, libraries: _ } = line;
-    let mut objects: AVec<'a, Input<'a>> = AVec::try_with_capacity_in(listed.len(), alloc).map_err(|_| NativeError::Alloc)?;
-    for entry in listed.iter() {
-        push(&mut objects, Input { from: entry.from, bytes: entry.bytes, kind: entry.kind() })?;
+    let mut objects = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        objects.0.try_reserve_exact(line.inputs.len()).map_err(|_| NativeError::Alloc)?;
+        for entry in line.inputs.iter() {
+            push(&mut objects.0, Input { from: entry.from, bytes: entry.bytes, kind: entry.kind() })?;
+        }
     }
 
-    let plan = resolve::plan(platform, &objects, Wanted { roots, rust, libraries }, seed, alloc).map_err(NativeError::Resolve)?;
-    let image = layout::lay(&plan, &objects, layout_of(platform), alloc).map_err(NativeError::Layout)?;
-    Ok((image, key, objects.len(), plan.objects.len()))
+    let plan = resolve::plan(platform, &objects.0, Wanted { roots, rust, libraries }, seed, alloc).map_err(NativeError::Resolve)?;
+    let image = layout::lay(&plan, &objects.0, layout_of(platform), alloc).map_err(NativeError::Layout)?;
+    Ok((image, key, objects.0.len(), plan.objects.len()))
 }
 
 /// The record's bytes: plan, lay, write; appended to `out`. The caller stores them under
@@ -298,12 +307,12 @@ impl LineInput<'_> {
 }
 
 struct LinkLine<'a> {
-    inputs: AVec<'a, LineInput<'a>>,
+    inputs: Covariant<'a, Vec<LineInput<'a>>>,
     /// Each library once by its name and kind; [`bind`] resolves them.
-    libraries: AVec<'a, Asked<'a>>,
+    libraries: Covariant<'a, Vec<Asked<'a>>>,
 }
 
-fn push<'e, T>(v: &mut AVec<'_, T>, value: T) -> Result<(), NativeError<'e>> {
+fn push<'e, T>(v: &mut Vec<T>, value: T) -> Result<(), NativeError<'e>> using alloc: Alloc<'_> {
     v.try_push(value).map_err(|_| NativeError::Alloc)
 }
 
@@ -330,25 +339,27 @@ fn platform_code(platform: Platform) -> u8 {
 /// The link line of the program (NATIVE.md 3.2).
 fn link_line<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<LinkLine<'a>, NativeError<'a>> {
     let platform = inputs.platform;
-    let mut line = LinkLine { inputs: AVec::new_in(alloc), libraries: AVec::new_in(alloc) };
+    let mut line = LinkLine { inputs: Covariant::new(Vec::new(), alloc), libraries: Covariant::new(Vec::new(), alloc) };
     // The C library, which every program's image loads: asked by the program's crate.
     let program = inputs.crates.first().map_or("", |krate| krate.package);
     add_library(&mut line, platform, program, Library { kind: LibraryKind::Dylib, name: "c" })?;
     for (at, krate) in inputs.crates.iter().enumerate() {
         let package = krate.package;
-        let mut dirs: AVec<'a, &'a str> = AVec::new_in(alloc);
+        let mut dirs = guard(Vec::new(), alloc);
         let script = krate.outputs.as_ref().map(|(id, outputs)| (*id, outputs));
         if let Some((id, outputs)) = script {
             if let Some(first) = outputs.c_requests().next() {
                 return Err(NativeError::DeferredC { package, requests: outputs.c_requests().count(), first });
             }
-            search_dirs(package, outputs, &mut dirs)?;
+            with alloc = alloc {
+                search_dirs(package, outputs, &mut dirs.0)?;
+            }
             if at == 0 {
                 link_args(package, outputs)?;
             }
             for text in outputs.link_libs() {
                 let request = parse_link_lib(package, text)?;
-                take(&mut line, platform, package, Some((id, outputs)), &dirs, text, request)?;
+                take(&mut line, platform, package, Some((id, outputs)), &dirs.0, text, request)?;
             }
         }
         for decl in krate.links.decls.iter() {
@@ -359,7 +370,7 @@ fn link_line<'a>(inputs: &NativeInputs<'_, 'a>, alloc: Alloc<'a>) -> Result<Link
                 verbatim: decl.modifiers.verbatim,
                 name: decl.name,
             };
-            take(&mut line, platform, package, script, &dirs, decl.name, request)?;
+            take(&mut line, platform, package, script, &dirs.0, decl.name, request)?;
         }
     }
     Ok(line)
@@ -411,7 +422,8 @@ fn parse_link_lib<'a>(package: &'a str, line: &'a str) -> Result<Request<'a>, Na
 
 /// The crate's archive search directories, relative to its OUT_DIR, in print order; every
 /// search path of any kind must be under OUT_DIR.
-fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut AVec<'a, &'a str>) -> Result<(), NativeError<'a>> {
+fn search_dirs<'a>(package: &'a str, outputs: &OutputsRef<'a>, dirs: &mut Vec<&'a str>) -> Result<(), NativeError<'a>>
+using alloc: Alloc<'_> {
     let out_dir = outputs.out_dir();
     for (kind, path) in outputs.link_search() {
         let outside = NativeError::SearchOutsideOutDir { package, path };
@@ -511,7 +523,8 @@ fn add_input<'a>(line: &mut LinkLine<'a>, input: LineInput<'a>) -> Result<(), Na
         first.whole |= input.whole;
         return Ok(());
     }
-    push(&mut line.inputs, input)
+    let alloc = line.inputs.get().1;
+    with alloc = alloc { line.inputs.try_push(input).map_err(|_| NativeError::Alloc) }
 }
 
 /// A library `package` asks for, once per name and kind (the first asker kept); refused when
@@ -522,7 +535,8 @@ fn add_library<'a>(line: &mut LinkLine<'a>, platform: Platform, package: &'a str
         return Ok(());
     }
     let source = libraries::source(platform, library).map_err(|why| NativeError::Library { package, why })?;
-    push(&mut line.libraries, Asked { source, package })
+    let alloc = line.libraries.get().1;
+    with alloc = alloc { line.libraries.try_push(Asked { source, package }).map_err(|_| NativeError::Alloc) }
 }
 
 /// Every crate's names `pick` gives, sorted and unique.
@@ -530,15 +544,17 @@ fn sorted_names<'a>(
     crates: &[CrateNative<'a>],
     pick: impl Fn(&'a CrateLinks<'a>) -> &'a [&'a str],
     alloc: Alloc<'a>,
-) -> Result<AVec<'a, &'a str>, NativeError<'a>> {
-    let mut names = AVec::new_in(alloc);
-    for krate in crates {
-        for &name in pick(krate.links) {
-            push(&mut names, name)?;
+) -> Result<Covariant<'a, Vec<&'a str>>, NativeError<'a>> {
+    let mut names = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc {
+        for krate in crates {
+            for &name in pick(krate.links) {
+                push(&mut names, name)?;
+            }
         }
     }
     names.sort_unstable();
-    names.dedup();
+    dedup_sorted(&mut names);
     Ok(names)
 }
 
@@ -546,15 +562,17 @@ fn sorted_names<'a>(
 /// sorted, unique: the native library needs each Rust word once whichever crate exports it. Two
 /// crates exporting one name are refused where the program is assembled (blaze-export
 /// `MergeError::TwoExports`, from the exports' items), not here.
-fn export_names<'a>(crates: &[CrateNative<'a>], alloc: Alloc<'a>) -> Result<AVec<'a, &'a str>, NativeError<'a>> {
-    let mut names = AVec::new_in(alloc);
-    for krate in crates {
-        for export in krate.links.exports.iter() {
-            push(&mut names, export.name)?;
+fn export_names<'a>(crates: &[CrateNative<'a>], alloc: Alloc<'a>) -> Result<Covariant<'a, Vec<&'a str>>, NativeError<'a>> {
+    let mut names = Covariant::new(Vec::new(), alloc);
+    with alloc = alloc {
+        for krate in crates {
+            for export in krate.links.exports.iter() {
+                push(&mut names, export.name)?;
+            }
         }
     }
     names.sort_unstable();
-    names.dedup();
+    dedup_sorted(&mut names);
     Ok(names)
 }
 
@@ -564,24 +582,29 @@ fn export_names<'a>(crates: &[CrateNative<'a>], alloc: Alloc<'a>) -> Result<AVec
 /// uniform, and `\u{1}_f` and `f` are one Mach-O symbol `_f`, one name.
 fn mangled<'a>(platform: Platform, names: &[&'a str], bump: Bump<'a>) -> Result<&'a [&'a [u8]], NativeError<'a>> {
     let alloc = bump.alloc();
-    let mut text: BVec<'a, u8> = BVec::new_in(bump);
-    let mut ends: AVec<'a, usize> = AVec::try_with_capacity_in(names.len(), alloc).map_err(|_| NativeError::Alloc)?;
-    for &name in names {
-        let one = resolve::mangle(platform, name, alloc).map_err(NativeError::Resolve)?;
-        text.try_extend_from_slice(&one).map_err(|_| NativeError::Alloc)?;
-        push(&mut ends, text.len())?;
+    let arena = Arena::of(bump);
+    let mut text = guard(Vec::new(), alloc);
+    let mut ends = guard(Vec::new(), alloc);
+    let mut out = guard(Vec::new(), alloc);
+    with alloc = alloc {
+        ends.0.try_reserve_exact(names.len()).map_err(|_| NativeError::Alloc)?;
+        for &name in names {
+            let one = resolve::mangle(platform, name, alloc).map_err(NativeError::Resolve)?;
+            text.0.try_extend_from_slice(&one).map_err(|_| NativeError::Alloc)?;
+            push(&mut ends.0, text.0.len())?;
+        }
+        let text: &'a [u8] = arena.try_put_slice(&text.0).map_err(|_| NativeError::Alloc)?;
+        out.0.try_reserve_exact(ends.0.len()).map_err(|_| NativeError::Alloc)?;
+        let mut start = 0;
+        for &end in ends.0.iter() {
+            let name = text.get(start..end).ok_or(NativeError::Alloc)?;
+            push(&mut out.0, name)?;
+            start = end;
+        }
     }
-    let text: &'a [u8] = text.into_bump_slice();
-    let mut out: BVec<'a, &'a [u8]> = BVec::try_with_capacity_in(ends.len(), bump).map_err(|_| NativeError::Alloc)?;
-    let mut start = 0;
-    for &end in ends.iter() {
-        let name = text.get(start..end).ok_or(NativeError::Alloc)?;
-        out.try_push(name).map_err(|_| NativeError::Alloc)?;
-        start = end;
-    }
-    out.sort_unstable();
-    out.dedup();
-    Ok(out.into_bump_slice())
+    out.0.sort_unstable();
+    dedup_sorted(&mut out.0);
+    arena.try_put_slice(&out.0).map(|names| &*names).map_err(|_| NativeError::Alloc)
 }
 
 fn count(h: &mut Hasher, len: usize) {
@@ -655,13 +678,15 @@ mod tests {
 
     /// Each `-l<name>` resolved for macOS from the stub text given: what the caller reads from
     /// the SDK and hands back as [`NativeInputs::installs`].
-    fn linked<'a>(stubs: &[(&'a str, &'a [u8])], alloc: Alloc<'a>) -> AVec<'a, Linked<'a>> {
-        let mut out: AVec<'a, Linked<'a>> = AVec::new_in(alloc);
-        for &(name, bytes) in stubs {
-            let Ok(Source::Stub(at)) = libraries::source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name }) else {
-                panic!("`{name}` is named by its stub on macOS")
-            };
-            out.push(at.linked(bytes).unwrap_or_else(|e| panic!("the stub of `{name}`: {e}")));
+    fn linked<'a>(stubs: &[(&'a str, &'a [u8])], alloc: Alloc<'a>) -> Covariant<'a, Vec<Linked<'a>>> {
+        let mut out = Covariant::new(Vec::new(), alloc);
+        with alloc = alloc {
+            for &(name, bytes) in stubs {
+                let Ok(Source::Stub(at)) = libraries::source(Platform::MacosArm64, Library { kind: LibraryKind::Dylib, name }) else {
+                    panic!("`{name}` is named by its stub on macOS")
+                };
+                out.push(at.linked(bytes).unwrap_or_else(|e| panic!("the stub of `{name}`: {e}")));
+            }
         }
         out
     }
@@ -760,13 +785,13 @@ mod tests {
         let mut sorted = names;
         sorted.sort_unstable();
         let mac = mangled(Platform::MacosArm64, &sorted, bump).unwrap_or_else(|e| panic!("{e:?}"));
-        let shown: std::vec::Vec<&str> = mac.iter().map(|n| core::str::from_utf8(n).expect("ASCII")).collect();
+        let mac: &[&[u8]; 3] = mac.try_into().expect("three distinct Mach-O roots");
+        let shown = mac.map(|name| core::str::from_utf8(name).expect("ASCII"));
         assert_eq!(shown, ["__ZL9UUID_NULL", "_a", "_f"]);
         let linux = mangled(Platform::LinuxArm64, &sorted, bump).unwrap_or_else(|e| panic!("{e:?}"));
-        let shown_linux: std::vec::Vec<&str> = linux.iter().map(|n| core::str::from_utf8(n).expect("ASCII")).collect();
         // An exact name is the symbol as written on every platform (bindgen writes the Mach-O
         // underscore into it for macOS and leaves it out for Linux): nothing is added or taken.
-        assert_eq!(shown_linux, ["__ZL9UUID_NULL", "_f", "a", "f"]);
+        assert_eq!(linux, [&b"__ZL9UUID_NULL"[..], &b"_f"[..], &b"a"[..], &b"f"[..]]);
         std::println!("natives: roots of exact and plain names: {shown:?}");
     }
 
@@ -834,8 +859,9 @@ mod tests {
         assert_eq!(line.inputs.len(), 1);
         assert_eq!(line.inputs[0].from, Origin { package: "c-kzg@2.1.8", file: "libckzg.a" });
         assert_eq!(line.inputs[0].kind(), InputKind::Archive { whole: false });
-        let asked: std::vec::Vec<(Library<'_>, &str)> = line.libraries.iter().map(|a| (a.source.library(), a.package)).collect();
-        assert_eq!(asked, [(Library { kind: LibraryKind::Dylib, name: "c" }, "c-kzg@2.1.8")]);
+        assert_eq!(line.libraries.len(), 1);
+        let asked = line.libraries[0];
+        assert_eq!((asked.source.library(), asked.package), (Library { kind: LibraryKind::Dylib, name: "c" }, "c-kzg@2.1.8"));
     }
 
     /// NATIVE.md 3.2: "A search path is accepted only when `OutputsRef::file_at` answers for it

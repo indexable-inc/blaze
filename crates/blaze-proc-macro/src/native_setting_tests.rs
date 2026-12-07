@@ -21,12 +21,20 @@ use std::{
 use std::{ffi::CString, os::unix::fs::symlink};
 
 use blaze_build_script::{key::CMode, toolchain::Mode};
+use blaze_build_script::toolchain::{PinnedSysrootSource, SHELF_MEMBERS_LINUX, Sysroot, verify_pinned_sysroot};
 use blaze_manifest::lock::LockId;
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AVec, Alloc};
 use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 use edition::PackageEdition;
 
+use crate::native_c::push_pinned_sysroot_flags;
+use crate::native_setting::{
+    LinuxLinkInputs, command_native_setting_for_pinned, native_setting_with_link_in,
+    resolve_verified_pinned_sysroot,
+};
+
 use crate::{
+    guarded::Scratch,
     native_setting::{NATIVE_RUN_DEADLINE, NATIVE_WORK_DIR, NativeSettingError, OwnedNativeSetting, SHELF_DIR, command_native_setting},
     native_unit::{NativeSetting, NativeUnitError},
     script::ScriptRuntime,
@@ -48,7 +56,7 @@ fn folder(name: &str) -> PathBuf {
 }
 
 /// A home with the pin's shelf (when `shelf`) and an SDK folder giving `Version` 15.2.
-fn fake_home<'a>(name: &str, shelf: bool, alloc: Alloc<'a>) -> (AString<'a>, AString<'a>) {
+fn fake_home(name: &str, shelf: bool) -> (PathBuf, PathBuf) {
     let home = folder(name);
     if shelf {
         // nm-row: every member the setting looks for (toolchain::SHELF_MEMBERS), empty.
@@ -66,14 +74,17 @@ fn fake_home<'a>(name: &str, shelf: bool, alloc: Alloc<'a>) -> (AString<'a>, ASt
     let sdk = home.join("MacOSX.sdk");
     fs::create_dir_all(&sdk).expect("the SDK folder");
     fs::write(sdk.join("SDKSettings.json"), r#"{"CanonicalName":"macosx15.2","Version":"15.2"}"#).expect("SDKSettings.json");
-    (
-        blaze_own::String::from_str_in(home.to_str().expect("a UTF-8 temp folder"), alloc),
-        blaze_own::String::from_str_in(sdk.to_str().expect("a UTF-8 temp folder"), alloc),
-    )
+    (home, sdk)
 }
 
-fn produce<'a>(home: &str, sdk: &str, alloc: Alloc<'a>) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> {
-    command_native_setting(home, sdk, "test", HOST, alloc)
+fn produce<'a>(home: &Path, sdk: &Path) -> Result<OwnedNativeSetting<'a>, NativeSettingError<'a>> using alloc: Alloc<'a> {
+    command_native_setting(
+        home.to_str().expect("a UTF-8 home"),
+        sdk.to_str().expect("a UTF-8 SDK folder"),
+        "test",
+        HOST,
+        alloc,
+    )
 }
 
 /// The command's jobserver under the setting's work folder, two workers.
@@ -87,8 +98,8 @@ fn jobserver(owned: &OwnedNativeSetting<'_>) -> crate::jobserver::Jobserver {
 #[test]
 fn the_native_setting_names_the_pins_shelf_the_sdks_version_and_the_commands_work_folder() {
     let alloc = blaze_own::testing::heap().alloc();
-    let (home, sdk) = fake_home("produced", true, alloc);
-    let owned = produce(home.as_str(), sdk.as_str(), alloc).unwrap_or_else(|e| panic!("{e}"));
+    let (home, sdk) = fake_home("produced", true);
+    let owned = with alloc = alloc { produce(&home, &sdk) }.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(owned.shelf.as_str().rsplit('/').next(), Some(PIN_HEX));
     assert_eq!(owned.sdk_version.as_str(), "15.2");
     assert!(owned.sdk.as_str().ends_with("/MacOSX.sdk"), "{}", owned.sdk.as_str());
@@ -101,22 +112,23 @@ fn the_native_setting_names_the_pins_shelf_the_sdks_version_and_the_commands_wor
     assert_eq!(setting.deadline, NATIVE_RUN_DEADLINE);
     assert!(setting.jobs.fifo().starts_with(owned.work.as_str()), "the fifo is the command's own: {}", setting.jobs.fifo());
     jobs.end().unwrap_or_else(|e| panic!("{e}"));
-    let _ = fs::remove_dir_all(home.as_str());
+    let _ = fs::remove_dir_all(&home);
 }
 
 /// No shelf: refused naming the shelf's path, never another toolchain (rule 3).
 #[test]
 fn a_missing_shelf_is_refused_naming_its_path() {
     let alloc = blaze_own::testing::heap().alloc();
-    let (home, sdk) = fake_home("no-shelf", false, alloc);
-    match produce(home.as_str(), sdk.as_str(), alloc) {
+    let (home, sdk) = fake_home("no-shelf", false);
+    let result = with alloc = alloc { produce(&home, &sdk) };
+    match result {
         Err(NativeSettingError::NoShelf { path, .. }) => {
-            assert_eq!(path.as_str(), format!("{}/{SHELF_DIR}/{PIN_HEX}", home.as_str()));
+            assert_eq!(path.as_str(), format!("{}/{SHELF_DIR}/{PIN_HEX}", home.display()));
         }
         Err(other) => panic!("not the missing shelf: {other}"),
         Ok(owned) => panic!("a setting with no shelf: {}", owned.shelf.as_str()),
     }
-    let _ = fs::remove_dir_all(home.as_str());
+    let _ = fs::remove_dir_all(&home);
 }
 
 fn t(s: &str) -> Text<'static> {
@@ -174,8 +186,8 @@ fn setting<'s>(store: &'s Path, native: Option<NativeSetting<'s>>) -> Setting<'s
 #[test]
 fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     let alloc = blaze_own::testing::heap().alloc();
-    let (home, sdk) = fake_home("reaches", true, alloc);
-    let owned = produce(home.as_str(), sdk.as_str(), alloc).unwrap_or_else(|e| panic!("{e}"));
+    let (home, sdk) = fake_home("reaches", true);
+    let owned = with alloc = alloc { produce(&home, &sdk) }.unwrap_or_else(|e| panic!("{e}"));
 
     let mut units = AVec::new_in(alloc);
     units.push(unit("zstd-sys", UnitKind::BuildScript, &[1], None)); // 0
@@ -207,7 +219,7 @@ fn a_native_placed_script_with_a_setting_reaches_its_binary_lookup() {
     }
     println!("native: with a setting NoModule for {with}, without NoNativeSetting");
     jobs.end().unwrap_or_else(|e| panic!("{e}"));
-    let _ = fs::remove_dir_all(home.as_str());
+    let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&store);
 }
 
@@ -779,13 +791,6 @@ fn linux_host_native_setting_accepts_linux_shelf_and_features_h() {
 
 #[test]
 fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_clang_args() {
-    use blaze_build_script::toolchain::{PinnedSysrootSource, SHELF_MEMBERS_LINUX, Sysroot, verify_pinned_sysroot};
-    use crate::native_c::push_pinned_sysroot_flags;
-    use crate::native_setting::{
-        LinuxLinkInputs, command_native_setting_for_pinned, native_setting_with_link_in,
-        resolve_verified_pinned_sysroot,
-    };
-
     let alloc = blaze_own::testing::heap().alloc();
     let home = folder("pinned-sysroot");
     let linux_host = "x86_64-unknown-linux-gnu";
@@ -862,10 +867,13 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     assert!(missing_msg.contains("~/.blaze/sysroots/aarch64-apple-darwin"), "{missing_msg}");
 
     // 4. `push_pinned_sysroot_flags` emits `--target=<triple>`, `--sysroot <root>`, and `-mmacosx-version-min=13.0` for Darwin.
-    let mut darwin_flags: AVec<'_, AString<'_>> = blaze_own::Vec::new_in(alloc);
-    push_pinned_sysroot_flags("aarch64-apple-darwin", real_path.as_str(), &["-O2"], &mut darwin_flags, alloc);
+    let darwin_flags = with alloc = alloc {
+        let mut flags = Scratch::new();
+        push_pinned_sysroot_flags("aarch64-apple-darwin", real_path.as_str(), &["-O2"], &mut flags);
+        flags
+    };
     bstd::test::assert_eq!(darwin_flags.len(), 4);
-    let darwin_strs: [&str; 4] = core::array::from_fn(|i| darwin_flags[i].as_str());
+    let darwin_strs: [&str; 4] = core::array::from_fn(|i| darwin_flags[i].0.as_str());
     bstd::test::assert_eq!(
         darwin_strs,
         [
@@ -877,10 +885,13 @@ fn pinned_sysroot_is_accepted_and_threads_target_sysroot_and_darwin_min_into_cla
     );
 
     // 5. Linux cross target emits `--target`, `--sysroot <root>`, and `-idirafter <root>/include` WITHOUT `-mmacosx-version-min`.
-    let mut linux_flags: AVec<'_, AString<'_>> = blaze_own::Vec::new_in(alloc);
-    push_pinned_sysroot_flags("aarch64-unknown-linux-gnu", "/opt/sysroots/linux-arm64", &["-O2"], &mut linux_flags, alloc);
+    let linux_flags = with alloc = alloc {
+        let mut flags = Scratch::new();
+        push_pinned_sysroot_flags("aarch64-unknown-linux-gnu", "/opt/sysroots/linux-arm64", &["-O2"], &mut flags);
+        flags
+    };
     bstd::test::assert_eq!(linux_flags.len(), 5);
-    let linux_strs: [&str; 5] = core::array::from_fn(|i| linux_flags[i].as_str());
+    let linux_strs: [&str; 5] = core::array::from_fn(|i| linux_flags[i].0.as_str());
     bstd::test::assert_eq!(
         linux_strs,
         [

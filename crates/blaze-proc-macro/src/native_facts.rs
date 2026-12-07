@@ -58,7 +58,8 @@ use blaze_fact_shim::{REPLY_V1, format_rustc_subject, pkg_config, reply_digest};
 use blaze_fact_shim::{make_fifo_path, open_fifo_rw_nonblock, read_file_capped};
 pub use blaze_fact_shim::{load_rpc_ready, rpc_ask_rustc_probe, shim_main};
 use blaze_ids::ContentId;
-use blaze_own::{AString, Alloc, Heap, String, Vec};
+use blaze_own::cap::String as CapString;
+use blaze_own::{Alloc, Heap, String, Vec};
 #[cfg(unix)]
 use blaze_sys::{
     Fd,
@@ -74,10 +75,10 @@ fn write_file(path: &str, bytes: &[u8]) -> io::Result<()> {
     std::fs::write(path, bytes)
 }
 
-fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::new_in(alloc);
+fn join_parts<'a>(parts: &[&str]) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut out = guard(CapString::new(), alloc);
     for part in parts {
-        out.push_str(part);
+        out.0.push_str(part);
     }
     out
 }
@@ -85,6 +86,7 @@ fn join_parts<'a>(parts: &[&str], alloc: Alloc<'a>) -> AString<'a> {
 #[cfg(unix)]
 use crate::script_probes;
 use crate::{
+    guarded::{Guarded, format_scratch, guard},
     fact_pins::{FactNow, fact_now},
     script_probes::ScriptProbes,
     script_sandbox::{Read, file_answer},
@@ -214,38 +216,38 @@ pub fn prepare_with_probes(
     table: &Table<'_>,
     alloc: Alloc<'_>,
 ) -> Result<ShimRun, NativeFactsError> {
-    let parent = join_parts(&[work, "/facts"], alloc);
-    std::fs::create_dir_all(parent.as_str()).map_err(files(parent.as_str()))?;
+    let parent = with alloc = alloc { join_parts(&[work, "/facts"]) };
+    std::fs::create_dir_all(parent.0.as_str()).map_err(files(parent.0.as_str()))?;
     // The child sees this folder on PATH. Keep it stable for a given run key, and hold the
     // lease until reads() has consumed the log. The lock file lies outside the child's grants.
-    let lock = blaze_own::format_in!(alloc, "{}/{key_hex}.lock", parent.as_str());
-    let lease = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock.as_str()).map_err(files(lock.as_str()))?;
-    lease.try_lock().map_err(|error| NativeFactsError::Files { path: lock.as_str().to_owned(), why: error.to_string() })?;
-    let name = blaze_own::format_in!(alloc, "{}/{key_hex}", parent.as_str());
-    match std::fs::remove_dir_all(name.as_str()) {
+    let lock = format_scratch(alloc, format_args!("{}/{key_hex}.lock", parent.0.as_str()));
+    let lease = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock.0.as_str()).map_err(files(lock.0.as_str()))?;
+    lease.try_lock().map_err(|error| NativeFactsError::Files { path: lock.0.as_str().to_owned(), why: error.to_string() })?;
+    let name = format_scratch(alloc, format_args!("{}/{key_hex}", parent.0.as_str()));
+    match std::fs::remove_dir_all(name.0.as_str()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(files(name.as_str())(error)),
+        Err(error) => return Err(files(name.0.as_str())(error)),
     }
-    std::fs::create_dir(name.as_str()).map_err(files(name.as_str()))?;
-    let real = std::fs::canonicalize(name.as_str()).map_err(files(name.as_str()))?;
-    let folder = real.to_str().ok_or_else(|| NativeFactsError::Files { path: name.as_str().to_owned(), why: "not UTF-8".to_owned() })?.to_owned();
-    let snapshot = blaze_own::format_in!(alloc, "{folder}/{SHIM_NAME}");
+    std::fs::create_dir(name.0.as_str()).map_err(files(name.0.as_str()))?;
+    let real = std::fs::canonicalize(name.0.as_str()).map_err(files(name.0.as_str()))?;
+    let folder = real.to_str().ok_or_else(|| NativeFactsError::Files { path: name.0.as_str().to_owned(), why: "not UTF-8".to_owned() })?.to_owned();
+    let snapshot = format_scratch(alloc, format_args!("{folder}/{SHIM_NAME}"));
     // Copy before granting execute. Upgrading the deployed path, even in place, cannot
     // replace the image the run uses. The script may write only to log/ and OUT_DIR.
-    std::fs::copy(shim, snapshot.as_str()).map_err(files(shim))?;
+    std::fs::copy(shim, snapshot.0.as_str()).map_err(files(shim))?;
     let bin = format!("{folder}/{BIN_DIR}");
     let log_dir = format!("{folder}/{LOG_DIR}");
     std::fs::create_dir_all(&bin).map_err(files(&bin))?;
     std::fs::create_dir_all(&log_dir).map_err(files(&log_dir))?;
-    let log = blaze_own::format_in!(alloc, "{log_dir}/{LOG_FILE}");
-    std::fs::File::create_new(log.as_str()).map_err(files(log.as_str()))?;
+    let log = format_scratch(alloc, format_args!("{log_dir}/{LOG_FILE}"));
+    std::fs::File::create_new(log.0.as_str()).map_err(files(log.0.as_str()))?;
     for program in PROGRAMS {
         let link = format!("{bin}/{program}");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(snapshot.as_str(), &link).map_err(files(&link))?;
+        std::os::unix::fs::symlink(snapshot.0.as_str(), &link).map_err(files(&link))?;
         #[cfg(not(unix))]
-        std::fs::hard_link(snapshot.as_str(), &link).map_err(files(&link))?;
+        std::fs::hard_link(snapshot.0.as_str(), &link).map_err(files(&link))?;
     }
     let mut text = String::new_in(alloc);
     let borrowed = pins.map(FactPins::as_pins);
@@ -254,10 +256,10 @@ pub fn prepare_with_probes(
     write_file(&pins_path, text.as_bytes()).map_err(files(&pins_path))?;
     let mut probes_bytes = Vec::new_in(alloc);
     fact_shim::encode_probes(host, table, &mut probes_bytes);
-    let probes_path = join_parts(&[folder.as_str(), "/", PROBES_FILE], alloc);
-    write_file(probes_path.as_str(), probes_bytes.as_slice()).map_err(files(probes_path.as_str()))?;
+    let probes_path = with alloc = alloc { join_parts(&[folder.as_str(), "/", PROBES_FILE]) };
+    write_file(probes_path.0.as_str(), probes_bytes.as_slice()).map_err(files(probes_path.0.as_str()))?;
     let links = PROGRAMS.iter().map(|program| format!("{folder}/{BIN_DIR}/{program}")).collect();
-    Ok(ShimRun { shim: snapshot.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
+    Ok(ShimRun { shim: snapshot.0.as_str().to_owned(), bin, log_dir, links, folder, _lease: Arc::new(lease) })
 }
 
 /// One `rustc` probe answered authoritatively by the parent [`ProbeRpcServer`].

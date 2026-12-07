@@ -18,11 +18,11 @@
 //! Deterministic, non-recursive (one bounded work stack), and atomic: `out` is called once on
 //! success and never called when returning `false`.
 
-use core::fmt::Write as _;
+use core::fmt;
 
 use blaze_build::type_name::MAX_TEXT;
 use blaze_lower::{form as lf, head};
-use blaze_own::{AVec, String as OwnString};
+use blaze_own::{Alloc, cap::{String, Vec}};
 use blaze_surface::ItemKind;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
@@ -31,6 +31,18 @@ use super::item_shown::write_impl_shown;
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::locals::LocalKind;
 use super::source::{MemberWant, NamesSource};
+use crate::guarded::{format_into, guard};
+
+struct ImplWriter<'s, 'a>(&'s mut String, Alloc<'a>);
+
+impl fmt::Write for ImplWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        with alloc = self.1 {
+            self.0.push_str(text);
+        }
+        Ok(())
+    }
+}
 
 /// The most work-stack pops one item path may perform (rule 18: bounded, never recursive).
 const MAX_STEPS: usize = 4096;
@@ -141,11 +153,25 @@ pub(crate) fn item_path<'a, 'n: 'a, S: NamesSource<'n>>(
     item: ItemKey,
     out: &mut dyn FnMut(&str),
 ) -> bool {
-    let alloc = store.work_alloc();
+    with alloc = store.work_alloc() {
+        write_item_path(names, keys, store, item, out)
+    }
+}
+
+fn write_item_path<'a, 'n: 'a, S: NamesSource<'n>>(
+    names: S,
+    keys: &'a Keys,
+    store: &'a Store<'n>,
+    item: ItemKey,
+    out: &mut dyn FnMut(&str),
+) -> bool using alloc: Alloc<'_> {
     let tys = store.tys.view();
-    let mut buf = OwnString::new_in(alloc);
-    let mut stack: AVec<'_, Piece<'a>> = AVec::new_in(alloc);
-    let mut seq: AVec<'_, Piece<'a>> = AVec::new_in(alloc);
+    let mut buf = guard(String::new(), alloc);
+    let mut stack = guard(Vec::new(), alloc);
+    let mut seq = guard(Vec::new(), alloc);
+    let buf = &mut buf.0;
+    let stack = &mut stack.0;
+    let seq = &mut seq.0;
     stack.push(Piece::Path(item));
 
     let mut steps = 0usize;
@@ -169,15 +195,15 @@ pub(crate) fn item_path<'a, 'n: 'a, S: NamesSource<'n>>(
                     buf.push_str("::");
                 }
             }
-            Piece::ImplHeader(header) => write_impl_shown(header, &mut buf),
+            Piece::ImplHeader(header) => write_impl_shown(header, &mut ImplWriter(buf, alloc)),
             Piece::Path(at) => {
-                if !expand_path(names, keys, store, tys, at, &mut stack) {
+                if !expand_path(names, keys, store, tys, at, stack) {
                     return false;
                 }
             }
             Piece::Ty(t) => {
                 seq.clear();
-                if !expand_ty(names, keys, tys, t, &mut buf, &mut seq) {
+                if !expand_ty(names, keys, tys, t, buf, seq) {
                     return false;
                 }
                 for &p in seq.iter().rev() {
@@ -203,8 +229,8 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
     store: &'a Store<'n>,
     tys: PTys<'_>,
     at: ItemKey,
-    stack: &mut AVec<'_, Piece<'a>>,
-) -> bool {
+    stack: &mut Vec<Piece<'a>>,
+) -> bool using alloc: Alloc<'_> {
     // 1. A member filed in `keys` (associated fn/const/type, struct ctor, anonymous const).
     if let Some(Origin::Member { container, kind, name }) = keys.origin(at) {
         match kind {
@@ -337,8 +363,8 @@ fn push_in_home<'a, 'n: 'a, S: NamesSource<'n>>(
     at: ItemKey,
     home: blaze_id::ItemKey,
     leaf: Piece<'a>,
-    stack: &mut AVec<'_, Piece<'a>>,
-) -> bool {
+    stack: &mut Vec<Piece<'a>>,
+) -> bool using alloc: Alloc<'_> {
     if let Some(owner) = store.locals.block_owner(home)
         && owner != at
     {
@@ -356,7 +382,7 @@ fn push_in_home<'a, 'n: 'a, S: NamesSource<'n>>(
 }
 
 /// Pushes `<a, b>` onto `stack` in reverse reading order (nothing when `list` is empty).
-fn push_ty_args_rev<'a>(stack: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
+fn push_ty_args_rev<'a>(stack: &mut Vec<Piece<'a>>, list: &[PTy]) using alloc: Alloc<'_> {
     if list.is_empty() {
         return;
     }
@@ -371,7 +397,7 @@ fn push_ty_args_rev<'a>(stack: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
 }
 
 /// Pushes `<a, b>` in reading order onto `seq` (nothing when `list` is empty).
-fn push_ty_args_seq<'a>(seq: &mut AVec<'_, Piece<'a>>, list: &[PTy]) {
+fn push_ty_args_seq<'a>(seq: &mut Vec<Piece<'a>>, list: &[PTy]) using alloc: Alloc<'_> {
     if list.is_empty() {
         return;
     }
@@ -392,9 +418,9 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
     keys: &'a Keys,
     tys: PTys<'_>,
     t: PTy,
-    out: &mut OwnString<blaze_own::Alloc<'static>>,
-    seq: &mut AVec<'_, Piece<'a>>,
-) -> bool {
+    out: &mut String,
+    seq: &mut Vec<Piece<'a>>,
+) -> bool using alloc: Alloc<'_> {
     let Some(&node) = tys.get(t) else {
         return false;
     };
@@ -562,32 +588,32 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
         PNode::ConstValue { ty, bits } => match tys.get(ty) {
             Some(PNode::Bool) => out.push_str(if bits != 0 { "true" } else { "false" }),
             Some(PNode::Uint(_)) => {
-                let _ = write!(out, "{bits}");
+                format_into(out, format_args!("{bits}"));
             }
             Some(PNode::Int(i)) => {
                 let b = bits.to_le_bytes();
                 let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = b;
                 match i {
                     IntTy::I8 => {
-                        let _ = write!(out, "{}", i8::from_le_bytes([b0]));
+                        format_into(out, format_args!("{}", i8::from_le_bytes([b0])));
                     }
                     IntTy::I16 => {
-                        let _ = write!(out, "{}", i16::from_le_bytes([b0, b1]));
+                        format_into(out, format_args!("{}", i16::from_le_bytes([b0, b1])));
                     }
                     IntTy::I32 => {
-                        let _ = write!(out, "{}", i32::from_le_bytes([b0, b1, b2, b3]));
+                        format_into(out, format_args!("{}", i32::from_le_bytes([b0, b1, b2, b3])));
                     }
                     IntTy::Isize | IntTy::I64 => {
-                        let _ = write!(out, "{}", i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]));
+                        format_into(out, format_args!("{}", i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])));
                     }
                     IntTy::I128 => {
-                        let _ = write!(out, "{}", i128::from_le_bytes(b));
+                        format_into(out, format_args!("{}", i128::from_le_bytes(b)));
                     }
                 }
             }
             Some(PNode::Char) => match u32::try_from(bits).ok().and_then(char::from_u32) {
                 Some(c) => {
-                    let _ = write!(out, "'{}'", c.escape_debug());
+                    format_into(out, format_args!("'{}'", c.escape_debug()));
                 }
                 None => out.push_str("_"),
             },

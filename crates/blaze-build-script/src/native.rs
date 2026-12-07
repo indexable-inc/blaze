@@ -11,8 +11,10 @@
 //! macOS Seatbelt profile and the Linux Landlock ruleset from one [`bstd::procs::hermetic::HermeticSpec`].
 #![blaze::sans_io]
 
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
 use blaze_unit_graph::{UnitGraph, UnitId};
+
+use crate::guarded::Scratch;
 
 /// The crates that make a build script start a compiler or load libclang: `cc` (a C or C++
 /// compiler and `ar`), `cmake` (cmake, then the compiler), `bindgen` and `clang-sys` (libclang
@@ -58,12 +60,16 @@ pub fn runner(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Runner
 /// [`TOOLCHAIN_CLASS`] or [`NO_WASM_CLASS`] is in it, else wasm; and its least
 /// [`NO_WASM_CLASS`] unit. The walk keeps its own stack (no recursion) and visits each unit once.
 pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closure {
-    let count = graph.units.len();
-    let mut seen: AVec<'_, bool> = Vec::with_capacity_in(count, alloc);
-    for _ in 0..count {
-        seen.push(false);
+    with alloc = alloc {
+        classify_closure(graph, script)
     }
-    let mut stack: AVec<'_, UnitId> = Vec::new_in(alloc);
+}
+
+fn classify_closure(graph: &UnitGraph<'_>, script: UnitId) -> Closure using alloc: Alloc<'_> {
+    let count = graph.units.len();
+    let mut seen = Scratch::with_capacity(count);
+    seen.resize(count, false);
+    let mut stack = Scratch::new();
     for dep in graph.units[script.0 as usize].deps.iter() {
         stack.push(dep.unit);
     }
@@ -101,15 +107,19 @@ pub fn closure(graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> Closu
 /// Whether `script`'s transitive dependency closure contains a unit of package `target_name`
 /// (e.g. `"cmake"`). Iterative walk with a visited set; sans-IO.
 pub fn closure_has_crate(graph: &UnitGraph<'_>, script: UnitId, target_name: &str, alloc: Alloc<'_>) -> bool {
-    let count = graph.units.len();
-    let mut seen: AVec<'_, bool> = Vec::with_capacity_in(count, alloc);
-    for _ in 0..count {
-        seen.push(false);
+    with alloc = alloc {
+        contains_crate(graph, script, target_name)
     }
-    let mut stack: AVec<'_, UnitId> = Vec::new_in(alloc);
+}
+
+fn contains_crate(graph: &UnitGraph<'_>, script: UnitId, target_name: &str) -> bool using alloc: Alloc<'_> {
     let Some(root) = graph.units.get(script.index()) else {
         return false;
     };
+    let count = graph.units.len();
+    let mut seen = Scratch::with_capacity(count);
+    seen.resize(count, false);
+    let mut stack = Scratch::new();
     for dep in root.deps.iter() {
         stack.push(dep.unit);
     }

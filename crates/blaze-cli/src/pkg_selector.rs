@@ -528,10 +528,13 @@ pub(crate) fn expand_package_specs<'f>(
     } else {
         OwnVec::new_in(alloc)
     };
-    let mut changed_refs: AVec<'_, &str> = OwnVec::with_capacity_in(changed_owned.len(), alloc);
-    for path in changed_owned.as_slice() {
-        changed_refs.push(path.as_str());
-    }
+    let changed_refs = with alloc = alloc {
+        let mut refs = crate::guarded::Scratch::with_capacity(changed_owned.len());
+        for path in changed_owned.as_slice() {
+            refs.push(path.as_str());
+        }
+        refs
+    };
 
     let ctx = EvalContext {
         graph: &graph,

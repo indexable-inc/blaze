@@ -11,7 +11,7 @@
 //! places of the unit's text today by giving each child before them its length again
 //! ([`real_place`], from today's outline), so a child that grows moves no stored place (rule 71).
 
-use blaze_own::{AString, AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc, cap::Vec};
 use blaze_surface::Item;
 
 use crate::{Findings, LintError, Rule, Run, RuleSet, Scope, Scratch, Span, TestBits, Unit, Variants, count, lint_in_scratch};
@@ -269,11 +269,13 @@ impl<'a> Units<'a> {
         file: Scope,
         alloc: Alloc<'f>,
         out: &mut Findings<'f>,
-        scratch: &mut AVec<'_, Scope>,
+        scratch: &mut Vec<Scope>,
         mut each: impl FnMut(UnitLinted),
     ) -> Result<(), LintError> {
-        scratch.clear();
-        scratch.resize(self.list.len(), file);
+        with alloc = alloc {
+            scratch.clear();
+            scratch.resize(self.list.len(), file);
+        }
         // The file's one fact `variant-count` reads, gathered once for all its units.
         let variants = match rules.runs(Rule::VariantCount) {
             true => Variants::gather(text, alloc)?,

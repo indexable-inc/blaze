@@ -16,6 +16,7 @@ use blaze_own::{AString, AVec, Alloc, String, Vec};
 
 use crate::c_tasks::{self, CStore, CompilerKind, GuestRoots, Refused, StoreFailed, Toolchain};
 use crate::c_tasks_tree::{TreeError, TreeExit, TreeInputs, TreeJob, TreeRan, TreeRunner, last_lines, run_tree};
+use crate::guarded::{Scratch, guard};
 use crate::key::HostToolKey;
 use crate::outputs::{CRequest, CState, CTree, FileLimits, FileMode, OutFileRef, Outputs, OutputsRef, RecordError, Snap, StoredFile, snap_digest};
 
@@ -56,20 +57,23 @@ const BASE: Shape = Shape { cc: "cc", configure: "#!/bin/sh\necho configured\n",
 /// state holding the copied `configure`, and the script's own copy of it as an inline file.
 fn record(shape: Shape, alloc: Alloc<'_>) -> AVec<'_, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
-    let mut configure = own(OUT, alloc);
-    configure.push_str("/build/configure");
-    let mut prefix = own("--prefix=", alloc);
-    prefix.push_str(OUT);
-    let requests: [&[&str]; 3] = [&["sh", configure.as_str(), prefix.as_str()], &["make", "-j", "1"], &["make", "-j", "1", "install_lib_static", "install_include"]];
-    let mut cwd = own(OUT, alloc);
-    cwd.push_str("/build");
+    let (configure, prefix, cwd) = with alloc = alloc {
+        let mut configure = guard(blaze_own::cap::String::from_str(OUT), alloc);
+        configure.0.push_str("/build/configure");
+        let mut prefix = guard(blaze_own::cap::String::from_str("--prefix="), alloc);
+        prefix.0.push_str(OUT);
+        let mut cwd = guard(blaze_own::cap::String::from_str(OUT), alloc);
+        cwd.0.push_str("/build");
+        (configure, prefix, cwd)
+    };
+    let requests: [&[&str]; 3] = [&["sh", configure.0.as_str(), prefix.0.as_str()], &["make", "-j", "1"], &["make", "-j", "1", "install_lib_static", "install_include"]];
     for (at, argv) in requests.iter().enumerate() {
         outputs.c_requests.push(CRequest { argv: joined(argv, alloc), state: 0 });
         if shape.trees {
             let mut env = Vec::new_in(alloc);
             env.push((own("CC", alloc), own(shape.cc, alloc)));
             env.push((own("CFLAGS", alloc), own("-O2 -isysroot /sdk", alloc)));
-            outputs.c_trees.push(CTree { request: at as u32, cwd: own(cwd.as_str(), alloc), env });
+            outputs.c_trees.push(CTree { request: at as u32, cwd: own(cwd.0.as_str(), alloc), env });
         }
     }
     let digest = snap_digest(shape.configure.as_bytes());
@@ -98,20 +102,23 @@ impl TreeRunner for Fake {
         if let Some((request, exit)) = self.fails {
             return Ok(TreeRan::Failed { request, exit, last_lines: last_lines(b"checking for cc... cc\nmake: *** [lib/libjemalloc.a] Error 2\n", 1, alloc) });
         }
-        let mut archive = std::vec::Vec::new();
-        for step in job.steps.iter() {
-            archive.extend_from_slice(step.text.as_bytes());
-            archive.extend_from_slice(step.tree.cwd.as_bytes());
-            for (name, value) in step.tree.env() {
-                archive.extend_from_slice(name.as_bytes());
-                archive.extend_from_slice(value.as_bytes());
-            }
-        }
         let laid = c_tasks::laid_state(outputs, job.state, alloc).map_err(|_| Refused { words: own("the state", alloc) })?;
-        for (name, bytes) in laid.iter() {
-            archive.extend_from_slice(name.as_bytes());
-            archive.extend_from_slice(bytes.unwrap_or(b"(folder)"));
-        }
+        let archive = with alloc = alloc {
+            let mut archive = Scratch::new();
+            for step in job.steps.iter() {
+                archive.extend_from_slice(step.text.as_bytes());
+                archive.extend_from_slice(step.tree.cwd.as_bytes());
+                for (name, value) in step.tree.env() {
+                    archive.extend_from_slice(name.as_bytes());
+                    archive.extend_from_slice(value.as_bytes());
+                }
+            }
+            for (name, bytes) in laid.iter() {
+                archive.extend_from_slice(name.as_bytes());
+                archive.extend_from_slice(bytes.unwrap_or(b"(folder)"));
+            }
+            archive
+        };
         let mut files = Vec::new_in(alloc);
         // Unsorted on purpose: `run_tree` sorts.
         files.push(StoredFile { name: own("include/jemalloc/jemalloc.h", alloc), len: 3, mode: FileMode::Plain, sha256: [5; 32] });

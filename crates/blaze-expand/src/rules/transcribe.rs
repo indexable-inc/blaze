@@ -2,7 +2,8 @@
 //! straight into the expansion with its origin, its context made once per source context.
 
 use blaze_mem::frame::Frame;
-use blaze_own::Vec;
+use blaze_own::{Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;
 
 use super::{
@@ -16,6 +17,8 @@ use super::{
 use crate::{
     error::ExpandError,
     expand::Out,
+    guarded::{Guarded, guard},
+    literal::Buf,
     expansion::TokenOrigin,
     tokens::{Ctx, Delim, LitKind, Raw, Spacing, StreamMark, TokenKind, WholeText},
 };
@@ -62,23 +65,30 @@ struct Entry {
 
 /// The transcriber's lists, kept across the arms of a call.
 pub(crate) struct Scratch<'f> {
-    stack: Vec<Entry, &'f Frame>,
-    nesting: Vec<Nesting, &'f Frame>,
+    stack: Guarded<'f, CapVec<Entry>>,
+    nesting: Guarded<'f, CapVec<Nesting>>,
     /// The contexts made for source contexts: (stream role, the source context, this one's).
     memo: Vec<(u8, u32, Ctx), &'f Frame>,
     /// The memo's entry the last token took.
     last: usize,
-    text: Vec<u8, &'f Frame>,
+    text: Buf<'f>,
 }
 
 impl<'f> Scratch<'f> {
     pub(crate) fn new_in(frame: &'f Frame) -> Self {
+        let alloc = Alloc::of(frame);
         Scratch {
-            stack: Vec::new_in(frame),
-            nesting: Vec::new_in(frame),
+            stack: guard(CapVec::new(), alloc),
+            nesting: guard(CapVec::new(), alloc),
             memo: Vec::new_in(frame),
             last: 0,
-            text: Vec::new_in(frame),
+            text: Buf::new_in(alloc),
+        }
+    }
+
+    fn push_stack(&mut self, entry: Entry) {
+        with alloc = self.stack.1 {
+            self.stack.0.push(entry);
         }
     }
 
@@ -275,17 +285,17 @@ pub(crate) fn transcribe<'f, B: Copying>(
     out: &mut Out<'_, '_>,
     scratch: &mut Scratch<'f>,
 ) -> Result<Result<Option<CallError>, ExpandError>, Bound> {
-    scratch.stack.clear();
-    scratch.nesting.clear();
-    scratch.stack.push(Entry { at: arm.ops, end: arm.ops_end, err: None, seq: Seq::Top });
+    scratch.stack.0.clear();
+    scratch.nesting.0.clear();
+    scratch.push_stack(Entry { at: arm.ops, end: arm.ops_end, err: None, seq: Seq::Top });
     let program = engine.program;
     loop {
         engine.budget.step()?;
-        let top = scratch.stack.len() - 1;
-        let (at, end) = (scratch.stack[top].at, scratch.stack[top].end);
+        let top = scratch.stack.0.len() - 1;
+        let (at, end) = (scratch.stack.0[top].at, scratch.stack.0[top].end);
         if at < end {
             let op = program.ops[at as usize];
-            scratch.stack[top].at += 1;
+            scratch.stack.0[top].at += 1;
             let e = match op {
                 Op::Tok(tok) => {
                     let is_dollar_crate = matches!(engine.def.kind(tok), TokenKind::Ident { raw: Raw::No, .. })
@@ -334,7 +344,7 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     if let Err(error) = push(scratch, out, TokenKind::Open(delim), WholeText::of(""), open.origin()) {
                         return Ok(Err(error));
                     }
-                    scratch.stack[top].at = end;
+                    scratch.stack.0[top].at = end;
                     let seq = Seq::Group { delim, close };
                     push_entry(scratch, Entry { at: at + 1, end, err: None, seq })?;
                     continue;
@@ -346,18 +356,20 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     if B::RANGES
                         && sep == NONE
                         && end == at + 2
-                        && scratch.stack.len() < DEPTH_BOUND
+                        && scratch.stack.0.len() < DEPTH_BOUND
                         && let Op::Var { binder, .. } = program.ops[(at + 1) as usize]
-                        && let Some((node, len)) = tt_run(bindings, &scratch.nesting, binder)
+                        && let Some((node, len)) = tt_run(bindings, &scratch.nesting.0, binder)
                     {
-                        scratch.stack[top].at = end;
+                        scratch.stack.0[top].at = end;
                         if let Err(error) = repeat_run(engine, view, bindings, scratch, out, node, len)? {
                             return Ok(Err(error));
                         }
                         continue;
                     }
-                    scratch.stack[top].at = end;
-                    scratch.nesting.push(Nesting { idx: 0, hit: false, at_end: false });
+                    scratch.stack.0[top].at = end;
+                    with alloc = scratch.nesting.1 {
+                        scratch.nesting.0.push(Nesting { idx: 0, hit: false, at_end: false });
+                    }
                     let mark = out.exp.tokens.mark();
                     let seq = Seq::Repeat {
                         body: at + 1,
@@ -380,13 +392,13 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     }
                 }
                 Op::Ignore { binder, name } => {
-                    match get_fragment(bindings, &mut scratch.nesting, binder, name) {
+                    match get_fragment(bindings, &mut scratch.nesting.0, binder, name) {
                         Err(Miss::Error(e)) => Some(e),
                         Ok(_) | Err(Miss::Ended) => None,
                     }
                 }
                 Op::Index { depth } => {
-                    let nesting = &scratch.nesting;
+                    let nesting = &scratch.nesting.0;
                     let index = (nesting.len() as u32)
                         .checked_sub(1 + depth)
                         .map_or(0, |at| nesting[at as usize].idx);
@@ -404,11 +416,11 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 Op::Count { binder, name, depth } => {
                     let Some(mut binding) = bindings.root(binder) else {
                         let e = CallError::Binding(SITE, Msg::Unresolved(name));
-                        scratch.stack[top].err = scratch.stack[top].err.or(Some(e));
+                        scratch.stack.0[top].err = scratch.stack.0[top].err.or(Some(e));
                         continue;
                     };
                     let mut ended = false;
-                    for state in scratch.nesting.iter_mut() {
+                    for state in scratch.nesting.0.iter_mut() {
                         state.hit = true;
                         match bindings.kind(binding) {
                             NodeKind::Fragment(_) | NodeKind::Missing(_) => break,
@@ -426,9 +438,9 @@ pub(crate) fn transcribe<'f, B: Copying>(
                             }
                         }
                     }
-                    let frame = *scratch.stack.allocator();
+                    let alloc = scratch.stack.1;
                     if !ended
-                        && let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, frame))
+                        && let Err(error) = integer(scratch, out, count(bindings, binding, 0, depth, alloc))
                     {
                         return Ok(Err(error));
                     }
@@ -441,22 +453,22 @@ pub(crate) fn transcribe<'f, B: Copying>(
                     }
                 }
             };
-            scratch.stack[top].err = scratch.stack[top].err.or(e);
+            scratch.stack.0[top].err = scratch.stack.0[top].err.or(e);
             continue;
         }
         // The sequence on top is done.
-        let done = scratch.stack.pop().expect("a sequence is on the stack");
+        let done = scratch.stack.0.pop().expect("a sequence is on the stack");
         match done.seq {
             Seq::Top => return Ok(Ok(done.err)),
             Seq::Group { delim, close } => {
                 if let Err(error) = push(scratch, out, TokenKind::Close(delim), WholeText::of(""), close.origin()) {
                     return Ok(Err(error));
                 }
-                let parent = scratch.stack.last_mut().expect("a group is inside a sequence");
+                let parent = scratch.stack.0.last_mut().expect("a group is inside a sequence");
                 parent.err = parent.err.or(done.err);
             }
             Seq::Repeat { body, sep, kind, mut counter, mut err, initial, mut restore } => {
-                let state = scratch.nesting.last_mut().expect("a repetition has its nesting");
+                let state = scratch.nesting.0.last_mut().expect("a repetition has its nesting");
                 let mut finished = state.at_end || !state.hit;
                 if !finished {
                     state.idx += 1;
@@ -477,15 +489,15 @@ pub(crate) fn transcribe<'f, B: Copying>(
                 }
                 if !finished {
                     let seq = Seq::Repeat { body, sep, kind, counter, err, initial, restore };
-                    scratch.stack.push(Entry { at: body, end: done.end, err: None, seq });
+                    scratch.push_stack(Entry { at: body, end: done.end, err: None, seq });
                     continue;
                 }
                 scratch.truncate(out, restore);
-                scratch.nesting.pop();
+                scratch.nesting.0.pop();
                 if kind == RepKind::OneOrMore && counter == 0 && err.is_none() {
                     err = Some(CallError::UnexpectedToken(SITE));
                 }
-                let parent = scratch.stack.last_mut().expect("a repetition is inside a sequence");
+                let parent = scratch.stack.0.last_mut().expect("a repetition is inside a sequence");
                 parent.err = parent.err.or(err);
             }
         }
@@ -493,8 +505,8 @@ pub(crate) fn transcribe<'f, B: Copying>(
 }
 
 fn push_entry(scratch: &mut Scratch<'_>, entry: Entry) -> Result<(), Bound> {
-    scratch.stack.push(entry);
-    match scratch.stack.len() > DEPTH_BOUND {
+    scratch.push_stack(entry);
+    match scratch.stack.0.len() > DEPTH_BOUND {
         true => Err(Bound(crate::error::RulesLimit::Depth)),
         false => Ok(()),
     }
@@ -546,7 +558,7 @@ fn repeat_run<B: Values>(
     for _ in 0..2 * (len + 1) {
         engine.budget.step()?;
     }
-    for state in scratch.nesting.iter_mut() {
+    for state in scratch.nesting.0.iter_mut() {
         state.hit = true;
     }
     let frag = |idx: u32| match bindings.kind(bindings.child(node, idx)) {
@@ -599,8 +611,15 @@ fn integer(scratch: &mut Scratch<'_>, out: &mut Out<'_, '_>, value: u32) -> Resu
 }
 
 /// `${count(..)}` of a binding at `depth`.
-fn count<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32, frame: &Frame) -> u32 {
-    let mut stack: Vec<(B::Node, u32, u32, u32), &Frame> = Vec::new_in(frame);
+fn count<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32, alloc: Alloc<'_>) -> u32 {
+    with alloc = alloc {
+        count_in(bindings, binding, depth, max)
+    }
+}
+
+fn count_in<B: Values>(bindings: &B, binding: B::Node, depth: u32, max: u32) -> u32 using alloc: Alloc<'_> {
+    let mut storage = guard(CapVec::new(), alloc);
+    let stack = &mut storage.0;
     let mut total = 0u32;
     match bindings.kind(binding) {
         NodeKind::Nested(len) => match depth == max {
@@ -691,7 +710,7 @@ fn var<B: Copying>(
     follower: Follower,
 ) -> Result<Option<CallError>, ExpandError> {
     let id = name.origin();
-    let value = match get_fragment(bindings, &mut scratch.nesting, binder, name) {
+    let value = match get_fragment(bindings, &mut scratch.nesting.0, binder, name) {
         Ok(value) => value,
         Err(Miss::Ended) => return Ok(None),
         Err(Miss::Error(CallError::Binding(_, Msg::Unresolved(_)))) => {
@@ -827,15 +846,14 @@ fn concat<'f, B: Values>(
 ) -> Result<Option<CallError>, ExpandError> {
     let def = engine.def;
     let mut err = None;
-    let mut text = core::mem::replace(&mut scratch.text, Vec::new_in(engine.frame));
+    let mut text = core::mem::replace(&mut scratch.text, Buf::new_in(Alloc::of(engine.frame)));
     text.clear();
-    let push_text = |text: &mut Vec<u8, &Frame>, s: &str| text.extend_from_slice(s.as_bytes());
     for &elem in &engine.program.concat[start as usize..(start + len) as usize] {
         match elem {
-            ConcatElem::Ident(tok) => push_text(&mut text, def.text(tok)),
-            ConcatElem::Literal(tok) => push_text(&mut text, unsuffixed(def.kind(tok), def.text(tok))),
+            ConcatElem::Ident(tok) => text.push_str(def.text(tok)),
+            ConcatElem::Literal(tok) => text.push_str(unsuffixed(def.kind(tok), def.text(tok))),
             ConcatElem::Var { binder, name } => {
-                let value = match get_fragment(bindings, &mut scratch.nesting, binder, name) {
+                let value = match get_fragment(bindings, &mut scratch.nesting.0, binder, name) {
                     Ok(value) => value,
                     Err(Miss::Ended) => continue,
                     Err(Miss::Error(e)) => {
@@ -866,8 +884,8 @@ fn concat<'f, B: Values>(
                     Value::Fragment(_) => None,
                 };
                 match single {
-                    Some((TokenKind::Ident { .. }, s)) => push_text(&mut text, s),
-                    Some((kind @ TokenKind::Literal { .. }, s)) => push_text(&mut text, unsuffixed(kind, s)),
+                    Some((TokenKind::Ident { .. }, s)) => text.push_str(s),
+                    Some((kind @ TokenKind::Literal { .. }, s)) => text.push_str(unsuffixed(kind, s)),
                     _ => {
                         let msg = Msg::Static(
                             "metavariables of `${concat(..)}` must be of type `ident`, `literal` or `tt`",
@@ -878,7 +896,7 @@ fn concat<'f, B: Values>(
             }
         }
     }
-    let mut s = core::str::from_utf8(&text).expect("pushed whole `str`s");
+    let mut s = text.as_str();
     if !rustc_lexer::is_ident(s) {
         let msg = Msg::Static("`${concat(..)}` is not generating a valid identifier");
         err = err.or(Some(CallError::Binding(func.origin(), msg)));

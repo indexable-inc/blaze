@@ -4,11 +4,12 @@
 //! digest moves only with its class, and a crate root refuses one name for two crates.
 
 use std::format;
-use std::vec::Vec as StdVec;
 
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::{Alloc, Vec};
+
+use crate::scratch::ScratchVec;
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{KRATE, NAMES, SPACES, file, key, name, small};
@@ -49,8 +50,14 @@ fn vis(tape: &Tape) -> Visibility {
 }
 
 /// A drawn scope's bindings: at most one per (namespace, name), in a drawn order.
-pub(super) fn bindings(tape: &Tape) -> StdVec<ScopeEntry<&'static str>, Alloc<'static>> {
-    let mut out = StdVec::new_in(blaze_own::testing::heap().alloc());
+pub(super) fn bindings(tape: &Tape) -> ScratchVec<'static, ScopeEntry<&'static str>> {
+    with alloc = blaze_own::testing::heap().alloc() {
+        draw_bindings(tape)
+    }
+}
+
+fn draw_bindings(tape: &Tape) -> ScratchVec<'static, ScopeEntry<&'static str>> using alloc: Alloc<'static> {
+    let mut out = ScratchVec::new_in(alloc);
     for ns in SPACES {
         for name in NAMES {
             if !tape.coin("bound") {
@@ -94,15 +101,14 @@ pub(super) fn write_scope(rows: &[ScopeEntry<&str>], plant: Plant) -> std::vec::
 /// scope answers each binding by its name.
 fn scope_agrees(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let rows = bindings(tape);
-    let mut reversed = StdVec::with_capacity_in(rows.len(), blaze_own::testing::heap().alloc());
-    reversed.extend(rows.iter().rev().copied());
+    let reversed = ScratchVec::from_iter_in(rows.iter().rev().copied(), blaze_own::testing::heap().alloc());
     let bytes = write_scope(&rows, plant);
     if bytes != write_scope(&reversed, plant) {
         return Err(Broke::Oracle("two writers of one scope wrote different bytes".into()));
     }
     let buffer = Aligned::copy_from(&bytes);
     let view = ScopeView::read(&buffer).map_err(|error| Broke::Oracle(error.to_string()))?;
-    for row in &rows {
+    for row in rows.iter() {
         if view.get(row.ns, row.name) != Some(row.binding) {
             return Err(Broke::Oracle(format!("the scope does not answer {row:?} by its name")));
         }

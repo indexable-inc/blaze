@@ -47,12 +47,14 @@ use core::cell::RefCell;
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Bump};
 use blaze_surface::{Binding, CrateRootHead, CrateRootView, DefKind, Globs, ItemKind, MacroShapes, Namespace, RefusedWhy, ScopeView};
 
 use crate::cell_key::{BindingKey, BindingKeys, CellKey, cell_key};
 use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
+use crate::guarded::guard;
 use crate::items_record::{ItemsRecord, ItemsRecordError, TextOf, TextSpan};
 use crate::names::{RootRead, ScopeRead, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
@@ -1624,16 +1626,23 @@ pub fn mod_impl_rows_all<'b>(
     items: &ItemsRecord<'_>,
     alloc: Alloc<'b>,
 ) -> Result<AVec<'b, (ItemKey, ContentId)>, ItemsRecordError> {
+    with alloc = alloc {
+        mod_impl_rows_all_in(items)
+    }
+}
+
+fn mod_impl_rows_all_in<'b>(items: &ItemsRecord<'_>) -> Result<AVec<'b, (ItemKey, ContentId)>, ItemsRecordError> using alloc: Alloc<'b> {
     let n = items.impls();
     if n == 0 {
         return Ok(AVec::new_in(alloc));
     }
-    let mut order: AVec<'b, (ItemKey, usize)> = AVec::with_capacity_in(n, alloc);
+    let mut order = guard(Vec::with_capacity(n), alloc);
     for i in 0..n {
         let row = items.impl_at(i)?.ok_or(ItemsRecordError::Short { what: "the impl rows", at: i })?;
-        order.push((row.module, i));
+        order.0.push((row.module, i));
     }
-    order.sort_unstable();
+    order.0.sort_unstable();
+    let order = order.0.as_slice();
     let mut out: AVec<'b, (ItemKey, ContentId)> = AVec::new_in(alloc);
     let mut start = 0usize;
     while start < order.len() {

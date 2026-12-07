@@ -1044,6 +1044,8 @@ fn detect_amac_nest<A: Allocator + Copy>(
     opts: AmacOpts,
     alloc: A,
 ) -> Option<AmacPlan<A>> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     if opts.group_width < 2 || opts.max_state_regs < 2 || view.head.ptr_bits != 64 || blocks < 3 || len < 8 {
@@ -1702,7 +1704,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
         let mut outer_body_insts: Vec<u32, A> = Vec::with_capacity_in(ob_term - ob_start, alloc);
         let mut outer_body_inv: Vec<bool, A> = Vec::with_capacity_in(ob_term - ob_start, alloc);
         let mut is_ob_inv_val = filled(len, false, &alloc);
-        let mut all_load_ptrs: Vec<u32, A> = Vec::new_in(alloc);
+        let mut all_load_ptrs = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         let mut ob_ok = true;
         for inst in ob_start..ob_term {
             if view.op(inst) == Op::Assume {
@@ -1715,7 +1720,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             }
             if is_load {
                 let lat = to_idx(at_u32(view.data, inst));
-                all_load_ptrs.push(at_u32(view.extra, lat));
+                with alloc = wave_alloc { all_load_ptrs.push(at_u32(view.extra, lat)) };
             }
             let mut all_ops_inv = !is_load;
             for_each_use(view, inst, |v| {
@@ -1794,7 +1799,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
         let check_inner_inst = |inst: usize,
                                 allow_load: bool,
                                 dep: &mut [bool],
-                                load_ptrs: &mut Vec<u32, A>,
+                                load_ptrs: &mut blaze_own::cap::Vec<u32>,
                                 dep_loads: &mut u32|
          -> bool {
             if view.op(inst) == Op::Assume {
@@ -1807,7 +1812,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 }
                 let lat = to_idx(at_u32(view.data, inst));
                 let ptr = at_u32(view.extra, lat);
-                load_ptrs.push(ptr);
+                with alloc = wave_alloc { load_ptrs.push(ptr); }
                 if at_bool(dep, to_idx(ptr)) {
                     *dep_loads += 1;
                 }
@@ -1946,7 +1951,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
         }
         let mut outer_latch_insts: Vec<u32, A> = Vec::with_capacity_in(ol_term - ol_start, alloc);
         let mut inner_direct_uses: Vec<u32, A> = Vec::new_in(alloc);
-        let mut store_bases: Vec<u32, A> = Vec::new_in(alloc);
+        let mut store_bases = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+        );
         let mut ol_ok = true;
         for inst in ol_start..ol_term {
             let inst32 = to_u32(inst);
@@ -1968,7 +1976,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             }
             if is_load {
                 let lat = to_idx(at_u32(view.data, inst));
-                all_load_ptrs.push(at_u32(view.extra, lat));
+                with alloc = wave_alloc { all_load_ptrs.push(at_u32(view.extra, lat)) };
             }
             if is_store {
                 // Require unit-stride store `out[q]` with outer-invariant `out_base`.
@@ -1984,7 +1992,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     ol_ok = false;
                     break;
                 }
-                store_bases.push(st_base);
+                with alloc = wave_alloc { store_bases.push(st_base) };
             }
 
             for_each_use(view, inst, |v| {
@@ -2620,6 +2628,8 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
     alloc: A,
     mut on_lane_post: impl FnMut(usize, &mut Vec<u32, A>, &mut Func<A>, &mut Vec<ValFixup, A>),
 ) -> u32 {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let count = inst_end.saturating_sub(inst_start);
     let mut wave_of = filled(count, 0u32, &alloc);
     let mut max_load_wave = 0u32;
@@ -2717,27 +2727,33 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             }
 
             // Collect loads belonging to wave `w`.
-            let mut wave_loads: Vec<usize, A> = Vec::new_in(alloc);
+            let mut wave_loads = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+                move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+            );
             for idx in 0..count {
                 let inst = inst_start + idx;
                 if !at_bool(&emitted, idx) && view.op(inst) == Op::Load && at_u32(&wave_of, idx) == w {
-                    wave_loads.push(inst);
+                    with alloc = wave_alloc { wave_loads.push(inst) };
                     set_at(&mut emitted, idx, true);
                 }
             }
 
             // 2. For each load in wave `w`, compute `safe_addr[0..K]`, issue `K` prefetches, then `K` loads.
             let mut safe_ptrs_per_load: Vec<Vec<EmitVal, A>, A> = Vec::with_capacity_in(wave_loads.len(), alloc);
-            for &ld_inst in &wave_loads {
+            for &ld_inst in wave_loads.iter() {
                 let lat = to_idx(at_u32(view.data, ld_inst));
                 let orig_ptr = at_u32(view.extra, lat);
-                let mut raw_ptrs: Vec<EmitVal, A> = Vec::with_capacity_in(k_width, alloc);
+                let mut raw_ptrs = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+                    move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+                );
                 for lm in lane_maps.iter().take(k_width) {
-                    raw_ptrs.push(resolve_lane_val(orig_ptr, lm, val_map));
+                    with alloc = wave_alloc { raw_ptrs.push(resolve_lane_val(orig_ptr, lm, val_map)) };
                 }
                 let mut safe_ptrs: Vec<EmitVal, A> = Vec::with_capacity_in(k_width, alloc);
                 if is_uniform_loop {
-                    for &rp in &raw_ptrs {
+                    for &rp in raw_ptrs.iter() {
                         safe_ptrs.push(rp);
                     }
                 } else {
@@ -2888,6 +2904,8 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
     opts: AmacOpts,
     alloc: A,
 ) -> Result<(Func<A>, u32), SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
     let k_width = plan.group_width;
@@ -2962,10 +2980,13 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
 
     // 2. Emit `b_amac_entry`: overflow-free check `q0 < bound && (bound - q0) >= K`.
     let _ = begin_block(&mut func, BlockKind::Normal);
-    let mut entry_params_new: Vec<u32, A> = Vec::with_capacity_in(n_op, alloc);
+    let mut entry_params_new = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n_op) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for p in 0..n_op {
         let ty = Ty(at_u16(view.tys, oh_params.start + p));
-        entry_params_new.push(push_param(&mut func, ty));
+        with alloc = wave_alloc { entry_params_new.push(push_param(&mut func, ty)) };
     }
     let q0 = at_u32(&entry_params_new, plan.iv_pos);
     let mut ptr_end_minus_k = NONE;
@@ -3101,24 +3122,30 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
 
     // 3. Emit `b_amac_outer_body`: compute `q + 0..K`, run `K` copies of `outer_body`, enter K-way inner loop.
     let _ = begin_block(&mut func, BlockKind::Normal);
-    let mut ob_params_new: Vec<u32, A> = Vec::with_capacity_in(n_op, alloc);
+    let mut ob_params_new = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(n_op) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for p in 0..n_op {
         let ty = Ty(at_u16(view.tys, oh_params.start + p));
-        ob_params_new.push(push_param(&mut func, ty));
+        with alloc = wave_alloc { ob_params_new.push(push_param(&mut func, ty)) };
     }
     let q_cur = at_u32(&ob_params_new, plan.iv_pos);
-    let mut q_lanes: Vec<u32, A> = Vec::with_capacity_in(k_width, alloc);
-    q_lanes.push(q_cur);
+    let mut q_lanes = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    with alloc = wave_alloc { q_lanes.push(q_cur) };
     for lane in 1..k_width {
         match plan.iv_kind {
             OuterIvKind::Counted { ty, .. } => {
                 let off_c = push_iconst(&mut func, ty, u64::from(to_u32(lane)));
-                q_lanes.push(push_bin(&mut func, Op::Add, Flags::NONE, ty, q_cur, off_c));
+                with alloc = wave_alloc { q_lanes.push(push_bin(&mut func, Op::Add, Flags::NONE, ty, q_cur, off_c)) };
             }
             OuterIvKind::Pointer { stride } => {
                 let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);
                 let off_c = push_iconst(&mut func, Ty::I64, off_bytes);
-                q_lanes.push(push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, q_cur, off_c));
+                with alloc = wave_alloc { q_lanes.push(push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, q_cur, off_c)) };
             }
         }
     }
@@ -3181,7 +3208,10 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
 
     // Pack initial inner-loop arguments: uniform params (1 each), non-uniform params (K each),
     // and for non-uniform `SingleBlock`: `active[0..K] = true` + `extra_latched[e][0..K] = dummy`.
-    let mut inner_init_packed: Vec<EmitVal, A> = Vec::new_in(alloc);
+    let mut inner_init_packed = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+    );
     for p in 0..n_ip {
         let orig_init = at_u32(&plan.inner_init_args, p);
         if at_bool(&plan.inner_param_uniform, p) {
@@ -3189,17 +3219,17 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 Some(lm) => resolve_lane_val(orig_init, lm, &val_map),
                 None => EmitVal::New(0),
             };
-            inner_init_packed.push(v);
+            with alloc = wave_alloc { inner_init_packed.push(v) };
         } else {
             for lm in lane_maps.iter() {
-                inner_init_packed.push(resolve_lane_val(orig_init, lm, &val_map));
+                with alloc = wave_alloc { inner_init_packed.push(resolve_lane_val(orig_init, lm, &val_map)) };
             }
         }
     }
     if matches!(plan.inner_shape, InnerShape::SingleBlock { .. }) && !plan.inner_is_uniform {
         let true_c = push_iconst(&mut func, Ty::I1, 1);
         for _ in 0..k_width {
-            inner_init_packed.push(EmitVal::New(true_c));
+            with alloc = wave_alloc { inner_init_packed.push(EmitVal::New(true_c)) };
         }
         for &ev in &plan.extra_latched {
             let ty = Ty(at_u16(view.tys, to_idx(ev)));
@@ -3207,7 +3237,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 return Err(SimplifyError::Refused { inst: to_idx(ev), what: "unsupported AMAC latched scalar type" });
             };
             for _ in 0..k_width {
-                inner_init_packed.push(EmitVal::New(dummy));
+                with alloc = wave_alloc { inner_init_packed.push(EmitVal::New(dummy)) };
             }
         }
     }
@@ -3275,7 +3305,10 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
             }
 
             // Compute `keep_lanes[0..K]` and `any_active`.
-            let mut keep_lanes: Vec<EmitVal, A> = Vec::with_capacity_in(k_width, alloc);
+            let mut keep_lanes = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             let any_active = if plan.inner_is_uniform {
                 let raw = match lane_maps.first() {
                     Some(lm) => resolve_lane_val(inner_cond, lm, &val_map),
@@ -3287,7 +3320,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                     raw
                 };
                 for _ in 0..k_width {
-                    keep_lanes.push(k0);
+                    with alloc = wave_alloc { keep_lanes.push(k0) };
                 }
                 k0
             } else {
@@ -3298,7 +3331,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                     } else {
                         raw
                     };
-                    keep_lanes.push(kv);
+                    with alloc = wave_alloc { keep_lanes.push(kv) };
                 }
                 let mut acc_any = keep_lanes.first().copied().unwrap_or(EmitVal::New(0));
                 for lane in 1..k_width {
@@ -3492,14 +3525,20 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 inner_nu_params.push(per_lane);
             }
 
-            let mut active_params: Vec<u32, A> = Vec::with_capacity_in(k_width, alloc);
-            let mut active_params_ev: Vec<EmitVal, A> = Vec::with_capacity_in(k_width, alloc);
+            let mut active_params = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+                move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+            );
+            let mut active_params_ev = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             let mut latched_params: Vec<Vec<u32, A>, A> = Vec::with_capacity_in(plan.extra_latched.len(), alloc);
             if !plan.inner_is_uniform {
                 for _ in 0..k_width {
                     let ap = push_param(&mut func, Ty::I1);
-                    active_params.push(ap);
-                    active_params_ev.push(EmitVal::New(ap));
+                    with alloc = wave_alloc { active_params.push(ap) };
+                    with alloc = wave_alloc { active_params_ev.push(EmitVal::New(ap)) };
                 }
                 for &ev in &plan.extra_latched {
                     let ty = Ty(at_u16(view.tys, to_idx(ev)));
@@ -3610,7 +3649,10 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                     next_nu_vals.push(per_lane);
                 }
 
-                let mut next_active: Vec<u32, A> = Vec::with_capacity_in(k_width, alloc);
+                let mut next_active = blaze_own::LinearGuard::new(
+                    with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+                    move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+                );
                 for lane in 0..k_width {
                     let raw = match lane_maps.get(lane) {
                         Some(lm) => resolve_lane_val(inner_cond, lm, &val_map),
@@ -3630,7 +3672,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                         keep,
                         &mut fixups,
                     );
-                    next_active.push(na);
+                    with alloc = wave_alloc { next_active.push(na) };
                     back_packed.push(EmitVal::New(na));
                 }
 
@@ -3764,17 +3806,23 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
     // Build next outer header args: `q_next` + balanced-tree reductions across all `K` lanes.
     let mut next_outer_args = filled(n_op, 0u32, &alloc);
     set_at(&mut next_outer_args, plan.iv_pos, q_next);
-    let mut red_next_vals: Vec<u32, A> = Vec::with_capacity_in(plan.outer_reductions.len(), alloc);
+    let mut red_next_vals = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.outer_reductions.len()) },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     for red in &plan.outer_reductions {
-        let mut contribs: Vec<EmitVal, A> = Vec::with_capacity_in(k_width, alloc);
+        let mut contribs = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k_width) },
+            move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+        );
         for lm in lane_maps.iter() {
-            contribs.push(resolve_lane_val(red.contrib_val, lm, &val_map));
+            with alloc = wave_alloc { contribs.push(resolve_lane_val(red.contrib_val, lm, &val_map)) };
         }
         let acc_cur = at_u32(&ob_params_new, red.param_pos);
         let acc_next =
             emit_assoc_tree_reduction(&mut func, red.op, red.ty, acc_cur, &contribs, &mut fixups, alloc);
         set_at(&mut next_outer_args, red.param_pos, acc_next);
-        red_next_vals.push(acc_next);
+        with alloc = wave_alloc { red_next_vals.push(acc_next) };
     }
 
     let (rem_opt, more_k) = match plan.iv_kind {
@@ -3829,7 +3877,10 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                     &mut fixups,
                 ),
             };
-            let mut mapped_exit_args: Vec<EmitVal, A> = Vec::with_capacity_in(outer_exit_args.len(), alloc);
+            let mut mapped_exit_args = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(outer_exit_args.len()) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for &ev in outer_exit_args {
                 let mapped = if ev == plan.iv_next_inst {
                     EmitVal::New(q_next)
@@ -3838,11 +3889,14 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 } else {
                     EmitVal::resolve(&val_map, ev)
                 };
-                mapped_exit_args.push(mapped);
+                with alloc = wave_alloc { mapped_exit_args.push(mapped) };
             }
-            let mut next_outer_args_ev: Vec<EmitVal, A> = Vec::with_capacity_in(next_outer_args.len(), alloc);
+            let mut next_outer_args_ev = blaze_own::LinearGuard::new(
+                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(next_outer_args.len()) },
+                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
+            );
             for &a in &next_outer_args {
-                next_outer_args_ev.push(EmitVal::New(a));
+                with alloc = wave_alloc { next_outer_args_ev.push(EmitVal::New(a)) };
             }
             push_br_emit(
                 &mut func,

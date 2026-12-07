@@ -206,16 +206,17 @@ pub(crate) struct MemberRow<'r, 'a> {
 /// per-file slicing, per-entry lookup, and ancestor `taken_above` checks run in `O(log W)` while
 /// preserving exact `written_by` order within each `(file, entry)` (rule 25).
 pub(crate) struct WrittenIndex<'r, 'a> {
-    sorted: AVec<'a, (u32, u32, usize, Written<'r>)>,
+    sorted: crate::guarded::Scratch<'a, (u32, u32, usize, Written<'r>)>,
 }
 
 impl<'r, 'a> WrittenIndex<'r, 'a> {
     /// Builds the sorted index over `written` in `O(W log W)`.
     pub(crate) fn build(written: &[Written<'r>], alloc: Alloc<'a>) -> Self {
-        let mut sorted = AVec::with_capacity_in(written.len(), alloc);
-        for (orig, &w) in written.iter().enumerate() {
-            sorted.push((w.top.0, w.top.1.0, orig, w));
-        }
+        let mut sorted = with alloc = alloc {
+            let mut sorted = crate::guarded::Scratch::with_capacity(written.len());
+            sorted.extend_from_iter(written.iter().enumerate().map(|(orig, &w)| (w.top.0, w.top.1.0, orig, w)));
+            sorted
+        };
         sorted.sort_unstable_by_key(|&(file, entry, orig, _)| (file, entry, orig));
         Self { sorted }
     }
@@ -298,8 +299,11 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
     if let Ok(blocks) = blocks.as_ref()
         && written.iter().any(|w| w.top.is_err())
     {
-        let mut block_keys: AVec<'n, ItemKey> = AVec::with_capacity_in(blocks.len(), alloc);
-        block_keys.extend(blocks.iter().map(|one| one.key));
+        let mut block_keys = with alloc = alloc {
+            let mut keys = crate::guarded::Scratch::with_capacity(blocks.len());
+            keys.extend_from_iter(blocks.iter().map(|one| one.key));
+            keys
+        };
         block_keys.sort_unstable();
         for w in written.iter().filter(|w| w.top.is_err()) {
             let key = covered::body_key(records, w.listed.body);
@@ -338,21 +342,24 @@ pub(crate) fn make<'n>(records: &'n Records<'n>, texts: Option<&ExpansionTexts<'
             && !block_locals.is_empty()
         {
             let krate = items.key();
-            let mut stop_blocks: AVec<'n, ItemKey> = AVec::with_capacity_in(items.items(), alloc);
-            for idx in 0..items.items() {
-                if let Ok(Some(id)) = items.identity_at(idx) {
-                    stop_blocks.push(covered::block_key(krate, id.key));
-                    if matches!(id.kind, blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::Trait)
-                        && let Ok(Some(members)) = items.members(id.key)
-                    {
-                        for m in members.iter().flatten() {
-                            stop_blocks.push(covered::block_key(krate, m.key));
+            let mut stop_blocks = with alloc = alloc {
+                let mut keys = crate::guarded::Scratch::with_capacity(items.items());
+                for idx in 0..items.items() {
+                    if let Ok(Some(id)) = items.identity_at(idx) {
+                        keys.push(covered::block_key(krate, id.key));
+                        if matches!(id.kind, blaze_surface::ItemKind::Impl | blaze_surface::ItemKind::Trait)
+                            && let Ok(Some(members)) = items.members(id.key)
+                        {
+                            for m in members.iter().flatten() {
+                                keys.push(covered::block_key(krate, m.key));
+                            }
                         }
                     }
                 }
-            }
+                keys
+            };
             stop_blocks.sort_unstable();
-            stop_blocks.dedup();
+            crate::guarded::dedup_sorted(&mut stop_blocks);
             let stop = |at: ItemKey| stop_blocks.binary_search(&at).is_ok();
             let direct_len = block_locals.len();
             for i in 0..direct_len {

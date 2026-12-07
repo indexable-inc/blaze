@@ -35,12 +35,14 @@ use core::alloc::Allocator;
 use blaze_lir::Value;
 use blaze_lir::builder::DataReloc;
 use blaze_lir::func::{RefId, RefKind};
-use blaze_own::Vec;
 use blaze_typeck::ExprId;
 
 use super::{V, Walk, malformed, unsupported};
 use crate::BuildError;
 use crate::data::{DataRead, DataTarget};
+
+const TODO: u8 = 0;
+const OPEN: u8 = 1;
 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether the checker listed borrow `e` as promoted (`Checked::promoted`, sorted).
@@ -79,33 +81,41 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// it called made), else refused with [`BuildError::NoConstFnInstance`]. Rows are made
     /// targets first, by an explicit stack; a cycle among the allocations is refused.
     pub(super) fn data_rows(&mut self, e: ExprId, record: &dyn DataRead) -> Result<Value, BuildError> {
-        const TODO: u8 = 0;
-        const OPEN: u8 = 1;
         let n = record.allocs();
-        let mut state: Vec<u8, A> = Vec::with_capacity_in(n, self.alloc);
-        state.resize(n, TODO);
-        let mut rows: Vec<Option<RefId>, A> = Vec::with_capacity_in(n, self.alloc);
-        rows.resize(n, None);
-        let mut stack: Vec<usize, A> = Vec::new_in(self.alloc);
-        stack.push(0usize);
-        let mut relocs: Vec<DataReloc, A> = Vec::new_in(self.alloc);
-        while let Some(&k) = stack.last() {
-            if rows[k].is_some() {
-                stack.pop();
+        let mut state = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            state.0.resize(n, TODO);
+        }
+        let mut rows = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n), self.cap_alloc)
+        };
+        with alloc = self.cap_alloc {
+            rows.0.resize(n, None);
+        }
+        let mut stack = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        with alloc = self.cap_alloc {
+            stack.0.push(0usize);
+        }
+        let mut relocs = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
+        while let Some(&k) = stack.0.last() {
+            if rows.0[k].is_some() {
+                stack.0.pop();
                 continue;
             }
             let a = record.alloc(k).ok_or(malformed("a const's allocation index past its record"))?;
-            if state[k] == TODO {
-                state[k] = OPEN;
+            if state.0[k] == TODO {
+                state.0[k] = OPEN;
                 for r in a.relocs.iter() {
                     if let DataTarget::Local(t) = r.target {
                         let t = t as usize;
-                        match (rows.get(t), state.get(t)) {
+                        match (rows.0.get(t), state.0.get(t)) {
                             (Some(Some(_)), _) => {}
                             (Some(None), Some(&OPEN)) => {
                                 return Err(unsupported(e, "a const whose allocations point at each other in a cycle"));
                             }
-                            (Some(None), _) => stack.push(t),
+                            (Some(None), _) => with alloc = self.cap_alloc { stack.0.push(t) },
                             (None, _) => return Err(malformed("a const's relocation to an allocation past its record")),
                         }
                     }
@@ -113,13 +123,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 continue;
             }
             // Every local target is made: this allocation's row.
-            relocs.clear();
+            relocs.0.clear();
             for r in a.relocs.iter() {
                 let off = r.offset as usize;
                 let word = a.bytes.get(off..off + 8).ok_or(malformed("a const's relocation past its bytes"))?;
                 let addend = i64::from_le_bytes(word.try_into().map_err(|_| malformed("a relocation word not of 8 bytes"))?);
                 let target = match r.target {
-                    DataTarget::Local(t) => rows[t as usize].ok_or(malformed("a const's row made before its target"))?,
+                    DataTarget::Local(t) => rows.0[t as usize].ok_or(malformed("a const's row made before its target"))?,
                     DataTarget::Static(s) => {
                         let place = self.static_place(s, false)?;
                         self.b.reference(RefKind::Static, place)
@@ -140,21 +150,27 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         self.b.reference(RefKind::Vtable, place)
                     }
                 };
-                relocs.push(DataReloc { offset: r.offset, target, addend });
+                with alloc = self.cap_alloc {
+                    relocs.0.push(DataReloc { offset: r.offset, target, addend });
+                }
             }
             if a.mutable {
                 return Err(unsupported(e, "a const with a mutable allocation"));
             }
-            let mut bytes: Vec<u8, A> = Vec::with_capacity_in(a.bytes.len(), self.alloc);
-            bytes.extend_from_slice(a.bytes);
-            // The word's addend is in the relocation: the row's bytes hold zero there.
-            for r in relocs.iter() {
-                bytes[r.offset as usize..r.offset as usize + 8].fill(0);
+            let mut bytes = with alloc = self.cap_alloc {
+                crate::guarded::guard(blaze_own::cap::Vec::with_capacity(a.bytes.len()), self.cap_alloc)
+            };
+            with alloc = self.cap_alloc {
+                bytes.0.extend_from_slice(a.bytes);
             }
-            rows[k] = Some(self.b.data(&bytes, u32::from(a.align), &relocs));
-            stack.pop();
+            // The word's addend is in the relocation: the row's bytes hold zero there.
+            for r in relocs.0.iter() {
+                bytes.0[r.offset as usize..r.offset as usize + 8].fill(0);
+            }
+            rows.0[k] = Some(self.b.data(&bytes.0, u32::from(a.align), &relocs.0));
+            stack.0.pop();
         }
-        let root = rows[0].ok_or(malformed("a const's root row not made"))?;
+        let root = rows.0[0].ok_or(malformed("a const's root row not made"))?;
         Ok(self.b.data_addr(root))
     }
 }

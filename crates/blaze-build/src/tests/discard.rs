@@ -17,7 +17,9 @@ fn drops_of(w: &TestWorld, b: &BodyBuf, root: ExprId, g: PNode) -> Result<Vec<i3
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(Alloc::global());

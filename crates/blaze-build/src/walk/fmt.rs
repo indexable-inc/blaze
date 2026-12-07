@@ -102,7 +102,7 @@ pub(crate) const fn argument_new_name(t: FmtTrait) -> &'static str {
 /// Appends literal `text` to template `out` in the pinned encoding (module doc), split into
 /// pieces of at most `u16::MAX` bytes at char boundaries. An empty text adds nothing (a zero
 /// length byte would end the template).
-pub(crate) fn encode_text<A: Allocator>(text: &str, out: &mut blaze_own::Vec<u8, A>) {
+pub(crate) fn encode_text(text: &str, out: &mut blaze_own::cap::Vec<u8>) using alloc: blaze_own::Alloc<'_> {
     let mut rest = text;
     while !rest.is_empty() {
         let mut cut = rest.len().min(PIECE_MAX);
@@ -281,7 +281,7 @@ fn count(s: &str, too_big: SpecError) -> Result<(Option<Count>, &str), SpecError
 /// argument writes the index of that argument's `rt::Argument` in the `args` array, the next
 /// of `next_count` (one per count, in template order), with its "indirect" bit (4 for the
 /// width, 5 for the precision).
-pub(crate) fn encode_placeholder<A: Allocator>(o: Options, next_count: &mut u16, out: &mut blaze_own::Vec<u8, A>) {
+pub(crate) fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut blaze_own::cap::Vec<u8>) using alloc: blaze_own::Alloc<'_> {
     let has_flags = o.flags != DEFAULT_FLAGS;
     let indirect = |c: Option<Count>| u8::from(c == Some(Count::Arg));
     let head = PLAIN_PLACEHOLDER
@@ -319,12 +319,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let uses_of = self.body.fmt_uses.get(uses.range()).ok_or(malformed("a `format_args!`'s uses past `fmt_uses`"))?;
         self.fmt_template_checked(e, uses_of)?;
         let list = self.body.expr_lists.get(args.range()).ok_or(malformed("a `format_args!`'s arguments past `expr_lists`"))?;
-        self.work.push(Task::FormatArgs(e));
+        with alloc = self.cap_alloc {
+            self.work.0.push(Task::FormatArgs(e));
+        }
         for &a in list.iter().rev() {
             if self.fmt_dual_use_arg(a).is_some() {
-                self.work.push(Task::FmtBorrow(a));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::FmtBorrow(a));
+                }
             } else {
-                self.work.push(Task::Eval(a));
+                with alloc = self.cap_alloc {
+                    self.work.0.push(Task::Eval(a));
+                }
             }
         }
         Ok(())
@@ -337,8 +343,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !matches!(self.expr(a)?, Expr::Ref { .. } | Expr::Index { .. }) && self.is_promoted(a) {
             self.promoted_ref(a)?;
         } else {
-            self.work.push(Task::Ref);
-            self.work.push(Task::PlaceDerefs(a, 0));
+            with alloc = self.cap_alloc {
+                self.work.0.push(Task::Ref);
+                self.work.0.push(Task::PlaceDerefs(a, 0));
+            }
         }
         Ok(())
     }
@@ -446,9 +454,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let uses_of = self.body.fmt_uses.get(uses.range()).ok_or(malformed("a `format_args!`'s uses past `fmt_uses`"))?;
         let has_placeholders = self.fmt_template_checked(e, uses_of)?;
         let n = list.len();
-        let base = self.vals.len().checked_sub(n).ok_or(malformed("a `format_args!`'s arguments missing from the value stack (a build bug)"))?;
-        let mut refs = blaze_own::Vec::with_capacity_in(n, self.alloc);
-        refs.extend_from_slice(&self.vals[base..]);
+        let base = self.vals.0.len().checked_sub(n).ok_or(malformed("a `format_args!`'s arguments missing from the value stack (a build bug)"))?;
+        let refs = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::from_slice(&self.vals.0[base..]), self.cap_alloc)
+        };
         self.truncate_vals(base);
 
         // `Arguments`: two pointer fields, found by name.
@@ -462,38 +471,40 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
         // The template's bytes as read-only data.
         let pieces = self.adts.format_template(self.body.owner, e).ok_or(malformed("a `format_args!` template that went away"))?;
-        let mut bytes = blaze_own::Vec::new_in(self.alloc);
+        let mut bytes = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         // The `args` array: the values' `rt::Argument`s in placeholder order, so each
         // placeholder formats "the next argument" and none writes an `arg_index`; then the
         // counts' `from_usize`s, in template order, each named by its index (`fmt_template_checked`
         // bounded every index by `u16::MAX`).
         let values = uses_of.iter().filter(|u| u.trait_ != FmtTrait::Count).count();
         let mut next_count = values as u16;
-        if has_placeholders {
-            for p in pieces.iter() {
-                match *p {
-                    FmtPiece::Text(t) => encode_text(t, &mut bytes),
-                    FmtPiece::Arg { spec } => {
-                        let o = parse_spec(spec).map_err(|why| unsupported(e, why.what()))?;
-                        encode_placeholder(o, &mut next_count, &mut bytes);
+        with alloc = self.cap_alloc {
+            if has_placeholders {
+                for p in pieces.iter() {
+                    match *p {
+                        FmtPiece::Text(t) => encode_text(t, &mut bytes.0),
+                        FmtPiece::Arg { spec } => {
+                            let o = parse_spec(spec).map_err(|why| unsupported(e, why.what()))?;
+                            encode_placeholder(o, &mut next_count, &mut bytes.0);
+                        }
+                    }
+                }
+                bytes.0.push(0);
+            } else {
+                for p in pieces.iter() {
+                    if let FmtPiece::Text(t) = *p {
+                        bytes.0.extend_from_slice(t.as_bytes());
                     }
                 }
             }
-            bytes.push(0);
-        } else {
-            for p in pieces.iter() {
-                if let FmtPiece::Text(t) = *p {
-                    bytes.extend_from_slice(t.as_bytes());
-                }
-            }
         }
-        let data = self.b.data(&bytes, 0, &[]);
+        let data = self.b.data(&bytes.0, 0, &[]);
         let tp = self.b.data_addr(data);
         self.b.store(Flags::NONE, tp, at.0, at.1 + template_off, MemAttrs::aligned(3));
 
         if !has_placeholders {
             // "String literal representation": `args` holds `len << 1 | 1`.
-            let tagged = ((bytes.len() as u128) << 1) | 1;
+            let tagged = ((bytes.0.len() as u128) << 1) | 1;
             let x = self.b.iconst(Ty::I64, tagged);
             self.b.store(Flags::NONE, x, at.0, at.1 + args_off, MemAttrs::aligned(3));
             self.push_val(V::Place(at.0, at.1), None);
@@ -516,7 +527,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         for (i, u) in in_order.enumerate() {
             let arg_idx = usize::try_from(u.arg).map_err(|_| malformed("a format use past its arguments"))?;
             let a = *list.get(arg_idx).ok_or(malformed("a format use past its arguments"))?;
-            let val_ref = *refs.get(arg_idx).ok_or(malformed("a format use past its arguments"))?;
+            let val_ref = *refs.0.get(arg_idx).ok_or(malformed("a format use past its arguments"))?;
             let (r, rt) = if let Some((start, end)) = self.fmt_dual_use_arg(a) {
                 if u.trait_ == FmtTrait::Count {
                     let count_ref = self.fmt_deref_count(a, val_ref, start, end)?;
@@ -575,9 +586,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// The offset of the field named `name` of struct layout `l`.
     fn named_field(&self, l: u32, name: &str) -> Option<i32> {
-        let Shape::Fields { first, len } = self.layouts[l as usize].shape else { return None };
+        let Shape::Fields { first, len } = self.layouts.0[l as usize].shape else { return None };
         let want = Name::of(name);
-        self.layout_fields[first as usize..(first + len) as usize]
+        self.layout_fields.0[first as usize..(first + len) as usize]
             .iter()
             .find(|f| f.0 == want)
             .and_then(|f| i32::try_from(f.1).ok())
@@ -586,15 +597,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::testing::TestHeap;
 
     use super::{SpecError, encode_placeholder, parse_spec};
 
-    fn encoded(spec: &str) -> Result<blaze_own::Vec<u8, TestHeap>, SpecError> {
-        let mut out = blaze_own::Vec::new_in(TestHeap);
+    fn encoded(spec: &str) -> Result<crate::guarded::Guarded<'static, blaze_own::cap::Vec<u8>>, SpecError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
         // Counts read from arguments take array entries from 1 on (one value before them).
         let mut next_count = 1;
-        encode_placeholder(parse_spec(spec)?, &mut next_count, &mut out);
+        with alloc = alloc {
+            encode_placeholder(parse_spec(spec)?, &mut next_count, &mut out.0);
+        }
         Ok(out)
     }
 
@@ -605,32 +618,32 @@ mod tests {
     /// fields otherwise fails it; it prints nothing on a pass.
     #[test]
     fn placeholder_options_are_encoded_as_the_pinned_library_reads_them() {
-        assert_eq!(encoded("").expect("encodes").as_slice(), &[0xC0]);
-        assert_eq!(encoded("?").expect("encodes").as_slice(), &[0xC0]);
-        assert_eq!(encoded("#018x").expect("encodes").as_slice(), &[0xC3, 0x20, 0x00, 0x80, 0x69, 18, 0]);
+        assert_eq!(encoded("").expect("encodes").0.as_slice(), &[0xC0]);
+        assert_eq!(encoded("?").expect("encodes").0.as_slice(), &[0xC0]);
+        assert_eq!(encoded("#018x").expect("encodes").0.as_slice(), &[0xC3, 0x20, 0x00, 0x80, 0x69, 18, 0]);
         // Fill `*`, centred, width 10, precision 3: `0x2A | 2 << 29 | 1 << 27 | 1 << 28`.
-        assert_eq!(encoded("*^10.3").expect("encodes").as_slice(), &[0xC7, 0x2A, 0x00, 0x00, 0x58, 10, 0, 3, 0]);
+        assert_eq!(encoded("*^10.3").expect("encodes").0.as_slice(), &[0xC7, 0x2A, 0x00, 0x00, 0x58, 10, 0, 3, 0]);
         // `+` alone: flags only.
-        assert_eq!(encoded("+").expect("encodes").as_slice(), &[0xC1, 0x20, 0x00, 0x20, 0x60]);
+        assert_eq!(encoded("+").expect("encodes").0.as_slice(), &[0xC1, 0x20, 0x00, 0x20, 0x60]);
         // `x?`: the debug-lower-hex bit, 1 << 25.
-        assert_eq!(encoded("x?").expect("encodes").as_slice(), &[0xC1, 0x20, 0x00, 0x00, 0x62]);
+        assert_eq!(encoded("x?").expect("encodes").0.as_slice(), &[0xC1, 0x20, 0x00, 0x00, 0x62]);
         // A width of 300 takes both bytes.
-        assert_eq!(encoded("<300").expect("encodes").as_slice(), &[0xC3, 0x20, 0x00, 0x00, 0x08, 0x2C, 0x01]);
+        assert_eq!(encoded("<300").expect("encodes").0.as_slice(), &[0xC3, 0x20, 0x00, 0x00, 0x08, 0x2C, 0x01]);
         // Counts read from arguments (std::fmt, "Width", "Precision"): head bit 4 (width
         // indirect) or 5 (precision indirect), the field the array index (1, then 2).
         // `{:1$}`: flags ' ' | width-set | align unset = 0x6800_0020, width at entry 1.
-        assert_eq!(encoded("1$").expect("encodes").as_slice(), &[0xD3, 0x20, 0x00, 0x00, 0x68, 1, 0]);
+        assert_eq!(encoded("1$").expect("encodes").0.as_slice(), &[0xD3, 0x20, 0x00, 0x00, 0x68, 1, 0]);
         // `{:w$}` and `{:0$}` (a count, not the zero flag) encode alike.
-        assert_eq!(encoded("w$").expect("encodes").as_slice(), &[0xD3, 0x20, 0x00, 0x00, 0x68, 1, 0]);
-        assert_eq!(encoded("0$").expect("encodes").as_slice(), &[0xD3, 0x20, 0x00, 0x00, 0x68, 1, 0]);
+        assert_eq!(encoded("w$").expect("encodes").0.as_slice(), &[0xD3, 0x20, 0x00, 0x00, 0x68, 1, 0]);
+        assert_eq!(encoded("0$").expect("encodes").0.as_slice(), &[0xD3, 0x20, 0x00, 0x00, 0x68, 1, 0]);
         // `{:.*}`: flags ' ' | precision-set | align unset = 0x7000_0020.
-        assert_eq!(encoded(".*").expect("encodes").as_slice(), &[0xE5, 0x20, 0x00, 0x00, 0x70, 1, 0]);
+        assert_eq!(encoded(".*").expect("encodes").0.as_slice(), &[0xE5, 0x20, 0x00, 0x00, 0x70, 1, 0]);
         // `{:>w$.p$x}`: both indirect, entries 1 and 2; `0x20 | 1 << 29 | 1 << 27 | 1 << 28`.
-        assert_eq!(encoded(">w$.p$x").expect("encodes").as_slice(), &[0xF7, 0x20, 0x00, 0x00, 0x38, 1, 0, 2, 0]);
+        assert_eq!(encoded(">w$.p$x").expect("encodes").0.as_slice(), &[0xF7, 0x20, 0x00, 0x00, 0x38, 1, 0, 2, 0]);
         // `{:08.3}`: the zero flag stays the flag before a plain width.
-        assert_eq!(encoded("08.3").expect("encodes").as_slice(), &[0xC7, 0x20, 0x00, 0x00, 0x79, 8, 0, 3, 0]);
+        assert_eq!(encoded("08.3").expect("encodes").0.as_slice(), &[0xC7, 0x20, 0x00, 0x00, 0x79, 8, 0, 3, 0]);
         // An identifier without `$` is the type, not a count.
-        assert_eq!(encoded("x").expect("encodes").as_slice(), &[0xC0]);
+        assert_eq!(encoded("x").expect("encodes").0.as_slice(), &[0xC0]);
         assert_eq!(encoded("70000").err(), Some(SpecError::Width));
         assert_eq!(encoded("5.").err(), Some(SpecError::Precision));
         assert_eq!(encoded("5z").err(), Some(SpecError::Type));

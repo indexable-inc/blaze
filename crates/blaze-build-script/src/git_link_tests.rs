@@ -9,10 +9,10 @@
 //! old `SymlinkNotBuilt` refusal) the first fails with that refusal at its `unwrap`.
 
 use blaze_git_fetch::{Kind, Oid};
-use blaze_own::{AString, AVec, Alloc, Vec};
-
+use blaze_own::{AString, AVec, Alloc};
 use crate::git::{FileKind, FileStat, GitFiles, LinkUnread, Refused};
 use crate::git_objects::status;
+use crate::guarded::Scratch;
 
 /// The tree HEAD names; the index's cache tree records the same, so no staged change is seen.
 const TREE: Oid = Oid([0x22; 20]);
@@ -40,7 +40,7 @@ impl Node {
 
 /// A served checkout: `.git/index`, and the worktree's nodes in index order (sorted by bytes).
 struct Served<'a> {
-    index: AVec<'a, u8>,
+    index: Scratch<'a, u8>,
     nodes: [(&'static str, Node); 3],
     /// Added to every node's inode: nonzero is a copy, whose stats all differ from the index.
     ino_shift: u64,
@@ -58,8 +58,8 @@ impl<'a> Served<'a> {
     /// dev, ino, mode, uid, gid, size (four bytes each), the blob id, 16 bits of flags (the name
     /// length), the path NUL-padded to a multiple of 8; then a `TREE` extension whose root line
     /// is `\0<entries> 0\n` and the root id; then the SHA-1 of all before it.
-    fn new(nodes: [(&'static str, Node); 3], ino_shift: u64, alloc: Alloc<'a>) -> Self {
-        let mut index = Vec::new_in(alloc);
+    fn new(nodes: [(&'static str, Node); 3], ino_shift: u64) -> Self using alloc: Alloc<'a> {
+        let mut index = Scratch::new();
         index.extend_from_slice(b"DIRC");
         index.extend_from_slice(&2u32.to_be_bytes());
         index.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
@@ -160,7 +160,8 @@ impl GitFiles for NoLinks<'_, '_> {
 }
 
 fn porcelain(files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<std::string::String, Refused> {
-    status(".git", ".git", "", false, false, TREE, files, alloc).map(|out| out.as_str().to_owned())
+    let text = with alloc = alloc { status(".git", ".git", "", false, false, TREE, files) }?;
+    Ok(text.0.as_str().to_owned())
 }
 
 /// In a copy every stat differs; links whose target text equals their blob are clean, the one
@@ -169,14 +170,14 @@ fn porcelain(files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<std::string:
 #[test]
 fn a_copied_link_is_compared_by_its_target_text() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut copy = Served::new(TEMPO_LIKE, 100, alloc);
+    let mut copy = with alloc = alloc { Served::new(TEMPO_LIKE, 100) };
     assert_eq!(porcelain(&mut copy, alloc).unwrap(), "");
     copy.nodes[1].1 = Node::Link(b"README.md");
     assert_eq!(porcelain(&mut copy, alloc).unwrap(), " M CLAUDE.md\n");
     // Same length, other bytes: the comparison is of the text, not the size.
     copy.nodes[1].1 = Node::Link(b"AGENTS.mD");
     assert_eq!(porcelain(&mut copy, alloc).unwrap(), " M CLAUDE.md\n");
-    let mut original = Served::new(TEMPO_LIKE, 0, alloc);
+    let mut original = with alloc = alloc { Served::new(TEMPO_LIKE, 0) };
     assert_eq!(porcelain(&mut NoLinks(&mut original), alloc).unwrap(), "");
 }
 
@@ -184,7 +185,7 @@ fn a_copied_link_is_compared_by_its_target_text() {
 #[test]
 fn a_link_become_a_file_is_a_type_change() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut copy = Served::new(TEMPO_LIKE, 100, alloc);
+    let mut copy = with alloc = alloc { Served::new(TEMPO_LIKE, 100) };
     copy.nodes[1].1 = Node::File(b"AGENTS.md");
     assert!(matches!(porcelain(&mut copy, alloc), Err(Refused::TypeChanged)));
 }
@@ -193,6 +194,6 @@ fn a_link_become_a_file_is_a_type_change() {
 #[test]
 fn a_reader_without_read_link_is_refused_by_name() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut copy = Served::new(TEMPO_LIKE, 100, alloc);
+    let mut copy = with alloc = alloc { Served::new(TEMPO_LIKE, 100) };
     assert!(matches!(porcelain(&mut NoLinks(&mut copy), alloc), Err(Refused::LinkUnread(LinkUnread::ReaderCannot))));
 }

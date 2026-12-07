@@ -25,6 +25,8 @@
 use core::{fmt, ops::Range};
 
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 use parser::{PrefixEntryPoint, Step, SyntaxKind};
 
 use crate::{
@@ -190,33 +192,33 @@ struct Node {
 /// An element parsed once, its nodes and tokens in preorder: what the readers of a derive's
 /// item take ranges from.
 pub(crate) struct Tree<'a> {
-    nodes: AVec<'a, Node>,
+    nodes: Guarded<'a, CapVec<Node>>,
     /// The token past the element.
     end: usize,
 }
 
 impl Tree<'_> {
     pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
+        self.nodes.0.len()
     }
 
     pub(crate) fn kind(&self, node: usize) -> SyntaxKind {
-        self.nodes[node].kind
+        self.nodes.0[node].kind
     }
 
     /// The node's tokens.
     pub(crate) fn range(&self, node: usize) -> Range<usize> {
-        self.nodes[node].start as usize..self.nodes[node].end as usize
+        self.nodes.0[node].start as usize..self.nodes.0[node].end as usize
     }
 
     pub(crate) fn parent(&self, node: usize) -> Option<usize> {
-        let parent = self.nodes[node].parent;
+        let parent = self.nodes.0[node].parent;
         (parent != ROOT).then_some(parent as usize)
     }
 
     /// The index past the node's subtree.
     pub(crate) fn past(&self, node: usize) -> usize {
-        self.nodes[node].past as usize
+        self.nodes.0[node].past as usize
     }
 
     /// The token past the element.
@@ -239,7 +241,7 @@ impl Tree<'_> {
 
     /// Whether the entry is a token, not a node.
     pub(crate) fn is_token(&self, node: usize) -> bool {
-        self.nodes[node].leaf
+        self.nodes.0[node].leaf
     }
 
     /// The node's first child of `kind`.
@@ -255,9 +257,9 @@ impl Tree<'_> {
     /// The first token of the node's first token: a name's, a lifetime's `'`; never an
     /// invisible delimiter of a fragment the node is all of (a leaf's range has none).
     pub(crate) fn token(&self, node: usize) -> usize {
-        match (node..self.past(node)).find(|&n| self.nodes[n].leaf) {
-            Some(leaf) => self.nodes[leaf].start as usize,
-            None => self.nodes[node].start as usize,
+        match (node..self.past(node)).find(|&n| self.nodes.0[n].leaf) {
+            Some(leaf) => self.nodes.0[leaf].start as usize,
+            None => self.nodes.0[node].start as usize,
         }
     }
 
@@ -267,8 +269,8 @@ impl Tree<'_> {
     pub(crate) fn removal(&self, node: usize) -> Range<usize> {
         let range = self.range(node);
         let next = self.past(node);
-        match self.nodes.get(next) {
-            Some(after) if after.kind == SyntaxKind::COMMA && after.parent == self.nodes[node].parent => {
+        match self.nodes.0.get(next) {
+            Some(after) if after.kind == SyntaxKind::COMMA && after.parent == self.nodes.0[node].parent => {
                 range.start..after.end as usize
             }
             _ => range,
@@ -371,13 +373,21 @@ impl<'s, 'a> Words<'s, 'a> {
 
     /// The element `prefix` reads from the token `from`, parsed into a [`Tree`] in `alloc`.
     pub(crate) fn tree<'b>(&self, prefix: Prefix, from: usize, alloc: Alloc<'b>) -> Result<Tree<'b>, ExtentError> {
+        with alloc = alloc {
+            self.tree_in(prefix, from)
+        }
+    }
+
+    fn tree_in<'b>(&self, prefix: Prefix, from: usize) -> Result<Tree<'b>, ExtentError> using alloc: Alloc<'b> {
         let base = self.word_of(from);
         let output = prefix.entry().parse(parser::Tokens::new(&self.words.words[base..], true));
-        let mut nodes: AVec<'b, Node> = Vec::new_in(alloc);
-        let mut open: AVec<'_, u32> = Vec::new_in(alloc);
+        let mut node_storage = guard(CapVec::new(), alloc);
+        let mut open_storage = guard(CapVec::new(), alloc);
+        let nodes = &mut node_storage.0;
+        let open = &mut open_storage.0;
         let mut word = base;
         // Word ranges first; tokens once the parse is whole.
-        fn leaf(nodes: &mut AVec<'_, Node>, parent: u32, kind: SyntaxKind, word: usize, n: usize) {
+        fn leaf(nodes: &mut CapVec<Node>, parent: u32, kind: SyntaxKind, word: usize, n: usize) using alloc: Alloc<'_> {
             let past = index(nodes.len() + 1);
             nodes.push(Node { kind, start: index(word), end: index(word + n), parent, past, leaf: true });
         }
@@ -398,12 +408,12 @@ impl<'s, 'a> Words<'s, 'a> {
                 }
                 Step::Token { kind, n_input_tokens } => {
                     let parent = open.last().copied().unwrap_or(ROOT);
-                    leaf(&mut nodes, parent, kind, word, n_input_tokens as usize);
+                    leaf(nodes, parent, kind, word, n_input_tokens as usize);
                     word += n_input_tokens as usize;
                 }
                 Step::FloatSplit { ends_in_dot } => {
                     let parent = open.last().copied().unwrap_or(ROOT);
-                    leaf(&mut nodes, parent, SyntaxKind::FLOAT_NUMBER, word, 1);
+                    leaf(nodes, parent, SyntaxKind::FLOAT_NUMBER, word, 1);
                     word += 1;
                     // `parser::Output` tombstones one `Event::Finish` after `FloatSplitHack` and
                     // expects the consumer to close the open `FIELD_EXPR` node(s) (1 when
@@ -463,7 +473,7 @@ impl<'s, 'a> Words<'s, 'a> {
         let end = self
             .closed(start, end)
             .ok_or(ExtentError { what: prefix.extent(), why: ExtentWhy::Unbalanced, token: index(start) })?;
-        Ok(Tree { nodes, end })
+        Ok(Tree { nodes: node_storage, end })
     }
 
     /// The tokens of the node whose words are `start..end`, none before `from`. An invisible

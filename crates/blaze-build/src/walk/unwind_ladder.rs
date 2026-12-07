@@ -117,21 +117,23 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             }
             return Ok(());
         }
-        let base = self.owed.len();
+        let base = self.owed.0.len();
         // Top first: steps[0] on top, then steps[1], ..., the last step deepest.
         for &step in steps.iter().rev() {
-            self.owed.push(step);
+            with alloc = self.cap_alloc {
+                self.owed.0.push(step);
+            }
         }
         let mut result = Ok(());
         for &step in steps {
             // The step itself leaves the stack: what is owed now is the steps after it.
-            self.owed.pop();
+            self.owed.0.pop();
             result = self.ladder_step(step, kill);
             if result.is_err() {
                 break;
             }
         }
-        self.owed.truncate(base);
+        self.owed.0.truncate(base);
         result
     }
 
@@ -141,10 +143,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !self.ladder_applies() {
             return self.perform(step, false);
         }
-        let base = self.owed.len();
-        self.owed.push(after);
+        let base = self.owed.0.len();
+        with alloc = self.cap_alloc {
+            self.owed.0.push(after);
+        }
         let result = self.ladder_step(step, false);
-        self.owed.truncate(base);
+        self.owed.0.truncate(base);
         result
     }
 
@@ -171,12 +175,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 if !self.cleanup {
                     return Err(malformed("a frame's owed drops performed outside a landing block (a build bug)"));
                 }
-                if below > self.scope_pats.len() {
+                if below > self.scope_pats.0.len() {
                     return Err(malformed("a frame's owed drops past the open drop scopes"));
                 }
                 self.drop_waiting()?;
                 for j in (0..below).rev() {
-                    let h = self.scope_pats[j];
+                    let h = self.scope_pats.0[j];
                     self.drop_held(h, false)?;
                 }
                 Ok(())
@@ -199,12 +203,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Whether the parts of layout `l` (its glue after its own `Drop`) make any call.
     fn parts_need_drop(&self, l: usize) -> bool {
-        let layout = &self.layouts[l];
+        let layout = &self.layouts.0[l];
         match layout.shape {
             Shape::Fields { .. } if layout.is_union => false,
             Shape::Fields { first, len } => self.fields_need_drop(first, len),
             Shape::Enum { first, len, .. } => (first..first + len).any(|v| {
-                let (ff, fl) = self.layout_variants[v as usize];
+                let (ff, fl) = self.layout_variants.0[v as usize];
                 self.fields_need_drop(ff, fl)
             }),
             Shape::Array { elem, .. } => self.repr_needs_drop(elem),
@@ -219,12 +223,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if self.co.is_some() {
             return Ok(true);
         }
-        for i in 0..self.owed.len() {
-            let owes = match self.owed[i] {
+        for i in 0..self.owed.0.len() {
+            let owes = match self.owed.0[i] {
                 DropStep::Held(h) => self.held_pending(h),
                 DropStep::Parts { l, .. } => self.parts_need_drop(l as usize),
                 DropStep::Frame { below } => {
-                    let below = self.scope_pats.get(..below).ok_or(malformed("a frame's owed drops past the open drop scopes"))?;
+                    let below = self.scope_pats.0.get(..below).ok_or(malformed("a frame's owed drops past the open drop scopes"))?;
                     self.waiting_owned()? || below.iter().any(|&h| self.held_pending(h))
                 }
                 DropStep::Field { .. }
@@ -302,8 +306,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.cleanup = true;
         let mut result = Ok(());
         // Cleanup code builds no ladder, so nothing pushes onto `owed` while it is read.
-        for i in (tail.consumed..self.owed.len()).rev() {
-            let step = self.owed[i];
+        for i in (tail.consumed..self.owed.0.len()).rev() {
+            let step = self.owed.0[i];
             result = self.perform(step, false);
             if result.is_err() {
                 break;
@@ -325,39 +329,51 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `kill`: the scopes end (a block's end); `false` for an early exit (`break`, `continue`,
     /// `return`), which leaves the state of the code after it as it was.
     pub(super) fn drop_scope(&mut self, start: usize, kill: bool) -> Result<(), BuildError> {
-        let n = self.scope_pats.len();
+        let n = self.scope_pats.0.len();
         if start > n {
             return Err(malformed("a scope exit past the open drop scopes"));
         }
         if !self.ladder_applies() {
             for i in (start..n).rev() {
-                let h = self.scope_pats[i];
+                let h = self.scope_pats.0[i];
                 self.drop_held(h, kill)?;
             }
             return Ok(());
         }
-        let mut steps = Vec::with_capacity_in(n - start, self.alloc);
+        let mut steps = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(n - start), self.cap_alloc)
+        };
         for i in (start..n).rev() {
-            steps.push(DropStep::Held(self.scope_pats[i]));
+            with alloc = self.cap_alloc {
+                steps.0.push(DropStep::Held(self.scope_pats.0[i]));
+            }
         }
-        let base = self.owed.len();
-        self.owed.push(DropStep::Frame { below: start });
-        let result = self.drops_with_ladder(&steps, kill);
-        self.owed.truncate(base);
+        let base = self.owed.0.len();
+        with alloc = self.cap_alloc {
+            self.owed.0.push(DropStep::Frame { below: start });
+        }
+        let result = self.drops_with_ladder(&steps.0, kill);
+        self.owed.0.truncate(base);
         result
     }
 
     /// The drop glue of ground type `g` (layout `l`) at `p` after a `Box`'s contents, or of
     /// any other type: its own `Drop::drop`, whose landing drops all its parts, then its parts.
     pub(super) fn drop_impl_then_parts(&mut self, g: PTy, l: usize, p: Value) -> Result<(), BuildError> {
-        let mut steps = Vec::with_capacity_in(2, self.alloc);
-        if let Some(item) = self.layouts[l].drop_fn {
+        let mut steps = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(2), self.cap_alloc)
+        };
+        if let Some(item) = self.layouts.0[l].drop_fn {
             let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
-            steps.push(DropStep::Impl { instance: Instance { item, args }, p });
+            with alloc = self.cap_alloc {
+                steps.0.push(DropStep::Impl { instance: Instance { item, args }, p });
+            }
         }
         let l = u32::try_from(l).map_err(|_| malformed("a layout index past u32"))?;
-        steps.push(DropStep::Parts { l, p });
-        self.drops_with_ladder(&steps, false)
+        with alloc = self.cap_alloc {
+            steps.0.push(DropStep::Parts { l, p });
+        }
+        self.drops_with_ladder(&steps.0, false)
     }
 
     /// The parts of the value of layout `l` at `p`: a struct's fields in declaration order
@@ -365,33 +381,41 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `match` reads it, to each variant with a field that needs drop; every other variant and
     /// a niche's `None` drop nothing), an array's elements first to last.
     fn drop_parts(&mut self, l: usize, p: Value) -> Result<(), BuildError> {
-        match self.layouts[l].shape {
-            Shape::Fields { .. } if self.layouts[l].is_union => {}
+        match self.layouts.0[l].shape {
+            Shape::Fields { .. } if self.layouts.0[l].is_union => {}
             Shape::Fields { first, len } => self.drop_fields(p, first, len)?,
             Shape::Enum { id, first, len } => {
                 let exit = self.create();
-                let mut cases = Vec::with_capacity_in(len as usize, self.alloc);
-                let mut bodies = Vec::with_capacity_in(len as usize, self.alloc);
+                let mut cases = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+                };
+                let mut bodies = with alloc = self.cap_alloc {
+                    crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+                };
                 for v in 0..len {
-                    let (ff, fl) = self.layout_variants[(first + v) as usize];
+                    let (ff, fl) = self.layout_variants.0[(first + v) as usize];
                     if !self.fields_need_drop(ff, fl) {
                         continue;
                     }
                     let block = self.create();
-                    cases.push((self.discriminant_case(id, v)?, block));
-                    bodies.push((block, ff, fl));
+                    with alloc = self.cap_alloc {
+                        cases.0.push((self.discriminant_case(id, v)?, block));
+                    }
+                    with alloc = self.cap_alloc {
+                        bodies.0.push((block, ff, fl));
+                    }
                 }
                 let d = self.read_discriminant(id, (p, 0))?;
-                self.switch(d, exit, &cases);
-                for &(block, ff, fl) in bodies.iter() {
+                self.switch(d, exit, &cases.0);
+                for &(block, ff, fl) in bodies.0.iter() {
                     self.begin(block);
                     self.drop_fields(p, ff, fl)?;
                     self.jump(exit, &[]);
                 }
                 self.begin(exit);
             }
-            Shape::Array { elem: Repr::Agg(el), len, stride } if self.layouts[el as usize].needs_drop => {
-                let et = self.layouts[el as usize].ty;
+            Shape::Array { elem: Repr::Agg(el), len, stride } if self.layouts.0[el as usize].needs_drop => {
+                let et = self.layouts.0[el as usize].ty;
                 let data = self.address((p, 0));
                 let zero = self.b.iconst(Ty::I64, 0);
                 let n = self.b.iconst(Ty::I64, u128::from(len));
@@ -406,17 +430,21 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `p`, in declaration order, each a step of a ladder (field k's landing drops the fields
     /// after it).
     pub(super) fn drop_fields(&mut self, p: Value, first: u32, len: u32) -> Result<(), BuildError> {
-        let mut steps = Vec::with_capacity_in(len as usize, self.alloc);
+        let mut steps = with alloc = self.cap_alloc {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
+        };
         for i in first..first + len {
-            let (_, off, repr) = self.layout_fields[i as usize];
+            let (_, off, repr) = self.layout_fields.0[i as usize];
             if let Repr::Agg(fl) = repr
-                && self.layouts[fl as usize].needs_drop
+                && self.layouts.0[fl as usize].needs_drop
             {
                 let off = i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?;
-                steps.push(DropStep::Field { g: self.layouts[fl as usize].ty, at: (p, off) });
+                with alloc = self.cap_alloc {
+                    steps.0.push(DropStep::Field { g: self.layouts.0[fl as usize].ty, at: (p, off) });
+                }
             }
         }
-        self.drops_with_ladder(&steps, false)
+        self.drops_with_ladder(&steps.0, false)
     }
 
     /// A LIR loop over elements `from..len` (`i64`s) of ground type `elem` at `data`, `stride`
@@ -569,9 +597,10 @@ mod tests {
         let mut ground = PortableTys::new_in(alloc);
         let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
         let built = with_brand(|brand| {
+            let erased = blaze_own::Erased::new(alloc);
             let balloc = BrandedAlloc::new(alloc, brand);
             let mut w = LinearGuard::new(
-                Walk::new(&body, &checked, &mut subst, &adts, alloc, &balloc),
+                Walk::new(&body, &checked, &mut subst, &adts, alloc, erased.handle(), &balloc),
                 move |w| w.free(&balloc),
             );
             let void_sig = w.b.sig(Conv::C, Variadic::No, &[], &[]);
@@ -588,7 +617,9 @@ mod tests {
                 w.pat_state.slots_mut()[i] = Some((Home::Slot(slot), g_repr));
                 w.pat_state.owned_mut()[i] = LocalOwn::Drop(Owned { ty: g_ty, flag: None, rest: None });
                 w.pat_state.flags_mut()[i] |= PAT_INIT;
-                w.scope_pats.push(Held::Pat(PatId(i as u32)));
+                with alloc = w.cap_alloc {
+                    w.scope_pats.0.push(Held::Pat(PatId(i as u32)));
+                }
             }
 
             let place = w.refs.len() as u32;

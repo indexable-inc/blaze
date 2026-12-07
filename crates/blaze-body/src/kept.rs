@@ -18,13 +18,15 @@
 #![blaze::sans_io]
 
 use blaze_format_core::{FormatError, Own, Placed, Record, Slice, Unfit, Writer, WriterOpts, open_as};
-use blaze_own::Vec;
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Erased, Vec};
 use blaze_typeck::{ContentHash, PNode, PTy, PTys, StableHasher};
 use core::alloc::Allocator;
 use core::mem::offset_of;
 
 use crate::body::{BodyRef, NONE};
 use crate::code::{TyWords, decode_ty, encode_ty};
+use crate::guarded::{Owned, own};
 use crate::record::{BodyRoot, EncodeError, OpenError, body_of, write_root};
 use crate::verify::{Verified, VerifyError, verify_ref};
 use crate::Body;
@@ -179,8 +181,7 @@ fn reach<T>(p: Placed, at: u64, offset: usize, column: KeptColumn) -> Result<Sli
 /// and its table decoded once into `A`.
 pub struct Kept<'b, A: Allocator> {
     verified: Verified<'b>,
-    nodes: Vec<PNode, A>,
-    lists: Vec<PTy, A>,
+    types: Owned<(CapVec<PNode>, CapVec<PTy>), A>,
     table: TableId,
 }
 
@@ -192,7 +193,7 @@ impl<'b, A: Allocator> Kept<'b, A> {
 
     /// The table the body's handles index: what `build` takes as `from`.
     pub fn tys(&self) -> PTys<'_> {
-        PTys::flat(&self.nodes, &self.lists)
+        PTys::flat(&self.types.0, &self.types.1)
     }
 
     /// The table's name.
@@ -216,30 +217,37 @@ pub fn open<'b, A: Allocator + Copy>(bytes: &'b [u8], alloc: A) -> Result<Kept<'
     let body = body_of(body_root, bytes).map_err(KeptError::Open)?;
     let words: &'b [TyWords] = root.nodes.follow(bytes)?;
     let entries: &'b [u32] = root.lists.follow(bytes)?;
-    let mut nodes = Vec::with_capacity_in(words.len(), alloc);
-    for (row, w) in words.iter().enumerate() {
-        match decode_ty(*w) {
-            Some(n) => nodes.push(n),
-            None => return Err(KeptError::BadNode { row: row as u32 }),
+    let erased = Erased::new(&alloc);
+    let cap_alloc = erased.handle();
+    let backing = alloc;
+    let types = with alloc = cap_alloc {
+        let mut types = own((CapVec::new(), CapVec::new()), backing);
+        let (nodes, lists) = &mut *types;
+        nodes.reserve_exact(words.len());
+        for (row, w) in words.iter().enumerate() {
+            match decode_ty(*w) {
+                Some(n) => nodes.push(n),
+                None => return Err(KeptError::BadNode { row: row as u32 }),
+            }
         }
-    }
-    let mut lists = Vec::with_capacity_in(entries.len(), alloc);
-    for t in entries {
-        lists.push(PTy(*t));
-    }
-    let table = TableId::of(PTys::flat(&nodes, &lists));
+        lists.reserve_exact(entries.len());
+        lists.extend_from_iter(entries.iter().copied().map(PTy));
+        types
+    };
+    let (nodes, lists) = &*types;
+    let table = TableId::of(PTys::flat(nodes, lists));
     if table.get() != root.table {
         return Err(KeptError::TableMismatch { written: root.table, found: table });
     }
-    let (types, list_entries) = (count(nodes.len()), count(lists.len()));
-    if body.ty_base != NONE && body.ty_base != types {
-        return Err(KeptError::Base { lists: false, base: body.ty_base, count: types });
+    let (types_count, list_entries) = (count(nodes.len()), count(lists.len()));
+    if body.ty_base != NONE && body.ty_base != types_count {
+        return Err(KeptError::Base { lists: false, base: body.ty_base, count: types_count });
     }
     if body.list_base != NONE && body.list_base != list_entries {
         return Err(KeptError::Base { lists: true, base: body.list_base, count: list_entries });
     }
     let verified = verify_ref(body).map_err(KeptError::Verify)?;
-    Ok(Kept { verified, nodes, lists, table })
+    Ok(Kept { verified, types, table })
 }
 
 /// A column's length as a row count; a column past `u32` was refused by the layout check.
@@ -249,7 +257,6 @@ fn count(n: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::CollectIn as _;
     use blaze_own::testing::TestHeap;
     use blaze_typeck::{PNode, PTys, UintTy};
 
@@ -289,7 +296,7 @@ mod tests {
         let restored = crate::encode(&kept.verified().body(), TestHeap);
         let original = crate::encode(&fresh.view(), TestHeap);
         assert!(restored[..] == original[..], "the restored body's record is the fresh one's");
-        assert_eq!(kept.tys().nodes().copied().collect_in(TestHeap), A);
+        assert!(kept.tys().nodes().copied().eq(A));
         assert_eq!(kept.table(), TableId::of(PTys::flat(&A, &NO_LISTS)));
         let again = encode_ref(&kept, TestHeap).expect("re-kept");
         assert!(again[..] == bytes[..], "a restore writes the bytes it was read from");

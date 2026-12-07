@@ -22,6 +22,7 @@
 pub mod body;
 pub mod build;
 pub mod code;
+pub(crate) mod guarded;
 pub mod kept;
 pub mod mono_outline;
 pub mod record;

@@ -41,6 +41,7 @@ use bstd::{fs::Durable, mem::TASK_FRAME};
 
 use super::{DepProducer, DepViewError, resolve};
 use crate::{
+    guarded::Scratch,
     native_script::{listed_under, remove},
     script_sandbox::Tree,
 };
@@ -126,11 +127,11 @@ pub fn lay_with_area<'a>(
     let work = work.trim_end_matches('/');
     let rel = rel.trim_matches('/');
     let root = format!("{work}/{rel}");
-    let resolved = resolve(Sight::Native { root: &root }, producers, deps, alloc)?;
+    let resolved = with alloc = alloc { resolve(Sight::Native { root: &root }, producers, deps) }?;
 
     // Each folder once, sorted: (where the native run sees it, where the wasm sight does, its
     // inline files, its stored files). Two pairs under one tree share it.
-    let mut places: Vec<(AString<'a>, AString<'a>, &[(String, Vec<u8>)], &[(String, [u8; 32])])> = Vec::with_capacity(resolved.serve.len());
+    let mut places = with alloc = alloc { Scratch::with_capacity(resolved.serve.len()) };
     for &(mount, producer) in resolved.serve.iter() {
         let links = match mount {
             DepMount::Out { links, .. } | DepMount::Tree { links } => links,
@@ -167,10 +168,10 @@ pub fn lay_with_area<'a>(
         Sight::Native { root: &root }.seen_at(mount, &mut native);
         let mut shown = AString::new_in(alloc);
         Sight::Wasm.seen_at(mount, &mut shown);
-        places.push((native, shown, files, stored));
+        with alloc = alloc { places.push((native, shown, files, stored)) };
     }
     places.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
-    places.dedup_by(|a, b| a.0.as_str() == b.0.as_str());
+    places.reverse();
     if places.is_empty() {
         return Ok(Laid { values: resolved.values, folders: AVec::new_in(alloc), shown: AVec::new_in(alloc) });
     }
@@ -180,7 +181,10 @@ pub fn lay_with_area<'a>(
     let world = work_dir;
     let mut folders: AVec<'a, AString<'a>> = AVec::with_capacity_in(places.len(), alloc);
     let mut shown: AVec<'a, (AString<'a>, AString<'a>)> = AVec::with_capacity_in(places.len(), alloc);
-    for (native, wasm, files, stored) in places {
+    while let Some((native, wasm, files, stored)) = places.pop() {
+        if shown.last().is_some_and(|(previous, _)| previous.as_str() == native.as_str()) {
+            continue;
+        }
         let folder = native.as_str();
         let failed = |why: String| LayError::Files { folder: folder.to_owned(), why };
         // Under `work` by construction (`root` is `<work>/<rel>`).

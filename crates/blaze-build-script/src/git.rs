@@ -32,6 +32,9 @@
 //! The clock is not git's to answer: a build timestamp is the sandbox's fixed instant.
 
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::cap::String as CapString;
+
+use crate::guarded::{Guarded, Scratch, guard};
 
 /// What `git --version` prints, without its newline: blaze's fixed answer, not a real git's.
 pub const VERSION: &str = "git version 2.51.0";
@@ -504,6 +507,11 @@ pub const NOT_A_REPOSITORY: &str = "fatal: not a git repository (or any of the p
 /// relative form names the same folder from the script's folder and holds nothing of the
 /// machine (rule 25), so it is the answer in every folder.
 pub fn relative_to<'a>(folder: &str, target: &str, alloc: Alloc<'a>) -> AString<'a> {
+    let path = with alloc = alloc { relative_path(folder, target) };
+    String::from_str_in(&path.0, alloc)
+}
+
+fn relative_path<'a>(folder: &str, target: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
     let parts = |path: &'_ str| path.split('/').filter(|part| !part.is_empty()).count();
     let mut from = folder.split('/').filter(|part| !part.is_empty()).peekable();
     let mut to = target.split('/').filter(|part| !part.is_empty()).peekable();
@@ -516,21 +524,21 @@ pub fn relative_to<'a>(folder: &str, target: &str, alloc: Alloc<'a>) -> AString<
         to.next();
         shared += 1;
     }
-    let mut out = String::new_in(alloc);
+    let mut out = guard(CapString::new(), alloc);
     for _ in shared..parts(folder) {
-        if !out.is_empty() {
-            out.push('/');
+        if !out.0.is_empty() {
+            out.0.push('/');
         }
-        out.push_str("..");
+        out.0.push_str("..");
     }
     for part in to {
-        if !out.is_empty() {
-            out.push('/');
+        if !out.0.is_empty() {
+            out.0.push('/');
         }
-        out.push_str(part);
+        out.0.push_str(part);
     }
-    if out.is_empty() {
-        out.push('.');
+    if out.0.is_empty() {
+        out.0.push('.');
     }
     out
 }
@@ -542,10 +550,10 @@ pub const MOST_SHELL_COMMAND: usize = 4096;
 /// The paths of `.git/index`'s entries (`bytes`), in the index's order: what `status` stats,
 /// one each. Read as `status` reads them, refusals included.
 pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, AString<'a>>, Refused> {
-    let index = crate::git_objects::parse_index(bytes, alloc)?;
-    let mut paths = Vec::new_in(alloc);
+    let index = with alloc = alloc { crate::git_objects::parse_index(bytes) }?;
+    let mut paths = Vec::with_capacity_in(index.entries.len(), alloc);
     for entry in index.entries.iter() {
-        paths.push(String::from_str_in(&entry.path, alloc));
+        paths.push(String::from_str_in(&entry.path.0, alloc));
     }
     Ok(paths)
 }
@@ -558,6 +566,15 @@ pub fn index_paths<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Result<AVec<'a, AStrin
 /// read. `None` for anything else (or a command over [`MOST_SHELL_COMMAND`] bytes), which the
 /// sandbox refuses as the shell it is.
 pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString<'a>>> {
+    let words = with alloc = alloc { shell_words(command) }?;
+    let mut args = Vec::with_capacity_in(words.len() - 1, alloc);
+    for word in &words[1..] {
+        args.push(String::from_str_in(&word.0, alloc));
+    }
+    Some(args)
+}
+
+fn shell_words<'a>(command: &str) -> Option<Scratch<'a, Guarded<'a, CapString>>> using alloc: Alloc<'a> {
     const SPECIAL: &[char] = &[
         '\\', '$', '`', ';', '&', '|', '<', '>', '(', ')', '{', '}', '*', '?', '[', ']', '~', '#', '!', '\n',
     ];
@@ -565,8 +582,8 @@ pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString
     if command.len() > MOST_SHELL_COMMAND {
         return None;
     }
-    let mut words: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    let mut word: Option<AString<'a>> = None;
+    let mut words = Scratch::new();
+    let mut word = None;
     let mut rest = command;
     while let Some(c) = rest.chars().next() {
         rest = &rest[c.len_utf8()..];
@@ -582,20 +599,19 @@ pub fn shell_git<'a>(command: &str, alloc: Alloc<'a>) -> Option<AVec<'a, AString
                 if c == '"' && part.contains(IN_DOUBLE) {
                     return None;
                 }
-                word.get_or_insert_with(|| String::new_in(alloc)).push_str(part);
+                word.get_or_insert_with(|| guard(CapString::new(), alloc)).0.push_str(part);
                 rest = &rest[end + 1..];
             }
             c if SPECIAL.contains(&c) => return None,
-            c => word.get_or_insert_with(|| String::new_in(alloc)).push(c),
+            c => word.get_or_insert_with(|| guard(CapString::new(), alloc)).0.push(c),
         }
     }
     if let Some(done) = word.take() {
         words.push(done);
     }
-    if words.first().map(|first| first.as_str()) != Some("git") {
+    if words.first().map(|first| first.0.as_str()) != Some("git") {
         return None;
     }
-    words.remove_shift(0);
     Some(words)
 }
 
@@ -843,7 +859,8 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         Question::Log(Err(why)) => return Err(why),
         _ => {}
     }
-    let repo = match find(folder, files, alloc) {
+    let repo = with alloc = alloc { find(folder, files) };
+    let repo = match repo {
         Ok(repo) => repo,
         // git's own answer: every question left needs a repository ([`NOT_A_REPOSITORY`]).
         // The served tree's root is the ceiling (as `GIT_CEILING_DIRECTORIES` makes one):
@@ -856,53 +873,62 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
     };
     match question {
         Question::InsideWorkTree => return Ok(ok("true")),
-        Question::GitDir => return Ok(ok(&relative_to(folder, &repo.gitdir, alloc))),
-        Question::CommonDir => return Ok(ok(&relative_to(folder, &repo.common, alloc))),
+        Question::GitDir => {
+            let path = with alloc = alloc { relative_path(folder, &repo.gitdir.0) };
+            return Ok(ok(&path.0));
+        }
+        Question::CommonDir => {
+            let path = with alloc = alloc { relative_path(folder, &repo.common.0) };
+            return Ok(ok(&path.0));
+        }
         Question::Short { min_len } => {
             let commit = head_commit(&repo, files, alloc)?;
-            let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+            let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
             let len = store.abbrev_min(&commit, min_len, files, alloc)?;
             let hex = commit.hex();
             return Ok(ok(core::str::from_utf8(&hex[..len]).expect("hex")));
         }
         Question::Log(Ok(format)) => {
             let commit = head_commit(&repo, files, alloc)?;
-            let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+            let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
             let mut body = Vec::new_in(alloc);
             crate::git_objects::read_commit(&store, &commit, files, alloc, &mut body)?;
             let parsed = blaze_git_fetch::store::Commit::parse(&body).map_err(|(at, why)| Refused::Commit { commit, at, why })?;
-            let mut stdout = String::new_in(alloc);
-            let mut run = Vec::new_in(alloc);
+            let mut stdout = guard(CapString::new(), alloc);
+            let mut run = with alloc = alloc { Scratch::new() };
             // The bytes between placeholders were cut from a `&str` at ASCII `%`: whole UTF-8.
-            let flush = |stdout: &mut AString<'a>, run: &mut AVec<'a, u8>| {
-                stdout.push_str(core::str::from_utf8(run).expect("cut at ASCII"));
+            let flush = |stdout: &mut CapString, run: &mut Scratch<'_, u8>| {
+                with alloc = alloc { stdout.push_str(core::str::from_utf8(run).expect("cut at ASCII")) };
                 run.clear();
             };
             for piece in format.pieces() {
                 match *piece {
-                    Piece::Byte(byte) => run.push(byte),
+                    Piece::Byte(byte) => with alloc = alloc { run.push(byte) },
                     Piece::Placeholder(which) => {
-                        flush(&mut stdout, &mut run);
-                        crate::git_objects::placeholder(&mut stdout, which, format.date(), &parsed, &commit)?;
+                        flush(&mut stdout.0, &mut run);
+                        with alloc = alloc { crate::git_objects::placeholder(&mut stdout.0, which, format.date(), &parsed, &commit) }?;
                     }
                 }
             }
-            flush(&mut stdout, &mut run);
+            flush(&mut stdout.0, &mut run);
             // `format:` separates commits: no newline after the one commit; `tformat:`
             // (`--format=`) ends it with one.
             if format.terminated() {
-                stdout.push('\n');
+                with alloc = alloc { stdout.0.push('\n') };
             }
+            let stdout = String::from_str_in(&stdout.0, alloc);
             return Ok(Answer { code: 0, stdout, stderr: "" });
         }
         Question::Status { untracked, all } => {
             let tree = head_tree(&repo, files, alloc)?;
-            let stdout = crate::git_objects::status(&repo.gitdir, &repo.common, &repo.work, untracked, all, tree, files, alloc)?;
+            let text = with alloc = alloc { crate::git_objects::status(&repo.gitdir.0, &repo.common.0, &repo.work.0, untracked, all, tree, files) }?;
+            let stdout = String::from_str_in(&text.0, alloc);
             return Ok(Answer { code: 0, stdout, stderr: "" });
         }
         Question::Describe { always, dirty } => {
             let commit = head_commit(&repo, files, alloc)?;
-            if crate::git_objects::has_tags(&repo.common, files, alloc)? {
+            let has_tags = with alloc = alloc { crate::git_objects::has_tags(&repo.common.0, files) }?;
+            if has_tags {
                 return Err(Refused::DescribeNotBuilt);
             }
             if !always {
@@ -910,7 +936,7 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
             }
             // No tag at all: `describe --always` prints the abbreviated commit (git's describe
             // documentation: "Show uniquely abbreviated commit object as fallback").
-            let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+            let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
             let len = store.abbrev(&commit, files, alloc)?;
             let hex = commit.hex();
             let answer = ok(core::str::from_utf8(&hex[..len]).expect("hex"));
@@ -918,13 +944,14 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
                 return Ok(answer);
             }
             let tree = head_tree(&repo, files, alloc)?;
-            let tracked = crate::git_objects::status(&repo.gitdir, &repo.common, &repo.work, false, false, tree, files, alloc)?;
-            return Ok(dirty_marked(answer, &tracked));
+            let tracked = with alloc = alloc { crate::git_objects::status(&repo.gitdir.0, &repo.common.0, &repo.work.0, false, false, tree, files) }?;
+            return Ok(dirty_marked(answer, &tracked.0));
         }
         _ => {}
     }
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(&repo.gitdir, "HEAD", alloc), &mut bytes) {
+    let head_path = with alloc = alloc { join(&repo.gitdir.0, "HEAD") };
+    if !files.read(&head_path.0, &mut bytes) {
         return Err(Refused::Malformed(GitFile::Head));
     }
     let head = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Head))?.trim_end();
@@ -940,10 +967,13 @@ pub fn answer<'a>(question: Question, folder: &str, vcs: Vcs, files: &mut impl G
         out
     };
     Ok(match (question, symbolic) {
-        (Question::Head, Some(name)) => ok(&resolve(&repo, name, files, alloc, 0)?),
+        (Question::Head, Some(name)) => {
+            let commit = with alloc = alloc { resolve(&repo, name, files, 0) }?;
+            ok(&commit.0)
+        }
         (Question::Head, None) => ok(head),
         (Question::Branch, Some(name)) => {
-            resolve(&repo, name, files, alloc, 0)?;
+            with alloc = alloc { resolve(&repo, name, files, 0) }?;
             Answer { code: 0, stdout: short_branch(name), stderr: "" }
         }
         (Question::Branch, None) => ok("HEAD"),
@@ -1036,22 +1066,23 @@ pub fn dirty_marked<'a>(mut answer: Answer<'a>, tracked_status: &str) -> Answer<
 /// The commit HEAD names, through its ref.
 fn head_commit(repo: &Repo<'_>, files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<Oid, Refused> {
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(&repo.gitdir, "HEAD", alloc), &mut bytes) {
+    let head_path = with alloc = alloc { join(&repo.gitdir.0, "HEAD") };
+    if !files.read(&head_path.0, &mut bytes) {
         return Err(Refused::Malformed(GitFile::Head));
     }
     let head = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Head))?.trim_end();
     let hex = match head.strip_prefix("ref: ") {
-        Some(name) if name.starts_with("refs/") => resolve(repo, name, files, alloc, 0)?,
+        Some(name) if name.starts_with("refs/") => with alloc = alloc { resolve(repo, name, files, 0) }?,
         Some(_) => return Err(Refused::Malformed(GitFile::Head)),
-        None => String::from_str_in(head, alloc),
+        None => with alloc = alloc { guard(CapString::from_str(head), alloc) },
     };
-    Oid::parse_hex(hex.as_bytes()).ok_or(Refused::Malformed(GitFile::Head))
+    Oid::parse_hex(hex.0.as_bytes()).ok_or(Refused::Malformed(GitFile::Head))
 }
 
 /// The tree of the commit HEAD names: what the index's cache tree must equal.
 fn head_tree(repo: &Repo<'_>, files: &mut impl GitFiles, alloc: Alloc<'_>) -> Result<Oid, Refused> {
     let commit = head_commit(repo, files, alloc)?;
-    let store = crate::git_objects::Store::open(&repo.common, files, alloc)?;
+    let store = crate::git_objects::Store::open(&repo.common.0, files, alloc)?;
     let mut body = Vec::new_in(alloc);
     crate::git_objects::read_commit(&store, &commit, files, alloc, &mut body)?;
     let parsed = blaze_git_fetch::store::Commit::parse(&body).map_err(|(at, why)| Refused::Commit { commit, at, why })?;
@@ -1080,9 +1111,9 @@ pub fn status_after<'a, F: GitFiles>(
     alloc: Alloc<'a>,
     plant: impl blaze_own::planted::Planted<StatusPlant>,
 ) -> Result<After<'a>, Refused> {
-    let repo = find(folder, files, alloc)?;
-    let work = repo.work.as_str();
-    let mut rebased: AVec<'_, &str> = Vec::new_in(alloc);
+    let repo = with alloc = alloc { find(folder, files) }?;
+    let work = repo.work.0.as_str();
+    let mut rebased = with alloc = alloc { Scratch::new() };
     let mut proof = None;
     if let Some(covered) = covered {
         for path in covered.changed() {
@@ -1098,7 +1129,7 @@ pub fn status_after<'a, F: GitFiles>(
             } else {
                 None
             };
-            rebased.extend(rel);
+            with alloc = alloc { rebased.extend_from_iter(rel) }
         }
         // The ignored folder (if any) is rebased with the paths: a proof made anew here would
         // drop it, and the walk under blaze's own folder would run every command.
@@ -1106,36 +1137,38 @@ pub fn status_after<'a, F: GitFiles>(
     }
     // HEAD's tree is read only for a whole computation (git_objects.rs `status_after`).
     let tree = |files: &mut F, alloc: Alloc<'a>| head_tree(&repo, files, alloc);
-    crate::git_objects::status_after(previous, proof.as_ref(), untracked, all, &repo.gitdir, &repo.common, work, tree, now, files, alloc, plant)
+    with alloc = alloc {
+        crate::git_objects::status_after(previous, proof.as_ref(), untracked, all, &repo.gitdir.0, &repo.common.0, work, tree, now, files, plant)
+    }
 }
 
 /// A repository: its own git folder (HEAD, index), the common one (refs, objects), and its
 /// worktree (the folder holding `.git`), from the tree's root.
 struct Repo<'a> {
-    gitdir: AString<'a>,
-    common: AString<'a>,
-    work: AString<'a>,
+    gitdir: Guarded<'a, CapString>,
+    common: Guarded<'a, CapString>,
+    work: Guarded<'a, CapString>,
 }
 
 /// The repository from `folder` up: a `.git` file (`gitdir: <path>`) or a `.git` folder with a
 /// `HEAD`, the nearest first. Each place looked at is a read.
-fn find<'a>(folder: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<Repo<'a>, Refused> {
+fn find<'a>(folder: &str, files: &mut impl GitFiles) -> Result<Repo<'a>, Refused> using alloc: Alloc<'a> {
     let mut at = folder;
     let mut bytes = Vec::new_in(alloc);
     loop {
-        let dot = join(at, ".git", alloc);
+        let dot = join(at, ".git");
         bytes.clear();
-        if files.read(&dot, &mut bytes) {
+        if files.read(&dot.0, &mut bytes) {
             let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Gitdir))?;
             let path = text.strip_prefix("gitdir: ").ok_or(Refused::Malformed(GitFile::Gitdir))?.trim_end();
-            let gitdir = locate(at, path, GitFile::Gitdir, files, alloc)?;
-            let common = common_dir(&gitdir, files, alloc)?;
-            return Ok(Repo { gitdir, common, work: String::from_str_in(at, alloc) });
+            let gitdir = locate(at, path, GitFile::Gitdir, files)?;
+            let common = common_dir(&gitdir.0, files)?;
+            return Ok(Repo { gitdir, common, work: guard(CapString::from_str(at), alloc) });
         }
         bytes.clear();
-        if files.read(&join(&dot, "HEAD", alloc), &mut bytes) {
-            let common = common_dir(&dot, files, alloc)?;
-            return Ok(Repo { gitdir: dot, common, work: String::from_str_in(at, alloc) });
+        if files.read(&join(&dot.0, "HEAD").0, &mut bytes) {
+            let common = common_dir(&dot.0, files)?;
+            return Ok(Repo { gitdir: dot, common, work: guard(CapString::from_str(at), alloc) });
         }
         if at.is_empty() {
             return Err(Refused::NoRepository);
@@ -1145,28 +1178,28 @@ fn find<'a>(folder: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result
 }
 
 /// The common folder of `gitdir`: its `commondir` file's, or itself.
-fn common_dir<'a>(gitdir: &str, files: &mut impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+fn common_dir<'a>(gitdir: &str, files: &mut impl GitFiles) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     let mut bytes = Vec::new_in(alloc);
-    if !files.read(&join(gitdir, "commondir", alloc), &mut bytes) {
-        return Ok(String::from_str_in(gitdir, alloc));
+    if !files.read(&join(gitdir, "commondir").0, &mut bytes) {
+        return Ok(guard(CapString::from_str(gitdir), alloc));
     }
     let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::Commondir))?.trim_end();
-    locate(gitdir, text, GitFile::Commondir, files, alloc)
+    locate(gitdir, text, GitFile::Commondir, files)
 }
 
 /// `path` as a `.git` file in `base` names it (absolute, or relative to `base`), from the
 /// tree's root, `.` and `..` resolved.
-pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl GitFiles, alloc: Alloc<'a>) -> Result<AString<'a>, Refused> {
+pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl GitFiles) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     if path.is_empty() {
         return Err(Refused::Malformed(file));
     }
     let joined = if path.starts_with('/') {
-        String::from_str_in(files.within(path).ok_or(Refused::Outside(file))?, alloc)
+        guard(CapString::from_str(files.within(path).ok_or(Refused::Outside(file))?), alloc)
     } else {
-        join(base, path, alloc)
+        join(base, path)
     };
-    let mut parts: AVec<'_, &str> = Vec::new_in(alloc);
-    for part in joined.split('/') {
+    let mut parts = Scratch::new();
+    for part in joined.0.split('/') {
         match part {
             "" | "." => {}
             ".." => {
@@ -1175,35 +1208,37 @@ pub(crate) fn locate<'a>(base: &str, path: &str, file: GitFile, files: &impl Git
             part => parts.push(part),
         }
     }
-    let mut out = String::new_in(alloc);
+    let mut out = guard(CapString::new(), alloc);
     for (at, part) in parts.iter().enumerate() {
         if at > 0 {
-            out.push('/');
+            out.0.push('/');
         }
-        out.push_str(part);
+        out.0.push_str(part);
     }
     Ok(out)
 }
 
 /// The commit the ref `name` names: its loose file (a symbolic one followed, at most five
 /// deep), else its line of `packed-refs`.
-fn resolve<'a>(repo: &Repo<'_>, name: &str, files: &mut impl GitFiles, alloc: Alloc<'a>, depth: u8) -> Result<AString<'a>, Refused> {
+fn resolve<'a>(repo: &Repo<'_>, name: &str, files: &mut impl GitFiles, depth: u8) -> Result<Guarded<'a, CapString>, Refused> using alloc: Alloc<'a> {
     if depth > 5 {
         return Err(Refused::Malformed(GitFile::LooseRef));
     }
     let mut bytes = Vec::new_in(alloc);
-    if files.read(&join(&repo.common, name, alloc), &mut bytes) {
+    let loose_path = join(&repo.common.0, name);
+    if files.read(&loose_path.0, &mut bytes) {
         let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::LooseRef))?.trim_end();
         if let Some(next) = text.strip_prefix("ref: ") {
-            return resolve(repo, next, files, alloc, depth + 1);
+            return resolve(repo, next, files, depth + 1);
         }
         if !is_commit(text) {
             return Err(Refused::Malformed(GitFile::LooseRef));
         }
-        return Ok(String::from_str_in(text, alloc));
+        return Ok(guard(CapString::from_str(text), alloc));
     }
     bytes.clear();
-    if files.read(&join(&repo.common, "packed-refs", alloc), &mut bytes) {
+    let packed_path = join(&repo.common.0, "packed-refs");
+    if files.read(&packed_path.0, &mut bytes) {
         let text = core::str::from_utf8(&bytes).map_err(|_| Refused::Malformed(GitFile::PackedRefs))?;
         for line in text.lines() {
             if line.starts_with('#') || line.starts_with('^') {
@@ -1214,7 +1249,7 @@ fn resolve<'a>(repo: &Repo<'_>, name: &str, files: &mut impl GitFiles, alloc: Al
                 if !is_commit(commit) {
                     return Err(Refused::Malformed(GitFile::PackedRefs));
                 }
-                return Ok(String::from_str_in(commit, alloc));
+                return Ok(guard(CapString::from_str(commit), alloc));
             }
         }
     }
@@ -1227,11 +1262,11 @@ fn is_commit(text: &str) -> bool {
 }
 
 /// `base/name`, or `name` when `base` is the root.
-fn join<'a>(base: &str, name: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::from_str_in(base, alloc);
-    if !base.is_empty() {
-        out.push('/');
+pub(crate) fn join<'a>(base: &str, name: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut out = guard(CapString::from_str(base), alloc);
+    if !base.is_empty() && !name.is_empty() {
+        out.0.push('/');
     }
-    out.push_str(name);
+    out.0.push_str(name);
     out
 }

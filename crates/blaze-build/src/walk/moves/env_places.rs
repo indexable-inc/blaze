@@ -57,7 +57,6 @@ use core::alloc::Allocator;
 use blaze_lir::builder::MemAttrs;
 use blaze_lir::func::{SlotId, SlotKind};
 use blaze_lir::{Flags, IntCond, Ty, Value};
-use blaze_own::Vec;
 use blaze_typeck::env_fields::{Cover, PathError, Step as EnvStep, UsePath, cover, use_path};
 use blaze_typeck::{CaptureKind, CaptureProj, EnvField, Expr, ExprId, PNode, PTy, StructBase};
 
@@ -89,27 +88,27 @@ pub(in crate::walk) enum PlaceAt {
 
 /// The fields of the environment of the closure whose body is being built, when one of them
 /// holds a place below its binding (empty otherwise: every use then takes the plain path).
-pub(in crate::walk) struct EnvPlaces<A: Allocator> {
+pub(in crate::walk) struct EnvPlaces<'x> {
     /// Every field, in field order (`cover` reads them all).
-    env: Vec<EnvField, A>,
+    env: crate::guarded::Guarded<'x, blaze_own::cap::Vec<EnvField>>,
     /// Per field: where the held place is (`None`: a whole binding, bound to its own home).
-    at: Vec<Option<PlaceAt>, A>,
+    at: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Option<PlaceAt>>>,
     /// Per field: its state when the body owns it (`None`: borrowed, a whole binding, or a
     /// type that needs no drop).
-    owned: Vec<Option<EnvOwned>, A>,
+    owned: crate::guarded::Guarded<'x, blaze_own::cap::Vec<Option<EnvOwned>>>,
 }
 
-impl<A: Allocator + Copy> EnvPlaces<A> {
-    pub(in crate::walk) fn new_in(alloc: A) -> Self {
-        EnvPlaces { env: Vec::new_in(alloc), at: Vec::new_in(alloc), owned: Vec::new_in(alloc) }
+impl<'x> EnvPlaces<'x> {
+    pub(in crate::walk) fn new_in(alloc: blaze_own::Alloc<'x>) -> Self {
+        EnvPlaces { env: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc), at: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc), owned: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc) }
     }
 
     pub(in crate::walk) fn is_empty(&self) -> bool {
-        self.env.is_empty()
+        self.env.0.is_empty()
     }
 
     pub(in crate::walk) fn fields(&self) -> &[EnvField] {
-        &self.env
+        &self.env.0
     }
 }
 
@@ -128,14 +127,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// variant's (the analysis widens those, capture_places.rs `widen`).
     fn env_field_offset(&mut self, e: ExprId, g: PTy, variant: u32, field: u32) -> Result<(i32, u32, bool), BuildError> {
         let l = self.layout(g).map_err(|error| Self::ty_err(e, error))?;
-        if self.layouts[l as usize].is_union {
+        if self.layouts.0[l as usize].is_union {
             return Err(unsupported(e, "not lowered: a captured place below a union's field"));
         }
         let (off, row, id) = self.decl_field(l, variant, field)?;
         if id.is_some() {
             return Err(unsupported(e, "not lowered: a captured place below an enum variant's field"));
         }
-        let drops = self.layouts[l as usize].drop_fn.is_some();
+        let drops = self.layouts.0[l as usize].drop_fn.is_some();
         Ok((off as i32, row, drops))
     }
 
@@ -143,7 +142,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// a place above it: its index and how many of `f`'s projections it takes.
     fn outer_field(&self, f: EnvField) -> Option<(usize, u32)> {
         let ck = self.checked;
-        self.env_places.env.iter().enumerate().find_map(|(j, o)| {
+        self.env_places.env.0.iter().enumerate().find_map(|(j, o)| {
             let prefix = o.base == f.base && o.len <= f.len && (0..o.len).all(|i| o.proj(ck, i).map(|p| p.0) == f.proj(ck, i).map(|p| p.0));
             prefix.then_some((j, o.len))
         })
@@ -164,7 +163,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let Some((j, taken)) = self.outer_field(f) else {
                     return Err(malformed("a binding captured before its binding (no home, no field of the environment above the place)"));
                 };
-                let at = self.env_places.at.get(j).copied().flatten().ok_or(malformed("a whole-binding field of an environment without its binding's home"))?;
+                let at = self.env_places.at.0.get(j).copied().flatten().ok_or(malformed("a whole-binding field of an environment without its binding's home"))?;
                 let at = self.resolve_place(at);
                 (at, taken, Some((j, taken == f.len)))
             }
@@ -182,7 +181,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     PlaceAt::Unsized(w, woff) => {
                         let l = self.layout(g).map_err(|error| Self::ty_err(e, error))?;
                         let li = usize::try_from(l).map_err(|_| malformed("a layout index past usize"))?;
-                        let layout = self.layouts.get(li).ok_or(malformed("a layout index past `layouts`"))?;
+                        let layout = self.layouts.0.get(li).ok_or(malformed("a layout index past `layouts`"))?;
                         if layout.is_union {
                             return Err(unsupported(e, "not lowered: a captured place below a union's field"));
                         }
@@ -198,7 +197,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         let ls_id = self.ls_of(g).map_err(|error| Self::ty_err(e, error))?;
                         let dyn_prefix = self.ls.dyn_chain(ls_id);
                         let fi = first.checked_add(field).and_then(|i| usize::try_from(i).ok()).ok_or(malformed("a field index past usize"))?;
-                        let &(_, foff, _) = self.layout_fields.get(fi).ok_or(malformed("a field index past `layout_fields`"))?;
+                        let &(_, foff, _) = self.layout_fields.0.get(fi).ok_or(malformed("a field index past `layout_fields`"))?;
                         let foff = i32::try_from(foff).map_err(|_| unsupported(e, "a field at 2 GiB or more"))?;
                         let addr = self.b.load(Ty::PTR, Flags::NONE, w, woff, MemAttrs::aligned(3));
                         if field + 1 == len {
@@ -266,34 +265,36 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let mask = self
             .field_mask(f.base)
             .ok_or(malformed("a binding a closure moves a part of without field flags (`scan_env_moves` did not mark it)"))?;
-        let start = self.moves.steps.len() as u32;
+        let start = self.moves.steps.0.len() as u32;
         for i in 0..f.len {
             let found = f.proj(self.checked, i).zip(f.ty_before(self.checked, i));
             let Some((CaptureProj::Field { variant, field }, before)) = found.map(|((p, _), t)| (p, t)) else {
-                self.moves.steps.truncate(start as usize);
+                self.moves.steps.0.truncate(start as usize);
                 return Err(unsupported(e, "not lowered: a closure moving a captured place through a dereference"));
             };
             let g = match self.ground_ty(before) {
                 Ok(g) => g,
                 Err(error) => {
-                    self.moves.steps.truncate(start as usize);
+                    self.moves.steps.0.truncate(start as usize);
                     return Err(Self::ty_err(e, error));
                 }
             };
             let (_, row, drops) = match self.env_field_offset(e, g, variant, field) {
                 Ok(found) => found,
                 Err(error) => {
-                    self.moves.steps.truncate(start as usize);
+                    self.moves.steps.0.truncate(start as usize);
                     return Err(error);
                 }
             };
             if drops {
-                self.moves.steps.truncate(start as usize);
+                self.moves.steps.0.truncate(start as usize);
                 return Err(unsupported(e, "a move out of a field of a type that implements `Drop` (E0509)"));
             }
-            self.moves.steps.push(Step::Field(row));
+            with alloc = self.cap_alloc {
+                self.moves.steps.0.push(Step::Field(row));
+            }
         }
-        let len = self.moves.steps.len() as u32 - start;
+        let len = self.moves.steps.0.len() as u32 - start;
         let Some(bit) = self.part_bit(mask, start, len, 0, Some(e))? else {
             return Err(unsupported(e, "a move out of more than 256 parts of one local (its bitset)"));
         };
@@ -442,12 +443,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 PlaceAt::Sized(at.0, at.1)
             }
         };
-        let j = u32::try_from(self.env_places.env.len()).map_err(|_| malformed("an environment of more than u32 fields"))?;
-        self.env_places.env.push(f);
-        self.env_places.at.push(Some(place));
-        self.env_places.owned.push(owned);
+        let j = u32::try_from(self.env_places.env.0.len()).map_err(|_| malformed("an environment of more than u32 fields"))?;
+        with alloc = self.cap_alloc {
+            self.env_places.env.0.push(f);
+        }
+        with alloc = self.cap_alloc {
+            self.env_places.at.0.push(Some(place));
+        }
+        with alloc = self.cap_alloc {
+            self.env_places.owned.0.push(owned);
+        }
         if owned.is_some() {
-            self.scope_pats.push(Held::EnvPlace(j));
+            with alloc = self.cap_alloc {
+                self.scope_pats.0.push(Held::EnvPlace(j));
+            }
         }
         Ok(())
     }
@@ -455,28 +464,34 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// The body of a closure holds field `f`, a whole binding, bound to its own home
     /// (closure.rs `run_closure`): kept beside the place fields for `cover`.
     pub(in crate::walk) fn note_env_whole(&mut self, f: EnvField) {
-        self.env_places.env.push(f);
-        self.env_places.at.push(None);
-        self.env_places.owned.push(None);
+        with alloc = self.cap_alloc {
+            self.env_places.env.0.push(f);
+        }
+        with alloc = self.cap_alloc {
+            self.env_places.at.0.push(None);
+        }
+        with alloc = self.cap_alloc {
+            self.env_places.owned.0.push(None);
+        }
     }
 
     /// After closure or `async` block `owner`'s environment is bound, still at the body's
     /// entry: with no place field, every use takes the plain path; else each owned field whose
     /// state changes under a branch or a loop gets its drop flag, set here.
     pub(in crate::walk) fn settle_env_places(&mut self, owner: ExprId) -> Result<(), BuildError> {
-        if self.env_places.at.iter().all(Option::is_none) {
-            self.env_places.env.clear();
-            self.env_places.at.clear();
-            self.env_places.owned.clear();
+        if self.env_places.at.0.iter().all(Option::is_none) {
+            self.env_places.env.0.clear();
+            self.env_places.at.0.clear();
+            self.env_places.owned.0.clear();
             return Ok(());
         }
-        for j in 0..self.env_places.owned.len() {
-            if self.env_places.owned[j].is_none() || !self.env_changes_under_branch(owner, j)? {
+        for j in 0..self.env_places.owned.0.len() {
+            if self.env_places.owned.0[j].is_none() || !self.env_changes_under_branch(owner, j)? {
                 continue;
             }
             let slot = self.b.slot(1, 0, SlotKind::Named);
             self.store_env_flag(slot, true);
-            if let Some(o) = self.env_places.owned[j].as_mut() {
+            if let Some(o) = self.env_places.owned.0[j].as_mut() {
                 o.flag = Some(slot);
             }
         }
@@ -517,7 +532,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let changes = match body.exprs[i] {
                 Expr::Field { .. } | Expr::TupleField { .. } => {
                     let Some(path) = use_path(body, self.checked, ExprId(x), 0).map_err(|error| path_error(ExprId(x), error))? else { continue };
-                    if cover(self.checked, &self.env_places.env, &path) != Cover::Exact(j) {
+                    if cover(self.checked, &self.env_places.env.0, &path) != Cover::Exact(j) {
                         continue;
                     }
                     // The context: the parent of the outermost parenthesis around the use.
@@ -541,14 +556,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
                 Expr::Struct { base: StructBase::Expr(base), .. } | Expr::Record { base: StructBase::Expr(base), .. } => {
                     let Some(base_path) = use_path(body, self.checked, base, u32::MAX).map_err(|error| path_error(base, error))? else { continue };
-                    if cover(self.checked, &self.env_places.env, &base_path) != Cover::Above {
+                    if cover(self.checked, &self.env_places.env.0, &base_path) != Cover::Above {
                         continue;
                     }
                     let (fru_idx, _) = self.checked.fru_fields_of(ExprId(x));
                     let mut takes = false;
                     for &field in fru_idx {
                         if let Ok(fp) = base_path.with_step(EnvStep::Field { variant: 0, field })
-                            && cover(self.checked, &self.env_places.env, &fp) == Cover::Exact(j)
+                            && cover(self.checked, &self.env_places.env.0, &fp) == Cover::Exact(j)
                         {
                             takes = true;
                             break;
@@ -584,8 +599,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// The owned field `j`'s state and place.
     fn env_owned(&self, j: usize) -> Result<(EnvOwned, (Value, i32)), BuildError> {
-        let o = self.env_places.owned.get(j).copied().flatten().ok_or(malformed("a drop-scope entry of an environment field the body does not own"))?;
-        let Some(PlaceAt::Sized(base, off)) = self.env_places.at.get(j).copied().flatten() else {
+        let o = self.env_places.owned.0.get(j).copied().flatten().ok_or(malformed("a drop-scope entry of an environment field the body does not own"))?;
+        let Some(PlaceAt::Sized(base, off)) = self.env_places.at.0.get(j).copied().flatten() else {
             return Err(malformed("an owned environment field without its place"));
         };
         Ok((o, (base, off)))
@@ -595,7 +610,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// state (a second move on a live path is borrowck's E0382). A field the body does not own
     /// is refused (a move out of a borrowed environment, E0507).
     pub(in crate::walk) fn env_moved(&mut self, e: ExprId, j: usize) -> Result<(), BuildError> {
-        let Some(o) = self.env_places.owned.get(j).copied().flatten() else {
+        let Some(o) = self.env_places.owned.0.get(j).copied().flatten() else {
             return Err(unsupported(e, "a move out of a captured place the closure's body does not own (E0507)"));
         };
         if let Some(slot) = o.flag {
@@ -605,7 +620,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if !o.init && self.live {
             return Err(unsupported(e, "a use of a captured place already moved (borrowck's E0382)"));
         }
-        if let Some(o) = self.env_places.owned[j].as_mut() {
+        if let Some(o) = self.env_places.owned.0[j].as_mut() {
             o.init = false;
         }
         Ok(())
@@ -620,7 +635,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 if o.init {
                     self.drop_at(o.g, at)?;
                 }
-                if kill && let Some(o) = self.env_places.owned[j as usize].as_mut() {
+                if kill && let Some(o) = self.env_places.owned.0[j as usize].as_mut() {
                     o.init = false;
                 }
             }
@@ -645,7 +660,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether drop-scope entry `Held::EnvPlace(j)` may be dropped here (walk/unwind_ladder.rs
     /// `held_pending`): by its flag, or held by its static state.
     pub(in crate::walk) fn env_place_pending(&self, j: u32) -> bool {
-        match self.env_places.owned.get(j as usize).copied().flatten() {
+        match self.env_places.owned.0.get(j as usize).copied().flatten() {
             Some(EnvOwned { flag: Some(_), .. }) => true,
             Some(EnvOwned { flag: None, init, .. }) => init,
             None => false,
@@ -657,14 +672,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// store, and it holds its value again. `Ok(false)`: `lhs` is no owned field (walk.rs
     /// `assign_over` takes it).
     pub(in crate::walk) fn assign_env_place(&mut self, lhs: ExprId, at: (Value, i32), v: V, repr: Repr) -> Result<bool, BuildError> {
-        if self.env_places.owned.iter().all(Option::is_none) {
+        if self.env_places.owned.0.iter().all(Option::is_none) {
             return Ok(false);
         }
         let Some(path) = use_path(self.body, self.checked, lhs, 0).map_err(|error| path_error(lhs, error))? else {
             return Ok(false);
         };
-        let Cover::Exact(j) = cover(self.checked, &self.env_places.env, &path) else { return Ok(false) };
-        if self.env_places.owned.get(j).copied().flatten().is_none() {
+        let Cover::Exact(j) = cover(self.checked, &self.env_places.env.0, &path) else { return Ok(false) };
+        if self.env_places.owned.0.get(j).copied().flatten().is_none() {
             return Ok(false);
         }
         self.drop_env_place(j as u32, false)?;
@@ -673,7 +688,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         match o.flag {
             Some(slot) => self.store_env_flag(slot, true),
             None => {
-                if let Some(o) = self.env_places.owned[j].as_mut() {
+                if let Some(o) = self.env_places.owned.0[j].as_mut() {
                     o.init = true;
                 }
             }
@@ -706,15 +721,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// closure/async body: such a place CAN be moved out of (evaluated as a temporary via
     /// `env_moved`), so `scrutinee_in_place` must not treat it as an unowned place.
     pub(super) fn is_owned_env_place(&self, e: ExprId) -> Result<bool, BuildError> {
-        if self.env_places.env.is_empty() {
+        if self.env_places.env.0.is_empty() {
             return Ok(false);
         }
         let Some(path) = use_path(self.body, self.checked, e, 0).map_err(|error| path_error(e, error))? else {
             return Ok(false);
         };
-        match cover(self.checked, &self.env_places.env, &path) {
+        match cover(self.checked, &self.env_places.env.0, &path) {
             Cover::Exact(j) | Cover::Under { j, .. } => {
-                Ok(self.env_places.owned.get(j).and_then(|o| *o).is_some())
+                Ok(self.env_places.owned.0.get(j).and_then(|o| *o).is_some())
             }
             _ => Ok(false),
         }
@@ -751,7 +766,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     ) -> Result<(), BuildError> {
         match cover(self.checked, self.env_places.fields(), field_path) {
             Cover::Exact(j) => {
-                let Some(at_raw) = self.env_places.at.get(j).copied().flatten() else {
+                let Some(at_raw) = self.env_places.at.0.get(j).copied().flatten() else {
                     return Err(malformed("a captured place field without its place in `env_places`"));
                 };
                 let PlaceAt::Sized(fbase, foff) = self.resolve_place(at_raw) else {
@@ -767,7 +782,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 self.store(val, drepr, dst)
             }
             Cover::RefOf(j) => {
-                let Some(at_raw) = self.env_places.at.get(j).copied().flatten() else {
+                let Some(at_raw) = self.env_places.at.0.get(j).copied().flatten() else {
                     return Err(malformed("a captured place field without its place in `env_places`"));
                 };
                 match self.resolve_place(at_raw) {
@@ -784,15 +799,15 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     }
 
     pub(in crate::walk) fn env_use(&mut self, e: ExprId, adjusted: u32, value: bool) -> Result<bool, BuildError> {
-        if self.env_places.env.is_empty() {
+        if self.env_places.env.0.is_empty() {
             return Ok(false);
         }
         let Some(path) = use_path(self.body, self.checked, e, adjusted).map_err(|error| path_error(e, error))? else {
             return Ok(false);
         };
-        match cover(self.checked, &self.env_places.env, &path) {
+        match cover(self.checked, &self.env_places.env.0, &path) {
             Cover::Exact(j) => {
-                let Some(at) = self.env_places.at.get(j).copied().flatten() else { return Ok(false) };
+                let Some(at) = self.env_places.at.0.get(j).copied().flatten() else { return Ok(false) };
                 match self.resolve_place(at) {
                     PlaceAt::Sized(base, off) => {
                         if !value {
@@ -818,7 +833,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
             }
             Cover::RefOf(j) => {
-                let Some(at) = self.env_places.at.get(j).copied().flatten() else { return Ok(false) };
+                let Some(at) = self.env_places.at.0.get(j).copied().flatten() else { return Ok(false) };
                 match self.resolve_place(at) {
                     PlaceAt::Sized(base, off) => {
                         let p = self.address((base, off));

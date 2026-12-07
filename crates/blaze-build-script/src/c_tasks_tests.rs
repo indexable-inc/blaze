@@ -17,6 +17,7 @@
 
 use blaze_ids::ContentId;
 use blaze_own::{AString, AVec, Alloc, String, Vec};
+use crate::guarded::{Scratch, guard};
 
 use crate::c_tasks::{
     Area, CCompiler, CStore, CompilerKind, Compile, Compiled, FactError, FileRef, GuestRoots, PlanError, Refused, RequestWhy, StoreFailed, TaskError, Today, Todays, Toolchain, plan,
@@ -53,16 +54,16 @@ const FLAG_CHECK_C: &str = "int main(void) { return 0; }\n";
 /// `ar` names its object), three compiles, an `ar cq` and an `ar s`; `static=foo` in `OUT_DIR`.
 fn script_record(alloc: Alloc<'_>) -> AVec<'_, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
-    let o = |name: &str| {
-        let mut path = own(OUT, alloc);
-        path.push('/');
-        path.push_str(name);
+    let o = |name: &str| with alloc = alloc {
+        let mut path = guard(blaze_own::cap::String::from_str(OUT), alloc);
+        path.0.push('/');
+        path.0.push_str(name);
         path
     };
     let (detect, check, check_c) = (o("detect_compiler_family.c"), o("flag_check"), o("flag_check.c"));
     let (a, b, c, lib) = (o("a.o"), o("b.o"), o("c.o"), o("libfoo.a"));
-    let (detect, check, check_c) = (detect.as_str(), check.as_str(), check_c.as_str());
-    let (a, b, c, lib) = (a.as_str(), b.as_str(), c.as_str(), lib.as_str());
+    let (detect, check, check_c) = (detect.0.as_str(), check.0.as_str(), check_c.0.as_str());
+    let (a, b, c, lib) = (a.0.as_str(), b.0.as_str(), c.0.as_str(), lib.0.as_str());
     let requests: [&[&str]; 7] = [
         &["cc", "-E", detect],
         &["cc", "-Wno-unused-command-line-argument", "-Wlogical-op", "-o", check, "-c", check_c],
@@ -426,12 +427,15 @@ fn a_cl_style_record_is_refused_by_name() {
 #[test]
 fn the_archive_is_deterministic_and_reads_as_bsd() {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut one = Vec::new_in(alloc);
-    let mut two = Vec::new_in(alloc);
     let members: [(&str, &[u8]); 2] = [("a.o", b"abc".as_slice()), ("a-long-member-name-x.o", b"0123".as_slice())];
-    write_archive(&members, &mut one);
-    write_archive(&members, &mut two);
-    assert_eq!(one, two);
+    let (one, two) = with alloc = alloc {
+        let mut one = Scratch::new();
+        let mut two = Scratch::new();
+        write_archive(&members, &mut one);
+        write_archive(&members, &mut two);
+        (one, two)
+    };
+    assert_eq!(one.as_slice(), two.as_slice());
     assert!(one.starts_with(b"!<arch>\n#1/4 "));
     // The first member: a header at 8, the name padded so the data starts at 72 (a multiple of
     // 8), three bytes, one pad byte to the next even offset.
@@ -663,10 +667,11 @@ fn tempos_argument_shapes_read_as_clang_takes_them() {
 
 /// The built record's key (c_tasks_built.rs `built_key`) moves with each input it names, and
 /// with nothing else; a built record opens to the payload it was made of, and a deferred
+use crate::c_tasks_built::{Pinned, built_key, encode_built, open_built};
+
 /// script record (no magic) does not open as one.
 #[test]
 fn the_built_key_moves_with_each_input() {
-    use crate::c_tasks_built::{Pinned, built_key, encode_built, open_built};
     let pinned = Pinned { source: [1; 32], files: [2; 32] };
     let dep = [("/deps/zstd", [6; 32])];
     let key = |out: u8, tc: &Toolchain<'_>, pinned: Pinned, demand: &[&str], deps: &[(&str, [u8; 32])], tree: Option<[u8; 32]>| built_key(ContentId([out; 32]), tc, pinned, demand, deps, tree);
@@ -693,9 +698,12 @@ fn the_built_key_moves_with_each_input() {
     assert_ne!(tree, key(9, &toolchain(7), pinned, &["static=foo"], &dep, Some([5; 32])), "a changed tool or OS build is another built record");
     let alloc = blaze_own::testing::heap().alloc();
     let record = script_record(alloc);
-    let mut payload: AVec<'_, u8> = Vec::new_in(alloc);
-    payload.push(1);
-    payload.extend_from_slice(&record);
+    let payload = with alloc = alloc {
+        let mut payload = Scratch::with_capacity(record.len() + 1);
+        payload.push(1);
+        payload.extend_from_slice(&record);
+        payload
+    };
     let mut built: AVec<'_, u8> = Vec::new_in(alloc);
     encode_built(&payload, &mut built);
     assert_eq!(open_built(&built), Some(&payload[..]));

@@ -21,10 +21,12 @@
 #![blaze::sans_io]
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_own::cap::String as CapString;
 use blaze_own::{AString, Alloc, String};
 
 use blaze_pins::{CARGO_V, COMMIT_DATE, COMMIT_HASH, RELEASE, RUSTC_LLVM, RUSTC_V};
 
+use crate::guarded::{Guarded, Scratch, guard};
 use crate::probe_ask::{Ask, classify};
 
 // The version answers are the pin's facts (pins/rust.txt and the recorded `rustc -vV` in
@@ -43,9 +45,11 @@ pub fn is_cargo_version(program: &str, args: &[&str]) -> bool {
 
 /// The text `cargo -V` prints.
 pub fn cargo_version<'a>(alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::from_str_in(CARGO_V, alloc);
-    out.push('\n');
-    out
+    with alloc = alloc {
+        let mut out = guard(CapString::from_str(CARGO_V), alloc);
+        out.0.push('\n');
+        String::from_str_in(out.0.as_str(), alloc)
+    }
 }
 
 /// The programs of a C toolchain a script spawns through `cc`, `cmake` or by hand: answered
@@ -76,8 +80,13 @@ pub fn is_deferred_tool(program: &str, args: &[&str]) -> bool {
 
 /// The text `rustc` prints for a version request.
 pub fn version<'a>(verbose: bool, host: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let mut out = String::from_str_in(RUSTC_V, alloc);
-    out.push('\n');
+    let text = with alloc = alloc { version_text(verbose, host) };
+    String::from_str_in(text.0.as_str(), alloc)
+}
+
+pub(super) fn version_text<'a>(verbose: bool, host: &str) -> Guarded<'a, CapString> using alloc: Alloc<'a> {
+    let mut out = guard(CapString::from_str(RUSTC_V), alloc);
+    out.0.push('\n');
     if verbose {
         for (key, value) in [
             ("binary", "rustc"),
@@ -87,10 +96,10 @@ pub fn version<'a>(verbose: bool, host: &str, alloc: Alloc<'a>) -> AString<'a> {
             ("release", RELEASE),
             ("LLVM version", RUSTC_LLVM),
         ] {
-            out.push_str(key);
-            out.push_str(": ");
-            out.push_str(value);
-            out.push('\n');
+            out.0.push_str(key);
+            out.0.push_str(": ");
+            out.0.push_str(value);
+            out.0.push('\n');
         }
     }
     out
@@ -127,19 +136,24 @@ pub struct Known {
 /// Panics when a row's arguments are not a try-compile: they are fixed text, each row read by
 /// `pinned_rows_read_as_try_compiles` (tests.rs).
 pub fn pinned_rows<'a>(target: &str, known: &[Known], alloc: Alloc<'a>) -> blaze_own::AVec<'a, Row> {
-    let mut rows = blaze_own::Vec::with_capacity_in(known.len(), alloc.clone());
-    for k in known {
-        let mut args = blaze_own::Vec::with_capacity_in(k.args.len() + 1, alloc.clone());
-        args.extend_from_slice(k.args);
-        args.push("-");
-        let key = match classify(&args, alloc.clone()) {
-            Ok(Ask::Compile(compile)) => compile.key(target, k.snippet.as_bytes()),
-            other => panic!("the pinned probe `{}` is not a try-compile: {other:?}", k.probe),
-        };
-        rows.push(Row { key, accepted: k.accepted });
-    }
+    let mut rows = blaze_own::Vec::from_iter_in(known.iter().map(|k| {
+        with alloc = alloc {
+            pinned_row(target, k)
+        }
+    }), alloc);
     rows.sort_by(|a, b| a.key.cmp(&b.key));
     rows
+}
+
+fn pinned_row(target: &str, known: &Known) -> Row using alloc: Alloc<'_> {
+    let mut args = Scratch::with_capacity(known.args.len() + 1);
+    args.extend_from_slice(known.args);
+    args.push("-");
+    let key = match classify(&args[..], alloc) {
+        Ok(Ask::Compile(compile)) => compile.key(target, known.snippet.as_bytes()),
+        other => panic!("the pinned probe `{}` is not a try-compile: {other:?}", known.probe),
+    };
+    Row { key, accepted: known.accepted }
 }
 
 /// The answers for the pinned nightly, sorted by key: [`pinned_rows`] of the known probes and

@@ -16,7 +16,8 @@ use blaze_drive::{Key, Kind, Name};
 use blaze_engine::last::{LastAnswer, NextAnswer, NextRow, Touched};
 use blaze_engine::{Answer, Buffer, CellId, Done, Edit, Engine, Finished, Fold, Phase, Planned, Pool, SVec, Scope, Stage, Task, View, drive};
 use blaze_ids::ContentId;
-use blaze_own::{AVec, SharedAlloc, Vec};
+use blaze_own::{SharedAlloc, Vec};
+use crate::guarded::Scratch;
 
 use crate::engine_answer::{Facts, Printed};
 use crate::engine_answer_rows::{Close, Counts, RowPayload, RowsAnswer, RowsNext, RowsWritten, StoreSink, load_root, load_rows, root_names, summary, write_effects};
@@ -503,7 +504,7 @@ struct Ran {
     gen_owed: u64,
     touched: Touched,
     written: RowsWritten,
-    entered: AVec<'static, Name>,
+    entered: Scratch<'static, Name>,
 }
 
 /// HISTORY: thirty requests of one file (signatures toggled and toggled back, bodies made new,
@@ -638,15 +639,21 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
             let finished = request(&world, if first { Handed::Whole } else { how }, last, opts.heap.shared(), plant);
             let (effects, written) = finished.answer.commit(&close(&world), Plant::None, alloc).expect("the rows commit");
             write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
-            let mut entered: AVec<'static, Name> = Vec::new_in(alloc);
-            entered.extend(finished.entered.iter().copied());
+            let entered = with alloc = alloc {
+                let mut entered = Scratch::new();
+                entered.extend_from_iter(finished.entered.iter().copied());
+                entered
+            };
             Ran { extras: compared.extras, gen_owed: compared.gen_owed, touched: finished.touched, written, entered }
         });
         let ours = request(&world, Handed::Whole, core::mem::replace(&mut memory, Answer::new_in(shared)), shared, blaze_engine::Plant::None);
         memory = ours.answer;
-        let mut mem_entered: AVec<'_, Name> = Vec::new_in(alloc);
-        mem_entered.extend(ours.entered.iter().copied());
-        mem_entered.sort_unstable();
+        let mem_entered = with alloc = alloc {
+            let mut entered = Scratch::new();
+            entered.extend_from_iter(ours.entered.iter().copied());
+            entered.sort_unstable();
+            entered
+        };
         let mut rows_entered = ran.entered;
         rows_entered.sort_unstable();
         for name in mem_entered.iter() {
@@ -727,12 +734,14 @@ fn a_cut_commit_leaves_the_last_answer_whole() {
     let before = base.open(names.checkout.as_str()).expect("the first answer opens");
     let first = before.serial();
     let probe = |answer: &RowsAnswer<'_>| -> super::engine_answer_rows_tests::Asked {
-        let mut names_asked: AVec<'_, Name> = Vec::new_in(alloc);
-        names_asked.extend((0..ITEMS).flat_map(|i| [head(i), body(i)]));
-        let mut cells: AVec<'_, CellId> = Vec::new_in(alloc);
-        cells.extend((0..ITEMS).flat_map(|i| [CellId { of: file_name(), cell: item_cell(SIG, i) }, CellId { of: head(i), cell: CELL }]));
-        let files = [file_name()];
-        ask(answer, &names_asked, &cells, &files, &first_world.tree(), &TreeDigest([0; 32]))
+        with alloc = alloc {
+            let mut names_asked = Scratch::new();
+            names_asked.extend_from_iter((0..ITEMS).flat_map(|i| [head(i), body(i)]));
+            let mut cells = Scratch::new();
+            cells.extend_from_iter((0..ITEMS).flat_map(|i| [CellId { of: file_name(), cell: item_cell(SIG, i) }, CellId { of: head(i), cell: CELL }]));
+            let files = [file_name()];
+            ask(answer, &names_asked, &cells, &files, &first_world.tree(), &TreeDigest([0; 32]))
+        }
     };
     let asked_first = probe(&before);
     let mut owed_seen = false;

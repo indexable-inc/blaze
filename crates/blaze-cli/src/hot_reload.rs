@@ -23,7 +23,8 @@ use blaze_launch::wire::run::{
 };
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::Alloc;
+use crate::guarded::Scratch;
 use blaze_sys::Timespec;
 use blaze_sys::fs_watch::{
     ChangedToken, DebounceOpts, FsWatcher, MAX_WATCHED_FDS, WatchDebouncer, WatchError,
@@ -562,7 +563,7 @@ impl LiveReloadSession {
         now_ns: u64,
         alloc: Alloc<'_>,
     ) -> Result<DiffOutcome, HotReloadError> {
-        let mut binds: AVec<'_, PatchBind> = Vec::new_in(alloc);
+        let mut binds = with alloc = alloc { Scratch::new() };
         let mut names = std::vec::Vec::new();
         let mut updates = std::vec::Vec::new();
 
@@ -591,11 +592,13 @@ impl LiveReloadSession {
                 *seq = seq.wrapping_add(1);
                 offset = end;
             }
-            binds.push(PatchBind {
-                slot: live.slot,
-                record: cand.record_id,
-                sig_hash: cand.sig_hash,
-            });
+            with alloc = alloc {
+                binds.push(PatchBind {
+                    slot: live.slot,
+                    record: cand.record_id,
+                    sig_hash: cand.sig_hash,
+                });
+            }
             let label = if cand.label.is_empty() {
                 live.label.clone()
             } else {

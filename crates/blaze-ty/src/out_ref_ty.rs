@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(uw1, UnwindDropPlan::DropFields { elem_ty: elem, mask: m1 });
         assert!(uw1.needs_drop());
         assert_eq!(uw1.field_mask(), Some(m1));
-        assert_eq!(m1.iter_initialized().collect::<std::vec::Vec<_>>(), std::vec![2]);
+        assert!(m1.iter_initialized().eq([2]));
 
         // Initialize field 0 -> fields {0, 2} initialized, field 1 still missing.
         let s2 = transition_write_field(single, s1, 0, 3).unwrap();
@@ -1073,7 +1073,7 @@ mod tests {
             panic!("expected PartialFields, got {s2:?}");
         };
         assert_eq!(m2.first_uninit_field(), Some(1));
-        assert_eq!(m2.iter_initialized().collect::<std::vec::Vec<_>>(), std::vec![0, 2]);
+        assert!(m2.iter_initialized().eq([0, 2]));
         assert_eq!(
             check_exit_state(single, s2),
             InitPathVerdict::Rejected(OutRefError::NotInitializedOnExit)

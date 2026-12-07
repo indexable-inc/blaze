@@ -21,7 +21,7 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, Alloc, String, Vec};
 use blaze_spawn::{Input, MACHINE_V1, Personality, RequestError, SpawnRequest, Tool};
 
 use crate::probe::is_c_tool;
@@ -213,7 +213,6 @@ fn rule(error: &RequestError) -> RequestRule {
 pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Result<SpawnRequest<'a>, CRequestError> {
     let mut start = 0usize;
     let mut program: Option<(ArgAt, &str)> = None;
-    let mut args: AVec<'a, AString<'a>> = Vec::new_in(alloc);
     let sysroot = input_path(&at.sysroot);
     for (index, text) in argv_nul.split('\0').enumerate() {
         let place = ArgAt { index: index as u32, start: start as u32, end: (start + text.len()) as u32 };
@@ -228,7 +227,6 @@ pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Resu
         if !in_view(text, at.seen.mount(), sysroot) {
             return Err(CRequestError::HostPath { arg: place });
         }
-        args.push(own(text, alloc));
     }
     let Some((place, text)) = program else { return Err(CRequestError::Empty) };
     if !is_c_tool(text) {
@@ -240,29 +238,23 @@ pub fn to_spawn<'a>(argv_nul: &str, at: &CContext<'_>, alloc: Alloc<'a>) -> Resu
     } else {
         at.tools.iter().find(|tool| tool.name.as_str() == name).ok_or(CRequestError::ToolNotPinned { program: place })?
     };
-    let mut tools: AVec<'a, Tool<'a>> = Vec::new_in(alloc);
-    at.tools.iter().for_each(|tool| tools.push(own_tool(tool, alloc)));
-    let mut reads: AVec<'a, Input<'a>> = Vec::new_in(alloc);
-    reads.push(Input::Tree { path: own(at.seen.mount(), alloc), digest: at.package_tree });
-    reads.push(own_input(&at.sysroot, alloc));
-    let mut writes: AVec<'a, AString<'a>> = Vec::new_in(alloc);
-    writes.push(own(OUT, alloc));
-    let mut present: AVec<'a, (AString<'a>, ContentId)> = Vec::new_in(alloc);
-    at.out_present.iter().for_each(|(path, digest)| present.push((own(path, alloc), *digest)));
     SpawnRequest::new(
         at.step,
         Personality::Xnu,
         MACHINE_V1,
         at.userland,
         own_tool(pinned, alloc),
-        tools,
-        args,
+        Vec::from_iter_in(at.tools.iter().map(|tool| own_tool(tool, alloc)), alloc),
+        Vec::from_iter_in(argv_nul.split('\0').skip(1).map(|text| own(text, alloc)), alloc),
         Vec::new_in(alloc),
         own(at.cwd, alloc),
         Vec::new_in(alloc),
-        reads,
-        writes,
-        present,
+        Vec::from_iter_in(
+            [Input::Tree { path: own(at.seen.mount(), alloc), digest: at.package_tree }, own_input(&at.sysroot, alloc)],
+            alloc,
+        ),
+        Vec::from_iter_in([own(OUT, alloc)], alloc),
+        Vec::from_iter_in(at.out_present.iter().map(|(path, digest)| (own(path, alloc), *digest)), alloc),
     )
     .map_err(|error| CRequestError::Request(rule(&error)))
 }

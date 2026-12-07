@@ -38,14 +38,20 @@ fn awaits_body(t: &Tape) -> Result<(Func<TestHeap>, Shape), BuildError> {
     let (_state, cx) = (b.param(Ty::PTR), b.param(Ty::I64));
     let count = 2 + t.below(3, "futures") as usize;
     let test_alloc = blaze_own::testing::heap().alloc();
-    let mut futures = blaze_own::AVec::new_in(test_alloc);
+    let mut futures = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<(SlotId, u32)>| with alloc = test_alloc { v.free() },
+    );
     for _ in 0..count {
         let cells = 1 + t.below(FUTURE_CELLS_MOST, "a future's cells") as u32;
-        futures.push((b.slot(8 * cells, 3, SlotKind::Temp), cells));
+        with alloc = test_alloc { futures.push((b.slot(8 * cells, 3, SlotKind::Temp), cells)) };
     }
-    let mut live = blaze_own::AVec::new_in(test_alloc);
+    let mut live = blaze_own::LinearGuard::new(
+        blaze_own::cap::Vec::new(),
+        move |v: blaze_own::cap::Vec<bool>| with alloc = test_alloc { v.free() },
+    );
     for _ in 0..count {
-        live.push(false);
+        with alloc = test_alloc { live.push(false) };
     }
     let (mut made, mut points) = (0u64, 0u32);
     let finish = |b: &mut Builder<TestHeap, Full>, (slot, cells): (SlotId, u32)| {

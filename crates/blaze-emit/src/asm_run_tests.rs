@@ -11,6 +11,7 @@ use blaze_lir::{
     builder::{AsmOperand, AsmPiece, RegKind},
     func::{AsmOperandKind, Func},
 };
+use blaze_own::cap::Vec;
 
 use crate::tests::{ISA, emitted_for, one, run};
 
@@ -36,16 +37,16 @@ fn block(params: &[Ty], ret: Ty, template: &[AsmPiece<'_>], operands: &[AsmOpera
 }
 
 /// `func` emitted and placed, called on each of `cases`' arguments.
-fn calls(func: &Func<Global>, cases: &[[u64; 4]]) -> blaze_own::AVec<'static, u64> {
+fn calls(func: &Func<Global>, cases: &[[u64; 4]]) -> Vec<u64> {
     calls_view(func.view(), cases)
 }
 
-fn calls_view(func: blaze_lir::View<'_>, cases: &[[u64; 4]]) -> blaze_own::AVec<'static, u64> {
+fn calls_view(func: blaze_lir::View<'_>, cases: &[[u64; 4]]) -> Vec<u64> {
     let code = emitted_for(func, &[], ISA).unwrap_or_else(|e| panic!("the block emits: {e}"));
     let exec = run::place(&code, |fixup| panic!("no literal word: {fixup:?}"));
-    let mut out = blaze_own::AVec::new_in(blaze_own::testing::heap().alloc());
+    let mut out = Vec::new();
     for &args in cases {
-        out.push(run::call(&exec, args));
+        with alloc = blaze_own::testing::heap().alloc() { out.push(run::call(&exec, args)); }
     }
     out
 }
@@ -53,7 +54,9 @@ fn calls_view(func: blaze_lir::View<'_>, cases: &[[u64; 4]]) -> blaze_own::AVec<
 #[test]
 fn backward_countdown_runs() {
     let f = block(&[Ty::I64], Ty::I64, &[AsmPiece::Text("2: sub x3, x3, #1\ncbnz x3, 2b")], &[explicit(AsmOperandKind::InOut, "x3")]);
-    assert_eq!(calls(&f, &[[5, 0, 0, 0]]), [0]);
+    let got = calls(&f, &[[5, 0, 0, 0]]);
+    assert_eq!(got.as_slice(), [0]);
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); }
     println!("asm::countdown: 5 -> 0");
 }
 
@@ -63,7 +66,9 @@ fn forward_branch_runs() {
         &[Ty::I64], Ty::I64, &[AsmPiece::Text("tbz x3, #32, 2f\nsub x3, x3, #1\n2:")],
         &[explicit(AsmOperandKind::InOut, "x3")],
     );
-    assert_eq!(calls(&f, &[[7, 0, 0, 0], [1 << 32, 0, 0, 0]]), [7, u64::from(u32::MAX)]);
+    let got = calls(&f, &[[7, 0, 0, 0], [1 << 32, 0, 0, 0]]);
+    assert_eq!(got.as_slice(), [7, u64::from(u32::MAX)]);
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); }
     println!("asm::forward: bit 32 selects skip or subtract");
 }
 
@@ -120,7 +125,7 @@ fn crc32_runs() {
     );
     let cases = [[0xffff_ffff, 0x61, 0, 0], [0, 0, 0, 0], [0x1234_5678, 0xff, 0, 0], [0xdead_beef, 0x80, 0, 0]];
     let got = calls(&b, &cases);
-    for (args, got) in cases.iter().zip(&got) {
+    for (args, got) in cases.iter().zip(got.iter()) {
         let want = crc_model(args[0] as u32, args[1], 1, 0xedb8_8320);
         assert_eq!(*got, u64::from(want), "crc32b {:#x}, {:#x}", args[0], args[1]);
     }
@@ -131,11 +136,13 @@ fn crc32_runs() {
         &[class(AsmOperandKind::InOut, "reg"), class(AsmOperandKind::In, "reg")],
     );
     let cases = [[0xffff_ffff, 0x0123_4567_89ab_cdef, 0, 0], [0, 0, 0, 0], [1, u64::MAX, 0, 0], [0xcafe, 0x8000_0000_0000_0001, 0, 0]];
-    for (args, got) in cases.iter().zip(calls(&cx, &cases)) {
+    let got_cx = calls(&cx, &cases);
+    for (args, &got) in cases.iter().zip(got_cx.iter()) {
         let want = crc_model(args[0] as u32, args[1], 8, 0x82f6_3b78);
         assert_eq!(got, u64::from(want), "crc32cx {:#x}, {:#x}", args[0], args[1]);
     }
     println!("asm::crc32: crc32b(0xffffffff, 0x61) = {:#x}; crc32cx matches on {} cases", got[0], cases.len());
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); got_cx.free(); }
 }
 
 /// `fsqrt` of a `d` and an `s` register (`inout(vreg)`, the value's bits in an integer): the
@@ -152,7 +159,7 @@ fn fsqrt_runs() {
     );
     let xs = [4.0f64, 2.0, 0.25, 1e300, 0.0];
     let got = calls(&d, &xs.map(|x| [x.to_bits(), 0, 0, 0]));
-    for (x, got) in xs.iter().zip(&got) {
+    for (x, got) in xs.iter().zip(got.iter()) {
         assert_eq!(*got, x.sqrt().to_bits(), "fsqrt d of {x}");
     }
     assert_eq!(got[0], 2.0f64.to_bits(), "the square root of 4.0");
@@ -164,7 +171,7 @@ fn fsqrt_runs() {
     );
     let ys = [9.0f32, 2.0, 1e-30];
     let got_s = calls(&s, &ys.map(|y| [u64::from(y.to_bits()), 0, 0, 0]));
-    for (y, got) in ys.iter().zip(&got_s) {
+    for (y, got) in ys.iter().zip(got_s.iter()) {
         assert_eq!(*got, u64::from(y.sqrt().to_bits()), "fsqrt s of {y}");
     }
     println!(
@@ -173,6 +180,7 @@ fn fsqrt_runs() {
         got[0],
         f32::from_bits(got_s[0] as u32)
     );
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); got_s.free(); }
 }
 
 /// cmov's shape (cmov 0.4 aarch64.rs): `tst` of the condition's low byte, then `csel` on
@@ -205,10 +213,11 @@ fn tst_csel_runs() {
     let (a, b) = (0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd);
     let conditions = [0u64, 1, 0x80, 0x100];
     let got = calls(&f, &conditions.map(|c| [a, b, c, 0]));
-    for (c, got) in conditions.iter().zip(got) {
+    for (c, &got) in conditions.iter().zip(got.iter()) {
         let want = if c & 0xff != 0 { a } else { b };
         assert_eq!(got, want, "condition {c:#x}");
     }
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); }
     println!("asm::tst+csel: {} conditions, each selected as its low byte says", conditions.len());
 }
 
@@ -226,9 +235,11 @@ fn explicit_register_kept_apart() {
         &[explicit(AsmOperandKind::InOut, "x9"), class(AsmOperandKind::In, "reg")],
     );
     let cases = [[0xf0f0, 0x0ff0, 0, 0], [u64::MAX, 1, 0, 0], [0, 0, 0, 0]];
-    for (args, got) in cases.iter().zip(calls(&f, &cases)) {
+    let got = calls(&f, &cases);
+    for (args, &got) in cases.iter().zip(got.iter()) {
         assert_eq!(got, args[0] ^ args[1], "{:#x} ^ {:#x}", args[0], args[1]);
     }
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); }
     println!("asm::explicit: x9 kept apart from the class operand");
 }
 
@@ -265,10 +276,11 @@ fn cmeq_on_vectors_runs() {
         .unwrap_or_else(|why| panic!("an `asm!` block on `u8x16` legalizes: {why}"));
     let legal = legal.expect("a function holding vectors is rewritten");
     let got = calls_view(legal.view(), &cases);
-    for (args, got) in cases.iter().zip(&got) {
+    for (args, got) in cases.iter().zip(got.iter()) {
         assert_eq!(*got, model(args[0], args[1]), "cmeq of {:#x} and {:#x}", args[0], args[1]);
     }
     println!("asm::cmeq: {:#x}; vector operands through legalize", got[1]);
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); }
 }
 
 /// quanta's `mrs {}, cntvct_el0` (an output only): two reads, the second no earlier.
@@ -278,6 +290,7 @@ fn cmeq_on_vectors_runs() {
 fn cntvct_reads() {
     let f = block(&[], Ty::I64, &[AsmPiece::Text("mrs "), op(0, None), AsmPiece::Text(", cntvct_el0")], &[class(AsmOperandKind::Out, "reg")]);
     let got = calls(&f, &[[0; 4], [0; 4]]);
-    assert!(got[0] != 0 && got[1] >= got[0], "cntvct_el0 read {got:x?}");
+    assert!(got[0] != 0 && got[1] >= got[0], "cntvct_el0 read {:x?}", got.as_slice());
+    with alloc = blaze_own::testing::heap().alloc() { got.free(); }
     println!("asm::cntvct: two reads, nondecreasing");
 }

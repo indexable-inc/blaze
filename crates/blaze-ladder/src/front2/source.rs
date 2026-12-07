@@ -29,9 +29,13 @@
 use core::cell::{Cell, OnceCell, Ref, RefCell};
 
 use blaze_hash::HashMap;
+use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
+use blaze_own::cap::Vec;
 use blaze_own::{ARc, AVec, Alloc, Bump, Erased, LocalShare};
 use blaze_scope::attr_values::RowValue;
+use blaze_scope::crate_roots::RootsLost;
+use blaze_scope::expansion_origins::OriginsView;
 use blaze_scope::items_record::{CurrentFile, ImplRow, ItemsDecoded, ItemsRecord, ItemsRecordError, LoadItems, RecordItems};
 use blaze_scope::names::{self, PathError, Resolved, Unheld, VariantHit, Why, World, Written};
 use blaze_scope::names_record::{Decoded, NamesRecord, NamesRecordError, Verified};
@@ -44,6 +48,9 @@ use bstd::sync::{Agree, AssumedPure, Memo, MemoOpts, MemoTryError};
 mod item_grain;
 
 use super::index::ImplAt;
+use super::item_site::{MarksLost, marks_of_column};
+use crate::guarded::Covariant;
+use crate::seam::PositionGap;
 
 /// The names as this command solved them: the first [`NamesSource`].
 pub type Solved<'n> = &'n Names<'n>;
@@ -717,7 +724,6 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn text_marks(self, krate: usize, call: ItemKey) -> Result<Option<blaze_scope::crate_roots::TextMarks<'n>>, super::item_site::MarksLost> {
-        use super::item_site::{MarksLost, marks_of_column};
         let made = self.crates().get(krate).and_then(|c| c.expansions.get(&call)).and_then(|e| e.made).ok_or(MarksLost::NoExpansion { call })?;
         // The column the solve opened once when it made the text (blaze-scope resolve.rs
         // `ExpansionText::column`): O(1).
@@ -866,8 +872,9 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         // The sorted copy is a task frame's, given back when every row is handed out.
         blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
             let scratch = blaze_own::Erased::new(frame);
-            let mut rows: AVec<'_, (ItemKey, ItemKey)> = AVec::new_in(scratch.handle());
-            rows.extend(self.items(krate).map(|(key, module, _)| (key, module)));
+            let alloc = scratch.handle();
+            let mut rows = Covariant::new(Vec::new(), alloc);
+            with alloc = alloc { rows.extend_from_iter(self.items(krate).map(|(key, module, _)| (key, module))) };
             rows.sort_unstable_by_key(|&(key, _)| key);
             for &(key, module) in rows.iter() {
                 each(key, module);
@@ -883,7 +890,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         if c.implicit.proc_macro {
             return true;
         }
-        let mut rows: AVec<'_, (ItemKey, Option<&'n str>, bool, bool)> = AVec::new_in(alloc);
+        let mut rows = Covariant::new(Vec::new(), alloc);
         for (key, _, _) in self.items(krate) {
             if self.kind_of_item(key) != Some(ItemKind::Function) {
                 continue;
@@ -898,7 +905,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             let no_mangle = head.contains("no_mangle");
             let export_name = head.contains("export_name");
             if no_mangle || export_name {
-                rows.push((key, self.name_of(key), no_mangle, export_name));
+                with alloc = alloc { rows.push((key, self.name_of(key), no_mangle, export_name)) };
             }
         }
         rows.sort_unstable_by_key(|&(key, ..)| key);
@@ -1098,7 +1105,7 @@ pub struct LoadedExpansion<'n> {
 /// key). Bounded by the expansion rows of the records' items records (each call is read
 /// through the items memo once, `ItemsRecord::whole`'s `seen`); an entry is two slices of a
 /// record, so keeping it costs a map row a read text.
-type OriginParts<'n> = RefCell<HashMap<(usize, ItemKey), Option<(&'n [u8], &'n [u8])>, Alloc<'n>>>;
+type OriginParts<'n> = RefCell<Covariant<'n, Map<(usize, ItemKey), Option<(&'n [u8], &'n [u8])>>>>;
 
 /// The loader the two readers hold: the caller's, with "no record kept" filed in the log, and
 /// each expansion read's origin parts kept for its marks ([`OriginParts`]).
@@ -1112,29 +1119,35 @@ pub struct Loader<'n> {
 /// Names records reader using pre-verified [`Verified`] proofs from [`Load::names_verified`]
 /// when available (O(1), zero re-verification per stretch), falling back to [`Verified::check`].
 struct VerifiedNames<'n> {
-    by_prefix: HashMap<[u8; 8], usize, Alloc<'n>>,
-    proofs: AVec<'n, OnceCell<Option<Verified<'n>>>>,
+    by_prefix: Covariant<'n, Map<[u8; 8], usize>>,
+    proofs: Covariant<'n, Vec<OnceCell<Option<Verified<'n>>>>>,
     load: &'n dyn Load<'n>,
     log: &'n Log<'n>,
 }
 
 impl<'n> VerifiedNames<'n> {
     fn new(keys: &[CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, alloc: Alloc<'n>) -> VerifiedNames<'n> {
-        let mut by_prefix = HashMap::new_in(alloc);
-        for (i, k) in keys.iter().enumerate() {
-            by_prefix.insert(k.prefix(), i);
-        }
-        let mut proofs = AVec::with_capacity_in(keys.len(), alloc);
-        proofs.resize_with(keys.len(), OnceCell::new);
+        let mut by_prefix = Covariant::new(Map::new(), alloc);
+        with alloc = alloc {
+            for (i, k) in keys.iter().enumerate() {
+                by_prefix.insert(k.prefix(), i);
+            }
+        };
+        let mut proofs = Covariant::new(with alloc = alloc { Vec::with_capacity(keys.len()) }, alloc);
+        with alloc = alloc {
+            for _ in keys {
+                proofs.push(OnceCell::new());
+            }
+        };
         VerifiedNames { by_prefix, proofs, load, log }
     }
 
     fn crate_of(&self, key: ItemKey) -> Option<usize> {
-        self.by_prefix.get(&key.crate_prefix()).copied()
+        self.by_prefix.get().0.get(&key.crate_prefix()).copied()
     }
 
     fn record(&self, krate: usize) -> Option<NamesRecord<'n>> {
-        let proof = self.proofs.get(krate)?.get_or_init(|| {
+        let proof = self.proofs.as_slice().get(krate)?.get_or_init(|| {
             if let Some(proof) = self.load.names_verified(krate) {
                 return Some(proof);
             }
@@ -1190,7 +1203,7 @@ impl<'n, 's> World<&'s str> for VerifiedNames<'n> {
     }
 
     fn root(&self, krate: CrateItemKey) -> Option<CrateRootView<'_>> {
-        Some(self.record(*self.by_prefix.get(&krate.prefix())?)?.crate_root())
+        Some(self.record(*self.by_prefix.get().0.get(&krate.prefix())?)?.crate_root())
     }
 
     fn variant(&self, owner: ItemKey, name: &'s str) -> Option<Option<VariantHit>> {
@@ -1228,7 +1241,9 @@ impl<'n> LoadItems<'n> for Loader<'n> {
     /// borrow is not held across this read).
     fn expansion(&self, krate: usize, call: ItemKey) -> Option<&'n str> {
         let read = self.load.expansion(krate, call)?;
-        self.origins.borrow_mut().insert((krate, call), read.origins);
+        let mut origins = self.origins.borrow_mut();
+        let alloc = origins.get().1;
+        with alloc = alloc { origins.insert((krate, call), read.origins) };
         Some(read.text)
     }
 
@@ -1368,7 +1383,7 @@ pub struct Records<'n> {
     /// column opened and verified ONCE (rule 74), its view handed out after in O(1). Before
     /// (tempo `engine-check`, 2026-11-17): every head and body site of an expansion re-opened
     /// the column, each open reading every mark and row. At most [`MOST_MARKED_TEXTS`].
-    marks: RefCell<HashMap<(usize, ItemKey), Result<Option<blaze_scope::crate_roots::TextMarks<'n>>, super::item_site::MarksLost>, Alloc<'n>>>,
+    marks: RefCell<Covariant<'n, Map<(usize, ItemKey), Result<Option<blaze_scope::crate_roots::TextMarks<'n>>, super::item_site::MarksLost>>>>,
     /// Origin columns opened so far ([`Opened::origins`]).
     origins_opened: Cell<u64>,
     /// The ONE glob walk's working memory of every path these records resolve
@@ -1385,11 +1400,13 @@ pub struct Records<'n> {
     /// Per-crate written-local item start cache (`local_position::in_source`), built lazily once
     /// per crate on the first written-local source-position lookup so repeated publications do
     /// not rescan every enclosing body in the crate.
-    local_starts: RefCell<HashMap<usize, Result<HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, Alloc<'n>>, crate::seam::PositionGap>, Alloc<'n>>>,
+    local_starts: RefCell<Covariant<'n, Map<usize, Result<LocalStarts<'n>, crate::seam::PositionGap>>>>,
     /// The allocator the records were opened with, the caller's: a walk's and a digest's
     /// scratch too.
     alloc: Alloc<'n>,
 }
+
+type LocalStarts<'n> = Covariant<'n, Map<blaze_typeck::ItemKey, Option<(ItemKey, u32)>>>;
 
 /// The most expansions whose marks one [`Records`] keeps (rule 18): past it a text's marks are
 /// refused by name (`MarksLost::TooManyTexts`), never re-opened per ask. tempo's whole
@@ -1404,7 +1421,7 @@ impl<'n> Records<'n> {
     /// `keys`: each crate's key by index (index 0 the program's own), as `load` and `log` know
     /// the crates. Nothing is read here.
     pub fn new(keys: &'n [CrateItemKey], load: &'n dyn Load<'n>, log: &'n Log<'n>, frame: &'n blaze_mem::Frame, alloc: Alloc<'n>) -> Records<'n> {
-        let origin_parts: ARc<'n, OriginParts<'n>> = ARc::new_in(RefCell::new(HashMap::new_in(alloc)), alloc);
+        let origin_parts: ARc<'n, OriginParts<'n>> = ARc::new_in(RefCell::new(Covariant::new(Map::new(), alloc)), alloc);
         let bump = frame.alloc(Erased::new(frame)).bump();
         Records {
             paths: VerifiedNames::new(keys, load, log, alloc),
@@ -1423,11 +1440,11 @@ impl<'n> Records<'n> {
             impl_tables: Cell::new(None),
             no_item: Cell::new(None),
             no_lifetimes: Cell::new(None),
-            marks: RefCell::new(HashMap::new_in(alloc)),
+            marks: RefCell::new(Covariant::new(Map::new(), alloc)),
             origins_opened: Cell::new(0),
             scratch: RefCell::new(ThroughScratch::new_in(alloc)),
             extensions: Memo::new(MemoOpts { name: "names.extensions", alloc, most: keys.len(), agree: Agree::By(PartialEq::eq) }),
-            local_starts: RefCell::new(HashMap::new_in(alloc)),
+            local_starts: RefCell::new(Covariant::new(Map::new(), alloc)),
             alloc,
         }
     }
@@ -1721,13 +1738,15 @@ impl<'n> Records<'n> {
         let frame: &'n blaze_mem::Frame = self.frame;
         let crates: &'n [usize] = frame.alloc_slice_fill_with(count, |_| each.next().unwrap_or(usize::MAX));
         // The fact's digest: each crate asked, by key, with its answer.
-        let mut bytes: AVec<'_, u8> = AVec::new_in(self.alloc);
-        for krate in lang_crates.iter() {
-            if let Some(key) = self.keys.get(*krate) {
-                bytes.extend_from_slice(&key.0.0);
-                bytes.push(u8::from(crates.contains(krate)));
+        let mut bytes = Covariant::new(Vec::new(), self.alloc);
+        with alloc = self.alloc {
+            for krate in lang_crates.iter() {
+                if let Some(key) = self.keys.get(*krate) {
+                    bytes.extend_from_slice(&key.0.0);
+                    bytes.push(u8::from(crates.contains(krate)));
+                }
             }
-        }
+        };
         self.incoherent.set(Some((crates, blaze_id::ContentId::of("blaze-ladder front2 incoherent crates 1", &bytes))));
     }
 
@@ -2125,15 +2144,21 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         wanted: blaze_typeck::ItemKey,
         build: impl FnOnce(Alloc<'n>) -> Result<HashMap<blaze_typeck::ItemKey, Option<(ItemKey, u32)>, Alloc<'n>>, crate::seam::PositionGap>,
     ) -> Option<Result<(ItemKey, u32), crate::seam::PositionGap>> {
-        use crate::seam::PositionGap;
         if !self.local_starts.borrow().contains_key(&krate) {
-            let built = build(self.alloc);
-            self.local_starts.borrow_mut().insert(krate, built);
+            let alloc = self.alloc;
+            let built = build(alloc).map(|starts| with alloc = alloc {
+                let mut kept = Covariant::new(Map::with_capacity(starts.len()), alloc);
+                for (key, start) in starts {
+                    kept.insert(key, start);
+                }
+                kept
+            });
+            with alloc = alloc { self.local_starts.borrow_mut().insert(krate, built) };
         }
         let guard = self.local_starts.borrow();
-        let entry = guard.get(&krate)?;
+        let entry = guard.get().0.get(&krate)?;
         Some(match entry {
-            Ok(map) => match map.get(&wanted) {
+            Ok(map) => match map.get().0.get(&wanted) {
                 Some(Some(hit)) => Ok(*hit),
                 Some(None) | None => Err(PositionGap::NoItem),
             },
@@ -2153,7 +2178,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // 2026-11-21): refused here by name, so no item a derive or an attribute macro wrote
         // had a `#[track_caller]` place over records (132 tests not run).
         use super::expansion_origin::Unmapped;
-        let kept = self.origin_parts.borrow().get(&(krate, call)).copied();
+        let kept = self.origin_parts.borrow().get().0.get(&(krate, call)).copied();
         let parts = match kept {
             Some(parts) => parts,
             None => self.load.expansion(krate, call).ok_or(Unmapped::NotServed { call })?.origins,
@@ -2174,7 +2199,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         // expansion's record keeps: the parts the text's read brought (`Loader`'s
         // `LoadItems::expansion`), peeked as `text_marks` peeks them; a call whose text was not
         // read here is one loader read.
-        let kept = self.origin_parts.borrow().get(&(krate, call)).copied();
+        let kept = self.origin_parts.borrow().get().0.get(&(krate, call)).copied();
         let parts = match kept {
             Some(parts) => parts,
             None => self.load.expansion(krate, call)?.origins,
@@ -2203,11 +2228,8 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn text_marks(self, krate: usize, call: ItemKey) -> Result<Option<blaze_scope::crate_roots::TextMarks<'n>>, super::item_site::MarksLost> {
-        use super::item_site::{MarksLost, marks_of_column};
-        use blaze_scope::crate_roots::RootsLost;
-        use blaze_scope::expansion_origins::OriginsView;
         // Asked before: the opened view, O(1) (the field's docs).
-        if let Some(answer) = self.marks.borrow().get(&(krate, call)) {
+        if let Some(answer) = self.marks.borrow().get().0.get(&(krate, call)) {
             return *answer;
         }
         if self.marks.borrow().len() >= MOST_MARKED_TEXTS {
@@ -2229,7 +2251,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             // Peeked, never taken (`OriginParts`): a second computation of these marks finds
             // the same parts. Before (2026-11-27): taken here, so it found none, filed a gap and
             // answered `NoExpansion`, disagreeing with the first.
-            let kept = self.origin_parts.borrow().get(&(krate, call)).copied();
+            let kept = self.origin_parts.borrow().get().0.get(&(krate, call)).copied();
             // The planted bug (tests/front2_token_mark_bodies.rs): the second read F4 removed.
             let kept = if self.reread_origins.get() { self.load.expansion(krate, call).map(|read| read.origins) } else { kept };
             let Some(parts) = kept else {
@@ -2250,7 +2272,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
                 }
             }
         })();
-        self.marks.borrow_mut().insert((krate, call), answer);
+        with alloc = self.alloc { self.marks.borrow_mut().insert((krate, call), answer) };
         answer
     }
 

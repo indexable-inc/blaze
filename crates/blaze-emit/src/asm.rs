@@ -29,7 +29,9 @@ mod table;
 
 use core::{alloc::Allocator, ops::Range};
 
-use blaze_own::{AVec, Alloc};
+use blaze_own::{Alloc, cap, replace_linear};
+
+use crate::{ScratchVecGuard, guard_scratch};
 
 use crate::{
     Via,
@@ -146,7 +148,7 @@ struct Local {
 }
 
 impl Local {
-    fn new(spellings: &mut AVec<'_, u8>, token: &[u8], at: usize, line: u32) -> Self {
+    fn new(spellings: &mut cap::Vec<u8>, token: &[u8], at: usize, line: u32) -> Self using alloc: Alloc<'_> {
         let start = spellings.len();
         spellings.extend_from_slice(token);
         Self { token: start..spellings.len(), at, line }
@@ -167,10 +169,11 @@ impl Local {
 pub(crate) struct Assembler<'out, 'syms, 's, A: Allocator> {
     code: &'out mut Vec<u8, A>,
     syms: &'syms [SymTarget],
-    sym_sites: AVec<'s, SymSite>,
-    spellings: AVec<'s, u8>,
-    definitions: AVec<'s, Local>,
-    branches: AVec<'s, (Local, Field, u32)>,
+    sym_sites: ScratchVecGuard<'s, SymSite>,
+    spellings: ScratchVecGuard<'s, u8>,
+    definitions: ScratchVecGuard<'s, Local>,
+    branches: ScratchVecGuard<'s, (Local, Field, u32)>,
+    scratch: Alloc<'s>,
     dialect: Dialect,
     lex: Lex,
     /// A `/` seen in code, not yet known to start a comment.
@@ -188,10 +191,11 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
         Assembler {
             code,
             syms,
-            sym_sites: AVec::new_in(scratch),
-            spellings: AVec::new_in(scratch),
-            definitions: AVec::new_in(scratch),
-            branches: AVec::new_in(scratch),
+            sym_sites: guard_scratch(cap::Vec::new(), scratch),
+            spellings: guard_scratch(cap::Vec::new(), scratch),
+            definitions: guard_scratch(cap::Vec::new(), scratch),
+            branches: guard_scratch(cap::Vec::new(), scratch),
+            scratch,
             dialect,
             lex: Lex::Code,
             slash: false,
@@ -211,7 +215,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
     }
 
     /// Sort D definitions once, then find each branch's nearest definition in O(log D).
-    pub(crate) fn finish(mut self) -> Result<AVec<'s, SymSite>, AsmError> {
+    pub(crate) fn finish(mut self) -> Result<cap::Vec<SymSite>, AsmError> {
         if self.slash {
             self.slash = false;
             self.push(b'/')?;
@@ -220,32 +224,32 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
             return Err(AsmError { line: self.line, why: "an unterminated `/*` comment", token: AsmToken::of(b"/*") });
         }
         self.end_statement()?;
-        let names = &self.spellings;
-        self.definitions.sort_unstable_by(|a, b| {
+        let names = &self.spellings.0;
+        self.definitions.0.sort_unstable_by(|a, b| {
             (a.number(names), a.at, a.token.start).cmp(&(b.number(names), b.at, b.token.start))
         });
-        for pair in self.definitions.windows(2) {
+        for pair in self.definitions.0.windows(2) {
             if pair[0].at == pair[1].at && pair[0].number(names) == pair[1].number(names) {
                 return Err(pair[1].error(names, "a local label defined twice at the same instruction address"));
             }
         }
-        for (branch, field, word) in self.branches {
+        for (branch, field, word) in self.branches.0.iter() {
             let number = branch.number(names);
             // A definition immediately before a branch is at its PC and is backward.
-            let next = self.definitions.partition_point(|d| (d.number(names), d.at) <= (number, branch.at));
+            let next = self.definitions.0.partition_point(|d| (d.number(names), d.at) <= (number, branch.at));
             let target = if names[branch.token.end - 1] == b'f' {
-                self.definitions.get(next)
+                self.definitions.0.get(next)
             } else {
-                next.checked_sub(1).and_then(|i| self.definitions.get(i))
+                next.checked_sub(1).and_then(|i| self.definitions.0.get(i))
             };
             let target = target.filter(|d| d.number(names) == number)
                 .ok_or_else(|| branch.error(names, "no local label in the requested direction"))?;
             let bytes = target.at as i64 - branch.at as i64;
-            let patched = field.patch(word, bytes)
+            let patched = field.patch(*word, bytes)
                 .ok_or_else(|| branch.error(names, "local label outside this branch's displacement range"))?;
             self.code[branch.at..branch.at + 4].copy_from_slice(&patched.to_le_bytes());
         }
-        Ok(self.sym_sites)
+        Ok(replace_linear(&mut self.sym_sites.0, cap::Vec::new()))
     }
 
     fn byte(&mut self, byte: u8) -> Result<(), AsmError> {
@@ -296,7 +300,9 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                         let token = trim(&self.statement[..self.len]);
                         let digits = &token[..token.len() - 1];
                         if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
-                            self.definitions.push(Local::new(&mut self.spellings, token, self.code.len(), self.statement_line));
+                            with alloc = self.scratch {
+                                self.definitions.0.push(Local::new(&mut self.spellings.0, token, self.code.len(), self.statement_line));
+                            };
                             self.len = 0;
                         }
                         Ok(())
@@ -358,8 +364,10 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
         match instruction {
             table::Instruction::Word(word) => self.code.extend_from_slice(&word.to_le_bytes()),
             table::Instruction::Branch { word, field, target } => {
-                let local = Local::new(&mut self.spellings, target, self.code.len(), line);
-                self.branches.push((local, field, word));
+                with alloc = self.scratch {
+                    let local = Local::new(&mut self.spellings.0, target, self.code.len(), line);
+                    self.branches.0.push((local, field, word));
+                };
                 self.code.extend_from_slice(&word.to_le_bytes());
             }
             table::Instruction::SymCall { sym, link } => {
@@ -368,7 +376,9 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                 };
                 let at = u32::try_from(self.code.len())
                     .map_err(|_| AsmError { line, why: "assembly past 4 GiB", token: AsmToken::of(text) })?;
-                self.sym_sites.push(SymSite { at, sym, link });
+                with alloc = self.scratch {
+                    self.sym_sites.0.push(SymSite { at, sym, link });
+                };
                 let branch_word = if link { enc::blr(X16) } else { enc::br(X16) };
                 match target {
                     SymTarget::Record { .. } => {

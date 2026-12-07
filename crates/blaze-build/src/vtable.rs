@@ -185,46 +185,56 @@ impl<'a> Shape<'a> {
         if principal == AUTO_ONLY_PRINCIPAL {
             return Ok(Shape { principal, words, prefix, tys });
         }
-        let mut seen: blaze_own::Vec<(ItemKey, TraitArgs), Alloc<'a>> = blaze_own::Vec::new_in(alloc);
-        let mut stack: blaze_own::Vec<(ItemKey, usize, bool, TraitArgs), Alloc<'a>> = blaze_own::Vec::new_in(alloc);
-        let mut copied: blaze_own::Vec<PTy, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
-        let mut parent_with_self: blaze_own::Vec<PTy, Alloc<'a>> = blaze_own::Vec::new_in(alloc);
-        seen.push((principal, TraitArgs::Principal));
-        stack.push((principal, 0, true, TraitArgs::Principal));
-        while let Some(&(t, next, first, at)) = stack.last() {
+        let mut seen = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut stack = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut copied = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut parent_with_self = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        with alloc = alloc {
+            seen.0.push((principal, TraitArgs::Principal));
+            stack.0.push((principal, 0, true, TraitArgs::Principal));
+        }
+        while let Some(&(t, next, first, at)) = stack.0.last() {
             let o = facts(t).ok_or(VtableError::NoTrait(t))?;
             if let Some(&s) = o.supers.get(next) {
-                let top = stack.len() - 1;
-                stack[top].1 = next + 1;
+                let top = stack.0.len() - 1;
+                stack.0[top].1 = next + 1;
                 let is_first = next == 0;
                 let bad = VtableError::SuperArg { trait_: t, super_: s.trait_ };
                 let written = o.tys.list(s.args).map_err(|_| bad)?;
                 let composed = if written.is_empty() {
                     List::EMPTY
                 } else {
-                    copied.clear();
+                    copied.0.clear();
                     match at {
                         TraitArgs::Principal => {
                             for &a in written {
                                 let c = tys.copy_from(o.tys, a, None).map_err(|e| map_copy_err(e, bad))?;
-                                copied.push(c);
+                                with alloc = alloc {
+                                    copied.0.push(c);
+                                }
                             }
                         }
                         TraitArgs::At(parent_list) => {
-                            parent_with_self.clear();
+                            parent_with_self.0.clear();
                             let self_ty = tys.intern(PNode::Param(0)).map_err(|_| VtableError::TooLarge)?;
-                            parent_with_self.push(self_ty);
+                            with alloc = alloc {
+                                parent_with_self.0.push(self_ty);
+                            }
                             let own = tys.view().list(parent_list).map_err(|_| bad)?;
-                            parent_with_self.extend_from_slice(own);
+                            with alloc = alloc {
+                                parent_with_self.0.extend_from_slice(own);
+                            }
                             for &a in written {
-                                let c = tys.copy_from(o.tys, a, Some(&parent_with_self)).map_err(|e| map_copy_err(e, bad))?;
-                                copied.push(c);
+                                let c = tys.copy_from(o.tys, a, Some(&parent_with_self.0)).map_err(|e| map_copy_err(e, bad))?;
+                                with alloc = alloc {
+                                    copied.0.push(c);
+                                }
                             }
                         }
                     }
-                    tys.intern_list(&copied).map_err(|_| VtableError::TooLarge)?
+                    tys.intern_list(&copied.0).map_err(|_| VtableError::TooLarge)?
                 };
-                match seen.iter().find(|(k, _)| *k == s.trait_).map(|&(_, before)| before) {
+                match seen.0.iter().find(|(k, _)| *k == s.trait_).map(|&(_, before)| before) {
                     Some(before) => {
                         // The principal as its own supertrait is a cycle the checker refuses
                         // (E0391); it is met here only as already laid out.
@@ -237,13 +247,15 @@ impl<'a> Shape<'a> {
                         }
                     }
                     None => {
-                        seen.push((s.trait_, TraitArgs::At(composed)));
-                        stack.push((s.trait_, 0, first && is_first, TraitArgs::At(composed)));
+                        with alloc = alloc {
+                            seen.0.push((s.trait_, TraitArgs::At(composed)));
+                            stack.0.push((s.trait_, 0, first && is_first, TraitArgs::At(composed)));
+                        }
                     }
                 }
                 continue;
             }
-            stack.pop();
+            stack.0.pop();
             words.extend(o.methods.iter().filter_map(|m| match m.dispatch {
                 MethodDispatch::None => None,
                 MethodDispatch::Direct => Some(Word::Method { trait_: t, item: m.item, args: at, by_value: false }),
@@ -312,10 +324,14 @@ const VTABLE_DOMAIN: &str = "blaze-build vtable key 1";
 pub fn vtable_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: ContentId, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<VtableKey, BuildError> {
     let mut code = Hasher::new(VTABLE_DOMAIN);
     code.id(&shape).update(&principal.0.to_le_bytes());
-    let mut all: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(1 + args.len(), scratch);
-    all.push(concrete);
-    all.extend_from_slice(args);
-    let list = ground.intern_list(&all).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
+    let mut all = with alloc = scratch {
+        crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
+    };
+    with alloc = scratch {
+        all.0.push(concrete);
+        all.0.extend_from_slice(args);
+    }
+    let list = ground.intern_list(&all.0).map_err(|_| BuildError::Malformed { what: "the ground table is full" })?;
     Ok(VtableKey(instance_key(code.finish(), list, ground.view(), scratch)?.0))
 }
 
@@ -408,12 +424,16 @@ impl<A: Allocator + Copy> Vtable<A> {
         if let Some(glue) = drop {
             relocs.push((0, VtableTarget::Fn(glue)));
         }
-        let mut with_args: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::with_capacity_in(1 + args.len(), scratch);
-        with_args.push(concrete);
-        with_args.extend_from_slice(args);
-        let principal_args = ground.intern_list(&with_args).map_err(|_| full())?;
+        let mut with_args = with alloc = scratch {
+            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
+        };
+        with alloc = scratch {
+            with_args.0.push(concrete);
+            with_args.0.extend_from_slice(args);
+        }
+        let principal_args = ground.intern_list(&with_args.0).map_err(|_| full())?;
         let shape_view = shape.tys.view();
-        let mut picked: blaze_own::Vec<PTy, Alloc<'_>> = blaze_own::Vec::new_in(scratch);
+        let mut picked = crate::guarded::guard(blaze_own::cap::Vec::new(), scratch);
         for (i, w) in shape.words.iter().enumerate() {
             let word_idx = u32::try_from(i).map_err(|_| BuildError::Malformed { what: "a vtable past 2^32 words" })?;
             let offset = 8 * (HEADER_WORDS + word_idx);
@@ -424,13 +444,17 @@ impl<A: Allocator + Copy> Vtable<A> {
                 }
                 Word::Method { item, args: TraitArgs::At(list), by_value, .. } => {
                     let at = shape_view.list(list).map_err(|_| BuildError::Malformed { what: "a vtable word's arguments past its shape's table" })?;
-                    picked.clear();
-                    picked.push(concrete);
-                    for &a in at {
-                        let g = crate::instance::ground(shape_view, a, &with_args, ground, scratch, facts)?;
-                        picked.push(g);
+                    picked.0.clear();
+                    with alloc = scratch {
+                        picked.0.push(concrete);
                     }
-                    let args: List = ground.intern_list(&picked).map_err(|_| full())?;
+                    for &a in at {
+                        let g = crate::instance::ground(shape_view, a, &with_args.0, ground, scratch, facts)?;
+                        with alloc = scratch {
+                            picked.0.push(g);
+                        }
+                    }
+                    let args: List = ground.intern_list(&picked.0).map_err(|_| full())?;
                     let inst = Instance { item, args };
                     if by_value { VtableTarget::ByValueShim(inst) } else { VtableTarget::Fn(inst) }
                 }
@@ -440,12 +464,14 @@ impl<A: Allocator + Copy> Vtable<A> {
                 }
                 Word::Super { trait_, args: TraitArgs::At(list) } => {
                     let at = shape_view.list(list).map_err(|_| BuildError::Malformed { what: "a supertrait word's arguments past its shape's table" })?;
-                    picked.clear();
+                    picked.0.clear();
                     for &a in at {
-                        let g = crate::instance::ground(shape_view, a, &with_args, ground, scratch, facts)?;
-                        picked.push(g);
+                        let g = crate::instance::ground(shape_view, a, &with_args.0, ground, scratch, facts)?;
+                        with alloc = scratch {
+                            picked.0.push(g);
+                        }
                     }
-                    let args: List = ground.intern_list(&picked).map_err(|_| full())?;
+                    let args: List = ground.intern_list(&picked.0).map_err(|_| full())?;
                     VtableTarget::Super(VtableRef { concrete, principal: trait_, args })
                 }
             };

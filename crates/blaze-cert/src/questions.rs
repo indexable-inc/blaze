@@ -9,11 +9,13 @@
 //! check, not a solve. Everything else of the solve's reads is kept, sorted and deduplicated.
 
 use blaze_int::idx;
+use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, Vec};
 use blaze_solve::error::Stop;
 use blaze_solve::facts::{Ask, Facts, Question, Read};
 
 use crate::check::Checked;
+use crate::guarded::{Guarded, guard};
 
 /// The cap on one certificate's questions (rule 18).
 pub const MAX_QUESTIONS: u32 = 1 << 16;
@@ -44,36 +46,58 @@ impl core::fmt::Display for StandError {
 impl core::error::Error for StandError {}
 
 /// A certificate's questions with their digests, sorted by question, each once.
-#[derive(Debug)]
 pub struct Questions<'a> {
-    reads: Vec<Read, Alloc<'a>>,
+    reads: Guarded<'a, CapVec<Read>>,
+}
+
+impl core::fmt::Debug for Questions<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Questions").field("reads", &self.reads()).finish()
+    }
 }
 
 impl<'a> Questions<'a> {
     /// The questions of a solve whose response `checked` certifies: the solve's reads minus the
     /// impl headers and ADTs the check read itself.
     pub fn from_solve(solve_reads: &[Read], checked: &Checked<'_, '_>, alloc: Alloc<'a>) -> Result<Questions<'a>, StandError> {
-        let mut made: Vec<Question, Alloc<'a>> = Vec::new_in(alloc);
-        for r in checked.reads() {
-            if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
-                made.push(r.question);
+        with alloc = alloc {
+            let mut made = guard(CapVec::new(), alloc);
+            for r in checked.reads() {
+                if matches!(r.question, Question::ImplHeader(_) | Question::Adt(_)) {
+                    made.0.push(r.question);
+                }
             }
-        }
-        made.sort_unstable();
-        made.dedup();
-        let mut reads: Vec<Read, Alloc<'a>> = Vec::new_in(alloc);
-        for r in solve_reads {
-            if made.binary_search(&r.question).is_err() {
-                reads.push(*r);
+            made.0.sort_unstable();
+            let mut reads = guard(CapVec::new(), alloc);
+            reads.0.extend_from_iter(
+                solve_reads.iter().copied().filter(|r| made.0.binary_search(&r.question).is_err()),
+            );
+            reads.0.sort_unstable();
+            let mut kept = 0;
+            for i in 0..reads.0.len() {
+                let read = reads.0[i];
+                if kept == 0 || reads.0[kept - 1] != read {
+                    reads.0[kept] = read;
+                    kept += 1;
+                }
             }
+            reads.0.truncate(kept);
+            Self::check_sorted(reads.0.as_slice())?;
+            Ok(Self { reads })
         }
-        Questions::from_reads(reads)
     }
 
     /// The list from recorded reads as they are (a fetched certificate's list, a test's).
     pub fn from_reads(mut reads: Vec<Read, Alloc<'a>>) -> Result<Questions<'a>, StandError> {
         reads.sort_unstable();
         reads.dedup();
+        Self::check_sorted(reads.as_slice())?;
+        with alloc = *reads.allocator() {
+            Ok(Self { reads: guard(CapVec::from_slice(reads.as_slice()), alloc) })
+        }
+    }
+
+    fn check_sorted(reads: &[Read]) -> Result<(), StandError> {
         if reads.len() > idx(MAX_QUESTIONS) {
             return Err(StandError::TooMany { n: reads.len(), cap: MAX_QUESTIONS });
         }
@@ -82,11 +106,11 @@ impl<'a> Questions<'a> {
                 return Err(StandError::Conflict { question: w[0].question, a: w[0].digest, b: w[1].digest });
             }
         }
-        Ok(Questions { reads })
+        Ok(())
     }
 
     pub fn reads(&self) -> &[Read] {
-        &self.reads
+        self.reads.0.as_slice()
     }
 
     /// The first question (in sorted order) whose answer today has another digest, or `None`
@@ -95,7 +119,7 @@ impl<'a> Questions<'a> {
         let ask = Ask::new(facts);
         // One answer per question, so a scratch of one: the ask notes it, we read it back.
         let mut buf = [Read { question: Question::IsLocal(blaze_solve::Def(0)), digest: 0 }];
-        for r in self.reads.iter() {
+        for r in self.reads() {
             let mut log = One { got: &mut buf, set: false };
             let q = r.question;
             let asked = match q {

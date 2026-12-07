@@ -20,7 +20,12 @@ use blaze_build_script::{
     toolchain::Mode,
 };
 use blaze_own::Alloc;
+use blaze_manifest::lock::{Checksum, LockId, LockSource};
+use blaze_own::cap::{String as CapString, Vec as CapVec};
 use blaze_unit_graph::{CfgAtom, Unit, UnitGraph, UnitId, UnitKind};
+
+use crate::guarded::{Guarded, Scratch, format_into, format_scratch, guard};
+use crate::module::{classify_unit_features, sorted_unit_features};
 
 use crate::{
     native_unit::{NativeSetting, NativeUnitError, native_outputs},
@@ -294,295 +299,298 @@ impl<'g, 'u> ScriptClosureSource<'g, 'u> {
 /// Like [`script_deps_digest`], accepting any `AsRef<str>` return from `path_files` (e.g. `&str`
 /// from a caller-side memoization cache) and allocating the returned hex digest in `alloc` so
 /// callers avoid global heap allocations on both cache hits and results.
+fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [bool], stack: &mut CapVec<UnitId>) using alloc: Alloc<'_> {
+    for dep in u.deps.iter() {
+        let idx = dep.unit.index();
+        if active_graph
+            .units
+            .get(idx)
+            .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
+            && let Some(slot) = visited.get_mut(idx)
+            && !*slot
+        {
+            *slot = true;
+            stack.push(dep.unit);
+        }
+    }
+}
+
+fn write_path_pin_cached<'a, S: AsRef<str>>(
+    path_cache: &mut CapVec<Option<Option<Guarded<'a, CapString>>>>,
+    path_files: &mut impl FnMut(LockId) -> Option<S>,
+    row: &mut CapString,
+    pkg_id: LockId,
+) using alloc: Alloc<'a> {
+    let cached = if let Some(slot) = path_cache.get_mut(pkg_id.index()) {
+        if slot.is_none() {
+            let pin = match path_files(pkg_id) {
+                Some(hex) => Some(guard(CapString::from_str(hex.as_ref()), alloc)),
+                None => None,
+            };
+            *slot = Some(pin);
+        }
+        slot.as_ref().and_then(Option::as_ref)
+    } else {
+        None
+    };
+    match cached {
+        Some(hex) => format_into(row, format_args!("files:{}", hex.0.as_str())),
+        None => row.push_str("path:unpinned"),
+    }
+}
+
 pub fn script_deps_digest_with<S: AsRef<str>, A: core::alloc::Allocator>(
     graph: &UnitGraph<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
     lock: &blaze_manifest::lock::Lock<'_>,
     script: UnitId,
-    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<S>,
+    path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<S>,
     alloc: A,
 ) -> Result<Option<blaze_own::String<A>>, DepsDigestError> {
-    use blaze_manifest::lock::{Checksum, LockId, LockSource};
-    use core::fmt::Write as _;
     let Some(root) = graph.units.get(script.index()) else { return Ok(None) };
     let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError)?;
+    let scratch = blaze_own::Erased::new(&frame);
+    let scratch_alloc = scratch.handle();
+    let Some(digest) = (with alloc = scratch_alloc {
+        script_deps_digest_inner(graph, root, wasm_graph, lock, script, path_files)
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(blaze_hex::encode_in(&digest, alloc)))
+}
 
-    // When the resolved `wasm64-blaze-wasip1` host-unit graph is available and contains a unique
-    // side-and-feature match for `script` (preferring an exact feature match, else accepting a
-    // unique feature superset when WASI target-gated deps unify extra features onto the script's
-    // host-feature side), walk its exact build-dependency closure and fold any WASI-added root
-    // features into the digest so every WASI-only dependency and workspace-unified WASI feature
-    // enters the module key without touching `Cargo.lock` normal/dev dependencies (rule 21:
-    // `UnitGraph`'s key only covers build-deps, rule 60: normal `.rs` edits never invalidate
-    // `build.rs` modules). Any missing, ambiguous, or wrong-side match falls back to the host
-    // graph + conservative lock walk instead of silently binding to another side's unit.
-    let source = match wasm_graph {
-        Some(wg) => {
-            let want_side = graph.host_unit_side(script);
-            let mut want_feats = blaze_own::Vec::with_capacity_in(root.features.len(), &frame);
-            for f in root.features.iter() {
-                want_feats.push(f.as_str());
-            }
-            want_feats.sort_unstable();
-            want_feats.dedup();
-            let mut exact_uid: Option<UnitId> = None;
-            let mut exact_count: usize = 0;
-            let mut superset_uid: Option<UnitId> = None;
-            let mut superset_count: usize = 0;
-            for (i, u) in wg.units.iter().enumerate() {
-                let Ok(uid_raw) = u32::try_from(i) else { continue };
-                let uid = UnitId(uid_raw);
-                if u.package != root.package
-                    || u.kind != UnitKind::BuildScript
-                    || wg.host_unit_side(uid) != want_side
+fn script_deps_digest_inner<'a, S: AsRef<str>>(
+    graph: &UnitGraph<'_>,
+    root: &Unit<'_>,
+    wasm_graph: Option<&UnitGraph<'_>>,
+    lock: &blaze_manifest::lock::Lock<'_>,
+    script: UnitId,
+    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<S>,
+) -> Option<[u8; 32]> using alloc: Alloc<'a> {
+    let scratch_alloc = alloc;
+    {
+        // When the resolved `wasm64-blaze-wasip1` host-unit graph is available and contains a unique
+        // side-and-feature match for `script` (preferring an exact feature match, else accepting a
+        // unique feature superset when WASI target-gated deps unify extra features onto the script's
+        // host-feature side), walk its exact build-dependency closure and fold any WASI-added root
+        // features into the digest so every WASI-only dependency and workspace-unified WASI feature
+        // enters the module key without touching `Cargo.lock` normal/dev dependencies (rule 21:
+        // `UnitGraph`'s key only covers build-deps, rule 60: normal `.rs` edits never invalidate
+        // `build.rs` modules). Any missing, ambiguous, or wrong-side match falls back to the host
+        // graph + conservative lock walk instead of silently binding to another side's unit.
+        let source = match wasm_graph {
+            Some(wg) => {
+                let want_side = graph.host_unit_side(script);
+                let want_feats = sorted_unit_features(root);
+                let mut exact_uid: Option<UnitId> = None;
+                let mut exact_count: usize = 0;
+                let mut superset_uid: Option<UnitId> = None;
+                let mut superset_count: usize = 0;
+                for (i, u) in wg.units.iter().enumerate() {
+                    let Ok(uid_raw) = u32::try_from(i) else { continue };
+                    let uid = UnitId(uid_raw);
+                    if u.package != root.package
+                        || u.kind != UnitKind::BuildScript
+                        || wg.host_unit_side(uid) != want_side
+                    {
+                        continue;
+                    }
+                    match classify_unit_features(u, want_feats.as_slice()) {
+                        crate::module::FeatureMatch::Missing => {}
+                        crate::module::FeatureMatch::Exact => {
+                            exact_uid.get_or_insert(uid);
+                            exact_count += 1;
+                        }
+                        crate::module::FeatureMatch::Superset => {
+                            superset_uid.get_or_insert(uid);
+                            superset_count += 1;
+                        }
+                    }
+                }
+                if exact_count == 1
+                    && let Some(uid) = exact_uid
                 {
+                    ScriptClosureSource::WasmExact { graph: wg, root: uid }
+                } else if exact_count == 0
+                    && superset_count == 1
+                    && let Some(uid) = superset_uid
+                {
+                    ScriptClosureSource::WasmSuperset { graph: wg, root: uid }
+                } else {
+                    ScriptClosureSource::HostFallback { graph, root: script }
+                }
+            }
+            None => ScriptClosureSource::HostFallback { graph, root: script },
+        };
+
+        let active_graph = source.graph();
+        let active_root = source.root();
+        let active_root_unit = active_graph.units.get(active_root.index());
+        if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.is_none_or(|u| u.deps.is_empty()) {
+            return None;
+        }
+
+        let mut visited = Scratch::with_capacity(active_graph.units.len());
+        visited.resize(active_graph.units.len(), false);
+        let mut stack = Scratch::new();
+        if let Some(slot) = visited.get_mut(active_root.index()) {
+            *slot = true;
+        }
+        if let Some(active_root_unit) = active_root_unit {
+            push_unit_deps(active_graph, active_root_unit, &mut visited, &mut stack);
+        }
+
+        // Memoize `path_files(pkg_id)` inside this call so each `LockId` is hashed at most once even
+        // when multiple units in `active_graph` share a package.
+        let mut path_cache: Scratch<'a, Option<Option<Guarded<'a, CapString>>>> =
+            Scratch::with_capacity(lock.packages.len());
+        for _ in 0..lock.packages.len() {
+            path_cache.push(None);
+        }
+
+        let mut lock_seen = Scratch::with_capacity(if source.is_wasm() { 0 } else { lock.packages.len() });
+        let mut lock_stack = Scratch::new();
+        if !source.is_wasm() {
+            lock_seen.resize(lock.packages.len(), false);
+            // Without a unique `wasm_graph` match, seed the lock walk from `root.package` so WASI-only
+            // registry/git build-deps (absent from the host `UnitGraph`) still enter the digest.
+            // Path packages NOT in `active_graph` are NEVER hashed via `path_files` here because
+            // `Cargo.lock` mixes normal/dev/build deps and `UnitGraph`'s key only sweeps build-deps
+            // (rule 21).
+            if let Some(slot) = lock_seen.get_mut(root.package.index()) {
+                *slot = true;
+            }
+            for &child in lock.package(root.package).deps.iter() {
+                if let Some(slot) = lock_seen.get_mut(child.index())
+                    && !*slot
+                {
+                    *slot = true;
+                    lock_stack.push(child);
+                }
+            }
+        }
+
+        let mut lines = Scratch::new();
+        if source.has_extra_wasm_root_feats()
+            && let Some(active_root_unit) = active_root_unit
+        {
+            let root_feats = sorted_unit_features(active_root_unit);
+            let mut row = guard(CapString::from_str("root-wasm-features "), scratch_alloc);
+            for (i, f) in root_feats.iter().enumerate() {
+                if i > 0 {
+                    row.0.push(',');
+                }
+                row.0.push_str(f);
+            }
+            lines.push(row);
+        }
+        while let Some(uid) = stack.pop() {
+            let Some(u) = active_graph.units.get(uid.index()) else { continue };
+            push_unit_deps(active_graph, u, &mut visited, &mut stack);
+            if let Some(dep_bs) = u.build_script
+                && let Some(slot) = visited.get_mut(dep_bs.index())
+                && !*slot
+            {
+                *slot = true;
+                if let Some(bs_unit) = active_graph.units.get(dep_bs.index()) {
+                    push_unit_deps(active_graph, bs_unit, &mut visited, &mut stack);
+                }
+            }
+            if !source.is_wasm()
+                && let Some(slot) = lock_seen.get_mut(u.package.index())
+                && !*slot
+            {
+                *slot = true;
+                lock_stack.push(u.package);
+            }
+            let feats = sorted_unit_features(u);
+            let kind_word = match u.kind {
+                UnitKind::ProcMacro => "proc-macro",
+                _ => "lib",
+            };
+            let pkg = lock.package(u.package);
+            let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word));
+            for (i, f) in feats.iter().enumerate() {
+                if i > 0 {
+                    row.0.push(',');
+                }
+                row.0.push_str(f);
+            }
+            row.0.push(' ');
+            match (&pkg.checksum, &pkg.source) {
+                (Checksum::Sha256(sum), _) => {
+                    format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
+                }
+                (Checksum::Absent, LockSource::Path) => write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, u.package),
+                (Checksum::Absent, LockSource::Git { commit, .. }) => {
+                    format_into(&mut row.0, format_args!("git:{} {}", commit.as_str(), pkg.source_text.as_str()));
+                }
+                (Checksum::Absent, LockSource::Registry { .. }) => {
+                    format_into(&mut row.0, format_args!("source:{}", pkg.source_text.as_str()));
+                }
+            }
+            lines.push(row);
+        }
+
+        let mut lock_lines = Scratch::new();
+        while let Some(pkg_id) = lock_stack.pop() {
+            let pkg = lock.package(pkg_id);
+            for &child in pkg.deps.iter() {
+                if let Some(slot) = lock_seen.get_mut(child.index())
+                    && !*slot
+                {
+                    *slot = true;
+                    lock_stack.push(child);
+                }
+            }
+            let mut row = format_scratch(scratch_alloc, format_args!("lock {} {} ", pkg.name.as_str(), pkg.version));
+            match (&pkg.checksum, &pkg.source) {
+                (Checksum::Sha256(sum), _) => {
+                    format_into(&mut row.0, format_args!("checksum:{}", sum.as_str()));
+                }
+                // When `wasm_graph` was supplied for a wasm script but lacked an exact side-and-feature
+                // match, pin lock-reachable path dependencies by their actual file contents so WASI-only
+                // path build-dependencies absent from the host graph still invalidate the digest
+                // (rule 21). When `wasm_graph` is `None` (native build scripts or minimal toolchains),
+                // never read checkout files for lock-only path entries outside `active_graph` because
+                // `Cargo.lock` mixes normal/dev deps not in `UnitGraph`'s key (prevents `TwoValues`).
+                (Checksum::Absent, LockSource::Path) => {
+                    if wasm_graph.is_some() {
+                        write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, pkg_id);
+                    } else {
+                        row.0.push_str("path:lock");
+                    }
+                }
+                (Checksum::Absent, LockSource::Git { commit, .. }) => {
+                    format_into(&mut row.0, format_args!("git:{}", commit.as_str()));
+                }
+                (Checksum::Absent, LockSource::Registry { .. }) => {
+                    format_into(&mut row.0, format_args!("source:{}", pkg.source_text.as_str()));
+                }
+            }
+            lock_lines.push(row);
+        }
+        if lines.is_empty() && lock_lines.is_empty() {
+            return None;
+        }
+        let mut joined = guard(CapString::new(), scratch_alloc);
+        for rows in [&mut lines, &mut lock_lines] {
+            rows.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            let mut previous = None;
+            for row in rows.iter() {
+                let text = row.0.as_str();
+                if previous == Some(text) {
                     continue;
                 }
-                match crate::module::classify_unit_features(u, want_feats.as_slice(), &frame) {
-                    crate::module::FeatureMatch::Missing => {}
-                    crate::module::FeatureMatch::Exact => {
-                        exact_uid.get_or_insert(uid);
-                        exact_count += 1;
-                    }
-                    crate::module::FeatureMatch::Superset => {
-                        superset_uid.get_or_insert(uid);
-                        superset_count += 1;
-                    }
+                if !joined.0.is_empty() {
+                    joined.0.push('\n');
                 }
-            }
-            if exact_count == 1
-                && let Some(uid) = exact_uid
-            {
-                ScriptClosureSource::WasmExact { graph: wg, root: uid }
-            } else if exact_count == 0
-                && superset_count == 1
-                && let Some(uid) = superset_uid
-            {
-                ScriptClosureSource::WasmSuperset { graph: wg, root: uid }
-            } else {
-                ScriptClosureSource::HostFallback { graph, root: script }
+                joined.0.push_str(text);
+                previous = Some(text);
             }
         }
-        None => ScriptClosureSource::HostFallback { graph, root: script },
-    };
-
-    let active_graph = source.graph();
-    let active_root = source.root();
-    let active_root_unit = active_graph.units.get(active_root.index());
-    if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.is_none_or(|u| u.deps.is_empty()) {
-        return Ok(None);
+        Some(blaze_sha256::digest(joined.0.as_bytes()))
     }
-
-    let mut visited = blaze_own::Vec::with_capacity_in(active_graph.units.len(), &frame);
-    visited.resize(active_graph.units.len(), false);
-    let mut stack = blaze_own::Vec::<UnitId, _>::new_in(&frame);
-    let push_deps = |u: &Unit<'_>, visited: &mut blaze_own::Vec<bool, _>, stack: &mut blaze_own::Vec<UnitId, _>| {
-        for dep in u.deps.iter() {
-            let idx = dep.unit.index();
-            if active_graph
-                .units
-                .get(idx)
-                .is_some_and(|du| matches!(du.kind, UnitKind::Lib | UnitKind::ProcMacro))
-                && let Some(slot) = visited.get_mut(idx)
-                && !*slot
-            {
-                *slot = true;
-                stack.push(dep.unit);
-            }
-        }
-    };
-    if let Some(slot) = visited.get_mut(active_root.index()) {
-        *slot = true;
-    }
-    if let Some(active_root_unit) = active_root_unit {
-        push_deps(active_root_unit, &mut visited, &mut stack);
-    }
-
-    // Memoize `path_files(pkg_id)` inside this call so each `LockId` is hashed at most once even
-    // when multiple units in `active_graph` share a package.
-    let mut path_cache: blaze_own::Vec<Option<Option<blaze_own::String<&bstd::mem::Frame>>>, _> =
-        blaze_own::Vec::with_capacity_in(lock.packages.len(), &frame);
-    for _ in 0..lock.packages.len() {
-        path_cache.push(None);
-    }
-    let mut write_path_pin = |row: &mut blaze_own::String<&bstd::mem::Frame>, pkg_id: LockId| {
-        let cached = if let Some(slot) = path_cache.get_mut(pkg_id.index()) {
-            slot.get_or_insert_with(|| {
-                path_files(pkg_id).map(|hex| blaze_own::String::from_str_in(hex.as_ref(), &frame))
-            })
-            .as_deref()
-        } else {
-            None
-        };
-        match cached {
-            Some(hex) => {
-                let _ = write!(row, "files:{hex}");
-            }
-            None => row.push_str("path:unpinned"),
-        }
-    };
-
-    let mut lock_seen = blaze_own::Vec::with_capacity_in(if source.is_wasm() { 0 } else { lock.packages.len() }, &frame);
-    let mut lock_stack = blaze_own::Vec::<LockId, _>::new_in(&frame);
-    if !source.is_wasm() {
-        lock_seen.resize(lock.packages.len(), false);
-        // Without a unique `wasm_graph` match, seed the lock walk from `root.package` so WASI-only
-        // registry/git build-deps (absent from the host `UnitGraph`) still enter the digest.
-        // Path packages NOT in `active_graph` are NEVER hashed via `path_files` here because
-        // `Cargo.lock` mixes normal/dev/build deps and `UnitGraph`'s key only sweeps build-deps
-        // (rule 21).
-        if let Some(slot) = lock_seen.get_mut(root.package.index()) {
-            *slot = true;
-        }
-        for &child in lock.package(root.package).deps.iter() {
-            if let Some(slot) = lock_seen.get_mut(child.index())
-                && !*slot
-            {
-                *slot = true;
-                lock_stack.push(child);
-            }
-        }
-    }
-
-    let mut lines = blaze_own::Vec::<blaze_own::String<&bstd::mem::Frame>, _>::new_in(&frame);
-    if source.has_extra_wasm_root_feats()
-        && let Some(active_root_unit) = active_root_unit
-    {
-        let mut root_feats = blaze_own::Vec::with_capacity_in(active_root_unit.features.len(), &frame);
-        for f in active_root_unit.features.iter() {
-            root_feats.push(f.as_str());
-        }
-        root_feats.sort_unstable();
-        root_feats.dedup();
-        let mut row = blaze_own::String::new_in(&frame);
-        row.push_str("root-wasm-features ");
-        for (i, f) in root_feats.iter().enumerate() {
-            if i > 0 {
-                row.push(',');
-            }
-            row.push_str(f);
-        }
-        lines.push(row);
-    }
-    while let Some(uid) = stack.pop() {
-        let Some(u) = active_graph.units.get(uid.index()) else { continue };
-        push_deps(u, &mut visited, &mut stack);
-        if let Some(dep_bs) = u.build_script
-            && let Some(slot) = visited.get_mut(dep_bs.index())
-            && !*slot
-        {
-            *slot = true;
-            if let Some(bs_unit) = active_graph.units.get(dep_bs.index()) {
-                push_deps(bs_unit, &mut visited, &mut stack);
-            }
-        }
-        if !source.is_wasm()
-            && let Some(slot) = lock_seen.get_mut(u.package.index())
-            && !*slot
-        {
-            *slot = true;
-            lock_stack.push(u.package);
-        }
-        let mut feats = blaze_own::Vec::with_capacity_in(u.features.len(), &frame);
-        for f in u.features.iter() {
-            feats.push(f.as_str());
-        }
-        feats.sort_unstable();
-        feats.dedup();
-        let kind_word = match u.kind {
-            UnitKind::ProcMacro => "proc-macro",
-            _ => "lib",
-        };
-        let pkg = lock.package(u.package);
-        let mut row = blaze_own::String::new_in(&frame);
-        let _ = write!(row, "{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word);
-        for (i, f) in feats.iter().enumerate() {
-            if i > 0 {
-                row.push(',');
-            }
-            row.push_str(f);
-        }
-        row.push(' ');
-        match (&pkg.checksum, &pkg.source) {
-            (Checksum::Sha256(sum), _) => {
-                let _ = write!(row, "checksum:{} {}", sum.as_str(), pkg.source_text.as_str());
-            }
-            (Checksum::Absent, LockSource::Path) => write_path_pin(&mut row, u.package),
-            (Checksum::Absent, LockSource::Git { commit, .. }) => {
-                let _ = write!(row, "git:{} {}", commit.as_str(), pkg.source_text.as_str());
-            }
-            (Checksum::Absent, LockSource::Registry { .. }) => {
-                let _ = write!(row, "source:{}", pkg.source_text.as_str());
-            }
-        }
-        lines.push(row);
-    }
-
-    let mut lock_lines = blaze_own::Vec::<blaze_own::String<&bstd::mem::Frame>, _>::new_in(&frame);
-    while let Some(pkg_id) = lock_stack.pop() {
-        let pkg = lock.package(pkg_id);
-        for &child in pkg.deps.iter() {
-            if let Some(slot) = lock_seen.get_mut(child.index())
-                && !*slot
-            {
-                *slot = true;
-                lock_stack.push(child);
-            }
-        }
-        let mut row = blaze_own::String::new_in(&frame);
-        let _ = write!(row, "lock {} {} ", pkg.name.as_str(), pkg.version);
-        match (&pkg.checksum, &pkg.source) {
-            (Checksum::Sha256(sum), _) => {
-                let _ = write!(row, "checksum:{}", sum.as_str());
-            }
-            // When `wasm_graph` was supplied for a wasm script but lacked an exact side-and-feature
-            // match, pin lock-reachable path dependencies by their actual file contents so WASI-only
-            // path build-dependencies absent from the host graph still invalidate the digest
-            // (rule 21). When `wasm_graph` is `None` (native build scripts or minimal toolchains),
-            // never read checkout files for lock-only path entries outside `active_graph` because
-            // `Cargo.lock` mixes normal/dev deps not in `UnitGraph`'s key (prevents `TwoValues`).
-            (Checksum::Absent, LockSource::Path) => {
-                if wasm_graph.is_some() {
-                    write_path_pin(&mut row, pkg_id);
-                } else {
-                    row.push_str("path:lock");
-                }
-            }
-            (Checksum::Absent, LockSource::Git { commit, .. }) => {
-                let _ = write!(row, "git:{}", commit.as_str());
-            }
-            (Checksum::Absent, LockSource::Registry { .. }) => {
-                let _ = write!(row, "source:{}", pkg.source_text.as_str());
-            }
-        }
-        lock_lines.push(row);
-    }
-    if lines.is_empty() && lock_lines.is_empty() {
-        return Ok(None);
-    }
-    lines.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    lines.dedup_by(|a, b| a.as_str() == b.as_str());
-    lock_lines.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-    lock_lines.dedup_by(|a, b| a.as_str() == b.as_str());
-    let mut joined = blaze_own::String::new_in(&frame);
-    for (i, l) in lines.iter().enumerate() {
-        if i > 0 {
-            joined.push('\n');
-        }
-        joined.push_str(l.as_str());
-    }
-    for l in lock_lines.iter() {
-        if !joined.is_empty() {
-            joined.push('\n');
-        }
-        joined.push_str(l.as_str());
-    }
-    let digest = blaze_sha256::digest(joined.as_str().as_bytes());
-    let mut out = blaze_own::String::with_capacity_in(digest.len() * 2, alloc);
-    for byte in digest {
-        let _ = write!(out, "{byte:02x}");
-    }
-    Ok(Some(out))
 }
 
 /// Relative paths under a package directory that contribute to a workspace-member or path
@@ -1259,7 +1267,9 @@ mod tests {
     use std::{env, fs, process};
 
     use blaze_build_script::{Given, Outputs, env::PackageFacts, instr::OutputLimits};
-    use blaze_unit_graph::UnitId;
+    use blaze_manifest::lock::{Lock, LockId};
+    use blaze_own::Vec as OwnVec;
+    use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     use super::{dep_metadata, order_after};
 
@@ -1272,8 +1282,11 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let printed = b"cargo:include=/workspace/include\ncargo::metadata=conf=fips\ncargo:rustc-cfg=x\n";
         let sys = Outputs::read(printed, "/target/debug/build/sys-0123456789abcdef/out", OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
-        let mut deps = blaze_own::Vec::new_in(alloc);
-        deps.extend(dep_metadata("aws-lc", &sys));
+        let deps = with alloc = alloc {
+            let mut deps = crate::guarded::Scratch::new();
+            deps.extend_from_iter(dep_metadata("aws-lc", &sys));
+            deps
+        };
         let given = |deps| Given {
             package: PackageFacts { name: "user", version: "1.0.0", ..PackageFacts::default() },
             seen: blaze_expand::seen::SeenRoot::Package,
@@ -1289,8 +1302,11 @@ mod tests {
         let bare = blaze_build_script::env(&given(&[]), alloc);
         assert_eq!(bare.get("DEP_AWS_LC_INCLUDE"), None);
         let other = Outputs::read(b"cargo:include=/workspace/other\n", "/target/debug/build/sys-0123456789abcdef/out", OutputLimits::DEFAULT, alloc).unwrap_or_else(|e| panic!("{e:?}"));
-        let mut changed = blaze_own::Vec::new_in(alloc);
-        changed.extend(dep_metadata("aws-lc", &other));
+        let changed = with alloc = alloc {
+            let mut changed = crate::guarded::Scratch::new();
+            changed.extend_from_iter(dep_metadata("aws-lc", &other));
+            changed
+        };
         assert_ne!(blaze_build_script::env(&given(changed.as_slice()), alloc), env);
         // The order: `user` (unit 3) waits on `sys` (unit 7), though its id is lower; a third
         // script with no inputs keeps its place by id.
@@ -1915,11 +1931,16 @@ mod tests {
         );
     }
 
+    fn new_lock_scratch<'a>(alloc: blaze_own::Alloc<'a>) -> crate::guarded::Scratch<'a, LockId> {
+        with alloc = alloc { crate::guarded::Scratch::new() }
+    }
+
+    fn push_lock_id(out: &mut crate::guarded::Scratch<'_, LockId>, id: LockId, alloc: blaze_own::Alloc<'_>) {
+        with alloc = alloc { out.push(id); }
+    }
+
     #[test]
     fn script_deps_digest_scopes_to_build_deps_when_wasm_graph_present_and_memoizes_path_files() {
-        use blaze_manifest::lock::{Lock, LockId};
-        use blaze_own::Vec as OwnVec;
-        use blaze_unit_graph::{Resolver, Text, Unit, UnitDep, UnitGraph, UnitKind};
         let alloc = blaze_own::testing::heap().alloc();
 
         // Lock packages:
@@ -1969,9 +1990,9 @@ mod tests {
         let mut units_zero = OwnVec::new_in(alloc);
         units_zero.push(mk_unit(0, "app", UnitKind::BuildScript, &[], &[], None));
         let graph_zero = UnitGraph { units: units_zero, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
-        let mut zero_calls = OwnVec::new_in(alloc);
+        let mut zero_calls = new_lock_scratch(alloc);
         let zero_digest = super::script_deps_digest(&graph_zero, Some(&graph_zero), &lock, UnitId(0), |id| {
-            zero_calls.push(id);
+            push_lock_id(&mut zero_calls, id, alloc);
             Some(format!("digest-{}", id.0))
         })
         .expect("frame ok");
@@ -1996,9 +2017,9 @@ mod tests {
         let wg = UnitGraph { units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
         let run = |d1: &str, d2: &str, d3_normal: &str, d4_bs: &str| {
-            let mut calls = OwnVec::new_in(alloc);
+            let mut calls = new_lock_scratch(alloc);
             let digest = super::script_deps_digest(&wg, Some(&wg), &lock, UnitId(0), |id| {
-                calls.push(id);
+                push_lock_id(&mut calls, id, alloc);
                 match id {
                     LockId(1) => Some(d1.to_owned()),
                     LockId(2) => Some(d2.to_owned()),
@@ -2032,9 +2053,9 @@ mod tests {
 
         // Fallback mode (`wasm_graph = None`) must ALSO memoize `path_files` to at most once per LockId
         // even when a package appears in both `lines` and `lock_lines`.
-        let mut fallback_calls = OwnVec::new_in(alloc);
+        let mut fallback_calls = new_lock_scratch(alloc);
         let _ = super::script_deps_digest(&wg, None, &lock, UnitId(0), |id| {
-            fallback_calls.push(id);
+            push_lock_id(&mut fallback_calls, id, alloc);
             Some(format!("fb-{}", id.0))
         })
         .expect("frame ok");
@@ -2066,13 +2087,16 @@ mod tests {
             ("top.rs", &b"// top\n"[..]),
         ];
         entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let mut wire = blaze_own::Vec::new_in(alloc);
-        for (p, b) in &entries {
-            wire.extend_from_slice(p.as_bytes());
-            wire.push(0);
-            wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
-            wire.extend_from_slice(b);
-        }
+        let wire = with alloc = alloc {
+            let mut wire = crate::guarded::Scratch::new();
+            for (p, b) in &entries {
+                wire.extend_from_slice(p.as_bytes());
+                wire.push(0);
+                wire.extend_from_slice(&(b.len() as u64).to_le_bytes());
+                wire.extend_from_slice(b);
+            }
+            wire
+        };
         let oracle = crate::module::sha256_hex(wire.as_slice());
         assert_eq!(super::script_files_digest(&dir, "./build/main.rs").expect("digest"), oracle);
 

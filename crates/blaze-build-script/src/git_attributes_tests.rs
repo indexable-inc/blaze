@@ -15,11 +15,11 @@
 //! `a_crlf_text_file_whose_blob_is_lf_is_clean`.
 
 use blaze_git_fetch::{Kind, Oid};
-use blaze_own::{AString, AVec, Alloc, Vec};
-
+use blaze_own::{AString, AVec, Alloc};
 use crate::git::{FileKind, FileStat, GitFiles, Refused};
 use crate::git_attributes::{Attribute, AttributesFile, TextStats, sets_text_auto, text_stats};
 use crate::git_objects::status;
+use crate::guarded::Scratch;
 
 /// The tree HEAD names; the index's cache tree records the same, so no staged change is seen.
 const TREE: Oid = Oid([0x33; 20]);
@@ -43,7 +43,7 @@ struct Node {
 
 /// A served copy: `.git/index`, the loose blobs, and the worktree in index order.
 struct Served<'a> {
-    index: AVec<'a, u8>,
+    index: Scratch<'a, u8>,
     nodes: [Node; 3],
 }
 
@@ -62,8 +62,8 @@ impl<'a> Served<'a> {
     /// `TREE` extension whose root is [`TREE`]; the SHA-1 of all before it. The size is the
     /// worktree file's, as `git add` records it; the inode is `at + 1`, and the worktree serves
     /// `at + 101`, so every stat differs (a copy).
-    fn new(nodes: [Node; 3], alloc: Alloc<'a>) -> Self {
-        let mut index = Vec::new_in(alloc);
+    fn new(nodes: [Node; 3]) -> Self using alloc: Alloc<'a> {
+        let mut index = Scratch::new();
         index.extend_from_slice(b"DIRC");
         index.extend_from_slice(&2u32.to_be_bytes());
         index.extend_from_slice(&(nodes.len() as u32).to_be_bytes());
@@ -153,8 +153,9 @@ impl GitFiles for Served<'_> {
 }
 
 fn porcelain(nodes: [Node; 3], alloc: Alloc<'_>) -> Result<std::string::String, Refused> {
-    let mut served = Served::new(nodes, alloc);
-    status(".git", ".git", "", false, false, TREE, &mut served, alloc).map(|out| out.as_str().to_owned())
+    let mut served = with alloc = alloc { Served::new(nodes) };
+    let text = with alloc = alloc { status(".git", ".git", "", false, false, TREE, &mut served) }?;
+    Ok(text.0.as_str().to_owned())
 }
 
 /// header.png holds CRs and NULs; under `text=auto` it is binary (a NUL, and a lone CR), so its

@@ -90,6 +90,8 @@ pub mod spawn_route;
 #[cfg(feature = "runtime")]
 pub mod wire;
 
+mod guarded;
+
 #[cfg(all(test, feature = "runtime"))]
 mod clang_shelf_tests;
 #[cfg(all(test, feature = "runtime"))]

@@ -31,8 +31,11 @@ use core::fmt;
 
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::head;
+use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_typeck::ItemKey;
+
+use crate::guarded::Covariant;
 
 use super::check::Records;
 use super::heads::{CrateCfg, Store};
@@ -126,7 +129,7 @@ fn declared_identifier<'b>(v: &blaze_lower::View<'b>) -> Option<&'b str> {
 /// `#[rustc_intrinsic]` (which is handled by `intrinsic_rule`, never exported-symbol binding).
 enum DeclAttrs<'a> {
     Intrinsic,
-    LinkName(AString<'a>),
+    LinkName(Covariant<'a, String>),
     Plain,
 }
 
@@ -146,7 +149,7 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
     let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), alloc)
         .map_err(|_| ())?;
     let v = sig.view();
-    let mut link_name: Option<AString<'a>> = None;
+    let mut link_name = None;
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| ())? {
         let a = v.attr(n).map_err(|_| ())?;
         match v.text_at(a.path).map_err(|_| ())?.trim() {
@@ -158,7 +161,9 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
                     Some(values_at),
                     |item| names.attr_value(item, "link_name"),
                     edition,
-                    |res| res.map(|s| own_str(s, alloc)).map_err(|_| ()),
+                    |res| res.map(|s| {
+                        with alloc = alloc { Covariant::new(String::from_str(s), alloc) }
+                    }).map_err(|_| ()),
                 )?;
                 link_name = Some(sym);
             }
@@ -230,7 +235,7 @@ pub fn declares<'n, 'a, S: NamesSource<'n>>(
     let c_variadic = h.c_variadic;
     match read_decl_attrs(names, krate, values_at, h.text, alloc).map_err(|()| attrs_err())? {
         DeclAttrs::Intrinsic => Ok(None),
-        DeclAttrs::LinkName(symbol) => Ok(Some(Declared { lib: h.lib, symbol, params, c_variadic })),
+        DeclAttrs::LinkName(symbol) => Ok(Some(Declared { lib: h.lib, symbol: own_str(symbol.as_str(), alloc), params, c_variadic })),
         DeclAttrs::Plain => Ok(Some(Declared { lib: h.lib, symbol: own_str(ident, alloc), params, c_variadic })),
     }
 }
@@ -297,7 +302,7 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
         }
     }
     let mut no_mangle = false;
-    let mut export_name: Option<AString<'a>> = None;
+    let mut export_matches = None;
     let mut weak = false;
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| attrs_err())? {
         let a = v.attr(n).map_err(|_| attrs_err())?;
@@ -310,9 +315,9 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
                     Some(key),
                     |item| names.attr_value(item, "export_name"),
                     edition,
-                    |res| res.map(|s| own_str(s, alloc)).map_err(|_| attrs_err()),
+                    |res| res.map(|s| s == symbol).map_err(|_| attrs_err()),
                 )?;
-                export_name = Some(sym);
+                export_matches = Some(sym);
             }
             "linkage" => {
                 let args = v.text_at(a.args).map_err(|_| attrs_err())?;
@@ -328,8 +333,8 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
     }
     // Reference [abi.export_name]: when both `no_mangle` and `export_name` are applied,
     // `export_name` wins.
-    if let Some(ref exported) = export_name {
-        return Ok(exported.as_str() == symbol);
+    if let Some(matches) = export_matches {
+        return Ok(matches);
     }
     if no_mangle {
         return Ok(declared_identifier(&v) == Some(symbol));
@@ -395,7 +400,7 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
         if compiler_builtins_weak && !super::builtins_shim::is_compiler_builtins_crate(names, krate) {
             continue;
         }
-        let mut candidates: AVec<'_, LibKey> = AVec::new_in(alloc);
+        let mut candidates = Covariant::new(Vec::new(), alloc);
         let listed = names.each_export_candidate(krate, alloc, &mut |key, name, has_no_mangle, has_export_name| {
             // Fast pre-filter: a `#[no_mangle]`-only item can only export its own identifier, so
             // skip it without opening its source file unless its name matches `symbol`.
@@ -408,7 +413,7 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
                     return;
                 }
             }
-            candidates.push(key);
+            with alloc = alloc { candidates.push(key) };
         });
         if !listed {
             return Err(unread());

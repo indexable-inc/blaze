@@ -465,6 +465,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     view: &View<'_>,
     alloc: A,
 ) -> Result<Option<Func<A>>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let n = view.len();
     let nslots = view.slots.len();
@@ -794,28 +796,55 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
 
     // Round-level plan state.
     let mut block_plan = filled(blocks, NONE, &alloc);
-    let mut plans: Vec<PlanMeta, A> = Vec::new_in(alloc);
-    let mut plan_fields: Vec<(i32, Ty), A> = Vec::new_in(alloc);
+    let mut plans = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<PlanMeta>| with alloc = wave_alloc { v.free() },
+    );
+    let mut plan_fields = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(i32, Ty)>| with alloc = wave_alloc { v.free() },
+    );
     let mut drop_inst = filled(n, false, &alloc);
     let mut load_to_new_param = filled(n, NONE, &alloc);
     let mut claimed_blocks = filled(blocks, false, &alloc);
     let mut claimed_slots = filled(nslots, false, &alloc);
 
     // Reusable per-candidate scratch buffers (epoch-stamped so clearing is O(1)).
-    let mut incoming_slot_offs: Vec<(u32, i128), A> = Vec::new_in(alloc);
+    let mut incoming_slot_offs = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, i128)>| with alloc = wave_alloc { v.free() },
+    );
     let mut derived_epoch: Vec<u32, A> = filled(n, 0u32, &alloc);
     let mut derived_val: Vec<i128, A> = filled(n, 0i128, &alloc);
     let mut derived_epoch_cur: u32 = 0;
-    let mut bfs_work: Vec<u32, A> = Vec::new_in(alloc);
-    let mut phi_loads: Vec<(u32, i128, Ty), A> = Vec::new_in(alloc);
-    let mut phi_ptr_adds: Vec<u32, A> = Vec::new_in(alloc);
+    let mut bfs_work = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
+    let mut phi_loads = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, i128, Ty)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut phi_ptr_adds = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     let mut unique_fields: Vec<(i128, u16), A> = Vec::new_in(alloc);
     let mut in_set_epoch: Vec<u32, A> = filled(nslots, 0u32, &alloc);
     let mut in_epoch: u32 = 0;
-    let mut in_slots: Vec<u32, A> = Vec::new_in(alloc);
+    let mut in_slots = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     let mut slot_accesses: Vec<(u32, i128, u16), A> = Vec::new_in(alloc);
-    let mut slot_zerosets: Vec<(u32, i128, i128), A> = Vec::new_in(alloc);
-    let mut copy_partners: Vec<(u32, i128, u32, i128, i128), A> = Vec::new_in(alloc);
+    let mut slot_zerosets = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, i128, i128)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut copy_partners = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, i128, u32, i128, i128)>| with alloc = wave_alloc { v.free() },
+    );
 
     for m_idx in 1..blocks {
         let m = to_u32(m_idx);
@@ -871,7 +900,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                             && to_idx(slot_j) < nslots
                             && !at_bool(&claimed_slots, to_idx(slot_j)) =>
                     {
-                        incoming_slot_offs.push((slot_j, base_off_j));
+                        with alloc = wave_alloc { incoming_slot_offs.push((slot_j, base_off_j)) };
                     }
                     _ => {
                         step1_ok = false;
@@ -894,7 +923,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
             set_at(&mut derived_epoch, at, derived_epoch_cur);
             set_at(&mut derived_val, at, 0i128);
             bfs_work.clear();
-            bfs_work.push(to_u32(at));
+            with alloc = wave_alloc { bfs_work.push(to_u32(at)) };
             phi_loads.clear();
             phi_ptr_adds.clear();
             let mut uses_ok = true;
@@ -926,8 +955,8 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                         if at_u32(&derived_epoch, inst) != derived_epoch_cur {
                                             set_at(&mut derived_epoch, inst, derived_epoch_cur);
                                             set_at(&mut derived_val, inst, new_off);
-                                            phi_ptr_adds.push(ue.user);
-                                            bfs_work.push(ue.user);
+                                            with alloc = wave_alloc { phi_ptr_adds.push(ue.user) };
+                                            with alloc = wave_alloc { bfs_work.push(ue.user) };
                                         }
                                     }
                                     None => {
@@ -950,7 +979,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                 break;
                             } else if let Some(total_off) = base_off.checked_add(load_off) {
                                 if total_off >= 0 && i32::try_from(total_off).is_ok() {
-                                    phi_loads.push((ue.user, total_off, load_ty));
+                                    with alloc = wave_alloc { phi_loads.push((ue.user, total_off, load_ty)) };
                                 } else {
                                     uses_ok = false;
                                     break;
@@ -1017,7 +1046,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                 let sj = to_idx(slot_j);
                 if at_u32(&in_set_epoch, sj) != in_epoch {
                     set_at(&mut in_set_epoch, sj, in_epoch);
-                    in_slots.push(slot_j);
+                    with alloc = wave_alloc { in_slots.push(slot_j) };
                 }
             }
             slot_accesses.clear();
@@ -1127,7 +1156,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                                 && doff.checked_add(len).is_some_and(|e| e <= dsz)
                                                 && soff.checked_add(len).is_some_and(|e| e <= ssz) =>
                                         {
-                                            copy_partners.push((s, s_off, other_s, other_off, len));
+                                            with alloc = wave_alloc { copy_partners.push((s, s_off, other_s, other_off, len)) };
                                         }
                                         _ => slots_ok = false,
                                     }
@@ -1143,7 +1172,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                                             && base >= 0
                                             && base.checked_add(len).is_some_and(|e| e <= slot_size) =>
                                     {
-                                        slot_zerosets.push((s, base, len));
+                                        with alloc = wave_alloc { slot_zerosets.push((s, base, len)) };
                                     }
                                     _ => slots_ok = false,
                                 }
@@ -1290,10 +1319,10 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
             let field_len = to_u32(unique_fields.len());
             for &(total_off, ty_raw) in unique_fields.iter() {
                 let off_i32 = i32::try_from(total_off).unwrap_or(0);
-                plan_fields.push((off_i32, Ty(ty_raw)));
+                with alloc = wave_alloc { plan_fields.push((off_i32, Ty(ty_raw))) };
             }
             let plan_idx = to_u32(plans.len());
-            plans.push(PlanMeta { param_idx, param_inst: to_u32(at), field_start, field_len });
+            with alloc = wave_alloc { plans.push(PlanMeta { param_idx, param_inst: to_u32(at), field_start, field_len }) };
             set_at(&mut block_plan, m_idx, plan_idx);
             set_at(&mut drop_inst, at, true);
             for &pa in phi_ptr_adds.iter() {
@@ -1335,7 +1364,10 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
     func.block_kinds.clear();
     let mut out = Out { func, fixups: Vec::new_in(alloc) };
     let mut map = filled(n + plan_fields.len(), NONE, &alloc);
-    let mut edge_loads: Vec<u32, A> = Vec::new_in(alloc);
+    let mut edge_loads = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
 
     for b in 0..blocks {
         out.func.block_starts.push(to_u32(out.func.ops.len()));
@@ -1396,7 +1428,7 @@ fn promote_slot_addr_phis_round<A: Allocator + Copy>(
                             out.value(arg_val, at);
                             out.func.extra.push(off_i32.cast_unsigned());
                             let ld = out.raw(Op::Load, 0, load_ty.0, extra_start, 0, term_loc);
-                            edge_loads.push(ld);
+                            with alloc = wave_alloc { edge_loads.push(ld) };
                         }
                     }
                 })?;
@@ -1762,7 +1794,12 @@ fn find_field_compat(
 
 /// The first walk: every reachable block in reverse postorder (a value's definition before
 /// its uses), then the unreachable ones; then the fields of the slots not kept.
+const MAX_COPY_PROP_ROUNDS: usize = 64;
+const MAX_PROP_FIELDS: usize = 16_384;
+
 fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result<Found<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let (n, blocks, slots) = (view.len(), view.blocks(), view.slots.len());
     let mut w = Walk {
         view: *view,
@@ -1819,10 +1856,11 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
 
     // Propagate scalar field layouts bidirectionally across slot-to-slot `Copy` accesses.
     if any_copy {
-        const MAX_COPY_PROP_ROUNDS: usize = 64;
-        const MAX_PROP_FIELDS: usize = 16_384;
         let mut converged = false;
-        let mut new_fields: Vec<(u32, i128, u16), A> = Vec::new_in(*alloc);
+        let mut new_fields = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+            move |v: blaze_own::cap::Vec<(u32, i128, u16)>| with alloc = wave_alloc { v.free() },
+        );
         for _ in 0..MAX_COPY_PROP_ROUNDS {
             propagate_kept_copies(&mut kept, &accesses);
             new_fields.clear();
@@ -1860,7 +1898,7 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
                                     *flag = true;
                                 }
                             } else {
-                                new_fields.push((dst_slot, mapped, f_ty_raw));
+                                with alloc = wave_alloc { new_fields.push((dst_slot, mapped, f_ty_raw)) };
                             }
                         }
                     }
@@ -1882,7 +1920,7 @@ fn find<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, alloc: &A) -> Result
                                     *flag = true;
                                 }
                             } else {
-                                new_fields.push((src_slot, mapped, f_ty_raw));
+                                with alloc = wave_alloc { new_fields.push((src_slot, mapped, f_ty_raw)) };
                             }
                         }
                     }
@@ -2017,6 +2055,8 @@ impl<A: Allocator> Phis<A> {
 /// where the field is live; keeps the slot of a field that would need one where an edge
 /// carries no arguments.
 fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A>, alloc: &A) -> Phis<A> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let nfields = found.fields.len();
     // Defining blocks and blocks reading a field before writing it, as (field, block).
@@ -2126,7 +2166,10 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
     // Per field: liveness backward from its reads, then the frontier forward from its writes.
     let (mut def_mark, mut live_mark) = (filled(blocks, NONE, alloc), filled(blocks, NONE, alloc));
     let (mut work_mark, mut phi_mark) = (filled(blocks, NONE, alloc), filled(blocks, NONE, alloc));
-    let mut work = Vec::new_in(*alloc);
+    let mut work = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+    );
     let mut placed: Vec<(u32, u32), A> = Vec::new_in(*alloc);
     let (mut d, mut u) = (0, 0);
     for f in 0..nfields as u32 {
@@ -2140,7 +2183,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
             let b = uses[u].1;
             if live_mark[b as usize] != f {
                 live_mark[b as usize] = f;
-                work.push(b);
+                with alloc = wave_alloc { work.push(b) };
             }
             u += 1;
         }
@@ -2151,14 +2194,14 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
                     continue;
                 }
                 live_mark[p_] = f;
-                work.push(p);
+                with alloc = wave_alloc { work.push(p) };
             }
         }
         work.clear();
         for &(_, b) in &defs[d_start..d] {
             if work_mark[b as usize] != f {
                 work_mark[b as usize] = f;
-                work.push(b);
+                with alloc = wave_alloc { work.push(b) };
             }
         }
         while let Some(x) = work.pop() {
@@ -2171,7 +2214,7 @@ fn place<A: Allocator + Copy>(view: &View<'_>, cfg: &Cfg<A>, found: &mut Found<A
                 placed.push((y, f));
                 if work_mark[y_] != f {
                     work_mark[y_] = f;
-                    work.push(y);
+                    with alloc = wave_alloc { work.push(y) };
                 }
             }
         }
@@ -2227,22 +2270,33 @@ fn rename<A: Allocator + Copy>(
     plant: Plant,
     alloc: &A,
 ) -> Result<Renamed<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(*alloc);
+    let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let mut cur = filled(found.fields.len(), Def::Undef, alloc);
-    let mut undo: Vec<(u32, Def), A> = Vec::new_in(*alloc);
-    let mut copy_snap: Vec<(u32, Def), A> = Vec::new_in(*alloc);
+    let mut undo = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, Def)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut copy_snap = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, Def)>| with alloc = wave_alloc { v.free() },
+    );
     let mut load_def = filled(found.accesses.len(), Def::Undef, alloc);
     let mut edge_args = Vec::new_in(*alloc);
     let mut edge_at = filled(blocks, NONE, alloc);
     // (block, undo length at its entry, its next child).
-    let mut stack: Vec<(u32, u32, u32), A> = Vec::new_in(*alloc);
+    let mut stack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, u32, u32)>| with alloc = wave_alloc { v.free() },
+    );
     let mut enter = if blocks > 0 { Some(0u32) } else { None };
     loop {
         if let Some(b) = enter.take() {
             let mark = undo.len() as u32;
             for k in phis.of(b) {
                 let f = phis.field[k as usize];
-                undo.push((f, cur[f as usize]));
+                with alloc = wave_alloc { undo.push((f, cur[f as usize])) };
                 cur[f as usize] = Def::Phi(k);
             }
             let (start, end) = found.block_acc[b as usize];
@@ -2263,14 +2317,14 @@ fn rename<A: Allocator + Copy>(
                             && matches!(cur.get(f), Some(Def::Old(_)));
                         if !stale {
                             if let Some(slot_cur) = cur.get_mut(f) {
-                                undo.push((access.field, *slot_cur));
+                                with alloc = wave_alloc { undo.push((access.field, *slot_cur)) };
                                 *slot_cur = stored_def;
                             }
                         }
                     }
                     Kind::Reset => {
                         for f in found.fields_of(access.slot) {
-                            undo.push((f, cur[f as usize]));
+                            with alloc = wave_alloc { undo.push((f, cur[f as usize])) };
                             cur[f as usize] = Def::Undef;
                         }
                     }
@@ -2286,13 +2340,13 @@ fn rename<A: Allocator + Copy>(
                                         Some(f_src) => cur.get(to_idx(f_src)).copied().unwrap_or(Def::Undef),
                                         None => Def::Undef,
                                     };
-                                    copy_snap.push((f_dst, val));
+                                    with alloc = wave_alloc { copy_snap.push((f_dst, val)) };
                                 }
                             }
                         }
                         for &(f_dst, val) in copy_snap.iter() {
                             if let Some(slot_cur) = cur.get_mut(to_idx(f_dst)) {
-                                undo.push((f_dst, *slot_cur));
+                                with alloc = wave_alloc { undo.push((f_dst, *slot_cur)) };
                                 *slot_cur = val;
                             }
                         }
@@ -2304,7 +2358,7 @@ fn rename<A: Allocator + Copy>(
                             if let Some(rec) = found.fields.get(to_idx(f)).copied() {
                                 if rec.offset >= z_start && rec.offset < z_end {
                                     if let Some(slot_cur) = cur.get_mut(to_idx(f)) {
-                                        undo.push((f, *slot_cur));
+                                        with alloc = wave_alloc { undo.push((f, *slot_cur)) };
                                         *slot_cur = Def::Zero;
                                     }
                                 }
@@ -2321,7 +2375,7 @@ fn rename<A: Allocator + Copy>(
                     }
                 }
             })?;
-            stack.push((b, mark, 0u32));
+            with alloc = wave_alloc { stack.push((b, mark, 0u32)) };
         }
         let Some(top) = stack.last_mut() else { break };
         let (b, mark, next) = *top;
@@ -2364,7 +2418,8 @@ impl<A: Allocator + Copy> Out<A> {
 
     /// A value of `ty` whose bits nothing wrote, made once per block: `iconst 0` for a
     /// scalar integer (the evaluator runs it), `uninit` otherwise.
-    fn undef<B: Allocator>(&mut self, cache: &mut Vec<(u16, u32), B>, ty: Ty, loc: u32) -> u32 {
+    fn undef(&mut self, cache: &mut blaze_own::cap::Vec<(u16, u32)>, ty: Ty, loc: u32) -> u32 using alloc: blaze_own::Alloc<'_>
+{
         if let Some(&(_, at)) = cache.iter().find(|it| it.0 == ty.0) {
             return at;
         }
@@ -2375,7 +2430,8 @@ impl<A: Allocator + Copy> Out<A> {
     }
 
     /// A zero-byte scalar of `ty`, made once per block.
-    fn zero_scalar<B: Allocator>(&mut self, cache: &mut Vec<(u16, u32), B>, ty: Ty, loc: u32) -> u32 {
+    fn zero_scalar(&mut self, cache: &mut blaze_own::cap::Vec<(u16, u32)>, ty: Ty, loc: u32) -> u32 using alloc: blaze_own::Alloc<'_>
+{
         if let Some(&(_, at)) = cache.iter().find(|it| it.0 == ty.0) {
             return at;
         }
@@ -2402,7 +2458,8 @@ impl<A: Allocator + Copy> Out<A> {
     }
 
     /// A zero-byte scalar or native 128-bit vector of `ty` (from `memset(_, 0, _)`), made once per block.
-    fn zero<B: Allocator>(&mut self, cache: &mut Vec<(u16, u32), B>, ty: Ty, loc: u32) -> u32 {
+    fn zero(&mut self, cache: &mut blaze_own::cap::Vec<(u16, u32)>, ty: Ty, loc: u32) -> u32 using alloc: blaze_own::Alloc<'_>
+{
         if let Some(&(_, at)) = cache.iter().find(|it| it.0 == ty.0) {
             return at;
         }
@@ -2714,6 +2771,8 @@ fn emit<A: Allocator + Copy>(
     renamed: &Renamed<A>,
     alloc: A,
 ) -> Result<Func<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     let (n, blocks) = (view.len(), view.blocks());
     let mut func = view.to_func_in(alloc);
     func.ops.clear();
@@ -2748,9 +2807,18 @@ fn emit<A: Allocator + Copy>(
     let mut map = filled(n + phis.field.len(), NONE, &alloc);
     // Per input value: the value a replaced load stands for, to follow before `map`.
     let mut redirect = filled(n, NONE, &alloc);
-    let mut cache: Vec<(u16, u32), A> = Vec::new_in(alloc);
-    let mut zero_cache: Vec<(u16, u32), A> = Vec::new_in(alloc);
-    let mut extras: Vec<(u32, bool), A> = Vec::new_in(alloc);
+    let mut cache = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u16, u32)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut zero_cache = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u16, u32)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut extras = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, bool)>| with alloc = wave_alloc { v.free() },
+    );
     for b in 0..blocks as u32 {
         out.func.block_starts.push(out.func.ops.len() as u32);
         out.func.block_kinds.push(view.block_kinds[b as usize]);
@@ -2811,11 +2879,11 @@ fn emit<A: Allocator + Copy>(
                                         }
                                     }
                                     Def::Undef => {
-                                        let u = out.undef(&mut cache, Ty(at_u16(view.tys, at)), loc);
+                                        let u = with alloc = wave_alloc { out.undef(&mut cache, Ty(at_u16(view.tys, at)), loc) };
                                         set_at(&mut map, at, u);
                                     }
                                     Def::Zero => {
-                                        let z = out.zero(&mut zero_cache, Ty(at_u16(view.tys, at)), loc);
+                                        let z = with alloc = wave_alloc { out.zero(&mut zero_cache, Ty(at_u16(view.tys, at)), loc) };
                                         set_at(&mut map, at, z);
                                     }
                                 }
@@ -2856,18 +2924,18 @@ fn emit<A: Allocator + Copy>(
                             }
                             false => Def::Undef,
                         };
-                        extras.push(match def {
+                        with alloc = wave_alloc { extras.push(match def {
                             Def::Old(value) => (value, true),
                             Def::Phi(param) => (n as u32 + param, true),
                             Def::Undef => {
                                 let ty = found.fields[phis.field[k as usize] as usize].ty;
-                                (out.undef(&mut cache, ty, loc), false)
+                                (with alloc = wave_alloc { out.undef(&mut cache, ty, loc) }, false)
                             }
                             Def::Zero => {
                                 let ty = found.fields[phis.field[k as usize] as usize].ty;
-                                (out.zero(&mut zero_cache, ty, loc), false)
+                                (with alloc = wave_alloc { out.zero(&mut zero_cache, ty, loc) }, false)
                             }
-                        });
+                        }) };
                     }
                 })?;
             }
@@ -3450,22 +3518,38 @@ mod copy_tests {
         }
     }
 
+    const STAGES: usize = 64;
+
     #[test]
     fn promotes_many_ptr_phis_linearly_across_large_cfg() {
-        const STAGES: usize = 64;
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = Builder::<_, Full>::new_in(64, alloc);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
 
         let entry = b.create_block(BlockKind::Normal);
-        let mut lefts: Vec<Block, _> = Vec::with_capacity_in(STAGES, alloc);
-        let mut rights: Vec<Block, _> = Vec::with_capacity_in(STAGES, alloc);
-        let mut merges: Vec<Block, _> = Vec::with_capacity_in(STAGES, alloc);
+        let wave_allocator_lefts = blaze_own::Erased::new(alloc);
+        let wave_alloc_lefts = wave_allocator_lefts.handle();
+        let mut lefts = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_lefts { blaze_own::cap::Vec::with_capacity(STAGES) },
+            move |v: blaze_own::cap::Vec<Block>| with alloc = wave_alloc_lefts { v.free() },
+        );
+        let wave_allocator_rights = blaze_own::Erased::new(alloc);
+        let wave_alloc_rights = wave_allocator_rights.handle();
+        let mut rights = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_rights { blaze_own::cap::Vec::with_capacity(STAGES) },
+            move |v: blaze_own::cap::Vec<Block>| with alloc = wave_alloc_rights { v.free() },
+        );
+        let wave_allocator_merges = blaze_own::Erased::new(alloc);
+        let wave_alloc_merges = wave_allocator_merges.handle();
+        let mut merges = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc_merges { blaze_own::cap::Vec::with_capacity(STAGES) },
+            move |v: blaze_own::cap::Vec<Block>| with alloc = wave_alloc_merges { v.free() },
+        );
         for _ in 0..STAGES {
-            lefts.push(b.create_block(BlockKind::Normal));
-            rights.push(b.create_block(BlockKind::Normal));
-            merges.push(b.create_block(BlockKind::Normal));
+            with alloc = wave_alloc_lefts { lefts.push(b.create_block(BlockKind::Normal)) };
+            with alloc = wave_alloc_rights { rights.push(b.create_block(BlockKind::Normal)) };
+            with alloc = wave_alloc_merges { merges.push(b.create_block(BlockKind::Normal)) };
         }
         let esc_left = b.create_block(BlockKind::Normal);
         let esc_right = b.create_block(BlockKind::Normal);

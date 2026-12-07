@@ -29,11 +29,14 @@
 #![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
+use core::marker::PhantomData;
 use core::cmp::Ordering;
 use core::fmt;
 
 use blaze_ids::ContentId;
-use blaze_own::{AllocFailure, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec};
+use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedVec};
+use blaze_own::cap::CompactVec;
+use crate::guarded::guard;
 use blaze_typeck::ItemKey;
 
 /// Magic header identifying a `BZTI01` zero-copy toolchain image.
@@ -184,19 +187,21 @@ struct StagedEntry {
 
 /// Sans-IO builder for a zero-copy `BZTI01` toolchain image with ZERO stored allocators.
 ///
-/// Owns branded [`UnmanagedVec`] buffers tied to `'id`; pass `&BrandedAlloc<'id, A>` on each
-/// mutating/encoding call and release via [`DropWith::drop_with`] or [`Self::free`].
+/// Owns buffers tied to `'id`; pass `&BrandedAlloc<'id, A>` on each mutating and encoding call.
+/// The erased handles borrow that same allocator for each operation. Release the builder via
+/// [`DropWith::drop_with`] or [`Self::free`].
 #[blaze::linear]
 pub struct ToolchainImageBuilder<'id> {
-    entries: UnmanagedVec<'id, StagedEntry>,
-    payloads: UnmanagedVec<'id, u8>,
+    entries: CompactVec<StagedEntry>,
+    payloads: CompactVec<u8>,
+    brand: PhantomData<Brand<'id>>,
 }
 
 impl<'id> ToolchainImageBuilder<'id> {
     /// Creates an empty builder without allocating.
     #[inline]
     pub const fn new() -> Self {
-        Self { entries: UnmanagedVec::new(), payloads: UnmanagedVec::new() }
+        Self { entries: CompactVec::new(), payloads: CompactVec::new(), brand: PhantomData }
     }
 
     /// Number of staged entries.
@@ -236,13 +241,14 @@ impl<'id> ToolchainImageBuilder<'id> {
             .ok_or(ToolchainImageError::SizeOverflow { what: "payload slab total" })?;
 
         let prev_payload_len = self.payloads.len();
-        self.payloads
-            .try_extend_from_slice(alloc, payload)
-            .map_err(ToolchainImageError::Alloc)?;
         let staged = StagedEntry { kind, key, content_id, payload_start, payload_len };
-        if let Err(refused) = self.entries.try_push(alloc, staged) {
-            self.payloads.truncate(prev_payload_len);
-            return Err(ToolchainImageError::Alloc(refused.why));
+        let erased = Erased::new(alloc.alloc());
+        with alloc = erased.handle() {
+            self.payloads.try_extend_from_slice(payload).map_err(ToolchainImageError::Alloc)?;
+            if let Err(refused) = self.entries.try_push(staged) {
+                self.payloads.truncate(prev_payload_len);
+                return Err(ToolchainImageError::Alloc(refused.why));
+            }
         }
         Ok(())
     }
@@ -263,16 +269,17 @@ impl<'id> ToolchainImageBuilder<'id> {
         let count_usize = self.entries.len();
 
         // Build deterministic sorted permutation of staged entries without mutating `self`.
-        let order_vec: UnmanagedVec<'id, u32> = UnmanagedVec::try_with_capacity_in(alloc, count_usize)
-            .map_err(ToolchainImageError::Alloc)?;
-        let mut order = LinearGuard::new(order_vec, |v| v.free(alloc));
-        for idx in 0..entry_count {
+        let erased = Erased::new(alloc.alloc());
+        let scratch = erased.handle();
+        let mut order = with alloc = scratch {
+            let mut order = guard(CompactVec::try_with_capacity(count_usize).map_err(ToolchainImageError::Alloc)?, scratch);
+            for idx in 0..entry_count {
+                order.0.try_push(idx).map_err(|r| ToolchainImageError::Alloc(r.why))?;
+            }
             order
-                .try_push(alloc, idx)
-                .map_err(|r| ToolchainImageError::Alloc(r.why))?;
-        }
+        };
         let staged = self.entries.as_slice();
-        order.as_mut_slice().sort_unstable_by(|&a, &b| {
+        order.0.as_mut_slice().sort_unstable_by(|&a, &b| {
             let ea = usize::try_from(a).ok().and_then(|i| staged.get(i));
             let eb = usize::try_from(b).ok().and_then(|i| staged.get(i));
             match (ea, eb) {
@@ -284,7 +291,7 @@ impl<'id> ToolchainImageBuilder<'id> {
         // Reject duplicates and compute exact payload slab length.
         let mut prev_key: Option<(EntryKind, ItemKey)> = None;
         let mut payload_len_u32: u32 = 0;
-        for &idx in order.as_slice() {
+        for &idx in order.0.as_slice() {
             let idx_usize = usize::try_from(idx)
                 .map_err(|_| ToolchainImageError::SizeOverflow { what: "entry index" })?;
             let entry = staged
@@ -339,7 +346,7 @@ impl<'id> ToolchainImageBuilder<'id> {
         // 2. Sorted 64-byte directory rows.
         let mut running_offset: u32 = 0;
         let zero_pad_7 = [0u8; 7];
-        for &idx in order.as_slice() {
+        for &idx in order.0.as_slice() {
             let idx_usize = usize::try_from(idx)
                 .map_err(|_| ToolchainImageError::SizeOverflow { what: "entry index" })?;
             let entry = staged
@@ -364,7 +371,7 @@ impl<'id> ToolchainImageBuilder<'id> {
 
         // 3. Flat payload slab in sorted directory order.
         let staged_payloads = self.payloads.as_slice();
-        for &idx in order.as_slice() {
+        for &idx in order.0.as_slice() {
             let idx_usize = usize::try_from(idx)
                 .map_err(|_| ToolchainImageError::SizeOverflow { what: "entry index" })?;
             let entry = staged
@@ -405,9 +412,11 @@ impl<'id> ToolchainImageBuilder<'id> {
     #[inline]
     #[blaze::consumes]
     pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let Self { entries, payloads } = self;
-        let _guard = LinearGuard::new(payloads, |p| p.free(alloc));
-        entries.free(alloc);
+        let Self { entries, payloads, brand: _ } = self;
+        let erased = Erased::new(alloc.alloc());
+        let alloc = erased.handle();
+        let _payloads = guard(payloads, alloc);
+        entries.drop_with(alloc);
     }
 }
 

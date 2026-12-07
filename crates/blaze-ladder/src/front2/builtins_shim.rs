@@ -35,13 +35,15 @@ use blaze_emit::{RecordEmitError, RoutinePlaces};
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lower::head;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{ItemKey, List, PortableTys};
 
 use super::heads::CrateCfg;
 use super::keys::checker_of;
 use super::source::NamesSource;
 use crate::code_records::{Callee, CodeRecordError, Declared};
-use crate::symbols::{SymbolError, encode_instance, fn_symbol_of_name};
+use crate::guarded::{Covariant, guard};
+use crate::symbols::{SymbolError, encode_instance_into, fn_symbol_of_name};
 
 /// The crate whose exports the routines are.
 pub const CRATE: &str = "compiler_builtins";
@@ -177,21 +179,21 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
         return all(Found::Unanswered);
     };
     // Every fn of the crate named a routine's symbol: (routine, key).
-    let mut named: AVec<'_, (SoftFloat, blaze_id::ItemKey)> = AVec::new_in(alloc);
+    let mut named = guard(CapVec::new(), alloc);
     let read = names.each_item(krate, &mut |key, _| {
         if names.kind_of_item(key) != Some(blaze_surface::ItemKind::Function) {
             return;
         }
         let Some(name) = names.name_of(key) else { return };
         if let Some(r) = SoftFloat::ALL.into_iter().find(|r| r.symbol() == name) {
-            named.push((r, key));
+            with alloc = alloc { named.0.push((r, key)) };
         }
     });
     if !read {
         return all(Found::Unanswered);
     }
     let mut out = all(Found::Missing);
-    for &(r, key) in named.iter() {
+    for &(r, key) in named.0.iter() {
         let at = r as usize;
         let exported = match no_mangle(names, krate, key, atoms, edition, alloc) {
             Ok(exported) => exported,
@@ -246,18 +248,25 @@ pub struct Bound {
     found: Builtins,
     symbols: [Option<Symbol>; COUNT],
     spans: [(u32, u32); COUNT],
-    text: AVec<'static, u8>,
+    text: Covariant<'static, CapVec<u8>>,
 }
 
 impl Bound {
     /// Each found routine's instance: its fn with no generic arguments (`List::EMPTY`), named
     /// by symbols.rs `encode_instance` as every declared instance is.
     pub fn new(found: Builtins, ground: &PortableTys<'_>, alloc: Alloc<'static>) -> Result<Bound, SymbolError> {
-        let mut bound = Bound { found, symbols: [None; COUNT], spans: [(0, 0); COUNT], text: AVec::new_in(alloc) };
+        let mut bound = Bound {
+            found,
+            symbols: [None; COUNT],
+            spans: [(0, 0); COUNT],
+            text: Covariant::new(CapVec::new(), alloc),
+        };
         for r in SoftFloat::ALL {
             let Found::Key(item) = found.found(r) else { continue };
             let at = bound.text.len();
-            encode_instance(item, List::EMPTY, ground.view(), alloc, &mut bound.text)?;
+            with alloc = alloc {
+                encode_instance_into(item, List::EMPTY, ground.view(), &mut bound.text)?;
+            }
             let (Ok(start), Ok(len)) = (u32::try_from(at), u32::try_from(bound.text.len() - at)) else {
                 return Err(SymbolError::NotGround { what: "a soft-float routine's instance name past 4 GiB" });
             };

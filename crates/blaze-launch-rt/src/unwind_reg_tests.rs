@@ -59,12 +59,12 @@ fn the_finder_finds_a_pcs_row() {
     // The registry's own edit (what `add` and `remove` run before telling the system): these
     // spans name no real entry, so they are never told to an unwinder.
     for (lo, hi) in [(0x2000, 0x2040), (0x1000, 0x1100), (0x3000, 0x3004)] {
-        writer.edit(lo, |spans| insert(spans, span(lo, hi))).expect("add");
+        writer.edit(lo, |spans, alloc| with alloc = alloc { super::insert_cap(spans, span(lo, hi)) }).expect("add");
     }
     assert_eq!(registry.lookup(0x10ff).map(|s| s.code_lo), Some(0x1000));
     assert_eq!(registry.lookup(0x2040), None);
     assert_eq!(registry.lookup(0x3000).map(|s| s.code_lo), Some(0x3000));
-    writer.edit(0x1000, |spans| remove(spans, 0x1000)).expect("remove");
+    writer.edit(0x1000, |spans, _| super::remove_cap(spans, 0x1000)).expect("remove");
     assert_eq!(registry.lookup(0x1000), None);
     assert_eq!(registry.lookup(0x2000).map(|s| s.code_lo), Some(0x2000));
     assert_eq!(registry.missed(), 0);

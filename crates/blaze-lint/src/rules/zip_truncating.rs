@@ -282,10 +282,8 @@ fn statement_has_min_truncation(view: &View<'_>, zip_at: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
-    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint, show_message};
+    use crate::rules::tests::{FILE, found, message, none};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::ZipTruncating;
 
@@ -337,8 +335,7 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
-        let mut msg = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains("zip_exact"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("try_zip_exact"), "msg: {}", msg.as_str());
         assert!(msg.as_str().contains("#[allow(blaze::zip_truncating)]"), "msg: {}", msg.as_str());

@@ -27,7 +27,9 @@
 
 use blaze_id::ItemKey;
 use blaze_int::Cast;
-use blaze_own::{Alloc, Vec};
+use blaze_own::Alloc;
+
+use crate::guarded::GuardedVec;
 
 use crate::flags::Flags;
 use crate::hash;
@@ -75,14 +77,14 @@ pub(crate) const INTERN_BATCH: usize = 16;
 
 /// One class's rows.
 pub(crate) struct Rows<'a> {
-    rows: Vec<Row, Alloc<'a>>,
+    rows: GuardedVec<'a, Row>,
     pub(crate) index: Index<'a>,
     name: &'static str,
 }
 
 impl<'a> Rows<'a> {
     fn with_capacity_in(rows: usize, name: &'static str, alloc: Alloc<'a>) -> Rows<'a> {
-        Rows { rows: Vec::with_capacity_in(rows, alloc), index: Index::with_capacity_in(rows, alloc), name }
+        Rows { rows: GuardedVec::with_capacity_in(rows, alloc), index: Index::with_capacity_in(rows, alloc), name }
     }
 
     #[inline(always)]
@@ -403,17 +405,17 @@ pub enum PredKind {
 pub struct Tys<'a> {
     alloc: Alloc<'a>,
     pub(crate) ty: Rows<'a>,
-    markers: Vec<u32, Alloc<'a>>,
+    markers: GuardedVec<'a, u32>,
     pub(crate) re: Rows<'a>,
     pub(crate) ct: Rows<'a>,
-    pub(crate) list_start: Vec<u32, Alloc<'a>>,
-    pub(crate) list_len: Vec<u32, Alloc<'a>>,
-    pub(crate) list_flags: Vec<Flags, Alloc<'a>>,
-    pub(crate) pool: Vec<Arg, Alloc<'a>>,
+    pub(crate) list_start: GuardedVec<'a, u32>,
+    pub(crate) list_len: GuardedVec<'a, u32>,
+    pub(crate) list_flags: GuardedVec<'a, Flags>,
+    pub(crate) pool: GuardedVec<'a, Arg>,
     list_index: Index<'a>,
-    items: Vec<ItemKey, Alloc<'a>>,
+    items: GuardedVec<'a, ItemKey>,
     item_index: Index<'a>,
-    scalars: Vec<u128, Alloc<'a>>,
+    scalars: GuardedVec<'a, u128>,
     scalar_index: Index<'a>,
 }
 
@@ -441,17 +443,17 @@ impl<'a> Tys<'a> {
         let mut t = Tys {
             alloc,
             ty: Rows::with_capacity_in(types, "type", alloc),
-            markers: Vec::with_capacity_in(types, alloc),
+            markers: GuardedVec::with_capacity_in(types, alloc),
             re: Rows::with_capacity_in(types / 4, "region", alloc),
             ct: Rows::with_capacity_in(16, "const", alloc),
-            list_start: Vec::with_capacity_in(types / 2, alloc),
-            list_len: Vec::with_capacity_in(types / 2, alloc),
-            list_flags: Vec::with_capacity_in(types / 2, alloc),
-            pool: Vec::with_capacity_in(types, alloc),
+            list_start: GuardedVec::with_capacity_in(types / 2, alloc),
+            list_len: GuardedVec::with_capacity_in(types / 2, alloc),
+            list_flags: GuardedVec::with_capacity_in(types / 2, alloc),
+            pool: GuardedVec::with_capacity_in(types, alloc),
             list_index: Index::with_capacity_in(types / 2, alloc),
-            items: Vec::with_capacity_in(types / 4, alloc),
+            items: GuardedVec::with_capacity_in(types / 4, alloc),
             item_index: Index::with_capacity_in(types / 4, alloc),
-            scalars: Vec::with_capacity_in(16, alloc),
+            scalars: GuardedVec::with_capacity_in(16, alloc),
             scalar_index: Index::with_capacity_in(16, alloc),
         };
         // The empty list is row 0 and never in the index: `list_finish` answers it first.

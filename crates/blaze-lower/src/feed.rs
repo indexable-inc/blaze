@@ -4,7 +4,7 @@
 //! macro call, when the feed has an expander, is expanded where it closes and its
 //! expansion's parse fed next, its words' ranges those [`Machine::append_expansion`] gave.
 
-use blaze_own::{AVec, Vec};
+use blaze_own::{AVec, LinearGuard, cap::Vec};
 use blaze_surface::Range;
 use parser::{LexedStr, OutlineStep, Output, Step, SyntaxKind};
 
@@ -66,7 +66,7 @@ fn lexed_toks<'l, 't>(lexed: &'l LexedStr<'t>, base: u32) -> Toks<'l, 't, 'stati
 /// `expand` when there is one: the expansion's `$crate` and its other words are read as the
 /// expander wrote them, never lexed again from text.
 pub(crate) fn feed_words<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, ranges: &[Range], expand: Option<&mut dyn Expand>) {
-    let mut owned = Vec::with_capacity_in(ranges.len(), m.scratch_allocator());
+    let mut owned = AVec::with_capacity_in(ranges.len(), m.scratch_allocator());
     owned.extend_from_slice(ranges);
     let expanding = expand.is_some();
     m.expanding = expanding;
@@ -192,8 +192,11 @@ fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, toks: Toks<'_, '_, 
     let scratch = m.scratch_allocator();
     let alloc = m.allocator();
     m.size_for(Sizes::of(output));
-    let mut levels: AVec<'_, Level<'_, '_, '_, '_>> = Vec::new_in(scratch);
-    levels.push(Level { parse: Parse::Base(output), at: 0, toks });
+    let mut levels = LinearGuard::new(
+        Vec::new(),
+        move |v: Vec<Level<'_, '_, '_, '_>>| with alloc = scratch { v.free() },
+    );
+    with alloc = scratch { levels.push(Level { parse: Parse::Base(output), at: 0, toks }) };
     // The calls this body has run, every nesting counted: past the budget, a call is refused.
     let mut spent = 0u32;
     while let Some(level) = levels.last_mut() {
@@ -226,8 +229,8 @@ fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, toks: Toks<'_, '_, 
         let mut out = BodyOut::new_in(alloc);
         // The body's cfg set answers the call's `cfg!`; it is back before the next step.
         let cfg = m.lend_cfg();
-        let mut locals: AVec<'_, LocalMacro<'_>> = Vec::new_in(alloc);
-        locals.extend(m.local_macros());
+        let mut locals = LinearGuard::new(Vec::new(), move |v: Vec<LocalMacro<'_>>| with alloc = alloc { v.free() });
+        with alloc = alloc { locals.extend_from_iter(m.local_macros()) };
         let call = BodyCall {
             path: request.path_range.of(m.text()),
             path_mark: m.mark_at(request.path_range.start),
@@ -252,7 +255,9 @@ fn run<'s>(m: &mut Machine<'_, '_, '_, 's>, output: &Output, toks: Toks<'_, '_, 
                 }
                 let tokens = parser::Tokens::new(&out.words.parser.words, true);
                 let output = request.fragment.entry().parse(tokens);
-                levels.push(Level { parse: Parse::Expansion(output), at: 0, toks: Toks::Words { ranges, pos: 0 } });
+                with alloc = scratch {
+                    levels.push(Level { parse: Parse::Expansion(output), at: 0, toks: Toks::Words { ranges, pos: 0 } });
+                }
             }
             Expansion::Unsupported => m.unexpanded(request, Why::NotExpanded),
             // The path's resolution had no answer: no definition found, which `NotExpanded`

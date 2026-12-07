@@ -48,41 +48,41 @@ enum SlotRole {
 }
 
 /// The table, what the walk named, and where each slot and stack value came from.
-pub(super) struct Names<'n, A: Allocator> {
+pub(super) struct Names<'n> {
     table: StateNames<'n>,
     /// Each slot named: the slot, the identity, its sub-slot role (value, drop flag, or
     /// partial-move `rest` word), its offset, and the coroutine suspend counter (`Co::points`)
     /// when it was named.
-    named: Vec<(SlotId, Identity, SlotRole, u32, u32), A>,
+    named: crate::guarded::Guarded<'n, blaze_own::cap::Vec<(SlotId, Identity, SlotRole, u32, u32)>>,
     /// Beside the walk's value stack: the expression whose task pushed each value.
-    val_at: Vec<ExprId, A>,
+    val_at: crate::guarded::Guarded<'n, blaze_own::cap::Vec<ExprId>>,
     /// The expression of the task being run.
     at: ExprId,
     /// Per run of tasks of one expression: the first slot index made in it, and the expression.
-    epochs: Vec<(u32, ExprId), A>,
+    epochs: crate::guarded::Guarded<'n, blaze_own::cap::Vec<(u32, ExprId)>>,
     /// The slots walk/await_spill.rs wrote waiting values to, by the local they are: a value
     /// waiting across two `.await`s is written to its one slot again.
-    spills: Vec<(Identity, SlotId), A>,
+    spills: crate::guarded::Guarded<'n, blaze_own::cap::Vec<(Identity, SlotId)>>,
     plant: StatePlant,
 }
 
-impl<'n, A: Allocator + Copy> Names<'n, A> {
-    pub(super) fn new(table: StateNames<'n>, plant: StatePlant, root: ExprId, alloc: A) -> Self {
+impl<'n> Names<'n> {
+    pub(super) fn new(table: StateNames<'n>, plant: StatePlant, root: ExprId, alloc: blaze_own::Alloc<'n>) -> Self {
         Names {
             table,
-            named: Vec::new_in(alloc),
-            val_at: Vec::new_in(alloc),
+            named: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            val_at: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             at: root,
-            epochs: Vec::new_in(alloc),
-            spills: Vec::new_in(alloc),
+            epochs: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            spills: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             plant,
         }
     }
 
     /// The names for blaze-lir `split_in`, in `alloc`.
     pub(super) fn slot_names<B: Allocator>(&self, alloc: B) -> Vec<SlotName, B> {
-        let mut out = Vec::with_capacity_in(self.named.len(), alloc);
-        out.extend(self.named.iter().map(|&(slot, _, _, offset, _)| SlotName { slot, offset }));
+        let mut out = Vec::with_capacity_in(self.named.0.len(), alloc);
+        out.extend(self.named.0.iter().map(|&(slot, _, _, offset, _)| SlotName { slot, offset }));
         out
     }
 
@@ -91,8 +91,8 @@ impl<'n, A: Allocator + Copy> Names<'n, A> {
     pub(super) fn split_err(&self, error: CoroutineError) -> BuildError {
         match error {
             CoroutineError::UnnamedAcrossSuspend { slot } => {
-                let i = self.epochs.partition_point(|&(first, _)| first <= slot);
-                match i.checked_sub(1).map(|i| self.epochs[i].1) {
+                let i = self.epochs.0.partition_point(|&(first, _)| first <= slot);
+                match i.checked_sub(1).map(|i| self.epochs.0[i].1) {
                     Some(expr) => BuildError::Unsupported { expr, what: UNNAMED_ACROSS },
                     None => malformed("a slot read after a suspension made before any task of the body"),
                 }
@@ -185,15 +185,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let slots = self.b.func().view().slots.len() as u32;
         let Some(n) = self.names.as_mut() else { return };
         n.at = x;
-        if n.epochs.last().is_none_or(|&(_, e)| e != x) {
-            n.epochs.push((slots, x));
+        if n.epochs.0.last().is_none_or(|&(_, e)| e != x) {
+            with alloc = self.cap_alloc {
+                n.epochs.0.push((slots, x));
+            }
         }
     }
 
     /// Beside `push_val`: the value came from the running task's expression.
     pub(super) fn note_push(&mut self) {
         if let Some(n) = self.names.as_mut() {
-            n.val_at.push(n.at);
+            with alloc = self.cap_alloc {
+                n.val_at.0.push(n.at);
+            }
         }
     }
 
@@ -201,16 +205,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// the value at `removed` when one was taken from the middle.
     pub(super) fn note_stack(&mut self, len: usize, removed: Option<usize>) {
         if let Some(n) = self.names.as_mut() {
-            if let Some(at) = removed.filter(|&at| at < n.val_at.len()) {
-                n.val_at.remove_shift(at);
+            if let Some(at) = removed.filter(|&at| at < n.val_at.0.len()) {
+                n.val_at.0.remove_shift(at);
             }
-            n.val_at.truncate(len);
+            n.val_at.0.truncate(len);
         }
     }
 
     /// The expression whose task pushed the value at `at` on the stack.
     pub(super) fn val_expr(&self, at: usize) -> Option<ExprId> {
-        self.names.as_ref().and_then(|n| n.val_at.get(at).copied())
+        self.names.as_ref().and_then(|n| n.val_at.0.get(at).copied())
     }
 
     /// Names `slot` as the field of saved local `id` (or its drop flag / partial-move `rest` word)
@@ -232,16 +236,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 None => return,
             },
         };
-        if let Some(i) = n.named.iter().position(|r| r.0 == slot) {
-            if n.named.get(i).is_some_and(|r| r.1 == id && r.2 == role) {
+        if let Some(i) = n.named.0.iter().position(|r| r.0 == slot) {
+            if n.named.0.get(i).is_some_and(|r| r.1 == id && r.2 == role) {
                 return;
             }
-            n.named.remove_shift(i);
+            n.named.0.remove_shift(i);
         }
-        if n.named.iter().any(|r| r.1 == id && r.2 == role) {
+        if n.named.0.iter().any(|r| r.1 == id && r.2 == role) {
             return;
         }
-        n.named.push((slot, id, role, offset, point));
+        with alloc = self.cap_alloc {
+            n.named.0.push((slot, id, role, offset, point));
+        }
     }
 
     /// Releases `slot`'s name when `slot` is ended (`slot_dead`) without any suspension point
@@ -252,8 +258,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     pub(super) fn release_dead_slot(&mut self, slot: SlotId) {
         let cur_points = self.co.map_or(0, |c| c.points);
         let Some(n) = self.names.as_mut() else { return };
-        if let Some(i) = n.named.iter().position(|r| r.0 == slot && r.4 == cur_points) {
-            n.named.remove_shift(i);
+        if let Some(i) = n.named.0.iter().position(|r| r.0 == slot && r.4 == cur_points) {
+            n.named.0.remove_shift(i);
         }
     }
 
@@ -269,14 +275,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// Whether `slot` is currently named in the laid coroutine state.
     pub(super) fn slot_is_named(&self, slot: SlotId) -> bool {
-        self.names.as_ref().is_some_and(|n| n.named.iter().any(|r| r.0 == slot))
+        self.names.as_ref().is_some_and(|n| n.named.0.iter().any(|r| r.0 == slot))
     }
 
     /// The flow identity that named `slot` as its value field, if any.
     pub(super) fn slot_identity(&self, slot: SlotId) -> Option<Identity> {
         self.names
             .as_ref()
-            .and_then(|n| n.named.iter().find(|r| r.0 == slot && r.2 == SlotRole::Value).map(|r| r.1))
+            .and_then(|n| n.named.0.iter().find(|r| r.0 == slot && r.2 == SlotRole::Value).map(|r| r.1))
     }
 
     /// Whether binding `p` is saved in the laid coroutine state (`StateNames`). Returns `true`
@@ -404,10 +410,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// holds `id` (a slot `bind` or `temp` named: two homes for one flow local).
     pub(super) fn spill_slot(&self, e: ExprId, id: Identity) -> Result<Option<SlotId>, BuildError> {
         let n = self.names.as_ref().ok_or(malformed("a waiting value looked up outside a laid coroutine body"))?;
-        if let Some(&(_, slot)) = n.spills.iter().find(|s| s.0 == id) {
+        if let Some(&(_, slot)) = n.spills.0.iter().find(|s| s.0 == id) {
             return Ok(Some(slot));
         }
-        if n.named.iter().any(|r| r.1 == id && r.2 == SlotRole::Value) {
+        if n.named.0.iter().any(|r| r.1 == id && r.2 == SlotRole::Value) {
             return Err(BuildError::Unsupported {
                 expr: id.expr().unwrap_or(e),
                 what: "a value waiting across an `.await` whose saved local already has a slot of the walk: two homes for one flow local",
@@ -420,7 +426,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     pub(super) fn record_spill(&mut self, id: Identity, slot: SlotId) {
         self.name_slot(slot, id);
         if let Some(n) = self.names.as_mut() {
-            n.spills.push((id, slot));
+            with alloc = self.cap_alloc {
+                n.spills.0.push((id, slot));
+            }
         }
     }
 

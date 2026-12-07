@@ -8,6 +8,8 @@ use blaze_launch::wire::run::{Declared, Down, Needed, Symbol as WireSymbol, Up};
 use blaze_launch::wire::{List, RecordId, split};
 use blaze_launch::{Slot, Thread, Tier};
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::cap;
+use crate::guarded::{Guarded, guard};
 use blaze_run::{Nanos, SlotId};
 use blaze_tier::record::{BasicDeclares, Emitted, Reloc, RelocKind, declare, encode, seal};
 
@@ -48,13 +50,13 @@ fn record(alloc: Alloc<'static>) -> AVec<'static, u8> {
 /// The store: one record.
 struct One {
     id: RecordId,
-    bytes: AVec<'static, u8>,
+    bytes: Guarded<'static, cap::Vec<u8>>,
 }
 
 impl RecordSource for One {
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
         match id == self.id {
-            true => Ok(&self.bytes),
+            true => Ok(self.bytes.get().0.as_slice()),
             false => Err(RunModeError::Missing { record: id, errno: 2 }),
         }
     }
@@ -64,10 +66,10 @@ impl RecordSource for One {
 /// and its unwind entry is registered; and each step in order.
 struct Sim {
     next: u64,
-    stubbed: AVec<'static, bool>,
-    stored: AVec<'static, bool>,
-    registered: AVec<'static, bool>,
-    log: AVec<'static, (SlotId, Step)>,
+    stubbed: Guarded<'static, cap::Vec<bool>>,
+    stored: Guarded<'static, cap::Vec<bool>>,
+    registered: Guarded<'static, cap::Vec<bool>>,
+    log: Guarded<'static, cap::Vec<(SlotId, Step)>>,
     /// The points at which a thread loading the word would reach a body the unwinder cannot
     /// walk (the oracle's count; 0 is right).
     unwalkable: u32,
@@ -77,19 +79,22 @@ impl Sim {
     fn new(alloc: Alloc<'static>) -> Sim {
         Sim {
             next: AREA,
-            stubbed: Vec::new_in(alloc),
-            stored: Vec::new_in(alloc),
-            registered: Vec::new_in(alloc),
-            log: Vec::new_in(alloc),
+            stubbed: guard(cap::Vec::new(), alloc),
+            stored: guard(cap::Vec::new(), alloc),
+            registered: guard(cap::Vec::new(), alloc),
+            log: guard(cap::Vec::new(), alloc),
             unwalkable: 0,
         }
     }
 
     fn grow(&mut self, slot: SlotId) {
-        if self.stubbed.len() <= slot.index() {
-            self.stubbed.resize(slot.index() + 1, false);
-            self.stored.resize(slot.index() + 1, false);
-            self.registered.resize(slot.index() + 1, false);
+        if self.stubbed.get().0.len() <= slot.index() {
+            let alloc = self.stubbed.get().1;
+            with alloc = alloc {
+                self.stubbed.get_mut().0.resize(slot.index() + 1, false);
+                self.stored.get_mut().0.resize(slot.index() + 1, false);
+                self.registered.get_mut().0.resize(slot.index() + 1, false);
+            }
         }
     }
 }
@@ -97,7 +102,7 @@ impl Sim {
 impl Memory for Sim {
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
         self.grow(slot);
-        self.stubbed[slot.index()] = true;
+        self.stubbed.get_mut().0[slot.index()] = true;
         Ok(())
     }
 
@@ -131,16 +136,17 @@ impl Memory for Sim {
     fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
         let slot = placing.slot;
         self.grow(slot);
-        self.log.push((slot, step));
+        let (log, alloc) = self.log.get_mut();
+        with alloc = *alloc { log.push((slot, step)); }
         match step {
             Step::Copy | Step::Flush => {}
-            Step::Register => self.registered[slot.index()] = true,
+            Step::Register => self.registered.get_mut().0[slot.index()] = true,
             Step::Store => {
                 // From here a thread loads the body; a panic in it walks its frame.
-                if placing.entry.is_some() && !self.registered[slot.index()] {
+                if placing.entry.is_some() && !self.registered.get().0[slot.index()] {
                     self.unwalkable += 1;
                 }
-                self.stored[slot.index()] = true;
+                self.stored.get_mut().0[slot.index()] = true;
             }
         }
         Ok(())
@@ -169,10 +175,10 @@ impl Memory for Sim {
 
 /// What one run of the scenario shows.
 struct Seen {
-    needs: AVec<'static, (Needed, Thread)>,
+    needs: Guarded<'static, cap::Vec<(Needed, Thread)>>,
     copies: usize,
     /// Each wake: the thread, its slot, and whether the word named the body then.
-    woken: AVec<'static, (Thread, SlotId, bool)>,
+    woken: Guarded<'static, cap::Vec<(Thread, SlotId, bool)>>,
     g_stubbed: bool,
     unwalkable: u32,
 }
@@ -184,7 +190,7 @@ fn carry(
     source: &One,
     memory: &mut Sim,
     plant: Plant,
-    woken: &mut AVec<'static, (Thread, SlotId, bool)>,
+    woken: &mut Guarded<'static, cap::Vec<(Thread, SlotId, bool)>>,
 ) {
     let mut next = 0;
     while next < acts.len() {
@@ -197,7 +203,10 @@ fn carry(
             Act::InstallOsr { slot, header, record } => {
                 mode.install_osr(slot, header, record, source, memory).expect("the OSR record installs")
             }
-            Act::Wake { thread, slot } => woken.push((thread, slot, memory.stored.get(slot.index()).copied().unwrap_or(false))),
+            Act::Wake { thread, slot } => {
+                let (woken, alloc) = woken.get_mut();
+                with alloc = *alloc { woken.push((thread, slot, memory.stored.get().0.get(slot.index()).copied().unwrap_or(false))); }
+            }
             Act::Stop(stop) => panic!("the run stopped: {stop:?}"),
             Act::Native { record } => panic!("this simulation's parent sends no native library: {record:?}"),
             Act::Statics => panic!("this simulation's parent sends no static"),
@@ -215,11 +224,18 @@ fn carry(
 fn scenario(plant: Plant) -> Seen {
     let alloc = Alloc::global();
     let bytes = record(alloc);
-    let source = One { id: RecordId(blaze_blake3::hash(&bytes)), bytes };
+    let source = One {
+        id: RecordId(blaze_blake3::hash(&bytes)),
+        bytes: guard(with alloc = alloc {
+            let mut owned = cap::Vec::with_capacity(bytes.len());
+            owned.extend_from_iter(bytes);
+            owned
+        }, alloc),
+    };
     let mut memory = Sim::new(alloc);
     let mut mode = RunMode::new(alloc);
     let mut acts: AVec<'static, Act> = Vec::new_in(alloc);
-    let mut woken = Vec::new_in(alloc);
+    let mut woken = guard(cap::Vec::new(), alloc);
 
     let entry = mode.start(F, &mut acts).expect("the entry is numbered");
     assert_eq!(entry, SlotId(0), "the entry is slot 0");
@@ -230,11 +246,11 @@ fn scenario(plant: Plant) -> Seen {
         carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
     }
 
-    let mut needs = Vec::new_in(alloc);
+    let mut needs = guard(cap::Vec::new(), alloc);
     let mut up = mode.outbox();
     while let Some((item, took)) = split(up).expect("a frame") {
         let (_, Up::Need { need, thread }) = Up::decode(item).expect("a run-wire message") else { panic!("the outbox holds a fault report, and nothing crashed") };
-        needs.push((need, thread));
+        with alloc = alloc { needs.get_mut().0.push((need, thread)); }
         up = &up[took..];
     }
     assert!(up.is_empty(), "the outbox holds whole frames");
@@ -249,8 +265,8 @@ fn scenario(plant: Plant) -> Seen {
     mode.on(Event::Frame(&down[half..]), &mut acts).expect("the second half");
     carry(&mut mode, &mut acts, &source, &mut memory, plant, &mut woken);
 
-    let copies = memory.log.iter().filter(|&&(slot, step)| slot == entry && step == Step::Copy).count();
-    let g_stubbed = memory.stubbed.get(1).copied().unwrap_or(false);
+    let copies = memory.log.get().0.iter().filter(|&&(slot, step)| slot == entry && step == Step::Copy).count();
+    let g_stubbed = memory.stubbed.get().0.get(1).copied().unwrap_or(false);
     Seen { needs, copies, woken, g_stubbed, unwalkable: memory.unwalkable }
 }
 
@@ -262,10 +278,10 @@ fn scenario(plant: Plant) -> Seen {
 #[test]
 fn one_need_one_placement_and_the_order_holds() {
     let seen = scenario(Plant::None);
-    assert_eq!(seen.needs.len(), 1, "one need for two threads: {:?}", &seen.needs[..]);
-    assert_eq!(seen.needs[0], (Needed::Symbol(WireSymbol(F.0)), Thread(1)), "the need names the symbol before the parent declared it");
+    assert_eq!(seen.needs.get().0.len(), 1, "one need for two threads: {:?}", seen.needs.get().0.as_slice());
+    assert_eq!(seen.needs.get().0[0], (Needed::Symbol(WireSymbol(F.0)), Thread(1)), "the need names the symbol before the parent declared it");
     assert_eq!(seen.copies, 1, "one placement");
-    assert_eq!(&seen.woken[..], &[(Thread(1), SlotId(0), true), (Thread(2), SlotId(0), true)], "both woken once, after the store");
+    assert_eq!(seen.woken.get().0.as_slice(), &[(Thread(1), SlotId(0), true), (Thread(2), SlotId(0), true)], "both woken once, after the store");
     assert!(seen.g_stubbed, "the callee's stub is written before the caller's word is stored");
     assert_eq!(seen.unwalkable, 0, "the entry is registered before the word at every point");
 
@@ -276,60 +292,74 @@ fn one_need_one_placement_and_the_order_holds() {
 
 /// End-to-end `RunMode` placement of a `bzcode10` x86-64 record exercising every JIT relocation
 /// kind (`GotPc32` call `FF 15`, `GotPc32` load `48 8B 05`, `Pc32` RIP-relative `OWN_RELRO` `lea`,
+use blaze_code::image::ImageError;
+use blaze_code::place::PlaceError;
+
+struct CaptureMem {
+    next: u64,
+    code: Guarded<'static, cap::Vec<u8>>,
+    code_at: u64,
+    relro: Guarded<'static, cap::Vec<u8>>,
+    relro_at: u64,
+    eh: Guarded<'static, cap::Vec<u8>>,
+}
+
+impl core::fmt::Debug for CaptureMem {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CaptureMem")
+            .field("next", &self.next)
+            .field("code", &self.code.get().0.as_slice())
+            .field("code_at", &self.code_at)
+            .field("relro", &self.relro.get().0.as_slice())
+            .field("relro_at", &self.relro_at)
+            .field("eh", &self.eh.get().0.as_slice())
+            .finish()
+    }
+}
+
+impl CaptureMem {
+    fn new(base: u64) -> Self {
+        let alloc = Alloc::global();
+        Self { next: base, code: guard(cap::Vec::new(), alloc), code_at: 0, relro: guard(cap::Vec::new(), alloc), relro_at: 0, eh: guard(cap::Vec::new(), alloc) }
+    }
+}
+
+impl Memory for CaptureMem {
+    fn stub(&mut self, _: SlotId) -> Result<(), RunModeError> { Ok(()) }
+    fn word(&self, slot: SlotId) -> u64 { WORDS + u64::from(slot.0) * 8 }
+    fn address_word(&self, slot: SlotId) -> u64 { ADDRESS_WORDS + u64::from(slot.0) * 8 }
+    fn thunk(&self, slot: SlotId) -> u64 { THUNKS + u64::from(slot.0) * 16 }
+    fn outside(&mut self, _: RecordId, _: Symbol, _: &str, _: bool) -> Result<Outside, RunModeError> { unreachable!() }
+    fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
+        let at = self.next.next_multiple_of(align as u64);
+        self.next = at + len as u64;
+        Ok(at)
+    }
+    fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> { self.reserve(len, align) }
+    fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
+        if step == Step::Copy {
+            let alloc = self.code.get().1;
+            self.code = guard(with alloc = alloc { cap::Vec::from_slice(placing.code) }, alloc);
+            self.code_at = placing.code_at;
+            self.relro = guard(with alloc = alloc { cap::Vec::from_slice(placing.relro) }, alloc);
+            self.relro_at = placing.relro_at;
+            if let Some((_, bytes, _)) = placing.entry {
+                self.eh = guard(with alloc = alloc { cap::Vec::from_slice(bytes) }, alloc);
+            }
+        }
+        Ok(())
+    }
+    fn reserve_data(&mut self, _: usize, _: usize) -> Result<u64, RunModeError> { unreachable!() }
+    fn static_word(&self, _: u32) -> u64 { unreachable!() }
+    fn publish_static(&mut self, _: u32, _: u64, _: &[u8], _: super::Room) -> Result<(), RunModeError> { unreachable!() }
+    fn thread_key(&mut self, _: u64) -> Result<ThreadKey, RunModeError> { unreachable!() }
+    fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RunModeError> { unreachable!() }
+}
+
 /// `Abs64` relro pointer, and System V AMD64 `eh_frame` entry generation) plus loud `OutOfReach`
 /// refusal when the code area exceeds ±2 GiB from the slot word table.
 #[test]
 fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_overflow() {
-    use blaze_code::image::ImageError;
-    use blaze_code::place::PlaceError;
-
-    #[derive(Debug)]
-    struct CaptureMem {
-        next: u64,
-        code: std::vec::Vec<u8>,
-        code_at: u64,
-        relro: std::vec::Vec<u8>,
-        relro_at: u64,
-        eh: std::vec::Vec<u8>,
-    }
-
-    impl CaptureMem {
-        fn new(base: u64) -> Self {
-            Self { next: base, code: std::vec::Vec::new(), code_at: 0, relro: std::vec::Vec::new(), relro_at: 0, eh: std::vec::Vec::new() }
-        }
-    }
-
-    impl Memory for CaptureMem {
-        fn stub(&mut self, _: SlotId) -> Result<(), RunModeError> { Ok(()) }
-        fn word(&self, slot: SlotId) -> u64 { WORDS + u64::from(slot.0) * 8 }
-        fn address_word(&self, slot: SlotId) -> u64 { ADDRESS_WORDS + u64::from(slot.0) * 8 }
-        fn thunk(&self, slot: SlotId) -> u64 { THUNKS + u64::from(slot.0) * 16 }
-        fn outside(&mut self, _: RecordId, _: Symbol, _: &str, _: bool) -> Result<Outside, RunModeError> { unreachable!() }
-        fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-            let at = self.next.next_multiple_of(align as u64);
-            self.next = at + len as u64;
-            Ok(at)
-        }
-        fn reserve_hot(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> { self.reserve(len, align) }
-        fn carry(&mut self, step: Step, placing: &Placing<'_>) -> Result<(), RunModeError> {
-            if step == Step::Copy {
-                self.code = placing.code.to_vec();
-                self.code_at = placing.code_at;
-                self.relro = placing.relro.to_vec();
-                self.relro_at = placing.relro_at;
-                if let Some((_, bytes, _)) = placing.entry {
-                    self.eh = bytes.to_vec();
-                }
-            }
-            Ok(())
-        }
-        fn reserve_data(&mut self, _: usize, _: usize) -> Result<u64, RunModeError> { unreachable!() }
-        fn static_word(&self, _: u32) -> u64 { unreachable!() }
-        fn publish_static(&mut self, _: u32, _: u64, _: &[u8], _: super::Room) -> Result<(), RunModeError> { unreachable!() }
-        fn thread_key(&mut self, _: u64) -> Result<ThreadKey, RunModeError> { unreachable!() }
-        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), RunModeError> { unreachable!() }
-    }
-
     let alloc = Alloc::global();
     // x86-64 function body:
     //   0: 55                      push rbp
@@ -360,7 +390,14 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
     let mut bytes = Vec::new_in(alloc);
     encode(&seal(e).expect("seal x86_64 record"), &mut bytes);
     let id = RecordId(blaze_blake3::hash(&bytes));
-    let source = One { id, bytes };
+    let source = One {
+        id,
+        bytes: guard(with alloc = alloc {
+            let mut owned = cap::Vec::with_capacity(bytes.len());
+            owned.extend_from_iter(bytes);
+            owned
+        }, alloc),
+    };
 
     let place_at = |base: u64| -> Result<CaptureMem, RunModeError> {
         let mut mode = RunMode::new(alloc);
@@ -392,19 +429,19 @@ fn x86_64_bzcode10_run_mode_relocates_gotpc32_pc32_abs64_and_eh_and_refuses_over
     // 1. In-range placement (AREA = WORDS + 1 GiB): every relocation patches exact target.
     let mem = place_at(AREA).expect("in-range x86-64 placement succeeds");
     let g_slot = SlotId(1);
-    let disp_at = |off: usize| i32::from_le_bytes(mem.code[off..off + 4].try_into().unwrap());
+    let disp_at = |off: usize| i32::from_le_bytes(mem.code.get().0[off..off + 4].try_into().unwrap());
     let call_target = (mem.code_at + 10).wrapping_add_signed(i64::from(disp_at(6)));
     let load_target = (mem.code_at + 17).wrapping_add_signed(i64::from(disp_at(13)));
     let relro_target = (mem.code_at + 24).wrapping_add_signed(i64::from(disp_at(20)));
     assert_eq!(call_target, mem.word(g_slot), "GotPc32 FF 15 call must target G's slot word");
     assert_eq!(load_target, mem.address_word(g_slot), "GotPc32 48 8B 05 load must target G's address word");
     assert_eq!(relro_target, mem.relro_at, "Pc32 OWN_RELRO lea must target relro base");
-    let relro_word = u64::from_le_bytes(mem.relro[0..8].try_into().unwrap());
+    let relro_word = u64::from_le_bytes(mem.relro.get().0[0..8].try_into().unwrap());
     assert_eq!(relro_word, mem.thunk(g_slot), "relro word must hold G's entry thunk");
-    assert!(!mem.eh.is_empty(), "System V AMD64 eh_frame entry must be emitted");
+    assert!(!mem.eh.get().0.is_empty(), "System V AMD64 eh_frame entry must be emitted");
     // CIE layout: 0..4 id (0), 4 version (1), 5..8 "zR\0", 8 code_align (1), 9 data_align (-8), 10 ret_reg (RIP=16).
-    let cie_len = u32::from_le_bytes(mem.eh[0..4].try_into().unwrap()) as usize;
-    let cie = &mem.eh[4..4 + cie_len];
+    let cie_len = u32::from_le_bytes(mem.eh.get().0[0..4].try_into().unwrap()) as usize;
+    let cie = &mem.eh.get().0[4..4 + cie_len];
     assert_eq!(cie[10], 16, "x86-64 CIE return-address register must be DWARF RIP (16)");
 
     // 2. Out-of-range placement (code > 2 GiB past WORDS): refused loudly with OutOfReach!

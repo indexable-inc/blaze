@@ -16,7 +16,7 @@
 use core::fmt;
 use core::ops::Range;
 
-use blaze_own::{Alloc, BrandedAlloc, LinearGuard, UnmanagedSoa, Vec, with_brand};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec, cap};
 use blaze_tier::{Os, RelocKind};
 
 use crate::enc::{self, Cond, Ftype, Lse, Size};
@@ -1362,12 +1362,9 @@ impl<'a> MFunc<'a> {
         }
 
         // Single-slab per-block scratch: `(fallthrough, pred_count -> pred_cursor)`.
-        with_brand(|brand| {
-        let balloc = BrandedAlloc::new(scratch, brand);
-        let mut blk_scratch = LinearGuard::new(
-            UnmanagedSoa::<(u32, u32)>::from_elem_in(&balloc, (u32::MAX, 0), num_blocks),
-            |v| v.free(&balloc),
-        );
+        let mut blk_scratch = with alloc = scratch {
+            cap::Soa::<(u32, u32)>::from_elem((u32::MAX, 0), num_blocks)
+        };
         let (fallthrough, pred_cursor) = blk_scratch.columns_mut();
         for pair in self.block_order.windows(2) {
             if let [cur, next] = *pair {
@@ -1457,7 +1454,7 @@ impl<'a> MFunc<'a> {
                 }
             }
         }
-        });
+        blk_scratch.drop_with(scratch);
     }
 }
 
@@ -2667,11 +2664,9 @@ pub(crate) fn mencode_preverified<'a>(
     let n_ops = func.ops.len();
     let n_blocks = func.block_insts.len();
 
-    with_brand(|brand| -> Result<EncodedMFunc<'a>, MEncodeError> {
-    let balloc = BrandedAlloc::new(alloc, brand);
     let mut inst_enc = LinearGuard::new(
-        UnmanagedSoa::<(bool, u32)>::from_elem_in(&balloc, (false, 0), n_ops),
-        |v| v.free(&balloc),
+        with alloc = alloc { cap::Soa::<(bool, u32)>::from_elem((false, 0), n_ops) },
+        move |v| v.drop_with(alloc),
     );
     let (relaxed, inst_word_off) = inst_enc.columns_mut();
     let mut block_word_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
@@ -2679,8 +2674,8 @@ pub(crate) fn mencode_preverified<'a>(
         block_word_off.push(0);
     }
     let mut blk_enc = LinearGuard::new(
-        UnmanagedSoa::<(u32, bool)>::from_elem_in(&balloc, (u32::MAX, false), n_blocks),
-        |v| v.free(&balloc),
+        with alloc = alloc { cap::Soa::<(u32, bool)>::from_elem((u32::MAX, false), n_blocks) },
+        move |v| v.drop_with(alloc),
     );
     let (block_ord_pos, is_backedge_target) = blk_enc.columns_mut();
     for (ord_pos, &blk) in func.block_order.iter().enumerate() {
@@ -2929,7 +2924,6 @@ pub(crate) fn mencode_preverified<'a>(
         unwind_byte_offs,
         table_adr_word_idxs,
         relaxed_branches,
-    })
     })
 }
 

@@ -87,15 +87,19 @@ fn drops(form: Form) -> Result<Vec<i32, Global>, String> {
             let s = b.bind("s");
             let s_path = b.path("S");
             let (g1, g2) = (g_lit(&mut b, 1), g_lit(&mut b, 2));
-            let start = b.field_inits.len() as u32;
-            b.field_inits.push(FieldInit { name: Name::of("p"), expr: g1 });
-            b.field_inits.push(FieldInit { name: Name::of("q"), expr: g2 });
+            let start = b.field_inits.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.field_inits.0.push(FieldInit { name: Name::of("p"), expr: g1 });
+                b.field_inits.0.push(FieldInit { name: Name::of("q"), expr: g2 });
+            }
             let value = b.e(Expr::Struct { path: s_path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None });
             stmts.push(let_stmt(s, value));
             let (p, w0) = (b.bind("p"), b.pat(Pat::Wild));
-            let fstart = b.field_pats.len() as u32;
-            b.field_pats.push(FieldPat { name: Name::of("p"), pat: p });
-            b.field_pats.push(FieldPat { name: Name::of("q"), pat: w0 });
+            let fstart = b.field_pats.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.field_pats.0.push(FieldPat { name: Name::of("p"), pat: p });
+                b.field_pats.0.push(FieldPat { name: Name::of("q"), pat: w0 });
+            }
             let sp_path = b.path("S");
             let pat = b.pat(Pat::Struct { path: sp_path, fields: List { start: fstart, len: 2 }, rest: false });
             let init = b.local(s);
@@ -177,7 +181,9 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
     let args: Vec<ExprId, Global> = match param {
         Param::Wild => {
             let w0 = fb.pat(Pat::Wild);
-            fb.params.push(w0);
+            with alloc = blaze_own::testing::heap().alloc() {
+                fb.params.0.push(w0);
+            }
             let mut a = Vec::new_in(Global);
             a.push(g_lit(&mut mb, 1));
             a
@@ -189,7 +195,9 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
             let (w1, y) = (fb.pat(Pat::Wild), fb.bind("y"));
             let second = fb.pats_list(&[w1, y]);
             let second = fb.pat(Pat::Tuple { elems: second, rest: None });
-            fb.params.extend_from_slice(&[first, second]);
+            with alloc = blaze_own::testing::heap().alloc() {
+                fb.params.0.extend_from_slice(&[first, second]);
+            }
             let mut a = Vec::new_in(Global);
             a.push(g_tuple(&mut mb, &[0, 1]));
             a.push(g_tuple(&mut mb, &[2, 3]));
@@ -201,7 +209,9 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
             let inner = fb.pat(Pat::Tuple { elems: inner, rest: None });
             let outer = fb.pats_list(&[inner, w1]);
             let outer = fb.pat(Pat::Tuple { elems: outer, rest: None });
-            fb.params.push(outer);
+            with alloc = blaze_own::testing::heap().alloc() {
+                fb.params.0.push(outer);
+            }
             let inner_v = g_tuple(&mut mb, &[1, 2]);
             let third = g_lit(&mut mb, 3);
             let mut v = Vec::new_in(Global);
@@ -229,7 +239,9 @@ fn param_drops(param: Param) -> Result<Vec<i32, Global>, String> {
     {
         let mut gb = BodyBuf::new();
         let p = gb.bind("to_drop");
-        gb.params.push(p);
+        with alloc = blaze_own::testing::heap().alloc() {
+            gb.params.0.push(p);
+        }
         let groot = gb.block(&[], None);
         let view = gb.view(DROP_IN_PLACE, groot);
         let mut cx = InferCtx::new_in(Alloc::global());
@@ -381,8 +393,10 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
             match order {
                 Order::MatchTuple => {
                     let body = b.block(&[], None);
-                    let start = b.arms.len() as u32;
-                    b.arms.push(Arm { pat, guard: None, body });
+                    let start = b.arms.0.len() as u32;
+                    with alloc = blaze_own::testing::heap().alloc() {
+                        b.arms.0.push(Arm { pat, guard: None, body });
+                    }
                     let m = b.e(Expr::Match { scrutinee: value, arms: List { start, len: 1 } });
                     stmts.push(Stmt::Expr { expr: m, semi: true });
                 }
@@ -398,21 +412,27 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
         Order::MatchStructOutOfOrder => {
             let path = b.path("Trio");
             let (g1, g2, g3) = (g_lit(&mut b, 1), g_lit(&mut b, 2), g_lit(&mut b, 3));
-            let start = b.field_inits.len() as u32;
-            b.field_inits.push(FieldInit { name: Name::of("x"), expr: g1 });
-            b.field_inits.push(FieldInit { name: Name::of("y"), expr: g2 });
-            b.field_inits.push(FieldInit { name: Name::of("z"), expr: g3 });
+            let start = b.field_inits.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.field_inits.0.push(FieldInit { name: Name::of("x"), expr: g1 });
+                b.field_inits.0.push(FieldInit { name: Name::of("y"), expr: g2 });
+                b.field_inits.0.push(FieldInit { name: Name::of("z"), expr: g3 });
+            }
             let value = b.e(Expr::Struct { path, fields: List { start, len: 3 }, base: blaze_typeck::StructBase::None });
             let (z, x, y) = (b.bind("z"), b.bind("x"), b.bind("y"));
-            let fstart = b.field_pats.len() as u32;
-            b.field_pats.push(FieldPat { name: Name::of("z"), pat: z });
-            b.field_pats.push(FieldPat { name: Name::of("x"), pat: x });
-            b.field_pats.push(FieldPat { name: Name::of("y"), pat: y });
+            let fstart = b.field_pats.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.field_pats.0.push(FieldPat { name: Name::of("z"), pat: z });
+                b.field_pats.0.push(FieldPat { name: Name::of("x"), pat: x });
+                b.field_pats.0.push(FieldPat { name: Name::of("y"), pat: y });
+            }
             let pat_path = b.path("Trio");
             let pat = b.pat(Pat::Struct { path: pat_path, fields: List { start: fstart, len: 3 }, rest: false });
             let body = b.block(&[], None);
-            let astart = b.arms.len() as u32;
-            b.arms.push(Arm { pat, guard: None, body });
+            let astart = b.arms.0.len() as u32;
+            with alloc = blaze_own::testing::heap().alloc() {
+                b.arms.0.push(Arm { pat, guard: None, body });
+            }
             let m = b.e(Expr::Match { scrutinee: value, arms: List { start: astart, len: 1 } });
             stmts.push(Stmt::Expr { expr: m, semi: true });
         }

@@ -99,6 +99,8 @@ fn propagate_inner<A: Allocator + Copy>(
     alloc: A,
     work: &mut u64,
 ) -> Result<Func<A>, SimplifyError> {
+    let wave_allocator = blaze_own::Erased::new(alloc);
+    let wave_alloc = wave_allocator.handle();
     if view.blocks() == 0 {
         return Err(SimplifyError::Refused { inst: 0, what: "a function with no blocks" });
     }
@@ -111,8 +113,14 @@ fn propagate_inner<A: Allocator + Copy>(
     // fact, record each eligible block parameter's block, and seed the worklist.
     let mut param_block = filled(len, NONE, &alloc);
     let mut use_counts = filled(len + 1, 0u32, &alloc);
-    let mut raw_edges: Vec<(u32, u32), A> = Vec::new_in(alloc);
-    let mut call_indirects: Vec<u32, A> = Vec::new_in(alloc);
+    let mut raw_edges = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<(u32, u32)>| with alloc = wave_alloc { v.free() },
+    );
+    let mut call_indirects = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
     let mut queue = Queue::new(len, &alloc);
     let mut in_work = filled(len, false, &alloc);
 
@@ -128,7 +136,7 @@ fn propagate_inner<A: Allocator + Copy>(
                     let arg = view.extra[args as usize + k];
                     if arg != p {
                         use_counts[arg as usize + 1] += 1;
-                        raw_edges.push((arg, p));
+                        with alloc = wave_alloc { raw_edges.push((arg, p)) };
                     }
                 }
                 queue.push(p, &mut in_work);
@@ -136,7 +144,7 @@ fn propagate_inner<A: Allocator + Copy>(
         }
         for inst in params.end..view.block(block).end {
             if view.op(inst) == Op::CallIndirect {
-                call_indirects.push(inst as u32);
+                with alloc = wave_alloc { call_indirects.push(inst as u32) };
                 continue;
             }
             let Some((n, deps, seed)) = foldable_deps(&view, inst) else {
@@ -145,7 +153,7 @@ fn propagate_inner<A: Allocator + Copy>(
             let u = inst as u32;
             for &d in &deps[..n as usize] {
                 use_counts[d as usize + 1] += 1;
-                raw_edges.push((d, u));
+                with alloc = wave_alloc { raw_edges.push((d, u)) };
             }
             if seed {
                 queue.push(u, &mut in_work);
@@ -180,13 +188,16 @@ fn propagate_inner<A: Allocator + Copy>(
     // its undecided users must be woken.
     let mut stand_head = filled(len, NONE, &alloc);
     let mut stand_next = filled(len, NONE, &alloc);
-    let mut relay_stack: Vec<u32, A> = Vec::new_in(alloc);
+    let mut relay_stack = blaze_own::LinearGuard::new(
+        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
+        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
+    );
 
     let mut any_stands = false;
     let mut any_folded = false;
     let mut any_jump = false;
 
-    drain_worklist(
+    with alloc = wave_alloc { drain_worklist(
         &view,
         &into,
         &param_block,
@@ -200,9 +211,10 @@ fn propagate_inner<A: Allocator + Copy>(
         &mut relay_stack,
         &mut any_stands,
         &mut any_folded,
-    );
+    ) };
 
-    if fold_value_info_facts(
+    let cfg_alloc = alloc;
+    let folded_value_info = with alloc = wave_alloc { fold_value_info_facts(
         &view,
         &reached,
         &mut facts,
@@ -216,10 +228,11 @@ fn propagate_inner<A: Allocator + Copy>(
         &mut any_folded,
         &mut jump,
         &mut any_jump,
-        alloc,
+        cfg_alloc,
         work,
-    ) {
-        drain_worklist(
+    ) };
+    if folded_value_info {
+        with alloc = wave_alloc { drain_worklist(
             &view,
             &into,
             &param_block,
@@ -233,7 +246,7 @@ fn propagate_inner<A: Allocator + Copy>(
             &mut relay_stack,
             &mut any_stands,
             &mut any_folded,
-        );
+        ) };
     }
 
     collapse_const_terminators(&view, &reached, &facts, &mut jump, &mut any_jump);
@@ -889,10 +902,11 @@ fn wake_users<A: Allocator + Copy>(
     use_list: &[u32],
     stand_head: &[u32],
     stand_next: &[u32],
-    relay_stack: &mut Vec<u32, A>,
+    relay_stack: &mut blaze_own::cap::Vec<u32>,
     queue: &mut Queue<A>,
     in_work: &mut [bool],
-) {
+) using alloc: blaze_own::Alloc<'_>
+{
     relay_stack.push(root);
     while let Some(u) = relay_stack.pop() {
         let us = to_idx(u);
@@ -924,10 +938,11 @@ fn drain_worklist<A: Allocator + Copy>(
     in_work: &mut [bool],
     stand_head: &mut [u32],
     stand_next: &mut [u32],
-    relay_stack: &mut Vec<u32, A>,
+    relay_stack: &mut blaze_own::cap::Vec<u32>,
     any_stands: &mut bool,
     any_folded: &mut bool,
-) {
+) using alloc: blaze_own::Alloc<'_>
+{
     while let Some(v_u32) = queue.pop(in_work) {
         let v = to_idx(v_u32);
         if facts.decided(v) {
@@ -1139,7 +1154,7 @@ fn fold_value_info_facts<A: Allocator + Copy>(
     use_list: &[u32],
     stand_head: &[u32],
     stand_next: &[u32],
-    relay_stack: &mut Vec<u32, A>,
+    relay_stack: &mut blaze_own::cap::Vec<u32>,
     queue: &mut Queue<A>,
     in_work: &mut [bool],
     any_folded: &mut bool,
@@ -1147,7 +1162,8 @@ fn fold_value_info_facts<A: Allocator + Copy>(
     any_jump: &mut bool,
     alloc: A,
     work: &mut u64,
-) -> bool {
+) -> bool using alloc: blaze_own::Alloc<'_>
+{
     let mut has_candidate = false;
     'scan: for b in (0..view.blocks()).filter(|&b| at(reached, b, false)) {
         let block = Block(to_u32(b));
@@ -1331,24 +1347,32 @@ mod tests {
     };
 
     fn build_switch_prop_cfg(k: usize) -> Func<TestHeap> {
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         let default_blk = b.create_block(BlockKind::Normal);
         let merge = b.create_block(BlockKind::Normal);
-        let mut case_blks = blaze_own::Vec::with_capacity_in(k, TestHeap);
+        let mut case_blks = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+        );
         for _ in 0..k {
-            case_blks.push(b.create_block(BlockKind::Normal));
+            with alloc = wave_alloc { case_blks.push(b.create_block(BlockKind::Normal)) };
         }
 
         b.begin(entry);
         let scrut = b.param(Ty::I32);
         let c1 = b.iconst(Ty::I32, 1);
         let c2 = b.iconst(Ty::I32, 2);
-        let mut cases = blaze_own::Vec::with_capacity_in(k, TestHeap);
+        let mut cases = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(k) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+        );
         for (i, &cb) in case_blks.iter().enumerate() {
-            cases.push((u128::try_from(i).unwrap_or(0), (cb, &[][..])));
+            with alloc = wave_alloc { cases.push((u128::try_from(i).unwrap_or(0), (cb, &[][..]))) };
         }
         b.switch(scrut, (default_blk, &[]), &cases);
 
@@ -1374,6 +1398,8 @@ mod tests {
     }
 
     fn build_diamond_prop_cfg(depth: usize) -> Func<TestHeap> {
+    let wave_allocator = blaze_own::Erased::new(TestHeap);
+    let wave_alloc = wave_allocator.handle();
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(
             Conv::C,
@@ -1384,15 +1410,24 @@ mod tests {
         b.set_signature(sig);
         let entry = b.create_block(BlockKind::Normal);
         let cold = b.create_block(BlockKind::Normal);
-        let mut heads = blaze_own::Vec::with_capacity_in(depth + 1, TestHeap);
-        let mut lefts = blaze_own::Vec::with_capacity_in(depth, TestHeap);
-        let mut rights = blaze_own::Vec::with_capacity_in(depth, TestHeap);
+        let mut heads = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(depth + 1) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+        );
+        let mut lefts = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(depth) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+        );
+        let mut rights = blaze_own::LinearGuard::new(
+            with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(depth) },
+            move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
+        );
         for _ in 0..=depth {
-            heads.push(b.create_block(BlockKind::Normal));
+            with alloc = wave_alloc { heads.push(b.create_block(BlockKind::Normal)) };
         }
         for _ in 0..depth {
-            lefts.push(b.create_block(BlockKind::Normal));
-            rights.push(b.create_block(BlockKind::Normal));
+            with alloc = wave_alloc { lefts.push(b.create_block(BlockKind::Normal)) };
+            with alloc = wave_alloc { rights.push(b.create_block(BlockKind::Normal)) };
         }
 
         b.begin(entry);

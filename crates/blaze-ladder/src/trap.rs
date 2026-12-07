@@ -69,13 +69,14 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
-use core::fmt::Write as _;
 use core::ops::Range;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use blaze_launch::{Frame, FrameKind};
-use blaze_own::SharedAlloc;
-use blaze_own::text::String;
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
+use blaze_own::cap::String;
+
+use crate::guarded::format_into;
 
 /// The status a run that trapped ends with: the PROGRAM's own failure, never blaze's
 /// (decision D86: "the program's own status passes through unchanged (Rust's 101 stays the
@@ -464,50 +465,61 @@ pub fn locate(driver: &blaze_launch_rt::Driver, caught: &Caught) -> Result<(Trap
 
 /// A run that trapped, said in one line: what `blaze run` prints before it exits
 /// [`PROGRAM_TRAPPED`].
-#[derive(Debug)]
 pub struct Trap {
     code: TrapCode,
     /// The trapping function's path.
-    function: String<SharedAlloc<'static>>,
-    line: String<SharedAlloc<'static>>,
+    function: TrapText,
+    line: TrapText,
+}
+
+// A trap can be passed across threads with the allocator that owns its diagnostic strings.
+type TrapText = LinearGuard<(String, SharedAlloc<'static>), fn((String, SharedAlloc<'static>))>;
+
+fn trap_text(alloc: SharedAlloc<'static>) -> TrapText {
+    fn release(#[blaze::consumes] (text, alloc): (String, SharedAlloc<'static>)) {
+        text.drop_with(Alloc::from(alloc));
+    }
+
+    LinearGuard::new((String::new(), alloc), release as fn((String, SharedAlloc<'static>)))
 }
 
 impl Trap {
     /// The trap `code` at `offset` in the body of `slot`, called from `callers`; `paths` is each
     /// slot's function path, by slot (run.rs `Built::paths`).
     pub fn new(code: TrapCode, slot: u32, offset: u64, callers: &Callers, paths: &[Box<str>], alloc: SharedAlloc<'static>) -> Trap {
-        let mut function = String::new_in(alloc);
-        name_slot(&mut function, paths, slot);
-        let mut line = String::new_in(alloc);
-        // A `String` grows on write and never refuses one: the results are always `Ok`.
-        let _ = write!(line, "the program trapped ({code}) in `{function}` +{offset:#x}");
-        for (n, frame) in callers.frames().iter().enumerate() {
-            line.push_str(if n == 0 { ", called from " } else { ", " });
-            match *frame {
-                Located::Body { slot, offset } => {
-                    line.push('`');
-                    name_slot(&mut line, paths, slot);
-                    let _ = write!(line, "` +{offset:#x}");
+        let mut function = trap_text(alloc);
+        let mut line = trap_text(alloc);
+        with alloc = Alloc::from(alloc) {
+            name_slot(&mut function.0, paths, slot);
+            format_into(&mut line.0, format_args!("the program trapped ({code}) in `{}` +{offset:#x}", function.0.as_str()));
+            for (n, frame) in callers.frames().iter().enumerate() {
+                line.0.push_str(if n == 0 { ", called from " } else { ", " });
+                match *frame {
+                    Located::Body { slot, offset } => {
+                        line.0.push('`');
+                        name_slot(&mut line.0, paths, slot);
+                        format_into(&mut line.0, format_args!("` +{offset:#x}"));
+                    }
+                    Located::NoBody { area_offset } => {
+                        format_into(&mut line.0, format_args!("an address of the code area with no placed body (+{area_offset:#x})"));
+                    }
                 }
-                Located::NoBody { area_offset } => {
-                    let _ = write!(line, "an address of the code area with no placed body (+{area_offset:#x})");
+            }
+            match callers.end() {
+                WalkEnd::Entered => {}
+                WalkEnd::Null => line.0.push_str("; the frame chain ended at a null frame pointer inside the placed code"),
+                WalkEnd::Outside { fp } => {
+                    format_into(&mut line.0, format_args!("; the next frame pointer, {fp:#x}, is outside the thread's stack and was not read"));
                 }
-            }
-        }
-        match callers.end() {
-            WalkEnd::Entered => {}
-            WalkEnd::Null => line.push_str("; the frame chain ended at a null frame pointer inside the placed code"),
-            WalkEnd::Outside { fp } => {
-                let _ = write!(line, "; the next frame pointer, {fp:#x}, is outside the thread's stack and was not read");
-            }
-            WalkEnd::Misaligned { fp } => {
-                let _ = write!(line, "; the next frame pointer, {fp:#x}, is not 16-byte aligned and was not read");
-            }
-            WalkEnd::NotRising { fp } => {
-                let _ = write!(line, "; the next frame pointer, {fp:#x}, is not above the frame before it and was not read");
-            }
-            WalkEnd::Cap => {
-                let _ = write!(line, "; callers past the {MOST_CALLERS}th were not read");
+                WalkEnd::Misaligned { fp } => {
+                    format_into(&mut line.0, format_args!("; the next frame pointer, {fp:#x}, is not 16-byte aligned and was not read"));
+                }
+                WalkEnd::NotRising { fp } => {
+                    format_into(&mut line.0, format_args!("; the next frame pointer, {fp:#x}, is not above the frame before it and was not read"));
+                }
+                WalkEnd::Cap => {
+                    format_into(&mut line.0, format_args!("; callers past the {MOST_CALLERS}th were not read"));
+                }
             }
         }
         Trap { code, function, line }
@@ -519,28 +531,34 @@ impl Trap {
 
     /// The trapping function's path.
     pub fn function(&self) -> &str {
-        self.function.as_str()
+        self.function.0.as_str()
     }
 
     /// The one line.
     pub fn line(&self) -> &str {
-        self.line.as_str()
+        self.line.0.as_str()
     }
 }
 
 impl core::fmt::Display for Trap {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.line.as_str())
+        f.write_str(self.line())
+    }
+}
+
+impl core::fmt::Debug for Trap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Trap").field("code", &self.code).field("function", &self.function()).field("line", &self.line()).finish()
     }
 }
 
 /// `slot`'s path, or the slot by number when `paths` has none for it (a placement with more
 /// slots than the build named: said as such, never guessed).
-fn name_slot(out: &mut String<SharedAlloc<'static>>, paths: &[Box<str>], slot: u32) {
+fn name_slot(out: &mut String, paths: &[Box<str>], slot: u32) using alloc: Alloc<'_> {
     match paths.get(slot as usize) {
         Some(path) => out.push_str(path),
         None => {
-            let _ = write!(out, "slot {slot}, which the build gave no path");
+            format_into(out, format_args!("slot {slot}, which the build gave no path"));
         }
     }
 }

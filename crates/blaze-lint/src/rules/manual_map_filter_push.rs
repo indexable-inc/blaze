@@ -346,10 +346,8 @@ fn matches_sole_if_push(view: &View<'_>, from: usize, to: usize, name: &str) -> 
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
-    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint, show_message};
+    use crate::rules::tests::{FILE, found, message, none};
+    use crate::{Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint};
 
     const R: Rule = Rule::ManualMapFilterPush;
 
@@ -409,8 +407,7 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
-        let mut msg = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let msg = message(&only, src, &out, &out.list[0]);
         assert!(msg.as_str().contains(".collect_in("), "msg: {}", msg.as_str());
     }
 

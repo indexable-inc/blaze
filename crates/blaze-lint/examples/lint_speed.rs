@@ -16,7 +16,7 @@ use core::hint::black_box;
 
 use blaze_file_items::outline;
 use blaze_lint::{Findings, Rule, RuleSet, Scope, TestBits, Units, lex_floor};
-use blaze_own::{AVec, format_in};
+use blaze_own::{LinearGuard, cap::Vec, format_in};
 use blaze_surface::Edition;
 use bstd::{
     Cx,
@@ -56,7 +56,7 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
     };
     let file = Scope::file(TestBits::NONE, false, false);
     let mut found = Findings::new_in(alloc);
-    let mut scopes: AVec<'_, Scope> = AVec::new_in(alloc);
+    let mut scopes = LinearGuard::new(Vec::new(), move |scopes: Vec<Scope>| with alloc = alloc { scopes.free() });
 
     // Bounded: `times` turns.
     let start = clock.now();

@@ -855,12 +855,9 @@ pub fn top_level_battery_bound(text: &str) -> u128 {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::String as OwnString;
-
-    use crate::rules::tests::{FILE, found, none};
+    use crate::rules::tests::{FILE, Rows, found, message, none};
     use crate::{
         Findings, Level, RootMarks, Rule, RuleSet, Scope, Step, Template, TestBits, Unit, lint,
-        show_message,
     };
 
     const R: Rule = Rule::PreferBstdBattery;
@@ -953,8 +950,7 @@ mod tests {
         let mut out = Findings::new_in(alloc);
         assert!(lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).is_ok());
         assert!(out.list.len() == 1);
-        let mut msg = OwnString::new_in(alloc);
-        show_message(&only, src, &out, &out.list[0], &mut msg);
+        let msg = message(&only, src, &out, &out.list[0]);
         assert!(
             msg.as_str().starts_with(
                 "third-party crate `serde_json` can be replaced with audited built-in `bstd::json` (leaf `blaze_json`): "
@@ -1038,28 +1034,27 @@ mod tests {
 
     #[test]
     fn item_grain_scope_preserves_battery_bindings_and_keys() {
-        use alloc::string::String as StdString;
-        use alloc::vec::Vec as StdVec;
         use blaze_file_items::outline;
         use blaze_lint_defs::batteries::lookup_external_crate_index;
+        use blaze_own::cap::Vec;
         use blaze_surface::{Edition, ItemKind};
 
-        use crate::{Geometry, Units, lint_own_in, module_battery_bound, top_level_battery_bound};
+        use crate::{Geometry, Units, lint_own_in, module_battery_bound, real_range, top_level_battery_bound};
 
         // Helper matching the production item-grain driver (`blaze-cli/src/lints.rs`):
         // parent scopes are propagated via `RuleSet::only(&[])`, module units enrich
         // `battery_bound` from their direct child `use`/`mod`/`extern crate` items, and every
         // item is linted independently via `lint_own_in`.
-        let lint_item_grain = |src: &str| -> StdVec<StdString> {
+        fn lint_item_grain(src: &str) -> Rows<&str> {
             let alloc = blaze_own::testing::heap().alloc();
             let lines = outline(src, Edition::E2024, alloc);
             let items = lines.items();
             let units = Units::plan(items, src.len(), alloc).expect("plan");
             let none = RuleSet::only(&[]);
             let only = RuleSet::only(&[R]);
-            let mut scopes = alloc::vec![FILE; units.list.len()];
+            let mut scopes = with alloc = alloc { Vec::from_elem(FILE, units.list.len()) };
             let mut out = Findings::new_in(alloc);
-            let mut hits = StdVec::new();
+            let mut hits = Rows::new();
             for at in 0..units.list.len() {
                 let mut scope = scopes[at];
                 if scope.test == TestBits::NONE
@@ -1092,11 +1087,13 @@ mod tests {
                 let _ = lint_own_in(&only, &own, scope, geom, None, alloc, &mut out)
                     .expect("item lint");
                 for finding in out.list.iter() {
-                    hits.push(StdString::from(finding.range.of(own.text.as_str())));
+                    let range = real_range(geom.holes, finding.range).expect("finding range in source");
+                    hits.push(range.of(&src[plan.base as usize..plan.end as usize]));
                 }
             }
+            with alloc = alloc { scopes.free() };
             hits
-        };
+        }
 
         // 1. Regression for PR #3014 P2: `use bstd::url;` + item body calling `url::Url::parse`
         //    must produce 0 findings under item-grain linting.

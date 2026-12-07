@@ -31,11 +31,13 @@
 
 use core::fmt;
 
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc};
 use blaze_surface::Edition;
 use blaze_unit_graph::{Implicit, ToolchainUnit};
 
 use crate::Name;
+use crate::guarded::guard;
 
 /// The most crates one graph holds.
 pub const MAX_GRAPH_CRATES: usize = 1 << 14;
@@ -254,6 +256,12 @@ pub struct CrateGraph<'a, N> {
 impl<'a, N: Name> CrateGraph<'a, N> {
     /// The graph of `crates` (each dependency an index into it), ordered.
     pub fn new_in(crates: AVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot, alloc: Alloc<'a>) -> Result<CrateGraph<'a, N>, GraphError<'a, N>> {
+        with alloc = alloc {
+            Self::build(crates, sysroot)
+        }
+    }
+
+    fn build(crates: AVec<'a, GraphCrate<'a, N>>, sysroot: Sysroot) -> Result<Self, GraphError<'a, N>> using alloc: Alloc<'a> {
         let n = crates.len();
         if n > MAX_GRAPH_CRATES {
             return Err(GraphError::TooMany { crates: n });
@@ -272,74 +280,73 @@ impl<'a, N: Name> CrateGraph<'a, N> {
         // `c` is the sysroot crate `s` or one of its dependencies, near or far.
         let mut built_from: AVec<'a, u8> = AVec::with_capacity_in(n, alloc);
         built_from.resize(n, 0);
-        let mut stack: AVec<'a, u32> = AVec::new_in(alloc);
+        let mut stack = guard(Vec::new(), alloc);
         for (bit, s) in sysroot.all().iter().enumerate() {
             let Some(s) = s else { continue };
             if s.index() >= n {
                 return Err(GraphError::NoSuchSysrootCrate { index: s.0 });
             }
-            stack.push(s.0);
-            while let Some(c) = stack.pop() {
+            stack.0.push(s.0);
+            while let Some(c) = stack.0.pop() {
                 if built_from[c as usize] & (1 << bit) != 0 {
                     continue;
                 }
                 built_from[c as usize] |= 1 << bit;
                 for d in crates[c as usize].deps.iter() {
-                    stack.push(d.krate.0);
+                    stack.0.push(d.krate.0);
                 }
             }
         }
         // Dependents, as a flat list of (dependency, dependent) sorted by dependency: the
         // dependency lines, and every sysroot crate before each crate it is not built from.
-        let mut edges: AVec<'a, (u32, u32)> = AVec::new_in(alloc);
+        let mut edges = guard(Vec::new(), alloc);
         for (i, c) in crates.iter().enumerate() {
             for d in c.deps.iter() {
-                edges.push((d.krate.0, i as u32));
+                edges.0.push((d.krate.0, i as u32));
             }
             for (bit, s) in sysroot.all().iter().enumerate() {
                 if let Some(s) = s {
                     if sysroot_before(built_from[i], bit) && !c.deps.iter().any(|d| d.krate == *s) {
-                        edges.push((s.0, i as u32));
+                        edges.0.push((s.0, i as u32));
                     }
                 }
             }
         }
-        edges.sort_unstable();
+        edges.0.sort_unstable();
         // Kahn's algorithm by waves: a crate's wave is one past its deepest dependency's.
-        let mut left: AVec<'a, u32> = AVec::with_capacity_in(n, alloc);
+        let mut left = guard(Vec::from_elem(0u32, n), alloc);
         let mut wave: AVec<'a, u32> = AVec::with_capacity_in(n, alloc);
-        left.resize(n, 0);
         wave.resize(n, 0);
-        for &(_, dependent) in edges.iter() {
-            left[dependent as usize] += 1;
+        for &(_, dependent) in edges.0.iter() {
+            left.0[dependent as usize] += 1;
         }
         let mut order: AVec<'a, CrateId> = AVec::with_capacity_in(n, alloc);
-        let mut current: AVec<'a, u32> = AVec::new_in(alloc);
-        for (i, l) in left.iter().enumerate() {
+        let mut current = guard(Vec::new(), alloc);
+        for (i, l) in left.0.iter().enumerate() {
             if *l == 0 {
-                current.push(i as u32);
+                current.0.push(i as u32);
             }
         }
         let mut depth = 0u32;
-        while !current.is_empty() {
-            let mut next: AVec<'a, u32> = AVec::new_in(alloc);
-            for &c in current.iter() {
+        while !current.0.is_empty() {
+            let mut next = guard(Vec::new(), alloc);
+            for &c in current.0.iter() {
                 wave[c as usize] = depth;
                 order.push(CrateId(c));
-                let start = edges.partition_point(|e| e.0 < c);
-                for &(_, dependent) in edges[start..].iter().take_while(|e| e.0 == c) {
-                    left[dependent as usize] -= 1;
-                    if left[dependent as usize] == 0 {
-                        next.push(dependent);
+                let start = edges.0.partition_point(|e| e.0 < c);
+                for &(_, dependent) in edges.0[start..].iter().take_while(|e| e.0 == c) {
+                    left.0[dependent as usize] -= 1;
+                    if left.0[dependent as usize] == 0 {
+                        next.0.push(dependent);
                     }
                 }
             }
-            next.sort_unstable();
+            next.0.sort_unstable();
             current = next;
             depth += 1;
         }
         if order.len() < n {
-            return Err(GraphError::Cycle { crates: cycle_of(&crates, &left, alloc) });
+            return Err(GraphError::Cycle { crates: cycle_of(&crates, left.0.as_slice()) });
         }
         Ok(CrateGraph { crates, sysroot, order, wave, built_from, alloc })
     }
@@ -486,19 +493,19 @@ impl<'n> NameOf for &'n str {
 /// A cycle among the crates Kahn's algorithm left (`left[i] > 0`): from the first of them,
 /// follow a dependency that is also left until a crate repeats; the crates from its first
 /// visit on are the cycle.
-fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[u32], alloc: Alloc<'a>) -> AVec<'a, N> {
-    let mut path: AVec<'a, u32> = AVec::new_in(alloc);
+fn cycle_of<'a, N: Name>(crates: &[GraphCrate<'a, N>], left: &[u32]) -> AVec<'a, N> using alloc: Alloc<'a> {
+    let mut path = guard(Vec::new(), alloc);
     let mut out: AVec<'a, N> = AVec::new_in(alloc);
     let Some(start) = left.iter().position(|l| *l > 0) else { return out };
     let mut at = start as u32;
     for _ in 0..=crates.len() {
-        if let Some(first) = path.iter().position(|p| *p == at) {
-            for &p in path[first..].iter() {
+        if let Some(first) = path.0.iter().position(|p| *p == at) {
+            for &p in path.0[first..].iter() {
                 out.push(crates[p as usize].name);
             }
             return out;
         }
-        path.push(at);
+        path.0.push(at);
         match crates[at as usize].deps.iter().find(|d| left[d.krate.index()] > 0) {
             Some(d) => at = d.krate.0,
             None => return out,

@@ -38,7 +38,9 @@ fn f_of(w: &mut TestWorld, key: u128) -> (BodyBuf, ExprId) {
     let mut body = BodyBuf::new();
     let a = body.bind("a");
     let b = body.bind("b");
-    body.params.extend_from_slice(&[a, b]);
+    with alloc = blaze_own::testing::heap().alloc() {
+        body.params.0.extend_from_slice(&[a, b]);
+    }
     let root = body.local(b);
     (body, root)
 }
@@ -71,7 +73,9 @@ fn f16_f128_lits_and_abi() {
     assert_eq!(own_sig(&rust), (vec_of(&[Ty::F16, Ty::F128]), vec_of(&[Ty::F128])), "{text}");
     let mut w = TestWorld::new();
     let (c_body, c_root) = f_of(&mut w, 3);
-    w.c_abi.push(ItemKey(3));
+    with alloc = blaze_own::testing::heap().alloc() {
+        w.c_abi.0.push(ItemKey(3));
+    }
     let c = built_unemitted(&w, &c_body, ItemKey(3), c_root);
     let text = blaze_lir::print(c.func.view());
     assert_eq!(own_sig(&c), (vec_of(&[Ty::F16, Ty::F128]), vec_of(&[Ty::F128])), "{text}");
@@ -101,7 +105,9 @@ fn f16_f128_lits_and_abi() {
     w.func(1, "main", &[], F128);
     let mut b = BodyBuf::new();
     let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F128))));
-    b.lits.push((e, 0x3fff8 << 108));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.lits.0.push((e, 0x3fff8 << 108));
+    }
     let quad = built_unemitted(&w, &b, MAIN, e);
     let text = blaze_lir::print(quad.func.view());
     assert!(text.lines().any(|l| l.contains("fconst_wide f128 0x3fff8000000000000000000000000000")), "{text}");
@@ -109,7 +115,9 @@ fn f16_f128_lits_and_abi() {
     w.func(1, "main", &[], F16);
     let mut b = BodyBuf::new();
     let e = b.e(Expr::Lit(Lit::Float(Some(blaze_typeck::FloatTy::F16))));
-    b.lits.push((e, 0x3e00));
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.lits.0.push((e, 0x3e00));
+    }
     let half = built_unemitted(&w, &b, MAIN, e);
     let text = blaze_lir::print(half.func.view());
     assert!(text.lines().any(|l| l.contains("fconst f16 15872")), "{text}");
@@ -117,7 +125,9 @@ fn f16_f128_lits_and_abi() {
     w.func(1, "main", &[F32], F128);
     let mut b = BodyBuf::new();
     let x = b.bind("x");
-    b.params.push(x);
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(x);
+    }
     let xe = b.local(x);
     let f128_ty = b.types.intern(F128).expect("a type interns");
     let cast = b.e(Expr::Cast { operand: xe, ty: f128_ty });

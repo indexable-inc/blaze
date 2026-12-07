@@ -679,7 +679,9 @@ fn write_index(mem: &mut Mem, version: u32, entries: &[(&str, &[u8], i64)], at_t
 }
 
 fn porcelain(mem: &mut Mem, untracked: bool) -> Result<std::string::String, Refused> {
-    status(".git", ".git", "", untracked, false, TREE, mem, Alloc::global()).map(|s| s.as_str().to_string())
+    let alloc = Alloc::global();
+    let text = with alloc = alloc { status(".git", ".git", "", untracked, false, TREE, mem) }?;
+    Ok(text.0.as_str().to_string())
 }
 
 /// A file whose stat equals its entry's, older than the index, is clean without being read.
@@ -737,7 +739,10 @@ fn index_untracked_uses_negation_nested_and_info_exclude_rules() {
     mem.put(".git/info/exclude", b"excluded.txt\n");
     mem.put("excluded.txt", b"x");
     assert_eq!(porcelain(&mut mem, true).unwrap(), "?? important.tmp\n?? nested/\n");
-    assert_eq!(status(".git", ".git", "", true, true, TREE, &mut mem, Alloc::global()).unwrap().as_str(), "?? important.tmp\n?? nested/kept.txt\n?? nested/other.txt\n");
+    let alloc = Alloc::global();
+    let text = with alloc = alloc { status(".git", ".git", "", true, true, TREE, &mut mem) };
+    let text = text.unwrap();
+    assert_eq!(text.0.as_str(), "?? important.tmp\n?? nested/kept.txt\n?? nested/other.txt\n");
 }
 
 /// An entry path git would never write (`verify_path`): `..`, absolute, `.git` inside.
@@ -745,7 +750,8 @@ fn index_untracked_uses_negation_nested_and_info_exclude_rules() {
 fn hostile_index_paths_outside_the_worktree() {
     for path in ["../x", "/etc/passwd", "a/../../x", ".git/config", "a//b", "A/.GIT/x"] {
         let bytes = index(2, &[(path, b"x", 1000)]);
-        assert!(matches!(parse_index(&bytes, Alloc::global()), Err(Refused::IndexPath { at: 12 })), "{path}");
+        let alloc = Alloc::global();
+        assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexPath { at: 12 })), "{path}");
     }
 }
 
@@ -756,7 +762,8 @@ fn hostile_index_v4_entry_ending_at_the_checksum() {
     let mut bytes = b"DIRC\0\0\0\x04\0\0\0\x01".to_vec();
     bytes.extend(std::iter::repeat_n(0u8, 62));
     bytes.extend(std::iter::repeat_n(0x80u8, 20));
-    assert!(matches!(parse_index(&bytes, Alloc::global()), Err(Refused::IndexMalformed { .. })));
+    let alloc = Alloc::global();
+    assert!(matches!(with alloc = alloc { parse_index(&bytes) }, Err(Refused::IndexMalformed { .. })));
 }
 
 // ---- (c) property ----
@@ -846,7 +853,8 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
                 return Err(id);
             }
         }
-        let _ = parse_index(&files[2], Alloc::global());
+        let alloc = Alloc::global();
+        let _ = with alloc = alloc { parse_index(&files[2]) };
     }
     Ok(())
 }
@@ -931,7 +939,9 @@ mod after {
             mem.put(&format!("d/e/g{at:02}.txt"), b"x");
         }
         let mut counting = Counting::new(&mut mem);
-        let text = status(".git", ".git", "", true, true, TREE, &mut counting, alloc).expect("the status");
+        let status_text = with alloc = alloc { status(".git", ".git", "", true, true, TREE, &mut counting) };
+        let status_text = status_text.expect("the status");
+        let text = status_text.0.as_str();
         assert!(text.contains("?? d/f00.txt\n") && text.contains("?? d/e/g31.txt\n"), "{text}");
         assert!(!text.contains("skip.txt") && !text.contains("deep.tmp"), "{text}");
         for file in [".git/info/exclude", ".gitignore", "d/.gitignore", "d/e/.gitignore"] {
@@ -1238,17 +1248,21 @@ mod after {
                 false => covered,
             });
             let mut counting = Counting::new(&mut self.mem);
-            let after = status_after(self.previous.as_ref(), covered.as_ref(), true, all, ".git", ".git", "", |_, _| Ok(TREE), now, &mut counting, alloc, plant)
+            let after = with alloc = alloc {
+                status_after(self.previous.as_ref(), covered.as_ref(), true, all, ".git", ".git", "", |_, _| Ok(TREE), now, &mut counting, plant)
+            };
+            let after = after
                 .map_err(|why| Broken::Harness(format!("the status after refused: {why:?}")))?;
             let asked = std::mem::take(&mut counting.asked);
-            let whole = whole(".git", ".git", "", true, all, TREE, &mut self.mem, alloc).map_err(|why| Broken::Harness(format!("the whole status refused: {why:?}")))?;
+            let whole = with alloc = alloc { whole(".git", ".git", "", true, all, TREE, &mut self.mem) };
+            let whole = whole.map_err(|why| Broken::Harness(format!("the whole status refused: {why:?}")))?;
             match after.made {
                 Made::Whole(why) if !expected.contains(&why) => return Err(Broken::Oracle(StatusBroken::WholeWithoutReason { why })),
                 Made::Incremental { .. } if !expected.is_empty() => return Err(Broken::Oracle(StatusBroken::ReasonIgnored { expected: format!("{expected:?}") })),
                 _ => {}
             }
-            if after.answer.text.as_str() != whole.text.as_str() {
-                return Err(Broken::Oracle(StatusBroken::Differs { after: after.answer.text.as_str().to_owned(), whole: whole.text.as_str().to_owned() }));
+            if after.answer.text.as_str() != whole.text.0.as_str() {
+                return Err(Broken::Oracle(StatusBroken::Differs { after: after.answer.text.as_str().to_owned(), whole: whole.text.0.as_str().to_owned() }));
             }
             if let Made::Incremental { .. } = after.made
                 && let Some((_, path)) = asked.iter().find(|(_, path)| !self.reached(path, all))

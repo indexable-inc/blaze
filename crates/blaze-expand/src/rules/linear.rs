@@ -29,7 +29,9 @@
 //! separator of another length take the same token ([`Outcome::Exact`]).
 
 use blaze_mem::frame::Frame;
-use blaze_own::{AVec, Alloc, Vec};
+use blaze_own::{Alloc, DropWith, Vec};
+use blaze_own::cap::Vec as CapVec;
+use crate::guarded::{Guarded, guard};
 
 use super::{
     Arm, Bound as Refused, DEPTH_BOUND, Def, Engine, Frag, Loc, NONE, Program, RepKind,
@@ -73,22 +75,39 @@ pub(crate) struct ArmNest {
 
 /// The nesting of a definition's matchers, read from its locations once a definition.
 pub(crate) struct Nests<'a> {
+    tables: Guarded<'a, NestTables>,
+}
+
+struct NestTables {
     /// For each binder (`Arm::names + binder`), the innermost repetition around it, or [`NONE`].
-    var_rep: AVec<'a, u32>,
+    var_rep: CapVec<u32>,
     /// For each repetition, the one around it, or [`NONE`].
-    rep_parent: AVec<'a, u32>,
+    rep_parent: CapVec<u32>,
     /// For each repetition, how many are around it.
-    rep_depth: AVec<'a, u32>,
-    pub(crate) arms: AVec<'a, ArmNest>,
+    rep_depth: CapVec<u32>,
+    arms: CapVec<ArmNest>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for NestTables {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { var_rep, rep_parent, rep_depth, arms } = self;
+        var_rep.drop_with(alloc);
+        rep_parent.drop_with(alloc);
+        rep_depth.drop_with(alloc);
+        arms.drop_with(alloc);
+    }
 }
 
 impl<'a> Nests<'a> {
     pub(crate) fn new_in(alloc: Alloc<'a>) -> Self {
         Nests {
-            var_rep: Vec::new_in(alloc),
-            rep_parent: Vec::new_in(alloc),
-            rep_depth: Vec::new_in(alloc),
-            arms: Vec::new_in(alloc),
+            tables: guard(NestTables {
+                var_rep: CapVec::new(),
+                rep_parent: CapVec::new(),
+                rep_depth: CapVec::new(),
+                arms: CapVec::new(),
+            }, alloc),
         }
     }
 }
@@ -96,11 +115,18 @@ impl<'a> Nests<'a> {
 /// Fills `program.nests` from its arms' locations. A definition with an error has none: no
 /// call of it is matched.
 pub(crate) fn nest(program: &mut Program<'_>) {
+    with alloc = program.nests.tables.1 {
+        nest_in(program);
+    }
+}
+
+fn nest_in(program: &mut Program<'_>) using alloc: Alloc<'_> {
     const UNSEEN: u32 = NONE - 1;
     if program.error.is_some() {
         return;
     }
     let Program { arms, locs, reps, names, nests, .. } = program;
+    let nests = &mut nests.tables.0;
     nests.var_rep.resize(names.len(), UNSEEN);
     nests.rep_parent.resize(reps.len(), NONE);
     nests.rep_depth.resize(reps.len(), 0);
@@ -211,16 +237,16 @@ impl<'p, 'f> Flat<'p, 'f> {
     /// The repetition `level` repetitions deep around `binder`, or `None` when the binder is
     /// under only `level` of them.
     fn rep_at(&self, binder: u32, level: u32) -> Option<u32> {
-        let mut rep = self.nests.var_rep[(self.names + binder) as usize];
+        let mut rep = self.nests.tables.0.var_rep[(self.names + binder) as usize];
         if rep == NONE {
             return None;
         }
-        let depth = self.nests.rep_depth[rep as usize] + 1;
+        let depth = self.nests.tables.0.rep_depth[rep as usize] + 1;
         if level >= depth {
             return None;
         }
         for _ in 0..depth - 1 - level {
-            rep = self.nests.rep_parent[rep as usize];
+            rep = self.nests.tables.0.rep_parent[rep as usize];
         }
         Some(rep)
     }
@@ -259,7 +285,14 @@ impl Values for Flat<'_, '_> {
 /// Whether two bindings are the same values: every binder's node, and under it every
 /// iteration's. The oracle's comparison of the two matchers.
 pub(crate) fn same<A: Values, B: Values>(a: &A, b: &B, binders: u32, frame: &Frame) -> bool {
-    let mut work: Vec<(A::Node, B::Node), &Frame> = Vec::new_in(frame);
+    with alloc = Alloc::of(frame) {
+        same_in(a, b, binders)
+    }
+}
+
+fn same_in<A: Values, B: Values>(a: &A, b: &B, binders: u32) -> bool using alloc: Alloc<'_> {
+    let mut storage = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+    let work = &mut storage.0;
     for binder in 0..binders {
         match (a.root(binder), b.root(binder)) {
             (Some(x), Some(y)) => work.push((x, y)),
@@ -451,7 +484,7 @@ pub(crate) fn match_<'f>(
     let program = engine.program;
     let def = engine.def;
     let arm = program.arms[arm_idx];
-    let nest = program.nests.arms[arm_idx];
+    let nest = program.nests.tables.0.arms[arm_idx];
     if nest.dup {
         return Ok(Outcome::Exact);
     }

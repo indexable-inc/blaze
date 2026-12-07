@@ -9,7 +9,7 @@
 
 use blaze_expand::TokenStream;
 use blaze_ids::ContentId;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{AString, AVec, Alloc, DropWith, LinearGuard, String, Vec, cap};
 use blaze_surface::{Attr, AttrKind, Edition, Item, ItemDetail, ItemIndex, ItemKind, Range};
 
 use crate::columns::View;
@@ -530,56 +530,84 @@ struct Job<'a> {
 /// range in the expansion's text, and each one's mark ([`blaze_expand::BodyWord::mark`]): the
 /// text alone says `$crate` but not whose, so a call's path in it is resolved by its mark.
 struct ExpansionWords<'a> {
-    words: AVec<'a, u32>,
-    ranges: AVec<'a, Range>,
-    marks: AVec<'a, Option<crate::mark_site::TextMark>>,
+    buffers: LinearGuard<(ExpansionColumns, Alloc<'a>), fn((ExpansionColumns, Alloc<'a>))>,
+}
+
+struct ExpansionColumns {
+    words: cap::Vec<u32>,
+    ranges: cap::Vec<Range>,
+    marks: cap::Vec<Option<crate::mark_site::TextMark>>,
+}
+
+impl ExpansionColumns {
+    fn release((columns, alloc): (Self, Alloc<'_>)) {
+        let Self { words, ranges, marks } = columns;
+        words.drop_with(alloc);
+        ranges.drop_with(alloc);
+        marks.drop_with(alloc);
+    }
 }
 
 impl<'a> ExpansionWords<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        let columns = ExpansionColumns { words: cap::Vec::new(), ranges: cap::Vec::new(), marks: cap::Vec::new() };
+        Self { buffers: LinearGuard::new((columns, alloc), ExpansionColumns::release as fn(_)) }
+    }
+
     /// `out`'s words, which [`Expand::expand`] or [`Expand::derive`] wrote, and their text:
     /// each word's, a space before it where one may go, so the outline reads `fn clone`, not
     /// `fnclone`.
-    fn of(out: &BodyOut<'_>, alloc: Alloc<'a>) -> (AString<'a>, ExpansionWords<'a>) {
+    fn of(out: &BodyOut<'_>, alloc: Alloc<'a>) -> (AString<'a>, Self) {
         let n = out.words.words.len();
-        let mut words = Vec::with_capacity_in(n, alloc);
-        words.extend_from_slice(&out.words.parser.words[..n]);
-        let mut ranges = Vec::with_capacity_in(n, alloc);
-        let mut marks = Vec::with_capacity_in(n, alloc);
+        let mut expansion = Self::new(alloc);
+        let columns = &mut expansion.buffers.0;
         let mut text = String::with_capacity_in(out.words.text.len() + n, alloc);
-        for w in out.words.words.iter() {
-            if w.space_before && !text.is_empty() {
-                text.push(' ');
+        with alloc = alloc {
+            columns.words.reserve_exact(n);
+            columns.words.extend_from_slice(&out.words.parser.words[..n]);
+            columns.ranges.reserve_exact(n);
+            columns.marks.reserve_exact(n);
+            for w in out.words.words.iter() {
+                if w.space_before && !text.is_empty() {
+                    text.push(' ');
+                }
+                let start = u32::try_from(text.len()).expect("an expansion under 4 GiB");
+                text.push_str(&out.words.text[w.text.0 as usize..w.text.1 as usize]);
+                columns.ranges.push(Range::new(start, u32::try_from(text.len()).expect("an expansion under 4 GiB")));
+                columns.marks.push(w.mark);
             }
-            let start = u32::try_from(text.len()).expect("an expansion under 4 GiB");
-            text.push_str(&out.words.text[w.text.0 as usize..w.text.1 as usize]);
-            ranges.push(Range::new(start, u32::try_from(text.len()).expect("an expansion under 4 GiB")));
-            marks.push(w.mark);
         }
-        (text, ExpansionWords { words, ranges, marks })
+        (text, expansion)
     }
 
     /// The words inside `range` of the text, their ranges in `range`'s own text.
-    fn slice(&self, range: Range, alloc: Alloc<'a>) -> ExpansionWords<'a> {
-        let first = self.ranges.partition_point(|r| r.start < range.start);
-        let past = self.ranges.partition_point(|r| r.end <= range.end);
-        let mut words = Vec::with_capacity_in(past.saturating_sub(first) + parser::Tokens::PAD, alloc);
-        let mut ranges = Vec::with_capacity_in(past.saturating_sub(first), alloc);
-        let mut marks = Vec::with_capacity_in(past.saturating_sub(first), alloc);
-        if first < past {
-            words.extend_from_slice(&self.words[first..past]);
-            ranges.extend(self.ranges[first..past].iter().map(|r| Range::new(r.start - range.start, r.end - range.start)));
-            marks.extend_from_slice(&self.marks[first..past]);
+    fn slice(&self, range: Range, alloc: Alloc<'a>) -> Self {
+        let source = &self.buffers.0;
+        let first = source.ranges.partition_point(|r| r.start < range.start);
+        let past = source.ranges.partition_point(|r| r.end <= range.end);
+        let len = past.saturating_sub(first);
+        let mut expansion = Self::new(alloc);
+        let columns = &mut expansion.buffers.0;
+        with alloc = alloc {
+            columns.words.reserve_exact(len + parser::Tokens::PAD);
+            columns.ranges.reserve_exact(len);
+            columns.marks.reserve_exact(len);
+            if first < past {
+                columns.words.extend_from_slice(&source.words[first..past]);
+                columns.ranges.extend_from_iter(source.ranges[first..past].iter().map(|r| Range::new(r.start - range.start, r.end - range.start)));
+                columns.marks.extend_from_slice(&source.marks[first..past]);
+            }
         }
-        ExpansionWords { words, ranges, marks }
+        expansion
     }
 
     /// The mark of the word holding byte `at` of the text; `None` for a byte between words.
     /// The outline reads `$crate` as ` crate` (same bytes, [`ExpansionWords::outline_text`]),
     /// so a path's range may start one byte into its first word.
     fn mark_at(&self, at: u32) -> Option<crate::mark_site::TextMark> {
-        let i = self.ranges.partition_point(|r| r.end <= at);
-        match self.ranges.get(i) {
-            Some(r) if r.start <= at => self.marks[i],
+        let i = self.buffers.0.ranges.partition_point(|r| r.end <= at);
+        match self.buffers.0.ranges.get(i) {
+            Some(r) if r.start <= at => self.buffers.0.marks[i],
             _ => None,
         }
     }
@@ -590,8 +618,8 @@ impl<'a> ExpansionWords<'a> {
     fn mark_rows(&self, range: Range, alloc: Alloc<'a>) -> (AVec<'a, u32>, AVec<'a, u8>) {
         let mut starts = Vec::new_in(alloc);
         let mut bytes = Vec::new_in(alloc);
-        let first = self.ranges.partition_point(|r| r.start < range.start);
-        for (r, mark) in self.ranges[first..].iter().zip(&self.marks[first..]).take_while(|(r, _)| r.start < range.end) {
+        let first = self.buffers.0.ranges.partition_point(|r| r.start < range.start);
+        for (r, mark) in self.buffers.0.ranges[first..].iter().zip(&self.buffers.0.marks[first..]).take_while(|(r, _)| r.start < range.end) {
             if let Some(mark) = mark {
                 starts.push(r.start);
                 bytes.extend_from_slice(&mark.to_bytes());
@@ -603,7 +631,7 @@ impl<'a> ExpansionWords<'a> {
     /// Whether any word carries a non-transparent mark: when none does, every path in the text
     /// resolves at the call site and the driver skips building an attribute/derive probe.
     fn any_marked(&self) -> bool {
-        self.marks.iter().any(|m| m.is_some_and(|m| m.transparency != blaze_expand::Transparency::Transparent))
+        self.buffers.0.marks.iter().any(|m| m.is_some_and(|m| m.transparency != blaze_expand::Transparency::Transparent))
     }
 
     /// The tokens of `text` (this words' text) as blaze-expand lexes them, each in a context
@@ -633,8 +661,8 @@ impl<'a> ExpansionWords<'a> {
 
     /// The words, padded for the parser.
     fn padded(&self, alloc: Alloc<'a>) -> AVec<'a, u32> {
-        let mut words = Vec::with_capacity_in(self.words.len() + parser::Tokens::PAD, alloc);
-        words.extend_from_slice(&self.words);
+        let mut words = Vec::with_capacity_in(self.buffers.0.words.len() + parser::Tokens::PAD, alloc);
+        words.extend_from_slice(&self.buffers.0.words);
         words.extend(core::iter::repeat_n(parser::Tokens::EOF_WORD, parser::Tokens::PAD));
         words
     }
@@ -644,7 +672,7 @@ impl<'a> ExpansionWords<'a> {
     fn outline_text(&self, text: &str, alloc: Alloc<'a>) -> AString<'a> {
         let mut out = String::with_capacity_in(text.len(), alloc);
         let mut at = 0usize;
-        for r in self.ranges.iter().filter(|r| r.of(text) == "$crate") {
+        for r in self.buffers.0.ranges.iter().filter(|r| r.of(text) == "$crate") {
             out.push_str(&text[at..r.start as usize]);
             out.push(' ');
             at = r.start as usize + 1;
@@ -715,13 +743,25 @@ struct Driver<'d, 'a> {
     sink: &'d mut dyn Sink,
     alloc: Alloc<'a>,
     stats: FileStats,
-    /// The current item's text with its body's expansions after it, when it has any: what
-    /// the ranges of its anonymous constants and local items are of.
-    grown: AString<'a>,
-    /// The expansions each of the file's items has made, its descendants' counted.
-    spent: AVec<'a, u32>,
+    buffers: LinearGuard<(DriverBuffers, Alloc<'a>), fn((DriverBuffers, Alloc<'a>))>,
     /// The file's item the current item descends from, an index into `spent`.
     root: u32,
+}
+
+struct DriverBuffers {
+    /// The current item's text with its body's expansions after it, when it has any: what
+    /// the ranges of its anonymous constants and local items are of.
+    grown: cap::String,
+    /// The expansions each of the file's items has made, its descendants' counted.
+    spent: cap::Vec<u32>,
+}
+
+impl DriverBuffers {
+    fn release((buffers, alloc): (Self, Alloc<'_>)) {
+        let Self { grown, spent } = buffers;
+        grown.drop_with(alloc);
+        spent.drop_with(alloc);
+    }
 }
 
 impl<'a> Driver<'_, 'a> {
@@ -733,8 +773,8 @@ impl<'a> Driver<'_, 'a> {
         what: What,
         key: ContentId,
         result: &Result<Lowered<'a, '_>, Need<'a>>,
-        consts: &mut AVec<'a, Range>,
-        jobs: Option<(&mut AVec<'a, Job<'a>>, Option<&ExpansionWords<'a>>)>,
+        consts: &mut cap::Vec<Range>,
+        jobs: Option<(&mut cap::Vec<Job<'a>>, Option<&ExpansionWords<'a>>)>,
     ) -> bool {
         match result {
             Ok(l) => {
@@ -747,13 +787,15 @@ impl<'a> Driver<'_, 'a> {
                 }
                 // An anonymous constant's range is of the item's text with the expansions
                 // after it, which its own lowering takes whole.
-                consts.extend(view.raw_consts().iter().copied());
+                with alloc = self.alloc { consts.extend_from_slice(view.raw_consts()) };
                 self.stats.body_calls_expanded += view.expansion_calls().count() as u64;
                 if !view.expanded().is_empty() {
                     let expanded = core::str::from_utf8(view.expanded()).expect("an expansion's text is UTF-8");
-                    self.grown.clear();
-                    self.grown.push_str(at.item_text());
-                    self.grown.push_str(expanded);
+                    self.buffers.0.grown.clear();
+                    with alloc = self.alloc {
+                        self.buffers.0.grown.push_str(at.item_text());
+                        self.buffers.0.grown.push_str(expanded);
+                    }
                 }
                 if let Some((jobs, item_words)) = jobs {
                     for n in view.rows {
@@ -775,13 +817,13 @@ impl<'a> Driver<'_, 'a> {
                         let words = item_words
                             .filter(|_| !item.range.in_expansion())
                             .map(|w| w.slice(item.range.raw(), self.alloc));
-                        jobs.push(Job {
+                        with alloc = self.alloc { jobs.push(Job {
                             text: Some(s),
                             words,
                             source: Source::BodyItem,
                             root: Some(self.root),
                             context: ItemContext::TopLevel,
-                        });
+                        }) };
                         self.stats.body_items += 1;
                     }
                 }
@@ -798,9 +840,13 @@ impl<'a> Driver<'_, 'a> {
     }
 
     /// Lowers the anonymous constants queued in `consts`, and theirs.
-    fn anon_consts(&mut self, at: &ItemRef<'_>, consts: &mut AVec<'a, Range>, expand: &mut dyn Expand) {
+    fn anon_consts(&mut self, at: &ItemRef<'_>, consts: &mut cap::Vec<Range>, expand: &mut dyn Expand) {
         // Taken out while the constants lower: one in an expansion is of the grown text.
-        let grown = core::mem::replace(&mut self.grown, String::new_in(self.alloc));
+        let alloc = self.alloc;
+        let grown = LinearGuard::new(
+            blaze_own::replace_linear(&mut self.buffers.0.grown, cap::String::new()),
+            move |s: cap::String| with alloc = alloc { s.free() },
+        );
         let text = if grown.is_empty() { at.item_text() } else { grown.as_str() };
         while let Some(range) = consts.pop() {
             let key = anon_const_key(text, range, self.edition);
@@ -820,7 +866,7 @@ impl<'a> Driver<'_, 'a> {
         root: Option<u32>,
         default_context: ItemContext,
         expand: &mut dyn Expand,
-        jobs: &mut AVec<'a, Job<'a>>,
+        jobs: &mut cap::Vec<Job<'a>>,
     ) {
         if let Some(root) = root {
             self.root = root;
@@ -830,15 +876,16 @@ impl<'a> Driver<'_, 'a> {
             Some(w) => blaze_file_items::outline(&w.outline_text(text, self.alloc), self.edition, self.alloc),
         };
         let items = outline.items();
-        let mut consts: AVec<'a, Range> = Vec::new_in(self.alloc);
+        let alloc = self.alloc;
+        let mut consts = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Range>| with alloc = alloc { v.free() });
         let mut i = 0usize;
         while i < items.len() {
             let item = &items[i];
             let index = ItemIndex(u32::try_from(i).expect("an outline's entries are counted in u32"));
             // Each of the file's own items is a root with a budget of its own.
             if root.is_none() {
-                self.root = u32::try_from(self.spent.len()).expect("a file's items are counted in u32");
-                self.spent.push(0);
+                self.root = u32::try_from(self.buffers.0.spent.len()).expect("a file's items are counted in u32");
+                with alloc = alloc { self.buffers.0.spent.push(0) };
             }
             let at = ItemRef { source, text, index, item };
             let item_text = at.item_text();
@@ -898,7 +945,7 @@ impl<'a> Driver<'_, 'a> {
             };
             let key = signature_key(key_text, self.edition, has_body, context);
             let padded = own.as_ref().map(|w| w.padded(self.alloc));
-            let item_words = own.as_ref().zip(padded.as_ref()).map(|(o, p)| ItemWords { words: p, ranges: &o.ranges });
+            let item_words = own.as_ref().zip(padded.as_ref()).map(|(o, p)| ItemWords { words: p, ranges: &o.buffers.0.ranges });
             let result = match item_words {
                 None => lower_signature_in_context(item_text, self.edition, context, self.cfg, self.alloc),
                 Some(w) => lower_signature_words_in_context(item_text, w, self.edition, context, self.cfg, self.alloc),
@@ -942,7 +989,7 @@ impl<'a> Driver<'_, 'a> {
         attrs: &[Attr],
         source: Source,
         expand: &mut dyn Expand,
-        jobs: &mut AVec<'a, Job<'a>>,
+        jobs: &mut cap::Vec<Job<'a>>,
     ) {
         let depth = match source {
             Source::Expansion { depth } => depth + 1,
@@ -1009,7 +1056,7 @@ impl<'a> Driver<'_, 'a> {
         source: Source,
         context: ItemContext,
         expand: &mut dyn Expand,
-        jobs: &mut AVec<'a, Job<'a>>,
+        jobs: &mut cap::Vec<Job<'a>>,
     ) -> bool {
         if !attrs.iter().any(|a| !a.inner && matches!(a.kind, AttrKind::Other | AttrKind::CfgAttr)) {
             return false;
@@ -1115,7 +1162,7 @@ impl<'a> Driver<'_, 'a> {
         taken: usize,
         depth: u32,
         expand: &mut dyn Expand,
-        jobs: &mut AVec<'a, Job<'a>>,
+        jobs: &mut cap::Vec<Job<'a>>,
     ) {
         let marks = match probe {
             None => None,
@@ -1153,7 +1200,7 @@ impl<'a> Driver<'_, 'a> {
     fn bound(&self, depth: u32) -> Option<Bound> {
         if depth > EXPANSION_DEPTH {
             Some(Bound::Depth)
-        } else if self.spent[self.root as usize] >= EXPANSION_BUDGET {
+        } else if self.buffers.0.spent[self.root as usize] >= EXPANSION_BUDGET {
             Some(Bound::Budget)
         } else {
             None
@@ -1183,14 +1230,16 @@ impl<'a> Driver<'_, 'a> {
         out: &BodyOut<'_>,
         depth: u32,
         context: ItemContext,
-        jobs: &mut AVec<'a, Job<'a>>,
+        jobs: &mut cap::Vec<Job<'a>>,
     ) {
         match expansion {
             Expansion::Expanded => {
                 self.stats.macro_calls_expanded += 1;
-                self.spent[self.root as usize] += 1;
+                self.buffers.0.spent[self.root as usize] += 1;
                 let (text, words) = ExpansionWords::of(out, self.alloc);
-                jobs.push(Job { text: Some(text), words: Some(words), source: Source::Expansion { depth }, root: Some(self.root), context });
+                with alloc = self.alloc {
+                    jobs.push(Job { text: Some(text), words: Some(words), source: Source::Expansion { depth }, root: Some(self.root), context });
+                }
             }
             Expansion::Unsupported => self.refuse(at, path, Refused::Unsupported),
             Expansion::Unresolved(why) => self.refuse(at, path, Refused::Unresolved(why)),
@@ -1207,7 +1256,7 @@ impl<'a> Driver<'_, 'a> {
         source: Source,
         context: ItemContext,
         expand: &mut dyn Expand,
-        jobs: &mut AVec<'a, Job<'a>>,
+        jobs: &mut cap::Vec<Job<'a>>,
     ) {
         let ItemDetail::MacroCall { path: Some(path), input: Some(input) } = at.item.detail else {
             return self.refuse(at, "macro call", Refused::NoCall);
@@ -1245,9 +1294,17 @@ pub fn lower_file(
     sink: &mut dyn Sink,
     alloc: Alloc<'_>,
 ) -> FileStats {
-    let mut d = Driver { edition, cfg, values, sink, alloc, stats: FileStats::default(), grown: String::new_in(alloc), spent: Vec::new_in(alloc), root: 0 };
-    let mut jobs: AVec<'_, Job<'_>> = Vec::new_in(alloc);
-    jobs.push(Job { text: None, words: None, source: Source::File, root: None, context: ItemContext::TopLevel });
+    let buffers = DriverBuffers { grown: cap::String::new(), spent: cap::Vec::new() };
+    let mut d = Driver {
+        edition, cfg, values, sink, alloc,
+        stats: FileStats::default(),
+        buffers: LinearGuard::new((buffers, alloc), DriverBuffers::release as fn(_)),
+        root: 0,
+    };
+    let mut jobs = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<Job<'_>>| with alloc = alloc { v.free() });
+    with alloc = alloc {
+        jobs.push(Job { text: None, words: None, source: Source::File, root: None, context: ItemContext::TopLevel });
+    }
     while let Some(job) = jobs.pop() {
         match &job.text {
             None => d.text(text, None, job.source, job.root, job.context, expand, &mut jobs),

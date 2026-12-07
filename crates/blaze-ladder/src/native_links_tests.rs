@@ -10,15 +10,23 @@
 use blaze_hash::FixedState;
 use blaze_ids::producer::{Native, Producers};
 use blaze_native::Platform;
+use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Bump};
 
-use super::{ProgramCrate, Source, Table, open_table, program_image, program_key, program_libraries, table_digest, write_table};
+use super::{ProgramCrate, Source, Table, TableError, open_table, program_image, program_key, program_libraries, table_digest, write_table, write_table_to};
 use crate::front2::links::{CrateLinks, LinkKind, text_links};
+use crate::guarded::Covariant;
 
-fn table_of<'a>(text: &'a str, bump: Bump<'a>) -> AVec<'a, u8> {
+fn table_of<'a>(text: &'a str, bump: Bump<'a>) -> Covariant<'a, Vec<u8>> {
     let links = text_links("app", text, &[], bump).unwrap_or_else(|e| panic!("the text's links: {e:?}"));
-    let mut out = AVec::new_in(bump.alloc());
-    write_table(&links, &mut out).unwrap_or_else(|e| panic!("the table writes: {e:?}"));
+    let alloc = bump.alloc();
+    let mut out = Covariant::new(Vec::new(), alloc);
+    write_table_to(&links, |bytes| {
+        with alloc = alloc {
+            out.try_extend_from_slice(bytes).map_err(|_| TableError::Alloc)
+        }
+    })
+    .unwrap_or_else(|e| panic!("the table writes: {e:?}"));
     out
 }
 
@@ -49,12 +57,12 @@ fn a_links_table_holds_link_z_and_a_no_mangle_export() {
     assert_eq!(links.decls.len(), 1, "one #[link]");
     assert_eq!((links.decls[0].name, links.decls[0].kind), ("z", LinkKind::Dylib));
     assert_eq!(links.foreign.as_slice(), &["deflate"][..]);
-    let exports: std::vec::Vec<&str> = links.exports.iter().map(|e| e.name).collect();
-    assert_eq!(exports, ["rust_cb"]);
+    assert_eq!(links.exports.len(), 1);
+    assert_eq!(links.exports[0].name, "rust_cb");
     let mut again = AVec::new_in(alloc);
     write_table(&links, &mut again).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(table.as_slice(), again.as_slice(), "a table read back writes the same bytes");
-    println!("native_links: table of one crate: link {} ({:?}), foreign [{}], exports [{}]", links.decls[0].name, links.decls[0].kind, links.foreign[0], exports[0]);
+    println!("native_links: table of one crate: link {} ({:?}), foreign [{}], exports [{}]", links.decls[0].name, links.decls[0].kind, links.foreign[0], links.exports[0].name);
 }
 
 /// The `Links` part's source is the table's digest: a body edit and a private fn without
@@ -85,10 +93,12 @@ fn a_private_no_mangle_fn_moves_the_table_a_body_edit_does_not() {
     assert_eq!(base, table_digest(&table_of(private_fn, bump)), "a private fn without an export moved the table");
     let moved = table_of(private_export, bump);
     let links = links_of(&moved, alloc);
-    let exports: std::vec::Vec<&str> = links.exports.iter().map(|e| e.name).collect();
-    assert!(exports.contains(&"hidden"), "the private export is in the table: {exports:?}");
+    let mut exports = links.exports.iter().map(|e| e.name);
+    let hidden = exports.next().expect("the private export is in the table");
+    let callback = exports.next().expect("the public export is in the table");
+    assert_eq!((hidden, callback, exports.next()), ("hidden", "rust_cb", None));
     assert_ne!(base, table_digest(&moved), "a private #[no_mangle] fn left the table's digest");
-    println!("native_links: digest equal after a body edit and a private fn; moved by a private #[no_mangle] fn (exports [{}])", exports.join(", "));
+    println!("native_links: digest equal after a body edit and a private fn; moved by a private #[no_mangle] fn (exports [{hidden}, {callback}])");
 }
 
 /// A program with no C input (no `#[link]`, no extern block, no script) still gets a real

@@ -7,14 +7,25 @@
 
 #![blaze::sans_io]
 
-use core::cmp::Ordering;
+use core::{
+    borrow::Borrow,
+    cmp::Ordering,
+    hash::{Hash, Hasher},
+};
 
 use blaze_git_fetch::{Kind as ObjectKind, Oid};
-use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts};
+use blaze_hash::{BuildKeyHasher, cap::Map};
 use blaze_memchr::memchr;
-use blaze_own::{AString, AVec, Alloc, String, Vec};
+use blaze_own::{
+    AString, AVec, Alloc, String, Vec,
+    cap::{String as CapString, Vec as CapVec},
+};
 
-use crate::{ErrorKind, GitError, GitFile, refs::ref_name_safe};
+use crate::{
+    ErrorKind, GitError, GitFile,
+    guarded::{Guarded, Scratch, guard},
+    refs::ref_name_safe,
+};
 
 /// The 20-byte all-zero OID used in Git wire protocols to represent absence (create / delete).
 pub const ZERO_OID: Oid = Oid([0u8; 20]);
@@ -74,12 +85,23 @@ pub trait ObjectStore<'a> {
     /// Reads object `oid` into `out` (cleared first). Returns `Ok(None)` if absent.
     fn read_object(&self, oid: &Oid, out: &mut AVec<'a, u8>) -> Result<Option<ObjectKind>, GitError>;
 
+    /// Reads an object into a capability-threaded buffer, adapting legacy stores at the boundary.
+    fn read_object_into(&self, oid: &Oid, out: &mut CapVec<u8>) -> Result<Option<ObjectKind>, GitError>
+        using alloc: Alloc<'a>
+    {
+        let mut bytes = Vec::new_in(alloc);
+        out.clear();
+        let kind = self.read_object(oid, &mut bytes)?;
+        out.extend_from_slice(&bytes);
+        Ok(kind)
+    }
+
     /// Returns the raw (uncompressed) byte length of `oid` without necessarily reading or
     /// decompressing its payload. Stores like `.bgit` `BGIX` answer in O(log N) with zero
-    /// decompression; the default falls back to [`Self::read_object`].
+    /// decompression. The default derives the size from [`Self::read_object`].
     fn object_size(&self, oid: &Oid, alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
-        let mut scratch = Vec::new_in(alloc);
-        Ok(self.read_object(oid, &mut scratch)?.map(|_| scratch.len() as u64))
+        let mut bytes = Vec::new_in(alloc);
+        Ok(self.read_object(oid, &mut bytes)?.map(|_| bytes.len() as u64))
     }
 
     /// Stores `(kind, body)` and returns its exact SHA-1 [`Oid`]. Idempotent if already present.
@@ -87,6 +109,13 @@ pub trait ObjectStore<'a> {
 
     /// Appends all object OIDs currently stored into `out`.
     fn list_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError>;
+
+    fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
+        let mut oids = Vec::new_in(alloc);
+        self.list_oids(&mut oids)?;
+        out.extend_from_slice(&oids);
+        Ok(())
+    }
 }
 
 /// Pluggable sans-IO Git reference store (`HEAD` + `refs/*` with atomic CAS transactions).
@@ -101,6 +130,17 @@ pub trait RefStore<'a> {
         alloc: Alloc<'a>,
         out: &mut AVec<'a, RefEntry<'a>>,
     ) -> Result<(), GitError>;
+    fn list_refs_into(&self, prefix: &str, out: &mut CapVec<RefEntry<'a>>) -> Result<(), GitError>
+        using alloc: Alloc<'a>
+    {
+        let mut refs = Vec::new_in(alloc);
+        out.clear();
+        self.list_refs(prefix, alloc, &mut refs)?;
+        for entry in refs {
+            out.push(entry);
+        }
+        Ok(())
+    }
     fn apply_ref_updates(
         &mut self,
         updates: &[RefUpdate<'_>],
@@ -143,16 +183,36 @@ pub fn encode_tree<'a>(
     out: &mut AVec<'a, u8>,
 ) -> Result<(), GitError> {
     out.clear();
-    let mut order: AVec<'a, usize> = Vec::with_capacity_in(entries.len(), alloc);
+    with alloc = alloc {
+        write_tree(entries, |bytes| out.extend_from_slice(bytes));
+    }
+    Ok(())
+}
+
+pub fn encode_tree_into(entries: &[TreeBuildEntry<'_>], out: &mut CapVec<u8>) -> Result<(), GitError>
+    using alloc: Alloc<'_>
+{
+    out.clear();
+    write_tree(entries, |bytes| {
+        with alloc = alloc {
+            out.extend_from_slice(bytes);
+        }
+    });
+    Ok(())
+}
+
+fn write_tree(entries: &[TreeBuildEntry<'_>], mut write: impl FnMut(&[u8])) using alloc: Alloc<'_> {
+    let mut order = Scratch::with_capacity(entries.len());
     for i in 0..entries.len() {
         order.push(i);
     }
-    order.sort_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         let ea = entries[a];
         let eb = entries[b];
         git_tree_name_cmp(ea.name, ea.mode == 0o040000, eb.name, eb.mode == 0o040000)
+            .then_with(|| a.cmp(&b))
     });
-    for idx in order {
+    for &idx in order.iter() {
         let e = entries[idx];
         // Git omits leading zeros on tree entry modes (`40000`, `100644`, `100755`, `120000`, `160000`).
         let mut octal = [0u8; 11];
@@ -168,13 +228,12 @@ pub fn encode_tree<'a>(
                 m >>= 3;
             }
         }
-        out.extend_from_slice(&octal[pos..]);
-        out.push(b' ');
-        out.extend_from_slice(e.name);
-        out.push(0);
-        out.extend_from_slice(&e.oid.0);
+        write(&octal[pos..]);
+        write(b" ");
+        write(e.name);
+        write(b"\0");
+        write(&e.oid.0);
     }
-    Ok(())
 }
 
 /// Author or committer identity line (`Name <email> <timestamp> <tz>`).
@@ -197,38 +256,65 @@ pub fn encode_commit<'a>(
     out: &mut AVec<'a, u8>,
 ) {
     out.clear();
-    out.extend_from_slice(b"tree ");
-    out.extend_from_slice(&tree.hex());
-    out.push(b'\n');
+    write_commit(tree, parents, author, committer, message, |bytes| out.extend_from_slice(bytes));
+}
+
+pub fn encode_commit_into(
+    tree: Oid,
+    parents: &[Oid],
+    author: Signature<'_>,
+    committer: Signature<'_>,
+    message: &str,
+    out: &mut CapVec<u8>,
+) using alloc: Alloc<'_> {
+    out.clear();
+    write_commit(tree, parents, author, committer, message, |bytes| {
+        with alloc = alloc {
+            out.extend_from_slice(bytes);
+        }
+    });
+}
+
+fn write_commit(
+    tree: Oid,
+    parents: &[Oid],
+    author: Signature<'_>,
+    committer: Signature<'_>,
+    message: &str,
+    mut write: impl FnMut(&[u8]),
+) {
+    write(b"tree ");
+    write(&tree.hex());
+    write(b"\n");
     for p in parents {
-        out.extend_from_slice(b"parent ");
-        out.extend_from_slice(&p.hex());
-        out.push(b'\n');
+        write(b"parent ");
+        write(&p.hex());
+        write(b"\n");
     }
-    write_sig_line(b"author ", author, out);
-    write_sig_line(b"committer ", committer, out);
-    out.push(b'\n');
-    out.extend_from_slice(message.as_bytes());
+    write_sig_line(b"author ", author, &mut write);
+    write_sig_line(b"committer ", committer, &mut write);
+    write(b"\n");
+    write(message.as_bytes());
 }
 
-fn write_sig_line<'a>(prefix: &[u8], sig: Signature<'_>, out: &mut AVec<'a, u8>) {
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(sig.name.as_bytes());
-    out.extend_from_slice(b" <");
-    out.extend_from_slice(sig.email.as_bytes());
-    out.extend_from_slice(b"> ");
-    write_i64_decimal(sig.timestamp, out);
-    out.push(b' ');
-    out.extend_from_slice(sig.tz.as_bytes());
-    out.push(b'\n');
+fn write_sig_line(prefix: &[u8], sig: Signature<'_>, write: &mut impl FnMut(&[u8])) {
+    write(prefix);
+    write(sig.name.as_bytes());
+    write(b" <");
+    write(sig.email.as_bytes());
+    write(b"> ");
+    write_i64_decimal(sig.timestamp, write);
+    write(b" ");
+    write(sig.tz.as_bytes());
+    write(b"\n");
 }
 
-fn write_i64_decimal<'a>(val: i64, out: &mut AVec<'a, u8>) {
+fn write_i64_decimal(val: i64, write: &mut impl FnMut(&[u8])) {
     let mut digits = [0u8; 20];
     let mut at = digits.len();
     let mut mag = val.unsigned_abs();
     if val < 0 {
-        out.push(b'-');
+        write(b"-");
     }
     loop {
         at -= 1;
@@ -238,7 +324,7 @@ fn write_i64_decimal<'a>(val: i64, out: &mut AVec<'a, u8>) {
             break;
         }
     }
-    out.extend_from_slice(&digits[at..]);
+    write(&digits[at..]);
 }
 
 /// Parsed fields of a Git annotated tag object.
@@ -292,26 +378,81 @@ pub fn peel_tag<'a, S: ObjectStore<'a> + ?Sized>(
     max_depth: u8,
     alloc: Alloc<'a>,
 ) -> Result<Option<Oid>, GitError> {
-    let mut buf = Vec::new_in(alloc);
-    let mut cur = oid;
-    let mut peeled = false;
-    for _ in 0..max_depth {
-        let Some(kind) = store.read_object(&cur, &mut buf)? else {
-            return Ok(if peeled { Some(cur) } else { None });
-        };
-        if kind != ObjectKind::Tag {
-            return Ok(if peeled { Some(cur) } else { None });
+    with alloc = alloc {
+        let mut buf = Scratch::new();
+        let mut cur = oid;
+        let mut peeled = false;
+        for _ in 0..max_depth {
+            let Some(kind) = store.read_object_into(&cur, &mut buf)? else {
+                return Ok(if peeled { Some(cur) } else { None });
+            };
+            if kind != ObjectKind::Tag {
+                return Ok(if peeled { Some(cur) } else { None });
+            }
+            let tag = parse_tag(cur, &buf)?;
+            cur = tag.object;
+            peeled = true;
         }
-        let tag = parse_tag(cur, &buf)?;
-        cur = tag.object;
-        peeled = true;
+        Err(GitError { file: GitFile::TagObject(cur), at: 0, kind: ErrorKind::RefCycle })
     }
-    Err(GitError { file: GitFile::TagObject(cur), at: 0, kind: ErrorKind::RefCycle })
 }
 
 struct StoredObject<'a> {
     kind: ObjectKind,
-    body: AVec<'a, u8>,
+    body: Guarded<'a, CapVec<u8>>,
+}
+
+struct RefName<'a>(Guarded<'a, CapString>);
+
+impl<'a> RefName<'a> {
+    fn new(name: &str) -> Self using alloc: Alloc<'a> {
+        Self(guard(CapString::from_str(name), alloc))
+    }
+
+    fn as_str(&self) -> &str {
+        self.0.0.as_str()
+    }
+}
+
+impl Borrow<str> for RefName<'_> {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for RefName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for RefName<'_> {}
+
+impl Hash for RefName<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+enum StoredRef<'a> {
+    Direct(Oid),
+    Symbolic(RefName<'a>),
+}
+
+impl<'a> StoredRef<'a> {
+    fn new(target: &RefTarget<'_>) -> Self using alloc: Alloc<'a> {
+        match target {
+            RefTarget::Direct(oid) => Self::Direct(*oid),
+            RefTarget::Symbolic(name) => Self::Symbolic(RefName::new(name.as_str())),
+        }
+    }
+
+    fn clone_out<'b>(&self, alloc: Alloc<'b>) -> RefTarget<'b> {
+        match self {
+            Self::Direct(oid) => RefTarget::Direct(*oid),
+            Self::Symbolic(name) => RefTarget::Symbolic(String::from_str_in(name.as_str(), alloc)),
+        }
+    }
 }
 
 /// Pure sans-IO in-memory [`RepoStore`] in the caller's [`Alloc`].
@@ -319,32 +460,26 @@ struct StoredObject<'a> {
 /// Ideal for deterministic simulations, tests, ephemeral server/client mirrors, and staging
 /// conversions before flushing to disk.
 pub struct MemStore<'a> {
-    alloc: Alloc<'a>,
-    objects: Map<Oid, StoredObject<'a>, BuildKeyHasher, Alloc<'a>>,
-    head: Option<RefTarget<'a>>,
-    refs: Map<AString<'a>, RefTarget<'a>, FixedState, Alloc<'a>>,
+    objects: Guarded<'a, Map<Oid, StoredObject<'a>, BuildKeyHasher>>,
+    head: Option<StoredRef<'a>>,
+    refs: Guarded<'a, Map<RefName<'a>, StoredRef<'a>>>,
 }
 
 impl<'a> MemStore<'a> {
     pub fn new(alloc: Alloc<'a>) -> MemStore<'a> {
         MemStore {
-            alloc,
-            objects: Map::new(MapOpts {
-                hasher: BuildKeyHasher::default(),
-                alloc,
-                capacity: None,
-            }),
+            objects: guard(Map::with_hasher(BuildKeyHasher::default()), alloc),
             head: None,
-            refs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            refs: guard(Map::new(), alloc),
         }
     }
 
     pub fn object_count(&self) -> usize {
-        self.objects.len()
+        self.objects.0.len()
     }
 
     pub fn ref_count(&self) -> usize {
-        self.refs.len()
+        self.refs.0.len()
     }
 
     /// Sets a ref directly (symbolic or direct).
@@ -352,60 +487,111 @@ impl<'a> MemStore<'a> {
         if !ref_name_safe(name) {
             return Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::Malformed });
         }
-        let key = String::from_str_in(name, self.alloc);
-        self.refs.insert(key, target);
+        with alloc = self.refs.1 {
+            self.refs.0.insert(RefName::new(name), StoredRef::new(&target));
+        }
         Ok(())
     }
 
     /// Resolves a ref name (including `"HEAD"`) following up to 16 symbolic hops.
     fn resolve_internal(&self, start: &str) -> Result<Option<Oid>, GitError> {
-        let mut cur_buf = String::from_str_in(start, self.alloc);
+        let mut current = start;
         for _ in 0..16 {
-            let target = if cur_buf.as_str() == "HEAD" {
+            let target = if current == "HEAD" {
                 self.head.as_ref()
             } else {
-                self.refs.get(cur_buf.as_str())
+                self.refs.0.get(current)
             };
             match target {
                 None => return Ok(None),
-                Some(RefTarget::Direct(oid)) => return Ok(Some(*oid)),
-                Some(RefTarget::Symbolic(next)) => {
-                    let next_name = String::from_str_in(next.as_str(), self.alloc);
-                    cur_buf = next_name;
-                }
+                Some(StoredRef::Direct(oid)) => return Ok(Some(*oid)),
+                Some(StoredRef::Symbolic(next)) => current = next.as_str(),
             }
         }
         Err(GitError { file: GitFile::Ref, at: 0, kind: ErrorKind::RefCycle })
+    }
+
+    fn visit_refs(
+        &self,
+        prefix: &str,
+        alloc: Alloc<'a>,
+        mut visit: impl FnMut(RefEntry<'a>),
+    ) -> Result<(), GitError> {
+        for (name, target) in self.refs.0.iter() {
+            let name = name.as_str();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let oid = match target {
+                StoredRef::Direct(oid) => Some(*oid),
+                StoredRef::Symbolic(_) => self.resolve_internal(name)?,
+            };
+            let peeled = if let Some(oid) = oid {
+                peel_tag(self, oid, 8, alloc)?
+            } else {
+                None
+            };
+            visit(RefEntry {
+                name: String::from_str_in(name, alloc),
+                target: target.clone_out(alloc),
+                peeled,
+            });
+        }
+        Ok(())
     }
 }
 
 impl<'a> ObjectStore<'a> for MemStore<'a> {
     fn has_object(&self, oid: &Oid) -> bool {
-        self.objects.contains_key(oid)
+        self.objects.0.contains_key(oid)
     }
 
     fn read_object(&self, oid: &Oid, out: &mut AVec<'a, u8>) -> Result<Option<ObjectKind>, GitError> {
         out.clear();
-        let Some(obj) = self.objects.get(oid) else {
+        let Some(obj) = self.objects.0.get(oid) else {
             return Ok(None);
         };
-        out.extend_from_slice(&obj.body);
+        out.extend_from_slice(&obj.body.0);
         Ok(Some(obj.kind))
+    }
+
+    fn read_object_into(&self, oid: &Oid, out: &mut CapVec<u8>) -> Result<Option<ObjectKind>, GitError>
+        using alloc: Alloc<'a>
+    {
+        out.clear();
+        let Some(obj) = self.objects.0.get(oid) else {
+            return Ok(None);
+        };
+        out.extend_from_slice(&obj.body.0);
+        Ok(Some(obj.kind))
+    }
+
+    fn object_size(&self, oid: &Oid, _alloc: Alloc<'a>) -> Result<Option<u64>, GitError> {
+        Ok(self.objects.0.get(oid).map(|object| object.body.0.len() as u64))
     }
 
     fn write_object(&mut self, kind: ObjectKind, body: &[u8]) -> Result<Oid, GitError> {
         let oid = Oid::of(kind, body);
-        if self.objects.contains_key(&oid) {
+        if self.objects.0.contains_key(&oid) {
             return Ok(oid);
         }
-        let mut copy = Vec::with_capacity_in(body.len(), self.alloc);
-        copy.extend_from_slice(body);
-        self.objects.insert(oid, StoredObject { kind, body: copy });
+        with alloc = self.objects.1 {
+            let body = guard(CapVec::from_slice(body), alloc);
+            self.objects.0.insert(oid, StoredObject { kind, body });
+        }
         Ok(oid)
     }
 
     fn list_oids(&self, out: &mut AVec<'a, Oid>) -> Result<(), GitError> {
-        for oid in self.objects.keys() {
+        for oid in self.objects.0.keys() {
+            out.push(*oid);
+        }
+        out.sort_unstable();
+        Ok(())
+    }
+
+    fn list_oids_into(&self, out: &mut CapVec<Oid>) -> Result<(), GitError> using alloc: Alloc<'a> {
+        for oid in self.objects.0.keys() {
             out.push(*oid);
         }
         out.sort_unstable();
@@ -415,11 +601,13 @@ impl<'a> ObjectStore<'a> for MemStore<'a> {
 
 impl<'a> RefStore<'a> for MemStore<'a> {
     fn read_head(&self, alloc: Alloc<'a>) -> Result<Option<RefTarget<'a>>, GitError> {
-        Ok(self.head.as_ref().map(|h| h.clone_in(alloc)))
+        Ok(self.head.as_ref().map(|h| h.clone_out(alloc)))
     }
 
     fn write_head(&mut self, target: &RefTarget<'_>) -> Result<(), GitError> {
-        self.head = Some(target.clone_in(self.alloc));
+        with alloc = self.refs.1 {
+            self.head = Some(StoredRef::new(target));
+        }
         Ok(())
     }
 
@@ -427,7 +615,7 @@ impl<'a> RefStore<'a> for MemStore<'a> {
         if name == "HEAD" {
             return self.read_head(alloc);
         }
-        Ok(self.refs.get(name).map(|r| r.clone_in(alloc)))
+        Ok(self.refs.0.get(name).map(|r| r.clone_out(alloc)))
     }
 
     fn resolve_ref(&self, name: &str) -> Result<Option<Oid>, GitError> {
@@ -441,27 +629,21 @@ impl<'a> RefStore<'a> for MemStore<'a> {
         out: &mut AVec<'a, RefEntry<'a>>,
     ) -> Result<(), GitError> {
         out.clear();
-        for (name, target) in self.refs.iter() {
-            if !prefix.is_empty() && !name.as_str().starts_with(prefix) {
-                continue;
+        self.visit_refs(prefix, alloc, |entry| out.push(entry))?;
+        out.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        Ok(())
+    }
+
+    fn list_refs_into(&self, prefix: &str, out: &mut CapVec<RefEntry<'a>>) -> Result<(), GitError>
+        using alloc: Alloc<'a>
+    {
+        out.clear();
+        self.visit_refs(prefix, alloc, |entry| {
+            with alloc = alloc {
+                out.push(entry);
             }
-            let peeled = match target {
-                RefTarget::Direct(oid) => peel_tag(self, *oid, 8, alloc)?,
-                RefTarget::Symbolic(_) => {
-                    if let Some(resolved) = self.resolve_internal(name.as_str())? {
-                        peel_tag(self, resolved, 8, alloc)?
-                    } else {
-                        None
-                    }
-                }
-            };
-            out.push(RefEntry {
-                name: String::from_str_in(name.as_str(), alloc),
-                target: target.clone_in(alloc),
-                peeled,
-            });
-        }
-        out.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        })?;
+        out.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
         Ok(())
     }
 
@@ -471,7 +653,22 @@ impl<'a> RefStore<'a> for MemStore<'a> {
         atomic: bool,
         alloc: Alloc<'a>,
     ) -> Result<AVec<'a, RefUpdateStatus>, GitError> {
-        let mut statuses = Vec::with_capacity_in(updates.len(), alloc);
+        with alloc = alloc {
+            let mut out = Vec::with_capacity_in(updates.len(), alloc);
+            let statuses = self.update_refs(updates, atomic)?;
+            out.extend_from_slice(&statuses);
+            Ok(out)
+        }
+    }
+}
+
+impl<'a> MemStore<'a> {
+    fn update_refs(
+        &mut self,
+        updates: &[RefUpdate<'_>],
+        atomic: bool,
+    ) -> Result<Scratch<'a, RefUpdateStatus>, GitError> using alloc: Alloc<'a> {
+        let mut statuses = Scratch::with_capacity(updates.len());
         let mut all_ok = true;
         for u in updates {
             if !ref_name_safe(u.name.as_str()) {
@@ -507,10 +704,11 @@ impl<'a> RefStore<'a> for MemStore<'a> {
                 continue;
             }
             if u.new == ZERO_OID {
-                self.refs.remove(u.name.as_str());
+                self.refs.0.remove(u.name.as_str());
             } else {
-                let key = String::from_str_in(u.name.as_str(), self.alloc);
-                self.refs.insert(key, RefTarget::Direct(u.new));
+                with alloc = self.refs.1 {
+                    self.refs.0.insert(RefName::new(u.name.as_str()), StoredRef::Direct(u.new));
+                }
             }
         }
         Ok(statuses)
