@@ -1533,10 +1533,11 @@ impl<'a> JitScheduler<'a> {
             }
             self.dispatch_osr_job(osr_key, slot, out);
         } else if let Some(pos) = existing_deferred {
-            let entry = &mut self.osr_deferred[pos];
-            entry.slot = slot;
-            if loop_depth < entry.loop_depth {
-                entry.loop_depth = loop_depth;
+            if let Some(entry) = self.osr_deferred.get_mut(pos) {
+                entry.slot = slot;
+                if loop_depth < entry.loop_depth {
+                    entry.loop_depth = loop_depth;
+                }
             }
         } else {
             let max_deferred = self.config.max_tier_up_inflight.max(16);

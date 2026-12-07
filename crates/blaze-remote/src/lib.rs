@@ -69,7 +69,7 @@
 //!
 //! # Trust
 //!
-//! [`trust`]: Ed25519, verified by blaze-ed25519 in every shape; signing is `ring` 0.17's, built
+//! [`trust`]: Ed25519, verified by blaze-ed25519 in every shape; signing is `blaze-pqc`'s, built
 //! only under the `sign` feature (remote-read.md, "Ed25519, written here"). A segment's digest covers every byte of it
 //! (header, payloads, index), so a statement that binds (namespace, toolchain, tier, segment
 //! digest, length, record count) to a builder binds every key in the segment to its value's

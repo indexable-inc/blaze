@@ -501,7 +501,10 @@ impl OutputIoWorkerError {
             },
             #[cfg(unix)]
             OutputIoWorkerError::PreallocWrite { path, what, errno } => {
-                let shown = super::error::ErrorText::format(format_args!("`{}`: {errno}", path.as_str()), heap.alloc());
+                let shown = super::error::ErrorText::format(
+                    format_args!("`{}`: {} ({}): {}", path.as_str(), errno.name(), errno.raw(), errno.what()),
+                    heap.alloc(),
+                );
                 ExportCliError::Decode { symbol: [0; 32], what, shown }
             }
             OutputIoWorkerError::Frame => ExportCliError::Frame,

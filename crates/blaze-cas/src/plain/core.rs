@@ -46,6 +46,9 @@ type ReusedVec<A> = Vec<(u64, ContentId), A>;
 type EntryVec<'a, A> = Vec<Entry, &'a A>;
 type SegDoneVec<A> = Vec<ReadySegment, A>;
 type RootEditVec<A> = Vec<RootEdit, A>;
+type SegmentVec<A> = Vec<Segment, A>;
+type MappedPresentVec<'a, A> = Vec<(u64, usize), &'a A>;
+type RootName = String;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts, hash_map::Entry as HashEntry};
 use blaze_ids::{ContentId, crc32c};
 use blaze_int::Int;
@@ -1610,14 +1613,14 @@ enum RootEdit {
     /// with another key, because this commit's `Set` roots depend on `key`). When `union` is
     /// `Some`, a concurrent flip that updated `name` triggers a bounded refresh + union-merge
     /// before flipping so no index is silently dropped.
-    Set { name: String, key: Key, life_ns: u64, renew_only: bool, must_match_key: bool, union: Option<PendingUnion> },
+    Set { name: RootName, key: Key, life_ns: u64, renew_only: bool, must_match_key: bool, union: Option<PendingUnion> },
     /// A root that `renew_root`/`rely_root` (`Renewed::Fresh`) or `set_root`/`root_through_union`
     /// (`fresh`) observed as already live and fresh in this process's open-time manifest: does NOT
     /// trigger a commit on its own, but rides along on any commit flip so if concurrent GC evicted
     /// it (or — when `must_match_key` is true — a concurrent writer replaced it with another key),
     /// the commit restores+carries it instead of publishing a half-rooted fate group.
-    EnsureFresh { name: String, key: Key, life_ns: u64, must_match_key: bool },
-    Unset(String),
+    EnsureFresh { name: RootName, key: Key, life_ns: u64, must_match_key: bool },
+    Unset(RootName),
     /// This process's lease set or renewed: segments of generation `since` on are kept whole
     /// until [`LEASE_NS`] from the flip.
     Lease { since: u64, opened_ns: u64 },
@@ -2350,7 +2353,7 @@ struct Flip<A: Allocator + Clone> {
     /// names local segments this process has not mapped yet: unlock, map those newly landed
     /// segments without touching `self.manifest`, and retry the flip before entering `carry()`
     /// so live merged records (including `ReservedTag::Pointer`) never spuriously `SweptUnder`.
-    carry_probe_retry: Option<Vec<Segment, A>>,
+    carry_probe_retry: bool,
     /// A concurrent budget eviction removed a segment this lazy commit had not yet mapped:
     /// unlock, map all remaining segments of `self.manifest`, and retry the flip so
     /// [`Plain::recheck_roots_against_manifest`] sees and carries every swept record.
@@ -2655,7 +2658,7 @@ pub struct Plain<A: Allocator + Clone> {
     /// whether missing touched keys survived a concurrent compaction merge: at most [`CARRY_ROUNDS`].
     carry_probe_rounds: u32,
     /// Newly landed segments from `m.segments` currently being mapped by [`Then::RetryCarryProbe`].
-    carry_probe_segs: Vec<Segment, A>,
+    carry_probe_segs: SegmentVec<A>,
     /// The rounds the commit in flight refreshed and union-merged an indexed root: at most
     /// [`UNION_ROUNDS`].
     union_rounds: u32,
@@ -3085,7 +3088,7 @@ impl<A: Allocator + Clone> Plain<A> {
             carried_in_commit: None,
             carry_rounds: 0,
             carry_probe_rounds: 0,
-            carry_probe_segs: Vec::new_in(a()),
+            carry_probe_segs: SegmentVec::new_in(a()),
             union_rounds: 0,
             materialize_rounds: 0,
             carried: 0,
@@ -8461,7 +8464,7 @@ impl<A: Allocator + Clone> Plain<A> {
             refused: None,
             aborted: false,
             carry: false,
-            carry_probe_retry: None,
+            carry_probe_retry: false,
             map_all_retry: false,
             union_retry: false,
             materialize: false,
@@ -8540,7 +8543,7 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut refused = None;
         let mut aborted = false;
         let mut carry = false;
-        let mut carry_probe_retry: Option<Vec<Segment, A>> = None;
+        let mut carry_probe_retry = false;
         let mut map_all_retry = false;
         let mut union_retry = false;
         let mut materialize = false;
@@ -8828,7 +8831,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     // copied the key into a live segment in `m.segments` that we have mapped.
                     if !still_missing.is_empty() && self.plant() != Plant::SkipCarryProbe {
                         let reads = &self.cfg.reads;
-                        let mut mapped_present: Vec<(u64, usize), &A> = Vec::new_in(&self.alloc);
+                        let mut mapped_present: MappedPresentVec<'_, A> = MappedPresentVec::new_in(&self.alloc);
                         for seg in m.segments.iter().rev() {
                             if seg.local
                                 && reads.contains(&seg.namespace)
@@ -8872,7 +8875,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     // mapped yet: map them outside the lock and re-probe before entering `carry()`,
                     // so live records moved by a tier merge (especially `ReservedTag::Pointer`,
                     // which `carry()` must never duplicate) never spuriously fail `SweptUnder`.
-                    let mut unmapped_present: Vec<Segment, A> = Vec::new_in(self.alloc.clone());
+                    self.carry_probe_segs.clear();
                     if self.plant() != Plant::SkipCarryProbe && self.carry_probe_rounds < CARRY_ROUNDS {
                         for seg in m.segments.iter() {
                             if seg.local
@@ -8881,12 +8884,12 @@ impl<A: Allocator + Clone> Plain<A> {
                                 && !self.dropped.contains(&seg.id)
                                 && !self.unchecked.contains_key(&seg.id)
                             {
-                                unmapped_present.push(*seg);
+                                self.carry_probe_segs.push(*seg);
                             }
                         }
                     }
-                    if !unmapped_present.is_empty() {
-                        carry_probe_retry = Some(unmapped_present);
+                    if !self.carry_probe_segs.is_empty() {
+                        carry_probe_retry = true;
                     } else if self.carry_rounds >= CARRY_ROUNDS || !self.cfg.writes.contains(&Namespace::LOCAL) {
                         refused = Some(StoreError::SweptUnder { key, segment });
                     } else {
@@ -9064,11 +9067,11 @@ impl<A: Allocator + Clone> Plain<A> {
             let ignore_dead = self.plant() == Plant::IgnoreDeadPid;
             m.leases.retain(|it| it.expires_ns > now_ns && (ignore_dead || !reclaimed.contains(&it.holder)));
         }
-        if refused.is_some() || carry || carry_probe_retry.is_some() || map_all_retry || union_retry || materialize {
+        if refused.is_some() || carry || carry_probe_retry || map_all_retry || union_retry || materialize {
             // Not flipped: the slice waits for the next commit (or the carry's flip), unchanged.
             self.folding = folded.take();
         }
-        if refused.is_some() || aborted || carry || carry_probe_retry.is_some() || map_all_retry || union_retry || materialize {
+        if refused.is_some() || aborted || carry || carry_probe_retry || map_all_retry || union_retry || materialize {
             flip.refused = refused;
             flip.aborted = aborted;
             flip.carry = carry;
@@ -9322,10 +9325,9 @@ impl<A: Allocator + Clone> Plain<A> {
             self.carry(segs, started_ns, roots, effects);
             return;
         }
-        if let Some(segs_to_probe) = flip.carry_probe_retry {
+        if flip.carry_probe_retry {
             self.carry_probe_rounds = self.carry_probe_rounds.saturating_add(1);
             self.retry_commit = Some(flip.change);
-            self.carry_probe_segs = segs_to_probe;
             let mut to_map = 0usize;
             let mut sealed_to_map = 0usize;
             for seg in &self.carry_probe_segs {

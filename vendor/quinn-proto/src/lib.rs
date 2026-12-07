@@ -52,7 +52,12 @@ pub use crate::connection::{
 #[cfg(feature = "qlog")]
 pub use connection::qlog::QlogStream;
 
-#[cfg(feature = "rustls")]
+#[cfg(any(
+    feature = "rustls",
+    feature = "rustls-blaze-pqc",
+    feature = "rustls-aws-lc-rs",
+    feature = "rustls-ring"
+))]
 pub use rustls;
 
 mod config;
@@ -104,10 +109,7 @@ pub use token_memory_cache::TokenMemoryCache;
 use arbitrary::Arbitrary;
 
 // Deal with time
-#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 pub(crate) use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-#[cfg(all(target_family = "wasm", target_os = "unknown"))]
-pub(crate) use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(fuzzing)]
 pub mod fuzzing {

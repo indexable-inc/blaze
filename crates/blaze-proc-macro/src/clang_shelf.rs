@@ -1502,14 +1502,16 @@ pub fn ensure_cross_sysroot_with(
 fn u64_decimal(mut n: u64, buf: &mut [u8; 20]) -> &str {
     let mut i = buf.len();
     loop {
-        i -= 1;
-        buf[i] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        i = i.saturating_sub(1);
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        }
         n /= 10;
-        if n == 0 {
+        if n == 0 || i == 0 {
             break;
         }
     }
-    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+    buf.get(i..).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("0")
 }
 
 /// Streams a regular file and computes `(byte_len, sha256)`.

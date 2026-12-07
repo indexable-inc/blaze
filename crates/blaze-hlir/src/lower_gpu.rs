@@ -385,17 +385,18 @@ pub fn detect_hlir_coop_matmul_chain(
             if stage_count == 0 || stage_count >= MAX_HLIR_COOP_CHAIN_STAGES {
                 return None;
             }
-            let prev = stages[stage_count - 1];
+            let prev = stages.get_mut(stage_count - 1)?;
             // Direct left-input handoff requires matching M and stage[s-1].N == stage[s].K.
             if prev.m != m || prev.n != k {
                 return None;
             }
-            stages[stage_count - 1].bridge_after = bridge;
+            prev.bridge_after = bridge;
         } else if stage_count >= MAX_HLIR_COOP_CHAIN_STAGES {
             return None;
         }
 
-        stages[stage_count] = HlirCoopMatmulStage {
+        let slot = stages.get_mut(stage_count)?;
+        *slot = HlirCoopMatmulStage {
             tile_node: nid,
             m,
             n,
@@ -456,8 +457,16 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
         if n.is_empty() { "hlir_msl41_coop_chain" } else { n }
     });
     let stages = chain.stages();
-    let first = stages[0];
-    let last = stages[stages.len() - 1];
+    let Some(&first) = stages.first() else {
+        return Err(LowerGpuError::UnsupportedMslCoopChain {
+            what: "chained HLIR Tile matmul pipeline has no stages",
+        });
+    };
+    let Some(&last) = stages.last() else {
+        return Err(LowerGpuError::UnsupportedMslCoopChain {
+            what: "chained HLIR Tile matmul pipeline has no stages",
+        });
+    };
     let first_in_ty = msl_coop_elem_name(first.input_elem)?;
     let last_out_ty = msl_coop_elem_name(last.output_elem)?;
     let has_softmax = stages
@@ -483,17 +492,18 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
     out.push_str(alloc, ", dextents<int32_t, 2>> t_lhs [[buffer(0)]],\n");
 
     let mut buf_slot = 1u32;
-    for (idx, st) in stages.iter().enumerate() {
+    let mut rhs_idx_u32 = 0u32;
+    for st in stages.iter() {
         let rhs_ty = msl_coop_elem_name(st.input_elem)?;
         out.push_str(alloc, "    tensor<device ");
         out.push_str(alloc, rhs_ty);
         out.push_str(alloc, ", dextents<int32_t, 2>> t_rhs_");
-        let idx_u32 = u32::try_from(idx).unwrap_or(0);
-        push_u32(&mut out, alloc, idx_u32);
+        push_u32(&mut out, alloc, rhs_idx_u32);
         out.push_str(alloc, " [[buffer(");
         push_u32(&mut out, alloc, buf_slot);
         out.push_str(alloc, ")]],\n");
         buf_slot += 1;
+        rhs_idx_u32 += 1;
     }
 
     out.push_str(alloc, "    tensor<device ");
@@ -512,8 +522,10 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
     out.push_str(alloc, ") {\n");
     out.push_str(alloc, "    (void)_bz_gid;\n");
 
+    let mut stage_idx_u32 = 0u32;
     for (idx, st) in stages.iter().enumerate() {
-        let idx_u32 = u32::try_from(idx).unwrap_or(0);
+        let idx_u32 = stage_idx_u32;
+        stage_idx_u32 += 1;
         let acc_ty = msl_coop_elem_name(st.output_elem)?;
         out.push_str(alloc, "    constexpr auto _bz_desc_");
         push_u32(&mut out, alloc, idx_u32);
@@ -539,7 +551,7 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
             out.push_str(alloc, ">();\n");
             out.push_str(alloc, "    _bz_mm_0.run(t_lhs, t_rhs_0, _bz_ct_0);\n");
         } else {
-            let prev_u32 = u32::try_from(idx - 1).unwrap_or(0);
+            let prev_u32 = idx_u32 - 1;
             out.push_str(alloc, "    static_assert(_bz_mm_");
             push_u32(&mut out, alloc, idx_u32);
             out.push_str(alloc, ".is_compatible_as_left_input(_bz_ct_");
@@ -662,7 +674,7 @@ pub fn emit_hlir_msl41_coop_chain<'id, A: Allocator>(
         }
     }
 
-    let last_u32 = u32::try_from(stages.len() - 1).unwrap_or(0);
+    let last_u32 = stage_idx_u32.saturating_sub(1);
     out.push_str(alloc, "    _bz_ct_");
     push_u32(&mut out, alloc, last_u32);
     out.push_str(alloc, ".store(t_out);\n");

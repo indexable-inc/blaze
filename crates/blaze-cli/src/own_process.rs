@@ -3540,7 +3540,11 @@ pub(crate) fn opt_ptr_key(symbol: [u8; 32], base_code_key: [u8; 32], isa: Isa, f
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let tier_byte: u8 = TierName::Optimizer as u8;
+    let tier_byte: u8 = match TierName::Optimizer {
+        TierName::Reference => 0,
+        TierName::Fast => 1,
+        TierName::Optimizer => 2,
+    };
     let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
     h.part(OPT_CODE_TAG);
     h.part(&symbol);
@@ -3574,7 +3578,11 @@ pub(crate) fn opt_ptr_key_with_inlined(
         Os::MacOs => 1,
         Os::Linux => 2,
     };
-    let tier_byte: u8 = TierName::Optimizer as u8;
+    let tier_byte: u8 = match TierName::Optimizer {
+        TierName::Reference => 0,
+        TierName::Fast => 1,
+        TierName::Optimizer => 2,
+    };
     let mut h = Hasher::new(OPT_CODE_KEY_DOMAIN);
     h.part(OPT_INLINED_CODE_TAG);
     h.part(&symbol);

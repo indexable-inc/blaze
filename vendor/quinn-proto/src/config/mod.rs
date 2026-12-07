@@ -5,17 +5,28 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#[cfg(any(
+    feature = "rustls-aws-lc-rs",
+    feature = "rustls-blaze-pqc",
+    feature = "rustls-ring"
+))]
 use rustls::client::WebPkiServerVerifier;
-#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#[cfg(any(
+    feature = "rustls-aws-lc-rs",
+    feature = "rustls-blaze-pqc",
+    feature = "rustls-ring"
+))]
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use thiserror::Error;
 
 #[cfg(feature = "bloom")]
 use crate::BloomTokenLog;
 #[cfg(not(feature = "bloom"))]
 use crate::NoneTokenLog;
-#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#[cfg(any(
+    feature = "rustls-aws-lc-rs",
+    feature = "rustls-blaze-pqc",
+    feature = "rustls-ring"
+))]
 use crate::crypto::rustls::{QuicServerConfig, configured_provider};
 use crate::{
     DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
@@ -174,19 +185,30 @@ impl fmt::Debug for EndpointConfig {
     }
 }
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+#[cfg(any(feature = "aws-lc-rs", feature = "blaze-pqc", feature = "ring"))]
 impl Default for EndpointConfig {
     fn default() -> Self {
-        #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-        use aws_lc_rs::hmac;
         use rand::Rng;
-        #[cfg(feature = "ring")]
-        use ring::hmac;
 
         let mut reset_key = [0; 64];
         rand::rng().fill_bytes(&mut reset_key);
 
-        Self::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &reset_key)))
+        #[cfg(feature = "blaze-pqc")]
+        let key: Arc<dyn HmacKey> = Arc::new(crate::crypto::blaze_pqc::HmacSha256::new(&reset_key));
+        #[cfg(all(
+            feature = "aws-lc-rs",
+            not(feature = "ring"),
+            not(feature = "blaze-pqc")
+        ))]
+        let key: Arc<dyn HmacKey> = Arc::new(aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA256,
+            &reset_key,
+        ));
+        #[cfg(all(feature = "ring", not(feature = "blaze-pqc")))]
+        let key: Arc<dyn HmacKey> =
+            Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &reset_key));
+
+        Self::new(key)
     }
 }
 
@@ -373,7 +395,11 @@ impl ServerConfig {
     }
 }
 
-#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#[cfg(any(
+    feature = "rustls-aws-lc-rs",
+    feature = "rustls-blaze-pqc",
+    feature = "rustls-ring"
+))]
 impl ServerConfig {
     /// Create a server config with the given certificate chain to be presented to clients
     ///
@@ -388,24 +414,35 @@ impl ServerConfig {
     }
 }
 
-#[cfg(any(feature = "aws-lc-rs", feature = "ring"))]
+#[cfg(any(feature = "aws-lc-rs", feature = "blaze-pqc", feature = "ring"))]
 impl ServerConfig {
     /// Create a server config with the given [`crypto::ServerConfig`]
     ///
     /// Uses a randomized handshake token key.
     pub fn with_crypto(crypto: Arc<dyn crypto::ServerConfig>) -> Self {
-        #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
-        use aws_lc_rs::hkdf;
         use rand::Rng;
-        #[cfg(feature = "ring")]
-        use ring::hkdf;
 
         let rng = &mut rand::rng();
         let mut master_key = [0u8; 64];
         rng.fill_bytes(&mut master_key);
-        let master_key = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(&master_key);
 
-        Self::new(crypto, Arc::new(master_key))
+        #[cfg(feature = "blaze-pqc")]
+        let token_key: Arc<dyn HandshakeTokenKey> =
+            Arc::new(crate::crypto::blaze_pqc::HkdfSha256Prk::extract(&master_key));
+        #[cfg(all(
+            feature = "aws-lc-rs",
+            not(feature = "ring"),
+            not(feature = "blaze-pqc")
+        ))]
+        let token_key: Arc<dyn HandshakeTokenKey> = Arc::new(
+            aws_lc_rs::hkdf::Salt::new(aws_lc_rs::hkdf::HKDF_SHA256, &[]).extract(&master_key),
+        );
+        #[cfg(all(feature = "ring", not(feature = "blaze-pqc")))]
+        let token_key: Arc<dyn HandshakeTokenKey> = Arc::new(
+            ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&master_key),
+        );
+
+        Self::new(crypto, token_key)
     }
 }
 
@@ -618,7 +655,11 @@ impl ClientConfig {
     }
 }
 
-#[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
+#[cfg(any(
+    feature = "rustls-aws-lc-rs",
+    feature = "rustls-blaze-pqc",
+    feature = "rustls-ring"
+))]
 impl ClientConfig {
     /// Create a client configuration that trusts the platform's native roots
     #[deprecated(since = "0.11.13", note = "use `try_with_platform_verifier()` instead")]
@@ -657,13 +698,22 @@ impl fmt::Debug for ClientConfig {
 }
 
 /// Errors in the configuration of an endpoint
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
     /// Value exceeds supported bounds
-    #[error("value exceeds supported bounds")]
     OutOfBounds,
 }
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfBounds => f.write_str("value exceeds supported bounds"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
 
 impl From<TryFromIntError> for ConfigError {
     fn from(_: TryFromIntError) -> Self {

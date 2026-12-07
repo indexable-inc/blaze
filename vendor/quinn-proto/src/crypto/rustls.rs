@@ -1,9 +1,13 @@
 use std::{any::Any, io, str, sync::Arc};
 
-#[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
+#[cfg(all(
+    feature = "aws-lc-rs",
+    not(feature = "ring"),
+    not(feature = "blaze-pqc")
+))]
 use aws_lc_rs::aead;
 use bytes::BytesMut;
-#[cfg(feature = "ring")]
+#[cfg(all(feature = "ring", not(feature = "blaze-pqc")))]
 use ring::aead;
 pub use rustls::Error;
 #[cfg(feature = "__rustls-post-quantum-test")]
@@ -191,11 +195,19 @@ impl crypto::Session for TlsSession {
             _ => unreachable!(),
         };
 
-        let nonce = aead::Nonce::assume_unique_for_key(nonce);
-        let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &key).unwrap());
+        #[cfg(feature = "blaze-pqc")]
+        {
+            let (aad, tag) = pseudo_packet.split_at(tag_start);
+            crate::crypto::blaze_pqc::verify_retry_tag(key, nonce, aad, tag)
+        }
+        #[cfg(not(feature = "blaze-pqc"))]
+        {
+            let nonce = aead::Nonce::assume_unique_for_key(nonce);
+            let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &key).unwrap());
 
-        let (aad, tag) = pseudo_packet.split_at_mut(tag_start);
-        key.open_in_place(nonce, aead::Aad::from(aad), tag).is_ok()
+            let (aad, tag) = pseudo_packet.split_at_mut(tag_start);
+            key.open_in_place(nonce, aead::Aad::from(aad), tag).is_ok()
+        }
     }
 
     fn export_keying_material(
@@ -552,15 +564,22 @@ impl crypto::ServerConfig for QuicServerConfig {
         pseudo_packet.extend_from_slice(orig_dst_cid);
         pseudo_packet.extend_from_slice(packet);
 
-        let nonce = aead::Nonce::assume_unique_for_key(nonce);
-        let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &key).unwrap());
+        #[cfg(feature = "blaze-pqc")]
+        {
+            crate::crypto::blaze_pqc::compute_retry_tag(key, nonce, &pseudo_packet)
+        }
+        #[cfg(not(feature = "blaze-pqc"))]
+        {
+            let nonce = aead::Nonce::assume_unique_for_key(nonce);
+            let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_128_GCM, &key).unwrap());
 
-        let tag = key
-            .seal_in_place_separate_tag(nonce, aead::Aad::from(pseudo_packet), &mut [])
-            .unwrap();
-        let mut result = [0; 16];
-        result.copy_from_slice(tag.as_ref());
-        result
+            let tag = key
+                .seal_in_place_separate_tag(nonce, aead::Aad::from(pseudo_packet), &mut [])
+                .unwrap();
+            let mut result = [0; 16];
+            result.copy_from_slice(tag.as_ref());
+            result
+        }
     }
 }
 
@@ -580,9 +599,15 @@ pub(crate) fn initial_suite_from_provider(
 }
 
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    #[cfg(all(feature = "rustls-aws-lc-rs", not(feature = "rustls-ring")))]
+    #[cfg(feature = "rustls-blaze-pqc")]
+    let provider = rustls::crypto::blaze_pqc::default_provider();
+    #[cfg(all(
+        feature = "rustls-aws-lc-rs",
+        not(feature = "rustls-ring"),
+        not(feature = "rustls-blaze-pqc")
+    ))]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
-    #[cfg(feature = "rustls-ring")]
+    #[cfg(all(feature = "rustls-ring", not(feature = "rustls-blaze-pqc")))]
     let provider = rustls::crypto::ring::default_provider();
     Arc::new(provider)
 }

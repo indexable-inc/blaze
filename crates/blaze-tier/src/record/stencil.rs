@@ -65,18 +65,36 @@ pub struct FunctionStencil<'a> {
     pub is_x86_64: bool,
 }
 
+#[inline]
+fn usize_to_u64(n: usize) -> u64 {
+    let mut out = [0u8; 8];
+    let src = n.to_le_bytes();
+    let len = src.len().min(8);
+    if let (Some(dst), Some(bytes)) = (out.get_mut(..len), src.get(..len)) {
+        dst.copy_from_slice(bytes);
+    }
+    u64::from_le_bytes(out)
+}
+
+#[inline]
+fn usize_to_u16_capped(n: usize) -> u16 {
+    let capped = n.min(usize::from(LOCAL_OWN_RELRO - 1));
+    let bytes = capped.to_le_bytes();
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
 impl FunctionStencil<'_> {
     /// Computes the canonical [`StencilDigest`] of this stencil, guaranteed equal to
     /// [`stencil_digest`] on the originating [`RecordView`].
     pub fn digest(&self) -> StencilDigest {
         let mut h = Hasher::new(STENCIL_DIGEST_DOMAIN);
         hash_stencil_header(&mut h, self.is_x86_64, self.code.as_slice(), self.relro.as_slice());
-        let relocs_len = u64::try_from(self.relocs.len()).unwrap_or(u64::MAX);
+        let relocs_len = usize_to_u64(self.relocs.len());
         h.update(&relocs_len.to_le_bytes());
         for slot in self.relocs.iter() {
             hash_reloc_slot(&mut h, *slot);
         }
-        let words_len = u64::try_from(self.relro_words.len()).unwrap_or(u64::MAX);
+        let words_len = usize_to_u64(self.relro_words.len());
         h.update(&words_len.to_le_bytes());
         for slot in self.relro_words.iter() {
             hash_word_slot(&mut h, slot.offset, slot.local_target_idx, slot.addend);
@@ -102,9 +120,9 @@ pub struct RelocParams<'a> {
 #[inline]
 fn hash_stencil_header(h: &mut Hasher, is_x86_64: bool, code: &[u8], relro: &[u8]) {
     h.update(&[u8::from(is_x86_64)]);
-    h.update(&u64::try_from(code.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(&usize_to_u64(code.len()).to_le_bytes());
     h.update(code);
-    h.update(&u64::try_from(relro.len()).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(&usize_to_u64(relro.len()).to_le_bytes());
     h.update(relro);
 }
 
@@ -223,16 +241,20 @@ fn normalize_stream_target(
         OWN_CODE => LOCAL_OWN_CODE,
         OWN_RELRO => LOCAL_OWN_RELRO,
         target => {
-            for (i, &prev) in seen[..*seen_len].iter().enumerate() {
-                if prev == target {
-                    return u16::try_from(i).unwrap_or(LOCAL_OWN_RELRO - 1);
+            if let Some(prefix) = seen.get(..*seen_len) {
+                for (i, &prev) in prefix.iter().enumerate() {
+                    if prev == target {
+                        return usize_to_u16_capped(i);
+                    }
                 }
             }
             if *seen_len < seen.len() {
                 let idx = *seen_len;
-                seen[idx] = target;
-                *seen_len = idx + 1;
-                return u16::try_from(idx).unwrap_or(LOCAL_OWN_RELRO - 1);
+                if let Some(slot) = seen.get_mut(idx) {
+                    *slot = target;
+                    *seen_len = idx + 1;
+                }
+                return usize_to_u16_capped(idx);
             }
             // Rare fallback for functions calling > 512 distinct external targets: compute the
             // exact first-appearance ordinal without heap allocation.
@@ -261,7 +283,7 @@ fn normalize_stream_target(
                 }
             }
             let ordinal = seen.len().saturating_add(extra).min(usize::from(LOCAL_OWN_RELRO - 1));
-            u16::try_from(ordinal).unwrap_or(LOCAL_OWN_RELRO - 1)
+            usize_to_u16_capped(ordinal)
         }
     }
 }
@@ -278,7 +300,7 @@ pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest {
     let mut seen_len = 0usize;
 
     let n_relocs = view.relocs();
-    h.update(&u64::try_from(n_relocs).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(&usize_to_u64(n_relocs).to_le_bytes());
     for i in 0..n_relocs {
         let r = view.reloc(i);
         let local_target_idx = normalize_stream_target(&view, &mut seen, &mut seen_len, i, r.target);
@@ -286,7 +308,7 @@ pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest {
     }
 
     let n_words = view.words();
-    h.update(&u64::try_from(n_words).unwrap_or(u64::MAX).to_le_bytes());
+    h.update(&usize_to_u64(n_words).to_le_bytes());
     for i in 0..n_words {
         let w = view.word(i);
         let local_target_idx =
@@ -379,7 +401,7 @@ mod tests {
 
     #[test]
     fn identical_text_calling_different_external_symbols_shares_stencil_digest() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let code_a = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
         let code_b = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_2, RET];
 
@@ -421,7 +443,7 @@ mod tests {
 
     #[test]
     fn zero_cow_text_hygiene_accepts_pc_rel_and_got_and_rejects_in_text_mutations() {
-        let alloc = Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         let code = [ADRP_X16, LDR_X16, BLR_X16, BL, MOV_W0_1, RET];
         let clean_bytes = build_record_calling(&code, "foo_a", "helper_a", 10, alloc);
         let clean_view = read(&clean_bytes).unwrap();

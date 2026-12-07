@@ -220,7 +220,10 @@ pub(super) fn frames(
         let mut shown_shared_lock = false;
         let mut shown_prefer_expect = false;
         for &idx in slice {
-            let Some(finding) = input.findings.get(idx as usize) else {
+            let Ok(finding_idx) = usize::try_from(idx) else {
+                continue;
+            };
+            let Some(finding) = input.findings.get(finding_idx) else {
                 continue;
             };
             let rule = finding.rule;

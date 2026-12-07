@@ -1677,7 +1677,9 @@ impl<'a> Stored<'a> {
         let mut seen_pages: blaze_own::Vec<usize, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
         let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::new_in(alloc);
         for name in dirty_tasks {
-            let page_idx = pages::content_page_of(name, self.root.bits) as usize;
+            let Ok(page_idx) = usize::try_from(pages::content_page_of(name, self.root.bits)) else {
+                continue;
+            };
             if seen_pages.contains(&page_idx) {
                 continue;
             }
@@ -4446,8 +4448,8 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
             Err(error) => return Err(reach_error(error)),
         }
     }
-    let fresh_names = verified_fresh;
-    if fresh_names.is_empty() {
+    let verified_names = verified_fresh;
+    if verified_names.is_empty() {
         return Ok(());
     }
     let tc_root = toolchain_base_root(toolchain, target, tools, frame);
@@ -4468,7 +4470,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
         existing_reach_ok = true;
         let snapshot = store.snapshot_in(alloc)?;
         let existing = Stored::new(&root, &snapshot, ptr_headers, pages::Check::Store, alloc);
-        let unchanged = fresh_names.iter().all(|name| {
+        let unchanged = verified_names.iter().all(|name| {
             let Some(new_row) = row_of(name) else { return false };
             if !new_row.inline && !root.files.contains_key(&new_row.file) {
                 return false;
@@ -4528,7 +4530,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
                     Some(existing) => {
                         let mut prev_ok = true;
                         for (&name, &record) in existing.records.iter() {
-                            if name.kind != blaze_drive::Kind::CrateScope || fresh_names.binary_search(&name).is_ok() {
+                            if name.kind != blaze_drive::Kind::CrateScope || verified_names.binary_search(&name).is_ok() {
                                 continue;
                             }
                             scope_check_buf.clear();
@@ -4561,7 +4563,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     if tc_kept.answer.serial.0 < kept.answer.serial.0 {
         tc_kept.answer.serial = kept.answer.serial;
     }
-    for &name in fresh_names.iter() {
+    for &name in verified_names.iter() {
         if let Some(row) = row_of(&name) {
             tc_kept.answer.rows.insert(name, copy_row(row, alloc));
         }
