@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 146 22" width="146" height="22" role="img" aria-label="TIER 1 · SUPPORTED">
+  <title>TIER 1 · SUPPORTED</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0.5" y="0.5" width="145" height="21" fill="#1a201a" stroke="#3a443a" stroke-width="1"/>
+  <rect x="8" y="8" width="6" height="6" fill="#6cc668"/>
+  <text x="20" y="14.5" class="mono" font-size="10" font-weight="700" fill="#ebe6d5" letter-spacing="0.6">TIER 1 · SUPPORTED</text>
+</svg>

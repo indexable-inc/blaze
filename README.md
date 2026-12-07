@@ -2,7 +2,7 @@
 
 <p>
   <a href="https://ix.dev/blaze/">
-    <img alt="blaze — The Rust compiler built for AI agents" src="site/static/og.png" width="100%">
+    <img alt="blaze — The Rust compiler built for AI agents" src="docs/assets/blaze-og.webp" width="100%">
   </a>
 </p>
 
@@ -12,23 +12,11 @@
 </p>
 
 <p>
-  Read the full story, interactive benchmarks, and manual at <a href="https://ix.dev/blaze/"><strong>ix.dev/blaze →</strong></a>
+  <a href="https://ix.dev/blaze/"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-site-dark.svg"><img alt="ix.dev/blaze" src="docs/assets/btn-site-light.svg" height="40"></picture></a>&nbsp;&nbsp;<a href="https://discord.gg/KWnzdyJpZ3"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-discord-dark.svg"><img alt="Join Discord" src="docs/assets/btn-discord-light.svg" height="40"></picture></a>
 </p>
 
 <p>
-  <a href="docs/paper/blaze.pdf">Paper (PDF)</a> &nbsp;·&nbsp;
-  <a href="https://ix.dev/blaze/charter">Charter</a> &nbsp;·&nbsp;
-  <a href="https://discord.gg/KWnzdyJpZ3">Discord</a> &nbsp;·&nbsp;
-  <a href="https://x.com/andrewgazelka">@andrewgazelka</a>
-</p>
-
-<p>
-  <a href="https://github.com/indexable-inc/blaze/actions/workflows/blaze.yaml"><img alt="CI" src="https://github.com/indexable-inc/blaze/actions/workflows/blaze.yaml/badge.svg"></a>
-  <a href="https://github.com/indexable-inc/blaze/actions/workflows/x86_64-linux.yaml"><img alt="x86-64 Linux" src="https://github.com/indexable-inc/blaze/actions/workflows/x86_64-linux.yaml/badge.svg"></a>
-  <a href="https://github.com/indexable-inc/blaze/actions/workflows/windows-experimental.yaml"><img alt="Windows Experimental" src="https://github.com/indexable-inc/blaze/actions/workflows/windows-experimental.yaml/badge.svg"></a>
-  <a href="https://github.com/indexable-inc/blaze/actions/workflows/lean.yaml"><img alt="Lean Proofs" src="https://github.com/indexable-inc/blaze/actions/workflows/lean.yaml/badge.svg"></a>
-  <a href="LICENSE-APACHE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-1f2430?style=flat&labelColor=0d1117"></a>
-  <a href="https://discord.gg/KWnzdyJpZ3"><img alt="Discord" src="https://img.shields.io/badge/discord-join-5865F2?style=flat&logo=discord&logoColor=white&labelColor=0d1117"></a>
+  <a href="docs/paper/blaze.pdf"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-paper-dark.svg"><img alt="Paper (PDF)" src="docs/assets/btn-paper-light.svg" height="32"></picture></a>&nbsp;<a href="https://ix.dev/blaze/charter"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-charter-dark.svg"><img alt="Charter" src="docs/assets/btn-charter-light.svg" height="32"></picture></a>&nbsp;<a href="https://x.com/andrewgazelka"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-x-dark.svg"><img alt="@andrewgazelka" src="docs/assets/btn-x-light.svg" height="32"></picture></a>&nbsp;<a href="LICENSE-APACHE"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-license-dark.svg"><img alt="Apache-2.0" src="docs/assets/btn-license-light.svg" height="32"></picture></a>
 </p>
 
 </div>
@@ -65,15 +53,28 @@ irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 
 
 ---
 
+<p>
+  <a href="https://ix.dev/blaze/#instant">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-scoreboard-dark.svg">
+      <img alt="19x to 83x faster rebuilds than cargo" src="docs/assets/blaze-scoreboard-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+---
+
 ## Platform Support
 
 | Platform | Target | Status |
 | :--- | :--- | :--- |
-| **macOS (Apple Silicon)** | `aarch64-apple-darwin` | ![Tier 1](https://img.shields.io/badge/Tier_1-Supported-22c55e?style=flat&labelColor=0d1117) |
-| **Linux ARM64** | `aarch64-unknown-linux-gnu` | ![Tier 1](https://img.shields.io/badge/Tier_1-Supported-22c55e?style=flat&labelColor=0d1117) |
-| **Linux x86-64** | `x86_64-unknown-linux-gnu` | ![Supported](https://img.shields.io/badge/Supported-CI_Verified-3b82f6?style=flat&labelColor=0d1117) |
-| **Windows x86-64** | `x86_64-pc-windows-msvc` | ![Experimental](https://img.shields.io/badge/Experimental-In_Progress-f59e0b?style=flat&labelColor=0d1117) |
+| **macOS (Apple Silicon)** | `aarch64-apple-darwin` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-tier1-dark.svg"><img alt="Tier 1 · Supported" src="docs/assets/status-tier1-light.svg" height="22"></picture> |
+| **Linux ARM64** | `aarch64-unknown-linux-gnu` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-tier1-dark.svg"><img alt="Tier 1 · Supported" src="docs/assets/status-tier1-light.svg" height="22"></picture> |
+| **Linux x86-64** | `x86_64-unknown-linux-gnu` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-supported-dark.svg"><img alt="Supported" src="docs/assets/status-supported-light.svg" height="22"></picture> |
+| **Windows x86-64** | `x86_64-pc-windows-msvc` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-experimental-dark.svg"><img alt="Experimental" src="docs/assets/status-experimental-light.svg" height="22"></picture> |
 
 ---
 
-Open source under **[Apache-2.0](LICENSE-APACHE)** · **[Charter](https://ix.dev/blaze/charter)** · **[ix.dev/blaze](https://ix.dev/blaze/)** · Made at **[ix](https://ix.dev)**
+<div align="center">
+  <a href="https://ix.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-ix-dark.svg"><img alt="Made at ix" src="docs/assets/btn-ix-light.svg" height="28"></picture></a>
+</div>
