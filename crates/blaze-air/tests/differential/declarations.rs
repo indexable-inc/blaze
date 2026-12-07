@@ -1,7 +1,7 @@
-use super::{Divergence, compare, evaluate, rejected};
-use blaze_air::Outcome;
+use super::{CheckStream, Divergence, compare, evaluate, rejected};
+use blaze_air::{AirFunc, AirToSink, Outcome, StageB, compile};
 use blaze_sim::{Broken, Config, Tape};
-use blaze_zir::{DropWith, Heap, ItemKind, LinearGuard, ZirFile};
+use blaze_zir::{DropWith, Heap, ItemKind, LinearGuard, ZirFile, blaze_flags, repr_flags};
 
 fn signatures(source: &str) -> Result<Vec<[u8; 32]>, Broken<Divergence>> {
     let alloc = Heap::process().alloc();
@@ -55,4 +55,53 @@ fn declarations(tape: &Tape) -> Result<(), Broken<Divergence>> {
 #[test]
 fn declarations_and_const_functions_keep_signatures_across_source_edits() {
     blaze_sim::check(Config::cases(256), declarations);
+}
+
+#[test]
+fn representation_and_blaze_metadata_survive_the_record_and_sink() {
+    blaze_sim::check(Config::cases(64), |tape| {
+        let (hint, repr) = [
+            ("soa", repr_flags::SOA),
+            ("wire", repr_flags::WIRE),
+            ("C", repr_flags::C),
+            ("transparent", repr_flags::TRANSPARENT),
+        ][tape.index(4, "representation")];
+        let source = format!(
+            "#![no_std]\n#[repr({hint})] struct Packet(i64);\n#[blaze::pure] fn fixture() -> i64 {{ 42 }}"
+        );
+        let alloc = Heap::process().alloc();
+        let file = LinearGuard::new(
+            with alloc = alloc { ZirFile::parse(&source) }
+                .map_err(|why| rejected("parse metadata", &source, format!("{why:?}")))?,
+            |file: ZirFile| file.drop_with(alloc),
+        );
+        let zircon = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
+        let view = blaze_zir::ZirView::read(&zircon)
+            .map_err(|why| rejected("reopen ZIR metadata", &source, format!("{why:?}")))?;
+        let packet = (0..file.item_count()).find(|&item| file.item_name_text(item) == "Packet")
+            .expect("packet declaration");
+        let fixture = (0..file.item_count()).find(|&item| file.item_name_text(item) == "fixture")
+            .expect("fixture declaration");
+        if view.item_metadata(packet).repr.flags != repr {
+            return Err(rejected("ZIR representation", &source, "missing representation"));
+        }
+        let stage_a = compile(&file, fixture).map_err(|why| rejected("compile", &source, why))?;
+        let stage_b = stage_a.lower().map_err(|why| rejected("lower", &source, why))?;
+        let proof = stage_b.verify().map_err(|why| rejected("verify", &source, why))?;
+        let bytes = proof.to_record(blaze_format::Own(alloc));
+        let reopened = AirFunc::<StageB>::read_record(&bytes)
+            .map_err(|why| rejected("reopen AIR metadata", &source, why))?;
+        if reopened.metadata.blaze != blaze_flags::PURE {
+            return Err(rejected("AIR metadata", &source, "missing pure attribute"));
+        }
+        let proof = reopened.verify().map_err(|why| rejected("verify reopened AIR", &source, why))?;
+        let mut stream = CheckStream { air: &reopened, index: 0, block: 0 };
+        AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream metadata", &source, why))?;
+        compare(
+            &source,
+            Outcome { value: 42, drops: Vec::new() },
+            proof.evaluate(&[]).map_err(|why| rejected("evaluate", &source, why))?,
+            blaze_sim::NoPlant,
+        )
+    });
 }

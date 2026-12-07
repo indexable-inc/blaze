@@ -2,15 +2,15 @@
 //! `open` verifies the envelope once; cross-column validation seals the immutable view.
 use core::mem::offset_of;
 use blaze_format::{FormatError, Persist, Record, SchemaHash, Slice, Writer, WriterIn, field};
-use crate::{CtxNode, Edition, Extensions, Hole, ItemKind, ItemSpan, MacroCallExtra, NONE,
-    Origin, RangeU32, ZirFile, ZirTag, inst_flags};
+use crate::{CtxNode, Edition, Extensions, Hole, ItemKind, ItemMetadata, ItemSpan, MacroCallExtra, NONE,
+    Origin, RangeU32, ZirFile, ZirTag, blaze_flags, inst_flags, repr_flags};
 
 pub const MAGIC: [u8; 8] = *b"BZZIR01\0";
 
 blaze_format::record! {
     /// One root shared by source files, body slabs and macro expansion slabs.
     #[derive(Clone, Copy)]
-    pub struct ZirRecord: 1 {
+    pub struct ZirRecord: 2 {
         pub magic: [u8; 8],
         pub settings: u32,
         pub source_len: u32,
@@ -20,6 +20,7 @@ blaze_format::record! {
         pub extra: Slice<u32>,
         pub item_kind: Slice<u8>,
         pub item_flags: Slice<u16>,
+        pub item_metadata: Slice<ItemMetadata>,
         pub item_parent: Slice<u32>,
         pub item_name: Slice<u32>,
         pub item_disambig: Slice<u32>,
@@ -54,6 +55,7 @@ pub struct ZirView<'a> {
     pub extra: &'a [u32],
     pub item_kind: &'a [u8],
     pub item_flags: &'a [u16],
+    pub item_metadata: &'a [ItemMetadata],
     pub item_parent: &'a [u32],
     pub item_name: &'a [u32],
     pub item_disambig: &'a [u32],
@@ -92,6 +94,7 @@ impl ZirFile {
         ZirView {
             tags: &self.tags, flags: &self.flags, data: &self.data, extra: &self.extra,
             item_kind: &self.item_kind, item_flags: &self.item_flags,
+            item_metadata: &self.item_metadata,
             item_parent: &self.item_parent, item_name: &self.item_name,
             item_disambig: &self.item_disambig, item_sig_range: &self.item_sig_range,
             item_body_range: &self.item_body_range, item_sig_hash: &self.item_sig_hash,
@@ -122,6 +125,7 @@ impl<'a> ZirView<'a> {
             extra: field!(root, ZirRecord, extra).items().as_slice(),
             item_kind: field!(root, ZirRecord, item_kind).items().as_slice(),
             item_flags: field!(root, ZirRecord, item_flags).items().as_slice(),
+            item_metadata: field!(root, ZirRecord, item_metadata).items().as_slice(),
             item_parent: field!(root, ZirRecord, item_parent).items().as_slice(),
             item_name: field!(root, ZirRecord, item_name).items().as_slice(),
             item_disambig: field!(root, ZirRecord, item_disambig).items().as_slice(),
@@ -164,6 +168,7 @@ impl<'a> ZirView<'a> {
         let p = self.item_name[index] as usize;
         self.text(RangeU32 { start: self.extra[p], end: self.extra[p] + self.extra[p + 1] })
     }
+    pub fn item_metadata(self, item: usize) -> ItemMetadata { self.item_metadata[item] }
     fn text(self, range: RangeU32) -> &'a str {
         core::str::from_utf8(&self.strings[range.as_range()]).expect("ZIR UTF-8 checked at publication")
     }
@@ -206,7 +211,7 @@ impl<'a> ZirView<'a> {
             return Err(bad("unequal instruction columns"));
         }
         let m = self.item_kind.len();
-        if [self.item_flags.len(), self.item_parent.len(), self.item_name.len(), self.item_disambig.len(),
+        if [self.item_flags.len(), self.item_metadata.len(), self.item_parent.len(), self.item_name.len(), self.item_disambig.len(),
             self.item_sig_range.len(), self.item_body_range.len(), self.item_sig_hash.len(), self.item_body_hash.len(),
             self.item_file_starts.len(), self.item_tokens.len(), self.item_sig_tokens.len()].iter().any(|&v| v != m) {
             return Err(bad("unequal item columns"));
@@ -237,6 +242,15 @@ impl<'a> ZirView<'a> {
         }
         for (i, &kind) in self.item_kind.iter().enumerate() {
             if ItemKind::from_byte(kind).is_none() { return Err(bad("item kind")); }
+            let metadata = self.item_metadata[i];
+            if metadata.repr.flags & !repr_flags::ALL != 0 { return Err(bad("unknown item repr flags")); }
+            if metadata.blaze & !blaze_flags::ALL != 0 { return Err(bad("unknown item blaze flags")); }
+            if metadata.repr.align != 0 && !metadata.repr.align.is_power_of_two() {
+                return Err(bad("item repr alignment"));
+            }
+            if metadata.repr.packed != 0 && !metadata.repr.packed.is_power_of_two() {
+                return Err(bad("item repr packing"));
+            }
             let parent = self.item_parent[i];
             if parent != NONE && parent as usize >= i { return Err(bad("item parent must precede child")); }
             if self.item_file_starts[i] > self.source_len { return Err(bad("item file start")); }
@@ -314,6 +328,7 @@ impl Persist for ZirFile {
         out.pad(8); let extra = out.push_slice(&self.extra);
         out.pad(8); let item_kind = out.push_slice(&self.item_kind);
         out.pad(8); let item_flags = out.push_slice(&self.item_flags);
+        out.pad(8); let item_metadata = out.push_slice(&self.item_metadata);
         out.pad(8); let item_parent = out.push_slice(&self.item_parent);
         out.pad(8); let item_name = out.push_slice(&self.item_name);
         out.pad(8); let item_disambig = out.push_slice(&self.item_disambig);
@@ -346,6 +361,7 @@ impl Persist for ZirFile {
             extra: Slice::between(at + offset_of!(ZirRecord, extra) as u64, extra, self.extra.len()),
             item_kind: Slice::between(at + offset_of!(ZirRecord, item_kind) as u64, item_kind, self.item_kind.len()),
             item_flags: Slice::between(at + offset_of!(ZirRecord, item_flags) as u64, item_flags, self.item_flags.len()),
+            item_metadata: Slice::between(at + offset_of!(ZirRecord, item_metadata) as u64, item_metadata, self.item_metadata.len()),
             item_parent: Slice::between(at + offset_of!(ZirRecord, item_parent) as u64, item_parent, self.item_parent.len()),
             item_name: Slice::between(at + offset_of!(ZirRecord, item_name) as u64, item_name, self.item_name.len()),
             item_disambig: Slice::between(at + offset_of!(ZirRecord, item_disambig) as u64, item_disambig, self.item_disambig.len()),

@@ -5,10 +5,15 @@
 //! Resolve the checkout from the runtime directory: Blaze remaps compile-time manifest paths
 //! to `/workspace`, so `CARGO_MANIFEST_DIR` cannot locate host source files.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use blaze_air::{AirFunc, StageB, compile};
-use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, ZirFile, ZirInst, ZirTag, ZirView};
+use blaze_air::{AirFunc, AirToSink, StageB, compile};
+use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, ZirFile, ZirInst, ZirTag};
+
+#[path = "blaze_two_ir/corpus.rs"]
+mod corpus;
+
+use corpus::{StreamSummary, check_zir, sources};
 
 struct Leaf {
     name: &'static str,
@@ -36,30 +41,8 @@ const LEAVES: &[Leaf] = &[
     },
 ];
 
-fn sources(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    for entry in std::fs::read_dir(directory)
-        .map_err(|why| format!("read {}: {why}", directory.display()))?
-    {
-        let entry = entry.map_err(|why| format!("read entry in {}: {why}", directory.display()))?;
-        let path = entry.path();
-        let kind = entry.file_type().map_err(|why| format!("stat {}: {why}", path.display()))?;
-        if kind.is_dir() {
-            sources(&path, out)?;
-        } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn check_zir(path: &Path, text: &str, file: &ZirFile) -> Result<(), String> using alloc: Alloc<'_> {
-    let bytes = blaze_format::to_bytes(file, blaze_format::Own(alloc));
-    let decoded = ZirView::read(&bytes)
-        .map_err(|why| format!("{}: read BZZIR01: {why:?}", path.display()))?;
-    if decoded != file.view() {
-        return Err(format!("{}: BZZIR01 round-trip changed columns", path.display()));
-    }
-
+fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String> using alloc: Alloc<'_> {
+    let decoded = file.view();
     let mut edited = String::from("// Rung 1 source shift\n\n");
     let body = (0..file.item_count()).find_map(|item| {
         let body = file.item_body_range[item];
@@ -111,6 +94,7 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
     let mut items = 0;
     let mut evaluated = 0;
     let mut lowered = 0;
+    let mut streamed = 0usize;
     let mut found_requested = false;
     for path in &files {
         let text = std::fs::read_to_string(path)
@@ -121,6 +105,7 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
             |file: ZirFile| file.drop_with(alloc),
         );
         check_zir(path, &text, &file)?;
+        check_body_edit(path, &text, &file)?;
         if requested == Some(path.as_path()) {
             println!("{}: parsed requested source ({} items)", path.display(), file.item_count());
             found_requested = true;
@@ -154,6 +139,10 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
             let proof = reopened
                 .verify()
                 .map_err(|why| format!("{}::{name}: verify reopened AIR: {why}", path.display()))?;
+            let mut stream = StreamSummary::default();
+            AirToSink::emit(&proof, &mut stream)
+                .map_err(|why| format!("{}::{name}: stream AIR: {why}", path.display()))?;
+            streamed += stream.instructions as usize;
             if proof.to_record(blaze_format::Own(alloc)).as_slice() != bytes.as_slice() {
                 return Err(format!("{}::{name}: BZAIR01 changed after reopening", path.display()));
             }
@@ -177,7 +166,7 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
         }
     }
     println!(
-        "{}: checked BZZIR01 and signature invariance for {} sources; lowered {lowered} eligible functions",
+        "{}: checked BZZIR01 and signature invariance for {} sources; lowered {lowered} eligible functions and streamed {streamed} instructions",
         leaf.name,
         files.len(),
     );
@@ -211,6 +200,33 @@ fn main() -> Result<(), String> {
         .ok_or_else(|| format!("locate Rung 1 workspace above {}", cwd.display()))?;
     let mut args = std::env::args_os().skip(1);
     let requested = match args.next() {
+        Some(mode) if mode == "--corpus" => {
+            if args.next().is_some() {
+                return Err("expected no arguments after --corpus".to_owned());
+            }
+            let result = with alloc = alloc {
+                corpus::verify(root, &["blaze-cas", "blaze-std", "blaze-core"])
+            };
+            let counts = match &result {
+                Ok(counts) => counts,
+                Err(why) => &why.counts,
+            };
+            for corpus::CrateCounts {
+                name,
+                files,
+                verified_files,
+                items,
+                functions,
+                lowered,
+                rejected,
+            } in counts
+            {
+                println!(
+                    "{name}: {verified_files}/{files} files passed ZIR round-trip and digest checks, {items} items; AIR verified {lowered}/{functions} function bodies ({rejected} rejected)",
+                );
+            }
+            return result.map(|_| ()).map_err(|why| why.message);
+        }
         Some(path) => Some(
             root.join(path).canonicalize().map_err(|why| format!("locate requested source: {why}"))?,
         ),
