@@ -2100,7 +2100,7 @@ fn inspect_macho_for_patch(
     // Validate `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory` SHA-256 slot table).
     let (sig_off, sig_size) = sig_cmd.ok_or(PatchSkipReason::SignatureMissing)?;
     let sig_end = sig_off.checked_add(sig_size).ok_or(PatchSkipReason::SignatureMissing)?;
-    if !sig_off.is_multiple_of(16) || sig_end != image.len() {
+    if !sig_off.is_multiple_of(16) || sig_end != image.len() || text_sect_end > sig_off || cmds_end > sig_off {
         return Err(PatchSkipReason::SignatureMissing);
     }
     let sig_blob = image.get(sig_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
@@ -2111,7 +2111,9 @@ fn inspect_macho_for_patch(
     let sb_len = usize::try_from(read_be_u32(sig_blob, 4).ok_or(PatchSkipReason::SignatureMissing)?)
         .map_err(|_| PatchSkipReason::SignatureMissing)?;
     let sb_count = read_be_u32(sig_blob, 8).ok_or(PatchSkipReason::SignatureMissing)?;
-    if sb_magic != sign::SUPER_BLOB || sb_len > sig_size || sb_count == 0 {
+    let index_end = usize::try_from(sb_count).ok().and_then(|count| count.checked_mul(8))
+        .and_then(|bytes| 12usize.checked_add(bytes)).ok_or(PatchSkipReason::SignatureMissing)?;
+    if sb_magic != sign::SUPER_BLOB || sb_len > sig_size || sb_count == 0 || index_end > sb_len {
         return Err(PatchSkipReason::SignatureMissing);
     }
     let mut cd_rel: Option<usize> = None;
@@ -2128,7 +2130,10 @@ fn inspect_macho_for_patch(
     }
     let cd_rel_off = cd_rel.ok_or(PatchSkipReason::SignatureMissing)?;
     let cd_abs_off = sig_off.checked_add(cd_rel_off).ok_or(PatchSkipReason::SignatureMissing)?;
-    let cd_slice = image.get(cd_abs_off..sig_end).ok_or(PatchSkipReason::SignatureMissing)?;
+    if cd_rel_off < index_end {
+        return Err(PatchSkipReason::SignatureMissing);
+    }
+    let cd_slice = image.get(cd_abs_off..sig_off + sb_len).ok_or(PatchSkipReason::SignatureMissing)?;
     if cd_slice.len() < sign::DIRECTORY_HEADER {
         return Err(PatchSkipReason::SignatureMissing);
     }
@@ -2180,7 +2185,7 @@ fn inspect_macho_for_patch(
     let hash_table_end = hash_offset
         .checked_add(hash_table_len)
         .ok_or(PatchSkipReason::SignatureMissing)?;
-    if hash_table_end > cd_length {
+    if hash_offset < sign::DIRECTORY_HEADER || hash_table_end > cd_length {
         return Err(PatchSkipReason::SignatureMissing);
     }
     let hash_table_off = cd_abs_off
@@ -2218,8 +2223,27 @@ pub fn try_patch_macho_in_place(
     uuid_seed: Option<&[u8; 32]>,
     alloc: Alloc<'_>,
 ) -> Result<PatchOutcome, ExportError> {
+    try_patch_macho_observed(existing_image, plan, uuid_seed, &mut |_| {}, alloc)
+}
+
+/// Events name completed phases and the exact byte ranges written by the patcher.
+pub(crate) enum PatchEvent {
+    Validated,
+    Written { offset: usize, len: usize },
+    SlotsPatched,
+    UuidUpdated,
+    Signed,
+}
+
+pub(crate) fn try_patch_macho_observed(
+    existing_image: &mut [u8],
+    plan: &DeltaPlan<'_>,
+    uuid_seed: Option<&[u8; 32]>,
+    observe: &mut impl FnMut(PatchEvent),
+    alloc: Alloc<'_>,
+) -> Result<PatchOutcome, ExportError> {
     with alloc = alloc {
-        patch_macho_in_place(existing_image, plan, uuid_seed)
+        patch_macho_in_place(existing_image, plan, uuid_seed, observe)
     }
 }
 
@@ -2227,6 +2251,7 @@ fn patch_macho_in_place(
     existing_image: &mut [u8],
     plan: &DeltaPlan<'_>,
     uuid_seed: Option<&[u8; 32]>,
+    observe: &mut impl FnMut(PatchEvent),
 ) -> Result<PatchOutcome, ExportError> using alloc: Alloc<'_> {
     let parsed = match inspect_macho_for_patch(existing_image, plan) {
         Ok(p) => p,
@@ -2271,6 +2296,7 @@ fn patch_macho_in_place(
         }
     }
 
+    observe(PatchEvent::Validated);
     if plan.is_empty() {
         return Ok(PatchOutcome::Patched { patched_fns: 0, rehashed_pages: 0 });
     }
@@ -2293,10 +2319,12 @@ fn patch_macho_in_place(
         };
         if let Some(dst) = existing_image.get_mut(off..end) {
             dst.copy_from_slice(bytes);
+            observe(PatchEvent::Written { offset: off, len: bytes.len() });
             mark_dirty_pages(off, bytes.len(), parsed.page_bytes, &mut dirty_pages);
         }
     }
 
+    observe(PatchEvent::SlotsPatched);
     // Optionally refresh `LC_UUID` identically to `write_native_par` and mark its page(s) dirty.
     if let (Some(seed), Some(uoff)) = (uuid_seed, parsed.uuid_off) {
         let Some(uend) = uoff.checked_add(16) else {
@@ -2316,11 +2344,13 @@ fn patch_macho_in_place(
                 && let Some(first16) = digest.get(..16)
             {
                 uuid_slot.copy_from_slice(first16);
+                observe(PatchEvent::Written { offset: uoff, len: 16 });
                 mark_dirty_pages(uoff, 16, parsed.page_bytes, &mut dirty_pages);
             }
         }
     }
 
+    observe(PatchEvent::UuidUpdated);
     // Deduplicate & sort touched 4 KiB page indices, then re-hash ONLY those `k` pages into the
     // `CS_CodeDirectory` SHA-256 slot table!
     dirty_pages.sort_unstable();
@@ -2332,35 +2362,10 @@ fn patch_macho_in_place(
                 reason: PatchSkipReason::SignatureMissing,
             });
         }
-        let Some(from) = page.checked_mul(parsed.page_bytes) else {
-            return Ok(PatchOutcome::NeedFullLink {
-                reason: PatchSkipReason::SignatureMissing,
-            });
-        };
-        let to = from.saturating_add(parsed.page_bytes).min(parsed.code_limit);
-        let Some(page_slice) = existing_image.get(from..to) else {
-            return Ok(PatchOutcome::NeedFullLink {
-                reason: PatchSkipReason::SignatureMissing,
-            });
-        };
-        let digest = sign::page_digest(page_slice);
-        let Some(slot_off) = parsed
-            .hash_table_off
-            .checked_add(page.saturating_mul(sign::HASH))
-        else {
-            return Ok(PatchOutcome::NeedFullLink {
-                reason: PatchSkipReason::SignatureMissing,
-            });
-        };
-        let Some(slot_end) = slot_off.checked_add(sign::HASH) else {
-            return Ok(PatchOutcome::NeedFullLink {
-                reason: PatchSkipReason::SignatureMissing,
-            });
-        };
-        if let Some(dst) = existing_image.get_mut(slot_off..slot_end) {
-            dst.copy_from_slice(&digest);
-        }
+        let written = sign::refresh_page(existing_image, parsed.code_limit, parsed.hash_table_off, page, parsed.page_bytes);
+        observe(PatchEvent::Written { offset: written.start, len: written.len() });
     }
+    observe(PatchEvent::Signed);
 
     Ok(PatchOutcome::Patched {
         patched_fns: plan.patches_len(),

@@ -35,6 +35,17 @@ pub fn page_digest(page: &[u8]) -> [u8; HASH] {
     blaze_sha256::digest(page)
 }
 
+/// Refresh one CodeDirectory hash in an already validated signature; return its write range.
+pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usize, page: usize, page_bytes: usize) -> core::ops::Range<usize> {
+    let start = page * page_bytes;
+    let end = (start + page_bytes).min(code_limit);
+    let digest = page_digest(&image[start..end]);
+    let slot = hash_table + page * HASH;
+    let written = slot..slot + HASH;
+    image[written.clone()].copy_from_slice(&digest);
+    written
+}
+
 /// How long the signature of a file of `code_limit` bytes before it is, 16-aligned.
 pub fn len(identifier: &str, code_limit: u64) -> u64 {
     let pages = (code_limit as usize).div_ceil(PAGE);

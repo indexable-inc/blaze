@@ -23,7 +23,7 @@ use crate::input::{
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
-    SlotExportContext, SlotTable, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
+    SlotExportContext, SlotTable, TextEmitPlan, TlsPlan, count_shared_stencils as layout_count_shared_stencils, dedup_by,
     hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
     relocate_delta_slot_bytes,
 };
@@ -346,7 +346,7 @@ pub fn export_records_par<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, &[], platform, out, false, None, runner)
+            export_records_par_inner(program, &[], platform, out, false, None, None, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -363,7 +363,7 @@ pub fn export_records_par_with_sections<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, sections, platform, out, false, None, runner)
+            export_records_par_inner(program, sections, platform, out, false, None, None, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -380,12 +380,31 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, &[], platform, out, true, None, runner)
+            export_records_par_inner(program, &[], platform, out, true, None, None, runner)
         })
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+type CaptureLayout<'a> = dyn FnMut(&Laid<'_, '_>, &TextEmitPlan<'_>, &[Member<'_>]) + 'a;
+
+#[cfg(unix)]
+pub(crate) fn export_padded(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    out: &mut AVec<'_, u8>,
+    capture: &mut CaptureLayout<'_>,
+    alloc: Alloc<'_>,
+) -> Result<(), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_inner(program, sections, platform, out, false, None, Some(capture), &SequentialExportRunner)
+                .map(|_| ())
+        })
+    }
+}
+
 fn export_records_par_inner<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
@@ -393,6 +412,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     out: &mut Vec<u8>,
     capture_slots: bool,
     raw_record_digests: Option<&[[u8; 32]]>,
+    capture_layout: Option<&mut CaptureLayout<'_>>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
@@ -503,12 +523,16 @@ fn export_records_par_inner<'a, R: ExportRunner>(
         tls_plan,
         init_plan,
         platform.is_x86_64(),
+        capture_layout.is_some(),
         &balloc,
         runner,
         &mut times,
     )?;
     let laid = LinearGuard::new(laid, move |laid| with alloc = alloc { laid.free() });
     let text_plan = LinearGuard::new(text_plan, move |p| with alloc = alloc { p.free() });
+    if let Some(capture) = capture_layout {
+        capture(&laid, &text_plan, &members);
+    }
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
     let (eh_functions, identity, bound, slots) = match platform {
         Platform::MacosArm64 => {
@@ -809,6 +833,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         tls_plan,
         init_plan,
         platform.is_x86_64(),
+        false,
         &balloc,
         runner,
         &mut times,
@@ -1149,7 +1174,7 @@ pub fn read_macho_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
 
 const DELTA_INPUTS_DOMAIN: &str = "blaze-export delta program inputs 1";
 
-fn space_tag(space: Space) -> u8 {
+pub(crate) fn space_tag(space: Space) -> u8 {
     match space {
         Space::Func => 0,
         Space::Static => 1,

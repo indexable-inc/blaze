@@ -1,7 +1,7 @@
 //! `blaze export` (docs/plan/design/bottom.md, section 11, "Commands"; run.md, "Export
 //! (writer, 2026-11-16)"): one native executable from the code records of everything a program
-//! reaches, which runs with no blaze on the machine. Written once, whole; not incremental; keeps
-//! nothing; nothing patches a file in place.
+//! reaches, which runs with no blaze on the machine. The Unix path API can reserve function
+//! slots and update an existing executable through a shared mapping.
 //!
 //! | module | what |
 //! |---|---|
@@ -24,7 +24,10 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(all(unix, not(test)))]
+extern crate std;
 
 mod bytes;
 pub mod check;
@@ -34,6 +37,8 @@ pub mod elf;
 pub mod error;
 pub mod export;
 pub mod input;
+#[cfg(unix)]
+pub mod incremental;
 pub mod layout;
 pub mod macho;
 pub mod native_dylib;
@@ -52,6 +57,11 @@ pub use blaze_tier::record::{
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
 pub use error::ExportError;
+#[cfg(unix)]
+pub use incremental::{
+    IncrementalLinkError, IncrementalLinkReason, IncrementalLinkStats, IncrementalSlot,
+    export_to_path_incremental,
+};
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
     export_records, export_records_dylib, export_records_dylib_par,
