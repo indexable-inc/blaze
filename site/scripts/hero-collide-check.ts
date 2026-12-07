@@ -50,6 +50,8 @@
  *   bun scripts/hero-collide-check.ts --ratchet --plant tail
  *                                                     the fox's tail ignores the solids (behave.ts `Sim.fault('tail')`):
  *                                                     breaches not in the baseline, must FAIL
+ *   bun scripts/hero-collide-check.ts --ratchet --only 'scene pet,scene greet'
+ *                                                     a quick partial ratchet: only those parts (see ONLY)
  *   bun scripts/hero-collide-check.ts --rehearsal [--only robot|fox|spell|scene]
  *                                                     the rehearsal alone, every breach (--only: those parts)
  *   bun scripts/hero-collide-check.ts                 10 simulated minutes each of seeds 1, 2, 3, 4, every breach
@@ -100,7 +102,15 @@ if (PLANT && PLANT !== 'tail') throw new Error(`--plant: tail (got ${PLANT})`);
 /** The rehearsal (`--rehearsal`, `--ratchet`, `--write-baseline`); its part `--part n` alone, as one of the processes that run it, printing its breaches as JSON. */
 const REHEARSE = RATCHET || has('rehearsal') || has('write-baseline');
 const PART = arg('part');
-const ONLY = arg('only');
+/**
+ * `--only <name>[,<name>...]`: those parts of the rehearsal alone (a part's whole name or its first words: `scene pet`,
+ * `works feeder`, `robot`). With `--ratchet` it is a quick partial ratchet for a change to those parts: new and worse
+ * entries are held as ever, gone ones are not told (the other parts did not run), `--shrink` is refused, and (collide)
+ * the seeded minutes are skipped. check:hero always runs the whole.
+ */
+const ONLY = arg('only')?.split(',').map((s) => s.trim());
+const chosen = (name: string) => !ONLY || ONLY.some((o) => name === o || name.startsWith(`${o} `));
+if (ONLY && has('shrink')) throw new Error('--only with --shrink: the baseline only shrinks from a whole run');
 /** How many processes run the rehearsal's parts at once. */
 const JOBS = 6;
 /** How many legs of the routes a part of the rehearsal walks. */
@@ -216,7 +226,11 @@ const slack = (b: Breach) => Math.max(SLACK[b.kind], b.worst * 0.1);
  * bad at worst (metres; a shake's turns a second) and where that was, and the acts it happened in (both bodies' for
  * the two in each other).
  */
-type Breach = { kind: 'into' | 'pop' | 'shake' | 'float'; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
+/**
+ * One kind of breach at its worst over the run. A baseline entry raised by hand past what the ratchet would take says
+ * why in `note` (what made it deeper, and what is to bring it down again): a shrink keeps it.
+ */
+type Breach = { kind: 'into' | 'pop' | 'shake' | 'float'; who: string; part: string; into: string; worst: number; at: string; acts: string[]; note?: string };
 const keyOf = (b: Breach) => `${b.kind} | ${b.who} ${b.part} | ${b.into}`;
 const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : b.kind === 'float' ? `${b.who} ${b.part} off ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
 /** The two as one, worst of both, every act of both. */
@@ -618,7 +632,8 @@ let rehearsal = new Map<string, Breach>();
 if (REHEARSE) {
 	// The rehearsal, its parts in `JOBS` processes at once.
 	const t = performance.now();
-	const todo = REHEARSAL.map((p, i) => [p, i] as const).filter(([p]) => !ONLY || p.name.startsWith(`${ONLY} `));
+	const todo = REHEARSAL.map((p, i) => [p, i] as const).filter(([p]) => chosen(p.name));
+	if (!todo.length) throw new Error(`--only ${ONLY}: no part (${REHEARSAL.map((p) => p.name).join(', ')})`);
 	const runs: Ran[] = [];
 	let next = 0;
 	const worker = async () => {
@@ -644,17 +659,19 @@ if (REHEARSE) {
 		const known = new Map(base.breaches.map((b) => [keyOf(b), b]));
 		const fresh = [...rehearsal].filter(([k]) => !known.has(k)).map(([, b]) => b);
 		const worse = [...rehearsal].filter(([k, b]) => known.has(k) && b.worst > (known.get(k) as Breach).worst + slack(known.get(k) as Breach)).map(([, b]) => b);
-		const gone = [...known].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
+		const gone = ONLY ? [] : [...known].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
 		for (const b of fresh) console.log(`  NEW   ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
 		for (const b of worse) console.log(`  WORSE ${show(b)} at ${b.at}; the baseline's ${show(known.get(keyOf(b)) as Breach)}`);
 		for (const b of gone) console.log(`  GONE  ${show(b)}: no longer happens`);
-		console.log(`ratchet: ${rehearsal.size} breach(es) against ${known.size} in the baseline: ${fresh.length} new, ${worse.length} worse, ${gone.length} gone${gone.length && !has('shrink') ? ' (run --ratchet --shrink to take them out)' : ''}`);
+		console.log(`ratchet: ${rehearsal.size} breach(es) against ${known.size} in the baseline: ${fresh.length} new, ${worse.length} worse, ${gone.length} gone${gone.length && !has('shrink') ? ' (run --ratchet --shrink to take them out)' : ''}${ONLY ? ` (partial: --only ${ONLY.join(',')})` : ''}`);
 		failed = fresh.length + worse.length > 0;
 		if (has('shrink') && !failed) {
-			// (Each left as measured now, but no worse than it was.)
+			// (Each left as measured now, but no worse than it was; its note kept.)
 			const kept = base.breaches.flatMap((b) => {
 				const now = rehearsal.get(keyOf(b));
-				return now ? [now.worst > b.worst ? { ...now, worst: b.worst, at: b.at } : now] : [];
+				if (!now) return [];
+				const e = now.worst > b.worst ? { ...now, worst: b.worst, at: b.at } : now;
+				return [b.note ? { ...e, note: b.note } : e];
 			});
 			await Bun.write(BASELINE, `${JSON.stringify({ breaches: kept }, null, '\t')}\n`);
 			console.log(`baseline: ${kept.length} breach(es) left in ${BASELINE}`);
@@ -667,7 +684,7 @@ if (REHEARSE) {
 		failed = false;
 	}
 }
-if (!REHEARSE || RATCHET) {
+if (!REHEARSE || (RATCHET && !ONLY)) {
 	// The seeded minutes: held absolutely on their own, listed only (what the rehearsal does not have) after a ratchet.
 	const runs: Ran[] = [];
 	for (const seed of SEEDS) {

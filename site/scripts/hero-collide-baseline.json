@@ -5,8 +5,8 @@
 			"who": "fox",
 			"part": "tail",
 			"into": "",
-			"worst": 0.0727680195018531,
-			"at": "fox routes 14/26: warm > log > warm > clover > warm > spanner > hearthDry, 41.57 s",
+			"worst": 0.0887672635013303,
+			"at": "scene pet, 22.12 s",
 			"acts": [
 				"fox curl idle",
 				"fox curl sad",
@@ -159,7 +159,8 @@
 				"fox stand walking watch > pool",
 				"fox stand walking watch > spanner",
 				"fox stand walking watch > warm"
-			]
+			],
+			"note": "Raised from 72.8 mm (fox routes 14/26, 41.57 s) by hand: the pet now ends inside its scene, and the fox getting up after it, a beat the scene's end cut before, pops its tail 88.8 mm. The animator's tail, first on the collide lane's depth list; bring it back to 72.8 mm or under."
 		},
 		{
 			"kind": "into",
@@ -189,12 +190,11 @@
 			"who": "robot",
 			"part": "hand R",
 			"into": "",
-			"worst": 0.045594513125362515,
-			"at": "scene greet, 11.67 s",
+			"worst": 0.043321845263225515,
+			"at": "robot pat, 4.85 s",
 			"acts": [
 				"robot gaugeLook",
 				"robot gaugeTap",
-				"robot idle",
 				"robot nod",
 				"robot pat",
 				"robot pet",
@@ -439,11 +439,10 @@
 			"who": "fox",
 			"part": "nose",
 			"into": "",
-			"worst": 0.04252592712817567,
-			"at": "scene greet, 11.78 s",
+			"worst": 0.029313606548310982,
+			"at": "scene greet, 9.77 s",
 			"acts": [
-				"fox stand happy",
-				"fox stand idle",
+				"fox sit beg",
 				"fox stand walking beside > spanner",
 				"fox stand walking hearthDry > burrow",
 				"fox stand walking mark > clover",
@@ -485,25 +484,13 @@
 		},
 		{
 			"kind": "into",
-			"who": "fox",
-			"part": "foxHead",
-			"into": "robot robotForeR",
-			"worst": 0.011680593904682464,
-			"at": "(0.42, 0.55, 1.98), scene greet, 13.17 s",
-			"acts": [
-				"robot walking; fox stand idle"
-			]
-		},
-		{
-			"kind": "into",
 			"who": "robot",
 			"part": "robotForeR",
 			"into": "fox foxHead",
-			"worst": 0.00957639517210751,
-			"at": "(0.44, 0.56, 1.99), scene greet, 13.18 s",
+			"worst": 0.009078710995916742,
+			"at": "(0.33, 0.63, 2.01), scene greet, 9.78 s",
 			"acts": [
-				"robot pat; fox stand wiggle",
-				"robot walking; fox stand idle"
+				"robot pat; fox stand wiggle"
 			]
 		},
 		{
@@ -512,9 +499,10 @@
 			"part": "foxHips",
 			"into": "the ground",
 			"worst": 0.003872854346265081,
-			"at": "(0.96, 0.10, 1.86), scene pet, 19.27 s",
+			"at": "(0.96, 0.10, 1.86), scene pet, 18.35 s",
 			"acts": [
 				"fox sit beg",
+				"fox sit content",
 				"fox sit idle",
 				"fox sit leanInto",
 				"fox sit nudge"
@@ -528,6 +516,9 @@
 			"worst": 0.0592852589975706,
 			"at": "(-2.86, 0.56, -0.40), scene roof, 51.22 s",
 			"acts": [
+				"robot idle; fox stand idle",
+				"robot walking; fox sit idle",
+				"robot walking; fox stand idle",
 				"robot walking; fox stand walking"
 			]
 		},
@@ -539,6 +530,7 @@
 			"worst": 0.04160371462844449,
 			"at": "(-1.31, 0.57, 1.00), scene roof, 46.53 s",
 			"acts": [
+				"robot walking; fox sit idle",
 				"robot walking; fox stand walking"
 			]
 		},

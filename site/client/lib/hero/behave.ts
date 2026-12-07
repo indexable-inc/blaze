@@ -2361,7 +2361,7 @@ export class Robot extends Walker {
 		// (For a pet its arms come down from a tuck into the stroke: its hand rises from them, to wait over the head.)
 		if (pet) {
 			yield* this.rise();
-			yield* this.turnClear(h, false, false);
+			yield* this.turnClear(h, false, true);
 		} else yield* this.turnTo(h);
 		const f = this.sim.fox;
 		if (!pet || x !== f.mover.x || z !== f.mover.z || !f.balls.length || f.mover.level !== m.level) return;
@@ -3760,7 +3760,16 @@ export class Robot extends Walker {
 		}
 		const sp = this.sp;
 		const headPitch = sp.hp.to(hp, dt);
-		const arms = [...aL.hand, ...aL.elbow, ...aR.hand, ...aR.elbow].map((x, i) => sp.a[i].to(x, dt));
+		const eased = [...aL.hand, ...aL.elbow, ...aR.hand, ...aR.elbow].map((x, i) => sp.a[i].to(x, dt));
+		// (Reading, its hands over the keys: its arms come there from wherever they were, hand and elbow eased apart, and
+		// on the way the forearm cut through its barrel's bulge, the arm then solved clear of it off its places.)
+		const arms =
+			a === 'read'
+				? [eased.slice(0, 6), eased.slice(6)].flatMap((q) => {
+						const r = clearOfBarrel({ hand: [q[0], q[1], q[2]], elbow: [q[3], q[4], q[5]] });
+						return [...r.hand, ...r.elbow];
+					})
+				: eased;
 		this.eyes = ease(this.eyes, eyes, dt, 0.05);
 		this.typing = typing;
 		// The line on the screen grows while the hands are on the keys.
@@ -4110,9 +4119,10 @@ export class Robot extends Walker {
 	 * if that does, else the long way round. Where both would hit, it first brings its arms up and in to its chest
 	 * (`ARMS_IN`, down again once it has turned); where they still would, it steps back (as it faces, straight back or
 	 * as near that as the desk and the rest leave it), the shortest step from which one way clears. Onto a walk, the
-	 * plain short way is the walk's own, taken as it sets off.
+	 * plain short way is the walk's own, taken as it sets off. Turning to `pet` the fox it comes round as it steps
+	 * (a pet is a beat in a scene, and step then turn took it 2.5 s), and its hands go on from the tuck without a wait.
 	 */
-	private *turnClear(to: number, onWalk: boolean, settle = true): Run {
+	private *turnClear(to: number, onWalk: boolean, pet = false): Run {
 		const m = this.mover;
 		const sim = this.sim;
 		const short = turnTo(m.h, to);
@@ -4152,8 +4162,21 @@ export class Robot extends Walker {
 					if (!this.free(x, z, m.h) || !this.free(m.x + dx * out * 0.5, m.z + dz * out * 0.5, m.h)) continue;
 					way = clears(x, z);
 					if (way === undefined) continue;
-					m.sidle([x, z], m.h, 0.4);
-					while (!m.arrived && m.blocked < 0.6) yield;
+					// (To pet, it comes round as it steps, as far as the room where it is lets it: from (x, z) the whole turn
+					// clears, so by the time it stands there the turn is done, or the rest of it is made there.)
+					const need = Math.min(SWEEP_ROOM, this.sweepGap(m.x, m.z, m.h, near) - 0.005);
+					const h0 = m.h;
+					const w = way;
+					const set = sim.time;
+					m.sidle([x, z], h0, 0.4);
+					while (!m.arrived && m.blocked < 0.6 && sim.time - set < STEP_TURN_MOST) {
+						if (pet) {
+							let k = 0;
+							while (k < 16 && this.sweepGap(m.x, m.z, h0 + (w * (k + 1)) / 16, near) >= need) k++;
+							m.face = h0 + (w * k) / 16;
+						}
+						yield;
+					}
 					m.halt();
 					break search;
 				}
@@ -4168,9 +4191,9 @@ export class Robot extends Walker {
 		if (!tucked) return;
 		// (Its arms down again, and its hands back on them, before what follows asks them anywhere: an act begun on arms
 		// still coming out of the tuck has its hands off its places that while. The arm solver eases by places, so the hands
-		// lag the tuck going down: it waits on them, not on a while. Not `settle`: what follows starts from them.)
+		// lag the tuck going down: it waits on them, not on a while. Not to `pet`: the pet starts from them.)
 		this.armsIn = [this.armsIn[0], sim.time];
-		if (!settle) return;
+		if (pet) return;
 		yield* this.wait(ARMS_IN.down);
 		yield* this.until(() => this.handsSettled(ARMS_IN.settle), ARMS_IN.most);
 	}
@@ -4224,6 +4247,8 @@ const ARMS_OUT = 0.47;
 const KEY_BALL = { along: -0.17, r: 0.14 } as const;
 /** The room what the robot's turn onto a walk sweeps keeps (`Robot.turnClear`). */
 const SWEEP_ROOM = 0.03;
+/** The longest a step back with its turn in it (`Robot.turnClear`) may take before the rest of the turn is made where it stands. */
+const STEP_TURN_MOST = 3;
 /** Where a pet's stance search starts: the fox's head this far from the robot's middle (`Robot.petStance`). */
 const PET_REACH = 0.5;
 /** The places on the fox's head a pet's hand goes (`Robot.petStance`): [along toward its nose, aside toward the robot], as the act's strokes and scratch. */
@@ -8418,7 +8443,7 @@ const VISITOR_REACH = 1.15;
  * The pet's hand: `waits` seconds into the act it is up over the fox's head, `up` over the crown and `out` to the side
  * of it toward the robot (its forearm off the ears), and waits there until the fox has been `ducked` seconds into its lean (or `most` seconds).
  */
-const PET_HAND = { waits: 0.8, ducked: 0.3, up: 0.12, out: 0.04, most: 1.2 } as const;
+const PET_HAND = { waits: 0.8, ducked: 0.15, up: 0.12, out: 0.04, most: 1.2 } as const;
 /**
  * Scenes asked for at seconds, written as text (`Sim.asked`): `name@second`, `,` between. `pet@130,tailFire@300`
  * starts the pet scene at the first moment from second 130 that one may start (nothing else acted, no story, no

@@ -10,7 +10,7 @@
  * deeper worst (with its `at`) and both sides' acts; one side removed and the other changed keeps the changed one.
  * Each such choice is printed. A side that is not a baseline (conflict markers, say) fails the merge, naming it.
  */
-type Entry = { kind: string; who: string; part: string; into: string; worst: number; at: string; acts: string[] };
+type Entry = { kind: string; who: string; part: string; into: string; worst: number; at: string; acts: string[]; note?: string };
 
 const [baseFile, oursFile, theirsFile] = Bun.argv.slice(2);
 if (!theirsFile) throw new Error('collide-baseline-merge: give <ancestor> <ours> <theirs> (git: %O %A %B)');
