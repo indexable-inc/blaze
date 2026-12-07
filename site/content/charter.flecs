@@ -1,72 +1,34 @@
-// The charter.
+// The engineering charter, also read by renderCharterHtml in site/gen/home.ts.
 site {
   charter : Page {
     Title: {"Charter"}
     Nav: {"Charter", 3}
     Icon: {"scroll"}
     (InGroup, nav.reference)
-    Description: {"The blaze charter: compatibility, opt-in additions, verification, performance and targets, isolation, governance, definitions, and amendments."}
+    Description: {"The blaze engineering charter: open source, drop-in Standard Rust compatibility, incremental speed, sandboxed deterministic builds, explicit effects, and stewardship."}
 
-    Section compatibility(title: "1. Compatibility") {
-      P stable("**1.1 Stable Rust.** Valid crates written for Standard Rust build with blaze and preserve their well-defined behavior across active editions, `std`, and existing Rust packages, for as long as upstream Rust remains an active ecosystem. Unspecified or undefined behavior is not guaranteed to match any other compiler.")
-      P nonbreak("**1.2 Non-breakage.** Changes to blaze must not break supported Standard Rust crates. Where a new rule or feature conflicts with supported Standard Rust, it must be opt-in under 2.1.")
-      P precedence("**1.3 Precedence and sunset.** While compatibility with an external Rust edition or ecosystem remains in force, it takes precedence over opt-in additions under Section 2. Support for legacy editions or upstream Rust may be retired by charter amendment under 8.3 once it no longer serves active users.")
+    Section open_source(title: "1. Open Source & License") {
+      P body("Blaze is open-source software licensed under Apache-2.0 ([LICENSE-APACHE](https://github.com/indexable-inc/blaze/blob/main/LICENSE-APACHE)) and developed openly at [github.com/indexable-inc/blaze](https://github.com/indexable-inc/blaze). Anyone can build, inspect, modify, distribute, or fork the toolchain without proprietary gates.")
     }
 
-    Section additions(title: "2. Opt-in additions") {
-      P interop("**2.1 Interoperability.** New language features, stricter checks, and blaze's standard library are opt-in and interoperate with Standard Rust and `std` within the same program.")
-      P evo("**2.2 Evolution.** Opt-in additions and Blaze crates are not frozen for backwards compatibility. Any opt-in feature or blaze library API may be changed or removed when replaced by a better design, relying on automated migration to update callers while leaving Standard Rust crates unaffected under 1.2.")
+    Section standard_rust(title: "2. Drop-In Standard Rust") {
+      P body("Valid Stable Rust crates and Cargo workspaces should build and run with the same well-defined behavior as upstream `rustc`, without source changes. Blaze’s own language extensions, stricter checks, and standard library (`bstd`) are strictly opt-in, interoperate with standard Rust crates in the same build, and may evolve rapidly without breaking standard Rust.")
     }
 
-    Section verification(title: "3. Verification") {
-      P checked("**3.1 Mechanically checked guarantees.** Where a property can be verified mechanically (types, capabilities, formal proofs, deterministic tests), blaze prefers machine-checkable guarantees over conventions, comments, or human trust, regardless of whether code is authored by humans or automated systems.")
-      P ceremony("**3.2 No required ceremony.** Every required annotation must enforce a checked guarantee. Optional hints and metadata remain permitted.")
-      P spec("**3.3 Explicit specification.** Language semantics are defined by a versioned, public specification and executable verification suite, not by undocumented compiler behavior.")
+    Section performance(title: "3. Incremental Speed & Honest Performance") {
+      P body("Build work scales with the scope of an edit rather than repository size, keeping routine incremental rebuilds and affected test runs fast. Release builds optimize for the target hardware, and compile-time checks do not add hidden runtime overhead.")
     }
 
-    Section performance(title: "4. Performance and targets") {
-      P compile("**4.1 Compile time.** Build work scales with the scope of the edit, not the size of the repository. Routine incremental edits complete within interactive latency.")
-      P runtime("**4.2 Run time.** Release builds target the performance ceiling of the target hardware; static checks and formal verification under Section 3 must not impose runtime overhead.")
-      P targets("**4.3 Target generality.** One language targets all compute substrates (general-purpose processors, accelerators, bare metal, and future hardware architectures) rather than splitting programs across separate languages.")
+    Section isolation(title: "4. Sandboxed, Deterministic Builds by Default") {
+      P body("Compile-time execution (`build.rs` and procedural macros) runs sandboxed and deterministically by default, failing closed rather than falling back to unsandboxed host execution unless host access is explicitly granted. Builds depend on declared inputs rather than host paths, wall-clock time, or ambient machine state.")
     }
 
-    Section isolation(title: "5. Isolation and reproducibility") {
-      P explicit("**5.1 Explicitness.** In blaze's own libraries and opt-in features, dependencies, capabilities, and side effects are explicit rather than ambient.")
-      P sandbox("**5.2 Sandboxing.** Compile-time code execution (including build scripts and macros) executes sandboxed and deterministically by default. If a sandbox cannot be established, execution fails closed rather than falling back to unsandboxed host execution. Wider host access requires explicit opt-in.")
-      P repro("**5.3 Reproducible builds.** Builds are hermetic and reproducible by default: identical inputs produce identical outputs, independent of host paths, system clock, or machine state. Isolation and determinism under this section are never bypassed for compile speed under 4.1.")
+    Section verification(title: "5. Explicit Effects & Mechanical Verification") {
+      P body("In Blaze’s own libraries and opt-in features, allocation, I/O, clocks, and randomness are explicit rather than ambient. Where an invariant can be checked mechanically—through types, static checks, deterministic simulation, or narrow formal verifiers—Blaze prefers that over convention.")
     }
 
-    Section governance(title: "6. Governance") {
-      P stewardship("**6.1 Stewardship.** One lead steward holds final technical authority over the project to preserve architectural coherence and decision speed. The steward maintains a standing succession order in the Governance record.")
-      P core("**6.2 Core maintainers.** A publicly listed core of Active core maintainers owns designated subsystems and advises the steward. Admitting a new core member requires concurrence of both the steward and a majority of active core maintainers (or a Supermajority of active core maintainers during a stewardship vacancy). Membership is held by accountable natural persons (one vote per person, preventing automated or Sybil capture), cannot be revoked unilaterally by the steward, and lapses on prolonged inactivity so absent members cannot deadlock governance.")
-      P succession("**6.3 Succession and removal.** If the steward resigns, becomes unavailable, or materially violates this charter, a Supermajority of active core maintainers may appoint a successor or remove and replace the steward. On any removal motion, the steward is recused from both the vote and the denominator.")
-      P record("**6.4 Open record and forkability.** Proposals, technical tradeoffs, and final decisions are publicly archived in the Governance record, independent of any single host. All source code remains under an OSI-approved open-source license, and no single entity may hold exclusive control over the ability to build, distribute, or fork the toolchain.")
-      P upstream("**6.5 Upstream alignment.** While upstream Rust remains active and addresses the same problem, blaze aligns with upstream design and terminology where practical, subject to 1.3.")
-    }
-
-    Section definitions(title: "7. Definitions") {
-      P upstream_rust("**7.1 Upstream Rust.** The reference Rust language specification, standard library (`std`), and release train published by the Rust Project.")
-      P stable_rust("**7.2 Stable Rust.** The subset of Upstream Rust that builds on an official stable release channel without unstable feature gates (`#![feature(...)]`) or nightly-only compiler flags.")
-      P std_crate("**7.3 Standard Rust crate.** A compilation unit targeting a supported edition of Stable Rust without opting into blaze-specific language features or libraries.")
-      P well_def("**7.4 Well-defined behavior.** Program execution whose observable output is uniquely determined by the language specification, excluding undefined behavior, unspecified memory layout, hash randomization, and platform-specific timing.")
-      P blaze_crate("**7.5 Blaze crate.** A compilation unit that opts into blaze-specific language features, stricter static checks, or blaze's standard library under Section 2.")
-      P opt_in("**7.6 Opt-in addition.** Any syntax, semantic rule, check, or library API provided by blaze that activates only when explicitly enabled by a crate or build configuration and has zero effect on Standard Rust crates.")
-      P static_chk("**7.7 Static check.** A mechanical verification pass (type checking, capability checking, borrow checking, or formal proof checking) executed before program execution that rejects invalid programs without inserting runtime instrumentation into release binaries.")
-      P latency("**7.8 Interactive latency.** Compile-to-result latency bounded by the syntactic and semantic delta of an edit rather than total repository size, targeting sub-second feedback on routine edits.")
-      P substrate("**7.9 Compute substrate.** Any physical or virtual execution target capable of running compiled programs, including general-purpose CPUs, GPUs, neural or domain-specific accelerators, bare-metal firmware, and future hardware architectures.")
-      P ctce("**7.10 Compile-time code execution.** Any user-supplied or third-party code run by the build system prior to or during compilation, including build scripts, procedural macros, and comptime evaluators.")
-      P hermetic("**7.11 Hermetic build.** A build whose outputs are a pure function of declared inputs (source text, dependency digests, target triple, and explicit build flags), isolated from ambient filesystem state, network access, host paths, and wall-clock time.")
-      P person("**7.12 Natural person.** A living human individual with a unique public cryptographic identity in the Governance record, holding at most one vote to prevent automated or Sybil capture.")
-      P active_core("**7.13 Active core maintainer.** A Natural person listed in the Governance record who holds designated subsystem ownership and has not lapsed under the published inactivity threshold.")
-      P supermaj("**7.14 Supermajority and majority.** A Supermajority is at least two-thirds (>= 2/3) of all Active core maintainers, and a majority is strictly more than half (> 1/2), in each case requiring at least one active core maintainer (preventing vacuous zero-of-zero votes). Inactivity, unavailability, and public notice periods are fixed in the Governance record, may be changed only by the amendment procedure in 8.3, and never apply retroactively to alter a pending vote.")
-      P gov_record("**7.15 Governance record.** The publicly archived, cryptographically signed, host-independent ledger of Active core maintainers, the steward's succession order, published thresholds, technical decisions, and charter amendments.")
-    }
-
-    Section charter(title: "8. This charter") {
-      P scope("**8.1 Scope.** This charter establishes binding general principles, not roadmaps, release versions, or implementation details.")
-      P style("**8.2 Style.** Written in dry, direct prose without metaphors, promotional language, or self-explanation.")
-      P amendments("**8.3 Amendments.** This charter is amended in the open only when a governing principle changes, following the public notice period in the Governance record. Amendments require the concurrence of both the steward and a Supermajority of active core maintainers, or a Supermajority of active core maintainers alone during a stewardship vacancy. Before a core is first constituted, the steward exercises amendment authority temporarily; once active subsystem maintainers exist, a core must be constituted, and once constituted it cannot be dissolved to restore unilateral amendment authority.")
-      P auth("**8.4 Authoritative text.** This charter is maintained in Lean 4 alongside this prose summary. Where the prose and the formal Lean 4 specification diverge, the Lean 4 specification governs.")
+    Section stewardship(title: "6. Stewardship") {
+      P body("Blaze is maintained openly by Indexable, Inc. and contributors via public issues, pull requests, and RFCs, prioritizing architectural coherence and working code over committee process. This charter states current engineering commitments; amendments happen openly by pull request.")
     }
   }
 }
