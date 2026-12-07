@@ -1448,7 +1448,10 @@ pub(super) fn print_jit_summary(
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
     if summary.bundled {
-        out.line(cx, format_args!("built {} (JIT bundle, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
+        out.line_with(cx, |line| {
+            use blaze_text::Writes as _;
+            line.str("built ").str(summary.output).str(" (JIT bundle, ").int(summary.bytes).str(" bytes, ").int(wall_ms).str(" ms)")
+        })?;
     } else if summary.unchanged {
         out.line(cx, format_args!("built {} (jit-on-call, unchanged, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
     } else {

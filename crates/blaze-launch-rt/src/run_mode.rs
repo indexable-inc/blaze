@@ -4083,7 +4083,7 @@ pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
 /// The caller checks the bundle digest before calling. The only outside symbols are
 /// those available in the process's loaded system libraries or owned by the launcher.
 pub fn run_bundle(
-    bytes: std::vec::Vec<u8>,
+    bytes: &[u8],
     start: Start,
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
@@ -4099,8 +4099,7 @@ pub fn run_bundle(
     let mut mode = RunMode::new(alloc);
     let mut acts = Vec::new_in(alloc);
     let slot = mode.start(start.entry, &mut acts)?;
-    boot_image_rt::load_image_bytes(&bytes, start.entry, &mut mode, &mut memory, true)?;
-    drop(bytes);
+    boot_image_rt::load_image_bytes(bytes, start.entry, &mut mode, &mut memory, true)?;
     drop(mode);
     drop(acts);
 

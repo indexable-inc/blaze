@@ -911,6 +911,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sha256",
+ "blaze-text",
  "blaze-tier",
 ]
 
@@ -1374,6 +1375,7 @@ dependencies = [
  "blaze-own",
  "blaze-std",
  "blaze-sys",
+ "blaze-text",
  "blaze-tier",
 ]
 
