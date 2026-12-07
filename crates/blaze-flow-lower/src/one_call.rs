@@ -1583,23 +1583,34 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let blaze_typeck::Expr::Path(path_idx) = self.expr(callee)? else {
             return Ok(false);
         };
-        let Some(path) = usize::try_from(path_idx.0).ok().and_then(|ix| self.body.paths.get(ix)) else {
+        let Ok(path_ix) = usize::try_from(path_idx.0) else {
+            return Ok(false);
+        };
+        let Some(path) = self.body.paths.get(path_ix) else {
             return Ok(false);
         };
         if path.anchor.is_some() || path.lang.is_some() {
             return Ok(false);
         }
-        let seg_start = usize::try_from(path.segments.start).unwrap_or(usize::MAX);
-        let seg_end = seg_start.checked_add(usize::try_from(path.segments.len).unwrap_or(usize::MAX));
-        let Some(segs) = seg_end.and_then(|end| self.body.segments.get(seg_start..end)) else {
+        let Ok(seg_start) = usize::try_from(path.segments.start) else {
+            return Ok(false);
+        };
+        let Ok(seg_len) = usize::try_from(path.segments.len) else {
+            return Ok(false);
+        };
+        let Some(segs) = seg_start.checked_add(seg_len).and_then(|end| self.body.segments.get(seg_start..end)) else {
             return Ok(false);
         };
         if !segs.last().is_some_and(|last| !last.has_args) {
             return Ok(false);
         }
-        let arg_start = usize::try_from(ast_args_list.start).unwrap_or(usize::MAX);
-        let arg_end = arg_start.checked_add(usize::try_from(ast_args_list.len).unwrap_or(usize::MAX));
-        let Some(ast_args) = arg_end.and_then(|end| self.body.expr_lists.get(arg_start..end)) else {
+        let Ok(arg_start) = usize::try_from(ast_args_list.start) else {
+            return Ok(false);
+        };
+        let Ok(arg_len) = usize::try_from(ast_args_list.len) else {
+            return Ok(false);
+        };
+        let Some(ast_args) = arg_start.checked_add(arg_len).and_then(|end| self.body.expr_lists.get(arg_start..end)) else {
             return Ok(false);
         };
         if ast_args.len() != n {
@@ -1611,14 +1622,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         for &ga in self.list(g, e)? {
             match self.node(ga, e)? {
                 PNode::ConstValue { ty, .. } => {
-                    if n_const < MAX_EXTRA {
-                        const_tys[n_const] = Some(ty);
+                    if let Some(slot) = const_tys.get_mut(n_const) {
+                        *slot = Some(ty);
                     }
                     n_const += 1;
                 }
                 PNode::ConstParam(_) => {
-                    if n_const < MAX_EXTRA {
-                        const_tys[n_const] = None;
+                    if let Some(slot) = const_tys.get_mut(n_const) {
+                        *slot = None;
                     }
                     n_const += 1;
                 }
@@ -1628,6 +1639,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         if n_const < extra {
             return Ok(false);
         }
+        let Some(const_tys_extra) = const_tys.get(..extra) else {
+            return Ok(false);
+        };
         let is_const_form = |arg_expr: ExprId| -> Result<bool, Refusal> {
             if self.body.legacy_args.binary_search_by_key(&arg_expr, |&(id, _)| id).is_ok() {
                 return Ok(true);
@@ -1659,19 +1673,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             Ok(false)
         };
         let mut can_drop_mask: [u32; MAX_ARGS] = [0; MAX_ARGS];
-        for i in 0..n {
-            if args[i].at.count().get() != 0 {
+        for ((arg, &ast_arg), mask_slot) in args.iter().zip(ast_args.iter()).zip(can_drop_mask.iter_mut()) {
+            if arg.at.count().get() != 0 {
                 continue;
             }
-            let anode = self.node(args[i].ty, e)?;
+            let anode = self.node(arg.ty, e)?;
             if !matches!(anode, PNode::Int(_) | PNode::Uint(_) | PNode::Bool | PNode::Char) {
                 continue;
             }
-            if !is_const_form(ast_args[i])? {
+            if !is_const_form(ast_arg)? {
                 continue;
             }
             let mut mask = 0u32;
-            for (k, &cty_opt) in const_tys[..extra].iter().enumerate() {
+            for (k, &cty_opt) in const_tys_extra.iter().enumerate() {
                 let ty_ok = match cty_opt {
                     Some(cty) => self.node(cty, e)? == anode,
                     None => true,
@@ -1680,7 +1694,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     mask |= 1u32 << k;
                 }
             }
-            can_drop_mask[i] = mask;
+            *mask_slot = mask;
         }
         let matches_input = |arg: &Arg, input: Typed<'_>| -> Result<bool, Refusal> {
             let Ok(in_count) = heads.count(input.ty) else {
@@ -1722,29 +1736,46 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // legacy const arguments so far (`0..=extra`), so matched value input index is `j = i - k`.
         let stride = extra + 1;
         let mut can: Vec<bool, A> = Vec::from_elem_in(false, (n + 1) * stride, self.alloc);
-        can[n * stride + extra] = true;
+        if let Some(slot) = can.get_mut(n * stride + extra) {
+            *slot = true;
+        }
         for i in (0..n).rev() {
+            let Some(arg_i) = args.get(i) else { return Ok(false) };
+            let mask_i = can_drop_mask.get(i).copied().unwrap_or(0);
             let k_lo = i.saturating_sub(m);
             let k_hi = i.min(extra);
             for k in k_lo..=k_hi {
                 let j = i - k;
-                let keep_ok = j < m && can[(i + 1) * stride + k] && matches_input(&args[i], inputs[j])?;
-                let drop_ok = k < extra && can[(i + 1) * stride + (k + 1)] && ((can_drop_mask[i] & (1u32 << k)) != 0);
-                can[i * stride + k] = keep_ok || drop_ok;
+                let keep_ok = match (can.get((i + 1) * stride + k).copied(), inputs.get(j).copied()) {
+                    (Some(true), Some(inp)) => matches_input(arg_i, inp)?,
+                    _ => false,
+                };
+                let drop_ok = k < extra
+                    && can.get((i + 1) * stride + (k + 1)).copied() == Some(true)
+                    && ((mask_i & (1u32 << k)) != 0);
+                if let Some(slot) = can.get_mut(i * stride + k) {
+                    *slot = keep_ok || drop_ok;
+                }
             }
         }
-        if !can[0] {
+        if can.first().copied() != Some(true) {
             return Ok(false);
         }
         // Reconstruct `m` value arguments (preferring keeping non-const args and dropping const
         // args when both match an identical 0-slot scalar input).
         let mut k = 0usize;
-        for i in 0..n {
+        for (i, &arg_i) in args.iter().enumerate() {
+            let mask_i = can_drop_mask.get(i).copied().unwrap_or(0);
             let j = i - k;
-            let keep_ok = j < m && can[(i + 1) * stride + k] && matches_input(&args[i], inputs[j])?;
-            let drop_ok = k < extra && can[(i + 1) * stride + (k + 1)] && ((can_drop_mask[i] & (1u32 << k)) != 0);
-            if keep_ok && (!drop_ok || can_drop_mask[i] == 0) {
-                out.push(args[i]);
+            let keep_ok = match (can.get((i + 1) * stride + k).copied(), inputs.get(j).copied()) {
+                (Some(true), Some(inp)) => matches_input(&arg_i, inp)?,
+                _ => false,
+            };
+            let drop_ok = k < extra
+                && can.get((i + 1) * stride + (k + 1)).copied() == Some(true)
+                && ((mask_i & (1u32 << k)) != 0);
+            if keep_ok && (!drop_ok || mask_i == 0) {
+                out.push(arg_i);
             } else if drop_ok {
                 k += 1;
             } else {
@@ -1865,7 +1896,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                                     let rhs = match r {
                                         Region::Static => Region::Static,
                                         Region::Param(li) => {
-                                            let Some(&mapped) = usize::try_from(li).ok().and_then(|ix| own_slots.get(ix)) else { continue };
+                                            let Ok(ix) = usize::try_from(li) else { continue };
+                                            let Some(&mapped) = own_slots.get(ix) else { continue };
                                             if !matches!(mapped, Region::Param(_) | Region::Static) {
                                                 continue;
                                             }
@@ -1874,10 +1906,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                                         Region::Late { .. } => continue,
                                     };
                                     let Some(arg_slots) = slots.get(alo..ahi) else { continue };
-                                    if let Ok(rc) = RegionCol::lay(head_tys, arg_ty, &arity, arg_slots, self.alloc) {
-                                        has_adt_alias = true;
-                                        raw.push((rc, rhs));
-                                    }
+                                    let Ok(rc) = RegionCol::lay(head_tys, arg_ty, &arity, arg_slots, self.alloc) else {
+                                        continue;
+                                    };
+                                    has_adt_alias = true;
+                                    raw.push((rc, rhs));
                                 }
                             }
                         }
@@ -1925,10 +1958,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             let mut visited: [Option<Region>; 16] = [None; 16];
             let mut vlen = 1usize;
-            visited[0] = Some(long);
+            if let Some(first) = visited.first_mut() {
+                *first = Some(long);
+            }
             let mut i = 0usize;
             while i < vlen {
-                let Some(cur) = visited[i] else { break };
+                let Some(Some(cur)) = visited.get(i).copied() else { break };
                 i += 1;
                 for &(a, b) in edges.iter() {
                     if a != cur {
@@ -1937,8 +1972,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     if b == short {
                         return true;
                     }
-                    if !visited[..vlen].contains(&Some(b)) && vlen < visited.len() {
-                        visited[vlen] = Some(b);
+                    let seen = visited.get(..vlen).is_some_and(|s| s.contains(&Some(b)));
+                    if !seen && let Some(slot) = visited.get_mut(vlen) {
+                        *slot = Some(b);
                         vlen += 1;
                     }
                 }
@@ -1958,9 +1994,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 }
             });
             if !dominated {
-                if let Ok(cloned) = RegionCol::lay(head_tys, rc.ty(), &arity, rc.as_slice(), self.alloc) {
-                    out.push((cloned, *rhs));
-                }
+                let Ok(cloned) = RegionCol::lay(head_tys, rc.ty(), &arity, rc.as_slice(), self.alloc) else {
+                    continue;
+                };
+                out.push((cloned, *rhs));
             }
         }
         out
@@ -2030,12 +2067,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                             continue;
                         }
                         let Some(self_slots) = cv.col.child(0) else { continue };
-                        if let Ok(rc) = RegionCol::lay(head_tys, self_ty, &arity, self_slots, self.alloc) {
-                            let col_idx = cols_out.len();
-                            cols_out.push(rc);
-                            meta_out.push((assoc_item, lp.count(), views, col_idx));
-                            break;
-                        }
+                        let Ok(rc) = RegionCol::lay(head_tys, self_ty, &arity, self_slots, self.alloc) else {
+                            continue;
+                        };
+                        let col_idx = cols_out.len();
+                        cols_out.push(rc);
+                        meta_out.push((assoc_item, lp.count(), views, col_idx));
+                        break;
                     }
                 }
                 PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {

@@ -615,15 +615,15 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
                     && let Some(p) = names.module_path(owner)
                     && !p.rsplit("::").next().is_some_and(blaze_scope::blocks::is_block_module)
                 {
-                    let mut mod_out = String::new();
+                    out.clear();
                     for segment in shown_segments(p) {
-                        if !mod_out.is_empty() {
-                            mod_out.push_str("::");
+                        if !out.is_empty() {
+                            out.push_str("::");
                         }
-                        mod_out.push_str(segment);
+                        out.push_str(segment);
                     }
-                    if !mod_out.is_empty() {
-                        return Some(mod_out);
+                    if !out.is_empty() {
+                        return Some(out);
                     }
                 }
                 return None;
@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(impl_shown("# [doc = \"//\"] impl Default for Stat"), "<impl Default for Stat>");
         assert_eq!(impl_shown("impl Default for stat"), "<impl Default for stat>");
         let raw_doc = "#[cfg_attr(feature = \"arrow\", doc = r##\"let x = \"a]b\";\"##)]\nimpl ParquetMetaDataPushDecoder";
-        assert_eq!(impl_shown(raw_doc), "<impl ParquetMetaDataPushDecoder>");
+        assert!(impl_shown(raw_doc) == "<impl ParquetMetaDataPushDecoder>");
     }
 
     /// Named module keys (like `PathError::module`) live in `T_MODULES`, not `T_ITEMS`.
@@ -1178,12 +1178,12 @@ mod tests {
             block_mod: key(3),
             decoder_struct: key(4),
         };
-        assert_eq!(ItemShown::of_lib(src, src.root).path(), Some("parquet"));
-        assert_eq!(ItemShown::of_lib(src, src.push_decoder).path(), Some("parquet::file::metadata::push_decoder"));
-        assert_eq!(ItemShown::of_lib(src, src.block_mod).path(), None);
-        assert_eq!(
-            ItemShown::of_lib(src, src.decoder_struct).path(),
-            Some("parquet::file::metadata::push_decoder::ParquetMetaDataPushDecoder")
+        assert!(ItemShown::of_lib(src, src.root).path() == Some("parquet"));
+        assert!(ItemShown::of_lib(src, src.push_decoder).path() == Some("parquet::file::metadata::push_decoder"));
+        assert!(ItemShown::of_lib(src, src.block_mod).path().is_none());
+        assert!(
+            ItemShown::of_lib(src, src.decoder_struct).path()
+                == Some("parquet::file::metadata::push_decoder::ParquetMetaDataPushDecoder")
         );
     }
 

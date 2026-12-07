@@ -11,34 +11,49 @@
 //!    `ExProj` equalities and transitive supertrait `'static` on associated items, with strict
 //!    negative controls for unproven `'static` / unrelated lifetimes.
 
-use std::format;
-use std::string::String;
-use std::vec;
-
+use blaze_own::AVec;
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{ItemKey, LangItem, Mutbl, Name, PNode, PTy};
 
 use crate::one_call::{MalformedWhy, OneRuleWhy};
-use crate::region_fixture::{Decls, FnHead, ImplHead, P0, P1, P2, Run, alloc, checked};
+use crate::region_fixture::{Decls, FnHead, ImplHead, P0, P1, P2, Run, alloc};
 use crate::{AdtFacts, CalleeFacts, Facts, Form, InstCopy, Refusal, Region, Variance};
 
 const P3: Region = Region::Param(3);
 
 /// One shared `Facts` implementation across all four Wave 14B test suites so `Lower<Top100World, _>`
 /// monomorphizes once.
-#[derive(Default)]
 struct Top100World {
-    adts: vec::Vec<(ItemKey, AdtFacts)>,
-    deref_impls: vec::Vec<(ItemKey, ItemKey)>,
-    copy_args_none: vec::Vec<ItemKey>,
+    adts: AVec<'static, (ItemKey, AdtFacts)>,
+    deref_impls: AVec<'static, (ItemKey, ItemKey)>,
+    copy_args_none: AVec<'static, ItemKey>,
     inst_copy: Option<InstCopy<'static>>,
     inst_drop: Option<bool>,
-    field_counts: vec::Vec<(ItemKey, u32)>,
-    assoc_items: vec::Vec<(ItemKey, Name, ItemKey)>,
-    implied_params: vec::Vec<(u32, Region)>,
-    implied_regions: vec::Vec<(Region, Region)>,
+    field_counts: AVec<'static, (ItemKey, u32)>,
+    assoc_items: AVec<'static, (ItemKey, Name, ItemKey)>,
+    implied_params: AVec<'static, (u32, Region)>,
+    implied_regions: AVec<'static, (Region, Region)>,
     give_implied: bool,
-    variances: vec::Vec<(ItemKey, &'static [Variance])>,
+    variances: AVec<'static, (ItemKey, &'static [Variance])>,
+}
+
+impl Default for Top100World {
+    fn default() -> Self {
+        let a = alloc();
+        Self {
+            adts: AVec::new_in(a),
+            deref_impls: AVec::new_in(a),
+            copy_args_none: AVec::new_in(a),
+            inst_copy: None,
+            inst_drop: None,
+            field_counts: AVec::new_in(a),
+            assoc_items: AVec::new_in(a),
+            implied_params: AVec::new_in(a),
+            implied_regions: AVec::new_in(a),
+            give_implied: false,
+            variances: AVec::new_in(a),
+        }
+    }
 }
 
 impl Facts for Top100World {
@@ -140,26 +155,7 @@ impl Facts for Top100World {
 
 fn run_world(fx: &Fx, b: &Bb, owner: ItemKey, root: blaze_typeck::ExprId, world: &Top100World, decls: &Decls) -> Result<Run, Refusal> {
     let view = b.view(owner, root);
-    let mut ck = checked(fx, &view);
-    let regions = decls.lay(fx.t.view(), &mut ck.types);
-    let with = crate::region_fixture::WithRegions { base: world, regions: &regions };
-    let lowered = crate::lower(&view, &ck, &with, alloc())?;
-    let mut flow = String::new();
-    let _printed = lowered.flow.print(&mut flow);
-    let rec = blaze_flow::record::check(&lowered.flow, alloc()).expect("bounded flow check");
-    if let Some(coarse) = lowered.coarse
-        && !rec.borrows.is_empty()
-    {
-        return Err(coarse);
-    }
-    let mut lines = vec::Vec::new();
-    for m in rec.moves.iter() {
-        lines.push(format!("move {:?} at {:?} span {}..{}", m.kind, m.at, m.span.lo, m.span.hi));
-    }
-    for f in rec.borrows.iter() {
-        lines.push(format!("borrow {f:?}"));
-    }
-    Ok(Run { lines, stats: lowered.stats, flow, coarse: lowered.coarse })
+    crate::region_fixture::run(fx, &view, world, decls, crate::Plant::None)
 }
 
 fn assign_expr(b: &mut Bb, dummy: blaze_typeck::PatId, lhs: blaze_typeck::ExprId, rhs: blaze_typeck::ExprId) -> blaze_typeck::ExprId {
@@ -192,9 +188,9 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
 
     fn run_case(case: Case) -> Result<Run, Refusal> {
         let mut fx = Fx::new();
-        let deref_tr = fx.tr("Deref", 1, vec![], &["Target"]);
+        let deref_tr = fx.tr("Deref", 1, Default::default(), &["Target"]);
         fx.lang(LangItem::Deref, deref_tr);
-        let deref_mut_tr = fx.tr("DerefMut", 1, vec![], &[]);
+        let deref_mut_tr = fx.tr("DerefMut", 1, Default::default(), &[]);
         fx.lang(LangItem::DerefMut, deref_mut_tr);
 
         let s_k = fx.strukt("S", 0, &[]);
@@ -211,20 +207,20 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
         let p0_target = fx.alias(deref_tr, "Target", &[p0]);
         let p0_deref = fx.bound(deref_tr, &[p0]);
         let p0_deref_mut = fx.bound(deref_mut_tr, &[p0]);
-        let pin_deref = fx.imp("impl<P: Deref> Deref for Pin<P> { type Target = P::Target; }", 1, pin_p0, Some((deref_tr, &[])), &[("Target", p0_target)], vec![p0_deref]);
-        let pin_deref_mut = fx.imp("impl<P: DerefMut> DerefMut for Pin<P>", 1, pin_p0, Some((deref_mut_tr, &[])), &[], vec![p0_deref_mut]);
+        let pin_deref = fx.imp("impl<P: Deref> Deref for Pin<P> { type Target = P::Target; }", 1, pin_p0, Some((deref_tr, &[])), &[("Target", p0_target)], [p0_deref].into_iter().collect());
+        let pin_deref_mut = fx.imp("impl<P: DerefMut> DerefMut for Pin<P>", 1, pin_p0, Some((deref_mut_tr, &[])), &[], [p0_deref_mut].into_iter().collect());
 
         let frame_k = fx.strukt("Frame", 0, &[]);
         let frame_t = fx.adt(frame_k, &[]);
         let box_k = fx.strukt("MyBox", 2, &[]);
         let box_p = fx.adt(box_k, &[p0, p1]);
-        let box_deref = fx.imp("impl<T, A> Deref for MyBox<T, A> { type Target = T; }", 2, box_p, Some((deref_tr, &[])), &[("Target", p0)], vec![]);
+        let box_deref = fx.imp("impl<T, A> Deref for MyBox<T, A> { type Target = T; }", 2, box_p, Some((deref_tr, &[])), &[("Target", p0)], Default::default());
 
         let ref_p0 = fx.r(Mutbl::Not, p0);
         let rmut_p0 = fx.r(Mutbl::Mut, p0);
-        let _ref_deref = fx.imp("impl<T> Deref for &T", 1, ref_p0, Some((deref_tr, &[])), &[("Target", p0)], vec![]);
-        let _rmut_deref = fx.imp("impl<T> Deref for &mut T", 1, rmut_p0, Some((deref_tr, &[])), &[("Target", p0)], vec![]);
-        let _rmut_deref_mut = fx.imp("impl<T> DerefMut for &mut T", 1, rmut_p0, Some((deref_mut_tr, &[])), &[], vec![]);
+        let _ref_deref = fx.imp("impl<T> Deref for &T", 1, ref_p0, Some((deref_tr, &[])), &[("Target", p0)], Default::default());
+        let _rmut_deref = fx.imp("impl<T> Deref for &mut T", 1, rmut_p0, Some((deref_tr, &[])), &[("Target", p0)], Default::default());
+        let _rmut_deref_mut = fx.imp("impl<T> DerefMut for &mut T", 1, rmut_p0, Some((deref_mut_tr, &[])), &[], Default::default());
 
         let pin_rmut_rs = fx.adt(pin_k, &[r_mut_rs]);
         let ref_pin_rmut_rs = fx.r(Mutbl::Not, pin_rmut_rs);
@@ -234,10 +230,10 @@ fn pin_deref_forwarding_maps_target_slots_exact_without_coarse_deref_target() {
         let ref_pin_box = fx.r(Mutbl::Not, pin_box);
 
         let f = match case {
-            Case::RefOk => fx.func("ref_ok", 0, &[ref_pin_rmut_rs], rs, vec![]),
-            Case::RefBadOutlives => fx.func("ref_bad", 0, &[ref_pin_rmut_rs], rs, vec![]),
-            Case::MutWriteBad => fx.func("mut_write_bad", 0, &[rmut_pin_rmut_rs, rs], unit, vec![]),
-            Case::PinBoxOk => fx.func("pin_box_ok", 0, &[ref_pin_box], rs, vec![]),
+            Case::RefOk => fx.func("ref_ok", 0, &[ref_pin_rmut_rs], rs, Default::default()),
+            Case::RefBadOutlives => fx.func("ref_bad", 0, &[ref_pin_rmut_rs], rs, Default::default()),
+            Case::MutWriteBad => fx.func("mut_write_bad", 0, &[rmut_pin_rmut_rs, rs], unit, Default::default()),
+            Case::PinBoxOk => fx.func("pin_box_ok", 0, &[ref_pin_box], rs, Default::default()),
         };
         let _unused = rms;
         fx.finish();
@@ -352,15 +348,15 @@ fn inst_copy_unknown_single_move_passes_and_invalid_copy_or_move_refuses_bound()
         let r_arr = fx.r(Mutbl::Not, arr_t);
         let unit = fx.unit();
 
-        let consume = fx.func("consume", 0, &[arr_t], unit, vec![]);
-        let make = fx.func("make", 0, &[], arr_t, vec![]);
-        let use_ref = fx.func("use_ref", 0, &[r_arr], unit, vec![]);
+        let consume = fx.func("consume", 0, &[arr_t], unit, Default::default());
+        let make = fx.func("make", 0, &[], arr_t, Default::default());
+        let use_ref = fx.func("use_ref", 0, &[r_arr], unit, Default::default());
         let f = match case {
             Case::SingleMove | Case::BadDoubleUse | Case::BadMoveWhileBorrowed => {
-                fx.func("f", 0, &[arr_t], unit, vec![])
+                fx.func("f", 0, &[arr_t], unit, Default::default())
             }
-            Case::ReturnMove => fx.func("f", 0, &[], arr_t, vec![]),
-            Case::BadMoveBehindRef => fx.func("f", 0, &[r_arr], unit, vec![]),
+            Case::ReturnMove => fx.func("f", 0, &[], arr_t, Default::default()),
+            Case::BadMoveBehindRef => fx.func("f", 0, &[r_arr], unit, Default::default()),
         };
         fx.finish();
 
@@ -484,18 +480,18 @@ fn legacy_const_generics_call_strips_zero_slot_const_args_soundly() {
         let vec_t = fx.adt(vec_k, &[]);
         let ru8 = fx.r(Mutbl::Not, u8t);
 
-        let vget = fx.func("vget_lane_u64", 1, &[vec_t], u64t, vec![]);
+        let vget = fx.func("vget_lane_u64", 1, &[vec_t], u64t, Default::default());
         fx.const_param(vget, 0, i32t);
         fx.legacy_const_generics(vget, &[1]);
 
-        let pick = fx.func("pick_lane", 1, &[ru8], ru8, vec![]);
+        let pick = fx.func("pick_lane", 1, &[ru8], ru8, Default::default());
         fx.const_param(pick, 0, i32t);
         fx.legacy_const_generics(pick, &[1]);
 
         let f = match case {
-            Case::NeonVgetOk => fx.func("movemask", 0, &[vec_t], u64t, vec![]),
-            Case::LifetimeOk => fx.func("pick_ok", 0, &[ru8], ru8, vec![]),
-            Case::LifetimeBadEscape => fx.func("pick_bad", 0, &[ru8], ru8, vec![]),
+            Case::NeonVgetOk => fx.func("movemask", 0, &[vec_t], u64t, Default::default()),
+            Case::LifetimeOk => fx.func("pick_ok", 0, &[ru8], ru8, Default::default()),
+            Case::LifetimeBadEscape => fx.func("pick_bad", 0, &[ru8], ru8, Default::default()),
         };
         fx.finish();
 
@@ -551,8 +547,8 @@ fn legacy_const_generics_call_strips_zero_slot_const_args_soundly() {
     let mut fx = Fx::new();
     let u64t = fx.ty(PNode::Uint(blaze_typeck::UintTy::U64));
     let i32t = fx.ty(PNode::Int(blaze_typeck::IntTy::I32));
-    let plain = fx.func("plain", 0, &[u64t, i32t], u64t, vec![]);
-    let caller = fx.func("caller", 0, &[u64t], u64t, vec![]);
+    let plain = fx.func("plain", 0, &[u64t, i32t], u64t, Default::default());
+    let caller = fx.func("caller", 0, &[u64t], u64t, Default::default());
     fx.finish();
     let mut decls = Decls::new();
     // Deliberately declare `plain`'s head with only 1 input so `sc.args.len() == 2 > sc.inputs.len() == 1`
@@ -604,7 +600,7 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
         let p1 = fx.param(1);
         let p2 = fx.param(2);
 
-        let raw_cv = fx.tr("RawCondvar", 1, vec![], &["RawMutex"]);
+        let raw_cv = fx.tr("RawCondvar", 1, Default::default(), &["RawMutex"]);
         let mutex_k = fx.strukt("Mutex", 2, &[("r", p0), ("t", p1)]);
         let mutex_p01 = fx.adt(mutex_k, &[p0, p1]);
         let r_mutex_p01 = fx.r(Mutbl::Not, mutex_p01);
@@ -614,16 +610,16 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
         let rmut_p1 = fx.r(Mutbl::Mut, p1);
 
         // `fn deref_mut<'m, 'a, R: 'a, T: 'a>(g: &'m mut MutexGuard<'a, R, T>) -> &'m mut T`
-        let deref_mut_fn = fx.func("deref_mut", 2, &[rmut_guard_p01], rmut_p1, vec![]);
+        let deref_mut_fn = fx.func("deref_mut", 2, &[rmut_guard_p01], rmut_p1, Default::default());
         // `fn need_static<X: 'static>() -> u8`
-        let need_static_fn = fx.func("need_static", 1, &[], u8t, vec![]);
-        let need_static_val = fx.func("need_static_val", 1, &[p0], unit, vec![]);
+        let need_static_fn = fx.func("need_static", 1, &[], u8t, Default::default());
+        let need_static_val = fx.func("need_static_val", 1, &[p0], unit, Default::default());
 
-        let unsigned_tr = fx.tr("Unsigned", 1, vec![], &[]);
-        let array_size_tr = fx.tr("ArraySize", 1, vec![], &[]);
-        let plain_bound_tr = fx.tr("PlainBound", 1, vec![], &[]);
-        let out_user_tr = fx.tr("OutputSizeUser", 1, vec![], &["OutputSize"]);
-        let plain_user_tr = fx.tr("PlainUser", 1, vec![], &["Out"]);
+        let unsigned_tr = fx.tr("Unsigned", 1, Default::default(), &[]);
+        let array_size_tr = fx.tr("ArraySize", 1, Default::default(), &[]);
+        let plain_bound_tr = fx.tr("PlainBound", 1, Default::default(), &[]);
+        let out_user_tr = fx.tr("OutputSizeUser", 1, Default::default(), &["OutputSize"]);
+        let plain_user_tr = fx.tr("PlainUser", 1, Default::default(), &["Out"]);
         let out_assoc_item = fx.strukt("OutputSizeAssocItem", 0, &[]);
         let plain_assoc_item = fx.strukt("PlainOutAssocItem", 0, &[]);
 
@@ -649,28 +645,28 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
             Case::WaitWhileUntilOk => {
                 let b_cv = fx.bound(raw_cv, &[p1]);
                 let b_eq = fx.proj(raw_cv, &[p1], "RawMutex", p0);
-                fx.func("wait_while_until", 3, &[rmut_guard_until], unit, vec![b_cv, b_eq])
+                fx.func("wait_while_until", 3, &[rmut_guard_until], unit, [b_cv, b_eq].into_iter().collect())
             }
             Case::WaitWhileUntilBadStatic => {
                 let b_cv = fx.bound(raw_cv, &[p1]);
                 let b_eq = fx.proj(raw_cv, &[p1], "RawMutex", p0);
-                fx.func("wait_while_until_bad", 3, &[rmut_guard_until, p0], unit, vec![b_cv, b_eq])
+                fx.func("wait_while_until_bad", 3, &[rmut_guard_until, p0], unit, [b_cv, b_eq].into_iter().collect())
             }
             Case::WaitWhileOk => {
                 let b_cv = fx.bound(raw_cv, &[p0]);
-                fx.func("wait_while", 2, &[rmut_guard_while], unit, vec![b_cv])
+                fx.func("wait_while", 2, &[rmut_guard_while], unit, [b_cv].into_iter().collect())
             }
             Case::WaitWhileBadStatic => {
                 let b_cv = fx.bound(raw_cv, &[p0]);
-                fx.func("wait_while_bad", 2, &[rmut_guard_while, c_raw_mutex_p0], unit, vec![b_cv])
+                fx.func("wait_while_bad", 2, &[rmut_guard_while, c_raw_mutex_p0], unit, [b_cv].into_iter().collect())
             }
             Case::DigestOutputSizeOk => {
                 let b_user = fx.bound(out_user_tr, &[p0]);
-                fx.func("output_size", 1, &[d_output_size], unit, vec![b_user])
+                fx.func("output_size", 1, &[d_output_size], unit, [b_user].into_iter().collect())
             }
             Case::DigestOutputSizeBadPlain => {
                 let b_user = fx.bound(plain_user_tr, &[p0]);
-                fx.func("plain_size", 1, &[d_plain_out], unit, vec![b_user])
+                fx.func("plain_size", 1, &[d_plain_out], unit, [b_user].into_iter().collect())
             }
         };
         fx.finish();

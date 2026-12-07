@@ -2057,7 +2057,7 @@ pub struct CopyWalk<'a, 'c, F: Facts, A: Allocator + Copy> {
 
 /// Outcome of checking whether a type is `Copy`, separating a definitive non-`Copy` answer from
 /// an unresolved conditional `Copy` proof ([`InstCopy::Unknown`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyAns {
     Copy,
     NonCopy,
@@ -2087,7 +2087,10 @@ fn pty_is_copy_ans<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     list: impl Fn(List) -> Option<&'a [PTy]>,
     on_err: &impl Fn(CopyWalkError) -> E,
 ) -> Result<CopyAns, E> {
-    let root_ix = usize::try_from(root.0).unwrap_or(usize::MAX);
+    let root_ix = match usize::try_from(root.0) {
+        Ok(ix) => ix,
+        Err(_overflow) => usize::MAX,
+    };
     if let Some(cell) = walk.copy_memo.get(root_ix) {
         let v = cell.get();
         if v != 0 {
@@ -2138,7 +2141,11 @@ fn pty_is_copy_ans<'a, 'c, F: Facts, A: Allocator + Copy, E>(
         if steps > MOST_POSITIONS {
             return Err(on_err(CopyWalkError::Bound));
         }
-        if let Some(cell) = usize::try_from(t.0).ok().and_then(|ix| walk.copy_memo.get(ix)) {
+        let cell_opt = match usize::try_from(t.0) {
+            Ok(ix) => walk.copy_memo.get(ix),
+            Err(_overflow) => None,
+        };
+        if let Some(cell) = cell_opt {
             let v = cell.get();
             if v == 1 {
                 return set_false();
@@ -2216,7 +2223,10 @@ fn pty_is_copy_ans<'a, 'c, F: Facts, A: Allocator + Copy, E>(
             // b.map_err(invalid)?`: the second use read a moved closure (E0382).
             PNode::Closure { owner, ordinal, .. } => match walk.closures {
                 ClosureCopy::ByValueCaptures { owner: body_owner, ck, cap_offsets, cap_rows } if owner == body_owner => {
-                    let Some(&ce) = usize::try_from(ordinal).ok().and_then(|ix| ck.closures.column::<0>().get(ix)) else {
+                    let Ok(ix) = usize::try_from(ordinal) else {
+                        return Err(on_err(CopyWalkError::Malformed));
+                    };
+                    let Some(&ce) = ck.closures.column::<0>().get(ix) else {
                         return Err(on_err(CopyWalkError::Malformed));
                     };
                     let _ = (cap_offsets, cap_rows);
@@ -3268,12 +3278,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     fn is_copy_pty_ans(&self, root: PTy, e: ExprId) -> Result<CopyAns, Refusal> {
         let inline_slot = if self.copy_memo.is_empty() {
-            let slot = &self.copy_inline[(usize::try_from(root.0).unwrap_or(0)) & (INLINE_MEMO - 1)];
-            let (k, v) = slot.get();
-            if k == root.0 && v != 0 {
-                return Ok(if v == 2 { CopyAns::Copy } else { CopyAns::NonCopy });
+            let slot_opt = match usize::try_from(root.0) {
+                Ok(ix) => self.copy_inline.get(ix & (INLINE_MEMO - 1)),
+                Err(_overflow) => None,
+            };
+            if let Some(slot) = slot_opt {
+                let (k, v) = slot.get();
+                if k == root.0 && v != 0 {
+                    return Ok(if v == 2 { CopyAns::Copy } else { CopyAns::NonCopy });
+                }
             }
-            Some(slot)
+            slot_opt
         } else {
             None
         };

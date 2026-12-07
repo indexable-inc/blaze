@@ -193,7 +193,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 PNode::Dynamic(_) | PNode::FnPtr(..) if self.implied_given => {}
                 PNode::Alias { .. } => {
                     if under != u32::MAX {
-                        let outer_idx = usize::try_from(start).ok().and_then(|s| usize::try_from(under).ok().and_then(|u| s.checked_add(u)));
+                        let outer_idx = match (usize::try_from(start), usize::try_from(under)) {
+                            (Ok(s), Ok(u)) => s.checked_add(u),
+                            _ => None,
+                        };
                         if let Some(&outer) = outer_idx.and_then(|ix| self.origs.get(ix)) {
                             self.push_param_outlives_of_arg(t, outer, e)?;
                         }
@@ -413,7 +416,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         let facts: &'b F = self.facts;
         let regions = facts.regions();
         let head_tys = facts.region_tys().unwrap_or(self.tys);
-        let owner_views = regions.clauses(self.body.owner).ok();
+        let owner_views = match regions.clauses(self.body.owner) {
+            Ok(v) => Some(v),
+            Err(blaze_typeck::region_facts::RegionsUnread { .. }) => None,
+        };
         // `(ty, in_head_tys, alias_hops)`
         let mut stack: Vec<(PTy, bool, u8), A> = Vec::new_in(self.alloc);
         stack.push((arg, false, 0));
@@ -467,7 +473,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                         if a_args.len() != e_args.len() {
                             continue;
                         }
-                        if a_args.iter().zip(e_args.iter()).all(|(&a, &b)| erased_pty_eq(cur_tys, a, head_tys, b, 0)) {
+                        if a_args.iter().zip(e_args.iter()).all(|(&a, &b)| erased_pty_eq(cur_tys, a, head_tys, b)) {
                             stack.push((term, true, hops + 1));
                         }
                     }
@@ -495,38 +501,45 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
     let tys = facts.region_tys().unwrap_or(fallback_tys);
     let arity = crate::one_call::FactsArity { facts };
 
-    if let Ok(views) = regions.clauses(adt) {
-        if let Ok(outs) = regions.outlives(adt) {
-            let mut stack: Vec<(PTy, bool), A> = Vec::new_in(alloc);
-            let mut regs: Vec<Region, A> = Vec::new_in(alloc);
-            let mut params: Vec<u32, A> = Vec::new_in(alloc);
-            for o in outs.iter() {
-                let Outlives::Type { clause, region: target } = *o else { continue };
-                if !matches!(target, Region::Param(_) | Region::Static) {
-                    continue;
-                }
-                let Some(cv) = views.iter().find(|c| c.nth == clause) else { continue };
-                regs.clear();
-                params.clear();
-                if decompose_type_outlives(tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params).is_ok() {
-                    for &p in params.iter() {
-                        extracted.push((p, target));
+    match regions.clauses(adt) {
+        Ok(views) => {
+            match regions.outlives(adt) {
+                Ok(outs) => {
+                    let mut stack: Vec<(PTy, bool), A> = Vec::new_in(alloc);
+                    let mut regs: Vec<Region, A> = Vec::new_in(alloc);
+                    let mut params: Vec<u32, A> = Vec::new_in(alloc);
+                    for o in outs.iter() {
+                        let Outlives::Type { clause, region: target } = *o else { continue };
+                        if !matches!(target, Region::Param(_) | Region::Static) {
+                            continue;
+                        }
+                        let Some(cv) = views.iter().find(|c| c.nth == clause) else { continue };
+                        regs.clear();
+                        params.clear();
+                        let Ok(()) = decompose_type_outlives(tys, &arity, cv.col.ty(), cv.col.as_slice(), target, &mut stack, &mut regs, &mut params) else {
+                            continue;
+                        };
+                        for &p in params.iter() {
+                            extracted.push((p, target));
+                        }
                     }
                 }
+                Err(blaze_typeck::region_facts::RegionsUnread { .. }) => {}
+            }
+            let mut super_regs: Vec<Region, A> = Vec::new_in(alloc);
+            for cv in views.iter() {
+                let Ok(PNode::ExTrait(tr, tr_args_list)) = tys.node(cv.col.ty()) else { continue };
+                let Ok(tr_args) = tys.list(tr_args_list) else { continue };
+                let Some(&first) = tr_args.first() else { continue };
+                let Ok(PNode::Param(p)) = tys.node(first) else { continue };
+                super_regs.clear();
+                collect_supertrait_self_outlives(regions, tys, tr, cv.col.own(), &mut super_regs, alloc);
+                for &r in super_regs.iter() {
+                    extracted.push((p, r));
+                }
             }
         }
-        let mut super_regs: Vec<Region, A> = Vec::new_in(alloc);
-        for cv in views.iter() {
-            let Ok(PNode::ExTrait(tr, tr_args_list)) = tys.node(cv.col.ty()) else { continue };
-            let Ok(tr_args) = tys.list(tr_args_list) else { continue };
-            let Some(&first) = tr_args.first() else { continue };
-            let Ok(PNode::Param(p)) = tys.node(first) else { continue };
-            super_regs.clear();
-            collect_supertrait_self_outlives(regions, tys, tr, cv.col.own(), &mut super_regs, alloc);
-            for &r in super_regs.iter() {
-                extracted.push((p, r));
-            }
-        }
+        Err(blaze_typeck::region_facts::RegionsUnread { .. }) => {}
     }
 
     const MAX_ADT_FIELDS: u32 = 64;
@@ -547,53 +560,97 @@ pub(crate) fn extract_adt_param_outlives<F: Facts, A: Allocator + Copy>(
 }
 
 /// Structural region-erased equality between `a` (in `tys_a`) and `b` (in `tys_b`), bounded by
-/// recursion depth so malformed cycles never recurse unboundedly.
-fn erased_pty_eq(tys_a: blaze_typeck::PTys<'_>, a: PTy, tys_b: blaze_typeck::PTys<'_>, b: PTy, depth: u32) -> bool {
+/// an explicit fixed stack so malformed cycles never recurse or grow unboundedly.
+fn erased_pty_eq(tys_a: blaze_typeck::PTys<'_>, a: PTy, tys_b: blaze_typeck::PTys<'_>, b: PTy) -> bool {
     const MAX_EQ_DEPTH: u32 = 16;
-    if depth > MAX_EQ_DEPTH {
-        return false;
+    const MAX_EQ_STACK: usize = 64;
+    fn push_pair(stack: &mut [(PTy, PTy, u32); MAX_EQ_STACK], len: &mut usize, pa: PTy, pb: PTy, d: u32) -> bool {
+        let Some(slot) = stack.get_mut(*len) else {
+            return false;
+        };
+        *slot = (pa, pb, d);
+        *len += 1;
+        true
     }
-    let (Ok(na), Ok(nb)) = (tys_a.node(a), tys_b.node(b)) else {
-        return false;
-    };
-    let list_eq = |la: List, lb: List| -> bool {
+    fn push_list(
+        stack: &mut [(PTy, PTy, u32); MAX_EQ_STACK],
+        len: &mut usize,
+        tys_a: blaze_typeck::PTys<'_>,
+        tys_b: blaze_typeck::PTys<'_>,
+        la: List,
+        lb: List,
+        next_depth: u32,
+    ) -> bool {
         let (Ok(xa), Ok(xb)) = (tys_a.list(la), tys_b.list(lb)) else {
             return false;
         };
-        xa.len() == xb.len() && xa.iter().zip(xb.iter()).all(|(&ca, &cb)| erased_pty_eq(tys_a, ca, tys_b, cb, depth + 1))
-    };
-    match (na, nb) {
-        (PNode::Bool, PNode::Bool)
-        | (PNode::Char, PNode::Char)
-        | (PNode::Str, PNode::Str)
-        | (PNode::Never, PNode::Never) => true,
-        (PNode::Int(x), PNode::Int(y)) => x == y,
-        (PNode::Uint(x), PNode::Uint(y)) => x == y,
-        (PNode::Float(x), PNode::Float(y)) => x == y,
-        (PNode::Param(x), PNode::Param(y)) => x == y,
-        (PNode::ConstParam(x), PNode::ConstParam(y)) => x == y,
-        (PNode::Foreign(x), PNode::Foreign(y)) => x == y,
-        (PNode::Ref(ma, ia), PNode::Ref(mb, ib)) => ma == mb && erased_pty_eq(tys_a, ia, tys_b, ib, depth + 1),
-        (PNode::Ptr(ma, ia), PNode::Ptr(mb, ib)) => ma == mb && erased_pty_eq(tys_a, ia, tys_b, ib, depth + 1),
-        (PNode::OutRef(ia), PNode::OutRef(ib)) | (PNode::Slice(ia), PNode::Slice(ib)) => {
-            erased_pty_eq(tys_a, ia, tys_b, ib, depth + 1)
+        if xa.len() != xb.len() || *len + xa.len() > MAX_EQ_STACK {
+            return false;
         }
-        (PNode::Array(ia, la), PNode::Array(ib, lb)) => {
-            erased_pty_eq(tys_a, ia, tys_b, ib, depth + 1) && erased_pty_eq(tys_a, la, tys_b, lb, depth + 1)
+        for (&ea, &eb) in xa.iter().zip(xb.iter()) {
+            let Some(slot) = stack.get_mut(*len) else {
+                return false;
+            };
+            *slot = (ea, eb, next_depth);
+            *len += 1;
         }
-        (PNode::Tuple(la), PNode::Tuple(lb)) | (PNode::Union(la), PNode::Union(lb)) => list_eq(la, lb),
-        (PNode::Adt(ka, la), PNode::Adt(kb, lb)) | (PNode::Opaque(ka, la), PNode::Opaque(kb, lb)) | (PNode::FnDef(ka, la), PNode::FnDef(kb, lb)) => {
-            ka == kb && list_eq(la, lb)
-        }
-        (
-            PNode::Alias { trait_: ta, name: na_n, args: la },
-            PNode::Alias { trait_: tb, name: nb_n, args: lb },
-        ) => ta == tb && na_n == nb_n && list_eq(la, lb),
-        (PNode::ConstValue { ty: ta, bits: ba }, PNode::ConstValue { ty: tb, bits: bb }) => {
-            ba == bb && erased_pty_eq(tys_a, ta, tys_b, tb, depth + 1)
-        }
-        _ => false,
+        true
     }
+    let mut stack = [(a, b, 0u32); MAX_EQ_STACK];
+    let mut len = 1usize;
+    while len > 0 {
+        len -= 1;
+        let Some(&(ca, cb, depth)) = stack.get(len) else {
+            return false;
+        };
+        if depth > MAX_EQ_DEPTH {
+            return false;
+        }
+        let (Ok(na), Ok(nb)) = (tys_a.node(ca), tys_b.node(cb)) else {
+            return false;
+        };
+        let next_depth = depth + 1;
+        let ok = match (na, nb) {
+            (PNode::Bool, PNode::Bool)
+            | (PNode::Char, PNode::Char)
+            | (PNode::Str, PNode::Str)
+            | (PNode::Never, PNode::Never) => true,
+            (PNode::Int(x), PNode::Int(y)) => x == y,
+            (PNode::Uint(x), PNode::Uint(y)) => x == y,
+            (PNode::Float(x), PNode::Float(y)) => x == y,
+            (PNode::Param(x), PNode::Param(y)) => x == y,
+            (PNode::ConstParam(x), PNode::ConstParam(y)) => x == y,
+            (PNode::Foreign(x), PNode::Foreign(y)) => x == y,
+            (PNode::Ref(ma, ia), PNode::Ref(mb, ib)) => ma == mb && push_pair(&mut stack, &mut len, ia, ib, next_depth),
+            (PNode::Ptr(ma, ia), PNode::Ptr(mb, ib)) => ma == mb && push_pair(&mut stack, &mut len, ia, ib, next_depth),
+            (PNode::OutRef(ia), PNode::OutRef(ib)) | (PNode::Slice(ia), PNode::Slice(ib)) => {
+                push_pair(&mut stack, &mut len, ia, ib, next_depth)
+            }
+            (PNode::Array(ia, la), PNode::Array(ib, lb)) => {
+                push_pair(&mut stack, &mut len, ia, ib, next_depth) && push_pair(&mut stack, &mut len, la, lb, next_depth)
+            }
+            (PNode::Tuple(la), PNode::Tuple(lb)) | (PNode::Union(la), PNode::Union(lb)) => {
+                push_list(&mut stack, &mut len, tys_a, tys_b, la, lb, next_depth)
+            }
+            (PNode::Adt(ka, la), PNode::Adt(kb, lb))
+            | (PNode::Opaque(ka, la), PNode::Opaque(kb, lb))
+            | (PNode::FnDef(ka, la), PNode::FnDef(kb, lb)) => {
+                ka == kb && push_list(&mut stack, &mut len, tys_a, tys_b, la, lb, next_depth)
+            }
+            (
+                PNode::Alias { trait_: ta, name: na_n, args: la },
+                PNode::Alias { trait_: tb, name: nb_n, args: lb },
+            ) => ta == tb && na_n == nb_n && push_list(&mut stack, &mut len, tys_a, tys_b, la, lb, next_depth),
+            (PNode::ConstValue { ty: ta, bits: ba }, PNode::ConstValue { ty: tb, bits: bb }) => {
+                ba == bb && push_pair(&mut stack, &mut len, ta, tb, next_depth)
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 const MAX_TRAIT_LTS: usize = 16;

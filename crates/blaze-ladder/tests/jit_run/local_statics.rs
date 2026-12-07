@@ -1476,15 +1476,15 @@ pub extern \"C-unwind\" fn second_caller() -> i32 {
     let local_static_row = (0..cold_walk.len())
         .find(|&r| cold_walk.kind(r) == blaze_ladder::body_ids::RowKind::Static)
         .expect("control Rust static LOCAL_VAL must be walked as RowKind::Static");
-    assert_eq!(cold_prog.foreign_static(cold_walk.tabled(local_static_row)), None, "control Rust static must not be foreign");
+    assert!(cold_prog.foreign_static(cold_walk.tabled(local_static_row)).is_none(), "control Rust static must not be foreign");
 
     // 2. Warm walk of `main` on a fresh `Maker`: 0 re-makes.
     let warm_names = reader(&f);
     let mut warm_maker = Maker::new(warm_names, Some(main_key), &b, alloc());
     let (warm_walk, warm_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut warm_maker, alloc())
         .unwrap_or_else(|e| panic!("warm walk failed: {e}"));
-    assert_eq!(warm_counts.made, 0, "warm walk must reuse all cached records: {warm_counts}");
-    assert_eq!(warm_walk.len(), cold_walk.len());
+    assert!(warm_counts.made == 0, "warm walk must reuse all cached records: {warm_counts}");
+    assert!(warm_walk.len() == cold_walk.len());
 
     // 3. Brand-new second caller `second_caller` on a fresh `Maker` against the SAME warm store:
     // compiles ONLY `second_caller` (1 make) while verifying cached `environ`, `register`, `try_statx`,
@@ -1493,7 +1493,7 @@ pub extern \"C-unwind\" fn second_caller() -> i32 {
     let mut second_maker = Maker::new(second_names, Some(main_key), &b, alloc());
     let (_second_walk, second_counts) = walk_records(second_key, &EveryItem, &mut store, &b, &producer(), &mut second_maker, alloc())
         .unwrap_or_else(|e| panic!("second-caller warm walk failed on cached in-body foreign statics: {e}"));
-    assert_eq!(second_counts.made, 1, "second caller must compile only second_caller and reuse cached std-like callees: {second_counts}");
+    assert!(second_counts.made == 1, "second caller must compile only second_caller and reuse cached std-like callees: {second_counts}");
 }
 
 /// Regression for cold cached-`Typed` lazy runs of bodies performing overloaded `Deref`,

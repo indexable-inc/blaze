@@ -11,8 +11,6 @@
 //!    `why_on`, causing the shared `CoreWrapper`/`HmacCore`/`CtVariableCoreWrapper`/`typenum`
 //!    sub-DAG to be re-solved exponentially past `MAX_STEPS` (`4,194,304`).
 
-use std::vec::Vec;
-
 use crate::asks::Solve;
 use crate::diag::{Because, DiagCode};
 use crate::fixture::{Bb, Fx};
@@ -42,10 +40,10 @@ fn uint_bits(fx: &mut Fx, uterm: ItemKey, b0: ItemKey, b1: ItemKey, uint: ItemKe
 
 fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let mut fx = Fx::new();
-    let sized = fx.tr("Sized", 1, Vec::new(), &[]);
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
     fx.lang(LangItem::Sized, sized);
-    let clone = fx.tr("Clone", 1, Vec::new(), &[]);
-    let default = fx.tr("Default", 1, Vec::new(), &[]);
+    let clone = fx.tr("Clone", 1, Default::default(), &[]);
+    let default = fx.tr("Default", 1, Default::default(), &[]);
 
     let p0 = fx.param(0);
     let p1 = fx.param(1);
@@ -73,14 +71,14 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let t_true = fx.adt(true_, &[]);
     let t_false = fx.adt(false_, &[]);
 
-    let non_zero = fx.tr("NonZero", 1, Vec::new(), &[]);
-    fx.imp("impl NonZero for True", 0, t_true, Some((non_zero, &[])), &[], Vec::new());
+    let non_zero = fx.tr("NonZero", 1, Default::default(), &[]);
+    fx.imp("impl NonZero for True", 0, t_true, Some((non_zero, &[])), &[], Default::default());
 
-    let pcmp = fx.tr("PrivateCmp", 3, Vec::new(), &["Output"]);
-    fx.imp("impl<S> PrivateCmp<UTerm, S> for UTerm", 1, t_uterm, Some((pcmp, &[t_uterm, p0])), &[("Output", p0)], Vec::new());
+    let pcmp = fx.tr("PrivateCmp", 3, Default::default(), &["Output"]);
+    fx.imp("impl<S> PrivateCmp<UTerm, S> for UTerm", 1, t_uterm, Some((pcmp, &[t_uterm, p0])), &[("Output", p0)], Default::default());
     let uint_p0_p1 = fx.adt(uint, &[p0, p1]);
-    fx.imp("impl<U, B, S> PrivateCmp<UInt<U, B>, S> for UTerm", 3, t_uterm, Some((pcmp, &[uint_p0_p1, p2])), &[("Output", t_less)], Vec::new());
-    fx.imp("impl<U, B, S> PrivateCmp<UTerm, S> for UInt<U, B>", 3, uint_p0_p1, Some((pcmp, &[t_uterm, p2])), &[("Output", t_greater)], Vec::new());
+    fx.imp("impl<U, B, S> PrivateCmp<UInt<U, B>, S> for UTerm", 3, t_uterm, Some((pcmp, &[uint_p0_p1, p2])), &[("Output", t_less)], Default::default());
+    fx.imp("impl<U, B, S> PrivateCmp<UTerm, S> for UInt<U, B>", 3, uint_p0_p1, Some((pcmp, &[t_uterm, p2])), &[("Output", t_greater)], Default::default());
 
     let ul_b0 = fx.adt(uint, &[p0, t_b0]);
     let ur_b0 = fx.adt(uint, &[p1, t_b0]);
@@ -88,36 +86,36 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let ur_b1 = fx.adt(uint, &[p1, t_b1]);
     let rec_same = fx.alias(pcmp, "Output", &[p0, p1, p2]);
     let c_same = fx.bound(pcmp, &[p0, p1, p2]);
-    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B0>, S> for UInt<Ul, B0>", 3, ul_b0, Some((pcmp, &[ur_b0, p2])), &[("Output", rec_same)], Vec::from([c_same]));
-    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B1>, S> for UInt<Ul, B1>", 3, ul_b1, Some((pcmp, &[ur_b1, p2])), &[("Output", rec_same)], Vec::from([c_same]));
+    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B0>, S> for UInt<Ul, B0>", 3, ul_b0, Some((pcmp, &[ur_b0, p2])), &[("Output", rec_same)], [c_same].into_iter().collect());
+    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B1>, S> for UInt<Ul, B1>", 3, ul_b1, Some((pcmp, &[ur_b1, p2])), &[("Output", rec_same)], [c_same].into_iter().collect());
     let rec_less = fx.alias(pcmp, "Output", &[p0, p1, t_less]);
     let c_less = fx.bound(pcmp, &[p0, p1, t_less]);
-    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B1>, S> for UInt<Ul, B0>", 3, ul_b0, Some((pcmp, &[ur_b1, p2])), &[("Output", rec_less)], Vec::from([c_less]));
+    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B1>, S> for UInt<Ul, B0>", 3, ul_b0, Some((pcmp, &[ur_b1, p2])), &[("Output", rec_less)], [c_less].into_iter().collect());
     let rec_gt = fx.alias(pcmp, "Output", &[p0, p1, t_greater]);
     let c_gt = fx.bound(pcmp, &[p0, p1, t_greater]);
-    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B0>, S> for UInt<Ul, B1>", 3, ul_b1, Some((pcmp, &[ur_b0, p2])), &[("Output", rec_gt)], Vec::from([c_gt]));
+    fx.imp("impl<Ul, Ur, S> PrivateCmp<UInt<Ur, B0>, S> for UInt<Ul, B1>", 3, ul_b1, Some((pcmp, &[ur_b0, p2])), &[("Output", rec_gt)], [c_gt].into_iter().collect());
 
-    let is_less_priv = fx.tr("IsLessPrivate", 3, Vec::new(), &["Output"]);
-    fx.imp("impl<A, B> IsLessPrivate<B, Less> for A", 2, p0, Some((is_less_priv, &[p1, t_less])), &[("Output", t_true)], Vec::new());
-    fx.imp("impl<A, B> IsLessPrivate<B, Equal> for A", 2, p0, Some((is_less_priv, &[p1, t_equal])), &[("Output", t_false)], Vec::new());
-    fx.imp("impl<A, B> IsLessPrivate<B, Greater> for A", 2, p0, Some((is_less_priv, &[p1, t_greater])), &[("Output", t_false)], Vec::new());
+    let is_less_priv = fx.tr("IsLessPrivate", 3, Default::default(), &["Output"]);
+    fx.imp("impl<A, B> IsLessPrivate<B, Less> for A", 2, p0, Some((is_less_priv, &[p1, t_less])), &[("Output", t_true)], Default::default());
+    fx.imp("impl<A, B> IsLessPrivate<B, Equal> for A", 2, p0, Some((is_less_priv, &[p1, t_equal])), &[("Output", t_false)], Default::default());
+    fx.imp("impl<A, B> IsLessPrivate<B, Greater> for A", 2, p0, Some((is_less_priv, &[p1, t_greater])), &[("Output", t_false)], Default::default());
 
-    let is_less = fx.tr("IsLess", 2, Vec::new(), &["Output"]);
+    let is_less = fx.tr("IsLess", 2, Default::default(), &["Output"]);
     let cmp_eq = fx.alias(pcmp, "Output", &[p0, p1, t_equal]);
     let il_out = fx.alias(is_less_priv, "Output", &[p0, p1, cmp_eq]);
     let il_c0 = fx.bound(pcmp, &[p0, p1, t_equal]);
     let il_c1 = fx.bound(is_less_priv, &[p0, p1, cmp_eq]);
-    fx.imp("impl<A, B> IsLess<B> for A", 2, p0, Some((is_less, &[p1])), &[("Output", il_out)], Vec::from([il_c0, il_c1]));
+    fx.imp("impl<A, B> IsLess<B> for A", 2, p0, Some((is_less, &[p1])), &[("Output", il_out)], [il_c0, il_c1].into_iter().collect());
 
-    let is_le_priv = fx.tr("IsLessOrEqualPrivate", 3, Vec::new(), &["Output"]);
-    fx.imp("impl<A, B> IsLessOrEqualPrivate<B, Less> for A", 2, p0, Some((is_le_priv, &[p1, t_less])), &[("Output", t_true)], Vec::new());
-    fx.imp("impl<A, B> IsLessOrEqualPrivate<B, Equal> for A", 2, p0, Some((is_le_priv, &[p1, t_equal])), &[("Output", t_true)], Vec::new());
-    fx.imp("impl<A, B> IsLessOrEqualPrivate<B, Greater> for A", 2, p0, Some((is_le_priv, &[p1, t_greater])), &[("Output", t_false)], Vec::new());
+    let is_le_priv = fx.tr("IsLessOrEqualPrivate", 3, Default::default(), &["Output"]);
+    fx.imp("impl<A, B> IsLessOrEqualPrivate<B, Less> for A", 2, p0, Some((is_le_priv, &[p1, t_less])), &[("Output", t_true)], Default::default());
+    fx.imp("impl<A, B> IsLessOrEqualPrivate<B, Equal> for A", 2, p0, Some((is_le_priv, &[p1, t_equal])), &[("Output", t_true)], Default::default());
+    fx.imp("impl<A, B> IsLessOrEqualPrivate<B, Greater> for A", 2, p0, Some((is_le_priv, &[p1, t_greater])), &[("Output", t_false)], Default::default());
 
-    let is_le = fx.tr("IsLessOrEqual", 2, Vec::new(), &["Output"]);
+    let is_le = fx.tr("IsLessOrEqual", 2, Default::default(), &["Output"]);
     let ile_out = fx.alias(is_le_priv, "Output", &[p0, p1, cmp_eq]);
     let ile_c1 = fx.bound(is_le_priv, &[p0, p1, cmp_eq]);
-    fx.imp("impl<A, B> IsLessOrEqual<B> for A", 2, p0, Some((is_le, &[p1])), &[("Output", ile_out)], Vec::from([il_c0, ile_c1]));
+    fx.imp("impl<A, B> IsLessOrEqual<B> for A", 2, p0, Some((is_le, &[p1])), &[("Output", ile_out)], [il_c0, ile_c1].into_iter().collect());
 
     // U32 = 0b100000, U64 = 0b1000000, U256 = 0b100000000
     let u32_ty = uint_bits(&mut fx, uterm, b0, b1, uint, &[true, false, false, false, false, false]);
@@ -133,23 +131,23 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let core_wrap = fx.strukt("CoreWrapper", 1, &[]);
     let hmac_core = fx.strukt("HmacCore", 1, &[]);
 
-    let hash_marker = fx.tr("HashMarker", 1, Vec::new(), &[]);
-    let mac_marker = fx.tr("MacMarker", 1, Vec::new(), &[]);
-    let block_size = fx.tr("BlockSizeUser", 1, Vec::new(), &["BlockSize"]);
-    let output_size = fx.tr("OutputSizeUser", 1, Vec::new(), &["OutputSize"]);
+    let hash_marker = fx.tr("HashMarker", 1, Default::default(), &[]);
+    let mac_marker = fx.tr("MacMarker", 1, Default::default(), &[]);
+    let block_size = fx.tr("BlockSizeUser", 1, Default::default(), &["BlockSize"]);
+    let output_size = fx.tr("OutputSizeUser", 1, Default::default(), &["OutputSize"]);
     let sup_bs = fx.bound(block_size, &[p0]);
-    let buf_kind = fx.tr("BufferKindUser", 1, Vec::from([sup_bs]), &["BufferKind"]);
-    let core_proxy = fx.tr("CoreProxy", 1, Vec::new(), &["Core"]);
-    let update_core = fx.tr("UpdateCore", 1, Vec::from([sup_bs]), &[]);
+    let buf_kind = fx.tr("BufferKindUser", 1, [sup_bs].into_iter().collect(), &["BufferKind"]);
+    let core_proxy = fx.tr("CoreProxy", 1, Default::default(), &["Core"]);
+    let update_core = fx.tr("UpdateCore", 1, [sup_bs].into_iter().collect(), &[]);
     let sup_uc = fx.bound(update_core, &[p0]);
     let sup_os = fx.bound(output_size, &[p0]);
     let sup_bk = fx.bound(buf_kind, &[p0]);
-    let fixed_core = fx.tr("FixedOutputCore", 1, Vec::from([sup_uc, sup_os]), &[]);
-    let var_core = fx.tr("VariableOutputCore", 1, Vec::from([sup_uc, sup_os, sup_bk]), &[]);
-    let update = fx.tr("Update", 1, Vec::new(), &[]);
-    let fixed_out = fx.tr("FixedOutput", 1, Vec::from([sup_os]), &[]);
-    let digest = fx.tr("Digest", 1, Vec::from([sup_os]), &[]);
-    let mac = fx.tr("Mac", 1, Vec::from([sup_os]), &[]);
+    let fixed_core = fx.tr("FixedOutputCore", 1, [sup_uc, sup_os].into_iter().collect(), &[]);
+    let var_core = fx.tr("VariableOutputCore", 1, [sup_uc, sup_os, sup_bk].into_iter().collect(), &[]);
+    let update = fx.tr("Update", 1, Default::default(), &[]);
+    let fixed_out = fx.tr("FixedOutput", 1, [sup_os].into_iter().collect(), &[]);
+    let digest = fx.tr("Digest", 1, [sup_os].into_iter().collect(), &[]);
+    let mac = fx.tr("Mac", 1, [sup_os].into_iter().collect(), &[]);
 
     let mut_p0 = fx.r(Mutbl::Mut, p0);
     fx.trait_fn(digest, "update", true, &[mut_p0, u8_], unit);
@@ -162,14 +160,14 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     }
 
     // Sha256VarCore impls
-    fx.imp("impl HashMarker for Sha256VarCore", 0, t_sha_var, Some((hash_marker, &[])), &[], Vec::new());
-    fx.imp("impl Clone for Sha256VarCore", 0, t_sha_var, Some((clone, &[])), &[], Vec::new());
-    fx.imp("impl Default for Sha256VarCore", 0, t_sha_var, Some((default, &[])), &[], Vec::new());
-    fx.imp("impl BlockSizeUser for Sha256VarCore", 0, t_sha_var, Some((block_size, &[])), &[("BlockSize", u64_ty)], Vec::new());
-    fx.imp("impl OutputSizeUser for Sha256VarCore", 0, t_sha_var, Some((output_size, &[])), &[("OutputSize", u32_ty)], Vec::new());
-    fx.imp("impl BufferKindUser for Sha256VarCore", 0, t_sha_var, Some((buf_kind, &[])), &[("BufferKind", t_eager)], Vec::new());
-    fx.imp("impl UpdateCore for Sha256VarCore", 0, t_sha_var, Some((update_core, &[])), &[], Vec::new());
-    fx.imp("impl VariableOutputCore for Sha256VarCore", 0, t_sha_var, Some((var_core, &[])), &[], Vec::new());
+    fx.imp("impl HashMarker for Sha256VarCore", 0, t_sha_var, Some((hash_marker, &[])), &[], Default::default());
+    fx.imp("impl Clone for Sha256VarCore", 0, t_sha_var, Some((clone, &[])), &[], Default::default());
+    fx.imp("impl Default for Sha256VarCore", 0, t_sha_var, Some((default, &[])), &[], Default::default());
+    fx.imp("impl BlockSizeUser for Sha256VarCore", 0, t_sha_var, Some((block_size, &[])), &[("BlockSize", u64_ty)], Default::default());
+    fx.imp("impl OutputSizeUser for Sha256VarCore", 0, t_sha_var, Some((output_size, &[])), &[("OutputSize", u32_ty)], Default::default());
+    fx.imp("impl BufferKindUser for Sha256VarCore", 0, t_sha_var, Some((buf_kind, &[])), &[("BufferKind", t_eager)], Default::default());
+    fx.imp("impl UpdateCore for Sha256VarCore", 0, t_sha_var, Some((update_core, &[])), &[], Default::default());
+    fx.imp("impl VariableOutputCore for Sha256VarCore", 0, t_sha_var, Some((var_core, &[])), &[], Default::default());
 
     // CtVariableCoreWrapper<T, OutSize> impls
     let ct_ty = fx.adt(ct_var, &[p0, p1]);
@@ -178,66 +176,63 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let t_bk = fx.alias(buf_kind, "BufferKind", &[p0]);
     let t_bs_lt = fx.alias(is_less, "Output", &[t_bs, u256_ty]);
     let out_le = fx.alias(is_le, "Output", &[p1, t_os]);
-    let ct_where = |fx: &mut Fx, extra: Option<PClause>| -> Vec<PClause> {
-        let mut v = Vec::new();
-        if let Some(e) = extra {
-            v.push(e);
-        }
-        v.push(fx.bound(var_core, &[p0]));
-        v.push(fx.bound(is_le, &[p1, t_os]));
-        v.push(fx.bound(non_zero, &[out_le]));
-        v.push(fx.bound(is_less, &[t_bs, u256_ty]));
-        v.push(fx.bound(non_zero, &[t_bs_lt]));
-        v
+    let ct_where = |fx: &mut Fx, extra: Option<PClause>| {
+        extra.into_iter().chain([
+            fx.bound(var_core, &[p0]),
+            fx.bound(is_le, &[p1, t_os]),
+            fx.bound(non_zero, &[out_le]),
+            fx.bound(is_less, &[t_bs, u256_ty]),
+            fx.bound(non_zero, &[t_bs_lt]),
+        ])
     };
     let c_hm = fx.bound(hash_marker, &[p0]);
-    let w = ct_where(&mut fx, Some(c_hm));
+    let w = ct_where(&mut fx, Some(c_hm)).collect();
     fx.imp("impl<T, O> HashMarker for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((hash_marker, &[])), &[], w);
     let c_cl = fx.bound(clone, &[p0]);
-    let w = ct_where(&mut fx, Some(c_cl));
+    let w = ct_where(&mut fx, Some(c_cl)).collect();
     fx.imp("impl<T, O> Clone for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((clone, &[])), &[], w);
-    let w = ct_where(&mut fx, None);
+    let w = ct_where(&mut fx, None).collect();
     fx.imp("impl<T, O> Default for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((default, &[])), &[], w);
-    let w = ct_where(&mut fx, None);
+    let w = ct_where(&mut fx, None).collect();
     fx.imp("impl<T, O> BlockSizeUser for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((block_size, &[])), &[("BlockSize", t_bs)], w);
-    let w = ct_where(&mut fx, None);
+    let w = ct_where(&mut fx, None).collect();
     fx.imp("impl<T, O> OutputSizeUser for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((output_size, &[])), &[("OutputSize", p1)], w);
-    let w = ct_where(&mut fx, None);
+    let w = ct_where(&mut fx, None).collect();
     fx.imp("impl<T, O> BufferKindUser for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((buf_kind, &[])), &[("BufferKind", t_bk)], w);
-    let w = ct_where(&mut fx, None);
+    let w = ct_where(&mut fx, None).collect();
     fx.imp("impl<T, O> UpdateCore for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((update_core, &[])), &[], w);
-    let w = ct_where(&mut fx, None);
+    let w = ct_where(&mut fx, None).collect();
     fx.imp("impl<T, O> FixedOutputCore for CtVariableCoreWrapper<T, O>", 2, ct_ty, Some((fixed_core, &[])), &[], w);
 
     // CoreWrapper<T> impls
     let cw_ty = fx.adt(core_wrap, &[p0]);
-    let cw_where = |fx: &mut Fx, extras: &[PClause]| -> Vec<PClause> {
-        let mut v = Vec::from(extras);
-        v.push(fx.bound(buf_kind, &[p0]));
-        v.push(fx.bound(is_less, &[t_bs, u256_ty]));
-        v.push(fx.bound(non_zero, &[t_bs_lt]));
-        v
+    let cw_where = |fx: &mut Fx, extras: [Option<PClause>; 2]| {
+        extras.into_iter().flatten().chain([
+            fx.bound(buf_kind, &[p0]),
+            fx.bound(is_less, &[t_bs, u256_ty]),
+            fx.bound(non_zero, &[t_bs_lt]),
+        ])
     };
-    let w = cw_where(&mut fx, &[]);
+    let w = cw_where(&mut fx, [None, None]).collect();
     fx.imp("impl<T> CoreProxy for CoreWrapper<T>", 1, cw_ty, Some((core_proxy, &[])), &[("Core", p0)], w);
     let c_hm = fx.bound(hash_marker, &[p0]);
-    let w = cw_where(&mut fx, &[c_hm]);
+    let w = cw_where(&mut fx, [Some(c_hm), None]).collect();
     fx.imp("impl<T> HashMarker for CoreWrapper<T>", 1, cw_ty, Some((hash_marker, &[])), &[], w);
     let c_mm = fx.bound(mac_marker, &[p0]);
-    let w = cw_where(&mut fx, &[c_mm]);
+    let w = cw_where(&mut fx, [Some(c_mm), None]).collect();
     fx.imp("impl<T> MacMarker for CoreWrapper<T>", 1, cw_ty, Some((mac_marker, &[])), &[], w);
     let c_def = fx.bound(default, &[p0]);
-    let w = cw_where(&mut fx, &[c_def]);
+    let w = cw_where(&mut fx, [Some(c_def), None]).collect();
     fx.imp("impl<T> Default for CoreWrapper<T>", 1, cw_ty, Some((default, &[])), &[], w);
     let c_os = fx.bound(output_size, &[p0]);
-    let w = cw_where(&mut fx, &[c_os]);
+    let w = cw_where(&mut fx, [Some(c_os), None]).collect();
     fx.imp("impl<T> OutputSizeUser for CoreWrapper<T>", 1, cw_ty, Some((output_size, &[])), &[("OutputSize", t_os)], w);
     let c_uc = fx.bound(update_core, &[p0]);
-    let w = cw_where(&mut fx, &[c_uc]);
+    let w = cw_where(&mut fx, [Some(c_uc), None]).collect();
     fx.imp("impl<T> Update for CoreWrapper<T>", 1, cw_ty, Some((update, &[])), &[], w);
     let c_fc = fx.bound(fixed_core, &[p0]);
     let c_bk_eq = fx.proj(buf_kind, &[p0], "BufferKind", t_eager);
-    let w = cw_where(&mut fx, &[c_fc, c_bk_eq]);
+    let w = cw_where(&mut fx, [Some(c_fc), Some(c_bk_eq)]).collect();
     fx.imp("impl<T> FixedOutput for CoreWrapper<T>", 1, cw_ty, Some((fixed_out, &[])), &[], w);
 
     // HmacCore<D> impls (intentionally lacks `Default` and `HashMarker`, like real `hmac 0.12`)
@@ -246,8 +241,8 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let dc_bs = fx.alias(block_size, "BlockSize", &[d_core]);
     let dc_os = fx.alias(output_size, "OutputSize", &[d_core]);
     let dc_bs_lt = fx.alias(is_less, "Output", &[dc_bs, u256_ty]);
-    let hmac_where = |fx: &mut Fx| -> Vec<PClause> {
-        Vec::from([
+    let hmac_where = |fx: &mut Fx| {
+        [
             fx.bound(core_proxy, &[p0]),
             fx.bound(hash_marker, &[d_core]),
             fx.bound(update_core, &[d_core]),
@@ -258,19 +253,20 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
             fx.bound(clone, &[d_core]),
             fx.bound(is_less, &[dc_bs, u256_ty]),
             fx.bound(non_zero, &[dc_bs_lt]),
-        ])
+        ]
+        .into_iter()
     };
-    let w = hmac_where(&mut fx);
+    let w = hmac_where(&mut fx).collect();
     fx.imp("impl<D> MacMarker for HmacCore<D>", 1, hc_ty, Some((mac_marker, &[])), &[], w);
-    let w = hmac_where(&mut fx);
+    let w = hmac_where(&mut fx).collect();
     fx.imp("impl<D> BufferKindUser for HmacCore<D>", 1, hc_ty, Some((buf_kind, &[])), &[("BufferKind", t_eager)], w);
-    let w = hmac_where(&mut fx);
+    let w = hmac_where(&mut fx).collect();
     fx.imp("impl<D> BlockSizeUser for HmacCore<D>", 1, hc_ty, Some((block_size, &[])), &[("BlockSize", dc_bs)], w);
-    let w = hmac_where(&mut fx);
+    let w = hmac_where(&mut fx).collect();
     fx.imp("impl<D> OutputSizeUser for HmacCore<D>", 1, hc_ty, Some((output_size, &[])), &[("OutputSize", dc_os)], w);
-    let w = hmac_where(&mut fx);
+    let w = hmac_where(&mut fx).collect();
     fx.imp("impl<D> UpdateCore for HmacCore<D>", 1, hc_ty, Some((update_core, &[])), &[], w);
-    let w = hmac_where(&mut fx);
+    let w = hmac_where(&mut fx).collect();
     fx.imp("impl<D> FixedOutputCore for HmacCore<D>", 1, hc_ty, Some((fixed_core, &[])), &[], w);
 
     // Blanket impls for Digest & Mac
@@ -279,9 +275,9 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
     let d_up = fx.bound(update, &[p0]);
     let d_hm = fx.bound(hash_marker, &[p0]);
     let d_mm = fx.bound(mac_marker, &[p0]);
-    let imp_digest = fx.imp("impl<D: FixedOutput + Default + Update + HashMarker> Digest for D", 1, p0, Some((digest, &[])), &[], Vec::from([d_fo, d_def, d_up, d_hm]));
+    let imp_digest = fx.imp("impl<D: FixedOutput + Default + Update + HashMarker> Digest for D", 1, p0, Some((digest, &[])), &[], [d_fo, d_def, d_up, d_hm].into_iter().collect());
     fx.impl_fn(imp_digest, "update", true, &[mut_p0, u8_], unit);
-    let imp_mac = fx.imp("impl<T: Update + FixedOutput + MacMarker> Mac for T", 1, p0, Some((mac, &[])), &[], Vec::from([d_up, d_fo, d_mm]));
+    let imp_mac = fx.imp("impl<T: Update + FixedOutput + MacMarker> Mac for T", 1, p0, Some((mac, &[])), &[], [d_up, d_fo, d_mm].into_iter().collect());
     fx.impl_fn(imp_mac, "update", true, &[mut_p0, u8_], unit);
 
     // Concrete Hmac<Sha256> = CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, U32>>>>
@@ -292,12 +288,12 @@ fn build_world(include_mac_in_scope: bool) -> HmacWorld {
 
     // Helper `fn need_digest<D: Digest>(_: D)`
     let c_dig = fx.bound(digest, &[p0]);
-    let need_digest = fx.func("need_digest", 1, &[p0], unit, Vec::from([c_dig]));
+    let need_digest = fx.func("need_digest", 1, &[p0], unit, [c_dig].into_iter().collect());
     fx.use_path("need_digest", Def::Fn(need_digest));
 
-    let hmac_update_both = fx.func("hmac_update_both", 0, &[hmac_sha, u8_], unit, Vec::new());
-    let hmac_update_digest_only = fx.func("hmac_update_digest_only", 0, &[hmac_sha, u8_], unit, Vec::new());
-    let hmac_need_digest = fx.func("hmac_need_digest", 0, &[hmac_sha], unit, Vec::new());
+    let hmac_update_both = fx.func("hmac_update_both", 0, &[hmac_sha, u8_], unit, Default::default());
+    let hmac_update_digest_only = fx.func("hmac_update_digest_only", 0, &[hmac_sha, u8_], unit, Default::default());
+    let hmac_need_digest = fx.func("hmac_need_digest", 0, &[hmac_sha], unit, Default::default());
 
     fx.finish();
     HmacWorld { fx, hmac_update_both, hmac_update_digest_only, hmac_need_digest, digest }
@@ -356,12 +352,15 @@ fn hmac_sha2_missing_method_digest_only_reports_e0599_bounded() {
     let mut solve = Solve::default();
     ty.add_solver_counts(&mut solve);
     let steps = solve.stats.frames + solve.stats.candidates + solve.stats.reruns;
-    let codes: Vec<DiagCode> = c.diags.iter().map(|d| d.code).collect();
-    assert_eq!(codes, std::vec![DiagCode::NoMethod], "expected single E0599, got {:?}", c.diags);
+    assert!(
+        c.diags.len() == 1 && c.diags[0].code == DiagCode::NoMethod,
+        "expected single E0599, got {:?}",
+        c.diags
+    );
     let Some(Because::Unmet { goal: crate::diag::UnmetGoal::Trait { trait_, .. }, leaf: Some(_) }) = c.diags[0].because else {
         panic!("expected E0599 with unmet Digest bound and failing leaf clause, got {:?}", c.diags[0].because);
     };
-    assert_eq!(trait_, w.digest, "expected unmet Digest trait");
+    assert!(trait_ == w.digest, "expected unmet Digest trait");
     assert!(solve.stats.cache_hits > 0, "expected solver cache hits > 0 (Rule 23), got {:?}", solve.stats);
     assert!(steps < 5_000, "expected < 5,000 solver steps on E0599 why_no walk, got {steps}: {:?}", solve.stats);
 }
@@ -389,8 +388,11 @@ fn hmac_sha2_unsatisfied_digest_bound_reports_e0277_bounded() {
     let mut solve = Solve::default();
     ty.add_solver_counts(&mut solve);
     let steps = solve.stats.frames + solve.stats.candidates + solve.stats.reruns;
-    let codes: Vec<DiagCode> = c.diags.iter().map(|d| d.code).collect();
-    assert_eq!(codes, std::vec![DiagCode::Unsatisfied], "expected single E0277, got {:?}", c.diags);
+    assert!(
+        c.diags.len() == 1 && c.diags[0].code == DiagCode::Unsatisfied,
+        "expected single E0277, got {:?}",
+        c.diags
+    );
     assert!(solve.stats.cache_hits > 0, "expected solver cache hits > 0 (Rule 23), got {:?}", solve.stats);
     assert!(steps < 5_000, "expected < 5,000 solver steps on E0277 why_no walk, got {steps}: {:?}", solve.stats);
 }

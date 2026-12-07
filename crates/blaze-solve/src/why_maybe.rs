@@ -260,21 +260,23 @@ impl<'a> MaybeLog<'a> {
             return;
         }
         if let Some(&idx) = self.index.get(&input) {
-            if let Some(r) = usize::try_from(idx).ok().and_then(|i| self.rows.get_mut(i)) {
+            let Ok(i) = usize::try_from(idx) else { return };
+            if let Some(r) = self.rows.get_mut(i) {
                 r.verdict = verdict;
             }
             return;
         }
-        if self.rows.len() < MAX_WHY_ROWS
-            && let Ok(idx) = u32::try_from(self.rows.len())
-        {
+        if self.rows.len() < MAX_WHY_ROWS {
+            let Ok(idx) = u32::try_from(self.rows.len()) else { return };
             self.rows.push(Row { input, verdict });
             self.index.insert(input, idx);
         }
     }
 
     fn row(&self, input: u32) -> Option<&Row> {
-        self.index.get(&input).and_then(|&idx| usize::try_from(idx).ok()).and_then(|i| self.rows.get(i))
+        let &idx = self.index.get(&input)?;
+        let Ok(i) = usize::try_from(idx) else { return None };
+        self.rows.get(i)
     }
 
     /// The chain from `root` (see the module doc). `maybe`: the root's answer was ambiguous.

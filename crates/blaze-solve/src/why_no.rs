@@ -225,12 +225,13 @@ impl<'a> NoLog<'a> {
 
     fn row_mut(&mut self, input: u32) -> Option<&mut Row> {
         if let Some(&idx) = self.index.get(&input) {
-            return usize::try_from(idx).ok().and_then(|i| self.rows.get_mut(i));
+            let Ok(i) = usize::try_from(idx) else { return None };
+            return self.rows.get_mut(i);
         }
         if self.rows.len() >= MAX_WHY_ROWS {
             return None;
         }
-        let idx = u32::try_from(self.rows.len()).ok()?;
+        let Ok(idx) = u32::try_from(self.rows.len()) else { return None };
         self.rows.push(Row { input, failed: None, refused: 0, first_refused: None, negative: None });
         self.index.insert(input, idx);
         self.rows.last_mut()
@@ -268,7 +269,9 @@ impl<'a> NoLog<'a> {
     }
 
     fn row(&self, input: u32) -> Option<&Row> {
-        self.index.get(&input).and_then(|&idx| usize::try_from(idx).ok()).and_then(|i| self.rows.get(i))
+        let &idx = self.index.get(&input)?;
+        let Ok(i) = usize::try_from(idx) else { return None };
+        self.rows.get(i)
     }
 
     /// The chain from `root` (see the module doc). `holds`: the root's answer was not No.
