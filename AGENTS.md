@@ -53,8 +53,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ## Core Rules
 
-37 core rules below (all 91 in `.agents/skills/*/SKILL.md` + `releasing`; edit `rules.rs` & run
-`write`).
+38 core rules (all 105 in `.agents/skills/*/SKILL.md` + `releasing`; edit `rules.rs`, run `write`).
 
 ### Memory and data (skill `memory-and-data`)
 - **11. bump-allocate**: Unified bstd containers (using alloc + region/DropWith); no Frame*/Unmanaged*/A*/<A>/std/leak.
@@ -104,6 +103,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
 - **48. agents-are-a-cost**: Root: ONLY subagents; write parallel disjoint lanes, build once on ONE warm builder/merge-train.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
+- **105. no-scratch-store-bypass**: Never bypass a broken ~/.blaze/store with scratch /tmp BLAZE_HOME; stop and fix store bugs as P0.
 
 ### Landing (skill `landing`)
 - **37. land-through-pr**: Land finished work at once by PR + smoke (admin-merge when verified) and fast-forward base.
