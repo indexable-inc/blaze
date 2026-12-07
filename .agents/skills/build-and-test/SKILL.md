@@ -403,6 +403,9 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
   integration/smoke/merge pass, removed immediately on merge), in new files or one area's files,
   with the edit tools or `ast-grep` only; a lane writes and commits and runs nothing else, and the
   main agent builds once and admits; never `git stash`.
+- **Pause-and-resume lane coordination.** When a P0 blocker or local `blaze` binary upgrade needs
+  100% CPU or a clean store, message parallel lanes to `HOLD` at zero CPU. Keep their worktrees intact
+  and wake them in small batches once unblocked.
 - A lane's brief names the home (its `tools/homes.txt` row) of every shared helper the lane will
   need, and the `tools/switches.txt` row its piece opens or closes (`one-concept-one-home`).
 - Builds, tests, smokes and benchmarks run on the Mac (rule 34); in CI, cross-compile all targets in parallel on ONE fast runner (`ix-cpu-32` via `--target` + `Sysroot::Pinned`) and reserve OS-specific runners strictly for native kernel execution checks.
@@ -414,8 +417,11 @@ From [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#wo
   user projects, demos, `bstd`, Blaze-edition crates, and end-to-end smokes. Errors go back to the
   lane at once.
 - Rounds on the green head: verify unit tests & DSTs in seconds via targeted `blaze test -p <crate>`,
-  then verify `blaze check` / `blaze test` on real projects and extension crates (and standalone
-  `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` before landing).
+  then verify `blaze check` / `blaze test` on real projects and extension crates. Before landing, use
+  JIT-first `blaze build -p blaze-cli -p blaze-launcher`. Use `--bundle` + PGO hot tier for portable
+  binaries and canaries. Never use `--aot-experimental` on `blaze-cli` for local upgrades, dev
+  iteration, or daily canaries. Reserve it for fast ~10s `blaze-fact-shim` backend/linker smokes and
+  explicit milestone static drops.
 - Before a merge: the hello-world smoke of a release blaze built from the exact merge commit
   (`proof-before-merge`, the `landing` skill).
 - **Fail-fast by cost order & tightest loop first (`sharpen-your-tools`):** Order checks strictly
