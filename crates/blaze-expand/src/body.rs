@@ -65,6 +65,27 @@ pub struct ParserWords<'a> {
     pub word_at: AVec<'a, u32>,
 }
 
+impl ParserWords<'_> {
+    /// The nonempty source-token range of each parser word. Invisible delimiters
+    /// are skipped; a lifetime spans its apostrophe and name.
+    pub fn source_tokens<'s>(
+        &'s self,
+        stream: &'s TokenStream<'_>,
+    ) -> impl Iterator<Item = core::ops::Range<usize>> + 's {
+        let tokens = stream.tokens();
+        let mut quote = None;
+        self.word_at.windows(2).enumerate().filter_map(move |(at, limits)| {
+            if limits[0] != limits[1] {
+                return Some(quote.take().unwrap_or(at)..at + 1);
+            }
+            if matches!(tokens[at].kind, TokenKind::Punct { char: '\'', .. }) {
+                quote = Some(at);
+            }
+            None
+        })
+    }
+}
+
 /// The parser's words for `stream`, in `alloc`.
 pub fn parser_words<'a>(stream: &TokenStream<'_>, alloc: Alloc<'a>) -> ParserWords<'a> {
     let mut words = Vec::new_in(alloc);
@@ -176,47 +197,27 @@ pub fn body_words<'a>(stream: &TokenStream<'_>, this: ContentId, alloc: Alloc<'a
     let mut words: AVec<'a, BodyWord> = Vec::with_capacity_in(tokens.len(), alloc);
     let mut text = AString::new_in(alloc);
     let mut glued = false;
-    // The token before was a lifetime's `'`, which started the word its name ends.
-    let mut after_quote = false;
-    for (at, token) in tokens.iter().enumerate() {
-        // A lifetime is two tokens, `'` and its name, and one parser word (`words_of`: the
-        // `'` takes the next token, whatever it is, as its name): the word starts at the `'`,
-        // so its text is the whole `'name` the lowering keys a label by, and its hygiene is
-        // the name's. Any other token starts a word when the next token's word is a later
-        // one: an invisible group's delimiters start none and join the word before.
-        let name_of_lifetime = after_quote;
-        let quote = !name_of_lifetime
-            && matches!(token.kind, TokenKind::Punct { char: '\'', .. })
-            && at + 1 < tokens.len();
-        after_quote = quote;
-        let starts = quote || (!name_of_lifetime && parser.word_at[at + 1] > parser.word_at[at]);
-        if starts {
-            let start = crate::tokens::index(text.len());
-            let ctx = match quote {
-                true => tokens[at + 1].ctx,
-                false => token.ctx,
-            };
-            let mark = stream.text_mark_of(ctx, this);
-            words.push(BodyWord {
-                text: (start, start),
-                token: crate::tokens::index(at),
-                end: crate::tokens::index(at + if quote { 2 } else { 1 }),
-                hygiene: mark.map_or(0, |m| m.hygiene),
-                parent_hygiene: template_parent_hygiene(stream, ctx, this),
-                mark,
-                space_before: !glued,
-            });
-        }
-        if !is_invisible(token.kind) {
-            glued = glues(token.kind);
-        }
+    for range in parser.source_tokens(stream) {
+        let start = crate::tokens::index(text.len());
+        let last = tokens[range.end - 1];
+        let ctx = last.ctx;
+        let mark = stream.text_mark_of(ctx, this);
         // `$crate` "refers to the crate defining the macro" (the Reference, "Macros By
         // Example", Hygiene): written as `$crate`; its crate is its word's mark
         // (`BodyWord::mark`), which the lowering keeps beside the text.
-        write_token(stream, token, &mut text);
-        if let Some(word) = words.last_mut() {
-            word.text.1 = crate::tokens::index(text.len());
+        for token in &tokens[range.clone()] {
+            write_token(stream, token, &mut text);
         }
+        words.push(BodyWord {
+            text: (start, crate::tokens::index(text.len())),
+            token: crate::tokens::index(range.start),
+            end: crate::tokens::index(range.end),
+            hygiene: mark.map_or(0, |m| m.hygiene),
+            parent_hygiene: template_parent_hygiene(stream, ctx, this),
+            mark,
+            space_before: !glued,
+        });
+        glued = glues(last.kind);
     }
     BodyWords { parser, words, text }
 }

@@ -1,4 +1,4 @@
-//! LLM-first source & slice inspection view over `blaze-file-items` + `front2::inspect`:
+//! LLM-first source & slice inspection view over `blaze-zir` + `front2::inspect`:
 //!
 //! Renders a file, a 1-based line slice (`file.rs:100-180`), or a named item (`file.rs::Item` /
 //! `file.rs::Type::method`) with:
@@ -20,11 +20,12 @@
 use core::alloc::Allocator;
 use core::fmt::Write as _;
 
-use blaze_file_items::{Bodies, Extensions, Outline, detect_blaze_extensions, outline_with_extensions};
 use blaze_hash::cap::Map;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
 use blaze_surface::{Attr, AttrKind, Item, ItemDetail, ItemIndex, ItemKind};
+use blaze_zir::file_items::{Outline, outline_with_extensions};
+use blaze_zir::{Bodies, Extensions, detect_blaze_extensions};
 use edition::PackageEdition;
 
 use crate::guarded::{Covariant, format_scratch, guard};

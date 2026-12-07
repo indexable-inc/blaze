@@ -278,7 +278,7 @@ pub fn is_panic_runtime(names: &Names<'_>, krate: usize) -> bool {
     runtime_attr(root.text, &root.outline)
 }
 
-fn runtime_attr(text: &str, outline: &blaze_file_items::Outline<'_>) -> bool {
+fn runtime_attr(text: &str, outline: &blaze_zir::file_items::Outline<'_>) -> bool {
     outline.file_attrs().iter().any(|a| {
         if !a.inner {
             return false;
@@ -295,7 +295,7 @@ fn marked_runtime<'n, S: NamesSource<'n>>(names: S, krate: usize, alloc: Alloc<'
     }
     let text = names.file_text(krate, 0)?;
     let edition = names.edition_of(krate)?;
-    Some(runtime_attr(text, &blaze_file_items::outline(text, edition, alloc)))
+    Some(runtime_attr(text, &blaze_zir::file_items::outline(text, edition, alloc)))
 }
 
 /// The definition a call of the std-internal declaration named `name` runs, under the

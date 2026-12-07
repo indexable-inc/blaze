@@ -9,17 +9,15 @@
 //! context: `$crate` was rendered `crate` with no mark, so `crate::inner!` was looked up in the
 //! calling crate, where there is no `inner`, and `S` was never declared.
 
-use std::vec::Vec;
-
 use blaze_expand::{
     Call, CallSite, Ctx, DefAt, DefSite, Delim, Edition, ExpandCx, Expanded, Export, HostAsk, HostError, HostWhy,
     IncludeAs, Included, LitKind, LocalInner, MacroDefinition, MarkOf, Place, PlaceOf, ProcCall, Produced, Raw,
     Spacing, TokenKind, TokenStream, call_key, expand, lex, lex_inside,
 };
-use blaze_file_items::{Outline, outline, outline_tokens};
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AString, AVec, Alloc, format_in};
 use blaze_surface::{ItemIndex, Namespace, PathKind};
+use blaze_zir::file_items::{Outline, outline, outline_tokens};
 
 use super::entry::{Texts, input, resolved};
 use crate::names::Written;
@@ -66,14 +64,15 @@ dep::a!();
 static DEEP: Texts = Texts(&[&[("/user/lib.rs", DEEP_USER)], &[("/dep/lib.rs", DEEP_DEP)]]);
 
 /// Where `name` written in the user crate's root resolves: the defining crate's index.
-fn declared_in(texts: &'static Texts, name: &'static str) -> Result<usize, std::string::String> {
+fn declared_in(texts: &'static Texts, name: &'static str) -> Result<usize, AString<'static>> {
     let crates = [input("user", "/user/lib.rs", &[("dep", 1)]), input("dep", "/dep/lib.rs", &[])];
     let names = resolved(&crates, texts);
-    let segments: &'static [&'static str] = std::vec![name].leak();
+    let segments = &[name];
+    let alloc = heap();
     names
-        .item_at(names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments }, heap())
+        .item_at(names.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments }, alloc)
         .map(|at| at.krate)
-        .map_err(|e| std::format!("{e:?}; notes {:?}", names.notes(0)))
+        .map_err(|e| format_in!(alloc, "{e:?}; notes {:?}", names.notes(0)))
 }
 
 /// Rule: `b!`, called in `a!`'s expansion, takes `($crate::inner)` as `a!`'s tokens, the
@@ -133,7 +132,7 @@ fn site() -> CallSite {
 /// expansion rendered as `expand_decls` renders it, its tokens sealed with the call's key, and
 /// the nested call's input as [`ExpansionTokens::input`] cuts it (with that key and the
 /// text between the nested call's braces).
-fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, &'static str, Vec<Option<u32>>) {
+fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, AString<'static>, AVec<'static, Option<u32>>) {
     let alloc = heap();
     let body = lex("() => { b!{ (Hidden) } };", Edition::E2021, alloc).expect("the body lexes");
     let at = DefAt { site: DefSite { krate: DEP_KEY, module: None }, edition: Edition::E2021, export: Export::Exported, local_inner: LocalInner::No, transparency: None };
@@ -156,17 +155,15 @@ fn nested_input_of_def_site_name() -> (TokenStream<'static>, ContentId, &'static
         alloc,
     )
     .expect("the expansion renders");
-    let text: &'static str = std::boxed::Box::leak(text.as_str().into());
     let key = call_key(&def, &call).0;
     let mut sealed = expansion.tokens.clone();
     sealed.seal(key);
-    let sealed: &'static TokenStream<'static> = std::boxed::Box::leak(std::boxed::Box::new(sealed));
-    let tokens = ExpansionTokens { stream: sealed, text, places: places.leak_static(), words: words.leak_static() };
+    let tokens = ExpansionTokens { stream: &sealed, text: &text, places: &places, words: &words };
     let (open, close) = (text.find('{').expect("the nested call's brace"), text.rfind('}').expect("its close"));
     let inside = &text[open + 1..close];
     let nested = tokens.input(inside, InputCut::Inside).expect("the nested input is a range of the expansion's tokens");
-    let written: Vec<Option<u32>> = nested.written(alloc).iter().copied().collect();
-    (nested.copy_in(alloc).expect("the range copies"), key, inside, written)
+    let written = nested.written(alloc);
+    (nested.copy_in(alloc).expect("the range copies"), key, AString::from_str_in(inside, alloc), written)
 }
 
 /// Rule: a definition-site name (`Hidden`, written in `m!`'s body) passed through the nested
@@ -181,8 +178,8 @@ fn a_def_site_name_through_a_nested_call_keeps_its_hygiene() {
     let mark = copy.hygiene(copy.tokens()[at].ctx).mark.expect("`Hidden` keeps the definition's mark");
     assert_eq!(mark.site.krate, DEP_KEY, "the mark is the definition's");
     assert_eq!(mark.of, MarkOf::Outer(key), "the outer expansion's own mark is sealed with its call's key");
-    assert_eq!(written, [Some(0), Some(1), Some(2)], "the input's tokens indexed as written");
-    let lexed = lex_inside(inside, Edition::E2021, heap()).expect("the text lexes");
+    assert_eq!(written.as_slice(), &[Some(0), Some(1), Some(2)], "the input's tokens indexed as written");
+    let lexed = lex_inside(&inside, Edition::E2021, heap()).expect("the text lexes");
     let again = (0..lexed.len()).find(|&i| lexed.text_at(i) == "Hidden").expect("the text holds `Hidden`");
     assert!(lexed.hygiene(lexed.tokens()[again].ctx).mark.is_none(), "control: the lexed text has lost the mark");
 }
@@ -193,9 +190,9 @@ fn a_def_site_name_through_a_nested_call_keeps_its_hygiene() {
 #[test]
 fn equal_input_text_with_different_contexts_is_two_keys() {
     let (copy, _, inside, _) = nested_input_of_def_site_name();
-    let lexed = lex_inside(inside, Edition::E2021, heap()).expect("the text lexes");
-    let texts = |s: &TokenStream<'_>| (0..s.len()).map(|i| std::string::String::from(s.text_at(i))).collect::<Vec<_>>();
-    assert_eq!(texts(&copy), texts(&lexed), "the two inputs have equal text");
+    let lexed = lex_inside(&inside, Edition::E2021, heap()).expect("the text lexes");
+    assert!((0..copy.len()).map(|i| copy.text_at(i)).eq((0..lexed.len()).map(|i| lexed.text_at(i))),
+        "the two inputs have equal text");
     let body = lex("($($t:tt)*) => {};", Edition::E2021, heap()).expect("the body lexes");
     let at = DefAt { site: DefSite { krate: USER_KEY, module: None }, edition: Edition::E2021, export: Export::Local, local_inner: LocalInner::No, transparency: None };
     let def = MacroDefinition::rules(body, at);
@@ -268,6 +265,38 @@ fn check_recorded_oracle(stream: &TokenStream<'_>, edition: Edition, expect_reco
         let from_text = outline(rendered.as_str(), edition, alloc);
         assert_outlines_identical(&from_tokens, &from_text, ctx);
     }
+}
+
+#[test]
+fn nested_input_indexes_follow_the_rendered_negative_literal_and_dollar_punctuation() {
+    let alloc = heap();
+    let edition = Edition::E2021;
+    let root = Ctx::root(edition);
+    let mut stream = TokenStream::new_in(alloc);
+    stream.open(Delim::Paren, root).unwrap();
+    stream.literal(LitKind::Integer, "-1i32", 3, root).unwrap();
+    stream.punct(',', Spacing::Alone, root).unwrap();
+    stream.punct('$', Spacing::Alone, root).unwrap();
+    stream.literal(LitKind::Str, "crate", 0, root).unwrap();
+    stream.close(Delim::Paren, root).unwrap();
+    let mut places = AVec::new_in(alloc);
+    let mut words = AVec::new_in(alloc);
+    let text = render_with(
+        &stream, Some(USER_KEY), |_| Some(DEP_KEY),
+        &mut |at, start, end, krate| {
+            assert!(krate.is_none());
+            places.push((start as u32, end as u32, at as u32));
+        },
+        Some(&mut words), None, alloc,
+    ).expect("the stream renders");
+    let tokens = ExpansionTokens { stream: &stream, text: &text, places: &places, words: &words };
+    let inside = &text[1..text.len() - 1];
+    let input = tokens.input(inside, InputCut::Inside).expect("the parentheses delimit the input");
+    assert_eq!(input.written(alloc).as_slice(), &[Some(0), Some(2), Some(3), Some(4)]);
+    let written = lex_inside(inside, edition, alloc).expect("the rendered input lexes");
+    assert!((0..written.len()).map(|at| written.text_at(at)).eq(["", "1i32", "", "", "crate"]));
+    assert!(matches!(written.tokens()[3].kind, TokenKind::Punct { char: '$', .. }));
+    assert!(matches!(written.tokens()[4].kind, TokenKind::Literal { kind: LitKind::Str, .. }));
 }
 
 /// Expands `macro_rules! m { $body }` with `input` in `edition`, returning the expanded stream.

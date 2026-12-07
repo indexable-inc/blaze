@@ -225,20 +225,9 @@ pub fn token_word(kind: TokenKind) -> u32 {
     }
 }
 
-fn origin_word(origin: TokenOrigin) -> u64 {
-    let (tag, value) = match origin {
-        TokenOrigin::Input(at) => (0, at),
-        TokenOrigin::AttrArgs(at) => (1, at),
-        TokenOrigin::Def(at) => (2, at),
-        TokenOrigin::Params(at) => (3, at),
-        TokenOrigin::Made(transparency) => (4, u32::from(transparency.byte())),
-    };
-    u64::from(value) << 3 | tag
-}
-
 /// An optional origin: 0 for none, else its word plus one.
 fn origin_option(origin: Option<TokenOrigin>) -> u64 {
-    origin.map_or(0, |origin| origin_word(origin) + 1)
+    origin.map_or(0, |origin| origin.to_word() + 1)
 }
 
 /// The columns while they are written, each in the writer's allocator.
@@ -299,7 +288,7 @@ impl Expansion<'_> {
         let mut c = Columns::new_in(alloc);
         write_stream(&mut c, &self.tokens);
         for origin in self.origins.iter() {
-            c.leb(RecordColumn::Origins, origin_word(*origin));
+            c.leb(RecordColumn::Origins, origin.to_word());
         }
         for nested in self.nested.iter() {
             let kind = match nested.kind {
@@ -324,14 +313,8 @@ impl Expansion<'_> {
             }
         }
         for hole in self.holes.iter() {
-            let of = match hole.of {
-                HoleOf::Line => 0,
-                HoleOf::Column => 1,
-                HoleOf::File => 2,
-                HoleOf::ModulePath => 3,
-            };
             c.leb(RecordColumn::Holes, u64::from(hole.token));
-            c.put(RecordColumn::Holes, &[of]);
+            c.put(RecordColumn::Holes, &[hole.of as u8]);
         }
         for read in self.reads.list() {
             let kind = match read.kind {
@@ -748,18 +731,6 @@ pub(crate) fn edition_of(bits: u64) -> Option<Edition> {
     Edition::from_byte(u8::try_from(bits).ok()?)
 }
 
-fn origin_of(word: u64) -> Option<TokenOrigin> {
-    let value = u32::try_from(word >> 3).ok()?;
-    Some(match word & 0b111 {
-        0 => TokenOrigin::Input(value),
-        1 => TokenOrigin::AttrArgs(value),
-        2 => TokenOrigin::Def(value),
-        3 => TokenOrigin::Params(value),
-        4 => TokenOrigin::Made(Transparency::from_byte(u8::try_from(value).ok()?)?),
-        _ => return None,
-    })
-}
-
 /// The reader of one record: each column and how far it is read.
 struct Reader<'b> {
     columns: [Col<'b>; COLUMNS],
@@ -824,7 +795,7 @@ impl<'a> Expansion<'a> {
         for _ in 0..len {
             let origins = r.col(RecordColumn::Origins);
             let word = origins.u64()?;
-            let origin = origin_of(word).ok_or_else(|| origins.bad("an origin of no kind"))?;
+            let origin = TokenOrigin::from_word(word).ok_or_else(|| origins.bad("an origin of no kind"))?;
             exp.origins.push(origin);
         }
         let token_at = |col: &Col<'_>, at: u32| match (at as usize) < len {
@@ -872,13 +843,7 @@ impl<'a> Expansion<'a> {
         while holes.more() {
             let token = holes.u32()?;
             let token = token_at(&*holes, token)?;
-            let of = match holes.byte()? {
-                0 => HoleOf::Line,
-                1 => HoleOf::Column,
-                2 => HoleOf::File,
-                3 => HoleOf::ModulePath,
-                _ => return Err(holes.bad("a hole of no kind")),
-            };
+            let of = HoleOf::from_byte(holes.byte()?).ok_or_else(|| holes.bad("a hole of no kind"))?;
             exp.holes.push(Hole { token, of });
         }
         read_reads(&mut r, &mut exp)?;
@@ -1044,7 +1009,7 @@ fn read_diagnostics(
     let origin = |col: &mut Col<'_>| -> Result<Option<TokenOrigin>, RecordError> {
         match col.u64()? {
             0 => Ok(None),
-            word => origin_of(word - 1).map(Some).ok_or_else(|| col.bad("an origin of no kind")),
+            word => TokenOrigin::from_word(word - 1).map(Some).ok_or_else(|| col.bad("an origin of no kind")),
         }
     };
     let present = |col: &mut Col<'_>| -> Result<bool, RecordError> {

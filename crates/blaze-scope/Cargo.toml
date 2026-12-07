@@ -39,7 +39,7 @@ blaze-unicode.workspace = true
 # blaze-own already depends on it.
 blaze-memchr.workspace = true
 # task/lower.rs: `Outline`, a file's items, which the source lowering reads.
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 # task/lower.rs: `Hasher`, the keys of the lowered items and the cfg's digest.
 blaze-ids.workspace = true
 # resolve.rs: the item macros a crate's names need, expanded as the solver names them.

@@ -6,7 +6,7 @@
 //! where it has one, as one call's.
 //!
 //! The soundness property (every name a real expansion writes is allowed by its call's summary) is
-//! in blaze-names-source's tests: it needs blaze-file-items' outline of the expansion, which
+//! in blaze-scope's tests: it needs ZIR's outline of the expansion, which
 //! depends on this crate.
 //!
 //! Expected line: `macro writes: 24 definitions, 4 calls, every summary as derived by hand`.

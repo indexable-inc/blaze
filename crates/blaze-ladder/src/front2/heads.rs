@@ -4580,7 +4580,7 @@ impl<'n> Store<'n> {
             super::anon::file_parts_marks(anon_marks, cond_key, text, marks, &[(prefix_usize, body_expr)], alloc)
                 .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
             if let (Some((owner_item, offset)), Some(prefix)) = (located, prefix)
-                && blaze_file_items::nested::may_write_block(body_expr)
+                && blaze_zir::nested::may_write_block(body_expr)
                 && let Ok(len) = u32::try_from(body_expr.len())
             {
                 with alloc = alloc {
@@ -4758,7 +4758,7 @@ impl<'n> Store<'n> {
             let cond_key = keys.member(owner_ck, MemberKind::Anon, member_name.0.as_str()).map_err(HeadError::Key)?;
             k += 1;
             if let (Some(owner_item), Some(offset), Some(prefix)) = (owner_lib, offset, prefix)
-                && blaze_file_items::nested::may_write_block(body_expr)
+                && blaze_zir::nested::may_write_block(body_expr)
                 && let Ok(len) = u32::try_from(body_expr.len())
             {
                 self.locals.file_head_anon(cond_key, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
@@ -4952,7 +4952,7 @@ impl<'n> Store<'n> {
         let Some((ty_text, value_text)) = found else { return Ok(()) };
         let ty_prefix = "const _: ".len();
         let val_prefix = ty_prefix + ty_text.len() + " = ".len();
-        if blaze_file_items::nested::may_write_block(value_text)
+        if blaze_zir::nested::may_write_block(value_text)
             && let Some(offset) = blaze_scope::expansion_origins::offset_in(owner_text, value_text)
             && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
         {
@@ -6171,15 +6171,15 @@ impl<'n> Store<'n> {
     fn head_owner_item<S: NamesSource<'n>>(names: S, key: LibKey) -> Option<(LibKey, &'n str)> {
         let it = names.seeded_text_of(key)?;
         match names.detail_of(key)? {
-            ItemDetail::Impl => it.impl_header.filter(|h| blaze_file_items::nested::has_writing_block(h)).map(|h| (key, h)),
+            ItemDetail::Impl => it.impl_header.filter(|h| blaze_zir::nested::has_writing_block(h)).map(|h| (key, h)),
             ItemDetail::Trait => {
-                let head = blaze_file_items::nested::trait_head(it.text);
-                blaze_file_items::nested::has_writing_block(head).then_some((key, head))
+                let head = blaze_zir::nested::trait_head(it.text);
+                blaze_zir::nested::has_writing_block(head).then_some((key, head))
             }
-            ItemDetail::TraitAlias | ItemDetail::TypeAlias => blaze_file_items::nested::has_writing_block(it.text).then_some((key, it.text)),
-            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => blaze_file_items::nested::adt_has_writing_block(it.text).then_some((key, it.text)),
+            ItemDetail::TraitAlias | ItemDetail::TypeAlias => blaze_zir::nested::has_writing_block(it.text).then_some((key, it.text)),
+            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => blaze_zir::nested::adt_has_writing_block(it.text).then_some((key, it.text)),
             ItemDetail::Fn { body_holds_items } | ItemDetail::Const { body_holds_items } | ItemDetail::Static { body_holds_items } => {
-                (body_holds_items || blaze_file_items::nested::has_writing_block(it.text)).then_some((key, it.text))
+                (body_holds_items || blaze_zir::nested::has_writing_block(it.text)).then_some((key, it.text))
             }
             _ => None,
         }
@@ -6190,9 +6190,9 @@ impl<'n> Store<'n> {
     /// const blocks.
     fn head_owner_member(member_lib: LibKey, detail: ItemDetail, text: &'n str) -> Option<(LibKey, &'n str)> {
         match detail {
-            ItemDetail::TypeAlias => blaze_file_items::nested::has_writing_block(text).then_some((member_lib, text)),
+            ItemDetail::TypeAlias => blaze_zir::nested::has_writing_block(text).then_some((member_lib, text)),
             ItemDetail::Fn { body_holds_items } | ItemDetail::Const { body_holds_items } | ItemDetail::Static { body_holds_items } => {
-                (body_holds_items || blaze_file_items::nested::has_writing_block(text)).then_some((member_lib, text))
+                (body_holds_items || blaze_zir::nested::has_writing_block(text)).then_some((member_lib, text))
             }
             _ => None,
         }
@@ -7226,7 +7226,7 @@ impl<'n> Store<'n> {
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
                     .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
                 if let Some((owner_item, offset)) = located
-                    && blaze_file_items::nested::may_write_block(value_text)
+                    && blaze_zir::nested::may_write_block(value_text)
                     && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
                 {
                     self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
@@ -8285,7 +8285,7 @@ impl<'n> Store<'n> {
                 super::anon::file_parts_marks(&mut self.anon_marks, dk, text, marks, &[(ty_prefix, ty_text), (val_prefix, value_text)], alloc)
                     .map_err(|e| Why::Program(format_scratch(alloc, format_args!("{e}")).0.as_str().into(), r))?;
                 if let Some((owner_item, offset)) = located
-                    && blaze_file_items::nested::may_write_block(value_text)
+                    && blaze_zir::nested::may_write_block(value_text)
                     && let (Ok(len), Ok(prefix)) = (u32::try_from(value_text.len()), u32::try_from(val_prefix))
                 {
                     self.locals.file_head_anon(dk, super::anon::HeadOwner { item: owner_item, offset, len, expansion: None }, None, &[], prefix);
@@ -9800,7 +9800,7 @@ impl<'a> Dup for Named<'a> {
     /// library/std/src/sync/poison/mutex.rs:277), and `LockResult<T>` is an alias with one type
     /// parameter and none of its own; `fn lock(&self) -> LockResult<MutexGuard<'_, T>>` writes
     /// the guard's one lifetime as `'_`. Oracle: the items record counts the guard's 1 and the
-    /// alias's 0 (blaze-file-items `declared_lifetimes`: an attribute before a parameter kept
+    /// alias's 0 (blaze-zir `declared_lifetimes`: an attribute before a parameter kept
     /// the walk off the parameter's start, and counted 0), and `lock`'s regions are laid in a
     /// fresh store. Control (rule 23): the same method writing the guard with TWO lifetimes is
     /// refused `LifetimeArgs` by name, and the making store's detail names the path, the

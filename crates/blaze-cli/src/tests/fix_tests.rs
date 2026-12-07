@@ -41,9 +41,9 @@ fn read(io: &Io, path: &str) -> std::string::String {
 /// The ids this tree gives the two findings (run t82, 2026-11-21; `gv7fz` and `xqq2p` before).
 /// D70: "THE ID is derived from what the finding IS ... a digest of the item it sits in, its
 /// code and its item-relative range"; the item enters through its chain (fix.rs `item_in`,
-/// work.rs `item_chain`), which hashes the outline's item digests (blaze-file-items chain.rs:
+/// work.rs `item_chain`), which hashes the outline's item digests (blaze-zir chain.rs:
 /// `item.hash` / `item.signature_hash`). The code, the path and the ranges are unchanged (the
-/// columns are), so the item digests are what moved (blaze-file-items digest.rs changed
+/// columns are), so the item digests are what moved (blaze-zir digest.rs changed
 /// since C3). That cause is not isolated by a run. An id is a function of the tree that drew
 /// it, never pinned across a change of what it digests.
 const UNRESOLVED_ID: &str = "yvsnk";

@@ -67,7 +67,7 @@ blaze-expand.workspace = true
 # examples/names.rs: every producer's id (D105).
 blaze-ids.workspace = true
 # examples/names.rs `--records`: a checkout file's surface (what a crate's names read of it).
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 # examples/names.rs: home toolchain shelf path (`blaze_paths::home::TOOLCHAIN`).
 blaze-paths.workspace = true
 

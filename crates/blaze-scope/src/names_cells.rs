@@ -157,7 +157,7 @@ pub enum NameCell {
     /// holds no files, so adding an item to an existing file never wakes readers of file paths.
     Files { krate: [u8; 8] },
     /// The crate's leading `#![blaze::...]` syntax extension flags
-    /// (`blaze_file_items::detect_blaze_extensions` over the crate root file): what
+    /// (`blaze_zir::detect_blaze_extensions` over the crate root file): what
     /// `NamesSource::blaze_extensions` reads in body/head/symbol lowering. Absent when no
     /// extension is enabled (normal Rust crates), so adding or editing items in any file never
     /// wakes unrelated bodies or heads.
@@ -598,12 +598,12 @@ fn files_digest(items: &ItemsRecord<'_>) -> Result<Option<ContentId>, ItemsRecor
 }
 
 /// What `Extensions(krate)` holds: the bitmask of `#![blaze::...]` syntax extensions enabled at
-/// the top of the crate's root file (`blaze_file_items::detect_blaze_extensions`); `None` (absent)
+/// the top of the crate's root file (`blaze_zir::detect_blaze_extensions`); `None` (absent)
 /// when none are enabled.
 fn extensions_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
     let bits = match items.file_surface(0)? {
         Some(file) => read(TextOf::File { index: 0, path: file.path })
-            .map(blaze_file_items::detect_blaze_extensions)
+            .map(blaze_zir::detect_blaze_extensions)
             .map_or(0, |ext| ext.bits()),
         None => 0,
     };

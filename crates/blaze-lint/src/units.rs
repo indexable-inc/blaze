@@ -13,8 +13,10 @@
 
 use blaze_own::{AString, AVec, Alloc, cap::Vec};
 use blaze_surface::Item;
+use blaze_zir::{ItemKind, ZirView};
 
 use crate::{Findings, LintError, Rule, Run, RuleSet, Scope, Scratch, Span, TestBits, Unit, Variants, count, lint_in_scratch};
+use crate::engine::{ZirTokens, run_with_zir};
 
 /// What a child item is in its parent's own text ([`Units::own`]): two bytes that are no token
 /// of Rust's (the lex skips a hole) and end a line's code with `}` as a child's own last line
@@ -167,15 +169,19 @@ pub struct UnitLinted {
 }
 
 impl<'a> Units<'a> {
+    fn with_capacity(items: usize, alloc: Alloc<'a>) -> Self {
+        Self {
+            list: AVec::with_capacity_in(items + 1, alloc),
+            holes: AVec::with_capacity_in(items, alloc),
+            children: AVec::with_capacity_in(items, alloc),
+        }
+    }
+
     /// The units of a file of `len` bytes whose outline's entries are `items` (in pre-order,
-    /// each `end` one past its last descendant, as blaze-file-items writes them).
+    /// each `end` one past its last descendant).
     pub fn plan(items: &[Item], len: usize, alloc: Alloc<'a>) -> Result<Units<'a>, LintError> {
         let len = u32::try_from(len).map_err(|_| LintError::TooLong { len })?;
-        let mut units = Units {
-            list: AVec::with_capacity_in(items.len() + 1, alloc),
-            holes: AVec::with_capacity_in(items.len(), alloc),
-            children: AVec::with_capacity_in(items.len(), alloc),
-        };
+        let mut units = Self::with_capacity(items.len(), alloc);
         // Unit 0 walks the top-level entries; unit `i + 1` the entries from `i + 1` to its
         // `end`, stepping over each child's descendants. Every entry is visited once as a
         // child, so the walks together are bounded by the number of entries.
@@ -195,6 +201,36 @@ impl<'a> Units<'a> {
             }
             let to = count(units.holes.len())?;
             units.list.push(UnitPlan { base, end, children: Run { from, to } });
+        }
+        Ok(units)
+    }
+
+    /// Plan file root and item units from the ZIR forest. Each direct child contributes one hole.
+    pub fn plan_zir(view: ZirView<'_>, alloc: Alloc<'a>) -> Result<Self, LintError> {
+        let tree = view.item_bp_tree();
+        let len = tree.len() as usize;
+        let mut units = Self::with_capacity(len, alloc);
+        for unit in 0..=len {
+            let range = zir_unit_span(view, unit)?;
+            let mut child = match unit.checked_sub(1) {
+                None => (!tree.is_empty()).then_some(0),
+                Some(item) => tree.first_child(item as u32),
+            };
+            let from = count(units.holes.len())?;
+            let mut previous_end = range.start;
+            while let Some(item) = child {
+                let child_unit = item as usize + 1;
+                let hole = zir_unit_span(view, child_unit)?;
+                if hole.start < previous_end || hole.end > range.end {
+                    return Err(LintError::BadHole { index: child_unit, hole });
+                }
+                units.holes.push(Span::new(hole.start - range.start, hole.end - range.start));
+                units.children.push(count(child_unit)?);
+                previous_end = hole.end;
+                child = tree.next_sibling(item);
+            }
+            let to = count(units.holes.len())?;
+            units.list.push(UnitPlan { base: range.start, end: range.end, children: Run { from, to } });
         }
         Ok(units)
     }
@@ -228,6 +264,23 @@ impl<'a> Units<'a> {
             Some(entry) => Some(items[entry].parent.map_or(0, |up| up.at() + 1)),
         }
     }
+}
+
+fn zir_unit_span(view: ZirView<'_>, unit: usize) -> Result<Span, LintError> {
+    let Some(item) = unit.checked_sub(1) else {
+        return Ok(Span::new(0, view.source_len));
+    };
+    let bad = LintError::BadZirUnit { unit };
+    let start = *view.item_file_starts.get(item).ok_or(bad)?;
+    let range = view.item_tokens.get(item).ok_or(bad)?;
+    if range.start >= range.end {
+        return Err(bad);
+    }
+    let end = view.token_ranges.get(range.end as usize - 1).ok_or(bad)?.end;
+    if start > end || end > view.source_len {
+        return Err(bad);
+    }
+    Ok(Span::new(start, end))
 }
 
 /// The children of the unit `plan` among a file's units' `holes` ([`Units::holes`]): what
@@ -270,7 +323,42 @@ impl<'a> Units<'a> {
         alloc: Alloc<'f>,
         out: &mut Findings<'f>,
         scratch: &mut Vec<Scope>,
+        each: impl FnMut(UnitLinted),
+    ) -> Result<(), LintError> {
+        self.lint_all_from(rules, text, file, alloc, out, scratch, each, None)
+    }
+
+    /// Lint each unit from the prelexed source and items of the ZIR used to plan it. The same
+    /// token DFA and rule walk run as in [`Self::lint_all`], with item-relative findings.
+    pub fn lint_all_zir<'f>(
+        &self,
+        rules: &RuleSet,
+        view: ZirView<'_>,
+        file: Scope,
+        alloc: Alloc<'f>,
+        out: &mut Findings<'f>,
+        scratch: &mut Vec<Scope>,
+        each: impl FnMut(UnitLinted),
+    ) -> Result<(), LintError> {
+        let bad = LintError::BadZirUnit { unit: 0 };
+        let bytes = view.strings.get(..view.source_len as usize).ok_or(bad)?;
+        let text = core::str::from_utf8(bytes).map_err(|_| bad)?;
+        if self.list.len() != view.item_tokens.len() + 1 {
+            return Err(bad);
+        }
+        self.lint_all_from(rules, text, file, alloc, out, scratch, each, Some(view))
+    }
+
+    fn lint_all_from<'f>(
+        &self,
+        rules: &RuleSet,
+        text: &str,
+        file: Scope,
+        alloc: Alloc<'f>,
+        out: &mut Findings<'f>,
+        scratch: &mut Vec<Scope>,
         mut each: impl FnMut(UnitLinted),
+        view: Option<ZirView<'_>>,
     ) -> Result<(), LintError> {
         with alloc = alloc {
             scratch.clear();
@@ -283,8 +371,29 @@ impl<'a> Units<'a> {
         };
         let mut pass_scratch = Scratch::new_in(alloc);
         for at in 0..self.list.len() {
-            let scope = scratch[at];
-            let done = lint_in_scratch(rules, &self.unit(at, text, scope), &variants, self.list[at].base, &mut pass_scratch, out)?;
+            let mut scope = scratch[at];
+            let plan = self.list[at];
+            let done = if let Some(view) = view {
+                if zir_unit_span(view, at)? != Span::new(plan.base, plan.end) {
+                    return Err(LintError::BadZirUnit { unit: at });
+                }
+                if rules.runs(Rule::PreferBstdBattery)
+                    && scope.test == TestBits::NONE
+                    && (at == 0 || view.item_kind.get(at - 1) == Some(&(ItemKind::Mod as u8)))
+                {
+                    let bound = crate::module_battery_bound_zir(view, at);
+                    scope = scope.with_battery_bound(scope.battery_bound | bound);
+                }
+                let unit = self.unit(at, text, scope);
+                let tokens = ZirTokens::new(view, at, plan.base)?;
+                let mut done = with alloc = alloc {
+                    run_with_zir(rules, &unit, &mut pass_scratch, out, tokens)?
+                };
+                crate::finish_scratch(rules, &unit, &variants, plan.base, out, &mut done)?;
+                done
+            } else {
+                lint_in_scratch(rules, &self.unit(at, text, scope), &variants, plan.base, &mut pass_scratch, out)?
+            };
             for (child, given) in self.children_of(at).iter().zip(pass_scratch.children().iter()) {
                 scratch[*child as usize] = *given;
             }

@@ -11,10 +11,10 @@
 
 use std::vec::Vec;
 
-use blaze_file_items::Outline;
 use blaze_id::ItemKey as LibKey;
 use blaze_mem::Frame;
 use blaze_scope::resolve::{At, Names};
+use blaze_zir::file_items::Outline;
 
 use crate::refusal::SourceFile;
 

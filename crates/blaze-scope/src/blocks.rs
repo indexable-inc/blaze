@@ -15,7 +15,7 @@
 //! a macro call in statement position is written (a body with neither makes nothing: a
 //! block's `fn`, `const`, `static` and `use` are resolved by the body's own lowering), or to
 //! a `fn`, `const` or `static` whose own body writes a block
-//! ([`blaze_file_items::nested::NestedItem::body_writes`]: std's `init` declares `fn
+//! ([`blaze_zir::nested::NestedItem::body_writes`]: std's `init` declares `fn
 //! reset_sigpipe` whose `#[cfg(..)]` block declares `mod sigpipe`; the fn is then an item of
 //! its block's module, and its body's blocks are modules under that item's key, as any
 //! module item's body's are: a `mod` in a block is a module like any other), with
@@ -47,7 +47,7 @@
 
 use core::fmt::Write as _;
 
-use blaze_file_items::nested::Nested;
+use blaze_zir::nested::Nested;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::{AString, AVec, Alloc};
 
@@ -77,7 +77,7 @@ pub fn is_block_module(name: &str) -> bool {
 }
 
 /// Which blocks of `nested` are written as modules: one that holds an item that makes a
-/// module ([`blaze_file_items::nested::NestedKind::makes_module`]) or a macro call in
+/// module ([`blaze_zir::nested::NestedKind::makes_module`]) or a macro call in
 /// statement position, and every block around it ([`crate::expanded_blocks::written`]).
 fn written_blocks<'a>(nested: &Nested<'_>, alloc: Alloc<'a>) -> AVec<'a, bool> {
     crate::expanded_blocks::written(nested, alloc)
@@ -172,7 +172,7 @@ pub(crate) fn module_text_with_blocks<'a>(
 #[cfg(test)]
 mod tests {
     use super::module_text;
-    use blaze_file_items::nested::scan;
+    use blaze_zir::nested::scan;
 
     fn made(text: &str) -> std::string::String {
         let heap = blaze_own::testing::heap();

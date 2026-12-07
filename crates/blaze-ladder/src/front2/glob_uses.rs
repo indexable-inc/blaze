@@ -39,7 +39,7 @@
 //! block's glob (the macro resolver asks the module); a written TYPE whose first segment only a
 //! block's glob imports ([`TYPE_THROUGH_GLOB`]: the type builder reads at one module).
 
-use blaze_file_items::nested::{Nested, NestedEnd};
+use blaze_zir::nested::{Nested, NestedEnd};
 use blaze_id::CrateItemKey;
 use blaze_id::ItemKey as LibKey;
 use blaze_lower::Range;
@@ -449,7 +449,7 @@ impl<'a> PatternBlocks<'a> {
     /// Of the body `owner` whose text is `text`, the item `item` (a member's: its container)
     /// of crate `krate`.
     pub fn of<'n, S: NamesSource<'n>>(names: S, locals: &super::locals::Locals<'n>, keys: &super::keys::Keys, krate: usize, item: LibKey, owner: ItemKey, text: &str, alloc: Alloc<'a>) -> PatternBlocks<'a> {
-        let nested = blaze_file_items::nested::scan(text, alloc);
+        let nested = blaze_zir::nested::scan(text, alloc);
         // The library's block modules, the one answer `Locals::keep` and `body::lower_at` take too.
         let modules = names.crate_key(krate).and_then(|crate_key| locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc).0);
         PatternBlocks { nested, modules }

@@ -69,7 +69,6 @@ blaze-expand	59
 blaze-export	216
 blaze-fact-shim	11
 blaze-fetch	106
-blaze-file-items	32
 blaze-flow	88
 blaze-flow-lower	209
 blaze-fmt	150

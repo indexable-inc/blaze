@@ -571,14 +571,14 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     pub fn chains(&mut self) -> Result<&ByChain<'n>, ChainError<'n>> {
         let index = match self.by_chain.take() {
             Some(index) => index,
-            None => self.index_with(&blaze_file_items::item_chain)?,
+            None => self.index_with(&blaze_zir::item_chain)?,
         };
         Ok(self.by_chain.insert(index))
     }
 
     /// The unique body the command names by its file (the file's index in the program's own crate:
     /// an `At::File`'s, the items record's file row) and the chain of its outline entry
-    /// (`blaze_file_items::item_chain(&outline, item, text)`): one binary search in
+    /// (`blaze_zir::item_chain(&outline, item, text)`): one binary search in
     /// [`ProjectWorld::chains`]. `Ok(None)`: no body of that file has that chain.
     /// `Err(ChainError::Ambiguous { .. })`: multiple module mounts share that `(file, chain)`.
     pub fn body_by_chain(&mut self, file: u32, chain: ContentId) -> Result<Option<BodyRef<'n>>, ChainError<'n>> {
@@ -602,7 +602,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     }
 
     /// The body index made with `chain` as the chain function, not kept: the seam
-    /// [`ProjectWorld::chains`] fills with `blaze_file_items::item_chain`, and a test with a
+    /// [`ProjectWorld::chains`] fills with `blaze_zir::item_chain`, and a test with a
     /// planted bug.
     pub fn index_with(&self, chain: ChainOf<'_>) -> Result<ByChain<'n>, ChainError<'n>> {
         let listed = list_bodies(self.front.names, self.alloc);

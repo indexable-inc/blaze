@@ -38,7 +38,6 @@ blaze-expand	32	0	0	38
 blaze-export	12	0	0	0
 blaze-fact-shim	32	1	0	6
 blaze-fetch	51	0	6	31
-blaze-file-items	64	0	0	71
 blaze-fmt	102	1	0	1058
 blaze-format	2	0	0	1
 blaze-format-core	3	0	8	16

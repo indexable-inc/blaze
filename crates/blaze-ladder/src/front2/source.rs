@@ -172,12 +172,12 @@ pub trait NamesSource<'n>: Copy {
     fn has_feature(self, krate: usize, name: &str) -> Option<bool>;
 
     /// The crate root's `#![blaze::...]` syntax extension flags
-    /// (`blaze_file_items::detect_blaze_extensions` on the root file): answered via
+    /// (`blaze_zir::detect_blaze_extensions` on the root file): answered via
     /// `NameCell::Extensions` on `Tables` so adding or editing items in any file never records
     /// `NameCell::Whole { section: Items }`.
     fn blaze_extensions(self, krate: usize) -> parser::Extensions {
         self.file_text(krate, 0)
-            .map(blaze_file_items::detect_blaze_extensions)
+            .map(blaze_zir::detect_blaze_extensions)
             .unwrap_or(parser::Extensions::NONE)
     }
 
@@ -1771,7 +1771,7 @@ impl<'n> Records<'n> {
     /// No text is read and nothing is outlined: the row is the whole answer, and its `Item`
     /// cell's digest covers it (blaze-scope names_cells.rs `item_digest`). A row whose file
     /// changed is answered at item grain (`row_now`): the block's ABI is in the record's
-    /// `Surface` reads (blaze-file-items names_digest.rs, `ExternBlock`: its ABI's text), so a
+    /// `Surface` reads (blaze-zir names_digest.rs, `ExternBlock`: its ABI's text), so a
     /// row found by its chain holds it; a row whose chain is gone is refused by name.
     fn block_abi(&'n self, key: ItemKey) -> Option<Option<&'n str>> {
         let krate = self.items.crate_of(key)?;
@@ -1930,7 +1930,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             return parser::Extensions::NONE;
         };
         // Pure by type: it captures only the root's text.
-        match self.extensions.get_or_compute(krate, move |_: &usize| blaze_file_items::detect_blaze_extensions(text)) {
+        match self.extensions.get_or_compute(krate, move |_: &usize| blaze_zir::detect_blaze_extensions(text)) {
             Ok(found) => *found,
             Err(_) => {
                 self.gap("a crate's `#![blaze::...]` extensions: the extensions memo is past its bound or its allocator refused", None);

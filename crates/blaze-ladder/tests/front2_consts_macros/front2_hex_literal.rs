@@ -514,7 +514,7 @@ fn dependency_definition<'n>(records: &'n Records<'n>, krate: usize, key: ItemKe
     };
     let file = items.file_surface(at).expect("read dependency file").expect("dep::len file");
     let text = records.file_text(krate, at).expect("resolve dependency file text");
-    let outline = blaze_file_items::outline(text, items.edition(), blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(text, items.edition(), blaze_own::testing::heap().alloc());
     let pieces = items.pieces(key).expect("read dependency item grain").expect("dep::len grain");
     let of = Name::file(format!("dep/{}", file.path.as_str()).as_bytes());
     let cell = blaze_drive::cells::Cell(pieces.chain.0[..16].try_into().expect("item chain prefix"));

@@ -726,6 +726,36 @@ pub fn module_battery_bound(items: &[Item], unit: usize, text: &str) -> u128 {
     bound
 }
 
+/// Battery names bound by a ZIR module's direct declarations. Unit zero is the file root.
+pub fn module_battery_bound_zir(view: blaze_zir::ZirView<'_>, unit: usize) -> u128 {
+    use blaze_zir::ItemKind as ZirKind;
+
+    let tree = view.item_bp_tree();
+    let mut child = match unit.checked_sub(1) {
+        None => (!tree.is_empty()).then_some(0),
+        Some(item) => u32::try_from(item).ok().and_then(|item| tree.first_child(item)),
+    };
+    let mut bound = 0;
+    while let Some(item) = child {
+        child = tree.next_sibling(item);
+        let item = item as usize;
+        let (kind, tokens) = match ZirKind::from_byte(view.item_kind[item]) {
+            Some(ZirKind::Use) => (ItemKind::Use, view.item_tokens[item]),
+            Some(ZirKind::Mod) => (ItemKind::Module, view.item_sig_tokens[item]),
+            Some(ZirKind::ExternCrate) => (ItemKind::ExternCrate, view.item_tokens[item]),
+            _ => continue,
+        };
+        let Some(last) = tokens.end.checked_sub(1).and_then(|end| view.token_ranges.get(end as usize)) else {
+            continue;
+        };
+        let start = view.item_file_starts[item] as usize;
+        if let Some(text) = view.strings.get(start..last.end as usize).and_then(|bytes| core::str::from_utf8(bytes).ok()) {
+            bound |= scan_single_item_battery_bound(text, kind);
+        }
+    }
+    bound
+}
+
 /// Computes the top-level (brace-depth-0) `Scope::battery_bound` bitset directly from file `text`
 /// without requiring a prebuilt outline (zero heap allocation). Skips `#[cfg(test)]` items and
 /// ignores `use`/`mod` declarations inside function/module/impl bodies.
@@ -986,12 +1016,11 @@ mod tests {
 
     #[test]
     fn item_grain_scope_preserves_battery_bindings_and_keys() {
-        use blaze_file_items::outline;
         use blaze_lint_defs::batteries::lookup_external_crate_index;
         use blaze_own::cap::Vec;
-        use blaze_surface::{Edition, ItemKind};
+        use blaze_zir::ItemKind;
 
-        use crate::{Geometry, Units, lint_own_in, module_battery_bound, real_range, top_level_battery_bound};
+        use crate::{Geometry, Units, lint_own_in, module_battery_bound_zir, real_range, tests::parsed_zir, top_level_battery_bound};
 
         // Helper matching the production item-grain driver (`blaze-cli/src/lints.rs`):
         // parent scopes are propagated via `RuleSet::only(&[])`, module units enrich
@@ -999,9 +1028,9 @@ mod tests {
         // item is linted independently via `lint_own_in`.
         fn lint_item_grain(src: &str) -> Rows<&str> {
             let alloc = blaze_own::testing::heap().alloc();
-            let lines = outline(src, Edition::E2024, alloc);
-            let items = lines.items();
-            let units = Units::plan(items, src.len(), alloc).expect("plan");
+            let zir = parsed_zir(src, alloc);
+            let view = zir.view();
+            let units = Units::plan_zir(view, alloc).expect("plan");
             let none = RuleSet::only(&[]);
             let only = RuleSet::only(&[R]);
             let mut scopes = with alloc = alloc { Vec::from_elem(FILE, units.list.len()) };
@@ -1011,11 +1040,11 @@ mod tests {
                 let mut scope = scopes[at];
                 if scope.test == TestBits::NONE
                     && (at == 0
-                        || items
+                        || view.item_kind
                             .get(at - 1)
-                            .is_some_and(|item| item.kind() == ItemKind::Module))
+                            .is_some_and(|&kind| kind == ItemKind::Mod as u8))
                 {
-                    let extra = module_battery_bound(items, at, src);
+                    let extra = module_battery_bound_zir(view, at);
                     scope = scope.with_battery_bound(scope.battery_bound | extra);
                 }
                 let own = units.own(at, src, alloc).expect("own");

@@ -4,7 +4,7 @@
 //! call's path starts with (`binds_at_top`).
 //!
 //! A `macro_rules!` or `macro` is read by its text
-//! ([`blaze_file_items::nested::effect_through`]), each call it makes through `$crate`
+//! ([`blaze_zir::nested::effect_through`]), each call it makes through `$crate`
 //! resolved in the DEFINING crate's finished names (the Reference, "Macros by example",
 //! "Hygiene": `$crate` "refers to the crate defining the macro") and joined with that
 //! definition's effect, read the same way. That the names are finished is what makes the
@@ -18,7 +18,7 @@
 //! whose implementation notes each read in the asker's read list (rule 21: a finished crate
 //! whose answer moves enters the asker again). [`Effects`] keeps the answers for one asker.
 
-use blaze_file_items::nested::{MacroEffect, effect_through};
+use blaze_zir::nested::{MacroEffect, effect_through};
 use blaze_hash::HashMap;
 use blaze_id::ItemKey;
 use blaze_own::{AVec, Alloc};
@@ -269,7 +269,7 @@ pub fn compute_crate_effects<'a, 'b>(
 mod tests {
     use std::vec::Vec;
 
-    use blaze_file_items::nested::MacroEffect;
+    use blaze_zir::nested::MacroEffect;
     use blaze_id::{ContentId, ItemKey};
     use blaze_surface::Namespace;
 

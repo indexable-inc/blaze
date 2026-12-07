@@ -358,7 +358,7 @@ fn blocks_hold_a_trait_as_an_item_of_their_module() {
         .item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["alone"] }, Alloc::global())
         .unwrap_or_else(|e| panic!("`alone`: {e}"));
     let at = BLOCK_TRAIT.find("pub fn alone").unwrap_or_else(|| panic!("the text holds `alone`"));
-    let nested = blaze_file_items::nested::scan(&BLOCK_TRAIT[at..], Alloc::global());
+    let nested = blaze_zir::nested::scan(&BLOCK_TRAIT[at..], Alloc::global());
     let modules = crate::blocks::block_modules(names.krate(0).key, alone.def.key, &nested, Alloc::global());
     let module = modules.first().copied().flatten().unwrap_or_else(|| panic!("`alone`'s block is written as a module"));
     let provided = names
@@ -373,7 +373,7 @@ fn blocks_hold_a_trait_as_an_item_of_their_module() {
 /// A call in an expression of a block (tempo's `let read = tokio::select! { .. }`, whose
 /// expansion is a block expression declaring `mod __tokio_select_util`) is listed in its block
 /// and expanded by the names library when its definition or its input may write an item
-/// (resolve.rs `expand_call`, blaze_file_items::nested::may_declare): `sel!`'s input holds
+/// (resolve.rs `expand_call`, blaze_zir::nested::may_declare): `sel!`'s input holds
 /// `mod` and `impl`, `decl!`'s rules write an `impl`, and both impls are read in the
 /// expansions' blocks. `vec![1]` (alloc's `vec!` shape: a path and an array, no item) and
 /// `no_arm_takes!(1)` are not expanded there: `no_arm_takes!` has no rule for `1`, so an
@@ -524,7 +524,7 @@ fn a_call_in_a_statement_under_a_false_cfg_names_nothing() {
         .item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["executes"] }, heap.alloc())
         .unwrap_or_else(|e| panic!("`executes`: {e}"));
     let at = CFG_STATEMENT.find("pub fn executes").unwrap_or_else(|| panic!("the text holds `executes`"));
-    let nested = blaze_file_items::nested::scan(&CFG_STATEMENT[at..], heap.alloc());
+    let nested = blaze_zir::nested::scan(&CFG_STATEMENT[at..], heap.alloc());
     let krate = names.krate(0).key;
     let modules = crate::blocks::block_modules(krate, body.def.key, &nested, heap.alloc());
     let module = modules.first().copied().flatten().unwrap_or_else(|| panic!("`executes`' block is written as a module"));
@@ -947,7 +947,7 @@ fn impl_header_where_const_block_creates_block_module_without_scanning_impl_body
     assert_ne!(tag_impl.module, outer_impl.module);
     // Verify `block_modules` over `outer_impl.header` derives `tag_impl.module` deterministically.
     let alloc = blaze_own::testing::heap().alloc();
-    let nested = blaze_file_items::nested::scan(outer_impl.header, alloc);
+    let nested = blaze_zir::nested::scan(outer_impl.header, alloc);
     let mods = crate::blocks::block_modules(names.krate(0).key, outer_impl.key, &nested, alloc);
     let first_mod = mods.iter().copied().flatten().next().expect("header const block module");
     assert_eq!(first_mod, tag_impl.module);
@@ -984,7 +984,7 @@ fn body_free_fn_where_const_block_creates_block_module() {
         .item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["f"] }, alloc)
         .unwrap_or_else(|e| panic!("`f`: {e}"));
     let at = BODY_FREE_FN_WHERE_CONST_BLOCK.find("pub fn f").expect("`pub fn f` in fixture");
-    let nested = blaze_file_items::nested::scan(&BODY_FREE_FN_WHERE_CONST_BLOCK[at..], alloc);
+    let nested = blaze_zir::nested::scan(&BODY_FREE_FN_WHERE_CONST_BLOCK[at..], alloc);
     let mods = crate::blocks::block_modules(names.krate(0).key, f_item.def.key, &nested, alloc);
     let block_mod = mods.iter().copied().flatten().next().expect("where-clause const block module");
     let e = names
@@ -1053,8 +1053,8 @@ fn all_item_heads_with_const_blocks_create_block_modules() {
         let rest = &ALL_ITEM_HEADS_CONST_BLOCKS[at..];
         let end = rest.find("\n\n").unwrap_or(rest.len());
         let slice = &rest[..end];
-        let scan_text = if is_trait { blaze_file_items::nested::trait_head(slice) } else { slice };
-        let nested = blaze_file_items::nested::scan(scan_text, alloc);
+        let scan_text = if is_trait { blaze_zir::nested::trait_head(slice) } else { slice };
+        let nested = blaze_zir::nested::scan(scan_text, alloc);
         let mods = crate::blocks::block_modules(names.krate(0).key, item.def.key, &nested, alloc);
         let found = mods
             .iter()
@@ -1078,14 +1078,14 @@ fn all_item_heads_with_const_blocks_create_block_modules() {
 fn trait_head_and_adt_skip_where_const_blocks_when_finding_body_braces() {
     let trait_src = "pub trait T where const { enum E { A = 0 } true } { fn f(); }";
     assert_eq!(
-        blaze_file_items::nested::trait_head(trait_src),
+        blaze_zir::nested::trait_head(trait_src),
         "pub trait T where const { enum E { A = 0 } true }"
     );
-    assert!(blaze_file_items::nested::has_writing_block(blaze_file_items::nested::trait_head(trait_src)));
+    assert!(blaze_zir::nested::has_writing_block(blaze_zir::nested::trait_head(trait_src)));
     let struct_src = "pub struct S where const { enum E { A = 0 } true } { pub x: u8 }";
-    assert!(blaze_file_items::nested::adt_has_writing_block(struct_src));
+    assert!(blaze_zir::nested::adt_has_writing_block(struct_src));
     let plain_struct = "pub struct Plain { pub x: u8 }";
-    assert!(!blaze_file_items::nested::adt_has_writing_block(plain_struct));
+    assert!(!blaze_zir::nested::adt_has_writing_block(plain_struct));
 }
 
 const DIRECT_HEAD_MACRO_CALL: &str = r#"#![no_core]

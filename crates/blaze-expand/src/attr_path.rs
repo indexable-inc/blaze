@@ -50,7 +50,7 @@ pub(crate) fn path_end(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
     let mut at = at;
     if sep(at) {
         at += 2;
-    } else if dollar_then_crate(stream, at) {
+    } else if stream.dollar_crate_len(at) == Some(2) {
         // The `$`; its `crate` is the first segment read next.
         at += 1;
     }
@@ -64,15 +64,6 @@ pub(crate) fn path_end(stream: &TokenStream<'_>, at: usize) -> Option<usize> {
         }
         at += 2;
     }
-}
-
-/// Whether token `at` of `stream` is a `$` followed by the identifier `crate` (a `$crate` lexed
-/// from text).
-fn dollar_then_crate(stream: &TokenStream<'_>, at: usize) -> bool {
-    let tokens = stream.tokens();
-    matches!(tokens.get(at).map(|t| t.kind), Some(TokenKind::Punct { char: '$', .. }))
-        && matches!(tokens.get(at + 1).map(|t| t.kind), Some(TokenKind::Ident { raw: Raw::No, .. }))
-        && stream.text_at(at + 1) == "crate"
 }
 
 /// The words of the tokens `range` of `stream` read as a path.
@@ -109,7 +100,7 @@ impl<'s> Iterator for PathWords<'s, '_> {
                     }
                     // A separator between segments is no word.
                 }
-                TokenKind::Punct { char: '$', .. } if first && at + 1 < self.end && dollar_then_crate(stream, at) => {
+                TokenKind::Punct { char: '$', .. } if first && at + 1 < self.end && stream.dollar_crate_len(at) == Some(2) => {
                     self.at += 2;
                     return Some(PathWord::CrateRoot);
                 }

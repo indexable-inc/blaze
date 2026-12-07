@@ -14,7 +14,6 @@ blaze-cad-picture	0	0	1	0	0
 blaze-cli	0	1	0	1	0
 blaze-core	0	2	0	0	0
 blaze-deflate	0	0	1	0	0
-blaze-file-items	2	0	0	0	0
 blaze-ladder	34	0	0	0	6
 blaze-launch-rt	0	3	0	0	0
 blaze-launcher	0	1	0	0	0

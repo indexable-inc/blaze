@@ -1,39 +1,19 @@
 //! The BZZIR01 root in blaze-format's ordinary aligned, schema-checked envelope.
 //! `open` verifies the envelope once; cross-column validation seals the immutable view.
 use core::mem::offset_of;
-use blaze_file_items::BpTreeView;
+use crate::BpTreeView;
+use blaze_surface::{FileItemsView, OwnedFileItems};
 use blaze_format::{FormatError, Persist, Record, SchemaHash, Slice, Writer, WriterIn, field};
-use crate::{CtxNode, Edition, Extensions, Hole, ItemKind, ItemMetadata, ItemSpan, MacroCallExtra, NONE,
-    Origin, RangeU32, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags, repr_flags};
+use crate::{Ctx, Edition, Extensions, Hole, ItemKind, ItemMetadata, ItemSpan, MacroCallExtra, NONE,
+    NodeRow, Origin, RangeU32, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags, repr_flags};
 
 pub const MAGIC: [u8; 8] = *b"BZZIR01\0";
-
-#[derive(Clone, Copy)]
-struct ItemTopology<'a> {
-    bytes: &'a [u8],
-    parsed: Option<BpTreeView<'a>>,
-}
-
-impl PartialEq for ItemTopology<'_> {
-    fn eq(&self, other: &Self) -> bool { self.bytes == other.bytes }
-}
-
-impl Eq for ItemTopology<'_> {}
-
-impl<'a> ItemTopology<'a> {
-    fn parse(self) -> Result<BpTreeView<'a>, ZirRecordError> {
-        match self.parsed {
-            Some(tree) => Ok(tree),
-            None => BpTreeView::from_bytes(self.bytes)
-                .map_err(|_| ZirRecordError::Invalid("BPT1 encoding")),
-        }
-    }
-}
+const RENDERED_EXPANSION: u32 = 1 << 2;
 
 blaze_format::record! {
     /// One root shared by source files, body slabs and macro expansion slabs.
     #[derive(Clone, Copy)]
-    pub struct ZirRecord: 3 {
+    pub struct ZirRecord: 4 {
         pub magic: [u8; 8],
         pub settings: u32,
         pub source_len: u32,
@@ -64,9 +44,33 @@ blaze_format::record! {
         pub inst_tokens: Slice<RangeU32>,
         pub item_tokens: Slice<RangeU32>,
         pub item_sig_tokens: Slice<RangeU32>,
-        pub hygiene: Slice<CtxNode>,
+        pub hygiene: Slice<NodeRow>,
+        pub token_inputs: Slice<RangeU32>,
+        pub token_contexts: Slice<u32>,
         pub origin_map: Slice<Origin>,
         pub holes: Slice<Hole>,
+        pub surface_record: Slice<u8>,
+        pub surface_digest: [u8; 32],
+        pub surface_names: Slice<[u8; 32]>,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceRecord<'a> {
+    bytes: &'a [u8],
+    parsed: Option<FileItemsView<'a>>,
+}
+
+impl PartialEq for SurfaceRecord<'_> {
+    fn eq(&self, other: &Self) -> bool { self.bytes == other.bytes }
+}
+
+impl Eq for SurfaceRecord<'_> {}
+
+impl<'a> SurfaceRecord<'a> {
+    fn read(bytes: &'a [u8]) -> Result<Self, FormatError> {
+        let parsed = if bytes.is_empty() { None } else { Some(FileItemsView::read(bytes)?) };
+        Ok(Self { bytes, parsed })
     }
 }
 
@@ -81,7 +85,7 @@ pub struct ZirView<'a> {
     pub item_flags: &'a [u16],
     pub item_metadata: &'a [ItemMetadata],
     pub item_parent: &'a [u32],
-    item_topology: ItemTopology<'a>,
+    item_topology: Option<BpTreeView<'a>>,
     pub item_name: &'a [u32],
     pub item_disambig: &'a [u32],
     pub item_sig_range: &'a [RangeU32],
@@ -100,12 +104,21 @@ pub struct ZirView<'a> {
     pub inst_tokens: &'a [RangeU32],
     pub item_tokens: &'a [RangeU32],
     pub item_sig_tokens: &'a [RangeU32],
-    pub hygiene: &'a [CtxNode],
+    pub hygiene: &'a [NodeRow],
+    /// Stream-token ranges of raw expansion tokens, omitted for a one-to-one mapping.
+    pub token_inputs: &'a [RangeU32],
+    /// Roots and hygiene references, parallel to original expansion stream tokens.
+    pub token_contexts: &'a [u32],
+    /// Origins parallel to original expansion stream tokens, including invisible delimiters.
     pub origin_map: &'a [Origin],
     pub holes: &'a [Hole],
+    surface_record: SurfaceRecord<'a>,
+    pub(crate) surface_digest: [u8; 32],
+    pub(crate) surface_names: &'a [[u8; 32]],
     pub edition: Edition,
     pub extensions: Extensions,
     pub source_len: u32,
+    rendered_expansion: bool,
 }
 
 #[derive(Debug)]
@@ -127,11 +140,15 @@ impl ZirFile {
     pub fn item_lca(&self, left: u32, right: u32) -> Option<u32> { self.item_bp_tree().lca(left, right) }
 
     pub fn view(&self) -> ZirView<'_> {
+        let tree = self.item_bp_bytes.get(4..8).map(|count| {
+            let nodes = u32::from_le_bytes(count.try_into().expect("BPT1 node count"));
+            BpTreeView::from_built(&self.item_bp_bytes, nodes)
+        });
         ZirView {
             tags: &self.tags, flags: &self.flags, data: &self.data, extra: &self.extra,
             item_kind: &self.item_kind, item_flags: &self.item_flags,
             item_metadata: &self.item_metadata,
-            item_topology: ItemTopology { bytes: &self.item_bp_bytes, parsed: None },
+            item_topology: tree,
             item_parent: &self.item_parent, item_name: &self.item_name,
             item_disambig: &self.item_disambig, item_sig_range: &self.item_sig_range,
             item_body_range: &self.item_body_range, item_sig_hash: &self.item_sig_hash,
@@ -141,17 +158,30 @@ impl ZirFile {
             line_starts: &self.line_starts, strings: &self.strings, raw_tokens: &self.raw_tokens,
             token_ranges: &self.token_ranges, inst_tokens: &self.inst_tokens,
             item_tokens: &self.item_tokens, item_sig_tokens: &self.item_sig_tokens,
-            hygiene: &self.hygiene, origin_map: &self.origin_map, holes: &self.holes,
+            hygiene: &self.hygiene, token_inputs: &self.token_inputs, token_contexts: &self.token_contexts,
+            origin_map: &self.origin_map, holes: &self.holes,
+            surface_record: SurfaceRecord {
+                bytes: self.surface_record.as_ref().map_or(&[], OwnedFileItems::as_bytes),
+                parsed: self.surface_record.as_ref().map(OwnedFileItems::view),
+            },
+            surface_digest: self.surface_digest,
+            surface_names: &self.surface_names,
             edition: self.edition, extensions: self.extensions, source_len: self.source_len,
+            rendered_expansion: self.rendered_expansion,
         }
     }
 }
 
 impl<'a> ZirView<'a> {
+    /// The exact surface projection of a source-file parse, read in place.
+    pub fn file_items(self) -> Option<FileItemsView<'a>> { self.surface_record.parsed }
+
+    pub(crate) fn surface_bytes(self) -> &'a [u8] { self.surface_record.bytes }
+
     /// BPT1 preorder IDs index the item directory directly. Roots have no parent
     /// and the LCA of nodes in different roots is absent.
     pub fn item_bp_tree(&self) -> BpTreeView<'a> {
-        self.item_topology.parse().expect("ZIR topology checked at publication")
+        self.item_topology.expect("ZIR topology checked at publication")
     }
 
     pub fn item_parent(&self, item: u32) -> Option<u32> { self.item_bp_tree().parent(item) }
@@ -164,7 +194,7 @@ impl<'a> ZirView<'a> {
     pub fn read(bytes: &'a [u8]) -> Result<Self, ZirRecordError> {
         let root = blaze_format::open::<ZirRecord>(bytes)?;
         if root.magic != MAGIC { return Err(ZirRecordError::Invalid("BZZIR01 magic")); }
-        if root.settings & !0x3f03 != 0 { return Err(ZirRecordError::Invalid("unknown settings")); }
+        if root.settings & !(0x3f03 | RENDERED_EXPANSION) != 0 { return Err(ZirRecordError::Invalid("unknown settings")); }
         let edition = Edition::from_u32(root.settings & 3);
         let extensions = Extensions::from_bits((root.settings >> 8) as u8)
             .ok_or(ZirRecordError::Invalid("unknown syntax extension"))?;
@@ -178,7 +208,7 @@ impl<'a> ZirView<'a> {
             item_kind: field!(root, ZirRecord, item_kind).items().as_slice(),
             item_flags: field!(root, ZirRecord, item_flags).items().as_slice(),
             item_metadata: field!(root, ZirRecord, item_metadata).items().as_slice(),
-            item_topology: ItemTopology { bytes: item_bp_bytes, parsed: Some(tree) },
+            item_topology: Some(tree),
             item_parent: field!(root, ZirRecord, item_parent).items().as_slice(),
             item_name: field!(root, ZirRecord, item_name).items().as_slice(),
             item_disambig: field!(root, ZirRecord, item_disambig).items().as_slice(),
@@ -199,9 +229,15 @@ impl<'a> ZirView<'a> {
             item_tokens: field!(root, ZirRecord, item_tokens).items().as_slice(),
             item_sig_tokens: field!(root, ZirRecord, item_sig_tokens).items().as_slice(),
             hygiene: field!(root, ZirRecord, hygiene).items().as_slice(),
+            token_inputs: field!(root, ZirRecord, token_inputs).items().as_slice(),
+            token_contexts: field!(root, ZirRecord, token_contexts).items().as_slice(),
             origin_map: field!(root, ZirRecord, origin_map).items().as_slice(),
             holes: field!(root, ZirRecord, holes).items().as_slice(),
+            surface_record: SurfaceRecord::read(field!(root, ZirRecord, surface_record).items().as_slice())?,
+            surface_digest: root.surface_digest,
+            surface_names: field!(root, ZirRecord, surface_names).items().as_slice(),
             edition, extensions, source_len: root.source_len,
+            rendered_expansion: root.settings & RENDERED_EXPANSION != 0,
         };
         view.validate()?;
         Ok(view)
@@ -254,6 +290,37 @@ impl<'a> ZirView<'a> {
         MacroCallExtra::decode(self.extra.get(self.data[i] as usize..)?)
     }
 
+    /// Original expansion stream tokens of a raw parser token. A lifetime has two.
+    pub fn token_input(self, token: u32) -> Option<RangeU32> {
+        if self.token_contexts.is_empty() || token as usize >= self.raw_tokens.len() {
+            return None;
+        }
+        if self.token_inputs.is_empty() {
+            return Some(RangeU32 { start: token, end: token + 1 });
+        }
+        self.token_inputs.get(token as usize).copied()
+    }
+
+    pub fn input_token_context(self, token: u32) -> Option<Ctx> {
+        Ctx::checked(*self.token_contexts.get(token as usize)?, self.hygiene.len())
+    }
+
+    /// The parser token's effective context. On a lifetime it comes from the name.
+    pub fn token_context(self, token: u32) -> Option<Ctx> {
+        self.input_token_context(self.token_input(token)?.end - 1)
+    }
+
+    /// Expansion origins covered by the instruction, including invisible delimiters
+    /// between its original tokens.
+    pub fn inst_origins(self, inst: ZirInst) -> &'a [Origin] {
+        let Some(tokens) = self.inst_tokens.get(inst.0 as usize) else { return &[] };
+        if tokens.is_empty() { return &[]; }
+        match (self.token_input(tokens.start), self.token_input(tokens.end - 1)) {
+            (Some(first), Some(last)) => &self.origin_map[first.start as usize..last.end as usize],
+            _ => &[],
+        }
+    }
+
     /// Validate every cross-column invariant before lending a view of untrusted records.
     /// Once this succeeds traversal uses slices directly without repeating checks.
     pub fn validate(self) -> Result<(), ZirRecordError> {
@@ -264,7 +331,10 @@ impl<'a> ZirView<'a> {
             return Err(bad("unequal instruction columns"));
         }
         let m = self.item_kind.len();
-        let topology = self.item_topology.parse()?;
+        let topology = self.item_topology.ok_or(bad("missing BPT1 topology"))?;
+        if self.file_items().map_or(0, |file| file.len()) != self.surface_names.len() {
+            return Err(bad("unequal surface columns"));
+        }
         if topology.len() as usize != m { return Err(bad("BPT1 item count")); }
         if [self.item_flags.len(), self.item_metadata.len(), self.item_parent.len(), self.item_name.len(), self.item_disambig.len(),
             self.item_sig_range.len(), self.item_body_range.len(), self.item_sig_hash.len(), self.item_body_hash.len(),
@@ -273,6 +343,24 @@ impl<'a> ZirView<'a> {
         }
         let text = core::str::from_utf8(self.strings).map_err(|_| bad("string pool UTF-8"))?;
         if !text.is_char_boundary(self.source_len as usize) { return Err(bad("source length")); }
+        if let Some(file) = self.file_items() {
+            let source = &text[..self.source_len as usize];
+            for entry in file.items() {
+                let item = entry.range.get(source).ok_or(bad("surface item outside source"))?;
+                if entry.item.name.is_some_and(|name| name.get(item) != Some(entry.name))
+                    || entry.signature.get(item).is_none()
+                    || entry.body.is_some_and(|body| body.get(item).is_none())
+                    || file.attrs(&entry.item).any(|attr| attr.range.get(item).is_none())
+                {
+                    return Err(bad("surface item extent"));
+                }
+            }
+            if file.file_attrs().any(|attr| attr.range.get(source).is_none())
+                || file.errors().any(|error| error.range.get(source).is_none())
+            {
+                return Err(bad("file attribute or error outside source"));
+            }
+        }
         let valid_range = |r: RangeU32, limit: usize| r.start <= r.end && r.end as usize <= limit;
         let valid_text = |r: RangeU32| valid_range(r, text.len()) && text.is_char_boundary(r.start as usize) && text.is_char_boundary(r.end as usize);
         if self.raw_tokens.len() != self.token_ranges.len() { return Err(bad("unequal token columns")); }
@@ -284,7 +372,9 @@ impl<'a> ZirView<'a> {
             if !valid_text(range) || range.start < previous_end || range.is_empty() || range.end > self.source_len {
                 return Err(bad("raw token source range"));
             }
-            if parser::token_word(word).is_err() { return Err(bad("packed parser token word")); }
+            if parser::token_word(word).is_err() || parser::word_kind(word) == parser::SyntaxKind::EOF {
+                return Err(bad("packed parser token word"));
+            }
             previous_end = range.end;
         }
         if self.line_starts.first() != Some(&0) || self.line_starts.windows(2).any(|p| p[0] >= p[1])
@@ -354,17 +444,71 @@ impl<'a> ZirView<'a> {
             } else if tag != ZirTag::Token {
                 let size = (self.data[i] >> 32) as usize;
                 if size == 0 || size > n - i { return Err(bad("structural subtree size")); }
+                if tag == ZirTag::LazyBody {
+                    let tokens = self.inst_tokens[i];
+                    if tokens.is_empty() || size - 1 != tokens.len() as usize
+                        || parser::word_kind(self.raw_tokens[tokens.start as usize]) != parser::SyntaxKind::L_CURLY
+                        || item == NONE || self.item_kind[item as usize] != ItemKind::Fn as u8
+                        || self.item_flags[item as usize] & crate::item_flags::LAZY_BODY == 0
+                        || self.item_body_range[item as usize] != (RangeU32 { start: i as u32, end: (i + size) as u32 })
+                    {
+                        return Err(bad("deferred function body"));
+                    }
+                }
             }
         }
         if overflow != self.span_overflow.len() { return Err(bad("unused span overflow")); }
-        if !self.origin_map.is_empty() && self.origin_map.len() != n { return Err(bad("expansion origin count")); }
+        let inputs = self.origin_map.len();
+        let non_identity = inputs != 0 && (inputs != self.raw_tokens.len() || !self.token_inputs.is_empty());
+        let maps = if non_identity { self.raw_tokens.len() } else { 0 };
+        if self.token_contexts.len() != inputs || self.token_inputs.len() != maps {
+            return Err(bad("unequal expansion token columns"));
+        }
+        let mut previous = RangeU32::default();
+        for (index, (&word, range)) in self.raw_tokens.iter().zip(self.token_inputs).enumerate() {
+            if !valid_range(*range, inputs) || range.is_empty() {
+                return Err(bad("expansion parser token input range"));
+            }
+            let ordered = if self.rendered_expansion {
+                // A renderer can spell one stream token as several words (`$crate`) or
+                // combine adjacent tokens. Its projected ranges still move forward.
+                range.start >= previous.start && range.end >= previous.end
+            } else {
+                use parser::SyntaxKind as K;
+                let kind = parser::word_kind(word);
+                // A lifetime can own an invalid name inside an opaque token tree. A split
+                // `$crate` stream spelling can also be one parser identifier.
+                let pair = range.len() == 2 && (matches!(kind, K::LIFETIME_IDENT | K::ERROR)
+                    || (kind == K::IDENT && self.raw_token_text(index) == "$crate"));
+                let signed_literal = index > 0 && *range == previous && range.len() == 1
+                    && matches!(kind, K::INT_NUMBER | K::FLOAT_NUMBER)
+                    && parser::word_kind(self.raw_tokens[index - 1]) == K::MINUS
+                    && self.raw_token_text(index - 1) == "-";
+                signed_literal || (range.start >= previous.end && (range.len() == 1 || pair))
+            };
+            if !ordered {
+                return Err(bad("expansion parser token input range"));
+            }
+            previous = *range;
+        }
         for (i, ctx) in self.hygiene.iter().enumerate() {
-            if ctx.parent != NONE && ctx.parent as usize >= i { return Err(bad("hygiene parent")); }
-            if ctx.reserved != 0 { return Err(bad("hygiene reserved bits")); }
+            if let Some(why) = ctx.refused(i) { return Err(bad(why)); }
+        }
+        if self.token_contexts.iter().any(|&ctx| Ctx::checked(ctx, self.hygiene.len()).is_none()) {
+            return Err(bad("expansion token context"));
+        }
+        if self.origin_map.iter().any(|origin| origin.token_origin().is_none()) {
+            return Err(bad("expansion token origin"));
         }
         for hole in self.holes {
-            if hole.inst as usize >= n || self.tags[hole.inst as usize] != ZirTag::MacroCall as u8 || hole.kind > 3 || hole.reserved != 0
-                || (hole.hygiene_ctx != NONE && hole.hygiene_ctx as usize >= self.hygiene.len()) {
+            let kind = hole.kind().ok_or(bad("location hole"))?;
+            if !self.token_input(hole.token).is_some_and(|input| input.len() == 1)
+                || !crate::expand::is_location_placeholder(
+                    kind,
+                    self.raw_tokens[hole.token as usize],
+                    self.raw_token_text(hole.token as usize).as_bytes(),
+                )
+            {
                 return Err(bad("location hole"));
             }
         }
@@ -405,12 +549,20 @@ impl Persist for ZirFile {
         out.pad(8); let item_tokens = out.push_slice(&self.item_tokens);
         out.pad(8); let item_sig_tokens = out.push_slice(&self.item_sig_tokens);
         out.pad(8); let hygiene = out.push_slice(&self.hygiene);
+        out.pad(8); let token_inputs = out.push_slice(&self.token_inputs);
+        out.pad(8); let token_contexts = out.push_slice(&self.token_contexts);
         out.pad(8); let origin_map = out.push_slice(&self.origin_map);
         out.pad(8); let holes = out.push_slice(&self.holes);
+        let surface_bytes = self.surface_record.as_ref().map_or(&[], OwnedFileItems::as_bytes);
+        let surface_record = out.push_buffer(surface_bytes);
+        let surface_names = out.push_slice(&self.surface_names);
         out.pad(8);
         let at = out.next::<ZirRecord>();
         let root = ZirRecord {
-            magic: MAGIC, settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8), source_len: self.source_len,
+            magic: MAGIC,
+            settings: self.edition as u32 | ((self.extensions.bits() as u32) << 8)
+                | if self.rendered_expansion { RENDERED_EXPANSION } else { 0 },
+            source_len: self.source_len,
             tags: Slice::between(at + offset_of!(ZirRecord, tags) as u64, tags, self.tags.len()),
             flags: Slice::between(at + offset_of!(ZirRecord, flags) as u64, flags, self.flags.len()),
             data: Slice::between(at + offset_of!(ZirRecord, data) as u64, data, self.data.len()),
@@ -439,8 +591,13 @@ impl Persist for ZirFile {
             item_tokens: Slice::between(at + offset_of!(ZirRecord, item_tokens) as u64, item_tokens, self.item_tokens.len()),
             item_sig_tokens: Slice::between(at + offset_of!(ZirRecord, item_sig_tokens) as u64, item_sig_tokens, self.item_sig_tokens.len()),
             hygiene: Slice::between(at + offset_of!(ZirRecord, hygiene) as u64, hygiene, self.hygiene.len()),
+            token_inputs: Slice::between(at + offset_of!(ZirRecord, token_inputs) as u64, token_inputs, self.token_inputs.len()),
+            token_contexts: Slice::between(at + offset_of!(ZirRecord, token_contexts) as u64, token_contexts, self.token_contexts.len()),
             origin_map: Slice::between(at + offset_of!(ZirRecord, origin_map) as u64, origin_map, self.origin_map.len()),
             holes: Slice::between(at + offset_of!(ZirRecord, holes) as u64, holes, self.holes.len()),
+            surface_record: Slice::between(at + offset_of!(ZirRecord, surface_record) as u64, surface_record, surface_bytes.len()),
+            surface_digest: self.surface_digest,
+            surface_names: Slice::between(at + offset_of!(ZirRecord, surface_names) as u64, surface_names, self.surface_names.len()),
         };
         out.push(&root)
     }

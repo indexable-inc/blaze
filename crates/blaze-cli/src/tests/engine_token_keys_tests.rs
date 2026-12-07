@@ -1,7 +1,7 @@
-//! KEYS FROM TOKENS, AT THE COMMAND (blaze-file-items, "Identity"; lane K1): the edit rows that
+//! KEYS FROM TOKENS, AT THE COMMAND (blaze-zir, "Identity"; lane K1): the edit rows that
 //! token keys move, over engine_edit_rows_tests.rs's world, each with the oracle (the answer
 //! equals a fresh request's). The digest's own rows, and the control that puts trivia back into
-//! the key, are blaze-file-items tests/outline/token_keys.rs; R2 and R4 are in the rows file.
+//! the key, are tested by ZIR's digest tests. R2 and R4 are in the rows file.
 //!
 //! Expected lines: the rows' own (`row K.. : outlines N, ...`), and `token keys: the error moved
 //! from <line> to <line> with no body entered`.
@@ -45,7 +45,7 @@ fn private_static_initializer_does_not_move_its_head() {
     use super::engine_check_tests::{engine_opts, opts};
 
     let digest = |text: &str| {
-        let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+        let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
         let at = blaze_surface::ItemIndex(0);
         (crate::engine_heads::outline_head_source(&outline, at, text), outline.item(at).hash)
     };

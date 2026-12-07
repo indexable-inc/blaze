@@ -3,7 +3,7 @@
 //! containers use `using alloc`, with contextual teardown via `DropWith`.
 //!
 //! Built directly on [`bstd::block`] (TigerBeetle fixed-offset alternating superblock + ring WAL
-//! + append-only slab), [`blaze_item_merkle`] (`BZMN01` / `BZMT01`), [`blaze_file_items`],
+//! + append-only slab), [`blaze_item_merkle`] (`BZMN01` / `BZMT01`), [`blaze_zir`],
 //! [`blaze_git`] (`ssh_sign` + `pack_write`), [`blaze_codemod`], and [`blaze_world::Tree`]:
 //!
 //! - [`format`]: 8-byte-aligned, verify-once (Rule 74) immutable records (`BZDB01`, `BZMD01`,

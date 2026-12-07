@@ -1934,7 +1934,7 @@ impl SubjectFile {
         self.resolve().subject()
     }
 
-    pub(crate) fn entry(self, outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> Name {
+    pub(crate) fn entry(self, outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> Name {
         self.resolve().entry(outline, item, text)
     }
 
@@ -2596,7 +2596,7 @@ pub(crate) fn in_split_order<'a, T>(arrived: SVec<'a, (u32, T)>, splits: usize, 
 /// A fn head records its signature, whether it has a definition and whether its body holds
 /// items. A block that supplies other heads is tracked through the names and expansion cells the
 /// entry reads.
-pub(crate) fn outline_head_source(outline: &blaze_file_items::Outline<'_>, at: ItemIndex, text: &str) -> ContentId {
+pub(crate) fn outline_head_source(outline: &blaze_zir::file_items::Outline<'_>, at: ItemIndex, text: &str) -> ContentId {
     use blaze_surface::{AttrKind, ItemDetail, ItemKind};
 
     let item = outline.item(at);
@@ -4034,7 +4034,7 @@ const IN_A_BODY_DOMAIN: &str = "blaze-cli head declared in a body 1";
 /// covers (signature.rs `covering_entry`), whose head task freezes the heads declared in its
 /// body. `None`: none (a file's outline holds no such container). Bounded by the outline's
 /// entries: each step goes to a parent.
-fn holding_entry(outline: &blaze_file_items::Outline<'_>, at: ItemIndex) -> Option<ItemIndex> {
+fn holding_entry(outline: &blaze_zir::file_items::Outline<'_>, at: ItemIndex) -> Option<ItemIndex> {
     let mut parent = outline.items().get(at.0 as usize)?.parent;
     for _ in 0..outline.items().len() {
         let up = parent?;
@@ -4055,7 +4055,7 @@ fn item_body_holds_items(item: &blaze_surface::Item) -> bool {
 /// Whether the item at `from` is in a body that the covering entry `cover` owns. The same
 /// ancestor walk assigns a block head to its owner in the fresh listing and marks that owner's
 /// unit names read in the edit path.
-fn body_holds_items(outline: &blaze_file_items::Outline<'_>, from: ItemIndex, cover: ItemIndex) -> bool {
+fn body_holds_items(outline: &blaze_zir::file_items::Outline<'_>, from: ItemIndex, cover: ItemIndex) -> bool {
     let mut at = Some(from);
     for _ in 0..=outline.items().len() {
         let Some(index) = at else { return false };
@@ -4198,7 +4198,7 @@ const NO_DIRECTORY_ROW_DOMAIN: &str = "blaze-cli engine heads: a call with no di
 /// [`CrateRow::Unlisted`] with why, never left out (rule 3). What it reads of the text is its
 /// entries' facts (engine_listing_record.rs `entries_of`): covering and holding entries,
 /// Pure, `Send + Sync`-input file-part encoder used by parallel `list_crate`: runs
-/// `blaze_file_items::outline` + row placement + `listing_record::encode_part` on pre-fetched
+/// `blaze_zir::file_items::outline` + row placement + `listing_record::encode_part` on pre-fetched
 /// `text` and `module_paths` without touching `!Sync` `Records`.
 #[expect(clippy::too_many_arguments, reason = "pure file-part encoder over pre-fetched text and module paths")]
 fn encode_part_pure<'n>(
@@ -4251,7 +4251,7 @@ fn file_rows_over<'n>(
     #[cfg(not(test))]
     let _ = plant;
     let (Some(text), Some(edition)) = (text, edition) else { return };
-    let outline = blaze_file_items::outline(text, edition, g);
+    let outline = blaze_zir::file_items::outline(text, edition, g);
     let entry_of = |top: u32| {
         let cover = crate::signature::covering_entry(&outline, ItemIndex(top))?;
         let item = outline.item(cover);
@@ -6872,7 +6872,7 @@ mod nested {
     pub enum E { A }
 }
 "#;
-        let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, heap.alloc());
+        let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, heap.alloc());
         let bytes = outline.to_file_items(text, ContentId::of("direct place test", text.as_bytes()), heap.alloc()).expect("outline serializes");
         let view = blaze_surface::FileItemsView::read(&bytes).expect("outline opens");
         let lazy = SubjectFile::Path(b"src/rich.rs");

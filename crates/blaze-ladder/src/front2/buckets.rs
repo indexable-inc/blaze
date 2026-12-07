@@ -594,7 +594,7 @@ enum PathSelf {
     Trait { of: Option<usize>, bare: bool },
 }
 
-/// The trait an impl's header names BY ITS TOKENS ([`blaze_file_items::impl_header`], the one
+/// The trait an impl's header names BY ITS TOKENS ([`blaze_zir::impl_header`], the one
 /// reader of a header's text): `Some` for `impl Tr<..> for X`, `None` for `impl X` and for a
 /// header whose text does not read at all. An impl has this kind before anything of it is
 /// lowered or resolved (the Reference, "Implementations": "Inherent implementations" are `impl`
@@ -608,7 +608,7 @@ fn written_trait<'n, S: NamesSource<'n>>(names: S, at: &super::index::ImplAt<'n>
     // A crate with no edition (over records: no items record, filed by the source) reads as a
     // header that does not read.
     let Some(edition) = names.edition_of(at.krate) else { return (None, false) };
-    let Ok(h) = blaze_file_items::impl_header(at.header, edition, alloc) else { return (None, false) };
+    let Ok(h) = blaze_zir::impl_header(at.header, edition, alloc) else { return (None, false) };
     let blanket = h.trait_.is_some() && h.params.iter().any(|p| *p == h.self_ty);
     (h.trait_, blanket)
 }

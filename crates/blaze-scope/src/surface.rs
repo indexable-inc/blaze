@@ -5,11 +5,11 @@
 //! record before Bodies (D189, point 7).
 //!
 //! A body is a surface body when (D189, point 4):
-//! - its text shows it ([`blaze_file_items::nested::Nested::surface_by_text`]);
+//! - its text shows it ([`blaze_zir::nested::Nested::surface_by_text`]);
 //! - a call in it (or in a local item's own text, read the same way) names a definition whose
 //!   [`MacroEffect`] `emits_surface` or `binds_at_top` (blaze-scope `macro_effect`);
 //! - a call's input holds an item word, an attribute, or a nested call not proven the same way
-//!   ([`blaze_file_items::body_paths::input_mark`]: a transcriber may place the caller's tokens
+//!   ([`blaze_zir::body_paths::input_mark`]: a transcriber may place the caller's tokens
 //!   as items);
 //! - a call's path is not read, names nothing, or carries an attribute that is not inert.
 //!
@@ -34,8 +34,8 @@
 
 use core::cell::RefCell;
 
-use blaze_file_items::body_paths::{InputMark, UseBinding, WrittenPath, call_path, input_mark, item_name, macro_rules_parts, use_bindings};
-use blaze_file_items::nested::{MacroEffect, Nested, NestedCall, NestedKind, scan};
+use blaze_zir::body_paths::{InputMark, UseBinding, WrittenPath, call_path, input_mark, item_name, macro_rules_parts, use_bindings};
+use blaze_zir::nested::{MacroEffect, Nested, NestedCall, NestedKind, scan};
 use blaze_id::ItemKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc};

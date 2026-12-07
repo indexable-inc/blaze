@@ -213,7 +213,7 @@ impl Relative for PrefixSwap {
 }
 
 /// TODAY'S FORM: each own item's checker key mapped through its place: its file's path and its
-/// item chain (blaze-file-items `item_chain`), sorted by key for a binary search. An item a macro
+/// item chain (blaze-zir `item_chain`), sorted by key for a binary search. An item a macro
 /// wrote (no file of its own) and a member of a trait or impl are not mapped: they stay absolute.
 pub struct ByPlace<'a> {
     pub own: u64,
@@ -234,7 +234,7 @@ impl<'a> ByPlace<'a> {
             let At::File(file) = place.at else { continue };
             let Some((text, outline)) = names.outline_at(place.krate, place.at) else { continue };
             let Some(source) = names.krate(krate).files.get(file as usize) else { continue };
-            let chain = blaze_file_items::item_chain(outline, outline.item(place.item), text);
+            let chain = blaze_zir::item_chain(outline, outline.item(place.item), text);
             let id = Hasher::new(PLACE_DOMAIN).part(source.path.as_bytes()).id(&chain).finish();
             let low = u64::from_le_bytes([id.0[0], id.0[1], id.0[2], id.0[3], id.0[4], id.0[5], id.0[6], id.0[7]]);
             with alloc = alloc {

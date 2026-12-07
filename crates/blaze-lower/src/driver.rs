@@ -1,4 +1,4 @@
-//! A file to its records: the outline (blaze-file-items), then one lowering per item, each
+//! A file to its records: the outline (blaze-zir), then one lowering per item, each
 //! with its key computed from text before the work (rule 65) and handed to a [`Sink`] with
 //! its record. Item macros are expanded by the caller's [`Expand`] (blaze-expand's, plugged
 //! in by the caller so this stays sans-IO) and their output lowered as a text of its own;
@@ -872,8 +872,8 @@ impl<'a> Driver<'_, 'a> {
             self.root = root;
         }
         let outline = match words {
-            None => blaze_file_items::outline(text, self.edition, self.alloc),
-            Some(w) => blaze_file_items::outline(&w.outline_text(text, self.alloc), self.edition, self.alloc),
+            None => blaze_zir::file_items::outline(text, self.edition, self.alloc),
+            Some(w) => blaze_zir::file_items::outline(&w.outline_text(text, self.alloc), self.edition, self.alloc),
         };
         let items = outline.items();
         let alloc = self.alloc;

@@ -48,7 +48,7 @@ blaze-lower.workspace = true
 blaze-expand.workspace = true
 blaze-id.workspace = true
 blaze-surface.workspace = true
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 blaze-typeck.workspace = true
 # The examples are bstd programs: their output, clock, arguments, folder and heap are grants.
 blaze-std.workspace = true

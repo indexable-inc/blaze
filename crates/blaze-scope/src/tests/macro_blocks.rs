@@ -49,7 +49,7 @@ fn calling_block(names: &Names<'static>, name: &str, until: &str) -> ItemKey {
     let head = std::format!("pub fn {name}");
     let from = MACRO_BLOCKS.find(head.as_str()).unwrap_or_else(|| panic!("the text holds `{head}`"));
     let to = MACRO_BLOCKS[from..].find(until).map_or(MACRO_BLOCKS.len(), |i| from + i);
-    let nested = blaze_file_items::nested::scan(&MACRO_BLOCKS[from..to], alloc);
+    let nested = blaze_zir::nested::scan(&MACRO_BLOCKS[from..to], alloc);
     let modules = crate::blocks::block_modules(names.krate(0).key, item.def.key, &nested, alloc);
     modules.first().copied().flatten().unwrap_or_else(|| panic!("`{name}`'s block holds a statement call: it is written as a module"))
 }
@@ -169,7 +169,7 @@ fn f() {
     let root = names.root(0);
     let f = names.item_at(root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["f"] }, alloc).expect("f").def.key;
     let body = names.item_text(f).expect("f's source");
-    let nested = blaze_file_items::nested::scan(body.text, alloc);
+    let nested = blaze_zir::nested::scan(body.text, alloc);
     let modules = crate::blocks::block_modules(crates[0].key, f, &nested, alloc);
     let [Some(outer), Some(inner)] = modules.as_slice() else { panic!("the blocks around Layout are modules: {modules:?}") };
 

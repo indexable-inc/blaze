@@ -38,7 +38,7 @@ blaze-sys.workspace = true
 # `requests`: bstd's `Http` alone (blaze-h1 over `Net`), for the shared cache's http origin.
 blaze-std = { workspace = true, features = ["requests"] }
 # `outline`: a file's text to its items, the `FileItems` task's work.
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 # `tokenize`: the literal `include_str!`/`include_bytes!` calls a file's outline lists as data
 # parts (data_include.rs).
 blaze-lex.workspace = true

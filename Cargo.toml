@@ -105,7 +105,6 @@ std-allow-rust = [
     "blaze-export",
     "blaze-fact-shim",
     "blaze-fetch",
-    "blaze-file-items",
     "blaze-fixed",
     "blaze-format",
     "blaze-format-core",
@@ -192,7 +191,7 @@ memchr.opt-level = 3
 # them. `cargo check` does no codegen, so only a test build of an edited one of these pays for it.
 blaze-scope.opt-level = 3
 blaze-expand.opt-level = 3
-blaze-file-items.opt-level = 3
+blaze-zir.opt-level = 3
 blaze-surface.opt-level = 3
 blaze-toolchain.opt-level = 3
 blaze-lex.opt-level = 3
@@ -420,7 +419,6 @@ blaze-expand = { path = "crates/blaze-expand" }
 blaze-export = { path = "crates/blaze-export" }
 blaze-fact-shim = { path = "crates/blaze-fact-shim" }
 blaze-fetch = { path = "crates/blaze-fetch" }
-blaze-file-items = { path = "crates/blaze-file-items" }
 blaze-fixed = { path = "crates/blaze-fixed" }
 blaze-flow = { path = "crates/blaze-flow" }
 blaze-flow-lower = { path = "crates/blaze-flow-lower" }

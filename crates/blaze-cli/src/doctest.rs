@@ -1520,7 +1520,7 @@ fn staged_case_id(
     hash.finish()
 }
 
-fn parent_of(outline: &blaze_file_items::Outline<'_>, source: &str, dt: &Doctest<'_>) -> (ContentId, usize) {
+fn parent_of(outline: &blaze_zir::file_items::Outline<'_>, source: &str, dt: &Doctest<'_>) -> (ContentId, usize) {
     // Outlines list enclosing entries first. Reverse order picks the innermost entry,
     // including the method or field in an impl or struct, rather than its enclosing item.
     outline.items().iter().rev()
@@ -1592,7 +1592,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             if extracted.is_empty() {
                 continue;
             }
-            let outline = blaze_file_items::outline(source.as_str(), crate::units::syntax_of(lib.edition.syntax()), alloc);
+            let outline = blaze_zir::file_items::outline(source.as_str(), crate::units::syntax_of(lib.edition.syntax()), alloc);
             extracted.reverse();
             while let Some(dt) = extracted.pop() {
                 let (parent, parent_at) = parent_of(&outline, source.as_str(), &dt);

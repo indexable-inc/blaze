@@ -147,7 +147,7 @@ fn fault_world() -> Io {
 }
 
 fn target_name(path: &[u8], source: &str) -> blaze_drive::Name {
-    let outline = blaze_file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let target = outline.items().iter().find(|item| item.name.is_some_and(|range| item.text(source, range) == "target")).expect("the target fn");
     work::body_name(blaze_drive::Name::file(path), &outline, target, source)
 }

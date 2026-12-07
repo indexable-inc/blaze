@@ -52,7 +52,7 @@ pub enum BodyFinding {
     /// `cause` is the typed why's variant chain (`Failed(Expand(Host`), what a census counts by.
     Macro { at: Range, path: Box<str, Global>, why: Box<str, Global>, cause: Box<str, Global> },
     /// A construct blaze-lower does not lower yet.
-    Unhandled { syntax: blaze_file_items::SyntaxKind, why: lf::Why, range: Range },
+    Unhandled { syntax: blaze_zir::SyntaxKind, why: lf::Why, range: Range },
     /// An error the lowering found in the text.
     Diag { kind: lf::DiagKind, range: Range },
     /// The fn is turned off by a `cfg`.
@@ -2108,7 +2108,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // (`Locals::library_twin`), AND head-level anonymous constants mapped onto their enclosing item
     // all resolve block-local items and macro imports.
     let blocks = names.crate_key(krate).and_then(|crate_key| {
-        let nested = blaze_file_items::nested::scan(text, alloc);
+        let nested = blaze_zir::nested::scan(text, alloc);
         let (hand, _) = store.locals.body_block_modules(names, keys, crate_key, item, owner, text, &nested, alloc);
         hand.map(|hand| super::scoped::body_blocks_from(crate_key, nested, hand, alloc))
     });
@@ -2188,7 +2188,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         if u.why == lf::Why::ExpansionFailed && calls.iter().any(|c| c.at == range) {
             continue;
         }
-        findings.push(BodyFinding::Unhandled { syntax: blaze_file_items::syntax_kind(u.syntax), why: u.why, range });
+        findings.push(BodyFinding::Unhandled { syntax: blaze_zir::syntax_kind(u.syntax), why: u.why, range });
     }
     for d in view.diags() {
         let d = d.map_err(|b| record(Why::from(b)))?;

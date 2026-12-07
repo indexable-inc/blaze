@@ -507,7 +507,7 @@ fn a_path_in_a_block_an_expansion_wrote_reads_that_blocks_extern_crate() {
 /// the path" (`execution_config`, and the twin's first call): the scope table answers a block
 /// module the names library did not file. The library skipped `for_each_spec!`, whose
 /// transcriber `$($m)+! { .. }` calls a macro through a repeated path that
-/// blaze-file-items `may_declare_through` did not read as a call, so no block of
+/// blaze-zir `may_declare_through` did not read as a call, so no block of
 /// `spec_to_generic!`'s `@match` expansion was filed. `control` said "cannot find type
 /// `SPEC_ID`": a one-name argument of a written type (`Config<SPEC_ID>`) was not looked up among
 /// the body's items (types.rs `path_args`; a body path's own argument is, body.rs `name_arg`).

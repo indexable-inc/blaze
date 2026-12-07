@@ -7,7 +7,7 @@
 //! differently: tests/front2_records.rs `gap_identity`), its refusal's class, the digest of its
 //! read list and the read list itself (front2 reads.rs: every fact and answer digest).
 //!
-//! The chain is `blaze_file_items::item_chain` (the chain's one home). PLANTED BUG: the index
+//! The chain is `blaze_zir::item_chain` (the chain's one home). PLANTED BUG: the index
 //! made with a chain that leaves out the entries an item is written in (its impl's part): the
 //! two members `A::get` and `B::get` then have one chain, and the index must refuse them
 //! (`ChainError::Collision`), never answer one of the two.
@@ -37,7 +37,6 @@ use super::rungs;
 
 use std::collections::HashMap;
 
-use blaze_file_items::{CHAIN_DOMAIN, Outline, head_of};
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::crates::{DirShelf, Inputs, Toolchain, UserCrate};
@@ -49,6 +48,8 @@ use blaze_own::Alloc;
 use blaze_scope::resolve::{At, aligned};
 use blaze_scope::{items_record, names_record};
 use blaze_surface::Item;
+use blaze_zir::file_items::Outline;
+use blaze_zir::{CHAIN_DOMAIN, head_of};
 
 const EDITION: &str = "blaze-2026.11";
 

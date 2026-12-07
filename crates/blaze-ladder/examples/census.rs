@@ -5,7 +5,7 @@
 //! every place it occurs, with one example location.
 //!
 //! The stages, in order, each the one `blaze run` uses (crates/blaze-ladder/src/front_words.rs):
-//! 1. outline: blaze-file-items' outline of the file (a syntax error refuses the file's items);
+//! 1. outline: blaze-zir's outline of the file (a syntax error refuses the file's items);
 //! 2. signature: blaze-lower's `lower_signature` of the item's text, clean (nothing unhandled,
 //!    no diagnostic);
 //! 3. body: `lower_body` of a fn's, const's or static's text, clean. Macro calls are not
@@ -182,7 +182,7 @@ fn seen(lowered: &Lowered<'_, '_>, item_start: u32) -> Seen {
     }
     let mut out = Vec::new();
     for u in view.unhandled() {
-        let kind = blaze_file_items::syntax_kind(u.syntax);
+        let kind = blaze_zir::syntax_kind(u.syntax);
         let name = blaze_ladder::refusal::syntax_name(kind).unwrap_or("an unnamed construct");
         let cause = match u.why {
             blaze_lower::form::Why::Kind => name.to_string(),
@@ -215,7 +215,7 @@ fn tally(root: &Path, alloc: Alloc<'_>) -> Tally {
             }
         };
         t.files += 1;
-        let outline = blaze_file_items::outline(&text, EDITION, alloc);
+        let outline = blaze_zir::file_items::outline(&text, EDITION, alloc);
         let errors = outline.errors();
         t.unparsed += usize::from(!errors.is_empty());
         for item in outline.items() {
@@ -462,7 +462,7 @@ fn functions(list: &Path, roots: &[String], alloc: Alloc<'_>) {
             files.push((path.display().to_string(), text));
         }
     }
-    let outlines: Vec<_> = files.iter().map(|(_, text)| blaze_file_items::outline(text, EDITION, alloc)).collect();
+    let outlines: Vec<_> = files.iter().map(|(_, text)| blaze_zir::file_items::outline(text, EDITION, alloc)).collect();
     let mut found: Vec<Found> = Vec::new();
     for w in &wanted {
         let mut hit = None;

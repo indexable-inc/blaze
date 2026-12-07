@@ -292,7 +292,7 @@ pub(crate) fn file_scope(path: &str) -> Scope {
 /// Unit `at`'s name: its file's subject (signature.rs `file_subject`, of its real path) and,
 /// for an item, its entry's chain (work.rs
 /// `item_chain`), so it stands while other items move and its own text changes.
-pub(crate) fn unit_name(file: ContentId, outline: &blaze_file_items::Outline<'_>, at: usize, text: &str) -> Name {
+pub(crate) fn unit_name(file: ContentId, outline: &blaze_zir::file_items::Outline<'_>, at: usize, text: &str) -> Name {
     unit_name_of(file, at.checked_sub(1).and_then(|i| outline.items().get(i)).map(|item| crate::work::item_chain(outline, item, text)))
 }
 
@@ -417,7 +417,7 @@ const UNGATHERED: &str = "a file's `variant-count` fact could not be gathered (b
 /// then the file's own `Lint` part over them ([`file_part`]): the file's one task.
 #[expect(clippy::too_many_arguments, reason = "one file's facts, each named; its one caller is the outline job")]
 pub(crate) fn parts_in<A: core::alloc::Allocator + Copy>(
-    outline: &blaze_file_items::Outline<'_>,
+    outline: &blaze_zir::file_items::Outline<'_>,
     text: &str,
     path: &str,
     file: ContentId,
@@ -504,7 +504,7 @@ fn scope_with_module_bindings(
 /// (rule 77). Scratch in `alloc`.
 #[expect(clippy::too_many_arguments, reason = "one file's facts, each named")]
 pub(crate) fn parts_with<K: UnitKey, A: core::alloc::Allocator + Copy>(
-    outline: &blaze_file_items::Outline<'_>,
+    outline: &blaze_zir::file_items::Outline<'_>,
     text: &str,
     path: &str,
     file: ContentId,
@@ -521,7 +521,7 @@ pub(crate) fn parts_with<K: UnitKey, A: core::alloc::Allocator + Copy>(
 /// re-keying a changed top-level item slice).
 #[expect(clippy::too_many_arguments, reason = "one file's facts, each named")]
 pub(crate) fn parts_with_battery_bound<K: UnitKey, A: core::alloc::Allocator + Copy>(
-    outline: &blaze_file_items::Outline<'_>,
+    outline: &blaze_zir::file_items::Outline<'_>,
     text: &str,
     path: &str,
     file: ContentId,
@@ -1485,7 +1485,7 @@ fn lint_batch(shared: Shared<'_>, lone: &[(usize, Lone)], alloc: Alloc<'_>) -> R
 /// today's outline: rule 71). The unit's start and the range from it, as print.rs places a
 /// finding; `None` when no entry starts there or its children do not walk (it is listed
 /// unplaced, as a finding whose item is gone).
-pub(crate) fn own_to_item(outline: &blaze_file_items::Outline<'_>, start: Option<u32>, own: (u32, u32)) -> Option<(u32, (u32, u32))> {
+pub(crate) fn own_to_item(outline: &blaze_zir::file_items::Outline<'_>, start: Option<u32>, own: (u32, u32)) -> Option<(u32, (u32, u32))> {
     let items = outline.items();
     let (unit, base) = match start {
         None => (0, 0),
@@ -1699,7 +1699,7 @@ mod tests {
         let path = "crates/c/src/m.rs";
         let file = ContentId::of("lints root levels key test", path.as_bytes());
         let alloc = blaze_own::testing::heap().alloc();
-        let outline = blaze_file_items::outline(module, blaze_surface::Edition::E2024, alloc);
+        let outline = blaze_zir::file_items::outline(module, blaze_surface::Edition::E2024, alloc);
         let rules = Step::Strict.rules();
         let keys = |root: &str| {
             let mut parts = Vec::new_in(Global);
@@ -1791,7 +1791,7 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let path = "app/src/big.rs";
         let file = ContentId::of("lints sparse multi enum test", path.as_bytes());
-        let outline = blaze_file_items::outline(&text, blaze_surface::Edition::E2024, alloc);
+        let outline = blaze_zir::file_items::outline(&text, blaze_surface::Edition::E2024, alloc);
         let items = outline.items();
         let chain_of = |at: usize| crate::work::item_chain(&outline, &items[at], &text);
         let marks = marks_of(&text, &text);
@@ -1895,7 +1895,7 @@ mod tests {
     #[test]
     fn parts_with_fast_path_matches_full_lex_byte_for_byte() {
         fn full_reference<'a>(
-            outline: &blaze_file_items::Outline<'_>,
+            outline: &blaze_zir::file_items::Outline<'_>,
             text: &str,
             path: &str,
             file: ContentId,
@@ -1984,7 +1984,7 @@ mod tests {
         for (path, text, expect_variants_prescreen) in cases {
             assert_eq!(file_may_have_variant_count(text), expect_variants_prescreen, "pre-screen mismatch for {path}");
             let file = ContentId::of("parts_with fast path test", path.as_bytes());
-            let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, alloc);
+            let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
             let marks = marks_of(text, text);
             let mut got = Vec::new_in(alloc);
             parts_in(&outline, text, path, file, marks, &rules, alloc, &mut got).expect("parts_in");
@@ -2012,7 +2012,7 @@ mod tests {
         let without_use = "fn f() {\n    let _ = url::Url::parse(\"https://example.com\");\n}\n";
 
         let run = |src: &str| -> (Locate, usize) {
-            let outline = blaze_file_items::outline(src, blaze_surface::Edition::E2024, alloc);
+            let outline = blaze_zir::file_items::outline(src, blaze_surface::Edition::E2024, alloc);
             let items = outline.items();
             let chain_of = |at: usize| crate::work::item_chain(&outline, &items[at], src);
             let marks = marks_of(src, src);

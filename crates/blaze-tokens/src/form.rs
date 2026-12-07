@@ -120,6 +120,11 @@ impl Ctx {
             Some(node) => at(node) < nodes,
         }
     }
+
+    /// Decode a root or a reference to one of the first `nodes` context rows.
+    pub fn checked(raw: u32, nodes: usize) -> Option<Ctx> {
+        Self::is_in(raw, nodes).then_some(Self::from_raw(raw))
+    }
 }
 
 /// Which expansion a mark is of.
@@ -212,7 +217,7 @@ blaze_format_core::record! {
     /// A node of the context table: its mark's keys (zero where [`FLAG_OUTER`] or
     /// [`FLAG_HAS_MODULE`] is clear), its parent's raw [`Ctx`], and the mark's words.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(crate) struct NodeRow: 2 {
+    pub struct NodeRow: 2 {
         pub(crate) of: ContentId,
         pub(crate) krate: ContentId,
         pub(crate) module: ContentId,
@@ -227,7 +232,7 @@ blaze_format_core::record! {
 const ZERO: ContentId = ContentId([0; 32]);
 
 impl NodeRow {
-    pub(crate) fn of(node: CtxNode) -> NodeRow {
+    pub fn of(node: CtxNode) -> NodeRow {
         let Mark { of, transparency, edition, site, local_inner } = node.mark;
         let (outer, of) = match of {
             MarkOf::This => (false, ZERO),
@@ -255,7 +260,7 @@ impl NodeRow {
         }
     }
 
-    pub(crate) fn node(self) -> CtxNode {
+    pub fn node(self) -> CtxNode {
         let outer = (self.flags & FLAG_OUTER) != 0;
         let has_module = (self.flags & FLAG_HAS_MODULE) != 0;
         let local_inner = (self.flags & FLAG_LOCAL_INNER) != 0;
@@ -279,7 +284,7 @@ impl NodeRow {
 
     /// Why row `index` is not one [`NodeRow::of`] writes into a table: its parent not a root or
     /// an earlier node, reserved bits set, or a key where its flag says none.
-    pub(crate) fn refused(self, index: usize) -> Option<&'static str> {
+    pub fn refused(self, index: usize) -> Option<&'static str> {
         if !Ctx::is_in(self.parent, index) {
             return Some("a context whose parent is not a root or an earlier context");
         }

@@ -30,7 +30,6 @@ blaze-engine	0	0	0	2
 blaze-expand	0	0	0	9
 blaze-fact-shim	0	0	0	1
 blaze-fetch	10	0	2	9
-blaze-file-items	0	0	28	9
 blaze-fmt	21	0	4	257
 blaze-format-core	1	0	2	5
 blaze-hash	0	0	6	1

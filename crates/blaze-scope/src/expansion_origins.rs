@@ -196,10 +196,9 @@ pub fn column_of<'a>(
     call: ItemKey,
     places: &[(u32, u32, u32)],
     roots: &[(u32, blaze_id::CrateItemKey)],
-    origins: &[blaze_expand::TokenOrigin],
+    origins: &[blaze_zir::Origin],
     input: blaze_expand::origin_column::InputIndex<'_>,
-    // Each token's projected text mark (drive.md, "A token keeps its mark": the same column):
-    // `|at| expansion.text_mark_of(at, own_key.0)`.
+    // Each placed token's projected text mark, using the keyword for a paired `$` + `crate`.
     marks: &dyn Fn(usize) -> Option<blaze_expand::origin_column::TextMark>,
     alloc: Alloc<'a>,
 ) -> Result<OriginColumn<'a>, OriginsError> {
@@ -209,14 +208,11 @@ pub fn column_of<'a>(
     for (place, &(start, end, token)) in places.iter().enumerate() {
         let (token, start, end) = (token as usize, start as usize, end as usize);
         let root = roots.next_if(|(at, _)| *at as usize == place).map(|(_, krate)| *krate);
-        let origin = origins.get(token).copied().ok_or(OriginsError::Places { call, tokens: count(origins.len()), places: count(places.len()) })?;
-        // A root row is only placed for a marked `$crate` (the renderer's `dollar` is that mark's
-        // crate): its edition is that mark's. When `$` came from an unmarked caller token (`$d:tt`)
-        // paired with a marked `crate` token at `token + 1`, read `edition` from `token + 1`.
-        let mark = match root {
-            Some(krate) => marks(token).or_else(|| marks(token + 1)).map(|m| crate::crate_roots::root_mark(krate, m.edition)),
-            None => marks(token),
-        };
+        let origin = origins.get(token).and_then(|origin| origin.token_origin())
+            .ok_or(OriginsError::Places { call, tokens: count(origins.len()), places: count(places.len()) })?;
+        let mark = marks(token).map(|mark| {
+            root.map_or(mark, |krate| crate::crate_roots::root_mark(krate, mark.edition))
+        });
         column
             .push(start, end, blaze_expand::origin_column::text_origin(origin, input), mark)
             .map_err(|error| OriginsError::Column { call: Some(call), error })?;

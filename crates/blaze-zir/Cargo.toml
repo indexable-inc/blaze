@@ -15,12 +15,21 @@ doctest = false
 [dependencies]
 parser.workspace = true
 blaze-blake3.workspace = true
-blaze-file-items.workspace = true
+blaze-expand.workspace = true
 blaze-format.workspace = true
+blaze-hash.workspace = true
+blaze-ids.workspace = true
+blaze-leb128.workspace = true
+blaze-lex.workspace = true
+blaze-memchr.workspace = true
+# Heap is part of the AIR entry point's public API.
 blaze-own = { workspace = true, features = ["std"] }
+blaze-surface.workspace = true
+blaze-tokens.workspace = true
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }
+blaze-sim.workspace = true
 
 [lints]
 workspace = true

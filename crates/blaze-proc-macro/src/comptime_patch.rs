@@ -4489,8 +4489,8 @@ fn main() {{
 "#
         );
 
-        let mut scratch = blaze_file_items::OutlineScratch::new_in(alloc);
-        let outline = scratch.outline_with(&program, blaze_surface::Edition::E2021, blaze_file_items::Bodies::Parsed, alloc);
+        let mut scratch = blaze_zir::file_items::OutlineScratch::new_in(alloc);
+        let outline = scratch.outline_with(&program, blaze_surface::Edition::E2021, blaze_zir::Bodies::Parsed, alloc);
         let errors: Vec<&str> = outline.errors().iter().map(|error| outline.message(error)).collect();
         assert!(errors.is_empty(), "the patch's expansions do not parse: {errors:?}\n--- SOURCE ---\n{program}");
         assert!(program.contains("fn compute_answer"), "paste's expansion is in the program:\n{program}");

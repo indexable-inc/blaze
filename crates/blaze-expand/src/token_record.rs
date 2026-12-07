@@ -307,7 +307,7 @@ fn record_ctx(ctx: Ctx, made: &[blaze_tokens::Ctx]) -> blaze_tokens::Ctx {
     }
 }
 
-fn record_mark(mark: Mark) -> blaze_tokens::Mark {
+pub(crate) fn record_mark(mark: Mark) -> blaze_tokens::Mark {
     blaze_tokens::Mark {
         of: match mark.of {
             MarkOf::This => blaze_tokens::MarkOf::This,

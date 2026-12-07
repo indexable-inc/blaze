@@ -351,7 +351,7 @@ fn gcloud_s_member_shape_gathers_an_empty_table() {
     let member = member.unwrap_or_else(|| panic!("no member `merge_field` with a body"));
     assert!(!c.tables.by_place.values().any(|k| *k == member.key), "a member has no key by place");
     assert!(member.text.contains("extern"), "the bytes `extern` (`external_id`)");
-    assert!(blaze_file_items::nested::scan(member.text, a()).writes(), "the body writes a block (its `stringify!` call)");
+    assert!(blaze_zir::nested::scan(member.text, a()).writes(), "the body writes a block (its `stringify!` call)");
     std::println!("ring in body: gcloud's member: an empty table; the old rule's three conditions hold");
 }
 

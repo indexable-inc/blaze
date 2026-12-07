@@ -271,7 +271,7 @@ fn ask(fresh: &Names<'static>, read: &RecordItems<'static, Loaded>, all: &[&'sta
             let src = n.tables.impls.iter().find(|s| s.key == row.key).ok_or_else(|| differs(format!("`{c}`: impl row {i} names {:?}, no impl of the solve", row.key)))?;
             let what = format!("`{c}` `{}`", src.header);
             same(src.module, row.module, &format!("{what}: module"))?;
-            let h = blaze_file_items::impl_header(src.header, n.edition, g).map_err(|e| Broke::Harness(format!("{what}: {e}")))?;
+            let h = blaze_zir::impl_header(src.header, n.edition, g).map_err(|e| Broke::Harness(format!("{what}: {e}")))?;
             same(h.flags, row.flags, &format!("{what}: flags"))?;
             same(h.trait_.is_some(), row.has_trait, &format!("{what}: has a trait"))?;
             same(false, row.header_unread, &format!("{what}: header unread"))?;
@@ -675,7 +675,7 @@ fn previous_items_version_20_is_rejected() {
 
 #[test]
 fn macro_effect_persists_in_items_record_v21() {
-    use blaze_file_items::nested::MacroEffect;
+    use blaze_zir::nested::MacroEffect;
 
     let bump = super::SyncFrame::leaked();
     let g = bump.alloc();

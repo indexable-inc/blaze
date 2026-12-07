@@ -601,7 +601,7 @@ impl Par for FilePar<'_> {
         files: &[(&'a str, &'a str)],
         edition: blaze_surface::Edition,
         alloc: blaze_own::Alloc<'a>,
-        out: &mut blaze_own::AVec<'a, blaze_file_items::Outline<'a>>,
+        out: &mut blaze_own::AVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if files.len() < 2 || par_workers <= 1 {

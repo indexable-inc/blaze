@@ -999,8 +999,8 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 return None;
             };
             let root_call_offset = head.base_offset.checked_add(root_start)?;
-            let owner_nested = blaze_file_items::nested::scan(head.owner_text, alloc);
-            if owner_nested.end != blaze_file_items::nested::NestedEnd::Whole {
+            let owner_nested = blaze_zir::nested::scan(head.owner_text, alloc);
+            if owner_nested.end != blaze_zir::nested::NestedEnd::Whole {
                 return None;
             }
             let owner_modules = blaze_scope::blocks::block_modules(crate_key, head.item, &owner_nested, alloc);
@@ -1056,7 +1056,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
     /// path via `body_place`/`body_file`) so inserting a blank line or moving a module across
     /// `#[path]` files invalidates cached head constants.
     fn head_owner_of(&self, text: &str) -> Option<(super::anon::HeadOwner, Option<&'b str>, Option<super::anon::HeadSite<'n>>)> {
-        if !blaze_file_items::nested::may_write_block(text) {
+        if !blaze_zir::nested::may_write_block(text) {
             return None;
         }
         let len = u32::try_from(text.len()).ok()?;
@@ -4828,7 +4828,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             let def_owner_text = if let Some(hdr) = item_text.impl_header {
                 hdr
             } else if matches!(self.resolver.names.detail_of(item_key), Some(blaze_surface::ItemDetail::Trait)) {
-                blaze_file_items::nested::trait_head(item_text.text)
+                blaze_zir::nested::trait_head(item_text.text)
             } else {
                 item_text.text
             };

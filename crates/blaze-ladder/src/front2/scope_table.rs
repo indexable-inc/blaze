@@ -74,7 +74,7 @@
 //! of the same expansion text (`expanded_blocks::expansion_blocks`, the one place that
 //! numbers an expansion's blocks).
 
-use blaze_file_items::nested::Nested;
+use blaze_zir::nested::Nested;
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
 use blaze_lower::scope_origin::{CallAt, ScopeOrigin};
 use blaze_lower::{ScopeId, TextAt, View};

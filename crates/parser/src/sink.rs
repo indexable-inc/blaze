@@ -211,6 +211,114 @@ impl Sink for EventSink {
     }
 }
 
+event::per_thread_buffer! {
+    /// Alternate handles for the start events named by the grammar's markers.
+    MirroredStarts, MIRRORED_STARTS: u32
+}
+
+/// Keep one event stream while a second projection receives the grammar's node callbacks.
+pub(crate) struct EventMirror<S> {
+    events: EventSink,
+    starts: blaze_mem::scratch::Lent<MirroredStarts>,
+    sink: S,
+}
+
+impl<S> EventMirror<S> {
+    pub(crate) fn new(tokens: usize, sink: S) -> Self {
+        Self {
+            events: EventSink::for_tokens(tokens),
+            starts: blaze_mem::scratch::lend(),
+            sink,
+        }
+    }
+
+    pub(crate) fn finish(self) -> (crate::Output, S) {
+        (event::process(self.events.events, self.events.errors), self.sink)
+    }
+
+    #[inline]
+    fn remember(&mut self, event: u32, start: u32) -> u32 {
+        let at = event as usize;
+        if at >= self.starts.len() {
+            self.starts.resize(at + 1, 0);
+        }
+        self.starts[at] = start;
+        event
+    }
+}
+
+impl<S: Sink> Sink for EventMirror<S> {
+    #[inline]
+    fn start(&mut self, at: u32) -> u32 {
+        let event = self.events.start(at);
+        let start = self.sink.start(at);
+        self.remember(event, start)
+    }
+
+    #[inline]
+    fn start_list(&mut self, kind: SyntaxKind, at: u32) -> u32 {
+        let event = self.events.start_list(kind, at);
+        let start = self.sink.start_list(kind, at);
+        self.remember(event, start)
+    }
+
+    #[inline]
+    fn satisfied(&self) -> bool {
+        self.sink.satisfied()
+    }
+
+    #[inline]
+    fn token(&mut self, kind: SyntaxKind, n_raw_tokens: u8) {
+        self.events.token(kind, n_raw_tokens);
+        self.sink.token(kind, n_raw_tokens);
+    }
+
+    #[inline]
+    fn complete(&mut self, mark: u32, kind: SyntaxKind, at: u32) -> Done {
+        let event = self.events.complete(mark, kind, at);
+        let done = self.sink.complete(self.starts[mark as usize], kind, at);
+        // Only `last_token` reads `end`, so it can retain the sink's native handle.
+        Done { start: self.remember(event.start, done.start), end: done.end }
+    }
+
+    fn abandon(&mut self, mark: u32, at: u32) {
+        self.events.abandon(mark, at);
+        self.sink.abandon(self.starts[mark as usize], at);
+    }
+
+    fn precede(&mut self, done: u32, at: u32) -> u32 {
+        let event = self.events.precede(done, at);
+        let start = self.sink.precede(self.starts[done as usize], at);
+        self.remember(event, start)
+    }
+
+    fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
+        let event = self.events.extend_to(done, mark);
+        let start = self.sink.extend_to(self.starts[done as usize], self.starts[mark as usize]);
+        self.remember(event, start)
+    }
+
+    fn split_float(&mut self, mark: u32, ends_in_dot: bool, at: u32) -> u32 {
+        let event = self.events.split_float(mark, ends_in_dot, at);
+        let start = self.sink.split_float(self.starts[mark as usize], ends_in_dot, at);
+        self.remember(event, start)
+    }
+
+    fn error(&mut self, message: Message, at: u32) {
+        self.sink.error(message.clone(), at);
+        self.events.error(message, at);
+    }
+
+    fn lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32, at: u32) {
+        self.events.lazy(kind, n_input_tokens, at);
+        self.sink.lazy(kind, n_input_tokens, at);
+    }
+
+    fn last_token(&self, end: u32, input: Tokens<'_>) -> Option<SyntaxKind> {
+        self.sink.last_token(end, input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

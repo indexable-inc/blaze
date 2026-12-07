@@ -197,7 +197,7 @@ impl Sink for Tally {
             return;
         };
         for u in view.unhandled() {
-            let kind = format!("{:?} ({:?})", blaze_file_items::syntax_kind(u.syntax), u.why);
+            let kind = format!("{:?} ({:?})", blaze_zir::syntax_kind(u.syntax), u.why);
             let entry = self.unhandled.entry(kind).or_default();
             entry.count += 1;
             if entry.examples.len() < 3 {

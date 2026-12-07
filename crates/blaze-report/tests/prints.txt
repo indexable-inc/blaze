@@ -19,7 +19,6 @@ blaze-emit 72
 blaze-engine 36
 blaze-expand 13
 blaze-export 13
-blaze-file-items 7
 blaze-flow 7
 blaze-flow-lower 166
 blaze-fmt 42
@@ -50,6 +49,7 @@ blaze-toolchain 5
 blaze-typeck 20
 blaze-watch 1
 blaze-world 18
+blaze-zir 2
 stdx 4
 syntax 3
 test-utils 11

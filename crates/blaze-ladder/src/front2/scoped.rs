@@ -64,7 +64,7 @@ pub struct ScopedBy<'d, 'n: 'd, S> {
 /// table uses too. An expansion's blocks are read once, at the first call that needs them.
 pub struct BodyBlocks<'a> {
     krate: blaze_id::CrateItemKey,
-    nested: blaze_file_items::nested::Nested<'a>,
+    nested: blaze_zir::nested::Nested<'a>,
     hand: super::scope_table::OwnedHandBlocks<'a>,
     read: core::cell::RefCell<ReadExpansions<'a>>,
     alloc: Alloc<'a>,
@@ -90,8 +90,8 @@ const UNFILED_BLOCK: &str = "the block declares items or holds statement calls, 
 /// from, so the same keys. A text whose scan does not end whole has none (`None`): its blocks
 /// are not the library's either.
 pub fn body_blocks<'a>(krate: blaze_id::CrateItemKey, body: ItemKey, text: &str, alloc: Alloc<'a>) -> Option<BodyBlocks<'a>> {
-    let nested = blaze_file_items::nested::scan(text, alloc);
-    if nested.end != blaze_file_items::nested::NestedEnd::Whole {
+    let nested = blaze_zir::nested::scan(text, alloc);
+    if nested.end != blaze_zir::nested::NestedEnd::Whole {
         return None;
     }
     let modules = blaze_scope::blocks::block_modules(krate, body, &nested, alloc);
@@ -104,7 +104,7 @@ pub fn body_blocks<'a>(krate: blaze_id::CrateItemKey, body: ItemKey, text: &str,
 /// direct library bodies and head-level anonymous constants mapped onto their enclosing item).
 pub fn body_blocks_from<'a>(
     krate: blaze_id::CrateItemKey,
-    nested: blaze_file_items::nested::Nested<'a>,
+    nested: blaze_zir::nested::Nested<'a>,
     hand: super::scope_table::OwnedHandBlocks<'a>,
     alloc: Alloc<'a>,
 ) -> BodyBlocks<'a> {
@@ -241,7 +241,7 @@ impl<'a> BodyBlocks<'a> {
 /// Whether block `b` of an expansion's scan binds a name: an item declared in it (any kind,
 /// `use` too), or a statement call, whose expansion may declare one. An expression call's
 /// items are its own expansion's.
-fn binds(nested: &blaze_file_items::nested::Nested<'_>, b: u32) -> bool {
+fn binds(nested: &blaze_zir::nested::Nested<'_>, b: u32) -> bool {
     nested.items.iter().any(|i| i.block == b) || nested.calls.iter().any(|c| c.block == b && !c.expr)
 }
 
@@ -418,7 +418,7 @@ mod tests {
         let krate = CrateItemKey(key(b"app"));
         let body = ItemKey(key(b"body"));
         let blocks = body_blocks(krate, body, text, alloc).unwrap_or_else(|| panic!("the text scans whole"));
-        let nested = blaze_file_items::nested::scan(text, alloc);
+        let nested = blaze_zir::nested::scan(text, alloc);
         let modules = blaze_scope::blocks::block_modules(krate, body, &nested, alloc);
         let outer = modules.first().copied().flatten().unwrap_or_else(|| panic!("the constant's block is written: {modules:?}"));
         assert_eq!(blocks.hand_module(nth(text, "_dep::m!();", 0)), Some(outer), "the call in the constant's block");

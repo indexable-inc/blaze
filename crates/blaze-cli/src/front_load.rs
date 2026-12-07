@@ -300,13 +300,10 @@ pub(crate) fn lang_places_of<A: core::alloc::Allocator>(
 /// 823 MB checked).
 /// Content-addressed CAS key for a pack/dependency file's encoded `(surface, FileItems)` record.
 /// Built purely from registered `blaze_drive::key` primitives (`FILE_SOURCE_DOMAIN`,
-/// `CONTENT_DOMAIN`, `VALUE_DOMAIN`, `TASK_DOMAIN`) and covering all four `blaze-file-items`
-/// outliner domains, the dedicated compile-time pack-`FileItems` producer closure
-/// (`PACK_FILE_ITEMS_SOURCE`, covering the `blaze-file-items` + `blaze-drive` crate closures and
-/// the `blaze-cli` pack-`FileItems` encode/decode/domain files `engine_bodies.rs`,
-/// `front_load.rs`, and `sweep.rs`, while excluding unrelated codegen/CLI files so codegen edits
-/// stay warm), the file edition, and the file text's `FILE_DOMAIN` digest (rule 21, rule 52,
-/// rule 54).
+/// `CONTENT_DOMAIN`, `VALUE_DOMAIN`, `TASK_DOMAIN`) and covering all four ZIR
+/// outliner domains, the pack-`FileItems` producer digest derived from the running
+/// binary's build ID and build configuration, the file edition, and the file text's
+/// `FILE_DOMAIN` digest (rules 21, 52 and 54).
 pub(crate) fn pack_file_items_key(edition: blaze_surface::Edition, text_digest: ContentId) -> Key {
     pack_file_items_key_with_producer_and_version(
         edition,
@@ -339,10 +336,10 @@ pub(crate) fn pack_file_items_key_with_producer_and_version(
     let name = Name::new(blaze_drive::Kind::FileItems, text_digest);
     let base = blaze_drive::key::content_key(b"pack-file-items-v3");
     let reads = [
-        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::SURFACE_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
-        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::ITEM_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
-        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::SIGNATURE_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
-        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_file_items::NAMES_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
+        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_zir::SURFACE_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
+        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_zir::ITEM_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
+        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_zir::SIGNATURE_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
+        (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(blaze_zir::NAMES_DOMAIN.as_bytes()).0), blaze_drive::key::ABSENT),
         (Name::new(blaze_drive::Kind::FileItems, ContentId(producer_digest)), blaze_drive::key::ABSENT),
         (Name::new(blaze_drive::Kind::FileItems, blaze_drive::key::content_key(&items_record_version.to_le_bytes()).0), blaze_drive::key::ABSENT),
     ];
@@ -1012,7 +1009,7 @@ impl SharedPackOutlines {
                 blaze_mem::frame::task(blaze_mem::Tag::Parse, |scratch| {
                     let erased = blaze_own::Erased::new(scratch);
                     let alloc = erased.handle();
-                    let outline = blaze_file_items::outline(text, edition, alloc);
+                    let outline = blaze_zir::file_items::outline(text, edition, alloc);
                     let encoded = outline
                         .to_file_items(text, digest, alloc)
                         .map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
@@ -2586,7 +2583,7 @@ mod tests {
             "pack FileItems CAS key must change when items_record::VERSION changes (rule 21)"
         );
 
-        let outline = blaze_file_items::outline(text, Edition::E2021, alloc);
+        let outline = blaze_zir::file_items::outline(text, Edition::E2021, alloc);
         let raw = outline.to_file_items(text, digest, alloc).expect("to_file_items");
         let surface = outline.surface();
         let encode = |k| {
@@ -2661,7 +2658,7 @@ mod tests {
         // whose `impl` block has an associated method carrying `#[cfg_attr(...)]`.
         let text = "#![no_core]\npub struct String;\nimpl String {\n    #[cfg_attr(debug_assertions, track_caller)]\n    pub fn new() -> Self { String }\n}\n";
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-        let outline = blaze_file_items::outline(text, Edition::E2024, alloc);
+        let outline = blaze_zir::file_items::outline(text, Edition::E2024, alloc);
         let raw = outline.to_file_items(text, digest, alloc).expect("to_file_items");
         let fresh_surface = outline.surface();
         let stale_surface = ContentId([0xaa; 32]);
@@ -2829,7 +2826,7 @@ mod tests {
         let ed = Edition::E2021;
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
         let cas_key = pack_file_items_key(ed, digest);
-        let outline = blaze_file_items::outline(text, ed, alloc);
+        let outline = blaze_zir::file_items::outline(text, ed, alloc);
         let real_surface = outline.surface();
         let stale_surface = ContentId([0x5C; 32]);
         assert_ne!(real_surface, stale_surface);
@@ -2953,7 +2950,7 @@ mod tests {
             pub fn origin() -> Point { Point::new(0, 0) }\n";
         let ed = Edition::E2021;
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-        let reference = blaze_file_items::outline(text, ed, alloc);
+        let reference = blaze_zir::file_items::outline(text, ed, alloc);
         let expected_surface = reference.surface();
         let expected_items = reference.items().len();
         let expected_raw = reference.to_file_items(text, digest, alloc).expect("reference to_file_items");
@@ -3082,7 +3079,7 @@ mod tests {
 
         let text = "pub fn recover_me(v: u32) -> u32 { v.wrapping_mul(3) }\n";
         let ed = Edition::E2021;
-        let expected_surface = blaze_file_items::outline(text, ed, alloc).surface();
+        let expected_surface = blaze_zir::file_items::outline(text, ed, alloc).surface();
         let shared_outlines = blaze_own::Arc::new_in(SharedPackOutlines::new(heap), shared_alloc);
 
         // First caller panics inside the singleflight claim.

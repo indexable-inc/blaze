@@ -8,7 +8,7 @@ use super::{piece_digest, unencoded};
 
 /// [`unencoded`] of the first top-level item of `text`.
 fn first_head(text: &str) -> blaze_ids::ContentId {
-    let outline = blaze_file_items::outline(text, Edition::E2021, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(text, Edition::E2021, blaze_own::testing::heap().alloc());
     let (at, _) = outline.children(None).next().expect("the text has an item");
     unencoded(&outline, at, text, Edition::E2021)
 }

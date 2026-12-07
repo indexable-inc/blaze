@@ -69,7 +69,7 @@ fn g() -> Alloc<'static> {
 /// process's global heap, which any thread may allocate from and free to at once; `Alloc` is
 /// neither `Send` nor `Sync` only because another handle may stand for a frame one thread owns
 /// (blaze-own's `alloc_ref`). The types wrapped hold no `Rc`, `Cell` or other thread-bound
-/// state (blaze-surface, blaze-scope, blaze-file-items and blaze-expand have none outside
+/// state (blaze-surface, blaze-scope, blaze-zir and blaze-expand have none outside
 /// their tests; what blaze-scope's resolution shares between tasks is behind `std::sync`
 /// locks), so moving one to another thread, or reading one from several, is sound.
 struct OnGlobal<T>(T);

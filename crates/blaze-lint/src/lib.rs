@@ -2,9 +2,9 @@
 //!
 //! A rule is a pure function of one item: the item's own bytes (its text, with its child items'
 //! ranges left out as holes) and the [`Scope`] its parent's text gives it. Every enabled rule
-//! runs in one pass over the item's tokens ([`lint`]): the bytes are lexed once, and each token
-//! goes to the rules registered for its kind (a word to the rules that read that word, a `[` to
-//! the index rule, a line comment to the hatch rule), so the rules together cost about one lex.
+//! runs in one pass over the item's tokens ([`lint`], [`Units::lint_all_zir`]). A pass can lex its
+//! bytes or read ZIR's existing tokens. Each token goes to the rules registered for its kind
+//! (a word to the rules that read that word, a `[` to the index rule, a line comment to the hatch rule).
 //!
 //! A [`Finding`] holds what rule 81 asks of a record and nothing else: its template (which names
 //! its [`Rule`], a stable small number with a name and a version), an item-relative byte range
@@ -47,12 +47,9 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-// The tests' own collections and `format!` are Rust's `alloc`; Rust's `std` stays for the test
-// harness.
+// The tests' own collections and `format!` are Rust's `alloc`.
 #[cfg(test)]
 extern crate alloc;
-#[cfg(test)]
-extern crate std;
 
 mod allowed;
 mod autofix;
@@ -88,7 +85,7 @@ pub use engine::Scratch;
 pub use fix::{FixError, apply, apply_all};
 pub use marks::{CrateMarks, LevelSet, LintLevels, MarksKey, OwnHeads, RootMarks};
 pub use message::show_message;
-pub use rules::prefer_bstd_battery::{module_battery_bound, top_level_battery_bound};
+pub use rules::prefer_bstd_battery::{module_battery_bound, module_battery_bound_zir, top_level_battery_bound};
 pub use rules::{FileMarks, TEMPLATE_BASE, kind_of};
 pub use units::{ChildHoles, HOLE_MARK, HOLE_MARK_LEN, OwnUnit, UnitLinted, UnitPlan, Units, holes_in, own_place, own_text, real_place, real_range};
 pub use variants::{Geometry, Variants, VariantsView};
@@ -2179,6 +2176,8 @@ pub enum LintError {
     /// A hole is out of order, overlaps the one before, ends past the text, or splits a
     /// character.
     BadHole { index: usize, hole: Span },
+    /// A ZIR item's range is absent or escapes its source, or a plan has no matching ZIR unit.
+    BadZirUnit { unit: usize },
     /// A column would hold more entries than a `u32` counts.
     TooMany,
     /// A file's table would pass its cap (rule 18): what it counts, and the cap.

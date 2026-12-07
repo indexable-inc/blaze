@@ -33,7 +33,6 @@ crates/blaze-typeck/src/world.rs	crates/blaze-query	D225 (query-answers.md)	type
 # new form is in a file the base already had (a row would be a rise the check refuses). One
 # line each: <file of the old item> <old> -> <new> [<file of the new item>]; what deletes the
 # old is the same in every case: its last caller ported, then the old form deleted.
-# crates/blaze-file-items/src/lib.rs: free outline, outline_fed_by, outline_tokens, outline_item, outline_with, outline_with_extensions, outline_auto_extensions, outline_hashed_by -> OutlineScratch methods (crates/blaze-file-items/src/walk.rs)
 # crates/blaze-format-core/src/writer.rs: Aligned -> AlignedIn
 # crates/blaze-launch/src/sink.rs: impls for alloc's Vec -> impls for blaze_own::Vec
 # crates/blaze-mem/src/frame.rs (and arena.rs's ArenaLocal): Frame::alloc_slice_copy -> frame.arena().put_slice; Frame::alloc_str -> put_str (a `&str`: 0 callers write through the `&mut str`, so no put_str_mut); alloc_slice_fill_with, alloc_slice_from_iter -> put_iter (no-drop) or FrameBox::from_iter_in (crates/blaze-own/src/brand.rs, frame_box.rs)

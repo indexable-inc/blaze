@@ -702,7 +702,7 @@ fn drop_impl_strict_mask<'n, S: NamesSource<'n>>(
     }
     let Some(krate) = r.names.crate_of(lib) else { return all };
     let edition = r.names.edition_of(krate).unwrap_or(blaze_surface::Edition::E2024);
-    let Ok(md_mask) = blaze_file_items::impl_may_dangle_params(item.text, edition) else {
+    let Ok(md_mask) = blaze_zir::impl_may_dangle_params(item.text, edition) else {
         return all;
     };
     if md_mask == 0 {
