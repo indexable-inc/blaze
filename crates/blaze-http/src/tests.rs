@@ -1,7 +1,7 @@
 //! The core driven by hand: scripted bytes in, a clock the test sets, and what it asks and
 //! tells checked. No socket, runtime or real clock. Everything is in the tests' heap
 //! (`blaze_own::testing::heap()`); std is named only for the in-memory rustls server and its
-//! certificate (rcgen's and rustls's own types).
+//! certificate (`crate::test_cert` and rustls's own types).
 
 use core::{fmt, time::Duration};
 use std::io::{Read as _, Write as _};
@@ -484,15 +484,10 @@ fn tls_exchange(url: &str) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
     tls_exchange_trusting(url, true)
 }
 
-/// A self-signed certificate for `localhost` and its key (rcgen's types, on std's heap).
-fn throwaway_root() -> (rcgen::KeyPair, rustls::pki_types::CertificateDer<'static>) {
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    let cert = rcgen::CertificateParams::new(std::vec![std::string::String::from("localhost")])
-        .unwrap()
-        .self_signed(&key)
-        .unwrap();
-    let der = cert.der().clone();
-    (key, der)
+/// A self-signed P-256 certificate for `localhost` and its PKCS#8 private key DER.
+fn throwaway_root() -> (std::vec::Vec<u8>, rustls::pki_types::CertificateDer<'static>) {
+    let cert = crate::test_cert::self_signed_localhost_now();
+    (cert.key_der, rustls::pki_types::CertificateDer::from(cert.cert_der))
 }
 
 /// [`tls_exchange`], the client's one root given as DER ([`crate::roots::with_der`]): the
@@ -507,7 +502,7 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(std::vec![der], rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+        .with_single_cert(std::vec![der], rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()))
         .unwrap();
     let mut server = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
 
@@ -893,7 +888,7 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
             .with_no_client_auth()
             .with_single_cert(
                 std::vec![der],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
             )
             .unwrap(),
     );
@@ -940,7 +935,7 @@ fn post_quantum_required_refuses_classical_only_server() {
             .with_no_client_auth()
             .with_single_cert(
                 std::vec![der],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
             )
             .unwrap(),
     );
@@ -973,7 +968,7 @@ fn blaze_client_and_blaze_server_upgrade_to_quad_hybrid_0xfe01() {
         .with_no_client_auth()
         .with_single_cert(
             std::vec![der],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
         )
         .unwrap();
     server_cfg_raw.ignore_client_order = true;

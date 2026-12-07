@@ -3,10 +3,10 @@
 //!
 //! `refusals/` holds one tiny crate per refusal, `<name>.rs`, whose first line is
 //! `//! refused: <text>`, and its twin `<name>.twin.rs`, the same crate with the refused part
-//! removed. Each pair is compiled with the compiler that built bstd (`BSTD_RUSTC`, handed over
-//! by `build.rs` from cargo's `RUSTC`) against the bstd this test links: the refusal must fail
-//! with `<text>` in what the compiler said, and its twin must compile, so a refusal that
-//! passes for another reason (a typo, a missing feature) shows as its twin failing.
+//! removed. Each pair is compiled with the compiler that built bstd (`BSTD_RUSTC` or `RUSTC`
+//! resolved at test time, with no `build.rs` in `blaze-std`) against the bstd this test links:
+//! the refusal must fail with `<text>` in what the compiler said, and its twin must compile, so
+//! a refusal that passes for another reason (a typo, a missing feature) shows as its twin failing.
 //!
 //! Where bstd is: found from this test's binary ([`crate_dirs`]). In cargo's old layout the
 //! binary is in `deps/`, beside the `libbstd-<hash>.rlib` it was linked with and every crate
@@ -35,8 +35,23 @@ use std::{
 /// The longest one fixture may take to compile: each is a few lines over an already built bstd.
 const COMPILE_MOST: Duration = Duration::from_secs(120);
 
-/// The compiler that built bstd.
-const RUSTC: &str = env!("BSTD_RUSTC");
+/// The compiler that built bstd, resolved at test time so `blaze-std` needs no `build.rs`.
+fn compiler() -> String {
+    #[expect(clippy::disallowed_methods, reason = "refusal test resolves an explicit compiler override from env")]
+    if let Ok(path) = std::env::var("BSTD_RUSTC")
+        && !path.is_empty()
+    {
+        return path;
+    }
+    #[expect(clippy::disallowed_methods, reason = "cargo/blaze sets RUSTC when running tests")]
+    // asks blaze: forwards the invoking compiler to the compile-fail refusal test harness
+    if let Ok(path) = std::env::var("RUSTC")
+        && !path.is_empty()
+    {
+        return path;
+    }
+    "rustc".to_owned()
+}
 
 /// The fixtures' directory.
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/refusals");
@@ -162,7 +177,7 @@ struct Started {
 }
 
 /// `file` compiled as the crate `crate_name`, its output in its own scratch directory.
-fn start(bstd: &Bstd, file: &Path, crate_name: &str) -> Started {
+fn start(rustc: &str, bstd: &Bstd, file: &Path, crate_name: &str) -> Started {
     let out = Path::new(SCRATCH).join("refusals").join(crate_name);
     fs::create_dir_all(&out).unwrap_or_else(|error| panic!("{}: {error}", out.display()));
     let said = out.join("stderr.txt");
@@ -170,7 +185,7 @@ fn start(bstd: &Bstd, file: &Path, crate_name: &str) -> Started {
     let mut extern_bstd = std::ffi::OsString::from("bstd=");
     extern_bstd.push(&bstd.rlib);
     #[expect(clippy::disallowed_methods, reason = "a test of the compiler's answer runs the compiler; the directory is named below")]
-    let mut command = Command::new(RUSTC);
+    let mut command = Command::new(rustc);
     command
         .current_dir(&out)
         .args(["--edition=2024", "--crate-type=lib", "--emit=link", "-Cdebuginfo=0", "--crate-name", crate_name])
@@ -197,13 +212,13 @@ fn start(bstd: &Bstd, file: &Path, crate_name: &str) -> Started {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr);
-    let child = command.spawn().unwrap_or_else(|error| panic!("{RUSTC}: {error} (compiling {})", file.display()));
+    let child = command.spawn().unwrap_or_else(|error| panic!("{rustc}: {error} (compiling {})", file.display()));
     Started { child, said }
 }
 
 /// Whether the compile passed and what it said, or `None` if it passed its deadline (then it
 /// is killed).
-fn finish(started: Started, until: Instant) -> Option<(bool, String)> {
+fn finish(rustc: &str, started: Started, until: Instant) -> Option<(bool, String)> {
     let Started { mut child, said } = started;
     loop {
         match child.try_wait() {
@@ -217,13 +232,14 @@ fn finish(started: Started, until: Instant) -> Option<(bool, String)> {
                 return None;
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(error) => panic!("waiting for {RUSTC}: {error}"),
+            Err(error) => panic!("waiting for {rustc}: {error}"),
         }
     }
 }
 
 #[test]
 fn each_refusal_refuses_and_its_twin_compiles() {
+    let rustc = compiler();
     let fixtures = fixtures();
     assert!(!fixtures.is_empty(), "{FIXTURES}: no refusals");
     let bstd = bstd();
@@ -236,11 +252,16 @@ fn each_refusal_refuses_and_its_twin_compiles() {
             .iter()
             .map(|it| {
                 let until = Instant::now() + COMPILE_MOST;
-                (it, until, start(&bstd, &it.refused, &format!("refused_{}", it.name)), start(&bstd, &it.twin, &format!("twin_{}", it.name)))
+                (
+                    it,
+                    until,
+                    start(&rustc, &bstd, &it.refused, &format!("refused_{}", it.name)),
+                    start(&rustc, &bstd, &it.twin, &format!("twin_{}", it.name)),
+                )
             })
             .collect();
         for (fixture, until, refused, twin) in started {
-            match finish(refused, until) {
+            match finish(&rustc, refused, until) {
                 None => writeln!(failures, "{}: no answer within {COMPILE_MOST:?}", fixture.refused.display()).unwrap(),
                 Some((passed, said)) => {
                     if passed {
@@ -250,7 +271,7 @@ fn each_refusal_refuses_and_its_twin_compiles() {
                     }
                 }
             }
-            match finish(twin, until) {
+            match finish(&rustc, twin, until) {
                 None => writeln!(failures, "{}: no answer within {COMPILE_MOST:?}", fixture.twin.display()).unwrap(),
                 Some((false, said)) => {
                     writeln!(failures, "{}: the twin did not compile; the compiler said:\n{said}", fixture.twin.display()).unwrap();
@@ -259,5 +280,5 @@ fn each_refusal_refuses_and_its_twin_compiles() {
             }
         }
     }
-    assert!(failures.is_empty(), "against {} (deps in {} directories), with {RUSTC}:\n{failures}", bstd.rlib.display(), bstd.deps.len());
+    assert!(failures.is_empty(), "against {} (deps in {} directories), with {rustc}:\n{failures}", bstd.rlib.display(), bstd.deps.len());
 }

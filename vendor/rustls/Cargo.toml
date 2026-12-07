@@ -14,7 +14,7 @@ edition = "2021"
 rust-version = "1.71"
 name = "rustls"
 version = "0.23.46"
-build = "build.rs"
+build = false
 exclude = [
     "src/testdata",
     "tests/**",
@@ -88,10 +88,7 @@ fips = [
 ]
 logging = ["log"]
 prefer-post-quantum = ["aws_lc_rs"]
-read_buf = [
-    "rustversion",
-    "std",
-]
+read_buf = ["std"]
 ring = [
     "dep:ring",
     "webpki/ring",
@@ -241,10 +238,6 @@ version = "1"
 
 [dev-dependencies.x509-parser]
 version = "0.17"
-
-[build-dependencies.rustversion]
-version = "1.0.6"
-optional = true
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

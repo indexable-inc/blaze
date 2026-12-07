@@ -3,19 +3,18 @@
 //! directly, on one fake clock that moves only when the test moves it. No socket, no thread,
 //! no sleep.
 //!
-//! Third-party boundary: rcgen and rustls read the wall clock (`SystemTime`) and take their
-//! names and DER in std's types; quinn-proto's clock is an `Instant`, and the bare client's
-//! config, buffers and transmits are quinn-proto's std ones. Everything of the tests' own is
-//! in the test heap's `SharedAlloc`.
+//! Third-party boundary: rustls reads the wall clock (`SystemTime`) and takes its names and DER
+//! in std's types; quinn-proto's clock is an `Instant`, and the bare client's config, buffers and
+//! transmits are quinn-proto's std ones. Everything of the tests' own is in the test heap's
+//! `SharedAlloc`.
 
 use core::{
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     time::Duration,
 };
-// Third-party boundary: rustls checks a certificate against `SystemTime`; quinn-proto counts
-// from an `Instant`.
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+// Third-party boundary: quinn-proto counts from an `Instant`.
+use std::time::Instant;
 
 use blaze_own::{FixedVec, SharedAlloc, String, Vec, format_in, testing::heap};
 use bytes::BytesMut;
@@ -57,19 +56,9 @@ const MOST_STEPS: usize = 10_000;
 /// A P-256 certificate valid from a minute ago for 13 days (rustls checks it against the wall
 /// clock), and its SHA-256.
 pub(super) fn identity() -> (Identity, [u8; 32]) {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-    // Third-party boundary: rcgen takes its names as std strings.
-    let names = std::vec![std::string::String::from("localhost")];
-    let mut params = rcgen::CertificateParams::new(names).unwrap();
-    let epoch = rcgen::date_time_ymd(1970, 1, 1);
-    params.not_before = epoch + (now - Duration::from_secs(60));
-    params.not_after = epoch + (now + Duration::from_secs(13 * 86_400));
-    let cert = params.self_signed(&key).unwrap();
-    // Third-party boundary: an `Identity` is rustls's DER, in std vectors.
-    let der = cert.der().to_vec();
-    let hash = blaze_sha256::digest(&der);
-    (Identity { cert_der: der, key_der: key.serialize_der() }, hash)
+    let cert = crate::test_cert::self_signed_localhost_now();
+    let hash = blaze_sha256::digest(&cert.cert_der);
+    (Identity { cert_der: cert.cert_der, key_der: cert.key_der }, hash)
 }
 
 /// Trust in the one certificate whose SHA-256 is `pin`.

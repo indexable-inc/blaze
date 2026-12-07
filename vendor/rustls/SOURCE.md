@@ -45,6 +45,10 @@ All additive; no existing behaviour changes. Each new item's doc starts `blaze:`
    classical KX (`X25519`, `SECP256R1`, `SECP384R1`), WebPKI verification (ECDSA P-256/P-384,
    Ed25519, RSA-PSS, RSA-PKCS1), and `KeyProvider`.
 
+4. `build.rs` deleted (`build = false` in `Cargo.toml`, `rustversion` build-dep removed): the
+   `read_buf` nightly probe is unused by blaze and forced compiling & running a no-op build script
+   for every consumer.
+
 What a resumption does with the ticket (its age check, whether the server takes early data, the
 transport parameters QUIC validates against the 1-RTT ones) is upstream's, unchanged.
 

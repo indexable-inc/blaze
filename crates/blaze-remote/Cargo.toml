@@ -65,7 +65,7 @@ name = "seal_origin"
 required-features = ["sign"]
 
 [dev-dependencies]
-# An independent SHA-256 for the SigV4 test's own HMAC chain (the signer uses `ring`'s).
+# An independent SHA-256 for the SigV4 test's own HMAC chain.
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sha256.workspace = true
 blaze-sim.workspace = true
