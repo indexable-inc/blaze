@@ -199,6 +199,9 @@ pub enum PickError {
     NoSuchDir { dir: Owned },
     /// A positional checkout path was given, and it names a non-directory file.
     NotADirectory { path: Owned },
+    /// Opening an enclosing anchor folder above the start folder (for sibling `path = "../..."`
+    /// dependencies or repo-internal `#[path = "../..."]` modules) failed.
+    EnclosingAnchor { at: Owned, why: Owned },
 }
 
 /// Suggests remote-spec syntax when a missing positional directory looks like a truncated remote
@@ -322,6 +325,15 @@ impl core::fmt::Display for PickError {
             },
             PickError::NotADirectory { path } => {
                 write!(f, "`{path}`: is not a directory ({rule} `locate`)")
+            }
+            PickError::EnclosingAnchor { at, why } => {
+                f.write_str("enclosing checkout anchor `")?;
+                f.write_str(at)?;
+                f.write_str("`: ")?;
+                f.write_str(why)?;
+                f.write_str(" (")?;
+                f.write_str(rule)?;
+                f.write_str(" `locate`)")
             }
         }
     }
@@ -622,14 +634,14 @@ pub(crate) fn locate_with_manifest<'f>(
             Err(error) => return Err(error.into()),
         }
         if starts_with_workspace_header(text.as_slice()) {
-            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest), source_tree: None });
+            return finish_manifest_located(&cx, fs, checkout, anchor_dir, at, start, "", manifest, text.as_slice(), frame);
         }
         if let Ok(text_str) = core::str::from_utf8(text.as_slice())
             && blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
                 doc.root().get("workspace").is_some()
             }) == Ok(true)
         {
-            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest), source_tree: None });
+            return finish_manifest_located(&cx, fs, checkout, anchor_dir, at, start, "", manifest, text.as_slice(), frame);
         }
         let is_root = with_layout(&cx, &anchor_dir, start, frame, |units, _| {
             let root_manifest = units
@@ -639,7 +651,7 @@ pub(crate) fn locate_with_manifest<'f>(
             Ok(root_manifest.as_str() == manifest)
         })?;
         let member = if is_root { "" } else { start };
-        return Ok(Located { root: anchor_dir, at, member, manifest: Some(manifest), source_tree: None });
+        return finish_manifest_located(&cx, fs, checkout, anchor_dir, at, start, member, manifest, text.as_slice(), frame);
     }
     let start: &'f str = match checkout {
         Checkout::Here => "",
@@ -689,7 +701,7 @@ pub(crate) fn locate_with_manifest<'f>(
     //    alone as its own root with zero directory listings; otherwise `with_layout` refuses it
     //    with its manifest span.
     if starts_with_workspace_header(text.as_slice()) {
-        return finish_located(&cx, fs, here, package, "", frame);
+        return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
     }
     let mut checked_above_none = false;
     if let Ok(text_str) = core::str::from_utf8(text.as_slice())
@@ -704,7 +716,7 @@ pub(crate) fn locate_with_manifest<'f>(
             })
     {
         if has_workspace {
-            return finish_located(&cx, fs, here, package, "", frame);
+            return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
         }
         if !pkg_workspace && (package.is_empty() || !workspace_beneath(&cx, &here, package, frame)?) {
             if let Some(manifest) = above(&cx, fs, package, Want::Workspace, frame)? {
@@ -712,7 +724,7 @@ pub(crate) fn locate_with_manifest<'f>(
             }
             checked_above_none = true;
             if has_pkg && !inherits {
-                return finish_located(&cx, fs, here, package, "", frame);
+                return finish_located(&cx, fs, here, package, "", Some(text.as_slice()), frame);
             }
         }
     }
@@ -770,39 +782,711 @@ pub(crate) fn locate_with_manifest<'f>(
         Some(rest) if rest.starts_with('/') => &rest[1..],
         _ => return Err(picked(PickError::OutsideRoot { package: owned(shown_dir(package)), root: owned(shown_dir(root)) })),
     };
-    finish_located(&cx, fs, here, root, member, frame)
+    finish_located(&cx, fs, here, root, member, None, frame)
+}
+
+/// Hard upper bound on ancestor ascent when no enclosing `.git` repository exists (Rule 18).
+const MAX_NO_GIT_UP: usize = 8;
+/// Hard upper bound on Cargo manifests read while discovering a transitive sibling `path = "../..."`
+/// closure above the start folder (Rule 18).
+const MAX_ENCLOSING_MANIFESTS: usize = 256;
+
+/// Plan to widen a command's checkout anchor `up` levels above `fs.root()` when the workspace
+/// or package reaches sibling `path = "../..."` dependencies (or repo-internal `#[path = "../..."]`
+/// module files) outside the start folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WidenedAnchor<'f> {
+    /// How many directory levels above `fs.root()` the widened anchor sits (`>= 1`).
+    pub(crate) up: u8,
+    /// Relative path from `fs.root()` to the widened anchor (`".."`, `"../.."`, ...).
+    pub(crate) at: &'f str,
+    /// Workspace root directory relative to the widened anchor (e.g. `"verify-worker"` or `"storage/router"`).
+    pub(crate) root: &'f str,
+    /// Selected member directory relative to the widened anchor (`""` at workspace root).
+    pub(crate) member: &'f str,
+}
+
+/// Finishes `--manifest-path` location: when started at `Checkout::Here` and the selected
+/// workspace reaches sibling `path = "../..."` dependencies (or repo-internal `#[path = "../..."]`
+/// module files) above `fs.root()`, widens the anchor within the enclosing repository / valid
+/// manifest closure so every path stays anchor-relative.
+#[expect(clippy::too_many_arguments, reason = "manifest-path locate context")]
+fn finish_manifest_located<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    checkout: &Checkout,
+    anchor_dir: Dir<ReadWrite>,
+    at: &'f str,
+    start: &'f str,
+    member: &'f str,
+    manifest: &'f str,
+    manifest_bytes: &[u8],
+    frame: &'f Frame,
+) -> Result<Located<'f>, CliError> {
+    if matches!(checkout, Checkout::Here)
+        && let Some(plan) = plan_enclosing_anchor(cx, fs, &anchor_dir, start, member, Some(manifest_bytes), frame)?
+        && !cx.is_simulated()
+    {
+        let widened = open_ancestor_anchor(cx, fs, plan.at, frame)?;
+        return Ok(Located {
+            root: widened,
+            at: plan.at,
+            member: plan.member,
+            manifest: Some(manifest_in(plan.root, frame)),
+            source_tree: None,
+        });
+    }
+    Ok(Located { root: anchor_dir, at, member, manifest: Some(manifest), source_tree: None })
 }
 
 /// Builds a [`Located`] for workspace root `root` beneath `here` (`fs.root()`), with `member`
-/// relative to `root`. When `root` is strictly beneath `here` and its manifests reach any local
-/// path package outside `root` (e.g. `path = "../../../libs/inner"` or a `[patch.*]` path above
-/// `root`), keeps `here` as the anchor (`at = ""`, `manifest = Some("<root>/Cargo.toml")`) so
-/// every external path package resolves anchor-relative without `PathOutsideAnchor`.
+/// relative to `root`.
+///
+/// 1. When the workspace reaches sibling `path = "../..."` dependencies (or repo-internal
+///    `#[path = "../..."]` modules) above `here`, widens the anchor up to the enclosing `.git`
+///    repository root (or minimal verified manifest common ancestor when not in a git repo) while
+///    refusing any traversal past that security boundary.
+/// 2. Otherwise, when `root` is strictly beneath `here` and its manifests (or target roots) reach
+///    outside `root` while staying beneath `here`, keeps `here` as the anchor (`at = ""`,
+///    `manifest = Some("<root>/Cargo.toml")`) so every sibling package resolves anchor-relative
+///    without `PathOutsideAnchor`.
 fn finish_located<'f>(
     cx: &Cx,
     fs: &Fs,
     here: Dir<ReadWrite>,
     root: &'f str,
     member: &'f str,
+    root_manifest_bytes: Option<&[u8]>,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
+    if let Some(plan) = plan_enclosing_anchor(cx, fs, &here, root, member, root_manifest_bytes, frame)?
+        && !cx.is_simulated()
+    {
+        let widened = open_ancestor_anchor(cx, fs, plan.at, frame)?;
+        return Ok(Located {
+            root: widened,
+            at: plan.at,
+            member: plan.member,
+            manifest: Some(manifest_in(plan.root, frame)),
+            source_tree: None,
+        });
+    }
     if root.is_empty() {
         return Ok(Located { root: here, at: "", member, manifest: None, source_tree: None });
     }
-    if workspace_reaches_parent(cx, &here, root, frame)? {
+    if workspace_reaches_parent(cx, &here, root, frame)? || target_roots_climb_out_of_root(cx, &here, root, frame)? {
         let anchor_member = if member.is_empty() {
             ""
         } else {
-            let mut joined = blaze_own::String::with_capacity_in(root.len() + 1 + member.len(), frame);
-            joined.push_str(root);
-            joined.push('/');
-            joined.push_str(member);
-            joined.into_bump_str()
+            join_rel_in(root, member, frame)
         };
         return Ok(Located { root: here, at: "", member: anchor_member, manifest: Some(manifest_in(root, frame)), source_tree: None });
     }
     let root_dir = fs.open_dir(cx, &Path::new(root)?)?;
     Ok(Located { root: root_dir, at: root, member, manifest: None, source_tree: None })
+}
+
+/// Opens a native `Dir<ReadWrite>` for the enclosing anchor at relative path `at` (`".."`, `"../.."`),
+/// canonicalized via `RealRoot::of_start` and split through `HomeRoot::split_for_fs` (which
+/// refuses the filesystem root `/` or `C:\` by construction).
+fn open_ancestor_anchor(cx: &Cx, fs: &Fs, at: &str, frame: &Frame) -> Result<Dir<ReadWrite>, CliError> {
+    let real = blaze_proc_macro::script_sandbox::RealRoot::of_start(
+        crate::scripts::checkout_path(at),
+        blaze_own::planted::NoPlant,
+    )
+    .map_err(|e| CliError::EngineCheck(crate::engine_check::EngineCheckError::ServedRoot(e)))?;
+    let abs = real.path().to_str().ok_or_else(|| {
+        CliError::RunPackage(PickError::EnclosingAnchor {
+            at: owned(at),
+            why: owned("resolved anchor path is not valid UTF-8"),
+        })
+    })?;
+    let (parent, leaf) = crate::store::HomeRoot::BlazeHome(abs).split_for_fs().map_err(|e| {
+        let msg = bstd::mem::format_in!(frame, "{e}");
+        CliError::RunPackage(PickError::EnclosingAnchor {
+            at: owned(at),
+            why: owned(msg.as_str()),
+        })
+    })?;
+    let leaf_path = Path::new(leaf)?;
+    fs.home(cx, parent, &leaf_path).map_err(|e| {
+        let msg = bstd::mem::format_in!(frame, "{e}");
+        CliError::RunPackage(PickError::EnclosingAnchor {
+            at: owned(at),
+            why: owned(msg.as_str()),
+        })
+    })
+}
+
+/// Plans whether the workspace rooted at `root` beneath `here` (`fs.root()`) needs the checkout
+/// anchor widened above `here` to cover sibling `path = "../..."` dependencies (including
+/// transitive chains) or enclosing-repo `#[path = "../..."]` module files.
+///
+/// Security boundary:
+/// - If `here` itself contains `.git`, returns `Ok(None)` immediately (never climbs past a repo root).
+/// - If an ancestor contains `.git` at `git_up`, `git_up` is a hard ceiling; paths escaping past
+///   `git_up` (e.g. `../../../../../../etc`) are never followed and never trigger widening.
+/// - Without `.git`, ascent stops strictly below the filesystem root (`/` on native), caps at
+///   [`MAX_NO_GIT_UP`], and only widens to the lowest common ancestor of verified sibling packages
+///   whose `Cargo.toml` actually exists and contains `[package]`.
+pub(crate) fn plan_enclosing_anchor<'f>(
+    cx: &Cx,
+    fs: &Fs,
+    here: &Dir<ReadWrite>,
+    root: &'f str,
+    member: &'f str,
+    root_manifest_bytes: Option<&[u8]>,
+    frame: &'f Frame,
+) -> Result<Option<WidenedAnchor<'f>>, CliError> {
+    // Hard ceiling 0: `here` is already a git repository root.
+    if here.stat(cx, &Path::new(".git")?)?.is_some() {
+        return Ok(None);
+    }
+
+    // Fast pre-check when root manifest bytes are already in memory: if there is no `..` substring
+    // and no `[workspace]` with `members`, the manifest itself cannot reach above `here`. We only
+    // proceed further if an enclosing `.git` exists (to check target roots for `#[path = "../..."]`).
+    let manifest_may_climb = match root_manifest_bytes {
+        Some(bytes) => bytes.windows(2).any(|w| w == b"..") || workspace_has_members_hint(bytes, frame),
+        None => true,
+    };
+
+    let failed = |error: AncestorError| CliError::RunPackage(PickError::Above(error));
+    let ancestors = fs.ancestors_in(cx, frame).map_err(failed)?;
+    if ancestors.is_empty() {
+        return Ok(None);
+    }
+
+    let git_path = Path::new(".git")?;
+    let mut git_up: Option<usize> = None;
+    for (idx, ancestor) in ancestors.iter().enumerate() {
+        match ancestor.stat(cx, &git_path) {
+            Ok(Some(_)) => {
+                git_up = Some(idx + 1);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) if matches!(err.kind, AncestorKind::NotFound | AncestorKind::NotADirectory | AncestorKind::Refused(_)) => {}
+            Err(err) => return Err(failed(err)),
+        }
+    }
+
+    let max_up = match git_up {
+        Some(g) => g,
+        None => {
+            if !manifest_may_climb {
+                return Ok(None);
+            }
+            let available = if cx.is_simulated() {
+                ancestors.len()
+            } else {
+                // On native filesystems the topmost ancestor is `/` (or drive root); never open it.
+                ancestors.len().saturating_sub(1)
+            };
+            available.min(MAX_NO_GIT_UP)
+        }
+    };
+    if max_up == 0 {
+        return Ok(None);
+    }
+
+    let Some(bounded_ancestors) = ancestors.get(..max_up) else {
+        return Ok(None);
+    };
+    let ceiling_prefix = prefix_from_ancestors(bounded_ancestors, frame);
+    let start_dir = join_rel_in(ceiling_prefix, root, frame);
+
+    let mut verified_outside: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let mut any_inside_ceiling_outside_here = false;
+
+    if manifest_may_climb {
+        // Seed BFS with `start_dir` (and any workspace members beneath `here`).
+        // Tuple: `(dir_from_ceiling, is_workspace_member, is_root_manifest)`.
+        let mut queue: Vec<(&'f str, bool, bool), &'f Frame> = Vec::new_in(frame);
+        let mut seen: blaze_own::BTreeSet<&'f str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+        queue.push((start_dir, true, true));
+        seen.insert(start_dir);
+
+        // If `root` is a multi-member workspace beneath `here`, include its members so member-level
+        // `path = "../../..."` dependencies are discovered too.
+        let root_has_members = match root_manifest_bytes {
+            Some(bytes) => workspace_has_members_hint(bytes, frame),
+            None => true,
+        };
+        if root_has_members {
+            let mut member_dirs = Vec::new_in(frame);
+            collect_local_workspace_members(cx, here, root, &mut member_dirs, frame)?;
+            for mdir in member_dirs.iter().copied() {
+                let full = join_rel_in(ceiling_prefix, mdir, frame);
+                if seen.insert(full) {
+                    queue.push((full, true, false));
+                }
+            }
+        }
+
+        let mut bytes = Bytes::new_in(frame, "enclosing anchor manifest");
+        let mut head = 0usize;
+        while let Some(&(dir, is_member, is_root_manifest)) = queue.get(head) {
+            head += 1;
+            if head > MAX_ENCLOSING_MANIFESTS {
+                break;
+            }
+            let manifest_rel = manifest_in(dir, frame);
+            let Some(()) = read_above_or_here(cx, here, bounded_ancestors, manifest_rel, &mut bytes)? else {
+                continue;
+            };
+            let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+                continue;
+            };
+            let mut extracted: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+            let has_package = blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+                extract_manifest_dep_paths(doc, is_member, is_root_manifest, &mut extracted, frame);
+                doc.root().get("package").is_some()
+            })
+            .unwrap_or(false);
+
+            if has_package && !is_within(dir, ceiling_prefix) {
+                verified_outside.push(dir);
+            }
+
+            for raw_path in extracted.iter().copied() {
+                if raw_path.is_empty() || raw_path.starts_with('/') || raw_path.starts_with('\\') {
+                    continue;
+                }
+                let Some(target) = join_within_ceiling(dir, raw_path, frame) else {
+                    // Climbs past the security ceiling (`git_up` or `max_up`): refused by construction.
+                    continue;
+                };
+                if !is_within(target, ceiling_prefix) {
+                    any_inside_ceiling_outside_here = true;
+                }
+                if seen.len() < MAX_ENCLOSING_MANIFESTS && seen.insert(target) {
+                    queue.push((target, false, false));
+                }
+            }
+        }
+    }
+
+    let chosen_up = match git_up {
+        Some(g) => {
+            if !verified_outside.is_empty()
+                || any_inside_ceiling_outside_here
+                || target_roots_climb_into_ceiling(cx, here, root, ceiling_prefix, frame)?
+            {
+                g
+            } else {
+                return Ok(None);
+            }
+        }
+        None => {
+            if verified_outside.is_empty() {
+                return Ok(None);
+            }
+            let mut lca_depth = max_up;
+            for dir in verified_outside.iter().copied() {
+                let common = common_segment_count(ceiling_prefix, dir);
+                if common < lca_depth {
+                    lca_depth = common;
+                }
+            }
+            let needed = max_up.saturating_sub(lca_depth);
+            if needed == 0 {
+                return Ok(None);
+            }
+            needed
+        }
+    };
+
+    let Ok(up) = u8::try_from(chosen_up) else {
+        return Ok(None);
+    };
+    let at = dots_up_in(chosen_up, frame);
+    let Some(chosen_ancestors) = ancestors.get(..chosen_up) else {
+        return Ok(None);
+    };
+    let anchor_prefix = prefix_from_ancestors(chosen_ancestors, frame);
+    let new_root = join_rel_in(anchor_prefix, root, frame);
+    let new_member = if member.is_empty() {
+        ""
+    } else {
+        join_rel_in(new_root, member, frame)
+    };
+    Ok(Some(WidenedAnchor { up, at, root: new_root, member: new_member }))
+}
+
+/// Whether `bytes` is a TOML manifest with a `[workspace]` table that declares a non-empty `members`
+/// list (a single-package `[workspace]` like `grim-replay-infra`'s `replay-reader` returns `false`,
+/// avoiding directory listings).
+fn workspace_has_members_hint(bytes: &[u8], frame: &Frame) -> bool {
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return false;
+    };
+    blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
+        doc.root()
+            .get("workspace")
+            .and_then(|ws| ws.get("members"))
+            .is_some_and(|list| list.children().next().is_some())
+    })
+    .unwrap_or(false)
+}
+
+/// Collects workspace member directories beneath `here` for a workspace rooted at `root`.
+fn collect_local_workspace_members<'f>(
+    cx: &Cx,
+    here: &Dir<ReadWrite>,
+    root: &str,
+    out: &mut Vec<&'f str, &'f Frame>,
+    frame: &'f Frame,
+) -> Result<(), CliError> {
+    let erased = blaze_own::Erased::new(frame);
+    let Ok(mut layout) = Layout::new(root, erased.handle()) else {
+        return Ok(());
+    };
+    for _ in 0..MOST_PASSES {
+        let Ok(pass) = layout.pass() else {
+            return Ok(());
+        };
+        let needs = match pass {
+            Pass::Need(needs) => needs,
+            Pass::Done(units) => {
+                for m in units.members.iter() {
+                    out.push(kept(m.dir.as_str(), frame)?);
+                }
+                return Ok(());
+            }
+        };
+        for need in needs.iter() {
+            match need {
+                Need::Manifest(path) => {
+                    let mut bytes = Bytes::new_in(frame, "workspace member manifest");
+                    let text = match here.read_all(cx, &Path::new(path.as_str())?, &mut bytes) {
+                        Ok(_) => {
+                            let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+                                return Ok(());
+                            };
+                            Some(kept(text, frame)?)
+                        }
+                        Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if layout.manifest(path.as_str(), text).is_err() {
+                        return Ok(());
+                    }
+                }
+                Need::Listing(dir) => {
+                    let listing = crate::sweep::list_dir(cx, here, dir.as_str(), frame)?;
+                    let listed_entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
+                        let mut dir_entries = Vec::with_capacity_in(listing.dirs.len(), frame);
+                        dir_entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
+                        dir_entries
+                    });
+                    layout.listing(dir.as_str(), listed_entries.as_deref());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extracts all relative `path = "..."` strings from a parsed `Cargo.toml` dependency, workspace
+/// dependency, and (for root manifests) `[patch.*]` tables.
+fn extract_manifest_dep_paths<'f>(
+    doc: &blaze_toml::Document<'_, '_>,
+    include_dev: bool,
+    include_patches: bool,
+    out: &mut Vec<&'f str, &'f Frame>,
+    frame: &'f Frame,
+) {
+    let root = doc.root();
+    let mut collect_table = |table: blaze_toml::Item<'_, '_, '_>| {
+        for dep in table.children() {
+            if dep.is_table()
+                && let Some(p) = dep.get("path").and_then(|v| v.as_str())
+            {
+                out.push(frame.alloc_str(p));
+            }
+        }
+    };
+    for section in ["dependencies", "build-dependencies"] {
+        if let Some(table) = root.get(section) {
+            collect_table(table);
+        }
+    }
+    if include_dev && let Some(table) = root.get("dev-dependencies") {
+        collect_table(table);
+    }
+    if let Some(targets) = root.get("target") {
+        for target in targets.children() {
+            for section in ["dependencies", "build-dependencies"] {
+                if let Some(table) = target.get(section) {
+                    collect_table(table);
+                }
+            }
+            if include_dev && let Some(table) = target.get("dev-dependencies") {
+                collect_table(table);
+            }
+        }
+    }
+    if let Some(ws_deps) = root.get("workspace").and_then(|ws| ws.get("dependencies")) {
+        collect_table(ws_deps);
+    }
+    if include_patches && let Some(patches) = root.get("patch") {
+        for source_table in patches.children() {
+            collect_table(source_table);
+        }
+    }
+}
+
+/// Reads `rel_from_top` (normalized relative path beneath `ancestors.last()`) by stepping down
+/// through `ancestors` whenever the leading segment matches `ancestor.toward()` (avoiding
+/// `AboveRefused::IntoStart`) and reading from `here` once depth reaches 0.
+fn read_above_or_here(
+    cx: &Cx,
+    here: &Dir<ReadWrite>,
+    ancestors: &[bstd::fs::Ancestor],
+    rel_from_top: &str,
+    bytes: &mut Bytes<'_>,
+) -> Result<Option<()>, CliError> {
+    let mut cur_up = ancestors.len();
+    let mut cur_tail = rel_from_top;
+    loop {
+        if cur_up == 0 {
+            if cur_tail.is_empty() {
+                return Ok(None);
+            }
+            bytes.clear();
+            return match here.read_all(cx, &Path::new(cur_tail)?, bytes) {
+                Ok(_) => Ok(Some(())),
+                Err(error)
+                    if matches!(
+                        error.kind,
+                        bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error.into()),
+            };
+        }
+        let Some(anc) = cur_up.checked_sub(1).and_then(|i| ancestors.get(i)) else {
+            return Ok(None);
+        };
+        let toward = anc.toward();
+        if cur_tail == toward {
+            return Ok(None);
+        }
+        if let Some(rest) = cur_tail.strip_prefix(toward).and_then(|r| r.strip_prefix('/')) {
+            cur_up -= 1;
+            cur_tail = rest;
+            continue;
+        }
+        bytes.clear();
+        return match anc.read_all(cx, &Path::new(cur_tail)?, bytes) {
+            Ok(_) => Ok(Some(())),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    AncestorKind::NotFound
+                        | AncestorKind::IsADirectory
+                        | AncestorKind::NotADirectory
+                        | AncestorKind::Refused(_)
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(CliError::RunPackage(PickError::Above(error))),
+        };
+    }
+}
+
+/// Joins relative `rel` onto normalized ceiling-relative directory `base`. Returns `None` if `rel`
+/// is absolute or climbs above the ceiling (security boundary).
+fn join_within_ceiling<'f>(base: &str, rel: &str, frame: &'f Frame) -> Option<&'f str> {
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return None;
+    }
+    let mut segs: Vec<&str, &Frame> = Vec::new_in(frame);
+    for seg in base.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        segs.push(seg);
+    }
+    for seg in rel.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            part => segs.push(part),
+        }
+    }
+    if segs.is_empty() {
+        return Some("");
+    }
+    let total = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1);
+    let mut out = blaze_own::String::with_capacity_in(total, frame);
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    Some(out.into_bump_str())
+}
+
+/// Joins two normalized `/`-separated relative paths (`""` is identity).
+fn join_rel_in<'f>(a: &'f str, b: &'f str, frame: &'f Frame) -> &'f str {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let mut out = blaze_own::String::with_capacity_in(a.len() + 1 + b.len(), frame);
+    out.push_str(a);
+    out.push('/');
+    out.push_str(b);
+    out.into_bump_str()
+}
+
+/// Builds the path from `ancestors.last()` down to `here` (`ancestors` is nearest-first).
+fn prefix_from_ancestors<'f>(ancestors: &[bstd::fs::Ancestor], frame: &'f Frame) -> &'f str {
+    let mut out = blaze_own::String::new_in(frame);
+    for lower in ancestors.iter().rev() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(lower.toward());
+    }
+    out.into_bump_str()
+}
+
+/// Formats `up` repetitions of `".."` separated by `'/'` (`1` -> `".."`, `2` -> `"../.."`).
+fn dots_up_in<'f>(up: usize, frame: &'f Frame) -> &'f str {
+    let mut out = blaze_own::String::with_capacity_in(up.saturating_mul(3), frame);
+    for i in 0..up {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str("..");
+    }
+    out.into_bump_str()
+}
+
+/// Number of shared leading `/`-separated segments between two normalized paths.
+fn common_segment_count(a: &str, b: &str) -> usize {
+    a.split('/')
+        .filter(|s| !s.is_empty())
+        .zip(b.split('/').filter(|s| !s.is_empty()))
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Checks whether standard crate root files (`src/lib.rs`, `src/main.rs`) under `root` contain a
+/// `#[path = "..."]` attribute that climbs above `root` while staying inside the ceiling
+/// (`ceiling_prefix` above `here`). Used when inside an enclosing `.git` repo so standalone crates
+/// sharing sibling source files via `#[path = "../../sibling/src/foo.rs"]` widen cleanly while
+/// paths escaping the repo (e.g. `#[path = "../../../../../../etc/passwd"]`) remain refused.
+fn target_roots_climb_into_ceiling(
+    cx: &Cx,
+    here: &Dir<ReadWrite>,
+    root: &str,
+    ceiling_prefix: &str,
+    frame: &Frame,
+) -> Result<bool, CliError> {
+    let mut bytes = Bytes::new_in(frame, "crate root for #[path] check");
+    let pkg_from_ceiling = join_rel_in(ceiling_prefix, root, frame);
+    for rel_file in ["src/lib.rs", "src/main.rs"] {
+        let here_path = join_rel_in(root, rel_file, frame);
+        bytes.clear();
+        match here.read_all(cx, &Path::new(here_path)?, &mut bytes) {
+            Ok(_) => {
+                if source_has_climbing_path_attr(bytes.as_slice(), "src", pkg_from_ceiling, frame) {
+                    return Ok(true);
+                }
+            }
+            Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory | bstd::fs::FsKind::NotADirectory) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+/// Like [`target_roots_climb_into_ceiling`] for `Checkout::Under(root)` where `here` is already
+/// the enclosing anchor (`ceiling_prefix = ""`).
+fn target_roots_climb_out_of_root(
+    cx: &Cx,
+    here: &Dir<ReadWrite>,
+    root: &str,
+    frame: &Frame,
+) -> Result<bool, CliError> {
+    target_roots_climb_into_ceiling(cx, here, root, "", frame)
+}
+
+/// Scans Rust source bytes for `#[path = "..."]` literals whose target climbs above `pkg_file_dir`
+/// (relative to the package root, e.g. `"src"`) while remaining inside the enclosing ceiling
+/// (`pkg_from_ceiling` + `pkg_file_dir`).
+fn source_has_climbing_path_attr(bytes: &[u8], pkg_file_dir: &str, pkg_from_ceiling: &str, frame: &Frame) -> bool {
+    if !bytes.windows(2).any(|w| w == b"..") || !bytes.windows(4).any(|w| w == b"path") {
+        return false;
+    }
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return false;
+    };
+    let ceiling_file_dir = join_rel_in(pkg_from_ceiling, pkg_file_dir, frame);
+    let mut rest = text;
+    while let Some(at) = rest.find("#[") {
+        let Some(after_attr) = rest.get(at + 2..) else {
+            break;
+        };
+        rest = after_attr;
+        let trimmed = rest.trim_start();
+        let Some(after_path) = trimmed.strip_prefix("path") else {
+            continue;
+        };
+        if after_path.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            continue;
+        }
+        let after_eq = match after_path.trim_start().strip_prefix('=') {
+            Some(s) => s.trim_start(),
+            None => continue,
+        };
+        let Some(literal) = extract_str_literal(after_eq) else {
+            continue;
+        };
+        if literal.starts_with('/') || literal.starts_with('\\') {
+            continue;
+        }
+        // Must climb out of the package root (`join_within_ceiling(pkg_file_dir, literal)` is `None`)
+        // AND stay inside the security ceiling (`join_within_ceiling(ceiling_file_dir, literal)` is `Some`).
+        if join_within_ceiling(pkg_file_dir, literal, frame).is_none()
+            && join_within_ceiling(ceiling_file_dir, literal, frame).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts the inner slice of a Rust `"..."` or `r#"..."#` string literal at the start of `s`.
+fn extract_str_literal(s: &str) -> Option<&str> {
+    if let Some(after_q) = s.strip_prefix('"') {
+        let end = after_q.find('"')?;
+        return after_q.get(..end);
+    }
+    let after_r = s.strip_prefix('r')?;
+    let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+    let body = after_r.get(hashes..)?.strip_prefix('"')?;
+    let close = [b'#'; 16];
+    let need = close.get(..hashes)?;
+    let mut pos = 0usize;
+    while let Some(q) = body.get(pos..)?.find('"') {
+        let q_abs = pos + q;
+        let tail = body.get(q_abs + 1..)?;
+        if tail.as_bytes().starts_with(need) {
+            return body.get(..q_abs);
+        }
+        pos = q_abs + 1;
+    }
+    None
 }
 
 /// Whether `path` equals `dir` or lies strictly beneath `dir` (both normalized `/`-separated).
@@ -2748,5 +3432,302 @@ inner = { path = \"../../../libs/inner\" }
         bstd::test::assert_eq!(sel_rebuilt.packages.as_slice(), ["gamma"]);
         bstd::test::assert_eq!(h10 - h9, 0, "corrupt/older magic must miss and rebuild");
         bstd::test::assert_eq!(m10 - m9, 1);
+    }
+
+    fn sim_above(toward: &str, files: &[(&str, &str)]) -> blaze_core::sim::SimAbove {
+        blaze_core::sim::SimAbove {
+            toward: toward.into(),
+            files: files
+                .iter()
+                .map(|(path, text)| (blaze_core::FileName::new(path).expect("above filename"), text.as_bytes().to_vec()))
+                .collect(),
+        }
+    }
+
+    fn started_above<T>(
+        files: &[(&str, &str)],
+        above: &[(&str, &[(&str, &str)])],
+        read: impl FnOnce(&Cx, &Fs) -> T,
+    ) -> T {
+        started(
+            files,
+            above.iter().map(|(toward, entries)| sim_above(toward, entries)).collect(),
+            read,
+        )
+    }
+
+    /// Multi-package silo repos without a top-level `[workspace]` (e.g. `grim-replay-infra`):
+    /// starting inside `verify-worker/`, `storage/router/`, `storage/` (with `Checkout::Under("router")`),
+    /// or a standalone crate using repo-internal `#[path = "../../coordinator/src/credentials.rs"]`
+    /// widens cleanly to the enclosing `.git` root.
+    #[test]
+    fn enclosing_anchor_widens_for_sibling_and_transitive_path_deps_inside_git_repo() {
+        // 1. 1-level sub-package (`verify-worker -> ../replay-reader -> ../reencode/v5 -> ./vendor/grimrply`).
+        let verify_toml = "\
+[package]
+name = \"grim-verify-worker\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grim-replay-reader = { path = \"../replay-reader\" }
+grimrply = { path = \"../reencode/v5/vendor/grimrply\" }
+";
+        let reader_toml = "\
+[package]
+name = \"grim-replay-reader\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grim-v5-storage = { path = \"../reencode/v5\" }
+
+[workspace]
+";
+        let v5_toml = "\
+[package]
+name = \"grim-v5-storage\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grimrply = { path = \"vendor/grimrply\" }
+
+[workspace]
+";
+        let grimrply_toml = package("grimrply");
+        let files = [("Cargo.toml", verify_toml), ("src/main.rs", "fn main() {}\n")];
+        let above_files: &[(&str, &str)] = &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("replay-reader/Cargo.toml", reader_toml),
+            ("reencode/v5/Cargo.toml", v5_toml),
+            ("reencode/v5/vendor/grimrply/Cargo.toml", grimrply_toml.as_str()),
+        ];
+        started_above(&files, &[("verify-worker", above_files)], |cx, fs| {
+            let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(verify_toml.as_bytes()), cx.frame())
+                .expect("plan enclosing anchor");
+            bstd::test::assert_eq!(
+                plan,
+                Some(WidenedAnchor { up: 1, at: "..", root: "verify-worker", member: "" })
+            );
+        });
+
+        // 2. 2-level sub-package (`storage/router` depending on `../dependencies` and `../../reencode/v5`).
+        let router_toml = "\
+[package]
+name = \"grim-s3-router\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grim-recording-dependencies = { path = \"../dependencies\" }
+grim-v5-storage = { path = \"../../reencode/v5\" }
+";
+        let deps_toml = package("grim-recording-dependencies");
+        let router_files = [("Cargo.toml", router_toml), ("src/lib.rs", "")];
+        let router_up1: &[(&str, &str)] = &[("dependencies/Cargo.toml", deps_toml.as_str())];
+        let router_up2: &[(&str, &str)] = &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("reencode/v5/Cargo.toml", v5_toml),
+        ];
+        started_above(&router_files, &[("router", router_up1), ("storage", router_up2)], |cx, fs| {
+            let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(router_toml.as_bytes()), cx.frame())
+                .expect("plan 2-level enclosing anchor");
+            bstd::test::assert_eq!(
+                plan,
+                Some(WidenedAnchor { up: 2, at: "../..", root: "storage/router", member: "" })
+            );
+        });
+
+        // 3. Intermediate dir (`storage/`) with `Checkout::Under("router")` climbing above `storage/`.
+        let storage_files = [
+            ("router/Cargo.toml", router_toml),
+            ("router/src/lib.rs", ""),
+            ("dependencies/Cargo.toml", deps_toml.as_str()),
+            ("dependencies/src/lib.rs", ""),
+        ];
+        started_above(&storage_files, &[("storage", router_up2)], |cx, fs| {
+            let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "router", "", Some(router_toml.as_bytes()), cx.frame())
+                .expect("plan intermediate enclosing anchor");
+            bstd::test::assert_eq!(
+                plan,
+                Some(WidenedAnchor { up: 1, at: "..", root: "storage/router", member: "" })
+            );
+        });
+
+        // 4. Standalone crate with NO `path = "../..."` in Cargo.toml, ONLY repo-internal `#[path = "../../..."]`.
+        let solo_toml = package("solo-tool");
+        let solo_main = "#[path = \"../../coordinator/src/credentials.rs\"]\nmod credentials;\nfn main() {}\n";
+        let solo_files = [("Cargo.toml", solo_toml.as_str()), ("src/main.rs", solo_main)];
+        let solo_up: &[(&str, &str)] = &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("coordinator/src/credentials.rs", "pub const OK: u32 = 1;\n"),
+        ];
+        started_above(&solo_files, &[("solo-tool", solo_up)], |cx, fs| {
+            let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(solo_toml.as_bytes()), cx.frame())
+                .expect("plan #[path] enclosing anchor");
+            bstd::test::assert_eq!(
+                plan,
+                Some(WidenedAnchor { up: 1, at: "..", root: "solo-tool", member: "" })
+            );
+        });
+
+        // 5. Same standalone `#[path]` crate invoked via `Checkout::Under("solo-tool")` from repo root.
+        let repo_files = [
+            ("coordinator/src/credentials.rs", "pub const OK: u32 = 1;\n"),
+            ("solo-tool/Cargo.toml", solo_toml.as_str()),
+            ("solo-tool/src/main.rs", solo_main),
+        ];
+        started_above(&repo_files, &[], |cx, fs| {
+            let loc = locate(cx, fs, &Checkout::Under(Path::new("solo-tool").expect("path")), cx.frame())
+                .unwrap_or_else(|e| panic!("{e}"));
+            bstd::test::assert_eq!((loc.at, loc.member, loc.manifest), ("", "", Some("solo-tool/Cargo.toml")));
+        });
+    }
+
+    /// Without an enclosing `.git` directory, anchor widening picks the exact lowest common ancestor
+    /// of verified sibling `Cargo.toml` packages (including transitive `path = "../../..."` chains),
+    /// never climbing higher than needed.
+    #[test]
+    fn enclosing_anchor_without_git_picks_minimal_verified_lca_and_follows_transitive_chain() {
+        let app_toml = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+mid = { path = \"../mid\" }
+";
+        let mid_with_leaf = "\
+[package]
+name = \"mid\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+leaf = { path = \"../../leaf\" }
+";
+        let mid_solo = package("mid");
+        let leaf_toml = package("leaf");
+        let app_files = [("Cargo.toml", app_toml), ("src/main.rs", "fn main() {}\n")];
+
+        // Transitive 2-level chain (`a/b/app -> a/b/mid -> a/leaf`) with an unrelated 3rd ancestor:
+        // picks exact LCA `up = 2` (NOT `up = 3`).
+        let up1_trans: &[(&str, &str)] = &[("mid/Cargo.toml", mid_with_leaf)];
+        let up2_leaf: &[(&str, &str)] = &[("leaf/Cargo.toml", leaf_toml.as_str())];
+        let up3_unrel: &[(&str, &str)] = &[("unrelated/Cargo.toml", "[package]\nname = \"u\"\nversion = \"0.1.0\"\n")];
+        started_above(&app_files, &[("app", up1_trans), ("b", up2_leaf), ("a", up3_unrel)], |cx, fs| {
+            let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(app_toml.as_bytes()), cx.frame())
+                .expect("plan non-git transitive");
+            bstd::test::assert_eq!(plan, Some(WidenedAnchor { up: 2, at: "../..", root: "b/app", member: "" }));
+        });
+
+        // Control: 1-level sibling dep without transitive climb picks exact LCA `up = 1` (NOT `up = 2`).
+        let up1_solo: &[(&str, &str)] = &[("mid/Cargo.toml", mid_solo.as_str())];
+        started_above(&app_files, &[("app", up1_solo), ("b", up2_leaf)], |cx, fs| {
+            let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(app_toml.as_bytes()), cx.frame())
+                .expect("plan non-git 1-level");
+            bstd::test::assert_eq!(plan, Some(WidenedAnchor { up: 1, at: "..", root: "app", member: "" }));
+        });
+    }
+
+    /// Security controls (Rule 25 + Code Review Trust): anchor widening NEVER crosses `.git`, NEVER
+    /// follows absolute paths, NEVER widens for escaping `../../../../../../etc`, and without `.git`
+    /// NEVER widens for missing sibling targets.
+    #[test]
+    fn enclosing_anchor_security_controls_refuse_escapes_and_absolute_paths() {
+        let escape_toml = "\
+[package]
+name = \"evil\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+etc = { path = \"../../../../../../etc\" }
+";
+        let abs_toml = "\
+[package]
+name = \"evil-abs\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+etc = { path = \"/etc/passwd\" }
+";
+        let missing_toml = "\
+[package]
+name = \"missing-sib\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+ghost = { path = \"../does-not-exist\" }
+";
+        let sibling_toml = "\
+[package]
+name = \"at-git-root\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[dependencies]
+outside = { path = \"../outside-repo\" }
+";
+        let outside_pkg = package("outside-repo");
+        let git_head: &[(&str, &str)] = &[(".git/HEAD", "ref: refs/heads/main\n")];
+        let outside_files: &[(&str, &str)] = &[("outside-repo/Cargo.toml", outside_pkg.as_str())];
+        let unrelated_files: &[(&str, &str)] = &[("unrelated/Cargo.toml", outside_pkg.as_str())];
+
+        // 1. Inside `.git` at `up = 1`, `../../../../../../etc` climbs past `.git` -> refused (`None`).
+        started_above(
+            &[("Cargo.toml", escape_toml), ("src/lib.rs", "")],
+            &[("evil", git_head)],
+            |cx, fs| {
+                let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(escape_toml.as_bytes()), cx.frame())
+                    .expect("escape inside git");
+                bstd::test::assert_eq!(plan, None, "escaping path past .git must not widen");
+            },
+        );
+
+        // 2. `.git` at `here` (`up = 0`) is a hard ceiling: `../outside-repo` NEVER climbs above `.git`.
+        started_above(
+            &[(".git/HEAD", "ref: refs/heads/main\n"), ("Cargo.toml", sibling_toml), ("src/lib.rs", "")],
+            &[("repo", outside_files)],
+            |cx, fs| {
+                let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(sibling_toml.as_bytes()), cx.frame())
+                    .expect("escape past local git root");
+                bstd::test::assert_eq!(plan, None, "must never widen above a checkout that already contains .git");
+            },
+        );
+
+        // 3. `#[path = "../../../../../../etc/passwd"]` escapes `.git` -> refused (`None`).
+        let evil_src = "#[path = \"../../../../../../etc/passwd\"]\nmod passwd;\nfn main() {}\n";
+        let plain_toml = package("evil-attr");
+        started_above(
+            &[("Cargo.toml", plain_toml.as_str()), ("src/main.rs", evil_src)],
+            &[("evil-attr", git_head)],
+            |cx, fs| {
+                let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(plain_toml.as_bytes()), cx.frame())
+                    .expect("escape #[path] inside git");
+                bstd::test::assert_eq!(plan, None, "escaping #[path] past .git must not widen");
+            },
+        );
+
+        // 4. Without `.git`: escaping `../../../../../../etc`, absolute `/etc/passwd`, and missing sibling -> all `None`.
+        for (label, toml) in [
+            ("escape without git", escape_toml),
+            ("absolute path", abs_toml),
+            ("missing sibling without git", missing_toml),
+        ] {
+            started_above(
+                &[("Cargo.toml", toml), ("src/lib.rs", "")],
+                &[("app", unrelated_files)],
+                |cx, fs| {
+                    let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(toml.as_bytes()), cx.frame())
+                        .expect(label);
+                    bstd::test::assert_eq!(plan, None, "{label} must not widen");
+                },
+            );
+        }
     }
 }

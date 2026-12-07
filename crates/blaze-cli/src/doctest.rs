@@ -1583,7 +1583,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     let located = crate::run_package::locate(cx, fs, &checkout_kind, frame)?;
     let root = &located.root;
 
-    let libs = discover_lib_targets(cx, root, selected_packages, flags.manifest_path, frame, alloc)?;
+    let libs = discover_lib_targets(cx, root, selected_packages, located.manifest.or(flags.manifest_path), frame, alloc)?;
     let mut cases = with alloc = alloc { Scratch::new() };
     for lib in libs.iter() {
         let files = collect_crate_sources(cx, root, lib.lib_root.as_str(), frame, alloc)?;

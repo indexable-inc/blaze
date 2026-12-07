@@ -425,8 +425,6 @@ pub(crate) const BASES_KEPT_ROOT: &str = "engine.bases.kept";
 const BASES_MAGIC: &[u8; 4] = b"BEB2";
 const BASES_DOMAIN: &str = "blaze-cli engine-check bases 2";
 const BASE_ENTRY: usize = 32 * 5 + 8;
-/// The checkout's root manifest, the first file every layout reads (its row's path).
-const ROOT_MANIFEST: &str = "Cargo.toml";
 /// No root manifest row: the entry's [`Base::root`].
 const NO_ROOT: ContentId = ContentId([0; 32]);
 /// Layouts a workspace keeps a base for.
@@ -437,8 +435,6 @@ pub(crate) const BASES_MOST: usize = 32;
 const WORKSPACE_DOMAIN: &str = "blaze-cli workspace of a lock 1";
 /// The digest's domain of a layout's manifests ([`layout_of`]).
 const LAYOUT_DOMAIN: &str = "blaze-cli engine-check layout of the manifests 1";
-/// The checkout's lock, from its root (units.rs `LOCK`).
-const LOCK_FILE: &str = "Cargo.lock";
 /// No lock read: the entry's lock digest.
 const NO_LOCK: ContentId = ContentId([0; 32]);
 
@@ -536,11 +532,12 @@ pub(crate) struct Base {
     pub(crate) seq: u64,
 }
 
-/// The id of the rows' root manifest ([`Base::root`]), with no read: its row's.
-pub(crate) fn root_of(rows: &Rows<'_>) -> ContentId {
+/// The id of the rows' active root manifest ([`Base::root`]), with no read: its row's.
+pub(crate) fn root_of(rows: &Rows<'_>, frame: &Frame) -> ContentId {
+    let root_manifest = crate::units::active_root_manifest(frame);
     rows.rows
         .iter()
-        .find(|leaf| leaf.kind == crate::sweep::LeafKind::Manifest && !leaf.absent() && rows.path(leaf) == ROOT_MANIFEST)
+        .find(|leaf| leaf.kind == crate::sweep::LeafKind::Manifest && !leaf.absent() && rows.path(leaf) == root_manifest)
         .map_or(NO_ROOT, |leaf| leaf.id)
 }
 
@@ -3702,7 +3699,7 @@ fn keep_base<'m, D: Driver, S: Sharing>(
         None => (blaze_own::Vec::new_in(frame), false),
     };
     let Some(workspace) = workspace_of_rows(&old_bases, rows.workspace, layout, lock) else { return Ok(BaseKept::Unknown) };
-    let now = Base { workspace: workspace.id, lock, layout, root: root_of(rows), pointer, seq: 0 };
+    let now = Base { workspace: workspace.id, lock, layout, root: root_of(rows, frame), pointer, seq: 0 };
     let bases = with_base(&old_bases, now, frame);
     let bytes = encode_bases(&bases, frame);
     let record = Key(ContentId::of(BASES_DOMAIN, &bytes));
@@ -4276,15 +4273,17 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
             Err(error) => Err(error.into()),
         }
     };
+    let lock_file = crate::units::active_lock_path(frame);
+    let root_manifest = crate::units::active_root_manifest(frame);
     let mut lock_text = bstd::mem::Bytes::new_in(frame, "the checkout's lock, for its workspace's base");
-    let (workspace, lock_id) = match read(LOCK_FILE, &mut lock_text)? {
+    let (workspace, lock_id) = match read(lock_file, &mut lock_text)? {
         true => (Workspace::of_lock(lock_text.as_slice(), frame), ContentId::of(crate::sweep::FILE_DOMAIN, lock_text.as_slice())),
         false => (None, NO_LOCK),
     };
     let mut candidates = candidate_bases(&bases, workspace, lock_id, NO_ROOT, frame);
     if candidates.is_empty() {
         let mut manifest = bstd::mem::Bytes::new_in(frame, "the checkout's root manifest, for its workspace's base");
-        if read(ROOT_MANIFEST, &mut manifest)? {
+        if read(root_manifest, &mut manifest)? {
             candidates = candidate_bases(&bases, None, NO_LOCK, ContentId::of(crate::sweep::FILE_DOMAIN, manifest.as_slice()), frame);
         }
     }

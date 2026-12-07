@@ -1368,11 +1368,9 @@ fn edge_at<'l, R>(
             }
         },
     };
-    let _located_manifest_guard = if crate::units::active_manifest_path(frame).is_none() {
-        located.manifest.map(|mp| crate::units::ActiveManifestGuard::enter(Some(mp), heap.shared()))
-    } else {
-        None
-    };
+    let _located_manifest_guard = located
+        .manifest
+        .map(|mp| crate::units::ActiveManifestGuard::enter(Some(mp), heap.shared()));
     if !flags.grants_specs.is_empty() {
         let spec_erased = blaze_own::Erased::new(frame);
         for spec_raw in flags.grants_specs.iter() {
@@ -3972,7 +3970,7 @@ fn try_test_target_selection_from_stored<'f>(
         } else if let Some(&root_member) = members.iter().find(|&&(_, d)| d.is_empty()) {
             // Real workspace with a root package: check root `Cargo.toml` for `default-members`.
             let mut root_bytes = bstd::mem::Bytes::new_in(frame, "warm target test root Cargo.toml");
-            if root.read_all(cx, &Path::new("Cargo.toml")?, &mut root_bytes).is_err() {
+            if root.read_all(cx, &Path::new(root_manifest)?, &mut root_bytes).is_err() {
                 return Ok(None);
             }
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
@@ -3989,7 +3987,7 @@ fn try_test_target_selection_from_stored<'f>(
             selected.push(root_member);
         } else {
             let mut root_bytes = bstd::mem::Bytes::new_in(frame, "warm target test virtual Cargo.toml");
-            if root.read_all(cx, &Path::new("Cargo.toml")?, &mut root_bytes).is_err() {
+            if root.read_all(cx, &Path::new(root_manifest)?, &mut root_bytes).is_err() {
                 return Ok(None);
             }
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
@@ -4475,7 +4473,7 @@ fn try_bin_selection_from_stored<'f>(
         } else {
             // Virtual workspace: check root `Cargo.toml` once for `workspace.default-members`.
             let mut root_bytes = bstd::mem::Bytes::new_in(frame, "warm bin selection root Cargo.toml");
-            if root.read_all(cx, &Path::new("Cargo.toml")?, &mut root_bytes).is_err() {
+            if root.read_all(cx, &Path::new(root_manifest)?, &mut root_bytes).is_err() {
                 return Ok(None);
             }
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
@@ -14382,13 +14380,13 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     // manifest directories for reconstructing `PathKind::External` checkout dirs below.
     let mut standing_rows = Rows::new_in(frame);
     let mut manifest_dirs: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
-    let mut has_cargo_lock = false;
+    let mut cargo_lock_path: Option<&'f str> = None;
     let mut has_home_listing = false;
     for leaf in followed.now.rows.iter() {
         let path = followed.now.path(leaf);
         if leaf.kind == sweep::LeafKind::Manifest && !leaf.absent() {
-            if path == "Cargo.lock" {
-                has_cargo_lock = true;
+            if path == "Cargo.lock" || path.ends_with("/Cargo.lock") {
+                cargo_lock_path = Some(frame.alloc_str(path));
             } else if path == "Cargo.toml" {
                 manifest_dirs.push("");
             } else if let Some(dir) = path.strip_suffix("/Cargo.toml") {
@@ -14567,11 +14565,11 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     // `script_closure_digests`, and `handles.side` work identically without `units::lay`.
     // Workspaces without a checkout `Cargo.lock` (e.g. member-only workspaces synthesized via
     // `graph::members_lock`) return `Ok(None)` so `units::lay` builds their in-memory lock cleanly.
-    if !has_cargo_lock {
+    let Some(lock_path) = cargo_lock_path else {
         return Ok(None);
-    }
+    };
     let mut lock_bytes = bstd::mem::Bytes::new_in(frame, "standing Cargo.lock");
-    if root.read_all(&cx, &Path::new("Cargo.lock")?, &mut lock_bytes).is_err() {
+    if root.read_all(&cx, &Path::new(lock_path)?, &mut lock_bytes).is_err() {
         return Ok(None);
     }
     let lock_slice = frame.alloc_slice_copy(lock_bytes.as_slice());
