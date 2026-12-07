@@ -7937,11 +7937,10 @@ impl<'n> Store<'n> {
                 Ok(()) => {
                     self.fn_gaps.remove(&mk);
                 }
-                // A constant whose type names a sibling constant being evaluated now (`const
-                // ALL: [Self; Self::COUNT]` while `COUNT` is: the leaf's evaluation made this
-                // header to find `COUNT`) waits for it: the header is made without its row,
-                // which is made when the leaf is answered ([`Store::remake_waiting`]). Any
-                // other refusal (a need first) is the header's, as before.
+                // While a sibling leaf is being resolved, defer dependent rows until its
+                // lookup can finish. A second array can ask for a different leaf of this
+                // same impl, whose lookup also needs the header. Publish the header before
+                // answering that second request so neither lookup blocks on the other.
                 Err(why) => match self.waits_on_running(self_ty, &declared_consts.0, &why) {
                     Some(need) => {
                         self.const_waits.insert(mk, ConstWait { impl_: key, name, need });
@@ -8090,12 +8089,11 @@ impl<'n> Store<'n> {
         Err(lost("its impl holds no constant of its name that its crate's cfg keeps"))
     }
 
-    /// The leaf a constant's refused row waits on: `why` is a constant path's refusal and a
-    /// leaf of the impl's own self type (`self_ty`, a ground ADT) whose name the impl declares
-    /// (`consts`) is being evaluated now (front2/const_inherent.rs `running_sibling`). `None`:
-    /// the refusal is the row's own.
+    /// The running sibling leaf whose lookup must finish before this row can be remade.
+    /// The row can name that leaf directly or need a different constant while the impl
+    /// is being made for the running leaf.
     fn waits_on_running(&self, self_ty: PTy, consts: &[(Name, ItemKey)], why: &Why) -> Option<LibKey> {
-        if !matches!(why, Why::ConstPath(..)) {
+        if !matches!(why, Why::ConstPath(..) | Why::NeedConst(..)) {
             return None;
         }
         let adt = match self.tys.view().get(self_ty).copied()? {

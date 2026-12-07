@@ -55,7 +55,7 @@ impl Row {
     pub const COUNT: usize = 12;
 
     /// Every row, in table order.
-    pub const ALL: [Row; Row::COUNT] = [
+    pub const ALL: [Row; 12] = [
         Row::Expander,
         Row::Lowering,
         Row::BodyChecker,
@@ -75,7 +75,7 @@ impl Row {
 
     /// The rows a crate's `[package.metadata.blaze] producer` list may name (blaze-producers):
     /// the 5 manifest-walked compiler-stage rows.
-    pub const FROM_SOURCE: [Row; Row::FROM_SOURCE_COUNT] =
+    pub const FROM_SOURCE: [Row; 5] =
         [Row::Expander, Row::Lowering, Row::BodyChecker, Row::Names, Row::CodeBuilder];
 
     /// All 11 source-keyed rows (every row except [`Row::Whole`]).
