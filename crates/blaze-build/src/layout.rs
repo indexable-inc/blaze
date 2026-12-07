@@ -134,16 +134,6 @@ pub enum LayoutArch {
 }
 
 impl LayoutArch {
-    pub const fn host() -> Self {
-        if cfg!(target_arch = "aarch64") {
-            Self::Aarch64
-        } else if cfg!(target_arch = "x86_64") {
-            Self::X86_64
-        } else {
-            Self::Other
-        }
-    }
-
     pub const fn supports_tbi_top_byte(self, ptr_bytes: u8) -> bool {
         matches!(self, Self::Aarch64) && ptr_bytes == 8
     }
@@ -1481,14 +1471,13 @@ fn better(a: Option<Niche>, b: Option<Niche>) -> Option<Niche> {
 
 impl<A: Allocator + Copy> Layouts<A> {
     pub fn new_in(alloc: A) -> Layouts<A> {
-        Layouts::with_target_in(PTR_BYTES as u8, LayoutArch::host(), alloc)
+        Layouts::with_target_in(PTR_BYTES as u8, LayoutArch::Other, alloc)
     }
 
     /// Creates a layout table with the given target pointer width in bytes (e.g. `4` for
     /// `wasm32-wasip1`, `8` for 64-bit targets).
     pub fn with_ptr_bytes_in(ptr_bytes: u8, alloc: A) -> Layouts<A> {
-        let arch = if u64::from(ptr_bytes) == PTR_BYTES { LayoutArch::host() } else { LayoutArch::Other };
-        Layouts::with_target_in(ptr_bytes, arch, alloc)
+        Layouts::with_target_in(ptr_bytes, LayoutArch::Other, alloc)
     }
 
     pub fn with_target_in(ptr_bytes: u8, arch: LayoutArch, alloc: A) -> Layouts<A> {

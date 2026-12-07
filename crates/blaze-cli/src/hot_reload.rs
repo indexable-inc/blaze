@@ -24,7 +24,7 @@ use blaze_file_items::{Bodies, OutlineScratch};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig};
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
-use blaze_own::Alloc;
+use blaze_own::{AString, AVec, Alloc, Heap, Vec as OwnVec};
 use blaze_surface::{Edition, ItemDetail};
 use blaze_sys::Timespec;
 use blaze_sys::fs_watch::{
@@ -44,6 +44,7 @@ const MAX_WALK_DIRS: usize = 256;
 pub(crate) enum HotReloadError {
     Watch(WatchError),
     Io { path: PathBuf, why: std::io::ErrorKind },
+    Syntax { path: PathBuf, line: usize, diagnostic: std::string::String },
     Source { path: PathBuf, why: CodeDbError },
     WatchCoverage { what: &'static str },
     Wire(WireError),
@@ -55,6 +56,9 @@ impl fmt::Display for HotReloadError {
             HotReloadError::Watch(err) => write!(f, "blaze run --live: {err}"),
             HotReloadError::Io { path, why } => {
                 write!(f, "blaze run --live: cannot inspect `{}` ({why:?})", path.display())
+            }
+            HotReloadError::Syntax { path, line, diagnostic } => {
+                write!(f, "{}:{line}: {diagnostic} — live process untouched", path.display())
             }
             HotReloadError::Source { path, why } => {
                 write!(f, "blaze run --live: cannot index {} ({why})", path.display())
@@ -129,8 +133,8 @@ pub(crate) struct ParsedFnSnapshot {
 pub(crate) fn inspect_source_functions(
     path: &Path,
     src: &str,
-) -> Result<std::vec::Vec<ParsedFnSnapshot>, std::string::String> {
-    let alloc = blaze_own::Heap::process().alloc();
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, ParsedFnSnapshot>, HotReloadError> {
     let mut scratch = OutlineScratch::new_in(alloc);
     let outline = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Parsed, alloc);
     if let Some(error) = outline.errors().first() {
@@ -138,14 +142,15 @@ pub(crate) fn inspect_source_functions(
             .iter()
             .filter(|&&byte| byte == b'\n')
             .count() + 1;
-        return Err(std::format!(
-            "{}:{line}: {} — live process untouched",
-            path.display(), outline.message(error)
-        ));
+        return Err(HotReloadError::Syntax {
+            path: path.to_path_buf(),
+            line,
+            diagnostic: outline.message(error).into(),
+        });
     }
 
-    let mut out = std::vec::Vec::new();
-    let mut keys: std::vec::Vec<[u8; 32]> = std::vec::Vec::with_capacity(outline.items().len());
+    let mut out = OwnVec::new_in(alloc);
+    let mut keys = OwnVec::<[u8; 32], _>::with_capacity_in(outline.items().len(), alloc);
     for item in outline.items() {
         let mut identity = blaze_blake3::Hasher::new_derive_key("blaze-cli live function identity v1");
         if let Some(parent) = item.parent {
@@ -177,6 +182,7 @@ pub(crate) fn inspect_source_functions(
 /// Stateful parent-side hot-reload coordinator for `blaze run --live` / `--hot`.
 pub(crate) struct LiveReloadSession {
     checkout_dir: PathBuf,
+    heap: &'static Heap,
     source_tree: Arc<SourceTree>,
     last_delta_items: usize,
     watcher: FsWatcher,
@@ -188,7 +194,7 @@ pub(crate) struct LiveReloadSession {
     generation: u64,
     slot_state: HashMap<[u8; 32], LiveSlotMeta>,
     pending_txns: HashMap<u64, PendingTxn>,
-    source_snapshots: BTreeMap<PathBuf, std::vec::Vec<ParsedFnSnapshot>>,
+    source_snapshots: BTreeMap<PathBuf, AVec<'static, ParsedFnSnapshot>>,
     retry_paths: BTreeSet<PathBuf>,
     watch_lost: bool,
 }
@@ -196,11 +202,12 @@ pub(crate) struct LiveReloadSession {
 impl LiveReloadSession {
     /// Starts watching workspace `.rs` sources under `checkout_dir` (skipping `target/`, `.git/`,
     /// `.blaze/`, and `node_modules/`), bounded by [`MAX_WATCHED_FDS`].
-    pub(crate) fn open(checkout_dir: &Path) -> Result<LiveReloadSession, HotReloadError> {
+    pub(crate) fn open(checkout_dir: &Path, heap: &'static Heap) -> Result<LiveReloadSession, HotReloadError> {
         let watcher = FsWatcher::new().map_err(HotReloadError::Watch)?;
         let mut session = LiveReloadSession {
             checkout_dir: checkout_dir.to_path_buf(),
-            source_tree: Arc::new(SourceTree::new_virtual()),
+            heap,
+            source_tree: Arc::new(SourceTree::new_virtual(heap)),
             last_delta_items: 0,
             watcher,
             debouncer: WatchDebouncer::new(DebounceOpts::DEFAULT),
@@ -299,9 +306,11 @@ impl LiveReloadSession {
                     return Err(HotReloadError::WatchCoverage { what: "source watch limit exceeded" });
                 }
                 self.watch_single_path(&file)?;
-                if let Some(text) = read_source(&file)? {
-                    self.index_source(&file, Some(&text))?;
-                    let fns = inspect_source_functions(&file, &text).unwrap_or_default();
+                let alloc = self.heap.alloc();
+                if let Some(text) = read_source(&file, alloc)? {
+                    self.index_source(&file, Some(text.as_str()))?;
+                    let fns = inspect_source_functions(&file, text.as_str(), alloc)
+                        .unwrap_or_else(|_| OwnVec::new_in(alloc));
                     self.source_snapshots.insert(file, fns);
                 }
             }
@@ -499,15 +508,15 @@ impl LiveReloadSession {
     pub(crate) fn inspect_batch_changes(
         &mut self,
         batch: &ReloadBatch,
-    ) -> Result<std::vec::Vec<(PathBuf, std::string::String, bool)>, std::string::String> {
+    ) -> Result<AVec<'static, (PathBuf, AString<'static>, bool)>, HotReloadError> {
         if batch.overflowed || self.watch_lost {
             self.watch_lost = true;
             self.last_delta_items = 0;
             return Err(HotReloadError::WatchCoverage {
                 what: "source watch events were lost",
-            }.to_string());
+            });
         }
-        let mut changed_fns = std::vec::Vec::new();
+        let mut changed_fns = OwnVec::new_in(self.heap.alloc());
         let mut first_error = None;
         let paths: BTreeSet<_> = self.retry_paths.iter().chain(&batch.paths).cloned().collect();
         let mut snapshots = std::vec::Vec::with_capacity(paths.len());
@@ -541,33 +550,35 @@ impl LiveReloadSession {
     fn inspect_changed_path(
         &mut self,
         path: &Path,
-        changed_fns: &mut std::vec::Vec<(PathBuf, std::string::String, bool)>,
-    ) -> Result<Option<std::vec::Vec<ParsedFnSnapshot>>, std::string::String> {
-        let text = read_source(path).map_err(|err| err.to_string())?;
+        changed_fns: &mut AVec<'static, (PathBuf, AString<'static>, bool)>,
+    ) -> Result<Option<AVec<'static, ParsedFnSnapshot>>, HotReloadError> {
+        let alloc = self.heap.alloc();
+        let text = read_source(path, alloc)?;
         if text.is_some() {
             // Directory notifications can introduce a file without a dedicated
             // watch. Watch it before parsing so the next save can repair errors.
-            self.watch_single_path(path).map_err(|err| err.to_string())?;
+            self.watch_single_path(path)?;
         } else if let Some(token) = self.path_tokens.remove(path) {
             self.watcher.unwatch(token);
             self.watched_paths.remove(&token);
         }
-        let current = text.as_deref().map(|text| inspect_source_functions(path, text)).transpose()?;
-        self.index_source(path, text.as_deref()).map_err(|err| err.to_string())?;
+        let text = text.as_ref().map(AString::as_str);
+        let current = text.map(|text| inspect_source_functions(path, text, alloc)).transpose()?;
+        self.index_source(path, text)?;
         let prev = self.source_snapshots.get(path);
         let mut previous: HashMap<_, _> = prev.into_iter().flatten().map(|old| (old.key, old)).collect();
         for cur in current.iter().flatten() {
             match previous.remove(&cur.key) {
                 Some(old) if old.sig_hash != cur.sig_hash => {
-                    changed_fns.push((path.to_path_buf(), cur.name.clone(), true));
+                    changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), true));
                 }
                 Some(old) if old.body_hash == cur.body_hash => {}
-                _ => changed_fns.push((path.to_path_buf(), cur.name.clone(), false)),
+                _ => changed_fns.push((path.to_path_buf(), AString::from_str_in(&cur.name, alloc), false)),
             }
         }
         for old in prev.into_iter().flatten().filter(|old| previous.contains_key(&old.key)) {
             // Removing a published function cannot be applied as a body-only patch.
-            changed_fns.push((path.to_path_buf(), old.name.clone(), true));
+            changed_fns.push((path.to_path_buf(), AString::from_str_in(&old.name, alloc), true));
         }
         Ok(current)
     }
@@ -712,9 +723,9 @@ impl LiveReloadSession {
     }
 }
 
-fn read_source(path: &Path) -> Result<Option<std::string::String>, HotReloadError> {
+fn read_source<'a>(path: &Path, alloc: Alloc<'a>) -> Result<Option<AString<'a>>, HotReloadError> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+        Ok(text) => Ok(Some(AString::from_str_in(&text, alloc))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(HotReloadError::Io { path: path.to_path_buf(), why: err.kind() }),
     }
@@ -726,6 +737,7 @@ mod tests {
     use blaze_code_db::file_contribution;
     use blaze_launch::wire::run::HotPatchRefuse;
     use blaze_launch::wire::split;
+    use blaze_own::testing::heap as test_heap;
 
     #[test]
     fn function_snapshots_use_rust_syntax_and_scoped_identity() {
@@ -741,21 +753,22 @@ mod tests {
             impl B { fn tick() {} }
             fn λ() {}
         "###;
-        let snapshots = inspect_source_functions(path, source).expect("valid Rust literals");
+        let alloc = test_heap().alloc();
+        let snapshots = inspect_source_functions(path, source, alloc).expect("valid Rust literals");
         assert_eq!(snapshots.len(), 5);
         let keys: BTreeSet<_> = snapshots.iter().map(|snapshot| snapshot.key).collect();
         assert_eq!(keys.len(), snapshots.len(), "same-named methods must be distinct");
-        let qualified = inspect_source_functions(path, &source.replace("fn real", "pub unsafe fn real"))
+        let qualified = inspect_source_functions(path, &source.replace("fn real", "pub unsafe fn real"), alloc)
             .expect("qualified function");
         assert_eq!(snapshots[0].key, qualified[0].key);
         assert_ne!(snapshots[0].sig_hash, qualified[0].sig_hash);
         assert_eq!(snapshots[0].body_hash, qualified[0].body_hash);
-        let changed = inspect_source_functions(path, &source.replace("let _ = '}'", "let _ = '{'"))
+        let changed = inspect_source_functions(path, &source.replace("let _ = '}'", "let _ = '{'"), alloc)
             .expect("changed character literal");
         assert_eq!(snapshots[0].key, changed[0].key);
         assert_eq!(snapshots[0].sig_hash, changed[0].sig_hash);
         assert_ne!(snapshots[0].body_hash, changed[0].body_hash);
-        assert!(inspect_source_functions(path, "fn broken() { let x = ; }").is_err());
+        assert!(inspect_source_functions(path, "fn broken() { let x = ; }", alloc).is_err());
     }
 
     #[test]
@@ -769,7 +782,7 @@ mod tests {
         let modified = "fn value() -> u32 { 2 }\n";
         fs::write(&a, original).expect("seed a");
         fs::write(&b, original).expect("seed b");
-        let mut session = LiveReloadSession::open(&dir).expect("watch sources");
+        let mut session = LiveReloadSession::open(&dir, test_heap()).expect("watch sources");
         let original_a = session.source_snapshots[&a].clone();
         fs::write(&a, modified).expect("edit a");
         fs::write(&b, "fn value() { let x = ; }").expect("break b");
@@ -791,13 +804,18 @@ mod tests {
         assert_eq!(session.workspace_lthash().to_bytes(), cold.to_bytes());
 
         fs::write(&a, "").expect("remove function without removing file");
-        assert_eq!(session.inspect_batch_changes(&ReloadBatch {
+        let removed = session.inspect_batch_changes(&ReloadBatch {
             paths: vec![a.clone(), a.clone()], overflowed: false, started_ns: 3,
-        }).expect("function removal"), vec![(a, "value".to_owned(), true)]);
+        }).expect("function removal");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].0, a);
+        assert_eq!(removed[0].1.as_str(), "value");
+        assert!(removed[0].2);
         assert_eq!(session.last_delta_items(), 1);
-        assert!(session.inspect_batch_changes(&ReloadBatch {
+        let overflow_err = session.inspect_batch_changes(&ReloadBatch {
             paths: vec![], overflowed: true, started_ns: 4,
-        }).expect_err("lost events must stop reload").contains("restart required"));
+        }).expect_err("lost events must stop reload");
+        assert!(std::format!("{overflow_err}").contains("restart required"));
         assert!(session.poll_ready_batch(5).expect("disabled watcher").is_none());
         assert!(session.inspect_batch_changes(&batch).is_err());
         drop(session);
@@ -830,7 +848,7 @@ mod tests {
                 }
                 root.to_bytes()
             };
-            let mut session = LiveReloadSession::open(&dir).expect("open watcher");
+            let mut session = LiveReloadSession::open(&dir, test_heap()).expect("open watcher");
             assert_eq!(session.workspace_lthash().to_bytes(), cold());
             let before = session.stats_snapshot();
 
@@ -868,10 +886,9 @@ mod tests {
             fs::write(dir.join(paths.last().unwrap()), "fn value() -> u32 { 1 }\n")
                 .expect("restore unreported file");
             fs::remove_file(&batch.paths[0]).expect("delete watched file");
-            assert_eq!(
-                session.inspect_batch_changes(&batch).expect("deletion batch"),
-                vec![(batch.paths[0].clone(), "value".to_owned(), true)]
-            );
+            let deleted = session.inspect_batch_changes(&batch).expect("deletion batch");
+            assert_eq!(deleted.len(), 1);
+            assert_eq!((&deleted[0].0, deleted[0].1.as_str(), deleted[0].2), (&batch.paths[0], "value", true));
             assert_eq!(session.last_delta_items(), 1);
             assert_eq!(session.workspace_lthash().to_bytes(), cold());
             drop(session);
@@ -892,7 +909,7 @@ mod tests {
         let main_rs = src_dir.join("main.rs");
         fs::write(&main_rs, "fn tick() -> i32 { 1 }\n").expect("write v1");
 
-        let mut session = LiveReloadSession::open(&dir).expect("open session");
+        let mut session = LiveReloadSession::open(&dir, test_heap()).expect("open session");
         assert!(session.watched_count() >= 2, "must watch src/ and src/main.rs");
 
         let sym_tick = [0xAA; 32];
@@ -926,7 +943,7 @@ mod tests {
         assert!(batch.paths.contains(&main_rs));
         let changed = session.inspect_batch_changes(&batch).expect("valid rust syntax");
         assert_eq!(changed.len(), 1);
-        assert_eq!(changed[0].1, "tick");
+        assert_eq!(changed[0].1.as_str(), "tick");
         assert!(!changed[0].2, "body-only edit must not flag signature change");
 
         // Diff candidates: only `app::tick` changed; `app::keep` is unchanged and skipped.
@@ -1002,7 +1019,7 @@ mod tests {
                 started_ns: 200_000_000,
             })
             .expect_err("broken syntax must report error");
-        assert!(err.contains("live process untouched"), "{err}");
+        assert!(std::format!("{err}").contains("live process untouched"), "{err}");
 
         // Next save changes signature -> refused loudly via `HotPatchRefused`, keeping v2 live!
         let bad_sig = FnSigHash([0x99; 32]);

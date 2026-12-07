@@ -144,7 +144,7 @@ fn link(
         symbol_names: &[],
         producer: None,
     };
-    export_to_path_incremental(&program, &[], platform, output, alloc()).unwrap()
+    export_to_path_incremental(&program, &[], platform, output, alloc(), &std::time::Instant::now, std::process::id()).unwrap()
 }
 
 fn slot_of(slots: &[IncrementalSlot], symbol: Symbol) -> &IncrementalSlot {
@@ -265,7 +265,7 @@ fn patch_and_overflow(platform: Platform) {
     let initial = link(&output, platform, &symbols, &records);
     assert_eq!((initial.relayed_out, initial.patched_in_place), (1, 0));
     assert!(output.with_extension("blaze-ilink").is_file());
-    let initial_slots = read_slots(&output).unwrap();
+    let initial_slots = read_slots(&output, alloc()).unwrap();
     let v1 = fs::read(&output).unwrap();
     let original_inode = fs::metadata(&output).unwrap().ino();
     for symbol in symbols {
@@ -283,7 +283,7 @@ fn patch_and_overflow(platform: Platform) {
     let patched = link(&output, platform, &symbols, &records);
     assert_eq!((patched.relayed_out, patched.patched_in_place), (0, 1));
     assert_eq!(patched.untouched_fns, patched.total_fns - 1);
-    let patched_slots = read_slots(&output).unwrap();
+    let patched_slots = read_slots(&output, alloc()).unwrap();
     let v2 = fs::read(&output).unwrap();
     assert_eq!(v2.len(), v1.len());
     assert_eq!(patched_slots.len(), initial_slots.len());
@@ -318,7 +318,7 @@ fn patch_and_overflow(platform: Platform) {
     records[1] = call(platform, symbols[2], Some(62), 2 * before.capacity as usize);
     let overflow = link(&output, platform, &symbols, &records);
     assert_eq!((overflow.relayed_out, overflow.patched_in_place), (1, 0));
-    let grown_slots = read_slots(&output).unwrap();
+    let grown_slots = read_slots(&output, alloc()).unwrap();
     let grown = slot_of(&grown_slots, symbols[1]);
     assert_eq!(
         overflow.reason,
@@ -375,7 +375,7 @@ fn reject_stale_files(platform: Platform) {
     let mut corrupt = fs::read(&sidecar).unwrap();
     corrupt[20] ^= 1;
     fs::write(&sidecar, corrupt).unwrap();
-    assert!(read_slots(&output).is_err());
+    assert!(read_slots(&output, alloc()).is_err());
     assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::InvalidBaseline);
 
     // Even identical bytes at the same path/length/mtime belong to a different inode.
@@ -389,7 +389,7 @@ fn reject_stale_files(platform: Platform) {
 
     // Same-size edits with restored mtime still change ctime, including nanoseconds.
     let metadata = fs::metadata(&output).unwrap();
-    let slot = *slot_of(&read_slots(&output).unwrap(), symbols[1]);
+    let slot = *slot_of(&read_slots(&output, alloc()).unwrap(), symbols[1]);
     let file = fs::OpenOptions::new().write(true).open(&output).unwrap();
     file.write_all_at(&[0], slot.file_offset).unwrap();
     file.set_modified(metadata.modified().unwrap()).unwrap();
@@ -400,7 +400,7 @@ fn reject_stale_files(platform: Platform) {
     assert_ne!((metadata.ctime(), metadata.ctime_nsec()), (edited.ctime(), edited.ctime_nsec()));
     assert_eq!(link(&output, platform, &symbols, &records).reason, IncrementalLinkReason::InvalidBaseline);
 
-    let slots = read_slots(&output).unwrap();
+    let slots = read_slots(&output, alloc()).unwrap();
     let image = fs::read(&output).unwrap();
     verify_image(platform, &output, &image, slot_of(&slots, symbols[1]), 42);
 }
@@ -442,7 +442,7 @@ fn incremental_link_causal_benchmark() {
         let patch = link(output, platform, &symbols, records);
         assert_eq!((patch.relayed_out, patch.patched_in_place), (0, 1));
         assert_eq!(patch.untouched_fns, patch.total_fns - 1);
-        let slots = read_slots(output).unwrap();
+        let slots = read_slots(output, alloc()).unwrap();
         let slot = slot_of(&slots, symbols[changed]);
         let pages = (slot.file_offset + slot.capacity - 1) / 4096 - slot.file_offset / 4096 + 1;
         assert_eq!(patch.rehashed_pages as u64, pages);

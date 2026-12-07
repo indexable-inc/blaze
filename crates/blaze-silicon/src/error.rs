@@ -4,6 +4,7 @@
 //! the exact `NSError::localizedDescription`, MSL compiler diagnostic, or POSIX `errno` — never
 //! silently falling back to CPU execution (Rule 3).
 
+use blaze_text::Put;
 use core::fmt::{self, Write as _};
 use core::ops::Deref;
 
@@ -32,6 +33,13 @@ impl ErrorMsg {
     pub fn from_str_trunc(s: &str) -> Self {
         let mut msg = Self::new();
         msg.push_str(s);
+        msg
+    }
+
+    /// Writes a diagnostic into the inline buffer, truncating at a UTF-8 boundary.
+    pub fn from_text(write: impl FnOnce(&mut Self) -> &mut Self) -> Self {
+        let mut msg = Self::new();
+        write(&mut msg);
         msg
     }
 
@@ -240,6 +248,12 @@ impl AsRef<str> for ErrorMsg {
     #[inline]
     fn as_ref(&self) -> &str {
         self.as_str()
+    }
+}
+
+impl Put for ErrorMsg {
+    fn put_str(&mut self, text: &str) {
+        self.push_str(text);
     }
 }
 

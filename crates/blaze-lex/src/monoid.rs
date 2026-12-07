@@ -392,7 +392,6 @@ mod tests {
     use crate::classify::{Structure, select_at};
     use crate::{SkipError, skip_body};
     use rustc_lexer::{FrontmatterAllowed as ReferenceFrontmatter, TokenKind as ReferenceKind};
-    use std::{format, vec::Vec};
 
     #[test]
     fn monoid_laws_and_ordered_chunk_reduction() {
@@ -504,7 +503,8 @@ mod tests {
 
     fn reference(text: &str) -> (BracketScanResult, Result<usize, SkipError>) {
         use ReferenceKind::*;
-        let mut stack = Vec::new();
+        let mut stack = [0; 240];
+        let mut depth = 0;
         let mut matched = 0;
         let mut first_mismatch = None;
         let mut max_depths = [0; 3];
@@ -525,11 +525,18 @@ mod tests {
                 _ => continue,
             };
             if open {
-                stack.push(index);
+                stack[depth] = index;
+                depth += 1;
                 opens[index] += 1;
                 max_depths[index] = max_depths[index].max(opens[index] as usize);
             } else {
-                if stack.pop() == Some(index) {
+                let top = if depth == 0 {
+                    None
+                } else {
+                    depth -= 1;
+                    Some(stack[depth])
+                };
+                if top == Some(index) {
                     matched += 1;
                 } else if first_mismatch.is_none() {
                     first_mismatch = Some(offset);
@@ -548,7 +555,7 @@ mod tests {
         (BracketScanResult {
             matched,
             first_mismatch,
-            balanced: stack.is_empty() && first_mismatch.is_none(),
+            balanced: depth == 0 && first_mismatch.is_none(),
             max_depths,
             summary: MultiStackMonoid { brace, paren, bracket },
             fast_chunks: 0,
@@ -581,8 +588,14 @@ mod tests {
         ];
         for padding in 0..48 {
             for piece in pieces {
-                let text = format!("{{ {}{piece} }} }} ([)]", " ".repeat(padding));
-                assert_parity(&text);
+                let mut fixture = [b' '; 128];
+                fixture[0] = b'{';
+                let start = 2 + padding;
+                let end = start + piece.len();
+                fixture[start..end].copy_from_slice(piece.as_bytes());
+                let suffix = b" } } ([)]";
+                fixture[end..end + suffix.len()].copy_from_slice(suffix);
+                assert_parity(core::str::from_utf8(&fixture[..end + suffix.len()]).expect("UTF-8 fixture"));
             }
         }
     }
@@ -593,7 +606,16 @@ mod tests {
                     match accumulator.next() { Some([first, second]) => { first + second } _ => 0 } }";
         assert!(assert_parity(text) > 0);
         assert_parity("([)]");
-        assert_parity(&format!("{}{}", "{([".repeat(80), "])}".repeat(80)));
-        assert_parity(&format!("{}{}", "{([".repeat(80), ")}]".repeat(80)));
+        for suffix in [b"])}", b")}]"] {
+            let mut fixture = [0; 480];
+            let (opening, closing) = fixture.split_at_mut(240);
+            for chunk in opening.chunks_exact_mut(3) {
+                chunk.copy_from_slice(b"{([");
+            }
+            for chunk in closing.chunks_exact_mut(3) {
+                chunk.copy_from_slice(suffix);
+            }
+            assert_parity(core::str::from_utf8(&fixture).expect("ASCII fixture"));
+        }
     }
 }

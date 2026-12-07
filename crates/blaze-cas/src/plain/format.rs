@@ -2009,14 +2009,28 @@ mod par_tests {
         ] {
             let sealed = seal_entries(Namespace::LOCAL, temp, &[], HEADER as u64, core::iter::empty::<(&[u8], u8)>());
             assert_eq!(&sealed.footer[..4], &expected_magic);
-            assert_eq!(u32_at(&sealed.footer, 4), SEGMENT_FORMAT);
-            let mut stale = Vec::new_in(Global);
-            stale.extend_from_slice(&sealed.header);
-            stale.extend_from_slice(&sealed.footer);
-            let fstart = sealed.header.len();
-            stale[fstart + 4..fstart + 8].copy_from_slice(&(MIN_SEGMENT_FORMAT_FOR_EOF_FOOTER - 1).to_le_bytes());
-            assert!(matches!(check_segment(&stale), Err(StoreError::Format { found: 3, wanted: SEGMENT_FORMAT, .. })));
+            assert_eq!(u32_at(&sealed.header, 4), SEGMENT_FORMAT);
+            assert_eq!(u32_at(&sealed.footer, 4), 0);
         }
+    }
+
+    #[test]
+    fn refuses_previous_segment_layout() {
+        // Format 3 placed the index offset in both the header and the BLPE footer.
+        // This is a whole segment with no entries, as the format 3 writer emitted it.
+        let mut bytes = [0; HEADER + FOOTER];
+        bytes[..4].copy_from_slice(b"BLPS");
+        bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        bytes[8..16].copy_from_slice(&Namespace::LOCAL.0.to_le_bytes());
+        bytes[24..32].copy_from_slice(&(HEADER as u64).to_le_bytes());
+        bytes[HEADER..HEADER + 4].copy_from_slice(b"BLPE");
+        bytes[HEADER + 8..HEADER + 16].copy_from_slice(&(HEADER as u64).to_le_bytes());
+        let digest = segment_digest(&bytes);
+        bytes[HEADER + 16..].copy_from_slice(&digest.0);
+        assert_eq!(
+            check_segment(&bytes),
+            Err(StoreError::Format { what: "a plain store's segment", found: 3, wanted: SEGMENT_FORMAT }),
+        );
     }
 
     #[test]

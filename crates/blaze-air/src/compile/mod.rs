@@ -237,7 +237,7 @@ struct LoopScope {
 
 struct Compiler<'a> {
     file: &'a ZirFile,
-    enums: matching::Enums<'a>,
+    enums: &'a matching::Enums<'a>,
     cursor: Cursor<'a>,
     air: AirFunc<StageA>,
     bindings: Vec<Binding<'a>>,
@@ -332,46 +332,47 @@ fn signature<'a>(
         }
     }
     cursor.expect(")")?;
-    let ordinary = params.len();
-    let leading_using = cursor.eat("using");
+    let mut signature = Signature { ordinary: params.len(), params, return_ty: Ty::Unit, body: cursor };
+    let leading_using = signature.body.eat("using");
     if leading_using {
-        capability_params(file, &mut cursor, &mut params)?;
+        signature.capability_params(file)?;
     }
-    let return_ty = if cursor.eat("->") || (cursor.eat("-") && cursor.eat(">")) {
-        methods::type_in_scope(&mut cursor, enums, file, scope, receiver)?
-    } else {
-        Ty::Unit
-    };
-    if !leading_using && cursor.eat("using") {
-        capability_params(file, &mut cursor, &mut params)?;
+    if signature.body.eat("->") || (signature.body.eat("-") && signature.body.eat(">")) {
+        signature.return_ty = methods::type_in_scope(&mut signature.body, enums, file, scope, receiver)?;
     }
-    if cursor.peek() != "{" && !(receiver.is_some() && cursor.peek() == ";") {
-        return Err(cursor.unsupported());
+    if !leading_using && signature.body.eat("using") {
+        signature.capability_params(file)?;
     }
-    Ok(Signature { params, ordinary, return_ty, body: cursor })
+    if signature.body.peek() != "{" && !(receiver.is_some() && signature.body.peek() == ";") {
+        return Err(signature.body.unsupported());
+    }
+    Ok(signature)
 }
 
-fn capability_params<'a>(file: &ZirFile, cursor: &mut Cursor<'a>, params: &mut Vec<Parameter<'a>>) -> Result<(), Error> {
-    let closing = if cursor.eat("{") { Some("}") } else if cursor.eat("(") { Some(")") } else { None };
-    while closing != Some(cursor.peek()) {
-        let name = cursor.name()?;
-        if params.iter().any(|old| old.name == name) {
-            return Err(Error::DuplicateName { token: cursor.position() });
+impl Signature<'_> {
+    fn capability_params(&mut self, file: &ZirFile) -> Result<(), Error> {
+        let cursor = &mut self.body;
+        let closing = if cursor.eat("{") { Some("}") } else if cursor.eat("(") { Some(")") } else { None };
+        while closing != Some(cursor.peek()) {
+            let name = cursor.name()?;
+            if self.params.iter().any(|old| old.name == name) {
+                return Err(Error::DuplicateName { token: cursor.position() });
+            }
+            cursor.expect(":")?;
+            let type_name = cursor.name()?;
+            let item = (0..file.item_count()).find(|&i| {
+                file.item_kind[i] == ItemKind::Struct as u8 && file.item_name_text(i) == type_name
+            }).ok_or_else(|| Error::UnknownName { token: cursor.position(), name: type_name.to_string() })?;
+            self.params.push(Parameter { name, mutable: false, ty: Ty::Capability(item as u32) });
+            if !cursor.eat(",") {
+                break;
+            }
         }
-        cursor.expect(":")?;
-        let type_name = cursor.name()?;
-        let item = (0..file.item_count()).find(|&i| {
-            file.item_kind[i] == ItemKind::Struct as u8 && file.item_name_text(i) == type_name
-        }).ok_or_else(|| Error::UnknownName { token: cursor.position(), name: type_name.to_string() })?;
-        params.push(Parameter { name, mutable: false, ty: Ty::Capability(item as u32) });
-        if !cursor.eat(",") {
-            break;
+        if let Some(closing) = closing {
+            cursor.expect(closing)?;
         }
+        Ok(())
     }
-    if let Some(closing) = closing {
-        cursor.expect(closing)?;
-    }
-    Ok(())
 }
 
 /// Compile one function directly from its ZIR token ranges.
@@ -380,9 +381,9 @@ pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> {
     let Signature { params, return_ty, body, .. } = signature(file, &enums, item, None)?;
     let mut compiler = Compiler {
         file,
-        enums,
+        enums: &enums,
         cursor: body,
-        air: AirFunc::new(params.iter().map(|param| param.ty).collect(), return_ty),
+        air: AirFunc::new(params.iter().map(|param| param.ty), return_ty),
         bindings: Vec::new(),
         terminated: false,
         unsafe_depth: 0,

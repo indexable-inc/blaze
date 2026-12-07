@@ -641,7 +641,7 @@ fn selftest_ci(packages: &[Package]) -> Result<(), String> {
     expect(owner(&packages, "src/lib.rs") == Some("root"), "root owns files outside members");
     args.force_full.clear();
     args.threshold_pct = 50;
-    let docs = ci_output(root, &packages, &["README.md", "docs/start.md", ".github/CODEOWNERS"], &args)?;
+    let docs = ci_output(root, &packages, &["README.md", "docs/README.md", ".github/CODEOWNERS"], &args)?;
     expect(docs.starts_with("mode=none\nreason=0/2 workspace crates affected\n"), "ignore root docs and metadata");
     let embedded = ci_output(root, &packages, &["embedded.md"], &args)?;
     expect(

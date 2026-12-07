@@ -9,21 +9,19 @@ description: "How a change gets to main and ships as a release: the hello-world 
 
 ## land-through-pr (rule 37)
 
-After finishing a change, immediately land/merge it through a pull request and fast-forward/update
-the base branch head you branched off of — never leave finished work sitting unmerged on a stale
+Land ready changes together through the unified merge train (`agents-are-a-cost`) and fast-forward
+the base branch after the batch merges — never leave finished work sitting unmerged on a stale
 branch. Once local tests, `gate`, and the Rule-68 `blaze-smoke 2` proof pass on the exact clean
 `HEAD`, admin-merge the PR (`gh pr merge --admin --merge`) at once and fast-forward local `main`
-rather than stalling on queues. Land small and often through a pull request: `python3
+rather than stalling on queues. Open one pull request for the ready batch: `python3
 .github/scripts/land.py '{"what": "what the branch does", "smoke": "smoke.txt"}'` opens it with the
 smoke quote in its body (the block `scripts/src/bin/smoke.rs` prints, first line `blaze-smoke 2`,
 for a release blaze built from the branch's head, which contains origin/main), waits for the merge
 gate, and merges once the gate passes and the quote still holds for the head GitHub has
 (`'{"follow": true}'` resumes the waiting). It refuses to open, resume or merge without that quote
 (`proof-before-merge`); the gate's compile and unit tests do not stand in for it, and an admin merge
-needs it as much as any other. Never push to main. Sessions that share main land in turns: before
-the last `git merge origin/main` and its smoke, a session tells the others it is landing, they hold
-main until it says the merge is in (or thirty minutes pass), and it then says what moved and which
-files; a quote is made once, not once per session that moved main under it. `land.py` waits for the
+needs it as much as any other. Never push to main. Sessions that share main send ready branches to
+the same integrator for the combined rebase, verification, and merge. `land.py` waits for the
 checks: start it in the background and go on with other work.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
@@ -41,6 +39,48 @@ Name <id+login@users.noreply.github.com>` trailer for each of them and says wher
 
 See [docs/contributing.md#credit](../../../docs/contributing.md#credit).
 
+## agents-are-a-cost (rule 48)
+
+**Root coordinator pure delegation:** When you are the root (coordinator) agent talking directly to
+the user, make **NO** direct file-read, file-edit, search, or shell tool calls — ONLY spawn or
+message subagents (`invoke_subagent` / `send_message`). Delegate ALL reading, research, planning,
+editing, building, checking, testing, and PR landing to subagents so the root coordinator's context
+stays tiny and it remains immediately responsive to incoming user requests at all times. Keep
+delegation purposeful (an agent costs its whole context, so write crisp interface-first briefs with
+owned paths, contracts, and checks, and never start an idle fleet just to summarise). **DAG Task
+Queue (`agents/tasks.json` + pure-Blaze `blaze run -q -p scripts --bin tasks` / live Git-attested
+task coordinator):** Record EVERY user request and multi-step work item in the acyclic task DAG
+(`deps` and `touches` path prefixes) via `blaze run -q -p scripts --bin tasks -- '{"command": "add",
+...}'` (or the live Git-attested task coordinator once deployed) and admin-merge queue updates
+immediately. Pop maximally parallel, mutually file-disjoint ready tasks (`{"command": "ready"}` /
+`{"command": "pop", ...}`, automatically respecting active `in_progress` file locks), stage each
+lane's clean commit (`{"command": "stage", ...}`) after fast crate-local unit tests with zero
+redundant cold full-workspace builds, and mark merged items complete (`{"command": "done", ...}`) to
+Kahn-forward-wake the next parallel wave. **No option-picking or deferred-execution stalls:** Never
+pause to present a menu of options, ask which fix to pursue, or serialize independent work whenever
+multiple actionable gaps surface across disjoint areas — across (1) user criticism or design-review
+feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up fixes, PR/CI findings, or
+sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL best long-term SOTA fixes in
+parallel subagents across disjoint paths/branches, verify once, and admin-merge unprompted (stopping
+only for truly irreversible or security/billing-boundary decisions). **Always use one unified merge
+train:** Parallel lanes work on disjoint branches and keep clean per-lane commits. Fold every ready
+disjoint branch into the same train on `origin/main`. Never run separate verification, rebase, or PR
+trains for parallel lanes. One integrator uses one warm store to build the combined tree once and
+run one check, test, and exact-tree Rule-68 `blaze-smoke 2` pass for the ready batch. If a branch
+fails, drop only that branch, verify the remaining exact tree on the same train, and land the rest
+together in one batch PR. Refresh installed binaries, mark the merged tasks done, and clean up their
+branches and worktrees. Coupled coding lanes are write-only. **Pause-and-resume lane coordination
+(`HOLD` at zero CPU):** When a P0 blocker or local `blaze` binary upgrade needs 100% CPU or a clean
+store, message parallel lanes to `HOLD` at zero CPU. Keep their worktrees intact and wake them in
+small batches once unblocked. There is no cap on the number of lanes: what limits them is disjoint
+files. A lane that finds itself appending to a list every other lane appends to has found a
+duplicated fact: say so, and the list becomes one declaration. Do not give one lane a numbered list
+of pieces that do not depend on each other, and do not stage intermediate piecemeal waves when the
+full ideal end-state can be written in one parallel sweep. When you say a piece is "queued", "next"
+or "when a lane frees up", and nothing it needs is missing, start it instead.
+
+See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run).
+
 ## proof-before-merge (rule 68)
 
 Nothing merges to main (through `land.py`, an admin merge, or a cut of the integration tree) until a
@@ -48,35 +88,35 @@ release blaze built from the exact tree that will be main has run the smoke (on 
 names its host) and its quote is in the pull request's body. That tree is the head of a branch that
 contains the main it joins (`git merge origin/main` first, then build and smoke that commit): a
 `--no-ff` merge of it has the head's tree. When main moves past the head, the merge's tree changes,
-and the quote is made again. The smoke is `scripts/src/bin/smoke.rs`: build the standalone binaries
-from that checkout with `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` (no
-`cargo`/`rustc`), then run `blaze run -q -p scripts --bin smoke -- '{"blaze": "<release blaze>",
-"work": "<empty dir>"}' > smoke.txt`. It runs hello-world in a fresh home, each step one child under
-a deadline that kills its process group (cold 180 s, the rest 60 s: ceilings for something being
-wrong, not performance bars): a cold `blaze run`, a no-op `blaze run`, a body edit then `blaze run`,
-a comment edit then `blaze run` (each counted only with exit status 0 and the program's own line,
-the new line after the body edit), then `blaze check` and `blaze test`. The latter must execute and
-pass one assertion on the edited value. Its standard output is the quote, a block whose first line
-is `blaze-smoke 2`: the tree (`git rev-parse HEAD^{tree}`, with `+dirty <sha256>` when the checkout
-had changes), the binary's sha256, the host, each step's outcome and wall time, and `verdict ok` or
-`verdict FAILED <the first failure>` (`measure-the-exact-tree`). It exits 0 only for `verdict ok`; a
-failed step's output tail, `serve.log`'s tail and the slowest spans of the last build go to standard
-error, so the finding needs no rerun (`every-command-has-a-timeout`). `land.py` puts the quote in
-the body and will not open, resume or merge a pull request unless `smoke '{"verify": ...}'` holds
-the quote to the head's tree, clean, with verdict ok; it asks again just before it merges, against
-the head GitHub has, and refuses when main has moved past that head. No flag skips this, and an
-admin merge needs it as much. A change to compiler front-end, monomorphization/poly_canon, LIR/LTO,
-codegen, or linker crates also runs the fast real-`std` AOT canary (`timeout 300 <release blaze>
-build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o <out>` and executes `<out>`
-expecting exit `127` without `BLAZE_FACT_SHIM_RUN`) so real-`std` codegen/LTO/linking regressions
-fail in seconds before merge instead of mid-release (`sharpen-your-tools`). A change to build
-scripts, proc macros, C dependencies or the sandbox also runs `harness/v2/real_smoke.py` (how-to
-`real-smoke`; it still copies a `blaze-engine` binary, which no build makes). A step that fails or
-times out blocks the merge: fix it, never run it again hoping it passes (`no-fallback`). The merge
-gate's compile and unit tests do not stand in for this, and neither does a smoke of the branch
-before the merge or of another commit. A change that builds no binary (only docs or these rules) is
-smoked too: an exemption a pull request declares for itself is the kind of stand-in this rule
-removes.
+and the quote is made again. The smoke is `scripts/src/bin/smoke.rs`: build from that checkout with
+JIT-first `blaze build -p blaze-cli -p blaze-launcher` (use `--bundle` + PGO hot tier for portable
+binaries). NEVER use `--aot-experimental` on `blaze-cli` for dev or PR smokes. Then run `blaze run
+-q -p scripts --bin smoke -- '{"blaze": "<release blaze>", "work": "<empty dir>"}' > smoke.txt`. It
+runs hello-world in a fresh home, each step one child under a deadline that kills its process group
+(cold 180 s, the rest 60 s: ceilings for something being wrong, not performance bars): a cold `blaze
+run`, a no-op `blaze run`, a body edit then `blaze run`, a comment edit then `blaze run` (each
+counted only with exit status 0 and the program's own line, the new line after the body edit), then
+`blaze check` and `blaze test`. The latter must execute and pass one assertion on the edited value.
+Its standard output is the quote, a block whose first line is `blaze-smoke 2`: the tree (`git
+rev-parse HEAD^{tree}`, with `+dirty <sha256>` when the checkout had changes), the binary's sha256,
+the host, each step's outcome and wall time, and `verdict ok` or `verdict FAILED <the first
+failure>` (`measure-the-exact-tree`). It exits 0 only for `verdict ok`; a failed step's output tail,
+`serve.log`'s tail and the slowest spans of the last build go to standard error, so the finding
+needs no rerun (`every-command-has-a-timeout`). `land.py` puts the quote in the body and will not
+open, resume or merge a pull request unless `smoke '{"verify": ...}'` holds the quote to the head's
+tree, clean, with verdict ok; it asks again just before it merges, against the head GitHub has, and
+refuses when main has moved past that head. No flag skips this, and an admin merge needs it as much.
+A change to compiler front-end, monomorphization/poly_canon, LIR/LTO, codegen, or linker crates also
+runs the fast ~10s real-`std` AOT canary (`timeout 300 <release blaze> build --aot-experimental -p
+blaze-fact-shim --bin blaze-fact-shim -o <out>` and executes `<out>` expecting exit `127` without
+`BLAZE_FACT_SHIM_RUN`) so real-`std` codegen/LTO/linking regressions fail in seconds before merge
+instead of mid-release (`sharpen-your-tools`). A change to build scripts, proc macros, C
+dependencies or the sandbox also runs `harness/v2/real_smoke.py` (how-to `real-smoke`; it still
+copies a `blaze-engine` binary, which no build makes). A step that fails or times out blocks the
+merge: fix it, never run it again hoping it passes (`no-fallback`). The merge gate's compile and
+unit tests do not stand in for this, and neither does a smoke of the branch before the merge or of
+another commit. A change that builds no binary (only docs or these rules) is smoked too: an
+exemption a pull request declares for itself is the kind of stand-in this rule removes.
 
 See [docs/contributing.md#landing-a-change](../../../docs/contributing.md#landing-a-change).
 

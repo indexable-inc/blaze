@@ -250,20 +250,18 @@ impl fmt::Display for ExportCliError {
             ExportCliError::Export(error) => write!(f, "blaze build: {error}"),
             ExportCliError::JitManifest { shown } => write!(f, "blaze jit-exec: manifest: {} (jit_exec.rs)", shown.as_str()),
             ExportCliError::JitLauncher { shown } => write!(f, "blaze build: jit launcher: {} (engine_export.rs)", shown.as_str()),
-            ExportCliError::BundleRecord { symbol, why } => {
-                use blaze_text::Writes as _;
-                use blaze_text::adapt::PutDisplay as _;
-                fmt::Display::fmt(&blaze_text::adapt::Shown(blaze_text::show_with(|out| {
+            ExportCliError::BundleRecord { symbol, why } => write!(
+                f, "{}", blaze_text::adapt::Shown(blaze_text::show_with(|out| {
+                    use blaze_text::adapt::PutDisplay as _;
                     out.str("blaze build: JIT bundle: preparing ").hex_bytes(symbol).str(": ").put_display(why);
-                })), f)
-            }
-            ExportCliError::BundleImage(why) => {
-                use blaze_text::Writes as _;
-                use blaze_text::adapt::PutDisplay as _;
-                fmt::Display::fmt(&blaze_text::adapt::Shown(blaze_text::show_with(|out| {
+                }))
+            ),
+            ExportCliError::BundleImage(why) => write!(
+                f, "{}", blaze_text::adapt::Shown(blaze_text::show_with(|out| {
+                    use blaze_text::adapt::PutDisplay as _;
                     out.str("blaze build: JIT bundle: building BZBI01: ").put_display(why);
-                })), f)
-            }
+                }))
+            ),
             ExportCliError::LauncherBeside(why) => write!(f, "blaze build: jit launcher: {why} (engine_export.rs)"),
             ExportCliError::Pgo(why) => write!(f, "blaze build: {why} (pgo_store.rs)"),
             ExportCliError::KeepRoots { class, why } => write!(f, "blaze build: keeping {class} root failed: {why} (engine_export.rs)"),

@@ -41,6 +41,7 @@ use std::sync::Arc;
 use blaze_code_db::{CodeDbError, LtHash};
 use blaze_own::Vec;
 use blaze_proc_macro::script_sandbox::RootUnresolved;
+use blaze_text::{Put, Show, Writes as _, adapt::PutDisplay as _};
 use bstd::Stopped;
 use bstd::args::Args;
 use bstd::clock::{Clock, Instant};
@@ -207,6 +208,7 @@ pub(crate) fn run(
     env: Option<&bstd::env::Env>,
     args: &Args,
     out: &Out,
+    heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
     let mut dir = None;
     for word in args.each().skip(2) {
@@ -259,6 +261,7 @@ pub(crate) fn run(
         (&paths.0, &paths.1),
         &mut own,
         out,
+        heap,
     )?;
     out.line(cx, format_args!("journal helper: ended: {death}"))?;
     Ok(Status::OK)
@@ -276,6 +279,7 @@ fn serve(
     (folder, socket): (&Path, &Path),
     own: &mut OwnExe,
     out: &Out,
+    heap: &'static blaze_own::Heap,
 ) -> Result<Death, CliError> {
     let cx = cx.span("journal helper: its life");
     let born = clock.now();
@@ -298,7 +302,7 @@ fn serve(
         root_ro.hold_changes(&cx.until(clock.after(START_WAIT))).map_err(HelperError::Stream)?;
     // The core is made with its first flush out (helper.rs `Helper::new_in`).
     // Open the stream before seeding, so the first flush reconciles edits made during the walk.
-    let lived = match Driver::new(&cx, root, &mut held, clock, born) {
+    let lived = match Driver::new(&cx, root, &mut held, clock, born, heap) {
         Ok(mut driver) => {
             serve_driver(&cx, home, socket, &mut driver, &mut core, &mut conns, instance, own, out)
         }
@@ -439,10 +443,15 @@ fn live(
         let Answered { said, death } = answered?;
         let flush_ms = driver.last_flush_ns as f64 / 1e6;
         let overlay = OverlayStatus { driver, current: death.is_none() };
-        match finished {
-            Ok(()) => out.line(cx, format_args!("journal helper: ask {}: {said}; {:.2} ms (its flush {flush_ms:.2} ms); {overlay}", id.0, took as f64 / 1e6))?,
-            Err(error) => out.line(cx, format_args!("journal helper: ask {}: {said}; its hang-up failed: {error}; {overlay}", id.0))?,
-        }
+        out.line_with(cx, |line| {
+            line.str("journal helper: ask ").int(id.0).str(": ").put_display(&said);
+            match &finished {
+                Ok(()) => line.str("; ").float_fixed(took as f64 / 1e6, 2)
+                    .str(" ms (its flush ").float_fixed(flush_ms, 2).str(" ms); "),
+                Err(error) => line.str("; its hang-up failed: ").put_display(error).str("; "),
+            }
+            .show(&overlay)
+        })?;
         if let Some(death) = death {
             return Ok(death);
         }
@@ -495,18 +504,18 @@ struct OverlayStatus<'a, 'h, 'd> {
     current: bool,
 }
 
-impl fmt::Display for OverlayStatus<'_, '_, '_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Show for OverlayStatus<'_, '_, '_> {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
         if !self.current {
-            return f.write_str("source overlay stopped");
+            out.put_str("source overlay stopped");
+            return;
         }
         let driver = self.driver;
-        let [a, b, c, d, ..] = driver.last_lthash.checksum();
-        write!(
-            f,
-            "LtHash {a:02x}{b:02x}{c:02x}{d:02x}, {} overlay delta hit(s), {} file delta(s), {} item delta(s)",
-            driver.overlay_delta_hits, driver.last_delta_files, driver.last_delta_items
-        )
+        out.str("LtHash ").hex_bytes(&driver.last_lthash.checksum()[..4])
+            .str(", ").int(driver.overlay_delta_hits)
+            .str(" overlay delta hit(s), ").int(driver.last_delta_files)
+            .str(" file delta(s), ").int(driver.last_delta_items)
+            .str(" item delta(s)");
     }
 }
 
@@ -534,9 +543,10 @@ impl<'h, 'd> Driver<'h, 'd> {
         held: &'h mut HeldChanges<'d, ReadOnly>,
         clock: &'h Clock,
         born: Instant,
+        heap: &'static blaze_own::Heap,
     ) -> Result<Self, CliError> {
         let mut source_scratch = Frame::new(Tag::Other).map_err(HelperError::Memory)?;
-        let source_tree = SourceTree::new_virtual();
+        let source_tree = SourceTree::new_virtual(heap);
         source_scratch.scope(|frame| {
             let mut bytes = Bytes::new_in(frame, "the journal helper's source file");
             root.walk(cx, None, SOURCE_WALK, frame, |entries, enter| -> Result<(), CliError> {

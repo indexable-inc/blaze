@@ -1420,8 +1420,10 @@ kernel void silicon_saxpy(
 
     impl ArchiveDir {
         fn create() -> Self {
+            let path = objc::test_archive_dir()
+                .unwrap_or_else(|err| panic!("create private binary archive directory: {}", err.as_str()));
             Self {
-                path: Some(objc::test_archive_dir().expect("create private binary archive directory")),
+                path: Some(path),
                 archive: None,
             }
         }
@@ -1467,7 +1469,9 @@ kernel void silicon_saxpy(
             stats.archive_bytes
         };
         let archive = dir.archive.as_deref().expect("recorded archive path");
-        assert_eq!(objc::posix_file_size(archive).expect("archive size"), archive_bytes);
+        let file_size = objc::posix_file_size(archive)
+            .unwrap_or_else(|err| panic!("read archive size: {}", err.as_str()));
+        assert_eq!(file_size, archive_bytes);
 
         let backend = open();
         let stats = backend.register_msl_kernel(&spec).expect("strict warm pipeline").expect("cache stats");
@@ -1476,7 +1480,8 @@ kernel void silicon_saxpy(
         assert_eq!(backend.archive_hits(), 1);
         assert_eq!(backend.archive_misses(), 0);
         run_saxpy(&backend, &kernel);
-        dir.remove().expect("remove the archive and its now-empty directory");
+        dir.remove()
+            .unwrap_or_else(|err| panic!("remove the archive and its now-empty directory: {}", err.as_str()));
     }
 
     #[test]
@@ -1599,26 +1604,26 @@ program(1.3)
         use AcceleratorTarget::{AppleAne, CpuSme2, Cuda, ExternalNpu, MetalGpu, Vulkan};
 
         let host = SiliconHost::discover();
-        assert_eq!(host.status_for(MetalGpu), if host.metal.is_some() { Available } else { Unavailable });
+        bstd::test::assert_eq!(host.status_for(MetalGpu), if host.metal.is_some() { Available } else { Unavailable });
         for (target, status) in [
             (CpuSme2, CpuInline), (Cuda, DriverNotPresent), (Vulkan, DriverNotPresent),
             (ExternalNpu, DriverNotPresent),
         ] {
-            assert_eq!(host.status_for(target), status);
+            bstd::test::assert_eq!(host.status_for(target), status);
             let err = SiliconHost::refuse_unsupported_target(target);
             assert!(matches!(err, SiliconError::UnsupportedPlatform(_)));
             assert!(err.message().contains(target.as_str()));
         }
 
         if host.ane.is_none() {
-            assert_eq!(host.status_for(AppleAne), Unavailable);
+            bstd::test::assert_eq!(host.status_for(AppleAne), Unavailable);
             assert!(matches!(
                 SiliconHost::open_ane(),
                 Err(SiliconError::AneUnavailable(_) | SiliconError::UnsupportedPlatform(_))
             ));
             return;
         }
-        assert_eq!(host.status_for(AppleAne), Available);
+        bstd::test::assert_eq!(host.status_for(AppleAne), Available);
         let backend = AneGraphBackend::open().expect("open the discovered ANE");
         let desc = AneTensorDesc::new_nchw(1, 1, 32, 32);
         let graph = backend.compile_graph(&AneGraphSpec {

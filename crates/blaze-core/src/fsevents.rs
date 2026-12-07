@@ -40,6 +40,7 @@ use std::{
     time::Duration,
 };
 
+use blaze_own::FixedVec;
 use blaze_sys::posix::{proc, thread::{self, RtldFlags}, types::dev_t};
 use crate::lock::{Lock, LockGuard};
 
@@ -1090,7 +1091,7 @@ impl<S: Tell> Watch<S> {
                 &self.shared.get().real_dir,
                 &self.shared.get().cookies,
             );
-            apply_exclusion_paths(fw, set_exclusions, stream, &excluded, &mut self.c_path);
+            self.apply_exclusion_paths(set_exclusions, stream, &excluded);
         }
         before();
         // SAFETY: the stream is scheduled on the queue.
@@ -1104,6 +1105,61 @@ impl<S: Tell> Watch<S> {
         }
         self.stream = stream;
         Ok(())
+    }
+
+    /// Calls `FSEventStreamSetExclusionPaths` on `stream` before `FSEventStreamStart`, releasing all
+    /// temporary CoreFoundation handles immediately afterward.
+    fn apply_exclusion_paths(
+        &mut self,
+        set_exclusions: unsafe extern "C" fn(stream: FSEventStreamRef, paths_to_exclude: CFRef) -> u8,
+        stream: FSEventStreamRef,
+        excluded: &[PathBuf],
+    ) {
+        if excluded.is_empty() {
+            return;
+        }
+        let mut cf_strings: [CFRef; MAX_FSEVENTS_EXCLUSIONS] = [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS];
+        let mut count = 0usize;
+        for path in excluded.iter().take(MAX_FSEVENTS_EXCLUSIONS) {
+            if !path.exists() {
+                continue;
+            }
+            if c_string(path, &mut self.c_path).is_err() {
+                continue;
+            }
+            // SAFETY: `self.c_path` is NUL-terminated; the returned CFString is released below.
+            let s = unsafe {
+                (self.fw.string_create_with_file_system_representation)(
+                    core::ptr::null(),
+                    self.c_path.as_ptr().cast(),
+                )
+            };
+            if !s.is_null() {
+                cf_strings[count] = s;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            // SAFETY: `count` valid CFStrings retained by `CFArrayCreate` using `kCFTypeArrayCallBacks`.
+            let array = unsafe {
+                (self.fw.array_create)(
+                    core::ptr::null(),
+                    cf_strings.as_ptr(),
+                    count as CFIndex,
+                    self.fw.type_array_callbacks,
+                )
+            };
+            if !array.is_null() {
+                // SAFETY: `stream` is not yet started and `array` is a valid CFArray of CFStrings.
+                let _ok = unsafe { (set_exclusions)(stream, array) };
+                // SAFETY: `array` was created above; FSEvents retained its own copy of the paths.
+                unsafe { (self.fw.release)(array) };
+            }
+            for &s in &cf_strings[..count] {
+                // SAFETY: each non-null CFString was created above and is released once.
+                unsafe { (self.fw.release)(s) };
+            }
+        }
     }
 
     /// Stops and releases the stream; nothing is told once this returns, and each flush not
@@ -1200,7 +1256,11 @@ const MAX_FSEVENTS_EXCLUSIONS: usize = 8;
 ///
 /// Invariant: never excludes `cookies` or any ancestor of `cookies` so sync-cookie flushes always
 /// arrive.
-fn push_exclusion_if_safe(out: &mut Vec<PathBuf>, cookies: &Path, candidate: PathBuf) {
+fn push_exclusion_if_safe(
+    out: &mut FixedVec<PathBuf, MAX_FSEVENTS_EXCLUSIONS>,
+    cookies: &Path,
+    candidate: PathBuf,
+) {
     if out.len() >= MAX_FSEVENTS_EXCLUSIONS {
         return;
     }
@@ -1208,20 +1268,20 @@ fn push_exclusion_if_safe(out: &mut Vec<PathBuf>, cookies: &Path, candidate: Pat
         return;
     }
     if !out.iter().any(|existing: &PathBuf| existing == &candidate) {
-        out.push(candidate);
+        out.push(candidate).expect("comparing the exclusion count reserved one slot");
     }
 }
 
-fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(MAX_FSEVENTS_EXCLUSIONS);
+fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf, MAX_FSEVENTS_EXCLUSIONS> {
+    let mut out = FixedVec::new();
     push_exclusion_if_safe(&mut out, cookies, real_dir.join("target"));
     push_exclusion_if_safe(&mut out, cookies, real_dir.join(".git"));
-    let blaze_dir = real_dir.join(".blaze");
+    let blaze_dir = real_dir.join(blaze_paths::checkout::STATE);
     if !cookies.starts_with(&blaze_dir) {
         push_exclusion_if_safe(&mut out, cookies, blaze_dir);
     } else {
         // Sync cookies live under `.blaze/fsevents/<owner>`; exclude noisy sibling dirs instead.
-        push_exclusion_if_safe(&mut out, cookies, blaze_dir.join("store"));
+        push_exclusion_if_safe(&mut out, cookies, real_dir.join(blaze_paths::home::STORE));
         push_exclusion_if_safe(&mut out, cookies, blaze_dir.join("codedb"));
     }
 
@@ -1253,62 +1313,6 @@ fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-/// Calls `FSEventStreamSetExclusionPaths` on `stream` before `FSEventStreamStart`, releasing all
-/// temporary CoreFoundation handles immediately afterward.
-fn apply_exclusion_paths(
-    fw: &Frameworks,
-    set_exclusions: unsafe extern "C" fn(stream: FSEventStreamRef, paths_to_exclude: CFRef) -> u8,
-    stream: FSEventStreamRef,
-    excluded: &[PathBuf],
-    c_buf: &mut Vec<u8>,
-) {
-    if excluded.is_empty() {
-        return;
-    }
-    let mut cf_strings: [CFRef; MAX_FSEVENTS_EXCLUSIONS] = [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS];
-    let mut count = 0usize;
-    for path in excluded.iter().take(MAX_FSEVENTS_EXCLUSIONS) {
-        if !path.exists() {
-            continue;
-        }
-        if c_string(path, c_buf).is_err() {
-            continue;
-        }
-        // SAFETY: `c_buf` is NUL-terminated; the returned CFString is released below.
-        let s = unsafe {
-            (fw.string_create_with_file_system_representation)(
-                core::ptr::null(),
-                c_buf.as_ptr().cast(),
-            )
-        };
-        if !s.is_null() {
-            cf_strings[count] = s;
-            count += 1;
-        }
-    }
-    if count > 0 {
-        // SAFETY: `count` valid CFStrings retained by `CFArrayCreate` using `kCFTypeArrayCallBacks`.
-        let array = unsafe {
-            (fw.array_create)(
-                core::ptr::null(),
-                cf_strings.as_ptr(),
-                count as CFIndex,
-                fw.type_array_callbacks,
-            )
-        };
-        if !array.is_null() {
-            // SAFETY: `stream` is not yet started and `array` is a valid CFArray of CFStrings.
-            let _ok = unsafe { (set_exclusions)(stream, array) };
-            // SAFETY: `array` was created above; FSEvents retained its own copy of the paths.
-            unsafe { (fw.release)(array) };
-        }
-        for &s in &cf_strings[..count] {
-            // SAFETY: each non-null CFString was created above and is released once.
-            unsafe { (fw.release)(s) };
-        }
-    }
 }
 
 /// What [`end_on_queue`] is handed: the stream to end, and the frameworks to end it with.
@@ -2293,19 +2297,19 @@ mod tests {
         std::fs::create_dir_all(root.join("extra1")).unwrap();
         std::fs::create_dir_all(root.join("extra2")).unwrap();
         std::fs::create_dir_all(root.join("extra3")).unwrap();
-        std::fs::create_dir_all(root.join(".blaze/fsevents/owner")).unwrap();
+        let cookies_in_blaze = root.join(COOKIE_AREA).join("owner");
+        std::fs::create_dir_all(&cookies_in_blaze).unwrap();
         std::fs::write(
             root.join(".gitignore"),
             "# comment\n!keep/\n*.log\nnode_modules/\n.venv/\ndist/\nextra1/\nextra2/\nextra3/\n",
         )
         .unwrap();
 
-        let cookies_in_blaze = root.join(".blaze/fsevents/owner");
         let excl = collect_exclusion_paths(&root, &cookies_in_blaze);
         assert!(excl.len() <= MAX_FSEVENTS_EXCLUSIONS, "must respect macOS 8-path cap: {excl:?}");
         assert!(excl.contains(&root.join("target")), "must exclude target/");
         assert!(excl.contains(&root.join(".git")), "must exclude .git/");
-        assert!(excl.contains(&root.join(".blaze/store")), "must exclude .blaze/store/");
+        assert!(excl.contains(&root.join(blaze_paths::home::STORE)), "must exclude the store");
         assert!(excl.contains(&root.join("node_modules")), "must exclude .gitignore dir node_modules/");
         for p in &excl {
             assert!(

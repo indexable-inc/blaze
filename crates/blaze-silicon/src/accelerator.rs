@@ -1,6 +1,6 @@
 //! Typed discovery and execution for host accelerators.
 
-use core::fmt;
+use blaze_text::{Put, Show, Writes};
 
 use crate::ane::{AneDeviceInfo, AneEvalTiming, AneProgram, IoSurfaceBuf};
 use crate::error::{ErrorMsg, SiliconError};
@@ -10,7 +10,7 @@ use crate::metal::{MetalDevice, MetalDeviceInfo};
 /// Maximum number of input or output tensors in one ANE graph.
 pub const MAX_ANE_TENSORS: usize = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AcceleratorTarget {
     MetalGpu,
     AppleAne,
@@ -33,13 +33,13 @@ impl AcceleratorTarget {
     }
 }
 
-impl fmt::Display for AcceleratorTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+impl Show for AcceleratorTarget {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.put_str(self.as_str());
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AcceleratorStatus {
     Available,
     Unavailable,
@@ -73,11 +73,36 @@ impl SiliconHostInfo {
 
 pub struct SiliconHost;
 
+#[derive(Clone, Copy)]
+enum Ignore {
+    OptionalAcceleratorProbe,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::OptionalAcceleratorProbe => "optional-accelerator-probe: discovery reports availability; opening the device returns its diagnostic",
+        }
+    }
+}
+
 impl SiliconHost {
     pub fn discover() -> SiliconHostInfo {
         SiliconHostInfo {
-            metal: MetalDevice::system_default().ok().map(|device| device.info()),
-            ane: AneDeviceInfo::query().ok().filter(|info| info.has_ane),
+            metal: match MetalDevice::system_default() {
+                Ok(device) => Some(device.info()),
+                Err(error) => {
+                    bstd::error::ignored(error, Ignore::OptionalAcceleratorProbe);
+                    None
+                }
+            },
+            ane: match AneDeviceInfo::query() {
+                Ok(info) => info.has_ane.then_some(info),
+                Err(error) => {
+                    bstd::error::ignored(error, Ignore::OptionalAcceleratorProbe);
+                    None
+                }
+            },
         }
     }
 
@@ -95,20 +120,20 @@ impl SiliconHost {
                 ErrorMsg::from_str_trunc("CPU SME2 executes inline"),
             ),
             AcceleratorTarget::Cuda | AcceleratorTarget::Vulkan | AcceleratorTarget::ExternalNpu => {
-                SiliconError::UnsupportedPlatform(ErrorMsg::from_fmt(format_args!(
-                    "{target} driver is not present"
-                )))
+                SiliconError::UnsupportedPlatform(ErrorMsg::from_text(|out| {
+                    out.show(&target).str(" driver is not present")
+                }))
             }
             AcceleratorTarget::MetalGpu | AcceleratorTarget::AppleAne => {
-                SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "open {target} through its typed host entry point"
-                )))
+                SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
+                    out.str("open ").show(&target).str(" through its typed host entry point")
+                }))
             }
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AneTensorDesc {
     pub shape: [usize; 4],
 }
@@ -153,9 +178,9 @@ impl AneTensorBuf {
     fn check_transfer_len(&self, len: usize) -> Result<(), SiliconError> {
         let expected = self.surface.elem_count();
         if len != expected {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "ANE tensor transfer has {len} elements, expected {expected}"
-            ))));
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
+                out.str("ANE tensor transfer has ").show(&len).str(" elements, expected ").show(&expected)
+            })));
         }
         Ok(())
     }
@@ -186,10 +211,10 @@ struct AneTensorTable {
 impl AneTensorTable {
     fn new(descs: &[AneTensorDesc], kind: &str) -> Result<Self, SiliconError> {
         if descs.is_empty() || descs.len() > MAX_ANE_TENSORS {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "ANE graph requires 1..={MAX_ANE_TENSORS} {kind} tensors, got {}",
-                descs.len()
-            ))));
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
+                out.str("ANE graph requires 1..=").show(&MAX_ANE_TENSORS).str(" ")
+                    .str(kind).str(" tensors, got ").show(&descs.len())
+            })));
         }
         for desc in descs {
             desc.byte_len_f16()?;
@@ -198,7 +223,9 @@ impl AneTensorTable {
             descs: [AneTensorDesc { shape: [0; 4] }; MAX_ANE_TENSORS],
             len: descs.len(),
         };
-        table.descs[..table.len].copy_from_slice(descs);
+        for (slot, &desc) in table.descs.iter_mut().zip(descs) {
+            *slot = desc;
+        }
         Ok(table)
     }
 
@@ -208,18 +235,17 @@ impl AneTensorTable {
         kind: &str,
     ) -> Result<(), SiliconError> {
         if descs.len() != self.len {
-            return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                "ANE graph expected {} {kind} tensors, got {}",
-                self.len,
-                descs.len()
-            ))));
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
+                out.str("ANE graph expected ").show(&self.len).str(" ").str(kind)
+                    .str(" tensors, got ").show(&descs.len())
+            })));
         }
-        for (index, (got, expected)) in descs.zip(&self.descs[..self.len]).enumerate() {
+        for (index, (got, expected)) in descs.zip(self.descs.iter()).enumerate() {
             if got != *expected {
-                return Err(SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!(
-                    "ANE {kind} tensor {index} shape {:?}, expected {:?}",
-                    got.shape, expected.shape
-                ))));
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
+                    out.str("ANE ").str(kind).str(" tensor ").show(&index).str(" shape ")
+                        .show(&got.shape).str(", expected ").show(&expected.shape)
+                })));
             }
         }
         Ok(())

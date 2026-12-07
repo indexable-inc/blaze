@@ -5,9 +5,11 @@ use bstd::gpu::{
     GpuDispatchOutcome, GpuDispatchStatus, GpuError, GpuLimits, MAX_SAFE_BINDINGS, MAX_UNIFORM_BYTES,
     SafeKernelRef, SubmissionId,
 };
+use bstd::int::Int;
 use bstd::machine::{Handler, Perform};
 use bstd::vec::FixedVec;
 use blaze_core::lock::Lock;
+use blaze_text::{PutDisplay, Writes};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{ErrorMsg, SiliconError};
@@ -141,7 +143,7 @@ impl MetalBackendState {
     fn next_id(&mut self) -> Result<u64, GpuError> {
         self.local_seq = self.local_seq.checked_add(1).ok_or(GpuError::BackendTableFull {
             table: "Metal resource identifiers",
-            capacity: u32::MAX as usize,
+            capacity: u32::MAX.widen_to(),
         })?;
         Ok((u64::from(self.backend_id) << 32) | u64::from(self.local_seq))
     }
@@ -154,10 +156,10 @@ impl MetalBackendState {
     }
 
     fn unavailable_buffer(&mut self, id: GpuBufId) -> GpuError {
-        self.last_error = Some(SiliconError::MetalBufferFailed(ErrorMsg::from_fmt(format_args!(
-            "Metal buffer {} is reserved for an outstanding hardware operation",
-            id.raw()
-        ))));
+        self.last_error = Some(SiliconError::MetalBufferFailed(ErrorMsg::from_text(|out| {
+            out.str("Metal buffer ").show(&id.raw())
+                .str(" is reserved for an outstanding hardware operation")
+        })));
         GpuError::UnknownBuffer { buf_id: id }
     }
 }
@@ -176,7 +178,9 @@ impl MetalGpuBackend {
 
     pub fn from_device(device: MetalDevice, mut config: MetalBackendConfig) -> Result<Self, SiliconError> {
         config.limits.validate().map_err(|error| {
-            SiliconError::InvalidArgument(ErrorMsg::from_fmt(format_args!("Metal limits: {error}")))
+            SiliconError::InvalidArgument(ErrorMsg::from_text(|out| {
+                out.str("Metal limits: ").put_display(&error)
+            }))
         })?;
         if config.fuel_per_workgroup == 0 {
             return Err(invalid("Metal fuel per workgroup must be nonzero"));
@@ -272,7 +276,7 @@ impl MetalGpuBackend {
         };
         let threads = spec.kernel_ref.workgroup_size().into_iter()
             .try_fold(1u64, |count, axis| count.checked_mul(u64::from(axis)));
-        let max = kernel.max_total_threads_per_threadgroup() as u64;
+        let max = kernel.max_total_threads_per_threadgroup().widen_to::<u64>();
         if threads.is_none_or(|count| count > max) {
             return Err(invalid("verified workgroup exceeds the Metal pipeline's thread limit"));
         }
@@ -371,9 +375,9 @@ impl GpuBackend for MetalGpuBackend {
             return Err(state.unavailable_buffer(id));
         }
         let len = slot.len;
-        check_length(len, usize::try_from(byte_len).unwrap_or(usize::MAX))?;
+        check_length(len, byte_len.saturate())?;
         drop(state.buffers[index].take());
-        state.vram_bytes -= len as u64;
+        state.vram_bytes -= len.widen_to::<u64>();
         state.live_buffers -= 1;
         Ok(())
     }
@@ -423,7 +427,7 @@ impl GpuBackend for MetalGpuBackend {
         let mut state = self.state.lock();
         let geometry_index = state.buffer_index(geometry_id)?;
         let geometry = state.buffers[geometry_index].as_ref().expect("live Metal geometry");
-        if (geometry.len as u64) < u64::from(primitive_count) * 36 {
+        if geometry.len.widen_to::<u64>() < u64::from(primitive_count) * 36 {
             return Err(GpuError::EmptyGeometry);
         }
         if geometry.in_flight_refs != 0 {
@@ -435,8 +439,8 @@ impl GpuBackend for MetalGpuBackend {
                 GpuError::OutOfMemory { asked: index_bytes }
             })?;
         let limit = self.vram_limit(max_buffer_bytes);
-        let peak_bytes = index_bytes.checked_add(bvh_bytes as u64)
-            .and_then(|bytes| bytes.checked_add(scratch_bytes as u64))
+        let peak_bytes = index_bytes.checked_add(bvh_bytes.widen_to())
+            .and_then(|bytes| bytes.checked_add(scratch_bytes.widen_to()))
             .ok_or(GpuError::OutOfMemory { asked: u64::MAX })?;
         checked_vram(state.vram_bytes, peak_bytes, limit)?;
         let index_len = usize::try_from(index_bytes)
@@ -448,7 +452,7 @@ impl GpuBackend for MetalGpuBackend {
             for (dst, index) in indices.as_mut_slice::<u32>().iter_mut().zip(0..vertices) {
                 *dst = index;
             }
-            self.device.build_triangle_blas(geometry, 12, &indices, primitive_count as usize)
+            self.device.build_triangle_blas(geometry, 12, &indices, primitive_count.widen_to())
         });
         let accel = match built {
             Ok(accel) => accel,
@@ -457,7 +461,7 @@ impl GpuBackend for MetalGpuBackend {
                 return Err(GpuError::OutOfMemory { asked: peak_bytes });
             }
         };
-        let byte_len = accel.size_bytes() as u64;
+        let byte_len = accel.size_bytes().widen_to::<u64>();
         state.vram_bytes = checked_vram(state.vram_bytes, byte_len, limit)?;
         state.live_accels += 1;
         state.accels[accel_index] = Some(AccelSlot { id, accel });
@@ -471,9 +475,9 @@ impl GpuBackend for MetalGpuBackend {
         }).ok_or(GpuError::UnknownAccelStruct { accel_id: id })?;
         let accel = &state.accels[index].as_ref().expect("live Metal acceleration structure").accel;
         let len = accel.size_bytes();
-        check_length(len, usize::try_from(byte_len).unwrap_or(usize::MAX))?;
+        check_length(len, byte_len.saturate())?;
         drop(state.accels[index].take());
-        state.vram_bytes -= len as u64;
+        state.vram_bytes -= len.widen_to::<u64>();
         state.live_accels -= 1;
         Ok(())
     }
@@ -572,12 +576,12 @@ impl MetalGpuBackend {
             }
             let buffer_index = state.buffer_index(binding.buf_id)?;
             let slot = state.buffers[buffer_index].as_ref().expect("live Metal buffer");
-            check_length(slot.len, usize::try_from(binding.byte_len).unwrap_or(usize::MAX))?;
+            check_length(slot.len, binding.byte_len.saturate())?;
             bindings.push(MetalSlotBinding { slot: usize::from(binding.slot), buffer: &slot.buffer })
                 .map_err(|_| table_full)?;
             if !refs.as_slice().contains(&buffer_index) {
                 refs.push(buffer_index).map_err(|_| table_full)?;
-                bytes = bytes.saturating_add(slot.len as u64);
+                bytes = bytes.saturating_add(slot.len.widen_to());
             }
         }
         let fuel = need.total_workgroups()
@@ -587,8 +591,8 @@ impl MetalGpuBackend {
                 &kernel.kernel,
                 bindings.as_slice(),
                 uniform,
-                need.grid.map(|axis| axis as usize),
-                need.workgroup_size.map(|axis| axis as usize),
+                need.grid.map(|axis| axis.widen_to()),
+                need.workgroup_size.map(|axis| axis.widen_to()),
             );
             drop(bindings);
             match submitted {
@@ -628,7 +632,7 @@ impl MetalGpuBackend {
                 match result {
                     Ok(timing) => {
                         let byte_ns = u128::from(bytes) * u128::from(timing.gpu_elapsed_ns);
-                        let byte_ms = u64::try_from(byte_ns.div_ceil(1_000_000)).unwrap_or(u64::MAX);
+                        let byte_ms = byte_ns.div_ceil(1_000_000).saturate();
                         (GpuDispatchStatus::Completed, Some(timing), None, fuel, byte_ms)
                     }
                     Err(error) => (GpuDispatchStatus::DeviceRejected, None, Some(error), 0, 0),

@@ -144,7 +144,11 @@ pub fn witness_call_context(name: &[u8]) -> Option<(CallContextKey, bool)> {
         callee_body_digest: ContentId(suffix[32..64].try_into().ok()?),
         type_arg_shape_digest: ContentId(suffix[64..].try_into().ok()?),
     };
-    (context.type_arg_shape_digest == ContentId::of("blaze witness type argument shape 1", shape)).then_some((context, specialized))
+    (context.type_arg_shape_digest == witness_type_arg_shape_digest(shape)).then_some((context, specialized))
+}
+
+pub(crate) fn witness_type_arg_shape_digest(shape: &[u8]) -> ContentId {
+    ContentId::of("blaze witness type argument shape 1", shape)
 }
 
 pub(crate) fn instance_without_context(name: &[u8]) -> &[u8] {

@@ -1012,8 +1012,8 @@ fn seed_tmpfs_blaze_home(
     }
     if !seeded {
         return Err(format!(
-            "no toolchain shelf found beside `{blaze_bin}` or under {}/.blaze/toolchain",
-            host.user_home.display()
+            "no toolchain shelf found beside `{blaze_bin}` or at {}",
+            host.user_home.join(blaze_paths::home::TOOLCHAIN).display()
         ));
     }
     Ok(())

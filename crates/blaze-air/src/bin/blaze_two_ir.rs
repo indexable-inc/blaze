@@ -88,7 +88,7 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
     }
     let target = directory.join(leaf.file);
     let mut files = Vec::new();
-    sources(&directory, &mut files)?;
+    sources(&directory, &mut |path| files.push(path)).map_err(|why| why.to_string())?;
     files.sort();
     if files.is_empty() {
         return Err(format!("{} has no real Rust sources", leaf.name));

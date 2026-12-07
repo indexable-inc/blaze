@@ -4,18 +4,19 @@
 # (`{"command": "write", "suite": "spelling"}`), checked in CI.
 # crate	sites
 bgit	98
-blaze-cas	438
-blaze-cli	5932
+blaze-cas	561
+blaze-cli	6082
 blaze-cli-spec	343
-blaze-code-db	137
+blaze-code-db	261
 blaze-cond	35
 blaze-consteval	460
 blaze-ctx	87
-blaze-ladder	3881
+blaze-ladder	3930
 blaze-launcher	10
-blaze-lint	648
+blaze-lint	674
 blaze-proc-macro	1028
 blaze-project-ruby	8
+blaze-silicon	198
 blaze-ssh	19
 blaze-tokens	42
 blaze-tts	36

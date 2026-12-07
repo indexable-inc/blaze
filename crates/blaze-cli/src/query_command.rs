@@ -267,9 +267,11 @@ fn load_live_workspace_graph(
     read_buf: &mut Bytes<'_>,
     alloc: Alloc<'static>,
 ) -> Result<WorkspaceGraph<Alloc<'static>>, CliError> {
-    let root_toml = live_manifest(tree, "Cargo.toml", read_buf).ok_or(CliError::Text {
-        what: "workspace query: no readable Cargo.toml found in active source tree",
-    })?;
+    let Some(root_toml) = live_manifest(tree, "Cargo.toml", read_buf) else {
+        return Err(CliError::Text {
+            what: "workspace query: no readable Cargo.toml found in active source tree",
+        });
+    };
     let mut graph = WorkspaceGraph::new_in(alloc);
     let _ = graph.add_cargo_toml("", root_toml, alloc);
     let members = parse_workspace_members(root_toml, alloc);
@@ -449,7 +451,7 @@ mod tests {
             let fs = io.need_fs().expect("fs");
             let out = io.need_out().expect("out");
             let heap = blaze_own::testing::heap();
-            let tree = Arc::new(SourceTree::new_virtual());
+            let tree = Arc::new(SourceTree::new_virtual(heap));
             let _guard = ActiveSourceTreeGuard::enter(Some(Arc::clone(&tree)));
             let root_manifest = b"[workspace]\nmembers = ['crates/*']\n";
             let pkg_manifest = b"[package]\nname = 'live'\nversion = '0.1.0'\n";

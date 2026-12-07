@@ -152,7 +152,7 @@ crates/blaze-toml	0	crates/blaze-data,crates/blaze-own,crates/blaze-text
 crates/blaze-toolchain	0	crates/blaze-fetch,crates/blaze-hex,crates/blaze-own,crates/blaze-paths,crates/blaze-text,crates/blaze-unit-graph
 crates/blaze-trace	0	crates/blaze-own
 crates/blaze-ty	0	crates/blaze-id,crates/blaze-int,crates/blaze-own
-crates/blaze-typeck	0	crates/blaze-code-db,crates/blaze-formal,crates/blaze-format-core,crates/blaze-hash,crates/blaze-id,crates/blaze-ids,crates/blaze-machine,crates/blaze-own,crates/blaze-solve,crates/blaze-ty,crates/edition
+crates/blaze-typeck	0	crates/blaze-code-db,crates/blaze-formal,crates/blaze-format-core,crates/blaze-hash,crates/blaze-id,crates/blaze-ids,crates/blaze-lint-defs,crates/blaze-machine,crates/blaze-own,crates/blaze-phf,crates/blaze-solve,crates/blaze-ty,crates/edition
 crates/blaze-unicode	0	-
 crates/blaze-unit-graph	0	crates/blaze-cond,crates/blaze-fetch,crates/blaze-git-fetch,crates/blaze-hex,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-semver,crates/blaze-text,crates/blaze-toml,crates/edition
 crates/blaze-units	0	crates/blaze-own,crates/blaze-text

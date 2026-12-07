@@ -5,6 +5,7 @@
 # Written by scripts/src/bin/lint_ratchet.rs (`{"command": "write", "suite": "recursion"}`), checked in CI.
 # crate	functions
 bgit	9
+blaze-air	3
 blaze-blake3	2
 blaze-body-drops	3
 blaze-body-lower	1
@@ -14,6 +15,7 @@ blaze-c	4
 blaze-c-front	2
 blaze-cad	1
 blaze-cad-field	1
+blaze-cas	1
 blaze-cert	58
 blaze-check	1
 blaze-cir	2
@@ -25,7 +27,7 @@ blaze-columns	1
 blaze-core	3
 blaze-deflate	1
 blaze-effects	1
-blaze-emit	1
+blaze-emit	3
 blaze-env	3
 blaze-flow-lower	5
 blaze-fmt	37
@@ -39,7 +41,7 @@ blaze-ladder	33
 blaze-launch	1
 blaze-launcher	1
 blaze-lint	1
-blaze-lir	3
+blaze-lir	4
 blaze-mcp	1
 blaze-parquet	1
 blaze-proc-macro	2

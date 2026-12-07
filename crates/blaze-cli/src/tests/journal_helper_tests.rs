@@ -123,7 +123,7 @@ fn held_journal_edits_drain_only_the_changed_files_and_items() {
 
         let root_ro = root.read_only();
         let mut held = root_ro.hold_changes(&cx).expect("journal stream");
-        let mut driver = Driver::new(&cx, &root, &mut held, &clock, clock.now()).expect("driver");
+        let mut driver = Driver::new(&cx, &root, &mut held, &clock, clock.now(), blaze_own::testing::heap()).expect("driver");
         let build = BuildId::of(b"journal overlay test").expect("build id");
         let me = Me::of(&build, None, None, cx.frame());
         let tables = Frame::new(Tag::Other).expect("journal tables");
@@ -162,7 +162,13 @@ fn held_journal_edits_drain_only_the_changed_files_and_items() {
         check_hash(&driver, BASE, false, false);
         io.with_sim(|sim| sim.fail_lists(FileName::new("ws").expect("checkout name"), u32::MAX))
             .expect("checkout listings disabled after the baseline");
-        assert!(root.own_entries(&cx).is_err());
+        match root.own_entries(&cx) {
+            Err(FsError { kind: FsKind::Driver(message), .. }) => {
+                assert!(message.contains("Permission denied"), "{message}");
+            }
+            Err(error) => panic!("expected a simulated listing failure, got {error}"),
+            Ok(_) => panic!("checkout listings should be disabled"),
+        }
 
         let bytes_before = io.with_sim(|sim| sim.bytes_read()).expect("read counter");
         publish(&names[0], CHANGED);
@@ -200,11 +206,13 @@ fn held_journal_edits_drain_only_the_changed_files_and_items() {
         let step = core
             .asked(AskId(3), &Ask { version: me.version, since: Some(place) }, driver.now())
             .expect("ask after a directory change");
-        assert!(matches!(
-            driver.steps(&cx, &mut core, step),
-            Err(CliError::JournalHelper(HelperError::SourceSubtree { path }))
-                if path.as_ref() == "new"
-        ));
+        match driver.steps(&cx, &mut core, step) {
+            Err(CliError::JournalHelper(HelperError::SourceSubtree { path })) => {
+                assert_eq!(path.as_ref(), "new");
+            }
+            Err(error) => panic!("expected the new subtree to be refused, got {error}"),
+            Ok(_) => panic!("a directory event must prevent vouching for the source hash"),
+        }
         drop(driver);
         held.end(&cx).expect("end stream");
         [edit, revert]

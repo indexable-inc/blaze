@@ -2071,7 +2071,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 ahead.extend_from_slice(enable_buf.as_slice());
             }
             let mut live_session = if launch.live {
-                match crate::hot_reload::LiveReloadSession::open(std::path::Path::new(".")) {
+                match crate::hot_reload::LiveReloadSession::open(std::path::Path::new("."), heap) {
                     Ok(session) => {
                         let _ = launch.err.line(
                             &cx,
@@ -6510,6 +6510,7 @@ where
                     match live.inspect_batch_changes(&batch) {
                         Ok(changed_fns) => {
                             for (path, fn_name, sig_changed) in changed_fns {
+                                let fn_name = fn_name.as_str();
                                 if sig_changed {
                                     let _ = live_err.line(
                                         live_cx,

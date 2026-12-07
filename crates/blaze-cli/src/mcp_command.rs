@@ -129,14 +129,14 @@ struct ReplDriver<'id, 'a> {
 }
 
 impl<'id, 'a> ReplDriver<'id, 'a> {
-    fn new(session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>, raw_alloc: Alloc<'a>) -> Self {
+    fn new(session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>, raw_alloc: Alloc<'a>, heap: &'static Heap) -> Self {
         Self {
             session: ReplSession::new(ReplEdition::Rust2024),
             committed_cells: OwnVec::new_in(raw_alloc),
             cached_files: CachedFiles::new_in(raw_alloc),
             session_rel,
             dir_initialized: false,
-            source_tree: Arc::new(SourceTree::new_virtual()),
+            source_tree: Arc::new(SourceTree::new_virtual(heap)),
             last_lthash: LtHash::zero(),
             last_delta_files: 0,
             last_delta_items: 0,
@@ -970,7 +970,7 @@ fn run_over_reader<R: std::io::BufRead>(
         let mut repl = LinearGuard::new(
             ReplDriver::new(with alloc = raw_alloc {
                 crate::guarded::guard(blaze_own::cap::String::from_str(session_rel.0.as_str()), raw_alloc)
-            }, raw_alloc),
+            }, raw_alloc, heap),
             |r| r.free(&alloc),
         );
         let mut line_buf = with alloc = raw_alloc { crate::guarded::Scratch::with_capacity(4096) };
@@ -1141,7 +1141,7 @@ mod tests {
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(raw_alloc, brand);
             let mut repl = LinearGuard::new(
-                ReplDriver::new(crate::guarded::format_scratch(raw_alloc, format_args!("repl")), raw_alloc),
+                ReplDriver::new(crate::guarded::format_scratch(raw_alloc, format_args!("repl")), raw_alloc, heap),
                 |driver| driver.free(&alloc),
             );
             let session_dir = repl.ensure_workspace(&cx, &fs, raw_alloc).expect("workspace");
@@ -1168,7 +1168,7 @@ mod tests {
                     &cx, code, false, None, &fs, &mut phases, heap, &alloc,
                     |_, _, _, _| {
                         ran = true;
-                        let local = SourceTree::open_local(&cx, &session_dir, None, cx.frame());
+                        let local = SourceTree::open_local(&cx, &session_dir, None, cx.frame(), heap);
                         let _local_guard = ActiveSourceTreeGuard::enter(Some(Arc::new(local)));
                         let source = crate::source_tree::active_source_tree().expect("bound REPL tree");
                         assert!(source.can_serve_authoritatively());

@@ -61,31 +61,35 @@ ban the removed name.
 
 ## whole-ports (rule 24)
 
-**Subtraction-First / Delete-on-Sight & Zero Backward Compatibility (cure *scaffolding inertia*):**
-Everything (language, `bstd`, APIs, CLI, formats, wire protocols, scripts, CI workflows, runners)
-can break or be deleted at any time. **Treat ALL surrounding scaffolding as mutable product surface,
-never fixed scenery:** across every domain — compiler passes, crates, CLI, scripts, CI workflows,
-runners, and wire formats — whenever you touch or observe a slow runner, sidecar script, duplicate
-workflow/job, dead crate, dual pipeline, or wrapper tool, proactively question why it exists, absorb
-what is needed into the core product (`blaze` / `bstd`), and **delete the legacy layer in the same
-wave without waiting to be asked**. **Zero-scaffolding default:** prefer native compiler/core
-capabilities (`blaze lint`, `blaze ci`, `blaze release`, `blaze mcp`, `blaze codemod`) over external
-task runners (`justfile`, `Makefile`), Python/shell glue, or sidecar workspaces; aim for **negative
-net LOC** whenever retiring a mechanism. Never keep or add compat shims, aliases, synonyms,
-backwards-compat flag/API names, legacy modules, `#[deprecated]` wrappers, dual-format decoders, or
-legacy paths across language syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars,
-on-disk formats, wire encodings, types, or methods (`one-concept-one-home`). Strictly one canonical
-name and one cleanest 2040 abstraction per concept. Because LLMs own the codebase and rewrite
-callers trivially across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel
-subagents), always delete the old shape completely and ship the cleanest 2040 abstraction in one
-atomic whole-tree port so strictly one canonical name and one best path exist everywhere and the
-tree compiles at every save point. When renaming, replacing, or retiring a language construct,
-`bstd` primitive, flag, command, config key, format, wire tag, API, container, runner, wrapper, or
-slow path (e.g. unified `using alloc` containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates,
-parallel encoder, memo, pooled worker, stored selection, sidecar script, or OS build matrix), delete
-the old shape/API/module/scaffolding completely (zero shims, zero aliases, zero deprecated wrappers)
-and port EVERY sibling command (`check`, `build`, `run`, `test`), script, workflow, doc, and caller
-in the same batch.
+**Subtraction-First / Delete-on-Sight, Single-Cut Migrations & Zero Backward Compatibility (cure
+*scaffolding inertia*):** Everything (language, `bstd`, APIs, CLI, formats, wire protocols, scripts,
+CI workflows, runners) can break or be deleted at any time. **Single-cut migrations (zero
+incremental dual-path drag-outs):** Do migrations and IR/subsystem replacements in **ONE single cut
+and delete the old version immediately** — never drag out incremental dual-path migrations or keep
+old and new IRs/backends/containers side by side (that used to be crazy by hand, but with parallel
+LLMs/Codex you cut over completely in one shot and iterate until it compiles). **Treat ALL
+surrounding scaffolding as mutable product surface, never fixed scenery:** across every domain —
+compiler passes, crates, CLI, scripts, CI workflows, runners, and wire formats — whenever you touch
+or observe a slow runner, sidecar script, duplicate workflow/job, dead crate, dual pipeline, or
+wrapper tool, proactively question why it exists, absorb what is needed into the core product
+(`blaze` / `bstd`), and **delete the legacy layer in the same wave without waiting to be asked**.
+**Zero-scaffolding default:** prefer native compiler/core capabilities (`blaze lint`, `blaze ci`,
+`blaze release`, `blaze mcp`, `blaze codemod`) over external task runners (`justfile`, `Makefile`),
+Python/shell glue, or sidecar workspaces; aim for **negative net LOC** whenever retiring a
+mechanism. Never keep or add compat shims, aliases, synonyms, backwards-compat flag/API names,
+legacy modules, `#[deprecated]` wrappers, dual-format decoders, or legacy paths across language
+syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars, on-disk formats, wire encodings,
+types, or methods (`one-concept-one-home`). Strictly one canonical name and one cleanest 2040
+abstraction per concept. Because LLMs own the codebase and rewrite callers trivially across hundreds
+of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel subagents), always delete the old
+shape completely and ship the cleanest 2040 abstraction in one atomic whole-tree port so strictly
+one canonical name and one best path exist everywhere and the tree compiles at every save point.
+When renaming, replacing, or retiring a language construct, `bstd` primitive, flag, command, config
+key, format, wire tag, API, container, runner, wrapper, or slow path (e.g. unified `using alloc`
+containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder, memo, pooled worker,
+stored selection, sidecar script, or OS build matrix), delete the old shape/API/module/scaffolding
+completely (zero shims, zero aliases, zero deprecated wrappers) and port EVERY sibling command
+(`check`, `build`, `run`, `test`), script, workflow, doc, and caller in the same batch.
 
 ## best-long-term-design (rule 28)
 

@@ -2077,7 +2077,7 @@ fn adt_discr_for(row: &super::heads::AdtRow, variant: usize) -> blaze_body_lower
 enum EffectLowerError {
     TypeTable(blaze_typeck::CheckError),
     Lower(blaze_body_lower::LowerError),
-    Frame(blaze_mem::FrameError),
+    Frame(blaze_mem::MemError),
 }
 
 fn ensure_lang_trait_fn<'n, S: NamesSource<'n>>(

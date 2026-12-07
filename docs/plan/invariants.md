@@ -48,9 +48,9 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
 - **`segment_cap_rotation_handles_oversized_commits_and_carry`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): oversized commits (streamed + non-streamed) and oversized `carry()` rounds rotate seamlessly across multiple segments `<= segment_most()`, survive crashes, and still refuse single records larger than the segment cap.
-  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`.
 - **`missing_index_segment_recovers_cleanly_without_poisoning_store`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): missing index/root segments never poison the store: segment loss on open/scrub prunes affected fate groups atomically, and pre-existing dangling roots on disk neither block unrelated commits nor block `plan_gc`/`compact`, which self-heal cleanly.
-  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`.
 - **`already_named_never_resurrects_unlinked_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): an `already_named` commit (`start_write_par`, including `carry()` and `Pointer` re-commits) or compaction copy (`named_copy`) NEVER resurrects a segment whose file was retired and unlinked on disk — even when `now_ns - started_ns == 0`. Every fresh reader opens cleanly and reads every committed record byte-for-byte.
   Controls: `already_named_resurrection`, `direct_canonical_segment_write`, `rematerialize_and_unsynced_rename_ordering_bugs`.
 - **`large_segment_crash_never_leaves_partial_canonical_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): multi-piece large segment writes (`> SMALL_SEGMENT_COALESCE_BYTES` or `> commit_piece_bytes`) stage into a unique temporary file, barrier it when durable, and only atomically rename to canonical `seg-<id>` once all pieces complete — so a crash or SIGKILL at any step NEVER leaves a 0-byte, partial, or torn canonical `seg-<id>` on disk.
@@ -408,7 +408,7 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
   Controls: `a_root_put_before_its_shards`, `a_root_put_without_its_compare_and_swap`, `a_segment_taken_without_its_digest`.
 - **`nothing_past_a_limit_can_be_built`** *tested* (`crates/blaze-remote/src/tests.rs`): every limited field is limited by its type, so nothing past a limit can be built, and so nothing built is refused by its own decoder (the failing bundle round trip of round 1: a length of 4 GiB + 1 encoded, then refused). The segment's length and reference are the shared ones (blaze-keyed's store), held to the same bounds.
   Controls: `a_root_put_before_its_shards`, `a_root_put_without_its_compare_and_swap`, `a_segment_taken_without_its_digest`.
-- **`a_bundle_is_pulled_whole_and_checked_once`** *tested* (`crates/blaze-remote/src/tests.rs`): a bundle pulled ahead is every segment it names, each checked once, equal to what was pushed; the store's seam serves those bytes and statements unchanged.
+- **`rlnc_iblt_bundle_is_pulled_whole_and_checked_once`** *tested* (`crates/blaze-remote/src/tests.rs`): a bundle pulled ahead is every segment it names, each checked once, equal to what was pushed; the store's seam serves those bytes and statements unchanged.
   Controls: `a_root_put_before_its_shards`, `a_root_put_without_its_compare_and_swap`, `a_segment_taken_without_its_digest`.
 - **`a_verifier_bound_to_one_namespace_refuses_another`** *tested* (`crates/blaze-remote/src/tests.rs`): a verifier is bound to one namespace. A statement of namespace B, signed by a builder both namespaces trust and naming the segment exactly, is refused by the verifier of namespace A as of another namespace; the verifier of B takes it. The planted unchecked namespace is caught.
   Controls: `a_root_put_before_its_shards`, `a_root_put_without_its_compare_and_swap`, `a_segment_taken_without_its_digest`.
@@ -999,7 +999,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6367 claims. By level: 30 none, 481 unverified, 430 obligation, 5379 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6408 claims. By level: 30 none, 481 unverified, 430 obligation, 5420 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1023,7 +1023,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-ids | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 0 |
 | blaze-int | 0 | 0 | 0 | 17 | 0 | 0 | 0 | 0 |
 | blaze-kit | 5 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| blaze-ladder | 1 | 0 | 4 | 0 | 0 | 0 | 0 | 0 |
+| blaze-ladder | 1 | 0 | 4 | 1 | 0 | 0 | 0 | 0 |
 | blaze-launch-rt | 0 | 0 | 26 | 0 | 0 | 0 | 0 | 0 |
 | blaze-launcher | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-lex | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
@@ -1037,7 +1037,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-sha256 | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
 | blaze-shapes | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |
 | blaze-silicon | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
-| blaze-sim | 0 | 17 | 0 | 802 | 0 | 0 | 0 | 0 |
+| blaze-sim | 0 | 17 | 0 | 842 | 0 | 0 | 0 | 0 |
 | blaze-sort | 0 | 0 | 5 | 0 | 0 | 0 | 0 | 0 |
 | blaze-sql | 0 | 0 | 0 | 179 | 0 | 0 | 0 | 0 |
 | blaze-sqlite | 4 | 0 | 1 | 6 | 0 | 0 | 0 | 0 |

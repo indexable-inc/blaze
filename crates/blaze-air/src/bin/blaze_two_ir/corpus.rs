@@ -1,11 +1,14 @@
 //! Production source traversal and ZIR/AIR corpus verification, shared with integration tests.
 
+use std::cmp::Reverse;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_air::{AirFunc, AirInstruction, AirLayout, AirToSink, SsaSink, StageB, compile};
 use blaze_air::native::{DirectAArch64Sink, NativeEmitError};
 use blaze_emit::opt::direct_isel::DirectIselError;
+use blaze_own::{AVec, SharedAlloc, format_in};
 use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, NONE, ZirFile, ZirView};
 
 pub const RUNG3_CRATES: &[&str] = &["blaze-cli", "blaze-emit", "blaze-export"];
@@ -25,12 +28,12 @@ pub struct CrateCounts {
 
 /// A verification failure together with counts for every crate completed before the failure.
 #[derive(Debug)]
-pub struct VerificationError {
-    pub counts: Vec<CrateCounts>,
+pub struct VerificationError<'a> {
+    pub counts: AVec<'a, CrateCounts>,
     pub message: String,
 }
 
-impl std::fmt::Display for VerificationError {
+impl std::fmt::Display for VerificationError<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.message, formatter)
     }
@@ -75,17 +78,17 @@ impl SsaSink for StreamSummary {
     }
 }
 
-pub(super) fn sources(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(super) fn sources(directory: &Path, out: &mut impl FnMut(PathBuf)) -> io::Result<()> {
     for entry in std::fs::read_dir(directory)
-        .map_err(|why| format!("read {}: {why}", directory.display()))?
+        .map_err(|why| io::Error::new(why.kind(), format!("read {}: {why}", directory.display())))?
     {
-        let entry = entry.map_err(|why| format!("read entry in {}: {why}", directory.display()))?;
+        let entry = entry.map_err(|why| io::Error::new(why.kind(), format!("read entry in {}: {why}", directory.display())))?;
         let path = entry.path();
-        let kind = entry.file_type().map_err(|why| format!("stat {}: {why}", path.display()))?;
+        let kind = entry.file_type().map_err(|why| io::Error::new(why.kind(), format!("stat {}: {why}", path.display())))?;
         if kind.is_dir() {
             sources(&path, out)?;
         } else if kind.is_file() && path.extension().is_some_and(|extension| extension == "rs") {
-            out.push(path);
+            out(path);
         }
     }
     Ok(())
@@ -139,22 +142,23 @@ pub(super) fn check_zir(path: &Path, text: &str, file: &ZirFile) -> Result<(), S
 /// Every Rust source must pass ZIR round-trip and digest checks. Function bodies outside the
 /// supported scalar subset are counted as rejected; admitted bodies must verify and stream.
 /// `VerificationError` retains completed crate counts; file diagnostics go to stderr in path order.
-pub fn verify(
-    root: &Path, names: &[&'static str], heap: &Heap,
-) -> Result<Vec<CrateCounts>, VerificationError> {
-    let mut counts = Vec::new();
+pub fn verify<'a>(
+    root: &Path, names: &[&'static str], heap: &'a Heap,
+) -> Result<AVec<'a, CrateCounts>, VerificationError<'a>> {
+    let alloc = heap.alloc();
+    let mut counts = AVec::new_in(alloc);
     let mut failures = 0;
     let parallelism = std::thread::available_parallelism()
         .map_err(|why| VerificationError {
-            counts: Vec::new(),
+            counts: AVec::new_in(alloc),
             message: format!("determine corpus verification parallelism: {why}"),
         })?
         .get()
         .min(8);
     for &name in names {
         let mut files = Vec::new();
-        if let Err(message) = sources(&root.join("crates").join(name), &mut files) {
-            return Err(VerificationError { counts, message });
+        if let Err(why) = sources(&root.join("crates").join(name), &mut |path| files.push(path)) {
+            return Err(VerificationError { counts, message: why.to_string() });
         }
         files.sort();
         if files.is_empty() {
@@ -166,10 +170,10 @@ pub fn verify(
         let mut schedule = Vec::with_capacity(files.len());
         for (index, path) in files.iter().enumerate() {
             let size = std::fs::metadata(path).map_err(|why| VerificationError {
-                counts: std::mem::take(&mut counts),
+                counts: std::mem::replace(&mut counts, AVec::new_in(alloc)),
                 message: format!("stat {}: {why}", path.display()),
             })?.len();
-            schedule.push((std::cmp::Reverse(size), index));
+            schedule.push((Reverse(size), index));
         }
         schedule.sort_unstable();
         let next = AtomicUsize::new(0);
@@ -178,22 +182,7 @@ pub fn verify(
             let mut jobs = Vec::with_capacity(workers);
             for _ in 0..workers {
                 let (next, schedule, files) = (&next, &schedule, &files);
-                jobs.push(scope.spawn(move || {
-                    let alloc = heap.alloc();
-                    let mut partial = empty_counts(name);
-                    let mut diagnostics = Vec::new();
-                    // The queue only assigns indices into the immutable schedule.
-                    while let Some(&(_, index)) = schedule.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let mut file_diagnostics = Vec::new();
-                        with alloc = alloc {
-                            verify_file(&files[index], &mut partial, &mut file_diagnostics);
-                        }
-                        if !file_diagnostics.is_empty() {
-                            diagnostics.push((index, file_diagnostics));
-                        }
-                    }
-                    (partial, diagnostics)
-                }));
+                jobs.push(scope.spawn(move || verify_worker(name, heap, next, schedule, files)));
             }
             let mut total = empty_counts(name);
             total.files = files.len();
@@ -228,6 +217,34 @@ pub fn verify(
     Ok(counts)
 }
 
+fn verify_worker<'a>(
+    name: &'static str,
+    heap: &'a Heap,
+    next: &AtomicUsize,
+    schedule: &[(Reverse<u64>, usize)],
+    files: &[PathBuf],
+) -> (CrateCounts, blaze_own::Vec<(usize, FileDiagnostics<'a>), SharedAlloc<'a>>) {
+    let shared = heap.shared();
+    let alloc = shared.local();
+    let mut partial = empty_counts(name);
+    let mut diagnostics = blaze_own::Vec::new_in(shared);
+    // The queue only assigns indices into the immutable schedule.
+    while let Some(&(_, index)) = schedule.get(next.fetch_add(1, Ordering::Relaxed)) {
+        let mut file_diagnostics = FileDiagnostics::new_in(shared);
+        with alloc = alloc {
+            verify_file(&files[index], &mut partial, |message| {
+                file_diagnostics.push(format_in!(shared, "{message}"));
+            });
+        }
+        if !file_diagnostics.is_empty() {
+            diagnostics.push((index, file_diagnostics));
+        }
+    }
+    (partial, diagnostics)
+}
+
+type FileDiagnostics<'a> = blaze_own::Vec<blaze_own::String<SharedAlloc<'a>>, SharedAlloc<'a>>;
+
 fn empty_counts(name: &'static str) -> CrateCounts {
     CrateCounts {
         name, files: 0, verified_files: 0, items: 0, functions: 0,
@@ -235,25 +252,25 @@ fn empty_counts(name: &'static str) -> CrateCounts {
     }
 }
 
-fn verify_file(path: &Path, counts: &mut CrateCounts, diagnostics: &mut Vec<String>)
+fn verify_file(path: &Path, counts: &mut CrateCounts, mut diagnostic: impl FnMut(std::fmt::Arguments<'_>))
     using alloc: Alloc<'_>
 {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(why) => {
-            diagnostics.push(format!("read {}: {why}", path.display()));
+            diagnostic(format_args!("read {}: {why}", path.display()));
             return;
         }
     };
     let file = match ZirFile::parse(&text) {
         Ok(file) => LinearGuard::new(file, |file: ZirFile| file.drop_with(alloc)),
         Err(why) => {
-            diagnostics.push(format!("{}: parse: {why:?}", path.display()));
+            diagnostic(format_args!("{}: parse: {why:?}", path.display()));
             return;
         }
     };
     if let Err(why) = check_zir(path, &text, &file) {
-        diagnostics.push(why);
+        diagnostic(format_args!("{why}"));
     } else {
         counts.verified_files += 1;
         counts.items += file.item_count();
@@ -276,7 +293,7 @@ fn verify_file(path: &Path, counts: &mut CrateCounts, diagnostics: &mut Vec<Stri
                     counts.native_emitted += usize::from(emitted);
                 }
                 Err(why) => {
-                    diagnostics.push(format!("{}::{}: {why}", path.display(), file.item_name_text(item)));
+                    diagnostic(format_args!("{}::{}: {why}", path.display(), file.item_name_text(item)));
                 }
             },
             Err(_) => {

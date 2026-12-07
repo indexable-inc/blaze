@@ -1656,7 +1656,7 @@ fn command(
         "gc" => gc::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
         // Hidden: the checkout's journal helper, run by hand until a command starts one
         // (journal_ask.rs `HelperStart`): one stream held open, asks answered on its socket.
-        "journal-helper" => journal_helper::run(cx, fs, &clock, host, rng, env, args, out),
+        "journal-helper" => journal_helper::run(cx, fs, &clock, host, rng, env, args, out, heap),
         // Hidden: executes a self-describing JIT-on-call binary produced by default `blaze build`.
         "jit-exec" => jit_exec::command(cx, args, fs, env, host, &clock, rng, out, err, phases, heap),
         "toolchain" => {

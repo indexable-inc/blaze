@@ -896,12 +896,6 @@ impl<A: Allocator> PartialEq for MachineNeedles<A> {
 
 impl<A: Allocator> Eq for MachineNeedles<A> {}
 
-impl<A: Allocator> core::fmt::Debug for MachineNeedles<A> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
-
 /// What a store is opened on, its lists in the caller's allocator `A` (the store's own).
 pub struct PlainConfig<A: Allocator + Clone> {
     /// Its directory, under the driver's root.
@@ -991,7 +985,7 @@ impl<A: Allocator + Clone> core::fmt::Debug for PlainConfig<A> {
             .field("boot", &self.boot)
             .field("nonce", &self.nonce)
             .field("durable", &self.durable)
-            .field("machine", &self.machine)
+            .field("machine_path_count", &self.machine.ends.len())
             .field("writes", &self.writes)
             .field("reads", &self.reads)
             .field("liveness", &self.liveness)

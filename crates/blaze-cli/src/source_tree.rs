@@ -122,13 +122,14 @@ struct FileMeta {
     stamp: Option<sweep::Stamp>,
 }
 
-type OwnedOverlay = LinearGuard<WorkspaceOverlay, fn(WorkspaceOverlay)>;
+type OverlayAllocation = (WorkspaceOverlay, &'static Heap);
+type OwnedOverlay = LinearGuard<OverlayAllocation, fn(OverlayAllocation)>;
 
-fn own_overlay(#[blaze::consumes] overlay: WorkspaceOverlay) -> OwnedOverlay {
-    fn release(#[blaze::consumes] overlay: WorkspaceOverlay) {
-        overlay.free(Heap::process().alloc());
+fn own_overlay(#[blaze::consumes] overlay: WorkspaceOverlay, heap: &'static Heap) -> OwnedOverlay {
+    fn release(#[blaze::consumes] (overlay, heap): OverlayAllocation) {
+        overlay.free(heap.alloc());
     }
-    LinearGuard::new(overlay, release as fn(WorkspaceOverlay))
+    LinearGuard::new((overlay, heap), release as fn(OverlayAllocation))
 }
 
 /// Snapshot projection with an index for CLI file metadata and directory lookups.
@@ -148,34 +149,38 @@ struct BaseIndex {
 
 impl BaseTree {
     /// Canonical empty base tree (`EMPTY_TREE_SHA1`, used for non-Git dirs and uncached Git trees).
-    pub(crate) fn empty() -> Self {
-        Self::empty_for_oid(EMPTY_TREE_SHA1)
+    pub(crate) fn empty(heap: &'static Heap) -> Self {
+        Self::empty_for_oid(EMPTY_TREE_SHA1, heap)
     }
 
     /// Empty base tree tagged with a specific Git `tree_oid`.
-    pub(crate) fn empty_for_oid(tree_oid: Oid) -> Self {
+    pub(crate) fn empty_for_oid(tree_oid: Oid, heap: &'static Heap) -> Self {
         Self {
             tree_oid,
             snapshot: SnapshotDigest::EMPTY,
             index: BaseIndex { files: BTreeMap::new(), dirs: BTreeMap::new() },
-            overlay: own_overlay(WorkspaceOverlay::empty()),
+            overlay: own_overlay(WorkspaceOverlay::empty(), heap),
         }
     }
 
     /// Number of immutable files stored in this `BaseTree`.
     #[inline]
     pub(crate) fn file_count(&self) -> usize {
-        self.overlay.base_file_count()
+        self.overlay.0.base_file_count()
     }
 
-    fn from_codedb_tree(tree_oid: Oid, #[blaze::consumes] tree: WorkspaceOverlay) -> Self {
-        let overlay = own_overlay(tree);
+    fn from_codedb_tree(
+        tree_oid: Oid,
+        #[blaze::consumes] tree: WorkspaceOverlay,
+        heap: &'static Heap,
+    ) -> Self {
+        let overlay = own_overlay(tree, heap);
         let mut files = BTreeMap::new();
         let mut dir_sets: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
         dir_sets.entry(String::new()).or_default();
 
-        for i in 0..overlay.base_file_count() {
-            let Some((raw_path, bytes)) = overlay.base_entry(i) else {
+        for i in 0..overlay.0.base_file_count() {
+            let Some((raw_path, bytes)) = overlay.0.base_entry(i) else {
                 continue;
             };
             let norm = normalize_rel(raw_path);
@@ -192,20 +197,10 @@ impl BaseTree {
 
         Self {
             tree_oid,
-            snapshot: overlay.snapshot_digest(),
+            snapshot: overlay.0.snapshot_digest(),
             index: BaseIndex { files, dirs },
             overlay,
         }
-    }
-}
-
-impl core::fmt::Debug for BaseTree {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("BaseTree")
-            .field("tree_oid", &self.tree_oid)
-            .field("snapshot", &self.snapshot)
-            .field("files", &self.file_count())
-            .finish()
     }
 }
 
@@ -238,18 +233,7 @@ impl OverlayHolder {
     }
 }
 
-impl core::fmt::Debug for OverlayHolder {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("OverlayHolder")
-            .field("cached_paths", &self.entries.len())
-            .field("unresolved_paths", &self.dirty_paths.len())
-            .field("complete_dirty_set", &self.complete_dirty_set)
-            .finish()
-    }
-}
-
 /// Unified source-tree engine combining an immutable snapshot with live DBSP edits.
-#[derive(Debug)]
 pub(crate) struct SourceTree {
     pub(crate) source: TreeSource,
     tree_oid: Oid,
@@ -289,8 +273,8 @@ impl SourceTree {
     }
 
     /// A complete empty workspace populated by a generated or watched source stream.
-    pub(crate) fn new_virtual() -> Self {
-        Self::from_base(TreeSource::LocalDir, BaseTree::empty(), false, true)
+    pub(crate) fn new_virtual(heap: &'static Heap) -> Self {
+        Self::from_base(TreeSource::LocalDir, BaseTree::empty(heap), false, true)
     }
 
     /// Opens a unified [`SourceTree`] for any local checkout directory:
@@ -303,21 +287,22 @@ impl SourceTree {
         root: &Dir<ReadWrite>,
         home_dir: Option<&str>,
         frame: &Frame,
+        heap: &'static Heap,
     ) -> Self {
         let (source, base) = if let Some((head_tree_oid, index_entry_count)) =
             detect_local_git_tree(cx, root, frame)
         {
             let cached = home_dir
                 .filter(|_| head_tree_oid != EMPTY_TREE_SHA1)
-                .and_then(|home| try_open_cached_local_tree(home, head_tree_oid));
+                .and_then(|home| try_open_cached_local_tree(home, head_tree_oid, heap));
             let source = TreeSource::LocalGit {
                 head_tree_oid,
                 index_entry_count,
                 codedb_cached: cached.is_some(),
             };
-            (source, cached.unwrap_or_else(|| BaseTree::empty_for_oid(head_tree_oid)))
+            (source, cached.unwrap_or_else(|| BaseTree::empty_for_oid(head_tree_oid, heap)))
         } else {
-            (TreeSource::LocalDir, BaseTree::empty())
+            (TreeSource::LocalDir, BaseTree::empty(heap))
         };
         let mut tree = Self::from_base(source, base, true, false);
         tree.checkout = Some(root.name().clone());
@@ -326,7 +311,11 @@ impl SourceTree {
 
     /// Attempts to open an already-cached remote commit [`BaseTree`] from `blaze-code-db` under
     /// `<home>/.blaze/codedb/remote-<40-hex>.blzdb` with zero network I/O and zero unpacked files.
-    pub(crate) fn try_open_cached_remote_pack(home_dir: &str, commit_oid: Oid) -> Option<Self> {
+    pub(crate) fn try_open_cached_remote_pack(
+        home_dir: &str,
+        commit_oid: Oid,
+        heap: &'static Heap,
+    ) -> Option<Self> {
         let hex_bytes = commit_oid.hex();
         let sha_hex = core::str::from_utf8(&hex_bytes).ok()?;
         let db_path = remote_codedb_file_path(home_dir, sha_hex);
@@ -334,7 +323,7 @@ impl SourceTree {
             return None;
         }
         let ref_name = format!("refs/commits/{sha_hex}");
-        let base = open_base_tree_from_file(&db_path, &ref_name, commit_oid).ok()??;
+        let base = open_base_tree_from_file(&db_path, &ref_name, commit_oid, heap).ok()??;
         let snapshot = base.snapshot;
         Some(Self::from_base(TreeSource::RemotePack { commit_oid, snapshot }, base, false, true))
     }
@@ -348,6 +337,7 @@ impl SourceTree {
         commit_oid: Oid,
         pack_bytes: &[u8],
         default_crate_name: &str,
+        heap: &'static Heap,
     ) -> Result<Self, String> {
         let hex_bytes = commit_oid.hex();
         let sha_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
@@ -363,9 +353,10 @@ impl SourceTree {
                     commit_oid,
                     pack_bytes,
                     default_crate_name,
+                    heap,
                 )?
             }
-            _ => import_pack_into_sim_db(&ref_name, commit_oid, pack_bytes, default_crate_name)?,
+            _ => import_pack_into_sim_db(&ref_name, commit_oid, pack_bytes, default_crate_name, heap)?,
         };
         let snapshot = base.snapshot;
         Ok(Self::from_base(TreeSource::RemotePack { commit_oid, snapshot }, base, false, true))
@@ -378,6 +369,7 @@ impl SourceTree {
         home_dir: Option<&str>,
         head_tree_oid: Oid,
         files: &[WorkspaceFile<'_>],
+        heap: &'static Heap,
     ) -> Result<BaseTree, String> {
         let hex_bytes = head_tree_oid.hex();
         let oid_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
@@ -386,9 +378,9 @@ impl SourceTree {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Some(home) => {
                 let db_path = local_tree_codedb_file_path(home, oid_hex);
-                ingest_workspace_into_mapped_file(&db_path, &ref_name, head_tree_oid, files)
+                ingest_workspace_into_mapped_file(&db_path, &ref_name, head_tree_oid, files, heap)
             }
-            _ => ingest_workspace_into_sim_db(&ref_name, head_tree_oid, files),
+            _ => ingest_workspace_into_sim_db(&ref_name, head_tree_oid, files, heap),
         }
     }
 
@@ -418,7 +410,7 @@ impl SourceTree {
         let norm = normalize_rel(path);
         let mut guard = self.overlay.write().expect("source overlay lock");
         self.apply_edit_locked(&mut guard, norm, bytes, rust, stamp)?;
-        Ok(guard.overlay.root().clone())
+        Ok(guard.overlay.0.root().clone())
     }
 
     fn apply_edit_locked(
@@ -429,9 +421,10 @@ impl SourceTree {
         rust: Option<RustFile<'_>>,
         stamp: Option<sweep::Stamp>,
     ) -> Result<(), CodeDbError> {
-        let before = guard.overlay.stats();
-        guard.overlay.put(path, bytes, rust, Heap::process().alloc())?;
-        let after = guard.overlay.stats();
+        let before = guard.overlay.0.stats();
+        let alloc = guard.overlay.1.alloc();
+        guard.overlay.0.put(path, bytes, rust, alloc)?;
+        let after = guard.overlay.0.stats();
         if let Some(entry) = guard.entries.get_mut(path) {
             let content_id = match entry {
                 Some(meta) if before.noop_edits != after.noop_edits => meta.content_id,
@@ -459,8 +452,9 @@ impl SourceTree {
     pub(crate) fn try_mark_deleted(&self, path: &str) -> Result<(), CodeDbError> {
         let path = normalize_rel(path);
         let mut guard = self.overlay.write().expect("source overlay lock");
-        let before = guard.overlay.stats().hash_updates;
-        guard.overlay.delete(path, Heap::process().alloc())?;
+        let before = guard.overlay.0.stats().hash_updates;
+        let alloc = guard.overlay.1.alloc();
+        guard.overlay.0.delete(path, alloc)?;
         if self.has_disk_backing || self.base.files.contains_key(path) {
             guard.entries.insert(path.to_owned(), None);
         } else {
@@ -469,7 +463,7 @@ impl SourceTree {
         guard.dirty_paths.remove(path);
         self.stats
             .lthash_updates
-            .fetch_add(guard.overlay.stats().hash_updates - before, Ordering::Relaxed);
+            .fetch_add(guard.overlay.0.stats().hash_updates - before, Ordering::Relaxed);
         Ok(())
     }
 
@@ -525,9 +519,10 @@ impl SourceTree {
     /// The callback must not re-enter this tree because it borrows rows under the write lock.
     pub(crate) fn drain_deltas(&self, emit: impl FnMut(FileDelta<'_>)) -> usize {
         let mut guard = self.overlay.write().expect("source overlay lock");
-        let before = guard.overlay.stats();
-        let count = guard.overlay.drain_delta(emit, Heap::process().alloc());
-        let after = guard.overlay.stats();
+        let before = guard.overlay.0.stats();
+        let alloc = guard.overlay.1.alloc();
+        let count = guard.overlay.0.drain_delta(emit, alloc);
+        let after = guard.overlay.0.stats();
         self.stats
             .overlay_delta_hits
             .fetch_add(after.overlay_delta_hits - before.overlay_delta_hits, Ordering::Relaxed);
@@ -541,15 +536,15 @@ impl SourceTree {
     }
 
     pub(crate) fn workspace_lthash(&self) -> LtHash {
-        self.overlay.read().expect("source overlay lock").overlay.root().clone()
+        self.overlay.read().expect("source overlay lock").overlay.0.root().clone()
     }
 
     pub(crate) fn workspace_lthash_checksum(&self) -> [u8; 32] {
-        self.overlay.read().expect("source overlay lock").overlay.root_checksum()
+        self.overlay.read().expect("source overlay lock").overlay.0.root_checksum()
     }
 
     pub(crate) fn overlay_stats(&self) -> OverlayStats {
-        self.overlay.read().expect("source overlay lock").overlay.stats()
+        self.overlay.read().expect("source overlay lock").overlay.0.stats()
     }
 
     pub(crate) fn can_serve_authoritatively(&self) -> bool {
@@ -604,7 +599,7 @@ impl SourceTree {
                     continue;
                 }
             }
-            let Some(bytes) = guard.overlay.lookup(path) else { continue };
+            let Some(bytes) = guard.overlay.0.lookup(path) else { continue };
             if bytes.len() > remaining.min(crate::query_command::MAX_SINGLE_FILE_BYTES) {
                 continue;
             }
@@ -632,7 +627,7 @@ impl SourceTree {
         };
         hits.fetch_add(1, Ordering::Relaxed);
         self.stats.stat_calls_avoided.fetch_add(1, Ordering::Relaxed);
-        Lookup::Hit(entry.and_then(|meta| guard.overlay.lookup(path).map(|bytes| (bytes, meta))))
+        Lookup::Hit(entry.and_then(|meta| guard.overlay.0.lookup(path).map(|bytes| (bytes, meta))))
     }
 
     /// Answers `stat_checkout_entry` from the live workspace before falling back to disk.
@@ -726,7 +721,7 @@ impl SourceTree {
         if let Some(entries) = self.base.dir_entries(norm_dir) {
             for (name, is_dir) in entries {
                 let child_path = join_rel(norm_dir, name);
-                if !is_dir && guard.overlay.lookup(&child_path).is_none() {
+                if !is_dir && guard.overlay.0.lookup(&child_path).is_none() {
                     continue;
                 }
                 merged.insert(name.clone(), *is_dir);
@@ -775,9 +770,9 @@ impl SourceTree {
 
     fn dir_has_any_live_file(&self, dir: &str, guard: &OverlayHolder) -> bool {
         let prefix = dir_prefix(dir);
-        paths_under(&guard.entries, &prefix).any(|path| guard.overlay.lookup(path).is_some())
+        paths_under(&guard.entries, &prefix).any(|path| guard.overlay.0.lookup(path).is_some())
             || paths_under(&self.base.files, &prefix)
-                .any(|path| guard.overlay.lookup(path).is_some())
+                .any(|path| guard.overlay.0.lookup(path).is_some())
     }
 
     /// Fast-path leaf evaluator for [`sweep::Follow`] (`Slot`, `Manifest`, `MacroFile`, `Listing`):
@@ -824,7 +819,7 @@ impl SourceTree {
                     (Lookup::Hit(Some(_)), Lookup::Hit(Some(_))) => Lookup::Hit((
                         base_flag | sweep::BOTH,
                         None,
-                        ContentId::of("blaze-cli module at both 1", path.as_bytes()),
+                        ContentId::of(sweep::BOTH_DOMAIN, path.as_bytes()),
                     )),
                     (Lookup::Hit(Some((stamp, id))), Lookup::Hit(None)) => {
                         Lookup::Hit((base_flag, stamp, id))
@@ -1068,7 +1063,7 @@ fn local_tree_codedb_file_path(home_dir: &str, tree_oid_hex: &str) -> String {
     format!("{}/.blaze/codedb/tree-{tree_oid_hex}.blzdb", home_dir.trim_end_matches('/'))
 }
 
-fn try_open_cached_local_tree(home_dir: &str, head_tree_oid: Oid) -> Option<BaseTree> {
+fn try_open_cached_local_tree(home_dir: &str, head_tree_oid: Oid, heap: &'static Heap) -> Option<BaseTree> {
     let hex_bytes = head_tree_oid.hex();
     let oid_hex = core::str::from_utf8(&hex_bytes).ok()?;
     let db_path = local_tree_codedb_file_path(home_dir, oid_hex);
@@ -1076,7 +1071,7 @@ fn try_open_cached_local_tree(home_dir: &str, head_tree_oid: Oid) -> Option<Base
         return None;
     }
     let ref_name = format!("refs/trees/{oid_hex}");
-    open_base_tree_from_file(&db_path, &ref_name, head_tree_oid).ok()?
+    open_base_tree_from_file(&db_path, &ref_name, head_tree_oid, heap).ok()?
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1084,12 +1079,12 @@ fn open_base_tree_from_file(
     db_path: &str,
     ref_name: &str,
     tree_oid: Oid,
+    heap: &'static Heap,
 ) -> Result<Option<BaseTree>, String> {
     let cpath = std::ffi::CString::new(db_path).map_err(|_| String::from("invalid codedb path"))?;
     let sys_path = blaze_sys::Path::new(&cpath);
     let io = bstd::block::MappedFileIo::open_or_create(sys_path, CODEDB_MIN_BLOCKS)
         .map_err(|e| format!("open codedb `{db_path}`: {e}"))?;
-    let heap = blaze_own::Heap::process();
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap.alloc(), brand);
         let mut db = CodeDb::open(io, CodeDbConfig::DEFAULT, &alloc)
@@ -1097,7 +1092,7 @@ fn open_base_tree_from_file(
         let res = match db.get_ref(ref_name) {
             Some(snap) => match CodeDbBaseTree::over_snapshot(&mut db, snap, &alloc) {
                 Ok(tree) => {
-                    let base = BaseTree::from_codedb_tree(tree_oid, tree.into_workspace_overlay());
+                    let base = BaseTree::from_codedb_tree(tree_oid, tree.into_workspace_overlay(), heap);
                     Ok(Some(base))
                 }
                 Err(e) => Err(format!("BaseTree::over_snapshot: {e}")),
@@ -1114,6 +1109,7 @@ fn open_base_tree_from_file(
     _db_path: &str,
     _ref_name: &str,
     _tree_oid: Oid,
+    _heap: &'static Heap,
 ) -> Result<Option<BaseTree>, String> {
     Ok(None)
 }
@@ -1125,6 +1121,7 @@ fn import_pack_into_mapped_file(
     commit_oid: Oid,
     pack_bytes: &[u8],
     default_crate_name: &str,
+    heap: &'static Heap,
 ) -> Result<BaseTree, String> {
     if let Some(parent) = std::path::Path::new(db_path).parent() {
         std::fs::create_dir_all(parent)
@@ -1139,7 +1136,7 @@ fn import_pack_into_mapped_file(
     let sys_path = blaze_sys::Path::new(&cpath);
     let io = bstd::block::MappedFileIo::open_or_create(sys_path, min_pages)
         .map_err(|e| format!("open codedb `{db_path}`: {e}"))?;
-    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, default_crate_name)
+    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, default_crate_name, heap)
 }
 
 fn import_pack_into_sim_db(
@@ -1147,13 +1144,13 @@ fn import_pack_into_sim_db(
     commit_oid: Oid,
     pack_bytes: &[u8],
     default_crate_name: &str,
+    heap: &'static Heap,
 ) -> Result<BaseTree, String> {
-    let heap = blaze_own::Heap::process();
     let pages = (((pack_bytes.len() as u64).saturating_mul(4) / 4096).saturating_add(128))
         .clamp(256, SIM_CODEDB_BLOCKS);
     let io = SimBlockIo::new_4k(Blocks(pages), 0, heap.alloc())
         .map_err(|e| format!("SimBlockIo::new_4k: {e}"))?;
-    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, default_crate_name)
+    import_pack_over_io(io, ref_name, commit_oid, pack_bytes, default_crate_name, heap)
 }
 
 fn import_pack_over_io<B: bstd::block::BlockIoExt>(
@@ -1162,8 +1159,8 @@ fn import_pack_over_io<B: bstd::block::BlockIoExt>(
     commit_oid: Oid,
     pack_bytes: &[u8],
     default_crate_name: &str,
+    heap: &'static Heap,
 ) -> Result<BaseTree, String> {
-    let heap = blaze_own::Heap::process();
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap.alloc(), brand);
         let mut db = CodeDb::open(io, CodeDbConfig::DEFAULT, &alloc)
@@ -1205,7 +1202,7 @@ fn import_pack_over_io<B: bstd::block::BlockIoExt>(
                 return Err(format!("BaseTree::over_snapshot: {e}"));
             }
         };
-        let base = BaseTree::from_codedb_tree(commit_oid, tree.into_workspace_overlay());
+        let base = BaseTree::from_codedb_tree(commit_oid, tree.into_workspace_overlay(), heap);
         let _io = db.free(&alloc);
         Ok(base)
     })
@@ -1217,6 +1214,7 @@ fn ingest_workspace_into_mapped_file(
     ref_name: &str,
     tree_oid: Oid,
     files: &[WorkspaceFile<'_>],
+    heap: &'static Heap,
 ) -> Result<BaseTree, String> {
     if let Some(parent) = std::path::Path::new(db_path).parent() {
         std::fs::create_dir_all(parent)
@@ -1229,18 +1227,18 @@ fn ingest_workspace_into_mapped_file(
     let sys_path = blaze_sys::Path::new(&cpath);
     let io = bstd::block::MappedFileIo::open_or_create(sys_path, min_pages)
         .map_err(|e| format!("open codedb `{db_path}`: {e}"))?;
-    ingest_workspace_over_io(io, ref_name, tree_oid, files)
+    ingest_workspace_over_io(io, ref_name, tree_oid, files, heap)
 }
 
 fn ingest_workspace_into_sim_db(
     ref_name: &str,
     tree_oid: Oid,
     files: &[WorkspaceFile<'_>],
+    heap: &'static Heap,
 ) -> Result<BaseTree, String> {
-    let heap = blaze_own::Heap::process();
     let io = SimBlockIo::new_4k(Blocks(SIM_CODEDB_BLOCKS), 0, heap.alloc())
         .map_err(|e| format!("SimBlockIo::new_4k: {e}"))?;
-    ingest_workspace_over_io(io, ref_name, tree_oid, files)
+    ingest_workspace_over_io(io, ref_name, tree_oid, files, heap)
 }
 
 fn ingest_workspace_over_io<B: bstd::block::BlockIoExt>(
@@ -1248,8 +1246,8 @@ fn ingest_workspace_over_io<B: bstd::block::BlockIoExt>(
     ref_name: &str,
     tree_oid: Oid,
     files: &[WorkspaceFile<'_>],
+    heap: &'static Heap,
 ) -> Result<BaseTree, String> {
-    let heap = blaze_own::Heap::process();
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap.alloc(), brand);
         let mut db = CodeDb::open(io, CodeDbConfig::DEFAULT, &alloc)
@@ -1280,7 +1278,7 @@ fn ingest_workspace_over_io<B: bstd::block::BlockIoExt>(
                 return Err(format!("BaseTree::over_snapshot: {e}"));
             }
         };
-        let base = BaseTree::from_codedb_tree(tree_oid, tree.into_workspace_overlay());
+        let base = BaseTree::from_codedb_tree(tree_oid, tree.into_workspace_overlay(), heap);
         let _io = db.free(&alloc);
         Ok(base)
     })
@@ -1408,7 +1406,7 @@ mod tests {
                 .iter()
                 .map(|(&rel_path, &bytes)| WorkspaceFile { crate_name: "demo", rel_path, bytes })
                 .collect();
-            let base = SourceTree::ingest_workspace_base_tree(None, EMPTY_TREE_SHA1, &files)
+            let base = SourceTree::ingest_workspace_base_tree(None, EMPTY_TREE_SHA1, &files, test_heap())
                 .expect("seed immutable workspace snapshot");
             let tree = SourceTree::from_base(TreeSource::LocalDir, base, false, true);
             let rust = Some(RustFile { crate_name: "demo", edition: Edition::E2024 });
@@ -1461,7 +1459,7 @@ mod tests {
     #[test]
     fn bounded_source_collection_is_stable_across_observation_and_deletion() {
         let files = sample_workspace_files();
-        let base = SourceTree::ingest_workspace_base_tree(None, EMPTY_TREE_SHA1, &files)
+        let base = SourceTree::ingest_workspace_base_tree(None, EMPTY_TREE_SHA1, &files, test_heap())
             .expect("seed source snapshot");
         let tree = SourceTree::from_base(TreeSource::LocalDir, base, false, true);
         let before = tree.collect_rs_files_under("", &[], 1, usize::MAX);
@@ -1500,7 +1498,7 @@ mod tests {
 
     #[test]
     fn unresolved_descendant_does_not_prove_a_directory_exists() {
-        let tree = SourceTree::from_base(TreeSource::LocalDir, BaseTree::empty(), true, true);
+        let tree = SourceTree::from_base(TreeSource::LocalDir, BaseTree::empty(test_heap()), true, true);
         tree.apply_workspace_edit("src/lib.rs", b"fn value() {}", None).expect("seed source");
         assert!(matches!(tree.stat("src"), Lookup::Hit(Some(meta)) if meta.dir));
         tree.mark_dirty_path("src/lib.rs");
@@ -1541,7 +1539,7 @@ mod tests {
     fn local_git_base_tree_and_dirty_overlay_serve_sweep_and_units_with_zero_disk_stats() {
         let head_tree_oid = Oid([0x42; 20]);
         let files = sample_workspace_files();
-        let base = SourceTree::ingest_workspace_base_tree(None, head_tree_oid, &files)
+        let base = SourceTree::ingest_workspace_base_tree(None, head_tree_oid, &files, test_heap())
             .expect("ingest workspace into blaze-code-db");
         assert_eq!(base.file_count(), 3, "BaseTree must hold all 3 ingested workspace files");
 
@@ -1667,7 +1665,7 @@ mod tests {
         )
         .unwrap();
 
-        let tree = Arc::new(SourceTree::open_local(&cx, &root, None, frame));
+        let tree = Arc::new(SourceTree::open_local(&cx, &root, None, frame, test_heap()));
         assert_eq!(tree.source, TreeSource::LocalDir);
         assert_eq!(tree.tree_oid, EMPTY_TREE_SHA1);
         assert_eq!(tree.base_file_count(), 0);
@@ -1728,7 +1726,7 @@ mod tests {
 
         let commit_oid = Oid([0xab; 20]);
         let tree = Arc::new(
-            SourceTree::open_or_import_remote_pack(None, commit_oid, &pack_bytes, "demo")
+            SourceTree::open_or_import_remote_pack(None, commit_oid, &pack_bytes, "demo", heap)
                 .expect("stream PACK v2 into blaze-code-db BaseTree"),
         );
         assert!(

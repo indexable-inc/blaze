@@ -11,7 +11,7 @@ blaze-cad-field	0	0	1	0	0
 blaze-cad-mesh	0	0	1	0	0
 blaze-cad-out	0	0	1	0	0
 blaze-cad-picture	0	0	1	0	0
-blaze-cli	0	1	0	1	0
+blaze-cli	0	1	0	0	0
 blaze-core	0	2	0	0	0
 blaze-deflate	0	0	1	0	0
 blaze-file-items	2	0	0	0	0

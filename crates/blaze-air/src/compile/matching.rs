@@ -11,7 +11,6 @@ const RESULT: u32 = u32::MAX - 31;
 const OPTION: u32 = u32::MAX - 15;
 const SCALARS: [Ty; 4] = [Ty::Unit, Ty::I64, Ty::U64, Ty::Bool];
 
-#[derive(Clone)]
 struct Variant<'a> {
     name: &'a str,
     fields: Vec<Ty>,
@@ -21,6 +20,41 @@ struct Enum<'a> {
     id: u32,
     name: &'a str,
     variants: Vec<Variant<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct VariantView<'a> {
+    name: &'a str,
+    fields: &'a [Ty],
+}
+
+enum Variants<'a> {
+    Declared(&'a [Variant<'a>]),
+    Builtin([VariantView<'a>; 2]),
+}
+
+impl<'a> Variants<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Declared(variants) => variants.len(),
+            Self::Builtin(variants) => variants.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> VariantView<'a> {
+        match *self {
+            Self::Declared(variants) => {
+                let variant = &variants[index];
+                VariantView { name: variant.name, fields: &variant.fields }
+            }
+            Self::Builtin(variants) => variants[index],
+        }
+    }
+
+    fn find(&self, name: &str) -> Option<(usize, VariantView<'a>)> {
+        (0..self.len()).map(|index| (index, self.get(index)))
+            .find(|(_, variant)| variant.name == name)
+    }
 }
 
 pub(super) struct Enums<'a>(Vec<Enum<'a>>);
@@ -36,14 +70,14 @@ impl<'a> Enums<'a> {
             if file.item_kind[i] != ItemKind::Enum as u8 { continue; }
             let range = file.item_sig_tokens[i];
             let mut cursor = Cursor::new(file, range.start, range.end);
-            if let Ok(variants) = Self::declaration(&mut cursor) {
-                enums.push(Enum { id: i as u32, name: file.item_name_text(i), variants });
+            if let Ok(declaration) = Self::declaration(&mut cursor, i as u32, file.item_name_text(i)) {
+                enums.push(declaration);
             }
         }
         Self(enums)
     }
 
-    fn declaration(cursor: &mut Cursor<'a>) -> Result<Vec<Variant<'a>>, Error> {
+    fn declaration(cursor: &mut Cursor<'a>, id: u32, name: &'a str) -> Result<Enum<'a>, Error> {
         cursor.eat("pub");
         cursor.expect("enum")?;
         cursor.name()?;
@@ -73,7 +107,7 @@ impl<'a> Enums<'a> {
                 break;
             }
         }
-        Ok(variants)
+        Ok(Enum { id, name, variants })
     }
 
     pub(super) fn parse_type(&self, cursor: &mut Cursor<'a>) -> Result<Ty, Error> {
@@ -104,38 +138,40 @@ impl<'a> Enums<'a> {
         self.0.iter().find(|e| e.name == name).map(|e| e.id)
     }
 
-    fn variants(&self, id: u32) -> Option<Vec<Variant<'a>>> {
+    fn variants(&self, id: u32) -> Option<Variants<'_>> {
+        static FIELDS: [[Ty; 1]; 4] = [[Ty::Unit], [Ty::I64], [Ty::U64], [Ty::Bool]];
         match id {
             RESULT..OPTION => {
                 let i = (id - RESULT) as usize;
-                Some(vec![
-                    Variant { name: "Ok", fields: vec![SCALARS[i % 4]] },
-                    Variant { name: "Err", fields: vec![SCALARS[i / 4]] },
-                ])
+                Some(Variants::Builtin([
+                    VariantView { name: "Ok", fields: &FIELDS[i % 4] },
+                    VariantView { name: "Err", fields: &FIELDS[i / 4] },
+                ]))
             }
             OPTION..=u32::MAX => {
-                let payload = *SCALARS.get((id - OPTION) as usize)?;
-                Some(vec![Variant { name: "None", fields: vec![] }, Variant {
-                    name: "Some", fields: vec![payload],
-                }])
+                let payload = FIELDS.get((id - OPTION) as usize)?;
+                Some(Variants::Builtin([
+                    VariantView { name: "None", fields: &[] },
+                    VariantView { name: "Some", fields: payload },
+                ]))
             }
-            _ => self.0.iter().find(|e| e.id == id).map(|e| e.variants.clone()),
+            _ => self.0.iter().find(|e| e.id == id).map(|e| Variants::Declared(&e.variants)),
         }
     }
 
     pub(super) fn try_spec(&self, ty: Ty) -> Option<(u32, Ty)> {
         let Ty::Enum(id) = ty else { return None; };
         let variants = self.variants(id)?;
-        let names = match variants.as_slice() {
-            [a, b] => (a.name, b.name),
-            _ => return None,
-        };
+        if variants.len() != 2 {
+            return None;
+        }
+        let names = (variants.get(0).name, variants.get(1).name);
         let success = match names {
             ("Ok", "Err") | ("Some", "None") => 0,
             ("Err", "Ok") | ("None", "Some") => 1,
             _ => return None,
         };
-        match variants[success].fields.as_slice() {
+        match variants.get(success).fields {
             &[ty] => Some((success as u32, ty)),
             _ => None,
         }
@@ -147,8 +183,8 @@ impl<'a> Enums<'a> {
             let (success, _) = self.try_spec(ty)?;
             let tag = 1 - success;
             let variants = self.variants(id)?;
-            let variant = &variants[tag as usize];
-            let payload = match variant.fields.as_slice() {
+            let variant = variants.get(tag as usize);
+            let payload = match variant.fields {
                 &[ty] if variant.name == "Err" => Some(ty),
                 &[] if variant.name == "None" => None,
                 _ => return None,
@@ -215,8 +251,9 @@ impl<'a> Compiler<'a> {
     }
 
     fn enum_constructor(&mut self, id: u32, name: &str) -> Result<u32, Error> {
-        let variants = self.enums.variants(id).ok_or_else(|| self.cursor.unsupported())?;
-        let (tag, variant) = variants.iter().enumerate().find(|(_, v)| v.name == name)
+        let enums = self.enums;
+        let variants = enums.variants(id).ok_or_else(|| self.cursor.unsupported())?;
+        let (tag, variant) = variants.find(name)
             .ok_or_else(|| self.cursor.unsupported())?;
         let ty = Ty::Enum(id);
         let mut value = self.emit(Op::EnumStart, ty, &[tag as u32]);
@@ -263,7 +300,7 @@ impl<'a> Compiler<'a> {
         Err(self.cursor.unsupported())
     }
 
-    fn match_pattern(&mut self, ty: Ty, variants: &[Variant<'_>]) -> Result<Pattern<'a>, Error> {
+    fn match_pattern(&mut self, ty: Ty, variants: &Variants<'_>) -> Result<Pattern<'a>, Error> {
         if let Ty::Enum(id) = ty {
             if self.cursor.peek() != "_" && identifier(self.cursor.peek()) {
                 let first = self.cursor.name()?;
@@ -279,7 +316,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     first
                 };
-                if let Some((tag, variant)) = variants.iter().enumerate().find(|(_, v)| v.name == name) {
+                if let Some((tag, variant)) = variants.find(name) {
                     let mut fields = Vec::new();
                     if !variant.fields.is_empty() {
                         self.cursor.expect("(")?;
@@ -301,11 +338,11 @@ impl<'a> Compiler<'a> {
         self.field_pattern(ty).map(Pattern::Value)
     }
 
-    fn match_filter(&mut self, condition: u32, failures: &mut Vec<u32>) {
+    fn match_filter(&mut self, condition: u32) -> u32 {
         let branch = self.emit(Op::Branch, Ty::Unit, &[condition, 0, 0]);
         let yes = self.start_block();
         self.patch(branch, 1, yes);
-        failures.push(branch);
+        branch
     }
 
     fn match_binding(&mut self, name: &'a str, ty: Ty, value: u32, scope: usize) -> Result<(), Error> {
@@ -334,11 +371,12 @@ impl<'a> Compiler<'a> {
     pub(super) fn match_expression(&mut self) -> Result<u32, Error> {
         let scrutinee = self.expression(0)?;
         let ty = self.air.tys[scrutinee as usize];
+        let enums = self.enums;
         let (discriminant, variants) = if let Ty::Enum(id) = ty {
-            let variants = self.enums.variants(id).ok_or_else(|| self.cursor.unsupported())?;
+            let variants = enums.variants(id).ok_or_else(|| self.cursor.unsupported())?;
             (Some(self.emit(Op::Discriminant, Ty::I64, &[scrutinee])), variants)
         } else {
-            (None, Vec::new())
+            (None, Variants::Declared(&[]))
         };
         self.cursor.expect("{")?;
         let slot = self.place(Ty::Unit, true, None);
@@ -364,16 +402,16 @@ impl<'a> Compiler<'a> {
                     if !exhaustive {
                         let tag = self.constant(tag as i64, Ty::I64);
                         let condition = self.emit(Op::Eq, Ty::Bool, &[discriminant.expect("enum pattern"), tag]);
-                        self.match_filter(condition, &mut failed_tests);
+                        failed_tests.push(self.match_filter(condition));
                     }
                     for (field, pattern) in fields.into_iter().enumerate() {
                         if matches!(pattern, FieldPattern::Ignore) { continue; }
-                        let field_ty = variants[tag].fields[field];
+                        let field_ty = variants.get(tag).fields[field];
                         let value = self.emit(Op::Payload, field_ty, &[scrutinee, field as u32]);
                         match pattern {
                             FieldPattern::Literal(literal) => {
                                 let condition = self.emit(Op::Eq, Ty::Bool, &[value, literal]);
-                                self.match_filter(condition, &mut failed_tests);
+                                failed_tests.push(self.match_filter(condition));
                             }
                             FieldPattern::Bind(name) => arm_bindings.push((name, field_ty, value)),
                             FieldPattern::Ignore => unreachable!(),
@@ -387,7 +425,7 @@ impl<'a> Compiler<'a> {
                     }
                     if !exhaustive {
                         let condition = self.emit(Op::Eq, Ty::Bool, &[scrutinee, literal]);
-                        self.match_filter(condition, &mut failed_tests);
+                        failed_tests.push(self.match_filter(condition));
                     }
                 }
                 Pattern::Value(FieldPattern::Bind(name)) => {
@@ -400,7 +438,7 @@ impl<'a> Compiler<'a> {
                 exhaustive = last_arm;
                 if !exhaustive {
                     let always = self.constant(1, Ty::Bool);
-                    self.match_filter(always, &mut failed_tests);
+                    failed_tests.push(self.match_filter(always));
                 }
             }
             for (name, ty, value) in arm_bindings {
