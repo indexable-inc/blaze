@@ -334,8 +334,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   min-height: 44px;
   color: var(--ink);
 }
+.logo-flame {
+  margin-bottom: 3px;
+}
 .logo-word {
-  padding-bottom: 3px;
+  padding-bottom: 0;
   font: 400 33px/1 var(--pixel);
   font-variant-ligatures: none;
 }
@@ -475,10 +478,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .hero .logo-flame {
   width: 44px;
   height: 56px;
+  margin-bottom: 4px;
   filter: drop-shadow(4px 0 0 var(--night)) drop-shadow(-4px 0 0 var(--night)) drop-shadow(0 4px 0 var(--night)) drop-shadow(0 -4px 0 var(--night));
 }
 .hero .logo-word {
-  padding-bottom: 8px;
+  padding-bottom: 0;
   font-size: 44px;
   text-shadow:
     4px 0 0 var(--night), -4px 0 0 var(--night), 0 -4px 0 var(--night), 4px -4px 0 var(--night), -4px -4px 0 var(--night),
@@ -1641,7 +1645,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 }
 .dz-night { fill: var(--night); }
 .foot-logo { gap: 9px; margin-right: 12px; color: var(--hud-ink); }
-.foot-logo .logo-word { padding-bottom: 2px; font-size: 22px; text-shadow: none; }
+.foot-logo .logo-flame { margin-bottom: 2px; }
+.foot-logo .logo-word { padding-bottom: 0; font-size: 22px; text-shadow: none; }
 .footer-night .footer-links { margin-right: auto; }
 .footer-night .lnk { color: var(--hud-ink); }
 .footer-night .lnk:hover, .foot-logo:hover { color: var(--flame); }
@@ -1732,10 +1737,11 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .hero .logo-flame {
     width: 33px;
     height: 42px;
+    margin-bottom: 3px;
     filter: drop-shadow(3px 0 0 var(--night)) drop-shadow(-3px 0 0 var(--night)) drop-shadow(0 3px 0 var(--night)) drop-shadow(0 -3px 0 var(--night));
   }
   .hero .logo-word {
-    padding-bottom: 5px;
+    padding-bottom: 0;
     font-size: 33px;
     text-shadow: none;
   }
@@ -1845,8 +1851,8 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .hud-chip { padding-inline: 10px; }
   .bar .chip-ext { display: none; }
   .hero .logo { gap: 8px; }
-  .hero .logo-flame { width: 22px; height: 28px; }
-  .hero .logo-word { padding-bottom: 3px; font-size: 22px; }
+  .hero .logo-flame { width: 22px; height: 28px; margin-bottom: 2px; }
+  .hero .logo-word { padding-bottom: 0; font-size: 22px; }
 }
 @media (max-width: 400px) {
   .claim-x { font-size: 55px; }

@@ -34,7 +34,7 @@ html, body { margin: 0; width: ${w}px; height: ${h}px; overflow: hidden; backgro
 .still { position: absolute; inset: 0; width: ${w}px; height: ${h}px; object-fit: cover; object-position: 50% ${STILL_Y}%; }
 .shade { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(12,16,13,0) 40%, rgba(12,16,13,.5) 70%); }
 .logo { position: absolute; left: 56px; top: 44px; display: flex; align-items: flex-end; gap: 16px; color: #fff6dc; font: 400 55px/1 Departure; text-shadow: 5px 0 0 #121713, -5px 0 0 #121713, 0 -5px 0 #121713, 0 5px 0 #121713, 5px 5px 0 #121713, -5px 5px 0 #121713, 5px -5px 0 #121713, -5px -5px 0 #121713, 0 10px 0 #121713, 5px 10px 0 #121713, -5px 10px 0 #121713; }
-.logo svg { width: 55px; height: 70px; margin-bottom: 8px; filter: drop-shadow(5px 0 0 #121713) drop-shadow(-5px 0 0 #121713) drop-shadow(0 5px 0 #121713) drop-shadow(0 -5px 0 #121713); }
+.logo svg { width: 55px; height: 70px; margin-bottom: 5px; filter: drop-shadow(5px 0 0 #121713) drop-shadow(-5px 0 0 #121713) drop-shadow(0 5px 0 #121713) drop-shadow(0 -5px 0 #121713); }
 .words { position: absolute; right: 24px; top: 150px; width: 620px; }
 h1 { margin: 0; font: 400 calc(5px * 56 / 3) / 80px Jersey; color: #fbf1d4; text-shadow: ${cast}; -webkit-font-smoothing: none; }
 p { margin: 26px 0 0; font: 400 22px/1 Departure; letter-spacing: 0.02em; color: #f6c55a; text-shadow: 2px 2px 0 #0b100e; }

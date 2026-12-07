@@ -1179,7 +1179,7 @@
 			]
 		},
 		"inputs": {
-			"scripts/og-card.ts": "e0718110f8cc946c3b961da7b74f7aa69c3178ce101d58907b33cb7079fd22da",
+			"scripts/og-card.ts": "ff01d5d61a9f20265ca8d994dbd0c000e461fddbfbcb6bd2dc609f7c265c7ba9",
 			"scripts/world-art.ts": "9908eca9a809d90a04d4121db72aca92f28c19bf954f2d141460b3a12b99e426",
 			"static/brand/first-fire-night.webp": "671a65dae2fad1ed14a2fba923cb9216b114432735164d3c1b21aab4e1376862",
 			"static/fonts/DepartureMono-Regular-subset.woff2": "4cd9614dadb7092b6c4b76fd0e3c83d71c09c50152438dbad1ffba2731e4d93a",
@@ -1187,9 +1187,9 @@
 			"static/fonts/Jersey10-Regular-subset.woff2": "fb9a73fb30e2bab7a5627512f0235cecc97e0e09b798802c35807a9a49caf42e",
 			"gen/home.ts#flameSvg()": "50a621c8015cf7e08c10efad0fd39f36ede2632c7ebd0f4aaf39f27d92bd5bac"
 		},
-		"digest": "c62ca52acd76c66e6b79465150dceb55edc8ab47ac2c502311291e393748e02c",
-		"sha256": "7e50ff39773b77ddb0bd22c63b9faf9e93ee2bb5a513636f4a3508d8e6beed0f",
-		"bytes": 249555
+		"digest": "ca1f3bb317c6e76397b29b57ea379bd09d8def03e7b0d3f6e74e9fe0afb60115",
+		"sha256": "a2a572fa53ae773e2a1494eecea052854453091e6d23d8ee93bc4be9184f225e",
+		"bytes": 249579
 	},
 	"og-video": {
 		"file": "static/og.mp4",
@@ -1233,7 +1233,7 @@
 		},
 		"inputs": {
 			"client/hero.ts": "adbc1feaf41c8c704b28d88245e9fbf8cfd632f3001ab274d2f690e431bb592d",
-			"client/lib/audio-world.ts": "b6126c1747a4a95bbef77435fb856ef8cc8507991dd51cfe42ba0ae953334db2",
+			"client/lib/audio-world.ts": "15b07a53e20d2de1095c68a2c066baeb5cb6b3b50893addd6b1069b84ca69684",
 			"client/lib/film-voices.ts": "ed9e24945e7b4479b610c17c4e2e676125aebf69cfa85bdd05a00adbf882893e",
 			"client/lib/hero/actors.ts": "16168a58b3d9dc671132821bebd5f1e9244580b19752ca03c5a43a5e2d154507",
 			"client/lib/hero/atlas.ts": "b419eea34e9fffebe90c4a1160f34889ab03cea80bc80793333bd5a0432488f1",
@@ -1274,15 +1274,15 @@
 			"client/lib/hero/world.ts": "da4d9dbd05fb4448e73e09b8cc5f1ecacb247be9730583a62a93155a82ee666d",
 			"client/lib/hero/worms.ts": "82f2b04d65c09546c9e7483cbc99abac10f555f190b617333541d96671e1e221",
 			"scripts/hero-shot.ts": "ab50e0948bbd676df520ad463a80d054700ba9bde183617dd35b60f1b9b39867",
-			"scripts/og-card.ts": "e0718110f8cc946c3b961da7b74f7aa69c3178ce101d58907b33cb7079fd22da",
+			"scripts/og-card.ts": "ff01d5d61a9f20265ca8d994dbd0c000e461fddbfbcb6bd2dc609f7c265c7ba9",
 			"scripts/og-video.ts": "9454de1e51f500c8c72f243f806c60decd02335675577a28b0bd1b3a3ceccfc3",
 			"static/fonts/DepartureMono-Regular-subset.woff2": "4cd9614dadb7092b6c4b76fd0e3c83d71c09c50152438dbad1ffba2731e4d93a",
 			"static/fonts/InterVariable-latin.woff2": "f99923527d2ddaf2650aa3c77716fb6f3ee5891fbbb0d0ee10501f86e4a2f97c",
 			"static/fonts/Jersey10-Regular-subset.woff2": "fb9a73fb30e2bab7a5627512f0235cecc97e0e09b798802c35807a9a49caf42e",
 			"gen/home.ts#flameSvg()": "50a621c8015cf7e08c10efad0fd39f36ede2632c7ebd0f4aaf39f27d92bd5bac"
 		},
-		"digest": "cd2b142432b9646a074c0a3681ae6a21f3f8e2cc342c48024fa45e38dba04819",
-		"sha256": "7de1d815197f7974d14b42dcdf4b9093cc433f0e5aa19c3d594bff8f2e2fc8ae",
-		"bytes": 1752374
+		"digest": "f725230b440a672bd571a9a8afbeff707bf2b78d8962a5672e6252e0e185efd2",
+		"sha256": "0e069d15c127488a3328eb0f450db58ecc3f1ce77f2a39d80de2c294e4ca09aa",
+		"bytes": 1753465
 	}
 }
