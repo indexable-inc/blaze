@@ -7585,7 +7585,7 @@ fn pre_emit_dedup_missed_singletons<'a, R: LtoRunner>(
                     *slot = slot.saturating_add(u_rem);
                 }
             } else if u_rem > 0
-                && let Some(slot) = has_live_dup.get_mut(cur)
+                && let Some(slot) = has_live_dup.0.get_mut(cur)
             {
                 // A `diff_sym` duplicate (`is_self_recursive` or Pass-2 aliased) cannot be inlined
                 // by its callers, so any remaining caller of `u` prevents `cur` from being

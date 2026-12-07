@@ -8915,7 +8915,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             _ => return Err(malformed("a call task on another expression")),
         };
         if let Some((witness_val, slot)) = self.witness_call_slot(e, instance)? {
-            return self.witness_call(e, instance, &list, witness_val, slot, overloaded);
+            return self.witness_call(e, instance, &list.0, witness_val, slot, overloaded);
         }
         if let Some(DynSlot { slot, by_value, .. }) = self.dyn_slot(e, instance)? {
             self.refuse_tracked_slot(e, instance)?;

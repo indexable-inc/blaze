@@ -5978,7 +5978,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     let mut traits_to_load: AVec<'f, ItemKey> = AVec::new_in(fn_alloc);
     if let (Some((body, _)), Some(done)) = (
         program.function(i).body,
-        core.checked.get(i).and_then(Option::as_ref),
+        core.checked.as_slice().get(i).and_then(Option::as_ref),
     ) {
         let view = body.view(program.body_types(i));
         let checked_tys = done.types.view();
@@ -6052,7 +6052,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         let Some((body, _)) = program.function(i).body else {
             return Ok(None);
         };
-        let Some(done) = core.checked.get(i).and_then(Option::as_ref) else {
+        let Some(done) = core.checked.as_slice().get(i).and_then(Option::as_ref) else {
             return Ok(None);
         };
         let sig = program.sig(i);
@@ -6176,7 +6176,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         return Ok(None);
     };
 
-    let checked_tys = match core.checked.get(i).and_then(Option::as_ref) {
+    let checked_tys = match core.checked.as_slice().get(i).and_then(Option::as_ref) {
         Some(done) => done.types.view(),
         None => return Ok(None),
     };

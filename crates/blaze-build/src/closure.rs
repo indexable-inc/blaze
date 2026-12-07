@@ -1475,19 +1475,19 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
         let (params, rets) = self.sig_of(&passes, self.ret_pass);
         let (callee_params, callee_rets) = self.sig_of(&callee_passes, callee_ret_pass);
-        let own = self.b.sig(Conv::C, Variadic::No, &params, &rets);
+        let own = self.b.sig(Conv::C, Variadic::No, &params.0, &rets.0);
         self.b.set_signature(own);
         self.mark_nounwind(owner, abi, true)?;
         let entry = self.create();
-        self.reached[entry.index()] = true;
+        self.reached.0[entry.index()] = true;
         self.begin(entry);
 
-        let mut own_vals = Vec::with_capacity_in(params.len(), self.alloc);
-        for p in params.iter() {
+        let mut own_vals = Vec::with_capacity_in(params.0.len(), self.alloc);
+        for p in params.0.iter() {
             own_vals.push(self.b.param(p.ty));
         }
         let mut next = own_vals.iter().copied();
-        let mut call_args = Vec::with_capacity_in(callee_params.len(), self.alloc);
+        let mut call_args = Vec::with_capacity_in(callee_params.0.len(), self.alloc);
         let mut needs_call_frame = false;
 
         // Return pointer (`sret`) adaptation when output is indirect in either concrete or witness ABI.
@@ -1596,7 +1596,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let vt_ptr = self.vtable_addr(table)?;
             call_args.push(vt_ptr);
         }
-        let callee_sig = self.b.sig(Conv::C, Variadic::No, &callee_params, &callee_rets);
+        let callee_sig = self.b.sig(Conv::C, Variadic::No, &callee_params.0, &callee_rets.0);
         let callee_place = self.ref_place(witness_target);
         let callee_ref = self.b.reference(RefKind::Func, callee_place);
 
@@ -1604,7 +1604,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let mut gpr_slots: usize = 0;
         let mut fp_slots: usize = 0;
         let mut has_byval = false;
-        for p in callee_params.iter() {
+        for p in callee_params.0.iter() {
             match p.kind {
                 blaze_lir::func::ParamKind::Sret => continue,
                 blaze_lir::func::ParamKind::Byval => {
@@ -1642,7 +1642,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     _ => self.b.ret(&[]),
                 }
             } else {
-                match rets.len() {
+                match rets.0.len() {
                     0 => self.b.ret(&[]),
                     1 => self.b.ret(&[res]),
                     n => {
@@ -1820,9 +1820,10 @@ pub(crate) fn build_witness_trampoline<A: Allocator + Copy>(
     let checked = empty_record(subst.scratch);
     let body = empty_view(owner, checked.types.view());
     with_brand(|brand| {
+        let erased = blaze_own::Erased::new(alloc);
         let balloc = BrandedAlloc::new(alloc, brand);
         let mut w = LinearGuard::new(
-            Walk::new(&body, &checked, subst, adts, alloc, &balloc),
+            Walk::new(&body, &checked, subst, adts, alloc, erased.handle(), &balloc),
             move |w| w.free(&balloc),
         );
         w.run_witness_trampoline(owner, sig, witness_target, tables)?;

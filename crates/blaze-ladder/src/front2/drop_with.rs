@@ -1255,19 +1255,19 @@ using alloc: Alloc<'a>
         // `b: a`), while keeping distinct/one-way placeholders strictly incompatible.
         for &(a, b) in flow.known.iter() {
             if a == cur
-                && let Some(slot) = seen.get_mut(b.index())
+                && let Some(slot) = seen.0.get_mut(b.index())
                 && !*slot
                 && flow.known.iter().any(|&(x, y)| x == b && y == a)
             {
                 *slot = true;
-                stack.push(b);
+                stack.0.push(b);
             } else if b == cur
-                && let Some(slot) = seen.get_mut(a.index())
+                && let Some(slot) = seen.0.get_mut(a.index())
                 && !*slot
                 && flow.known.iter().any(|&(x, y)| x == b && y == a)
             {
                 *slot = true;
-                stack.push(a);
+                stack.0.push(a);
             }
         }
     }
@@ -1791,22 +1791,22 @@ using alloc: Alloc<'a>
             break;
         }
         let blk_row = body.block(bd::Block(blaze_own::blaze_int::Int::saturate::<u32>(b)));
-        if let Some(li_row) = live_in.get(row(b)) {
+        if let Some(li_row) = live_in.as_slice().get(row(b)) {
             cur_live.copy_from_slice(li_row);
         }
-        if let Some(di_row) = discr_in.get(discr_row(b)) {
+        if let Some(di_row) = discr_in.as_slice().get(discr_row(b)) {
             cur_discr.copy_from_slice(di_row);
         }
         discr_source.fill(None);
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        if is_cleanup && cleanup_init_reached.get(b).copied().unwrap_or(false) {
-            if let Some(r) = cleanup_init_in.get(row(b)) {
+        if is_cleanup && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false) {
+            if let Some(r) = cleanup_init_in.as_slice().get(row(b)) {
                 cur_init.copy_from_slice(r);
             }
-            if let Some(r) = cleanup_maybe_init_in.get(row(b)) {
+            if let Some(r) = cleanup_maybe_init_in.as_slice().get(row(b)) {
                 cur_maybe_init.copy_from_slice(r);
             }
-            if let Some(r) = cleanup_any_init_in.get(row(b)) {
+            if let Some(r) = cleanup_any_init_in.as_slice().get(row(b)) {
                 cur_any_init.copy_from_slice(r);
             }
         } else {
@@ -1821,10 +1821,10 @@ using alloc: Alloc<'a>
                     let li = l.index();
                     if li < n_locals {
                         bit_set(cur_live.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
-                        if let Some(slot) = discr_source.get_mut(li) {
+                        if let Some(slot) = discr_source.as_mut_slice().get_mut(li) {
                             *slot = None;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1841,10 +1841,10 @@ using alloc: Alloc<'a>
                         bit_clear(cur_init.as_mut_slice(), li);
                         bit_clear(cur_maybe_init.as_mut_slice(), li);
                         bit_clear(cur_any_init.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
-                        if let Some(slot) = discr_source.get_mut(li) {
+                        if let Some(slot) = discr_source.as_mut_slice().get_mut(li) {
                             *slot = None;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1857,10 +1857,10 @@ using alloc: Alloc<'a>
                 bd::StmtKind::Assign { dest, value } => {
                     let dl = body.place(dest).local.index();
                     if dl < n_locals {
-                        if let Some(slot) = cur_discr.get_mut(dl) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(dl) {
                             *slot = KnownDiscr::Unknown;
                         }
-                        if let Some(slot) = discr_source.get_mut(dl) {
+                        if let Some(slot) = discr_source.as_mut_slice().get_mut(dl) {
                             *slot = None;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1874,7 +1874,7 @@ using alloc: Alloc<'a>
                         {
                             let sl = body.place(src).local.index();
                             if sl < n_locals
-                                && let Some(slot) = discr_source.get_mut(dl)
+                                && let Some(slot) = discr_source.as_mut_slice().get_mut(dl)
                             {
                                 *slot = Some(sl);
                             }
@@ -1888,7 +1888,7 @@ using alloc: Alloc<'a>
                     {
                         let bl = body.place(place).local.index();
                         if bl < n_locals {
-                            if let Some(slot) = cur_discr.get_mut(bl) {
+                            if let Some(slot) = cur_discr.as_mut_slice().get_mut(bl) {
                                 *slot = KnownDiscr::Unknown;
                             }
                             for ds in discr_source.iter_mut() {
@@ -1902,7 +1902,7 @@ using alloc: Alloc<'a>
                 bd::StmtKind::SetDiscriminant { place, .. } | bd::StmtKind::Deinit(place) => {
                     let pl = body.place(place).local.index();
                     if pl < n_locals {
-                        if let Some(slot) = cur_discr.get_mut(pl) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(pl) {
                             *slot = KnownDiscr::Unknown;
                         }
                         for ds in discr_source.iter_mut() {
@@ -1915,7 +1915,7 @@ using alloc: Alloc<'a>
                 bd::StmtKind::Goto(t) => {
                     propagate_live(t.index(), &cur_live, &mut reached, &mut live_in, &mut work);
                     propagate_discr(t.index(), &cur_discr, None, &mut discr_in, &mut work);
-                    if is_cleanup && cleanup_init_reached.get(b).copied().unwrap_or(false) {
+                    if is_cleanup && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false) {
                         propagate_cleanup_init(
                             t.index(),
                             &cur_init,
@@ -1933,7 +1933,7 @@ using alloc: Alloc<'a>
                     let switched_enum = match on {
                         bd::Operand::Copy(p) | bd::Operand::Move(p) if body.place(p).proj.is_none() => {
                             let dl = body.place(p).local.index();
-                            discr_source.get(dl).copied().flatten()
+                            discr_source.as_slice().get(dl).copied().flatten()
                         }
                         _ => None,
                     };
@@ -2160,7 +2160,7 @@ using alloc: Alloc<'a>
                     if let bd::Unwind::Cleanup(cb) = unwind {
                         let dropped_l = body.place(place).local.index();
                         let was_live = bit_get(cur_live.as_slice(), dropped_l);
-                        if local_needs_drop.get(dropped_l).copied().unwrap_or(false) {
+                        if local_needs_drop.as_slice().get(dropped_l).copied().unwrap_or(false) {
                             bit_clear(cur_live.as_mut_slice(), dropped_l);
                         }
                         propagate_live(cb.index(), &cur_live, &mut reached, &mut live_in, &mut work);
@@ -2224,14 +2224,14 @@ using alloc: Alloc<'a>
                             // A `!needs_drop` reference or `Copy` handle (`&BrandedAlloc`, `Alloc`)
                             // has its `Drop` elaborated to a no-op `Goto`, so it stays live and
                             // initialized for earlier parameters dropped later in the cleanup chain.
-                            if local_needs_drop.get(dropped_l).copied().unwrap_or(false) {
+                            if local_needs_drop.as_slice().get(dropped_l).copied().unwrap_or(false) {
                                 bit_clear(cur_live.as_mut_slice(), dropped_l);
                                 bit_clear(cur_init.as_mut_slice(), dropped_l);
                             }
                             bit_clear(cur_maybe_init.as_mut_slice(), dropped_l);
                             bit_clear(cur_any_init.as_mut_slice(), dropped_l);
                         }
-                        if cleanup_init_reached.get(b).copied().unwrap_or(false) {
+                        if cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false) {
                             propagate_cleanup_init(
                                 target.index(),
                                 &cur_init,
@@ -2424,15 +2424,15 @@ using alloc: Alloc<'a>
     let mut needs_buf = Covariant::new(Vec::<MatchedNeed>::new(), alloc);
 
     for b in 0..nb {
-        if !reached.get(b).copied().unwrap_or(false) {
+        if !reached.as_slice().get(b).copied().unwrap_or(false) {
             continue;
         }
         let blk_row = body.block(bd::Block(blaze_own::blaze_int::Int::saturate::<u32>(b)));
         let is_cleanup = blk_row.kind == bd::BlockKind::Cleanup;
-        if let Some(li_row) = live_in.get(row(b)) {
+        if let Some(li_row) = live_in.as_slice().get(row(b)) {
             cur_live.copy_from_slice(li_row);
         }
-        if let Some(di_row) = discr_in.get(discr_row(b)) {
+        if let Some(di_row) = discr_in.as_slice().get(discr_row(b)) {
             cur_discr.copy_from_slice(di_row);
         }
         for s_idx in blk_row.stmts.start..blk_row.stmts.end {
@@ -2442,7 +2442,7 @@ using alloc: Alloc<'a>
                     let li = l.index();
                     if li < n_locals {
                         bit_set(cur_live.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
                     }
@@ -2451,14 +2451,14 @@ using alloc: Alloc<'a>
                     let li = l.index();
                     if li < n_locals {
                         bit_clear(cur_live.as_mut_slice(), li);
-                        if let Some(slot) = cur_discr.get_mut(li) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(li) {
                             *slot = KnownDiscr::Unknown;
                         }
                     }
                 }
                 bd::StmtKind::Assign { dest, value } => {
                     let dl = body.place(dest).local.index();
-                    if let Some(slot) = cur_discr.get_mut(dl) {
+                    if let Some(slot) = cur_discr.as_mut_slice().get_mut(dl) {
                         *slot = KnownDiscr::Unknown;
                     }
                     if let bd::Value::Borrow {
@@ -2468,22 +2468,22 @@ using alloc: Alloc<'a>
                     } = value
                     {
                         let bl = body.place(place).local.index();
-                        if let Some(slot) = cur_discr.get_mut(bl) {
+                        if let Some(slot) = cur_discr.as_mut_slice().get_mut(bl) {
                             *slot = KnownDiscr::Unknown;
                         }
                     }
                 }
                 bd::StmtKind::SetDiscriminant { place, .. } | bd::StmtKind::Deinit(place) => {
                     let pl = body.place(place).local.index();
-                    if let Some(slot) = cur_discr.get_mut(pl) {
+                    if let Some(slot) = cur_discr.as_mut_slice().get_mut(pl) {
                         *slot = KnownDiscr::Unknown;
                     }
                 }
                 bd::StmtKind::Drop { place, .. } => {
                     let dropped_local = body.place(place).local;
                     if is_cleanup
-                        && cleanup_init_reached.get(b).copied().unwrap_or(false)
-                        && let Some(any_row) = cleanup_any_init_in.get(row(b))
+                        && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false)
+                        && let Some(any_row) = cleanup_any_init_in.as_slice().get(row(b))
                     {
                         let dl = dropped_local.index();
                         if dl < n_locals && !bit_get(any_row, dl) {
@@ -2504,8 +2504,8 @@ using alloc: Alloc<'a>
                         continue;
                     }
                     if is_cleanup
-                        && cleanup_init_reached.get(b).copied().unwrap_or(false)
-                        && let Some(maybe_row) = cleanup_maybe_init_in.get(row(b))
+                        && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false)
+                        && let Some(maybe_row) = cleanup_maybe_init_in.as_slice().get(row(b))
                     {
                         let dl = dropped_local.index();
                         if dl < n_locals && !bit_get(maybe_row, dl) {
@@ -2537,7 +2537,7 @@ using alloc: Alloc<'a>
                     }
                     let is_partial_open = top_dk == Some(fl::DropKind::Open);
                     let top_known_discr = if !is_cleanup && body.place(place).proj.is_none() {
-                        cur_discr.get(dropped_local.index()).copied().unwrap_or(KnownDiscr::Unknown)
+                        cur_discr.as_slice().get(dropped_local.index()).copied().unwrap_or(KnownDiscr::Unknown)
                     } else {
                         KnownDiscr::Unknown
                     };
@@ -2572,7 +2572,7 @@ using alloc: Alloc<'a>
                         if !bit_get(cur_live.as_slice(), l_idx) {
                             continue;
                         }
-                        let Some((_, base_ty, form)) = local_tree_ty.get(l_idx).copied().flatten() else {
+                        let Some((_, base_ty, form)) = local_tree_ty.as_slice().get(l_idx).copied().flatten() else {
                             continue;
                         };
                         // For parameters at scope exit, reverse declaration order drops later
@@ -2584,7 +2584,7 @@ using alloc: Alloc<'a>
                             && matches!(body.local(l).kind, bd::LocalKind::Arg(_))
                             && l.0 > dropped_local.0
                             && form == BindingForm::Owned
-                            && local_needs_drop.get(l_idx).copied().unwrap_or(false)
+                            && local_needs_drop.as_slice().get(l_idx).copied().unwrap_or(false)
                         {
                             continue;
                         }
@@ -2607,8 +2607,8 @@ using alloc: Alloc<'a>
                                 false
                             }
                         } else if is_cleanup
-                            && cleanup_init_reached.get(b).copied().unwrap_or(false)
-                            && let Some(init_row) = cleanup_init_in.get(row(b))
+                            && cleanup_init_reached.as_slice().get(b).copied().unwrap_or(false)
+                            && let Some(init_row) = cleanup_init_in.as_slice().get(row(b))
                         {
                             bit_get(init_row, l_idx)
                         } else {

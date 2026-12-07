@@ -1034,8 +1034,6 @@ mod stored_tests {
     /// instead of falling back to hashing the whole workspace.
     #[test]
     fn build_stdout_pairs_normalizes_ephemeral_fact_shim_rustc_and_cargo_paths() {
-        use blaze_build_script::toolchain::{CInputs, Shelf, Sysroot, map_paths};
-
         let alloc = blaze_own::testing::heap().alloc();
         let script_root = crate::script_sandbox::ScriptRoot::member("crates/blaze-std").expect("member root");
         let c = CInputs {
@@ -1977,8 +1975,8 @@ fn run_script_in<'a>(script: &NativeScript<'_>) -> Result<NativeScriptRun<'a>, N
     // the package, then ephemeral fact-shim paths (`RUSTC`/`CARGO`/facts folder), then on Linux
     // any host-specific C toolchain / sysroot / `clang.cfg` roots.
     let fact_paths = FactStdoutPaths {
-        rustc: shim_rustc.as_deref().or(fallback_pinned_rustc.as_deref()),
-        cargo: shim_cargo.as_deref(),
+        rustc: shim_rustc.as_ref().map(|path| path.0.as_str()).or(fallback_pinned_rustc.as_ref().map(|path| path.0.as_str())),
+        cargo: shim_cargo.as_ref().map(|path| path.0.as_str()),
         facts_folder,
     };
     let pairs = with alloc = alloc { build_stdout_pairs(script.shown, c, linux_cfg_dir, fact_paths, shown_out, shown_package) };

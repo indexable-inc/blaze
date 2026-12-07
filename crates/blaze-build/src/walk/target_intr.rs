@@ -406,9 +406,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let &[tbl_arg, mask_arg] = list else {
             return Err(refuse("a `pshufb` call with other than two operands"));
         };
-        let base = self.vals.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
-        let tbl_v = self.vals[base];
-        let mask_v = self.vals[base + 1];
+        let base = self.vals.0.len().checked_sub(2).ok_or(malformed("an intrinsic's arguments missing from the value stack (a build bug)"))?;
+        let tbl_v = self.vals.0[base];
+        let mask_v = self.vals.0[base + 1];
         self.truncate_vals(base);
         if !self.live {
             self.push_val(V::None, None);
