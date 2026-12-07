@@ -101,8 +101,9 @@ What `proof-before-merge` asks, step by step:
 1. Make the exact tree: `git merge origin/main` into the branch and commit, so its head contains
    the main it joins (a `--no-ff` merge of it then has the head's tree). `land.py` refuses a head
    that does not contain origin/main.
-2. On the Mac, build the standalone CLI and launcher in that checkout with
-   `blaze build --aot-experimental -p blaze-cli -p blaze-launcher` (no `cargo`/`rustc`).
+2. On the Mac, build the CLI and launcher in that checkout with JIT-first
+   `blaze build -p blaze-cli -p blaze-launcher`. Use `--bundle` + PGO hot tier for portable binaries.
+   Never use `--aot-experimental` on `blaze-cli` for routine PR smokes.
    Keep both binaries together in the output directory.
 3. Run `blaze run -q -p scripts --bin smoke -- '{"blaze": "<absolute path to blaze>",
    "work": "<an empty directory>"}' > smoke.txt` in the same checkout. Each step has a

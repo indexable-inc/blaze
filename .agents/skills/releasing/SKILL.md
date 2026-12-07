@@ -1,6 +1,6 @@
 ---
 name: releasing
-description: "How blaze versions, cuts, and launches releases: Minecraft-style MAJOR.MINOR public milestone drops (0.1 now -> 0.2 soon for the big public launch -> 0.3..., with 0.X.Y bugfix patches), dated 0.YYYYMMDD.N canary builds for daily shipping, cutting 1.0 once the core Rust drop-in contract is stabilized with few bugs, and reserving 2.0 for a full-stack paradigm shift. Load before cutting, tagging, naming, or announcing a blaze release, bumping BLAZE_VERSION, or changing release.yaml, r2.py, install.sh, or docs/release.md."
+description: "Blaze release versioning and launch policy for public milestones (0.x, 1.0), bugfix patches, and daily canaries (0.YYYYMMDD.N). Use lazy-JIT `blaze build -p blaze-cli` (~60s cold, seconds incremental) for local Mac self-upgrades and `--bundle` + PGO hot tier for self-contained portable binaries and daily canaries. Never use `--aot-experimental` on `blaze-cli` for those builds (20–56 min compiling ~18k mostly-cold functions). Reserve it for fast ~10s `blaze-fact-shim` backend/linker smokes and explicit public milestone static drops. Load before cutting, tagging, naming, or announcing a blaze release, bumping BLAZE_VERSION, or changing release.yaml, r2.py, install.sh, or docs/release.md."
 ---
 
 # Releasing blaze
@@ -28,6 +28,13 @@ milestone numbers so users know *when* to re-try blaze and what unlocked.
   do not burn `1.0` before random real Cargo workspaces build cleanly on the first try).
 
 ## Cutting a release
+
+Local Mac self-upgrades and dev builds must use lazy-JIT `blaze build -p blaze-cli` (~60s cold,
+seconds incremental), and self-contained portable binaries / daily canaries (`0.YYYYMMDD.N`) must
+use `--bundle` + PGO hot tier. Never use `--aot-experimental` on `blaze-cli` for these builds —
+it spends 20–56 minutes compiling ~18k mostly-cold functions. Reserve `--aot-experimental` strictly
+for fast ~10s `blaze-fact-shim` backend/linker smokes and explicit public milestone static drops
+(`0.x`, `1.0`).
 
 1. **Smoke the exact tree** (`landing` skill, rule 68) on the Mac and verify the real-project smoke
    corpus (`docs/release.md#the-smoke-corpus`).
