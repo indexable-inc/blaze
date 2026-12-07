@@ -1,0 +1,241 @@
+use blaze_sim::{Config, Tape};
+
+use super::*;
+
+fn alloc() -> Alloc<'static> {
+    blaze_own::testing::heap().alloc()
+}
+
+fn keys(start: u32, count: u32, salt: u32) -> Vec<Digest, Alloc<'static>> {
+    let mut keys = Vec::new_in(alloc());
+    for i in start..start + count {
+        let word = (u64::from(salt) << 32) | u64::from(i);
+        keys.push(ContentId::of("blaze rateless IBLT test digest", &word.to_le_bytes()).0);
+    }
+    keys
+}
+
+fn same_keys(got: &[Digest], want: &[Digest]) {
+    let mut sorted = Vec::from_slice_in(want, alloc());
+    sorted.sort_unstable();
+    assert_eq!(got, sorted.as_slice());
+}
+
+fn exchange(
+    local: &[Digest],
+    remote: &[Digest],
+    delta: usize,
+    chunk: impl Fn() -> usize,
+) -> Difference<'static> {
+    let mut sender = Encoder::new(remote, alloc()).unwrap();
+    let mut receiver = Reconciler::new(local, alloc()).unwrap();
+    let mut sent = 0;
+    let mut symbols = Vec::new_in(alloc());
+    let mut bytes = Vec::new_in(alloc());
+    while !receiver.is_complete() {
+        let n = chunk();
+        assert!(sent < (delta + 1) * 10);
+        symbols.clear();
+        bytes.clear();
+        for _ in 0..n {
+            symbols.push(sender.next_symbol().unwrap());
+        }
+        encode_batch(&symbols, &mut bytes).unwrap();
+        let batch = Batch::decode(&bytes, n).unwrap();
+        for symbol in batch.symbols() {
+            receiver.push(symbol).unwrap();
+        }
+        sent += n;
+    }
+    let diff = receiver.finish().unwrap();
+    assert_eq!(diff.metrics.symbols_exchanged, sent);
+    assert_eq!(diff.metrics.local_only_count, diff.local_only.len());
+    assert_eq!(diff.metrics.remote_only_count, diff.remote_only.len());
+    diff
+}
+
+#[test]
+fn iblt_exact_difference_and_symbol_overhead() {
+    for delta in [0u32, 1, 5, 100, 5_000] {
+        let overlap = 1000;
+        let local_only = delta / 2;
+        let remote_only = delta - local_only;
+        let mut local = keys(0, overlap + local_only, 0);
+        let mut remote = keys(0, overlap, 0);
+        let remote_tail = keys(overlap + local_only, remote_only, 0);
+        remote.extend_from_slice(&remote_tail);
+        local.reverse();
+        let result = exchange(&local, &remote, delta as usize, || 1);
+        same_keys(&result.local_only, &local[..local_only as usize]);
+        same_keys(&result.remote_only, &remote_tail);
+        let symbols = result.metrics.symbols_exchanged;
+        println!("iblt delta={delta} symbols={symbols}");
+        if delta <= 1 {
+            assert_eq!(symbols, 1);
+        } else {
+            let delta = delta as usize;
+            assert!(symbols >= delta);
+            let max_ratio_percent = if delta < 100 { 250 } else if delta < 5_000 { 200 } else { 172 };
+            assert!(100 * symbols <= max_ratio_percent * delta, "delta {delta} needed {symbols} symbols");
+        }
+    }
+}
+
+#[test]
+fn iblt_disjoint_and_both_one_sided_differences() {
+    let local = keys(0, 64, 1);
+    let remote = keys(64, 64, 1);
+    for (a, b) in [(local.as_slice(), remote.as_slice()), (&[], remote.as_slice()), (local.as_slice(), &[])] {
+        let diff = exchange(a, b, a.len() + b.len(), || 9);
+        same_keys(&diff.local_only, a);
+        same_keys(&diff.remote_only, b);
+    }
+    let zero = [[0; 32]];
+    let diff = exchange(&[], &zero, 1, || 5);
+    assert_eq!(diff.remote_only.as_slice(), &zero);
+    let diff = exchange(&[[0; 32]; 3], &zero, 0, || 2);
+    assert!(diff.local_only.is_empty() && diff.remote_only.is_empty());
+}
+
+#[test]
+fn iblt_nonempty_cell_can_have_zero_key_xor() {
+    let remote = [[1; 32], [2; 32], [3; 32]];
+    let first = Encoder::new(&remote, alloc()).unwrap().next_symbol().unwrap();
+    assert_eq!(first.key_sum, [0; 32]);
+    assert_ne!(first.hash_sum, 0);
+    let diff = exchange(&[], &remote, remote.len(), || 1);
+    same_keys(&diff.remote_only, &remote);
+}
+
+#[test]
+fn iblt_set_difference_ignores_input_order_and_duplicates() {
+    let universe = [[0; 32], [1; 32], [2; 32], [3; 32]];
+    for local_mask in 0u32..16 {
+        for remote_mask in 0u32..16 {
+            let mut local = Vec::new_in(alloc());
+            let mut remote = Vec::new_in(alloc());
+            let mut local_only = Vec::new_in(alloc());
+            let mut remote_only = Vec::new_in(alloc());
+            for (index, key) in universe.iter().copied().enumerate() {
+                let bit = 1 << index;
+                let in_local = local_mask & bit != 0;
+                let in_remote = remote_mask & bit != 0;
+                if in_local {
+                    local.push(key);
+                    local.push(key);
+                }
+                if in_remote {
+                    remote.push(key);
+                }
+                match (in_local, in_remote) {
+                    (true, false) => local_only.push(key),
+                    (false, true) => remote_only.push(key),
+                    _ => {}
+                }
+            }
+            local.reverse();
+            let delta = local_only.len() + remote_only.len();
+            let diff = exchange(&local, &remote, delta, || 3);
+            assert_eq!(diff.local_only.as_slice(), local_only.as_slice());
+            assert_eq!(diff.remote_only.as_slice(), remote_only.as_slice());
+        }
+    }
+}
+
+#[test]
+fn iblt_corrupt_symbol_and_truncated_stream_are_refused() {
+    let remote = keys(0, 1, 2);
+    let first = Encoder::new(&remote, alloc()).unwrap().next_symbol().unwrap();
+    for flip in 0..3 {
+        let mut symbol = first;
+        match flip {
+            0 => symbol.key_sum[6] ^= 0x40,
+            1 => symbol.hash_sum ^= 0x4000,
+            _ => symbol.count ^= 2,
+        }
+        let mut receiver = Reconciler::new(&[], alloc()).unwrap();
+        receiver.push(symbol).unwrap();
+        assert_eq!(receiver.finish().unwrap_err(), Error::Incomplete);
+    }
+
+    let mut decoder = Decoder::new(alloc()).unwrap();
+    decoder.push(CodedSymbol::default()).unwrap();
+    let trailing = CodedSymbol { count: 1, key_sum: remote[0], hash_sum: first.hash_sum };
+    assert_eq!(decoder.push(trailing), Err(Error::Corrupt));
+    assert_eq!(decoder.finish().unwrap_err(), Error::Corrupt);
+
+    let mut receiver = Reconciler::new(&[], alloc()).unwrap();
+    assert_eq!(receiver.push(CodedSymbol { hash_sum: 1, ..CodedSymbol::default() }), Err(Error::Corrupt));
+    assert_eq!(receiver.finish().unwrap_err(), Error::Corrupt);
+
+    let many = keys(1, 10, 2);
+    let first = Encoder::new(&many, alloc()).unwrap().next_symbol().unwrap();
+    let mut receiver = Reconciler::new(&[], alloc()).unwrap();
+    receiver.push(first).unwrap();
+    assert_eq!(receiver.finish().unwrap_err(), Error::Incomplete);
+    assert_eq!(Decoder::new(alloc()).unwrap().finish().unwrap_err(), Error::Incomplete);
+}
+
+#[test]
+fn iblt_wire_exact_layout_and_sizing() {
+    let symbol = CodedSymbol {
+        count: -2,
+        key_sum: [0x5c; 32],
+        hash_sum: 0x1234_5678_aabb_ccdd,
+    };
+    let mut out = Vec::new_in(alloc());
+    encode_batch(&[symbol, CodedSymbol::default()], &mut out).unwrap();
+    assert_eq!(out.len(), batch_len(2).unwrap());
+    assert_eq!(&out[..12], b"BRIB\x01\x00\x00\x00\x02\x00\x00\x00");
+    assert_eq!(&out[12..20], &(-2i64).to_le_bytes());
+    assert_eq!(&out[20..52], &[0x5c; 32]);
+    assert_eq!(&out[52..60], &symbol.hash_sum.to_le_bytes());
+    {
+        let batch = Batch::decode(&out, 2).unwrap();
+        let mut decoded = batch.symbols();
+        assert_eq!(decoded.next(), Some(symbol));
+        assert_eq!(decoded.next(), Some(CodedSymbol::default()));
+        assert_eq!(decoded.next(), None);
+    }
+    assert_eq!(Batch::decode(&out, 1).unwrap_err(), Error::Frame);
+    for cut in 0..out.len() {
+        assert_eq!(Batch::decode(&out[..cut], 2).unwrap_err(), Error::Frame);
+    }
+    for at in 0..out.len() {
+        out[at] ^= 1;
+        assert_eq!(Batch::decode(&out, 2).unwrap_err(), Error::Frame);
+        out[at] ^= 1;
+    }
+}
+
+#[test]
+fn iblt_simulated_overlap_chunking_and_faults() {
+    blaze_sim::check(Config::cases(128), |tape: &Tape| -> Result<(), blaze_sim::Broke> {
+        let salt = tape.int_in(0..=u32::MAX, "digest seed");
+        let overlap = tape.int_in(0..=128u32, "common digests");
+        let deleted = tape.int_in(0..=64u32, "local-only digests");
+        let added = tape.int_in(0..=64u32, "remote-only digests");
+        let local = keys(0, overlap + deleted, salt);
+        let mut remote = keys(0, overlap, salt);
+        let remote_tail = keys(overlap + deleted, added, salt);
+        remote.extend_from_slice(&remote_tail);
+        let diff = exchange(&local, &remote, (added + deleted) as usize, || tape.int_in(1..=16usize, "stream batch size"));
+        same_keys(&diff.local_only, &local[overlap as usize..]);
+        same_keys(&diff.remote_only, &remote_tail);
+
+        let mut sender = Encoder::new(&remote, alloc()).unwrap();
+        let first = sender.next_symbol().unwrap();
+        let second = sender.next_symbol().unwrap();
+        let mut bytes = Vec::new_in(alloc());
+        encode_batch(&[first, second], &mut bytes).unwrap();
+        let at = tape.int_in(0..=bytes.len() - 1, "damaged byte");
+        if tape.coin("cut frame") {
+            bytes.truncate(at);
+        } else {
+            let bit = tape.int_in(0..=7u32, "damaged bit");
+            bytes[at] ^= 1 << bit;
+        }
+        assert_eq!(Batch::decode(&bytes, 2).unwrap_err(), Error::Frame);
+        Ok(())
+    });
+}

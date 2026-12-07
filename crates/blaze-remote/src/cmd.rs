@@ -34,7 +34,7 @@ use std::path::Path;
 use blaze_cas::plain::{Driven, Namespace, Settings as StoreSettings};
 use blaze_data::{Cursor, FromValue, ShapeError};
 use blaze_keyed::store::StoreError;
-use blaze_own::{Alloc, Box, OsStr, String, Vec, format_in, format_into, vec_in};
+use blaze_own::{Alloc, BTreeMap, Box, OsStr, String, Vec, format_in, format_into, vec_in};
 
 use crate::settings::{FileWhy, Place, Unread, read_json, read_whole};
 use crate::{
@@ -44,7 +44,7 @@ use crate::{
     name::{self, BadName, Toolchain},
     pull::Remote,
     push::{BundleOut, Plan, Push},
-    segment::SegmentId,
+    segment::{SegmentId, SegmentRef},
     settings::{Env, Leaves, Settings, SettingsError},
     trust::{BadSeed, KEY_LIST_MOST, KeyEntry, KeyList, Ledger, PublicKey, Roles, Signer, Trusted, Why, tier_named},
 };
@@ -348,10 +348,18 @@ fn pull<'a>(root: &'a Path, env: Env<'_>, toolchain: &str, target: &str, cfg: &s
         return Err(CmdError::NotRead { namespace: String::from_str_in(namespace, alloc), reads: Vec::from_slice_in(&reads, alloc) });
     }
     let mut driven = Driven::open(root, &store_settings, store)?;
+    driven.map_all()?;
+    let mut have = BTreeMap::new_in(alloc);
+    for segment in driven.core().mapped_segments(ns) {
+        let id = SegmentId(segment.digest);
+        let at = SegmentRef::new(id, segment.len, segment.index_at, segment.count)
+            .map_err(|why| StoreError::Wire { what: "a mapped segment's reference", why })?;
+        have.insert(id, at);
+    }
     let mut bucket = connect(&settings)?;
     let ledger = Ledger::new(alloc);
     let mut remote = Remote::new(&mut *bucket, &settings.root, trusted, &ledger, alloc);
-    let (bundle, segments) = remote.bundle_ahead(ns, &id)?;
+    let (bundle, segments) = remote.bundle_missing(ns, &id, &have)?;
     // The trust as it stands after the manifest (the key list taken once); the store checks
     // each segment's statement under the verifier of this namespace, and its bytes, once each.
     let trusted = remote.trusted().clone();

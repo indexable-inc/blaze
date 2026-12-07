@@ -117,6 +117,7 @@ extern crate std;
 
 pub mod bucket;
 pub mod bundle;
+mod bundle_sketch;
 #[cfg(feature = "sign")]
 pub mod cmd;
 pub mod compute_driver;
