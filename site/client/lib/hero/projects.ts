@@ -25,7 +25,7 @@ import { ARM_REACH, type Stand, TOES, TURNED, ahead, assertTurned, deriveLaySlot
 import { isSqAsk } from './squirrel';
 import { POLE, type Reach, type RobotPose, elbowAt, robotBody, robotBones } from './rig';
 import { type VisitNo, birdAbout, robotVisitFlight } from './birds';
-import { BONE, FLOOR, SOLIDS, WORKS, drawnGroundAt, heapDepth, heightAt } from './world';
+import { BONE, FLOOR, SOLIDS, WORKS, WORKS_ROOF_SOLID, drawnGroundAt, heapDepth, heightAt } from './world';
 
 type Run<T = void> = Generator<void, T, void>;
 const F = WORKS.feeder;
@@ -62,7 +62,7 @@ export const FEEDER = {
 } as const;
 
 export type { Stand };
-const PLACE_SOLIDS = bodySolids(SOLIDS);
+const PLACE_SOLIDS = [...bodySolids(SOLIDS), WORKS_ROOF_SOLID];
 /**
  * Where the robot stands at the works, derived from each work site's geometry and the shared placement constraints
  * (`place.ts`: `TURNED`, `hidesFire`, solid clearance, `BOW_SPEC`, `BACK_SPEC`) once at module load (< 1 ms):

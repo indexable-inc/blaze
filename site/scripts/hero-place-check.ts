@@ -43,14 +43,14 @@ import { frameView } from '../client/lib/hero/mount';
 import { BACK_SPEC, BOW_SPEC, FIRE_MARGIN, ROBOT_TALL, ahead, backRoom, bowRoom, hidesFire, nearestSolid, turnDeg, turned } from '../client/lib/hero/place';
 import { AT, ARMS, FOOTING, PARTS, STANDS, worksBalls } from '../client/lib/hero/projects';
 import { RB } from '../client/lib/hero/rig';
-import { FLOOR, SOLIDS, type Solid, WORKS } from '../client/lib/hero/world';
+import { FLOOR, SOLIDS, type Solid, WORKS, WORKS_ROOF_SOLID } from '../client/lib/hero/world';
 
 /** The robot as a box for what covers it on the picture: half its width, its height. */
 const BODY = { half: 0.21, h: 1.25 };
 /** A part within this of the way (past its own size) is under a foot: the robot's feet land this far either side of its way. */
 const FEET = 0.2;
 
-const solids = bodySolids(SOLIDS);
+const solids = [...bodySolids(SOLIDS), WORKS_ROOF_SOLID];
 const FEEDER = WORKS.feeder;
 
 /**

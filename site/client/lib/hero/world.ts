@@ -482,11 +482,11 @@ export const SOLIDS: Solid[] = [
 	...DRUMS.map((d) => (d.tilt > 1 ? boxed('drum-lying', d.x - 0.46, d.z, 0.48, 0.33, 0, 0.64) : round('drum', d.x, d.z, 0.33, 0.92))),
 	round('stove', STOVE[0], STOVE[2], 0.25, 0.75),
 	round('post', POST[0], POST[2], 0.22, 3.4),
-	// The robot's works (`WORKS`): the feeder's post and the nest roof's post by their foot plates (from the first, so
-	// no way is ever planned through where they will stand), and the scrap heap. (The spinner has none: out on the open
-	// grass, the walkers go round its mast once it stands, as they go round the parts laid out, projects.ts `worksSoft`.)
+	// The robot's works (`WORKS`): the feeder's post by its foot plate (from the first, since the feeder is begun at the
+	// opening, so no way is ever planned through where it will stand), and the scrap heap. (The spinner and the nest
+	// roof have no static solid before they are built: the walkers go round their posts/awnings once fitted via
+	// projects.ts `worksSoft`, and `WORKS_ROOF_SOLID` stands in for place-checking `roofBuild`/`roofFit`/`roofLay`.)
 	round('works-feeder', WORKS.feeder.x, WORKS.feeder.z, WORKS.feeder.foot, FLOOR + WORKS.feeder.len + WORKS.feeder.tray.t),
-	round('works-roof', WORKS.roof.x, WORKS.roof.z, WORKS.roof.foot, FLOOR + WORKS.roof.len),
 	round('heap', WORKS.heap.x, WORKS.heap.z, WORKS.heap.r, heightAt(WORKS.heap.x, WORKS.heap.z) + WORKS.heap.h),
 	...LOGS.map(([x, z, yaw, len]) => boxed('pipe-lying', x + (Math.cos(yaw) * len) / 2, z - (Math.sin(yaw) * len) / 2, len / 2, 0.18, yaw, 0.34)),
 	round('husk-terminal', HUSKS.terminal[0], HUSKS.terminal[1], 0.5, 0.7),
@@ -504,6 +504,8 @@ export const SOLIDS: Solid[] = [
 	boxed('burrow', FINDS.burrow.x, FINDS.burrow.z, BURROW_R, BURROW_R, FINDS.burrow.face, heightAt(FINDS.burrow.x, FINDS.burrow.z) + 0.2),
 	boxed('log', FINDS.log.x, FINDS.log.z, FINDS.log.len / 2 + 0.04, LOG_R + 0.03, FINDS.log.face, heightAt(FINDS.log.x, FINDS.log.z) + 2 * LOG_R + 0.04),
 ];
+/** The nest roof's post as a solid once fitted, for stand-placement checks (`place.ts`, `projects.ts`, `hero-place-check.ts`) without placing a phantom obstacle on the pad before it is built. */
+export const WORKS_ROOF_SOLID: Solid = round('works-roof', WORKS.roof.x, WORKS.roof.z, WORKS.roof.foot, FLOOR + WORKS.roof.len);
 /**
  * The machine as the air knows it (flow.ts): the walker's `machine` and `machine-rear` are one padded block 5 m
  * high, a step-around; the wind needs its true masses, so the smoke leaves the stack's mouth, steam the firebox's
