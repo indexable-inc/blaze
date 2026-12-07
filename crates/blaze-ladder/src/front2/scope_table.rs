@@ -709,7 +709,7 @@ pub fn build<'a>(
             },
         };
         let (at, hand_block) = match view.scope_origin(id)? {
-            ScopeOrigin::Root => (ScopeAt::Inherits(body_module), None),
+            ScopeOrigin::Unwritten => (ScopeAt::Inherits(parent), None),
             ScopeOrigin::Item { open } => {
                 // `nested.blocks` is pushed in left-to-right lex order, so `blk.open` is strictly sorted.
                 let b = nested.blocks.binary_search_by_key(&open, |blk| blk.open).map_err(|_| ScopeRefused::ScopeNotScanned { scope: s_u32 })?;

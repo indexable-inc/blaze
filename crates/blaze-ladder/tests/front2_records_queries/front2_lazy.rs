@@ -154,15 +154,55 @@ fn with_program(each: impl FnOnce(&blaze_scope::resolve::Names<'_>, &[SourceFile
 
 /// [`with_program`] over the program `text`.
 fn with_text(text: &str, each: impl FnOnce(&blaze_scope::resolve::Names<'_>, &[SourceFile<'_>])) {
+    with_edition_text("2024", text, each);
+}
+
+fn with_edition_text(edition: &str, text: &str, each: impl FnOnce(&blaze_scope::resolve::Names<'_>, &[SourceFile<'_>])) {
     let files = [SourceFile { path: "src/main.rs", text }];
     let tc = Toolchain::none(blaze_own::Alloc::global());
-    let new = blaze_ladder::run::NewFront { package: "ladder", edition: "2024", shelf: None, overflow: blaze_build::OverflowChecks::On };
+    let new = blaze_ladder::run::NewFront { package: "ladder", edition, shelf: None, overflow: blaze_build::OverflowChecks::On };
     let texts = blaze_ladder::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind).unwrap_or_else(|e| panic!("the program's texts: {e}"));
     let user = texts.user();
     let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
     let crates = inputs.crates();
     let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
     each(&names, &files);
+}
+
+#[test]
+fn lazy_with_preserves_block_item_scopes_in_cfg_enabled_body() {
+    let text = r#"#![feature(no_core, lang_items)]
+#![no_core]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+#[cfg(all())]
+fn gather() {
+    fn answer() -> u32 { 42 }
+    with value = answer() {
+        fn answer() -> bool { true }
+        let _: u32 = value;
+        let _: bool = answer();
+    }
+}
+"#;
+    with_edition_text("blaze-2026.11", text, |names, files| {
+        use blaze_ladder::front2::keys::checker_of;
+        use blaze_scope::names::{Written, path};
+        use blaze_surface::{Namespace, PathKind};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let written = Written { kind: PathKind::Plain, segments: &["gather"] };
+        let found = path(names, names.root(0), Namespace::Values, written, alloc).expect("resolve gather");
+        let gather = checker_of(found.whole(1).expect("cfg-enabled gather").key);
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut lazy = LazyProgram::new(names, &frame, files, None, alloc).expect("lazy program");
+        assert!(lazy.check_one(gather).expect("gather checks with both block scopes").is_some());
+    });
 }
 
 #[test]
