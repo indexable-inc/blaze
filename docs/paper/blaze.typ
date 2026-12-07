@@ -8,14 +8,16 @@
   authors: (
     (name: "Blaze Systems Group", affiliation: "Indexable, Inc."),
   ),
-  date: "December 2026 · Canonical Reference (v0.20261205.0+)",
+  date: "December 2026 · Canonical Reference (v0.20261206.0)",
   venue-note: "Canonical Technical Architecture Reference · indexable-inc/blaze · All metrics directly verified against repository harnesses.",
   abstract: [
+    Blaze compiles Rust at item granularity over a transactional code database and a succinct content-addressed store. Flat front-end IRs, fused lint dispatch, and a streaming cold selector shorten the path from an edit to native code. The capability-based standard library extends to a `#![no_std]` GPU layout and scheduling algebra, while native confinement adds deterministic instruction fuel to the Lean-verified AArch64 SFI model.
+
     Software engineering has long rested on two unspoken premises: that programmers must choose between the interactive velocity of dynamic languages like Python and the bare-metal speed and safety of compiled languages like Rust, and that building on third-party toolchains, C libraries, and vendor black boxes is always wiser than owning the stack. Both premises were rational when human engineering bandwidth was the scarce resource; as Large Language Models (LLMs) assume responsibility for authoring, refactoring, and verifying systems software at machine speed, both invert completely. When autonomous agents can hill-climb relentlessly against hardware-floor benchmarks, differential fuzzers, deterministic simulators, and formal proof kernels, *the binding bottleneck ceases to be writing code—it becomes waiting on third-party vendors, upstream committees, backward-compatibility politics, and opaque cross-layer seams*. An ideal substrate for LLM-authored systems must deliver *Python-class edit-to-run velocity* together with *Rust-class zero-cost performance, strict safety guarantees, and full auditability*—holding as a first-class invariant that whenever clean, high-level code fails to reach the hardware floor, the compiler itself has a bug.
 
     We present *Blaze*, a vertically integrated, self-hosted Rust compiler, strict backward-compatible language superset, capability-based standard library (`bstd`), non-LLVM optimizing backend, and three-tier confinement runtime spanning 260 workspace crates (3.8M lines of Rust) with zero invocations of `rustc`. Blaze unifies five architectural pillars around one principle—*every build artifact is a pure, deterministic function of normalized content, read in place from the operating-system page cache*: (1) demand-driven, item-granular compilation keyed by normalized token digests and validated by sealed positive and negative read lists over a transactional code database; (2) explicit capability allocation with lexical regions and zero-instruction bump teardown, replacing ambient global heaps and stored-allocator container proliferation; (3) one unified JIT and AOT non-LLVM pipeline combining deforested cold instruction selection, single-pass acyclic e-graph optimization, backwards linear-scan register allocation, and Swift-style witness-table generics with profile-guided monomorphic tier-up; (4) three-tier native confinement pairing compile-time reflection with Lean-4-verified base-relative AArch64 Software Fault Isolation (zero WebAssembly) and deterministic hypervisors; and (5) integrated formal verification combining 230 Lean-4 theorems, an in-process Calculus of Inductive Constructions proof kernel, and shrinking deterministic simulation.
 
-    Directly measured evaluations show 4.69 ms warm no-op checks on Apple M5 Max (7.9 MB RSS, within 2.9 ms of `/usr/bin/true`), 24–39 ms incremental edits on 500-module and `ripgrep` workspaces, 9.05#sym.times faster mid-end optimization via acyclic e-graphs, 219–254#sym.times faster cold code generation, 86.8% real-`std` cold coverage in the deforested selector, 5.3–7.3#sym.times faster parallel linking, and native AArch64 code quality matching `rustc` and LLVM within 0.96–1.01#sym.times on `blaze-zstd` (792.6 MB/s fast compression, 3,164.5 MB/s decompression) with zero legacy fallbacks. Beyond architecture and empirical measurement, we examine seven steel-manned objections from the Rust, Python, and systems communities—addressing ecosystem fragmentation, vertical ownership, dynamic-language ergonomics, predictability, confinement, and TCB discipline—paired with concrete replies and open directions.
+    On Apple Silicon, `blaze check -p blaze-cli` takes 0.11 s warm and 30.5 s clean cold. Separate fixtures measure 405.3 μs for a warm Code DB edit over 10,000 files and 16.5 ms median for an incremental Mach-O patch on a 256-function executable. Native AArch64 throughput on `blaze-zstd` remains within 0.96–1.01#sym.times of `rustc` and LLVM. The Linux ARM64 canary `v0.20261206.0` self-hosted with zero `rustc` invocations.
   ],
 )
 
@@ -59,8 +61,8 @@ Remote caching sits cleanly atop the exact same keys and record format as an opt
 
 Blaze is a live, self-hosted system rather than a research mock-up. Its public workspace comprises *260 crates* (174 compiler and core crates plus 86 application and harness crates) totaling *3.8M lines of Rust across 6,429 non-vendor source files*, with *159 `#![no_std]` capability-clean crates* and *zero `rustc` call sites* inside the compiler tree (enforced at hard zero by continuous integration; the Stage-0 `rustc` bootstrap has been deleted from release automation). This paper serves as Blaze's canonical architectural reference and makes six contributions:
 
-+ *Read-addressed, item-granular compilation (§2):* Demand-driven compilation over sealed record boundaries, normalized token keys, Boolean Decision Diagram configuration checking, and a transactional code database with alpha-equivalent identity.
-+ *Unified capability allocation and zero-LCD standard library (§3):* Zero-stored-allocator containers governed by contextual allocation capabilities, lexical regions, and zero-instruction bump teardown, paired with hardware-floor OS bindings and non-cancelling direct-style actors.
++ *Read-addressed, item-granular compilation (§2):* Demand-driven compilation over sealed record boundaries and succinct segments, rateless CAS reconciliation, and a transactional code database with alpha-equivalent identity and an in-memory differential overlay.
++ *Unified capability allocation and zero-LCD standard library (§3):* Zero-stored-allocator containers, lexical regions, hardware-floor OS bindings, and a shared algebra for inferred GPU and CPU layouts with verified schedules.
 + *Unified non-LLVM backend and witness-table generics (§4):* A three-layer contract separating author intent from functional erasure and silicon lowering, combining a deforested cold selector, single-pass acyclic e-graph optimization, backwards linear-scan register allocation, parallel linking, and Swift-style witness-table generics with profile-guided monomorphic tier-up.
 + *Three-tier native confinement and integrated formal verification (§5):* Compile-time reflection, Lean-4-verified base-relative AArch64 Software Fault Isolation without WebAssembly, deterministic hypervisors, 230 Lean-4 theorems, an in-process proof kernel, and shrinking deterministic simulation gated by planted-bug controls.
 + *Honest empirical evaluation (§6):* Direct measurements across startup, incremental edits, native AArch64 throughput against LLVM, cold code generation, parallel linking, and self-hosting, alongside an explicit inventory of open bottlenecks.
@@ -137,6 +139,18 @@ Blaze treats source files on disk as a human and Git projection rather than the 
 
 Every item carries an *alpha-equivalent De Bruijn canonical identity* derived via BLAKE3 independently of local variable names, whitespace, comments, and source spans, referencing callees by their canonical Merkle DAG. Renaming local bindings or moving functions across modules updates only the human-path projection while invalidating zero callers, proof certificates, optimization profiles, or warm code slots. A bounded-fuel, `#![no_std]` Normalization-by-Evaluation (NbE) engine provides canonical beta-eta normal forms for compile-time constants and type-level computation.
 
+The Code DB's `diff_overlay` maintains in-RAM DBSP-style deltas over an immutable Daciuk FST `BaseTree`. Each warm single edit takes one FST lookup, two `LtHash` operations, and one drain visit. The fixed operation count is independent of the number of files in the measured overlay (@tab-compiler-fixtures).
+
+== Rateless Reconciliation and Succinct Segment Storage
+
+The remote CAS reconciles bundle sets in 0.5 RTT using a rateless invertible Bloom lookup table (IBLT). A stream of coded symbols lets the receiver recover the symmetric difference without an upfront estimate of its size. Systematic random linear network coding (RLNC) sends source packets alongside fountain-coded repair symbols over $"GF"(2^8)$ with primitive polynomial `0x11d`. Peers can recode repair symbols for onward delivery.
+
+*Membership, identity, and rank.* The homogeneous `RibbonFilter` solves its banded system by on-the-fly Gaussian elimination over $bb(F)_2$ with 64-bit bands. `PtrHash` provides minimal perfect hashing with branchless, single-cache-line `index(key)`. `LtHash` maintains order-independent segment set checksums and overlay root digests with $O(1)$ multiset updates across 1,024 `u16` lanes derived via BLAKE3 XOF. RE-PGM builds a greedy $O(n)$ convex-hull piecewise linear approximation with error bounded by $plus.minus epsilon$. Rank-Equispaced Promotion indexes the segments, and `RePgmView` reads them directly from mapped bytes.
+
+*Topology, offsets, and paths.* The succinct BP tree represents topology in $2n$ balanced-parenthesis bits and uses a 1,024-bit Range Min-Max tree for navigation. Partitioned Elias–Fano supports $O(1)$ `select` and `next_geq` on mapped offsets. Four-way interleaved rANS entropy-codes manifest columns with a 12-bit model. The incremental Daciuk minimal FST merges equivalent path suffix states and supports zero-heap-allocation lookup.
+
+*Reclamation.* MiDAS separates hot and cold data across three streams and compacts at EOF in a single pass (`merge_passes == 1`). Scan-resistant S3-FIFO governs root eviction. @tab-storage-fixtures reports the measured effects on write amplification and hot-root retention alongside the storage and wire fixtures.
+
 // ============================================================================
 // 3. LANGUAGE FOUNDATIONS & CAPABILITY STANDARD LIBRARY (bstd)
 // ============================================================================
@@ -190,6 +204,14 @@ Complementing capability allocation, Blaze's edition introduces seven orthogonal
 + *Guaranteed tail calls and non-cancelling direct-style actors:* Concurrent protocols compile into zero-allocation, zero-pin sans-IO state machines minimized to their canonical Myhill–Nerode form. Built atop Software Fault Isolation, Blaze's actor runtime exposes three orthogonal primitives—straight-line execution over exclusive memory slices and block volumes, share-nothing actor spawning with socket rebinding (eliminating shared locks and raw threads), and typed inboxes with passive non-cancelling waits (forbidding destructive `select!` cancellation bugs) plus loop-top safepoints enabling live code upgrades without dropping active connections.
 + *Tier-0 compile-time reflection:* Structured type reflection, compile-time field iteration, and computed types replace procedural macros across serialization, schema hashing, teardown derivation, and ownership analysis with pure compile-time evaluation.
 
+== `#![no_std]` GPU Stack and CuTe Layout Algebra
+
+The GPU stack's layout and scheduling algebra uses `#![no_std]` Rust with zero allocation and zero `unsafe`. `CuteLayout` maps logical coordinates to physical offsets and provides `coalesce`, `compose`, `complement`, `logical_divide`, and `left_inverse` / `right_inverse`. `TvLayout` partitions a tile into thread and per-thread value coordinates. XOR `Swizzle` changes the address mapping, and a static `ConflictFreeProof` certifies shared-memory bank-conflict freedom.
+
+TileLang-style `infer_tile_layouts` runs Strict, Common, and Free inference in that order. For `target.banks > 0`, it synthesizes swizzled, bank-conflict-free shared-memory tiles. For `target.banks == 0`, it synthesizes cache-line-aligned array-of-structures-of-arrays (AoSoA) layouts and SME2 ZA tiles. An `async_copy` returns a linear `AsyncCopyToken` whose `.wait()` consumes it and yields `TileView<Shared>`. Schedule verification checks a `Schedule` for the `LoopNest` against its `TargetModel` and yields a `VerifiedSchedule`.
+
+SoCal's `FactoredTree` derives recursive SoA columns through `#[blaze::reflect]` and `inline for` without `macro_rules!`. Its comparison against boxed expressions appears in @tab-compiler-fixtures.
+
 // ============================================================================
 // 4. COMPILATION PIPELINE, WITNESS GENERICS & NON-LLVM BACKEND
 // ============================================================================
@@ -227,7 +249,15 @@ Blaze's backend rejects the assumption that one monolithic optimizing pipeline c
   ],
 ) <tab-three-layer>
 
-== Columnar LIR, Pure-SSA Machine IR, and Acyclic E-Graphs
+== Flat ZIR and AIR with Fused Lint Dispatch
+
+`BZZIR01` stores untyped ZIR in flat SoA columns. `BZAIR01` stores typed SSA AIR in a single buffer. The transition from `StageA` to `StageB` runs in place with zero reallocation, and `AirToSink` streams the result with zero allocation. Verification covers 5,760 `blaze-sim` deterministic simulation seeds and 225 `#![no_std]` files containing 7,201 items.
+
+The lint automaton fuses Clippy and `rustc` checks into one linear `Pass::walk` with $O(1)$ typed dispatch per event. Constant discriminant bitmasks and perfect hashes select handlers gated by `ActiveLintMask`. Of 838 registered Clippy lints across 10 groups, 231 are implemented, including 100% of `clippy::correctness`. Fusion removes 26 legacy rescans and 4,200 lines.
+
+The lexer uses a pure associative `StackMonoid` to summarize bracket effects. A 16-lane Hillis–Steele prefix scan, `prefix_scan_braces_16`, computes brace prefixes with zero `unsafe` and zero intrinsics. Cyclic dataflow uses bit-packed Boolean SpGEMM and repeated squaring of distributive transfer functions in the `(Trans, Gen)` semiring (@tab-compiler-fixtures).
+
+== Columnar LIR, Pure-SSA Machine IR, and Contextual E-Graphs
 
 After borrow checking, Blaze lowers typed bodies into columnar SSA LIR using *guaranteed return-value destination-passing*: fresh uninitialized aggregate bindings pass their destination stack slot directly into array-repeat and aggregate constructors, eliminating temporary bulk copies before optimization begins.
 
@@ -237,6 +267,8 @@ Blaze's custom V3 AArch64 optimizing backend—which retired over 9,500 lines of
 + *Pure-SSA Typed SoA Machine IR:* Represents AArch64 machine code in bump-allocated Structure-of-Arrays columns with typed opcodes, explicit condition flags, attached relocation/trap/unwind metadata, structural pre- and post-allocation verification, and single-pass encoding. Post-allocation passes perform post-index load/store widening, load/store pairing, and Apple Silicon single-micro-op macro-fusion; instruction scheduling operates over 128-instruction bitmask windows with register-pressure spill guards and bounded Beam-4 hot-loop scheduling; register allocation exploits a 28-register frameless leaf pool.
 + *Ephemeral Whole-Program Zero-ABI:* Cached item-grain code records strictly preserve standard platform C ABIs so they remain universally reusable across builds. During standalone AOT export, however, internal non-address-taken callees are ephemerally promoted to a wide internal calling convention (15 general-purpose and 16 floating-point argument registers), cold preserve-all stubs, and bottom-up Tarjan SCC interprocedural register allocation.
 
+Contextual equalities use dominator-scoped `ColorId` layers (`ScopedCtxEq`) over the shared base union-find table. Dominating `Op::Br` edges carry equalities, inequalities, constant ranges, and non-null facts into successor contexts. Popping a context takes $O(1)$ with zero per-branch cloning. Replacing `DiseqTable` and `CtxEqUndo` removes 133 net lines. This context pop is distinct from the hash-consing rollback described above.
+
 == Deforested Cold Code Generation and Three-Tier Profiles
 
 To avoid paying optimizing-compiler overhead on the roughly 98% of workspace functions that are cold or loop-free, Blaze divides emission into three explicit tiers:
@@ -244,12 +276,16 @@ To avoid paying optimizing-compiler overhead on the roughly 98% of workspace fun
 - *Mid-opt tier (unprofiled loops):* Executes strictly linear acyclic e-graph optimization, loop-invariant code motion, bounds-check elimination, and coalescing allocation while skipping superoptimization, loop tiling, and SLP vectorization.
 - *Optimizing tier (profile-hot functions and explicit opt-all):* Runs the full 25-pass silicon optimizer stack guided by branch entropy and profile weights.
 
+TPDE's `DirectFastIselSink` streams selection with forward reference-counted allocation, freeing registers at last use and recycling 8 B and 16 B spill slots. It folds addressing modes and immediates as operations arrive and eliminates bailouts for `I128`, SIMD, floating point, tail calls, and `ByVal`. @tab-compiler-fixtures reports register-pressure results for this path.
+
 == Swift-Style Witness-Table Generics with Profile-Guided Tier-Up
 
 To break the measured 11.0#sym.times monomorphization blowup (781,591 instances from 70,925 source bodies), Blaze combines two layers of generic deduplication:
 
 + *Four-tier witness-free shape canonicalization:* Iterative data-type and body usage analysis classifies every generic parameter (including enclosing `impl` parameters at walk insertion) as unused (e.g., phantom markers), opaque thin pointer (used exclusively behind thin references or raw pointers), layout-only (distinguished solely by size, alignment, ABI register class, niche shape, and absence of drop glue), or concrete. Distinct ABI shapes (floating-point vs. integer, signed vs. unsigned narrow integers, differing niches, or any reflection/`Drop` usage) never falsely merge.
 + *Reference and by-value witness-table generics:* Drawing on Swift's reabstracted witness tables @swift2019abi, Blaze extends sharing to trait-bounded generics—both behind references/boxes and *by value* (@fig-witness). For cold call sites, Blaze emits *one* shared polymorphic body parameterized by a deduplicated witness table carrying type size, alignment, drop glue, and trait method pointers. By-value generic locals allocate dynamically sized stack space using frame-pointer-anchored dynamic stack allocation, stack save/restore, zero-sized fast paths, and 4 KiB guard-page probes on both AArch64 and x86-64. Each concrete instantiation lowers to a two-instruction trampoline supplying its witness table. Once a concrete specialization crosses a runtime call threshold (64 invocations) or carries profile weight, a background worker compiles a fully devirtualized, monomorphic optimized version and atomically publishes it into the function's dispatch slot.
+
+Phase 3 extends witness sharing to `Vec<T>`, Swift value-witness-table extra-inhabitant niches for `Option<T>`, and owned `Result<T, E>`. CSSPGO profiles (`BPG3`) specialize witnesses by calling context. For ARM64 enums carrying a non-null thin pointer, `TagEncoding::TbiTopByte` packs an 8-bit tag into bits 56 through 63, reducing the representation from 16 B to 8 B. A single `lsr #56` decodes the tag, and Top Byte Ignore permits dereference without masking.
 
 #figure(
   kind: image,
@@ -267,6 +303,8 @@ Interactive execution and standalone binary export share one position-independen
 - *Lazy JIT and warm memory-mapped images (default):* The in-process launcher maps code records into dual-mapped W⊕X memory behind one indirect slot word per function, compiling cold functions lazily on first call and retiring superseded bodies via thread epochs. Persistent warm code images map straight from the OS page cache on unchanged reruns with zero re-JIT overhead.
 - *Parallel record compilation:* Eagerly compiles all reachable code records across all cores with zero AOT linking, accelerating short-lived CI scripts.
 - *Parallel standalone AOT export:* Produces native Mach-O, ELF, and PE executables via a `#![no_std]`, zero-unsafe mold-style parallel linker @ueyama2022mold featuring 256-way parallel radix Identical Code Folding (ICF), two-pass parallel prefix-sum layout, zero-double-copy direct-write relocation patching, and parallel BLAKE3 Merkle build-ID hashing—producing bit-for-bit identical binaries across 1, 4, 8, and 16 workers.
+
+The `--bundle` mode packages a self-contained JIT executable. For AOT, the Zig-style incremental linker patches exponentially padded Mach-O and ELF layouts in place via `mmap(MAP_SHARED)`. On Mach-O, the linker rehashes dirty 4 KiB pages for `LC_CODE_SIGNATURE` and publishes atomically using APFS copy-on-write.
 
 Profile-guided optimization stores portable profiles separately from compiled code, keyed strictly by content identity rather than checkout paths. Merging profiles from CI shards, attested releases, and local runs forms a commutative, associative, idempotent join-semilattice ($a union.sq b$ via pointwise per-bucket maximum), ensuring order-independent optimization with zero double-counting.
 
@@ -294,6 +332,8 @@ Running untrusted compile-time code and multi-tenant services typically forces a
 + *Tier 1 (Lean-4-verified base-relative AArch64 SFI):* Pure-Rust procedural macros, pure-Rust build scripts, generic Rust `std` programs, and isolated actors compile to base-relative, offset-addressed AArch64 machine code checked by a `#![no_std]`, zero-unsafe, zero-allocation binary verifier. The verifier mirrors its Lean 4 specification and soundness proof bit-for-bit over instruction bitmasks exported directly from Lean 4, returning an unforgeable proof token consumed by the loader. It enforces five hardening profiles—including LFI's zero-instruction 4 GiB `UXTW` masking @yedidia2024lfi and Monocle's data-flow `and`-mask Spectre-PHT mitigation @monocle2025asiaccs. Because all tenant pointers are relative to base register `x26` with an in-slice shadow stack, compiled native binaries are *100% relocatable and live-migratable across nodes at native speed without WebAssembly*.
 + *Compiler-enforced capability broker and OIDC attestation:* Every Tier-1 hostcall crosses a dedicated platform-abstraction register (`x23`) into a sans-IO capability broker enforcing monotonically attenuated filesystem, network, environment, process, and resource policies. Per-crate capability tables default transitive dependencies to *no authority*, eliminating ambient supply-chain risk. For prebuilt package execution, Blaze accepts only minimal binary/record bundles bound by keyless GitHub Actions OIDC SLSA v1 provenance, refusing unattested or tampered artifacts loudly with zero silent fallback.
 + *Tier 2 (Deterministic hypervisors and OS sandboxes):* Shelling-out build scripts and explicit C/FFI libraries execute inside cross-OS kernel-less hypervisors (macOS `Hypervisor.framework`, Linux KVM, Windows WHPX) driving one shared sans-IO deterministic sentry that intercepts every syscall, records exact read, miss, and directory-listing traces for cache keys, and injects deterministic clocks and randomness. Following a November 2026 macOS page-table-monitor kernel panic triggered by mapping file-backed shared-cache pages into a guest stage-2 table, the macOS hypervisor enforces a strict type-level invariant permitting exclusively fresh anonymous private memory (currently gated behind explicit opt-in), complemented by deterministic OS confinement profiles (macOS Seatbelt and Linux Landlock ABI v4).
+
+Tier-1 metering reserves `x27` as fuel. The emitter charges an instruction cost with `SUBS x27, x27, #cost`, followed by `B.LO` to the out-of-fuel target (`BRK #0xfe12`). The Rust binary verifier checks the structure, and `BinaryVerifier.lean` specifies the policy in Lean 4. Exhaustion depends on the executed path and its charges, with zero `SVC` and zero wall-clock nondeterminism.
 
 #formal-block(kind: "Theorem", title: "AArch64 SFI Memory, Control-Flow, and Termination Soundness")[
   For any AArch64 instruction sequence $W in "u32"^n$ accepted by the binary verifier under policy $pi$, and any tenant slice $S = [x_"26", x_"26" + 2^k)$ with reserved register set $R_"pin" = {x_"23", x_"25", x_"26", x_"27", x_"30"}$:
@@ -425,7 +465,6 @@ A controlled falsification experiment recorded in Blaze's engineering ledger und
 To test whether Blaze's custom non-LLVM V3 AArch64 optimizer matches LLVM on complex, branch-heavy systems code, @tab-eval-zstd reports 21-pass interleaved single P-core medians on `blaze-zstd` (unmodified 4.85 MB and 19.39 MB corpora, verified bit-identical to `rustc` and RFC 8878) on Apple M5 Max.
 
 #figure(
-  placement: bottom,
   booktable(
     columns: (1.40fr, 0.80fr, 0.78fr, 0.62fr),
     align: (left, right, right, right),
@@ -452,16 +491,69 @@ To test whether Blaze's custom non-LLVM V3 AArch64 optimizer matches LLVM on com
 
 @tab-eval-perf summarizes directly measured compilation speedups across mid-end optimization, cold code generation, parallel linking, self-hosting, and test consolidation.
 
+The pure-Blaze Linux ARM64 canary `v0.20261206.0` self-hosted with zero `rustc` invocations and was published to Cloudflare R2.
+
+== Storage and Compiler Fixtures
+
+@tab-storage-fixtures and @tab-compiler-fixtures report results by fixture. The Apple Silicon package check in @tab-package-check used seven phase buckets for clean-cold profiling.
+
+#figure(
+  booktable(
+    columns: (1.6fr, 1fr, 1fr),
+    align: (left, right, right),
+    header: ([Apple Silicon workload], [Warm], [Clean cold]),
+    rows: (([`blaze check -p blaze-cli`], [0.11 s], [30.5 s]),),
+  ),
+  caption: [*Package-check wall time.*],
+) <tab-package-check>
+
+#figure(
+  scope: "parent",
+  placement: top,
+  booktable(
+    columns: (0.90fr, 1.28fr, 2.12fr),
+    align: (left, left, left),
+    header: ([Mechanism], [Fixture], [Measured result]),
+    rows: (
+      ([Rateless IBLT], [CAS set deltas from 1 to 5,000], [1.00–1.46#sym.times symbol overhead. At 1, 5, 100, and 5,000 deltas respectively: 1.00, 1.20, 1.46, and 1.38#sym.times.]),
+      ([Systematic RLNC], [30% packet loss], [100% recovery (168/168 trials)]),
+      ([Ribbon filter], [8- and 10-bit fingerprints], [8.30 bits/key at 0.4% empirical false positives ($r = 8$); 10.37 bits/key at 0.095% ($r = 10$). 31% smaller than practical Bloom, with zero false negatives.]),
+      ([PtrHash], [20,000 keys], [2.63 bits/key with zero collisions]),
+      ([RE-PGM], [100,000 keys, $epsilon = 16$], [Uniform: 68 B, height 1. Skewed: 2,524 B (2.5 KB), height 2.]),
+      ([BP tree], [50,000 nodes], [2.28 bits/node (14,264 B), 56–84#sym.times smaller than 128- and 192-bit pointer trees]),
+      ([Interleaved rANS], [Manifest columns], [131,072 B to 25,954 B, a 5.05#sym.times compression ratio]),
+      ([Partitioned Elias–Fano], [8,192 offsets], [3.77 bits/entry]),
+      ([Daciuk minimal FST], [Path keys], [1.375 B/key (1.38 rounded) vs. 27.5 raw path B/key; 8,219 to 62 states, a 132#sym.times reduction.]),
+      ([MiDAS], [EOF compaction], [One merge pass and more than 10#sym.times lower GC write amplification]),
+      ([S3-FIFO], [Hot-root retention under a scan], [8/8 hot roots retained vs. 0/8 with LRU]),
+    ),
+    text-size: 7.9pt,
+  ),
+  caption: [*CAS transport, succinct storage, and reclamation fixtures.*],
+) <tab-storage-fixtures>
+
+#figure(
+  scope: "parent",
+  placement: top,
+  booktable(
+    columns: (0.91fr, 1.18fr, 2.21fr),
+    align: (left, left, left),
+    header: ([Mechanism], [Fixture], [Measured result]),
+    rows: (
+      ([TPDE forward allocation], [High register pressure], [Spill stores: 788 to 80 (10#sym.times reduction). Spill slots: 81 to 28 (−65%). Frame: 800 B to 368 B (−54%).]),
+      ([Semiring squaring], [Cyclic dataflow], [64 rounds to 6 steps and 128 rounds to 7 steps]),
+      ([SoCal `FactoredTree`], [55,360 nodes vs. `Box<Expr>`], [472 KB vs. 1,329 KB (2.81#sym.times less memory); 2.68#sym.times faster leaf mapping and 1.49#sym.times faster pre-order fold.]),
+      ([Incremental Mach-O], [256-function padded link], [16.5 ms median patch vs. 44.4 ms full padded link]),
+      ([Code DB overlay], [Warm single edit over 10,000 files], [405.3 μs warm latency]),
+    ),
+    text-size: 7.9pt,
+  ),
+  caption: [*Compiler and runtime fixtures.*],
+) <tab-compiler-fixtures>
+
 == Remaining Bottlenecks and Path to Sub-30 s Cold Self-Hosting
 
 While warm checks (4.7–39 ms) and single-binary real-`std` AOT builds (5.21 s) are fast, cold full-workspace self-hosted compilation of the entire 174-crate compiler still requires minutes on CI runners. @tab-bottlenecks isolates the remaining architectural bottlenecks and the concrete path toward sub-30 s cold self-hosting.
-
-// ============================================================================
-// 7. OBJECTIONS, REPLIES & FUTURE ARCHITECTURAL DIRECTIONS
-// ============================================================================
-= Objections, Replies, and Future Architectural Directions
-
-In the tradition of philosophical inquiry—where a thesis earns its standing only by facing its strongest adversaries without caricature—we confront seven sharp objections that engineers from the Rust, Python, and systems communities rightly raise against Blaze. Each separates a principled architectural disagreement from genuine open engineering work.
 
 #figure(
   scope: "parent",
@@ -546,7 +638,8 @@ In the tradition of philosophical inquiry—where a thesis earns its standing on
 ) <tab-eval-perf>
 
 #figure(
-  placement: bottom,
+  scope: "parent",
+  placement: top,
   booktable(
     columns: (1.15fr, 1.85fr, 0.50fr),
     align: (left, left, center),
@@ -584,6 +677,13 @@ In the tradition of philosophical inquiry—where a thesis earns its standing on
     *Remaining bottlenecks and projected path to sub-30 s cold self-hosting.* Engineering targets are explicitly separated from empirical measurements.
   ],
 ) <tab-bottlenecks>
+
+// ============================================================================
+// 7. OBJECTIONS, REPLIES & FUTURE ARCHITECTURAL DIRECTIONS
+// ============================================================================
+= Objections, Replies, and Future Architectural Directions
+
+Seven objections from the Rust, Python, and systems communities frame the open engineering work.
 
 #objection(
   1,
@@ -646,6 +746,8 @@ In the tradition of philosophical inquiry—where a thesis earns its standing on
 // ============================================================================
 = Related Work
 
+*Layout and differential data structures.* Blaze uses CuTe's coordinate algebra @cute for tile mappings and TileLang's staged approach @tilelang to layout inference, applying them across banked GPU memory and CPU targets. It uses DBSP-style incremental maintenance @dbsp for Code DB edits over a Daciuk minimal FST. The CAS pairs rateless IBLTs for set reconciliation with systematic RLNC for packet recovery.
+
 *Incremental compilation and build systems.* Adapton @hammer2014adapton, Salsa @salsa2022, and Build Systems à la Carte @mokhov2018build established demand-driven memoization with early cut-off. Salsa powers `rust-analyzer` and `rustc`'s query engine, yet retains mutable dependency graphs in process memory that reset on restart and remain bounded by crate-level compilation units in `rustc`. Nix @dolstra2004nix and Buck2 @buck2_2023 deliver hermetic content-addressed builds at the *package and action* grain. Blaze extends read-list-validated content addressing down to *individual Rust items, trait impl buckets, and position-independent machine-code functions*, relying on the operating-system page cache as its sole cache.
 
 *Alternative systems compilers and linkers.* Zig @kelley2024zig pioneered compile-time metaprogramming, explicit allocators, and incremental binary patching, while Cranelift demonstrated fast non-LLVM code generation and single-pass acyclic e-graphs @fallin2023aegraphs as a practical alternative to multi-round equality saturation @willsey2021egg. Blaze adopts the acyclic e-graph insight while preserving full Rust semantics (including borrow checking and `std`), unifying JIT and AOT under one machine-code record format, and eliminating stored allocator pointers via contextual capability allocation and lexical regions. Blaze's parallel AOT exporter directly adapts `mold`'s concurrent linking architecture @ueyama2022mold inside a `#![no_std]`, zero-unsafe, deterministic core.
@@ -660,6 +762,8 @@ In the tradition of philosophical inquiry—where a thesis earns its standing on
 // 9. THREATS TO VALIDITY & CONCLUSION
 // ============================================================================
 = Threats to Validity and Conclusion
+
+The Apple Silicon warm and clean-cold results cover a package check. The Linux ARM64 canary records a self-hosting and publication milestone. The Code DB, spill, storage, and linking results characterize the named fixtures, including their key distributions, packet loss, register pressure, or padded layout. GPU layout and schedule proofs establish the stated structural properties. The SFI fuel check bounds charged execution independently of wall-clock speed.
 
 *Threats to validity.* Three caveats bound interpretation of our evaluation. First, `blaze-zstd` and startup benchmarks were measured on Apple Silicon (M5 Max), where Blaze's V3 pure-SSA AArch64 backend is most mature; x86-64 and Windows MSVC targets build and pass CI cross-checks but do not yet match AArch64's deforested fast-path coverage or microarchitectural tuning. Second, `blaze-zstd` exercises compute- and branch-intensive compression workloads rather than a full SPEC-style suite; broader full-binary evaluations (`reth`, `tempo`, `ripgrep`) remain ongoing. Third, earlier measurements from before the November 2026 bottom-layer rewrite are deliberately excluded from @tab-eval-inc–@tab-eval-perf so architectural generations are never conflated. Finally, Blaze remains under active engineering: 21 replacement switches remain open, 100 of 260 crates remain on the shrinking legacy-`std` ratchet, macOS hypervisor execution remains gated behind explicit opt-in pending further anonymous-memory hardening, and three external tool pins remain pending.
 

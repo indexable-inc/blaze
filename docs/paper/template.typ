@@ -33,7 +33,7 @@
       "Formal Verification",
       "LLM Systems Engineering",
     ),
-    date: datetime(year: 2026, month: 12, day: 6),
+    date: datetime(year: 2026, month: 12, day: 7),
   )
 
   set page(
