@@ -170,6 +170,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     seen: &TreesSeen,
     jit_boot_shape: blaze_ids::ContentId,
     budget: JitRootBudget<'_>,
+    image: Option<&mut AVec<'_, u8>>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
 ) -> Result<(StubCheckWalkSummary, JitRootsCommitted), CliError> {
@@ -387,6 +388,9 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     }
 
     end_procs(cx, &maker_procs, standing.err, "build")?;
+    if let Some(image) = image {
+        super::bundle::boot_image(&walk_state, &roots, &builder, names, frame, heap, image)?;
+    }
     if let Some(top_stats) = walk_state.top_stats
         && !top_stats.is_empty()
     {
@@ -843,6 +847,7 @@ pub(super) struct JitBuildSummary<'f> {
     pub(super) output: &'f str,
     bytes: u64,
     unchanged: bool,
+    bundled: bool,
     has_pgo: bool,
     body_ids_ns: u64,
     emit_ns: u64,
@@ -863,6 +868,7 @@ pub(super) fn build_jit_program<'f>(
     host: &bstd::host::Host,
     output_flag: Option<&str>,
     compile_all: bool,
+    bundle: bool,
     pgo_profile: Option<&str>,
     phases: &mut Phases,
     watch: &dyn blaze_screen::Watch,
@@ -871,6 +877,8 @@ pub(super) fn build_jit_program<'f>(
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
+    let compile_all = compile_all || bundle;
+    let mut image = bundle.then(|| Vec::new_in(heap.alloc()));
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
         None => picked.bin,
@@ -942,6 +950,9 @@ pub(super) fn build_jit_program<'f>(
             (run_crates_and_native(), None)
         };
         let (owner, mut found, native, build_shape) = early_res?;
+        if bundle && native.send.is_some() {
+            return Err(CliError::Usage("--bundle cannot embed a project-built native library"));
+        }
         phases.mark_cx(cx, "build_jit_crates", frame);
 
         let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
@@ -1128,6 +1139,7 @@ pub(super) fn build_jit_program<'f>(
                 &seen,
                 jit_boot_shape,
                 root_budget,
+                image.as_mut(),
                 phases,
                 watch,
             )?;
@@ -1177,7 +1189,7 @@ pub(super) fn build_jit_program<'f>(
     // Overlap `blaze-launcher` binary discovery + geometry sidecar (or cold ~25 MB read + BLAKE3
     // hash + Mach-O code-signature inspect) concurrently across the entire front + native +
     // body_ids + walk/roots pipeline (`Max`, never `Sum`, Rule 100).
-    let (front_res, prefetched_launcher) = if !cx.is_simulated()
+    let (front_res, prefetched_launcher) = if !bundle && !cx.is_simulated()
         && cx.workers() > 1
         && let Some(home_for_launcher) = prefetch_store_home
     {
@@ -1202,6 +1214,9 @@ pub(super) fn build_jit_program<'f>(
     let (pgo_key, has_pgo, ids_ns, ids_line, front_ns, stub_walk, pgo_prewarm) = front_res?;
 
     let emit_began = phases.now();
+    if let Some(why) = seen.refused() {
+        return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
+    }
     report_build_activity(watch, "building", picked.bin, None, 1, "jit launcher", 0);
     let scope_kind = match standing.scope {
         crate::engine_check::CheckScope::Whole => crate::launcher_stub::JitScopeKind::Whole,
@@ -1226,7 +1241,9 @@ pub(super) fn build_jit_program<'f>(
         )
     })?;
 
-    let (bytes_written, unchanged) = if !cx.is_simulated() {
+    let (bytes_written, unchanged) = if let Some(image) = image {
+        (super::bundle::publish(cx, fs, host, output_path, image.as_slice(), frame, heap)?, false)
+    } else if !cx.is_simulated() {
         let prepared = match prefetched_launcher {
             Some(res) => res.map_err(|err| err.into_cli_error(frame, heap))?,
             None => prepare_jit_launcher_geometry(cx, fs, host, store_home, heap, frame)
@@ -1407,14 +1424,11 @@ pub(super) fn build_jit_program<'f>(
         ..crate::phases::ExportProfile::default()
     });
     phases.run_names = Some(run_names::NamesRead::of(read.counts(), &seen).with_ids(ids_line));
-    if let Some(why) = seen.refused() {
-        return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
-    }
-
     Ok(JitBuildSummary {
         output: output_path,
         bytes: bytes_written,
         unchanged,
+        bundled: bundle,
         has_pgo,
         body_ids_ns: ids_ns,
         emit_ns,
@@ -1433,7 +1447,12 @@ pub(super) fn print_jit_summary(
     err: &Out,
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
-    if summary.unchanged {
+    if summary.bundled {
+        out.line_with(cx, |line| {
+            use blaze_text::Writes as _;
+            line.str("built ").str(summary.output).str(" (JIT bundle, ").int(summary.bytes).str(" bytes, ").int(wall_ms).str(" ms)")
+        })?;
+    } else if summary.unchanged {
         out.line(cx, format_args!("built {} (jit-on-call, unchanged, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
     } else {
         out.line(cx, format_args!("built {} (jit-on-call, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;

@@ -353,8 +353,9 @@ impl<'a> ChildSent<'a> {
         }
     }
 
-    /// Marks every static and bound function record already mapped via a `BZBI01` warm-boot slab
-    /// as present on this child so later cold misses never re-send already-mapped datums or bytes.
+    /// Marks statics already placed by BZBI01. Needs tracks the placed function slots separately.
+    /// A slab holds relocated code, so its record IDs do not seed the inline byte cache. A cold
+    /// slot can need the same record as a warm slot (for example, two symbols with identical code).
     pub(crate) fn mark_boot_image(&mut self, view: &crate::boot_image::ImageView<'_>, warm_cursor: usize) {
         for i in 0..view.static_count() {
             match view.static_entry(i) {
@@ -362,12 +363,6 @@ impl<'a> ChildSent<'a> {
                     self.told.insert(st.symbol);
                 }
                 Err(why) => bstd::error::ignored(why, Ignore::BootImageStaticEntry),
-            }
-        }
-        for i in 0..view.slot_count() {
-            let slot = view.slot(i);
-            if slot.code_off != crate::boot_image::NONE_U32 {
-                self.sent_records.insert(slot.record_id);
             }
         }
         self.warm_cursor = warm_cursor;

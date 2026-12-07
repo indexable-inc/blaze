@@ -112,7 +112,7 @@ pub(crate) const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
 const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
 
 /// Hard bounds (Rule 18: every table and buffer is bounded).
-pub(crate) const MOST_IMAGE_BYTES: usize = 512 << 20;
+use blaze_launch::MOST_BOOT_IMAGE_BYTES as MOST_IMAGE_BYTES;
 pub(crate) const MOST_SLOTS: usize = 1 << 20;
 pub(crate) const MOST_STATICS: usize = 1 << 16;
 pub(crate) const MOST_OUTSIDE: usize = 1 << 14;
@@ -688,7 +688,8 @@ impl<'b> ImageView<'b> {
             return Err(BootImageError::BadVersion { found: version });
         }
         let flags = read_u32(bytes, 12);
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED) != 0 {
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED
+            | blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) != 0 {
             return Err(BootImageError::BadFlags { found: flags });
         }
         let mut content_digest = [0u8; 32];
@@ -1662,7 +1663,12 @@ pub(crate) fn build_image(
     let start_pos = out.len();
     let flags = (if has_tls { FLAG_HAS_TLS } else { 0 })
         | (if closed_prefix { FLAG_CLOSED_PREFIX } else { 0 })
-        | (if has_opt_slots { FLAG_OPT_PROMOTED } else { 0 });
+        | (if has_opt_slots { FLAG_OPT_PROMOTED } else { 0 })
+        | match head.line.form {
+            EntryForm::CMain => blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG,
+            EntryForm::Hosted => blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG,
+            EntryForm::Unit | EntryForm::Comptime => 0,
+        };
 
     let to_u32 = |v: usize, what: &'static str| u32::try_from(v).map_err(|_| BootImageError::Overflow { what });
     let header_words = [

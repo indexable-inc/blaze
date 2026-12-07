@@ -37,6 +37,7 @@ use blaze_launch_rt::{Config, Driver, Loaded};
 use blaze_sys::posix::io::{ClockId, clock_gettime, close_on_exec, nanosleep, set_close_on_exec, write};
 use blaze_sys::posix::signal::exit_now;
 use blaze_sys::{Errno, Fd, Timespec};
+use blaze_text::{Put, Show, Writes};
 
 /// The exit status of a launcher that could not start its program: as a shell's for a
 /// command it could not run.
@@ -44,6 +45,26 @@ const CANNOT_RUN: i32 = 127;
 
 /// The process's standard error: the launcher's one channel, as a loader's.
 const STDERR: Fd = Fd::new(2);
+
+const LAUNCH_VARS: &[&str] = &[
+    "BLAZE_LAUNCH_FD",
+    "BLAZE_LAUNCH_STORE",
+    "BLAZE_LAUNCH_ENTRY",
+    "BLAZE_LAUNCH_NATIVE",
+    "BLAZE_LAUNCH_UNWOUND_FILE",
+    "BLAZE_LAUNCH_SANDBOX_TEMP",
+    "BLAZE_LAUNCH_BINS_DIR",
+    "BLAZE_LAUNCH_BINS_SOCK_DIR",
+    "BLAZE_LAUNCH_BIN_MAP",
+    "BLAZE_LAUNCH_WORKSPACE",
+    blaze_launch::grants::VAR,
+    blaze_launch::telemetry::VAR,
+    "BLAZE_LAUNCH_EXPLORE",
+    "BLAZE_ALLOC_SAMPLE_BYTES",
+];
+
+/// Code given back and made inaccessible, read by the process's fault handler.
+static RETIRED: blaze_launch_rt::retired::Table<{ 1 << 14 }> = blaze_launch_rt::retired::Table::new();
 
 /// Writes `parts`, in order, to standard error, each whole. Only the launcher's last words
 /// go through it: every caller ends the process next, so a write the system refuses (other
@@ -610,22 +631,6 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
     }
     // SAFETY: one thread runs (nothing has been started yet), so nothing reads the environment
     // while it changes.
-    const LAUNCH_VARS: &[&str] = &[
-        "BLAZE_LAUNCH_FD",
-        "BLAZE_LAUNCH_STORE",
-        "BLAZE_LAUNCH_ENTRY",
-        "BLAZE_LAUNCH_NATIVE",
-        "BLAZE_LAUNCH_UNWOUND_FILE",
-        "BLAZE_LAUNCH_SANDBOX_TEMP",
-        "BLAZE_LAUNCH_BINS_DIR",
-        "BLAZE_LAUNCH_BINS_SOCK_DIR",
-        "BLAZE_LAUNCH_BIN_MAP",
-        "BLAZE_LAUNCH_WORKSPACE",
-        grants::VAR,
-        telemetry::VAR,
-        "BLAZE_LAUNCH_EXPLORE",
-        "BLAZE_ALLOC_SAMPLE_BYTES",
-    ];
     for var in LAUNCH_VARS {
         unsafe { env::remove_var(var) };
     }
@@ -1057,6 +1062,203 @@ fn retain_libm() {
     let _ = core::hint::black_box(f);
 }
 
+#[used]
+static BUNDLE_CAPABILITY: [u8; 32] = blaze_export::bundle::BUNDLE_LAUNCHER_MARKER;
+
+/// Owns the executable mapping; payload borrows cannot outlive its unmap.
+struct BundleImage {
+    ptr: core::ptr::NonNull<u8>,
+    len: usize,
+    payload: core::ops::Range<usize>,
+}
+
+impl BundleImage {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: this guard owns a read-only private mapping of the executable, whose
+        // nonzero length fits isize. The executable must remain unmodified while mapped;
+        // replacing its path leaves this mapping's inode alive. Drop unmaps after borrows end.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    fn payload(&self) -> Option<&[u8]> {
+        self.bytes().get(self.payload.start..self.payload.end)
+    }
+}
+
+impl Drop for BundleImage {
+    fn drop(&mut self) {
+        // SAFETY: this guard uniquely owns the mapping and no borrowed bytes outlive it.
+        if unsafe { blaze_sys::posix::io::munmap(self.ptr, self.len) }.is_err() {
+            say(&[b"blaze: could not unmap bundle executable\n"]);
+        }
+    }
+}
+
+enum BundleReadError {
+    Path(Errno),
+    Open(Errno),
+    Stat(Errno),
+    ExecutableSize,
+    Map(Errno),
+    ReadRange,
+    Format(blaze_export::bundle::BundleError),
+    PayloadSize,
+    PayloadRange,
+}
+
+fn write_errno<P: Put + ?Sized>(out: &mut P, operation: &str, errno: Errno) {
+    out.str("cannot ");
+    out.str(operation);
+    out.str(": ");
+    out.str(errno.name());
+    out.str(" (");
+    out.int(errno.raw());
+    out.str("): ");
+    out.str(errno.what());
+}
+
+impl Show for BundleReadError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            Self::Path(errno) => write_errno(out, "prepare executable path", errno),
+            Self::Open(errno) => write_errno(out, "open executable", errno),
+            Self::Stat(errno) => write_errno(out, "read executable metadata", errno),
+            Self::Map(errno) => write_errno(out, "map executable", errno),
+            Self::ExecutableSize => {
+                out.str("bundle executable size is invalid");
+            }
+            Self::ReadRange => {
+                out.str("bundle trailer read exceeds the executable mapping");
+            }
+            Self::Format(ref why) => {
+                why.show(out);
+            }
+            Self::PayloadSize => {
+                out.str("bundle payload exceeds the boot image size limit");
+            }
+            Self::PayloadRange => {
+                out.str("bundle payload range exceeds the executable mapping");
+            }
+        }
+    }
+}
+
+fn read_bundle(exe: &Path) -> Result<Option<BundleImage>, BundleReadError> {
+    use blaze_sys::posix::{io, proc};
+
+    // SAFETY: this byte is inside the static. Read the value patched into the
+    // executable by the bundler, even under constant folding and dead stripping.
+    let marker = unsafe { core::ptr::read_volatile(&BUNDLE_CAPABILITY[31]) };
+    if marker != blaze_export::bundle::BUNDLE_REQUIRED_BYTE {
+        return Ok(None);
+    }
+
+    let mut path = [0u8; 4096];
+    let path = blaze_sys::Path::in_buffer(exe.as_os_str().as_bytes(), &mut path)
+        .map_err(BundleReadError::Path)?;
+    let file = io::open(path, io::OpenFlags::READ.with(io::OpenFlags::CLOSE_ON_EXEC), 0)
+        .map_err(BundleReadError::Open)?;
+    let status = proc::stat_fd(file.fd()).map_err(BundleReadError::Stat)?;
+    let len = usize::try_from(status.st_size)
+        .map_err(|_| BundleReadError::ExecutableSize)?;
+    if len == 0 || isize::try_from(len).is_err() {
+        return Err(BundleReadError::ExecutableSize);
+    }
+    let file_len = u64::try_from(len).map_err(|_| BundleReadError::ExecutableSize)?;
+    // SAFETY: a private read-only file mapping with no fixed address replaces no live
+    // memory. The executable's contents must remain unchanged while the guard owns it.
+    let ptr = unsafe { io::mmap(None, len, io::Prot::READ, io::MapFlags::PRIVATE, Some(file.fd()), 0) }
+        .map_err(BundleReadError::Map)?;
+    let mut image = BundleImage { ptr, len, payload: 0..0 };
+    let bytes = image.bytes();
+    let Some(trailer) = blaze_export::bundle::locate(file_len, true, |at, out| {
+        let start = usize::try_from(at).map_err(|_| BundleReadError::ReadRange)?;
+        let end = start.checked_add(out.len()).ok_or(BundleReadError::ReadRange)?;
+        let source = bytes.get(start..end).ok_or(BundleReadError::ReadRange)?;
+        out.copy_from_slice(source);
+        Ok::<(), BundleReadError>(())
+    })
+        .map_err(|why| match why {
+            blaze_export::bundle::LocateError::Read(why) => why,
+            blaze_export::bundle::LocateError::Format(why) => BundleReadError::Format(why),
+        })?
+    else {
+        return Err(BundleReadError::Format(blaze_export::bundle::BundleError::MissingTrailer));
+    };
+    let payload_len = usize::try_from(trailer.payload_len)
+        .map_err(|_| BundleReadError::PayloadSize)?;
+    if payload_len > blaze_launch::MOST_BOOT_IMAGE_BYTES {
+        return Err(BundleReadError::PayloadSize);
+    }
+    let start = usize::try_from(trailer.payload_offset).map_err(|_| BundleReadError::PayloadRange)?;
+    let end = start.checked_add(payload_len).ok_or(BundleReadError::PayloadRange)?;
+    let payload = bytes.get(start..end).ok_or(BundleReadError::PayloadRange)?;
+    trailer.verify(payload).map_err(BundleReadError::Format)?;
+    image.payload = start..end;
+    Ok(Some(image))
+}
+
+fn start_bundle(
+    payload: &[u8],
+    exe: &Path,
+    os: &'static blaze_core::Os,
+    shared: blaze_own::SharedAlloc<'static>,
+) -> ! {
+    use blaze_launch_rt::run_mode::{self, EntryForm, Handed, HostTableAt};
+
+    let failed = |why: run_mode::RunModeError| -> ! {
+        let mut text = blaze_own::FixedString::<8192>::new();
+        text.str("JIT bundle ")
+            .show(blaze_own::OsStr::from_bytes(exe.as_os_str().as_bytes()))
+            .str(" could not start: ");
+        match why {
+            run_mode::RunModeError::BootImage { why } => {
+                text.str(why);
+            }
+            error => {
+                text.debug(&error);
+            }
+        }
+        match text.text() {
+            Ok(text) => stop(CANNOT_RUN, text),
+            Err(blaze_own::Overflow { .. }) => stop(CANNOT_RUN, "JIT bundle startup diagnostic exceeds the text limit"),
+        }
+    };
+    let start = match run_mode::bundle_start(payload) {
+        Ok(start) => start,
+        Err(why) => failed(why),
+    };
+    let run = |handed| -> ! {
+        match run_mode::run_bundle(payload, start, handed, shared) {
+            Ok(never) => match never {},
+            Err(why) => failed(why),
+        }
+    };
+    match start.form {
+        EntryForm::Unit => run(Handed::Unit),
+        EntryForm::CMain => run(Handed::CMain),
+        EntryForm::Hosted => {
+            let grants = match blaze_launch::grants::parse(b"") {
+                Ok(grants) => grants,
+                Err(why) => {
+                    let mut text = blaze_own::FixedString::<1024>::new();
+                    text.str("JIT bundle grants are invalid: ").debug(&why);
+                    match text.text() {
+                        Ok(text) => stop(CANNOT_RUN, text),
+                        Err(blaze_own::Overflow { .. }) => stop(CANNOT_RUN, "JIT bundle grants diagnostic exceeds the text limit"),
+                    }
+                }
+            };
+            let host = make_host(os, &grants, shared);
+            let table = host.table();
+            // SAFETY: the host and table remain live in this block until the process exits.
+            let at = unsafe { HostTableAt::new(core::ptr::NonNull::from(&table).cast()) };
+            run(Handed::Hosted(at))
+        }
+        EntryForm::Comptime => stop(CANNOT_RUN, "a JIT bundle cannot start a compile-time entry"),
+    }
+}
+
 pub(crate) fn main() {
     #[cfg(target_os = "linux")]
     retain_libm();
@@ -1070,6 +1272,27 @@ pub(crate) fn main() {
     // The root of real-OS authority, taken once here, in the entry, and handed down: only a
     // hosted program's world is made with it (`make_host`); taking it costs nothing.
     let os = blaze_core::Os::process();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(why) => stop(CANNOT_RUN, &format!("this process's own path does not read: {why}")),
+    };
+    match read_bundle(&exe) {
+        Ok(Some(image)) => match image.payload() {
+            Some(payload) => start_bundle(payload, &exe, os, shared),
+            None => stop(CANNOT_RUN, "verified bundle payload range exceeds its executable mapping"),
+        },
+        Ok(None) => {}
+        Err(why) => {
+            let mut text = blaze_own::FixedString::<8192>::new();
+            text.str("JIT bundle check of ")
+                .show(blaze_own::OsStr::from_bytes(exe.as_os_str().as_bytes()))
+                .str(" failed: ").show(&why);
+            match text.text() {
+                Ok(text) => stop(CANNOT_RUN, text),
+                Err(blaze_own::Overflow { .. }) => stop(CANNOT_RUN, "JIT bundle check diagnostic exceeds the text limit"),
+            }
+        }
+    }
     if let Some(fd) = std::env::var_os("BLAZE_LAUNCH_FD") {
         run_mode(fd, os, shared);
     }
@@ -1082,10 +1305,6 @@ pub(crate) fn main() {
             ensure_viewer_and_open_explore();
         }
     }
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(why) => stop(CANNOT_RUN, &format!("this process's own path does not read: {why}")),
-    };
     // Kept for a restart in place; set once, here.
     let _ = STARTED_FROM.set(exe.clone()); // clone: the path, once a process
     let side = match sidecar(&exe) {
@@ -1182,9 +1401,6 @@ pub(crate) fn main() {
         Ok(driver) => driver,
         Err(why) => stop(CANNOT_RUN, &format!("the launcher could not map its code area: {why}")),
     };
-    /// Code given back and made inaccessible, read by the fault handler without a lock
-    /// (blaze-launch-rt retired.rs); lives as long as the process.
-    static RETIRED: blaze_launch_rt::retired::Table<{ 1 << 14 }> = blaze_launch_rt::retired::Table::new();
     let area = match usize::try_from(Config::PROGRAM.area) {
         Ok(len) => driver.base()..driver.base() + len,
         Err(_) => stop(CANNOT_RUN, "the launcher's code area does not fit this machine's addresses"),

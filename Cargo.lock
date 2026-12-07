@@ -911,6 +911,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sha256",
+ "blaze-text",
  "blaze-tier",
 ]
 
@@ -1367,12 +1368,14 @@ dependencies = [
  "blaze-comptime",
  "blaze-comptime-sys",
  "blaze-core",
+ "blaze-export",
  "blaze-hex",
  "blaze-launch",
  "blaze-launch-rt",
  "blaze-own",
  "blaze-std",
  "blaze-sys",
+ "blaze-text",
  "blaze-tier",
 ]
 
