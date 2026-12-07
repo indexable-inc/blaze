@@ -22,7 +22,7 @@ use super::tables::cost::{Cost, Part};
 use super::body::{Body, BodyError};
 use super::lower_made::{LowerTarget, lower_made};
 use super::buckets::Buckets;
-use super::check::{CheckFail, Records, BuildOrder, eval_len};
+use super::check::{CheckFail, Records, BuildOrder, eval_len, with_round_scratch};
 use super::consts::{ConstFail, Consts};
 use super::heads::{HeadError, Store, Want};
 use super::keys::{MemberKind, checker_of};
@@ -2077,6 +2077,7 @@ fn adt_discr_for(row: &super::heads::AdtRow, variant: usize) -> blaze_body_lower
 enum EffectLowerError {
     TypeTable(blaze_typeck::CheckError),
     Lower(blaze_body_lower::LowerError),
+    Frame(blaze_mem::FrameError),
 }
 
 fn ensure_lang_trait_fn<'n, S: NamesSource<'n>>(
@@ -2117,6 +2118,28 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
         ensure_lang_trait_fn(r, "fn_mut", "call_mut"),
         ensure_lang_trait_fn(r, "fn_once", "call_once"),
     ];
+    let mut slot = r.store.round_scratch.take();
+    let result = with_round_scratch(&mut slot, |scratch| {
+        lower_effect_ir_in(r, body, done, closure, alloc, scratch, deref_fns, index_fns, fn_trait_methods)
+    });
+    r.store.round_scratch = slot;
+    match result {
+        Ok(res) => res,
+        Err(err) => Err(EffectLowerError::Frame(err)),
+    }
+}
+
+fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    body: &Body<'n>,
+    done: &blaze_typeck::Checked<'_>,
+    closure: Option<blaze_typeck::ExprId>,
+    output: Alloc<'a>,
+    alloc: Alloc<'_>,
+    deref_fns: [Option<blaze_typeck::ItemKey>; 2],
+    index_fns: [Option<blaze_typeck::ItemKey>; 2],
+    fn_trait_methods: [Option<blaze_typeck::ItemKey>; 3],
+) -> Result<blaze_body::Body<Alloc<'a>>, EffectLowerError> {
     let langs = super::borrows::BorrowLangs::of(r.index);
     let facts = super::borrows::gather_facts(r, body.owner, done, langs, alloc);
     let read_by = facts.read_by(&blaze_flow_lower::NoRegions, r.store.tys.view());
@@ -2213,7 +2236,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     }
     enum_adts.sort_unstable();
     dedup_sorted(&mut enum_adts);
-    let mut discrs: AVec<'a, ((blaze_typeck::ItemKey, u32), blaze_body_lower::Discr)> = AVec::new_in(alloc);
+    let mut discrs: AVec<'_, ((blaze_typeck::ItemKey, u32), blaze_body_lower::Discr)> = AVec::new_in(alloc);
     for &adt in enum_adts.iter() {
         if let Some(row) = r.store.adts.get(&adt)
             && row.kind == blaze_typeck::AdtKind::Enum
@@ -2225,7 +2248,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     }
     discrs.sort_unstable_by_key(|&(k, _)| k);
 
-    let mut trait_items: AVec<'a, blaze_typeck::ItemKey> = AVec::new_in(alloc);
+    let mut trait_items: AVec<'_, blaze_typeck::ItemKey> = AVec::new_in(alloc);
     for &k in done.callees.column::<1>() {
         if let Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, .. }) = r.keys.origin(k)
             && let Some(container_lib) = r.keys.library_in(r.names, *container)
@@ -2262,8 +2285,8 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     let body_tys = body.tys.view(&r.store.tys).map_err(EffectLowerError::TypeTable)?;
     let view = body.typeck.view(body_tys);
     match closure {
-        None => blaze_body_lower::lower(&view, done, &keep, alloc),
-        Some(expr) => blaze_body_lower::lower_closure(&view, done, &keep, expr, alloc),
+        None => blaze_body_lower::lower(&view, done, &keep, output),
+        Some(expr) => blaze_body_lower::lower_closure(&view, done, &keep, expr, output),
     }
     .map_err(EffectLowerError::Lower)
 }
@@ -2598,7 +2621,7 @@ fn is_pure_try_or_from_residual<'n, S: NamesSource<'n>>(
 
 /// Resolves a call `(callee, store_args)` whose arguments already live in `r.store.tys`:
 /// - When `callee` is a trait method and all trait arguments are ground, delegates to
-///   [`super::check::resolve_instance_full`] (handling impl selection, specialization ancestors,
+///   [`super::check::resolve_instance_with_scratch`] (handling impl selection, specialization ancestors,
 ///   and trait default methods).
 /// - When `callee` is a trait method whose `Self` has a concrete outer shape containing a generic
 ///   parameter (e.g. `Vec<T, A>` inside a generic body), selects the unique matching impl across
@@ -2613,6 +2636,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     inst_args_cache: &mut Map<AVec<'a, blaze_typeck::PTy>, blaze_typeck::List>,
     inst_counts: &mut Map<blaze_typeck::ItemKey, usize>,
     alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
 ) -> ResolvedCallEntry {
     let trait_origin = match r.keys.origin(callee) {
         Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, name })
@@ -2624,7 +2648,8 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     };
 
     let mut resolved_item = callee;
-    let mut resolved_args = with alloc = alloc { Covariant::new(Vec::from_slice(store_args), alloc) };
+    let impl_args;
+    let mut resolved_args = store_args;
     let mut resolved_method = trait_origin.is_none();
     let mut is_allocator = false;
 
@@ -2642,11 +2667,11 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
         let all_ground = !store_args.is_empty()
             && store_args.iter().all(|&t| is_store_ty_ground(r.store.tys.view(), t, 0));
         if all_ground {
-            match super::check::resolve_instance_full(r, callee, store_args) {
-                Ok(Some((impl_item, impl_args))) => {
+            match super::check::resolve_instance_with_scratch(r, callee, store_args, scratch) {
+                Ok(Some((impl_item, selected))) => {
                     resolved_item = impl_item;
-                    resolved_args.clear();
-                    with alloc = alloc { resolved_args.extend_from_slice(&impl_args); }
+                    impl_args = selected;
+                    resolved_args = &impl_args;
                     resolved_method = true;
                 }
                 Ok(None) => {
@@ -2710,12 +2735,12 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
             {
                 if let Some(impl_method) = r.keys.filed_member(imp, MemberKind::Fn, &method_name) {
                     resolved_item = impl_method;
-                    resolved_args.clear();
+                    resolved_args = &[];
                     resolved_method = true;
                 } else {
                     ensure_effect_item(r, callee);
                     if r.store.fns.get(&callee).is_some_and(|h| h.has_body) {
-                        resolved_args.clear();
+                        resolved_args = &[];
                         resolved_method = true;
                     }
                 }
@@ -2729,19 +2754,16 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     let has_concrete_arg = resolved_args.iter().any(|&t| {
         !matches!(tys.get(t), Some(blaze_typeck::PNode::Param(_) | blaze_typeck::PNode::ConstParam(_)))
     });
-    let shallow = resolved_args
-        .iter()
-        .all(|&t| store_ty_depth(tys, t, 0) <= MAX_INST_TY_DEPTH);
-    let interned_args = if !resolved_args.is_empty() && has_concrete_arg && shallow {
-        if let Some(&existing) = inst_args_cache.get(resolved_args.as_slice()) {
+    let interned_args = if has_concrete_arg && resolved_args.iter().all(|&t| store_ty_depth(tys, t, 0) <= MAX_INST_TY_DEPTH) {
+        if let Some(&existing) = inst_args_cache.get(resolved_args) {
             Some(existing)
         } else {
             let count = inst_counts.get(&resolved_item).copied().unwrap_or(0);
             if count < MAX_INSTS_PER_ITEM
-                && let Ok(list) = r.store.tys.intern_list(&resolved_args)
+                && let Ok(list) = r.store.tys.intern_list(resolved_args)
             {
                 let mut key_vec = AVec::with_capacity_in(resolved_args.len(), alloc);
-                key_vec.extend_from_slice(&resolved_args);
+                key_vec.extend_from_slice(resolved_args);
                 with alloc = alloc {
                     inst_args_cache.insert(key_vec, list);
                     inst_counts.insert(resolved_item, count + 1);
@@ -2785,6 +2807,32 @@ fn run_effect_check<'n, 'a, S: NamesSource<'n>>(
     run_effect_check_inner(r, prepared, body, done, diagnostics, alloc);
     r.store.stretch_facts = saved_facts;
     r.store.stretch_facts_crate = saved_facts_crate;
+}
+
+fn with_effect_scratch<'r, 'n, 'a, S: NamesSource<'n>, R>(
+    r: &mut Records<'r, 'n, S>,
+    diagnostics: &mut AVec<'a, BodyDiagnostic<'a>>,
+    alloc: Alloc<'a>,
+    f: impl FnOnce(&mut Records<'r, 'n, S>, Alloc<'_>) -> R,
+) -> Option<R> {
+    // A nested check (for example, evaluating a constant used by borrow facts) can
+    // acquire its own frame while this scope holds the reusable one.
+    let mut slot = r.store.round_scratch.take();
+    let result = with_round_scratch(&mut slot, |scratch| f(r, scratch));
+    r.store.round_scratch = slot;
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            diagnostics.push(BodyDiagnostic {
+                code: EFFECT_CODE,
+                text: blaze_own::format_in!(alloc, "effect check could not reserve scratch frame: {error:?}"),
+                start: 0,
+                end: 0,
+                notes: AVec::new_in(alloc),
+            });
+            None
+        }
+    }
 }
 
 fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
@@ -2961,51 +3009,55 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 }
             }
             EffectCheckOutcome::Need(EffectNeed::ResolveCall { caller, callee, args, is_method }) => {
-                let mut subst: AVec<'a, blaze_typeck::PTy> = AVec::new_in(alloc);
-                if let Some(caller_args) = caller.type_args()
-                    && let Ok(slice) = r.store.tys.view().list(caller_args)
-                {
-                    subst.extend_from_slice(slice);
-                }
-                let mut copied_args: AVec<'a, blaze_typeck::PTy> = AVec::new_in(alloc);
-                let mut copy_ok = true;
-                let caller_ir_and_tys = if caller == root_inst {
-                    root_body.as_ref().and_then(|ir| blaze_body::verify(ir).ok()).map(|v| (v, done.types.view()))
-                } else {
-                    let caller_key = caller.unspecialized();
-                    cached_bodies.get().0.get(&caller_key).and_then(|entry| {
-                        let v = blaze_body::verify(entry).ok()?;
-                        let t = cached_owner_tys.get().0.get(&caller_key.owner_key()).map_or(done.types.view(), |pt| pt.view());
-                        Some((v, t))
-                    })
-                };
-                if let Some((caller_ir, caller_tys)) = caller_ir_and_tys
-                    && let Ok(raw_list) = caller_ir.ty_list(&caller_tys, args)
-                {
-                    copied_args.reserve(raw_list.len());
-                    for raw_ty in raw_list.iter() {
-                        match copy_body_ty_to_store(caller_ir, caller_tys, raw_ty, &subst, &mut r.store.tys, alloc, 0) {
-                            Some(st) => copied_args.push(st),
-                            None => {
-                                copy_ok = false;
-                                break;
+                let Some(entry) = with_effect_scratch(r, diagnostics, alloc, |r, scratch| {
+                    let mut subst: AVec<'_, blaze_typeck::PTy> = AVec::new_in(scratch);
+                    if let Some(caller_args) = caller.type_args()
+                        && let Ok(slice) = r.store.tys.view().list(caller_args)
+                    {
+                        subst.extend_from_slice(slice);
+                    }
+                    let mut copied_args: AVec<'_, blaze_typeck::PTy> = AVec::new_in(scratch);
+                    let mut copy_ok = true;
+                    let caller_ir_and_tys = if caller == root_inst {
+                        root_body.as_ref().and_then(|ir| blaze_body::verify(ir).ok()).map(|v| (v, done.types.view()))
+                    } else {
+                        let caller_key = caller.unspecialized();
+                        cached_bodies.get().0.get(&caller_key).and_then(|entry| {
+                            let v = blaze_body::verify(entry).ok()?;
+                            let t = cached_owner_tys.get().0.get(&caller_key.owner_key()).map_or(done.types.view(), |pt| pt.view());
+                            Some((v, t))
+                        })
+                    };
+                    if let Some((caller_ir, caller_tys)) = caller_ir_and_tys
+                        && let Ok(raw_list) = caller_ir.ty_list(&caller_tys, args)
+                    {
+                        copied_args.reserve(raw_list.len());
+                        for raw_ty in raw_list.iter() {
+                            match copy_body_ty_to_store(caller_ir, caller_tys, raw_ty, &subst, &mut r.store.tys, scratch, 0) {
+                                Some(st) => copied_args.push(st),
+                                None => {
+                                    copy_ok = false;
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        copy_ok = false;
                     }
-                } else {
-                    copy_ok = false;
-                }
-                let entry = if copy_ok {
-                    resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc)
-                } else {
-                    ensure_effect_item(r, callee);
-                    ResolvedCallEntry {
-                        item: callee,
-                        args: None,
-                        is_allocator: false,
-                        resolved_method: !is_method,
-                        pure_override: false,
+                    if copy_ok {
+                        resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc, scratch)
+                    } else {
+                        ensure_effect_item(r, callee);
+                        ResolvedCallEntry {
+                            item: callee,
+                            args: None,
+                            is_allocator: false,
+                            resolved_method: !is_method,
+                            pure_override: false,
+                        }
                     }
+                }) else {
+                    return;
                 };
                 with alloc = alloc { resolved_calls.insert(ResolvedCallKey { caller, callee, args, is_method }, entry); }
             }
@@ -3020,11 +3072,15 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 with alloc = alloc { const_scalars.insert(key, val); }
             }
             EffectCheckOutcome::Need(EffectNeed::ResolveStoreCall { callee, args }) => {
-                let mut copied_args: AVec<'a, blaze_typeck::PTy> = AVec::new_in(alloc);
-                if let Ok(slice) = r.store.tys.view().list(args) {
-                    copied_args.extend_from_slice(slice);
-                }
-                let entry = resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc);
+                let Some(entry) = with_effect_scratch(r, diagnostics, alloc, |r, scratch| {
+                    let mut copied_args: AVec<'_, blaze_typeck::PTy> = AVec::new_in(scratch);
+                    if let Ok(slice) = r.store.tys.view().list(args) {
+                        copied_args.extend_from_slice(slice);
+                    }
+                    resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc, scratch)
+                }) else {
+                    return;
+                };
                 with alloc = alloc { resolved_store_calls.insert((callee, args), entry); }
             }
             EffectCheckOutcome::Need(EffectNeed::Body(inst)) => {
@@ -3062,6 +3118,16 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             });
                             return;
                         }
+                        Err(EffectLowerError::Frame(err)) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: blaze_own::format_in!(alloc, "effect check could not reserve scratch frame: {err:?}"),
+                                start: 0,
+                                end: 0,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -3087,6 +3153,16 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             diagnostics.push(BodyDiagnostic {
                                 code: EFFECT_CODE,
                                 text: blaze_own::format_in!(alloc, "effect check could not read closure type table: {err}"),
+                                start: 0,
+                                end: 0,
+                                notes: AVec::new_in(alloc),
+                            });
+                            return;
+                        }
+                        Some(Err(EffectLowerError::Frame(err))) => {
+                            diagnostics.push(BodyDiagnostic {
+                                code: EFFECT_CODE,
+                                text: blaze_own::format_in!(alloc, "effect check could not reserve scratch frame: {err:?}"),
                                 start: 0,
                                 end: 0,
                                 notes: AVec::new_in(alloc),
@@ -3133,7 +3209,10 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             }
                         };
                         let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc)
-                            .map_err(|_| "lower_effect_ir failed")?;
+                            .map_err(|err| match err {
+                                EffectLowerError::Frame(_) => "effect scratch frame unavailable",
+                                EffectLowerError::Lower(_) | EffectLowerError::TypeTable(_) => "lower_effect_ir failed",
+                            })?;
                         blaze_body::verify(&ir).map_err(|_| "effect IR verify failed")?;
                         // Pre-lower and cache every closure of this callee owner in the same pass
                         // so `EffectInst::Closure` requests never need to re-lower or re-check the
