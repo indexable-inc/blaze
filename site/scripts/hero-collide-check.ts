@@ -51,11 +51,14 @@
  *                                                     the fox's tail ignores the solids (behave.ts `Sim.fault('tail')`):
  *                                                     breaches not in the baseline, must FAIL
  *   bun scripts/hero-collide-check.ts --ratchet --plant blind
- *                                                     the fox's tail's solver keeps out of things by balls at 0.6 of
- *                                                     the drawn tail's (behave.ts `Sim.fault('blind')`): `blind`
- *                                                     breaches, must FAIL
+ *                                                     the fox's tail's and head's solvers keep out of things a shape
+ *                                                     0.6 of the drawn one's (behave.ts `Sim.fault('blind')`):
+ *                                                     `blind` breaches, must FAIL
  *   bun scripts/hero-collide-check.ts --ratchet --only 'scene pet,scene greet'
  *                                                     a quick partial ratchet: only those parts (see ONLY)
+ *   bun scripts/hero-collide-check.ts --ratchet --only changed
+ *                                                     only the parts the change since the map reaches (scripts/part-map.ts:
+ *                                                     a whole ratchet that passes writes scripts/hero-collide-map.json)
  *   bun scripts/hero-collide-check.ts --rehearsal [--only robot|fox|spell|scene]
  *                                                     the rehearsal alone, every breach (--only: those parts)
  *   bun scripts/hero-collide-check.ts                 10 simulated minutes each of seeds 1, 2, 3, 4, every breach
@@ -81,12 +84,10 @@ import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
 import { BONE, CATWALK, CRATES, FLOOR, SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
+import { CONTROLS, changedParts, light, readMap, recorder, runPart } from './part-map';
 import { AT, PARTS, WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
 import { type Part, foxHeld, robotActParts, robotHeld, sceneParts, spellPart, worksParts } from './hero-rehearsal';
 import { solidDist3 } from '../client/lib/hero/body';
-
-// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
-await heavyProcess('hero-collide-check');
 
 const arg = (name: string): string | undefined => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -103,11 +104,13 @@ const MINUTES = Number(arg('minutes') ?? (QUICK ? 3 : 10));
 const SEEDS = (arg('seeds') ?? (QUICK ? '1,2' : '1,2,3,4')).split(',').map(Number);
 const PLANT = arg('plant');
 /**
- * How far the fox's tail as drawn may be in a solid while its solver has it clear before that is a `blind` breach
- * (metres): the solver keeps the balls that hold the drawn tail's mesh 3 mm clear (body.ts `Give`), so none, but
- * for the step the body moves after the tail is solved.
+ * How far the fox's tail or head as drawn may be in a solid while its solver has it clear before that is a `blind`
+ * breach (metres): each solver keeps the drawn mesh 3 mm clear (body.ts `Give`; behave.ts `tailHull`, `headMesh`),
+ * so none, but for the step the body moves after they are solved.
  */
 const BLIND = 0.005;
+/** The solver a fox piece is fitted by, if a tail's or a head's (its head, jaw and ears): whose `deep` 0 says clear. */
+const solverOf = (sim: Sim, part: string): Give | null => (part.startsWith('foxTail') ? sim.fox.tail : /^fox(Head|Jaw|Ear)/.test(part) ? sim.fox.head : null);
 if (PLANT && PLANT !== 'tail' && PLANT !== 'blind') throw new Error(`--plant: tail or blind (got ${PLANT})`);
 /** The rehearsal (`--rehearsal`, `--ratchet`, `--write-baseline`); its part `--part n` alone, as one of the processes that run it, printing its breaches as JSON. */
 const REHEARSE = RATCHET || has('rehearsal') || has('write-baseline');
@@ -116,10 +119,11 @@ const PART = arg('part');
  * `--only <name>[,<name>...]`: those parts of the rehearsal alone (a part's whole name or its first words: `scene pet`,
  * `works feeder`, `robot`). With `--ratchet` it is a quick partial ratchet for a change to those parts: new and worse
  * entries are held as ever, gone ones are not told (the other parts did not run), `--shrink` is refused, and (collide)
- * the seeded minutes are skipped. check:hero always runs the whole.
+ * the seeded minutes are skipped. check:hero always runs the whole. `--only changed`: the parts the change since the map
+ * reaches (`CHANGED`).
  */
 const ONLY = arg('only')?.split(',').map((s) => s.trim());
-const chosen = (name: string) => !ONLY || ONLY.some((o) => name === o || name.startsWith(`${o} `));
+const chosen = (name: string) => (CHANGED ? CHANGED.run === null || CHANGED.run.has(name) : !ONLY || ONLY.some((o) => name === o || name.startsWith(`${o} `)));
 if (ONLY && has('shrink')) throw new Error('--only with --shrink: the baseline only shrinks from a whole run');
 /** How many processes run the rehearsal's parts at once. */
 const JOBS = 6;
@@ -455,6 +459,23 @@ const REHEARSAL: Part[] = [
 	// What the robot builds (projects.ts), from its start to its end.
 	...worksParts(),
 ];
+/** Which parts ran which lines (scripts/part-map.ts): written by a whole ratchet that passes, read by `--only changed`. */
+const MAP = new URL('./hero-collide-map.json', import.meta.url).pathname;
+/** `--only changed`: the parts the change since the map reaches, or every part (`run` null, a whole run) when it cannot tell. */
+const CHANGED = REHEARSE && ONLY?.join(',') === 'changed' ? changedParts(readMap(MAP), MAP, import.meta.path, REHEARSAL.map((p) => p.name), '') : undefined;
+if (CHANGED) for (const l of CHANGED.told) console.log(l);
+if (CHANGED?.run?.size === 0) {
+	console.log('PASS: the change reaches no part of the rehearsal');
+	process.exit(0);
+}
+/** Only some of the parts run: a partial ratchet. */
+const PARTIAL = ONLY !== undefined && CHANGED?.run !== null;
+/** A whole ratchet that passes records the map (scripts/part-map.ts): every part run probed. */
+const RECORD = RATCHET && !PARTIAL && !PLANT ? recorder(MAP, import.meta.path, REHEARSAL.map((p) => p.name), '') : null;
+/** A partial run of a few parts, and each of its parts' processes, takes no heavy slot (part-map.ts `light`). */
+const LIGHT = light(CHANGED);
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+if (!LIGHT) await heavyProcess('hero-collide-check');
 /** The rehearsal's part `n` (in the order of `REHEARSAL`): from a fresh start, in fair weather, nobody touching anything. */
 function rehearsed(n: number): { sim: Sim; drive: Drive } {
 	const p = REHEARSAL[n];
@@ -552,9 +573,9 @@ function run(sim: Sim, drive: Drive) {
 				const pi = pieceIx.get(b) as number;
 				const m = hull.meshInSolid(pi, c.solid);
 				if (m.depth > 0) found.push({ a: pi, into: c.solid.name, acts: actOf(sim, hull.pieces[pi].who), depth: m.depth, p: m.p });
-				// The fox's tail in a solid while its solver has it clear (body.ts `Give`'s `deep` 0): the solver and
-				// the drawn tail are not one shape. Never in the baseline: any is a failure.
-				if (m.depth > BLIND && hull.pieces[pi].part.startsWith('foxTail') && sim.fox.tail.deep === 0)
+				// The fox's tail or head in a solid while its solver has it clear (body.ts `Give`'s `deep` 0): the
+				// solver and the drawn mesh are not one shape. Never in the baseline: any is a failure.
+				if (m.depth > BLIND && solverOf(sim, hull.pieces[pi].part)?.deep === 0)
 					breach({ kind: 'blind', who: 'fox', part: hull.pieces[pi].part, into: c.solid.name, worst: m.depth }, actOf(sim, WHO_HULL.fox), `(${m.p.map((v) => v.toFixed(2)).join(', ')}), ${seed}, ${sim.time.toFixed(2)} s`);
 			}
 		}
@@ -562,10 +583,12 @@ function run(sim: Sim, drive: Drive) {
 		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
 		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
 		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
-		// (And the tail under a floor while its solver has it clear: the same failure. The deepest piece only: the
-		// tail's own deepest is looked for when that piece is not the tail's.)
-		const gt = g.depth > BLIND && hull.pieces[g.a].part.startsWith('foxTail') ? g : hull.meshGround(drawnGroundAt, (pi) => hull.pieces[pi].part.startsWith('foxTail'));
-		if (gt.depth > BLIND && sim.fox.tail.deep === 0) {
+		// (And the tail or the head under a floor while its solver has it clear: the same failure. Each one's
+		// deepest piece.)
+		for (const solver of [sim.fox.tail, sim.fox.head]) {
+			if (solver.deep !== 0) continue;
+			const gt = hull.meshGround(drawnGroundAt, (pi) => solverOf(sim, hull.pieces[pi].part) === solver);
+			if (gt.depth <= BLIND) continue;
 			const lt = hull.levelAt(gt.p[0], gt.p[1], gt.p[2]);
 			breach({ kind: 'blind', who: 'fox', part: hull.pieces[gt.a].part, into: lt ? `the ${SURFACES[lt].name}'s top` : 'the ground', worst: gt.depth }, actOf(sim, WHO_HULL.fox), `(${gt.p.map((v) => v.toFixed(2)).join(', ')}), ${seed}, ${sim.time.toFixed(2)} s`);
 		}
@@ -660,9 +683,8 @@ if (REHEARSE) {
 	const worker = async () => {
 		while (next < todo.length) {
 			const [p, i] = todo[next++];
-			const child = Bun.spawn(['bun', import.meta.path, '--part', String(i), ...(PLANT ? ['--plant', PLANT] : []), ...(WHY ? ['--why'] : [])], { stdout: 'pipe', stderr: 'inherit' });
-			const out = await new Response(child.stdout).text();
-			if ((await child.exited) !== 0) throw new Error(`rehearsal: part "${p.name}" failed`);
+			const out = await runPart(import.meta.path, ['--part', String(i), ...(PLANT ? ['--plant', PLANT] : []), ...(WHY ? ['--why'] : []), ...(LIGHT ? ['--light'] : [])], RECORD?.probe(p.name));
+			if (out === null) throw new Error(`rehearsal: part "${p.name}" failed`);
 			runs.push(JSON.parse(out.trim().split('\n').at(-1) as string) as Ran);
 		}
 	};
@@ -680,11 +702,11 @@ if (REHEARSE) {
 		const known = new Map(base.breaches.map((b) => [keyOf(b), b]));
 		const fresh = [...rehearsal].filter(([k]) => !known.has(k)).map(([, b]) => b);
 		const worse = [...rehearsal].filter(([k, b]) => known.has(k) && b.worst > (known.get(k) as Breach).worst + slack(known.get(k) as Breach)).map(([, b]) => b);
-		const gone = ONLY ? [] : [...known].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
+		const gone = PARTIAL ? [] : [...known].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
 		for (const b of fresh) console.log(`  NEW   ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
 		for (const b of worse) console.log(`  WORSE ${show(b)} at ${b.at}; the baseline's ${show(known.get(keyOf(b)) as Breach)}`);
 		for (const b of gone) console.log(`  GONE  ${show(b)}: no longer happens`);
-		console.log(`ratchet: ${rehearsal.size} breach(es) against ${known.size} in the baseline: ${fresh.length} new, ${worse.length} worse, ${gone.length} gone${gone.length && !has('shrink') ? ' (run --ratchet --shrink to take them out)' : ''}${ONLY ? ` (partial: --only ${ONLY.join(',')})` : ''}`);
+		console.log(`ratchet: ${rehearsal.size} breach(es) against ${known.size} in the baseline: ${fresh.length} new, ${worse.length} worse, ${gone.length} gone${gone.length && !has('shrink') ? ' (run --ratchet --shrink to take them out)' : ''}${PARTIAL ? ` (partial: --only ${ONLY?.join(',')})` : ''}`);
 		failed = fresh.length + worse.length > 0;
 		if (has('shrink') && !failed) {
 			// (Each left as measured now, but no worse than it was; its note kept.)
@@ -704,8 +726,13 @@ if (REHEARSE) {
 		console.log(`baseline: ${rehearsal.size} breach(es) written to ${BASELINE}`);
 		failed = false;
 	}
+	if (RECORD && !failed) {
+		const m = RECORD.write(CONTROLS.collide);
+		for (const l of m.told) console.log(l);
+		failed = !m.ok;
+	} else RECORD?.drop();
 }
-if (!REHEARSE || (RATCHET && !ONLY)) {
+if (!REHEARSE || (RATCHET && !PARTIAL)) {
 	// The seeded minutes: held absolutely on their own, listed only (what the rehearsal does not have) after a ratchet.
 	const runs: Ran[] = [];
 	for (const seed of SEEDS) {

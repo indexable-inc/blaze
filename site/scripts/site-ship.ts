@@ -41,6 +41,7 @@
  *
  * Never touches the worker `ra-jit` (the previous site, `?site=v1`): README.md, "Two versions".
  */
+import { archiveSite } from "./archive-site";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -244,14 +245,9 @@ async function mirror(rev: string): Promise<string> {
  * change (hero-startup-check `LOAD_MARGIN`).
  */
 async function builtBase(rev: string): Promise<string> {
-  const into = join(scratch, `base-${rev}`);
-  await run(["rm", "-rf", into], REPO);
-  await run(["mkdir", "-p", into], REPO);
-  await run(["bash", "-c", `git -C '${REPO}' archive ${rev} site crates/blaze-site/assets | tar -x -C '${into}'`], REPO);
-  const tree = join(into, "site");
-  for (const b of ["node_modules", "renderer/target"]) await run(["ln", "-sfn", join(PREVIEW, b), join(tree, b)], REPO);
-  await run(["bun", "run", "build"], tree, 300_000);
-  return tree;
+  const { site } = await archiveSite(rev, PREVIEW, join(scratch, `base-${rev}`));
+  await run(["bun", "run", "build"], site, 300_000);
+  return site;
 }
 
 let shippedRev: Promise<string> | undefined;

@@ -50,28 +50,30 @@ export const FEEDER = {
 export type Stand = { x: number; z: number; face: number };
 /** The stand from which a thing at (x, z) is `fwd` ahead and `right` to the right, facing `h`. */
 const standFor = (x: number, z: number, h: number, fwd: number, right: number): Stand => ({ x: x - fwd * Math.cos(h) - right * Math.sin(h), z: z + fwd * Math.sin(h) - right * Math.cos(h), face: h });
-/** Standing at (x, z), the facing that has (tx, tz) `right` metres to its right. */
-const facing = (x: number, z: number, tx: number, tz: number, right: number): Stand => ({ x, z, face: headingOf(tx - x, tz - z) + Math.asin(right / Math.hypot(tx - x, tz - z)) });
+/** Turned `deg` degrees to its left from facing the eye: the facing (behave.ts `Mover.h`). */
+const turned = (deg: number): number => -Math.PI / 4 + (deg * Math.PI) / 180;
 /**
  * Where the robot stands at the works: at each, turned toward the eye (`TURNED`), so that both its hands show as they
  * work (scripts/hero-nav-check.ts); out of the fire's image in the pool (`hidesFire`), clear of the post by the
- * walkers' room. `build`: on the open stone before the cabinets, the post ahead and to its right, where its right
- * hand works (`worksArms` keeps each hand on its own side); `lay`: the same place turned to its left, square to the
- * eye (away from the post, so a bow does not put its head or arm into it), where it lays the parts down, out before
- * it and to its right, off the way it comes by; `heap`: behind the heap, from the eye, facing it.
+ * walkers' room, and left of the terminal from the eye, which would hide it. `build`: on the open stone before the
+ * cabinets, the post ahead and to its right, where its right hand works (`worksArms` keeps each hand on its own
+ * side); `lay`: the same place turned to its left (the post well off its right, so a bow does not put its head or
+ * arm into it, nor a hand reaching for the post laid down its forearm), where it lays the parts down, out before it
+ * and to its right, left of the terminal and off the ways it comes by; `heap`: behind the heap, from the eye, facing
+ * it. Placed with scripts/hero-place-check.ts, which says what each would hide or bump into.
  */
-const BUILD = facing(-0.6, -0.3, F.x, F.z, 0.3);
+const BUILD = standFor(F.x, F.z, turned(-20), Math.sqrt(0.68 * 0.68 - 0.3 * 0.3), 0.3);
 /**
  * The turns from facing the eye at which the robot stands at the works (behave.ts `ROBOT_ACTS` `turned`, in degrees):
- * about 40 to its right at the post, square to it laying parts down and at the heap. The acts are played at these
- * stands only, so this is all scripts/hero-nav-check.ts plays them at (its 45-degree grid: square to the eye; at -45
- * a hand reaching for the post from where the post is not hides behind the barrel, which no stand does).
+ * about 20 to its right at the post, 25 to its left laying parts down, square to it at the heap. The acts are played
+ * at these stands only, so this is all scripts/hero-nav-check.ts plays them at (its 45-degree grid: square to the
+ * eye; at -45 a hand reaching for the post from where the post is not hides behind the barrel, which no stand does).
  */
-const TURNED = [-40, 0] as const;
+const TURNED = [-40, 25] as const;
 const HEAP_AT = { x: -5.6, z: -0.3 };
 export const STANDS = {
 	build: BUILD,
-	lay: { x: BUILD.x, z: BUILD.z, face: BUILD.face + 0.67 },
+	lay: { x: BUILD.x, z: BUILD.z, face: turned(25) },
 	heap: { ...HEAP_AT, face: headingOf(H.x - HEAP_AT.x, H.z - HEAP_AT.z) },
 } as const;
 // (A stand moved off `TURNED` would play its acts at a facing nothing checks: refused at load.)
@@ -128,10 +130,11 @@ export const PARTS: readonly Part[] = [
 		hands: 2,
 		grips: [[0, 0.08, 0], [0, F.len - 0.08, 0]],
 		// (Fetched from the heap before the page opens and laid out with the others, crosswise before its feet, its foot to
-		// the left hand, as it is carried: lifted without a turn. Clear of its toes, TOES.)
-		from: lying(ahead(STANDS.lay, TOES + F.r, 0.07 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
+		// the left hand, as it is carried: lifted without a turn. Clear of its toes, TOES; to its right, where the terminal
+		// does not hide it.)
+		from: lying(ahead(STANDS.lay, TOES + F.r, 0.57 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
 		onHeap: false,
-		lay: lying(ahead(STANDS.lay, TOES + F.r, 0.07 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
+		lay: lying(ahead(STANDS.lay, TOES + F.r, 0.57 - F.len / 2, FLOOR + F.r), STANDS.lay.face - Math.PI / 2),
 		at: 'lay',
 		fit: upright([F.x, FLOOR, F.z], 0),
 	},
@@ -141,11 +144,11 @@ export const PARTS: readonly Part[] = [
 		project: 0,
 		hands: 1,
 		grips: [[0, -0.068, 0]],
-		// (Out past the post laid down, to its right, its long side to it: in the bowed right hand's reach, clear of where
-		// the post is planted.)
-		from: upright(ahead(STANDS.lay, 0.66, 0.56, FLOOR), STANDS.lay.face + Math.PI / 2),
+		// (Out past the post laid down, its long side to it: in the bowed right hand's reach, clear of where the post is
+		// planted.)
+		from: upright(ahead(STANDS.lay, 0.75, 0.55, FLOOR), STANDS.lay.face + Math.PI / 2),
 		onHeap: false,
-		lay: upright(ahead(STANDS.lay, 0.66, 0.56, FLOOR), STANDS.lay.face + Math.PI / 2),
+		lay: upright(ahead(STANDS.lay, 0.75, 0.55, FLOOR), STANDS.lay.face + Math.PI / 2),
 		at: 'lay',
 		fit: upright([F.x, TOP, F.z], 0),
 	},
@@ -155,10 +158,10 @@ export const PARTS: readonly Part[] = [
 		project: 0,
 		hands: 1,
 		grips: [[0, F.tin.h + 0.035, 0]],
-		// (Beside the tray, nearer its middle, still the right hand's.)
-		from: upright(ahead(STANDS.lay, 0.66, 0.25, FLOOR), 0.6),
+		// (By the post's foot, nearer its middle, still the right hand's.)
+		from: upright(ahead(STANDS.lay, 0.45, 0.1, FLOOR), 0.6),
 		onHeap: false,
-		lay: upright(ahead(STANDS.lay, 0.66, 0.25, FLOOR), 0.6),
+		lay: upright(ahead(STANDS.lay, 0.45, 0.1, FLOOR), 0.6),
 		at: 'lay',
 		fit: upright([F.x - 0.1, TOP + F.tray.t, F.z - 0.045], 0.4),
 	},
@@ -839,6 +842,24 @@ export function worksBones(sim: Sim, bones: M4[]) {
 	bones[BONE.feederSeeds] = w.fill > 0 && w.at[TRAY] === AT.fitted ? chain(translate(SEEDS[0], SEEDS[1], SEEDS[2]), scale(w.fill, w.fill, w.fill)) : NONE;
 }
 
+/**
+ * Where the robot would rather not walk (behave.ts `Walker.soft`, planned round when there is a way round): over a
+ * part lying out on the stone (its feet's reach about each ball, `FOOTING`), and so near the standing feeder that an
+ * arm swung on the walk takes it (`ARMS`). Neither shuts a stand: the nearest laid ball is a good half metre from the
+ * stands, the post 0.68 m from the one it is planted from.
+ */
+export const FOOTING = 0.14;
+export const ARMS = 0.5;
+export function worksSoft(sim: Sim): { x: number; z: number; r: number }[] {
+	const w = sim.works;
+	const out: { x: number; z: number; r: number }[] = [];
+	if (w.at[POST] === AT.fitted) out.push({ x: F.x, z: F.z, r: ARMS });
+	for (const b of worksBalls(sim)) {
+		const k = PARTS.findIndex((p) => p.name === b.part);
+		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + FOOTING });
+	}
+	return out;
+}
 /** The parts held or fitted as balls along them, for the collide check: [part, centre, radius]. */
 export function worksBalls(sim: Sim): { part: string; p: V3; r: number; held: boolean }[] {
 	const w = sim.works;
