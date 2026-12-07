@@ -1206,9 +1206,9 @@ pub(super) fn build_jit_program<'f>(
     let scope_kind = match standing.scope {
         crate::engine_check::CheckScope::Whole => crate::launcher_stub::JitScopeKind::Whole,
         crate::engine_check::CheckScope::Bin { .. } => crate::launcher_stub::JitScopeKind::Bin,
-        crate::engine_check::CheckScope::Test { .. } => {
+        crate::engine_check::CheckScope::Test { .. } | crate::engine_check::CheckScope::Export { .. } => {
             return Err(box_err(
-                ExportCliError::JitLauncher { shown: owned_str("unexpected test scope in `blaze build`", heap.alloc()) },
+                ExportCliError::JitLauncher { shown: owned_str("unexpected check scope for a JIT executable", heap.alloc()) },
                 heap,
             ));
         }

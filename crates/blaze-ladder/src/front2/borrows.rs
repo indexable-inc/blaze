@@ -4751,6 +4751,30 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         self.check_borrows_in(body, None, FactsPlant::None, alloc)
     }
 
+    /// Checks safety effects, moves and borrows using an already clean, canonical type record.
+    /// The caller must verify that `checked` belongs to this exact body and that its saved
+    /// type-read certificate still holds. Lowering still runs to register heads and locals.
+    ///
+    /// `None` means the caller must use [`Self::check_borrows`]: the record is not clean, the
+    /// original lowering needs type-driven rewriting (`inline for`, patched constants), or
+    /// a required typing side effect cannot be restored. `Some` can contain errors/refusals.
+    /// The returned type verdict holds fresh borrow facts, with `reads: None`: canonical
+    /// records omit type reads and lint findings, which the caller must retain separately.
+    pub fn check_borrows_from_checked<'a>(&mut self, body: BodyRef<'n>, checked: &tc::Checked<'_>, alloc: Alloc<'a>) -> Option<(BodyVerdict<'a>, BorrowVerdict<'a>)> {
+        let mut borrows = None;
+        let mut reads = AVec::new_in(alloc);
+        let mut decision = None;
+        let verdict = self.check_from_checked_then(body, checked, alloc, |r, lowered, done| {
+            let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
+            let mut interiors = AsyncInteriors::new_in(done, alloc);
+            borrows = Some(with alloc = alloc {
+                borrows_of(r, lowered, done, &mut reads, &mut interiors, None, FactsPlant::None)
+            });
+            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut reads, alloc));
+        })?;
+        Some(finish_borrows(verdict, borrows, &reads, decision, alloc))
+    }
+
     /// Checks one body's types ([`ProjectWorld::check`]: its verdict unchanged) and then, when
     /// they were checked clean, its moves and borrows over the same lowered body and `Checked`
     /// record (nothing lowered or checked twice). A body whose types were not checked clean is
@@ -4763,7 +4787,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         // The check files an auto-trait goal that fails only on an async block's superset
         // interior as a stalled row; the borrow check lowers each async body once, and the
         // rows are decided on the exact interiors of those lowerings (stalled_goals.rs).
-        let mut verdict = self.check_then(body, Stalls::Decide, alloc, |r, lowered, done| {
+        let then = |r: &mut Records<'_, 'n, S>, lowered: &Body<'n>, done: &tc::Checked<'_>| {
             let decided = {
                 let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
                 let mut interiors = AsyncInteriors::new_in(done, alloc);
@@ -4785,23 +4809,28 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 });
             }
             decision = Some(decided);
-        });
-        // What the borrow verdict and the decision read, in the body's read list and its
-        // digest (rule 21: borrow_reads.rs, stalled_goals.rs).
-        file_borrow_reads(&mut verdict, &reads, alloc);
-        verdict.typed = typed;
-        if let Some(decision) = decision {
-            decision.file(&mut verdict);
-        }
-        let borrows = match borrows {
-            Some(b) => b,
-            None => {
-                let why = if verdict.diagnostics.is_empty() { Untyped::TypesNotChecked } else { Untyped::TypeErrors };
-                BorrowVerdict { findings: AVec::new_in(alloc), refused: Some(BorrowRefused::Untyped(why)), within: None }
-            }
         };
-        (verdict, borrows)
+        let mut verdict = self.check_then(body, Stalls::Decide, alloc, then);
+        verdict.typed = typed;
+        finish_borrows(verdict, borrows, &reads, decision, alloc)
     }
+}
+
+/// File the fresh borrow and stalled-goal facts on both the full and reused type verdicts.
+/// A reused verdict keeps `reads: None`: these facts cannot certify omitted type reads.
+fn finish_borrows<'a>(mut verdict: BodyVerdict<'a>, borrows: Option<BorrowVerdict<'a>>, reads: &[Read], decision: Option<Decision<'a>>, alloc: Alloc<'a>) -> (BodyVerdict<'a>, BorrowVerdict<'a>) {
+    file_borrow_reads(&mut verdict, reads, alloc);
+    if let Some(decision) = decision {
+        decision.file(&mut verdict);
+    }
+    let borrows = match borrows {
+        Some(b) => b,
+        None => {
+            let why = if verdict.diagnostics.is_empty() { Untyped::TypesNotChecked } else { Untyped::TypeErrors };
+            BorrowVerdict { findings: AVec::new_in(alloc), refused: Some(BorrowRefused::Untyped(why)), within: None }
+        }
+    };
+    (verdict, borrows)
 }
 
 /// Why [`lower_and_encode_bzir01`] could not produce a drop-elaborated `BZIR01` record.
@@ -4873,6 +4902,115 @@ mod region_record_tests {
     use crate::crates::{DirShelf, Inputs, Toolchain, UserCrate};
     use crate::front2::project::{BodyRef, ProjectWorld};
     use crate::refusal::SourceFile;
+
+    /// Decode into a fresh world's store: a warm producer would hide missing head regions,
+    /// local registrations and closure/opaque facts. An effect error still has a clean type
+    /// record, so it must be rediscovered; a borrow error likewise must survive reuse.
+    #[test]
+    fn checked_record_reuse_preserves_checks_and_store_facts() {
+        const PRELUDE: &str = include_str!("../../../blaze-cli/tests/ladder/front2/x0-async-01/src/prelude.rs");
+        const FUTURE: &str = include_str!("../../../blaze-cli/tests/ladder/front2/x0-async-01/src/future.rs");
+        const REUSE: &str = r#"
+#![blaze::records]
+#![feature(no_core, lang_items, intrinsics, rustc_attrs, unboxed_closures, arbitrary_self_types)]
+#![no_core]
+mod future;
+mod prelude;
+static mut COUNTER: u32 = 0;
+fn local_owner<'a>(x: &'a u8) -> &'a u8 {
+    fn local() {}
+    x
+}
+fn closure_owner() {
+    let f = |x: u8| x;
+    let _ = f(1u8);
+}
+async fn future_owner() {}
+fn borrow_bad() {
+    let r;
+    { let x = 1u8; r = &x; }
+    let _ = *r;
+}
+#[blaze::pure]
+fn effect_bad() { unsafe { *(&raw mut COUNTER) = 1; } }
+fn rewritten() { inline for x in (1u8, 2u8) { let _ = x; } }
+struct Holder;
+impl Holder {
+    fn pass<'a>(x: &'a u8) -> &'a u8 { x }
+}
+fn main() {}
+"#;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let tc = Toolchain::none(alloc);
+        let sources = [
+            SourceFile { path: "src/main.rs", text: REUSE },
+            SourceFile { path: "src/prelude.rs", text: PRELUDE },
+            SourceFile { path: "src/future.rs", text: FUTURE },
+        ];
+        let files = sources.each_ref().map(|source| (blaze_own::format_in!(alloc, "/reuse/{}", source.path).as_str().into(), source.text.into()));
+        let edition = edition::PackageEdition::of_manifest("2024").expect("Rust 2024");
+        let user = UserCrate { name: "reuse", dir: "/reuse/", root: "/reuse/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &tc).expect("fixture inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let mut producer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("producer");
+        let bodies = producer.bodies(alloc);
+        for name in ["local_owner", "closure_owner", "future_owner", "borrow_bad", "effect_bad", "rewritten", "pass"] {
+            let body = bodies.iter().find_map(|&(body, _)| {
+                let found = match body {
+                    BodyRef::Free(key) => names.item_text(key).and_then(|item| item.name) == Some(name),
+                    BodyRef::Member { name: member, .. } => member == name,
+                };
+                found.then_some(body)
+            }).unwrap_or_else(|| panic!("missing {name}"));
+            let (full, full_borrows) = producer.check_borrows(body, alloc);
+            let bytes = full.typed.as_ref().expect("type check finished").as_ref().expect("canonical clean types");
+            let mut checked = blaze_typeck::checked_record::decode(bytes, alloc).expect("decoded types");
+            let mut consumer = ProjectWorld::new(&names, &frame, &sources, alloc).expect("fresh consumer");
+            if matches!(body, BodyRef::Member { .. }) {
+                assert!(consumer.body_key(body).is_none(), "lookup must not make the member head");
+            }
+            let reused = consumer.check_borrows_from_checked(body, &checked, alloc);
+            if name == "rewritten" {
+                assert!(reused.is_none(), "inline-for indices belong to the expanded body");
+                continue;
+            }
+            let (types, borrows) = reused.expect("ordinary lowering is reusable");
+            assert_eq!(types.is_clean(), full.is_clean(), "{name}: {types:?}");
+            assert_eq!(borrows.findings.as_slice(), full_borrows.findings.as_slice(), "{name}");
+            assert_eq!(borrows.refused, full_borrows.refused, "{name}");
+            assert!(types.reads.is_none(), "borrow facts alone cannot certify omitted type reads");
+            let encoded = types.typed.as_ref().expect("reused record").as_ref().expect("canonical record");
+            assert_eq!(encoded.as_slice(), bytes.as_slice());
+            let owner = consumer.body_key(body).expect("lowering files the body's key");
+            assert_eq!(Some(owner), producer.body_key(body));
+            if name == "local_owner" {
+                assert!(consumer.store.locals.body(owner).expect("locals registered").rows.iter().any(|row| row.name == "local"));
+                assert!(types.is_clean() && borrows.is_clean(), "{types:?} {borrows:?}");
+                checked.undecided.push(blaze_typeck::Undecided::TargetFeatureCall { callee: owner, at: blaze_typeck::Range { start: 0, end: 0 } });
+                assert!(consumer.check_borrows_from_checked(body, &checked, alloc).is_none(), "undecided safety is not a clean record");
+                checked.undecided.clear();
+                // A stale shape must request a full check, not index a different body.
+                checked.expr_ty.pop().expect("fixture has expressions");
+                assert!(consumer.check_borrows_from_checked(body, &checked, alloc).is_none());
+            } else if name == "closure_owner" {
+                assert!(!checked.closures.is_empty());
+                assert!(consumer.store.closures.get(owner, 0).is_ok(), "closure signature restored");
+            } else if name == "future_owner" {
+                assert!(!checked.hidden.is_empty());
+                for &(opaque, _) in checked.hidden.iter() {
+                    assert!(matches!(consumer.store.hidden.answer(opaque, opaque, owner, crate::front2::opaque_auto::Reveal::All), crate::front2::opaque_auto::HiddenAnswer::Known(_)), "opaque hidden type restored");
+                }
+            } else if name == "borrow_bad" {
+                assert!(!borrows.findings.is_empty(), "the reuse must actually run borrow checking");
+            } else if name == "effect_bad" {
+                assert!(types.diagnostics.iter().any(|d| d.code == crate::front2::project::EFFECT_CODE), "effect check must run: {types:?}");
+            }
+        }
+    }
 
     const SOURCE: &str = r#"
 fn f<'a, 'b>(y: &'b u8, x: &'a u8) -> &'a u8 {

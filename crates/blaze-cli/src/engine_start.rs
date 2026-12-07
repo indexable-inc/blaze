@@ -737,9 +737,9 @@ pub(crate) fn body_ids_cert(root: ContentId, scope: crate::engine_check::CheckSc
     };
     match scope {
         crate::engine_check::CheckScope::Whole => Key(root),
-        crate::engine_check::CheckScope::Bin { package, root: bin_root } => {
+        crate::engine_check::CheckScope::Bin { package, root: bin_root } | crate::engine_check::CheckScope::Export { package, root: bin_root } => {
             let mut h = blaze_ids::Hasher::new(SCOPED_IDS_CERT_DOMAIN);
-            h.id(&root).update(&[1]);
+            h.id(&root).update(&[if matches!(scope, crate::engine_check::CheckScope::Export { .. }) { 3 } else { 1 }]);
             put_len(&mut h, package.len());
             h.update(package.as_bytes());
             put_len(&mut h, bin_root.len());
@@ -790,8 +790,8 @@ fn hash_scope(h: &mut blaze_ids::Hasher, scope: crate::engine_check::CheckScope<
         crate::engine_check::CheckScope::Whole => {
             h.update(&[0]);
         }
-        crate::engine_check::CheckScope::Bin { package, root: bin_root } => {
-            h.update(&[1]);
+        crate::engine_check::CheckScope::Bin { package, root: bin_root } | crate::engine_check::CheckScope::Export { package, root: bin_root } => {
+            h.update(&[if matches!(scope, crate::engine_check::CheckScope::Export { .. }) { 3 } else { 1 }]);
             put_len(h, package.len());
             h.update(package.as_bytes());
             put_len(h, bin_root.len());
@@ -1585,7 +1585,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     // Phase 1A: when running under a scoped `CheckScope::Bin`/`Test`, FIRST probe the whole-
     // workspace `BZRM` at `Key(standing.root)` — it is mathematically a superset of any scoped
     // check on the exact same `standing.root` and mounts only queried `BZRC` shards lazily.
-    if is_scoped {
+    if is_scoped && !standing.defer_target_bodies {
         let whole_existing = match snapshot {
             Some(snap) => RunIds::from_record_with_snapshot(cx, &mut *standing.store, snap, whole_cert, toolchain, &tools, bump).map_err(refused)?,
             None => RunIds::from_record(cx, &mut *standing.store, whole_cert, toolchain, &tools, bump).map_err(refused)?,
@@ -1629,7 +1629,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     {
         prior_anchor = load_last_body_ids(lent, ptr).map_err(CliError::Start)?;
     }
-    if prior_anchor.is_none() && is_scoped {
+    if prior_anchor.is_none() && is_scoped && !standing.defer_target_bodies {
         let whole_last_ptr = body_ids_last_ptr(checkout_id, crate::engine_check::CheckScope::Whole, toolchain, &tools);
         prior_anchor = load_last_body_ids(lent, &whole_last_ptr).map_err(CliError::Start)?;
         if prior_anchor.is_none()

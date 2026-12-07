@@ -1866,6 +1866,13 @@ pub(crate) struct RunCrates<'n> {
 }
 
 impl<'n> RunCrates<'n> {
+    /// Names-world crate indexes belonging to the selected package.
+    pub(crate) fn package_crates<'a>(&'a self, package: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.rows.iter().enumerate().filter_map(move |(reader, &world)| {
+            (self.list.package(world) == package).then_some(reader)
+        })
+    }
+
     /// The read-only `Send + Sync` store snapshot taken after check finished, covering both
     /// committed segments and uncommitted check puts (`Visibility::InArena`).
     pub(crate) fn snapshot(&self) -> &'n StoreSnapshot {

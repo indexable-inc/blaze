@@ -5,6 +5,7 @@ use core::fmt;
 use blaze_export::ExportError;
 use blaze_own::{AString, Alloc, Box, SharedAlloc, String};
 use blaze_own::cap::String as CapString;
+use blaze_text::{Show, Writes as _};
 
 use crate::guarded::{Guarded, format_scratch, guard};
 use blaze_typeck::ItemKey;
@@ -72,6 +73,8 @@ pub enum ExportCliError {
     UnsupportedTargetCodegen { triple: &'static str, abi: &'static str },
     /// Could not reserve the export scratch frame.
     Frame,
+    /// The target package's completeness check failed before linking.
+    Completeness { shown: ErrorText },
     /// Native C image layout or export resolution failed.
     Native { shown: ErrorText },
     /// Building the code builder configuration failed.
@@ -211,7 +214,11 @@ impl fmt::Display for ExportCliError {
                 f.write_str(abi)?;
                 f.write_str("`; currently AArch64 Darwin/Linux codegen is wired) (build/mod.rs)")
             }
-            ExportCliError::Frame => write!(f, "blaze build: could not reserve the build scratch frame (engine_export.rs)"),
+            ExportCliError::Frame => f.write_str("blaze build: could not reserve the build scratch frame (engine_export.rs)"),
+            ExportCliError::Completeness { shown } => {
+                f.write_str("blaze build: target completeness check failed: ")?;
+                f.write_str(shown.as_str())
+            }
             ExportCliError::Native { shown } => write!(f, "blaze build: native image: {} (engine_native.rs)", shown.as_str()),
             ExportCliError::Builder(why) => write!(f, "blaze build: code builder: {why} (engine_export.rs)"),
             ExportCliError::Roots { shown } => write!(f, "blaze build: program roots: {} (engine_export.rs)", shown.as_str()),
@@ -263,6 +270,11 @@ impl core::error::Error for ExportCliError {}
 pub struct ErrorText(Guarded<'static, CapString>);
 
 impl ErrorText {
+    pub(super) fn show(what: impl Show, frame: &Frame, alloc: Alloc<'static>) -> Self {
+        let text = blaze_text::text_in(frame, |out| out.show(&what));
+        owned_str(text.as_str(), alloc)
+    }
+
     pub(super) fn format(args: fmt::Arguments<'_>, alloc: Alloc<'static>) -> Self {
         Self(format_scratch(alloc, args))
     }

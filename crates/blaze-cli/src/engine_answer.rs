@@ -191,7 +191,7 @@ pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::C
             let prefix = bstd::mem::format_in!(frame, "{}.s.", root_name(checkout, frame).as_str());
             root_name_with(prefix.as_str(), key.as_slice(), frame)
         }
-        crate::engine_check::CheckScope::Bin { package, root } => {
+        crate::engine_check::CheckScope::Bin { package, root } | crate::engine_check::CheckScope::Export { package, root } => {
             let mut key = blaze_own::Vec::new_in(frame);
             let push_part = |buf: &mut blaze_own::Vec<u8, &'f Frame>, bytes: &[u8]| {
                 let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -199,7 +199,7 @@ pub(crate) fn scoped_root_name<'f>(checkout: &str, scope: crate::engine_check::C
                 buf.extend_from_slice(bytes);
             };
             push_part(&mut key, checkout.as_bytes());
-            push_part(&mut key, b"bin");
+            push_part(&mut key, if matches!(scope, crate::engine_check::CheckScope::Export { .. }) { b"export" } else { b"bin" });
             push_part(&mut key, package.as_bytes());
             push_part(&mut key, root.as_bytes());
             let prefix = bstd::mem::format_in!(frame, "{}.s.", root_name(checkout, frame).as_str());
