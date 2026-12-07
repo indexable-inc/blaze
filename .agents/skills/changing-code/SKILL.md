@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (using code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast mode inside an isolated git worktree for simple tasks and large mechanical/multi-file refactors, paired with `blaze codemod` where syntax-driven — zero git push/merge/PR/CI/Cloudflare/deploy actions; our verifier checks, tests & lands), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **🤔 Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure print `🤔`, ask why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (using code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast mode inside an isolated git worktree for simple tasks and large mechanical/multi-file refactors, paired with `blaze codemod` where syntax-driven — zero git push/merge/PR/CI/Cloudflare/deploy actions; our verifier checks, tests & lands), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -176,10 +176,10 @@ never stripping capabilities from the LLM-native interface.
 
 ## guard-the-cause (rule 54)
 
-**🤔 Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI,
-or runtime failure, explicitly print **`🤔`** and stop to ask: (1) *why did it fail?* and (2) *what
-cleaner code, type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure
-class by construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
+**Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI, or
+runtime failure, stop and explain in plain prose: (1) *why did it fail?* and (2) *what cleaner code,
+type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure class by
+construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
 `Map::contains_key`, or turning implicit call-order/state assumptions into proof, linear, or
 typestate types) — **and implement that structural prevention** instead of stopping at a
 point-patch. Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code
@@ -501,13 +501,13 @@ Merged into rule 73, `type-then-lint-then-rule` (`changing-code` skill).
 ## flag-jank-or-monumentous-in-all-caps (rule 89)
 
 Never quietly slip in a hacky workaround or partial stopgap, or silently sink into a monumental
-multi-day undertaking. If you cannot solve something the proper way (you are considering a jank
-workaround just to get it working) OR you find the proper fix is a monumental task whose scope the
-user may not yet realize, WRITE IT IN ALL CAPS: (1) WHAT IS JANK OR MONUMENTAL, (2) WHY THE PROPER
-WAY IS HUGE OR BLOCKED, and (3) THE OPTIONS. Then carry on with the long-term design (`sota-first`,
-`own-the-language`) without waiting for an answer; an interim form is marked and listed as
-`own-the-language` says. Stop and wait only when the next step cannot be undone (deleting data, a
-published interface, a change of direction).
+multi-day undertaking. If you cannot solve something the proper way (you are considering a hacky
+workaround just to get it working) or you find the proper fix is a multi-day task whose scope the
+user may not yet realize, flag it clearly upfront in plain English (no ALL CAPS shouting): (1) what
+is a workaround or multi-day effort, (2) why the proper fix is huge or blocked, and (3) the options.
+Then carry on with the long-term design (`sota-first`, `own-the-language`) without waiting for an
+answer; an interim form is marked and listed as `own-the-language` says. Stop and wait only when the
+next step cannot be undone (deleting data, a published interface, a change of direction).
 
 ## narrow-collection-views (rule 91)
 

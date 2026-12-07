@@ -308,13 +308,13 @@ layer, a short list first (docs/plan/design/bottom.md, "Diagnostics and lints"; 
 
 ## alarm-on-any-compile-failure (rule 90)
 
-Whenever ANY target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
+Whenever any target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
 a single item unchecked (including partial checks, missing Tier-1 SFI / Tier-2 Sentry macro/script
-or `CrateScope` records, failing build scripts or proc macros, or incomplete typeck/borrowck),
-PLASTER 🚨🚨🚨 PROMINENTLY ACROSS THE TOP AND BODY OF YOUR RESPONSE. Never bury partial compilation
-failures in footnotes, never treat a subset passing as the whole repo working, and never report
-benchmark timings from an incomplete check without 🚨🚨🚨 explicitly naming the repo, exit status,
-unchecked item count, and exact root cause.
+or `CrateScope` records, failing build scripts or proc macros, or incomplete typeck/borrowck), flag
+it prominently at the top of your reply in clear plain English (no siren emojis or ALL CAPS). Never
+bury partial compilation failures in footnotes, never treat a subset passing as the whole repo
+working, and never report benchmark timings from an incomplete check without explicitly naming the
+repo, exit status, unchecked item count, and root cause upfront.
 
 ## failing-e2e-first (rule 102)
 

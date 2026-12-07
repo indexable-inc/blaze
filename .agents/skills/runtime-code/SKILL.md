@@ -331,13 +331,13 @@ See [docs/plan/design/sys.md](../../../docs/plan/design/sys.md).
 ## flag-jank-or-monumentous-in-all-caps (rule 89)
 
 Never quietly slip in a hacky workaround or partial stopgap, or silently sink into a monumental
-multi-day undertaking. If you cannot solve something the proper way (you are considering a jank
-workaround just to get it working) OR you find the proper fix is a monumental task whose scope the
-user may not yet realize, WRITE IT IN ALL CAPS: (1) WHAT IS JANK OR MONUMENTAL, (2) WHY THE PROPER
-WAY IS HUGE OR BLOCKED, and (3) THE OPTIONS. Then carry on with the long-term design (`sota-first`,
-`own-the-language`) without waiting for an answer; an interim form is marked and listed as
-`own-the-language` says. Stop and wait only when the next step cannot be undone (deleting data, a
-published interface, a change of direction).
+multi-day undertaking. If you cannot solve something the proper way (you are considering a hacky
+workaround just to get it working) or you find the proper fix is a multi-day task whose scope the
+user may not yet realize, flag it clearly upfront in plain English (no ALL CAPS shouting): (1) what
+is a workaround or multi-day effort, (2) why the proper fix is huge or blocked, and (3) the options.
+Then carry on with the long-term design (`sota-first`, `own-the-language`) without waiting for an
+answer; an interim form is marked and listed as `own-the-language` says. Stop and wait only when the
+next step cannot be undone (deleting data, a published interface, a change of direction).
 
 ## narrow-collection-views (rule 91)
 

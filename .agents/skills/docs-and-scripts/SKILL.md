@@ -81,11 +81,10 @@ See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run
 
 ## fraction-for-progress (rule 94)
 
-Whenever you mention a phase, wave, pillar, batch, or step in user-facing replies or plans, always
-write it as a fraction out of the total (`phase 2/3`, `pillar 4/6`, `step 3/5`) alongside a
-plain-English name — never opaque internal labels or bare numbers like `P2-A`, `W8b`, or `Wave 6`
-without their denominator. The reader should immediately see where you are out of the whole without
-decoding internal lane IDs.
+When giving a status update or describing multi-step work in user-facing replies, describe where
+things stand in plain English rather than using opaque internal lane codes like `P2-A`, `W8b`, or
+bare `Wave 6`. You do not need forced fraction syntax on every mention — just make progress clear to
+a human reader without decoding internal labels.
 
 ## no-python-dogfood-blaze (rule 101)
 
