@@ -41,15 +41,21 @@ pub(in crate::front2::program) struct LlvmRow {
 
 /// The block ABI selects an LLVM declaration. Its link name selects the instruction.
 /// The builder declares the instruction with the C convention and emits it in place.
-pub(in crate::front2::program) fn llvm_row(foreign: Option<&str>, link_name: Option<&str>, path: &str) -> Result<Option<LlvmRow>, Front2Refusal> {
+pub(in crate::front2::program) fn llvm_row(
+    foreign: Option<&str>,
+    link_name: Option<&str>,
+    path: &str,
+) -> Result<Option<LlvmRow>, Front2Refusal> {
     use crate::front2::llvm_intrinsic;
 
     if foreign != Some(llvm_intrinsic::ABI) {
         return Ok(None);
     }
-    let symbol = llvm_intrinsic::symbol(link_name).map_err(|why| Front2Refusal::Attrs { function: path.into(), why: why.form().into() })?;
-    let target = blaze_build::intrinsics::target::named(symbol)
-        .map_err(|_| Front2Refusal::TargetIntrinsic { function: path.into(), symbol: symbol.into() })?;
+    let symbol = llvm_intrinsic::symbol(link_name)
+        .map_err(|why| Front2Refusal::Attrs { function: path.into(), why: why.form().into() })?;
+    let target = blaze_build::intrinsics::target::named(symbol).map_err(|_| {
+        Front2Refusal::TargetIntrinsic { function: path.into(), symbol: symbol.into() }
+    })?;
     Ok(Some(LlvmRow {
         kind: FnKind::Free,
         build: BuildAbi { abi: Abi::C, nounwind: true },
@@ -76,7 +82,12 @@ pub(in crate::front2::program) fn libm_float_intrinsic(
     };
     use blaze_typeck::{FloatTy, PNode};
 
-    if abi != Abi::C || head.parent != 0 || head.own != 0 || head.c_variadic || head.inputs.len() != 1 {
+    if abi != Abi::C
+        || head.parent != 0
+        || head.own != 0
+        || head.c_variadic
+        || head.inputs.len() != 1
+    {
         return None;
     }
     let name = symbol.strip_prefix('_').unwrap_or(symbol);
@@ -108,15 +119,21 @@ pub(in crate::front2::program) fn bound_decl_row<'n, S: NamesSource<'n>>(
     export_bound: bool,
     path: &str,
 ) -> Result<Option<(FnKind, &'static str)>, Front2Refusal> {
-    let internal = crate::front2::internal_symbol::declares(names, store, key, store.tys.alloc())
-        .map_err(|why| Front2Refusal::Attrs { function: path.into(), why: why.detail() })?;
-    Ok((panic_entry || alloc_shim.is_some() || internal.is_some() || export_bound).then_some((FnKind::Free, "")))
+    let internal =
+        crate::front2::internal_symbol::declares(names, store, key, store.tys.alloc())
+            .map_err(|why| Front2Refusal::Attrs { function: path.into(), why: why.detail() })?;
+    Ok((panic_entry || alloc_shim.is_some() || internal.is_some() || export_bound)
+        .then_some((FnKind::Free, "")))
 }
 
 /// Bind a declaration in the program that will run the call. A failed lookup has the
 /// reach walk's refusal, including the declaration's displayed key and the full detail.
 pub(in crate::front2::program) fn internal_binding<'n, S: NamesSource<'n>>(
-    names: S, keys: &Keys, store: &Store<'n>, item: ItemKey, on_lookup: impl FnOnce() -> Result<(), Front2Refusal>,
+    names: S,
+    keys: &Keys,
+    store: &Store<'n>,
+    item: ItemKey,
+    on_lookup: impl FnOnce() -> Result<(), Front2Refusal>,
 ) -> Result<Option<ItemKey>, Front2Refusal> {
     use crate::front2::internal_symbol::{self, InternalRefused};
     let alloc = store.tys.alloc();
@@ -126,9 +143,12 @@ pub(in crate::front2::program) fn internal_binding<'n, S: NamesSource<'n>>(
         first,
     };
     let refused = |why: InternalRefused| unchecked(why.class(), why.detail());
-    let Some(decl) = internal_symbol::declares(names, store, item, alloc).map_err(refused)? else { return Ok(None) };
+    let Some(decl) = internal_symbol::declares(names, store, item, alloc).map_err(refused)? else {
+        return Ok(None);
+    };
     on_lookup()?;
-    let panic = crate::panic_strategy::of_program(names).map_err(|why| unchecked(why.class(), why.to_string().into_boxed_str()))?;
+    let panic = crate::panic_strategy::of_program(names)
+        .map_err(|why| unchecked(why.class(), why.to_string().into_boxed_str()))?;
     internal_symbol::bound(names, keys, decl, panic, alloc).map(Some).map_err(refused)
 }
 
@@ -150,7 +170,9 @@ pub(in crate::front2::program) fn export_binding<'n, S: NamesSource<'n>>(
         class: why.class().into(),
         first: export_shim::format_refused(&why, alloc).as_str().into(),
     };
-    let Some(decl) = export_shim::declares(names, store, item, alloc).map_err(refused)? else { return Ok(None) };
+    let Some(decl) = export_shim::declares(names, store, item, alloc).map_err(refused)? else {
+        return Ok(None);
+    };
     on_lookup()?;
     export_shim::bound(names, keys, roots, &decl, alloc).map_err(refused)
 }
@@ -158,7 +180,11 @@ pub(in crate::front2::program) fn export_binding<'n, S: NamesSource<'n>>(
 /// A trait declaration supplies the call signature until dispatch selects an implementation.
 /// For other Rust rows the builder needs a body or an intrinsic. The lazy row can count a
 /// body declared in the head before checking it. Foreign symbols and shims have their own rows.
-pub(in crate::front2::program) fn rust_row_kind(of_trait: bool, body_or_intrinsic: bool, path: &str) -> Result<FnKind, Front2Refusal> {
+pub(in crate::front2::program) fn rust_row_kind(
+    of_trait: bool,
+    body_or_intrinsic: bool,
+    path: &str,
+) -> Result<FnKind, Front2Refusal> {
     if of_trait {
         Ok(FnKind::Trait(0))
     } else if body_or_intrinsic {
@@ -171,21 +197,36 @@ pub(in crate::front2::program) fn rust_row_kind(of_trait: bool, body_or_intrinsi
 /// THE ABI RULE: `tabled` is the row's ABI when `key` has a row; else the head's (head_abi.rs
 /// `head_abi`). `None`: no head, or an ABI the builder spreads no arguments of (the builder's
 /// `NoAbi` names the fn).
-pub(in crate::front2::program) fn fn_abi<'n, S: NamesSource<'n>>(tabled: Option<Abi>, names: S, store: &Store<'n>, key: ItemKey) -> Option<Abi> {
+pub(in crate::front2::program) fn fn_abi<'n, S: NamesSource<'n>>(
+    tabled: Option<Abi>,
+    names: S,
+    store: &Store<'n>,
+    key: ItemKey,
+) -> Option<Abi> {
     if let Some(abi) = tabled {
         return Some(abi);
     }
-    crate::front2::program::head_abi::head_abi(names, store, key, || Box::from("")).ok().map(|read| read.abi)
+    crate::front2::program::head_abi::head_abi(names, store, key, || Box::from(""))
+        .ok()
+        .map(|read| read.abi)
 }
 
 /// The Reference, “The `track_caller` attribute”: “When applied to a function in a trait
 /// declaration, the attribute applies to all implementations.” This includes overrides of
 /// provided methods. An attribute on the impl method itself suffices independently.
-pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'_>, key: ItemKey, own: impl Fn(ItemKey) -> Option<bool>) -> Option<bool> {
+pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'_>,
+    key: ItemKey,
+    own: impl Fn(ItemKey) -> Option<bool>,
+) -> Option<bool> {
     if own(key)? {
         return Some(true);
     }
-    let Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) = keys.origin(key) else {
+    let Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) =
+        keys.origin(key)
+    else {
         return Some(false);
     };
     let Some(imp) = store.impls.get(container) else {
@@ -195,7 +236,8 @@ pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(names: S,
             return Some(false);
         }
         if let Some(head) = store.fns.get(&key)
-            && (store.maps.traits.contains_key(&head.lib) || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait))
+            && (store.maps.traits.contains_key(&head.lib)
+                || names.kind_of_item(head.lib) == Some(blaze_surface::ItemKind::Trait))
         {
             return Some(false);
         }
@@ -210,10 +252,20 @@ pub(in crate::front2::program) fn track_caller<'n, S: NamesSource<'n>>(names: S,
 
 /// The `(lib, text)` of function `k`'s signature for reading its attributes (`#[track_caller]`,
 /// `#[rustc_nounwind]`) when `k` has no tabled row yet.
-fn fn_sig_text<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, k: ItemKey) -> Option<(LibKey, &'n str)> {
+fn fn_sig_text<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'n>,
+    k: ItemKey,
+) -> Option<(LibKey, &'n str)> {
     if let Some(head) = store.fns.get(&k) {
         Some((head.lib, head.text))
-    } else if let Some(crate::front2::keys::Origin::Member { container, kind: MemberKind::Fn, name }) = keys.origin(k) {
+    } else if let Some(crate::front2::keys::Origin::Member {
+        container,
+        kind: MemberKind::Fn,
+        name,
+    }) = keys.origin(k)
+    {
         let lib = keys.library_in(names, *container)?;
         let mut text = None;
         let target = name.as_ref();
@@ -266,12 +318,21 @@ pub(in crate::front2::program) fn nounwind_from<'n, S: NamesSource<'n>>(
     if store.ctors.contains_key(&key) {
         return Some(false);
     }
-    let own = crate::front2::program::head_abi::head_abi(names, store, key, Default::default).ok()?;
+    let own =
+        crate::front2::program::head_abi::head_abi(names, store, key, Default::default).ok()?;
     if own.nounwind {
         return Some(true);
     }
     let (lib, text) = fn_sig_text(names, keys, store, key)?;
-    let symbols = symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "", store.work_alloc()).ok()?;
+    let symbols = symbols_of(
+        names,
+        lib,
+        crate::front2::links::values_key(names, store, lib),
+        text,
+        "",
+        store.work_alloc(),
+    )
+    .ok()?;
     Some(symbols.nounwind)
 }
 
@@ -279,7 +340,11 @@ pub(in crate::front2::program) fn nounwind_from<'n, S: NamesSource<'n>>(
 /// signature text. In particular an impl head files its members' identities before making
 /// their signatures, and a trait declaration can supply the attribute without a body.
 pub(in crate::front2::program) fn track_caller_from<'n, S: NamesSource<'n>>(
-    names: S, keys: &Keys, store: &Store<'n>, key: ItemKey, tabled: impl Fn(ItemKey) -> Option<bool>,
+    names: S,
+    keys: &Keys,
+    store: &Store<'n>,
+    key: ItemKey,
+    tabled: impl Fn(ItemKey) -> Option<bool>,
 ) -> Option<bool> {
     track_caller(names, keys, store, key, |k| {
         if let Some(tracked) = tabled(k) {
@@ -289,7 +354,16 @@ pub(in crate::front2::program) fn track_caller_from<'n, S: NamesSource<'n>>(
             return Some(false);
         }
         let (lib, text) = fn_sig_text(names, keys, store, k)?;
-        symbols_of(names, lib, crate::front2::links::values_key(names, store, lib), text, "", store.work_alloc()).ok().map(|symbols| symbols.track_caller)
+        symbols_of(
+            names,
+            lib,
+            crate::front2::links::values_key(names, store, lib),
+            text,
+            "",
+            store.work_alloc(),
+        )
+        .ok()
+        .map(|symbols| symbols.track_caller)
     })
 }
 
@@ -340,13 +414,22 @@ impl<'n> CallerSiteBase<'n> {
         match self {
             Self::Fixed { site, check_add, local } => {
                 if check_add > 0 {
-                    check_add.checked_add(offset).ok_or(SiteGap::LocalOutsideEnclosing { local: local.unwrap_or(owner) })?;
+                    check_add
+                        .checked_add(offset)
+                        .ok_or(SiteGap::LocalOutsideEnclosing { local: local.unwrap_or(owner) })?;
                 }
                 Ok(site)
             }
             Self::Linear { file, item, base_add, sub, local } => {
-                let point_offset = base_add.checked_add(offset).ok_or(SiteGap::LocalOutsideEnclosing { local: local.unwrap_or(owner) })?;
-                let final_offset = point_offset.checked_sub(sub).ok_or(SiteGap::BeforeDeclaration { item: owner, offset: point_offset, first: sub })?;
+                let point_offset = base_add
+                    .checked_add(offset)
+                    .ok_or(SiteGap::LocalOutsideEnclosing { local: local.unwrap_or(owner) })?;
+                let final_offset =
+                    point_offset.checked_sub(sub).ok_or(SiteGap::BeforeDeclaration {
+                        item: owner,
+                        offset: point_offset,
+                        first: sub,
+                    })?;
                 Ok(blaze_build::CallerSite { file, item, offset: final_offset })
             }
         }
@@ -369,7 +452,11 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
     let anchor = 'anchor: {
         for _ in 0..=store.locals.kept() {
             if let Some(local) = store.locals.head(cur) {
-                let enclosing = store.fns.get(&local.enclosing).ok_or(SiteGap::NoEnclosingRow { local: cur, enclosing: local.enclosing })?.text;
+                let enclosing = store
+                    .fns
+                    .get(&local.enclosing)
+                    .ok_or(SiteGap::NoEnclosingRow { local: cur, enclosing: local.enclosing })?
+                    .text;
                 let range = local.range;
                 let outside = SiteGap::LocalOutsideEnclosing { local: cur };
                 let start = usize::try_from(range.start).map_err(|_| outside)?;
@@ -391,11 +478,14 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
             let anchor = match keys.origin(cur) {
                 Some(crate::front2::keys::Origin::Member { .. }) => {
                     let text = store.fns.get(&cur).ok_or(SiteGap::NoRow { item: cur })?.text;
-                    let (container, row) = keys.source_member(names, cur, text).ok_or(SiteGap::NoMemberRow { owner: cur })?;
+                    let (container, row) = keys
+                        .source_member(names, cur, text)
+                        .ok_or(SiteGap::NoMemberRow { owner: cur })?;
                     Anchor::Member { container, row }
                 }
                 _ => {
-                    let lib = keys.library_in(names, cur).ok_or(SiteGap::NoLibrary { owner: cur })?;
+                    let lib =
+                        keys.library_in(names, cur).ok_or(SiteGap::NoLibrary { owner: cur })?;
                     Anchor::from_lib(names, lib).ok_or(SiteGap::NoAnchor { item: cur })?
                 }
             };
@@ -403,12 +493,18 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
         }
         return Err(SiteGap::TooDeep { owner: asked, kept: store.locals.kept() });
     };
-    let (krate, file, first) = anchor.placement_cached(names, store.tys.alloc(), cache).map_err(|gap| SiteGap::Placement { item: asked, gap })?;
+    let (krate, file, first) = anchor
+        .placement_cached(names, store.tys.alloc(), cache)
+        .map_err(|gap| SiteGap::Placement { item: asked, gap })?;
     let clash = |_| SiteGap::KeyClash { item: asked };
     let base = match (first.is_invocation(), leaf) {
         (true, _) => {
             let item = keys.item(anchor.lib()).map_err(clash)?;
-            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile { item: asked, krate, file })?;
+            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile {
+                item: asked,
+                krate,
+                file,
+            })?;
             CallerSiteBase::Fixed {
                 site: blaze_build::CallerSite { file, item, offset: 0 },
                 check_add: if uses_offset { base_add } else { 0 },
@@ -416,27 +512,61 @@ fn caller_site_base<'n, S: PositionSource<'n>>(
             }
         }
         (false, Some((live, rel_base))) => {
-            let declaration = base_add.checked_sub(rel_base).ok_or(SiteGap::BeforeDeclaration { item: asked, offset: base_add, first: rel_base })?;
+            let declaration = base_add.checked_sub(rel_base).ok_or(SiteGap::BeforeDeclaration {
+                item: asked,
+                offset: base_add,
+                first: rel_base,
+            })?;
             // The site counts from the declaration's first token (local_position.rs
             // `first_token`: past a doc comment), as `source_position` and the cold reading
             // read it.
-            let (source, first_tok) = local_position::key_at(names, krate, anchor, declaration, store.tys.alloc()).map_err(|gap| SiteGap::Placement { item: asked, gap })?;
-            let local = keys.file_source_local(source, live).map_err(|_| SiteGap::LocalKey { item: asked, declaration })?;
-            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile { item: asked, krate, file })?;
+            let (source, first_tok) =
+                local_position::key_at(names, krate, anchor, declaration, store.tys.alloc())
+                    .map_err(|gap| SiteGap::Placement { item: asked, gap })?;
+            let local = keys
+                .file_source_local(source, live)
+                .map_err(|_| SiteGap::LocalKey { item: asked, declaration })?;
+            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile {
+                item: asked,
+                krate,
+                file,
+            })?;
             if uses_offset {
-                CallerSiteBase::Linear { file, item: local, base_add, sub: first_tok, local: overflow_local }
+                CallerSiteBase::Linear {
+                    file,
+                    item: local,
+                    base_add,
+                    sub: first_tok,
+                    local: overflow_local,
+                }
             } else {
-                let off = base_add.checked_sub(first_tok).ok_or(SiteGap::BeforeDeclaration { item: asked, offset: base_add, first: first_tok })?;
-                CallerSiteBase::Fixed { site: blaze_build::CallerSite { file, item: local, offset: off }, check_add: 0, local: None }
+                let off = base_add.checked_sub(first_tok).ok_or(SiteGap::BeforeDeclaration {
+                    item: asked,
+                    offset: base_add,
+                    first: first_tok,
+                })?;
+                CallerSiteBase::Fixed {
+                    site: blaze_build::CallerSite { file, item: local, offset: off },
+                    check_add: 0,
+                    local: None,
+                }
             }
         }
         (false, None) => {
             let item = keys.item(anchor.lib()).map_err(clash)?;
-            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile { item: asked, krate, file })?;
+            let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile {
+                item: asked,
+                krate,
+                file,
+            })?;
             if uses_offset {
                 CallerSiteBase::Linear { file, item, base_add, sub: 0, local: overflow_local }
             } else {
-                CallerSiteBase::Fixed { site: blaze_build::CallerSite { file, item, offset: base_add }, check_add: 0, local: None }
+                CallerSiteBase::Fixed {
+                    site: blaze_build::CallerSite { file, item, offset: base_add },
+                    check_add: 0,
+                    local: None,
+                }
             }
         }
     };
@@ -462,8 +592,8 @@ pub(in crate::front2::program) fn caller_site<'n, S: PositionSource<'n>>(
 }
 
 /// Same rule as [`caller_site`], taking a pre-computed body-relative byte `offset` directly
-/// (as `blaze-body` statements store in `Span::lo`) so `blaze-body-build` shares the exact same
-/// source-anchor and local-declaration adjustment rule (rule 30, rule 71).
+/// from an AIR statement's `Span::lo`, with the same source-anchor and local-declaration
+/// adjustment rule (rule 30, rule 71).
 pub(in crate::front2::program) fn caller_site_at<'n, S: PositionSource<'n>>(
     names: S,
     keys: &Keys,
@@ -502,11 +632,18 @@ pub(in crate::front2::program) fn def_site<'n, S: PositionSource<'n>>(
         return Ok(site);
     }
     let point = body_anchor(names, keys, store, item, 0)?;
-    let (krate, file, first) = point.anchor.placement_cached(names, store.tys.alloc(), cache.as_deref_mut()).map_err(|gap| SiteGap::Placement { item, gap })?;
+    let (krate, file, first) = point
+        .anchor
+        .placement_cached(names, store.tys.alloc(), cache.as_deref_mut())
+        .map_err(|gap| SiteGap::Placement { item, gap })?;
     let file = names.file_shown(krate, file).ok_or(SiteGap::NoShownFile { item, krate, file })?;
     let clash = |_| SiteGap::KeyClash { item };
     let site = if first.is_invocation() {
-        blaze_build::CallerSite { file, item: keys.item(point.anchor.lib()).map_err(clash)?, offset: 0 }
+        blaze_build::CallerSite {
+            file,
+            item: keys.item(point.anchor.lib()).map_err(clash)?,
+            offset: 0,
+        }
     } else {
         let text = point.anchor.text(names).ok_or(SiteGap::NoText { item })?;
         let edition = names.edition_of(krate).ok_or(SiteGap::NoEdition { item, krate })?;
@@ -515,14 +652,35 @@ pub(in crate::front2::program) fn def_site<'n, S: PositionSource<'n>>(
         match point.local {
             None => {
                 let at = past_outer_attributes(text, point.offset, edition, alloc).ok_or(past)?;
-                blaze_build::CallerSite { file, item: keys.item(point.anchor.lib()).map_err(clash)?, offset: at }
+                blaze_build::CallerSite {
+                    file,
+                    item: keys.item(point.anchor.lib()).map_err(clash)?,
+                    offset: at,
+                }
             }
             Some((live, relative)) => {
-                let declaration = point.offset.checked_sub(relative).ok_or(SiteGap::BeforeDeclaration { item, offset: point.offset, first: relative })?;
-                let (source, first) = local_position::key_at(names, krate, point.anchor, declaration, alloc).map_err(|gap| SiteGap::Placement { item, gap })?;
+                let declaration =
+                    point.offset.checked_sub(relative).ok_or(SiteGap::BeforeDeclaration {
+                        item,
+                        offset: point.offset,
+                        first: relative,
+                    })?;
+                let (source, first) =
+                    local_position::key_at(names, krate, point.anchor, declaration, alloc)
+                        .map_err(|gap| SiteGap::Placement { item, gap })?;
                 let at = past_outer_attributes(text, first, edition, alloc).ok_or(past)?;
-                let local = keys.file_source_local(source, live).map_err(|_| SiteGap::LocalKey { item, declaration })?;
-                blaze_build::CallerSite { file, item: local, offset: at.checked_sub(first).ok_or(SiteGap::BeforeDeclaration { item, offset: at, first })? }
+                let local = keys
+                    .file_source_local(source, live)
+                    .map_err(|_| SiteGap::LocalKey { item, declaration })?;
+                blaze_build::CallerSite {
+                    file,
+                    item: local,
+                    offset: at.checked_sub(first).ok_or(SiteGap::BeforeDeclaration {
+                        item,
+                        offset: at,
+                        first,
+                    })?,
+                }
             }
         }
     };
@@ -535,7 +693,12 @@ pub(in crate::front2::program) fn def_site<'n, S: PositionSource<'n>>(
 /// The first byte of the first token at or after byte `from` of `text` that is not in an
 /// outer attribute (`#[..]`) or a doc comment (lexed as its `#[doc = ".."]`, blaze-expand
 /// `lex`). `None`: the text does not lex from `from`, or no token follows the attributes.
-fn past_outer_attributes(text: &str, from: u32, edition: blaze_surface::Edition, alloc: Alloc<'_>) -> Option<u32> {
+fn past_outer_attributes(
+    text: &str,
+    from: u32,
+    edition: blaze_surface::Edition,
+    alloc: Alloc<'_>,
+) -> Option<u32> {
     use blaze_expand::origin_column::{InputShape, input_places};
     use blaze_expand::{Delim, TokenKind};
     let rest = text.get(from as usize..)?;
@@ -567,8 +730,8 @@ pub(in crate::front2::program) fn expr_offset(body: &Body<'_>, expr: ExprId) -> 
     Some(view.site(view.expr_range(expr).ok()?).ok()?.start)
 }
 
-use blaze_scope::resolve::At as TextAt;
 use crate::front2::source::MemberOf;
+use blaze_scope::resolve::At as TextAt;
 
 /// The names row relative to which a byte is counted. Ordinary associated items
 /// have a member row but no item row. Its outline index is its own, even when
@@ -599,7 +762,11 @@ impl<'n> Anchor<'n> {
     /// A whole item written by a macro uses the invocation. A function-like invocation
     /// itself has an item row (or an unnamed member row). Derives and attributes
     /// describe their invoking outline entry in the expansion origins.
-    fn placement<S: PositionSource<'n>>(self, names: S, alloc: Alloc<'_>) -> Result<(usize, u32, Start<'n>), PositionGap> {
+    fn placement<S: PositionSource<'n>>(
+        self,
+        names: S,
+        alloc: Alloc<'_>,
+    ) -> Result<(usize, u32, Start<'n>), PositionGap> {
         self.placement_cached(names, alloc, None)
     }
 
@@ -641,9 +808,12 @@ impl<'n> Anchor<'n> {
                 return Ok(start);
             }
             let fn_like = shape == InputShape::Inside;
-            let entry = origin.text.get(start as usize..end as usize).ok_or(PositionGap::PastText)?;
-            let tokens = blaze_expand::lex(entry, origin.edition, alloc).map_err(|_| PositionGap::NoItem)?;
-            let places = input_places(entry, InputShape::Whole, origin.edition, alloc).map_err(|_| PositionGap::NoItem)?;
+            let entry =
+                origin.text.get(start as usize..end as usize).ok_or(PositionGap::PastText)?;
+            let tokens =
+                blaze_expand::lex(entry, origin.edition, alloc).map_err(|_| PositionGap::NoItem)?;
+            let places = input_places(entry, InputShape::Whole, origin.edition, alloc)
+                .map_err(|_| PositionGap::NoItem)?;
             let list = tokens.tokens();
             if places.len() != list.len() {
                 return Err(PositionGap::NoItem);
@@ -672,7 +842,8 @@ impl<'n> Anchor<'n> {
                 let mut j = i;
                 while j < limit {
                     match kind(j) {
-                        Some(TokenKind::Ident { .. }) | Some(TokenKind::Punct { char: ':', .. }) => j += 1,
+                        Some(TokenKind::Ident { .. })
+                        | Some(TokenKind::Punct { char: ':', .. }) => j += 1,
                         _ => break,
                     }
                 }
@@ -694,7 +865,10 @@ impl<'n> Anchor<'n> {
                     None => {
                         let atoms = names.cfg_atoms(krate).ok_or(PositionGap::NoFile)?;
                         let cfg_version = names.has_feature(krate, "cfg_version").unwrap_or(false);
-                        cfg.insert(blaze_scope::task::Cfg::from_atoms(atoms, alloc).with_cfg_version(cfg_version))
+                        cfg.insert(
+                            blaze_scope::task::Cfg::from_atoms(atoms, alloc)
+                                .with_cfg_version(cfg_version),
+                        )
                     }
                 };
                 Ok(cfg.eval(pred) == Some(true))
@@ -719,7 +893,9 @@ impl<'n> Anchor<'n> {
                     // `#[path]`, `#[path(..)]` or `#[path = ..]` (direct or inside `cfg_attr`):
                     // the attribute macro's own call.
                     if let Some(after) = path_end(m_start, m_end)
-                        && (after == m_end || punct(after, '=') || matches!(kind(after), Some(TokenKind::Open(_))))
+                        && (after == m_end
+                            || punct(after, '=')
+                            || matches!(kind(after), Some(TokenKind::Open(_))))
                     {
                         return first_byte(direct_hash.unwrap_or(m_start));
                     }
@@ -744,7 +920,9 @@ impl<'n> Anchor<'n> {
                                 // The list's next path: past this one's `,`, a group skipped whole.
                                 while k < group && !punct(k, ',') {
                                     k = match kind(k) {
-                                        Some(TokenKind::Open(_)) => tokens.close_of(k).ok_or(PositionGap::NoItem)? + 1,
+                                        Some(TokenKind::Open(_)) => {
+                                            tokens.close_of(k).ok_or(PositionGap::NoItem)? + 1
+                                        }
                                         _ => k + 1,
                                     };
                                 }
@@ -756,14 +934,17 @@ impl<'n> Anchor<'n> {
                             let mut k = pred_start;
                             while k < group && !punct(k, ',') {
                                 k = match kind(k) {
-                                    Some(TokenKind::Open(_)) => tokens.close_of(k).ok_or(PositionGap::NoItem)? + 1,
+                                    Some(TokenKind::Open(_)) => {
+                                        tokens.close_of(k).ok_or(PositionGap::NoItem)? + 1
+                                    }
                                     _ => k + 1,
                                 };
                             }
                             if k >= group || k == pred_start {
                                 continue;
                             }
-                            let pred_text = span_text(pred_start, k - 1).ok_or(PositionGap::PastText)?;
+                            let pred_text =
+                                span_text(pred_start, k - 1).ok_or(PositionGap::PastText)?;
                             if !eval_cfg(pred_text)? {
                                 continue;
                             }
@@ -774,7 +955,10 @@ impl<'n> Anchor<'n> {
                                 let mut item_end = item_start;
                                 while item_end < group && !punct(item_end, ',') {
                                     item_end = match kind(item_end) {
-                                        Some(TokenKind::Open(_)) => tokens.close_of(item_end).ok_or(PositionGap::NoItem)? + 1,
+                                        Some(TokenKind::Open(_)) => {
+                                            tokens.close_of(item_end).ok_or(PositionGap::NoItem)?
+                                                + 1
+                                        }
                                         _ => item_end + 1,
                                     };
                                 }
@@ -821,7 +1005,9 @@ impl<'n> Anchor<'n> {
             };
             let call = match at {
                 TextAt::File(file) => {
-                    let start = if copied.is_empty() { start } else {
+                    let start = if copied.is_empty() {
+                        start
+                    } else {
                         let text = names.file_text(krate, file).ok_or(PositionGap::NoFile)?;
                         let mut first = start.byte(names, krate, text, alloc)?;
                         let mut body = anchor.text(names).ok_or(PositionGap::NoItem)?;
@@ -831,16 +1017,26 @@ impl<'n> Anchor<'n> {
                         while let Some(chain) = copied.pop() {
                             let range = local_position::written_range(body, chain, edition, alloc)?;
                             first = first.checked_add(range.start).ok_or(PositionGap::PastText)?;
-                            body = body.get(range.start as usize..range.end as usize).ok_or(PositionGap::PastText)?;
+                            body = body
+                                .get(range.start as usize..range.end as usize)
+                                .ok_or(PositionGap::PastText)?;
                         }
                         Start::Copied(first, body)
                     };
                     if let Some(at) = invoked {
                         let text = names.file_text(krate, file).ok_or(PositionGap::NoFile)?;
                         let first = start.byte(names, krate, text, alloc)?;
-                        return Ok((krate, file, Start::Invocation(first.checked_add(at).ok_or(PositionGap::PastText)?)));
+                        return Ok((
+                            krate,
+                            file,
+                            Start::Invocation(first.checked_add(at).ok_or(PositionGap::PastText)?),
+                        ));
                     }
-                    return Ok((krate, file, if expanded { start.invocation(anchor.lib()) } else { start }));
+                    return Ok((
+                        krate,
+                        file,
+                        if expanded { start.invocation(anchor.lib()) } else { start },
+                    ));
                 }
                 TextAt::Expansion(call) => call,
             };
@@ -850,12 +1046,16 @@ impl<'n> Anchor<'n> {
                 anchor = Self::Member { container, row };
             } else if names.has_text(call) {
                 anchor = Self::Item(call);
-            } else if let Some((parent, chain)) = local_position::copied_declaration(names, krate, anchor, call, alloc)? {
+            } else if let Some((parent, chain)) =
+                local_position::copied_declaration(names, krate, anchor, call, alloc)?
+            {
                 copied.push(chain);
                 anchor = parent;
                 continue;
             } else {
-                let resolved = if let Some(&hit) = cache.as_ref().and_then(|c| c.call_placements.get(&(krate, call))) {
+                let resolved = if let Some(&hit) =
+                    cache.as_ref().and_then(|c| c.call_placements.get(&(krate, call)))
+                {
                     hit
                 } else {
                     let mut cur_call = call;
@@ -865,9 +1065,15 @@ impl<'n> Anchor<'n> {
                     // macro invocation: carry the inner call's `(macro_name, shape, implicit)`
                     // across any chain of keep calls so `invoked_at` locates the real derive or
                     // attribute macro, not `"derive"`.
-                    let mut carried: Option<(&'n str, blaze_expand::origin_column::InputShape, bool, &'n str)> = None;
+                    let mut carried: Option<(
+                        &'n str,
+                        blaze_expand::origin_column::InputShape,
+                        bool,
+                        &'n str,
+                    )> = None;
                     for _ in 0..crate::front2::expansion_origin::MOST_LEVELS {
-                        let origin = names.call_origin(krate, cur_call).map_err(|_| PositionGap::NoFile)?;
+                        let origin =
+                            names.call_origin(krate, cur_call).map_err(|_| PositionGap::NoFile)?;
                         let is_keep = !origin.view.implicit
                             && origin.view.shape == blaze_expand::origin_column::InputShape::Whole
                             && origin.view.macro_name == "derive"
@@ -879,7 +1085,9 @@ impl<'n> Anchor<'n> {
                                 entry == Some(inner_text)
                             });
                         let target = match (is_keep, carried) {
-                            (true, Some((macro_name, shape, implicit, _))) => (macro_name, shape, implicit),
+                            (true, Some((macro_name, shape, implicit, _))) => {
+                                (macro_name, shape, implicit)
+                            }
                             _ => (origin.view.macro_name, origin.view.shape, origin.view.implicit),
                         };
                         match origin.view.text {
@@ -939,12 +1147,19 @@ impl<'n> Anchor<'n> {
     fn text<S: NamesSource<'n>>(self, names: S) -> Option<&'n str> {
         match self {
             Self::Item(lib) => Some(names.text_of(lib)?.text),
-            Self::Member { row, .. } => { names.read_member_body(row.key, row.written_by); Some(row.text) },
+            Self::Member { row, .. } => {
+                names.read_member_body(row.key, row.written_by);
+                Some(row.text)
+            }
         }
     }
 }
 
-fn member_row<'n, S: NamesSource<'n>>(names: S, container: LibKey, lib: LibKey) -> Option<MemberOf<'n>> {
+fn member_row<'n, S: NamesSource<'n>>(
+    names: S,
+    container: LibKey,
+    lib: LibKey,
+) -> Option<MemberOf<'n>> {
     let mut row = None;
     names.each_member(container, &mut |m| {
         if m.key == lib {
@@ -967,7 +1182,13 @@ enum Start<'n> {
 
 impl<'n> Start<'n> {
     fn is_invocation(self) -> bool {
-        matches!(self, Self::Invocation(_) | Self::CallItem(..) | Self::CopiedCall(..) | Self::MemberInvocation(..))
+        matches!(
+            self,
+            Self::Invocation(_)
+                | Self::CallItem(..)
+                | Self::CopiedCall(..)
+                | Self::MemberInvocation(..)
+        )
     }
 
     fn invocation(self, lib: LibKey) -> Self {
@@ -997,12 +1218,22 @@ struct BodySite<'n> {
 /// ones the make asks up front (the seam's `site_heads`, fill.rs `site_heads_asked`), so
 /// [`SiteGap::NoEnclosingRow`] is a head that ask could not serve, never one this program
 /// happened not to check before.
-fn body_anchor<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>, mut owner: ItemKey, mut offset: u32) -> Result<BodySite<'n>, SiteGap> {
+fn body_anchor<'n, S: NamesSource<'n>>(
+    names: S,
+    keys: &Keys,
+    store: &Store<'n>,
+    mut owner: ItemKey,
+    mut offset: u32,
+) -> Result<BodySite<'n>, SiteGap> {
     let asked = owner;
     let mut leaf = None;
     for _ in 0..=store.locals.kept() {
         if let Some(local) = store.locals.head(owner) {
-            let enclosing = store.fns.get(&local.enclosing).ok_or(SiteGap::NoEnclosingRow { local: owner, enclosing: local.enclosing })?.text;
+            let enclosing = store
+                .fns
+                .get(&local.enclosing)
+                .ok_or(SiteGap::NoEnclosingRow { local: owner, enclosing: local.enclosing })?
+                .text;
             let range = local.range;
             let outside = SiteGap::LocalOutsideEnclosing { local: owner };
             let written = enclosing.get(range.start as usize..range.end as usize).ok_or(outside)?;
@@ -1019,7 +1250,8 @@ fn body_anchor<'n, S: NamesSource<'n>>(names: S, keys: &Keys, store: &Store<'n>,
         let anchor = match keys.origin(owner) {
             Some(crate::front2::keys::Origin::Member { .. }) => {
                 let text = store.fns.get(&owner).ok_or(SiteGap::NoRow { item: owner })?.text;
-                let (container, row) = keys.source_member(names, owner, text).ok_or(SiteGap::NoMemberRow { owner })?;
+                let (container, row) =
+                    keys.source_member(names, owner, text).ok_or(SiteGap::NoMemberRow { owner })?;
                 Anchor::Member { container, row }
             }
             _ => {
@@ -1070,7 +1302,13 @@ pub(in crate::front2::program) fn source_position<'n, S: PositionSource<'n>>(
         let declaration = point.offset.checked_sub(relative).ok_or(PositionGap::NoItem)?;
         let text = point.anchor.text(names).ok_or(PositionGap::NoItem)?;
         let first = local_position::first_token(text, declaration).ok_or(PositionGap::PastText)?;
-        return position_in_file_cached(names, point.anchor, first.checked_add(site).ok_or(PositionGap::PastText)?, store.tys.alloc(), cache);
+        return position_in_file_cached(
+            names,
+            point.anchor,
+            first.checked_add(site).ok_or(PositionGap::PastText)?,
+            store.tys.alloc(),
+            cache,
+        );
     }
     let point = body_anchor(names, keys, store, item, site).map_err(|_| PositionGap::NoItem)?;
     position_in_file_cached(names, point.anchor, point.offset, store.tys.alloc(), cache)
@@ -1082,8 +1320,15 @@ impl<'n> crate::front2::source::Records<'n> {
     /// call identifies an entry in the calling text's outline. That index is valid against the
     /// text whose digest the record proves.
     pub(crate) fn recorded_call_origin(
-        &'n self, parts: (&'n [u8], &'n [u8]), krate: usize, call: LibKey, alloc: Alloc<'_>,
-    ) -> Result<crate::front2::expansion_origin::CallOrigin<'n>, crate::front2::expansion_origin::Unmapped> {
+        &'n self,
+        parts: (&'n [u8], &'n [u8]),
+        krate: usize,
+        call: LibKey,
+        alloc: Alloc<'_>,
+    ) -> Result<
+        crate::front2::expansion_origin::CallOrigin<'n>,
+        crate::front2::expansion_origin::Unmapped,
+    > {
         use crate::front2::expansion_origin::{CallOrigin, Unmapped};
         let (header, column) = parts;
         let mut view = blaze_scope::expansion_origins::OriginsView::open_parts(header, column)
@@ -1092,14 +1337,18 @@ impl<'n> crate::front2::source::Records<'n> {
         let shown = match view.text {
             TextAt::File(file) => self.file_shown(krate, file),
             TextAt::Expansion(_) => self.root_module(krate).and_then(|root| self.module_path(root)),
-        }.ok_or(Unmapped::NoText { call })?;
+        }
+        .ok_or(Unmapped::NoText { call })?;
         if let TextAt::File(file) = view.text {
             // The origins hold the entry number in the outline when the call
             // ran. If that entry has an item row (e.g. a derive's struct),
             // that row's chain finds it even after other entries have moved.
             let record = self.items_record(krate).ok_or(Unmapped::NoText { call })?;
             for i in 0..record.items() {
-                let row = record.item_at(i).map_err(|_| Unmapped::NoText { call })?.ok_or(Unmapped::NoText { call })?;
+                let row = record
+                    .item_at(i)
+                    .map_err(|_| Unmapped::NoText { call })?
+                    .ok_or(Unmapped::NoText { call })?;
                 if row.outline == view.item && row.text.is_some_and(|span| span.at == view.text) {
                     let (at, first) = self.item_start(row.key).ok_or(Unmapped::NoText { call })?;
                     if at != view.text {
@@ -1108,7 +1357,9 @@ impl<'n> crate::front2::source::Records<'n> {
                     let entry = self.text_of(row.key).ok_or(Unmapped::NoText { call })?;
                     let current = blaze_file_items::outline_item(entry.text, edition, alloc);
                     let item = current.items().first().ok_or(Unmapped::Input { call })?;
-                    let body_hash = record.file_body_hash(file, row.outline).map_err(|_| Unmapped::Input { call })?;
+                    let body_hash = record
+                        .file_body_hash(file, row.outline)
+                        .map_err(|_| Unmapped::Input { call })?;
                     if item.hash != body_hash {
                         return Err(Unmapped::Input { call });
                     }
@@ -1118,15 +1369,20 @@ impl<'n> crate::front2::source::Records<'n> {
                     let input = match view.shape {
                         blaze_expand::origin_column::InputShape::Whole => entry.text,
                         blaze_expand::origin_column::InputShape::Inside => {
-                            let blaze_surface::ItemDetail::MacroCall { input: Some(range), .. } = item.detail else {
+                            let blaze_surface::ItemDetail::MacroCall { input: Some(range), .. } =
+                                item.detail
+                            else {
                                 return Err(Unmapped::Input { call });
                             };
                             blaze_scope::task::inside(item.text(entry.text, range))
                         }
                     };
-                    view.input_start = blaze_scope::expansion_origins::offset_in(entry.text, input).ok_or(Unmapped::Input { call })?;
-                    view.input_len = u32::try_from(input.len()).map_err(|_| Unmapped::Input { call })?;
-                    let len = u32::try_from(entry.text.len()).map_err(|_| Unmapped::NoText { call })?;
+                    view.input_start = blaze_scope::expansion_origins::offset_in(entry.text, input)
+                        .ok_or(Unmapped::Input { call })?;
+                    view.input_len =
+                        u32::try_from(input.len()).map_err(|_| Unmapped::Input { call })?;
+                    let len =
+                        u32::try_from(entry.text.len()).map_err(|_| Unmapped::NoText { call })?;
                     let end = first.checked_add(len).ok_or(Unmapped::NoText { call })?;
                     let text = self.file_text(krate, file).ok_or(Unmapped::NoText { call })?;
                     return Ok(CallOrigin { view, text, shown, entry: (first, end), edition });
@@ -1135,29 +1391,50 @@ impl<'n> crate::front2::source::Records<'n> {
         }
         let text = self.whole_text(krate, view.text).ok_or(Unmapped::NoText { call })?;
         let outline = blaze_file_items::outline(text, edition, alloc);
-        let entry = outline.items().get(view.item.0 as usize).ok_or(Unmapped::NoText { call })?.range;
+        let entry =
+            outline.items().get(view.item.0 as usize).ok_or(Unmapped::NoText { call })?.range;
         Ok(CallOrigin { view, text, shown, entry: (entry.start, entry.end), edition })
     }
 
     /// Places a stored caller site before a code-store hit has constructed a lazy program.
     /// Members are indexed separately by their library key in the member owners section.
-    pub fn source_position(&'n self, item: ItemKey, site: u32, alloc: Alloc<'_>) -> Result<(u32, u32), PositionGap> {
+    pub fn source_position(
+        &'n self,
+        item: ItemKey,
+        site: u32,
+        alloc: Alloc<'_>,
+    ) -> Result<(u32, u32), PositionGap> {
         position_of_source_key(self, item, site, alloc)
     }
 }
 
 /// The source key may have been produced by a different program. A member has
 /// a named member row. A written local has a lexical key under a body row.
-fn position_of_source_key<'n, S: PositionSource<'n>>(names: S, item: ItemKey, site: u32, alloc: Alloc<'_>) -> Result<(u32, u32), PositionGap> {
+fn position_of_source_key<'n, S: PositionSource<'n>>(
+    names: S,
+    item: ItemKey,
+    site: u32,
+    alloc: Alloc<'_>,
+) -> Result<(u32, u32), PositionGap> {
     let first = item.0.to_be_bytes();
     if let Some(lib) = names.key_beginning(first) {
-        return position_in_file(names, Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?, site, alloc);
+        return position_in_file(
+            names,
+            Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?,
+            site,
+            alloc,
+        );
     }
     let mut whole = [0; 32];
     whole[..16].copy_from_slice(&first);
     let krate = names.crate_of(LibKey(ContentId(whole))).ok_or(PositionGap::NoItem)?;
     if let Some(lib) = names.member_beginning(krate, item)? {
-        return position_in_file(names, Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?, site, alloc);
+        return position_in_file(
+            names,
+            Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?,
+            site,
+            alloc,
+        );
     }
     if first[8] & LibKey::INNER == 0 {
         return Err(PositionGap::NoItem);
@@ -1166,27 +1443,40 @@ fn position_of_source_key<'n, S: PositionSource<'n>>(names: S, item: ItemKey, si
 }
 
 impl<'n> Start<'n> {
-    fn byte<S: NamesSource<'n>>(self, names: S, krate: usize, text: &str, alloc: Alloc<'_>) -> Result<u32, PositionGap> {
+    fn byte<S: NamesSource<'n>>(
+        self,
+        names: S,
+        krate: usize,
+        text: &str,
+        alloc: Alloc<'_>,
+    ) -> Result<u32, PositionGap> {
         match self {
             Start::Byte(at) | Start::Copied(at, _) | Start::Invocation(at) => Ok(at),
             Start::CallItem(at, lib) => {
                 let item = names.text_of(lib).ok_or(PositionGap::NoItem)?.text;
                 let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-                let past = past_outer_attributes(item, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
+                let past =
+                    past_outer_attributes(item, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
                 at.checked_add(past).ok_or(PositionGap::PastText)
             }
             Start::CopiedCall(at, body) => {
                 let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-                let past = past_outer_attributes(body, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
+                let past =
+                    past_outer_attributes(body, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
                 at.checked_add(past).ok_or(PositionGap::PastText)
             }
             Start::Entry(index, part) | Start::MemberInvocation(index, part) => {
                 // The member row already has today's outline index. A loader may hand
                 // back independent buffers for the file and the member's text.
-                let start = if let Some(at) = blaze_scope::expansion_origins::offset_in(text, part) {
+                let start = if let Some(at) = blaze_scope::expansion_origins::offset_in(text, part)
+                {
                     at
                 } else {
-                    let outline = blaze_file_items::outline(text, names.edition_of(krate).ok_or(PositionGap::NoFile)?, alloc);
+                    let outline = blaze_file_items::outline(
+                        text,
+                        names.edition_of(krate).ok_or(PositionGap::NoFile)?,
+                        alloc,
+                    );
                     let ix = usize::try_from(index.0).map_err(|_| PositionGap::NoItem)?;
                     let range = outline.items().get(ix).ok_or(PositionGap::NoItem)?.range;
                     let lo = usize::try_from(range.start).map_err(|_| PositionGap::NoItem)?;
@@ -1198,7 +1488,8 @@ impl<'n> Start<'n> {
                 };
                 if matches!(self, Start::MemberInvocation(..)) {
                     let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-                    let past = past_outer_attributes(part, 0, edition, alloc).ok_or(PositionGap::NoItem)?;
+                    let past = past_outer_attributes(part, 0, edition, alloc)
+                        .ok_or(PositionGap::NoItem)?;
                     start.checked_add(past).ok_or(PositionGap::PastText)
                 } else {
                     Ok(start)
@@ -1218,14 +1509,24 @@ impl<'n> Start<'n> {
 /// "the first macro invocation leading up to the expansion of the `line!` macro"; rustc
 /// `expansion_cause`). Before (tempo a2015, 8590 lines): such a body had no place, and its
 /// `line!()` was refused (`HostError { ask: Place, why: Refused }`).
-pub fn body_place<'n, S: PositionSource<'n>>(names: S, lib: LibKey, alloc: Alloc<'_>) -> Result<(usize, &'n str, u32, bool), PositionGap> {
-    let (krate, file, start) = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?.placement(names, alloc)?;
+pub fn body_place<'n, S: PositionSource<'n>>(
+    names: S,
+    lib: LibKey,
+    alloc: Alloc<'_>,
+) -> Result<(usize, &'n str, u32, bool), PositionGap> {
+    let (krate, file, start) =
+        Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?.placement(names, alloc)?;
     let text = names.file_text(krate, file).ok_or(PositionGap::NoFile)?;
     let at = start.byte(names, krate, text, alloc)?;
     Ok((krate, text, at, start.is_invocation()))
 }
 
-fn position_in_file<'n, S: PositionSource<'n>>(names: S, anchor: Anchor<'n>, site: u32, alloc: Alloc<'_>) -> Result<(u32, u32), PositionGap> {
+fn position_in_file<'n, S: PositionSource<'n>>(
+    names: S,
+    anchor: Anchor<'n>,
+    site: u32,
+    alloc: Alloc<'_>,
+) -> Result<(u32, u32), PositionGap> {
     position_in_file_cached(names, anchor, site, alloc, None)
 }
 
@@ -1239,7 +1540,12 @@ fn position_in_file_cached<'n, S: PositionSource<'n>>(
     position_at(names, anchor.placement_cached(names, alloc, cache)?, site, alloc)
 }
 
-fn position_at<'n, S: NamesSource<'n>>(names: S, (krate, i, start): (usize, u32, Start<'n>), site: u32, alloc: Alloc<'_>) -> Result<(u32, u32), PositionGap> {
+fn position_at<'n, S: NamesSource<'n>>(
+    names: S,
+    (krate, i, start): (usize, u32, Start<'n>),
+    site: u32,
+    alloc: Alloc<'_>,
+) -> Result<(u32, u32), PositionGap> {
     let text = names.file_text(krate, i).ok_or(PositionGap::NoFile)?;
     let site = if start.is_invocation() { 0 } else { site };
     line_and_column(text, start.byte(names, krate, text, alloc)?, site)

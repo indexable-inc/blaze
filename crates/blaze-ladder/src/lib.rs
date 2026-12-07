@@ -17,23 +17,23 @@
 
 pub mod argv;
 pub mod body_ids;
+mod callee_shown;
 mod class_chain;
+mod clone_shim;
 pub mod code_records;
+pub mod crates;
 pub mod declared_names;
 pub mod direct_comptime;
 mod emit_class;
-mod callee_shown;
-mod clone_shim;
 mod fn_item_resolve;
-pub mod crates;
 mod fn_shim;
-pub mod front_words;
 pub mod front2;
+pub mod front_words;
 pub(crate) mod guarded;
 pub mod hot_meta;
 pub mod library_set;
-mod natives;
 pub mod native_links;
+mod natives;
 pub mod panic_strategy;
 pub mod personality;
 pub mod place;
@@ -48,7 +48,6 @@ pub mod symbols;
 pub mod tls_index;
 pub mod toolchain_image;
 pub mod trap;
-pub mod unified;
 
 #[cfg(test)]
 mod tests;

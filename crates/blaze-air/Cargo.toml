@@ -23,6 +23,7 @@ path = "src/bin/blaze_two_ir.rs"
 blaze-code.workspace = true
 blaze-emit.workspace = true
 blaze-format.workspace = true
+blaze-ids.workspace = true
 blaze-launch-rt.workspace = true
 blaze-lir.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
@@ -30,6 +31,7 @@ blaze-tier.workspace = true
 blaze-zir.workspace = true
 
 [dev-dependencies]
+blaze-lir = { workspace = true, features = ["eval"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 

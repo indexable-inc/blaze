@@ -17,7 +17,6 @@
 //! The site a code record holds is (item, byte in the item's text, shown file): an edit above
 //! the item moves the line, read from today's text (`cold_position`), and no record.
 
-
 use blaze_build::{OverflowChecks, Panic};
 use blaze_id::ItemKey as LibKey;
 use blaze_ladder::crates::{Inputs, Toolchain};
@@ -36,7 +35,8 @@ use blaze_typeck::{Expr, ExprId, ItemKey};
 
 const ROOT: &str = "src/main.rs";
 
-const NEW: NewFront<'static> = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+const NEW: NewFront<'static> =
+    NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
 
 // ---- the records harness (as tests/front_equal_rules.rs: a loader of the solve's records) ----
 
@@ -69,44 +69,73 @@ impl<'a> Load<'a> for Kept<'a> {
     fn expansion(&self, krate: usize, call: LibKey) -> Option<LoadedExpansion<'a>> {
         let row = self.0.get(krate)?.expansions.iter().find(|e| e.0 == call)?;
         let bytes = row.2;
-        let origins = if bytes.is_empty() { (&[][..], &[][..]) } else { blaze_scope::expansion_origins::split(bytes).expect("the fixture expansion's origin column") };
+        let origins = if bytes.is_empty() {
+            (&[][..], &[][..])
+        } else {
+            blaze_scope::expansion_origins::split(bytes)
+                .expect("the fixture expansion's origin column")
+        };
         Some(LoadedExpansion { text: row.1, origins: Some(origins) })
     }
 }
 
 fn keep<'a>(names: &Names<'_>, frame: &'a Frame, alloc: blaze_own::Alloc<'a>) -> &'a Kept<'a> {
-    let crates = names.crates().iter().map(|c| {
-        let file = &c.files[0];
-        KeptCrate {
-            key: c.key,
-            names: aligned(&names_record::encode(blaze_own::testing::arena(), c).expect("names record"), blaze_own::testing::bump()),
-            items: aligned(&items_record::encode_with(c, names, alloc).expect("items record"), blaze_own::testing::bump()),
-            path: frame.alloc_str(file.package.as_str()),
-            text: frame.alloc_str(file.text),
-            expansions: c.expansions.iter().filter_map(|(call, e)| {
-                use blaze_scope::expansion_origins::OriginsError;
-                let made = e.made?;
-                let origins: &[u8] = match made.origins {
-                    Ok(bytes) => frame.alloc_slice_copy(bytes),
-                    Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => &[],
-                    Err(error) => panic!("origins of expansion {call:x}: {error}"),
-                };
-                Some((*call, &*frame.alloc_str(made.text), origins))
-            }).collect(),
-        }
-    }).collect();
+    let crates = names
+        .crates()
+        .iter()
+        .map(|c| {
+            let file = &c.files[0];
+            KeptCrate {
+                key: c.key,
+                names: aligned(
+                    &names_record::encode(blaze_own::testing::arena(), c).expect("names record"),
+                    blaze_own::testing::bump(),
+                ),
+                items: aligned(
+                    &items_record::encode_with(c, names, alloc).expect("items record"),
+                    blaze_own::testing::bump(),
+                ),
+                path: frame.alloc_str(file.package.as_str()),
+                text: frame.alloc_str(file.text),
+                expansions: c
+                    .expansions
+                    .iter()
+                    .filter_map(|(call, e)| {
+                        use blaze_scope::expansion_origins::OriginsError;
+                        let made = e.made?;
+                        let origins: &[u8] = match made.origins {
+                            Ok(bytes) => frame.alloc_slice_copy(bytes),
+                            Err(OriginsError::Rewritten { .. } | OriginsError::Unplaced { .. }) => {
+                                &[]
+                            }
+                            Err(error) => panic!("origins of expansion {call:x}: {error}"),
+                        };
+                        Some((*call, &*frame.alloc_str(made.text), origins))
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
     frame.alloc(Kept(crates))
 }
 
 fn on_checker_stack<R: Send + 'static>(run: impl FnOnce() -> R + Send + 'static) -> R {
-    match std::thread::Builder::new().stack_size(256 << 20).spawn(run).expect("fixture thread").join() {
+    match std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(run)
+        .expect("fixture thread")
+        .join()
+    {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 
 /// The whole front over the solved names and the lazy front over the records written from them.
-fn with_programs<R: Send + 'static>(text: &'static str, inspect: impl for<'n> FnOnce(&'n Names<'n>, &dyn FrontEnd, &mut dyn FrontEnd) -> R + Send + 'static) -> R {
+fn with_programs<R: Send + 'static>(
+    text: &'static str,
+    inspect: impl for<'n> FnOnce(&'n Names<'n>, &dyn FrontEnd, &mut dyn FrontEnd) -> R + Send + 'static,
+) -> R {
     with_programs_kept(text, false, inspect)
 }
 
@@ -114,33 +143,61 @@ fn with_programs<R: Send + 'static>(text: &'static str, inspect: impl for<'n> Fn
 /// writer, blaze-scope expansion_records.rs `write`, as core's shelf has some): what the
 /// loader then serves is the empty part the store holds for them.
 fn without_call_parts<'a>(kept: &Kept<'a>) -> Kept<'a> {
-    Kept(kept.0.iter().map(|c| KeptCrate { expansions: c.expansions.iter().map(|&(call, text, _)| (call, text, &[][..])).collect(), ..c.clone() }).collect())
+    Kept(
+        kept.0
+            .iter()
+            .map(|c| KeptCrate {
+                expansions: c
+                    .expansions
+                    .iter()
+                    .map(|&(call, text, _)| (call, text, &[][..]))
+                    .collect(),
+                ..c.clone()
+            })
+            .collect(),
+    )
 }
 
 /// [`with_programs`], the records' expansions served without their call parts when
 /// `drop_call_parts`.
-fn with_programs_kept<R: Send + 'static>(text: &'static str, drop_call_parts: bool, inspect: impl for<'n> FnOnce(&'n Names<'n>, &dyn FrontEnd, &mut dyn FrontEnd) -> R + Send + 'static) -> R {
+fn with_programs_kept<R: Send + 'static>(
+    text: &'static str,
+    drop_call_parts: bool,
+    inspect: impl for<'n> FnOnce(&'n Names<'n>, &dyn FrontEnd, &mut dyn FrontEnd) -> R + Send + 'static,
+) -> R {
     let run = move || {
-        let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the fixture's frame")));
+        let frame: &'static Frame = Box::leak(Box::new(
+            Frame::new(blaze_mem::tag::Tag::Infer).expect("the fixture's frame"),
+        ));
         let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
         let a = erased.handle();
         let files = [SourceFile { path: ROOT, text }];
         let tc = Toolchain::none(a);
-        let texts = ProgramTexts::new(&files, ROOT, NEW, &tc, Panic::Unwind).unwrap_or_else(|e| panic!("fixture texts: {e}"));
+        let texts = ProgramTexts::new(&files, ROOT, NEW, &tc, Panic::Unwind)
+            .unwrap_or_else(|e| panic!("fixture texts: {e}"));
         let user = texts.user();
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("fixture inputs: {e}"));
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("fixture names: {e}"));
-        let whole = Front2Program::new(&names, frame, &files, a).unwrap_or_else(|e| panic!("whole program: {e}"));
+        let names = inputs
+            .resolve(&crates, blaze_own::testing::bump())
+            .unwrap_or_else(|e| panic!("fixture names: {e}"));
+        let whole = Front2Program::new(&names, frame, &files, a)
+            .unwrap_or_else(|e| panic!("whole program: {e}"));
         let entry = whole.function(whole.entry().expect("the fixture exports main")).key;
         let c = names.krate(0);
         let kept = keep(&names, frame, a);
-        let kept: &Kept<'_> = if drop_call_parts { frame.alloc(without_call_parts(kept)) } else { kept };
+        let kept: &Kept<'_> =
+            if drop_call_parts { frame.alloc(without_call_parts(kept)) } else { kept };
         let log = frame.alloc(Log::new(&["ladder"], a));
-        let records = frame.alloc(Records::new(frame.alloc_slice_copy(&[c.key]), kept, log, frame, a));
-        let mut lazy = LazyProgram::from_records(records, frame, &[0], Some(entry), a).unwrap_or_else(|e| panic!("lazy program: {e}"));
-        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule).unwrap_or_else(|e| panic!("lazy entry: {e}"));
-        lazy.check_one(entry).unwrap_or_else(|e| panic!("checking main: {e}")).expect("main has a body");
+        let records =
+            frame.alloc(Records::new(frame.alloc_slice_copy(&[c.key]), kept, log, frame, a));
+        let mut lazy = LazyProgram::from_records(records, frame, &[0], Some(entry), a)
+            .unwrap_or_else(|e| panic!("lazy program: {e}"));
+        lazy.decide_start(blaze_ladder::run::special::MakerStart::ByRule)
+            .unwrap_or_else(|e| panic!("lazy entry: {e}"));
+        lazy.check_one(entry)
+            .unwrap_or_else(|e| panic!("checking main: {e}"))
+            .expect("main has a body");
         let result = inspect(&names, &whole, &mut lazy);
         assert!(records.errors().is_empty(), "fixture record reads: {:?}", records.errors());
         result
@@ -150,8 +207,15 @@ fn with_programs_kept<R: Send + 'static>(text: &'static str, drop_call_parts: bo
 
 /// Places a sealed site from the records of `names` and today's text `current` (a new command
 /// over the old records, nothing of the program built).
-fn cold_position(names: &Names<'_>, current: &'static str, item: ItemKey, offset: u32) -> Result<(u32, u32), PositionGap> {
-    let frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("records reader's frame")));
+fn cold_position(
+    names: &Names<'_>,
+    current: &'static str,
+    item: ItemKey,
+    offset: u32,
+) -> Result<(u32, u32), PositionGap> {
+    let frame = Box::leak(Box::new(
+        Frame::new(blaze_mem::tag::Tag::Infer).expect("records reader's frame"),
+    ));
     let erased = frame.alloc(Erased::new(&*frame));
     let a = erased.handle();
     let mut old = keep(names, frame, a).0.clone();
@@ -201,19 +265,31 @@ fn check_expansion_site(decls: &str, site: &'static str, entry: &'static str, in
 /// [`check_expansion_site`] with `main` returning `call` (a `sample` written in a body is
 /// reached through the body). Every `sample` is shown by a path with no block module in it
 /// (item_shown.rs `shown_segments`).
-fn check_expansion_site_calling(decls: &str, call: &str, site: &'static str, entry: &'static str, insert_before: &str) {
-    let text = format!("{SITE_HEAD}{decls}\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 {{ {call} as i32 }}");
+fn check_expansion_site_calling(
+    decls: &str,
+    call: &str,
+    site: &'static str,
+    entry: &'static str,
+    insert_before: &str,
+) {
+    let text = format!(
+        "{SITE_HEAD}{decls}\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 {{ {call} as i32 }}"
+    );
     let mut moved = text.clone();
     moved.insert_str(text.find(insert_before).expect("edit anchor"), "\n\n\n");
     let text: &'static str = Box::leak(text.into_boxed_str());
     let moved: &'static str = Box::leak(moved.into_boxed_str());
     let expected = line_col(text, site);
     let old_answer = line_col(text, entry);
-    assert_ne!(old_answer, expected, "the control: the entry's first byte is another place than the call site");
+    assert_ne!(
+        old_answer, expected,
+        "the control: the entry's first byte is another place than the call site"
+    );
     let (moved_line, moved_col) = line_col(moved, site);
     assert_eq!((moved_line, moved_col), (expected.0 + 3, expected.1));
     let saved = with_programs(text, move |names, whole, lazy| {
-        let mut owners = (0..whole.fn_count()).map(|i| whole.function(i))
+        let mut owners = (0..whole.fn_count())
+            .map(|i| whole.function(i))
             .filter(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"));
         let body = owners.next().expect("the expansion's `sample` has a live body");
         assert!(owners.next().is_none(), "one `sample`");
@@ -222,10 +298,13 @@ fn check_expansion_site_calling(decls: &str, call: &str, site: &'static str, ent
         let site_in = |label: &str, front: &dyn FrontEnd| {
             let row = front.function(front.fn_index(key).expect("owner row"));
             let exprs = &row.body.expect("live caller").0.exprs;
-            let mut calls = exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
+            let mut calls =
+                exprs.iter().enumerate().filter(|(_, e)| matches!(e, Expr::Call { .. }));
             let (i, _) = calls.next().expect("the call of `tracked`");
             assert!(calls.next().is_none(), "only the call of `tracked` is in `sample`");
-            let s = front.caller_site(row.key, ExprId(i as u32)).unwrap_or_else(|gap| panic!("{label}: the call in `sample` has no source site: {gap}"));
+            let s = front.caller_site(row.key, ExprId(i as u32)).unwrap_or_else(|gap| {
+                panic!("{label}: the call in `sample` has no source site: {gap}")
+            });
             assert!(s.file.ends_with(ROOT), "{label}: shown path {}", s.file);
             let placed = front.source_position(s.item, s.offset);
             assert_eq!(placed, Ok(expected), "{label}: `{site}` is the call site");
@@ -235,24 +314,44 @@ fn check_expansion_site_calling(decls: &str, call: &str, site: &'static str, ent
         let saved = site_in("records", &*lazy);
         assert_eq!(site_in("whole", whole), saved, "both fronts seal one site");
         let named = lazy.item_named(key).expect("`sample` has a path");
-        assert!(named.ends_with("::sample") && !named.contains("__blaze_block"), "shown with no block module: {named}");
-        assert_eq!(cold_position(names, moved, saved.1, saved.2), Ok((moved_line, moved_col)), "the sealed site over today's text");
+        assert!(
+            named.ends_with("::sample") && !named.contains("__blaze_block"),
+            "shown with no block module: {named}"
+        );
+        assert_eq!(
+            cold_position(names, moved, saved.1, saved.2),
+            Ok((moved_line, moved_col)),
+            "the sealed site over today's text"
+        );
         saved
     });
     // A build after the edit seals the very same site: the record holds no line.
     let again = with_programs(moved, move |_, whole, lazy| {
-        let key = (0..whole.fn_count()).map(|i| whole.function(i))
-            .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample")).expect("`sample`").key;
+        let key = (0..whole.fn_count())
+            .map(|i| whole.function(i))
+            .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
+            .expect("`sample`")
+            .key;
         lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
         let row = lazy.function(lazy.fn_index(key).expect("owner row"));
-        let (i, _) = row.body.expect("live caller").0.exprs.iter().enumerate().find(|(_, e)| matches!(e, Expr::Call { .. })).expect("the call");
+        let (i, _) = row
+            .body
+            .expect("live caller")
+            .0
+            .exprs
+            .iter()
+            .enumerate()
+            .find(|(_, e)| matches!(e, Expr::Call { .. }))
+            .expect("the call");
         let s = lazy.caller_site(row.key, ExprId(i as u32)).expect("the moved call's site");
         assert_eq!(lazy.source_position(s.item, s.offset), Ok((moved_line, moved_col)));
         (s.file.to_owned(), s.item, s.offset)
     });
     assert_eq!(again, saved, "an edit above the item seals the same site");
-    println!("{site}: placed at {}:{} over records and the whole front, {}:{} after three lines above; entry's first byte {}:{} refused as the answer",
-        expected.0, expected.1, moved_line, moved_col, old_answer.0, old_answer.1);
+    println!(
+        "{site}: placed at {}:{} over records and the whole front, {}:{} after three lines above; entry's first byte {}:{} refused as the answer",
+        expected.0, expected.1, moved_line, moved_col, old_answer.0, old_answer.1
+    );
 }
 
 /// A derive: the site is the derive's path in its list, not the doc comment or the `#`.
@@ -261,7 +360,10 @@ fn a_derived_fns_call_site_is_the_derive_path() {
     check_expansion_site(
         "macro_rules! Sampled { derive() ($(#[$m:meta])* struct $name:ident;) => { impl $name { fn sample() -> u8 { tracked(9) } } }; }\n\
          /// A doc comment above the derive.\n#[derive(Other,\n    Sampled)]\nstruct S;",
-        "Sampled)]", "/// A doc comment", "/// A doc comment")
+        "Sampled)]",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// alloy-rlp-derive's shape: the impl in `const _: () = { .. };` (a block module,
@@ -271,7 +373,10 @@ fn a_derived_fn_in_an_anonymous_const_is_placed_at_the_derive_path() {
     check_expansion_site(
         "macro_rules! Sampled { derive() ($(#[$m:meta])* struct $name:ident;) => { const _: () = { impl $name { fn sample() -> u8 { tracked(9) } } }; }; }\n\
          /// A doc comment above the derive.\n#[derive(Other, Sampled)]\nstruct S;",
-        "Sampled)]", "/// A doc comment", "/// A doc comment")
+        "Sampled)]",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// test_case's shape: an attribute that keeps its item and writes a fn next to it. The site
@@ -281,7 +386,10 @@ fn an_attribute_written_fns_call_site_is_the_attribute() {
     check_expansion_site(
         "struct S;\nmacro_rules! case { attr() ($(#[$m:meta])* fn $name:ident() {}) => { fn $name() {} impl S { fn sample() -> u8 { tracked(10) } } }; }\n\
          /// A doc comment above the attribute.\n#[case]\nfn source() {}",
-        "#[case]", "/// A doc comment", "/// A doc comment")
+        "#[case]",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// The twin of nesting: a derive written by a function-like macro is placed at the outermost
@@ -291,7 +399,10 @@ fn a_derive_written_by_a_macro_is_placed_at_the_outermost_call() {
     check_expansion_site(
         "macro_rules! Sampled { derive() ($(#[$m:meta])* struct $name:ident;) => { impl $name { fn sample() -> u8 { tracked(9) } } }; }\n\
          macro_rules! wrap { () => { #[derive(Sampled)] struct S; } }\n/// A doc comment above the call.\nwrap!();",
-        "wrap!();", "/// A doc comment", "/// A doc comment")
+        "wrap!();",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// tempo-primitives' `ConfigurableAccountConfigTests::malformed_rlp_header_check` shape: an
@@ -310,7 +421,11 @@ fn an_attribute_macro_in_cfg_attr_generating_a_module_is_placed_at_the_attr_path
          #[derive(Other)]\n\
          #[cfg_attr(all(), add_tests(rlp))]\n\
          struct S;",
-        "tests::sample()", "add_tests(rlp))]", "/// A doc comment", "/// A doc comment")
+        "tests::sample()",
+        "add_tests(rlp))]",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// Multi-item and nested `#[cfg_attr(..)]`, with an inactive `#[cfg_attr(any(), ..)]` above
@@ -330,7 +445,11 @@ fn a_nested_cfg_attr_attribute_macro_skips_inactive_branches() {
          #[cfg_attr(any(), codecs::add_tests(inactive))]\n\
          #[cfg_attr(all(), allow(unused), cfg_attr(all(), codecs::add_tests(active)))]\n\
          struct S;",
-        "tests::sample()", "codecs::add_tests(active)))]", "/// A doc comment", "/// A doc comment")
+        "tests::sample()",
+        "codecs::add_tests(active)))]",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// A function-like macro generating `mod m { pub fn sample() { tracked(..); } }`, with a doc
@@ -341,7 +460,11 @@ fn a_macro_generated_module_fn_is_placed_at_the_call_past_doc_comments() {
         "macro_rules! make_mod { () => { mod m { pub fn sample() -> u8 { super::tracked(13) } } }; }\n\
          /// A doc comment above the call.\n\
          make_mod!();",
-        "m::sample()", "make_mod!();", "/// A doc comment", "/// A doc comment")
+        "m::sample()",
+        "make_mod!();",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// Nested macro-in-macro generating `mod m { inner!(); }` -> `fn sample()`: placed at the
@@ -354,7 +477,11 @@ fn a_nested_macro_generated_module_fn_is_placed_at_the_outermost_call() {
          /// A doc comment above the outer call.\n\
          #[allow(unused)]\n\
          outer!();",
-        "m::sample()", "outer!();", "/// A doc comment", "/// A doc comment")
+        "m::sample()",
+        "outer!();",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// tempo-primitives' `Call` / `KeyAuthorization` / `TempoHeader` shape: a derive with an inert
@@ -401,14 +528,26 @@ fn a_cfg_attr_attribute_after_a_derive_and_helper_skips_the_keep_stage() {
         lazy.check_one(key).expect("check `sample`").expect("`sample` has a body");
         for (label, front) in [("whole", whole as &dyn FrontEnd), ("records", &*lazy)] {
             let row = front.function(front.fn_index(key).expect("owner row"));
-            let (i, _) = row.body.expect("live caller").0.exprs.iter().enumerate()
-                .find(|(_, e)| matches!(e, Expr::Call { .. })).expect("the call of `tracked`");
-            let site = front.caller_site(row.key, ExprId(i as u32))
-                .unwrap_or_else(|gap| panic!("{label}: `sample` through keep stage has no site: {gap}"));
+            let (i, _) = row
+                .body
+                .expect("live caller")
+                .0
+                .exprs
+                .iter()
+                .enumerate()
+                .find(|(_, e)| matches!(e, Expr::Call { .. }))
+                .expect("the call of `tracked`");
+            let site = front.caller_site(row.key, ExprId(i as u32)).unwrap_or_else(|gap| {
+                panic!("{label}: `sample` through keep stage has no site: {gap}")
+            });
             let pos = front.source_position(site.item, site.offset);
             assert_eq!(pos, Ok(expected), "{label}: placed at `add_tests(rlp)`");
             assert_ne!(pos, Ok(first_derive), "{label}: not placed at the earlier derive");
-            assert_eq!(cold_position(names, MOVED, site.item, site.offset), Ok((moved_line, moved_col)), "{label}: cold site after edit");
+            assert_eq!(
+                cold_position(names, MOVED, site.item, site.offset),
+                Ok((moved_line, moved_col)),
+                "{label}: cold site after edit"
+            );
         }
     });
 }
@@ -435,8 +574,14 @@ const IN_CONST: &str = "macro_rules! Sampled { derive() ($(#[$m:meta])* struct $
 #[test]
 fn a_derive_in_a_fn_body_is_placed_at_the_derive_path() {
     check_expansion_site_calling(
-        &format!("{IN_CONST}fn outer() -> u8 {{\n    /// A doc comment above the derive.\n    #[derive(Other, Sampled)]\n    struct S;\n    S::sample()\n}}"),
-        "outer()", "Sampled)]", "/// A doc comment", "fn outer")
+        &format!(
+            "{IN_CONST}fn outer() -> u8 {{\n    /// A doc comment above the derive.\n    #[derive(Other, Sampled)]\n    struct S;\n    S::sample()\n}}"
+        ),
+        "outer()",
+        "Sampled)]",
+        "/// A doc comment",
+        "fn outer",
+    )
 }
 
 /// The twin: the derive writes its impl bare, with no `const _` around it.
@@ -445,7 +590,11 @@ fn a_bare_derive_in_a_fn_body_is_placed_at_the_derive_path() {
     check_expansion_site_calling(
         "macro_rules! Sampled { derive() ($(#[$m:meta])* struct $name:ident;) => { impl $name { fn sample() -> u8 { tracked(9) } } }; }\n\
          fn outer() -> u8 {\n    /// A doc comment above the derive.\n    #[derive(Other, Sampled)]\n    struct S;\n    S::sample()\n}",
-        "outer()", "Sampled)]", "/// A doc comment", "fn outer")
+        "outer()",
+        "Sampled)]",
+        "/// A doc comment",
+        "fn outer",
+    )
 }
 
 /// The body is a member (tempo's `#[derive(alloy_rlp::RlpDecodable)] struct WireSignature` in
@@ -453,8 +602,14 @@ fn a_bare_derive_in_a_fn_body_is_placed_at_the_derive_path() {
 #[test]
 fn a_derive_in_a_member_fns_body_is_placed_at_the_derive_path() {
     check_expansion_site_calling(
-        &format!("{IN_CONST}struct T;\nimpl T {{\n    fn outer() -> u8 {{\n        /// A doc comment above the derive.\n        #[derive(Other, Sampled)]\n        struct S;\n        S::sample()\n    }}\n}}"),
-        "T::outer()", "Sampled)]", "/// A doc comment", "struct T;")
+        &format!(
+            "{IN_CONST}struct T;\nimpl T {{\n    fn outer() -> u8 {{\n        /// A doc comment above the derive.\n        #[derive(Other, Sampled)]\n        struct S;\n        S::sample()\n    }}\n}}"
+        ),
+        "T::outer()",
+        "Sampled)]",
+        "/// A doc comment",
+        "struct T;",
+    )
 }
 
 /// rand's shape (rng.rs `const _: () = unsafe { impl_fill!(u16, u32, u64, u128,) };`): a
@@ -468,7 +623,10 @@ fn a_statement_call_in_a_consts_block_is_placed_at_the_call() {
     check_expansion_site(
         "struct S;\nmacro_rules! fill {\n    () => {};\n    (@one $t:ident) => {{ impl $t { fn sample() -> u8 { tracked(9) } } }};\n    ($t:ident, $($tt:ident,)*) => {{ fill!(@one $t); fill!($($tt,)*); }};\n}\n\
          /// A doc comment above the const.\nconst _: () = unsafe { fill!(S,) };",
-        "fill!(S,)", "/// A doc comment", "/// A doc comment")
+        "fill!(S,)",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 /// The twin: the same call as a statement, its `;` written in the const's block.
@@ -477,7 +635,10 @@ fn a_statement_call_with_its_semicolon_in_a_consts_block_is_placed_at_the_call()
     check_expansion_site(
         "struct S;\nmacro_rules! fill {\n    () => {};\n    (@one $t:ident) => {{ impl $t { fn sample() -> u8 { tracked(9) } } }};\n    ($t:ident, $($tt:ident,)*) => {{ fill!(@one $t); fill!($($tt,)*); }};\n}\n\
          /// A doc comment above the const.\nconst _: () = { fill!(S,); };",
-        "fill!(S,);", "/// A doc comment", "/// A doc comment")
+        "fill!(S,);",
+        "/// A doc comment",
+        "/// A doc comment",
+    )
 }
 
 // ---- an expansion record with no call part (tempo a1425) ----
@@ -501,23 +662,40 @@ fn an_expansion_record_without_a_call_part_is_a_typed_answer_and_no_records_erro
     use blaze_ladder::front2::source::NamesSource;
     let text = no_call_part_text();
     on_checker_stack(move || {
-        let frame: &'static Frame = Box::leak(Box::new(Frame::new(blaze_mem::tag::Tag::Infer).expect("the fixture's frame")));
+        let frame: &'static Frame = Box::leak(Box::new(
+            Frame::new(blaze_mem::tag::Tag::Infer).expect("the fixture's frame"),
+        ));
         let erased: &'static Erased<&'static Frame> = frame.alloc(Erased::new(frame));
         let a = erased.handle();
         let files = [SourceFile { path: ROOT, text }];
         let tc = Toolchain::none(a);
-        let texts = ProgramTexts::new(&files, ROOT, NEW, &tc, Panic::Unwind).unwrap_or_else(|e| panic!("fixture texts: {e}"));
+        let texts = ProgramTexts::new(&files, ROOT, NEW, &tc, Panic::Unwind)
+            .unwrap_or_else(|e| panic!("fixture texts: {e}"));
         let user = texts.user();
         let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("fixture inputs: {e}"));
         let crates = inputs.crates();
-        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("fixture names: {e}"));
-        let calls: Vec<LibKey> = names.krate(0).expansions.iter().filter(|(_, e)| e.made.is_some()).map(|(call, _)| *call).collect();
+        let names = inputs
+            .resolve(&crates, blaze_own::testing::bump())
+            .unwrap_or_else(|e| panic!("fixture names: {e}"));
+        let calls: Vec<LibKey> = names
+            .krate(0)
+            .expansions
+            .iter()
+            .filter(|(_, e)| e.made.is_some())
+            .map(|(call, _)| *call)
+            .collect();
         assert!(!calls.is_empty(), "the derive made a text");
         let kept = keep(&names, frame, a);
         let dropped: &'static Kept<'static> = frame.alloc(without_call_parts(kept));
         for (drop, served) in [(true, dropped), (false, kept)] {
             let log = frame.alloc(Log::new(&["ladder"], a));
-            let records: &'static Records<'static> = frame.alloc(Records::new(frame.alloc_slice_copy(&[names.krate(0).key]), served, log, frame, a));
+            let records: &'static Records<'static> = frame.alloc(Records::new(
+                frame.alloc_slice_copy(&[names.krate(0).key]),
+                served,
+                log,
+                frame,
+                a,
+            ));
             for &call in &calls {
                 let origin = records.call_origin(0, call).map(|_| ());
                 let calling = records.call_text(0, call);
@@ -526,10 +704,18 @@ fn an_expansion_record_without_a_call_part_is_a_typed_answer_and_no_records_erro
                     assert_eq!(calling, None, "no call part: no calling text");
                 } else {
                     assert_eq!(origin, Ok(()), "twin: the kept call part is answered");
-                    assert_eq!(calling, Some(blaze_scope::resolve::At::File(0)), "twin: the derive stands in the root file");
+                    assert_eq!(
+                        calling,
+                        Some(blaze_scope::resolve::At::File(0)),
+                        "twin: the derive stands in the root file"
+                    );
                 }
             }
-            assert!(records.errors().is_empty(), "drop {drop}: no records error, so no instance is void: {:?}", records.errors());
+            assert!(
+                records.errors().is_empty(),
+                "drop {drop}: no records error, so no instance is void: {:?}",
+                records.errors()
+            );
         }
     })
 }
@@ -542,14 +728,31 @@ fn an_expansion_record_without_a_call_part_is_a_typed_answer_and_no_records_erro
 fn a_body_written_by_an_expansion_without_a_call_part_is_made_and_only_its_location_unplaced() {
     let text = no_call_part_text();
     let (line, col) = line_col(text, "Sampled)]");
-    let site = |drop| with_programs_kept(text, drop, |_, whole, lazy| {
-        let key = (0..whole.fn_count()).map(|i| whole.function(i))
-            .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample")).expect("`sample`").key;
-        lazy.check_one(key).expect("`sample` is checked without the call part").expect("`sample` has a body");
-        let row = lazy.function(lazy.fn_index(key).expect("owner row"));
-        let (i, _) = row.body.expect("live caller").0.exprs.iter().enumerate().find(|(_, e)| matches!(e, Expr::Call { .. })).expect("the call");
-        lazy.caller_site(row.key, ExprId(i as u32)).ok().map(|s| lazy.source_position(s.item, s.offset))
-    });
+    let site = |drop| {
+        with_programs_kept(text, drop, |_, whole, lazy| {
+            let key = (0..whole.fn_count())
+                .map(|i| whole.function(i))
+                .find(|f| f.body.is_some() && f.path.rsplit("::").next() == Some("sample"))
+                .expect("`sample`")
+                .key;
+            lazy.check_one(key)
+                .expect("`sample` is checked without the call part")
+                .expect("`sample` has a body");
+            let row = lazy.function(lazy.fn_index(key).expect("owner row"));
+            let (i, _) = row
+                .body
+                .expect("live caller")
+                .0
+                .exprs
+                .iter()
+                .enumerate()
+                .find(|(_, e)| matches!(e, Expr::Call { .. }))
+                .expect("the call");
+            lazy.caller_site(row.key, ExprId(i as u32))
+                .ok()
+                .map(|s| lazy.source_position(s.item, s.offset))
+        })
+    };
     assert_eq!(site(true), None, "no call part: only the location is unplaced");
     assert_eq!(site(false), Some(Ok((line, col))), "control: with the call part, the derive path");
 }
@@ -603,7 +806,9 @@ struct S;
 ";
 
 fn run_status(main: &str) -> u8 {
-    let text = format!("{RUN_HEAD}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {main} as i32 }}\n");
+    let text = format!(
+        "{RUN_HEAD}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {main} as i32 }}\n"
+    );
     let files = [SourceFile { path: ROOT, text: &text }];
     blaze_ladder::run::run(&files, ROOT, None, NEW, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("TRACK CALLER EXPANSIONS: refused: {e}"))
@@ -685,7 +890,9 @@ struct T;
     outer_mod!();
 ";
     let run = |expr: &str| -> u32 {
-        let text = format!("{head}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {expr} as i32 }}\n");
+        let text = format!(
+            "{head}\n#[unsafe(no_mangle)]\npub extern \"C\" fn main() -> i32 {{ {expr} as i32 }}\n"
+        );
         let files = [SourceFile { path: ROOT, text: &text }];
         u32::from(
             blaze_ladder::run::run(&files, ROOT, None, NEW, blaze_own::testing::heap().shared())
@@ -698,7 +905,9 @@ struct T;
     let (nested_line, nested_col) = line_col(head, "outer_mod!();");
     assert_eq!(run("nested_tests::line()"), nested_line, "nested macro module line");
     assert_eq!(run("nested_tests::col()"), nested_col, "nested macro module col");
-    println!("TRACK CALLER EXPANSIONS: cfg_attr at {attr_line}:{attr_col}, nested macro at {nested_line}:{nested_col}");
+    println!(
+        "TRACK CALLER EXPANSIONS: cfg_attr at {attr_line}:{attr_col}, nested macro at {nested_line}:{nested_col}"
+    );
 }
 
 /// Regression for Stage-2 `wasmtime_environ::vmoffsets::offsets::VMStoreContext::*`:
@@ -768,8 +977,8 @@ fn a_deep_tt_muncher_impl_member_past_64_levels_is_placed_at_the_outermost_call(
 }
 
 /// Regression for `--aot-experimental` `PositionRow { part: Relro }` export:
-/// `FrontEnd::caller_site_at` (used by `blaze-body-build::term::row_caller_site` for `DropWith`
-/// and unified `BZIR01` bodies) must produce the exact persistent source key + offset that cold
+/// `FrontEnd::caller_site_at` for AIR spans
+/// must produce the exact persistent source key + offset that cold
 /// `Records::source_position` resolves — matching `FrontEnd::caller_site` across inherent impl
 /// methods, trait impl methods, written local fns with doc comments, and macro-expanded locals.
 /// Control: passing the raw checker member key (the bug before the fix) is refused by cold
@@ -831,8 +1040,14 @@ fn caller_site_at_resolves_members_and_locals_via_cold_records() {
             let by_off_lazy = lazy.caller_site_at(key, span_lo).expect("lazy caller_site_at");
             let by_off_whole = whole.caller_site_at(key, span_lo).expect("whole caller_site_at");
 
-            assert_eq!(by_off_lazy, by_expr_lazy, "`{fn_name}`: caller_site_at must equal caller_site");
-            assert_eq!(by_off_whole, by_expr_lazy, "`{fn_name}`: whole and lazy caller_site_at must agree");
+            assert_eq!(
+                by_off_lazy, by_expr_lazy,
+                "`{fn_name}`: caller_site_at must equal caller_site"
+            );
+            assert_eq!(
+                by_off_whole, by_expr_lazy,
+                "`{fn_name}`: whole and lazy caller_site_at must agree"
+            );
 
             // Cold `Records::source_position` (the exact path `--aot-experimental` assemble uses)
             // must resolve the emitted `(item, offset)` to the exact `(line, col)`.
@@ -844,7 +1059,10 @@ fn caller_site_at_resolves_members_and_locals_via_cold_records() {
 
             // Control: raw checker member key is NOT a source key and fails cold lookup with `NoItem`.
             if is_member {
-                assert_ne!(key, by_off_lazy.item, "`{fn_name}`: checker member key must differ from source key");
+                assert_ne!(
+                    key, by_off_lazy.item,
+                    "`{fn_name}`: checker member key must differ from source key"
+                );
                 assert_eq!(
                     cold_position(names, text, key, span_lo),
                     Err(PositionGap::NoItem),

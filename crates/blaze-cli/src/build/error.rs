@@ -40,8 +40,7 @@ pub(super) enum Ignore {
     /// The error borrows the export's frame or crate list (`NativeError<'r>`), which the
     /// command's error outlives: its words are the refusal returned.
     KeptAsWords,
-    /// Optional snapshot probe for unified BZIR01 / extended head / dep body IR fast-path reuse:
-    /// a snapshot read refusal falls through to the regular lowering path.
+    /// A read-only LTO cache lookup failed.
     SnapshotProbe,
     /// A non-`Send` error inside an overlapped prefetch worker whose exact typed error is
     /// recomputed on the coordinator thread upon join.
@@ -58,7 +57,7 @@ impl bstd::error::Why for Ignore {
             Ignore::HandStoppedTold => "hand-stopped-told: a worker's result was not taken in time; the worker sends HandStopped instead, which fails the export naming the row",
             Ignore::ProcsAnswerNotTaken => "procs-answer-not-taken: the proc-macro runner answer was not taken; the stop it returns fails the export",
             Ignore::KeptAsWords => "kept-as-words: the export's refusal holds the error's words, which are returned: the error borrows the export's frame or crate list (`NativeError<'r>`) and the command's error outlives both",
-            Ignore::SnapshotProbe => "snapshot-probe: optional snapshot fast-path lookup for BZIR01/head reuse failed; returning None falls through to regular lowering",
+            Ignore::SnapshotProbe => "snapshot-probe: read-only LTO cache lookup failed",
             Ignore::RecomputeOnCoordinator => "recompute-on-coordinator: non-Send prefetch worker error is discarded here and recomputed verbatim on the coordinator thread",
         }
     }

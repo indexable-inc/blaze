@@ -14164,7 +14164,7 @@ mod tests {
             }
         };
 
-        // The CRC32C intrinsic is implemented by misel_fast and refused by the direct selector.
+        // The CRC32C intrinsic takes the general sink path by policy.
         let build_unsupported = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
             let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
             let sig = b.sig(
@@ -14252,7 +14252,7 @@ mod tests {
 
         bstd::test::assert_eq!(out.times.cold_fast_bodies, 3, "all bodies route to EmitProfile::Fast");
         bstd::test::assert_eq!(out.times.direct_isel_hits, 2, "scalar and wide multiply must hit direct isel");
-        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "CRC32C must fall through to misel_fast");
+        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "CRC32C must select misel_fast");
 
         let code_record = |row| {
             let bytes = out.rows.iter().find_map(|r| match r {

@@ -2047,8 +2047,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let mut opt_cas_keys: Vec<(CasKey, CasKey), Alloc<'_>> = Vec::new_in(alloc);
     let mut blzlir_cas_keys: Vec<CasKey, Alloc<'_>> = Vec::new_in(alloc);
     let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut pending_dep_bzir: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut hit_program_bzir: AVec<'_, CasKey> = Vec::new_in(alloc);
+    let mut pending_dep_air: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut hit_program_air: AVec<'_, CasKey> = Vec::new_in(alloc);
     drop(pre_front_span);
     let jit_loop_t0 = launch.clock.now().since_start();
     let pre_front_ms = u64::try_from(jit_loop_t0.saturating_sub(pre_front_t0).as_millis()).unwrap_or(u64::MAX);
@@ -2118,8 +2118,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 &mut opt_cas_keys,
                 &mut blzlir_cas_keys,
                 &mut pending_typed_batches,
-                &mut pending_dep_bzir,
-                &mut hit_program_bzir,
+                &mut pending_dep_air,
+                &mut hit_program_air,
                 live_session.as_mut(),
                 alloc,
             );
@@ -2615,11 +2615,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     for &key in blzlir_cas_keys.iter() {
         walked.push(key);
     }
-    for &key in hit_program_bzir.iter() {
+    for &key in hit_program_air.iter() {
         walked.push(key);
     }
     let mut toolchain_made = codes.toolchain_made();
-    // Flush worker-persisted dependency/toolchain `Typed` and `BZIR01` records from `RunCratesSource`
+    // Flush worker-persisted dependency/toolchain `Typed` and `BZAIR01` records from `RunCratesSource`
     // (`reader_persisting` + `DepBodyIrPool`) into CAS and root them under program/toolchain roots.
     if !pending_typed_batches.is_empty() {
         let mut seen_puts: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
@@ -2655,10 +2655,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         }
     }
-    if !pending_dep_bzir.is_empty() {
-        let mut seen_bzir: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
-        for put in pending_dep_bzir.drain(..) {
-            if seen_bzir.insert(put.key.0.0, ()).is_some() {
+    if !pending_dep_air.is_empty() {
+        let mut seen_air: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for put in pending_dep_air.drain(..) {
+            if seen_air.insert(put.key.0.0, ()).is_some() {
                 continue;
             }
             let wrote = match lent.tag_of(&put.key) {
@@ -4343,7 +4343,7 @@ struct PoolBacking<'h, 'b> {
 fn build_pool_backing<'h, 'b>(
     pctx: &run_parent::PrefetchContext<'h>,
     builder: &'b Builder,
-    dep_bzir_pool: &'b DepBodyIrPool,
+    dep_air_pool: &'b DepBodyIrPool,
 ) -> PoolBacking<'h, 'b>
 where
     'h: 'b,
@@ -4355,13 +4355,12 @@ where
         pctx.root,
         pctx.crates,
         pctx.typed,
-        Some(dep_bzir_pool),
+        Some(dep_air_pool),
         pctx.impl_shelf,
         builder,
         pctx.entry,
         pctx.maker_start,
         None,
-        true,
         true,
         pctx.heap,
     );
@@ -4423,7 +4422,7 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     pool_clock: PoolClock<'s>,
     procs: crate::job_texts::Procs<'n>,
     builder: &'b Builder,
-    dep_bzir_pool: &'b DepBodyIrPool,
+    dep_air_pool: &'b DepBodyIrPool,
     blzlir_cache: &'b BlzlirBodyCache,
     backing_slot: &'s core::cell::OnceCell<PoolBacking<'h, 'b>>,
     tier_arena: &'t Arena,
@@ -4434,7 +4433,7 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     pool: Option<TieredJitPool<'s, 'n, 't, crate::run_ids::Runnable, WorkerTypedBatch>>,
     cached_lir_pool: Option<CachedLirTierPool<'s, 't>>,
     pending_typed: &'l mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_bzir: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    pending_dep_air: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
     next_row: usize,
     tier_up_in_flight: usize,
 }
@@ -4499,7 +4498,7 @@ where
             return Ok(false);
         };
         let backing = self.backing_slot.get_or_init(|| {
-            build_pool_backing(&pctx, self.builder, self.dep_bzir_pool)
+            build_pool_backing(&pctx, self.builder, self.dep_air_pool)
         });
         let wake = self.ensure_wake()?;
         let mut cfg = self.pool_config;
@@ -4599,7 +4598,7 @@ where
             self.pending_typed.push(batch);
         }
         if let Some(dep_ir) = outcome.dep_body_ir {
-            self.pending_dep_bzir.push(dep_ir);
+            self.pending_dep_air.push(dep_ir);
         }
         let shared = self.heap.shared();
         let result = match outcome.result {
@@ -4968,8 +4967,8 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
     opt_cas_keys: &mut Vec<(CasKey, CasKey), Alloc<'a>>,
     blzlir_cas_keys: &mut Vec<CasKey, Alloc<'a>>,
     pending_typed_batches: &mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_bzir: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
-    hit_program_bzir: &mut AVec<'a, CasKey>,
+    pending_dep_air: &mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    hit_program_air: &mut AVec<'a, CasKey>,
     mut live_reload: Option<&mut crate::hot_reload::LiveReloadSession>,
     alloc: Alloc<'a>,
 ) -> Result<Ran, LoopError>
@@ -5006,7 +5005,7 @@ where
 
     let shared = heap.shared();
     let isa = builder.isa;
-    let dep_bzir_pool = DepBodyIrPool::new_in(shared);
+    let dep_air_pool = DepBodyIrPool::new_in(shared);
     let blzlir_cache = BlzlirBodyCache::new_in(shared);
     let backing_slot: core::cell::OnceCell<PoolBacking<'h, '_>> = core::cell::OnceCell::new();
 
@@ -5051,7 +5050,7 @@ where
             let eager_result = match initial_pctx {
                 Some(ref pctx) => {
                     let backing = backing_slot.get_or_init(|| {
-                        build_pool_backing(pctx, builder, &dep_bzir_pool)
+                        build_pool_backing(pctx, builder, &dep_air_pool)
                     });
                     CodePool::start_tiered_jit(
                         cx,
@@ -5103,7 +5102,7 @@ where
                     pool_clock,
                     procs,
                     builder,
-                    dep_bzir_pool: &dep_bzir_pool,
+                    dep_air_pool: &dep_air_pool,
                     blzlir_cache: &blzlir_cache,
                     backing_slot: &backing_slot,
                     tier_arena,
@@ -5114,7 +5113,7 @@ where
                     pool: eager_pool,
                     cached_lir_pool: None,
                     pending_typed: pending_typed_batches,
-                    pending_dep_bzir,
+                    pending_dep_air,
                     next_row: 0,
                     tier_up_in_flight: 0,
                 };
@@ -5259,7 +5258,7 @@ where
                                     live_pool.pending_typed.push(batch);
                                 }
                                 if let Some(dep_ir) = outcome.dep_body_ir {
-                                    live_pool.pending_dep_bzir.push(dep_ir);
+                                    live_pool.pending_dep_air.push(dep_ir);
                                 }
                             },
                         );
@@ -5281,7 +5280,7 @@ where
         result
     };
     if let Some(backing) = backing_slot.get() {
-        backing.source.drain_hit_program_bzir(hit_program_bzir);
+        backing.source.drain_hit_program_air(hit_program_air);
     }
 
     drop(held);
@@ -7366,7 +7365,7 @@ mod tests {
         };
         let declared = DeclaredList::new_in(alloc);
         let mut encoded: AVec<'static, u8> = Vec::new_in(alloc);
-        crate::run_parent::encode_built_lir_in(&built, &declared, alloc, &mut encoded)
+        crate::code_pool::encode_built_lir_in(&built, &declared, alloc, &mut encoded)
             .expect("encode_built_lir_in must succeed");
         encoded
     }

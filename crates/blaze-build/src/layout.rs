@@ -437,13 +437,12 @@ pub fn captures<'c>(checked: &'c blaze_typeck::Checked<'_>, e: ExprId) -> impl I
     (0..caps.len()).filter(move |&c| caps.column::<0>()[c] == e).map(move |c| (caps.column::<1>()[c], caps.column::<2>()[c]))
 }
 
-/// The environment strategy `blaze-build` lays out and walks: captured PLACES (RFC 2229).
+/// The environment strategy `blaze-build` uses for layout is capture by place (RFC 2229).
 ///
 /// Rust 2021+ closures reading through a borrowed local (e.g. `|(other, _)| id.seq_id ==
 /// other.seq_id` with `id: &'b T`) rely on RFC 2229 place capture (`*id` by shared reference ->
 /// `&'b T`, not `&&'b T` pointing at the enclosing function's stack slot for `id`, which dangles
-/// once the closure is returned). `blaze_borrow::lower` and `blaze-body-lower` keep reading
-/// `blaze_typeck::ActiveEnv` until their own stage-2 switches land.
+/// once the closure is returned).
 pub type BuildEnv = blaze_typeck::Places;
 
 /// The ENVIRONMENT of closure or `async` block `e`: a tuple of one field per [`BuildEnv`] field,
@@ -2948,7 +2947,6 @@ impl<A: Allocator + Clone> Layouts<A> {
 
     /// A tagged layout: the tag at `tag_offset`, each variant's fields placed from `start` in
     /// `order`.
-    #[allow(clippy::too_many_arguments)]
     #[expect(clippy::too_many_arguments, reason = "tagged enum layout takes tag, start, attrs, order, fields and scratch")]
     fn tagged<'p>(
         &mut self,

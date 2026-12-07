@@ -1,5 +1,5 @@
-use alloc::vec;
-use alloc::vec::Vec;
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::{AirFunc, Error, Op, Ty};
 
@@ -57,17 +57,26 @@ pub(super) fn uses(op: Op, args: &[u32]) -> &[u32] {
     }
 }
 
-pub(crate) fn successors<S>(f: &AirFunc<S>, inst: usize) -> Vec<usize> {
+fn successors<S>(f: &AirFunc<S>, inst: usize) -> impl Iterator<Item = usize> {
     let a = f.operands(inst);
-    match f.ops[inst] {
-        Op::Return => Vec::new(),
-        Op::Jump => vec![a[0] as usize],
-        Op::Branch => vec![a[1] as usize, a[2] as usize],
-        _ => vec![inst + 1],
-    }
+    let (first, second) = match f.ops[inst] {
+        Op::Return => (None, None),
+        Op::Jump => (Some(a[0] as usize), None),
+        Op::Branch => (Some(a[1] as usize), Some(a[2] as usize)),
+        _ => (Some(inst + 1), None),
+    };
+    first.into_iter().chain(second)
 }
 
-pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
+fn scratch<'a, T>(
+    #[blaze::consumes] values: Vec<T>,
+    alloc: Alloc<'a>,
+) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>> {
+    LinearGuard::new(values, move |values| values.drop_with(alloc))
+}
+
+pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error>
+using alloc: Alloc<'_> {
     let n = f.ops.len();
     if n == 0
         || f.flags.len() != n
@@ -107,7 +116,7 @@ pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
     if offset != f.extra.len() {
         return Err(Error::Columns);
     }
-    let mut block_of = vec![0; n];
+    let mut block_of = scratch(Vec::from_elem(0, n), alloc);
     for (block, start) in f.block_starts.iter().copied().enumerate() {
         let start = start as usize;
         let end = f.block_starts.get(block + 1).copied().map_or(n, |i| i as usize);
@@ -122,7 +131,11 @@ pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
         }
     }
     let nb = f.block_starts.len();
-    let mut preds = vec![Vec::new(); nb];
+    let mut preds = LinearGuard::new(
+        Vec::with_capacity(nb),
+        move |preds: Vec<Vec<usize>>| preds.drop_with_alloc_elems(alloc),
+    );
+    preds.extend_from_iter((0..nb).map(|_| Vec::new()));
     for block in 0..nb {
         let end = f.block_starts.get(block + 1).copied().map_or(n, |i| i as usize);
         for dest in successors(f, end - 1) {
@@ -134,7 +147,7 @@ pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
     }
     // Reachability first: an unreachable predecessor must not make a definition
     // appear to dominate executable code, nor hide malformed dead instructions.
-    let mut reachable = vec![false; nb];
+    let mut reachable = scratch(Vec::from_elem(false, nb), alloc);
     reachable[0] = true;
     loop {
         let mut changed = false;
@@ -148,24 +161,26 @@ pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
             break;
         }
     }
-    let mut dom = vec![vec![true; nb]; nb];
-    dom[0].fill(false);
-    dom[0][0] = true;
+    let cells = nb.checked_mul(nb).ok_or(Error::Columns)?;
+    let mut dom = scratch(Vec::from_elem(true, cells), alloc);
+    dom[..nb].fill(false);
+    dom[0] = true;
+    let mut row = scratch(Vec::from_elem(false, nb), alloc);
     loop {
         let mut changed = false;
         for block in 1..nb {
-            let mut row = vec![false; nb];
+            row.fill(reachable[block]);
             if reachable[block] {
-                row.fill(true);
                 for pred in preds[block].iter().copied().filter(|p| reachable[*p]) {
                     for j in 0..nb {
-                        row[j] &= dom[pred][j];
+                        row[j] &= dom[pred * nb + j];
                     }
                 }
             }
             row[block] = true;
-            if dom[block] != row {
-                dom[block] = row;
+            let current = &mut dom[block * nb..(block + 1) * nb];
+            if &*current != row.as_slice() {
+                current.copy_from_slice(row.as_slice());
                 changed = true;
             }
         }
@@ -181,7 +196,7 @@ pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
             if v_usize >= n || !produces(f.ops[v_usize]) {
                 return Err(Error::Operand { inst: i });
             }
-            if !dom[block_of[i]][block_of[v_usize]]
+            if !dom[block_of[i] * nb + block_of[v_usize]]
                 || (block_of[i] == block_of[v_usize] && v_usize >= i)
             {
                 return Err(Error::Dominance { inst: i, value: *v });
@@ -389,22 +404,50 @@ pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Clone, PartialEq, Eq)]
 struct State {
     initialized: Vec<bool>,
     assigned: Vec<bool>,
     unsafe_depth: u32,
 }
 
+impl State {
+    fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self {
+            initialized: self.initialized.clone_in(),
+            assigned: self.assigned.clone_in(),
+            unsafe_depth: self.unsafe_depth,
+        }
+    }
+
+    fn merge(&mut self, incoming: &Self) -> bool {
+        let mut changed = false;
+        for i in 0..self.initialized.len() {
+            let initialized = self.initialized[i] & incoming.initialized[i];
+            let assigned = self.assigned[i] | incoming.assigned[i];
+            changed |= self.initialized[i] != initialized || self.assigned[i] != assigned;
+            self.initialized[i] = initialized;
+            self.assigned[i] = assigned;
+        }
+        changed
+    }
+}
+
+impl DropWith<Alloc<'_>> for State {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.initialized.drop_with(alloc);
+        self.assigned.drop_with(alloc);
+    }
+}
+
 /// Definite initialization is an intersection; assignment is a union. The
 /// latter catches an immutable binding assigned again only on a back edge.
-pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
+pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: Alloc<'_> {
     // Reference origins propagate through immutable local reference bindings.
     // A reference with multiple possible origins is deliberately rejected in
     // this rung rather than interpreted using an unverified pointer.
     let n = f.ops.len();
-    let mut origins = vec![None; n];
-    let mut slot_origins = vec![None; f.places.len()];
+    let mut origins = scratch(Vec::from_elem(None, n), alloc);
+    let mut slot_origins = scratch(Vec::from_elem(None, f.places.len()), alloc);
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -441,15 +484,17 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
     }
     // Backward reference liveness includes local slots, so taking a reference
     // and reading it after a write keeps the loan live across that write.
-    let width = n + f.places.len();
-    let mut live = vec![vec![false; width]; n];
+    let width = n.checked_add(f.places.len()).ok_or(Error::Columns)?;
+    let cells = n.checked_mul(width).ok_or(Error::Columns)?;
+    let mut live = scratch(Vec::from_elem(false, cells), alloc);
+    let mut set = scratch(Vec::from_elem(false, width), alloc);
     loop {
         let mut changed = false;
         for i in (0..n).rev() {
-            let mut set = vec![false; width];
+            set.fill(false);
             for dest in successors(f, i) {
                 for j in 0..width {
-                    set[j] |= live[dest][j];
+                    set[j] |= live[dest * width + j];
                 }
             }
             let a = f.operands(i);
@@ -484,8 +529,9 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
             {
                 set[n + a[0] as usize] = true;
             }
-            if set != live[i] {
-                live[i] = set;
+            let current = &mut live[i * width..(i + 1) * width];
+            if &*current != set.as_slice() {
+                current.copy_from_slice(set.as_slice());
                 changed = true;
             }
         }
@@ -493,15 +539,26 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
             break;
         }
     }
-    let mut states: Vec<Option<State>> = vec![None; n];
+    let mut states = LinearGuard::new(Vec::with_capacity(n), move |states: Vec<Option<State>>| {
+        states.drop_with_fn(alloc, |state| {
+            if let Some(state) = state {
+                state.drop_with(alloc);
+            }
+        });
+    });
+    states.extend_from_iter((0..n).map(|_| None));
     states[0] = Some(State {
-        initialized: vec![false; f.places.len()],
-        assigned: vec![false; f.places.len()],
+        initialized: Vec::from_elem(false, f.places.len()),
+        assigned: Vec::from_elem(false, f.places.len()),
         unsafe_depth: 0,
     });
-    let mut pending = vec![0usize];
+    let mut pending = scratch(Vec::from_slice(&[0usize]), alloc);
+    let mut loans = scratch(Vec::new(), alloc);
     while let Some(i) = pending.pop() {
-        let mut state = states[i].clone().ok_or(Error::Operand { inst: i })?;
+        let mut state = LinearGuard::new(
+            states[i].as_ref().ok_or(Error::Operand { inst: i })?.clone_in(),
+            move |state: State| state.drop_with(alloc),
+        );
         let a = f.operands(i);
         let op = f.ops[i];
         match op {
@@ -515,8 +572,8 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
             Op::RawRead | Op::RawWrite if state.unsafe_depth == 0 => return Err(Error::Unsafe { inst: i }),
             _ => (),
         }
-        let mut loans = Vec::new();
-        for (index, active) in live[i].iter().copied().enumerate() {
+        loans.clear();
+        for (index, active) in live[i * width..(i + 1) * width].iter().copied().enumerate() {
             if active {
                 let origin = if index < n { origins[index] } else { slot_origins[index - n] };
                 if let Some(origin) = origin {
@@ -550,7 +607,7 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
             _ => None,
         };
         if let Some((place, exclusive, own_loan)) = access {
-            for loan in loans {
+            for loan in loans.iter().copied() {
                 if Some(loan) != own_loan
                     && f.operands(loan)[0] == place
                     && (exclusive || f.tys[loan].exclusive())
@@ -605,17 +662,12 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> {
         for dest in successors(f, i) {
             match &mut states[dest] {
                 None => {
-                    states[dest] = Some(state.clone());
+                    states[dest] = Some(state.clone_in());
                     pending.push(dest);
                 }
                 Some(old) => {
                     if old.unsafe_depth != state.unsafe_depth { return Err(Error::Unsafe { inst: dest }); }
-                    let before = old.clone();
-                    for p in 0..f.places.len() {
-                        old.initialized[p] &= state.initialized[p];
-                        old.assigned[p] |= state.assigned[p];
-                    }
-                    if *old != before {
+                    if old.merge(&state) {
                         pending.push(dest);
                     }
                 }
@@ -632,87 +684,141 @@ mod tests {
 
     const SOURCE: &str = "fn f() -> i64 { let mut a = [1, 2]; let b = [3; 2]; a[0] = b[1]; { let s = &mut a[..]; s[0] = 4; } let mut x = a[0]; let p = (&mut x) as *mut i64; unsafe { *p = 5; *p } }";
 
-    fn stage_b() -> AirFunc<StageB> {
-        fixture(SOURCE).expect("source compiles").lower().expect("source lowers")
+    fn stage_b<'a>(
+        alloc: Alloc<'a>,
+    ) -> LinearGuard<AirFunc<StageB>, impl FnOnce(AirFunc<StageB>) + use<'a>> {
+        let func = with alloc = alloc {
+            fixture(SOURCE).expect("source compiles").lower().expect("source lowers")
+        };
+        LinearGuard::new(func, move |func| func.drop_with(alloc))
     }
 
     #[test]
     fn every_new_value_operand_is_structurally_checked() {
-        for (op, operand) in [
-            (Op::ArrayAppend, 0), (Op::ArrayAppend, 1), (Op::ArrayRepeat, 0),
-            (Op::Index, 1), (Op::SetIndex, 1), (Op::SetIndex, 2),
-            (Op::Slice, 1), (Op::Slice, 2), (Op::RefToRaw, 0),
-            (Op::RawRead, 0), (Op::RawWrite, 0), (Op::RawWrite, 1),
-        ] {
-            let mut f = stage_b();
-            assert_eq!(f.verify().expect("baseline verifies").evaluate(&[]).expect("baseline executes").value, 5);
-            let i = f.ops.iter().position(|candidate| *candidate == op).expect("operation exists");
-            f.extra[f.data[i] as usize + operand] = u32::MAX;
-            assert!(matches!(f.verify(), Err(Error::Operand { .. })), "{op:?} operand {operand}");
-        }
-        for op in [Op::ArrayAppend, Op::ArrayRepeat, Op::Index, Op::SetIndex, Op::Slice, Op::RefToRaw, Op::RawRead, Op::RawWrite] {
-            let mut f = stage_b();
-            let i = f.ops.iter().position(|candidate| *candidate == op).expect("operation exists");
-            let operand = match op { Op::Index | Op::SetIndex | Op::Slice => 1, _ => 0 };
-            f.extra[f.data[i] as usize + operand] = i as u32;
-            assert!(matches!(f.verify(), Err(Error::Dominance { .. } | Error::Operand { .. })), "{op:?}");
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (op, operand) in [
+                (Op::ArrayAppend, 0),
+                (Op::ArrayAppend, 1),
+                (Op::ArrayRepeat, 0),
+                (Op::Index, 1),
+                (Op::SetIndex, 1),
+                (Op::SetIndex, 2),
+                (Op::Slice, 1),
+                (Op::Slice, 2),
+                (Op::RefToRaw, 0),
+                (Op::RawRead, 0),
+                (Op::RawWrite, 0),
+                (Op::RawWrite, 1),
+            ] {
+                let mut f = stage_b(alloc);
+                let outcome = f.verify()
+                    .expect("baseline verifies")
+                    .evaluate(&[])
+                    .expect("baseline executes");
+                let value = outcome.value;
+                outcome.drop_with(alloc);
+                assert_eq!(value, 5);
+                let i = f.ops.iter().position(|candidate| *candidate == op)
+                    .expect("operation exists");
+                let start = f.data[i] as usize;
+                f.extra[start + operand] = u32::MAX;
+                assert!(
+                    matches!(f.verify(), Err(Error::Operand { .. })),
+                    "{op:?} operand {operand}"
+                );
+            }
+            for op in [
+                Op::ArrayAppend, Op::ArrayRepeat, Op::Index, Op::SetIndex,
+                Op::Slice, Op::RefToRaw, Op::RawRead, Op::RawWrite,
+            ] {
+                let mut f = stage_b(alloc);
+                let i = f.ops.iter().position(|candidate| *candidate == op)
+                    .expect("operation exists");
+                let operand = match op {
+                    Op::Index | Op::SetIndex | Op::Slice => 1,
+                    _ => 0,
+                };
+                let start = f.data[i] as usize;
+                f.extra[start + operand] = i as u32;
+                assert!(
+                    matches!(f.verify(), Err(Error::Dominance { .. } | Error::Operand { .. })),
+                    "{op:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn aggregate_lengths_elements_places_and_mutability_are_checked() {
-        for op in [Op::ArrayEmpty, Op::ArrayAppend, Op::ArrayRepeat] {
-            let mut f = stage_b();
-            let i = f.ops.iter().position(|candidate| *candidate == op).expect("operation exists");
-            f.tys[i] = Ty::Array(99);
-            assert!(matches!(f.verify(), Err(Error::Type { .. })), "{op:?}");
-        }
-        for op in [Op::Index, Op::SetIndex, Op::Slice] {
-            let mut f = stage_b();
-            let i = f.ops.iter().position(|candidate| *candidate == op).expect("operation exists");
-            f.extra[f.data[i] as usize] = u32::MAX;
-            assert!(matches!(f.verify(), Err(Error::Operand { .. })), "{op:?}");
-        }
-        let mut f = stage_b();
-        let i = f.ops.iter().position(|op| *op == Op::SetIndex).expect("indexed write");
-        let place = f.operands(i)[0] as usize;
-        f.places[place].mutable = false;
-        assert!(matches!(f.verify(), Err(Error::Immutable { .. })));
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for op in [Op::ArrayEmpty, Op::ArrayAppend, Op::ArrayRepeat] {
+                let mut f = stage_b(alloc);
+                let i = f.ops.iter().position(|candidate| *candidate == op)
+                    .expect("operation exists");
+                f.tys[i] = Ty::Array(99);
+                assert!(matches!(f.verify(), Err(Error::Type { .. })), "{op:?}");
+            }
+            for op in [Op::Index, Op::SetIndex, Op::Slice] {
+                let mut f = stage_b(alloc);
+                let i = f.ops.iter().position(|candidate| *candidate == op)
+                    .expect("operation exists");
+                let start = f.data[i] as usize;
+                f.extra[start] = u32::MAX;
+                assert!(matches!(f.verify(), Err(Error::Operand { .. })), "{op:?}");
+            }
+            let mut f = stage_b(alloc);
+            let i = f.ops.iter().position(|op| *op == Op::SetIndex).expect("indexed write");
+            let place = f.operands(i)[0] as usize;
+            f.places[place].mutable = false;
+            assert!(matches!(f.verify(), Err(Error::Immutable { .. })));
 
-        let mut f = stage_b();
-        let i = f.ops.iter().position(|op| *op == Op::ArrayAppend).expect("append");
-        let element = f.operands(i)[1] as usize;
-        f.tys[element] = Ty::U64;
-        assert!(matches!(f.verify(), Err(Error::Type { .. })));
+            let mut f = stage_b(alloc);
+            let i = f.ops.iter().position(|op| *op == Op::ArrayAppend).expect("append");
+            let element = f.operands(i)[1] as usize;
+            f.tys[element] = Ty::U64;
+            assert!(matches!(f.verify(), Err(Error::Type { .. })));
+        }
     }
 
     #[test]
     fn unsafe_scope_and_local_capability_lifetimes_are_verified() {
-        let mut f = stage_b();
-        let enter = f.ops.iter().position(|op| *op == Op::UnsafeEnter).expect("unsafe entry");
-        f.ops[enter] = Op::Nop;
-        assert!(matches!(f.verify(), Err(Error::Unsafe { .. })));
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut f = stage_b(alloc);
+            let enter = f.ops.iter().position(|op| *op == Op::UnsafeEnter).expect("unsafe entry");
+            f.ops[enter] = Op::Nop;
+            assert!(matches!(f.verify(), Err(Error::Unsafe { .. })));
 
-        let mut f = stage_b();
-        let read = f.ops.iter().position(|op| *op == Op::RawRead).expect("raw read");
-        f.ops[read] = Op::Read;
-        assert!(matches!(f.verify(), Err(Error::Type { .. })));
+            let mut f = stage_b(alloc);
+            let read = f.ops.iter().position(|op| *op == Op::RawRead).expect("raw read");
+            f.ops[read] = Op::Read;
+            assert!(matches!(f.verify(), Err(Error::Type { .. })));
 
-        let mut f = stage_b();
-        let slice = f.ops.iter().position(|op| *op == Op::Slice).expect("slice");
-        f.tys[slice] = Ty::Slice;
-        for place in &mut f.places {
-            if place.ty == Ty::MutSlice { place.ty = Ty::Slice; }
-        }
-        assert!(matches!(f.verify(), Err(Error::Type { .. })));
+            let mut f = stage_b(alloc);
+            let slice = f.ops.iter().position(|op| *op == Op::Slice).expect("slice");
+            f.tys[slice] = Ty::Slice;
+            for place in f.places.iter_mut() {
+                if place.ty == Ty::MutSlice {
+                    place.ty = Ty::Slice;
+                }
+            }
+            assert!(matches!(f.verify(), Err(Error::Type { .. })));
 
-        for source in [
-            "fn f() -> i64 { let p: *const i64; { let x = 1; p = &raw const x; } unsafe { *p } }",
-            "fn f() -> i64 { let s: &[i64]; { let a = [1]; s = &a[..]; } s[0] }",
-            "fn f() -> i64 { let x = 1; let y = 2; let mut p = &raw const x; p = &raw const y; unsafe { *p } }",
-        ] {
-            let a = fixture(source).expect("lifetime source compiles");
-            assert!(matches!(a.lower(), Err(Error::BorrowConflict { .. } | Error::Uninitialized { .. } | Error::Type { .. })), "{source}");
+            for source in [
+                "fn f() -> i64 { let p: *const i64; { let x = 1; p = &raw const x; } unsafe { *p } }",
+                "fn f() -> i64 { let s: &[i64]; { let a = [1]; s = &a[..]; } s[0] }",
+                "fn f() -> i64 { let x = 1; let y = 2; let mut p = &raw const x; p = &raw const y; unsafe { *p } }",
+            ] {
+                let a = fixture(source).expect("lifetime source compiles");
+                assert!(
+                    matches!(a.lower(), Err(
+                        Error::BorrowConflict { .. } | Error::Uninitialized { .. } | Error::Type { .. }
+                    )),
+                    "{source}"
+                );
+            }
         }
     }
 }

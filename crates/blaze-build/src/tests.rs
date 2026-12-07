@@ -1167,6 +1167,37 @@ fn empty_main_returns_nothing() {
     assert!(run(&built, &[]).unwrap_or_else(|e| panic!("{e}")).is_empty());
 }
 
+#[test]
+fn checked_body_streams_through_the_air_stage_b_entry() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let owner = ItemKey(1);
+    let mut world = TestWorld::new();
+    world.func(owner.0, "main", &[], I32);
+    let mut body = BodyBuf::new();
+    let value = body.int(42, None);
+    let root = body.block(&[], Some(value));
+    let view = body.view(owner, root);
+    let mut infer = InferCtx::new_in(alloc);
+    let checked = match blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
+        .expect("type checking succeeds")
+    {
+        Outcome::Done(checked) => checked,
+        Outcome::Need(_) => panic!("a literal function needs no additional facts"),
+    };
+    let sig = world.sig(owner).expect("the fixture signature");
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let adts = TestAdts { world: &world, body: &body };
+    let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)
+        .expect("a typed literal lowers to AIR");
+    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+    let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)
+        .expect("the AIR literal lowers to verified Stage B");
+    let built = crate::air_stage_b::build_from_stage_b(stage.lir.verified(), stage.refs, alloc, Global)
+        .expect("Stage B streams into the function sink");
+    assert_eq!(one(&built, &[]), 42);
+}
+
 /// `let mut i = 0; let mut acc = 0; while i < 6 { acc = acc + 7; i += 1; }
 /// let r = if acc == 42 { acc } else { 0 - 1 }; r`, the `while` as `loop { if .. else { break } }`.
 #[test]

@@ -15,13 +15,19 @@
 //! [`CodePool::serial_maker_of_roots`], ensuring `Maker::of_start` lives at exactly ONE site
 //! (`crates/blaze-cli/src/code_pool/worker.rs`).
 
+pub(crate) mod body_cache;
 pub(crate) mod permit;
 pub(crate) mod procs;
 pub(crate) mod progress;
 pub(crate) mod sched;
-pub(crate) mod unified;
 pub(crate) mod worker;
 
+pub(crate) use body_cache::{
+    BLZLIR02_MAGIC, BlzlirBodyCache, DepBodyIrPool, DepBodyIrRecord, DepBodyIrWriteback,
+    LIR_SCRATCH_FRAME_RESERVE, decode_built_lir_in, scan_blzlir_direct_callees,
+};
+#[cfg(test)]
+pub(crate) use body_cache::{compile_blzlir_to_opt_in, encode_built_lir_in};
 pub(crate) use permit::PoolGrant;
 pub(crate) use procs::{
     PROCS_HAND_WAIT, PROCS_WAIT, PoolClock, ProcsAnswer, ProcsRelayError, ProcsSide,
@@ -35,17 +41,9 @@ pub(crate) use sched::{
     BatchWalkBegin, BatchWalkConfig, BatchWalkDriver, BatchWalkHost, CachedLirTierDriver,
     CachedLirTierPool, INTERACTIVE_HAND_WAIT, MAX_QUEUED_PER_WORKER, MAX_WORKERS, MultiSuiteConfig,
     MultiSuiteDriver, MultiSuiteError, MultiSuitePool, PER_WORKER_IN_FLIGHT, STEAL_LOW_WATER,
-    SUITE_CODE_WAIT, SUITE_MOST_ASKS, SUITE_MOST_KEPT, SuiteAsker, TieredJitDriver,
-    TieredJitError, TieredJitPool, TieredJitScheduler, WALK_END_WAIT, WALK_HAND_WAIT,
-    WALK_RECV_SLICE, WORKER_SCRATCH, item_home_worker,
-};
-pub(crate) use unified::{
-    BLZLIR02_MAGIC, BlzlirBodyCache, CachedBlzlirEntry, CompiledOpt, DepBodyIrPool,
-    DepBodyIrRecord, MAX_DEP_BZIR_ATTEMPTED, UnifiedMakeOutcome, UnifiedScratch,
-    capture_built_lir_in, compile_blzlir_to_opt_in, compile_blzlir_to_opt_shared,
-    compile_blzlir_to_opt_with_cache_in, decode_built_lir_in, encode_built_lir_in,
-    maybe_encode_dep_body_ir, probe_shared_extended_head, scan_blzlir_direct_callees,
-    snapshot_probe, try_make_unified, try_make_unified_with_cas,
+    SUITE_CODE_WAIT, SUITE_MOST_ASKS, SUITE_MOST_KEPT, SuiteAsker, TieredJitDriver, TieredJitError,
+    TieredJitPool, TieredJitScheduler, WALK_END_WAIT, WALK_HAND_WAIT, WALK_RECV_SLICE,
+    WORKER_SCRATCH, item_home_worker,
 };
 pub(crate) use worker::{
     CachedLirWork, CompileError, CompileOutcome, CompileRequest, CompileSuccess, LirKeySpec,
@@ -341,10 +339,7 @@ mod tests {
         let reset_at = budget.first_make_reset_at(64 << 20);
         assert_eq!(budget.check(128 << 20, reset_at, 10, 100), EpochReset::Continue);
         assert_eq!(budget.check(reset_at, reset_at, 10, 100), EpochReset::Soft);
-        assert_eq!(
-            budget.check(budget.frame_hard_reset_at, reset_at, 10, 100),
-            EpochReset::Hard
-        );
+        assert_eq!(budget.check(budget.frame_hard_reset_at, reset_at, 10, 100), EpochReset::Hard);
     }
 
     #[test]

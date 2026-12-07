@@ -1129,6 +1129,15 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
         f.map(Some).ok_or(BuildError::Malformed { what: "the `drop` lang trait has no `drop` fn" })
     }
 
+    fn drop_with_impl(
+        &self,
+        ty: PTy,
+        context: PTy,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<Instance, BuildError> {
+        crate::front2::drop_with::resolve_instance(self.0, self.1, ty, context, ground)
+    }
+
     /// The `index` / `index_mut` lang traits' methods, as looked up when the program was made
     /// (front2's `SEAM_LANGS`); the instance loop resolves a call at `[Self, Idx]` to the
     /// selected impl's, as for `deref_fn`.
@@ -3278,60 +3287,11 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             } else if let Some(target) = dispatch.witness_body {
                 blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, world, g)
             } else if let Some((ordinal, which)) = dispatch.closure {
-                let is_own_closure_body = done
-                    .closures
-                    .column::<1>()
-                    .get(ordinal as usize)
-                    .is_some_and(|&ck| {
-                        matches!(
-                            (ck, which),
-                            (blaze_typeck::ClosureKind::Fn, blaze_build::FnTrait::Fn)
-                                | (blaze_typeck::ClosureKind::FnMut, blaze_build::FnTrait::FnMut)
-                                | (blaze_typeck::ClosureKind::FnOnce, blaze_build::FnTrait::FnOnce)
-                        )
-                    });
-                let dw_built = if is_own_closure_body {
-                    crate::front2::drop_with::build_drop_with_body_if_needed(
-                        program,
-                        i,
-                        function.key,
-                        Some(ordinal),
-                        view,
-                        done,
-                        self.checked_bodies.checked,
-                        &mut subst,
-                        world,
-                        self.alloc,
-                        g,
-                    )
-                } else {
-                    Ok(None)
-                };
-                match dw_built {
-                    Ok(Some(built)) => Ok(built),
-                    Ok(None) => blaze_build::build_closure(view, done, ordinal, which, &program.sig(i), &mut subst, world, g),
-                    Err(e) => Err(e),
-                }
+                blaze_build::build_closure(view, done, ordinal, which, &program.sig(i), &mut subst, world, g)
             } else if Some(function.key) == program.fn_lang(FnLang::DropInPlace) {
                 blaze_build::build_drop_glue(view, done, &program.sig(i), &mut subst, world, g)
             } else {
-                match crate::front2::drop_with::build_drop_with_body_if_needed(
-                    program,
-                    i,
-                    function.key,
-                    None,
-                    view,
-                    done,
-                    self.checked_bodies.checked,
-                    &mut subst,
-                    world,
-                    self.alloc,
-                    g,
-                ) {
-                    Ok(Some(built)) => Ok(built),
-                    Ok(None) => blaze_build::build(view, done, &program.sig(i), &mut subst, world, g),
-                    Err(e) => Err(e),
-                }
+                blaze_build::build(view, done, &program.sig(i), &mut subst, world, g)
             }
         } else {
             Err(BuildError::Malformed { what: "a row with no body built as other than a ctor or its shim" })

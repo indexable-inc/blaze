@@ -16,7 +16,10 @@ use blaze_build::{Abi, Intrinsic, PanicConst, StaticItem};
 use blaze_ids::ContentId;
 use blaze_lower::typeck::TypeckBody;
 use blaze_own::Alloc;
-use blaze_typeck::{Adt, Checked, ExprId, FnSig, ItemKey, LangItem, List, PTy, PTys, PatId, PortableTys, ResolveError};
+use blaze_typeck::{
+    Adt, Checked, ExprId, FnSig, ItemKey, LangItem, List, PTy, PTys, PatId, PortableTys,
+    ResolveError,
+};
 
 use crate::front_words::{At, FnKind, FnLang, LitTexts};
 use crate::run::{Named, RunError};
@@ -155,15 +158,33 @@ pub trait FrontEnd {
     }
     /// A call in fn `i`'s body of `item` at ground `args`, as the instance that runs: a trait's
     /// fn as the selected impl's (`blaze_typeck::resolve_instance` in `i`'s world).
-    fn resolve(&self, i: usize, item: ItemKey, args: List, ground: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError>;
+    fn resolve(
+        &self,
+        i: usize,
+        item: ItemKey,
+        args: List,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<(ItemKey, List), ResolveError>;
     /// Whether `ty: trait_` holds in fn `i`'s world, by the checker's own solver
     /// (`blaze_typeck::holds`): an impl the language gives counts as a written one does (a
     /// tuple's, a closure's, a fn item's or a fn pointer's `Copy`; clone_shim.rs asks it).
-    fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError>;
+    fn holds(
+        &self,
+        i: usize,
+        trait_: ItemKey,
+        ty: PTy,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<bool, ResolveError>;
     /// ADT `adt`'s `Drop` impl, by the ADT's item alone in fn `i`'s world (blaze-typeck
     /// `adt_drop_impl`): a `Drop` impl covers every instance of its ADT (E0366/E0367), so no
     /// argument is imported and nothing is selected. Its scratch lives in `alloc`, the caller's.
-    fn adt_drop_impl(&self, i: usize, drop_trait: ItemKey, adt: ItemKey, alloc: Alloc<'_>) -> Result<Option<ItemKey>, ResolveError>;
+    fn adt_drop_impl(
+        &self,
+        i: usize,
+        drop_trait: ItemKey,
+        adt: ItemKey,
+        alloc: Alloc<'_>,
+    ) -> Result<Option<ItemKey>, ResolveError>;
     /// Makes what the instance questions (`resolve`, `selects`, `adt_drop_impl`, `normalize`)
     /// asked and found unmade since the last call, as the body check makes its world's fills
     /// (front2 check.rs `make_all`): an instance's arguments meet shapes no check asked (a
@@ -180,7 +201,12 @@ pub trait FrontEnd {
     /// `args` (in `ground`). Returns `Ok(Some((spec_row, checked)))` when row `i` has generic
     /// `inline for` loops (`checked` is `Some` the first time the specialization is created or
     /// handed over, `None` when already cached), or `Ok(None)` for ordinary functions.
-    fn specialize_inline_for(&mut self, _i: usize, _args: &[PTy], _ground: PTys<'_>) -> Result<Option<(usize, Option<Checked<'static>>)>, RunError>;
+    fn specialize_inline_for(
+        &mut self,
+        _i: usize,
+        _args: &[PTy],
+        _ground: PTys<'_>,
+    ) -> Result<Option<(usize, Option<Checked<'static>>)>, RunError>;
     /// Each soft-float routine's fn in the program's compiler_builtins, found by its exported
     /// name (front2/builtins_shim.rs `find`, INTRINSICS.md 3.5): asked once a run by the record
     /// walk's maker; `alloc` holds the scratch. `Builtins::NOT_LOOKED_UP`: an `f128` operation
@@ -200,7 +226,11 @@ pub trait FrontEnd {
     /// The digest of fn `i`'s checked body's read list (front2 body_reads.rs), `checked` the
     /// body [`FrontEnd::check_all`] handed over for `i`: what a code record's key holds of what
     /// the check read. `None` where none was filed, which the caller refuses by name.
-    fn body_reads(&self, i: usize, checked: &Checked<'static>) -> Option<crate::front2::body_reads::ReadsDigest>;
+    fn body_reads(
+        &self,
+        i: usize,
+        checked: &Checked<'static>,
+    ) -> Option<crate::front2::body_reads::ReadsDigest>;
     /// D106: makes fn `key`'s row, lowers and checks its ONE body, and makes what that body's
     /// build asks the `&self` getters (its callees' heads, the ADT rows its types name, its
     /// constants, statics and dyn tables): its index and its checked body, handed over owned
@@ -266,7 +296,8 @@ pub trait FrontEnd {
         _drop_with_trait: ItemKey,
         _shape: blaze_typeck::Shape,
         alloc: Alloc<'a>,
-    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError> {
+    ) -> Result<blaze_own::Vec<crate::front2::drop_with::ImplPattern, Alloc<'a>>, ResolveError>
+    {
         Ok(blaze_own::Vec::new_in(alloc))
     }
     /// The item core marks as `item`: `Ok(None)` where the program's crates mark none; a
@@ -339,15 +370,24 @@ pub trait FrontEnd {
     /// outermost macro call's when the call is in an expansion. `Err`: the step that gave no
     /// place ([`blaze_build::SiteGap`]: `owner` not live, a fact not made, a front end that does
     /// not answer).
-    fn caller_site(&self, _owner: ItemKey, _expr: blaze_typeck::ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
+    fn caller_site(
+        &self,
+        _owner: ItemKey,
+        _expr: blaze_typeck::ExprId,
+    ) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
     /// Where byte `offset` of `owner`'s lowered body text stands, in [`FrontEnd::caller_site`]'s
     /// item-relative form (rule 71): the same rule as [`FrontEnd::caller_site`], taking the
-    /// body-relative byte offset directly (as `blaze-body` statements keep in `Span::lo`).
-    fn caller_site_at(&self, _owner: ItemKey, _offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
+    /// body-relative byte offset directly (as AIR statements keep in `Span::lo`).
+    fn caller_site_at(
+        &self,
+        _owner: ItemKey,
+        _offset: u32,
+    ) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
     /// Where fn `item` is defined, in [`FrontEnd::caller_site`]'s form (blaze-build
     /// `Adts::def_site`: rustc's `def_span`, the first token after the fn's outer attributes
     /// and doc comments). `Err`: the step that gave no place, as [`FrontEnd::caller_site`]'s.
-    fn def_site(&self, _item: ItemKey) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
+    fn def_site(&self, _item: ItemKey)
+    -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap>;
     /// The first byte of expression `expr` of `owner`'s body counted from `owner`'s first, with
     /// no file: a trap row's site (blaze-build `Adts::expr_site`). By default the offset of
     /// [`FrontEnd::caller_site`]'s answer; the lazy front end answers from the body alone, so
@@ -378,7 +418,12 @@ pub trait FrontEnd {
         &self,
         _owner: ItemKey,
         _ordinal: u32,
-    ) -> Option<Result<&blaze_borrow::lower::state_recipe::StateRecipe<Global>, blaze_borrow::lower::Refusal>>;
+    ) -> Option<
+        Result<
+            &blaze_borrow::lower::state_recipe::StateRecipe<Global>,
+            blaze_borrow::lower::Refusal,
+        >,
+    >;
     /// The fn whose head made the opaque type `opaque` (an `impl Trait` in its return type, an
     /// `async fn`'s future), and the opaque's index among that fn's. `None`: no head of the
     /// program made it, or a front end that does not answer.
@@ -403,9 +448,16 @@ pub trait FrontEnd {
     /// its check refused "NotAHead(.., \"a type alias\")" (tests/local_statics.rs
     /// `an_alias_opaque_whose_defining_fn_is_not_called_is_laid_out`). `None`: no head made it;
     /// `Some(Err)`: an alias whose defining fn was not found, and why.
-    fn opaque_definer(&self, opaque: ItemKey) -> Option<Result<ItemKey, crate::front2::tait::DefinerMiss>> {
+    fn opaque_definer(
+        &self,
+        opaque: ItemKey,
+    ) -> Option<Result<ItemKey, crate::front2::tait::DefinerMiss>> {
         let (owner, index) = self.opaque_of(opaque)?;
-        Some(if crate::front2::tait::of_alias(index) { self.alias_definer(owner) } else { Ok(owner) })
+        Some(if crate::front2::tait::of_alias(index) {
+            self.alias_definer(owner)
+        } else {
+            Ok(owner)
+        })
     }
     /// The cause of the last `normalize` that gave no type (the trait by name, `Self`'s form,
     /// the solver's error or "no answer"): the build's `Projection` refusal then names it.
@@ -413,7 +465,10 @@ pub trait FrontEnd {
     /// Constant item `item`'s value as the front end evaluated it (front2 evaluates every
     /// constant a checked body reads, once, when the program is made); `None` where it made
     /// none.
-    fn const_record(&self, item: ItemKey) -> Option<&blaze_build::data::DataRecord<std::alloc::Global>>;
+    fn const_record(
+        &self,
+        item: ItemKey,
+    ) -> Option<&blaze_build::data::DataRecord<std::alloc::Global>>;
     /// The value of `need` (a constant read by path, or a `const { .. }` block) at ground
     /// arguments `args` (types of `from`, the build's ground table), evaluated now: the
     /// build's instance loop pulls each need of an instance before it walks it
@@ -422,18 +477,34 @@ pub trait FrontEnd {
     /// front end whose [`FrontEnd::evaluates_at_args`] is true. `build` carries the build's
     /// closure and coroutine tables: closure or coroutine types among `args` (`Box::new` at a
     /// closure or async block reads `<T as SizedTypeProperties>::LAYOUT`) are laid out from it.
-    fn const_at(&mut self, need: crate::front2::const_at::ConstNeed, from: blaze_typeck::PTys<'_>, args: &[blaze_typeck::PTy], build: crate::front2::const_at::BuildFacts<'_>) -> Result<blaze_build::data::DataRecord<Global>, crate::front2::const_at::ConstAtWhy>;
+    fn const_at(
+        &mut self,
+        need: crate::front2::const_at::ConstNeed,
+        from: blaze_typeck::PTys<'_>,
+        args: &[blaze_typeck::PTy],
+        build: crate::front2::const_at::BuildFacts<'_>,
+    ) -> Result<blaze_build::data::DataRecord<Global>, crate::front2::const_at::ConstAtWhy>;
     /// The fn instance that key `key` names in a constant's record this front end evaluated
     /// (a [`FrontEnd::const_record`] or [`FrontEnd::const_at`] answer holding
     /// `DataTarget::Fn(key)`), its arguments copied into `ground` (the build's): the record
     /// names the instance it made each fn word from (blaze-consteval `ConstRecord::fns`), so
     /// the answer is read, never searched for. `None` where no record of it names the key
     /// (refused by the builder as `BuildError::NoConstFnInstance`).
-    fn const_fn_instance(&self, key: blaze_build::InstanceKey, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<blaze_build::Instance>;
+    fn const_fn_instance(
+        &self,
+        key: blaze_build::InstanceKey,
+        ground: &mut PortableTys<'_>,
+        scratch: Alloc<'_>,
+    ) -> Option<blaze_build::Instance>;
     /// The vtable reference that key `key` names in a constant's or static's record this front
     /// end evaluated (`DataTarget::Vtable(key)`), its types copied into `ground`: the record
     /// names the table it made each vtable word from (blaze-consteval `ConstRecord::vtables`).
-    fn const_vtable_ref(&self, key: blaze_build::vtable::VtableKey, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Option<blaze_build::vtable::VtableRef>;
+    fn const_vtable_ref(
+        &self,
+        key: blaze_build::vtable::VtableKey,
+        ground: &mut PortableTys<'_>,
+        scratch: Alloc<'_>,
+    ) -> Option<blaze_build::vtable::VtableRef>;
     /// Whether the build pulls each instance's constants at its ground arguments from
     /// [`FrontEnd::const_at`] (front2), or the front end evaluates constants only at no
     /// arguments, as records the build reads.
@@ -466,7 +537,13 @@ pub trait FrontEnd {
     /// The projection `<args[0] as trait_<args[1..]>>::name` at ground `args` (in `ground`),
     /// normalized by the front end's solver (`blaze_typeck::normalize_projection`): `Ok(None)`
     /// when it is not normalized (the builder refuses it by name).
-    fn normalize(&self, trait_: ItemKey, name: blaze_typeck::Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<Option<PTy>, ResolveError>;
+    fn normalize(
+        &self,
+        trait_: ItemKey,
+        name: blaze_typeck::Name,
+        args: &[PTy],
+        ground: &mut PortableTys<'_>,
+    ) -> Result<Option<PTy>, ResolveError>;
     /// ADT `key`'s `#[repr(..)]`, as its head read it. `Err(Missing { item: key })` when the
     /// head is not made yet (a lazy front notes it for `make_asked`): never a default
     /// `repr(Rust)`, which would make the answer depend on what was asked first (D194).
@@ -474,7 +551,10 @@ pub trait FrontEnd {
     /// ADT `key`'s valid range of its one scalar (`rustc_layout_scalar_valid_range_start` and
     /// `_end`, as its head read them): what the layout narrows the scalar to and takes niches
     /// outside of. The default range: the whole scalar. `Err(Missing)` as [`Self::repr`].
-    fn valid_range(&self, key: ItemKey) -> Result<blaze_build::layout::ValidRange, blaze_build::layout::Missing>;
+    fn valid_range(
+        &self,
+        key: ItemKey,
+    ) -> Result<blaze_build::layout::ValidRange, blaze_build::layout::Missing>;
     fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic>;
     fn static_item(&self, key: ItemKey) -> Option<StaticItem>;
     /// Static `key`'s C symbol when an `extern` block declares it (the Reference, "External
@@ -485,7 +565,11 @@ pub trait FrontEnd {
     /// its index.
     /// `Err(Missing { item: adt })` when the enum's head is not made yet (as [`Self::repr`]),
     /// never `None`, which would number its variants by index.
-    fn discriminant(&self, adt: ItemKey, variant: u32) -> Result<Option<i128>, blaze_build::layout::Missing>;
+    fn discriminant(
+        &self,
+        adt: ItemKey,
+        variant: u32,
+    ) -> Result<Option<i128>, blaze_build::layout::Missing>;
     fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)>;
     /// The fn's code identity: what its instances' keys are made from.
     fn code_of(&self, i: usize) -> ContentId;

@@ -45,7 +45,10 @@ pub(crate) const THIS_BUILDER: Builder = Builder::Developer;
 const USAGE: &str = "blaze store publish <folder> --signer <key file>: the folder origin to write, and a file holding the signer's Ed25519 seed as 64 hex digits";
 
 /// `blaze store …`: its one subcommand, `publish`, as this blaze's builder may run it.
-#[expect(clippy::too_many_arguments, reason = "the publish command's edge: each argument one specific capability")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the publish command's edge: each argument one specific capability"
+)]
 pub(crate) fn run(
     cx: &Cx,
     args: &bstd::args::Args,
@@ -70,7 +73,19 @@ pub(crate) fn run(
             // The home and store budget, read here at the edge (rule 75).
             let home_root = super::HomeRoot::from_env(env)?;
             let max_store_bytes = crate::gc::budget_from_env(env)?;
-            let opened = super::open_for_command(cx, fs, host, rng, home_root, max_store_bytes, &fs.root(), "", clock, err, heap)?;
+            let opened = super::open_for_command(
+                cx,
+                fs,
+                host,
+                rng,
+                home_root,
+                max_store_bytes,
+                &fs.root(),
+                "",
+                clock,
+                err,
+                heap,
+            )?;
             trusted::publish(cx, fs, out, &words, &opened.lent, blaze_toolchain::PINNED)
         }
     }
@@ -79,14 +94,24 @@ pub(crate) fn run(
 /// The publish's two words, parsed from the words after `store`.
 pub(crate) struct Words<'a> {
     pub folder: &'a str,
-    #[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "read by a trusted builder's publish alone (the `publish` feature)"))]
+    #[cfg_attr(
+        not(any(test, feature = "publish")),
+        allow(
+            dead_code,
+            reason = "read by a trusted builder's publish alone (the `publish` feature)"
+        )
+    )]
     pub signer: &'a str,
 }
 
 pub(crate) fn words<'a>(mut each: impl Iterator<Item = &'a str>) -> Result<Words<'a>, CliError> {
     match each.next() {
         Some("publish") => {}
-        _ => return Err(CliError::Usage("`blaze store` has one subcommand: `blaze store publish <folder> --signer <key file>`")),
+        _ => {
+            return Err(CliError::Usage(
+                "`blaze store` has one subcommand: `blaze store publish <folder> --signer <key file>`",
+            ));
+        }
     }
     let (mut folder, mut signer) = (None, None);
     while let Some(word) = each.next() {
@@ -97,7 +122,9 @@ pub(crate) fn words<'a>(mut each: impl Iterator<Item = &'a str>) -> Result<Words
                 None => return Err(CliError::Usage(USAGE)),
             },
             flag if flag.starts_with('-') => return Err(CliError::Usage(USAGE)),
-            _ if folder.is_some() => return Err(CliError::Usage("`blaze store publish` takes one folder")),
+            _ if folder.is_some() => {
+                return Err(CliError::Usage("`blaze store publish` takes one folder"));
+            }
             named => folder = Some(named),
         }
     }
@@ -132,11 +159,19 @@ pub(crate) mod trusted {
 
     /// The publish of `toolchain`'s set from the home's store `lent`: the seed read, the
     /// toolchain's root walked, the set laid out and written head last; one line on `out`.
-    pub(crate) fn publish(cx: &Cx, fs: &Fs, out: &Out, words: &Words<'_>, lent: &CommandLent, toolchain: blaze_toolchain::ToolchainId) -> Result<Status, CliError> {
+    pub(crate) fn publish(
+        cx: &Cx,
+        fs: &Fs,
+        out: &Out,
+        words: &Words<'_>,
+        lent: &CommandLent,
+        toolchain: blaze_toolchain::ToolchainId,
+    ) -> Result<Status, CliError> {
         let origin = published::folder_only(words.folder)?;
         let signer = folder::signer_from_file(cx, &fs.root(), &Path::new(words.signer)?)?;
         let hex = toolchain.hex();
-        let set = blaze_remote::published::set::SetName::new(hex.as_str(), crate::graph::TRIPLE).map_err(published::PublishedError::Set)?;
+        let set = blaze_remote::published::set::SetName::new(hex.as_str(), crate::graph::TRIPLE)
+            .map_err(published::PublishedError::Set)?;
         let alloc = *lent.alloc();
         crate::check_cancelled()?;
         let mut walked = std::vec::Vec::new_in(alloc);
@@ -147,7 +182,11 @@ pub(crate) mod trusted {
         let set_dir = folder::set_dir(cx, &dir, &set)?;
         let plan = folder::plan(cx, &set_dir, &set, &walked, &signer, alloc)?;
         crate::check_cancelled()?;
-        let objects = if plan.unchanged { 0 } else { folder::write(cx, &set_dir, &plan, folder::Order::HeadLast, usize::MAX)? };
+        let objects = if plan.unchanged {
+            0
+        } else {
+            folder::write(cx, &set_dir, &plan, folder::Order::HeadLast, usize::MAX)?
+        };
         let id = set.id();
         let [public, tool, target] = set.dir();
         out.line(
@@ -165,7 +204,7 @@ pub(crate) mod trusted {
             out.line(
                 cx,
                 format_args!(
-                    "  std+bstd public closure: {} typed, {} bzir01, {} blzlir02, {} opt, {} code-entries, {} expansions, {} drive",
+                    "  std+bstd public closure: {} typed, {} bzair01, {} blzlir02, {} opt, {} code-entries, {} expansions, {} drive",
                     counts.typed,
                     counts.body_ir,
                     counts.lir,

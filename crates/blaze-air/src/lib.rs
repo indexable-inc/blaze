@@ -1,20 +1,24 @@
 //! Rung 1 AIR: typed columns, an allocation-preserving stage transition, and a
 //! check-once interpreter. Unsupported source constructs are explicit errors.
 #![no_std]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![deny(blaze::std_use)]
 #![deny(unsafe_code)]
 
-extern crate alloc;
-
-use alloc::vec;
-use alloc::vec::Vec;
-use core::marker::PhantomData;
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use core::{fmt, marker::PhantomData};
 
 #[path = "compile/mod.rs"]
 mod compiler;
 pub mod borrow;
+pub mod lower_stage_b;
 pub mod native;
 mod record;
 mod sink;
+pub mod sink_bridge;
+pub mod tys;
 mod verifier;
 
 pub use compiler::compile;
@@ -225,7 +229,6 @@ pub struct Place {
 
 /// Every public column is checked before a proof can be constructed. Keeping
 /// columns inspectable also permits corruption tests without an unsafe decoder.
-#[derive(Debug)]
 pub struct AirFunc<S> {
     pub ops: Vec<Op>,
     pub flags: Vec<u8>,
@@ -240,7 +243,19 @@ pub struct AirFunc<S> {
     pub params: Vec<Ty>,
     pub return_ty: Ty,
     pub metadata: blaze_zir::ItemMetadata,
+    pub lir: tys::AirLirMeta,
     stage: PhantomData<S>,
+}
+
+impl<S> fmt::Debug for AirFunc<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AirFunc")
+            .field("params", &self.params.as_slice())
+            .field("return_ty", &self.return_ty)
+            .field("ops", &self.ops.as_slice())
+            .field("places", &self.places.as_slice())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> AirFunc<S> {
@@ -271,8 +286,25 @@ impl<S> AirFunc<S> {
     }
 }
 
+impl<S> DropWith<Alloc<'_>> for AirFunc<S> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.ops.drop_with(alloc);
+        self.flags.drop_with(alloc);
+        self.tys.drop_with(alloc);
+        self.data.drop_with(alloc);
+        self.extra.drop_with(alloc);
+        self.attrs.drop_with(alloc);
+        self.locs.drop_with(alloc);
+        self.block_starts.drop_with(alloc);
+        self.block_kinds.drop_with(alloc);
+        self.places.drop_with(alloc);
+        self.params.drop_with(alloc);
+        self.lir.drop_with(alloc);
+    }
+}
+
 impl AirFunc<StageA> {
-    pub fn new(params: Vec<Ty>, return_ty: Ty) -> Self {
+    pub fn new(params: &[Ty], return_ty: Ty) -> Self using alloc: Alloc<'_> {
         Self {
             ops: Vec::new(),
             flags: Vec::new(),
@@ -281,18 +313,19 @@ impl AirFunc<StageA> {
             extra: Vec::new(),
             attrs: Vec::new(),
             locs: Vec::new(),
-            block_starts: vec![0],
-            block_kinds: vec![0],
+            block_starts: Vec::from_slice(&[0]),
+            block_kinds: Vec::from_slice(&[0]),
             places: Vec::new(),
-            params,
+            params: Vec::from_slice(params),
             return_ty,
             metadata: blaze_zir::ItemMetadata::default(),
+            lir: tys::AirLirMeta::default(),
             stage: PhantomData,
         }
     }
 
     /// Appends one typed instruction; `verify` checks its operand shape.
-    pub fn push(&mut self, op: Op, ty: Ty, operands: &[u32]) -> u32 {
+    pub fn push(&mut self, op: Op, ty: Ty, operands: &[u32]) -> u32 using alloc: Alloc<'_> {
         let inst = self.ops.len() as u32;
         self.ops.push(op);
         self.tys.push(ty);
@@ -306,10 +339,11 @@ impl AirFunc<StageA> {
 
     /// Checks ownership before rewriting high-level operations in the same
     /// columns. No instruction is inserted, removed, or copied during lowering.
-    pub fn lower(mut self) -> Result<AirFunc<StageB>, Error> {
-        verifier::structure(&self, true)?;
-        verifier::ownership(&self)?;
-        for op in &mut self.ops {
+    pub fn lower(self) -> Result<AirFunc<StageB>, Error> using alloc: Alloc<'_> {
+        let mut func = LinearGuard::new(self, |func: Self| func.drop_with(alloc));
+        verifier::structure(&func, true)?;
+        verifier::ownership(&func)?;
+        for (inst, op) in func.ops.iter_mut().enumerate() {
             *op = match *op {
                 Op::LoadPlace => Op::Load,
                 Op::MovePlace => Op::Take,
@@ -320,28 +354,33 @@ impl AirFunc<StageA> {
                 Op::StorageDead => Op::Dead,
                 other => other,
             };
+            if (*op as u8) >= 0x80 {
+                return Err(Error::Stage { inst });
+            }
         }
+        let func = LinearGuard::dismiss(func);
         Ok(AirFunc {
-            ops: self.ops,
-            flags: self.flags,
-            tys: self.tys,
-            data: self.data,
-            extra: self.extra,
-            attrs: self.attrs,
-            locs: self.locs,
-            block_starts: self.block_starts,
-            block_kinds: self.block_kinds,
-            places: self.places,
-            params: self.params,
-            return_ty: self.return_ty,
-            metadata: self.metadata,
+            ops: func.ops,
+            flags: func.flags,
+            tys: func.tys,
+            data: func.data,
+            extra: func.extra,
+            attrs: func.attrs,
+            locs: func.locs,
+            block_starts: func.block_starts,
+            block_kinds: func.block_kinds,
+            places: func.places,
+            params: func.params,
+            return_ty: func.return_ty,
+            metadata: func.metadata,
+            lir: func.lir,
             stage: PhantomData,
         })
     }
 }
 
 impl AirFunc<StageB> {
-    pub fn verify(&self) -> Result<VerifiedAir<'_, StageB>, Error> {
+    pub fn verify(&self) -> Result<VerifiedAir<'_, StageB>, Error> using alloc: Alloc<'_> {
         verifier::structure(self, false)?;
         verifier::ownership(self)?;
         Ok(VerifiedAir { func: self })
@@ -354,18 +393,33 @@ pub struct VerifiedAir<'a, S> {
     func: &'a AirFunc<S>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Outcome {
     pub value: i64,
     pub drops: Vec<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outcome")
+            .field("value", &self.value)
+            .field("drops", &self.drops.as_slice())
+            .finish()
+    }
+}
+
+impl DropWith<Alloc<'_>> for Outcome {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.drops.drop_with(alloc);
+    }
+}
+
+#[derive(PartialEq, Eq)]
 pub enum Error {
     InvalidItem(usize),
-    Unsupported { token: usize, feature: alloc::string::String },
+    Unsupported { token: usize, feature: String },
     Syntax { token: usize, expected: &'static str },
-    UnknownName { token: usize, name: alloc::string::String },
+    UnknownName { token: usize, name: String },
     DuplicateName { token: usize },
     Type { inst: usize },
     Columns,
@@ -385,17 +439,76 @@ pub enum Error {
     MissingReturn,
 }
 
-impl core::fmt::Display for Error {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        macro_rules! fields {
+            ($variant:ident, $($field:ident),+) => {
+                f.debug_struct(stringify!($variant))$(.field(stringify!($field), $field))+.finish()
+            };
+        }
+        match self {
+            Self::InvalidItem(item) => f.debug_tuple("InvalidItem").field(item).finish(),
+            Self::Unsupported { token, feature } => f
+                .debug_struct("Unsupported")
+                .field("token", token)
+                .field("feature", &feature.as_str())
+                .finish(),
+            Self::UnknownName { token, name } => f
+                .debug_struct("UnknownName")
+                .field("token", token)
+                .field("name", &name.as_str())
+                .finish(),
+            Self::Syntax { token, expected } => fields!(Syntax, token, expected),
+            Self::DuplicateName { token } => fields!(DuplicateName, token),
+            Self::Type { inst } => fields!(Type, inst),
+            Self::Columns => f.write_str("Columns"),
+            Self::Operand { inst } => fields!(Operand, inst),
+            Self::Block { inst } => fields!(Block, inst),
+            Self::Dominance { inst, value } => fields!(Dominance, inst, value),
+            Self::Stage { inst } => fields!(Stage, inst),
+            Self::Uninitialized { inst, place } => fields!(Uninitialized, inst, place),
+            Self::Immutable { inst, place } => fields!(Immutable, inst, place),
+            Self::BorrowConflict { inst, place } => fields!(BorrowConflict, inst, place),
+            Self::EscapingReference { inst } => fields!(EscapingReference, inst),
+            Self::Arguments { expected, actual } => fields!(Arguments, expected, actual),
+            Self::Arithmetic { inst } => fields!(Arithmetic, inst),
+            Self::Bounds { inst } => fields!(Bounds, inst),
+            Self::Unsafe { inst } => fields!(Unsafe, inst),
+            Self::StepLimit => f.write_str("StepLimit"),
+            Self::MissingReturn => f.write_str("MissingReturn"),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
 }
 
 impl core::error::Error for Error {}
 
+impl DropWith<Alloc<'_>> for Error {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::Unsupported { feature: text, .. } | Self::UnknownName { name: text, .. } => {
+                text.drop_with(alloc);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Error {
+    /// Convert an owned diagnostic while retaining its text for the formatter.
+    pub fn describe<T>(self, alloc: Alloc<'_>, f: impl FnOnce(&Self) -> T) -> T {
+        let error = LinearGuard::new(self, |error: Self| error.drop_with(alloc));
+        f(&error)
+    }
+}
+
 /// Local capabilities are interpreter data, never encoded host addresses.
 /// Cloning an array copies its elements; cloning a capability retains its place.
-#[derive(Clone, Debug)]
 enum Value {
     Scalar(i64),
     Array(Vec<i64>),
@@ -404,6 +517,19 @@ enum Value {
 }
 
 impl Value {
+    fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        match self {
+            Self::Scalar(value) => Self::Scalar(*value),
+            Self::Array(array) => Self::Array(array.clone_in()),
+            Self::Enum { tag, fields } => Self::Enum { tag: *tag, fields: fields.clone_in() },
+            Self::Local { place, generation, range } => Self::Local {
+                place: *place,
+                generation: *generation,
+                range: *range,
+            },
+        }
+    }
+
     fn scalar(&self, inst: usize) -> Result<i64, Error> {
         match self {
             Self::Scalar(value) => Ok(*value),
@@ -420,6 +546,22 @@ impl Value {
                     && slots.get(*place).is_some_and(Option::is_some) => Ok((*place, *range)),
             _ => Err(Error::Operand { inst }),
         }
+    }
+}
+
+impl DropWith<Alloc<'_>> for Value {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::Array(array) => array.drop_with(alloc),
+            Self::Enum { fields, .. } => fields.drop_with(alloc),
+            _ => {}
+        }
+    }
+}
+
+fn clear_slot(slot: &mut Option<Value>, alloc: Alloc<'_>) {
+    if let Some(value) = slot.take() {
+        value.drop_with(alloc);
     }
 }
 
@@ -447,13 +589,14 @@ fn indexed_place(slots: &[Option<Value>], generations: &[u64], place: usize, ind
 }
 
 impl VerifiedAir<'_, StageB> {
-    pub fn evaluate(&self, args: &[i64]) -> Result<Outcome, Error> {
+    pub fn evaluate(&self, args: &[i64]) -> Result<Outcome, Error> using alloc: Alloc<'_> {
         self.evaluate_tagged(args).map(|(outcome, _)| outcome)
     }
 
     /// Reports the discriminant of an enum return alongside its first scalar
     /// payload (zero for a unit variant) and the usual drop trace.
-    pub fn evaluate_tagged(&self, args: &[i64]) -> Result<(Outcome, Option<u32>), Error> {
+    pub fn evaluate_tagged(&self, args: &[i64]) -> Result<(Outcome, Option<u32>), Error>
+    using alloc: Alloc<'_> {
         let f = self.func;
         if args.len() != f.params.len() {
             return Err(Error::Arguments { expected: f.params.len(), actual: args.len() });
@@ -462,10 +605,23 @@ impl VerifiedAir<'_, StageB> {
         {
             return Err(Error::Type { inst: 0 });
         }
-        let mut values = vec![Value::Scalar(0); f.ops.len()];
-        let mut slots = vec![None; f.places.len()];
-        let mut generations = vec![0u64; f.places.len()];
-        let mut drops = Vec::new();
+        let mut values = Vec::with_capacity(f.ops.len());
+        values.extend_from_iter((0..f.ops.len()).map(|_| Value::Scalar(0)));
+        let mut values = LinearGuard::new(values, |values: Vec<Value>| {
+            values.drop_with_alloc_elems(alloc);
+        });
+        let mut slots = Vec::with_capacity(f.places.len());
+        slots.extend_from_iter((0..f.places.len()).map(|_| None));
+        let mut slots = LinearGuard::new(slots, |mut slots: Vec<Option<Value>>| {
+            for slot in slots.iter_mut() {
+                clear_slot(slot, alloc);
+            }
+            slots.drop_with(alloc);
+        });
+        let mut generations = LinearGuard::new(Vec::from_elem(0u64, f.places.len()), |v: Vec<u64>| {
+            v.drop_with(alloc);
+        });
+        let mut drops = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
         let mut pc = 0usize;
         // Execution is bounded even for a valid infinite loop. This is a typed
         // interpreter budget, independent of host timing or global state.
@@ -478,12 +634,14 @@ impl VerifiedAir<'_, StageB> {
                 Op::Param => Some(Value::Scalar(args[a[0] as usize])),
                 Op::EnumStart => Some(Value::Enum { tag: a[0], fields: Vec::new() }),
                 Op::EnumAppend => {
-                    let Value::Enum { tag, mut fields } = values[a[0] as usize].clone() else {
+                    let Value::Enum { tag, fields } = &values[a[0] as usize] else {
                         return Err(Error::Type { inst: pc });
                     };
                     let field = a[1] as usize;
-                    fields.push((f.tys[field], values[field].scalar(pc)?));
-                    Some(Value::Enum { tag, fields })
+                    let scalar = values[field].scalar(pc)?;
+                    let mut fields = fields.clone_in();
+                    fields.push((f.tys[field], scalar));
+                    Some(Value::Enum { tag: *tag, fields })
                 }
                 Op::Discriminant => {
                     let Value::Enum { tag, .. } = &values[a[0] as usize] else {
@@ -499,7 +657,7 @@ impl VerifiedAir<'_, StageB> {
                     if ty != f.tys[pc] { return Err(Error::Type { inst: pc }); }
                     Some(Value::Scalar(value))
                 }
-                Op::CallArg => Some(values[a[2] as usize].clone()),
+                Op::CallArg => Some(values[a[2] as usize].clone_in()),
                 Op::CapabilityValue | Op::NewtypePack | Op::NewtypeField =>
                     Some(Value::Scalar(values[a[0] as usize].scalar(pc)?)),
                 op if op.binary() => {
@@ -521,7 +679,8 @@ impl VerifiedAir<'_, StageB> {
                     !values[a[0] as usize].scalar(pc)?
                 })),
                 Op::Load => Some(
-                    slots[a[0] as usize].clone().ok_or(Error::Uninitialized { inst: pc, place: a[0] })?,
+                    slots[a[0] as usize].as_ref()
+                        .ok_or(Error::Uninitialized { inst: pc, place: a[0] })?.clone_in(),
                 ),
                 Op::Take => {
                     generations[a[0] as usize] += 1;
@@ -530,13 +689,15 @@ impl VerifiedAir<'_, StageB> {
                         .ok_or(Error::Uninitialized { inst: pc, place: a[0] })?)
                 }
                 Op::Store => {
-                    slots[a[0] as usize] = Some(values[a[1] as usize].clone());
+                    let value = values[a[1] as usize].clone_in();
+                    clear_slot(&mut slots[a[0] as usize], alloc);
+                    slots[a[0] as usize] = Some(value);
                     None
                 }
                 Op::Address | Op::RawAddress => Some(Value::Local {
                     place: a[0] as usize, generation: generations[a[0] as usize], range: None,
                 }),
-                Op::RefToRaw => Some(values[a[0] as usize].clone()),
+                Op::RefToRaw => Some(values[a[0] as usize].clone_in()),
                 Op::Read | Op::RawRead => {
                     let (place, range) = values[a[0] as usize].local(&slots, &generations, pc)?;
                     if range.is_some() { return Err(Error::Type { inst: pc }); }
@@ -545,21 +706,26 @@ impl VerifiedAir<'_, StageB> {
                 Op::Write | Op::RawWrite => {
                     let (place, range) = values[a[0] as usize].local(&slots, &generations, pc)?;
                     if range.is_some() { return Err(Error::Type { inst: pc }); }
-                    slots[place] = Some(Value::Scalar(values[a[1] as usize].scalar(pc)?));
+                    let value = values[a[1] as usize].scalar(pc)?;
+                    clear_slot(&mut slots[place], alloc);
+                    slots[place] = Some(Value::Scalar(value));
                     None
                 }
                 Op::ArrayEmpty => Some(Value::Array(Vec::new())),
                 Op::ArrayAppend => {
-                    let Value::Array(mut array) = values[a[0] as usize].clone() else {
+                    let Value::Array(array) = &values[a[0] as usize] else {
                         return Err(Error::Type { inst: pc });
                     };
-                    array.push(values[a[1] as usize].scalar(pc)?);
+                    let value = values[a[1] as usize].scalar(pc)?;
+                    let mut array = array.clone_in();
+                    array.push(value);
                     Some(Value::Array(array))
                 }
                 Op::ArrayRepeat => {
-                    let mut array = Vec::new();
-                    array.try_reserve_exact(a[1] as usize).map_err(|_| Error::Bounds { inst: pc })?;
-                    array.resize(a[1] as usize, values[a[0] as usize].scalar(pc)?);
+                    let value = values[a[0] as usize].scalar(pc)?;
+                    let mut array = Vec::try_with_capacity(a[1] as usize)
+                        .map_err(|_| Error::Bounds { inst: pc })?;
+                    array.resize(a[1] as usize, value);
                     Some(Value::Array(array))
                 }
                 Op::Index | Op::SetIndex => {
@@ -603,12 +769,13 @@ impl VerifiedAir<'_, StageB> {
                 }
                 Op::Live | Op::Dead => {
                     generations[a[0] as usize] += 1;
-                    slots[a[0] as usize] = None;
+                    clear_slot(&mut slots[a[0] as usize], alloc);
                     None
                 }
                 Op::Drop => {
                     generations[a[0] as usize] += 1;
-                    if slots[a[0] as usize].take().is_some() {
+                    if let Some(value) = slots[a[0] as usize].take() {
+                        value.drop_with(alloc);
                         if let Some(id) = f.places[a[0] as usize].drop_id {
                             drops.push(id);
                         }
@@ -629,13 +796,13 @@ impl VerifiedAir<'_, StageB> {
                             (fields.first().map_or(0, |&(_, value)| value), Some(*tag)),
                         value => (value.scalar(pc)?, None),
                     };
-                    return Ok((Outcome { value, drops }, tag));
+                    return Ok((Outcome { value, drops: LinearGuard::dismiss(drops) }, tag));
                 }
                 Op::Nop => None,
                 _ => return Err(Error::Stage { inst: pc }),
             };
             if let Some(value) = value {
-                values[pc] = value;
+                blaze_own::replace_linear(&mut values[pc], value).drop_with(alloc);
             }
             pc = next;
         }

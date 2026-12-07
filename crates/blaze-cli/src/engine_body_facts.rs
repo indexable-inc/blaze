@@ -18,8 +18,8 @@
 //! (engine_body_record.rs, THE KEY); this record, keyed by its own bytes too (engine_check.rs,
 //! the Bodies put), moves with it.
 //!
-//! Form 4 adds THE UNIFIED `BZIR01` BODY IR KEY (`body_ir: Option<blaze_cas::Key>`), persisted
-//! beside the body's run facts (Pillar #1).
+//! The optional Stage A `BZAIR01` slot carries a CAS key when AIR is recorded beside the facts.
+//! A check without a native instance leaves the slot empty.
 //!
 //! Form 5 adds THE CONTENT-ADDRESSED `BSD1` SEMANTIC-DEPS KEY (`semantic_deps: Option<blaze_drive::Key>`),
 //! persisted beside the body's run facts (Rule 21: a clean body's verdict digest does not move when
@@ -33,7 +33,7 @@
 //! key            a covered item's checker key, `blaze_typeck::ItemKey` as 16 big-endian bytes, as
 //!                `work::body_payload` holds them; sorted, strictly ascending (one each)
 //! typed          0 u8 (no typed record) | 1 u8, then the typed record's store key [32]
-//! body_ir        0 u8 (no BZIR01 record) | 1 u8, then the BZIR01 record's CAS key [32]
+//! body_ir        0 u8 (no BZAIR01 record) | 1 u8, then the BZAIR01 record's CAS key [32]
 //! semantic_deps  0 u8 (not checked / no BSD1 record) | 1 u8, then the BSD1 record's store key [32]
 //! ```
 //!
@@ -50,7 +50,7 @@ const MAGIC: [u8; 4] = *b"BRF2";
 
 /// The form number after the magic.
 /// Form 3: the typed record's key after the covered keys.
-/// Form 4: the unified `BZIR01` body IR CAS key after the typed record key.
+/// Form 4: the Stage A `BZAIR01` body IR CAS key after the typed record key.
 /// Form 5: the content-addressed `BSD1` semantic-deps store key after the body IR key.
 const FORM: u16 = 5;
 
@@ -58,7 +58,7 @@ const FORM: u16 = 5;
 const NO_TYPED: u8 = 0;
 const TYPED_AT: u8 = 1;
 
-/// The mark after the typed slot: no `BZIR01` record, or its 32-byte CAS key after it.
+/// The mark after the typed slot: no `BZAIR01` record, or its 32-byte CAS key after it.
 const NO_BODY_IR: u8 = 0;
 const BODY_IR_AT: u8 = 1;
 
@@ -98,7 +98,7 @@ pub(crate) enum Class {
 }
 
 /// A body's run facts as [`read`] gives them: the class, covered items' keys, typed record key,
-/// unified `BZIR01` body IR CAS key, and content-addressed `BSD1` semantic-deps key in place.
+/// Stage A `BZAIR01` body IR CAS key, and content-addressed `BSD1` semantic-deps key in place.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct BodyFacts<'a> {
     pub(crate) class: Class,
@@ -108,8 +108,8 @@ pub(crate) struct BodyFacts<'a> {
     /// The store key of the body's typed record (engine_body_record.rs `typed_key`): `None`
     /// when its check kept none (findings, stalled goals, not checked whole).
     pub(crate) typed: Option<blaze_drive::Key>,
-    /// The CAS key of the body's unified `BZIR01` record (Form 4, Pillar #1): `None` when no
-    /// unified IR record was persisted for this body.
+    /// The CAS key of the body's Stage A `BZAIR01` record: `None` when no
+    /// Stage A IR record was persisted for this body.
     pub(crate) body_ir: Option<blaze_cas::Key>,
     /// The content-addressed CAS key of this checked body's `BSD1` semantic dependency-prefix
     /// record (Form 5, Rule 21): `None` when the body was not checked whole.
@@ -117,8 +117,7 @@ pub(crate) struct BodyFacts<'a> {
 }
 
 impl<'a> BodyFacts<'a> {
-    /// Constructs a [`BodyFacts`] value explicitly naming all fields.
-    #[allow(dead_code, reason = "constructor helper for Form 5 BodyFacts callers")]
+    #[cfg(test)]
     pub(crate) const fn new(
         class: Class,
         covers: &'a [[u8; KEY]],
@@ -127,16 +126,6 @@ impl<'a> BodyFacts<'a> {
         semantic_deps: Option<blaze_drive::Key>,
     ) -> BodyFacts<'a> {
         BodyFacts { class, covers, typed, body_ir, semantic_deps }
-    }
-
-    /// Constructs a [`BodyFacts`] with `body_ir: None` and `semantic_deps: None`.
-    #[allow(dead_code, reason = "constructor helper for callers without a BZIR01 or BSD1 key")]
-    pub(crate) const fn without_body_ir(
-        class: Class,
-        covers: &'a [[u8; KEY]],
-        typed: Option<blaze_drive::Key>,
-    ) -> BodyFacts<'a> {
-        BodyFacts { class, covers, typed, body_ir: None, semantic_deps: None }
     }
 
     /// The covered checker keys as the old request's payload gives them (`BodyPayload::covered`).
@@ -170,7 +159,7 @@ pub(crate) enum BodyFactsError {
     TooMany { count: usize },
     /// The mark after the covered keys is neither "no typed record" nor "its key follows".
     TypedMark { mark: u8 },
-    /// The mark after the typed slot is neither "no BZIR01 record" nor "its key follows".
+    /// The mark after the typed slot is neither "no BZAIR01 record" nor "its key follows".
     BodyIrMark { mark: u8 },
     /// The mark after the body-IR slot is neither "no BSD1 record" nor "its key follows".
     SemanticDepsMark { mark: u8 },
@@ -190,7 +179,7 @@ impl core::fmt::Display for BodyFactsError {
             BodyFactsError::Unsorted { at } => write!(f, "a body's run facts whose covered keys are not sorted one each at key {at} (engine_body_facts.rs)"),
             BodyFactsError::TooMany { count } => write!(f, "a body covering {count} items, more than a record's 32-bit count holds (engine_body_facts.rs `write`)"),
             BodyFactsError::TypedMark { mark } => write!(f, "a body's run facts whose typed-record mark is {mark}, neither {NO_TYPED} (none) nor {TYPED_AT} (its key follows) (engine_body_facts.rs `read`)"),
-            BodyFactsError::BodyIrMark { mark } => write!(f, "a body's run facts whose BZIR01 body-ir mark is {mark}, neither {NO_BODY_IR} (none) nor {BODY_IR_AT} (its key follows) (engine_body_facts.rs `read`)"),
+            BodyFactsError::BodyIrMark { mark } => write!(f, "a body's run facts whose BZAIR01 body-ir mark is {mark}, neither {NO_BODY_IR} (none) nor {BODY_IR_AT} (its key follows) (engine_body_facts.rs `read`)"),
             BodyFactsError::SemanticDepsMark { mark } => write!(f, "a body's run facts whose BSD1 semantic-deps mark is {mark}, neither {NO_SEMANTIC_DEPS} (none) nor {SEMANTIC_DEPS_AT} (its key follows) (engine_body_facts.rs `read`)"),
         }
     }
@@ -257,7 +246,12 @@ pub(crate) fn class_of(rules: impl IntoIterator<Item = u16>) -> Class {
 
 /// The facts record's payload for (`class`, `covers`, `typed`) onto `into` with `body_ir: None`
 /// and `semantic_deps: None`: `covers` sorted, one each (checked here: a refusal writes nothing).
-pub(crate) fn write<A: Allocator>(class: Class, covers: &[[u8; KEY]], typed: Option<blaze_drive::Key>, into: &mut Vec<u8, A>) -> Result<(), BodyFactsError> {
+pub(crate) fn write<A: Allocator>(
+    class: Class,
+    covers: &[[u8; KEY]],
+    typed: Option<blaze_drive::Key>,
+    into: &mut Vec<u8, A>,
+) -> Result<(), BodyFactsError> {
     write_with_body_ir(class, covers, typed, None, None, into)
 }
 
@@ -272,7 +266,8 @@ pub(crate) fn write_with_body_ir<A: Allocator>(
     semantic_deps: Option<blaze_drive::Key>,
     into: &mut Vec<u8, A>,
 ) -> Result<(), BodyFactsError> {
-    let count = u32::try_from(covers.len()).map_err(|_| BodyFactsError::TooMany { count: covers.len() })?;
+    let count =
+        u32::try_from(covers.len()).map_err(|_| BodyFactsError::TooMany { count: covers.len() })?;
     if let Some(at) = (1..covers.len()).find(|&at| covers[at - 1] >= covers[at]) {
         return Err(BodyFactsError::Unsorted { at });
     }
@@ -321,7 +316,9 @@ pub(crate) fn write_with_body_ir<A: Allocator>(
 /// `bytes` as a body's run facts, every length and order checked here, once (rule 74), the keys
 /// read in place.
 pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
-    let Some((head, tail)) = bytes.split_at_checked(HEAD) else { return Err(BodyFactsError::Short { len: bytes.len() }) };
+    let Some((head, tail)) = bytes.split_at_checked(HEAD) else {
+        return Err(BodyFactsError::Short { len: bytes.len() });
+    };
     let magic = [head[0], head[1], head[2], head[3]];
     if magic != MAGIC {
         return Err(BodyFactsError::Magic { found: magic });
@@ -341,14 +338,21 @@ pub(crate) fn read(bytes: &[u8]) -> Result<BodyFacts<'_>, BodyFactsError> {
     let count = u32::from_le_bytes([head[16], head[17], head[18], head[19]]);
     let class = match tag {
         CLEAN if errors == 0 && rule == 0 => Class::Clean,
-        ERRORS => Class::Errors { errors: core::num::NonZeroU32::new(errors).ok_or(BodyFactsError::NoErrors)?, first: rule },
+        ERRORS => Class::Errors {
+            errors: core::num::NonZeroU32::new(errors).ok_or(BodyFactsError::NoErrors)?,
+            first: rule,
+        },
         UNTYPED if errors == 0 => Class::Untyped { rule },
         TYPED if errors == 0 => Class::Typed { rule },
         CLEAN | ERRORS | UNTYPED | TYPED => return Err(BodyFactsError::Fields { tag }),
         _ => return Err(BodyFactsError::Tag { tag }),
     };
     let size = BodyFactsError::Size { count, len: bytes.len() };
-    let Some((keys, after_keys)) = (count as usize).checked_mul(KEY).and_then(|keys| tail.split_at_checked(keys)) else { return Err(size) };
+    let Some((keys, after_keys)) =
+        (count as usize).checked_mul(KEY).and_then(|keys| tail.split_at_checked(keys))
+    else {
+        return Err(size);
+    };
     let (typed, after_typed) = match after_keys.split_first() {
         Some((&NO_TYPED, rest)) => (None, rest),
         Some((&TYPED_AT, rest)) => {
@@ -408,7 +412,17 @@ mod form5_tests {
         );
 
         let mut raw_some = blaze_own::Vec::new_in(alloc);
-        assert_eq!(write_with_body_ir(Class::Clean, &covers, Some(typed), Some(body_ir), Some(sem_deps), &mut raw_some), Ok(()));
+        assert_eq!(
+            write_with_body_ir(
+                Class::Clean,
+                &covers,
+                Some(typed),
+                Some(body_ir),
+                Some(sem_deps),
+                &mut raw_some
+            ),
+            Ok(())
+        );
         assert_eq!(
             read(raw_some.as_slice()),
             Ok(BodyFacts::new(Class::Clean, &covers, Some(typed), Some(body_ir), Some(sem_deps)))

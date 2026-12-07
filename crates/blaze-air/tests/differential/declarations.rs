@@ -1,5 +1,5 @@
-use super::{CheckStream, Divergence, compare, evaluate, rejected};
-use blaze_air::{AirFunc, AirToSink, Outcome, StageB, compile};
+use super::{CheckStream, Divergence, Observation, compare, evaluate, guard_air, observe, reject_air, reject_record, rejected};
+use blaze_air::{AirFunc, AirToSink, StageB, compile};
 use blaze_sim::{Broken, Config, Tape};
 use blaze_zir::{DropWith, Heap, ItemKind, LinearGuard, ZirFile, blaze_flags, repr_flags};
 
@@ -44,7 +44,7 @@ fn declarations(tape: &Tape) -> Result<(), Broken<Divergence>> {
         }
         compare(
             source,
-            Outcome { value, drops: Vec::new() },
+            Observation { value, drops: Vec::new() },
             evaluate(source, &[x])?,
             blaze_sim::NoPlant,
         )?;
@@ -85,22 +85,30 @@ fn representation_and_blaze_metadata_survive_the_record_and_sink() {
         if view.item_metadata(packet).repr.flags != repr {
             return Err(rejected("ZIR representation", &source, "missing representation"));
         }
-        let stage_a = compile(&file, fixture).map_err(|why| rejected("compile", &source, why))?;
-        let stage_b = stage_a.lower().map_err(|why| rejected("lower", &source, why))?;
-        let proof = stage_b.verify().map_err(|why| rejected("verify", &source, why))?;
+        let stage_b = with alloc = alloc {
+            compile(&file, fixture)
+                .map_err(|why| reject_air("compile", &source, why))?
+                .lower()
+        }.map(guard_air).map_err(|why| reject_air("lower", &source, why))?;
+        let proof = with alloc = alloc { stage_b.verify() }
+            .map_err(|why| reject_air("verify", &source, why))?;
         let bytes = proof.to_record(blaze_format::Own(alloc));
-        let reopened = AirFunc::<StageB>::read_record(&bytes)
-            .map_err(|why| rejected("reopen AIR metadata", &source, why))?;
+        let reopened = with alloc = alloc { AirFunc::<StageB>::read_record(&bytes) }
+            .map(guard_air)
+            .map_err(|why| reject_record("reopen AIR metadata", &source, why))?;
         if reopened.metadata.blaze != blaze_flags::PURE {
             return Err(rejected("AIR metadata", &source, "missing pure attribute"));
         }
-        let proof = reopened.verify().map_err(|why| rejected("verify reopened AIR", &source, why))?;
+        let proof = with alloc = alloc { reopened.verify() }
+            .map_err(|why| reject_air("verify reopened AIR", &source, why))?;
         let mut stream = CheckStream { air: &reopened, index: 0, block: 0 };
         AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream metadata", &source, why))?;
         compare(
             &source,
-            Outcome { value: 42, drops: Vec::new() },
-            proof.evaluate(&[]).map_err(|why| rejected("evaluate", &source, why))?,
+            Observation { value: 42, drops: Vec::new() },
+            with alloc = alloc { proof.evaluate(&[]) }
+                .map(|outcome| observe(outcome, alloc))
+                .map_err(|why| reject_air("evaluate", &source, why))?,
             blaze_sim::NoPlant,
         )
     });

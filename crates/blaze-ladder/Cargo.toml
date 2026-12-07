@@ -33,8 +33,6 @@ body-checker = [
     "blaze-launch",
     "blaze-launch-rt",
     "blaze-native",
-    "blaze-body-build",
-    "blaze-body-eval",
 ]
 
 [lib]
@@ -81,10 +79,8 @@ blaze-build.workspace = true
 # front2/borrows.rs: a checked body lowered to its flow, then the move and borrow checks.
 blaze-flow.workspace = true
 blaze-borrow.workspace = true
-# R4 (run.md): the checked body lowered once to blaze-body's form and kept with its table
-# (front2 tables/task.rs `keep_checked`).
-blaze-body.workspace = true
-blaze-body-lower.workspace = true
+blaze-air.workspace = true
+blaze-format.workspace = true
 # A fn head's declared effect row (front2 heads.rs `FnHead::effects`, blaze-effects marks.rs)
 # and, once the check hook lands, the effect check itself (docs/plan/design/effect-check.md).
 blaze-effects.workspace = true
@@ -128,11 +124,6 @@ blaze-expand.workspace = true
 blaze-core.workspace = true
 # Canonical environment variable names (`BLAZE_STATS`) and home toolchain shelf path.
 blaze-paths.workspace = true
-# Pillar #1 Unified Typed IR (`BZIR01` / `BZCV01`): drop elaboration, direct body->LIR build,
-# and const evaluation wired into `borrows::lower_and_encode_bzir01` and `unified::*`.
-blaze-body-drops.workspace = true
-blaze-body-build.workspace = true
-blaze-body-eval.workspace = true
 
 [dev-dependencies]
 # Itself with `testing`, so integration tests in `tests/` can construct `Fixture` / `Maker::new` / `walk_records`.

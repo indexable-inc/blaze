@@ -107,7 +107,7 @@ impl UnusedDepLevel {
 }
 
 /// Computes the content-addressed CAS record key for an encoded `BSD1` semantic dependency-prefix
-/// payload (Rule 21 + Rule 25: keyed by its own bytes, like `engine_body_record::key_of`, so two
+/// payload (Rule 21 + Rule 25: keyed by its own bytes, so two
 /// different prefix sets can never collide under one key across target/bin switches or edits).
 pub(crate) fn semantic_deps_key(bytes: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_DOMAIN);
@@ -127,7 +127,10 @@ pub(crate) fn semantic_deps_part_name(task_name: Name) -> Name {
 
 /// Extracts the content-addressed `BSD1` CAS key from a `CrateScope` or `Signature` drive
 /// record's listed `WholeView::parts()`.
-pub(crate) fn semantic_deps_key_from_parts(task_name: Name, whole: &blaze_drive::record::WholeView<'_>) -> Option<Key> {
+pub(crate) fn semantic_deps_key_from_parts(
+    task_name: Name,
+    whole: &blaze_drive::record::WholeView<'_>,
+) -> Option<Key> {
     let wanted = semantic_deps_part_name(task_name);
     for part in whole.parts() {
         if part.name == wanted
@@ -141,7 +144,10 @@ pub(crate) fn semantic_deps_key_from_parts(task_name: Name, whole: &blaze_drive:
 
 /// Encodes a sorted, deduplicated list of 8-byte foreign crate prefixes into a `BSD1` CAS record:
 /// `"BSD1" | count u32 LE | count x [u8; 8]`.
-pub(crate) fn encode_semantic_deps<A: core::alloc::Allocator>(prefixes: &[[u8; 8]], alloc: A) -> Vec<u8, A> {
+pub(crate) fn encode_semantic_deps<A: core::alloc::Allocator>(
+    prefixes: &[[u8; 8]],
+    alloc: A,
+) -> Vec<u8, A> {
     let count = u32::try_from(prefixes.len()).unwrap_or(u32::MAX);
     let usable = usize::try_from(count).unwrap_or(0);
     let mut out = Vec::with_capacity_in(8 + usable.saturating_mul(8), alloc);
@@ -262,7 +268,10 @@ fn read_opt_str<'a, 'f>(bytes: &mut &'a [u8], frame: &'f Frame) -> Option<Option
 }
 
 /// Encodes `members` into a deterministic `BMD1` CAS record.
-pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(members: &[MemberDeps<'_>], alloc: A) -> Vec<u8, A> {
+pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
+    members: &[MemberDeps<'_>],
+    alloc: A,
+) -> Vec<u8, A> {
     let mut out = Vec::new_in(alloc);
     out.extend_from_slice(MEMBER_DEPS_MAGIC);
     push_u32(&mut out, u32::try_from(members.len()).unwrap_or(u32::MAX));
@@ -309,7 +318,10 @@ pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(members: &[MemberDep
 }
 
 /// Decodes a `BMD1` CAS record into `frame`, rejecting malformed or trailing bytes.
-pub(crate) fn decode_member_deps<'f>(mut bytes: &[u8], frame: &'f Frame) -> Option<Vec<MemberDeps<'f>, &'f Frame>> {
+pub(crate) fn decode_member_deps<'f>(
+    mut bytes: &[u8],
+    frame: &'f Frame,
+) -> Option<Vec<MemberDeps<'f>, &'f Frame>> {
     let (magic, rest) = bytes.split_at_checked(4)?;
     if magic != MEMBER_DEPS_MAGIC {
         return None;
@@ -491,10 +503,7 @@ fn read_lints_table(lints: blaze_toml::Item<'_, '_, '_>) -> Option<UnusedDepLeve
         if let Some(s) = entry.as_str() {
             return UnusedDepLevel::from_toml_level(s);
         }
-        entry
-            .get("level")
-            .and_then(|v| v.as_str())
-            .and_then(UnusedDepLevel::from_toml_level)
+        entry.get("level").and_then(|v| v.as_str()).and_then(UnusedDepLevel::from_toml_level)
     };
     for (tool, table_name) in [(None, "rust"), (Some("blaze"), "blaze")] {
         let Some(table) = lints.get(table_name) else {
@@ -522,7 +531,10 @@ fn read_lints_table(lints: blaze_toml::Item<'_, '_, '_>) -> Option<UnusedDepLeve
 
 /// Parses `[lints]` from a member's `Cargo.toml` (inheriting `[workspace.lints]` when
 /// `lints.workspace = true`).
-pub(crate) fn parse_manifest_lint_level(manifest_text: &str, root_manifest_text: &str) -> Option<UnusedDepLevel> {
+pub(crate) fn parse_manifest_lint_level(
+    manifest_text: &str,
+    root_manifest_text: &str,
+) -> Option<UnusedDepLevel> {
     let mut inherit_workspace = false;
     let member_level = blaze_toml::Document::with_parsed(
         manifest_text,
@@ -579,7 +591,9 @@ pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> 
                 let start = self.pos;
                 self.pos = start.saturating_add(token.len as usize);
                 match token.kind {
-                    TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
+                    TokenKind::Whitespace
+                    | TokenKind::LineComment { .. }
+                    | TokenKind::BlockComment { .. } => continue,
                     TokenKind::Eof => return None,
                     kind => return Some((kind, self.text.get(start..self.pos).unwrap_or(""))),
                 }
@@ -589,18 +603,19 @@ pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> 
 
     let depth_of = |kind: TokenKind, depth: usize| -> usize {
         match kind {
-            TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace => depth.saturating_add(1),
-            TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace => depth.saturating_sub(1),
+            TokenKind::OpenBracket | TokenKind::OpenParen | TokenKind::OpenBrace => {
+                depth.saturating_add(1)
+            }
+            TokenKind::CloseBracket | TokenKind::CloseParen | TokenKind::CloseBrace => {
+                depth.saturating_sub(1)
+            }
             _ => depth,
         }
     };
 
-    let mut sig = Sig {
-        text,
-        pos: 0,
-        tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE),
-    }
-    .peekable();
+    let mut sig =
+        Sig { text, pos: 0, tokens: tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) }
+            .peekable();
     let mut level: Option<UnusedDepLevel> = None;
 
     loop {
@@ -731,13 +746,17 @@ pub(crate) fn extract_from_layout<'f>(
         let manifest_name = Name::manifest(manifest_path.as_bytes());
         let dir = frame.alloc_str(member.dir.as_str());
         let package = frame.alloc_str(member.name.as_str());
-        let lib_root: Option<&'f str> = member.lib.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
-        let mut bin_roots: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(member.bins.len(), frame);
+        let lib_root: Option<&'f str> =
+            member.lib.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
+        let mut bin_roots: Vec<&'f str, &'f Frame> =
+            Vec::with_capacity_in(member.bins.len(), frame);
         for bin in member.bins.iter() {
             bin_roots.push(&*frame.alloc_str(bin.root.as_str()));
         }
-        let build_script_path: Option<&'f str> = member.build.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
-        let mut dev_roots: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(member.extras.len(), frame);
+        let build_script_path: Option<&'f str> =
+            member.build.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
+        let mut dev_roots: Vec<&'f str, &'f Frame> =
+            Vec::with_capacity_in(member.extras.len(), frame);
         for extra in member.extras.iter() {
             dev_roots.push(&*frame.alloc_str(extra.root.as_str()));
         }
@@ -845,7 +864,9 @@ fn dep_is_link_or_runtime_provider(
             finished
                 .answer
                 .stored()
-                .and_then(|pages| blaze_engine::StoredPages::header(pages, scope_name).ok().flatten())
+                .and_then(|pages| {
+                    blaze_engine::StoredPages::header(pages, scope_name).ok().flatten()
+                })
                 .and_then(|h| h.record)
         });
     let Some(record_key) = record_key else {
@@ -856,7 +877,8 @@ fn dep_is_link_or_runtime_provider(
     let Some(held_scope) = store.get(cx, record_key)? else {
         return Ok(false);
     };
-    let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes) else {
+    let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes)
+    else {
         return Ok(false);
     };
     let Ok(parts) = crate::names::sections::sections(view.payload) else {
@@ -865,7 +887,8 @@ fn dep_is_link_or_runtime_provider(
     let erased = blaze_own::Erased::new(frame);
     // 1. Check `ItemsRecord::langs()` for runtime hooks (`panic_handler`, `global_allocator`, etc.).
     if !parts.items.is_empty()
-        && let Ok(items) = blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle())
+        && let Ok(items) =
+            blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle())
     {
         for i in 0..items.langs() {
             if let Ok(Some((lang, _))) = items.lang_at(i)
@@ -933,7 +956,8 @@ fn check_bdr4_part_semantic_deps(
         let Some(held) = store.get(cx, record_key)? else {
             return Ok(false);
         };
-        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes) else {
+        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
+        else {
             return Ok(false);
         };
         let Some(bsd1_key) = semantic_deps_key_from_parts(task_name, &view) else {
@@ -958,7 +982,8 @@ fn check_body_facts_semantic_deps(
         let Some(held) = store.get(cx, facts_record_key)? else {
             return Ok(false);
         };
-        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes) else {
+        let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held.bytes)
+        else {
             return Ok(false);
         };
         let Ok(facts) = crate::engine_body_facts::read(view.payload) else {
@@ -1007,7 +1032,9 @@ fn member_checked_completely(
         match &one.made {
             Err(_) => return false,
             Ok(rec) => {
-                if rec.findings.iter().any(|&(rule, ..)| rule == crate::work::SYNTAX || rule == crate::work::FILE_NOT_TEXT) {
+                if rec.findings.iter().any(|&(rule, ..)| {
+                    rule == crate::work::SYNTAX || rule == crate::work::FILE_NOT_TEXT
+                }) {
                     return false;
                 }
             }
@@ -1126,8 +1153,10 @@ fn resolve_member_lint_level(
                 f
             }
             None => {
-                let made = Frame::with_reserve(ROOT_ATTR_FRAME, bstd::mem::Tag::Other)
-                    .map_err(|_| CliError::Text { what: "unused_deps: could not reserve root attr frame" })?;
+                let made =
+                    Frame::with_reserve(ROOT_ATTR_FRAME, bstd::mem::Tag::Other).map_err(|_| {
+                        CliError::Text { what: "unused_deps: could not reserve root attr frame" }
+                    })?;
                 scratch.insert(made)
             }
         };
@@ -1153,7 +1182,12 @@ fn resolve_member_lint_level(
 
 /// Format the 3-argument finding message for `UNUSED_DEPENDENCY` / `UNUSED_DEPENDENCY_WARN`:
 /// `<key>\x1F<section>\x1F<package>`.
-fn format_finding_words<'f>(key: &str, section: &str, package: &str, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
+fn format_finding_words<'f>(
+    key: &str,
+    section: &str,
+    package: &str,
+    frame: &'f Frame,
+) -> blaze_own::String<&'f Frame> {
     let cap = key.len() + section.len() + package.len() + 2;
     let mut words = blaze_own::String::with_capacity_in(cap, frame);
     words.push_str(key);
@@ -1180,7 +1214,10 @@ enum MemberUnitKind {
 /// keyed by `Name::units()`'s output digest. When `laid` is `None` (incremental `Ready` /
 /// standing-layout edits), loads `BMD1` from `store` with zero manifest I/O.
 /// Returns `Ok(true)` if semantic evaluation ran, or `Ok(false)` if `MemberDeps` was unavailable.
-#[expect(clippy::too_many_arguments, reason = "check-end semantic analysis: each argument one engine stage input")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "check-end semantic analysis: each argument one engine stage input"
+)]
 pub(crate) fn collect<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -1317,7 +1354,13 @@ pub(crate) fn collect<'a>(
                 for &bin in member.bin_roots.iter() {
                     code_roots.push(bin);
                 }
-                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &code_roots, &mut attr_scratch)?;
+                let resolved = resolve_member_lint_level(
+                    cx,
+                    root,
+                    member.manifest_lint_level,
+                    &code_roots,
+                    &mut attr_scratch,
+                )?;
                 code_level_cache = Some(resolved);
                 resolved == UnusedDepLevel::Allow
             } else {
@@ -1328,7 +1371,13 @@ pub(crate) fn collect<'a>(
                 if let Some(bp) = member.build_script_path {
                     build_roots.push(bp);
                 }
-                let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &build_roots, &mut attr_scratch)?;
+                let resolved = resolve_member_lint_level(
+                    cx,
+                    root,
+                    member.manifest_lint_level,
+                    &build_roots,
+                    &mut attr_scratch,
+                )?;
                 build_level_cache = Some(resolved);
                 resolved == UnusedDepLevel::Allow
             } else {
@@ -1339,7 +1388,16 @@ pub(crate) fn collect<'a>(
             }
         }
 
-        if !member_checked_completely(member_idx, members, names, finished, outlined, skipped_roots, scoped, eager_bodies) {
+        if !member_checked_completely(
+            member_idx,
+            members,
+            names,
+            finished,
+            outlined,
+            skipped_roots,
+            scoped,
+            eager_bodies,
+        ) {
             continue;
         }
 
@@ -1352,15 +1410,18 @@ pub(crate) fn collect<'a>(
                 continue;
             }
             let rel_root = list.root(r).strip_prefix("/0/");
-            let unit_kind = if member.build_script_path.is_some() && rel_root == member.build_script_path {
-                has_build_unit = true;
-                MemberUnitKind::Build
-            } else if list.test(r) || rel_root.is_some_and(|p| member.dev_roots.iter().any(|&dr| dr == p)) {
-                has_dev_unit = true;
-                MemberUnitKind::Dev
-            } else {
-                MemberUnitKind::Normal
-            };
+            let unit_kind =
+                if member.build_script_path.is_some() && rel_root == member.build_script_path {
+                    has_build_unit = true;
+                    MemberUnitKind::Build
+                } else if list.test(r)
+                    || rel_root.is_some_and(|p| member.dev_roots.iter().any(|&dr| dr == p))
+                {
+                    has_dev_unit = true;
+                    MemberUnitKind::Dev
+                } else {
+                    MemberUnitKind::Normal
+                };
             member_units.push((r, unit_kind));
         }
         if member_units.is_empty() {
@@ -1370,8 +1431,10 @@ pub(crate) fn collect<'a>(
         // Map each declared dependency to its exact target crate prefix(es) and crate-list rows
         // via `list.deps_named(r)` (deferring `dep_is_link_or_runtime_provider` to Step 3 so used
         // dependencies never trigger extra `CrateScope` header probes).
-        let mut dep_prefixes: Vec<Vec<[u8; 8], &Frame>, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
-        let mut dep_rows: Vec<Vec<usize, &Frame>, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_prefixes: Vec<Vec<[u8; 8], &Frame>, &Frame> =
+            Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_rows: Vec<Vec<usize, &Frame>, &Frame> =
+            Vec::with_capacity_in(member.deps.len(), frame);
         let mut dep_unmapped: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
 
         for (dep_idx, dep) in member.deps.iter().enumerate() {
@@ -1382,7 +1445,9 @@ pub(crate) fn collect<'a>(
             // claim an edge that exclusively belongs to a sibling renamed dep.
             for &(r, unit_kind) in member_units.iter() {
                 let kind_matches = match dep.kind {
-                    layout::DepKind::Normal => matches!(unit_kind, MemberUnitKind::Normal | MemberUnitKind::Dev),
+                    layout::DepKind::Normal => {
+                        matches!(unit_kind, MemberUnitKind::Normal | MemberUnitKind::Dev)
+                    }
                     layout::DepKind::Dev => unit_kind == MemberUnitKind::Dev,
                     layout::DepKind::Build => unit_kind == MemberUnitKind::Build,
                 };
@@ -1438,7 +1503,9 @@ pub(crate) fn collect<'a>(
         // Build deduplicated target prefix lists for code (Normal + Dev) and build (Build) crates.
         let mut code_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
         let mut build_targets: Vec<[u8; 8], &Frame> = Vec::new_in(frame);
-        for (dep, (&unmapped, prefixes)) in member.deps.iter().zip(dep_unmapped.iter().zip(dep_prefixes.iter())) {
+        for (dep, (&unmapped, prefixes)) in
+            member.deps.iter().zip(dep_unmapped.iter().zip(dep_prefixes.iter()))
+        {
             if unmapped {
                 continue;
             }
@@ -1468,7 +1535,8 @@ pub(crate) fn collect<'a>(
         //    of standing crates even when `outlined` holds only newly-edited files.
         let mut code_complete = true;
         let mut build_complete = true;
-        let mut member_scope_keys: Vec<(usize, MemberUnitKind, Key), &Frame> = Vec::with_capacity_in(member_units.len(), frame);
+        let mut member_scope_keys: Vec<(usize, MemberUnitKind, Key), &Frame> =
+            Vec::with_capacity_in(member_units.len(), frame);
         for &(r, unit_kind) in member_units.iter() {
             let (targets, used, complete) = match unit_kind {
                 MemberUnitKind::Normal | MemberUnitKind::Dev => {
@@ -1497,7 +1565,15 @@ pub(crate) fn collect<'a>(
                 continue;
             };
             member_scope_keys.push((r, unit_kind, scope_record_key));
-            if !check_bdr4_part_semantic_deps(cx, store, scope_name, scope_record_key, targets, used, kept_keys)? {
+            if !check_bdr4_part_semantic_deps(
+                cx,
+                store,
+                scope_name,
+                scope_record_key,
+                targets,
+                used,
+                kept_keys,
+            )? {
                 *complete = false;
             }
         }
@@ -1525,7 +1601,9 @@ pub(crate) fn collect<'a>(
                     *complete = false;
                     continue;
                 };
-                let Ok(blaze_drive::record::Stored::Whole(view)) = blaze_drive::record::open(held_scope.bytes) else {
+                let Ok(blaze_drive::record::Stored::Whole(view)) =
+                    blaze_drive::record::open(held_scope.bytes)
+                else {
                     *complete = false;
                     continue;
                 };
@@ -1537,7 +1615,9 @@ pub(crate) fn collect<'a>(
                     *complete = false;
                     continue;
                 }
-                let Ok(items) = blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle()) else {
+                let Ok(items) =
+                    blaze_scope::items_record::ItemsRecord::open(parts.items, erased.handle())
+                else {
                     *complete = false;
                     continue;
                 };
@@ -1616,7 +1696,15 @@ pub(crate) fn collect<'a>(
                                 *complete = false;
                                 continue;
                             };
-                            if !check_bdr4_part_semantic_deps(cx, store, task_name, head_record_key, targets, used, kept_keys)? {
+                            if !check_bdr4_part_semantic_deps(
+                                cx,
+                                store,
+                                task_name,
+                                head_record_key,
+                                targets,
+                                used,
+                                kept_keys,
+                            )? {
                                 *complete = false;
                             }
                         }
@@ -1632,7 +1720,14 @@ pub(crate) fn collect<'a>(
                                 *complete = false;
                                 continue;
                             };
-                            if !check_body_facts_semantic_deps(cx, store, facts_record_key, targets, used, kept_keys)? {
+                            if !check_body_facts_semantic_deps(
+                                cx,
+                                store,
+                                facts_record_key,
+                                targets,
+                                used,
+                                kept_keys,
+                            )? {
                                 *complete = false;
                             }
                         }
@@ -1704,7 +1799,13 @@ pub(crate) fn collect<'a>(
                         for &bin in member.bin_roots.iter() {
                             roots.push(bin);
                         }
-                        let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                        let resolved = resolve_member_lint_level(
+                            cx,
+                            root,
+                            member.manifest_lint_level,
+                            &roots,
+                            &mut attr_scratch,
+                        )?;
                         code_level_cache = Some(resolved);
                         resolved
                     }
@@ -1717,7 +1818,13 @@ pub(crate) fn collect<'a>(
                         if let Some(bp) = member.build_script_path {
                             roots.push(bp);
                         }
-                        let resolved = resolve_member_lint_level(cx, root, member.manifest_lint_level, &roots, &mut attr_scratch)?;
+                        let resolved = resolve_member_lint_level(
+                            cx,
+                            root,
+                            member.manifest_lint_level,
+                            &roots,
+                            &mut attr_scratch,
+                        )?;
                         build_level_cache = Some(resolved);
                         resolved
                     }
@@ -1747,14 +1854,20 @@ pub(crate) fn collect<'a>(
 ///
 /// Returns `Some((line_start, line_end, dep_key))` when the span sits on a single key-value line
 /// (`foo = ...`) rather than a multi-line `[dependencies.foo]` table header.
-pub(crate) fn line_deletion_fix<'a>(text: &str, start: u32, end: u32, words: &'a [u8]) -> Option<(u32, u32, &'a str)> {
+pub(crate) fn line_deletion_fix<'a>(
+    text: &str,
+    start: u32,
+    end: u32,
+    words: &'a [u8],
+) -> Option<(u32, u32, &'a str)> {
     let words_str = core::str::from_utf8(words).ok()?;
     let dep_key = words_str.split('\x1f').next()?;
     let bytes = text.as_bytes();
     let s = usize::try_from(start).ok()?.min(bytes.len());
     let e = usize::try_from(end).ok()?.clamp(s, bytes.len());
     let line_start = bytes.get(..s)?.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-    let line_end_no_nl = bytes.get(e..)?.iter().position(|&b| b == b'\n').map_or(bytes.len(), |at| e + at);
+    let line_end_no_nl =
+        bytes.get(e..)?.iter().position(|&b| b == b'\n').map_or(bytes.len(), |at| e + at);
     let snippet = text.get(line_start..line_end_no_nl)?.trim();
     // Do not blindly delete a `[dependencies.foo]` table header; its sub-keys live on later lines.
     if snippet.starts_with('[') {
@@ -1764,11 +1877,8 @@ pub(crate) fn line_deletion_fix<'a>(text: &str, start: u32, end: u32, words: &'a
     if bytes.get(s..e).is_some_and(|slice| slice.contains(&b'\n')) {
         return None;
     }
-    let line_end = if bytes.get(line_end_no_nl) == Some(&b'\n') {
-        line_end_no_nl + 1
-    } else {
-        line_end_no_nl
-    };
+    let line_end =
+        if bytes.get(line_end_no_nl) == Some(&b'\n') { line_end_no_nl + 1 } else { line_end_no_nl };
     Some((u32::try_from(line_start).ok()?, u32::try_from(line_end).ok()?, dep_key))
 }
 
@@ -1814,7 +1924,9 @@ mod tests {
             Some(UnusedDepLevel::Allow)
         );
         assert_eq!(
-            parse_crate_root_lint_level("#![allow(blaze::unused_dependency, reason = \"compat\")]\n"),
+            parse_crate_root_lint_level(
+                "#![allow(blaze::unused_dependency, reason = \"compat\")]\n"
+            ),
             Some(UnusedDepLevel::Allow)
         );
         assert_eq!(
@@ -1827,7 +1939,9 @@ mod tests {
         );
         // Forbid cannot be lowered by a later allow.
         assert_eq!(
-            parse_crate_root_lint_level("#![forbid(unused_dependencies)]\n#![allow(unused_dependencies)]\n"),
+            parse_crate_root_lint_level(
+                "#![forbid(unused_dependencies)]\n#![allow(unused_dependencies)]\n"
+            ),
             Some(UnusedDepLevel::Forbid)
         );
         // Comments / strings after items do not count as inner attributes.
@@ -1848,7 +1962,10 @@ mod tests {
 
         let ws_forbid = "[workspace.lints.blaze]\nunused_dependency = \"forbid\"\n";
         let member_try_allow = "[package]\nname = \"a\"\n\n[lints]\nworkspace = true\n[lints.blaze]\nunused_dependency = \"allow\"\n";
-        assert_eq!(parse_manifest_lint_level(member_try_allow, ws_forbid), Some(UnusedDepLevel::Forbid));
+        assert_eq!(
+            parse_manifest_lint_level(member_try_allow, ws_forbid),
+            Some(UnusedDepLevel::Forbid)
+        );
     }
 
     #[test]
@@ -1866,7 +1983,8 @@ mod tests {
             assert_eq!(&toml[s_idx..e_idx], "foo = \"1.0\"\n");
         }
 
-        let bar_start = toml.find("[dependencies.bar]").map_or(0, |i| u32::try_from(i).unwrap_or(0));
+        let bar_start =
+            toml.find("[dependencies.bar]").map_or(0, |i| u32::try_from(i).unwrap_or(0));
         let bar_end = bar_start + 18;
         let bar_words = b"bar\x1f[dependencies]\x1fa";
         assert!(line_deletion_fix(toml, bar_start, bar_end, bar_words).is_none());
@@ -1971,7 +2089,8 @@ mod tests {
         let fs = io.need_fs().expect("fs");
         let err = io.need_err().expect("err");
         let clock = io.need_clock().expect("clock");
-        let home = ok_must!(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
+        let home =
+            ok_must!(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
         let heap = blaze_own::testing::heap();
         let lent = ok_must!(
             home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc()),
@@ -2053,7 +2172,15 @@ mod tests {
         let mut kept: blaze_engine::SVec<'_, Key> = blaze_engine::SVec::new_in(heap.shared());
         let mut used_22 = [false; 22];
         assert!(ok_must!(
-            check_bdr4_part_semantic_deps(&cx, &mut store, sig_name, head_record_keys[2].0, &p22, &mut used_22, &mut kept),
+            check_bdr4_part_semantic_deps(
+                &cx,
+                &mut store,
+                sig_name,
+                head_record_keys[2].0,
+                &p22,
+                &mut used_22,
+                &mut kept
+            ),
             "read Signature BSD1"
         ));
         assert!(used_22.iter().all(|&u| u));
@@ -2086,7 +2213,12 @@ mod tests {
                 &mut brf2,
             )
             .expect("write BRF2 Form 5");
-            let rec_key = crate::engine_store::record_key(body_task_key, clean_verdict_out, &[], brf2.as_slice());
+            let rec_key = crate::engine_store::record_key(
+                body_task_key,
+                clean_verdict_out,
+                &[],
+                brf2.as_slice(),
+            );
             let head = blaze_drive::record::write_plain_head(
                 body_name,
                 body_task_key.0,
@@ -2106,13 +2238,27 @@ mod tests {
 
         let mut used_b3 = [false; 3];
         assert!(ok_must!(
-            check_body_facts_semantic_deps(&cx, &mut store, body_rec_keys[0], &b3, &mut used_b3, &mut kept),
+            check_body_facts_semantic_deps(
+                &cx,
+                &mut store,
+                body_rec_keys[0],
+                &b3,
+                &mut used_b3,
+                &mut kept
+            ),
             "read body 3-dep BSD1"
         ));
         assert_eq!(used_b3, [true, true, true]);
         let mut used_b1 = [false; 3];
         assert!(ok_must!(
-            check_body_facts_semantic_deps(&cx, &mut store, body_rec_keys[1], &b3, &mut used_b1, &mut kept),
+            check_body_facts_semantic_deps(
+                &cx,
+                &mut store,
+                body_rec_keys[1],
+                &b3,
+                &mut used_b1,
+                &mut kept
+            ),
             "read body 1-dep BSD1"
         ));
         assert_eq!(used_b1, [true, false, false]);

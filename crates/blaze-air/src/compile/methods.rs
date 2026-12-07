@@ -27,33 +27,43 @@ fn named_item(file: &ZirFile, parent: u32, kind: ItemKind, name: &str) -> Option
     items.next().is_none().then_some(item)
 }
 
-fn declaration<'a>(file: &'a ZirFile, item: usize) -> Cursor<'a> {
+fn declaration<'a>(file: &'a ZirFile, item: usize) -> Cursor<'a> using alloc: Alloc<'_> {
     let tokens = file.item_tokens[item];
     Cursor::new(file, tokens.start, tokens.end)
 }
 
-fn shape(file: &ZirFile, id: u32) -> Option<&str> {
-    let mut cursor = declaration(file, id as usize);
+fn shape<'a>(file: &'a ZirFile, id: u32) -> Option<&'a str> using alloc: Alloc<'_> {
+    let mut cursor = guard(declaration(file, id as usize), alloc);
+    match parse_shape(&mut cursor) {
+        Ok(field) => Some(field),
+        Err(error) => {
+            error.drop_with(alloc);
+            None
+        }
+    }
+}
+
+fn parse_shape<'a>(cursor: &mut Cursor<'a>) -> Result<&'a str, Error> using alloc: Alloc<'_> {
     cursor.eat("pub");
-    cursor.expect("struct").ok()?;
-    cursor.name().ok()?;
+    cursor.expect("struct")?;
+    cursor.name()?;
     let (field, end) = if cursor.eat("(") {
         cursor.eat("pub");
         ("0", ")")
     } else {
-        cursor.expect("{").ok()?;
+        cursor.expect("{")?;
         cursor.eat("pub");
-        let field = cursor.name().ok()?;
-        cursor.expect(":").ok()?;
+        let field = cursor.name()?;
+        cursor.expect(":")?;
         (field, "}")
     };
-    cursor.expect("i64").ok()?;
+    cursor.expect("i64")?;
     cursor.eat(",");
-    cursor.expect(end).ok()?;
-    Some(field)
+    cursor.expect(end)?;
+    Ok(field)
 }
 
-fn concrete(file: &ZirFile, scope: u32, name: &str, self_ty: Option<Ty>) -> Option<u32> {
+fn concrete(file: &ZirFile, scope: u32, name: &str, self_ty: Option<Ty>) -> Option<u32> using alloc: Alloc<'_> {
     if name == "Self" {
         return match self_ty {
             Some(Ty::Newtype(id)) => Some(id),
@@ -71,7 +81,7 @@ pub(super) fn type_in_scope<'a>(
     file: &ZirFile,
     scope: u32,
     self_ty: Option<Ty>,
-) -> Result<Ty, Error> {
+) -> Result<Ty, Error> using alloc: Alloc<'_> {
     if let Some(id) = concrete(file, scope, cursor.peek(), self_ty) {
         cursor.at += 1;
         return Ok(Ty::Newtype(id));
@@ -79,12 +89,12 @@ pub(super) fn type_in_scope<'a>(
     cursor.ty(enums)
 }
 
-impl<'a> Compiler<'a> {
+impl<'a> Compiler<'a, '_> {
     fn method_scope(&self) -> u32 {
         namespace(self.file, self.frame().item)
     }
 
-    pub(super) fn local_type(&mut self) -> Result<Ty, Error> {
+    pub(super) fn local_type(&mut self) -> Result<Ty, Error> using alloc: Alloc<'_> {
         let scope = self.method_scope();
         let self_ty = self.frame().method.map(|method| Ty::Newtype(method.id));
         type_in_scope(&mut self.cursor, &self.enums, self.file, scope, self_ty)
@@ -92,7 +102,7 @@ impl<'a> Compiler<'a> {
 
     // Detect a type by its declaration, before the generic path handling for
     // enum constructors and scalar calls.
-    pub(super) fn try_type_call(&mut self, name: &str) -> Result<Option<u32>, Error> {
+    pub(super) fn try_type_call(&mut self, name: &str) -> Result<Option<u32>, Error> using alloc: Alloc<'_> {
         let self_ty = self.frame().method.map(|method| Ty::Newtype(method.id));
         let Some(id) = concrete(self.file, self.method_scope(), name, self_ty) else { return Ok(None); };
         if self.cursor.eat("::") {
@@ -102,7 +112,7 @@ impl<'a> Compiler<'a> {
             return self.method_call(id, member, None, context).map(Some);
         }
         let field = shape(self.file, id).expect("validated struct shape");
-        let end = if field == "0" && self.lookup(name).is_err() && self.cursor.eat("(") {
+        let end = if field == "0" && self.find_binding(name).is_none() && self.cursor.eat("(") {
             ")"
         } else if field != "0" && self.cursor.peek() == "{" && self.cursor.next_is(1, field) {
             self.cursor.expect("{")?;
@@ -118,7 +128,7 @@ impl<'a> Compiler<'a> {
         Ok(Some(self.emit(Op::NewtypePack, Ty::Newtype(id), &[value])))
     }
 
-    pub(super) fn try_receiver_member(&mut self, place: u32, ty: Ty) -> Result<Option<u32>, Error> {
+    pub(super) fn try_receiver_member(&mut self, place: u32, ty: Ty) -> Result<Option<u32>, Error> using alloc: Alloc<'_> {
         let id = match ty {
             Ty::Newtype(id) | Ty::SharedNewtypeRef(id) | Ty::MutNewtypeRef(id) => id,
             _ => return Ok(None),
@@ -135,7 +145,7 @@ impl<'a> Compiler<'a> {
         self.method_call(id, name, Some(place), context).map(Some)
     }
 
-    pub(super) fn try_field_assignment(&mut self) -> Result<bool, Error> {
+    pub(super) fn try_field_assignment(&mut self) -> Result<bool, Error> using alloc: Alloc<'_> {
         if !identifier(self.cursor.peek()) || !self.cursor.next_is(1, ".") || !self.cursor.next_is(3, "=") {
             return Ok(false);
         }
@@ -161,7 +171,7 @@ impl<'a> Compiler<'a> {
         Ok(true)
     }
 
-    fn field_value(&mut self) -> Result<u32, Error> {
+    fn field_value(&mut self) -> Result<u32, Error> using alloc: Alloc<'_> {
         let hint = self.literal_hint.replace(Ty::I64);
         let value = self.expression(0)?;
         self.literal_hint = hint;
@@ -170,12 +180,12 @@ impl<'a> Compiler<'a> {
     }
 
     fn method_call(&mut self, id: u32, name: &str, place: Option<u32>, context: Option<MethodContext>)
-        -> Result<u32, Error>
+        -> Result<u32, Error> using alloc: Alloc<'_>
     {
         let Some((item, trait_item)) = self.resolve_method(id, name, context)? else {
-            return Err(Error::UnknownName { token: self.cursor.position(), name: name.to_string() });
+            return Err(Error::UnknownName { token: self.cursor.position(), name: String::from_str(name) });
         };
-        let signature = signature(self.file, &self.enums, item, Some(Ty::Newtype(id)))?;
+        let signature = guard(signature(self.file, &self.enums, item, Some(Ty::Newtype(id)))?, alloc);
         let receiver = match place {
             Some(place) => {
                 let expected = signature.params.first().filter(|param| param.name == "self")
@@ -192,11 +202,16 @@ impl<'a> Compiler<'a> {
             }
             None => None,
         };
-        self.invoke(item, Some(MethodContext { id, trait_item }), signature, receiver)
+        self.invoke(
+            item,
+            Some(MethodContext { id, trait_item }),
+            LinearGuard::dismiss(signature),
+            receiver,
+        )
     }
 
     fn resolve_method(&self, id: u32, name: &str, context: Option<MethodContext>)
-        -> Result<Option<(usize, Option<usize>)>, Error>
+        -> Result<Option<(usize, Option<usize>)>, Error> using alloc: Alloc<'_>
     {
         let scope = self.method_scope();
         let type_name = self.file.item_name_text(id as usize);
@@ -208,9 +223,15 @@ impl<'a> Compiler<'a> {
             if self.file.item_kind[item] != ItemKind::Impl as u8 || self.file.item_parent[item] != scope {
                 continue;
             }
-            let mut cursor = declaration(self.file, item);
+            let mut cursor = guard(declaration(self.file, item), alloc);
             if !cursor.eat("impl") { continue; }
-            let Ok(head) = cursor.name() else { continue; };
+            let head = match cursor.name() {
+                Ok(head) => head,
+                Err(error) => {
+                    error.drop_with(alloc);
+                    continue;
+                }
+            };
             if cursor.eat("for") {
                 if cursor.name()? != type_name || !cursor.eat("{") { continue; }
                 let Some(trait_item) = named_item(self.file, scope, ItemKind::Trait, head) else { continue; };
@@ -231,7 +252,7 @@ impl<'a> Compiler<'a> {
         Ok(inherent.or(trait_method))
     }
 
-    fn method_item(&self, owner: usize, name: &str) -> Result<Option<usize>, Error> {
+    fn method_item(&self, owner: usize, name: &str) -> Result<Option<usize>, Error> using alloc: Alloc<'_> {
         let mut items = self.methods(owner).filter(|&item| self.file.item_name_text(item) == name);
         let item = items.next();
         if items.next().is_some() { return Err(self.cursor.unsupported()); }
@@ -243,16 +264,16 @@ impl<'a> Compiler<'a> {
             && self.file.item_kind[item] == ItemKind::Fn as u8)
     }
 
-    fn check_impl(&self, implementation: usize, trait_item: usize, id: u32) -> Result<(), Error> {
+    fn check_impl(&self, implementation: usize, trait_item: usize, id: u32) -> Result<(), Error> using alloc: Alloc<'_> {
         let receiver = Some(Ty::Newtype(id));
         for item in self.methods(trait_item) {
-            let declared = signature(self.file, &self.enums, item, receiver)?;
+            let declared = guard(signature(self.file, &self.enums, item, receiver)?, alloc);
             let name = self.file.item_name_text(item);
             let Some(method) = self.method_item(implementation, name)? else {
                 if declared.body.peek() == "{" { continue; }
                 return Err(Error::InvalidItem(implementation));
             };
-            let defined = signature(self.file, &self.enums, method, receiver)?;
+            let defined = guard(signature(self.file, &self.enums, method, receiver)?, alloc);
             if defined.body.peek() != "{" || declared.return_ty != defined.return_ty
                 || declared.ordinary != defined.ordinary
                 || !declared.params.iter().map(|p| (p.name == "self", p.ty))

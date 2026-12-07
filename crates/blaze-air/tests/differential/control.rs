@@ -47,47 +47,72 @@ fn with_record<T>(
     run: impl FnOnce(&AirFunc<StageB>) -> Result<T, Broken<Divergence>>,
 ) -> Result<T, Broken<Divergence>> {
     let alloc = Heap::process().alloc();
-    let proof = air.verify().map_err(|why| rejected("verify", source, why))?;
+    let proof = with alloc = alloc { air.verify() }
+        .map_err(|why| reject_air("verify", source, why))?;
     let bytes = proof.to_record(blaze_format::Own(alloc));
-    let reopened = AirFunc::<StageB>::read_record(&bytes)
-        .map_err(|why| rejected("read BZAIR01", source, why))?;
+    let reopened = with alloc = alloc { AirFunc::<StageB>::read_record(&bytes) }
+        .map(guard_air)
+        .map_err(|why| reject_record("read BZAIR01", source, why))?;
     run(&reopened)
 }
 
 pub(super) struct ReplayStream {
-    pub(super) air: AirFunc<StageA>,
+    alloc: Alloc<'static>,
+    air: Option<AirGuard<StageA>>,
+}
+
+impl ReplayStream {
+    pub(super) fn new(alloc: Alloc<'static>) -> Self {
+        Self { alloc, air: None }
+    }
+
+    pub(super) fn finish(self) -> AirGuard<StageA> {
+        self.air.expect("completed replay has a function")
+    }
 }
 
 impl SsaSink for ReplayStream {
     type Error = &'static str;
 
     fn begin_function(&mut self, layout: AirLayout<'_>) -> Result<(), Self::Error> {
-        self.air = AirFunc::new(layout.params.to_vec(), layout.return_ty);
-        self.air.metadata = layout.metadata;
-        self.air.places.extend_from_slice(layout.places);
-        self.air.block_starts.clear();
-        self.air.block_kinds.clear();
+        let alloc = self.alloc;
+        with alloc = alloc {
+            let mut air = guard_air(AirFunc::new(layout.params, layout.return_ty));
+            air.metadata = layout.metadata;
+            air.places.extend_from_slice(layout.places);
+            air.block_starts.clear();
+            air.block_kinds.clear();
+            self.air = Some(air);
+        }
         Ok(())
     }
 
     fn begin_block(&mut self, label: u32, kind: u8) -> Result<(), Self::Error> {
-        if label as usize != self.air.ops.len() {
+        let air = self.air.as_mut().ok_or("emitted block before function header")?;
+        if label as usize != air.ops.len() {
             return Err("emitted block label does not match the program position");
         }
-        self.air.block_starts.push(label);
-        self.air.block_kinds.push(kind);
+        let alloc = self.alloc;
+        with alloc = alloc {
+            air.block_starts.push(label);
+            air.block_kinds.push(kind);
+        }
         Ok(())
     }
 
     fn instruction(&mut self, instruction: AirInstruction<'_>) -> Result<(), Self::Error> {
-        let index = self.air.push(instruction.op, instruction.ty, instruction.operands);
+        let air = self.air.as_mut().ok_or("emitted instruction before function header")?;
+        let alloc = self.alloc;
+        let index = with alloc = alloc {
+            air.push(instruction.op, instruction.ty, instruction.operands)
+        };
         if index != instruction.index {
             return Err("emitted SSA index does not match the program position");
         }
         let i = index as usize;
-        self.air.flags[i] = instruction.flags;
-        self.air.attrs[i] = instruction.attrs;
-        self.air.locs[i] = instruction.loc;
+        air.flags[i] = instruction.flags;
+        air.attrs[i] = instruction.attrs;
+        air.locs[i] = instruction.loc;
         Ok(())
     }
 
@@ -118,11 +143,14 @@ fn match_case(
         air.extra[field] = 0;
     }
     with_record(MATCH, &lower_in_place(MATCH, air)?, |air| {
-        let proof = air.verify().map_err(|why| rejected("verify match", MATCH, why))?;
-        let mut stream = ReplayStream { air: AirFunc::new(Vec::new(), Ty::Unit) };
+        let alloc = Heap::process().alloc();
+        let proof = with alloc = alloc { air.verify() }
+            .map_err(|why| reject_air("verify match", MATCH, why))?;
+        let mut stream = ReplayStream::new(alloc);
         AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream match", MATCH, why))?;
-        let replay = lower_in_place(MATCH, stream.air)?;
-        let replay = replay.verify().map_err(|why| rejected("verify replay", MATCH, why))?;
+        let replay = lower_in_place(MATCH, stream.finish())?;
+        let replay = with alloc = alloc { replay.verify() }
+            .map_err(|why| reject_air("verify replay", MATCH, why))?;
         for (kind, input, tag) in [
             (0, x, Tag::A(x)),
             (0, 0, Tag::A(0)),
@@ -133,11 +161,12 @@ fn match_case(
         ] {
             let args = [kind, input, y];
             let expected = rust_match(tag);
-            for result in [proof.evaluate(&args), replay.evaluate(&args)] {
+            for entry in [&proof, &replay] {
+                let result = with alloc = alloc { entry.evaluate(&args) };
                 compare(
                     MATCH,
-                    Outcome { value: expected, drops: Vec::new() },
-                    result.map_err(|why| rejected("evaluate match", MATCH, why))?,
+                    Observation { value: expected, drops: Vec::new() },
+                    observe(result.map_err(|why| reject_air("evaluate match", MATCH, why))?, alloc),
                     blaze_sim::NoPlant,
                 )?;
             }
@@ -275,7 +304,9 @@ fn question_case(
     track_fixture_locals(&mut air);
     plant_question(&mut air, plant);
     with_record(source, &lower_in_place(source, air)?, |air| {
-        let proof = air.verify().map_err(|why| rejected("verify question", source, why))?;
+        let alloc = Heap::process().alloc();
+        let proof = with alloc = alloc { air.verify() }
+            .map_err(|why| reject_air("verify question", source, why))?;
         let mut stream = CheckStream { air, index: 0, block: 0 };
         AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream question", source, why))?;
         for ok in [false, true] {
@@ -291,8 +322,10 @@ fn question_case(
                     Err(value) => ("Err", 1, value),
                 }
             };
-            let (actual, actual_tag) = proof.evaluate_tagged(&[i64::from(ok), input])
-                .map_err(|why| rejected("evaluate question", source, why))?;
+            let (actual, actual_tag) = with alloc = alloc {
+                proof.evaluate_tagged(&[i64::from(ok), input])
+            }.map_err(|why| reject_air("evaluate question", source, why))?;
+            let actual = observe(actual, alloc);
             if actual_tag != Some(tag) {
                 return Err(Broken::Oracle(Divergence::Verdict {
                     source: source.to_owned(),
@@ -302,7 +335,7 @@ fn question_case(
             }
             compare(
                 source,
-                Outcome { value, drops: trace.into_inner() },
+                Observation { value, drops: trace.into_inner() },
                 actual,
                 blaze_sim::NoPlant,
             )?;
@@ -399,21 +432,24 @@ fn using_capability_threading_matches_rust() {
         let cap = Cap(tape.int_in(-100_i64..=100, "capability value"));
         let air = lower_fixture(USING)?;
         with_record(USING, &air, |air| {
+            let alloc = Heap::process().alloc();
             let &[Ty::I64, capability @ Ty::Capability(_)] = air.params.as_slice() else {
                 return Err(rejected("capability signature", USING, "expected i64 and capability"));
             };
-            let proof = air.verify().map_err(|why| rejected("verify using", USING, why))?;
+            let proof = with alloc = alloc { air.verify() }
+                .map_err(|why| reject_air("verify using", USING, why))?;
             let mut stream = CapabilityStream {
                 columns: CheckStream { air, index: 0, block: 0 },
                 capability,
                 forwarded_to: [None; 2],
             };
             AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream using", USING, why))?;
-            let actual = proof.evaluate(&[x, cap.0])
-                .map_err(|why| rejected("evaluate using", USING, why))?;
+            let actual = with alloc = alloc { proof.evaluate(&[x, cap.0]) }
+                .map(|outcome| observe(outcome, alloc))
+                .map_err(|why| reject_air("evaluate using", USING, why))?;
             compare(
                 USING,
-                Outcome { value: rust_middle(x * 3, &cap), drops: Vec::new() },
+                Observation { value: rust_middle(x * 3, &cap), drops: Vec::new() },
                 actual,
                 blaze_sim::NoPlant,
             )

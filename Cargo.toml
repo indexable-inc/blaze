@@ -88,8 +88,6 @@ std-allow-rust = [
     "blaze-air",
     "blaze-alloc-count",
     "blaze-audit",
-    "blaze-body-build",
-    "blaze-body-eval",
     "blaze-build",
     "blaze-build-script",
     "blaze-bytes",
@@ -209,8 +207,6 @@ blaze-ty.opt-level = 2
 blaze-solve.opt-level = 2
 blaze-typeck.opt-level = 2
 blaze-impls.opt-level = 2
-blaze-body.opt-level = 2
-blaze-body-lower.opt-level = 2
 blaze-flow.opt-level = 2
 blaze-borrow.opt-level = 2
 blaze-consteval.opt-level = 2
@@ -364,11 +360,6 @@ blaze-base-tools = { path = "crates/blaze-base-tools" }
 blaze-base64 = { path = "crates/blaze-base64" }
 blaze-bitflags = { path = "crates/blaze-bitflags" }
 blaze-blake3 = { path = "crates/blaze-blake3" }
-blaze-body = { path = "crates/blaze-body" }
-blaze-body-build = { path = "crates/blaze-body-build" }
-blaze-body-drops = { path = "crates/blaze-body-drops" }
-blaze-body-eval = { path = "crates/blaze-body-eval" }
-blaze-body-lower = { path = "crates/blaze-body-lower" }
 blaze-borrow = { path = "crates/blaze-borrow" }
 blaze-build = { path = "crates/blaze-build" }
 blaze-build-script = { path = "crates/blaze-build-script" }

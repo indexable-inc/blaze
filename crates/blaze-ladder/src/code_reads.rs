@@ -22,6 +22,7 @@
 //! - `Static` (item): thread-local and mutable.
 //! - `ObjectTrait` (trait): the vtable shape's own digest (`ObjectTrait::shape`).
 //! - `DropImpl` (type): the `Drop` impl the type's glue calls.
+//! - `DropWithImpl` (value type, context type): the contextual destructor instance.
 //! - `Abi`, `Nounwind` (item) and `TrackCaller` (instance).
 //! - `Resolve` (a call's instance): the instance that runs, the impl a trait's fn is selected
 //!   to. Not an `Adts` question: the walk asks the front end's `resolve` as it names a
@@ -137,10 +138,11 @@ pub enum ReadKind {
     /// canonicalized a call to that callee, so edits to that callee invalidate the caller
     /// without requiring `check_one` on warm hits (Rule 21).
     PolyBodyText = 24,
+    DropWithImpl = 25,
 }
 
 impl ReadKind {
-    const ALL: [ReadKind; 24] = [
+    const ALL: [ReadKind; 25] = [
         ReadKind::Adt,
         ReadKind::Repr,
         ReadKind::Discriminant,
@@ -165,6 +167,7 @@ impl ReadKind {
         ReadKind::CoroutineState,
         ReadKind::CoroutineNiche,
         ReadKind::PolyBodyText,
+        ReadKind::DropWithImpl,
     ];
 
     /// The kind whose byte is `byte`.
@@ -186,6 +189,7 @@ impl ReadKind {
             ReadKind::Static => "a static's kind",
             ReadKind::ObjectTrait => "a vtable's shape",
             ReadKind::DropImpl => "a type's Drop impl",
+            ReadKind::DropWithImpl => "a type's DropWith impl for a context",
             ReadKind::Abi => "a fn's ABI",
             ReadKind::Nounwind => "a fn's unwinding",
             ReadKind::TrackCaller => "an instance's track_caller",
@@ -1262,6 +1266,26 @@ impl Adts for Recorded<'_, '_> {
         answer
     }
 
+    fn drop_with_impl(&self, ty: PTy, context: PTy, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
+        let result = self.world.drop_with_impl(ty, context, ground);
+        let kind = ReadKind::DropWithImpl;
+        let mut name = guard(CapVec::new(), self.log.alloc);
+        let read: Read<&[u8], Refused> = match &result {
+            Ok(instance) => {
+                with alloc = self.log.alloc {
+                    if let Err(why) = encode_instance_into(instance.item, instance.args, ground.view(), &mut name.0) {
+                        self.log.stop(ReadsError::Symbol { kind, item: instance.item, why });
+                        return result;
+                    }
+                }
+                Read::Have(name.0.as_slice())
+            }
+            Err(why) => Read::Refused(Refused::of_build(why)),
+        };
+        self.log.ask(kind, ItemKey(0), 0, &[ty, context], Ok(answer(kind, &read)));
+        result
+    }
+
     fn abi(&self, item: ItemKey) -> Option<Abi> {
         let answer = self.world.abi(item);
         self.log.ask(ReadKind::Abi, item, 0, &[], Ok(abi_answer(answer)));
@@ -1654,6 +1678,10 @@ pub fn verify_today(
                 let &[ty] = args.as_slice() else { return Err(ReadsError::Question) };
                 let _ = recorded.drop_impl(ty, ground);
             }
+            ReadKind::DropWithImpl => {
+                let &[ty, context] = args.as_slice() else { return Err(ReadsError::Question) };
+                let _ = recorded.drop_with_impl(ty, context, ground);
+            }
             ReadKind::Abi => {
                 recorded.abi(item);
             }
@@ -1703,6 +1731,7 @@ pub fn verify_today(
                 | ReadKind::Const
                 | ReadKind::ConstBlock
                 | ReadKind::Promoted
+                | ReadKind::DropWithImpl
                 | ReadKind::Laid
                 | ReadKind::CoroutineState
                 | ReadKind::CoroutineNiche => {}

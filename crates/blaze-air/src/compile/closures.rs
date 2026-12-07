@@ -33,13 +33,21 @@ pub(super) struct Closure<'a> {
     unsafe_body: bool,
 }
 
-impl<'a> Compiler<'a> {
+impl DropWith<Alloc<'_>> for Closure<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.params.drop_with(alloc);
+        self.captures.drop_with(alloc);
+        self.body.drop_with(alloc);
+    }
+}
+
+impl<'a> Compiler<'a, '_> {
     pub(super) fn closure_ahead(&self) -> bool {
         self.cursor.next_is(1, "|")
             || (self.cursor.next_is(1, "move") && self.cursor.next_is(2, "|"))
     }
 
-    pub(super) fn declare_closure(&mut self, name: &'a str, mutable: bool) -> Result<(), Error> {
+    pub(super) fn declare_closure(&mut self, name: &'a str, mutable: bool) -> Result<(), Error> using alloc: Alloc<'_> {
         let token = self.cursor.position() as u32;
         let inst = self.file.item_body_range[self.frame().item].as_range().find(|&inst| {
             self.file.tags[inst] == ZirTag::Closure as u8
@@ -51,7 +59,7 @@ impl<'a> Compiler<'a> {
             return Err(self.cursor.unsupported());
         }
         self.cursor.expect("|")?;
-        let mut params = Vec::new();
+        let mut params = guard(Vec::new(), alloc);
         while !self.cursor.eat("|") {
             let mutable = self.cursor.eat("mut");
             let name = self.cursor.name()?;
@@ -67,10 +75,11 @@ impl<'a> Compiler<'a> {
         }
         let result = if self.cursor.eat("->") { Some(self.cursor.ty(&self.enums)?) } else { None };
         let end = self.cursor.tokens.partition_point(|token| token.index < range.end as usize);
-        let body = self.cursor.tokens[self.cursor.at..end].to_vec();
-        let mut captures = Vec::new();
+        let body = guard(Vec::from_slice(&self.cursor.tokens[self.cursor.at..end]), alloc);
+        let mut captures = guard(Vec::new(), alloc);
         let mut mutates = false;
-        for (capture_name, place, writes) in self.free_locals(inst, range.end, &body, &params)? {
+        let locals = guard(self.free_locals(inst, range.end, &body, &params)?, alloc);
+        for &(capture_name, place, writes) in locals.iter() {
             let ty = self.air.places[place as usize].ty;
             let is_mutable = self.air.places[place as usize].mutable;
             let (mode, ty, op) = if owned {
@@ -102,8 +111,15 @@ impl<'a> Compiler<'a> {
         let marker = self.place(Ty::Unit, mutable, None);
         self.emit(Op::StorePlace, Ty::Unit, &[marker, tag]);
         self.bindings.push(Binding { name, place: marker });
+        self.closures.reserve(1);
         self.closures.push(Closure {
-            marker, params, captures, body, result, mutates, unsafe_body: self.unsafe_depth > 0,
+            marker,
+            params: LinearGuard::dismiss(params),
+            captures: LinearGuard::dismiss(captures),
+            body: LinearGuard::dismiss(body),
+            result,
+            mutates,
+            unsafe_body: self.unsafe_depth > 0,
         });
         Ok(())
     }
@@ -114,10 +130,10 @@ impl<'a> Compiler<'a> {
         end: u32,
         body: &[Token<'a>],
         params: &[ClosureParam<'a>],
-    ) -> Result<Vec<(&'a str, u32, bool)>, Error> {
-        let mut shadows = Vec::new();
-        let mut declarations = Vec::new();
-        let mut captures: Vec<(&str, u32, bool)> = Vec::new();
+    ) -> Result<Vec<(&'a str, u32, bool)>, Error> using alloc: Alloc<'_> {
+        let mut shadows = guard(Vec::new(), alloc);
+        let mut declarations = guard(Vec::new(), alloc);
+        let mut captures = guard(Vec::<(&str, u32, bool)>::new(), alloc);
         let children = (inst + 1..self.file.inst_count()).take_while(|&child| {
             self.file.inst_tokens[child].start < end
         });
@@ -162,7 +178,7 @@ impl<'a> Compiler<'a> {
                     && !at.checked_sub(1).is_some_and(|prev| matches!(body[prev].text, "." | "::"))
                     && !body.get(at + 1).is_some_and(|t| t.text == "::") =>
                 {
-                    let Ok(place) = self.lookup(text) else { continue };
+                    let Some(place) = self.find_binding(text) else { continue };
                     if self.closures.iter().any(|closure| closure.marker == place) {
                         return Err(self.cursor.unsupported());
                     }
@@ -177,7 +193,7 @@ impl<'a> Compiler<'a> {
                 _ => {}
             }
         }
-        Ok(captures)
+        Ok(LinearGuard::dismiss(captures))
     }
 
     fn current_closure(&self) -> Option<&Closure<'a>> {
@@ -198,21 +214,21 @@ impl<'a> Compiler<'a> {
         matches!(self.capture_mode(place), Some(CaptureMode::Shared | CaptureMode::Exclusive))
     }
 
-    pub(super) fn check_closure_return(&self) -> Result<(), Error> {
+    pub(super) fn check_closure_return(&self) -> Result<(), Error> using alloc: Alloc<'_> {
         if self.current_closure().is_some_and(|closure| closure.result.is_none()) {
             return Err(self.cursor.unsupported());
         }
         Ok(())
     }
 
-    pub(super) fn captured_read(&mut self, place: u32) -> Result<Option<u32>, Error> {
+    pub(super) fn captured_read(&mut self, place: u32) -> Result<Option<u32>, Error> using alloc: Alloc<'_> {
         if self.closures.iter().any(|closure| closure.marker == place) {
             return Err(self.cursor.unsupported());
         }
         Ok(self.capture_ref(place).map(|reference| self.emit(Op::Read, Ty::I64, &[reference])))
     }
 
-    pub(super) fn capture_ref(&mut self, place: u32) -> Option<u32> {
+    pub(super) fn capture_ref(&mut self, place: u32) -> Option<u32> using alloc: Alloc<'_> {
         let ty = match self.capture_mode(place)? {
             CaptureMode::Owned => return None,
             CaptureMode::Shared => Ty::SharedRef,
@@ -221,7 +237,7 @@ impl<'a> Compiler<'a> {
         Some(self.emit(Op::LoadPlace, ty, &[place]))
     }
 
-    pub(super) fn assign_local(&mut self, place: u32, rhs: u32) -> Result<(), Error> {
+    pub(super) fn assign_local(&mut self, place: u32, rhs: u32) -> Result<(), Error> using alloc: Alloc<'_> {
         if self.closures.iter().any(|closure| closure.marker == place) {
             return Err(self.cursor.unsupported());
         }
@@ -233,19 +249,19 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn try_closure_call(&mut self, name: &str) -> Result<Option<u32>, Error> {
-        let Some(index) = self.lookup(name).ok().and_then(|place| {
+    pub(super) fn try_closure_call(&mut self, name: &str) -> Result<Option<u32>, Error> using alloc: Alloc<'_> {
+        let Some(index) = self.find_binding(name).and_then(|place| {
             self.closures.iter().position(|closure| closure.marker == place)
         }) else { return Ok(None) };
         let closure = &self.closures[index];
         if closure.mutates && !self.air.places[closure.marker as usize].mutable {
             return Err(Error::Type { inst: self.air.ops.len() });
         }
-        let params = closure.params.clone();
+        let params = guard(closure.params.clone_in(), alloc);
         let result = closure.result;
         let unsafe_body = closure.unsafe_body;
-        let body = Cursor { tokens: closure.body.clone(), at: 0 };
-        let mut args = Vec::with_capacity(params.len());
+        let body = guard(Cursor { tokens: closure.body.clone_in(), at: 0 }, alloc);
+        let mut args = guard(Vec::with_capacity(params.len()), alloc);
         for (i, parameter) in params.iter().enumerate() {
             if i != 0 { self.cursor.expect(",")?; }
             let old = mem::replace(&mut self.literal_hint, parameter.ty);
@@ -264,7 +280,7 @@ impl<'a> Compiler<'a> {
         let slot = result.map(|ty| self.place(ty, true, None));
         let bindings = self.bindings.len();
         let item = self.frame().item;
-        for (param, arg) in params.into_iter().zip(args) {
+        for (&param, &arg) in params.iter().zip(args.iter()) {
             self.bind(Parameter { name: param.name, mutable: param.mutable, ty: self.air.tys[arg as usize] }, arg);
         }
         self.frames.push(Frame {
@@ -272,7 +288,10 @@ impl<'a> Compiler<'a> {
             exits: Vec::new(), method: None,
         });
         self.active_closures.push((self.frames.len(), index));
-        let old_cursor = mem::replace(&mut self.cursor, body);
+        let old_cursor = guard(
+            blaze_own::replace_linear(&mut self.cursor, LinearGuard::dismiss(body)),
+            alloc,
+        );
         let old_hint = mem::replace(&mut self.literal_hint, result);
         let old_unsafe = mem::replace(&mut self.unsafe_depth, u32::from(unsafe_body));
         if unsafe_body {
@@ -291,14 +310,14 @@ impl<'a> Compiler<'a> {
             }
         }
         self.active_closures.pop().expect("active closure");
-        let frame = self.frames.pop().expect("closure frame");
+        let frame = guard(self.frames.pop().expect("closure frame"), alloc);
         self.bindings.truncate(bindings);
-        self.cursor = old_cursor;
+        blaze_own::replace_linear(&mut self.cursor, LinearGuard::dismiss(old_cursor)).drop_with(alloc);
         self.literal_hint = old_hint;
         self.unsafe_depth = old_unsafe;
         if let (Some(slot), Some(ty)) = (slot, result) {
             let continuation = self.start_block();
-            for exit in frame.exits {
+            for &exit in frame.exits.iter() {
                 self.patch(exit, 0, continuation);
             }
             let value = self.emit(Op::LoadPlace, ty, &[slot]);

@@ -1,5 +1,5 @@
 //! Moves out of a TEMPORARY's field, and place scrutinees reached through a pointer, which move
-//! nothing (walk/moves.rs `move_temp_field`, `scrutinee_in_place`): built from a body the
+//! nothing. These cases are built from a body the
 //! checker types, run natively, the drops compared. `G` appends its `x` when dropped.
 //!
 //! Found on the hello-world path: bstd's `Io::write_out` (`if let Reach::Hosted = self.reach`,
@@ -595,7 +595,7 @@ fn manually_drop_field_scrutinee_and_ref_move_control() {
 
 /// A local declared *inside* or *outside* a `loop`, overwritten by an assignment, and then
 /// partially moved out of (by a `match` or direct field move) later in the same iteration
-/// (`reth_transaction_pool::maintain`, `ignore::walk::Worker::get_work`, and
+/// (`reth_transaction_pool::maintain`, the ignore crate's `Worker::get_work`, and
 /// `regex_automata::LiteralTrie::compile`). `preregister_local_parts` registers every moved part's
 /// bit up front so earlier assignments in the loop test each part's bit across the back-edge and
 /// every value drops exactly once (never double-dropped, never leaked).

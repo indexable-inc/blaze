@@ -340,11 +340,10 @@ pub struct ExportLtoTimes {
     pub mid_opt_bodies: usize,
     /// Bodies emitted through `EmitProfile::Fast` (`mra_fast`).
     pub cold_fast_bodies: usize,
-    /// Cold AArch64 (`EmitProfile::Fast`) bodies emitted directly through `DirectFastIselSink`
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies streamed through `AirToSink` to `DirectFastIselSink`
     /// (`allocate_mfunc_fast` -> `mverify(PostRa)` -> `mencode_preverified`, Unlock #3 Phase 2).
     pub direct_isel_hits: usize,
-    /// Cold AArch64 (`EmitProfile::Fast`) bodies that fell through from `DirectFastIselSink` to
-    /// standard `misel_fast` (`UnsupportedOp`, forward-ref block order, soft-float, or `internal_fast_callees`).
+    /// Cold AArch64 (`EmitProfile::Fast`) bodies sent to the general sink by tier policy.
     pub direct_isel_unsupported: usize,
     /// Singleton SCC duplicates folded before SCC optimization & codegen via canonical BLAKE3
     /// pre-emit LIR content hashing (Unlock #1 Phase 1).
@@ -609,7 +608,7 @@ const SEC_C_TEXT: usize = 8;
 const SEC_DECLARED: usize = 9;
 pub use all_crates::LTO_SCC_CACHE_MAGIC;
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
-const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 1";
+const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 2";
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed
 /// [`LtoProducerId`] and `blaze_tier::record::MAGIC` so cross-version `HomeLtoCache` records can
 /// never collide).
@@ -661,6 +660,8 @@ impl LtoProducerId {
     ) -> Self {
         let mut h = blaze_ids::Hasher::new(LTO_ID_DOMAIN);
         h.part(&builder_digest);
+        h.part(&blaze_air::tys::BZAIR_MAGIC);
+        h.part(&blaze_air::tys::BZAIR_VERSION.to_le_bytes());
         h.part(&blaze_tier::record::MAGIC);
         h.part(BUILT_LIR_CACHE_MAGIC);
         h.part(LTO_SCC_CACHE_MAGIC);

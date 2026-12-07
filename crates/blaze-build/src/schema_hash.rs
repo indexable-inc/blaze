@@ -11,9 +11,8 @@
 //!
 //! # Design invariants
 //!
-//! - **Single home (Rule 30):** Both `blaze-consteval` and `blaze-body-eval` implement
-//!   [`SchemaFacts`] (~30 lines) and call [`hash_type_schema`], guaranteeing compile-time and
-//!   runtime schema hashes never drift.
+//! - **Single home (Rule 30):** Evaluators implement [`SchemaFacts`] and call
+//!   [`hash_type_schema`] so compile-time and runtime schema hashes agree.
 //! - **Pure sans-IO & explicit allocation (Rules 11, 14, 75):** `#![forbid(unsafe_code)]`,
 //!   `no_std`-compatible, zero ambient state, all scratch storage in the caller's
 //!   [`blaze_own::Alloc`].
@@ -138,7 +137,7 @@ impl core::error::Error for SchemaHashError {}
 
 /// Sans-IO facts queried while hashing a ground type's persisted schema.
 ///
-/// Both `blaze-consteval` and `blaze-body-eval` implement this trait over their world, layout,
+/// Evaluators implement this trait over their world, layout,
 /// and [`crate::type_name::TypeNames`] views so one schema hasher serves compile-time and runtime
 /// paths without duplicating logic (Rule 30).
 ///
