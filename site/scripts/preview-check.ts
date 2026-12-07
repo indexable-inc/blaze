@@ -27,6 +27,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { chromium } from 'playwright-core';
 
 const SITE = path.join(import.meta.dir, '..');
 const DIST = path.join(SITE, 'dist');
@@ -205,6 +206,51 @@ async function checks(base: string): Promise<Result[]> {
 	return out;
 }
 
+/**
+ * Loads the served production-hashed home page in headless Chrome against `wrangler dev`, clicks `.piano-toggle`
+ * to exercise the lazy-loaded hashed `piano.js` bundle, and fails on any HTTP >= 400 or uncaught pageerror.
+ */
+async function checkBrowserHome(base: string): Promise<Result> {
+	const browser = await chromium.launch({
+		executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+		headless: true,
+	});
+	try {
+		const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+		const failures: string[] = [];
+		const pianoHits: string[] = [];
+		page.on('pageerror', (e) => failures.push(`pageerror: ${e.message}`));
+		page.on('response', (r) => {
+			if (r.url().startsWith(base) && r.status() >= 400) failures.push(`HTTP ${r.status()} ${r.url()}`);
+		});
+		await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+		const pianoUrl = await page.$eval('[data-piano]', (el) => el.getAttribute('data-piano')).catch(() => null);
+		if (!pianoUrl || !pianoUrl.includes('/_/')) {
+			failures.push(`missing hashed [data-piano] attribute (got ${JSON.stringify(pianoUrl)})`);
+		} else {
+			page.on('response', (r) => {
+				if (r.url().endsWith(pianoUrl) && r.status() === 200) pianoHits.push(pianoUrl);
+			});
+		}
+		await page.click('button.piano-toggle', { force: true });
+		const playing = await page
+			.waitForSelector('button.piano-toggle[data-piano-state="playing"][aria-pressed="true"]', { timeout: 6_000 })
+			.then(
+				() => true,
+				() => false,
+			);
+		if (!playing) failures.push('button.piano-toggle never transitioned to data-piano-state="playing" after click');
+		if (pianoUrl && pianoHits.length === 0) failures.push(`hashed piano module ${pianoUrl} was never fetched with HTTP 200`);
+		return {
+			name: 'browser:home',
+			ok: failures.length === 0,
+			detail: failures.length ? failures.join('; ') : `0 404s, 0 pageerrors, lazy ${pianoUrl} loaded and playing`,
+		};
+	} finally {
+		await browser.close();
+	}
+}
+
 const failures: string[] = [];
 const report: Record<string, unknown> = { mp4: { bytes: mp4.length, v } };
 try {
@@ -214,6 +260,7 @@ try {
 		let results: Result[];
 		try {
 			results = await checks(site.base);
+			if (!control) results.push(await checkBrowserHome(site.base));
 		} finally {
 			await site.stop();
 		}

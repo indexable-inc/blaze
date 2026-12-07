@@ -257,10 +257,15 @@ export function playHarmonicTone(
 	);
 }
 
-let singleton: SharedAudioWorld | null = null;
+const SHARED_AUDIO_WORLD_KEY = Symbol.for('blaze.sharedAudioWorld');
+
+type GlobalWithAudioWorld = typeof globalThis & {
+	[SHARED_AUDIO_WORLD_KEY]?: SharedAudioWorld;
+};
 
 export function getSharedAudioWorld(): SharedAudioWorld {
-	if (singleton) return singleton;
+	const g = globalThis as GlobalWithAudioWorld;
+	if (g[SHARED_AUDIO_WORLD_KEY]) return g[SHARED_AUDIO_WORLD_KEY];
 
 	let ctx: AudioContext | null = null;
 	let graph: SharedAudioGraph | null = null;
@@ -372,7 +377,7 @@ export function getSharedAudioWorld(): SharedAudioWorld {
 		return graph;
 	};
 
-	singleton = {
+	const world: SharedAudioWorld = {
 		get ctx() {
 			return ctx;
 		},
@@ -384,5 +389,6 @@ export function getSharedAudioWorld(): SharedAudioWorld {
 			return () => listeners.delete(fn);
 		},
 	};
-	return singleton;
+	g[SHARED_AUDIO_WORLD_KEY] = world;
+	return world;
 }

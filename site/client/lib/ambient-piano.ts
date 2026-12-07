@@ -44,8 +44,8 @@ export type MountOptions = {
 
 const STORAGE_KEY = 'bz.piano.mute';
 const DEFAULT_DELAY_MS = 10_000;
-/** Tasteful background reading level (~6 dB gentler than a foreground instrument). */
-const MASTER_LEVEL = 0.42;
+/** Warm background reading level clearly audible on laptop speakers alongside hero SFX. */
+const MASTER_LEVEL = 0.62;
 /** Lush hall distance and warm wool-felt damping (matching Nuance's sweet spot). */
 const DISTANCE = 0.74;
 const FELT = 0.7;
