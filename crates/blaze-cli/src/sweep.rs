@@ -732,6 +732,11 @@ fn resolve_above(cx: &Cx, root: &Dir<ReadWrite>, op: bstd::fs::FsOp, up: u8, tai
 /// Stats a checkout-relative path or canonical above-checkout path (`"../../far/code.rs"`).
 /// Returns `Ok(None)` when absent or past the filesystem top.
 pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) -> Result<Option<Meta>, Unread> {
+    if let Some(tree) = crate::source_tree::active_source_tree()
+        && let crate::source_tree::Lookup::Hit(meta) = tree.stat(path)
+    {
+        return Ok(meta);
+    }
     let Some((up, tail)) = split_above(path) else {
         return Ok(root.stat(cx, &Path::new(path)?)?);
     };
@@ -754,8 +759,26 @@ pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) ->
 /// Reads all bytes of a checkout-relative path or canonical above-checkout path
 /// (`"../../far/code.rs"`) into `into`.
 pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, into: &mut Bytes<'_>) -> Result<usize, Unread> {
+    let active_tree = crate::source_tree::active_source_tree();
+    if let Some(tree) = active_tree.as_ref() {
+        match tree.read_file(path, into) {
+            crate::source_tree::Lookup::Hit(Some(n)) => return Ok(n),
+            crate::source_tree::Lookup::Hit(None) => {
+                return Err(Unread::Fs(bstd::fs::FsError {
+                    op: bstd::fs::FsOp::Read,
+                    path: root.name().clone(),
+                    kind: FsKind::NotFound,
+                }));
+            }
+            crate::source_tree::Lookup::Miss => {}
+        }
+    }
     let Some((up, tail)) = split_above(path) else {
-        return Ok(root.read_all(cx, &Path::new(path)?, into)?);
+        let n = root.read_all(cx, &Path::new(path)?, into)?;
+        if let Some(tree) = active_tree.as_ref() {
+            tree.record_disk_read(path, into.as_slice(), None);
+        }
+        return Ok(n);
     };
     match resolve_above(cx, root, bstd::fs::FsOp::Read, up, tail)? {
         AboveTarget::Dir { dir, path } => Ok(dir.read_all(cx, &path, into)?),
@@ -999,6 +1022,21 @@ pub fn list_dir<'f>(cx: &Cx, root: &Dir<ReadWrite>, dir: &str, frame: &'f Frame)
     let arena = frame.arena();
     let mut names: FrameTexts<'f> = FrameTexts::new();
     let mut kinds: Vec<bool, &Frame> = Vec::new_in(frame);
+    if let Some(tree) = crate::source_tree::active_source_tree()
+        && let crate::source_tree::Lookup::Hit(entries_opt) = tree.list_dir(dir)
+    {
+        let Some(entries) = entries_opt else {
+            return Ok(None);
+        };
+        let last = dir.rsplit('/').next().unwrap_or(dir);
+        for (name, is_dir) in entries {
+            if wanted(last, &name, is_dir, false) {
+                names.push(&arena, &name);
+                kinds.push(is_dir);
+            }
+        }
+        return Ok(Some(Listing { names, dirs: kinds }));
+    }
     // The checkout's root is the `Dir` itself: always there (the command opened it).
     let listed = match dir.is_empty() {
         true => root.own_entries(cx)?,
@@ -1087,10 +1125,16 @@ pub fn listing_id<'e>(entries: Option<impl Iterator<Item = (&'e str, bool)>>) ->
 
 /// The stamp of directory `dir` (its entries' last change), settled, or none.
 pub(crate) fn dir_stamp(cx: &Cx, root: &Dir<ReadWrite>, stamps: &impl Stamps, plant: Plant, dir: &str) -> Result<Option<Option<Stamp>>, CliError> {
-    let meta = match dir.is_empty() {
+    if dir.is_empty() {
         // The checkout's root: its stamp is not asked (a listing of it is listed again).
-        true => return Ok(Some(None)),
-        false => root.stat(cx, &Path::new(dir)?)?,
+        return Ok(Some(None));
+    }
+    let meta = if let Some(tree) = crate::source_tree::active_source_tree()
+        && let crate::source_tree::Lookup::Hit(hit) = tree.stat(dir)
+    {
+        hit
+    } else {
+        root.stat(cx, &Path::new(dir)?)?
     };
     Ok(match meta {
         Some(meta) if meta.dir => Some(match plant {
@@ -1735,8 +1779,14 @@ impl<S: Stamps> Follow<S> {
         // after them in the table's (kind, path) order.
         let mut crates: Vec<usize, &Frame> = Vec::new_in(frame);
         let unmarked = |i: usize| marked.is_some_and(|marked| !marked.get(i).copied().unwrap_or(true));
+        let active_source_tree = crate::source_tree::active_source_tree();
+        // When `SourceTree` is authoritative (zero-unpack remote PACK v2 or verified BaseTree+DirtyOverlay),
+        // skip batched disk `Looked` when every row can be served from `SourceTree` directly.
+        let skip_disk_looks = active_source_tree
+            .as_ref()
+            .is_some_and(|t| !t.has_disk_backing());
         // The rows' paths in one batch a folder, first (the module's "batched looks").
-        let mut looked = match W::BATCHED && self.plant == Plant::None && self.stamps.proves_by_looks() {
+        let mut looked = match !skip_disk_looks && W::BATCHED && self.plant == Plant::None && self.stamps.proves_by_looks() {
             true => Looked::of_with_workers(&cx, root, last, |i| !unmarked(i), workers, frame)?,
             false => Looked::none(frame),
         };
@@ -1752,6 +1802,22 @@ impl<S: Stamps> Follow<S> {
             }
             if old.kind != LeafKind::MacroFiles {
                 statted = statted.saturating_add(1);
+            }
+            if let Some(tree) = active_source_tree.as_ref()
+                && self.plant == Plant::None
+                && let crate::source_tree::Lookup::Hit((flags, stamp, id)) =
+                    tree.follow_leaf(old.kind, old.flags, path, frame)
+            {
+                now.push(old.kind, flags, path, stamp, id);
+                was.push(old_state);
+                if old.kind != LeafKind::Slot
+                    && !old.kind.by_script()
+                    && !old.post_graph_macro()
+                    && now.rows.get(i).is_some_and(|r| r.state() != old_state)
+                {
+                    layout_moved = true;
+                }
+                continue;
             }
             if let Some((flags, stamp, id)) = looked.proves::<W>(&self.stamps, i, &old) {
                 looked.counts.proved = looked.counts.proved.saturating_add(1);

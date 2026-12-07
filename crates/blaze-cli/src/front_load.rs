@@ -311,7 +311,7 @@ pub(crate) fn pack_file_items_key(edition: blaze_surface::Edition, text_digest: 
     pack_file_items_key_with_producer_and_version(
         edition,
         text_digest,
-        crate::producers::PACK_FILE_ITEMS_SOURCE,
+        crate::producers::pack_file_items_source(),
         blaze_scope::items_record::VERSION,
     )
 }
@@ -2536,13 +2536,13 @@ mod tests {
         let explicit = pack_file_items_key_with_producer_and_version(
             Edition::E2024,
             digest,
-            crate::producers::PACK_FILE_ITEMS_SOURCE,
+            crate::producers::pack_file_items_source(),
             blaze_scope::items_record::VERSION,
         );
         let bumped = pack_file_items_key_with_producer_and_version(
             Edition::E2024,
             digest,
-            crate::producers::PACK_FILE_ITEMS_SOURCE,
+            crate::producers::pack_file_items_source(),
             blaze_scope::items_record::VERSION + 1,
         );
         assert_eq!(current, explicit, "pack_file_items_key must bind items_record::VERSION");
@@ -2572,13 +2572,13 @@ mod tests {
         );
         assert_eq!(
             k2021,
-            pack_file_items_key_with_producer(Edition::E2021, digest, crate::producers::PACK_FILE_ITEMS_SOURCE),
-            "pack_file_items_key must bind PACK_FILE_ITEMS_SOURCE"
+            pack_file_items_key_with_producer(Edition::E2021, digest, crate::producers::pack_file_items_source()),
+            "pack_file_items_key must bind pack_file_items_source()"
         );
         let k_bumped_items_ver = pack_file_items_key_with_producer_and_version(
             Edition::E2021,
             digest,
-            crate::producers::PACK_FILE_ITEMS_SOURCE,
+            crate::producers::pack_file_items_source(),
             blaze_scope::items_record::VERSION + 1,
         );
         assert_ne!(
@@ -2668,7 +2668,7 @@ mod tests {
         assert_ne!(stale_surface, fresh_surface, "control stale surface must differ from current surface");
 
         let old_producer = [0x01; 32];
-        assert_ne!(old_producer, crate::producers::PACK_FILE_ITEMS_SOURCE);
+        assert_ne!(old_producer, crate::producers::pack_file_items_source());
         let stale_key = pack_file_items_key_with_producer(Edition::E2024, digest, old_producer);
         let current_key = pack_file_items_key(Edition::E2024, digest);
         assert_ne!(stale_key, current_key, "prior producer key must not collide with current key");

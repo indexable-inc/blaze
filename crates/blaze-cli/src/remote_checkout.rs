@@ -17,8 +17,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 
 use blaze_fetch::github::{
-    RemoteEffect, RemoteEvent, RemoteResolveError, RemoteResolveMachine, RemoteRev,
-    parse_remote_spec,
+    GIT_UPLOAD_HEADERS, MAX_TARBALL_BYTES, RemoteEffect, RemoteEvent, RemoteResolveError,
+    RemoteResolveMachine, RemoteRev, parse_remote_spec,
 };
 use blaze_fetch::index::request::{INDEX_HEADERS, RegistryConfig, config_in};
 use blaze_fetch::remote_spec::{
@@ -251,6 +251,7 @@ pub(crate) fn prepare_inner<'f>(
     let mut last_url = guard(CapString::new(), alloc);
     let mut printed_resolution = false;
     let mut resolved = None;
+    let mut codedb_source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>> = None;
 
     for _ in 0..RESOLVE_STEPS_MOST {
         let next_event = match effect {
@@ -293,8 +294,27 @@ pub(crate) fn prepare_inner<'f>(
                         })?;
                     printed_resolution = true;
                 }
-                let hit = has_complete_checkout(cx, &checkouts_dir, sha_hex, alloc)?;
-                RemoteEvent::CasResult { hit }
+                // 1. Fast path: already stored in `blaze-code-db` (`refs/commits/<sha>`) — zero
+                //    network I/O and zero unpacked working-tree files on disk!
+                if let Some(tree) = crate::source_tree::SourceTree::try_open_cached_remote_pack(home, sha) {
+                    codedb_source_tree = Some(std::sync::Arc::new(tree));
+                    RemoteEvent::CasResult { hit: true }
+                } else if has_complete_checkout(cx, &checkouts_dir, sha_hex, alloc)? {
+                    RemoteEvent::CasResult { hit: true }
+                } else {
+                    // 2. Cache miss: stream shallow Git Protocol v2 PACK v2 directly via `bgit`
+                    //    into `blaze-code-db`'s `BaseTree` (zero unpacked working-tree files!).
+                    let tree = fetch_github_pack_v2_into_codedb(
+                        &mut http,
+                        spec.owner,
+                        spec.repo,
+                        sha,
+                        home,
+                        alloc,
+                    )?;
+                    codedb_source_tree = Some(std::sync::Arc::new(tree));
+                    RemoteEvent::CasResult { hit: true }
+                }
             }
             RemoteEffect::Done { sha, tarball } => {
                 resolved = Some((sha, tarball));
@@ -321,7 +341,22 @@ pub(crate) fn prepare_inner<'f>(
     let sha_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
     let checkout_rel = checkout_rel_dir(sha_hex, alloc);
 
-    if let Some(archive) = tarball {
+    if codedb_source_tree.is_some() {
+        // Ensure ONLY the empty anchor directory `<home>/.blaze/remote-checkouts/<sha>` exists
+        // for `.blaze/` pointer/profile metadata — ZERO unpacked working-tree source files!
+        ensure_checkouts_root(cx, &checkouts_dir, alloc)?;
+        let leaf = make_path(sha_hex, alloc)?;
+        match checkouts_dir.make_dir(cx, &leaf, Durable::No) {
+            Ok(_dir) => {}
+            Err(err) if err.kind == FsKind::Exists => {}
+            Err(error) => {
+                return Err(RemoteCheckoutError::Fs {
+                    path: owned_str(checkout_rel.0.as_str(), alloc),
+                    error,
+                });
+            }
+        }
+    } else if let Some(archive) = tarball {
         let download_url = if last_url.0.is_empty() {
             blaze_fetch::github::tarball_url(spec, sha, alloc).unwrap_or_else(|_| owned_str(raw, alloc))
         } else {
@@ -339,7 +374,73 @@ pub(crate) fn prepare_inner<'f>(
         )?;
     }
 
-    open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)
+    let mut located = open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)?;
+    located.source_tree = codedb_source_tree;
+    Ok(located)
+}
+
+/// Fetches a shallow Git Protocol v2 PACK v2 stream for `commit_oid` from
+/// `https://github.com/<owner>/<repo>.git/git-upload-pack` using [`blaze_git::wire::WireClient`]
+/// and streams it directly into [`blaze_code_db`] via [`crate::source_tree::SourceTree`] with
+/// **zero unpacked working-tree files on disk**.
+fn fetch_github_pack_v2_into_codedb(
+    http: &mut HttpClient<'_>,
+    owner: &str,
+    repo: &str,
+    commit_oid: blaze_git::Oid,
+    home: &str,
+    alloc: Alloc<'static>,
+) -> Result<crate::source_tree::SourceTree, RemoteCheckoutError> {
+    let upload_url = format_owned(
+        format_args!("https://github.com/{owner}/{repo}.git/git-upload-pack"),
+        alloc,
+    );
+    let mut req_body = AVec::new_in(alloc);
+    blaze_git::wire::WireClient::encode_fetch(&[commit_oid], &[], Some(1), &mut req_body)
+        .map_err(|err| RemoteCheckoutError::Resolve {
+            raw: owned_str(upload_url.as_str(), alloc),
+            why: format_owned(format_args!("encode git protocol v2 fetch: {err:?}"), alloc),
+        })?;
+
+    let resp_body = match http.execute(
+        HttpMethod::Post,
+        upload_url.as_str(),
+        GIT_UPLOAD_HEADERS,
+        req_body.as_slice(),
+        MAX_TARBALL_BYTES,
+        true,
+    )? {
+        HttpReply::Response { status: 200, body } => body,
+        HttpReply::Response { status, .. } => {
+            return Err(RemoteCheckoutError::Http {
+                url: upload_url,
+                why: format_owned(format_args!("git-upload-pack returned HTTP status {status}"), alloc),
+            });
+        }
+        HttpReply::TransportError { detail, .. } => {
+            return Err(RemoteCheckoutError::Http { url: upload_url, why: detail });
+        }
+    };
+
+    let mut pack_bytes = AVec::new_in(alloc);
+    blaze_git_fetch::fetched_pack(resp_body.as_slice(), MAX_TARBALL_BYTES, &mut pack_bytes)
+        .map_err(|pkt_err| RemoteCheckoutError::Unpack {
+            sha: format_owned(format_args!("{commit_oid}"), alloc),
+            url: owned_str(upload_url.as_str(), alloc),
+            why: format_owned(format_args!("extract PACK v2 stream from sideband: {pkt_err:?}"), alloc),
+        })?;
+
+    crate::source_tree::SourceTree::open_or_import_remote_pack(
+        Some(home),
+        commit_oid,
+        pack_bytes.as_slice(),
+        repo,
+    )
+    .map_err(|why| RemoteCheckoutError::Unpack {
+        sha: format_owned(format_args!("{commit_oid}"), alloc),
+        url: upload_url,
+        why: owned_str(&why, alloc),
+    })
 }
 
 /// Returns `true` only for explicit loopback plain-HTTP overrides (`http://127.0.0.1...`,
@@ -631,7 +732,7 @@ fn open_located<'f>(
     })?;
     let abs_at = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), checkout_rel);
     let at = crate::work::held_str(abs_at.as_str(), frame);
-    Ok(Located { root, at, member: "", manifest: None })
+    Ok(Located { root, at, member: "", manifest: None, source_tree: None })
 }
 
 /// Unpacks `archive` into a fresh `.stage-<sha>-<pid>-<seq>` directory, writes

@@ -1376,7 +1376,7 @@ impl<'a> CommandProbes<'a> {
                 let prod = match producers {
                     Some(p) => p,
                     None => {
-                        default_producers = crate::producers::table(&crate::producers::SCRIPTS_SOURCE);
+                        default_producers = crate::producers::table(&crate::producers::scripts_source());
                         &default_producers
                     }
                 };

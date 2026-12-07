@@ -111,6 +111,9 @@ pub(crate) struct Located<'f> {
     /// Anchor-relative manifest path when `root` is an enclosing anchor above the workspace root
     /// (e.g. `Some("workspaces/w/Cargo.toml")`); `None` when `root` IS the workspace root.
     pub(crate) manifest: Option<&'f str>,
+    /// Optional pre-populated [`crate::source_tree::SourceTree`] (e.g. zero-unpack remote GitHub
+    /// PACK v2 streamed directly into `blaze-code-db`'s `BaseTree`).
+    pub(crate) source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>>,
 }
 
 /// The program chosen: its package, binary target name, the package's manifest, the binary's crate
@@ -619,14 +622,14 @@ pub(crate) fn locate_with_manifest<'f>(
             Err(error) => return Err(error.into()),
         }
         if starts_with_workspace_header(text.as_slice()) {
-            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest) });
+            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest), source_tree: None });
         }
         if let Ok(text_str) = core::str::from_utf8(text.as_slice())
             && blaze_toml::Document::with_parsed(text_str, blaze_toml::Limits::CARGO, frame, |doc| {
                 doc.root().get("workspace").is_some()
             }) == Ok(true)
         {
-            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest) });
+            return Ok(Located { root: anchor_dir, at, member: "", manifest: Some(manifest), source_tree: None });
         }
         let is_root = with_layout(&cx, &anchor_dir, start, frame, |units, _| {
             let root_manifest = units
@@ -636,7 +639,7 @@ pub(crate) fn locate_with_manifest<'f>(
             Ok(root_manifest.as_str() == manifest)
         })?;
         let member = if is_root { "" } else { start };
-        return Ok(Located { root: anchor_dir, at, member, manifest: Some(manifest) });
+        return Ok(Located { root: anchor_dir, at, member, manifest: Some(manifest), source_tree: None });
     }
     let start: &'f str = match checkout {
         Checkout::Here => "",
@@ -784,7 +787,7 @@ fn finish_located<'f>(
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
     if root.is_empty() {
-        return Ok(Located { root: here, at: "", member, manifest: None });
+        return Ok(Located { root: here, at: "", member, manifest: None, source_tree: None });
     }
     if workspace_reaches_parent(cx, &here, root, frame)? {
         let anchor_member = if member.is_empty() {
@@ -796,10 +799,10 @@ fn finish_located<'f>(
             joined.push_str(member);
             joined.into_bump_str()
         };
-        return Ok(Located { root: here, at: "", member: anchor_member, manifest: Some(manifest_in(root, frame)) });
+        return Ok(Located { root: here, at: "", member: anchor_member, manifest: Some(manifest_in(root, frame)), source_tree: None });
     }
     let root_dir = fs.open_dir(cx, &Path::new(root)?)?;
-    Ok(Located { root: root_dir, at: root, member, manifest: None })
+    Ok(Located { root: root_dir, at: root, member, manifest: None, source_tree: None })
 }
 
 /// Whether `path` equals `dir` or lies strictly beneath `dir` (both normalized `/`-separated).

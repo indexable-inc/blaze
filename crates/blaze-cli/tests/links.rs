@@ -2,7 +2,8 @@
 //! library linked is one dyld loads and initialises at every start, so a build tool that links a
 //! framework it calls on one path pays for it on all of them. A framework wanted on some paths
 //! is loaded at first use instead (std.md, "What a program pays for at start"; blaze-core's
-//! FSEvents driver is the pattern), and `build.rs` drops what nothing is bound to.
+//! FSEvents driver is the pattern), and `.cargo/config.toml` (`-Wl,-dead_strip_dylibs`) plus
+//! Blaze's native Mach-O exporter drop what nothing is bound to (zero `build.rs`).
 //!
 //! macOS only: on Linux the same rule would read the ELF `DT_NEEDED` entries; not yet written.
 

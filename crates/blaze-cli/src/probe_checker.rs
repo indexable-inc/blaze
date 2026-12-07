@@ -1706,7 +1706,7 @@ mod tests {
         let store = real_home_dir();
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(1, bstd::io::Limits::USUAL));
         let clock = io.need_clock().expect("clock");
-        let producers = crate::producers::table(&crate::producers::SCRIPTS_SOURCE);
+        let producers = crate::producers::table(&crate::producers::scripts_source());
         let heap = blaze_own::testing::heap();
         let inner = BlazeProbeChecker::new(
             store.clone(),
