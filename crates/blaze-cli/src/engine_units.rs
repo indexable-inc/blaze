@@ -1010,17 +1010,14 @@ pub(crate) fn discover<'f>(
     // The tasks owed to the next command ([`owes`]), each pushed where its result is made.
     let mut owed: Vec<Name, &'f Frame> = Vec::new_in(frame);
     // The units records, the root's and each member's.
-    let mut unit_names: Vec<Name, &Frame> = Vec::new_in(frame);
-    unit_names.push(Name::units());
-    unit_names.extend(laid.members.iter().map(|(name, _)| *name));
-    for name in unit_names.iter() {
-        let task = drive_task(*name, tools.key(*name, &units), units, Vec::new_in(alloc), Vec::new_in(alloc), alloc);
-        let did = crate::units::run(laid, &task, frame)?;
-        if owes(*name, &did) {
-            owed.push(*name);
+    for unit in core::iter::once(&laid.root).chain(laid.members.iter().map(|(_, made)| made)) {
+        let name = unit.name;
+        let did = crate::units::copy_units(laid, unit, units, frame)?;
+        if owes(name, &did) {
+            owed.push(name);
         }
-        let made = published(*name, did)?;
-        records.push(Published { name: *name, source: units, wave: 0, made });
+        let made = published(name, did)?;
+        records.push(Published { name, source: units, wave: 0, made });
     }
     let mut names = None;
     let mut cause = UnitsCause::NoGraph;

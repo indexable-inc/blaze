@@ -10,7 +10,7 @@
 //! and each dependency not built yet is a finding on its key. A manifest the layout refuses is a finding
 //! on the line it names, never a refusal of the whole workspace.
 
-use blaze_drive::{Locate, Name, Part, Task};
+use blaze_drive::{Locate, Name, Part, Task, WireError, WireWhy};
 use blaze_ids::ContentId;
 use blaze_manifest::layout::{self, Entry, Layout, LayoutError, Need, Pass, Source, Span};
 use blaze_own::{Alloc, FrameTexts, Vec};
@@ -256,6 +256,134 @@ const MEMBER_SOURCE_DOMAIN: &str = "blaze-cli member source 1";
 /// Passes the layout may ask for: the depth of its search (root, globs, path dependencies,
 /// target directories), far under this on any workspace (rule 18).
 const MOST_PASSES: usize = 64;
+
+/// A row in the packed workspace's member directory, in manifest-name order.
+#[derive(Clone, Copy)]
+pub(crate) struct MemberIdx(usize);
+
+/// The workspace root's Units payload. The directory holds each member's subject, exact
+/// early-cutoff digest, and cumulative byte end in the adjoining slab of listed records.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkspaceUnits<'a> {
+    directory: &'a [u8],
+    slab: &'a [u8],
+}
+
+impl<'a> WorkspaceUnits<'a> {
+    const MAGIC: [u8; 4] = *b"BWU1";
+    const ROW: usize = 68;
+
+    fn pack<'b>(members: &[(Name, Made<'_>)], source: ContentId, alloc: Alloc<'b>) -> Result<blaze_own::AVec<'b, u8>, CliError> {
+        let overflow = || CliError::Text { what: "the packed workspace units exceed the record's size limit" };
+        let count = u32::try_from(members.len()).map_err(|_| overflow())?;
+        let directory_end = Self::directory_end(count as usize).ok_or_else(overflow)?;
+        let mut order = Vec::with_capacity_in(members.len(), alloc);
+        order.extend(members.iter());
+        order.sort_unstable_by_key(|(name, _)| *name);
+        if order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(CliError::Text { what: "the packed workspace units list a member manifest twice" });
+        }
+        let mut bytes = Vec::with_capacity_in(directory_end, alloc);
+        bytes.extend_from_slice(&Self::MAGIC);
+        bytes.extend_from_slice(&count.to_le_bytes());
+        bytes.resize(directory_end, 0);
+        let mut findings = Vec::new_in(alloc);
+        for (i, (name, made)) in order.into_iter().enumerate() {
+            findings.clear();
+            findings.extend(made.findings.iter().map(|&(rule, start, end, at, to)| blaze_drive::Finding { rule, start, end, message: &made.messages[at..to] }));
+            let listed = blaze_drive::record::Listed { parts: &made.parts, paths: &[], findings: &findings };
+            let record = blaze_drive::record::write_listed(*name, source, made.out, &made.reads, &listed, made.payload_bytes()?, alloc);
+            bytes.extend_from_slice(&record);
+            let end = u32::try_from(bytes.len() - directory_end).map_err(|_| overflow())?;
+            let row = &mut bytes[8 + i * Self::ROW..8 + (i + 1) * Self::ROW];
+            row[..32].copy_from_slice(&name.subject.0);
+            row[32..64].copy_from_slice(&made.out.0);
+            row[64..].copy_from_slice(&end.to_le_bytes());
+        }
+        Ok(bytes)
+    }
+
+    fn directory_end(count: usize) -> Option<usize> {
+        count.checked_mul(Self::ROW)?.checked_add(8)
+    }
+
+    fn error(at: usize, why: WireWhy) -> WireError {
+        WireError { what: "workspace units", at: u32::try_from(at).unwrap_or(u32::MAX), why }
+    }
+
+    pub(crate) fn open(bytes: &'a [u8]) -> Result<Self, WireError> {
+        if bytes.get(..4) != Some(&Self::MAGIC) {
+            return Err(Self::error(0, WireWhy::Magic));
+        }
+        let count = bytes.get(4..8).ok_or_else(|| Self::error(4, WireWhy::Short))?;
+        let count = u32::from_le_bytes(count.try_into().expect("four bytes"));
+        let end = Self::directory_end(count as usize).filter(|&end| end <= bytes.len())
+            .ok_or_else(|| Self::error(4, WireWhy::Count(count)))?;
+        let packed = Self { directory: &bytes[8..end], slab: &bytes[end..] };
+        let mut prev_subject = None;
+        let mut prev_end = 0;
+        for (i, row) in packed.directory.chunks_exact(Self::ROW).enumerate() {
+            let subject = &row[..32];
+            if prev_subject.is_some_and(|prev| prev >= subject) {
+                return Err(Self::error(8 + i * Self::ROW, WireWhy::Unsorted));
+            }
+            let to = Self::end(row);
+            if to <= prev_end || to > packed.slab.len() {
+                return Err(Self::error(8 + i * Self::ROW + 64, WireWhy::Short));
+            }
+            prev_subject = Some(subject);
+            prev_end = to;
+        }
+        if prev_end != packed.slab.len() {
+            return Err(Self::error(end + prev_end, WireWhy::Trailing));
+        }
+        Ok(packed)
+    }
+
+    fn len(self) -> usize {
+        self.directory.len() / Self::ROW
+    }
+
+    fn row(self, idx: MemberIdx) -> &'a [u8] {
+        &self.directory[idx.0 * Self::ROW..(idx.0 + 1) * Self::ROW]
+    }
+
+    fn end(row: &[u8]) -> usize {
+        u32::from_le_bytes(row[64..].try_into().expect("four bytes")) as usize
+    }
+
+    pub(crate) fn index(self, name: Name) -> Option<MemberIdx> {
+        if name.kind != blaze_drive::Kind::Units {
+            return None;
+        }
+        let mut lo = 0;
+        let mut hi = self.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.row(MemberIdx(mid))[..32].cmp(&name.subject.0) {
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
+                core::cmp::Ordering::Equal => return Some(MemberIdx(mid)),
+            }
+        }
+        None
+    }
+
+    pub(crate) fn out(self, idx: MemberIdx) -> ContentId {
+        ContentId(self.row(idx)[32..64].try_into().expect("a content id"))
+    }
+
+    pub(crate) fn member(self, idx: MemberIdx) -> Result<blaze_drive::record::WholeView<'a>, WireError> {
+        let row = self.row(idx);
+        let start = idx.0.checked_sub(1).map_or(0, |prev| Self::end(self.row(MemberIdx(prev))));
+        let member = blaze_drive::record::open(&self.slab[start..Self::end(row)])?;
+        match member {
+            blaze_drive::record::Stored::Whole(member)
+                if member.name.kind == blaze_drive::Kind::Units && member.name.subject.0 == row[..32] && member.out == self.out(idx) => Ok(member),
+            _ => Err(Self::error(start, WireWhy::Magic)),
+        }
+    }
+}
 
 /// The layout's answer, as the units records it makes: the root's, and each member's by its
 /// manifest's units name.
@@ -1837,14 +1965,28 @@ pub(crate) fn syntax_of(edition: edition::Edition) -> Edition {
 /// The units task `task`: the root's or a member's, from the request's layout, copied into
 /// `frame` (the batch's); a frame that refuses the copy fails the task as a hole.
 pub fn run<'f>(laid: &Laid<'_>, task: &Task<'_>, frame: &'f Frame) -> Result<Did<'f>, CliError> {
-    let made = match laid.members.iter().find(|(name, _)| *name == task.name) {
-        _ if task.name == Name::units() => &laid.root,
-        Some((_, made)) => made,
-        None => return Err(CliError::Text { what: "a units task of a manifest the workspace's layout does not list" }),
+    let made = if task.name == laid.root.name {
+        &laid.root
+    } else {
+        let Some((_, made)) = laid.members.iter().find(|(name, _)| *name == task.name) else {
+            return Err(CliError::Text { what: "a units task of a manifest the workspace's layout does not list" });
+        };
+        made
     };
+    copy_units(laid, made, task.source, frame)
+}
+
+pub(crate) fn copy_units<'f>(laid: &Laid<'_>, made: &Made<'_>, source: ContentId, frame: &'f Frame) -> Result<Did<'f>, CliError> {
     Ok(match made.clone_in(frame) {
-        Ok(held) => Did::Done(held),
-        Err(_) => crate::work::held_refused(task.name),
+        Ok(mut held) => {
+            if made.name == laid.root.name {
+                let erased = blaze_own::Erased::new(frame);
+                let bytes = WorkspaceUnits::pack(&laid.members, source, erased.handle())?;
+                held.payload.extend_from_slice(&bytes);
+            }
+            Did::Done(held)
+        }
+        Err(_) => crate::work::held_refused(made.name),
     })
 }
 
@@ -1869,6 +2011,46 @@ mod tests {
 
     use super::*;
     use crate::sweep::FromMeta;
+
+    #[test]
+    fn workspace_units_round_trip_preserves_member_cutoffs() {
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let alloc = erased.handle();
+        let source = ContentId::of("workspace units test", b"layout");
+        let mut members = Vec::new_in(frame);
+        for path in [b"b/Cargo.toml".as_slice(), b"a/Cargo.toml"] {
+            let name = Name::manifest(path);
+            let mut member = Made::new_in(name, frame);
+            member.parts.push(Part { name: Name::file(path), locate: Locate::File { edition: 0 }, place: 10 });
+            member.find(UNREAD, (4, 8), &["one manifest finding"]);
+            member.out = parts_out(&member.parts);
+            members.push((name, member));
+        }
+        let bytes = WorkspaceUnits::pack(&members, source, alloc).expect("packed units");
+        let packed = WorkspaceUnits::open(&bytes).expect("whole workspace units");
+        assert_eq!(packed.len(), members.len());
+        for (name, made) in members.iter() {
+            let idx = packed.index(*name).expect("member index");
+            assert_eq!(packed.out(idx), made.out);
+            let record = packed.member(idx).expect("whole member units");
+            assert_eq!(record.name, *name);
+            assert_eq!(record.source, source);
+            assert_eq!(record.out, made.out);
+            assert_eq!(record.parts().next(), made.parts.first().copied());
+            assert_eq!(record.findings().next().expect("finding").message, b"one manifest finding");
+        }
+        members[0].1.parts[0].locate = Locate::File { edition: 4 };
+        members[0].1.out = parts_out(&members[0].1.parts);
+        let edited = WorkspaceUnits::pack(&members, source, alloc).expect("packed edit");
+        let edited = WorkspaceUnits::open(&edited).expect("whole edited units");
+        let unchanged = packed.index(members[1].0).expect("unchanged member");
+        let changed = packed.index(members[0].0).expect("changed member");
+        assert_eq!(packed.out(unchanged), edited.out(unchanged));
+        assert_ne!(packed.out(changed), edited.out(changed));
+    }
 
     /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
     #[derive(Clone, Copy)]

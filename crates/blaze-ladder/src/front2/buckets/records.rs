@@ -1003,17 +1003,19 @@ type ShelfAlloc = Global;
 /// `Global`, because a task's `Alloc` is not `Sync`; immutable once the stage has put them, so
 /// `Sync` by its fields. A reader reads it through a [`TableSet::lent`], which notes its reads.
 pub struct ImplShelf {
+    /// All framed payloads, with each payload starting on a 16-byte boundary.
+    slab: std::vec::Vec<u128, ShelfAlloc>,
     /// Sorted by crate key, one each.
     tables: std::vec::Vec<Shelved, ShelfAlloc>,
     /// 256-way first-byte index into `tables` by `krate.0.0[0]`.
     prefix: [u32; 257],
 }
 
-/// One crate's tables on an [`ImplShelf`]: a single 16-byte-aligned owned copy of its `bzimpl3`
-/// payload (zero per-bucket heap allocations) plus pre-validated O(1) section offsets.
+/// One crate's span in the workspace slab and its pre-validated section offsets. The framed
+/// bucket IDs and their offset/length columns provide the second level of the index.
 struct Shelved {
     krate: CrateItemKey,
-    slab: blaze_own::Box<[u128], ShelfAlloc>,
+    start: usize,
     len: usize,
     dir_off: usize,
     dir_len: usize,
@@ -1562,7 +1564,7 @@ pub fn framed_with_rows<A: core::alloc::Allocator>(
 
 impl ImplShelf {
     pub fn new(_opts: ImplShelfOpts) -> ImplShelf {
-        ImplShelf { tables: Default::default(), prefix: [0u32; 257] }
+        ImplShelf { slab: Default::default(), tables: Default::default(), prefix: [0u32; 257] }
     }
 
     /// Holds crate `krate`'s three kinds of record, copied once into a single aligned `bzimpl3` slab.
@@ -1579,7 +1581,7 @@ impl ImplShelf {
     }
 
     /// Holds crate `krate`'s records from their `bzimpl3` payload (the store's record of its
-    /// Heads task), copied once into a single 16-byte-aligned `Box<[u128], SharedAlloc<'static>>`.
+    /// Heads task), appended to the workspace's aligned slab.
     pub fn put_framed(&mut self, krate: CrateItemKey, bytes: &[u8]) -> Result<(), ShelfError> {
         let at = match self.tables.binary_search_by_key(&krate, |t| t.krate) {
             Ok(_) => return Err(ShelfError::Twice(ShelvedTwice { krate })),
@@ -1587,20 +1589,21 @@ impl ImplShelf {
         };
         let view = FramedView::open_header_unaligned(krate, bytes)?;
         view.check_full()?;
-        let words = bytes.len().div_ceil(16);
-        let mut vec: blaze_own::Vec<u128, ShelfAlloc> =
-            blaze_own::Vec::from_elem_in(0u128, words, *self.tables.allocator());
-        if !bytes.is_empty() {
-            // SAFETY: `vec` holds `words * 16 >= bytes.len()` initialized bytes aligned to 16.
-            let dst: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(vec.as_mut_ptr().cast::<u8>(), words * 16) };
-            dst[..bytes.len()].copy_from_slice(bytes);
+        // Full validation ended on a framed boundary, including the final padding.
+        let words = bytes.len() / FRAMED_ALIGN;
+        let start = self.slab.len();
+        self.slab.reserve(words);
+        // SAFETY: reserve provided words of spare space. The source cannot alias the
+        // exclusively borrowed slab, and all bit patterns are valid u128 values.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.slab.as_mut_ptr().add(start).cast::<u8>(), bytes.len());
+            self.slab.set_len(start + words);
         }
-        let slab = vec.into_boxed_slice();
         self.tables.insert(
             at,
             Shelved {
                 krate,
-                slab,
+                start,
                 len: bytes.len(),
                 dir_off: view.dir_off,
                 dir_len: view.dir_len,
@@ -1618,7 +1621,7 @@ impl ImplShelf {
 
     /// Returns the 16-byte-aligned `bzimpl3` payload bytes held for `krate`, if shelved.
     pub fn framed_bytes(&self, krate: CrateItemKey) -> Option<&[u8]> {
-        self.of(krate, RecordKind::Directory).ok().map(Shelved::bytes)
+        self.of(krate, RecordKind::Directory).ok().map(ShelvedView::bytes)
     }
 
     /// Whether crate `krate`'s tables are on the shelf.
@@ -1636,46 +1639,54 @@ impl ImplShelf {
         self.tables.is_empty()
     }
 
-    fn of(&self, krate: CrateItemKey, record: RecordKind) -> Result<&Shelved, NoTables> {
+    fn of(&self, krate: CrateItemKey, record: RecordKind) -> Result<ShelvedView<'_>, NoTables> {
         let range = prefix_range(&self.prefix, krate.0.0[0], self.tables.len());
         let slice = self.tables.get(range).ok_or(NoTables { krate, record })?;
-        slice.binary_search_by_key(&krate, |t| t.krate).ok().and_then(|at| slice.get(at)).ok_or(NoTables { krate, record })
+        let at = slice.binary_search_by_key(&krate, |t| t.krate).map_err(|_| NoTables { krate, record })?;
+        let table = &slice[at];
+        let words = &self.slab[table.start..table.start + table.len.div_ceil(FRAMED_ALIGN)];
+        // SAFETY: the span holds at least table.len initialized bytes aligned to FRAMED_ALIGN.
+        let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), table.len) };
+        Ok(ShelvedView { table, bytes })
     }
 }
 
-impl Shelved {
+struct ShelvedView<'a> {
+    table: &'a Shelved,
+    bytes: &'a [u8],
+}
+
+impl<'a> ShelvedView<'a> {
     #[inline]
-    fn bytes(&self) -> &[u8] {
-        let slice = self.slab.as_ref();
-        // SAFETY: `slice` holds `slice.len() * 16 >= self.len` initialized bytes aligned to 16.
-        let raw: &[u8] = unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), slice.len() * 16) };
-        &raw[..self.len]
+    fn bytes(self) -> &'a [u8] {
+        self.bytes
     }
 
     #[inline]
-    fn directory(&self) -> &[u8] {
-        &self.bytes()[self.dir_off..self.dir_off + self.dir_len]
+    fn directory(self) -> &'a [u8] {
+        &self.bytes[self.table.dir_off..self.table.dir_off + self.table.dir_len]
     }
 
     #[inline]
-    fn no_impls_of(&self) -> &[u8] {
-        &self.bytes()[self.no_impls_off..self.no_impls_off + self.no_impls_len]
+    fn no_impls_of(self) -> &'a [u8] {
+        &self.bytes[self.table.no_impls_off..self.table.no_impls_off + self.table.no_impls_len]
     }
 
-    fn bucket(&self, bucket: ContentId) -> Option<&[u8]> {
-        let bytes = self.bytes();
+    fn bucket(self, bucket: ContentId) -> Option<&'a [u8]> {
+        let bytes = self.bytes;
+        let table = self.table;
         let lead = bucket.0[0] as usize;
-        let lo = (read_u32_le(bytes, FRAMED_PREFIX_OFF + lead * 4) as usize).min(self.bucket_count);
-        let hi = (read_u32_le(bytes, FRAMED_PREFIX_OFF + (lead + 1) * 4) as usize).min(self.bucket_count);
+        let lo = (read_u32_le(bytes, FRAMED_PREFIX_OFF + lead * 4) as usize).min(table.bucket_count);
+        let hi = (read_u32_le(bytes, FRAMED_PREFIX_OFF + (lead + 1) * 4) as usize).min(table.bucket_count);
         if lo >= hi {
             return None;
         }
-        let ids_bytes = bytes.get(self.ids_off..self.ids_off + self.bucket_count * 32)?;
+        let ids_bytes = bytes.get(table.ids_off..table.ids_off + table.bucket_count * 32)?;
         let ids = ids_bytes.as_chunks::<32>().0;
         let rel = ids[lo..hi].binary_search(&bucket.0).ok()?;
         let idx = lo + rel;
-        let off = read_u32_le(bytes, self.offsets_off + idx * 4) as usize;
-        let len = read_u32_le(bytes, self.lens_off + idx * 4) as usize;
+        let off = read_u32_le(bytes, table.offsets_off + idx * 4) as usize;
+        let len = read_u32_le(bytes, table.lens_off + idx * 4) as usize;
         bytes.get(off..off.checked_add(len)?)
     }
 }
@@ -3402,7 +3413,7 @@ mod read_id_tests {
             assert_eq!(view.find_row_index(ik), Some((rd, bh, md)));
         }
 
-        // Put onto `ImplShelf` (single 16B-aligned `Box<[u128], SharedAlloc<'static>>`) and verify reads.
+        // Put onto the workspace slab and verify reads.
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
         shelf.put_framed(krate, &raw).expect("put_framed");
         let set = TableSet::lent(&shelf, alloc);
@@ -3436,9 +3447,21 @@ mod read_id_tests {
         let b2 = surface::build_impl_index(k2, &r2, alloc).expect("b2");
 
         let mut shelf = ImplShelf::new(ImplShelfOpts {});
-        shelf.put(k1, &b1).expect("put k1");
         shelf.put(k2, &b2).expect("put k2");
+        shelf.put(k1, &b1).expect("put k1");
+        // The sorted crate index is independent of append order and both framed
+        // records occupy adjacent, non-overlapping spans of the one allocation.
+        let bytes2 = shelf.framed_bytes(k2).expect("crate 2 span");
+        let bytes1 = shelf.framed_bytes(k1).expect("crate 1 span");
+        assert_eq!(bytes2.as_ptr(), shelf.slab.as_ptr().cast::<u8>());
+        assert_eq!(bytes2.as_ptr().wrapping_add(bytes2.len()), bytes1.as_ptr());
+        assert_eq!(bytes1.len() + bytes2.len(), shelf.slab.len() * FRAMED_ALIGN);
         let set = TableSet::lent(&shelf, alloc);
+        for (krate, records) in [(k1, &b1), (k2, &b2)] {
+            for bucket in records.buckets.iter() {
+                assert_eq!(set.bucket(krate, bucket.id).expect("packed bucket"), &bucket.bytes[..]);
+            }
+        }
         let linked = [(k1, 0usize), (k2, 1usize)];
 
         let h1 = surface::BucketKey::of(&r1[0]).hash();

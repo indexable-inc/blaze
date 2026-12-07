@@ -108,7 +108,13 @@ pub struct Kept {
     /// Lazy on-demand packs of that list's trees and its corrected files ([`Kept::lazy_trees`]),
     /// for the `UnitGraph` out they were prepared under; or why the table could not be made.
     lazy_trees: Option<(ContentId, Result<LazyTreesHeld, &'static str>)>,
+    /// Path and member-file indices used by all Heads waves over the same graph.
+    pub(crate) head_outlines: Option<crate::engine_heads::WorkspaceOutlines>,
+    /// Lazily computed once for the crate list shared by the Bodies waves.
+    scopes: Option<(ContentId, WorkspaceScopeCell)>,
 }
+
+pub(crate) type WorkspaceScopeCell = core::cell::OnceCell<Result<blaze_world::check_scope::WorkspaceScopes<'static, 'static>, blaze_own::AllocFailure>>;
 
 /// On-demand pack opener and corrected files for a command's crate list, held on `env.heap`.
 pub(crate) type LazyTreesHeld = (&'static SyncLazyTrees<'static>, &'static [(u32, &'static str, &'static str)]);
@@ -117,6 +123,14 @@ pub(crate) type LazyTreesHeld = (&'static SyncLazyTrees<'static>, &'static [(u32
 const TREES_REFUSED: &str = "the heap refused the room for the crate list's trees (body_types.rs `open_trees`)";
 
 impl Kept {
+    pub(crate) fn scopes(&mut self, graph: ContentId) -> &WorkspaceScopeCell {
+        let slot = &mut self.scopes;
+        if slot.as_ref().is_none_or(|(out, _)| *out != graph) {
+            *slot = Some((graph, WorkspaceScopeCell::new()));
+        }
+        &slot.as_ref().expect("scope cache for this graph").1
+    }
+
     /// The crate list of the `UnitGraph` input `graph`, read and opened once a command (its
     /// bytes copied out of `scratch` into `Global`, named: the command's own lifetime). `None`:
     /// the graph's world could not be made (its record says why).

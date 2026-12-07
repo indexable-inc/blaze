@@ -20,7 +20,8 @@
 //! - a file the check planned no body task of (a features-skipped target's): its place in the
 //!   root (`Root::places`, engine_check.rs `PLACE_SKIPPED`), so the walk does not open it.
 
-use blaze_drive::{Cell, Key, Name, Tool};
+use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError, WireWhy};
+use blaze_drive::record::{Stored as DriveRecord, WholeView};
 use blaze_engine::last::{LastAnswer, LastError};
 use blaze_engine::pages::{Kept, PagesError};
 use blaze_engine::CellId;
@@ -34,6 +35,47 @@ use crate::run_ids::{
     Seen, SyncAnswer, SyncWalkError, Today, Unread, cell_fact, open_record,
 };
 use crate::store::{Store, StoreSnapshot};
+use crate::units::WorkspaceUnits;
+
+#[derive(Clone, Copy)]
+struct UnitsRecord<'a> {
+    root: WholeView<'a>,
+    members: WorkspaceUnits<'a>,
+}
+
+impl<'a> UnitsRecord<'a> {
+    fn open(bytes: &'a [u8]) -> Result<Self, WireError> {
+        let DriveRecord::Whole(root) = blaze_drive::record::open(bytes)? else {
+            return Err(Self::error(WireWhy::Magic));
+        };
+        if root.name != Name::units() {
+            return Err(Self::error(WireWhy::Magic));
+        }
+        Ok(Self { root, members: WorkspaceUnits::open(root.payload)? })
+    }
+
+    fn row(self, name: Name) -> Result<WholeView<'a>, WireError> {
+        if name == self.root.name {
+            return Ok(self.root);
+        }
+        let idx = self.members.index(name).ok_or_else(|| Self::error(WireWhy::Count(0)))?;
+        self.members.member(idx)
+    }
+
+    fn error(why: WireWhy) -> WireError {
+        WireError { what: "workspace units", at: 0, why }
+    }
+
+    fn visit<E>(self, name: Name, seen: &mut dyn FnMut(Seen<'_>) -> Result<(), E>, refused: impl FnOnce(WireError) -> E) -> Result<bool, E> {
+        let row = self.row(name).map_err(refused)?;
+        for part in row.parts() {
+            seen(Seen::Part(part))?;
+        }
+        let payload = if name == self.root.name { &[][..] } else { row.payload };
+        seen(Seen::Payload(payload))?;
+        Ok(true)
+    }
+}
 
 /// Where the record of a row is: the key the driver put it under.
 pub(crate) trait Records: Sync {
@@ -119,11 +161,12 @@ pub(crate) struct EngineAnswer<'q, 'a, 's, 'm> {
     answer: &'q blaze_engine::Answer<'a>,
     records: &'q dyn Records,
     store: &'s mut dyn Store<'m>,
+    units: Option<(Key, UnitsRecord<'m>)>,
 }
 
 impl<'q, 'a, 's, 'm> EngineAnswer<'q, 'a, 's, 'm> {
     pub(crate) fn new(answer: &'q blaze_engine::Answer<'a>, records: &'q dyn Records, store: &'s mut dyn Store<'m>) -> Self {
-        EngineAnswer { answer, records, store }
+        EngineAnswer { answer, records, store, units: None }
     }
 
     /// A page the stored answer refused while a point read answered `None`: stops the question
@@ -159,6 +202,26 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
             self.refused(name)?;
             return Ok(false);
         };
+        if name.kind == Kind::Units {
+            let refused = |why| RunIdsError::AnswerRecord { name, why };
+            let (key, units) = match self.units {
+                Some(cached) => cached,
+                None => {
+                    let held = match self.store.get(cx, at) {
+                        Ok(Some(held)) => held,
+                        Ok(None) => return Err(RunIdsError::AnswerGone { name }),
+                        Err(why) => return Err(RunIdsError::AnswerStore { name, why }),
+                    };
+                    let cached = (at, UnitsRecord::open(held.bytes).map_err(refused)?);
+                    self.units = Some(cached);
+                    cached
+                }
+            };
+            if key != at {
+                return Err(refused(UnitsRecord::error(WireWhy::Magic)));
+            }
+            return units.visit(name, seen, refused);
+        }
         open_record(cx, &mut *self.store, name, at, seen)
     }
 
@@ -279,13 +342,20 @@ impl Answer for EngineAnswer<'_, '_, '_, '_> {
 pub(crate) struct SyncEngineAnswer<'r, 's> {
     records: &'r dyn Records,
     snapshot: &'s StoreSnapshot,
+    units: std::sync::OnceLock<(Key, Result<UnitsRecord<'s>, UnitsReadError>)>,
+}
+
+enum UnitsReadError {
+    Missing,
+    Store(blaze_cas::plain::SnapshotError),
+    Record(WireError),
 }
 
 impl<'r, 's> SyncEngineAnswer<'r, 's> {
     /// Lock-free `Sync` answer over `Standing::records()` and a committed [`StoreSnapshot`];
     /// returns `None` when `records` does not support fast bulk `row_facts_and_record` lookups.
     pub(crate) fn from_records(records: &'r dyn Records, snapshot: &'s StoreSnapshot) -> Option<Self> {
-        records.supports_sync_walk().then_some(SyncEngineAnswer { records, snapshot })
+        records.supports_sync_walk().then_some(SyncEngineAnswer { records, snapshot, units: std::sync::OnceLock::new() })
     }
 }
 
@@ -302,6 +372,26 @@ impl SyncAnswer for SyncEngineAnswer<'_, '_> {
         let Some(at) = record else {
             return Ok(false);
         };
+        if name.kind == Kind::Units {
+            let refused = |why| SyncWalkError::AnswerRecord { name, why };
+            let (key, units) = self.units.get_or_init(|| {
+                let record = match self.snapshot.get(at) {
+                    Ok(Some(bytes)) => UnitsRecord::open(bytes).map_err(UnitsReadError::Record),
+                    Ok(None) => Err(UnitsReadError::Missing),
+                    Err(why) => Err(UnitsReadError::Store(why)),
+                };
+                (at, record)
+            });
+            if *key != at {
+                return Err(refused(UnitsRecord::error(WireWhy::Magic)));
+            }
+            return match units {
+                Ok(units) => units.visit(name, seen, refused),
+                Err(UnitsReadError::Missing) => Err(SyncWalkError::AnswerGone { name }),
+                Err(UnitsReadError::Store(why)) => Err(SyncWalkError::SnapshotStore { name, key: at, why: why.clone() }),
+                Err(UnitsReadError::Record(why)) => Err(refused(*why)),
+            };
+        }
         let bytes = self
             .snapshot
             .get(at)

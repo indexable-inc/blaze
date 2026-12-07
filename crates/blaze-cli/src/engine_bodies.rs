@@ -93,6 +93,8 @@ use crate::work;
 /// Why engine_bodies.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    /// A failed standing probe leaves the scope to the path that reports its refusal.
+    ScopeStandingProbe,
     /// The error's words are written into the refusal said or returned for it.
     SaidInRefusal,
     /// The snapshot's error whose words a member group's shared front state holds.
@@ -105,6 +107,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::ScopeStandingProbe => "scope-standing-probe: a failed scope probe prevents standing; scope construction reports the refusal",
             Ignore::SaidInRefusal => "said-in-refusal: the scope's cause is written into the member's refusal, a notes record of words by design (`refuse_all`: each body's stored refusal text); the member is refused, never checked as if it had read",
             Ignore::GroupFrontWords => "group-front-words: a member group's front state is made once and shared by each of its bodies, which surface it (`GroupFrontState::Error`, words by design); the snapshot's refusal is in them and no body is checked without the front",
             Ignore::D189Snapshot => "d189-snapshot: optional D189 held-bodies snapshot open failed; returning None falls through to standard per-body parsing",
@@ -1755,10 +1758,20 @@ impl OpenWorld for ByNeed {
 /// Whether every crate of member `at`'s check scope has a names input this command, read from
 /// the names stage alone (no record is opened): `false` when the scope would be cut at an input,
 /// or cannot be made, so the caller opens it whole and `scope_of` words the refusal.
-fn scope_inputs_whole(names: NamesInputs<'_, '_>, list: &blaze_world::crate_list::CrateList<'static>, at: usize, own: &crate::front_load::CrateRecords<'_>, g: blaze_own::Alloc<'static>) -> bool {
-    let no_core = blaze_scope::names_record::NamesRecord::open(own.names_proof).crate_root().head().no_core;
-    let Ok(checked) = blaze_world::check_scope::check_scope_in(list, at, no_core, g) else { return false };
-    checked.crates().all(|one| names.input_of(blaze_drive::key::crate_scope_name(&list.key(one))).is_some())
+fn scope_inputs_whole(
+    ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>,
+    scopes: &WorkspaceScopeSetup<'_>,
+    at: usize,
+    no_core: bool,
+) -> bool {
+    let checked = match scopes.checked(ctx, at, no_core) {
+        Ok(checked) => checked,
+        Err(cause) => {
+            bstd::error::ignored(cause, Ignore::ScopeStandingProbe);
+            return false;
+        }
+    };
+    checked.crates().all(|one| scopes.input_of(ctx, one).is_some())
 }
 
 /// Shared inputs for [`stands`], [`stands_below`], and [`stands_as`], constructed once per
@@ -3051,6 +3064,7 @@ struct GroupsStage1Ctx<'a, 'h, 'e, 'n, 'o, 'f, 'snap> {
     graph: Input,
     names: NamesInputs<'h, 'n>,
     list: &'a blaze_world::crate_list::CrateList<'static>,
+    scope_closures: &'a crate::body_types::WorkspaceScopeCell,
     grains: &'a ReadGrains<'static>,
     today: crate::engine_members_record::Header,
     stood_view: Option<&'a crate::engine_members_record::View<'static>>,
@@ -3092,9 +3106,49 @@ struct GroupsStage1State<'f, 'r, 'h, 'snap> {
 }
 
 /// Lazy caches local to Stage 1's member scan loop.
-struct Stage1Scratch<'h, 'o> {
+struct Stage1Scratch<'h, 'o, 'f, 'r> {
     plan_cuts: Option<crate::engine_plan_cfg::PlanCuts<'h, 'o, 'static>>,
     outlined_by_path: Option<Vec<(&'h [u8], usize), blaze_own::Alloc<'static>>>,
+    scopes: WorkspaceScopeSetup<'f>,
+    records: crate::front_load::CrateRecordsCache<'r>,
+}
+
+type ScopeInputSlot = core::cell::OnceCell<Option<Input>>;
+type ScopeRowSlot<'f> = core::cell::OnceCell<ByNeedScopeRow<'f>>;
+
+/// One coordinator's crate-indexed lookups. A standing pass that visits no scopes
+/// never materializes the transitive table or resolves a dependency's Names input.
+struct WorkspaceScopeSetup<'f> {
+    inputs: Vec<ScopeInputSlot, blaze_own::Alloc<'static>>,
+    rows: Vec<[ScopeRowSlot<'f>; 2], blaze_own::Alloc<'static>>,
+}
+
+impl<'f> WorkspaceScopeSetup<'f> {
+    fn new(count: usize, g: blaze_own::Alloc<'static>) -> Self {
+        let mut inputs = Vec::with_capacity_in(count, g);
+        let mut rows = Vec::with_capacity_in(count, g);
+        inputs.resize_with(count, core::cell::OnceCell::new);
+        rows.resize_with(count, || [core::cell::OnceCell::new(), core::cell::OnceCell::new()]);
+        Self { inputs, rows }
+    }
+
+    fn checked<'a>(
+        &self,
+        ctx: &GroupsStage1Ctx<'a, '_, '_, '_, '_, '_, '_>,
+        at: usize,
+        no_core: bool,
+    ) -> Result<blaze_world::check_scope::CheckScope<'a>, ScopeRefusal> {
+        use blaze_world::check_scope::{ScopeError, WorkspaceScopes};
+        let scopes = ctx.scope_closures.get_or_init(|| WorkspaceScopes::new(ctx.list, ctx.g));
+        match scopes {
+            Ok(scopes) => scopes.get(at, no_core).map_err(|error| ScopeRefusal::CheckScope { error }),
+            Err(why) => Err(ScopeRefusal::CheckScope { error: ScopeError::Memory { owner: CrateGraph::name(ctx.list, at), why: *why } }),
+        }
+    }
+
+    fn input_of(&self, ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>, at: usize) -> Option<Input> {
+        *self.inputs[at].get_or_init(|| ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(at))))
+    }
 }
 
 /// Copyable identity and timing anchor for one member iteration in Stage 1.
@@ -3403,47 +3457,41 @@ fn build_member_group<'f, 'r>(
     own: Input,
     env: Option<EnvLent<'f, 'f>>,
     script: Option<Name>,
-    whole_scope: Option<MadeScope<'r>>,
+    whole_scope: Option<MadeScope<'f, 'r>>,
 ) -> BuiltMemberGroup<'f, 'r> {
-    let Some((mut scope, unopened, whole)) = whole_scope else {
+    let Some(made) = whole_scope else {
         return BuiltMemberGroup { whole: true, cut_words: None, cut_missing: None, scope_cells: slot.own_cells, group: None };
     };
-    let cut_words = scope.cut_cause(ctx.list).map(|cause| crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its member's {cause}")));
-    let cut_missing = match scope.cut {
-        Some((at, CutWhy::NoNamesRecord { failed })) => Some((blaze_drive::key::crate_scope_name(&ctx.list.key(at)), failed)),
-        _ => None,
-    };
-    let mut cut_reads: Vec<Name, Global> = Vec::new_in(Global);
-    cut_reads.push(slot.own_name);
-    cut_reads.extend(scope.scope.iter().copied());
-    cut_reads.extend(scope.cut_name(ctx.list));
-    let scope_cells = scope_cells_of(ctx.graph.name, ctx.grains, &cut_reads, ctx.frame, ctx.g);
-    for name in &mut scope.scope {
-        #[cfg(test)]
-        if ctx.all_dependencies_settled && *name != own.name {
-            *name = ctx.graph.name;
-            continue;
-        }
-        *name = ctx.grains.place(CellId { of: *name, cell: WHOLE }, false).of;
-    }
-    scope.scope.sort_unstable();
-    scope.scope.dedup();
-    if let Some(ref rest) = unopened {
-        for one in rest.iter() {
-            ctx.listings.record_scope_key(one.key, one.input.at);
-        }
-    } else {
-        for one in scope.crates.iter() {
-            if let Some(inp) = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(one.world_at))) {
-                ctx.listings.record_scope_key(one.records.key, inp.at);
+    let (crates, lang, names, scope_cells, cut_words, cut_missing) = match made {
+        MadeScope::ByNeed { own, row } => (GroupCrates::ByNeed { own, rest: row.rest }, row.lang, row.names, row.cells, row.cut_words, row.cut_missing),
+        MadeScope::Opened(mut scope) => {
+            let mut cut_reads: Vec<Name, Global> = Vec::new_in(Global);
+            cut_reads.push(slot.own_name);
+            cut_reads.extend(scope.scope.iter().copied());
+            cut_reads.extend(scope.cut_name(ctx.list));
+            let cells = scope_cells_of(ctx.graph.name, ctx.grains, &cut_reads, ctx.frame, ctx.g);
+            for name in &mut scope.scope {
+                *name = placed_scope_name(ctx, own.name, *name);
             }
+            scope.scope.sort_unstable();
+            scope.scope.dedup();
+            for one in scope.crates.iter() {
+                if let Some(inp) = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(one.world_at))) {
+                    ctx.listings.record_scope_key(one.records.key, inp.at);
+                }
+            }
+            let (cut_words, cut_missing) = member_scope_cut(ctx, &scope.cut);
+            (
+                GroupCrates::Opened(scope.crates),
+                &*ctx.frame.alloc_slice_copy(&scope.lang),
+                &*ctx.frame.alloc_slice_copy(&scope.scope),
+                cells,
+                cut_words,
+                cut_missing,
+            )
         }
-    }
-    let crates = match (unopened, scope.crates.first().copied()) {
-        (None, _) => Some(GroupCrates::Opened(scope.crates)),
-        (Some(rest), Some(own)) => Some(GroupCrates::ByNeed { own, rest }),
-        (Some(_), None) => None,
     };
+    let whole = cut_words.is_none();
     let d189_parts = match ctx.snapshot.get(own.at) {
         Ok(Some(bytes)) => match blaze_drive::record::open(bytes) {
             Ok(blaze_drive::record::Stored::Whole(whole)) => crate::engine_body_plan::d189_parts_of(own.name, &whole),
@@ -3455,15 +3503,15 @@ fn build_member_group<'f, 'r>(
             None
         }
     };
-    let group = crates.map(|crates| Group {
+    let group = Some(Group {
         list: *ctx.list,
         own: own.name,
         tool: ctx.handles.tool,
         crates,
         env,
         script,
-        lang: scope.lang,
-        scope: scope.scope,
+        lang,
+        scope: names,
         front: bstd::sync::Once::new("bodies group front"),
         bodies: 0,
         goals: bstd::sync::Once::new("bodies group goals"),
@@ -3472,6 +3520,28 @@ fn build_member_group<'f, 'r>(
         d189_parts,
     });
     BuiltMemberGroup { whole, cut_words, cut_missing, scope_cells, group }
+}
+
+fn placed_scope_name(ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>, _own: Name, name: Name) -> Name {
+    #[cfg(test)]
+    if ctx.all_dependencies_settled && name != _own {
+        return ctx.graph.name;
+    }
+    ctx.grains.place(CellId { of: name, cell: WHOLE }, false).of
+}
+
+fn member_scope_cut(
+    ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, '_, '_>,
+    cut: &Option<(usize, CutWhy)>,
+) -> (Option<&'static str>, Option<(Name, bool)>) {
+    let Some((at, why)) = cut else { return (None, None) };
+    let cause = CutCause { krate: CrateGraph::name(ctx.list, *at), why };
+    let words = crate::engine_head_notes::leak(ctx.heap.alloc(), format_args!("its member's {cause}"));
+    let missing = match why {
+        CutWhy::NoNamesRecord { failed } => Some((blaze_drive::key::crate_scope_name(&ctx.list.key(*at)), *failed)),
+        CutWhy::Unreadable(_) => None,
+    };
+    (Some(words), missing)
 }
 
 /// Finalizes one visited member in Stage 1: records `not_held`/`held_kept`, computes refusal
@@ -3607,7 +3677,7 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
     store: &mut dyn crate::store::Store<'r>,
     read: &mut EngineRecords<'r>,
     state: &mut GroupsStage1State<'f, 'r, 'h, 'snap>,
-    scratch: &mut Stage1Scratch<'h, 'o>,
+    scratch: &mut Stage1Scratch<'h, 'o, 'f, 'r>,
     slot: Stage1Member<'f>,
 ) -> Result<Result<(), Stop<'f>>, CliError> {
     use crate::engine_members_record as rec;
@@ -3627,7 +3697,7 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
         _ => None,
     };
     let reach = resolve_member_reach(ctx, &slot, kept_below, found, &mut scratch.plan_cuts)?;
-    let Some(own) = ctx.names.input_of(blaze_drive::key::crate_scope_name(&ctx.list.key(slot.member))) else {
+    let Some(own) = scratch.scopes.input_of(ctx, slot.member) else {
         let why = if ctx.names.failed(slot.own_name) { rec::RefusedWhy::ScopeFailed } else { rec::RefusedWhy::NoNamesTask };
         push_refused_member_files(
             &mut state.member_files,
@@ -3646,13 +3716,11 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
     if slot.again.is_none() {
         state.members.push(own.name);
     }
-    let krate = CrateGraph::name(ctx.list, slot.member);
-    let mut whole_scope: Option<MadeScope<'r>> = None;
+    let mut whole_scope = None;
     let own_records = if O::BY_NEED {
-        match read.scope_records(cx, store, &own, ctx.list.key(slot.member), krate, g) {
-            Ok(records) => records,
-            Err(error) => {
-                let cause = ScopeRefusal::Records { krate, at: slot.member, error };
+        match scratch.records.records_of(read, cx, store, ctx.names, ctx.list, slot.member, g) {
+            Ok((_, records)) => records,
+            Err(cause) => {
                 push_refused_member_files(
                     &mut state.member_files,
                     slot.unit,
@@ -3669,10 +3737,10 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
             }
         }
     } else {
-        match scope_of(read, cx, store, ctx.names, ctx.list, slot.member, ctx.heap) {
-            Ok((scope, whole)) => {
+        match scope_of_cached(&mut scratch.records, read, cx, store, ctx.names, ctx.list, slot.member, ctx.heap) {
+            Ok((scope, _)) => {
                 let own_records = scope.own_records;
-                whole_scope = Some((scope, None, whole));
+                whole_scope = Some(MadeScope::Opened(scope));
                 own_records
             }
             Err(cause) => {
@@ -3721,14 +3789,14 @@ fn visit_stage1_member<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
         && ctx.names.stage().results.is_empty()
         && ctx.grains_entered.iter().all(|name| name.kind != Kind::CrateScope)
         && ctx.planted_unreadable.is_none();
-    let defer_present = ctx.planted_unreadable.is_none();
+    let no_core = blaze_scope::names_record::NamesRecord::open(own_records.names_proof).crate_root().head().no_core;
     let needs_scope = !O::BY_NEED
         || !probed.owed_files.is_empty()
         || !probed.probed_ok
-        || (!defer_scope_inputs && !scope_inputs_whole(ctx.names, ctx.list, slot.member, &own_records, g));
+        || (!defer_scope_inputs && !scope_inputs_whole(ctx, &scratch.scopes, slot.member, no_core));
     state.tally.scopes_needed = state.tally.scopes_needed.saturating_add(u32::from(needs_scope));
     if needs_scope && whole_scope.is_none() {
-        match scope_by_need(ctx.names, ctx.list, slot.member, own_records, ctx.snapshot, ctx.planted_unreadable, (defer_scope_inputs, defer_present), ctx.heap)? {
+        match scope_by_need(ctx, &scratch.scopes, slot.member, own_records, no_core, defer_scope_inputs)? {
             Ok(made) => whole_scope = Some(made),
             Err(cause) => {
                 state.heads.truncate(heads_at);
@@ -3790,7 +3858,13 @@ fn groups_stage1_collect<'f, 'r, 'h, 'o, 'snap, O: OpenWorld, S: SetupInputs>(
                     .binary_search(&blaze_drive::key::crate_scope_name(&ctx.list.key(at)))
                     .is_ok())
     });
-    let mut scratch = Stage1Scratch { plan_cuts: None, outlined_by_path: None };
+    let count = CrateGraph::len(ctx.list);
+    let mut scratch = Stage1Scratch {
+        plan_cuts: None,
+        outlined_by_path: None,
+        scopes: WorkspaceScopeSetup::new(count, g),
+        records: crate::front_load::CrateRecordsCache::new(count, g),
+    };
     let mut below: Vec<(usize, u32), blaze_own::Alloc<'static>> = Vec::new_in(g);
     let mut below_at = 0usize;
 
@@ -4299,16 +4373,16 @@ struct Group<'f, 'r> {
     tool: blaze_drive::Tool,
     /// Its scope's crates in reader order, the member at 0: opened at the setup, or past the
     /// member each at its first question ([`GroupCrates`]).
-    crates: GroupCrates<'r>,
+    crates: GroupCrates<'f, 'r>,
     /// The member's environment, what its bodies' `env!` read: its crate list facts with its
     /// build script's outputs joined (body_types.rs `owner_env_by`), lent to each run, and the
     /// script run read for it (a `Script` task's WHOLE cell), in every body's read list.
     env: Option<EnvLent<'f, 'f>>,
     script: Option<Name>,
     /// The places of its lang crates among `crates`.
-    lang: Vec<usize, Global>,
+    lang: &'f [usize],
     /// Each scope crate's `CrateScope` name, sorted: the whole graph's bucket fact widens to these.
-    scope: Vec<Name, Global>,
+    scope: &'f [Name],
     /// Group-scoped lang-item index and receiver pointers loaded from `BSF1` CAS or built at most
     /// once per member group across all stretches and workers (zero per-stretch rebuilds, zero
     /// stretch-frame growth).
@@ -4364,7 +4438,7 @@ impl<'f, 'r> Group<'f, 'r> {
                 };
                 crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope {
                     own: bound_own,
-                    rest: rest.as_slice(),
+                    rest,
                     records,
                 })
             }
@@ -4374,16 +4448,16 @@ impl<'f, 'r> Group<'f, 'r> {
 
 /// A group's scope crates in reader order, the member at 0: the two arms of piece C (a) (rule
 /// 78, the arms of [`OpenWorld`]). [`GroupCrates::Opened`]: every crate's records opened at the
-/// setup ([`Whole`], [`scope_of`]); [`GroupCrates::ByNeed`]: the member's alone, every other
+/// setup ([`Whole`], [`scope_of_cached`]); [`GroupCrates::ByNeed`]: the member's alone, every other
 /// crate's at the first question a body job asks of it (the request's
 /// [`crate::front_load::ScopeRecords`], [`scope_by_need`]). Both answer every question alike: the
 /// engine tests' oracle runs [`Whole`] against [`ByNeed`].
-enum GroupCrates<'r> {
+enum GroupCrates<'f, 'r> {
     Opened(Vec<Crate<'r>, Global>),
-    ByNeed { own: Crate<'r>, rest: Vec<crate::front_load::Unopened, Global> },
+    ByNeed { own: Crate<'r>, rest: &'f [crate::front_load::Unopened] },
 }
 
-impl<'r> GroupCrates<'r> {
+impl<'r> GroupCrates<'_, 'r> {
     fn len(&self) -> usize {
         match self {
             GroupCrates::Opened(crates) => crates.len(),
@@ -4414,7 +4488,7 @@ impl<'r> GroupCrates<'r> {
     fn keys(&self) -> impl Iterator<Item = blaze_id::CrateItemKey> + '_ {
         let (opened, own, rest) = match self {
             GroupCrates::Opened(crates) => (&crates[..], None, &[][..]),
-            GroupCrates::ByNeed { own, rest } => (&[][..], Some(own.records.key), &rest[..]),
+            GroupCrates::ByNeed { own, rest } => (&[][..], Some(own.records.key), *rest),
         };
         opened.iter().map(|one| one.records.key).chain(own).chain(rest.iter().map(|one| one.key))
     }
@@ -4423,7 +4497,7 @@ impl<'r> GroupCrates<'r> {
     fn scope<'a>(&'a self, records: &'a dyn crate::front_load::OpenByNeed) -> crate::run_names::ScopeCrates<'a, 'a> {
         match self {
             GroupCrates::Opened(crates) => crate::run_names::ScopeCrates::Opened(&crates[..]),
-            GroupCrates::ByNeed { own, rest } => crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope { own: *own, rest: &rest[..], records }),
+            GroupCrates::ByNeed { own, rest } => crate::run_names::ScopeCrates::ByNeed(crate::run_names::ByNeedScope { own: *own, rest, records }),
         }
     }
 
@@ -4449,7 +4523,7 @@ impl<'r> GroupCrates<'r> {
 }
 
 /// One crate's check scope with its records opened: what the Heads stage files a crate's impls
-/// over and the Bodies stage checks a member's bodies over ([`scope_of`], the one rule of both).
+/// over and the Bodies stage checks a member's bodies over ([`scope_of_cached`], the one rule of both).
 pub(crate) struct Scope<'r> {
     /// The crate's own records.
     pub(crate) own_records: crate::front_load::CrateRecords<'r>,
@@ -4511,7 +4585,7 @@ impl core::fmt::Display for CutCause<'_> {
     }
 }
 
-/// Why crate `at` has no check scope at all ([`scope_of`]): each drop the read could meet,
+/// Why crate `at` has no check scope at all ([`scope_of_cached`]): each drop the read could meet,
 /// typed, with the crate named (rule 19).
 #[derive(Debug)]
 pub(crate) enum ScopeRefusal {
@@ -4614,120 +4688,110 @@ pub(crate) fn scope_of_cached<'r>(
     Ok((scope, whole))
 }
 
-/// Crate `at`'s check scope (blaze-world check_scope.rs `check_scope_in`), each crate's
-/// records read in place through `read` (engine_records.rs), and whether every crate of it had
-/// records (`false`: the scope was cut, [`Scope::cut`] says where and why, and the caller refuses by
-/// name). Refused: the crate's own names record or its scope could not be read, the cause typed
-/// ([`ScopeRefusal`]); nothing is dropped (rule 3).
-#[expect(clippy::too_many_arguments, reason = "a stage's handles, each named")]
-pub(crate) fn scope_of<'r>(read: &mut EngineRecords<'r>, cx: &Cx, store: &mut dyn crate::store::Store<'r>, names: NamesInputs<'_, '_>, list: &blaze_world::crate_list::CrateList<'static>, at: usize, heap: &'static blaze_own::Heap) -> Result<(Scope<'r>, bool), ScopeRefusal> {
-    let mut cache = crate::front_load::CrateRecordsCache::new(CrateGraph::len(list), heap.alloc());
-    scope_of_cached(&mut cache, read, cx, store, names, list, at, heap)
-}
-
-/// Crate `at`'s check scope MADE BY NEED (piece C (a)) over its own records `own_records`, which
-/// the caller read: the crates, their order, the lang places and the names as [`scope_of`] makes
-/// them (blaze-world check_scope.rs `check_scope_in`), the member alone opened ([`Scope::crates`]
-/// holds it alone); each crate past it found by its names input and checked present in the
-/// committed `snapshot`, never opened ([`crate::front_load::present`]: one lookup, no byte of the
-/// record read), returned unopened in reader order for the request's
-/// [`LazyScopeRecords`]. When `defer_inputs` is true (a standing member visited below its heads
-/// on the ready driver with no `CrateScope` entered this request and no planted unreadable crate),
-/// its scope already stood whole in the members record, so each dependency crate's `names.input_of`
-/// and snapshot lookup are deferred to its first actual question in [`LazyScopeRecords`], avoiding
-/// reading ~900 unused `CrateScope` task pages upfront.
-/// Cut where [`scope_of`] cuts, by the same causes: a crate
-/// with no names input, a record not in the store or not in place, or the crate the tests plant
-/// unreadable (`planted`, engine_records.rs `plant_unreadable`), read as [`scope_of`] reads it.
-/// A record that is present and does not open is found at its first question and refuses the
-/// bodies of the job that asked it (front_load.rs `StoreLoad::refused`). `Err`: the store's
-/// snapshot refused a lookup, named with the member (rule 3).
-#[expect(clippy::too_many_arguments, reason = "the scope builder's handles, each named")]
-fn scope_by_need<'r>(
-    names: NamesInputs<'_, '_>,
-    list: &blaze_world::crate_list::CrateList<'static>,
+/// Reuses the crate-indexed closure and projected cells for units with the same owner.
+/// Standing units can defer resolving dependency Names inputs until their first record read.
+fn scope_by_need<'f, 'r>(
+    ctx: &GroupsStage1Ctx<'_, '_, '_, '_, '_, 'f, '_>,
+    scopes: &WorkspaceScopeSetup<'f>,
     at: usize,
     own_records: crate::front_load::CrateRecords<'r>,
-    snapshot: &StoreSnapshot,
-    planted: Option<&'static str>,
-    (defer_inputs, defer_present): (bool, bool),
-    heap: &'static blaze_own::Heap,
-) -> Result<Result<MadeScope<'r>, ScopeRefusal>, CliError> {
-    let g = heap.alloc();
-    let name_at = |at: usize| blaze_drive::key::crate_scope_name(&list.key(at));
-    let krate = CrateGraph::name(list, at);
-    if !defer_inputs && names.input_of(name_at(at)).is_none() {
-        return Ok(Err(ScopeRefusal::NoNamesRecord { krate, at, failed: names.failed(name_at(at)) }));
+    no_core: bool,
+    defer_inputs: bool,
+) -> Result<Result<MadeScope<'f, 'r>, ScopeRefusal>, CliError> {
+    let list = ctx.list;
+    let own = Crate { records: own_records, name: CrateGraph::name(list, at), package: list.shown_from(at), world_at: at };
+    // The no_core bit is part of the shared own records. A deferred input row may differ
+    // from a resolved row because a missing Names input cuts the resolved scope.
+    let slot = &scopes.rows[at][usize::from(defer_inputs)];
+    if let Some(&row) = slot.get() {
+        return Ok(Ok(MadeScope::ByNeed { own, row }));
     }
-    let no_core = blaze_scope::names_record::NamesRecord::open(own_records.names_proof).crate_root().head().no_core;
-    let checked = match blaze_world::check_scope::check_scope_in(list, at, no_core, g) {
+    let checked = match scopes.checked(ctx, at, no_core) {
         Ok(checked) => checked,
-        Err(error) => return Ok(Err(ScopeRefusal::CheckScope { error })),
+        Err(cause) => return Ok(Err(cause)),
     };
-    let mut scope = Scope { own_records, crates: Vec::new_in(Global), lang: Vec::new_in(Global), scope: Vec::new_in(Global), cut: None };
-    lang_places_of(&checked, list, &mut scope.lang);
-    let mut rest: Vec<crate::front_load::Unopened, Global> = Vec::with_capacity_in(checked.readers().len().saturating_sub(1), Global);
-    let mut whole = true;
-    for one in checked.crates() {
-        let scope_name = name_at(one);
+    let own_name = blaze_drive::key::crate_scope_name(&list.key(at));
+    let mut lang = Vec::new_in(ctx.g);
+    lang_places_of(&checked, list, &mut lang);
+    let mut rest = Vec::with_capacity_in(checked.readers().len().saturating_sub(1), ctx.g);
+    let mut cut = None;
+    for one in checked.crates().skip(1) {
+        let key = list.key(one);
+        let scope_name = blaze_drive::key::crate_scope_name(&key);
         let name = CrateGraph::name(list, one);
-        if one == at {
-            // The owner, first of `check_scope_in`'s crates: reader crate 0, opened.
-            scope.crates.push(Crate { records: own_records, name, package: list.shown_from(one), world_at: one });
-            scope.scope.push(scope_name);
-            continue;
-        }
-        if defer_inputs {
-            // Standing member on the ready driver: its scope stood whole in the members record
-            // and no `CrateScope` ran this request. Defer `names.input_of` and `snapshot.get`
-            // to the first actual question of `one` (`LazyScopeRecords`).
-            rest.push(crate::front_load::Unopened {
-                input: Input { name: scope_name, at: Key::default(), out: ABSENT },
-                key: list.key(one),
-                world_at: one,
-                name,
-                package: list.shown_from(one),
-            });
-            scope.scope.push(scope_name);
-            continue;
-        }
-        let Some(input) = names.input_of(scope_name) else {
-            whole = false;
-            scope.cut = Some((one, CutWhy::NoNamesRecord { failed: names.failed(scope_name) }));
+        let input = if defer_inputs {
+            Input { name: scope_name, at: Key::default(), out: ABSENT }
+        } else if let Some(input) = scopes.input_of(ctx, one) {
+            input
+        } else {
+            cut = Some((one, CutWhy::NoNamesRecord { failed: ctx.names.failed(scope_name) }));
             break;
         };
-        let unopened = crate::front_load::Unopened { input, key: list.key(one), world_at: one, name, package: list.shown_from(one) };
-        if !defer_present {
-            let present: Result<(), crate::engine_records::ReadError> = if planted == Some(name) {
+        let unopened = crate::front_load::Unopened { input, key, world_at: one, name, package: list.shown_from(one) };
+        if let Some(planted) = ctx.planted_unreadable {
+            let present: Result<(), crate::engine_records::ReadError> = if planted == name {
                 Err(crate::front_load::LoadError::NotInStore { name: input.name, at: input.at }.into())
             } else {
-                // The snapshot's own refusal, carried (was its words in `CliError::Text`).
-                crate::front_load::present(snapshot, &unopened).map_err(|why| {
+                crate::front_load::present(ctx.snapshot, &unopened).map_err(|why| {
                     CliError::Store(crate::store::StoreFailure::SnapshotRead {
                         reading: "record read for a check scope (front_load.rs `present`)",
-                        of: crate::engine_head_notes::leak(g, format_args!("{} (its check scope's crate {name})", list.root(at))),
+                        of: crate::engine_head_notes::leak(ctx.g, format_args!("{} (its check scope's crate {name})", list.root(at))),
                         key: input.at,
                         why,
                     })
                 })?
             };
             if let Err(error) = present {
-                whole = false;
-                scope.cut = Some((one, CutWhy::Unreadable(error)));
+                cut = Some((one, CutWhy::Unreadable(error)));
                 break;
             }
         }
+        ctx.listings.record_scope_key(key, input.at);
         rest.push(unopened);
-        scope.scope.push(input.name);
     }
-    scope.scope.sort_unstable();
-    Ok(Ok((scope, Some(rest), whole)))
+    let mut names = Vec::with_capacity_in(rest.len() + 1, ctx.g);
+    names.push(own_name);
+    names.extend(rest.iter().map(|one| one.input.name));
+    let cut_name = cut.as_ref().map(|(one, _)| blaze_drive::key::crate_scope_name(&list.key(*one)));
+    let mut cells = Vec::with_capacity_in(names.len() + 2, ctx.g);
+    cells.push(CellId { of: ctx.graph.name, cell: WHOLE });
+    cells.extend(names.iter().copied().chain(cut_name).map(|name| ctx.grains.place(CellId { of: name, cell: WHOLE }, false)));
+    cells.sort_unstable();
+    cells.dedup();
+    for name in &mut names {
+        *name = placed_scope_name(ctx, own_name, *name);
+    }
+    names.sort_unstable();
+    names.dedup();
+    let (cut_words, cut_missing) = member_scope_cut(ctx, &cut);
+    if let Some((_, CutWhy::Unreadable(error))) = cut {
+        bstd::error::ignored(error, Ignore::SaidInRefusal);
+    }
+    let row = *slot.get_or_init(|| ByNeedScopeRow {
+        rest: ctx.frame.alloc_slice_copy(&rest),
+        lang: ctx.frame.alloc_slice_copy(&lang),
+        names: ctx.frame.alloc_slice_copy(&names),
+        cells: ctx.frame.alloc_slice_copy(&cells),
+        cut_words,
+        cut_missing,
+    });
+    Ok(Ok(MadeScope::ByNeed { own, row }))
 }
 
-/// A member's check scope as `groups` takes it: the scope, its crates past the member left
-/// unopened (`Some`: made by need, [`scope_by_need`]; `None`: every crate opened, [`scope_of`]),
-/// and whether it is whole (`false`: cut, [`Scope::cut`]).
-type MadeScope<'r> = (Scope<'r>, Option<Vec<crate::front_load::Unopened, Global>>, bool);
+#[derive(Clone, Copy)]
+struct ByNeedScopeRow<'f> {
+    rest: &'f [crate::front_load::Unopened],
+    lang: &'f [usize],
+    names: &'f [Name],
+    cells: &'f [CellId],
+    cut_words: Option<&'static str>,
+    cut_missing: Option<(Name, bool)>,
+}
+
+enum MadeScope<'f, 'r> {
+    Opened(Scope<'r>),
+    ByNeed { own: Crate<'r>, row: ByNeedScopeRow<'f> },
+}
 
 /// Each outlined file's bodies by name with their labels (or the words of why its text could
 /// not be read again), as [`planned_label`] makes them: in the request's frame.
@@ -5084,8 +5148,8 @@ pub(crate) struct BodiesStage<'f> {
     /// process heap, made by the first phase that has a reach.
     shared_rows: Option<blaze_own::AVec<'static, TaskRow>>,
     /// The crate (by name) the tests plant unreadable (engine_check.rs `Opts::unreadable`, as
-    /// engine_records.rs `plant_unreadable` reads it for [`scope_of`]): a scope made by need
-    /// ([`scope_by_need`]) cuts at it as [`scope_of`] does. The command's is `None`.
+    /// engine_records.rs `plant_unreadable` reads it for [`scope_of_cached`]): a scope made by need
+    /// ([`scope_by_need`]) cuts at it as [`scope_of_cached`] does. The command's is `None`.
     unreadable: Option<&'static str>,
     /// What the request's scope records opened by need did, summed over the runs that read
     /// them ([`crate::front_load::ScopeRecords`]): the profile's by-need line.
@@ -7225,7 +7289,7 @@ impl<'f> BodiesStage<'f> {
     }
 
     /// Plants crate `krate`'s record unreadable for a scope made by need, as `read`'s
-    /// `plant_unreadable` does for [`scope_of`]: a test's cause (rule 23), never the command's.
+    /// `plant_unreadable` does for [`scope_of_cached`]: a test's cause (rule 23), never the command's.
     pub(crate) fn plant_unreadable(&mut self, krate: Option<&'static str>) {
         self.unreadable = krate;
     }
@@ -8775,6 +8839,7 @@ impl<'f> BodiesStage<'f> {
                 graph,
                 names,
                 list: &list,
+                scope_closures: self.kept.scopes(graph.out),
                 grains: &grains,
                 today,
                 stood_view: stood_view.as_deref(),
@@ -11545,7 +11610,7 @@ where
         }
     });
     let unused: &Recorder<'_> = frame.alloc(Recorder::new(RecorderOpts { alloc: fa }));
-    let tables = Tables::new(TablesOpts { records: opened.records, impls: Some(impls), lang_crates: &group.lang, reads: unused });
+    let tables = Tables::new(TablesOpts { records: opened.records, impls: Some(impls), lang_crates: group.lang, reads: unused });
     // A stack owner drops the memo when this stretch ends. Its caller's heap reclaims old
     // buffers as it grows; a bump frame would retain every superseded capacity.
     let mut ids = ReadIds::new(tables, g);
@@ -11662,7 +11727,7 @@ where
         dep_flights: shared.dep_flights,
         tables,
         evaluated,
-        lang_crates: &group.lang,
+        lang_crates: group.lang,
         frame,
         fb,
         g,
@@ -13130,7 +13195,7 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
         let placed = match id.of.kind {
             Kind::CrateScope if !S::keeps(group.own, id) => continue,
             Kind::ImplBucket if id.of.subject == ABSENT => {
-                S::incoherent_fact(&group.scope, &mut |of, cell| mem.place(&mut wide, CellId { of, cell }));
+                S::incoherent_fact(group.scope, &mut |of, cell| mem.place(&mut wide, CellId { of, cell }));
                 continue;
             }
             Kind::Signature => match owners.place(records, &id, shared.heap.alloc()) {

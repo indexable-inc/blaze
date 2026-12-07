@@ -95,22 +95,30 @@ pub enum Seen {
 /// The crates one owner's bodies are checked against, and how each is seen.
 pub struct CheckScope<'a> {
     /// The owner first, then the rest by world index, each once.
-    readers: AVec<'a, (usize, Seen)>,
+    readers: Readers<'a>,
     /// The side the owner's bodies are checked on.
     side: Side,
     /// The owner is `#![no_core]`: no toolchain crate's lang rows are its.
     no_core: bool,
 }
 
+enum Readers<'a> {
+    Owned(AVec<'a, (usize, Seen)>),
+    Shared(&'a [(usize, Seen)]),
+}
+
 impl CheckScope<'_> {
     /// The seen crates (world indexes), the owner first, then by index.
     pub fn crates(&self) -> impl Iterator<Item = usize> + '_ {
-        self.readers.iter().map(|(at, _)| *at)
+        self.readers().iter().map(|(at, _)| *at)
     }
 
     /// Each seen crate with how it is seen, in [`CheckScope::crates`]'s order.
     pub fn readers(&self) -> &[(usize, Seen)] {
-        &self.readers
+        match &self.readers {
+            Readers::Owned(readers) => readers,
+            Readers::Shared(readers) => readers,
+        }
     }
 
     /// The side the owner's bodies are checked on.
@@ -122,7 +130,7 @@ impl CheckScope<'_> {
     /// unless it is `#![no_core]`, the check side's toolchain crates it links.
     pub fn lang_places(&self) -> impl Iterator<Item = usize> + '_ {
         let no_core = self.no_core;
-        self.readers.iter().enumerate().filter_map(move |(place, (_, seen))| match seen {
+        self.readers().iter().enumerate().filter_map(move |(place, (_, seen))| match seen {
             Seen::Owner => Some(place),
             Seen::Linked { toolchain: true } if !no_core => Some(place),
             Seen::Linked { .. } | Seen::MacrosOnly => None,
@@ -193,11 +201,19 @@ impl ScopeError<'_> {
 /// [`ScopeError::OtherSide`] naming the owner and the edge that differs. A dependency's proc
 /// macro has no side to be checked on: [`ScopeError::MacrosOnly`].
 pub fn check_side<'n, G: CrateGraph<'n>>(graph: &G, owner: usize) -> Result<Side, ScopeError<'n>> {
+    check_side_with(graph, owner, || graph.deps(owner))
+}
+
+fn check_side_with<'n, G: CrateGraph<'n>, I: Iterator<Item = usize>>(
+    graph: &G,
+    owner: usize,
+    deps: impl FnOnce() -> I,
+) -> Result<Side, ScopeError<'n>> {
     if macros_only(graph, owner) {
         return Err(ScopeError::MacrosOnly { krate: graph.name(owner) });
     }
     let mut side = if graph.proc_macro(owner) { Some(Side::Macro) } else { None };
-    for dep in graph.deps(owner) {
+    for dep in deps() {
         if graph.proc_macro(dep) {
             continue;
         }
@@ -307,5 +323,317 @@ pub fn check_scope_in<'n, 'a, G: CrateGraph<'n>>(graph: &G, owner: usize, no_cor
             readers.push((at, how));
         }
     }
-    Ok(CheckScope { readers, side, no_core })
+    Ok(CheckScope { readers: Readers::Owned(readers), side, no_core })
+}
+
+type ReaderSpan = core::ops::Range<usize>;
+
+/// Flat check scopes indexed by the crate graph's row index. Reachability is computed once
+/// per strongly connected component in dependency-first order. Both root policies share
+/// that closure; `#![no_core]` is selected when the owner record is available.
+pub struct WorkspaceScopes<'n, 'a> {
+    readers: AVec<'a, (usize, Seen)>,
+    scopes: AVec<'a, [Result<(Side, ReaderSpan), ScopeError<'n>>; 2]>,
+    #[cfg(test)]
+    closure_order: AVec<'a, usize>,
+}
+
+impl<'n, 'a> WorkspaceScopes<'n, 'a> {
+    pub fn new<G: CrateGraph<'n>>(graph: &G, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let count = graph.len();
+        let closure = DependencyClosure::new(graph, alloc)?;
+        let mut readers = AVec::new_in(alloc);
+        let mut scopes = AVec::try_with_capacity_in(count, alloc)?;
+        let mut reached = filled(closure.words, 0u64, alloc)?;
+        for owner in 0..count {
+            let side = if graph.refused(owner) {
+                Err(ScopeError::Refused { krate: graph.name(owner) })
+            } else {
+                check_side_with(graph, owner, || closure.deps(owner).iter().copied())
+            };
+            let side = match side {
+                Ok(side) => side,
+                Err(error) => {
+                    scopes.push([Err(error), Err(error)]);
+                    continue;
+                }
+            };
+            reached.fill(0);
+            // A proc macro can be an owner on the macro side, but it is terminal when seen
+            // from any other crate. Expand its own direct edges only here.
+            if graph.proc_macro(owner) {
+                for &dep in closure.deps(owner) {
+                    union_bits(&mut reached, closure.of(dep));
+                }
+            } else {
+                reached.copy_from_slice(closure.of(owner));
+            }
+            let without = append_readers(graph, owner, side, true, &reached, &mut readers, alloc)?;
+            let mut changed = false;
+            if side == Side::Target {
+                for root in graph.sysroot().into_iter().flatten().filter(|&root| root != owner) {
+                    changed |= union_bits(&mut reached, closure.of(root));
+                }
+            }
+            let with = if changed || (side == Side::Target && without.is_err() && graph.sysroot().iter().any(Option::is_some)) {
+                append_readers(graph, owner, side, false, &reached, &mut readers, alloc)?
+            } else {
+                without.clone()
+            };
+            scopes.push([with, without]);
+        }
+        Ok(Self {
+            readers,
+            scopes,
+            #[cfg(test)]
+            closure_order: closure.order,
+        })
+    }
+
+    pub fn get(&self, owner: usize, no_core: bool) -> Result<CheckScope<'_>, ScopeError<'n>> {
+        let row = self.scopes.get(owner).ok_or(ScopeError::NoSuchCrate { krate: owner, crates: self.scopes.len() })?;
+        let (side, span) = row[usize::from(no_core)].clone()?;
+        Ok(CheckScope { readers: Readers::Shared(&self.readers[span]), side, no_core })
+    }
+}
+
+fn append_readers<'n, G: CrateGraph<'n>>(
+    graph: &G,
+    owner: usize,
+    side: Side,
+    no_core: bool,
+    reached: &[u64],
+    readers: &mut AVec<'_, (usize, Seen)>,
+    alloc: Alloc<'_>,
+) -> Result<Result<(Side, ReaderSpan), ScopeError<'n>>, AllocFailure> {
+    let start = readers.len();
+    readers.try_push((owner, Seen::Owner)).map_err(|refused| refused.why)?;
+    for (word, &bits) in reached.iter().enumerate() {
+        let mut bits = bits;
+        while bits != 0 {
+            let at = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if at == owner {
+                continue;
+            }
+            let seen = if graph.proc_macro(at) {
+                Seen::MacrosOnly
+            } else if graph.side(at) == side {
+                Seen::Linked { toolchain: graph.toolchain(at) }
+            } else {
+                readers.truncate(start);
+                // Only a graph that breaks the side invariant needs its first bad edge.
+                // Keep the walk's exact breadth-first diagnostic, including sysroot order.
+                return match check_scope_in(graph, owner, no_core, alloc) {
+                    Err(ScopeError::Memory { why, .. }) => Err(why),
+                    Err(error) => Ok(Err(error)),
+                    Ok(_) => unreachable!("a reachable linked crate has the wrong check side"),
+                };
+            };
+            readers.try_push((at, seen)).map_err(|refused| refused.why)?;
+        }
+    }
+    Ok(Ok((side, start..readers.len())))
+}
+
+fn filled<'a, T: Copy>(count: usize, value: T, alloc: Alloc<'a>) -> Result<AVec<'a, T>, AllocFailure> {
+    let mut values = AVec::try_with_capacity_in(count, alloc)?;
+    values.resize(count, value);
+    Ok(values)
+}
+
+fn union_bits(into: &mut [u64], from: &[u64]) -> bool {
+    let mut changed = false;
+    for (one, other) in into.iter_mut().zip(from) {
+        changed |= *one & *other != *other;
+        *one |= *other;
+    }
+    changed
+}
+
+struct DependencyClosure<'a> {
+    edges: AVec<'a, usize>,
+    ends: AVec<'a, usize>,
+    components: AVec<'a, usize>,
+    bits: AVec<'a, u64>,
+    words: usize,
+    #[cfg(test)]
+    order: AVec<'a, usize>,
+}
+
+impl<'a> DependencyClosure<'a> {
+    fn new<'n, G: CrateGraph<'n>>(graph: &G, alloc: Alloc<'a>) -> Result<Self, AllocFailure> {
+        let count = graph.len();
+        let words = count.div_ceil(64);
+        let mut edges = AVec::new_in(alloc);
+        let mut incoming = AVec::new_in(alloc);
+        let mut ends = AVec::try_with_capacity_in(count + 1, alloc)?;
+        ends.push(0);
+        for from in 0..count {
+            let terminal = graph.proc_macro(from);
+            for to in graph.deps(from) {
+                edges.try_push(to).map_err(|refused| refused.why)?;
+                if !terminal {
+                    incoming.try_push((to, from)).map_err(|refused| refused.why)?;
+                }
+            }
+            ends.push(edges.len());
+        }
+        incoming.sort_unstable();
+        let mut back_ends = AVec::try_with_capacity_in(count + 1, alloc)?;
+        back_ends.push(0);
+        let mut back = 0;
+        for to in 0..count {
+            while back < incoming.len() && incoming[back].0 == to {
+                back += 1;
+            }
+            back_ends.push(back);
+        }
+
+        // Kosaraju's first pass: iterative postorder, without recursion on long dependency chains.
+        let mut seen = filled(count, false, alloc)?;
+        let mut finish = AVec::try_with_capacity_in(count, alloc)?;
+        let mut stack = AVec::try_with_capacity_in(count, alloc)?;
+        for root in 0..count {
+            if seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            stack.push((root, ends[root]));
+            while let Some((at, next)) = stack.last_mut() {
+                if graph.proc_macro(*at) || *next == ends[*at + 1] {
+                    finish.push(*at);
+                    stack.pop();
+                    continue;
+                }
+                let dep = edges[*next];
+                *next += 1;
+                if !seen[dep] {
+                    seen[dep] = true;
+                    stack.push((dep, ends[dep]));
+                }
+            }
+        }
+
+        // The transpose pass groups cycles into contiguous member ranges. Edges between
+        // components always lead to a greater component index.
+        let mut components = filled(count, usize::MAX, alloc)?;
+        let mut members = AVec::try_with_capacity_in(count, alloc)?;
+        let mut component_ends = AVec::try_with_capacity_in(count + 1, alloc)?;
+        component_ends.push(0);
+        for &root in finish.iter().rev() {
+            if components[root] != usize::MAX {
+                continue;
+            }
+            let component = component_ends.len() - 1;
+            let mut next = members.len();
+            components[root] = component;
+            members.push(root);
+            while next < members.len() {
+                let at = members[next];
+                next += 1;
+                for &(_, from) in &incoming[back_ends[at]..back_ends[at + 1]] {
+                    if components[from] == usize::MAX {
+                        components[from] = component;
+                        members.push(from);
+                    }
+                }
+            }
+            component_ends.push(members.len());
+        }
+        let components_count = component_ends.len() - 1;
+        let len = components_count.checked_mul(words).ok_or(AllocFailure::CapacityOverflow {
+            what: "check-scope closure words",
+            len: components_count,
+            additional: words,
+        })?;
+        let mut bits = filled(len, 0u64, alloc)?;
+        #[cfg(test)]
+        let mut order = AVec::try_with_capacity_in(count, alloc)?;
+        for component in (0..components_count).rev() {
+            let (through, after) = bits.split_at_mut((component + 1) * words);
+            let row = &mut through[component * words..];
+            for &at in &members[component_ends[component]..component_ends[component + 1]] {
+                #[cfg(test)]
+                order.push(at);
+                row[at / 64] |= 1 << (at % 64);
+                if graph.proc_macro(at) {
+                    continue;
+                }
+                for &dep in &edges[ends[at]..ends[at + 1]] {
+                    let other = components[dep];
+                    if component != other {
+                        let start = (other - component - 1) * words;
+                        union_bits(row, &after[start..start + words]);
+                    }
+                }
+            }
+        }
+        Ok(Self { edges, ends, components, bits, words, #[cfg(test)] order })
+    }
+
+    fn deps(&self, at: usize) -> &[usize] {
+        &self.edges[self.ends[at]..self.ends[at + 1]]
+    }
+
+    fn of(&self, at: usize) -> &[u64] {
+        let start = self.components[at] * self.words;
+        &self.bits[start..start + self.words]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    struct Diamond {
+        visits: [Cell<usize>; 5],
+    }
+
+    impl CrateGraph<'static> for Diamond {
+        fn len(&self) -> usize { self.visits.len() }
+        fn name(&self, at: usize) -> &'static str { ["app", "left", "right", "base", "core"][at] }
+        fn side(&self, _: usize) -> Side { Side::Target }
+        fn proc_macro(&self, _: usize) -> bool { false }
+        fn toolchain(&self, at: usize) -> bool { at == 4 }
+        fn refused(&self, _: usize) -> bool { false }
+        fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+            self.visits[at].set(self.visits[at].get() + 1);
+            let edges: [&[usize]; 5] = [&[2, 1], &[3], &[3], &[], &[3]];
+            edges[at].iter().copied()
+        }
+        fn sysroot(&self) -> [Option<usize>; 5] { [Some(4), None, None, None, None] }
+    }
+
+    #[test]
+    fn workspace_check_scope_computes_diamond_dependencies_once() {
+        let graph = Diamond { visits: [Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0)] };
+        let alloc = blaze_own::testing::heap().alloc();
+        let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace scopes");
+        assert_eq!(workspace.closure_order.len(), graph.len());
+        let position = |at| workspace.closure_order.iter().position(|&one| one == at).expect("DP row");
+        for (owner, dep) in [(0, 1), (0, 2), (1, 3), (2, 3), (4, 3)] {
+            assert!(position(dep) < position(owner));
+        }
+        for owner in 0..graph.len() {
+            for no_core in [false, true] {
+                let first = workspace.get(owner, no_core).expect("scope");
+                let again = workspace.get(owner, no_core).expect("same scope");
+                assert_eq!(first.readers().as_ptr(), again.readers().as_ptr());
+            }
+        }
+        for owner in 0..graph.len() {
+            assert_eq!(graph.visits[owner].get(), 1, "{} adjacency read count", graph.name(owner));
+        }
+        for owner in 0..graph.len() {
+            for no_core in [false, true] {
+                let expected = check_scope_in(&graph, owner, no_core, alloc).expect("walked scope");
+                let actual = workspace.get(owner, no_core).expect("shared scope");
+                assert_eq!(expected.readers(), actual.readers());
+                assert_eq!(expected.side(), actual.side());
+                assert!(expected.lang_places().eq(actual.lang_places()));
+            }
+        }
+    }
 }
