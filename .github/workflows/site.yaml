@@ -13,6 +13,7 @@ on:
       - "apps/Cargo.lock"
       - "README.md"
       - "site/install.sh"
+      - "site/install.ps1"
       - "docs/demo*"
       - ".github/workflows/site.yaml"
   pull_request:
@@ -23,6 +24,7 @@ on:
       - "apps/Cargo.lock"
       - "README.md"
       - "site/install.sh"
+      - "site/install.ps1"
       - "docs/demo*"
       - ".github/workflows/site.yaml"
   workflow_dispatch:

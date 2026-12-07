@@ -19,41 +19,48 @@ const pop = document.getElementById('tip-pop');
 
 // The install line (`code.cmd[data-copy]`, in the opening and in the ending; gen/home.ts renderInstall). In the HTML
 // it is text; here the whole plate becomes the button: a click or tap, or Enter, Space or C with the focus on it,
-// copies the command. A drag that selects part of it is a selection, not a press. After a copy the plate says so
+// copies the active command. A drag that selects part of it is a selection, not a press. After a copy the plate says so
 // for two seconds (`data-state="copied"`), the status line says it to screen readers, and the opening's also tells
 // the scene: a `hero-copy` event on the figure (client/lib/hero/mount.ts: the robot types the line and the fire
 // catches). Where the clipboard is refused, the command is selected (`data-state="selected"`) to copy with the keys.
+// The OS tabs above the plate switch all install blocks on the page between macOS / Linux and Windows PowerShell.
+const installBoxes = [...document.querySelectorAll<HTMLElement>('.install')];
+const resetCmdState = new Map<HTMLElement, () => void>();
 for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]')) {
-	const text = cmd.dataset.copy ?? '';
 	const said = cmd.parentElement?.querySelector<HTMLElement>('[data-cmd-said]') ?? null;
 	const done = cmd.querySelector<HTMLElement>('.cmd-done');
 	const scene = cmd.closest('.hero')?.querySelector<HTMLElement>('figure.print') ?? null;
 	cmd.setAttribute('role', 'button');
 	cmd.tabIndex = 0;
-	cmd.setAttribute('aria-label', `Copy the install command: ${text}`);
+	cmd.setAttribute('aria-label', `Copy the install command: ${cmd.dataset.copy ?? ''}`);
 	cmd.setAttribute('aria-keyshortcuts', 'C');
 	cmd.querySelector<HTMLElement>('.cmd-hint')?.removeAttribute('hidden');
 	const label = cmd.querySelector<HTMLElement>('.cmd-label');
 	const labelText = label?.textContent ?? '';
 	let reset: number | undefined;
+	const clearState = () => {
+		clearTimeout(reset);
+		reset = undefined;
+		delete cmd.dataset.state;
+		if (said) said.textContent = '';
+		if (label) label.textContent = labelText;
+	};
+	resetCmdState.set(cmd, clearState);
 	const say = (words: string, state: 'copied' | 'selected') => {
 		if (said) said.textContent = words;
 		if (label && state === 'selected') label.textContent = 'Selected';
 		cmd.dataset.state = state;
 		clearTimeout(reset);
-		reset = window.setTimeout(() => {
-			delete cmd.dataset.state;
-			if (said) said.textContent = '';
-			if (label) label.textContent = labelText;
-		}, 2000);
+		reset = window.setTimeout(clearState, 2000);
 	};
 	const copy = async () => {
+		const text = cmd.dataset.copy ?? '';
 		try {
 			await navigator.clipboard.writeText(text);
 		} catch {
 			const range = document.createRange();
-			const line = cmd.querySelector('.cmd-text');
-			range.selectNodeContents(line?.lastChild ?? cmd);
+			const line = cmd.querySelector('.cmd-line') ?? cmd.querySelector('.cmd-text');
+			range.selectNodeContents(line?.classList.contains('cmd-line') ? line : (line?.lastChild ?? cmd));
 			const sel = getSelection();
 			sel?.removeAllRanges();
 			sel?.addRange(range);
@@ -81,6 +88,50 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 		track('click', { id: cmd.dataset.track ?? null, href: null });
 		void copy();
 	});
+}
+
+function selectInstallOs(os: string): void {
+	for (const box of installBoxes) {
+		const tabs = [...box.querySelectorAll<HTMLButtonElement>('button.os-tab[data-os-pick]')];
+		const picked = tabs.find((t) => t.dataset.osPick === os);
+		if (!picked) continue;
+		box.dataset.os = os;
+		for (const t of tabs) t.setAttribute('aria-selected', String(t === picked));
+		const cmd = box.querySelector<HTMLElement>('code.cmd[data-copy]');
+		if (!cmd) continue;
+		const nextCmd = picked.dataset.cmd ?? '';
+		const nextPrompt = picked.dataset.prompt ?? '$ ';
+		const nextDone = picked.dataset.done ?? 'Copied.';
+		cmd.dataset.copy = nextCmd;
+		cmd.setAttribute('aria-label', `Copy the install command: ${nextCmd}`);
+		const promptEl = cmd.querySelector<HTMLElement>('.cmd-prompt');
+		const lineEl = cmd.querySelector<HTMLElement>('.cmd-line');
+		const doneEl = cmd.querySelector<HTMLElement>('.cmd-done');
+		if (promptEl) promptEl.textContent = nextPrompt;
+		if (lineEl) lineEl.textContent = nextCmd;
+		if (doneEl) doneEl.textContent = nextDone;
+		resetCmdState.get(cmd)?.();
+	}
+}
+
+for (const box of installBoxes) {
+	const tabs = [...box.querySelectorAll<HTMLButtonElement>('button.os-tab[data-os-pick]')];
+	for (const tab of tabs) {
+		tab.addEventListener('click', () => {
+			const os = tab.dataset.osPick;
+			if (os) selectInstallOs(os);
+		});
+		tab.addEventListener('keydown', (e) => {
+			if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+			if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+			e.preventDefault();
+			const at = tabs.indexOf(tab);
+			const next = tabs[(at + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+			if (!next) return;
+			next.focus();
+			if (next.dataset.osPick) selectInstallOs(next.dataset.osPick);
+		});
+	}
 }
 
 /** The opening scene's figure: the menu tells it of a choice and of the cursor moving, for its sound (client/lib/hero/ear.ts). */
