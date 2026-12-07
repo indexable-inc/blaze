@@ -4453,18 +4453,44 @@ fn is_dso_bound_symbol(name: &str) -> bool {
     DSO_BOUND_NAMES.contains(&name)
 }
 
-fn load_library_opened<B: Bind>(
-    mode: &mut RunMode<'_>,
-    mut natives: crate::native_lib::DlNatives,
-    memory: &mut NativeMemory<'_, B>,
-) -> Result<crate::native_lib::Loaded, RunModeError> {
+/// Whether the guest native library handle passed to `load_library_opened_with` is newly opened
+/// (must refuse any pre-load DSO-bound symbol binding) or already pre-opened in `memory.natives`
+/// before `boot_image_rt::load_boot_image` (in which case every DSO-bound symbol in
+/// `memory.outside` was already bound against this exact native library handle).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeOpenState {
+    Fresh,
+    PreopenedForBootImage,
+}
+
+fn refuse_prebound_dso_symbols<B: Bind>(memory: &NativeMemory<'_, B>) -> Result<(), RunModeError> {
     // Refuse to install a guest `.so` whose `__dso_handle` would disagree with an already-bound
-    // DSO-handle-dependent symbol from before the lazy load.
+    // DSO-handle-dependent symbol from before the native library was opened.
     for name in DSO_BOUND_NAMES {
         let sym = CodeSymbol::of_name(name);
         if memory.outside.get().0.binary_search_by_key(&sym, |&(it, _)| it).is_ok() {
             return Err(RunModeError::NoNativeLibrary { symbol: sym });
         }
+    }
+    Ok(())
+}
+
+fn load_library_opened<B: Bind>(
+    mode: &mut RunMode<'_>,
+    natives: crate::native_lib::DlNatives,
+    memory: &mut NativeMemory<'_, B>,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    load_library_opened_with(mode, natives, memory, NativeOpenState::Fresh)
+}
+
+fn load_library_opened_with<B: Bind>(
+    mode: &mut RunMode<'_>,
+    mut natives: crate::native_lib::DlNatives,
+    memory: &mut NativeMemory<'_, B>,
+    state: NativeOpenState,
+) -> Result<crate::native_lib::Loaded, RunModeError> {
+    if state == NativeOpenState::Fresh {
+        refuse_prebound_dso_symbols(memory)?;
     }
     let loaded = match mode.load_native(&mut natives, memory) {
         Ok(loaded) => loaded,
@@ -4504,6 +4530,7 @@ fn open_native_for_boot_image<S: RecordFiles, B: Bind>(
         },
         NativeStart::Lazy(record) => crate::native_lib::DlNatives::open_record(source.folder(), record)?,
     };
+    refuse_prebound_dso_symbols(memory)?;
     memory.natives = Some(natives);
     Ok(())
 }
@@ -4518,7 +4545,7 @@ fn load_eager_native<B: Bind>(
     memory: &mut NativeMemory<'_, B>,
 ) -> Result<crate::native_lib::Loaded, RunModeError> {
     if let Some(natives) = memory.natives.take() {
-        return load_library_opened(mode, natives, memory);
+        return load_library_opened_with(mode, natives, memory, NativeOpenState::PreopenedForBootImage);
     }
     match open_gate.open(record) {
         Some(Ok(natives)) => load_library_opened(mode, natives, memory),
@@ -4543,7 +4570,7 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
         });
     }
     let opened = if let Some(natives) = memory.natives.take() {
-        load_library_opened(mode, natives, memory)
+        load_library_opened_with(mode, natives, memory, NativeOpenState::PreopenedForBootImage)
     } else {
         load_library(mode, source, memory)
     };
@@ -6573,6 +6600,38 @@ mod boot_image_native_tests {
             assert_eq!(loaded.inits, lazy_inits);
             verify_loaded_image_and_words(&memory, loaded, area_start, with_words);
             native_lib::run_inits(loaded).expect("lazy C initializer runs cleanly");
+        }
+
+        // Case 5 (regression for BZBI01 + DSO-bound symbol): binding `__dso_handle` while
+        // `memory.natives` is already pre-opened for `BZBI01` must bind against the guest handle
+        // and NOT be rejected as `NoNativeLibrary` when `Act::Native` subsequently arrives.
+        {
+            let lib_id = RecordId([0x65u8; 32]);
+            write_native_record(&folder, lib_id, 0, lazy_inits, alloc);
+            let reg = crate::unwind_reg::Registry::new_in(16, shared_alloc).expect("unwind registry");
+            let reg: &'static crate::unwind_reg::Registry = std::boxed::Box::leak(std::boxed::Box::new(reg));
+            let unwind = reg.writer().expect("unwind writer");
+            let mut memory = NativeMemory::new(super::LauncherOwn::new(EmptyBind), alloc, shared_alloc, unwind)
+                .expect("NativeMemory::new with LauncherOwn");
+            let mut mode = RunMode::new(alloc);
+            let mut acts = Vec::new_in(alloc);
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let mut open_gate = EagerOpenGate { bridge: None };
+
+            open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
+                .expect("pre-open native before BZBI01");
+            let preopened_base = memory.natives.as_ref().and_then(DlNatives::base).expect("pre-opened base");
+            boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory)
+                .expect("BZBI01 loads with pre-opened native");
+            let dso_sym = CodeSymbol::of_name("__dso_handle");
+            let bound = memory.outside(lib_id, dso_sym, "__dso_handle", false)
+                .expect("binding __dso_handle after pre-open succeeds");
+            assert_eq!(bound.value, preopened_base, "__dso_handle binds to pre-opened guest base");
+
+            send_down_native(&mut mode, lib_id, false, &mut acts);
+            let loaded = load_lazy_native(&mut mode, &source, &mut memory)
+                .expect("Act::Native must accept pre-opened handle after BZBI01 bound __dso_handle");
+            assert_eq!(loaded.base, preopened_base);
         }
 
         drop(std::fs::remove_dir_all(&folder));

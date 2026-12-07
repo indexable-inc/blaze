@@ -924,6 +924,14 @@ mod fallback {
 #[cfg(not(unix))]
 pub use self::fallback::{CommandInterrupt, ForegroundGuard};
 
+mod fault;
+pub use self::fault::{
+    DecodedTrap, FaultContext, FaultLine, FaultReport, MAX_FAULT_FRAMES, TRAP_ABORT,
+    TRAP_ASYNC_RESUMED, TRAP_BAD_ROW, TRAP_DIV_OVERFLOW, TRAP_DIV_ZERO, TRAP_KEY_CREATE_FAILED,
+    TRAP_NO_MEMORY, TRAP_NO_STATE, TRAP_SET_FAILED, TRAP_UNREACHABLE, X86Trap, decode_aarch64_brk,
+    decode_x86_trap, format_fault_line, trap_reason_name, walk_fault_frames,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -50,6 +50,10 @@
  *   bun scripts/hero-collide-check.ts --ratchet --plant tail
  *                                                     the fox's tail ignores the solids (behave.ts `Sim.fault('tail')`):
  *                                                     breaches not in the baseline, must FAIL
+ *   bun scripts/hero-collide-check.ts --ratchet --plant blind
+ *                                                     the fox's tail's solver keeps out of things by balls at 0.6 of
+ *                                                     the drawn tail's (behave.ts `Sim.fault('blind')`): `blind`
+ *                                                     breaches, must FAIL
  *   bun scripts/hero-collide-check.ts --ratchet --only 'scene pet,scene greet'
  *                                                     a quick partial ratchet: only those parts (see ONLY)
  *   bun scripts/hero-collide-check.ts --rehearsal [--only robot|fox|spell|scene]
@@ -67,7 +71,7 @@
 import { writeFileSync } from 'node:fs';
 import '../client/lib/hero/engine';
 import { type RouteWalker, routeLegs, routeStarts, walkRoutes } from '../client/lib/hero/routes';
-import { DT, OPENING, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
+import { DT, HEAD_FIT_NOSE, OPENING, SPOTS, Sim, type SimInput, askedScenes } from '../client/lib/hero/behave';
 import { Hull, WHO_HULL } from '../client/lib/hero/hull';
 import { SQ_REHEARSAL, legAt, squirrelBones } from '../client/lib/hero/squirrel';
 import { type Give, drawnSolids } from '../client/lib/hero/body';
@@ -98,7 +102,13 @@ const QUICK = has('quick') || RATCHET;
 const MINUTES = Number(arg('minutes') ?? (QUICK ? 3 : 10));
 const SEEDS = (arg('seeds') ?? (QUICK ? '1,2' : '1,2,3,4')).split(',').map(Number);
 const PLANT = arg('plant');
-if (PLANT && PLANT !== 'tail') throw new Error(`--plant: tail (got ${PLANT})`);
+/**
+ * How far the fox's tail as drawn may be in a solid while its solver has it clear before that is a `blind` breach
+ * (metres): the solver keeps the balls that hold the drawn tail's mesh 3 mm clear (body.ts `Give`), so none, but
+ * for the step the body moves after the tail is solved.
+ */
+const BLIND = 0.005;
+if (PLANT && PLANT !== 'tail' && PLANT !== 'blind') throw new Error(`--plant: tail or blind (got ${PLANT})`);
 /** The rehearsal (`--rehearsal`, `--ratchet`, `--write-baseline`); its part `--part n` alone, as one of the processes that run it, printing its breaches as JSON. */
 const REHEARSE = RATCHET || has('rehearsal') || has('write-baseline');
 const PART = arg('part');
@@ -230,9 +240,9 @@ const slack = (b: Breach) => Math.max(SLACK[b.kind], b.worst * 0.1);
  * One kind of breach at its worst over the run. A baseline entry raised by hand past what the ratchet would take says
  * why in `note` (what made it deeper, and what is to bring it down again): a shrink keeps it.
  */
-type Breach = { kind: 'into' | 'pop' | 'shake' | 'float'; who: string; part: string; into: string; worst: number; at: string; acts: string[]; note?: string };
+type Breach = { kind: 'into' | 'pop' | 'shake' | 'float' | 'blind'; who: string; part: string; into: string; worst: number; at: string; acts: string[]; note?: string };
 const keyOf = (b: Breach) => `${b.kind} | ${b.who} ${b.part} | ${b.into}`;
-const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : b.kind === 'float' ? `${b.who} ${b.part} off ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
+const show = (b: Breach) => `${b.kind === 'into' ? `${b.who} ${b.part} into ${b.into}` : b.kind === 'blind' ? `${b.who} ${b.part} into ${b.into}, its solver blind to it` : b.kind === 'float' ? `${b.who} ${b.part} off ${b.into}` : `${b.kind} of ${b.who} ${b.part}`}: ${b.kind === 'shake' ? `${b.worst} turns/s` : `${(b.worst * 1000).toFixed(1)} mm`}`;
 /** The two as one, worst of both, every act of both. */
 const merge = (a: Breach | undefined, b: Breach): Breach => {
 	if (!a) return b;
@@ -282,10 +292,10 @@ const SOLE = new Set<number>([ABONE.robotFootL, ABONE.robotFootR, ABONE.foxLFl, 
 const SMOOTH: { who: number; name: string; at: (sim: Sim) => [drawn: V3, posed: V3] }[] = [
 	...(['hand L', 'hand R'] as const).map((name, i) => ({ who: WHO_HULL.robot, name, at: (sim: Sim) => both(sim.robot.armGives[i], 2) })),
 	{ who: WHO_HULL.robot, name: 'lean', at: (sim: Sim) => both(sim.robot['lean']) },
-	{ who: WHO_HULL.fox, name: 'nose', at: (sim: Sim) => both(sim.fox.head) },
+	{ who: WHO_HULL.fox, name: 'nose', at: (sim: Sim) => both(sim.fox.head, HEAD_FIT_NOSE) },
 	{ who: WHO_HULL.fox, name: 'tail', at: (sim: Sim) => both(sim.fox.tail) },
 ];
-/** A solver's point `j` (its last: the tail's tip, the head's nose; an arm's hand is its third) as drawn and as posed. */
+/** A solver's point `j` (by default its last: the tail's tip; an arm's hand is its third; the head's nose, behave.ts `HEAD_FIT_NOSE`) as drawn and as posed. */
 function both(g: Give, j = -1): [V3, V3] {
 	const posed = g.posedPts();
 	const drawn = g.drawnPts();
@@ -298,7 +308,7 @@ type Drive = { steps: number; input: (t: number, input: SimInput) => void; done?
 /** The seeded minutes: the visit's weather, presses, copies, pokes, sends and the pointer, as hero-nav-check throws them. */
 function seeded(seed: number): { sim: Sim; drive: Drive } {
 	const sim = new Sim(seed);
-	if (PLANT === 'tail') sim.fault('tail');
+	if (PLANT === 'tail' || PLANT === 'blind') sim.fault(PLANT);
 	if (arg('scene')) sim.asked = askedScenes(arg('scene') ?? '');
 	const r = rng(seed * 31 + 5);
 	let nextPress = 50 + 90 * r();
@@ -449,7 +459,7 @@ const REHEARSAL: Part[] = [
 function rehearsed(n: number): { sim: Sim; drive: Drive } {
 	const p = REHEARSAL[n];
 	const sim = new Sim(1, SOLIDS, p.at);
-	if (PLANT === 'tail') sim.fault('tail');
+	if (PLANT === 'tail' || PLANT === 'blind') sim.fault(PLANT);
 	const done = p.start(sim);
 	return { sim, drive: { steps: Math.round(p.secs / DT), input: () => {}, done, label: p.name } };
 }
@@ -542,12 +552,23 @@ function run(sim: Sim, drive: Drive) {
 				const pi = pieceIx.get(b) as number;
 				const m = hull.meshInSolid(pi, c.solid);
 				if (m.depth > 0) found.push({ a: pi, into: c.solid.name, acts: actOf(sim, hull.pieces[pi].who), depth: m.depth, p: m.p });
+				// The fox's tail in a solid while its solver has it clear (body.ts `Give`'s `deep` 0): the solver and
+				// the drawn tail are not one shape. Never in the baseline: any is a failure.
+				if (m.depth > BLIND && hull.pieces[pi].part.startsWith('foxTail') && sim.fox.tail.deep === 0)
+					breach({ kind: 'blind', who: 'fox', part: hull.pieces[pi].part, into: c.solid.name, worst: m.depth }, actOf(sim, WHO_HULL.fox), `(${m.p.map((v) => v.toFixed(2)).join(', ')}), ${seed}, ${sim.time.toFixed(2)} s`);
 			}
 		}
 		const g = hull.meshGround(drawnGroundAt, (pi) => !SOLE.has(hull.pieces[pi].bone));
 		// (Up on the machine, its floor is that place's top: world.ts `SURFACES`.)
 		const lv = g.depth > 0 ? hull.levelAt(g.p[0], g.p[1], g.p[2]) : 0;
 		if (g.depth > 0) found.push({ a: g.a, into: lv ? `the ${SURFACES[lv].name}'s top` : 'the ground', acts: actOf(sim, hull.pieces[g.a].who), depth: g.depth, p: g.p });
+		// (And the tail under a floor while its solver has it clear: the same failure. The deepest piece only: the
+		// tail's own deepest is looked for when that piece is not the tail's.)
+		const gt = g.depth > BLIND && hull.pieces[g.a].part.startsWith('foxTail') ? g : hull.meshGround(drawnGroundAt, (pi) => hull.pieces[pi].part.startsWith('foxTail'));
+		if (gt.depth > BLIND && sim.fox.tail.deep === 0) {
+			const lt = hull.levelAt(gt.p[0], gt.p[1], gt.p[2]);
+			breach({ kind: 'blind', who: 'fox', part: hull.pieces[gt.a].part, into: lt ? `the ${SURFACES[lt].name}'s top` : 'the ground', worst: gt.depth }, actOf(sim, WHO_HULL.fox), `(${gt.p.map((v) => v.toFixed(2)).join(', ')}), ${seed}, ${sim.time.toFixed(2)} s`);
+		}
 		// What the robot builds, carried, laid out or fitted (projects.ts `worksBalls`): into no body (but the
 		// robot's forearms, which end in its hands, on a part it holds or in an act of the works, whose script puts
 		// them on what it handles), nor into the world's solids but its own (`works-feeder`), nor into the ground.

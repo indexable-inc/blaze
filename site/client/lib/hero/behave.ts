@@ -29,7 +29,7 @@ import { Math } from './dmath';
 import { type Foot, Spring, Stepper, WADDLE, ease, easeAngle, foxGait, placeOf } from './gait';
 import { type M4, type Rng, type V3, add, chain, clamp, fbm2, lerp, lerp3, mul, rng, rotX, rotY, rotZ, scale, smooth, sub, translate, xform } from './math';
 import { type Disc, Field, Grid, type P2, type Pose, clear, dirOf, headingOf, inset, turnTo, pathLength, poseSearch, solidDist, within } from './nav';
-import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_LINK, TAIL_RS, TAIL_SECTION, TAIL_THICK, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailPoints, tailTo } from './rig';
+import { ABONE, type Arm, FX, type FoxPose, POLE, RB, type Reach, type RobotPose, TAIL_LINK, TAIL_RS, TAIL_SECTION, TAIL_THICK, armAngles, armPlaces, elbowAt, foxBones, foxHead, robotArm, robotBody, robotBones, robotHead, tailFrames, tailPoints, tailTo } from './rig';
 import { CLEAR, DAY, type Weather } from './sky';
 import { windHere } from './wind';
 import { BARK, GROWL, HACKLES, STALK, VISITOR } from './foxacts';
@@ -4037,13 +4037,13 @@ export class Robot extends Walker {
 			// blending out of it is not swept through the post, projects.ts.)
 			solids: near.filter((s) => armGivesTo(s) || (s.name.startsWith('works') && !(this.act in WORKS_ACTS) && !this.sim.works.busy)),
 			// (The fox as it was a step ago: taken a little big, for where it has got to since.)
-			balls: fox ? f.balls.concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) : [],
+			balls: fox ? f.balls.map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(f.tailBalls) : [],
 			posts: [],
 		};
 		// (A hand laid on the fox in a scene (`Sim.touch`) is not pushed off the parts it rests on: the rest of the arm is.)
 		const touch = fox ? this.sim.touch : null;
 		const resting = touch ? new Set(touch.on.map((n) => FOX_BALL.indexOf(n))) : null;
-		const onFox: Around = resting ? { ...around, balls: f.balls.filter((_, k) => !resting.has(k)).concat(f.tailBalls).map((b) => ({ p: b.p, r: b.r + 0.02 })) } : around;
+		const onFox: Around = resting ? { ...around, balls: f.balls.filter((_, k) => !resting.has(k)).map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(f.tailBalls) } : around;
 		// (The laid hand itself lands on the parts it rests on, on the fur and not into it: `HAND_ON` off them, for the
 		// fox leans up into it after the arm is solved, a step later.)
 		const laid: Around = resting ? { ...onFox, balls: onFox.balls.concat(f.balls.filter((_, k) => resting.has(k)).map((b) => ({ p: b.p, r: b.r + HAND_ON }))) } : around;
@@ -4444,6 +4444,11 @@ const ROOF = { every: 300, near: 3, need: 26, odds: 0.35, cloud: 0.3, sun: 9 } a
  */
 const EAR_AT: [V3, V3] = [[-0.01, 0.075, 0.02], [-0.012, 0.14, 0.04]];
 const HEAD_FIT_RS = [...HEAD_RS, 0.055, 0.03, 0.055, 0.03];
+/**
+ * The nose's place among the head fit's points (`Fox.head`'s: the skull, the muzzle, the nose, the lowest places, the
+ * ears): what scripts/hero-collide-check.ts holds to no pop and no shake as the nose.
+ */
+export const HEAD_FIT_NOSE = 2;
 function earPoints(head: M4, earL: readonly [number, number], earR: readonly [number, number]): V3[] {
 	const out: V3[] = [];
 	for (const [ear, side] of [[earL, -1], [earR, 1]] as const) {
@@ -4793,9 +4798,9 @@ export class Fox extends Walker {
 		const s = Math.sin(m.h);
 		const c = Math.cos(m.h);
 		let lat = 0;
-		// (From the middle of its second length: `tailFitPoints`.)
-		for (let j = 4; j < pts.length; j++) lat += (pts[j][0] - m.x) * s + (pts[j][2] - m.z) * c;
-		return lat / (pts.length - 4);
+		// (From the middle of its second length: `tailHull`.)
+		for (let j = tailLiesFrom(); j < pts.length; j++) lat += (pts[j][0] - m.x) * s + (pts[j][2] - m.z) * c;
+		return lat / (pts.length - tailLiesFrom());
 	}
 	/**
 	 * The tail of a fox sat or lain down, round to its side: swung so far at the root and at each joint, and at the
@@ -4958,6 +4963,10 @@ export class Fox extends Walker {
 	/** Its body as balls, as of its last pose (skull, muzzle, nose, neck, chest, belly, hips), and its tail's while that is being solved. */
 	balls: Ball[] = [];
 	tailBalls: Ball[] = [];
+	/** `tailHull`'s scratch. */
+	private tailBuf: number[] = [];
+	/** The world's solids within its tail's reach, this step (`fitTail`; scratch). */
+	private tailNear: Solid[] = [];
 	/** The solids that are walls to it where it stands now. */
 	private walls: Solid[] = [];
 	/** The low things near it (a lump, a root), which its body passes over and its feet do not tread on. */
@@ -5126,7 +5135,8 @@ export class Fox extends Walker {
 		const m0 = this.mover;
 		const cur = this.lift0;
 		const goal: [number, number] = [cur[0], cur[1]];
-		for (let round = 0; round < 4; round++) {
+		// (Up to 8 rounds: a fore leg folding fast as the fox lies down rises by a small share of each, and 4 left it short.)
+		for (let round = 0; round < 8; round++) {
 			// (Posed with the lift found so far: what is asked is on top of that.)
 			pose.lift = [goal[0], goal[1]];
 			foxBones(pose, this.tailScratch);
@@ -5146,7 +5156,8 @@ export class Fox extends Walker {
 			else break;
 			if (goal[0] <= cur[0] && goal[1] <= cur[1]) break;
 		}
-		for (const e of [0, 1]) this.lift0[e] = goal[e] > cur[e] ? ease(cur[e], goal[e], dt, 0.008) : ease(cur[e], goal[e], dt, 0.25);
+		// (Up at once: eased even over a few milliseconds, an eighth of a lift asked stayed in the ground for a step.)
+		for (const e of [0, 1]) this.lift0[e] = goal[e] > cur[e] ? goal[e] : ease(cur[e], goal[e], dt, 0.25);
 		pose.lift = [this.lift0[0], this.lift0[1]];
 	}
 	/**
@@ -5226,23 +5237,39 @@ export class Fox extends Walker {
 		// Over the floor as drawn, as the trunk is (`fitBody`): the tail as posed is lifted till the brush as drawn
 		// clears it at each ball (`TAIL_LOW_RS`), the bend spread up the chain (`liftTail`), whether it is swept over the
 		// grass or lying; and what it gives way to it gives way to over that same floor.
-		const R0 = (j: number, slack: number) => TAIL_FIT_RS[j] * pose.fluff + slack;
-		const up0 = (q: V3, j: number, slack: number) => this.tailFloor(q, TAIL_LOW_RS[j] * pose.fluff + slack);
-		pose.tailUp = liftTail(tb, hH, pose.tailYaw, pose.tailUp, (q, j) => up0(q, j, 0.002));
+		pose.tailUp = liftTail(tb, hH, pose.tailYaw, pose.tailUp, (q, j) => this.tailFloor(q, TAIL_LOW_RS[j] * pose.fluff + 0.002));
+		// What it gives way by is the tail as drawn: the balls that hold each of its bones' mesh (`tailHull`), the very
+		// ones the drawn tail is measured by. (Thirteen balls of its own, inside the brush, let a curled tail its
+		// solver called clear lie 50 mm into the stack.)
+		const fl = pose.fluff;
+		const rs = tailHull(tb, hH, pose.tailYaw, pose.tailUp, fl, this.tailBuf).radii;
+		if (sim.plant.blind) for (let j = 0; j < rs.length; j++) rs[j] *= 0.6;
+		// And out of the world as the check measures it (hull.ts `ballOut`): the solids of every level as they stand
+		// there (the firebox's side under the roof's edge, the drum under its lid), within a tail's reach of its root.
+		const TR = FX.tail[0] + FX.tail[1] + FX.tail[2] + 0.15;
+		const among = this.tailNear;
+		among.length = 0;
+		sim.hull.solidsNear([tb[0] - TR, tb[1] - TR, tb[2] - TR], [tb[0] + TR, tb[1] + TR, tb[2] + TR], among);
+		const others: Around = { solids: [], balls: around.balls, posts: around.posts };
 		const th = tail.fit(
 			[...pose.tailYaw, ...pose.tailUp],
 			[-2.6, -2.4, -2.4, -1.3, -1.3, -1.3],
 			[2.6, 2.4, 2.4, 1.45, 1.45, 1.45],
-			(a) => tailFitPoints(tailPoints(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]])),
+			(a) => tailHull(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]], fl, this.tailBuf).at,
 			(p, j, slack) => {
-				const R = R0(j, slack);
-				const d = pushOut(p, R, around, up0(p, j, slack));
-				if (j < 3) return d;
+				const R = rs[j] + slack;
+				const w = sim.hull.ballOut(p, R, among);
+				const pw: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
+				// (Up on a raised place its plate is in `ballOut`; else the ground under it is its floor.)
+				const o = pushOut(pw, R, others, sim.hull.levelAt(pw[0], pw[1], pw[2]) ? null : floorUnder(pw[0], pw[2], R));
+				const d = w ? (o ? [w[0] + o[0], w[1] + o[1], w[2] + o[2]] as V3 : w) : o;
+				// (Its root's two bones are against its rump: kept out of its own body from the second length on.)
+				if (j < tailOwnFrom()) return d;
 				const q: V3 = d ? [p[0] + d[0], p[1] + d[1], p[2] + d[2]] : p;
 				const e = pushOut(q, R, own, null);
 				return e ? (d ? [d[0] + e[0], d[1] + e[1], d[2] + e[2]] : e) : d;
 			},
-			near.length > 0 || robot,
+			among.length > 0 || robot,
 			Math.hypot(tb[0] - this.tBase[0], tb[1] - this.tBase[1], tb[2] - this.tBase[2]),
 			// (With truly no room to lie behind it or beside it, it is held up: a brush over its back.)
 			[[clamp(pose.tailYaw[0], -0.5, 0.5), ...TAIL_UP.slice(1)]],
@@ -5253,7 +5280,7 @@ export class Fox extends Walker {
 			pose.tailYaw = [th[0], th[1], th[2]];
 			pose.tailUp = [th[3], th[4], th[5]];
 		}
-		this.tailBalls = (tail.pts ?? []).map((p, j) => ({ p, r: TAIL_FIT_RS[j] * pose.fluff }));
+		this.tailBalls = (tail.pts ?? []).map((p, j) => ({ p, r: rs[j] }));
 	}
 	override get tall(): number {
 		return 0.6;
@@ -8406,16 +8433,35 @@ function tailFitPoints(p: readonly V3[]): V3[] {
 	for (let i = 1; i < p.length; i++) out.push([(p[i - 1][0] + p[i][0]) / 2, (p[i - 1][1] + p[i][1]) / 2, (p[i - 1][2] + p[i][2]) / 2], p[i]);
 	return out;
 }
-/**
- * The radius of each of `tailFitPoints`' balls (before the fluff): rig.ts `TAIL_RS` at its seven places, and between
- * them the drawn tail's own thickness there (rig.ts `TAIL_THICK`; on the last length, which tapers, the share of it
- * `TAIL_RS` keeps there, so a ball does not stick out past the point).
- */
-const TAIL_FIT_RS = (() => {
-	const taper = TAIL_RS[4] / TAIL_THICK.three(0.5);
-	const between = [TAIL_THICK.one(0.8), TAIL_THICK.two(0.25), TAIL_THICK.two(0.75), taper * TAIL_THICK.three(0.25), taper * TAIL_THICK.three(0.625), taper * TAIL_THICK.three(0.875)];
-	return TAIL_RS.flatMap((r, i) => (i ? [between[i - 1], r] : [r]));
+/** The tail's bones, root to tip, in the order rig.ts `tailFrames` gives their frames. */
+const TAIL_BONES = [ABONE.foxTail1, ABONE.foxTailA, ABONE.foxTail2, ABONE.foxTailB, ABONE.foxTail3] as const;
+/** How many of `tailHull`'s balls each tail bone has (hull.ts `boneBalls`). */
+const tailBallCount = (() => {
+	let n: number[] | null = null;
+	return (): number[] => (n ??= TAIL_BONES.map((b) => boneBalls(b, IDENT, []).length / 4));
 })();
+/** `tailHull`'s balls from here on are kept out of its own body: those past its root's length and the link after it. */
+const tailOwnFrom = () => tailBallCount()[0] + tailBallCount()[1];
+/** `tailHull`'s balls from the middle of its second length on (`Fox.tailLies`). */
+const tailLiesFrom = () => tailOwnFrom() + Math.floor(tailBallCount()[2] / 2);
+/**
+ * The tail as drawn, for a tail base, the hips' heading, the tail's angles and its fluff: the balls that hold each of
+ * its bones' mesh (hull.ts `boneBalls`, the ones the check measures the drawn tail by), root to tip, their middles
+ * and their radii. What its solver keeps out of things (`Fox.fitTail`). `buf` is scratch.
+ */
+function tailHull(tb: V3, hH: number, yaw: readonly number[], up: readonly number[], fluff: number, buf: number[]): { at: V3[]; radii: number[] } {
+	const fr = tailFrames(tb, hH, yaw, up);
+	const fl = scale(1, fluff, fluff);
+	buf.length = 0;
+	for (let i = 0; i < TAIL_BONES.length; i++) boneBalls(TAIL_BONES[i], mul(fr[i], fl), buf);
+	const at: V3[] = [];
+	const radii: number[] = [];
+	for (let k = 0; k < buf.length; k += 4) {
+		at.push([buf[k], buf[k + 1], buf[k + 2]]);
+		radii.push(buf[k + 3]);
+	}
+	return { at, radii };
+}
 /**
  * How high over the floor each of `tailFitPoints`' balls keeps its middle (before the fluff): the deepest the brush is
  * drawn below its middle line (rig.ts `TAIL_THICK` by its cross-section's height, `TAIL_SECTION`) anywhere from the
@@ -8716,9 +8762,10 @@ export class Sim {
 	 * Faults put in on purpose, for the nav check to find: the tail ignores solids; routes and facings are a circle's;
 	 * the robot's arms are not kept out of its own body (and its stretch is the old one, hands straight up); the
 	 * bodies as drawn (`hull`) put out (scripts/hero-collide-check.ts); its right hand asked for `PLANT_REACH` in
-	 * toward its barrel's middle, a target put in the wrong place (`reach`: scripts/hero-reach-check.ts).
+	 * toward its barrel's middle, a target put in the wrong place (`reach`: scripts/hero-reach-check.ts); the fox's
+	 * tail's solver blind to the outer part of its brush, its balls at 0.6 of the drawn tail's (`blind`).
 	 */
-	plant = { tail: false, narrow: false, self: false, hull: false, reach: false };
+	plant = { tail: false, narrow: false, self: false, hull: false, reach: false, blind: false };
 	/**
 	 * Both bodies as drawn (hull.ts), with the world's solids: where a part of either is, what it touches, where a
 	 * crumb may perch on it. Each is posed in it as soon as it has moved in a step (the robot first, then the fox).
@@ -8993,7 +9040,7 @@ export class Sim {
 	 * For the nav check: puts a fault in (the tail ignores solids; routes and facings are a circle's, shortest way; or
 	 * the robot's arms are not kept out of its own body, and its stretch goes up over its head).
 	 */
-	fault(which: 'tail' | 'narrow' | 'self' | 'hull' | 'reach') {
+	fault(which: 'tail' | 'narrow' | 'self' | 'hull' | 'reach' | 'blind') {
 		this.plant[which] = true;
 		if (which === 'narrow') {
 			this.robot.grid.comfort = 0;

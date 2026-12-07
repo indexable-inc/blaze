@@ -238,6 +238,22 @@ async function mirror(rev: string): Promise<string> {
   return tree;
 }
 
+/**
+ * The last shipped commit's site, built beside the preview (its own archive, the preview's node_modules and renderer
+ * wasm): hero-startup-check times it alongside this commit (STARTUP_BASE), so a busy Mac's load is not read as the
+ * change (hero-startup-check `LOAD_MARGIN`).
+ */
+async function builtBase(rev: string): Promise<string> {
+  const into = join(scratch, `base-${rev}`);
+  await run(["rm", "-rf", into], REPO);
+  await run(["mkdir", "-p", into], REPO);
+  await run(["bash", "-c", `git -C '${REPO}' archive ${rev} site crates/blaze-site/assets | tar -x -C '${into}'`], REPO);
+  const tree = join(into, "site");
+  for (const b of ["node_modules", "renderer/target"]) await run(["ln", "-sfn", join(PREVIEW, b), join(tree, b)], REPO);
+  await run(["bun", "run", "build"], tree, 300_000);
+  return tree;
+}
+
 let shippedRev: Promise<string> | undefined;
 /** The commit main last took from this branch: --base, else main's last "Shipped by site/scripts/site-ship.ts from <rev>". */
 function shippedFrom(): Promise<string> {
@@ -398,10 +414,23 @@ try {
   if (has("pictures-only")) say(`pictures-only: ${commit} is the commit to ship`);
   else if (!has("land-only")) {
     await heavy(`site-ship ${commit}: build and checks`, async () => {
-      for (const script of ["build", "check", "check:wgsl", "check:hero"]) {
+      const base = await builtBase(await shippedFrom());
+      say(`startup timed against the last shipped commit's build (${base})`);
+      for (const script of ["build", "check", "check:wgsl"]) {
         await run(["bun", "run", script], PREVIEW, 600_000);
         say(`${script} passes`);
       }
+      // check:hero step by step (package.json's chain, as written there): each with its own limit, so a hang fails at
+      // the step that hangs and the chain's whole length (17 steps, past 10 minutes on a busy Mac) is no limit; each
+      // step's time in the log, so the next one to grow is seen.
+      const chain = String((await Bun.file(join(PREVIEW, "package.json")).json()).scripts["check:hero"]);
+      const t0 = performance.now();
+      for (const step of chain.split("&&").map((s) => s.trim())) {
+        const t1 = performance.now();
+        await run(["bash", "-c", step], PREVIEW, 900_000, { STARTUP_BASE: base });
+        say(`check:hero: ${step.replace(/^bun scripts\//, "")} passes in ${((performance.now() - t1) / 1000).toFixed(0)} s`);
+      }
+      say(`check:hero passes in ${((performance.now() - t0) / 1000).toFixed(0)} s`);
       await trampleControls(commit);
       await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
       await run(["bun", "scripts/preview-check.ts"], PREVIEW, 300_000);

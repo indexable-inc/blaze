@@ -78,6 +78,30 @@ fn a_trap_is_said_by_its_reason_and_the_call_it_ends() {
 
     let nowhere = Fault { signal: Signal::Segv, pc: Some(0x10), at: None, address: 0x20, touched: None, write: Some(true), code: None, regs: None, callers: None };
     let lost = std::format!("{}", report(nowhere, &mut Names, None));
-    assert_eq!(lost, "blaze run: the program was killed by SIGSEGV: its pc 0x10 is in no placed function");
+    assert_eq!(lost, "blaze run: the program was killed by SIGSEGV: its pc 0x10 is in no placed function (si_addr=0x20)");
+    let mut x = [0u64; 31];
+    x[0] = 0x42;
+    x[30] = 0x70_02ae_a100;
+    let null_jump = Fault {
+        signal: Signal::Segv,
+        pc: Some(0x0),
+        at: None,
+        address: 0x0,
+        touched: None,
+        write: Some(false),
+        code: None,
+        regs: Some(blaze_launch::wire::fault::Regs::Arm64(blaze_launch::wire::fault::Arm64 {
+            x,
+            sp: 0x1_6fd0_0000,
+            pc: 0x0,
+            pstate: 0,
+        })),
+        callers: None,
+    };
+    let low_said = std::format!("{}", report(null_jump, &mut Names, None));
+    assert_eq!(
+        low_said,
+        "blaze run: the program was killed by SIGSEGV: its pc 0x0 is in no placed function (x0=0x42, lr=0x7002aea100, sp=0x16fd00000, si_addr=0x0)"
+    );
     std::println!("{said}");
 }
