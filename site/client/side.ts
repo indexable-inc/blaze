@@ -421,7 +421,6 @@ glide();
 drawer();
 search();
 shutter();
-piano();
 // The sidebar's right edge drags its width (client/lib/resize.ts); not in the phone drawer (styles/shell.css).
 document.querySelector('.side')?.append(handle(SIDE));
 
