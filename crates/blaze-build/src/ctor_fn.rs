@@ -80,7 +80,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 self.write_tag(tag, variant, at);
                 for (k, &v) in fields.iter().enumerate() {
                     let (_, off, frepr) = self.layout_fields.0[first as usize + k];
-                    self.store(v, frepr, (at.0, at.1 + off as i32))?;
+                    self.store_variant_field(tag, variant, v, frepr, (at.0, at.1 + off as i32))?;
                 }
                 self.ret_value(V::Place(at.0, at.1))?;
             }

@@ -590,10 +590,18 @@ impl TestWorld {
     /// also its ctor fn (fields in, the enum out). Variants resolve by their own name, as if
     /// imported (`use E::*`).
     fn enum_(&mut self, key: u128, variants: &[(&str, CtorKind, &[(&str, PNode)])]) {
+        self.generic_enum(key, 0, variants);
+    }
+
+    fn generic_enum(&mut self, key: u128, generics: u32, variants: &[(&str, CtorKind, &[(&str, PNode)])]) {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let mut fs = guard(CapVec::new(), alloc);
             let mut vs = guard(CapVec::with_capacity(variants.len()), alloc);
+            let mut params = guard(CapVec::with_capacity(generics as usize), alloc);
+            params.0.extend_from_iter((0..generics).map(|p| self.ty(PNode::Param(p))));
+            let args = self.types.intern_list(&params.0).unwrap();
+            let output = PNode::Adt(ItemKey(key), args);
             for (i, &(name, ctor, fields)) in variants.iter().enumerate() {
                 let start = fs.0.len() as u32;
                 fs.0.extend_from_iter(fields.iter().map(|&(n, t)| Field { name: Name::of(n), ty: self.ty(t) }));
@@ -602,10 +610,10 @@ impl TestWorld {
                 if ctor == CtorKind::Tuple {
                     let mut inputs = guard(CapVec::with_capacity(fields.len()), alloc);
                     inputs.0.extend_from_iter(fields.iter().map(|&(_, t)| t));
-                    self.func(vkey, "(ctor)", &inputs.0, PNode::Adt(ItemKey(key), List::EMPTY));
+                    self.generic_func(vkey, "(ctor)", generics, &inputs.0, output);
                 }
             }
-            self.structs.0.push(Struct { key: ItemKey(key), kind: AdtKind::Enum, generics: 0, variants: vs, fields: fs });
+            self.structs.0.push(Struct { key: ItemKey(key), kind: AdtKind::Enum, generics, variants: vs, fields: fs });
         }
     }
 
@@ -4784,6 +4792,8 @@ mod guards;
 mod promote;
 mod const_paths;
 mod target_intr;
+#[cfg(target_arch = "aarch64")]
+mod tbi;
 #[cfg(target_arch = "aarch64")]
 mod operators;
 #[cfg(target_arch = "aarch64")]

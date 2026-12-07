@@ -8,7 +8,8 @@ use blaze_sim::{Broke, Config, Tape};
 use blaze_typeck::{Adt, AdtKind, CtorKind, Field, IntTy, ItemKey, List, Mutbl, Name, PNode, PTy, PortableTys, UintTy, Variant};
 
 use super::{
-    DynPrefix, IntRepr, LayoutCx, LayoutFacts, LayoutId, Layouts, Prim, Refusal, ReprAttrs, Scalar, TagEncoding, Tail, ValidRange, Variants,
+    DynPrefix, IntRepr, LayoutArch, LayoutCx, LayoutFacts, LayoutId, Layouts, Prim, Refusal, ReprAttrs, Scalar, TBI_MAX_VARIANTS,
+    TBI_TAG_SHIFT, TagEncoding, TagWrite, Tail, ValidRange, Variants,
 };
 
 /// One ADT of the test world: its own type table, its variants' field types in it.
@@ -200,6 +201,149 @@ fn size_align<A: core::alloc::Allocator + Clone>(ls: &Layouts<A>, id: LayoutId) 
     (l.size, l.align_bytes())
 }
 
+#[test]
+fn tbi_result_refs_shrinks_16_to_8_on_aarch64_stays_16_on_x86_64() {
+    let mut w = World::default();
+    let result = w.def(AdtKind::Enum, 2, &[&[F::P(0)], &[F::P(1)]], ReprAttrs::RUST);
+    let mut g = G::new();
+    let u64_ = g.n(U64);
+    let u32_ = g.n(U32);
+    let a = g.r(u64_);
+    let b = g.r(u32_);
+    let ty = g.adt(result, &[a, b]);
+
+    let mut arm = Layouts::with_target_in(8, LayoutArch::Aarch64, Global);
+    let id = lay(&w, &mut g, &mut arm, ty).unwrap();
+    assert_eq!(size_align(&arm, id), (8, 8));
+    assert!(arm.is_tbi_top_byte(id));
+    for v in 0..2 {
+        assert!(arm.is_tbi_ptr_variant(id, v));
+        assert_eq!(arm.field_offset(arm.variant(id, v).unwrap(), 0), Some(0));
+        assert_eq!(arm.variant_of_tag(id, (u128::from(v) << TBI_TAG_SHIFT) | 0x1234), Some(v));
+        assert_eq!(arm.tag_write(id, v), Some(TagWrite { offset: 7, scalar: Scalar::full(Prim::Int { bytes: 1, signed: false }), value: u128::from(v) }));
+    }
+    let (offset, tag) = arm.read_tag(id).unwrap();
+    assert_eq!(offset, 0);
+    assert_eq!(tag.valid.start, 1);
+    assert_eq!(tag.valid.end, (2u128 << TBI_TAG_SHIFT) - 1);
+    assert_eq!(arm.variant_of_tag(id, 2u128 << TBI_TAG_SHIFT), None);
+    assert_eq!(arm.tag_write(id, 2), None);
+
+    let mut x86 = Layouts::with_target_in(8, LayoutArch::X86_64, Global);
+    let id = lay(&w, &mut g, &mut x86, ty).unwrap();
+    assert_eq!(size_align(&x86, id), (16, 8));
+    assert!(matches!(x86.get(id).variants, Variants::Multiple { encoding: TagEncoding::Direct, .. }));
+    assert!(!LayoutArch::Aarch64.supports_tbi_top_byte(4));
+}
+
+#[test]
+fn tbi_node_enum_thin_ptrs_and_unit_vs_wide_str() {
+    let mut w = World::default();
+    let node = w.def(AdtKind::Enum, 2, &[&[F::P(0)], &[F::P(1)], &[]], ReprAttrs::RUST);
+    let mut g = G::new();
+    let u64_ = g.n(U64);
+    let u32_ = g.n(U32);
+    let str_ = g.n(PNode::Str);
+    let a = g.r(u64_);
+    let b = g.r(u32_);
+    let wide = g.r(str_);
+    let ty = g.adt(node, &[a, b]);
+    let wide_ty = g.adt(node, &[a, wide]);
+
+    let mut arm = Layouts::with_target_in(8, LayoutArch::Aarch64, Global);
+    let id = lay(&w, &mut g, &mut arm, ty).unwrap();
+    assert_eq!(size_align(&arm, id), (8, 8));
+    assert!(arm.is_tbi_top_byte(id));
+    assert!(!arm.is_tbi_ptr_variant(id, 2));
+    let unit = arm.tag_write(id, 2).unwrap();
+    assert_eq!(unit, TagWrite { offset: 0, scalar: Scalar::full(Prim::Int { bytes: 8, signed: false }), value: 2u128 << TBI_TAG_SHIFT });
+    assert_eq!(arm.variant_of_tag(id, unit.value), Some(2));
+    let wide_id = lay(&w, &mut g, &mut arm, wide_ty).unwrap();
+    assert!(!arm.is_tbi_top_byte(wide_id));
+    assert_eq!(size_align(&arm, wide_id), (24, 8));
+
+    let mut x86 = Layouts::with_target_in(8, LayoutArch::X86_64, Global);
+    let id = lay(&w, &mut g, &mut x86, ty).unwrap();
+    assert_eq!(size_align(&x86, id), (16, 8));
+}
+
+#[test]
+fn tbi_nonnull_box_option_niche_and_exclusions() {
+    let mut w = World::default();
+    let option = w.option();
+    let result = w.def(AdtKind::Enum, 2, &[&[F::P(0)], &[F::P(1)]], ReprAttrs::RUST);
+    let result_c = w.def(AdtKind::Enum, 2, &[&[F::P(0)], &[F::P(1)]], ReprAttrs { c: true, ..ReprAttrs::RUST });
+    let node = w.def(AdtKind::Enum, 2, &[&[F::P(0)], &[F::P(1)], &[]], ReprAttrs::RUST);
+    let transparent = ReprAttrs { transparent: true, ..ReprAttrs::RUST };
+    let nonnull = w.strukt(1, &[F::RawP(0)], transparent);
+    w.def_mut(nonnull).valid = ValidRange { start: Some(1), end: None };
+    let phantom = w.strukt(1, &[], ReprAttrs::RUST);
+    let unique = w.strukt(1, &[F::AdtP(nonnull, 0), F::AdtP(phantom, 0)], transparent);
+    let global = w.strukt(0, &[], ReprAttrs::RUST);
+    let boxed = w.strukt(1, &[F::AdtP(unique, 0), F::Adt0(global)], ReprAttrs::RUST);
+    let manually_drop = w.strukt(1, &[F::P(0)], transparent);
+    let mut variants: [&[F]; TBI_MAX_VARIANTS + 1] = [&[]; TBI_MAX_VARIANTS + 1];
+    variants[0] = &[F::P(0)];
+    variants[1] = &[F::P(1)];
+    let limit = w.def(AdtKind::Enum, 2, &variants[..TBI_MAX_VARIANTS], ReprAttrs::RUST);
+    let too_many = w.def(AdtKind::Enum, 2, &variants, ReprAttrs::RUST);
+
+    let mut g = G::new();
+    let u64_ = g.n(U64);
+    let u32_ = g.n(U32);
+    let a = g.r(u64_);
+    let b = g.r(u32_);
+    let nn = g.adt(nonnull, &[u64_]);
+    let bx = g.adt(boxed, &[u32_]);
+    let md = g.adt(manually_drop, &[bx]);
+    let unit = g.tuple(&[]);
+    let wrapped = g.tuple(&[unit, md]);
+    let raw = g.n(PNode::Ptr(Mutbl::Not, u64_));
+    let start = g.n(PNode::ConstValue { ty: raw, bits: 1 });
+    let end = g.n(PNode::ConstValue { ty: raw, bits: u128::from(u64::MAX) });
+    let bounds = g.t.intern_list(&[start, end]).unwrap();
+    let nonnull_raw = g.n(PNode::Pat(raw, bounds));
+    let patterned = g.adt(manually_drop, &[nonnull_raw]);
+    let refs = g.adt(result, &[a, b]);
+    let ptrs = g.adt(result, &[nn, bx]);
+    let ptr_pattern = g.adt(result, &[patterned, bx]);
+    let raw_u32 = g.n(PNode::Ptr(Mutbl::Not, u32_));
+    let u8_ = g.n(U8);
+    let raw_u8 = g.n(PNode::Ptr(Mutbl::Not, u8_));
+    let raw_option = g.adt(option, &[raw_u8]);
+    let raw_result = g.adt(result, &[raw, raw_u32]);
+    let node = g.adt(node, &[a, b]);
+    let wrappers = g.adt(result, &[nn, wrapped]);
+    let max_tbi = g.adt(limit, &[a, b]);
+    let mut arm = Layouts::with_target_in(8, LayoutArch::Aarch64, Global);
+    for t in [refs, ptrs, node, ptr_pattern, wrappers, max_tbi] {
+        let id = lay(&w, &mut g, &mut arm, t).unwrap();
+        assert!(arm.is_tbi_top_byte(id));
+        assert_eq!(size_align(&arm, id), (8, 8));
+        assert_eq!(arm.variant_of_tag(id, 0xffu128 << TBI_TAG_SHIFT), None);
+    }
+    for t in [refs, a, nn, bx] {
+        let opt = g.adt(option, &[t]);
+        let id = lay(&w, &mut g, &mut arm, opt).unwrap();
+        assert_eq!(size_align(&arm, id), (8, 8));
+        assert!(matches!(arm.get(id).variants, Variants::Multiple { encoding: TagEncoding::Niche { .. }, .. }));
+        assert_eq!(arm.tag_write(id, 0).unwrap().value, 0);
+    }
+
+    let fn_args = g.t.intern_list(&[unit]).unwrap();
+    let fn_ptr = g.n(PNode::FnPtr(fn_args, blaze_typeck::FnPtrHeader::RUST));
+    let fn_wrapper = g.tuple(&[unit, fn_ptr]);
+    let c = g.adt(result_c, &[a, b]);
+    let fn_result = g.adt(result, &[a, fn_wrapper]);
+    let over_limit = g.adt(too_many, &[a, b]);
+    // Nullable raw pointers can carry arbitrary address bits, including the top byte.
+    for t in [raw_option, raw_result, c, fn_result, over_limit] {
+        let id = lay(&w, &mut g, &mut arm, t).unwrap();
+        assert_eq!(size_align(&arm, id), (16, 8));
+        assert!(matches!(arm.get(id).variants, Variants::Multiple { encoding: TagEncoding::Direct, .. }));
+    }
+}
+
 /// `None`'s write: what Rust guarantees is all-zero bytes at the pointer, for `Option<T>` of
 /// the guaranteed types (std's `option` module doc, "Representation").
 fn none_is_zero_at(ls: &Layouts<Global>, opt: LayoutId, offset: u64) {
@@ -283,7 +427,7 @@ fn null_pointer_optimisation_holds_for_every_guaranteed_type() {
         assert_eq!(ls.get(oid).align, ls.get(tid).align, "Option<{name}> has {name}'s alignment");
         none_is_zero_at(&ls, oid, 0);
     }
-    // A raw pointer has no niche: `Option<*const T>` is larger.
+    // A raw pointer has no null niche.
     let raw = g.n(PNode::Ptr(Mutbl::Not, u8_));
     let opt = g.adt(option, &[raw]);
     let oid = lay(&w, &mut g, &mut ls, opt).unwrap();

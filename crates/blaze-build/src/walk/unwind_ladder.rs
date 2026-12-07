@@ -405,14 +405,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         cases.0.push((self.variant_case(l as u32, v)?, block));
                     }
                     with alloc = self.cap_alloc {
-                        bodies.0.push((block, ff, fl));
+                        bodies.0.push((block, v, ff, fl));
                     }
                 }
                 let d = self.read_variant_discriminant(l as u32, (p, 0))?;
                 self.switch(d, exit, &cases.0);
-                for &(block, ff, fl) in bodies.0.iter() {
+                for &(block, v, ff, fl) in bodies.0.iter() {
                     self.begin(block);
-                    self.drop_fields_of(p, ff, fl, Some(l as u32))?;
+                    self.drop_fields_of(p, ff, fl, Some((l as u32, v)))?;
                     self.jump(exit, &[]);
                 }
                 self.begin(exit);
@@ -436,7 +436,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.drop_fields_of(p, first, len, None)
     }
 
-    fn drop_fields_of(&mut self, p: Value, first: u32, len: u32, variant_layout: Option<u32>) -> Result<(), BuildError> {
+    fn drop_fields_of(&mut self, p: Value, first: u32, len: u32, variant_layout: Option<(u32, u32)>) -> Result<(), BuildError> {
         let mut steps = with alloc = self.cap_alloc {
             crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
         };
@@ -445,8 +445,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             if let Repr::Agg(fl) = repr
                 && self.layouts.0[fl as usize].needs_drop
             {
-                let at = if let Some(l) = variant_layout {
-                    self.variant_field_place(l, i, (p, 0))?
+                let at = if let Some((l, v)) = variant_layout {
+                    let (_, _, tag) = self.variant_rows(l, v)?;
+                    let at = self.variant_field_place(l, i, (p, 0))?;
+                    self.canonical_variant_field(tag, v, repr, at)
                 } else {
                     (p, i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?)
                 };

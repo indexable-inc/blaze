@@ -8,7 +8,7 @@
 //! leaves. The order is depth first:
 //!
 //! - a struct's or tuple's fields by declaration index, an array's elements in order;
-//! - an enum: its tag's raw bits (at the tag's offset and width), then the fields of the variant
+//! - an enum: its tag's raw bits (the top byte for a TBI enum), then the fields of the variant
 //!   [`Layouts::variant_of_tag`] decodes from the record's tag; an enum without a tag
 //!   (`Variants::Single`) has no tag leaf;
 //! - `&T` of a sized `T`: no leaf for the address (it differs per run), then `T`'s leaves
@@ -32,7 +32,7 @@ use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
 use blaze_typeck::{PNode, PTy, UintTy};
 
 use crate::data::{DataRecord, DataTarget};
-use crate::layout::{Fields, LayoutCx, LayoutError, Layouts, Prim, Variants};
+use crate::layout::{Fields, LayoutCx, LayoutError, Layouts, Prim, TBI_ADDR_MASK, TBI_TAG_SHIFT, Variants};
 
 /// Why a value was not read back.
 #[derive(Debug)]
@@ -77,6 +77,7 @@ struct Part {
     ptr: Value,
     off: i64,
     host: u64,
+    tbi: bool,
 }
 
 fn host_read(at: u64, bytes: u64) -> u64 {
@@ -156,7 +157,7 @@ pub fn read_back<A: Allocator + Clone>(
     let out = b.param(Ty::PTR);
     let mut leaves = 0u32;
     let mut stack: Vec<Part, A> = Vec::new_in(alloc.clone());
-    stack.push(Part { ty, ptr: root, off: 0, host: base + at[0] });
+    stack.push(Part { ty, ptr: root, off: 0, host: base + at[0], tbi: false });
     let mut parts: Vec<PTy, A> = Vec::new_in(alloc.clone());
     let leaf =|b: &mut Builder<A, Full>, v: Value, leaves: &mut u32| {
         let wide = match b.ty(v) == Ty::I64 {
@@ -177,8 +178,12 @@ pub fn read_back<A: Allocator + Clone>(
         let node = cx.ground.view().node(p.ty).map_err(|_| refused("a type past the ground table"))?;
         match node {
             PNode::Ref(_, inner) | PNode::OutRef(inner) => {
-                let addr = b.load(Ty::PTR, Flags::NONE, p.ptr, off, MemAttrs::aligned(3));
-                let host = host_read(p.host, 8);
+                let (addr, host) = if p.tbi {
+                    let bits = b.load(Ty::I64, Flags::NONE, p.ptr, off, MemAttrs::aligned(3));
+                    (crate::intrinsics::strip_tbi_ptr(&mut b, bits), host_read(p.host, 8) & TBI_ADDR_MASK)
+                } else {
+                    (b.load(Ty::PTR, Flags::NONE, p.ptr, off, MemAttrs::aligned(3)), host_read(p.host, 8))
+                };
                 let inner_node = cx.ground.view().node(inner).map_err(|_| refused("a type past the ground table"))?;
                 let elem = match inner_node {
                     PNode::Str => Some(cx.ground.intern(PNode::Uint(UintTy::U8)).map_err(|_| refused("a full ground table"))?),
@@ -186,7 +191,7 @@ pub fn read_back<A: Allocator + Clone>(
                     _ => None,
                 };
                 match elem {
-                    None => stack.push(Part { ty: inner, ptr: addr, off: 0, host }),
+                    None => stack.push(Part { ty: inner, ptr: addr, off: 0, host, tbi: false }),
                     Some(e) => {
                         let len = b.load(Ty::I64, Flags::NONE, p.ptr, off + 8, MemAttrs::aligned(3));
                         leaf(&mut b, len, &mut leaves);
@@ -194,7 +199,7 @@ pub fn read_back<A: Allocator + Clone>(
                         let eid = layouts.of(e, cx)?;
                         let stride = layouts.get(eid).size;
                         for i in (0..n).rev() {
-                            stack.push(Part { ty: e, ptr: addr, off: (i * stride) as i64, host: host + i * stride });
+                            stack.push(Part { ty: e, ptr: addr, off: (i * stride) as i64, host: host + i * stride, tbi: false });
                         }
                     }
                 }
@@ -212,8 +217,8 @@ pub fn read_back<A: Allocator + Clone>(
                 parts.clear();
                 layouts.field_types(p.ty, cx, &mut parts)?;
                 // The fields of the variant the record holds, and that variant's layout.
-                let (first, vid) = match l.variants {
-                    Variants::Single { index: 0 } => (0, Some(id)),
+                let (first, vid, tbi) = match l.variants {
+                    Variants::Single { index: 0 } => (0, Some(id), p.tbi),
                     Variants::Single { .. } => {
                         return Err(refused("an enum laid out as its one present variant when that is not its first"));
                     }
@@ -222,17 +227,23 @@ pub fn read_back<A: Allocator + Clone>(
                         let (t, a) = int_ty(tag.prim.size()).ok_or(refused("a tag of no integer width"))?;
                         let tag_at = i32::try_from(p.off + tag_off as i64).map_err(|_| refused("a tag past 2 GiB"))?;
                         let v = b.load(t, Flags::NONE, p.ptr, tag_at, MemAttrs::aligned(a));
+                        let v = if layouts.is_tbi_top_byte(id) {
+                            let shift = b.iconst(Ty::I64, u128::from(TBI_TAG_SHIFT));
+                            b.binary(Op::Lshr, Flags::NONE, v, shift)
+                        } else {
+                            v
+                        };
                         leaf(&mut b, v, &mut leaves);
                         let bits = host_read(p.host + tag_off, tag.prim.size());
                         let index = layouts.variant_of_tag(id, u128::from(bits)).ok_or(refused("a tag no variant has"))?;
-                        (variant_first(layouts, id, index), layouts.variant(id, index))
+                        (variant_first(layouts, id, index), layouts.variant(id, index), layouts.is_tbi_ptr_variant(id, index))
                     }
                 };
                 match l.fields {
                     Fields::Array { elem: _, stride, count } => {
                         let e = parts[0];
                         for i in (0..count).rev() {
-                            stack.push(Part { ty: e, ptr: p.ptr, off: p.off + (i * stride) as i64, host: p.host + i * stride });
+                            stack.push(Part { ty: e, ptr: p.ptr, off: p.off + (i * stride) as i64, host: p.host + i * stride, tbi: false });
                         }
                     }
                     Fields::Struct { .. } | Fields::Primitive => {
@@ -241,7 +252,7 @@ pub fn read_back<A: Allocator + Clone>(
                         for i in (0..len).rev() {
                             let fo = layouts.field_offset(vid, i).ok_or(refused("a field the layout lacks"))?;
                             let ft = *parts.get((first + i) as usize).ok_or(refused("a field type the layout lacks"))?;
-                            stack.push(Part { ty: ft, ptr: p.ptr, off: p.off + fo as i64, host: p.host + fo });
+                            stack.push(Part { ty: ft, ptr: p.ptr, off: p.off + fo as i64, host: p.host + fo, tbi });
                         }
                     }
                     Fields::Union { .. } => return Err(refused("a union (which field is live is not in the layout)")),

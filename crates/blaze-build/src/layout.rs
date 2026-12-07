@@ -72,6 +72,9 @@
 //!     the side nearer zero (`Niche::reserve`); every other variant must fit before the niche's
 //!     bytes or after them (its fields then moved past them), else there is no niche layout.
 //!     The size is the untagged variant's, rounded to the largest alignment.
+//!   - On 64-bit AArch64, eligible enums that would take more than one word put the variant
+//!     index in the top byte of the thin data pointer. A zero-sized variant stores just its
+//!     index in that byte. The remaining tag values form a niche for an enclosing enum.
 //!   This gives the null-pointer optimisation Rust guarantees (std's `option` module doc,
 //!   "Representation"): `Option<T>` has `T`'s size and `None` is all zeros at the pointer for
 //!   `&T`, `&mut T`, `Box<T>`, `NonNull<T>`, `fn` pointers and `NonZero*`; tested by name.
@@ -117,8 +120,38 @@ mod niche_table;
 
 /// The target's pointer size in bytes.
 pub const PTR_BYTES: u64 = 8;
+/// Address bits left after removing an AArch64 enum tag.
+pub const TBI_ADDR_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+pub const TBI_TAG_SHIFT: u32 = 56;
+/// Leave the top byte `0xff` available as an outer enum's niche.
+pub const TBI_MAX_VARIANTS: usize = 255;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LayoutArch {
+    Aarch64,
+    X86_64,
+    Other,
+}
+
+impl LayoutArch {
+    pub const fn host() -> Self {
+        if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else if cfg!(target_arch = "x86_64") {
+            Self::X86_64
+        } else {
+            Self::Other
+        }
+    }
+
+    pub const fn supports_tbi_top_byte(self, ptr_bytes: u8) -> bool {
+        matches!(self, Self::Aarch64) && ptr_bytes == 8
+    }
+}
+
 /// log2 of the pointer alignment.
 const PTR_ALIGN: u8 = 3;
+const TBI_WORD: Prim = Prim::Int { bytes: 8, signed: false };
 const MAX_TAIL_DEPTH: usize = 1024;
 /// The most types one interior-mutability decision visits (rule 18).
 const MAX_INTERIOR_MUT_TYPES: usize = 1 << 16;
@@ -645,6 +678,8 @@ pub enum TagEncoding {
     /// Variants `first..=last` other than `untagged` are the values `start + (v - first)`
     /// (wrapping) of the niche scalar; every other value means `untagged`.
     Niche { untagged: u32, first: u32, last: u32, start: u128 },
+    /// The variant index occupies the top byte of the payload's pointer word.
+    TbiTopByte,
 }
 
 /// A layout's variants.
@@ -714,8 +749,10 @@ pub struct Layout {
     pub tail: Tail,
     /// No value of it exists.
     pub uninhabited: bool,
-    /// Single-scalar niche-encoded enum ABI (inherited through transparent wrappers).
+    /// Single-scalar niche or TBI enum ABI (inherited through transparent wrappers).
     pub(crate) niche_scalar: bool,
+    /// The whole scalar holds a thin data pointer through zero or more single-field wrappers.
+    thin_data_ptr: bool,
     /// The value is one scalar at offset 0 of the whole size.
     pub scalar: Option<Scalar>,
     /// The value is two scalars at offsets 0 and 8 (a wide pointer, or a newtype of one).
@@ -755,7 +792,7 @@ impl Layout {
                 let (ty, signed) = crate::intrinsics::lir(s.prim);
                 Ok(rust_scalar(ty, signed, self.fields != Fields::Primitive))
             }
-            // A niche-encoded single-scalar enum (such as `Result<(), Error>` where
+            // A single-scalar enum (such as niche-encoded `Result<(), Error>` where
             // `struct Error(NonZeroI32)` is a plain newtype without `#[repr(transparent)]`, as
             // in `getrandom 0.3/0.4`'s `extern "Rust"` backend linked against `wasi_rt`'s
             // `Result<(), NonZeroI32>`, or `Option<FieldlessEnum>`, and any `#[repr(transparent)]`
@@ -1276,6 +1313,7 @@ fn ty_may_unsize<'a>(mut ty: PTy, mut tys: blaze_typeck::PTys<'a>, facts: &'a dy
 struct Uni {
     call_ty: Option<PTy>,
     niche_scalar: bool,
+    thin_data_ptr: bool,
     first: u32,
     len: u32,
     size: u64,
@@ -1300,6 +1338,23 @@ struct Probe {
     absent: bool,
     scalar: Option<Scalar>,
     pair: Option<(Scalar, Scalar)>,
+    tail: Tail,
+    thin_data_ptr: bool,
+}
+
+impl Probe {
+    fn is_tbi_ptr(self) -> bool {
+        // Full-range raw pointers can carry arbitrary top bytes.
+        self.size == PTR_BYTES && self.align == PTR_ALIGN && self.tail == Tail::Sized
+            && self.thin_data_ptr
+            && matches!(self.scalar, Some(Scalar { prim: Prim::Ptr, valid }) if valid.start >= 1 && valid.start <= valid.end)
+    }
+}
+
+enum PointeeLayout {
+    Sized,
+    Foreign,
+    Wide(Tail),
 }
 
 /// The smallest wrapping range holding every one of `values` (each below `2^bits`), rustc's
@@ -1345,6 +1400,7 @@ pub struct Layouts<A: Allocator + Clone> {
     dyn_inner: Vec<(u32, LayoutId), A>,
     /// Target pointer width in bytes (8 for 64-bit targets, 4 for 32-bit targets like `wasm32-wasip1`).
     ptr_bytes: u8,
+    arch: LayoutArch,
     alloc: A,
     /// A planted bug for the control test (layout/niche_table.rs): every `repr(Rust)` enum of
     /// two or more present variants takes the tagged layout, never the niche one.
@@ -1425,12 +1481,17 @@ fn better(a: Option<Niche>, b: Option<Niche>) -> Option<Niche> {
 
 impl<A: Allocator + Copy> Layouts<A> {
     pub fn new_in(alloc: A) -> Layouts<A> {
-        Layouts::with_ptr_bytes_in(PTR_BYTES as u8, alloc)
+        Layouts::with_target_in(PTR_BYTES as u8, LayoutArch::host(), alloc)
     }
 
     /// Creates a layout table with the given target pointer width in bytes (e.g. `4` for
     /// `wasm32-wasip1`, `8` for 64-bit targets).
     pub fn with_ptr_bytes_in(ptr_bytes: u8, alloc: A) -> Layouts<A> {
+        let arch = if u64::from(ptr_bytes) == PTR_BYTES { LayoutArch::host() } else { LayoutArch::Other };
+        Layouts::with_target_in(ptr_bytes, arch, alloc)
+    }
+
+    pub fn with_target_in(ptr_bytes: u8, arch: LayoutArch, alloc: A) -> Layouts<A> {
         Layouts {
             rows: Vec::new_in(alloc),
             by_ty: crate::instance::PtyMap::new_in(alloc),
@@ -1439,6 +1500,7 @@ impl<A: Allocator + Copy> Layouts<A> {
             discrs: Vec::new_in(alloc),
             dyn_inner: Vec::new_in(alloc),
             ptr_bytes,
+            arch,
             alloc,
             #[cfg(test)]
             niche_off: false,
@@ -1450,6 +1512,14 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// Target pointer width in bytes (`4` for 32-bit targets, `8` for 64-bit targets).
     pub fn ptr_bytes(&self) -> u8 {
         self.ptr_bytes
+    }
+
+    pub fn arch(&self) -> LayoutArch {
+        self.arch
+    }
+
+    pub fn tbi_top_byte(&self) -> bool {
+        self.arch.supports_tbi_top_byte(self.ptr_bytes)
     }
 
     /// The allocator the table's columns are in.
@@ -1482,6 +1552,14 @@ impl<A: Allocator + Clone> Layouts<A> {
         }
     }
 
+    pub fn is_tbi_top_byte(&self, id: LayoutId) -> bool {
+        self.rows.get(id.0 as usize).is_some_and(|l| matches!(l.variants, Variants::Multiple { encoding: TagEncoding::TbiTopByte, .. }))
+    }
+
+    pub fn is_tbi_ptr_variant(&self, id: LayoutId, variant: u32) -> bool {
+        self.is_tbi_top_byte(id) && self.variant(id, variant).is_some_and(|v| self.get(v).thin_data_ptr)
+    }
+
     /// The discriminant of variant `v` of an enum (`discriminant_value`, an `as` cast).
     pub fn discriminant(&self, id: LayoutId, v: u32) -> Option<i128> {
         let (first, len) = self.rows.get(id.0 as usize)?.discrs;
@@ -1492,7 +1570,7 @@ impl<A: Allocator + Clone> Layouts<A> {
     /// niche encoding's untagged variant, whose own fields hold valid values there).
     pub fn tag_write(&self, id: LayoutId, v: u32) -> Option<TagWrite> {
         let l = self.rows.get(id.0 as usize)?;
-        let Variants::Multiple { tag, tag_offset, encoding, .. } = l.variants else { return None };
+        let Variants::Multiple { tag, tag_offset, encoding, count, .. } = l.variants else { return None };
         let m = mask(tag.prim.bits());
         let value = match encoding {
             TagEncoding::Direct => (self.discriminant(id, v)? as u128) & m,
@@ -1501,6 +1579,17 @@ impl<A: Allocator + Clone> Layouts<A> {
                     return None;
                 }
                 start.wrapping_add(u128::from(v - first)) & m
+            }
+            TagEncoding::TbiTopByte => {
+                if v >= count {
+                    return None;
+                }
+                let value = u128::from(v);
+                return Some(if self.is_tbi_ptr_variant(id, v) {
+                    TagWrite { offset: 7, scalar: Scalar::full(Prim::Int { bytes: 1, signed: false }), value }
+                } else {
+                    TagWrite { offset: 0, scalar: Scalar::full(TBI_WORD), value: value << TBI_TAG_SHIFT }
+                });
             }
         };
         Some(TagWrite { offset: tag_offset, scalar: tag, value })
@@ -1528,6 +1617,10 @@ impl<A: Allocator + Clone> Layouts<A> {
                     TagEncoding::Niche { untagged, first, last, start } => {
                         let rel = bits.wrapping_sub(start) & m;
                         if rel <= u128::from(last - first) { Some(first + rel as u32) } else { Some(untagged) }
+                    }
+                    TagEncoding::TbiTopByte => {
+                        let index = ((bits as u64) >> TBI_TAG_SHIFT) as u32;
+                        (index < count).then_some(index)
                     }
                 }
             }
@@ -1868,6 +1961,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 tail: Tail::Sized,
                 uninhabited: false,
                 niche_scalar: false,
+                thin_data_ptr: false,
                 scalar: Some(scalar),
                 pair: None,
                 fields: Fields::Primitive,
@@ -1884,6 +1978,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             tail: Tail::Sized,
             uninhabited,
             niche_scalar: false,
+            thin_data_ptr: false,
             scalar: None,
             pair: None,
             fields: Fields::Struct { first: 0, len: 0 },
@@ -1896,7 +1991,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let ptr_bits = u32::from(ptr_bytes_u8) * 8;
         let ptr_align = ptr_bytes_u8.trailing_zeros() as u8;
         let nonnull = Some(WrappingRange { start: 1, end: mask(ptr_bits) });
-        let thin_ptr = |valid: WrappingRange| {
+        let thin_ptr = |valid: WrappingRange, thin_data_ptr| {
             let scalar = Scalar { prim: Prim::Ptr, valid };
             Layout {
                 ty: t,
@@ -1906,6 +2001,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 tail: Tail::Sized,
                 uninhabited: false,
                 niche_scalar: false,
+                thin_data_ptr,
                 scalar: Some(scalar),
                 pair: None,
                 fields: Fields::Primitive,
@@ -1935,7 +2031,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     "an async block's future named by its expression in a ground type (only its identity, `PNode::Coroutine`, crosses a body: coroutine.rs)",
                 ));
             }
-            PNode::FnPtr(..) => thin_ptr(nonnull.unwrap_or(WrappingRange::full(ptr_bits))),
+            PNode::FnPtr(..) => thin_ptr(nonnull.unwrap_or(WrappingRange::full(ptr_bits)), false),
             // A pattern type (typeck.md, "Pattern types"): its base's layout, its scalar (a
             // pointer's address, for a wide one) valid only in the node's one canonical range;
             // so an enclosing enum finds the niche (`Option<NonZero<u32>>` is 4 bytes).
@@ -1969,7 +2065,9 @@ impl<A: Allocator + Clone> Layouts<A> {
                 match (base.scalar, base.pair) {
                     (Some(s), _) => {
                         let scalar = narrowed(s)?;
-                        Layout { ty: t, scalar: Some(scalar), niche: Niche::of(0, scalar), ..base }
+                        // Core's `NonNull` uses the non-null pattern over its raw pointer.
+                        let thin_data_ptr = base.thin_data_ptr && scalar.valid.start == 1 && scalar.valid.end == mask(scalar.prim.bits());
+                        Layout { ty: t, thin_data_ptr, scalar: Some(scalar), niche: Niche::of(0, scalar), ..base }
                     }
                     (None, Some((addr, len))) => {
                         let addr = narrowed(addr)?;
@@ -1981,7 +2079,8 @@ impl<A: Allocator + Clone> Layouts<A> {
             PNode::Ref(_, p) | PNode::OutRef(p) | PNode::Ptr(_, p) => {
                 let is_ref = matches!(node, PNode::Ref(..) | PNode::OutRef(_));
                 let addr = Scalar { prim: Prim::Ptr, valid: if is_ref { nonnull.unwrap_or(WrappingRange::full(ptr_bits)) } else { WrappingRange::full(ptr_bits) } };
-                if let Some(tail) = self.pointee_tail(p, cx)? {
+                let pointee = self.pointee_layout(p, cx)?;
+                if let PointeeLayout::Wide(tail) = pointee {
                     // The metadata: a length, or a trait object's vtable address (codegen.md,
                     // "Trait objects"); the niche stays in the data word, as a thin pointer's.
                     let len = match tail {
@@ -1998,6 +2097,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         tail: Tail::Sized,
                         uninhabited: false,
                         niche_scalar: false,
+                        thin_data_ptr: false,
                         scalar: None,
                         pair: Some((addr, len)),
                         fields: Fields::Struct { first, len: 2 },
@@ -2006,7 +2106,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         discrs: (0, 0),
                     }
                 } else {
-                    thin_ptr(addr.valid)
+                    thin_ptr(addr.valid, matches!(pointee, PointeeLayout::Sized))
                 }
             }
             PNode::Str | PNode::Slice(_) => {
@@ -2029,6 +2129,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     tail: Tail::Slice { stride },
                     uninhabited: false,
                     niche_scalar: false,
+                    thin_data_ptr: false,
                     scalar: None,
                     pair: None,
                     fields: Fields::Array { elem, stride, count: 0 },
@@ -2053,6 +2154,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     tail: Tail::Sized,
                     uninhabited: n > 0 && el.uninhabited,
                     niche_scalar: false,
+                    thin_data_ptr: false,
                     scalar: None,
                     pair: None,
                     fields: Fields::Array { elem: e, stride: el.size, count: n },
@@ -2062,7 +2164,8 @@ impl<A: Allocator + Clone> Layouts<A> {
                 }
             }
             PNode::Tuple(_) | PNode::Record(..) | PNode::Closure { .. } => {
-                let u = self.univariant(parts, Order::Decreasing, ReprAttrs::RUST, 0, 0, false, cx.scratch)?;
+                let mut u = self.univariant(parts, Order::Decreasing, ReprAttrs::RUST, 0, 0, false, cx.scratch)?;
+                u.thin_data_ptr &= !matches!(node, PNode::Closure { .. });
                 self.struct_row(t, u)
             }
             PNode::Union(_) => {
@@ -2089,6 +2192,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     let mut row = self.struct_row(t, u);
                     row.call_ty = inner.call_ty;
                     row.niche_scalar = inner.niche_scalar;
+                    row.thin_data_ptr = false;
                     row.variants = Variants::Single { index: 0 };
                     row.discrs = discrs;
                     return self.push(row);
@@ -2098,7 +2202,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                         .and_then(|end| parts.get(v..end))
                         .ok_or(Refusal::Malformed("a union variant past its parts"))
                 };
-                return self.repr_rust_variants(t, parts.len(), ReprAttrs::RUST, &fields_of, discrs, cx.scratch);
+                return self.repr_rust_variants(t, parts.len(), ReprAttrs::RUST, &fields_of, discrs, false, cx.scratch);
             }
             PNode::Adt(key, _) => return self.adt(t, key, cx, parts),
             // A coroutine's state (coroutine.rs): a struct of one field, its upvars' tuple at
@@ -2143,6 +2247,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 tail: Tail::Dyn,
                 uninhabited: false,
                 niche_scalar: false,
+                thin_data_ptr: false,
                 scalar: None,
                 pair: None,
                 fields: Fields::Struct { first: self.offsets.len() as u32, len: 0 },
@@ -2173,6 +2278,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             tail: u.tail,
             uninhabited: u.uninhabited,
             niche_scalar: u.niche_scalar,
+            thin_data_ptr: u.thin_data_ptr,
             scalar: u.scalar,
             pair: u.pair,
             fields: Fields::Struct { first: u.first, len: u.len },
@@ -2183,9 +2289,9 @@ impl<A: Allocator + Clone> Layouts<A> {
     }
 
     /// Whether a pointer to `p` is wide, and with which metadata: its pointee is a slice or
-    /// `str` (a length) or a trait object (a vtable), or ends in one; `None` when it is thin.
+    /// `str` (a length) or a trait object (a vtable), or ends in one.
     /// Only the kind is read: a slice's stride here is a placeholder, its row has the real one.
-    fn pointee_tail(&mut self, mut p: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<Option<Tail>, Refusal> {
+    fn pointee_layout(&mut self, mut p: PTy, cx: &mut LayoutCx<'_, '_>) -> Result<PointeeLayout, Refusal> {
         // Each step grounds the last field of a struct into `cx.ground`, which can grow `cx.ground`
         // beyond its initial length (e.g. a small const-eval table starting with only a few types
         // while walking a deep struct chain like `crossbeam_epoch::Local`). Track visited `PTy`s
@@ -2201,20 +2307,21 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             let view = cx.ground.view();
             match view.node(p).map_err(|_| Refusal::Malformed("a type past the ground table"))? {
-                PNode::Str => return Ok(Some(Tail::Slice { stride: 1 })),
-                PNode::Slice(_) => return Ok(Some(Tail::Slice { stride: 0 })),
-                PNode::Dynamic(_) => return Ok(Some(Tail::Dyn)),
+                PNode::Str => return Ok(PointeeLayout::Wide(Tail::Slice { stride: 1 })),
+                PNode::Slice(_) => return Ok(PointeeLayout::Wide(Tail::Slice { stride: 0 })),
+                PNode::Dynamic(_) => return Ok(PointeeLayout::Wide(Tail::Dyn)),
+                PNode::Foreign(_) => return Ok(PointeeLayout::Foreign),
                 PNode::Tuple(l) | PNode::Record(_, l) => match view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?.last() {
                     Some(&last) => p = last,
-                    None => return Ok(None),
+                    None => return Ok(PointeeLayout::Sized),
                 },
                 PNode::Adt(key, l) => {
                     let facts = cx.facts;
                     let adt = facts.adt(key).ok_or(Refusal::NoAdt(key))?;
                     if adt.kind != AdtKind::Struct {
-                        return Ok(None);
+                        return Ok(PointeeLayout::Sized);
                     }
-                    let Some(last) = adt.fields.last() else { return Ok(None) };
+                    let Some(last) = adt.fields.last() else { return Ok(PointeeLayout::Sized) };
                     let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
                     let args = with alloc = cx.scratch {
                         guard(CapVec::from_slice(args), cx.scratch)
@@ -2226,7 +2333,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error => {
                     return Err(Refusal::Malformed("a pointee with no ground form"));
                 }
-                _ => return Ok(None),
+                _ => return Ok(PointeeLayout::Sized),
             }
         }
         Err(Refusal::Malformed("a pointee tail that does not end"))
@@ -2324,6 +2431,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         // field's scalar or pair.
         let mut scalar = None;
         let mut pair = None;
+        let mut thin_data_ptr = false;
         let big: Vec<u32, Alloc<'_>> = {
             let mut v = Vec::new_in(scratch);
             v.extend((0..ids.len() as u32).filter(|&i| !self.get(ids[i as usize]).is_zst()));
@@ -2334,9 +2442,10 @@ impl<A: Allocator + Clone> Layouts<A> {
             if self.offsets[(first + only) as usize] == 0 && l.size == size && l.tail == Tail::Sized {
                 scalar = l.scalar;
                 pair = l.pair;
+                thin_data_ptr = l.thin_data_ptr;
             }
         }
-        Ok(Uni { call_ty: None, niche_scalar: false, first, len: ids.len() as u32, size, align, tail, uninhabited, niche, scalar, pair })
+        Ok(Uni { call_ty: None, niche_scalar: false, thin_data_ptr, first, len: ids.len() as u32, size, align, tail, uninhabited, niche, scalar, pair })
     }
 
     fn adt(&mut self, t: PTy, key: ItemKey, cx: &mut LayoutCx<'_, '_>, parts: &[PTy]) -> Result<LayoutId, Refusal> {
@@ -2373,6 +2482,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 }
                 if attrs.hide_niche {
                     u.niche = None;
+                    u.thin_data_ptr = false;
                     u.scalar = u.scalar.map(|s| Scalar::full(s.prim));
                     u.pair = u.pair.map(|(a, b)| (Scalar::full(a.prim), Scalar::full(b.prim)));
                 }
@@ -2412,6 +2522,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                     tail: Tail::Sized,
                     uninhabited: false,
                     niche_scalar: false,
+                    thin_data_ptr: false,
                     scalar: None,
                     pair: None,
                     fields: Fields::Union { count: ids.len() as u32 },
@@ -2459,6 +2570,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             Some(l) => Uni {
                 call_ty: Some(l.call_ty),
                 niche_scalar: l.niche_scalar,
+                thin_data_ptr: l.thin_data_ptr,
                 first,
                 len: fields.len() as u32,
                 size: l.size,
@@ -2469,7 +2581,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 scalar: l.scalar,
                 pair: l.pair,
             },
-            None => Uni { call_ty: None, niche_scalar: false, first, len: fields.len() as u32, size: 0, align, tail: Tail::Sized, uninhabited: false, niche: None, scalar: None, pair: None },
+            None => Uni { call_ty: None, niche_scalar: false, thin_data_ptr: false, first, len: fields.len() as u32, size: 0, align, tail: Tail::Sized, uninhabited: false, niche: None, scalar: None, pair: None },
         })
     }
 
@@ -2550,7 +2662,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             return self.tagged(t, n, tag, 0, start, c_attrs, Order::Declaration, &fields_of, discrs, scratch);
         }
 
-        self.repr_rust_variants(t, n, attrs, &fields_of, discrs, scratch)
+        self.repr_rust_variants(t, n, attrs, &fields_of, discrs, true, scratch)
     }
 
     /// `repr(Rust)` multi-variant layout: rustc's `layout_of_enum`
@@ -2562,6 +2674,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         attrs: ReprAttrs,
         fields_of: &dyn Fn(usize) -> Result<&'p [PTy], Refusal>,
         discrs: (u32, u32),
+        data_enum: bool,
         scratch: Alloc<'_>,
     ) -> Result<LayoutId, Refusal> {
         let discr_first = discrs.0;
@@ -2580,7 +2693,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             // `absent`: uninhabited and every field a 1-ZST (size 0 AND alignment 1: a variant
             // holding `([u64; 0], !)` keeps the enum's alignment, so it is laid out).
             let absent = u.uninhabited && one_zst;
-            probes.push(Probe { size: u.size, align: u.align, niche: u.niche, uninhabited: u.uninhabited, absent, scalar: u.scalar, pair: u.pair });
+            probes.push(Probe { size: u.size, align: u.align, niche: u.niche, uninhabited: u.uninhabited, absent, scalar: u.scalar, pair: u.pair, tail: u.tail, thin_data_ptr: u.thin_data_ptr });
         }
         let present_count = probes.iter().filter(|p| !p.absent).count();
         if present_count == 0 {
@@ -2593,6 +2706,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             let u = self.univariant(fields_of(v)?, Order::Decreasing, attrs, 0, 0, false, scratch)?;
             let mut l = self.struct_row(t, u);
             l.variants = Variants::Single { index: v as u32 };
+            l.thin_data_ptr = false;
             l.discrs = discrs;
             return self.push(l);
         }
@@ -2653,6 +2767,49 @@ impl<A: Allocator + Clone> Layouts<A> {
             return Ok(tagged);
         }
 
+        // When these variants fit a standard niche layout, it already fits in one word.
+        // Only the direct candidate may need replacing, after the niche candidate is rejected.
+        let tbi_or_tagged = |layouts: &mut Self| {
+            if !data_enum || !layouts.tbi_top_byte() || layouts.get(tagged).size <= PTR_BYTES
+                || n > TBI_MAX_VARIANTS || !probes.iter().any(|p| p.is_tbi_ptr())
+                || !probes.iter().all(|p| p.absent || p.is_tbi_ptr() || (p.size == 0 && p.align <= PTR_ALIGN && p.tail == Tail::Sized))
+            {
+                return Ok(tagged);
+            }
+            layouts.offsets.truncate(mark.0);
+            layouts.variant_rows.truncate(mark.1);
+            layouts.rows.truncate(mark.2);
+            let first = layouts.variant_rows.len() as u32;
+            for v in 0..n {
+                let u = layouts.univariant(fields_of(v)?, Order::Decreasing, attrs, 0, 0, false, scratch)?;
+                let mut row = layouts.struct_row(t, u);
+                row.size = PTR_BYTES;
+                row.align = PTR_ALIGN;
+                row.variants = Variants::Single { index: v as u32 };
+                let id = layouts.push(row)?;
+                layouts.variant_rows.push(id);
+            }
+            let start = u128::from(probes[0].is_tbi_ptr());
+            let end = ((n as u128) << TBI_TAG_SHIFT) - 1;
+            let tag = Scalar { prim: TBI_WORD, valid: WrappingRange { start, end } };
+            layouts.push(Layout {
+                ty: t,
+                call_ty: t,
+                size: PTR_BYTES,
+                align: PTR_ALIGN,
+                tail: Tail::Sized,
+                uninhabited: probes.iter().all(|p| p.uninhabited),
+                niche_scalar: true,
+                thin_data_ptr: false,
+                scalar: Some(tag),
+                pair: None,
+                fields: Fields::Struct { first: 0, len: 0 },
+                variants: Variants::Multiple { tag, tag_offset: 0, encoding: TagEncoding::TbiTopByte, first, count: n as u32 },
+                niche: Niche::of(0, tag),
+                discrs,
+            })
+        };
+
         // The niche candidate (`calculate_niche_filling_layout`). The untagged variant is the
         // LAST of the largest size (`max_by_key`); the tagged ones are `first..=last`, the
         // first and last variants that are neither it nor absent; their count of values is
@@ -2668,8 +2825,8 @@ impl<A: Allocator + Clone> Layouts<A> {
         let needs_tag = |v: usize| v != largest && !probes[v].absent;
         let first_v = (0..n).find(|&v| needs_tag(v)).ok_or(Refusal::Malformed("an enum of two present variants with none to tag"))?;
         let last_v = (0..n).rev().find(|&v| needs_tag(v)).ok_or(Refusal::Malformed("an enum of two present variants with none to tag"))?;
-        let Some(niche) = probes[largest].niche else { return Ok(tagged) };
-        let Some((start, reserved)) = niche.reserve((last_v - first_v + 1) as u128) else { return Ok(tagged) };
+        let Some(niche) = probes[largest].niche else { return tbi_or_tagged(self) };
+        let Some((start, reserved)) = niche.reserve((last_v - first_v + 1) as u128) else { return tbi_or_tagged(self) };
         let size = align_up(probes[largest].size, align)?;
         // Every other variant fits before the niche (it ends at or before the niche's offset) or
         // after it (from the niche's end rounded up to its own alignment), or there is no niche
@@ -2683,7 +2840,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             let at = align_up(niche_end, p.align)?;
             if at + p.size > size {
-                return Ok(tagged);
+                return tbi_or_tagged(self);
             }
             shift.push(at);
         }
@@ -2693,7 +2850,7 @@ impl<A: Allocator + Clone> Layouts<A> {
         let tagged_niche = self.get(tagged).niche.map_or(0, |x| x.available());
         let niche_wins = size < tagged_size || (size == tagged_size && tagged_niche < enum_niche.map_or(0, |x| x.available()));
         if !niche_wins {
-            return Ok(tagged);
+            return tbi_or_tagged(self);
         }
         // The niche layout wins: drop the tagged candidate's rows (the last ones made), then lay
         // each variant out again at its place.
@@ -2714,6 +2871,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 tail: Tail::Sized,
                 uninhabited: probes[v].uninhabited,
                 niche_scalar: false,
+                thin_data_ptr: false,
                 scalar: None,
                 pair: None,
                 fields: Fields::Struct { first: u.first, len: u.len },
@@ -2753,6 +2911,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             tail: Tail::Sized,
             uninhabited: probes.iter().all(|p| p.uninhabited),
             niche_scalar: scalar.is_some(),
+            thin_data_ptr: false,
             scalar,
             pair,
             fields: Fields::Struct { first: 0, len: 0 },
@@ -2777,6 +2936,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             tail: Tail::Sized,
             uninhabited,
             niche_scalar: false,
+            thin_data_ptr: false,
             scalar: None,
             pair: None,
             fields: Fields::Struct { first: 0, len: 0 },
@@ -2830,6 +2990,7 @@ impl<A: Allocator + Clone> Layouts<A> {
                 tail: Tail::Sized,
                 uninhabited: u.uninhabited,
                 niche_scalar: false,
+                thin_data_ptr: false,
                 scalar: None,
                 pair: None,
                 fields: Fields::Struct { first: u.first, len: u.len },
@@ -2849,6 +3010,7 @@ impl<A: Allocator + Clone> Layouts<A> {
             tail: Tail::Sized,
             uninhabited,
             niche_scalar: false,
+            thin_data_ptr: false,
             scalar,
             pair: None,
             fields: Fields::Struct { first: 0, len: 0 },

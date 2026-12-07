@@ -24,7 +24,7 @@ use core::alloc::Allocator;
 
 use blaze_build::cabi::{self, CAbiError, Class};
 use blaze_build::drop_facts::needs_drop;
-use blaze_build::intrinsics::{Call, IntrinsicCx, Out, Site, Which, lir, read_discriminant, resize_in};
+use blaze_build::intrinsics::{Call, IntrinsicCx, Out, Site, Which, lir, pack_tbi_ptr, read_discriminant, resize_in, strip_tbi_ptr};
 use blaze_build::layout::{DynChain, Fields, LayoutCx, LayoutError, LayoutId, Layouts, Tail, Variants, mask};
 use blaze_build::vtable::VtableRef;
 use blaze_build::{Abi, Adts, Built, FnTrait, Instance, Panic, Subst, abi, ground};
@@ -1063,7 +1063,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     _ => Ty::I64,
                 };
                 let dmask = mask(rty.bits(PTR_BITS));
-                let mut arms: Vec<(u128, blaze_lir::Block, Vec<(i32, PTy), A>), A> = Vec::new_in(self.alloc);
+                let mut arms: Vec<(u128, blaze_lir::Block, u32, Vec<(i32, PTy), A>), A> = Vec::new_in(self.alloc);
                 for v in 0..count {
                     let fields = self.collect_variant_drop_fields(ty, lay, v)?;
                     if fields.is_empty() {
@@ -1071,7 +1071,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     }
                     let d = self.layouts.discriminant(lay, v).unwrap_or(i128::from(v)).cast_unsigned() & dmask;
                     let blk = self.b.create_block(BlockKind::Normal);
-                    arms.push((d, blk, fields));
+                    arms.push((d, blk, v, fields));
                 }
                 if arms.is_empty() {
                     return Ok(());
@@ -1080,14 +1080,26 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let discr = read_discriminant(&mut self.b, &self.layouts, lay, Some((p, 0)), rty)
                     .ok_or(self.malformed("an enum without a readable discriminant in drop glue"))?;
                 let mut cases: Vec<(u128, (blaze_lir::Block, &[Value])), A> = Vec::with_capacity_in(arms.len(), self.alloc);
-                for (d, blk, _) in arms.iter() {
+                for (d, blk, _, _) in arms.iter() {
                     cases.push((*d, (*blk, &[])));
                 }
                 self.b.switch(discr, (exit, &[]), &cases);
-                for (_, blk, fields) in arms.iter() {
+                for (_, blk, v, fields) in arms.iter() {
                     self.b.begin(*blk);
                     let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(fields.len(), self.alloc);
+                    let tbi = self.layouts.is_tbi_ptr_variant(lay, *v);
                     for &(off, ft) in fields.iter() {
+                        let (p, off) = if tbi {
+                            let flay = self.layout(ft)?;
+                            if self.layouts.get(flay).is_zst() {
+                                (p, off)
+                            } else {
+                                let payload = self.load_tbi_payload(p, off);
+                                self.in_memory(payload, flay)?
+                            }
+                        } else {
+                            (p, off)
+                        };
                         steps.push(DropStep::DropSized { ty: ft, p, off });
                     }
                     self.emit_drop_sequence(&steps, unwinding)?;
@@ -1666,23 +1678,24 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             Variants::Multiple { .. } => self.layouts.variant(ret_lay, variant).ok_or(self.malformed("a variant past its enum"))?,
             Variants::Single { .. } => ret_lay,
         };
-        for (i, (&fv, &flay)) in fields.iter().zip(in_lays.iter()).enumerate() {
-            let idx = u32::try_from(i).map_err(|_| self.malformed("a field index past u32"))?;
-            let off = self
-                .layouts
-                .field_offset(vlay, idx)
-                .and_then(|o| i32::try_from(o).ok())
-                .ok_or(self.malformed("a ctor field offset past i32"))?;
-            self.store_v(dst, off, flay, fv)?;
-        }
-        if let Some(tag) = self.layouts.tag_write(ret_lay, variant) {
-            let at = i32::try_from(tag.offset).map_err(|_| self.malformed("a tag past 2 GiB"))?;
-            let ty = match lir(tag.scalar.prim).0 {
-                Ty::PTR => Ty::I64,
-                ty => ty,
-            };
-            let bits = self.b.iconst(ty, tag.value);
-            self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(tag.scalar.prim.align()));
+        if self.layouts.is_tbi_ptr_variant(ret_lay, variant) {
+            let mut payloads = fields.iter().zip(in_lays.iter()).filter(|&(_, &l)| !self.layouts.get(l).is_zst());
+            let (&payload, _) = payloads.next().ok_or(self.malformed("a tagged-pointer constructor without a payload"))?;
+            if payloads.next().is_some() {
+                return Err(self.malformed("a tagged-pointer constructor with multiple payloads"));
+            }
+            self.store_tbi_payload(dst, variant, payload)?;
+        } else {
+            for (i, (&fv, &flay)) in fields.iter().zip(in_lays.iter()).enumerate() {
+                let idx = u32::try_from(i).map_err(|_| self.malformed("a field index past u32"))?;
+                let off = self
+                    .layouts
+                    .field_offset(vlay, idx)
+                    .and_then(|o| i32::try_from(o).ok())
+                    .ok_or(self.malformed("a ctor field offset past i32"))?;
+                self.store_v(dst, off, flay, fv)?;
+            }
+            self.write_tag(ret_lay, variant, dst)?;
         }
         if sret.is_some() {
             self.b.ret(&[]);
@@ -1896,6 +1909,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let bits = self.b.iconst(ty, tag.value);
             self.b.store(Flags::NONE, bits, dst, at, MemAttrs::aligned(tag.scalar.prim.align()));
         }
+        Ok(())
+    }
+
+    fn load_tbi_payload(&mut self, ptr: Value, off: i32) -> V {
+        let bits = self.b.load(Ty::I64, Flags::NONE, ptr, off, MemAttrs::aligned(3));
+        V::One(strip_tbi_ptr(&mut self.b, bits))
+    }
+
+    fn store_tbi_payload(&mut self, ptr: Value, variant: u32, payload: V) -> Result<(), BuildError> {
+        let payload = match payload {
+            V::Mem { ptr, off, lay } => self.load_at(ptr, off, lay)?,
+            v => v,
+        };
+        let payload = self.scalar(payload)?;
+        let bits = pack_tbi_ptr(&mut self.b, payload, variant);
+        self.b.store(Flags::NONE, bits, ptr, 0, MemAttrs::aligned(3));
         Ok(())
     }
 

@@ -188,6 +188,133 @@ struct Pass<'a, 'c, A: Allocator> {
     incoming_stack_bytes: u32,
 }
 
+const TBI_ADDR_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+
+fn integer_constant(view: View<'_>, value: Value) -> Option<u64> {
+    let ty = view.ty(value);
+    if !ty.is_int() || ty.bits(64) > 64 {
+        return None;
+    }
+    let mut o = view.operands(value.index());
+    match view.op(value.index()) {
+        Op::Iconst => Some(i64::from(o.imm().cast_signed()).cast_unsigned()),
+        Op::IconstWide => {
+            let words = o.constant();
+            Some(u64::from(words[0]) | (u64::from(*words.get(1).unwrap_or(&0)) << 32))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrites only the address edge of an AArch64 load or store. Arithmetic at bit 56 and
+/// above cannot affect the low 56 address bits, even when adding a signed displacement.
+fn tbi_mem_operand(view: View<'_>, inst: usize) -> Option<(Value, Value, i32)> {
+    let mut o = view.operands(inst);
+    match view.op(inst) {
+        Op::Load => {}
+        Op::Store => { o.value(); }
+        _ => return None,
+    }
+    let ptr = o.value();
+    let mut off = o.offset();
+    let mut base = ptr;
+    if view.op(base.index()) == Op::PtrAdd {
+        let mut add = view.operands(base.index());
+        base = add.value();
+        let by = add.value();
+        let shift = 64u32.checked_sub(view.ty(by).bits(64))?;
+        let delta = ((integer_constant(view, by)? << shift).cast_signed()) >> shift;
+        off = i32::try_from(i64::from(off).checked_add(delta)?).ok()?;
+    }
+    if view.op(base.index()) != Op::FromExposed {
+        return None;
+    }
+    let masked = view.operands(base.index()).value();
+    if view.ty(masked) != Ty::I64 || view.op(masked.index()) != Op::And {
+        return None;
+    }
+    let mut and = view.operands(masked.index());
+    let (a, b) = (and.value(), and.value());
+    let mut raw = if integer_constant(view, b) == Some(TBI_ADDR_MASK) {
+        a
+    } else if integer_constant(view, a) == Some(TBI_ADDR_MASK) {
+        b
+    } else {
+        return None;
+    };
+    if view.op(raw.index()) == Op::PtrAddr {
+        raw = view.operands(raw.index()).value();
+    }
+    Some((ptr, raw, off))
+}
+
+/// Instruction-selection view for AArch64. Address operands may be raw 64-bit words. Result
+/// indices, value types, and every non-address use retain their LIR meaning. All three native
+/// selectors consume these same operand columns so their liveness analysis sees the raw base.
+/// This view is internal to machine lowering and is never published as verified LIR.
+pub(crate) struct A64MemOperands<'a> {
+    ops: Vec<u8, blaze_own::Alloc<'a>>,
+    data: Vec<u32, blaze_own::Alloc<'a>>,
+    extra: Vec<u32, blaze_own::Alloc<'a>>,
+}
+
+impl<'a> A64MemOperands<'a> {
+    pub(crate) fn new(view: View<'_>, kept_values: &[u32], alloc: blaze_own::Alloc<'a>) -> Option<Self> {
+        let mut matches = (0..view.len()).filter_map(|inst| {
+            tbi_mem_operand(view, inst).map(|operand| (inst, operand))
+        });
+        let first = matches.next()?;
+        let mut rewrites = Self {
+            ops: Vec::new_in(alloc),
+            data: Vec::new_in(alloc),
+            extra: Vec::new_in(alloc),
+        };
+        rewrites.ops.extend_from_slice(view.ops);
+        rewrites.data.extend_from_slice(view.data);
+        rewrites.extra.extend_from_slice(view.extra);
+        let mut uses = Vec::new_in(alloc);
+        uses.resize(view.len(), 0usize);
+        for inst in 0..view.len() {
+            view.each_value(inst, |v| uses[v as usize] += 1);
+        }
+        for &v in kept_values {
+            if let Some(uses) = uses.get_mut(v as usize) {
+                *uses += 1;
+            }
+        }
+        for (inst, (old, raw, off)) in core::iter::once(first).chain(matches) {
+            let Ok(start) = u32::try_from(rewrites.extra.len()) else { break };
+            rewrites.data[inst] = start;
+            if view.op(inst) == Op::Store {
+                rewrites.extra.push(view.operands(inst).value().0);
+            }
+            rewrites.extra.push(raw.0);
+            rewrites.extra.push(off.cast_unsigned());
+            uses[raw.index()] += 1;
+            rewrites.remove_use(view, &mut uses, old);
+        }
+        Some(rewrites)
+    }
+
+    fn remove_use(&mut self, view: View<'_>, uses: &mut [usize], value: Value) {
+        let inst = value.index();
+        uses[inst] -= 1;
+        if uses[inst] == 0
+            && matches!(
+                view.op(inst),
+                Op::PtrAdd | Op::FromExposed | Op::And | Op::PtrAddr | Op::Iconst | Op::IconstWide
+            )
+        {
+            self.ops[inst] = Op::Uninit as u8;
+            view.each_value(inst, |v| self.remove_use(view, uses, Value(v)));
+        }
+    }
+
+    pub(crate) fn view<'v>(&'v self, view: View<'v>) -> View<'v> {
+        View { ops: &self.ops, data: &self.data, extra: &self.extra, ..view }
+    }
+}
+
 impl<A: Allocator> Pass<'_, '_, A> {
     #[blaze::consumes]
     fn free(self) {
@@ -232,6 +359,14 @@ pub(crate) fn run<A: Allocator>(
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
     }
+
+    let original = view;
+    let addresses = if isa.arch == crate::Arch::Arm64 && !is_naked {
+        A64MemOperands::new(view, &[], scratch)
+    } else {
+        None
+    };
+    let view = addresses.as_ref().map_or(view, |a| a.view(view));
 
     // The frame: lifetime-colored value cells (8/16/32 bytes by size class; 0 bytes for `Ty::NONE`),
     // then lifetime-colored LIR stack slots at their alignment, optional 192-byte AAPCS64
@@ -427,6 +562,9 @@ pub(crate) fn run<A: Allocator>(
         let next = (block + 1 < view.blocks()).then_some(block as u32 + 1);
         let range = view.block(Block(block as u32));
         for inst in view.params(Block(block as u32)).end..range.end {
+            if view.ops[inst] != original.ops[inst] {
+                continue;
+            }
             pass.reach_point()?;
             pass.lower(inst, next)?;
         }
@@ -1096,6 +1234,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
             Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor => {
                 let width = self.result_width(inst, op)?;
                 let (a, b) = (o.value(), o.value());
+                if op == Op::And && width == 64 {
+                    if let Some((src, nrs)) = [(a, b), (b, a)].into_iter().find_map(|(src, imm)| {
+                        enc::logical_imm(integer_constant(view, imm)?, 64)
+                            .map(|nrs| (src, nrs as u32))
+                    }) {
+                        self.ld(X9, src);
+                        self.put(enc::and_imm_nrs(X9, X9, nrs));
+                        self.st(X9, inst);
+                        return Ok(());
+                    }
+                }
                 self.ld(X9, a);
                 self.ld(X10, b);
                 self.put(match op {
@@ -1172,14 +1321,28 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.ld(X9, a);
                 // The amount is taken modulo the width, a power of two; at 1 bit it is 0.
                 if width > 1 {
-                    self.ld(X10, b);
-                    self.put(enc::zext(X10, X10, width.trailing_zeros()));
-                    match op {
-                        Op::Shl => self.put(enc::lslv(X9, X9, X10)),
-                        Op::Lshr => self.put(enc::lsrv(X9, X9, X10)),
-                        _ => {
-                            self.widen_signed(X9, width);
-                            self.put(enc::asrv(X9, X9, X10));
+                    if let Some(shift) = integer_constant(view, b) {
+                        let shift = (shift as u32) & (width - 1);
+                        if shift != 0 {
+                            match op {
+                                Op::Shl => self.put(enc::lsl_imm(X9, X9, shift)),
+                                Op::Lshr => self.put(enc::lsr_imm(X9, X9, shift)),
+                                _ => {
+                                    self.widen_signed(X9, width);
+                                    self.put(enc::asr_imm(X9, X9, shift));
+                                }
+                            }
+                        }
+                    } else {
+                        self.ld(X10, b);
+                        self.put(enc::zext(X10, X10, width.trailing_zeros()));
+                        match op {
+                            Op::Shl => self.put(enc::lslv(X9, X9, X10)),
+                            Op::Lshr => self.put(enc::lsrv(X9, X9, X10)),
+                            _ => {
+                                self.widen_signed(X9, width);
+                                self.put(enc::asrv(X9, X9, X10));
+                            }
                         }
                     }
                     self.narrow(X9, width);

@@ -39,7 +39,7 @@ use crate::enc::{self, Barrier};
 use crate::enc_tls;
 use crate::pass::tls_index::{DESC_ROOT_WORDS, TABLE_LEN_WORDS, TABLE_SLOTS};
 use crate::pass::variadic::{self, VarLoc};
-use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE, Loc, Regs};
+use crate::pass::{A64MemOperands, BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE, Loc, Regs};
 use crate::tpde_a64::{
     DirectEncodeOpts, DirectEncodeSink, MInstSink, TpdeLivenessPlan, TpdeStats,
     supports_tpde_stream,
@@ -443,6 +443,8 @@ pub fn emit_tpde_stream_a64<'a>(
             what: "function outside TPDE zero-MFunc streaming subset",
         });
     }
+    let addresses = A64MemOperands::new(view, &[], alloc);
+    let view = addresses.as_ref().map_or(view, |a| a.view(view));
 
     // 1. Lay out local stack slots at `SP + 0..stack_bytes` (below spill slots).
     let mut slot_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(view.slots.len(), alloc);
@@ -1411,7 +1413,6 @@ fn emit_mfunc_ssa_a64_inner<'a>(
 
     // 1. Strict upfront subset validation (zero silent fallbacks, Rules 3 & 4).
     check_misel_subset(&view, names, opts)?;
-
     let fast_or_sfi = opts.fast_mode || opts.sfi.is_some();
     let mut mverify_runs: u32 = 0;
 
@@ -16575,7 +16576,7 @@ fn select_mfunc_ssa<'a>(
         |v| v.free(&balloc),
     );
     {
-        let (inst_block, const_u64, use_count, flags, _pattern) = inst_sel.columns_mut();
+        let (inst_block, const_u64, _, flags, _pattern) = inst_sel.columns_mut();
         let (const_i128, const_fp_bits, _, _, _, _, unreach_ord) = inst_lower.columns_mut();
         for b in 0..n_blocks {
             let b_u32 = u32_of(b).unwrap_or(0);
@@ -16646,7 +16647,6 @@ fn select_mfunc_ssa<'a>(
                 _ => {}
             }
         }
-        compute_use_counts(view, use_count);
     }
 
     // Compute CFG reachability from entry block `0` (including both normal and unwind edges of
@@ -16752,6 +16752,28 @@ fn select_mfunc_ssa<'a>(
             vec_filled(n_insts, NONE_U32, alloc),
         )
     };
+
+    // Rewrite machine memory-address uses after planning OSR against the original LIR. OSR
+    // cells use the original values and keep their defining chain live. SFI's software guards
+    // also use canonical addresses.
+    let addresses = if opts.machine.arch == Arch::Arm64 && opts.sfi.is_none() {
+        A64MemOperands::new(*view, &osr_live_keys, alloc)
+    } else {
+        None
+    };
+    let selected_view = addresses.as_ref().map_or(*view, |a| a.view(*view));
+    let view = &selected_view;
+    {
+        let (_, _, use_count, flags, _) = inst_sel.columns_mut();
+        compute_use_counts(view, use_count);
+        if addresses.is_some() {
+            for inst in 0..n_insts {
+                if view.op(inst) == Op::Uninit {
+                    set_flag(flags, inst, SelInstFlags::SKIP);
+                }
+            }
+        }
+    }
 
     // Account for every non-constant OSR cell store as a real use BEFORE `match_patterns` runs so
     // no pattern can fold, fuse (`CMP_ALL_FUSED`), or elide (`SKIP` / `use_count == 0`) an

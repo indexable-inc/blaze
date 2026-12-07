@@ -46,7 +46,7 @@ mod ref_bind;
 
 use super::{Home, MatchState, Owner, PTR_BITS, Repr, Shape, Task, V, Walk, malformed, mask, unsupported};
 use crate::BuildError;
-use crate::layout::Variants;
+use crate::layout::{LayoutId, Variants};
 
 /// Outcome of testing whether a union value matches a residual sub-union pattern.
 enum ResidualTest {
@@ -67,6 +67,8 @@ pub(super) struct At {
     pub(super) by_ref: bool,
     /// The scrutinee's value copied into the match's own slot: a `ref mut` would write a copy.
     copy: bool,
+    /// The non-ZST field occupies the packed word of a TBI enum.
+    tbi: bool,
     /// RFC 2229 uncaptured outer place: no byte of `at` may be read, dereferenced, bound, or
     /// dropped (every pattern tested against it must be structurally non-reading).
     pub(super) no_read: bool,
@@ -281,7 +283,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     pub(super) fn no_read_at(&mut self, scrutinee: ExprId) -> Result<At, BuildError> {
         let t = self.adjusted_ty(scrutinee)?;
         let g = self.ground_ty(t).map_err(|error| Self::ty_err(scrutinee, error))?;
-        Ok(At { at: (self.b.uninit(Ty::PTR), 0), g, by_ref: false, copy: false, no_read: true })
+        Ok(At { at: (self.b.uninit(Ty::PTR), 0), g, by_ref: false, copy: false, tbi: false, no_read: true })
     }
 
     fn match_tested_at(&mut self, e: ExprId, arms: List, at: At) -> Result<(), BuildError> {
@@ -337,7 +339,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// and the rest drops at that scope's end, once.
     pub(super) fn owned_place(&mut self, m: u32, e: ExprId, scrutinee: ExprId, s: V, srepr: Repr) -> Result<At, BuildError> {
         match self.own_scrutinee(m, e, scrutinee, s, srepr)? {
-            Some((p, off, g)) => Ok(At { at: (p, off), g, by_ref: false, copy: false, no_read: false }),
+            Some((p, off, g)) => Ok(At { at: (p, off), g, by_ref: false, copy: false, tbi: false, no_read: false }),
             None => self.tested_place(scrutinee, s, srepr, "a scrutinee temporary that needs drop, not owned (its drop point is not built)"),
         }
     }
@@ -373,7 +375,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             V::None if srepr == Repr::None => ((self.b.uninit(Ty::PTR), 0), false),
             V::None => (self.place(s, srepr)?, false),
         };
-        Ok(At { at, g, by_ref: false, copy, no_read: false })
+        Ok(At { at, g, by_ref: false, copy, tbi: false, no_read: false })
     }
 
     /// Arm `i` of match `m` by tests: its pattern's tests from `block`, a failure to `next`;
@@ -746,7 +748,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     let by_ref = ann.by_ref.is_some() || (!ann.mutable && at.by_ref);
                     let mut moved = false;
                     let v = if by_ref {
-                        if self.is_unsized_ground(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
+                        if at.tbi {
+                            if ann.by_ref == Some(Mutbl::Mut) {
+                                return Err(BuildError::UnsupportedPat { pat: p, what: "a mutable borrow of a TBI enum payload" });
+                            }
+                            let repr = self.repr(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
+                            let canon = self.canonical_tbi_field(repr, at.at);
+                            V::Scalar(self.address(canon))
+                        } else if self.is_unsized_ground(at.g).map_err(|error| Self::pat_ty_err(p, error))? {
                             // The wide pointer itself.
                             V::Place(at.at.0, at.at.1)
                         } else {
@@ -762,7 +771,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                             moved = true;
                         }
                         let r = self.repr(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
-                        self.load(r, at.at)
+                        if at.tbi {
+                            match r {
+                                Repr::Agg(_) => {
+                                    let (ptr, off) = self.canonical_tbi_field(r, at.at);
+                                    V::Place(ptr, off)
+                                }
+                                _ => V::Scalar(self.load_tbi_field(at.at)),
+                            }
+                        } else {
+                            self.load(r, at.at)
+                        }
                     };
                     let target = Self::bind_target(alias, name, p);
                     self.bind_slot(target, v)?;
@@ -902,14 +921,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// own memory.
     fn deref_at(&mut self, p: PatId, at: At, inner: PTy) -> Result<At, BuildError> {
         if at.no_read {
-            return Ok(At { at: at.at, g: inner, by_ref: at.by_ref, copy: false, no_read: true });
+            return Ok(At { at: at.at, g: inner, by_ref: at.by_ref, copy: false, tbi: false, no_read: true });
         }
         let to = if self.is_unsized_ground(inner).map_err(|error| Self::pat_ty_err(p, error))? {
             at.at
+        } else if at.tbi {
+            (self.load_tbi_field(at.at), 0)
         } else {
             (self.b.load(Ty::PTR, Flags::NONE, at.at.0, at.at.1, MemAttrs::aligned(3)), 0)
         };
-        Ok(At { at: to, g: inner, by_ref: at.by_ref, copy: false, no_read: false })
+        Ok(At { at: to, g: inner, by_ref: at.by_ref, copy: false, tbi: false, no_read: false })
     }
 
     /// The scalar at `at` for a literal or range test: its value, LIR type and signedness.
@@ -999,8 +1020,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Projects field `row` of aggregate `at` (layout `l`) for pattern `p`, handling both sized
     /// aggregates (offset add on `at.at`) and unsized-tail structs/tuples/records (where `at.at`
     /// holds the wide pointer `(data_ptr, meta)`).
-    fn field_part(&mut self, p: PatId, at: At, l: u32, row: u32, is_tail: bool) -> Result<At, BuildError> {
-        let off = self.layout_fields.0[row as usize].1;
+    fn field_part(&mut self, p: PatId, at: At, l: u32, row: u32, is_tail: bool, tag: Option<LayoutId>, variant: u32) -> Result<At, BuildError> {
+        let (_, off, repr) = self.layout_fields.0[row as usize];
         let g = self.layout_field_tys.0[row as usize];
         if self.layouts.0[l as usize].shape.witness_enum() {
             let place = if at.no_read { at.at } else { self.variant_field_place(l, row, at.at)? };
@@ -1008,17 +1029,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         if self.has_unsized_tail(l) {
             if at.no_read {
-                return Ok(At { at: at.at, g, by_ref: at.by_ref, copy: false, no_read: true });
+                return Ok(At { at: at.at, g, by_ref: at.by_ref, copy: false, tbi: false, no_read: true });
             }
             let off_i32 = i32::try_from(off).map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
             let proj = self
                 .project_unsized_field(at.g, at.at.0, at.at.1, is_tail, off_i32)
                 .map_err(|error| Self::pat_ty_err(p, error))?;
-            return Ok(At { at: proj, g, by_ref: at.by_ref, copy: false, no_read: false });
+            return Ok(At { at: proj, g, by_ref: at.by_ref, copy: false, tbi: false, no_read: false });
         }
         let off = i32::try_from(i64::from(at.at.1) + i64::from(off))
             .map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
-        Ok(At { at: (at.at.0, off), g, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read })
+        let tbi = self.tbi_field(tag, variant, repr) || (at.tbi && self.size_align(repr).0 != 0);
+        Ok(At { at: (at.at.0, off), g, tbi, ..at })
     }
 
     /// The subpatterns of `p` (a tuple, a struct or variant, a slice or array pattern) at
@@ -1026,7 +1048,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     fn parts(&mut self, p: PatId, at: At, out: &mut Vec<(PatId, At), A>) -> Result<(), BuildError> {
         let part = |at: At, off: i64, g: PTy| -> Result<At, BuildError> {
             let off = i32::try_from(i64::from(at.at.1) + off).map_err(|_| BuildError::UnsupportedPat { pat: p, what: "a part past an `i32` offset" })?;
-            Ok(At { at: (at.at.0, off), g, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read })
+            Ok(At { at: (at.at.0, off), g, by_ref: at.by_ref, copy: at.copy, tbi: false, no_read: at.no_read })
         };
         match self.pat(p)? {
             Pat::Tuple { elems, rest } | Pat::TupleStruct { elems, rest, .. } => {
@@ -1035,17 +1057,11 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     return Ok(());
                 }
                 let l = self.layout(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
-                let (first, len) = match self.pat(p)? {
-                    Pat::TupleStruct { .. } => {
-                        let variant = Self::def_variant(self.pat_def(p)).ok_or(malformed("a variant pattern the check did not resolve"))?;
-                        let (first, len, _) = self.variant_rows(l, variant)?;
-                        (first, len)
-                    }
-                    _ => match self.layouts.0[l as usize].shape {
-                        Shape::Fields { first, len } => (first, len),
-                        _ => return Err(malformed("a tuple pattern over other than a tuple")),
-                    },
+                let variant = match self.pat(p)? {
+                    Pat::TupleStruct { .. } => Self::def_variant(self.pat_def(p)).ok_or(malformed("a variant pattern the check did not resolve"))?,
+                    _ => 0,
                 };
+                let (first, len, tag) = self.variant_rows(l, variant)?;
                 let n = len as usize;
                 let fits = match rest {
                     Some(_) => subs.len() <= n,
@@ -1060,7 +1076,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         _ => j,
                     };
                     let row = first + k as u32;
-                    out.push((sub, self.field_part(p, at, l, row, k + 1 == n)?));
+                    out.push((sub, self.field_part(p, at, l, row, k + 1 == n, tag, variant)?));
                 }
             }
             Pat::Struct { fields, .. } | Pat::Record { fields, .. } => {
@@ -1074,12 +1090,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 } else {
                     Self::def_variant(self.pat_def(p)).ok_or(malformed("a variant pattern the check did not resolve"))?
                 };
-                let (first, len, _) = self.variant_rows(l, variant)?;
+                let (first, len, tag) = self.variant_rows(l, variant)?;
                 for fp in fps {
                     let row = (first..first + len)
                         .find(|&i| self.layout_fields.0[i as usize].0 == fp.name)
                         .ok_or(malformed("a struct pattern naming a field its variant lacks"))?;
-                    out.push((fp.pat, self.field_part(p, at, l, row, row + 1 == first + len)?));
+                    out.push((fp.pat, self.field_part(p, at, l, row, row + 1 == first + len, tag, variant)?));
                 }
             }
             Pat::Slice { elems, rest } => {
@@ -1109,14 +1125,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                         if at.no_read {
                             if rest == Some(0) && subs.len() == 1 {
                                 let g = self.rest_ty(subs[0])?;
-                                out.push((subs[0], At { at: at.at, g, by_ref: at.by_ref, copy: false, no_read: true }));
+                                out.push((subs[0], At { at: at.at, g, by_ref: at.by_ref, copy: false, tbi: false, no_read: true }));
                                 return Ok(());
                             }
                             return Err(malformed("a local used before its binding"));
                         }
                         let data = self.b.load(Ty::PTR, Flags::NONE, at.at.0, at.at.1, MemAttrs::aligned(3));
                         let len = self.b.load(Ty::I64, Flags::NONE, at.at.0, at.at.1 + 8, MemAttrs::aligned(3));
-                        let base = At { at: (data, 0), g: elem, by_ref: at.by_ref, copy: false, no_read: false };
+                        let base = At { at: (data, 0), g: elem, by_ref: at.by_ref, copy: false, tbi: false, no_read: false };
                         for (j, &sub) in subs.iter().enumerate() {
                             let j = j as i64;
                             match rest {
@@ -1132,7 +1148,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                     let left = self.b.binary(Op::Sub, Flags::NONE, len, fixed);
                                     self.b.store(Flags::NONE, left, wa, 8, MemAttrs::aligned(3));
                                     let g = self.rest_ty(sub)?;
-                                    out.push((sub, At { at: (wa, 0), g, by_ref: at.by_ref, copy: false, no_read: false }));
+                                    out.push((sub, At { at: (wa, 0), g, by_ref: at.by_ref, copy: false, tbi: false, no_read: false }));
                                 }
                                 // The suffix: `len - (count - j)` from the start.
                                 Some(r) if j > i64::from(r) => {
@@ -1141,7 +1157,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                     let s = self.b.iconst(Ty::I64, stride as u128);
                                     let off = self.b.binary(Op::Mul, Flags::NONE, k, s);
                                     let ptr = self.b.ptr_add(Flags::NONE, data, off);
-                                    out.push((sub, At { at: (ptr, 0), g: elem, by_ref: at.by_ref, copy: false, no_read: false }));
+                                    out.push((sub, At { at: (ptr, 0), g: elem, by_ref: at.by_ref, copy: false, tbi: false, no_read: false }));
                                 }
                                 _ => out.push((sub, part(base, j * stride, elem)?)),
                             }
@@ -1245,7 +1261,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 .ok()
                 .and_then(|xs| xs.first().copied())
                 .ok_or(malformed("a union list past the ground table"))?;
-            return Ok(At { at: at.at, g: only, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read });
+            return Ok(At { at: at.at, g: only, by_ref: at.by_ref, copy: at.copy, tbi: false, no_read: at.no_read });
         }
         let l = self.layout(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
         let (first, len, _) = self.variant_rows(l, v)?;
@@ -1264,7 +1280,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             .layout_field_tys.0
             .get(first_idx)
             .ok_or(malformed("a union variant's field type past `layout_field_tys`"))?;
-        Ok(At { at: (at.at.0, off_i32), g: member_g, by_ref: at.by_ref, copy: at.copy, no_read: at.no_read })
+        Ok(At { at: (at.at.0, off_i32), g: member_g, by_ref: at.by_ref, copy: at.copy, tbi: false, no_read: at.no_read })
     }
 
     /// The narrowed sub-union ground type of a `UnionPat::Residual` binding pattern `p`.
@@ -1381,7 +1397,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         let dst_repr = self.repr(dst_g).map_err(|error| Self::pat_ty_err(p, error))?;
         if dst_repr == Repr::None {
-            return Ok(At { at: (self.b.uninit(Ty::PTR), 0), g: dst_g, by_ref: at.by_ref, copy: true, no_read: false });
+            return Ok(At { at: (self.b.uninit(Ty::PTR), 0), g: dst_g, by_ref: at.by_ref, copy: true, tbi: false, no_read: false });
         }
         let Repr::Agg(dst_layout) = dst_repr else {
             return Err(malformed("a narrowed sub-union not held as an aggregate"));
@@ -1391,6 +1407,6 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             let src_layout = self.layout(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
             self.remap_union(None, src_layout, at.at, &src_members.0, dst_layout, dst_at, &dst_members.0)?;
         }
-        Ok(At { at: dst_at, g: dst_g, by_ref: at.by_ref, copy: true, no_read: false })
+        Ok(At { at: dst_at, g: dst_g, by_ref: at.by_ref, copy: true, tbi: false, no_read: false })
     }
 }
