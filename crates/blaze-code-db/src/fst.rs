@@ -381,7 +381,32 @@ pub struct FstView<'a> {
     root: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FstLayout {
+    nodes_end: usize,
+    count: usize,
+    states: usize,
+    root: u32,
+}
+
+impl FstLayout {
+    /// Borrows the same immutable bytes the layout was opened over.
+    pub(crate) fn view(self, bytes: &[u8]) -> FstView<'_> {
+        let Self { nodes_end, count, states, root } = self;
+        FstView { bytes, nodes_end, count, states, root }
+    }
+}
+
 impl<'a> FstView<'a> {
+    pub(crate) const fn layout(&self) -> FstLayout {
+        FstLayout {
+            nodes_end: self.nodes_end,
+            count: self.count,
+            states: self.states,
+            root: self.root,
+        }
+    }
+
     /// Opens an immutable buffer produced by the builder or previously verified.
     pub(crate) fn from_built_bytes(bytes: &'a [u8]) -> Result<Self, FstError> {
         if bytes.get(..4) != Some(MAGIC) || read_uint(bytes.get(4..8).ok_or(FstError::Malformed)?) != u64::from(VERSION) {

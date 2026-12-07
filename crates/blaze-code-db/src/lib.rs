@@ -35,6 +35,7 @@
 #![forbid(unsafe_code)]
 
 pub mod datalog;
+pub mod diff_overlay;
 pub mod format;
 pub mod fst;
 pub mod ingest;
@@ -48,6 +49,8 @@ pub mod sync;
 pub mod world_tree;
 
 #[cfg(test)]
+mod diff_overlay_tests;
+#[cfg(test)]
 mod semantic_nbe_tests;
 #[cfg(test)]
 mod sim_tests;
@@ -57,6 +60,10 @@ pub use datalog::{
     EDB_ITEM, EDB_ITEM_PUB, EDB_PARAM, EDB_PARAM_TY, FIRST_USER_PRED, FilterOp, PredId,
     RelationMeta, Row, Rule, SelectSpec, SnapshotColumns, SortDir, StrId, StrInterner, Term,
     Val as DatalogVal, evaluate_datalog,
+};
+pub use diff_overlay::{
+    BaseTree, DeltaKind, DiffOverlay, FileContribution, FileDelta, ItemDelta, ItemDigest, LtHash,
+    RustFile,
 };
 pub use format::{
     ATTESTATION_HEADER_SIZE, ATTESTATION_MAGIC, ATTESTATION_NAMESPACE, ATTESTATION_VERSION,

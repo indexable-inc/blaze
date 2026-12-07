@@ -361,6 +361,8 @@ pub enum CodeDbError {
     Sync { what: &'static str },
     /// Datalog query engine error (unstratifiable cycle or bounded budget exceeded).
     Datalog { what: &'static str },
+    /// Differential source overlay or flush precondition failed.
+    Overlay { what: &'static str },
 }
 
 impl From<FstError> for CodeDbError {
@@ -445,6 +447,7 @@ impl fmt::Display for CodeDbError {
             }
             CodeDbError::Sync { what } => write!(f, "blaze-code-db sync error: {what}"),
             CodeDbError::Datalog { what } => write!(f, "blaze-code-db datalog error: {what}"),
+            CodeDbError::Overlay { what } => write!(f, "blaze-code-db overlay error: {what}"),
             CodeDbError::Fst(err) => write!(f, "blaze-code-db FST error: {err:?}"),
         }
     }

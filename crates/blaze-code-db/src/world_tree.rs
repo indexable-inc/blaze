@@ -10,7 +10,7 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::marker::PhantomData;
 
-use blaze_own::cap::{CompactString, CompactVec};
+use blaze_own::cap::CompactVec;
 use blaze_own::planted::Planted;
 use blaze_own::{
     Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, UnmanagedString, UnmanagedVec,
@@ -19,34 +19,27 @@ use blaze_world::Tree;
 use bstd::block::BlockIoExt;
 
 use crate::format::{CodeDbError, RecordKind, SnapshotDigest, VerifiedSnapshot};
-use crate::fst::{FstView, build_fst};
+use crate::fst::{FstLayout, FstView, build_fst};
 use crate::ingest::render_module_source;
 use crate::plant::CodeDbPlant;
 use crate::store::{CodeDb, CodeDbTx, with_asset_payload};
 
-/// One virtual file entry inside a [`CodeDbTree`] (`24` bytes on 64-bit, zero stored allocator).
-#[blaze::linear]
+/// Offsets into the tree's arena. Path bytes immediately precede file bytes.
+#[derive(Debug)]
 struct VirtualFileEntry {
-    path: CompactString,
+    path: u32,
     offset: u32,
     len: u32,
 }
 
-impl fmt::Debug for VirtualFileEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VirtualFileEntry")
-            .field("path", &self.path.as_str())
-            .field("offset", &self.offset)
-            .field("len", &self.len)
-            .finish()
+impl VirtualFileEntry {
+    fn path<'a>(&self, arena: &'a [u8]) -> &'a [u8] {
+        &arena[self.path as usize..self.offset as usize]
     }
-}
 
-impl<'a> DropWith<Alloc<'a>> for VirtualFileEntry {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, alloc: Alloc<'a>) {
-        self.path.drop_with(alloc);
+    fn bytes<'a>(&self, arena: &'a [u8]) -> Option<&'a [u8]> {
+        let start = self.offset as usize;
+        arena.get(start..start.checked_add(self.len as usize)?)
     }
 }
 
@@ -60,6 +53,7 @@ pub struct CodeDbTree<'id> {
     entries: CompactVec<VirtualFileEntry>,
     arena: CompactVec<u8>,
     path_index: CompactVec<u8>,
+    path_layout: FstLayout,
     _brand: PhantomData<Brand<'id>>,
 }
 
@@ -80,7 +74,15 @@ impl<'id> CodeDbTree<'id> {
         snapshot: SnapshotDigest,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CodeDbTree<'id>, CodeDbError> {
-        Self::build(db, None, snapshot, alloc)
+        Self::build(db, None, snapshot, false, alloc)
+    }
+
+    pub(crate) fn over_snapshot_sources<B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
+        db: &mut CodeDb<'id, B, P>,
+        snapshot: SnapshotDigest,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CodeDbError> {
+        Self::build(db, None, snapshot, true, alloc)
     }
 
     /// Builds a read-only [`CodeDbTree`] over an uncommitted in-memory `tx` overlay (zero disk
@@ -91,23 +93,27 @@ impl<'id> CodeDbTree<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CodeDbTree<'id>, CodeDbError> {
         let snap = db.materialize_tx_snapshot(tx, alloc)?;
-        Self::build(db, Some(tx), snap, alloc)
+        Self::build(db, Some(tx), snap, false, alloc)
     }
 
     fn build<B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
         db: &mut CodeDb<'id, B, P>,
         tx: Option<&CodeDbTx<'id>>,
         snapshot: SnapshotDigest,
+        use_origins: bool,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CodeDbTree<'id>, CodeDbError> {
         if snapshot.is_empty() {
             let erased = Erased::new(alloc.alloc());
-            let path_index = with alloc = erased.handle() { build_fst(core::iter::empty()) }?;
+            let (path_index, path_layout) = with alloc = erased.handle() {
+                build_path_index(core::iter::empty())
+            }?;
             return Ok(CodeDbTree {
                 snapshot,
                 entries: CompactVec::new(),
                 arena: CompactVec::new(),
                 path_index,
+                path_layout,
                 _brand: PhantomData,
             });
         }
@@ -121,7 +127,7 @@ impl<'id> CodeDbTree<'id> {
         let erased = Erased::new(alloc.alloc());
         let alloc_cap = erased.handle();
         let mut entries = LinearGuard::new(CompactVec::new(), move |v: CompactVec<VirtualFileEntry>| {
-            v.drop_with_alloc_elems(alloc_cap);
+            v.drop_with(alloc_cap);
         });
         let mut arena = LinearGuard::new(
             CompactVec::new(),
@@ -138,12 +144,21 @@ impl<'id> CodeDbTree<'id> {
                     }
                 })?;
             } else {
-                let rendered = LinearGuard::new(
-                    render_module_source(db, tx, module.module_digest, alloc)?,
-                    move |s: UnmanagedString<'id>| s.free(alloc),
-                );
-                with alloc = alloc_cap {
-                    push_virtual_file(&mut entries, &mut arena, module.rel_path, rendered.as_bytes())?;
+                let origin = if use_origins { sv.origin_at_path(module.rel_path) } else { None };
+                if let Some(origin) = origin {
+                    with_asset_payload(db, tx, origin.original_bytes_id, alloc, |content| {
+                        with alloc = alloc_cap {
+                            push_virtual_file(&mut entries, &mut arena, module.rel_path, content)
+                        }
+                    })?;
+                } else {
+                    let rendered = LinearGuard::new(
+                        render_module_source(db, tx, module.module_digest, alloc)?,
+                        move |s: UnmanagedString<'id>| s.free(alloc),
+                    );
+                    with alloc = alloc_cap {
+                        push_virtual_file(&mut entries, &mut arena, module.rel_path, rendered.as_bytes())?;
+                    }
                 }
                 let _ = modules.next();
             }
@@ -158,21 +173,22 @@ impl<'id> CodeDbTree<'id> {
 
         let rows = entries.as_slice();
         let paths = rows.iter().enumerate().filter_map(|(idx, entry)| {
-            let path = entry.path.as_bytes();
+            let path = entry.path(arena.as_slice());
             // Module/asset collisions retain both rows and resolve to the last row,
             // as in the previous binary search over the sorted entries.
-            if rows.get(idx + 1).is_some_and(|next| next.path.as_bytes() == path) {
+            if rows.get(idx + 1).is_some_and(|next| next.path(arena.as_slice()) == path) {
                 return None;
             }
             Some((path, idx as u64))
         });
-        let path_index = with alloc = alloc_cap { build_fst(paths) }?;
+        let (path_index, path_layout) = with alloc = alloc_cap { build_path_index(paths) }?;
 
         Ok(CodeDbTree {
             snapshot,
             entries: LinearGuard::dismiss(entries),
             arena: LinearGuard::dismiss(arena),
             path_index,
+            path_layout,
             _brand: PhantomData,
         })
     }
@@ -192,18 +208,20 @@ impl<'id> CodeDbTree<'id> {
     /// Returns the `idx`-th `(path, bytes)` pair in sorted relative-path order.
     pub fn entry(&self, idx: usize) -> Option<(&str, &[u8])> {
         let e = self.entries.as_slice().get(idx)?;
-        let start = e.offset as usize;
-        let end = start.checked_add(e.len as usize)?;
-        let data = self.arena.as_slice().get(start..end)?;
-        Some((e.path.as_str(), data))
+        let arena = self.arena.as_slice();
+        let path = core::str::from_utf8(e.path(arena)).ok()?;
+        Some((path, e.bytes(arena)?))
     }
 
     /// Looks up a normalized relative path without allocating.
     pub fn lookup(&self, path: &str) -> Option<&[u8]> {
+        self.entries.as_slice().get(self.path_slot(path)?)?.bytes(self.arena.as_slice())
+    }
+
+    pub(crate) fn path_slot(&self, path: &str) -> Option<usize> {
         let normalized = path.strip_prefix("./").unwrap_or(path);
-        let index = FstView::from_built_bytes(self.path_index.as_slice()).ok()?;
-        let idx = usize::try_from(index.get(normalized.as_bytes())?).ok()?;
-        self.entry(idx).map(|(_, bytes)| bytes)
+        let index = self.path_layout.view(self.path_index.as_slice());
+        usize::try_from(index.get(normalized.as_bytes())?).ok()
     }
 
     /// Frees all owned buffers in `alloc`.
@@ -213,10 +231,21 @@ impl<'id> CodeDbTree<'id> {
         let CodeDbTree { entries, arena, path_index, .. } = self;
         let erased = Erased::new(alloc.alloc());
         let alloc_cap = erased.handle();
-        let _arena = LinearGuard::new(arena, move |v| v.drop_with(alloc_cap));
+        arena.drop_with(alloc_cap);
         path_index.drop_with(alloc_cap);
-        entries.drop_with_alloc_elems(alloc_cap);
+        entries.drop_with(alloc_cap);
     }
+}
+
+fn build_path_index<'path>(
+    paths: impl Iterator<Item = (&'path [u8], u64)>,
+) -> Result<(CompactVec<u8>, FstLayout), CodeDbError>
+using alloc: Alloc<'_>
+{
+    let cap = alloc;
+    let bytes = LinearGuard::new(build_fst(paths)?, |bytes: CompactVec<u8>| bytes.drop_with(cap));
+    let layout = FstView::from_built_bytes(bytes.as_slice())?.layout();
+    Ok((LinearGuard::dismiss(bytes), layout))
 }
 
 impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for CodeDbTree<'id> {
@@ -240,16 +269,13 @@ fn push_virtual_file(
     rel_path: &str,
     data: &[u8],
 ) -> Result<(), CodeDbError> using alloc: Alloc<'_> {
-    let offset = u32::try_from(arena.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    let path = u32::try_from(arena.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    let path_len = u32::try_from(rel_path.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    let offset = path.checked_add(path_len).ok_or(CodeDbError::LengthOverflow)?;
     let len = u32::try_from(data.len()).map_err(|_| CodeDbError::LengthOverflow)?;
+    arena.try_extend_from_slice(rel_path.as_bytes()).map_err(|_| CodeDbError::AllocFailure)?;
     arena.try_extend_from_slice(data).map_err(|_| CodeDbError::AllocFailure)?;
-    let path = CompactString::try_from_str(rel_path)
-        .map_err(|_| CodeDbError::AllocFailure)?;
-    let entry = VirtualFileEntry { path, offset, len };
-    if let Err(r) = entries.try_push(entry) {
-        r.value.drop_with(alloc);
-        return Err(CodeDbError::AllocFailure);
-    }
-    Ok(())
+    entries.try_push(VirtualFileEntry { path, offset, len })
+        .map_err(|_| CodeDbError::AllocFailure)
 }
 

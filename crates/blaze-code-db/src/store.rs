@@ -252,6 +252,32 @@ impl<'id> CodeDbTx<'id> {
         self.timestamp_ns = timestamp_ns;
     }
 
+    pub(crate) const fn timestamp_ns(&self) -> u64 {
+        self.timestamp_ns
+    }
+
+    /// Publishes a fully prepared record batch into an empty transaction.
+    pub(crate) fn install_snapshot<A: Allocator>(
+        &mut self,
+        staged: &mut Self,
+        snapshot: SnapshotDigest,
+        branded: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CodeDbError> {
+        debug_assert!(self.is_empty());
+        debug_assert!(staged.staged_items.is_empty() && staged.staged_assets.is_empty());
+        debug_assert!(staged.staged_refs.is_empty());
+        let erased = Erased::new(branded.alloc());
+        with alloc = erased.handle() {
+            self.staged_records.try_reserve(staged.staged_records.len())
+                .map_err(|_| CodeDbError::AllocFailure)?;
+            while let Some(record) = staged.staged_records.pop() {
+                self.staged_records.push(record);
+            }
+        }
+        self.set_head_snapshot(snapshot);
+        Ok(())
+    }
+
     /// Explicit head snapshot staged on this transaction, if set.
     #[inline]
     pub const fn staged_head_snapshot(&self) -> Option<SnapshotDigest> {
