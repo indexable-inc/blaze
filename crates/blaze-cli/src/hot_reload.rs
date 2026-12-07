@@ -13,25 +13,28 @@
 
 use core::fmt;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use blaze_launch::wire::run::{
-    BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig,
-};
+use blaze_code_db::{CodeDbError, LtHash};
+use blaze_file_items::{Bodies, OutlineScratch};
+use blaze_launch::wire::run::{BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig};
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
 use blaze_own::Alloc;
-use crate::guarded::Scratch;
+use blaze_surface::{Edition, ItemDetail};
 use blaze_sys::Timespec;
 use blaze_sys::fs_watch::{
     ChangedToken, DebounceOpts, FsWatcher, MAX_WATCHED_FDS, WatchDebouncer, WatchError,
     WatchEvent, WatchToken,
 };
 
+use crate::guarded::Scratch;
 use crate::run_parent::{Needs, WireOut};
+use crate::source_tree::{SourceTree, SourceTreeStatsSnapshot};
 
 /// Maximum source directories visited while discovering `.rs` files to watch (Rule 18).
 const MAX_WALK_DIRS: usize = 256;
@@ -41,6 +44,8 @@ const MAX_WALK_DIRS: usize = 256;
 pub(crate) enum HotReloadError {
     Watch(WatchError),
     Io { path: PathBuf, why: std::io::ErrorKind },
+    Source { path: PathBuf, why: CodeDbError },
+    WatchCoverage { what: &'static str },
     Wire(WireError),
 }
 
@@ -50,6 +55,12 @@ impl fmt::Display for HotReloadError {
             HotReloadError::Watch(err) => write!(f, "blaze run --live: {err}"),
             HotReloadError::Io { path, why } => {
                 write!(f, "blaze run --live: cannot inspect `{}` ({why:?})", path.display())
+            }
+            HotReloadError::Source { path, why } => {
+                write!(f, "blaze run --live: cannot index {} ({why})", path.display())
+            }
+            HotReloadError::WatchCoverage { what } => {
+                write!(f, "blaze run --live: {what}; live reload disabled, restart required")
             }
             HotReloadError::Wire(err) => write!(f, "blaze run --live: hot-patch wire error: {err}"),
         }
@@ -105,181 +116,81 @@ struct PendingTxn {
 /// extraction during live hot-reload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ParsedFnSnapshot {
+    /// Item identity includes its enclosing module/trait/impl and duplicate disambiguator.
+    pub(crate) key: [u8; 32],
     pub(crate) name: std::string::String,
     pub(crate) sig_hash: FnSigHash,
     pub(crate) body_hash: [u8; 32],
 }
 
-/// Parses a Rust source file with `blaze_syntax` to detect syntax errors before touching the live
+/// Parses a Rust source file with `blaze_file_items` to detect syntax errors before touching the live
 /// process, and extracts deterministic `(name, sig_hash, body_hash)` snapshots for top-level and
 /// impl functions.
 pub(crate) fn inspect_source_functions(
     path: &Path,
     src: &str,
 ) -> Result<std::vec::Vec<ParsedFnSnapshot>, std::string::String> {
-    // Lightweight, zero-fallback brace/delimiter & `fn` item scanner that catches broken edits
-    // immediately without killing the live child process, and hashes each function's signature
-    // separately from its body so signature edits vs body-only edits are distinguished cleanly.
-    let bytes = src.as_bytes();
-    let mut depth: i32 = 0;
-    let mut line: usize = 1;
-    let mut i = 0usize;
-    let mut in_line_comment = false;
-    let mut block_comment_depth: usize = 0;
-    let mut in_string = false;
-    let mut escape = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\n' {
-            line += 1;
-            in_line_comment = false;
-            i += 1;
-            continue;
-        }
-        if in_line_comment {
-            i += 1;
-            continue;
-        }
-        if block_comment_depth > 0 {
-            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                block_comment_depth += 1;
-                i += 2;
-            } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                block_comment_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            in_line_comment = true;
-            i += 2;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            block_comment_depth = 1;
-            i += 2;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        match b {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(std::format!(
-                        "{}:{line}: unmatched `}}` — live process untouched",
-                        path.display()
-                    ));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if in_string {
+    let alloc = blaze_own::Heap::process().alloc();
+    let mut scratch = OutlineScratch::new_in(alloc);
+    let outline = scratch.outline_auto_extensions(src, Edition::E2024, Bodies::Parsed, alloc);
+    if let Some(error) = outline.errors().first() {
+        let line = src.as_bytes()[..error.range.start as usize]
+            .iter()
+            .filter(|&&byte| byte == b'\n')
+            .count() + 1;
         return Err(std::format!(
-            "{}:{line}: unterminated string literal — live process untouched",
-            path.display()
-        ));
-    }
-    if block_comment_depth > 0 {
-        return Err(std::format!(
-            "{}:{line}: unterminated block comment — live process untouched",
-            path.display()
-        ));
-    }
-    if depth != 0 {
-        return Err(std::format!(
-            "{}:{line}: unclosed `{{` (depth {depth}) — live process untouched",
-            path.display()
+            "{}:{line}: {} — live process untouched",
+            path.display(), outline.message(error)
         ));
     }
 
     let mut out = std::vec::Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel) = src[cursor..].find("fn ") {
-        let fn_pos = cursor + rel;
-        let prev_ok = fn_pos == 0
-            || !bytes[fn_pos - 1].is_ascii_alphanumeric() && bytes[fn_pos - 1] != b'_';
-        if !prev_ok {
-            cursor = fn_pos + 3;
+    let mut keys: std::vec::Vec<[u8; 32]> = std::vec::Vec::with_capacity(outline.items().len());
+    for item in outline.items() {
+        let mut identity = blaze_blake3::Hasher::new_derive_key("blaze-cli live function identity v1");
+        if let Some(parent) = item.parent {
+            identity.update(&keys[parent.0 as usize]);
+        }
+        identity.update(&[item.kind().byte()]);
+        identity.update(&item.disambiguator.to_le_bytes());
+        // An impl has no name; its header distinguishes methods on different types/traits.
+        let label = item.text(src, item.name.unwrap_or(item.signature)).trim();
+        identity.update(label.as_bytes());
+        let key = identity.finalize();
+        keys.push(key);
+        if !matches!(item.detail, ItemDetail::Fn { .. }) {
             continue;
         }
-        let after_fn = fn_pos + 3;
-        let rest = src[after_fn..].trim_start();
-        let name_len = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
-        if name_len == 0 {
-            cursor = after_fn;
-            continue;
-        }
-        let name = rest[..name_len].to_owned();
-        let Some(brace_rel) = src[after_fn..].find('{') else {
-            cursor = after_fn;
-            continue;
-        };
-        let brace_pos = after_fn + brace_rel;
-        // Skip trait/extern declarations ending with `;` before `{`.
-        if src[after_fn..brace_pos].contains(';') {
-            cursor = after_fn + name_len;
-            continue;
-        }
-        let sig_text = src[fn_pos..brace_pos].trim();
-        let mut d = 0i32;
-        let mut end_pos = brace_pos;
-        for (off, ch) in src[brace_pos..].char_indices() {
-            match ch {
-                '{' => d += 1,
-                '}' => {
-                    d -= 1;
-                    if d == 0 {
-                        end_pos = brace_pos + off + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let body_text = &src[brace_pos..end_pos];
-        let sig_hash = FnSigHash(blaze_blake3::hash(sig_text.as_bytes()));
-        let body_hash = blaze_blake3::hash(body_text.as_bytes());
-        out.push(ParsedFnSnapshot { name, sig_hash, body_hash });
-        cursor = end_pos.max(after_fn + name_len);
+        let Some(name) = item.name else { continue };
+        let sig_text = item.text(src, item.signature).trim();
+        let body_text = item.body.map_or("", |body| item.text(src, body));
+        out.push(ParsedFnSnapshot {
+            key,
+            name: item.text(src, name).to_owned(),
+            sig_hash: FnSigHash(blaze_blake3::hash(sig_text.as_bytes())),
+            body_hash: blaze_blake3::hash(body_text.as_bytes()),
+        });
     }
     Ok(out)
 }
 
 /// Stateful parent-side hot-reload coordinator for `blaze run --live` / `--hot`.
 pub(crate) struct LiveReloadSession {
+    checkout_dir: PathBuf,
+    source_tree: Arc<SourceTree>,
+    last_delta_items: usize,
     watcher: FsWatcher,
     debouncer: WatchDebouncer,
-    tokens: std::vec::Vec<(WatchToken, PathBuf)>,
+    watched_paths: HashMap<WatchToken, PathBuf>,
+    path_tokens: HashMap<PathBuf, WatchToken>,
     next_token: u32,
     next_txn: u64,
     generation: u64,
     slot_state: HashMap<[u8; 32], LiveSlotMeta>,
     pending_txns: HashMap<u64, PendingTxn>,
-    source_snapshots: HashMap<PathBuf, std::vec::Vec<ParsedFnSnapshot>>,
+    source_snapshots: BTreeMap<PathBuf, std::vec::Vec<ParsedFnSnapshot>>,
+    retry_paths: BTreeSet<PathBuf>,
+    watch_lost: bool,
 }
 
 impl LiveReloadSession {
@@ -288,18 +199,37 @@ impl LiveReloadSession {
     pub(crate) fn open(checkout_dir: &Path) -> Result<LiveReloadSession, HotReloadError> {
         let watcher = FsWatcher::new().map_err(HotReloadError::Watch)?;
         let mut session = LiveReloadSession {
+            checkout_dir: checkout_dir.to_path_buf(),
+            source_tree: Arc::new(SourceTree::new_virtual()),
+            last_delta_items: 0,
             watcher,
             debouncer: WatchDebouncer::new(DebounceOpts::DEFAULT),
-            tokens: std::vec::Vec::new(),
+            watched_paths: HashMap::new(),
+            path_tokens: HashMap::new(),
             next_token: 1,
             next_txn: 1,
             generation: 0,
             slot_state: HashMap::new(),
             pending_txns: HashMap::new(),
-            source_snapshots: HashMap::new(),
+            source_snapshots: BTreeMap::new(),
+            retry_paths: BTreeSet::new(),
+            watch_lost: false,
         };
         session.watch_tree(checkout_dir)?;
+        session.source_tree.drain_deltas(|_| {});
         Ok(session)
+    }
+
+    pub(crate) fn workspace_lthash(&self) -> LtHash {
+        self.source_tree.workspace_lthash()
+    }
+
+    pub(crate) fn stats_snapshot(&self) -> SourceTreeStatsSnapshot {
+        self.source_tree.stats_snapshot()
+    }
+
+    pub(crate) fn last_delta_items(&self) -> usize {
+        self.last_delta_items
     }
 
     /// Number of files and directories currently watched by the OS file watcher.
@@ -332,7 +262,7 @@ impl LiveReloadSession {
 
         while let Some(dir) = queue.pop_front() {
             if dirs_visited >= MAX_WALK_DIRS || self.watcher.len() >= MAX_WATCHED_FDS {
-                break;
+                return Err(HotReloadError::WatchCoverage { what: "source watch limit exceeded" });
             }
             dirs_visited += 1;
             let entries = match fs::read_dir(&dir) {
@@ -341,7 +271,10 @@ impl LiveReloadSession {
             };
             let mut subdirs = std::vec::Vec::new();
             let mut rs_files = std::vec::Vec::new();
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry.map_err(|err| HotReloadError::Io {
+                    path: dir.clone(), why: err.kind(),
+                })?;
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
@@ -349,9 +282,9 @@ impl LiveReloadSession {
                 if matches!(name, "target" | ".git" | ".blaze" | "node_modules") {
                     continue;
                 }
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
+                let ft = entry.file_type().map_err(|err| HotReloadError::Io {
+                    path: path.clone(), why: err.kind(),
+                })?;
                 if ft.is_dir() {
                     subdirs.push(path);
                 } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
@@ -360,17 +293,15 @@ impl LiveReloadSession {
             }
             subdirs.sort();
             rs_files.sort();
-            if !rs_files.is_empty() && self.watcher.len() < MAX_WATCHED_FDS {
-                let _ = self.watch_single_path(&dir);
-            }
+            self.watch_single_path(&dir)?;
             for file in rs_files {
                 if self.watcher.len() >= MAX_WATCHED_FDS {
-                    break;
+                    return Err(HotReloadError::WatchCoverage { what: "source watch limit exceeded" });
                 }
-                let _ = self.watch_single_path(&file);
-                if let Ok(text) = fs::read_to_string(&file)
-                    && let Ok(fns) = inspect_source_functions(&file, &text)
-                {
+                self.watch_single_path(&file)?;
+                if let Some(text) = read_source(&file)? {
+                    self.index_source(&file, Some(&text))?;
+                    let fns = inspect_source_functions(&file, &text).unwrap_or_default();
                     self.source_snapshots.insert(file, fns);
                 }
             }
@@ -381,7 +312,32 @@ impl LiveReloadSession {
         Ok(())
     }
 
+    fn index_source(&self, path: &Path, text: Option<&str>) -> Result<(), HotReloadError> {
+        let relative = path
+            .strip_prefix(&self.checkout_dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| HotReloadError::Io {
+                path: path.to_path_buf(),
+                why: std::io::ErrorKind::InvalidInput,
+            })?;
+        #[cfg(windows)]
+        let normalized = relative.replace('\\', "/");
+        #[cfg(windows)]
+        let relative = normalized.as_str();
+        match text {
+            Some(text) => {
+                self.source_tree.apply_workspace_edit(relative, text.as_bytes(), None).map(|_| ())
+            }
+            None => self.source_tree.try_mark_deleted(relative),
+        }
+        .map_err(|why| HotReloadError::Source { path: path.to_path_buf(), why })
+    }
+
     fn watch_single_path(&mut self, path: &Path) -> Result<WatchToken, HotReloadError> {
+        if let Some(&token) = self.path_tokens.get(path) {
+            return Ok(token);
+        }
         let Some(utf8) = path.to_str() else {
             return Err(HotReloadError::Io {
                 path: path.to_path_buf(),
@@ -395,16 +351,19 @@ impl LiveReloadSession {
             });
         };
         let token = WatchToken(self.next_token);
-        self.next_token = self.next_token.saturating_add(1);
+        let next = self.next_token.checked_add(1)
+            .ok_or(HotReloadError::WatchCoverage { what: "source watch token limit exceeded" })?;
         self.watcher
             .watch_path(blaze_sys::Path::new(&cpath), token)
             .map_err(HotReloadError::Watch)?;
-        self.tokens.push((token, path.to_path_buf()));
+        self.next_token = next;
+        self.watched_paths.insert(token, path.to_path_buf());
+        self.path_tokens.insert(path.to_path_buf(), token);
         Ok(token)
     }
 
     fn path_of(&self, token: WatchToken) -> Option<&Path> {
-        self.tokens.iter().find(|(t, _)| *t == token).map(|(_, p)| p.as_path())
+        self.watched_paths.get(&token).map(PathBuf::as_path)
     }
 
     fn rearm_token(&mut self, token: WatchToken) {
@@ -427,6 +386,9 @@ impl LiveReloadSession {
         &mut self,
         now_ns: u64,
     ) -> Result<Option<ReloadBatch>, HotReloadError> {
+        if self.watch_lost {
+            return Ok(None);
+        }
         let mut raw = [WatchEvent::EMPTY; 64];
         loop {
             let n = self
@@ -448,7 +410,11 @@ impl LiveReloadSession {
         }
         let mut changed = [ChangedToken::EMPTY; 64];
         let (count, overflowed) = self.debouncer.drain_ready(now_ns, &mut changed);
-        if count == 0 && !overflowed {
+        if overflowed {
+            self.watch_lost = true;
+            return Err(HotReloadError::WatchCoverage { what: "source watch events were lost" });
+        }
+        if count == 0 {
             return Ok(None);
         }
         let mut paths = std::vec::Vec::with_capacity(count);
@@ -456,7 +422,14 @@ impl LiveReloadSession {
             if let Some(p) = self.path_of(item.token) {
                 if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                     paths.push(p.to_path_buf());
-                } else if p.is_dir() {
+                } else {
+                    // Removed entries are absent from read_dir. Include previously observed
+                    // descendants so directory deletion cannot leave their hash contributions live.
+                    paths.extend(
+                        self.source_snapshots.range(p.to_path_buf()..)
+                            .take_while(|(path, _)| path.starts_with(p))
+                            .map(|(path, _)| path.clone()),
+                    );
                     // Directory change (atomic rename-over-target): collect any `.rs` files in it.
                     if let Ok(rd) = fs::read_dir(p) {
                         for entry in rd.flatten() {
@@ -527,30 +500,76 @@ impl LiveReloadSession {
         &mut self,
         batch: &ReloadBatch,
     ) -> Result<std::vec::Vec<(PathBuf, std::string::String, bool)>, std::string::String> {
-        let mut changed_fns = std::vec::Vec::new();
-        for path in &batch.paths {
-            let text = fs::read_to_string(path).map_err(|e| {
-                std::format!("cannot read `{}`: {e} — live process untouched", path.display())
-            })?;
-            let current = inspect_source_functions(path, &text)?;
-            let prev = self.source_snapshots.get(path);
-            for cur in &current {
-                match prev.and_then(|list| list.iter().find(|p| p.name == cur.name)) {
-                    Some(old) if old.sig_hash != cur.sig_hash => {
-                        changed_fns.push((path.clone(), cur.name.clone(), true));
-                    }
-                    Some(old) if old.body_hash != cur.body_hash => {
-                        changed_fns.push((path.clone(), cur.name.clone(), false));
-                    }
-                    None => {
-                        changed_fns.push((path.clone(), cur.name.clone(), false));
-                    }
-                    Some(_) => {}
-                }
-            }
-            self.source_snapshots.insert(path.clone(), current);
+        if batch.overflowed || self.watch_lost {
+            self.watch_lost = true;
+            self.last_delta_items = 0;
+            return Err(HotReloadError::WatchCoverage {
+                what: "source watch events were lost",
+            }.to_string());
         }
+        let mut changed_fns = std::vec::Vec::new();
+        let mut first_error = None;
+        let paths: BTreeSet<_> = self.retry_paths.iter().chain(&batch.paths).cloned().collect();
+        let mut snapshots = std::vec::Vec::with_capacity(paths.len());
+        for path in &paths {
+            match self.inspect_changed_path(path, &mut changed_fns) {
+                Ok(snapshot) => snapshots.push((path.clone(), snapshot)),
+                Err(err) => { first_error.get_or_insert(err); }
+            }
+        }
+        if let Some(error) = first_error {
+            // Neither acknowledge successful siblings nor consume their pending deltas when
+            // the caller receives an error for the batch. Retry them with the next save.
+            self.retry_paths = paths;
+            self.last_delta_items = 0;
+            return Err(error);
+        }
+        for (path, snapshot) in snapshots {
+            if let Some(snapshot) = snapshot {
+                self.source_snapshots.insert(path, snapshot);
+            } else {
+                self.source_snapshots.remove(&path);
+            }
+        }
+        self.retry_paths.clear();
+        let mut items = 0;
+        self.source_tree.drain_deltas(|delta| items += delta.items.len());
+        self.last_delta_items = items;
         Ok(changed_fns)
+    }
+
+    fn inspect_changed_path(
+        &mut self,
+        path: &Path,
+        changed_fns: &mut std::vec::Vec<(PathBuf, std::string::String, bool)>,
+    ) -> Result<Option<std::vec::Vec<ParsedFnSnapshot>>, std::string::String> {
+        let text = read_source(path).map_err(|err| err.to_string())?;
+        if text.is_some() {
+            // Directory notifications can introduce a file without a dedicated
+            // watch. Watch it before parsing so the next save can repair errors.
+            self.watch_single_path(path).map_err(|err| err.to_string())?;
+        } else if let Some(token) = self.path_tokens.remove(path) {
+            self.watcher.unwatch(token);
+            self.watched_paths.remove(&token);
+        }
+        let current = text.as_deref().map(|text| inspect_source_functions(path, text)).transpose()?;
+        self.index_source(path, text.as_deref()).map_err(|err| err.to_string())?;
+        let prev = self.source_snapshots.get(path);
+        let mut previous: HashMap<_, _> = prev.into_iter().flatten().map(|old| (old.key, old)).collect();
+        for cur in current.iter().flatten() {
+            match previous.remove(&cur.key) {
+                Some(old) if old.sig_hash != cur.sig_hash => {
+                    changed_fns.push((path.to_path_buf(), cur.name.clone(), true));
+                }
+                Some(old) if old.body_hash == cur.body_hash => {}
+                _ => changed_fns.push((path.to_path_buf(), cur.name.clone(), false)),
+            }
+        }
+        for old in prev.into_iter().flatten().filter(|old| previous.contains_key(&old.key)) {
+            // Removing a published function cannot be applied as a body-only patch.
+            changed_fns.push((path.to_path_buf(), old.name.clone(), true));
+        }
+        Ok(current)
     }
 
     /// Diffs compiled candidates against the live child's slot table and encodes `Down::Bytes` +
@@ -693,11 +712,175 @@ impl LiveReloadSession {
     }
 }
 
+fn read_source(path: &Path) -> Result<Option<std::string::String>, HotReloadError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HotReloadError::Io { path: path.to_path_buf(), why: err.kind() }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use blaze_code_db::file_contribution;
     use blaze_launch::wire::run::HotPatchRefuse;
     use blaze_launch::wire::split;
+
+    #[test]
+    fn function_snapshots_use_rust_syntax_and_scoped_identity() {
+        let path = Path::new("src/lib.rs");
+        let source = r###"
+            // fn pretend() { }
+            const TEXT: &str = r#"fn fake() { \" }"#;
+            fn real() { let _ = '}'; let _ = r#"}"#; }
+            mod a { fn tick() {} }
+            struct A;
+            impl A { fn tick() {} }
+            struct B;
+            impl B { fn tick() {} }
+            fn λ() {}
+        "###;
+        let snapshots = inspect_source_functions(path, source).expect("valid Rust literals");
+        assert_eq!(snapshots.len(), 5);
+        let keys: BTreeSet<_> = snapshots.iter().map(|snapshot| snapshot.key).collect();
+        assert_eq!(keys.len(), snapshots.len(), "same-named methods must be distinct");
+        let qualified = inspect_source_functions(path, &source.replace("fn real", "pub unsafe fn real"))
+            .expect("qualified function");
+        assert_eq!(snapshots[0].key, qualified[0].key);
+        assert_ne!(snapshots[0].sig_hash, qualified[0].sig_hash);
+        assert_eq!(snapshots[0].body_hash, qualified[0].body_hash);
+        let changed = inspect_source_functions(path, &source.replace("let _ = '}'", "let _ = '{'"))
+            .expect("changed character literal");
+        assert_eq!(snapshots[0].key, changed[0].key);
+        assert_eq!(snapshots[0].sig_hash, changed[0].sig_hash);
+        assert_ne!(snapshots[0].body_hash, changed[0].body_hash);
+        assert!(inspect_source_functions(path, "fn broken() { let x = ; }").is_err());
+    }
+
+    #[test]
+    fn failed_reload_batch_retries_siblings_and_preserves_pending_deltas() {
+        let dir = std::env::temp_dir().join(format!("blaze-cli-hot-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create workspace");
+        let a = dir.join("a.rs");
+        let b = dir.join("b.rs");
+        let original = "fn value() -> u32 { 1 }\n";
+        let modified = "fn value() -> u32 { 2 }\n";
+        fs::write(&a, original).expect("seed a");
+        fs::write(&b, original).expect("seed b");
+        let mut session = LiveReloadSession::open(&dir).expect("watch sources");
+        let original_a = session.source_snapshots[&a].clone();
+        fs::write(&a, modified).expect("edit a");
+        fs::write(&b, "fn value() { let x = ; }").expect("break b");
+        assert!(session.inspect_batch_changes(&ReloadBatch {
+            paths: vec![a.clone(), b.clone()], overflowed: false, started_ns: 1,
+        }).is_err());
+        assert_eq!(session.source_snapshots[&a], original_a);
+        assert_eq!(session.last_delta_items(), 0);
+
+        fs::write(&b, modified).expect("repair b");
+        let batch = ReloadBatch { paths: vec![b.clone()], overflowed: false, started_ns: 2 };
+        assert_eq!(session.inspect_batch_changes(&batch).expect("retry both files").len(), 2);
+        assert_eq!(session.last_delta_items(), 2);
+        assert!(session.retry_paths.is_empty());
+        let mut cold = LtHash::zero();
+        for path in ["a.rs", "b.rs"] {
+            cold.add_contribution(&file_contribution(path, modified.as_bytes(), true));
+        }
+        assert_eq!(session.workspace_lthash().to_bytes(), cold.to_bytes());
+
+        fs::write(&a, "").expect("remove function without removing file");
+        assert_eq!(session.inspect_batch_changes(&ReloadBatch {
+            paths: vec![a.clone(), a.clone()], overflowed: false, started_ns: 3,
+        }).expect("function removal"), vec![(a, "value".to_owned(), true)]);
+        assert_eq!(session.last_delta_items(), 1);
+        assert!(session.inspect_batch_changes(&ReloadBatch {
+            paths: vec![], overflowed: true, started_ns: 4,
+        }).expect_err("lost events must stop reload").contains("restart required"));
+        assert!(session.poll_ready_batch(5).expect("disabled watcher").is_none());
+        assert!(session.inspect_batch_changes(&batch).is_err());
+        drop(session);
+        fs::remove_dir_all(dir).expect("remove workspace");
+    }
+
+    #[test]
+    fn live_reload_drains_only_changed_files_at_both_workspace_sizes() {
+        fn scenario(files: usize) -> (u64, u64, u64, u64) {
+            let dir = std::env::temp_dir().join(format!(
+                "blaze-cli-hot-overlay-{}-{files}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("src")).expect("create watcher workspace");
+            let paths: std::vec::Vec<_> = (0..files)
+                .map(|i| std::format!("src/unit_{i}.rs"))
+                .collect();
+            for path in &paths {
+                fs::write(dir.join(path), "fn value() -> u32 { 1 }\n").expect("seed file");
+            }
+            let cold = || {
+                let mut root = LtHash::zero();
+                for path in &paths {
+                    match fs::read(dir.join(path)) {
+                        Ok(bytes) => root.add_contribution(&file_contribution(path, &bytes, true)),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => panic!("cannot recompute {path}: {err}"),
+                    }
+                }
+                root.to_bytes()
+            };
+            let mut session = LiveReloadSession::open(&dir).expect("open watcher");
+            assert_eq!(session.workspace_lthash().to_bytes(), cold());
+            let before = session.stats_snapshot();
+
+            let batch = ReloadBatch {
+                paths: vec![dir.join(&paths[0]), dir.join(&paths[1])],
+                overflowed: false,
+                started_ns: 1,
+            };
+            for path in &batch.paths {
+                fs::write(path, "fn value() -> u32 { 2 }\n").expect("modify watched file");
+            }
+            let expected = cold();
+            let unreported = dir.join(paths.last().expect("unreported file"));
+            fs::write(unreported, "fn value() -> u32 { 3 }\n").expect("unreported edit");
+            assert_eq!(session.inspect_batch_changes(&batch).expect("edit batch").len(), 2);
+            assert_eq!(session.workspace_lthash().to_bytes(), expected);
+            let after = session.stats_snapshot();
+            let touched = (
+                after.overlay_delta_hits - before.overlay_delta_hits,
+                after.delta_files_drained - before.delta_files_drained,
+                after.delta_items_drained - before.delta_items_drained,
+                after.lthash_updates - before.lthash_updates,
+            );
+            assert_eq!(touched, (2, 2, 2, 4));
+            assert_eq!(session.last_delta_items(), 2);
+
+            for path in &batch.paths {
+                fs::write(path, "fn value() -> u32 { 2 }\n").expect("save identical bytes");
+            }
+            assert!(session.inspect_batch_changes(&batch).expect("no-op batch").is_empty());
+            assert_eq!(session.last_delta_items(), 0);
+            assert_eq!(session.stats_snapshot(), after);
+            assert_eq!(session.workspace_lthash().to_bytes(), expected);
+
+            fs::write(dir.join(paths.last().unwrap()), "fn value() -> u32 { 1 }\n")
+                .expect("restore unreported file");
+            fs::remove_file(&batch.paths[0]).expect("delete watched file");
+            assert_eq!(
+                session.inspect_batch_changes(&batch).expect("deletion batch"),
+                vec![(batch.paths[0].clone(), "value".to_owned(), true)]
+            );
+            assert_eq!(session.last_delta_items(), 1);
+            assert_eq!(session.workspace_lthash().to_bytes(), cold());
+            drop(session);
+            fs::remove_dir_all(&dir).expect("remove watcher workspace");
+            touched
+        }
+
+        assert_eq!(scenario(8), scenario(128));
+    }
 
     #[test]
     fn live_reload_session_detects_edit_diffs_emits_patch_and_formats_ack_and_refusal() {
@@ -819,7 +1002,7 @@ mod tests {
                 started_ns: 200_000_000,
             })
             .expect_err("broken syntax must report error");
-        assert!(err.contains("unclosed `{`"), "{err}");
+        assert!(err.contains("live process untouched"), "{err}");
 
         // Next save changes signature -> refused loudly via `HotPatchRefused`, keeping v2 live!
         let bad_sig = FnSigHash([0x99; 32]);
