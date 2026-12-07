@@ -229,6 +229,9 @@ mod pointer_tests;
 mod reserved_tag_tests;
 #[cfg(test)]
 mod root_commit_tests;
+/// Segment-cap rotation & missing-index recovery DSTs.
+#[cfg(test)]
+mod segment_cap_recovery_tests;
 #[cfg(test)]
 mod segment_resurrect_tests;
 #[cfg(test)]
