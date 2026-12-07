@@ -1,5 +1,7 @@
 // Compiles every WGSL module of the film's renderer and builds every pipeline, in headless Chrome, and fails with each
-// error's module, line, message and the line itself (and where that line lives under client/lib/film/).
+// error's module, line, message and the line itself (and where that line lives under client/lib/film/). Then it fails
+// on any `break;` in a block that sets a variable (wgsl-break.ts: Apple's GPUs ran that shape wrong), but the three
+// in KNOWN_BREAKS.
 //
 //   bun scripts/film-wgsl-check.ts [--dump <dir>]
 //
@@ -9,6 +11,7 @@
 import { chromium } from 'playwright-core';
 import { mkdir, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { assignThenBreak } from './wgsl-break';
 
 const arg = (name: string) => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -80,6 +83,20 @@ for (const e of errors) {
 	console.error(`${e.variant} ${e.module}:${e.line}:${e.col} ${e.message}`);
 	if (e.code) console.error(`    ${e.code.trim()}${home(e.code) ? `    (${home(e.code)})` : ''}`);
 }
+// The film's set-then-break loops there were when the check came, each a march for one pixel, worked out again every
+// frame and kept nowhere: wrong for a lane, it is one pixel for one frame, not a state that stays (the trample's was).
+// Left as they are until a frame shows one; a new one fails.
+const KNOWN_BREAKS = new Set([
+	'if (d < 0.0004 * t + 0.00002) { if (t * b.y < best.x) { best = vec2f(t * b.y, f32(i)); } break; }', // objects: a device's march
+	'if (d < 0.0006 * t + 0.002) { if (t < best.x) { best = vec2f(t, f32(i)); } break; }', // objects: an object's march
+	'if (terr(q.xz).x > q.y) { lit = 0.0; break; }', // sky: the ground's shadow on a sample
+]);
+const seen = new Set<string>();
+const breaks = Object.entries(r.sources ?? {}).flatMap(([variant, mods]) =>
+	Object.entries(mods).flatMap(([module, code]) => assignThenBreak(code).map((h) => ({ variant, module, ...h }))),
+).filter((b) => !KNOWN_BREAKS.has(b.code) && !seen.has(b.code) && seen.add(b.code));
+for (const b of breaks) console.error(`${b.variant} ${b.module}:${b.line} sets ${b.assign} in the block it breaks out of (scripts/wgsl-break.ts: a flag, not a break)\n    ${b.code}${home(b.code) ? `    (${home(b.code)})` : ''}`);
 const n = Object.keys(r.sources?.filtered ?? {}).length;
-console.log(errors.length ? `film-wgsl-check: ${errors.length} error(s)` : `film-wgsl-check: ${n} modules x 2 variants compiled, all pipelines built (${Math.round(performance.now() - t0)} ms)`);
-process.exit(errors.length ? 1 : 0);
+const bad = errors.length + breaks.length;
+console.log(bad ? `film-wgsl-check: ${errors.length} error(s), ${breaks.length} new set-then-break loop(s)` : `film-wgsl-check: ${n} modules x 2 variants compiled, all pipelines built, no new set-then-break loop (${Math.round(performance.now() - t0)} ms)`);
+process.exit(bad ? 1 : 0);

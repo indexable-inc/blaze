@@ -504,6 +504,27 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
   is not; it cannot say which way each blade must go (two legs either side of one), and its decay is the field's, not
   the blade's, so no stagger and no nest that rises blade by blade. Per-blade it is two vec4s a rooted plant (112k in
   the wide picture: 3.6 MB) and exact. hero-trample-check holds it to that.
+
+  **trample and Apple's GPUs.** hero-trample-check --quick failed about one run in five on the same tree (a held
+  blade at a bend of about 1.8 let go to 0 in one frame: nap pops up to 2.5 rad/frame² against 0.06, meadow 1.7,
+  robot 1.3), while clean runs were byte for byte the same. The fault: on an M5 Max under Chrome's Metal, the same
+  `trampleStep` with the same state and bodies now and then gave another answer for a few plants, grass blades only,
+  in runs of neighbouring indices (one SIMD group), in one copy of the step and not in a second run beside it; more
+  often when the GPU was busy or hot. No read out of bounds or of anything unwritten (a flag buffer stayed 0), no
+  race inside the dispatch (one thread a plant, its own two vec4s), no write left over between frames. What it
+  shared: a variable set on the pass a loop broke out on (`hi = t; break;` in the two searches), or set just before
+  a branch's end, read as it was before by some lanes. Run three times a frame and compared on the GPU, HEAD gave
+  219 differing plants in six runs; the decision's `||` made a `|` of two values, 3; with no break (a `found` flag
+  the loop tests) and mem written once after every branch has joined, 0. Alternated in one hot hour with three
+  heavy jobs busy, HEAD differed on 10 to 48 plants in each of ten runs (294 in all), the new shape on none in ten
+  (none in sixteen in the day). So `trampleStep` is written that way, with a comment, and `Engine.probe` runs the step twice a
+  frame, the second on a copy of the state, and throws on any plant the two answers differ on, naming the GPU and
+  what each answer did: every check that asks the picture (all the hero checks) is the detector now. The rest of
+  the site's WGSL had the same shape three times, all in the film's per-pixel marches (`objects.wgsl.ts`'s device
+  and object march, `sky.wgsl.ts`'s ground shadow): worked out again each frame and kept nowhere, wrong there is
+  one pixel for one frame, so they stay until a frame shows one. The wind's carry and the motes' step out of a
+  solid (`flow.ts`) break at the top of a pass with nothing set, not the shape. `bun run check:wgsl` fails on a new
+  one (`scripts/wgsl-break.ts`), the film's three named in `KNOWN_BREAKS`.
 - `story.ts`: the frame (every bone, light and card) at a second, `at(t, input)`: a thin shell over the simulation in
   `behave.ts`, which it steps to that second (60 steps a second; a clock that goes backwards starts it again, so a
   still is the same on every machine). Two clocks: the day (`DAY`, 72 s) and the fire story (`S`, 16 s: the robot's
@@ -578,7 +599,8 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     tree's shelter, with the same shiver and wipe now and then.
   - The page's Copy button dispatches `hero-copy` on the figure (`mount.ts`): `SimInput.copied` starts the fire story
     as a press on the terminal does; with a story running or the fire burning the fire flickers up (`Sim.stoked`)
-    and the robot looks toward the reader and nods (`ack`).
+    and the robot looks toward the reader and nods (`ack`), where it was when called, unless no stand would be
+    chosen there (`Walker.open`: crossing the fire's image), which it leaves first (`clearMirror`).
   - Scenes (`SceneName`: `pet`, `comfort`, `greet`, `sleep`, `tailFire`): small acted moments the two play
     together, chosen by `Sim.direct` from mood, time of day and weather, never the same twice running, between their
     routines and never across the story (`SCENE_ROOM`: one starts only with room for it, and for the robot's walk back
@@ -833,7 +855,9 @@ may pass over a low thing, not through a tall one). What keeps the parts out, in
   place astride a slab's edge would come down is home, and so is one standing level no nearer the edge than that (the
   landing place swaps sides with the side it is stepped from: judged by it alone, the fox stepped over a slab's edge
   and back twice a second); the body sinks to its planted paws
-  (`rig.ts` `foxBones`).
+  (`rig.ts` `foxBones`). A paw held out to the robot (the thorn's) is let down out of the robot's arms and barrel
+  once the robot no longer has it in hand (it walking off swept an elbow through it), and a tail in a leap down off
+  something keeps out of what it lands beside as well as what it leaves (`Fox.fitTail`: the drum it jumped off).
 - A body going one way at speed pulls up before it goes another (`Mover.step`), and steps backward or sideways at no
   more than a careful pace: nobody runs backward.
 - The robot carries a hanging arm forward where it would be pinched between its barrel and a crate or a fox pressed
