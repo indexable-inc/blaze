@@ -1,5 +1,7 @@
-# Installs the pinned v2 `blaze` and `blaze-launcher` release (explicit `version`, repo's
-# `.github/blaze-cli-version`, or `stable` channel) via site/install.sh, configures Linux user
+# Installs the resolved v2 `blaze` and `blaze-launcher` release via site/install.sh. The `version`
+# input or BLAZE_VERSION environment variable overrides the default. With .github/blaze-cli-version,
+# the default tracks R2 canary and uses the file as the floor and fallback if R2 is unreachable.
+# Without the file, the default tracks stable. Configures Linux user
 # namespaces and locked memory for sandboxing and io_uring, and manages 4 decoupled caches:
 #   1. `blaze-tools-v2-...`        pinned blaze binary + stdlib toolchain packs
 #   2. `blaze-clang-...`           pinned clang-23 shelf (ONLY when need-clang resolves to true;
@@ -15,7 +17,7 @@ inputs:
     description: install the pinned release (false where no release exists for this host yet)
     default: "true"
   version:
-    description: blaze release version or channel (empty reads .github/blaze-cli-version if present, else stable)
+    description: 'Blaze release version or channel override, then BLAZE_VERSION if empty. By default, tracks R2 canary with .github/blaze-cli-version as the floor and fallback if R2 is unreachable, or stable if the file is absent.'
     default: ""
   warm-toolchain:
     description: ensure warmed stdlib records via immutable warm-stdlib cache or `blaze warm-toolchain` (true or false)
@@ -76,7 +78,7 @@ runs:
           prlimit --pid "$worker" --memlock
         fi
 
-    # Single <30 ms step resolves exact blaze version, auto-detects clang need, and computes all 4 cache keys.
+    # Resolve the exact Blaze version, auto-detect clang need, and compute all 4 cache keys.
     - name: resolve blaze version, clang need, and cache keys
       id: resolve
       shell: bash

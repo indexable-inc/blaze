@@ -1,6 +1,8 @@
 # The repository's scripts (`scripts/src/bin/<name>.rs` for gate/lean, `scripts-release/src/bin/<name>.rs`
-# for release), job-scoped and built via `blaze build --compile-all` with pinned v2 `blaze` (.github/blaze-cli-version)
-# and exposed as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. On self-hosted
+# for release), job-scoped and built via `blaze build --compile-all` with the resolved v2 `blaze`.
+# The version input or BLAZE_VERSION overrides R2 canary, which uses .github/blaze-cli-version
+# as its floor and fallback. The resolver defaults to stable when the floor file is absent.
+# Scripts are exposed as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. On self-hosted
 # runners (`ix-cpu-32`), persistent local NVMe caches both `~/.blaze/store` and `blaze-scripts`; on
 # hosted runners, `actions/blaze` restores `~/.blaze/store` and compiles the JIT launcher upfront
 # (zero cargo, zero rustc, zero rustup, zero `--aot-experimental`).
@@ -11,7 +13,7 @@ inputs:
     description: caller job name (scripts, lean, or release)
     required: true
   version:
-    description: optional blaze release version override (empty uses .github/blaze-cli-version)
+    description: 'Blaze release version or channel override, then BLAZE_VERSION if empty. By default, tracks R2 canary with .github/blaze-cli-version as the floor and fallback.'
     required: false
     default: ""
   cache-store:
@@ -28,13 +30,15 @@ runs:
     - id: key
       shell: bash
       env:
-        BLAZE_CLI_VERSION_OVERRIDE: ${{ inputs.version }}
+        INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        key=$("$GITHUB_ACTION_PATH/key.sh" "${{ inputs.job }}")
+        resolved_version=$("$GITHUB_ACTION_PATH/../blaze/resolve.sh" --version-only)
+        key=$(BLAZE_CLI_VERSION_OVERRIDE="$resolved_version" "$GITHUB_ACTION_PATH/key.sh" "${{ inputs.job }}")
         pkg=$("$GITHUB_ACTION_PATH/bins.sh" --package "${{ inputs.job }}")
         blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
         echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "version=$resolved_version" >> "$GITHUB_OUTPUT"
         echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
         echo "dir=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_OUTPUT"
         echo "nvme-dir=$blaze_home/scripts-cache/$key" >> "$GITHUB_OUTPUT"
@@ -68,7 +72,7 @@ runs:
       id: blaze-setup
       uses: ./.github/actions/blaze
       with:
-        version: ${{ inputs.version }}
+        version: ${{ steps.key.outputs.version }}
         need-clang: "true"
         cache-store: ${{ inputs.cache-store == 'true' && runner.environment != 'self-hosted' && 'true' || 'false' }}
         # Keep BLAZE_STORE_MAX_GB=12 on hosted runners even when caller saves the store at job end

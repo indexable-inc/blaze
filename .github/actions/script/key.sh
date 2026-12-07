@@ -5,7 +5,8 @@
 #
 # Why the key covers every input of what `build.sh` makes (AGENTS.md keys-cover-every-input):
 # - the job and exact binary set (`bins.sh <job>`, plus `tools/gate.txt` for `scripts`);
-# - the compiler: .github/blaze-cli-version (the pinned v2 release, with its own toolchain),
+# - the compiler: the exact v2 release from BLAZE_CLI_VERSION_OVERRIDE or the Blaze resolver
+#   (reads .github/blaze-cli-version directly if the resolver is unavailable),
 #   pins/toolchain (the nightly blaze pins), and the runner's OS and architecture;
 # - the dependencies: the Cargo.lock blocks of the `scripts` package's whole transitive closure
 #   (every registry crate is fixed by its SHA-256 checksum);
@@ -141,7 +142,14 @@ if [ "$job" = scripts ]; then
   extra_inputs+=(tools/gate.txt)
 fi
 
-blaze_ver="${BLAZE_CLI_VERSION_OVERRIDE:-$(tr -d '[:space:]' < .github/blaze-cli-version)}"
+blaze_ver="${BLAZE_CLI_VERSION_OVERRIDE:-}"
+if [ -z "$blaze_ver" ]; then
+  if [ -x "$here/../blaze/resolve.sh" ]; then
+    blaze_ver=$("$here/../blaze/resolve.sh" --version-only)
+  else
+    blaze_ver=$(tr -d '[:space:]' < .github/blaze-cli-version)
+  fi
+fi
 blaze_ver="${blaze_ver#v}"
 digest=$({
   printf 'job %s\n' "$job"

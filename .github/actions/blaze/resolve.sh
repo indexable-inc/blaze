@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# resolve.sh: resolves pinned blaze version (explicit, .github/blaze-cli-version, or channel),
-# auto-detects whether the repo needs the 1.8 GB pinned clang-23 shelf (<30 ms pure bash/awk),
+# resolve.sh: resolves INPUT_VERSION or BLAZE_VERSION, otherwise R2 canary with
+# .github/blaze-cli-version as its floor and fallback, or stable when no floor exists.
+# With --version-only, prints the exact version and skips clang detection and cache keys.
+# Otherwise it auto-detects whether the repo needs the 1.8 GB pinned clang-23 shelf (<30 ms pure bash/awk),
 # and emits deterministic GitHub Actions outputs for all 4 decoupled caches:
 #   1. blaze-tools-v2-...        (pinned blaze binary + stdlib toolchain packs)
 #   2. blaze-clang-...           (pinned clang-23 shelf, ONLY when need-clang=true)
@@ -23,28 +25,40 @@ sha256_file() {
   fi
 }
 
-here=$(cd "$(dirname "$0")" && pwd -P)
-action_repo="${ACTION_REPO:-$(cd "$here/../../.." && pwd -P)}"
-os="${RUNNER_OS:-$(uname -s)}"
-arch="${RUNNER_ARCH:-$(uname -m)}"
-ref="${GITHUB_REF_NAME:-local}"
-sha="${GITHUB_SHA:-local}"
-manifest_path="${INPUT_MANIFEST_PATH:-Cargo.toml}"
-manifest_path="${manifest_path#./}"
-cache_scope="${INPUT_CACHE_SCOPE:-}"
-raw_version="${INPUT_VERSION:-}"
-raw_need_clang="${INPUT_NEED_CLANG:-auto}"
-affected_packages="${INPUT_AFFECTED_PACKAGES:-}"
+is_valid_version() {
+  [[ "$1" =~ ^[0-9]+(\.[0-9]+)+$ ]]
+}
+
+version_gt() {
+  awk -v lhs="$1" -v rhs="$2" 'BEGIN {
+    nl = split(lhs, left, /[.]/)
+    nr = split(rhs, right, /[.]/)
+    for (i = 1; i <= nl || i <= nr; i++) {
+      if (left[i] + 0 > right[i] + 0) exit 0
+      if (left[i] + 0 < right[i] + 0) exit 1
+    }
+    exit 1
+  }'
+}
+
+raw_version="${INPUT_VERSION:-${BLAZE_VERSION:-}}"
 releases_url="${BLAZE_RELEASES:-https://blaze-releases.ix.dev}"
 releases_url="${releases_url%/}"
 
-# 1. Resolve exact blaze release version (zero network when pinned or .github/blaze-cli-version exists).
+# 1. Resolve the exact blaze release version. Exact pins require no network.
+floor_version=""
+if [ -f .github/blaze-cli-version ]; then
+  floor_version=$(tr -d '[:space:]' < .github/blaze-cli-version)
+  floor_version="${floor_version#v}"
+  is_valid_version "$floor_version" || die "invalid version '$floor_version' in .github/blaze-cli-version"
+fi
+
 version=""
 channel=""
 case "$raw_version" in
   "")
-    if [ -f .github/blaze-cli-version ]; then
-      version=$(tr -d '[:space:]' < .github/blaze-cli-version)
+    if [ -n "$floor_version" ]; then
+      channel="canary"
     else
       channel="stable"
     fi
@@ -59,16 +73,43 @@ esac
 
 if [ -n "$channel" ]; then
   channel_url="$releases_url/channels/$channel"
-  version=$(curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 30 "$channel_url" | tr -d ' \r\n') ||
-    die "failed to resolve blaze channel '$channel' from $channel_url"
-  case "$version" in
-    *[!0-9.]*|.*|*.|*..*) die "channel '$channel' returned invalid version '$version' from $channel_url" ;;
-    [0-9]*.[0-9]*) ;;
-    *) die "channel '$channel' returned invalid version '$version' from $channel_url" ;;
-  esac
+  fetch_ok=false
+  if fetched=$(curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 5 --retry 2 --max-time 15 "$channel_url" | tr -d '[:space:]'); then
+    fetch_ok=true
+  fi
+  fetched="${fetched#v}"
+  if [ "$fetch_ok" = true ] && is_valid_version "$fetched"; then
+    if [ "$channel" = canary ] && [ -n "$floor_version" ] && version_gt "$floor_version" "$fetched"; then
+      echo "::notice::blaze/resolve.sh: canary $fetched is below the floor $floor_version. Using the floor." >&2
+      version="$floor_version"
+    else
+      version="$fetched"
+    fi
+  elif [ "$channel" = canary ] && [ -n "$floor_version" ]; then
+    echo "::warning::blaze/resolve.sh: could not resolve a valid canary version from $channel_url. Using floor $floor_version." >&2
+    version="$floor_version"
+  else
+    die "could not resolve a valid blaze version for channel '$channel' from $channel_url"
+  fi
 fi
 
-[ -n "$version" ] || die "resolved empty blaze version"
+is_valid_version "$version" || die "invalid blaze version '$version'"
+if [ "${1:-}" = --version-only ]; then
+  printf '%s\n' "$version"
+  exit 0
+fi
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+action_repo="${ACTION_REPO:-$(cd "$here/../../.." && pwd -P)}"
+os="${RUNNER_OS:-$(uname -s)}"
+arch="${RUNNER_ARCH:-$(uname -m)}"
+ref="${GITHUB_REF_NAME:-local}"
+sha="${GITHUB_SHA:-local}"
+manifest_path="${INPUT_MANIFEST_PATH:-Cargo.toml}"
+manifest_path="${manifest_path#./}"
+cache_scope="${INPUT_CACHE_SCOPE:-}"
+raw_need_clang="${INPUT_NEED_CLANG:-auto}"
+affected_packages="${INPUT_AFFECTED_PACKAGES:-}"
 
 # 2. Resolve pinned stdlib toolchain hash (present in Blaze's own repo, 'default' in external repos).
 pinned_full=""

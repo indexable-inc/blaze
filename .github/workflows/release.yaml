@@ -7,6 +7,8 @@ name: release
 # and zero `ubuntu-*` compiler build jobs).
 # Uploads release assets, checksums, and the library archive to Cloudflare R2. Main pushes
 # update the R2 canary channel. Tags and manual releases also publish to GitHub Releases.
+# CI tracks R2 canary with .github/blaze-cli-version as its floor and fallback.
+# Use BLAZE_VERSION or the blaze_version dispatch input for bisects.
 on:
   push:
     branches: [main]
@@ -29,7 +31,7 @@ on:
         default: true
         type: boolean
       blaze_version:
-        description: "Optional blaze release version override (empty uses .github/blaze-cli-version)"
+        description: "Optional Blaze release version override for bisects. If empty, uses BLAZE_VERSION or tracks R2 canary with .github/blaze-cli-version as the floor and fallback."
         required: false
         default: ""
         type: string
@@ -83,20 +85,21 @@ jobs:
             exit 1
           fi
 
-          # 2. Validate .github/blaze-cli-version and pins/toolchain.
+          # 2. Validate the Blaze CLI floor and pins/toolchain, then resolve the compiler.
           [ -s .github/blaze-cli-version ] || { echo "::error::missing or empty .github/blaze-cli-version" >&2; exit 1; }
           cli_ver="$(tr -d '[:space:]' < .github/blaze-cli-version)"
           cli_ver="${cli_ver#v}"
-          if [[ ! "$cli_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+          if [[ ! "$cli_ver" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
             echo "::error::.github/blaze-cli-version ('$cli_ver') is not a valid version" >&2
             exit 1
           fi
           [ -s pins/toolchain ] || { echo "::error::missing or empty pins/toolchain" >&2; exit 1; }
 
-          eff_ver="$cli_ver"
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
-            eff_ver="${INPUT_BLAZE_VERSION#v}"
+          override_ver=""
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            override_ver="${INPUT_BLAZE_VERSION:-}"
           fi
+          eff_ver="$(INPUT_VERSION="$override_ver" .github/actions/blaze/resolve.sh --version-only)"
 
           # 3. Validate shell scripts syntax and release script list (zero Python).
           bash -n \
@@ -218,7 +221,7 @@ jobs:
             exit 1
           fi
 
-          echo "Release preflight OK (blaze-cli=$eff_ver, PINNED=${pinned:0:12}, bstd_closure=${#bstd_dirs[@]} crates)"
+          echo "Release preflight OK (blaze-cli=$eff_ver, floor=$cli_ver, PINNED=${pinned:0:12}, bstd_closure=${#bstd_dirs[@]} crates)"
 
   prepare:
     name: prepare release
@@ -252,15 +255,16 @@ jobs:
             TAG="$INPUT_TAG"
             PROMOTE="${INPUT_STABLE:-true}"
           fi
-          BLAZE_VERSION=""
+          BLAZE_VERSION="${BLAZE_VERSION:-}"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BLAZE_VERSION:-}" ]; then
-            BLAZE_VERSION="${INPUT_BLAZE_VERSION#v}"
+            BLAZE_VERSION="$INPUT_BLAZE_VERSION"
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
             echo "::error::release tag '$TAG' must match vMAJOR.MINOR[.PATCH] (e.g. v0.2, v0.2.1, v1.0, or canary v0.YYYYMMDD.N)" >&2
             exit 1
           fi
           VER="${TAG#v}"
+          BLAZE_VERSION="$(INPUT_VERSION="$BLAZE_VERSION" .github/actions/blaze/resolve.sh --version-only)"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "promote_stable=$PROMOTE" >> "$GITHUB_OUTPUT"
@@ -930,62 +934,3 @@ jobs:
         run: |
           set -euo pipefail
           timeout -k 30 180 python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'
-
-  bump-cli-version:
-    name: roll forward the CI Blaze pin
-    needs: [prepare, smoke-x86_64, publish]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.prepare.outputs.promote_stable == 'false'
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: main
-          fetch-depth: 0
-      - name: Commit and push the published canary pin
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          pin=.github/blaze-cli-version
-          message="chore(ci): bump blaze-cli-version to $VERSION [skip ci]"
-          printf '%s\n' "$VERSION" > "$pin"
-          if git diff --quiet -- "$pin"; then
-            exit 0
-          fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -- "$pin"
-          git commit -m "$message"
-          for attempt in 1 2 3 4 5; do
-            if [ "$attempt" -gt 1 ]; then
-              sleep 2
-              if ! timeout -k 5 20 git fetch origin main; then
-                continue
-              fi
-              if ! timeout -k 5 20 git rebase origin/main; then
-                conflicts="$(git diff --name-only --diff-filter=U)"
-                if [ -d "$(git rev-parse --git-path rebase-merge)" ] ||
-                   [ -d "$(git rev-parse --git-path rebase-apply)" ]; then
-                  git rebase --abort
-                fi
-                if [ "$conflicts" != "$pin" ]; then
-                  continue
-                fi
-                git reset --hard origin/main
-                printf '%s\n' "$VERSION" > "$pin"
-                if git diff --quiet -- "$pin"; then
-                  exit 0
-                fi
-                git add -- "$pin"
-                git commit -m "$message"
-              fi
-            fi
-            if timeout -k 5 20 git push origin main; then
-              exit 0
-            fi
-          done
-          echo "::error::could not push the Blaze CLI pin to main after five attempts" >&2
-          exit 1
