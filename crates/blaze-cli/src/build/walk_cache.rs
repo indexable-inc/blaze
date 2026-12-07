@@ -608,10 +608,11 @@ pub(super) fn found_outcome<D: blaze_core::Driver>(
 /// `Dependency`) items across `tabled`, generic `name`, declared callees/statics/thread-locals,
 /// and read-list questions (mirroring `test_cache::is_closed_verified_entry`, Rule 21).
 pub(super) fn is_closed_lir_stub(tabled: ItemKey, name: &[u8], entry: &[u8], ids: &crate::run_ids::RunIds<'_>) -> bool {
-    use blaze_ladder::body_ids::{each_item, is_synthetic_shim_item};
+    use blaze_ladder::body_ids::each_item;
+    use blaze_ladder::body_ids::is_synthetic_item_key;
     use crate::test_cache::is_closed_item;
 
-    if !is_synthetic_shim_item(tabled) && !is_closed_item(tabled, ids) {
+    if !is_synthetic_item_key(tabled) && !is_closed_item(tabled, ids) {
         return false;
     }
     let mut ok = true;
@@ -647,7 +648,7 @@ pub(super) fn is_closed_lir_stub(tabled: ItemKey, name: &[u8], entry: &[u8], ids
     let decl_ok = view
         .each_declared(
             |d| {
-                if !is_synthetic_shim_item(d.tabled) && !is_closed_item(d.tabled, ids) {
+                if !is_synthetic_item_key(d.tabled) && !is_closed_item(d.tabled, ids) {
                     ok = false;
                 }
                 if ok
@@ -776,11 +777,12 @@ pub(super) fn walk_edge_cache_rec_key(bytes: &[u8]) -> blaze_cas::Key {
 /// Returns `true` iff a completed zero-read row (static or thread-local) touches ONLY settled
 /// `Toolchain`/`Dependency` items across its own `tabled` key and every declared child row.
 pub(super) fn is_zero_read_row_closed(walk: &Walk<'_>, row: usize, ids: &crate::run_ids::RunIds<'_>) -> bool {
-    use blaze_ladder::body_ids::{each_item, is_synthetic_shim_item};
+    use blaze_ladder::body_ids::each_item;
+    use blaze_ladder::body_ids::is_synthetic_item_key;
     use crate::test_cache::is_closed_item;
 
     let tabled = walk.tabled(row);
-    if !is_synthetic_shim_item(tabled) && !is_closed_item(tabled, ids) {
+    if !is_synthetic_item_key(tabled) && !is_closed_item(tabled, ids) {
         return false;
     }
     for &child_u32 in walk.declared(row) {
@@ -788,7 +790,7 @@ pub(super) fn is_zero_read_row_closed(walk: &Walk<'_>, row: usize, ids: &crate::
             return false;
         };
         let child_tabled = walk.tabled(child);
-        if !is_synthetic_shim_item(child_tabled) && !is_closed_item(child_tabled, ids) {
+        if !is_synthetic_item_key(child_tabled) && !is_closed_item(child_tabled, ids) {
             return false;
         }
         if walk.kind(child) == RowKind::Instance {

@@ -1130,7 +1130,7 @@ pub fn main() -> u64 {
 
     // Rule 21 key domain check: `witness_fn_symbol` (`WITNESS_FN_DOMAIN`) never collides with monomorphic symbols.
     let mut g = blaze_typeck::PortableTys::new_in(alloc());
-    let opaque = g.intern(blaze_typeck::PNode::Foreign(blaze_ladder::front2::poly_canon::OPAQUE_THIN_FOREIGN_KEY)).unwrap();
+    let opaque = g.intern(blaze_typeck::PNode::Foreign(blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY)).unwrap();
     let erased = g.intern_list(&[opaque]).unwrap();
     let bound = blaze_build::vtable::PolyWitnessBound {
         param_index: 0,

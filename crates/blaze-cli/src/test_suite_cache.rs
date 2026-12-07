@@ -30,8 +30,9 @@ use blaze_engine::SVec;
 use blaze_hash::{BuildKeyHasher, FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_ladder::body_ids::{
     Begun, BodyIds as _, DeclaredList, EntryForm, Form as _, How, Make, Order, Pending, RowKind, Scratch, Stepped, Unkeyed, Walk, WalkError, each_item,
-    instance_key, is_synthetic_shim_item,
+    instance_key,
 };
+use blaze_ladder::body_ids::is_synthetic_item_key;
 use blaze_ladder::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView, each_static_named, each_vtable_datum, entry_record};
 use blaze_ladder::code_records::{Builder, CodeKey, CodeStore, EntryView, content_key};
 use blaze_ladder::code_records::reads::Verdict;
@@ -1088,7 +1089,7 @@ impl<'h> SuiteCache<'h> {
         }
         for i in 0..declared.len() {
             let (callee, callee_name) = declared.row(i);
-            if !is_synthetic_shim_item(callee) && ids.crate_fact(callee).is_none() {
+            if !is_synthetic_item_key(callee) && ids.crate_fact(callee).is_none() {
                 return Ok(CrossSuiteVerdict::Retry);
             }
             let mut all_present = true;

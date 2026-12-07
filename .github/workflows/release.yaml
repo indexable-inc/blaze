@@ -26,10 +26,18 @@ on:
         required: true
         type: string
       promote_stable:
-        description: "Also promote this release to the stable channel and Latest"
+        description: "Also promote this release to the stable channel and Latest (all targets only)"
         required: false
         default: true
         type: boolean
+      targets:
+        description: "Target subset to build (all, or aarch64-unknown-linux-gnu for fast-hop)"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - aarch64-unknown-linux-gnu
       blaze_version:
         description: "Optional Blaze release version override for bisects. If empty, uses BLAZE_VERSION or tracks R2 canary with .github/blaze-cli-version as the floor and fallback."
         required: false
@@ -66,11 +74,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_BLAZE_VERSION: ${{ inputs.blaze_version }}
+          ARM64_ONLY: ${{ inputs.targets == 'aarch64-unknown-linux-gnu' }}
+          PUBLISH_FROM_RUN: ${{ inputs.publish_from_run }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           export LC_ALL=C
+
+          if [ "$ARM64_ONLY" = "true" ] && [ -n "$PUBLISH_FROM_RUN" ]; then
+            echo "::error::ARM64 fast-hop requires a fresh build and native smoke test; clear publish_from_run" >&2
+            exit 1
+          fi
 
           # 1. Fail fast on malformed release tag (if explicitly provided by tag push or workflow_dispatch).
           if [ "$REF_TYPE" = "tag" ]; then
@@ -340,13 +355,14 @@ jobs:
           if-no-files-found: error
 
   build:
-    name: build all targets (Linux ARM64, Linux x86-64, macOS ARM64)
+    name: build release targets
     needs: [preflight, prepare]
     if: inputs.publish_from_run == ''
     runs-on: [self-hosted, arm64, ix, ix-cpu-32]
     timeout-minutes: 300
     env:
       BLAZE_RELEASE: ${{ needs.prepare.outputs.version }}
+      RELEASE_TARGETS: ${{ inputs.targets == 'aarch64-unknown-linux-gnu' && 'aarch64-unknown-linux-gnu' || 'aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -416,12 +432,12 @@ jobs:
           export BLAZE_HOME="$release_home"
           echo "BLAZE_HOME=$release_home" >> "$GITHUB_ENV"
           echo "Using persistent NVMe release store: $release_home (abi='$abi_tag', pinned=${pinned:0:12})"
-          for target in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+          for target in $RELEASE_TARGETS; do
             echo "::group::blaze warm-toolchain --target $target"
             run_bounded 600 blaze warm-toolchain --target "$target" --stats
             echo "::endgroup::"
           done
-      - name: Fail-fast tiny-target canary (blaze-fact-shim across all 3 targets)
+      - name: Fail-fast tiny-target canary (blaze-fact-shim)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -463,10 +479,9 @@ jobs:
             fi
           }
 
-          # Prove sysroot auto-fetch, cross-std, ELF/Mach-O linking, and ad-hoc signing across all 3
-          # targets in seconds BEFORE building giant `blaze-cli` (Rule 88: fail-fast by cost order).
+          # Verify the selected targets' linking and sysroots before building blaze-cli.
           # Built `blaze-fact-shim` binaries are reused directly by each target's packaging step.
-          for TARGET in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
+          for TARGET in $RELEASE_TARGETS; do
             out_dir="target/release/${TARGET}"
             mkdir -p "$out_dir"
             echo "::group::Fail-fast tiny target: blaze-fact-shim (${TARGET})"
@@ -601,6 +616,7 @@ jobs:
             blaze-v${{ needs.prepare.outputs.version }}-aarch64-unknown-linux-gnu.tar.xz.sha256
           if-no-files-found: error
       - name: Cross-compile, verify, and archive x86_64-unknown-linux-gnu (2/3)
+        if: inputs.targets != 'aarch64-unknown-linux-gnu'
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -667,6 +683,7 @@ jobs:
           sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
           ls -lh "$NAME.tar.xz"
       - name: Upload x86_64-unknown-linux-gnu release archive
+        if: inputs.targets != 'aarch64-unknown-linux-gnu'
         uses: actions/upload-artifact@v7
         with:
           name: blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu
@@ -675,6 +692,7 @@ jobs:
             blaze-v${{ needs.prepare.outputs.version }}-x86_64-unknown-linux-gnu.tar.xz.sha256
           if-no-files-found: error
       - name: Cross-compile, verify, and archive aarch64-apple-darwin (3/3)
+        if: inputs.targets != 'aarch64-unknown-linux-gnu'
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -735,6 +753,7 @@ jobs:
           sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256"
           ls -lh "$NAME.tar.xz"
       - name: Upload aarch64-apple-darwin release archive
+        if: inputs.targets != 'aarch64-unknown-linux-gnu'
         uses: actions/upload-artifact@v7
         with:
           name: blaze-v${{ needs.prepare.outputs.version }}-aarch64-apple-darwin
@@ -746,7 +765,7 @@ jobs:
   smoke-x86_64:
     name: native smoke x86_64-unknown-linux-gnu
     needs: [prepare, build]
-    if: inputs.publish_from_run == ''
+    if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
@@ -809,7 +828,12 @@ jobs:
   publish:
     name: publish release and channels
     needs: [prepare, build, smoke-x86_64]
-    if: always() && !cancelled() && needs.prepare.result == 'success' && (inputs.publish_from_run != '' || (needs.build.result == 'success' && needs.smoke-x86_64.result == 'success'))
+    # The build job includes the native Linux ARM64 smoke test.
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' &&
+      (inputs.publish_from_run != '' ||
+       (needs.build.result == 'success' &&
+        (inputs.targets == 'aarch64-unknown-linux-gnu' || needs.smoke-x86_64.result == 'success')))
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 20
     permissions:
@@ -818,7 +842,8 @@ jobs:
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
-      PROMOTE_STABLE: ${{ needs.prepare.outputs.promote_stable }}
+      ARM64_ONLY: ${{ inputs.targets == 'aarch64-unknown-linux-gnu' }}
+      PROMOTE_STABLE: ${{ inputs.targets == 'aarch64-unknown-linux-gnu' && 'false' || needs.prepare.outputs.promote_stable }}
       MAIN_CANARY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@v7
@@ -851,9 +876,13 @@ jobs:
           rm -rf out-raw
           ls -lh out/
       - id: targets
-        name: Check whether all 3 release targets are present
+        name: Check release target archives
         run: |
           set -euo pipefail
+          if [ "$ARM64_ONLY" = "true" ] && [ ! -s "out/blaze-${TAG}-aarch64-unknown-linux-gnu.tar.xz" ]; then
+            echo "::error::missing Linux ARM64 fast-hop archive for $TAG" >&2
+            exit 1
+          fi
           all_three=true
           for triple in aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin; do
             if [ ! -f "out/blaze-${TAG}-${triple}.tar.xz" ]; then
@@ -907,7 +936,7 @@ jobs:
             fi
             timeout -k 30 300 gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" "${ASSETS[@]}"
           fi
-      - if: steps.targets.outputs.all_three == 'true'
+      - if: env.ARM64_ONLY != 'true' && steps.targets.outputs.all_three == 'true'
         name: Update stable and canary channel pointers
         env:
           GH_TOKEN: ${{ github.token }}
@@ -925,7 +954,13 @@ jobs:
           if [ "${MAIN_CANARY:-false}" != "true" ]; then
             timeout -k 30 120 gh release upload channels --repo "$GITHUB_REPOSITORY" --clobber channels/stable channels/canary
           fi
-      - if: steps.targets.outputs.all_three == 'true'
+      - if: env.ARM64_ONLY == 'true'
+        name: Write the fast-hop canary pointer
+        run: |
+          set -euo pipefail
+          mkdir -p channels
+          printf '%s\n' "$VERSION" > channels/canary
+      - if: env.ARM64_ONLY == 'true' || steps.targets.outputs.all_three == 'true'
         name: Upload channel pointers to R2
         env:
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -933,4 +968,4 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          timeout -k 30 180 python3 -I .github/scripts/r2.py '{"kind": "channels", "dir": "channels", "run": true, "s3": true}'
+          timeout -k 30 180 python3 -I .github/scripts/r2.py "{\"kind\": \"channels\", \"dir\": \"channels\", \"canary_only\": $ARM64_ONLY, \"run\": true, \"s3\": true}"

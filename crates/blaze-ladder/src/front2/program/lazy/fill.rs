@@ -1540,7 +1540,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// found none. `Ok(false)` when it is there already: the build's `NoTrait` is then not a
     /// missing table, and stays the refusal.
     pub(super) fn object_asked(&mut self, t: ItemKey) -> Result<bool, LazyRefusal> {
-        if self.objects.contains_key(&t) {
+        if blaze_build::synthetic_item::is_synthetic_item_key(t) || self.objects.contains_key(&t) {
             return Ok(false);
         }
         let mut asked: Vec<ItemKey, Alloc<'n>> = Vec::new_in(self.alloc);

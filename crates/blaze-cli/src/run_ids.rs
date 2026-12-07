@@ -106,6 +106,7 @@ use blaze_ladder::code_records::CodeClass;
 use blaze_own::{AVec, Alloc, Bump, Vec};
 use blaze_toolchain::ToolchainId;
 use blaze_typeck::ItemKey;
+use blaze_ladder::body_ids::is_synthetic_item_key;
 use blaze_world::PackOrigin;
 use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::cx::Cx;
@@ -3427,6 +3428,9 @@ const _: fn() = || {
 
 impl IdsLookup<'_> {
     fn crate_of(&self, item: ItemKey) -> Option<CrateRow> {
+        if is_synthetic_item_key(item) {
+            return None;
+        }
         let prefix = prefix_of(item);
         let n = self.crates.len() / CRATE_ROW;
         let at = search(n, |i| {
@@ -5333,6 +5337,9 @@ impl<'a> RunIds<'a> {
 
     /// The crate row whose prefix is `item`'s: a binary search over the manifest's crate rows.
     fn crate_of(&self, item: ItemKey) -> Option<CrateRow> {
+        if is_synthetic_item_key(item) {
+            return None;
+        }
         let prefix = prefix_of(item);
         let n = self.crates.len() / CRATE_ROW;
         let at = search(n, |i| self.crates[i * CRATE_ROW..i * CRATE_ROW + 8].cmp(&prefix[..]))?;

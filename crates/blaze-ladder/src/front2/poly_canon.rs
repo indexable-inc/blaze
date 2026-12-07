@@ -61,6 +61,7 @@ use blaze_lir::Ty as LirTy;
 use blaze_lir::func::Ext;
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{AVec, Alloc, Vec};
+use blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY;
 use blaze_typeck::{Abi, FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys, UintTy};
 use parser::{Edition, LexedStr, SyntaxKind};
 
@@ -75,26 +76,6 @@ const CANON_FN_DOMAIN: &str = "blaze-ladder poly-canon fn instance symbol 1";
 /// from both `symbols::FN_DOMAIN` and `CANON_FN_DOMAIN` so witness-erased keys NEVER collide with
 /// monomorphic or witness-free canonicalized symbols; Rule 21).
 pub const WITNESS_FN_DOMAIN: &str = "blaze-ladder poly-witness fn instance symbol 1";
-
-/// Dedicated synthetic `ItemKey` for [`CanonTy::OpaqueThin`] when represented as a `PNode::Foreign`
-/// in a ground [`PortableTys`] table.
-///
-/// Using `PNode::Foreign` guarantees that:
-/// - `*const T`, `&T`, `NonNull<T>` are 8-byte thin pointers;
-/// - `needs_drop` is `false`;
-/// - any accidental `size_of` or by-value layout fails loudly (`Refusal::NoSize`) instead of
-///   silently miscompiling.
-pub const OPAQUE_THIN_FOREIGN_KEY: ItemKey = ItemKey(0xB1A2_E000_504F_4C59_0000_0000_0000_0001);
-
-/// True if `key` is a synthetic polymorphization foreign type marker (`OPAQUE_THIN_FOREIGN_KEY`
-/// or any Phase-3 `witness_byval_foreign_key(param_index)`) with no defining user crate.
-///
-/// One canonical predicate (Rule 30) used by `body_ids::each_item` so synthetic polymorphization
-/// markers are never mistaken for missing crate facts under Rule 21.
-#[inline]
-pub const fn is_synthetic_poly_foreign_key(key: ItemKey) -> bool {
-    key.0 == OPAQUE_THIN_FOREIGN_KEY.0 || blaze_build::vtable::witness_byval_param_index(key).is_some()
-}
 
 /// Maximum distinct type nodes visited in one iterative type walk (Rule 18).
 pub const MAX_TYPE_WALK_NODES: usize = 1 << 16;
