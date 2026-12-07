@@ -505,9 +505,9 @@ impl OutputIoWorkerError {
             },
             #[cfg(unix)]
             OutputIoWorkerError::PreallocWrite { path, what, errno } => {
-                use core::fmt::Write as _;
+                use blaze_text::Writes as _;
                 let mut shown = String::new_in(heap.alloc());
-                let _ = write!(shown, "`{}`: {errno}", path.as_str()).ok();
+                shown.str("`").str(path.as_str()).str("`: ").str(errno.name()).str(" (").int(errno.raw()).str("): ").str(errno.what());
                 ExportCliError::Decode { symbol: [0; 32], what, shown }
             }
             OutputIoWorkerError::Frame => ExportCliError::Frame,

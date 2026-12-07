@@ -397,14 +397,17 @@ pub(crate) fn render_planted(
     match caps.form {
         Form::Lines => {
             for &at in order.iter() {
-                let Some(finding) = input.findings.get(at as usize) else {
+                let Ok(finding_idx) = usize::try_from(at) else {
+                    continue;
+                };
+                let Some(finding) = input.findings.get(finding_idx) else {
                     continue;
                 };
                 lines_into(out, input, finding);
                 // The id where a fix can be applied by it (D70), on its own line.
                 if input.fixes == Fixes::Command
                     && !finding.fix.is_empty()
-                    && let Some(id) = input.ids.get(at as usize).filter(|id| !id.is_empty())
+                    && let Some(id) = input.ids.get(finding_idx).filter(|id| !id.is_empty())
                 {
                     out.str("  fix: blaze check --fix ").str(id).str("\n");
                 }
@@ -652,8 +655,13 @@ pub fn message(out: &mut AString<'_>, severity: Severity, headline: &str, detail
         Severity::Note => Ink::Note,
     };
     let label = severity.label();
+    let label_width = match severity {
+        Severity::Error => 5,
+        Severity::Warning => 7,
+        Severity::Note => 4,
+    };
     let mut pen = Pen::new(out, caps);
-    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, label, label.len() as u32);
+    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, label, label_width);
     pen.put(Style::BOLD, ": ", 2);
     pen.inline_rich(headline, Style::BOLD, Style::BOLD);
     pen.end();

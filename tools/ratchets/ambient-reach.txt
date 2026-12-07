@@ -27,6 +27,7 @@ blaze-deflate	1	1	0	0	0	0
 blaze-ed25519	2	0	0	0	0	0
 blaze-expand	6	3	0	5	0	0
 blaze-export	2	2	0	0	0	0
+blaze-fact-shim	1	6	0	1	0	0
 blaze-fetch	3	7	0	4	1	0
 blaze-file-items	26	9	0	12	0	0
 blaze-fmt	3	8	0	2	0	0

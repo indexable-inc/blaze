@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# `build.sh DIR KEY JOB`: builds the job-scoped Rust scripts (`bins.sh JOB`) via fast default JIT
+# `build.sh DIR KEY JOB`: builds the job-scoped Rust scripts (`bins.sh JOB`) via
+# `blaze build --compile-all` (eager parallel `CodeRecord` compile once upfront, zero AOT link)
 # with the pinned v2 `blaze` on PATH (.github/blaze-cli-version; zero cargo, zero rustc) and places
 # them at DIR/<name> with DIR/KEY holding KEY.
 #
@@ -51,8 +52,8 @@ build_one() {
   local out_path=$2
   local t0 t1
   t0=$(date +%s)
-  if ! HOME="$real_home" BLAZE_HOME="$base_home" run_bounded 1800 blaze build -p "$pkg" --bin "$bin_name" -o "$out_path"; then
-    echo "build.sh: blaze build -p $pkg --bin $bin_name failed" >&2
+  if ! HOME="$real_home" BLAZE_HOME="$base_home" run_bounded 1800 blaze build --compile-all -p "$pkg" --bin "$bin_name" -o "$out_path"; then
+    echo "build.sh: blaze build --compile-all -p $pkg --bin $bin_name failed" >&2
     return 1
   fi
   if [ ! -x "$out_path" ]; then

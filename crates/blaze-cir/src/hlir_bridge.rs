@@ -567,9 +567,13 @@ fn lower_flash_attention_to_hlir<'id, A: Allocator>(
     let e_pv = module.signal_event(alloc, pv_mul, ProcKind::Mma);
     module.wait_event(alloc, e_pv, st_out, ProcKind::CommPut);
 
-    let tile_m = seq_len.clamp(1, u32::from(u16::MAX)) as u16;
-    let tile_n = head_dim.clamp(1, u32::from(u16::MAX)) as u16;
-    let tile_k_u16 = tile_k.clamp(1, u32::from(u16::MAX)) as u16;
+    let clamp_u16 = |v: u32| -> u16 {
+        let bytes = v.clamp(1, u32::from(u16::MAX)).to_le_bytes();
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    };
+    let tile_m = clamp_u16(seq_len);
+    let tile_n = clamp_u16(head_dim);
+    let tile_k_u16 = clamp_u16(tile_k);
     let tile_node = module.push_node(
         alloc,
         NodeKind::Tile {
