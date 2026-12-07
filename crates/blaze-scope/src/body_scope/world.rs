@@ -259,14 +259,14 @@ impl HeadNames for RecordBodyWorld<'_, '_> {
     fn item_kind(&self, key: ItemKey) -> Option<ItemKind> {
         if let Some((it, at)) = self.body.solved.tables.texts.get(&key) {
             let outline = match *at {
-                At::Expansion(call) => match self.body.solved.expansions.get(&call).and_then(|e| e.made) {
-                    Some(made) => &made.outline,
-                    None => &self.host.expansions.get(&call)?.outline,
-                },
-                At::File(file) => &self.host.files.get(usize::try_from(file).ok()?)?.outline,
+                At::Expansion(call) => self.body.solved.expansions.get(&call).and_then(|e| e.made).map(|made| &made.outline),
+                At::File(file) => self.host.files.get(usize::try_from(file).ok()?).map(|file| &file.outline),
             };
-            return Some(outline.items().get(usize::try_from(it.item.0).ok()?)?.detail.kind());
+            if let Some(outline) = outline {
+                return Some(outline.items().get(usize::try_from(it.item.0).ok()?)?.detail.kind());
+            }
         }
+        // The persisted item row already carries the kind for items in crate expansions.
         if let Ok(Some(row)) = self.host.items.item(key) {
             return Some(row.kind);
         }

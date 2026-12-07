@@ -704,7 +704,7 @@ struct BodyResult<'a, 'b, 's> {
     /// Bodies whose verdict was clean (types and borrows) with no typed record: each one a body
     /// `blaze run` cannot build without a second check (floor 0).
     untyped_clean: u32,
-    /// Number of body items in this entry matched against D189 `BZHB` v1 `HeldBodiesRecord`.
+    /// Number of body items in this entry matched against D189 `BZHB` v2 `HeldBodiesRecord`.
     d189_held_bodies: u32,
     checked: bool,
     stands: Stands,
@@ -822,7 +822,7 @@ pub(crate) struct RunOut<'a> {
     slice_semantic_deps: SVec<'a, [u8; 8]>,
     /// Clean bodies with no typed record ([`BodyResult::untyped_clean`]).
     untyped_clean: u32,
-    /// Bodies matched against D189 `BZHB` v1 `HeldBodiesRecord` during this run.
+    /// Bodies matched against D189 `BZHB` v2 `HeldBodiesRecord` during this run.
     d189_held_bodies: u64,
     /// The run's stretches' setup ([`StretchSetup`]).
     setup: StretchSetup,
@@ -4399,7 +4399,7 @@ struct Group<'f, 'r> {
     /// Group-scoped lock-free per-module verification bitmap for the member's own lazy
     /// `CrateRecords::names_proof`, initialized once per group across all stretches and workers.
     own_module_cache: bstd::sync::PublishOnce<blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>>,
-    /// D189 CAS sidecar keys (`BZHB` v1 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and optional
+    /// D189 CAS sidecar keys (`BZHB` v2 `HeldBodiesRecord`, `BZMT` v5 `TreeRecord`, and optional
     /// `MacroEffect`-enriched `ItemsRecord`) discovered from the member's `CrateScope` record.
     d189_parts: Option<crate::engine_body_plan::CrateD189Parts>,
 }
@@ -5082,7 +5082,7 @@ pub(crate) struct BodiesStage<'f> {
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` on
     /// `InterfaceCell::ModNames`/`ModExports` reads, sorted and unioned via [`BodiesStage::reader_blooms`].
     reader_blooms: Option<Vec<(CellId, Name, blaze_engine::ModBloom), blaze_own::Alloc<'static>>>,
-    /// Bodies matched against D189 `BZHB` v1 `HeldBodiesRecord` across stretches.
+    /// Bodies matched against D189 `BZHB` v2 `HeldBodiesRecord` across stretches.
     d189_held_bodies: u64,
     /// Every stretch's setup before its first body ([`StretchSetup`]), summed over the phases.
     setup: StretchSetup,
@@ -11600,7 +11600,7 @@ where
         Some(any) => impls_val.with_shared_any(any),
         None => impls_val,
     });
-    // D189 (`BZHB` v1): open the member's verified `HeldBodiesRecord` + `TreeRecord` once per
+    // D189 (`BZHB` v2): open the member's verified `HeldBodiesRecord` + `TreeRecord` once per
     // stretch in O(1) header-check time when the member's `CrateScope` record carries them.
     let d189_held = group.d189_parts.and_then(|parts| match crate::engine_body_plan::OpenedHeldBodies::open_from_parts(parts, shared.snapshot, fb) {
         Ok(opened) => Some(opened),
@@ -11764,8 +11764,10 @@ where
                 held: crate::engine_body_plan::OpenedHeldBodies::clone_view(held),
                 group,
                 records: opened.records,
+                load: opened.load,
                 sources: &opened.sources.0,
                 by_need: shared.by_need,
+                script: env.and_then(blaze_scope::crate_env::CrateEnv::script),
                 prepares: prepared,
                 g,
                 fb,
@@ -13413,7 +13415,7 @@ fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
 }
 
 /// Record-backed [`blaze_ladder::front2::locals::BodyScopes`] supplier over a crate's persisted
-/// D189 `HeldBodiesRecord` (`BZHB` v1) and `TreeRecord` (`BZMT` v6) sidecars (via
+/// D189 `HeldBodiesRecord` (`BZHB` v2) and `TreeRecord` (`BZMT` v6) sidecars (via
 /// [`crate::engine_body_plan::OpenedHeldBodies::solve_body_scope`] ->
 /// `blaze_scope::body_scope::body_scope_from_records`), memoizing decoded `BodyScopeView`s in
 /// `bump` without retaining in-memory `CrateNames`.
@@ -13421,7 +13423,7 @@ pub(crate) struct RecordBodyScopes<'a, S> {
     held: crate::engine_body_plan::OpenedHeldBodies<'a>,
     host: &'a blaze_scope::resolve::RecordHost<'a>,
     deps: &'a blaze_scope::resolve::BodyDeps<'a, 'a>,
-    input: &'a blaze_scope::resolve::CrateInput<'a>,
+    input: blaze_scope::resolve::RecordBodyInput<'a>,
     source: usize,
     sources: &'a S,
     prepares: &'a blaze_scope::prepares::Prepares<'a>,
@@ -13443,7 +13445,7 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
         held: crate::engine_body_plan::OpenedHeldBodies<'a>,
         host: &'a blaze_scope::resolve::RecordHost<'a>,
         deps: &'a blaze_scope::resolve::BodyDeps<'a, 'a>,
-        input: &'a blaze_scope::resolve::CrateInput<'a>,
+        input: blaze_scope::resolve::RecordBodyInput<'a>,
         source: usize,
         sources: &'a S,
         prepares: &'a blaze_scope::prepares::Prepares<'a>,
@@ -13526,8 +13528,10 @@ struct LazyRecordBodyScopes<'n, 'f, 'r> {
     held: crate::engine_body_plan::OpenedHeldBodies<'n>,
     group: &'n Group<'f, 'r>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
+    load: &'n crate::front_load::StoreLoad<'n>,
     sources: &'n crate::job_texts::JobTexts<'n>,
     by_need: &'n (dyn crate::front_load::OpenByNeed + 'n),
+    script: Option<blaze_build_script::outputs::OutputsRef<'n>>,
     prepares: &'n blaze_scope::prepares::Prepares<'n>,
     g: blaze_own::Alloc<'static>,
     fb: blaze_own::Bump<'n>,
@@ -13545,7 +13549,6 @@ where
         let items = self.records.items_record(0)?;
         let world_at = own.world_at;
         let shown_from = self.group.list.shown_from(world_at);
-        let root = self.group.list.root(world_at);
         let edition = own.records.edition;
         let alloc = self.fb.alloc();
 
@@ -13566,13 +13569,21 @@ where
         let files_slice: &'n [&'n blaze_scope::resolve::SourceFile<'n>] =
             self.fb.alloc_slice_copy(files.as_slice());
 
-        let exp_ref = self.fb.alloc_val(blaze_hash::HashMap::new_in(alloc));
+        // Share checked file snapshots. Expansion reads have a private memo because the front-end
+        // loader populates its origin parts on its own first read of each expansion.
+        let proof = blaze_ladder::front2::source::Load::items_verified(self.load, 0)?;
+        let host_items = blaze_scope::items_record::ItemsRecord::from_verified_with_files(
+            proof,
+            alloc,
+            move |index, _, _, _| items.current_file(index).map(Some),
+        );
+        let expansions = self.fb.alloc_val(crate::front_load::OwnExpansionSlices(self.load));
         let host = self.fb.alloc_val(
             blaze_scope::resolve::RecordHost::new(
                 names,
-                items,
+                host_items,
                 self.held.tree_bytes(),
-                exp_ref,
+                expansions,
                 files_slice,
                 self.fb,
             )
@@ -13592,23 +13603,12 @@ where
             self.fb,
         ));
 
-        let input = self.fb.alloc_val(blaze_scope::resolve::CrateInput {
+        let input = blaze_scope::resolve::RecordBodyInput {
             name: own.name,
-            key: own.records.key,
-            edition,
-            implicit: blaze_unit_graph::Implicit {
-                std: blaze_unit_graph::StdIs::Rust,
-                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
-                proc_macro: CrateGraph::proc_macro(&self.group.list, world_at),
-                entry: false,
-            },
-            root,
             shown_from,
-            features: &[],
-            deps: &[],
-            cfg: &[],
-            script: None,
-        });
+            proc_macro: CrateGraph::proc_macro(&self.group.list, world_at),
+            script: self.script,
+        };
 
         Some(RecordBodyScopes::new(
             crate::engine_body_plan::OpenedHeldBodies::clone_view(&self.held),
@@ -14932,7 +14932,7 @@ mod worker_frame_caps_tests {
     }
 
     #[test]
-    fn record_body_scopes_resolves_held_body_from_bzhb_records() {
+    fn record_body_scopes_resolves_file_body_with_local_macro_rules() {
         use blaze_ladder::front2::locals::{BodyScopes, NoBodyScope};
         use blaze_scope::graph::Sysroot;
         use blaze_scope::held_bodies_record::write as write_held_bodies;
@@ -14981,12 +14981,19 @@ mod worker_frame_caps_tests {
             },
             script: None,
         };
-        let texts = MemTexts("#![no_core]\npub fn outer() { struct Local; let _ = Local; }\n");
+        let texts = MemTexts(
+            "#![no_core]\npub fn outer() {
+                macro_rules! round { () => { struct Local; } }
+                macro_rules! step { () => { round!(); } }
+                step!();
+                let _ = Local;
+            }\n",
+        );
         let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve_crates");
         let c = names.krate(0);
         assert!(!c.bodies.is_empty());
 
-        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v1");
+        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
         let parts = crate::engine_body_plan::CrateD189Parts {
             held_bodies: Key(ContentId::of("rbs-hb", &hb_bytes)),
             held_count: u32::try_from(c.bodies.len()).expect("fits u32"),
@@ -15011,14 +15018,11 @@ mod worker_frame_caps_tests {
             },
         )
         .expect("open ItemsRecord");
-        let items_ref = bump.alloc_val(items_rec);
-        let exp_ref = bump.alloc_val(blaze_hash::HashMap::new_in(alloc));
         let host = bump.alloc_val(
-            RecordHost::new(names_rec, items_ref, opened.tree_bytes(), exp_ref, files_slice, bump)
+            RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump)
                 .expect("RecordHost::new"),
         );
         let deps = bump.alloc_val(BodyDeps::of_names(&names, 0, alloc));
-        let input_ref = bump.alloc_val(input);
         let texts_ref = bump.alloc_val(texts);
         let prepares = Prepares::new_in(bump);
 
@@ -15026,7 +15030,7 @@ mod worker_frame_caps_tests {
             opened,
             host,
             deps,
-            input_ref,
+            input.into(),
             0,
             texts_ref,
             prepares,
@@ -15035,6 +15039,10 @@ mod worker_frame_caps_tests {
         );
 
         let held_key = c.bodies[0].src.key;
+        assert!(matches!(
+            scopes.held.held_body(held_key).expect("held body row").source,
+            blaze_scope::held_bodies_record::HeldBodySource::File(_)
+        ));
         let view1 = scopes.of(held_key).expect("BodyScopes::of held body");
         assert!(view1.binding_at(0, Namespace::Types, "Local").flatten().is_some(), "block 0 must bind Local");
         let view2 = scopes.of(held_key).expect("memoized BodyScopes::of");

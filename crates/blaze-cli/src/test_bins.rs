@@ -1862,10 +1862,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         let (ptr, rec) = crate::boot_image::save_cas(lent, boot_key, img_buf.as_slice()).map_err(make_err)?;
         let (fptr, frec) =
             crate::boot_image::save_bin_frontier(lent, rec, frontier_buf.as_slice()).map_err(make_err)?;
-        let file_key = crate::boot_image::ImageKey(rec.0);
-        crate::boot_image::materialize_file(cx, &self.records_dir, file_key, img_buf.as_slice())
+        crate::boot_image::materialize_record(cx, &self.records_dir, rec, img_buf.as_slice())
             .map_err(make_err)?;
-        let name_buf = file_key.file_name();
+        let name_buf = crate::boot_image::record_file_name(rec);
         let file_name = core::str::from_utf8(&name_buf).map_err(|_| {
             make_err(crate::boot_image::BootImageError::BadSection { what: "BZBI01 file name not UTF-8" })
         })?;
@@ -2528,9 +2527,8 @@ fn load_cached_bin_boot_image<'a>(
             return Ok(None);
         }
     }
-    let file_key = crate::boot_image::ImageKey(rec.0);
-    crate::boot_image::materialize_file(cx, records_dir, file_key, img_bytes)?;
-    let name_buf = file_key.file_name();
+    crate::boot_image::materialize_record(cx, records_dir, rec, img_bytes)?;
+    let name_buf = crate::boot_image::record_file_name(rec);
     let file_name = core::str::from_utf8(&name_buf)
         .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZBI01 file name not UTF-8" })?;
     let mut path = String::new_in(alloc);

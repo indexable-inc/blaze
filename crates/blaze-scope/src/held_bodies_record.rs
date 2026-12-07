@@ -1,4 +1,4 @@
-//! D189 Step 1: a crate's held bodies as a content-addressed, zero-copy record (`BZHB` v1),
+//! D189 Step 1: a crate's held bodies as a content-addressed, zero-copy record (`BZHB` v2),
 //! isolating function-body block scopes from `CrateScope` (`BlockScopes::Bodies`).
 //!
 //! Under `BlockScopes::Bodies`, `CrateScope` solves only module-level items and records each
@@ -11,21 +11,21 @@
 //!
 //! Every file text, `FileItemsView`, and expansion text/origin column already lives in
 //! `ItemsRecord` and `ExpansionTexts`. Each row here stores only the body's coordinates
-//! (`key`, `module`, `place`, `loc`, `depth`, `cut`), its source table index (`File` or
-//! `Expansion`), its byte sub-slice `(text_start, text_len)` inside that source text, and its
+//! (`key`, `module`, `place`, `loc`, `depth`, `cut`), its file index or writing expansion's
+//! call key, its byte sub-slice `(text_start, text_len)` inside that source text, and its
 //! `written` / optional `included_dir` strings in the trailing UTF-8 string pool.
 //!
 //! # Wire layout (little-endian, 16-byte aligned sections, deterministic per Rule 25)
 //! - 64-byte header (`HEADER`):
 //!   - `[0..4]`: magic `b"BZHB"`
-//!   - `[4..8]`: version `1u32`
+//!   - `[4..8]`: version `2u32`
 //!   - `[8..40]`: `crate_key: [u8; 32]`
 //!   - `[40..44]`: `row_count: u32`
 //!   - `[44..48]`: `rows_off: u32` (`64`)
 //!   - `[48..52]`: `strings_len: u32`
 //!   - `[52..56]`: `strings_off: u32` (`(rows_off + row_count * ROW_WIDTH).next_multiple_of(16)`)
 //!   - `[56..64]`: 8 zero pad bytes
-//! - `row_count` fixed-width rows of [`ROW_WIDTH`] (160) bytes, strictly increasing by `key`:
+//! - `row_count` fixed-width rows of [`ROW_WIDTH`] (176) bytes, strictly increasing by `key`:
 //!   - `[0..32]`: `key: ItemKey`
 //!   - `[32..64]`: `module: ItemKey`
 //!   - `[64..96]`: `place_owner: ItemKey`
@@ -36,14 +36,13 @@
 //!   - `[112..116]`: `cut: u32` (`u32::MAX` = `None`)
 //!   - `[116]`: `flags: u8` (`bit 0`: `0 = File`, `1 = Expansion`; `bit 1`: `has_included_dir`)
 //!   - `[117..120]`: 3 zero pad bytes
-//!   - `[120..124]`: `source_idx: u32` (file index in `ItemsRecord::files`, or expansion index in `ItemsRecord::expansions`)
-//!   - `[124..128]`: `text_start: u32`
-//!   - `[128..132]`: `text_len: u32`
-//!   - `[132..136]`: `written_at: u32`
-//!   - `[136..140]`: `written_len: u32`
-//!   - `[140..144]`: `included_dir_at: u32`
-//!   - `[144..148]`: `included_dir_len: u32`
-//!   - `[148..160]`: 12 zero pad bytes
+//!   - `[120..152]`: `source` (file index `u32` plus 28 zero pad bytes, or call `ItemKey`)
+//!   - `[152..156]`: `text_start: u32`
+//!   - `[156..160]`: `text_len: u32`
+//!   - `[160..164]`: `written_at: u32`
+//!   - `[164..168]`: `written_len: u32`
+//!   - `[168..172]`: `included_dir_at: u32`
+//!   - `[172..176]`: `included_dir_len: u32`
 //! - `strings`: `strings_len` bytes of UTF-8 strings in row order, checked once by
 //!   [`VerifiedHeldBodies::check`].
 
@@ -60,27 +59,27 @@ use crate::resolve::CrateNames;
 /// Magic bytes of a `HeldBodiesRecord`.
 pub const MAGIC: [u8; 4] = *b"BZHB";
 /// Current format version of `HeldBodiesRecord`.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Required byte alignment of every section and the record buffer itself.
 pub const ALIGN: usize = 16;
 /// Fixed header size in bytes.
 pub const HEADER: usize = 64;
-/// Fixed row width in bytes (10 × 16-byte aligned).
-pub const ROW_WIDTH: usize = 160;
+/// Fixed row width in bytes (11 × 16-byte aligned).
+pub const ROW_WIDTH: usize = 176;
 
 const NONE: u32 = u32::MAX;
 const FLAG_EXPANSION: u8 = 1;
 const FLAG_INCLUDED_DIR: u8 = 1 << 1;
 const FLAGS_MASK: u8 = FLAG_EXPANSION | FLAG_INCLUDED_DIR;
 
-/// D189 `CrateScope` body-opacity record sections (`Tree` = `BZMT` v5, `HeldBodies` = `BZHB` v1),
+/// D189 `CrateScope` body-opacity record sections (`Tree` = `BZMT` v5, `HeldBodies` = `BZHB` v2),
 /// companion to `names_cells::Section` for engine wiring without breaking exhaustive matches on
 /// `names_cells::Section`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum BodySection {
     /// 16-aligned `TreeRecord` (`BZMT` v5) bytes.
     Tree = 4,
-    /// 16-aligned `HeldBodiesRecord` (`BZHB` v1) bytes.
+    /// 16-aligned `HeldBodiesRecord` (`BZHB` v2) bytes.
     HeldBodies = 5,
 }
 
@@ -100,8 +99,8 @@ pub fn body_section_digest(section: BodySection, bytes: &[u8]) -> ContentId {
 pub enum HeldBodySource {
     /// Index into `ItemsRecord`'s files table (`CrateNames::files`).
     File(u32),
-    /// Index into `ItemsRecord`'s sorted expansions table (sorted by call `ItemKey`).
-    Expansion(u32),
+    /// The exact macro call that produced the expansion.
+    Expansion(ItemKey),
 }
 
 /// One held body persisted in a [`HeldBodiesRecord`].
@@ -138,7 +137,7 @@ impl<'a> HeldBodyRow<'a> {
 pub enum HeldBodiesError {
     /// Input bytes are not 16-byte aligned.
     Unaligned,
-    /// Magic or version does not match `BZHB` v1.
+    /// Magic or version does not match `BZHB` v2.
     NotThisRecord,
     /// A table count, offset, or string length overflows `u32`.
     TooLarge { what: &'static str },
@@ -146,7 +145,7 @@ pub enum HeldBodiesError {
     DuplicateKey { key: ItemKey },
     /// A held body's text slice does not lie within its owning file or expansion text.
     TextNotInSource { key: ItemKey },
-    /// A held body's owning file or expansion was not found in the crate's tables.
+    /// A held body's owning file was not found in the crate's files.
     SourceMissing { key: ItemKey },
     /// A section or string range extends past the end of the buffer.
     Past { what: &'static str, at: usize },
@@ -184,7 +183,7 @@ fn check_zeros(bytes: &[u8], start: usize, end: usize, what: &'static str) -> Re
 }
 
 /// Encodes `rows` (in any order — sorted strictly by `key` before emission) into a deterministic
-/// 16-aligned `BZHB` v1 record buffer (Rule 25).
+/// 16-aligned `BZHB` v2 record buffer (Rule 25).
 pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeldBodiesError> {
     let mut order: AVec<'b, usize> = AVec::from_iter_in(0..rows.len(), alloc);
     order.sort_unstable_by_key(|&i| rows.get(i).map(|r| r.key));
@@ -212,10 +211,7 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
             }
             None => (false, 0u32, 0u32),
         };
-        let (is_exp, source_idx) = match r.source {
-            HeldBodySource::File(idx) => (false, idx),
-            HeldBodySource::Expansion(idx) => (true, idx),
-        };
+        let is_exp = matches!(r.source, HeldBodySource::Expansion(_));
         let flags = (if is_exp { FLAG_EXPANSION } else { 0 }) | (if has_dir { FLAG_INCLUDED_DIR } else { 0 });
         let cut = r.cut.unwrap_or(NONE);
 
@@ -226,10 +222,16 @@ pub fn write_rows<'b>(krate: CrateItemKey, rows: &[HeldBodyRow<'_>], alloc: Allo
             row_bytes.extend_from_slice(&word.to_le_bytes());
         }
         row_bytes.extend_from_slice(&[flags, 0, 0, 0]);
-        for word in [source_idx, r.text_start, r.text_len, written_at, written_len, dir_at, dir_len] {
+        match r.source {
+            HeldBodySource::File(idx) => {
+                row_bytes.extend_from_slice(&idx.to_le_bytes());
+                row_bytes.extend_from_slice(&[0; 28]);
+            }
+            HeldBodySource::Expansion(call) => row_bytes.extend_from_slice(&call.0.0),
+        }
+        for word in [r.text_start, r.text_len, written_at, written_len, dir_at, dir_len] {
             row_bytes.extend_from_slice(&word.to_le_bytes());
         }
-        row_bytes.extend_from_slice(&[0u8; 12]);
     }
 
     let rows_off = HEADER;
@@ -269,21 +271,8 @@ fn subslice_span(whole: &str, sub: &str) -> Option<(u32, u32)> {
     Some((u32::try_from(start).ok()?, u32::try_from(sub.len()).ok()?))
 }
 
-/// Encodes all held bodies of a solved crate (`CrateNames::bodies`) into a `BZHB` v1 record.
-/// Expansion indices match `ItemsRecord`'s sorted expansion table order (sorted by call `ItemKey`).
+/// Encodes all held bodies of a solved crate (`CrateNames::bodies`) into a `BZHB` v2 record.
 pub fn write<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, HeldBodiesError> {
-    // Build sorted list of expansions that produced text, matching `items_record::encode_with_opts`.
-    let mut exp_calls: AVec<'b, (ItemKey, &str)> = AVec::new_in(alloc);
-    if names.bodies.iter().any(|b| b.writer.is_some()) {
-        exp_calls.reserve(names.expansions.len());
-        for (&call, exp) in names.expansions.iter() {
-            if let Some(made) = exp.made {
-                exp_calls.push((call, made.text));
-            }
-        }
-        exp_calls.sort_unstable_by_key(|e| e.0);
-    }
-
     let mut rows: AVec<'b, HeldBodyRow<'_>> = AVec::with_capacity_in(names.bodies.len(), alloc);
     for body in names.bodies.iter() {
         let src = &body.src;
@@ -295,15 +284,8 @@ pub fn write<'b>(names: &CrateNames<'_>, alloc: Alloc<'b>) -> Result<RecordBytes
                 (HeldBodySource::File(src.loc.file), start, len)
             }
             Some(writer) => {
-                // Find the expansion row whose text buffer contains `writer.text` (matching by pointer).
-                let writer_ptr = writer.text.as_ptr().addr();
-                let exp_pos = exp_calls
-                    .iter()
-                    .position(|&(_, text)| text.as_ptr().addr() == writer_ptr && text.len() == writer.text.len())
-                    .ok_or(HeldBodiesError::SourceMissing { key: src.key })?;
-                let exp_idx = u32_of(exp_pos, "expansion index")?;
-                let (start, len) = subslice_span(writer.text, src.text).ok_or(HeldBodiesError::TextNotInSource { key: src.key })?;
-                (HeldBodySource::Expansion(exp_idx), start, len)
+                let (start, len) = subslice_span(writer.made.text, src.text).ok_or(HeldBodiesError::TextNotInSource { key: src.key })?;
+                (HeldBodySource::Expansion(writer.call), start, len)
             }
         };
         rows.push(HeldBodyRow {
@@ -373,7 +355,7 @@ enum CheckMode {
     HeaderOnly,
 }
 
-/// Proof that a 16-aligned byte slice is a valid `BZHB` v1 `HeldBodiesRecord` (Rule 74).
+/// Proof that a 16-aligned byte slice is a valid `BZHB` v2 `HeldBodiesRecord` (Rule 74).
 #[derive(Clone, Copy, Debug)]
 pub struct VerifiedHeldBodies<'a> {
     bytes: &'a [u8],
@@ -405,40 +387,42 @@ impl<'a> VerifiedHeldBodies<'a> {
                 return Err(HeldBodiesError::BadByte { what: "row flags", at: row + 116 });
             }
             check_zeros(bytes, row + 117, row + 120, "row flags pad")?;
-            check_zeros(bytes, row + 148, row + ROW_WIDTH, "row tail pad")?;
+            if flags & FLAG_EXPANSION == 0 {
+                check_zeros(bytes, row + 124, row + 152, "file source pad")?;
+            }
 
-            let written_at = usize::try_from(le32(bytes, row + 132)).map_err(|_| HeldBodiesError::TooLarge { what: "written_at" })?;
-            let written_len = usize::try_from(le32(bytes, row + 136)).map_err(|_| HeldBodiesError::TooLarge { what: "written_len" })?;
+            let written_at = usize::try_from(le32(bytes, row + 160)).map_err(|_| HeldBodiesError::TooLarge { what: "written_at" })?;
+            let written_len = usize::try_from(le32(bytes, row + 164)).map_err(|_| HeldBodiesError::TooLarge { what: "written_len" })?;
             if written_at != strings_end {
-                return Err(HeldBodiesError::Misplaced { what: "written", at: row + 132 });
+                return Err(HeldBodiesError::Misplaced { what: "written", at: row + 160 });
             }
             let w_end = written_at
                 .checked_add(written_len)
                 .filter(|&e| e <= head.strings_len)
-                .ok_or(HeldBodiesError::Past { what: "written", at: row + 136 })?;
+                .ok_or(HeldBodiesError::Past { what: "written", at: row + 164 })?;
             let Some(w_slice) = bytes.get(head.strings_off + written_at..head.strings_off + w_end) else {
-                return Err(HeldBodiesError::Past { what: "written", at: row + 136 });
+                return Err(HeldBodiesError::Past { what: "written", at: row + 164 });
             };
-            core::str::from_utf8(w_slice).map_err(|_| HeldBodiesError::Utf8 { what: "written", at: row + 132 })?;
+            core::str::from_utf8(w_slice).map_err(|_| HeldBodiesError::Utf8 { what: "written", at: row + 160 })?;
             strings_end = w_end;
 
-            let dir_at = usize::try_from(le32(bytes, row + 140)).map_err(|_| HeldBodiesError::TooLarge { what: "dir_at" })?;
-            let dir_len = usize::try_from(le32(bytes, row + 144)).map_err(|_| HeldBodiesError::TooLarge { what: "dir_len" })?;
+            let dir_at = usize::try_from(le32(bytes, row + 168)).map_err(|_| HeldBodiesError::TooLarge { what: "dir_at" })?;
+            let dir_len = usize::try_from(le32(bytes, row + 172)).map_err(|_| HeldBodiesError::TooLarge { what: "dir_len" })?;
             if flags & FLAG_INCLUDED_DIR != 0 {
                 if dir_at != strings_end {
-                    return Err(HeldBodiesError::Misplaced { what: "included_dir", at: row + 140 });
+                    return Err(HeldBodiesError::Misplaced { what: "included_dir", at: row + 168 });
                 }
                 let d_end = dir_at
                     .checked_add(dir_len)
                     .filter(|&e| e <= head.strings_len)
-                    .ok_or(HeldBodiesError::Past { what: "included_dir", at: row + 144 })?;
+                    .ok_or(HeldBodiesError::Past { what: "included_dir", at: row + 172 })?;
                 let Some(d_slice) = bytes.get(head.strings_off + dir_at..head.strings_off + d_end) else {
-                    return Err(HeldBodiesError::Past { what: "included_dir", at: row + 144 });
+                    return Err(HeldBodiesError::Past { what: "included_dir", at: row + 172 });
                 };
-                core::str::from_utf8(d_slice).map_err(|_| HeldBodiesError::Utf8 { what: "included_dir", at: row + 140 })?;
+                core::str::from_utf8(d_slice).map_err(|_| HeldBodiesError::Utf8 { what: "included_dir", at: row + 168 })?;
                 strings_end = d_end;
             } else if dir_at != 0 || dir_len != 0 {
-                return Err(HeldBodiesError::BadByte { what: "unused included_dir range", at: row + 140 });
+                return Err(HeldBodiesError::BadByte { what: "unused included_dir range", at: row + 168 });
             }
         }
         if strings_end != head.strings_len {
@@ -472,7 +456,7 @@ impl<'a> VerifiedHeldBodies<'a> {
     }
 }
 
-/// Zero-copy reader of a verified `BZHB` v1 `HeldBodiesRecord`.
+/// Zero-copy reader of a verified `BZHB` v2 `HeldBodiesRecord`.
 #[derive(Clone, Copy, Debug)]
 pub struct HeldBodiesRecord<'a> {
     bytes: &'a [u8],
@@ -532,16 +516,15 @@ impl<'a> HeldBodiesRecord<'a> {
         if flags & !FLAGS_MASK != 0 {
             return None;
         }
-        let source_idx = le32(b, row + 120);
         let source = if flags & FLAG_EXPANSION != 0 {
-            HeldBodySource::Expansion(source_idx)
+            HeldBodySource::Expansion(key_at(b, row + 120))
         } else {
-            HeldBodySource::File(source_idx)
+            HeldBodySource::File(le32(b, row + 120))
         };
         let cut_raw = le32(b, row + 112);
-        let written = self.read_str(le32(b, row + 132), le32(b, row + 136))?;
+        let written = self.read_str(le32(b, row + 160), le32(b, row + 164))?;
         let included_dir = if flags & FLAG_INCLUDED_DIR != 0 {
-            Some(self.read_str(le32(b, row + 140), le32(b, row + 144))?)
+            Some(self.read_str(le32(b, row + 168), le32(b, row + 172))?)
         } else {
             None
         };
@@ -555,8 +538,8 @@ impl<'a> HeldBodiesRecord<'a> {
             depth: le32(b, row + 108),
             cut: (cut_raw != NONE).then_some(cut_raw),
             source,
-            text_start: le32(b, row + 124),
-            text_len: le32(b, row + 128),
+            text_start: le32(b, row + 152),
+            text_len: le32(b, row + 156),
             written,
             included_dir,
         })
@@ -588,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_and_determinism_of_bzhb_v1() {
+    fn round_trip_and_determinism_of_bzhb_v2() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { chunk: 16 << 10 });
@@ -619,7 +602,7 @@ mod tests {
             loc_offset: 120,
             depth: 2,
             cut: None,
-            source: HeldBodySource::Expansion(5),
+            source: HeldBodySource::Expansion(key("call_1")),
             text_start: 0,
             text_len: 64,
             written: "src/sub.rs",
@@ -657,7 +640,7 @@ mod tests {
 
         // Wrong version rejected.
         let mut old_ver = AVec::from_slice_in(aligned, alloc);
-        old_ver[4..8].copy_from_slice(&0u32.to_le_bytes());
+        old_ver[4..8].copy_from_slice(&1u32.to_le_bytes());
         let old_aligned = aligned_buf(&old_ver, bump);
         assert_eq!(VerifiedHeldBodies::check(old_aligned).err(), Some(HeldBodiesError::NotThisRecord));
     }

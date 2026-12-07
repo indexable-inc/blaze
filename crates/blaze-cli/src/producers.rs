@@ -17,7 +17,7 @@
 use blaze_ids::Hasher;
 use blaze_ids::producer::{Producers, Row};
 
-const BUILD_PRODUCER_DOMAIN: &str = "blaze-cli build producer 2";
+const BUILD_PRODUCER_DOMAIN: &str = "blaze-cli build producer 3";
 const IMAGE_IDENTITY_DOMAIN: &str = "blaze-cli image identity 1";
 const PACK_FILE_ITEMS_CFG_DOMAIN: &str = "blaze-cli pack-file-items cfg 2";
 const LTO_DRIVER_CFG_DOMAIN: &str = "blaze-cli lto-driver cfg 2";

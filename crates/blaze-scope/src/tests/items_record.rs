@@ -21,10 +21,13 @@ use super::entry::{Texts, input};
 use crate::crate_scope::{Ready, resolve_by_records};
 use crate::graph::Sysroot;
 use crate::items_record::plant::{PLANT, Plant};
-use crate::items_record::{CurrentFile, ItemsRecord, ItemsRecordError, LoadItems, RecordItems, SelfHead, encode};
+use crate::held_bodies_record::{HeldBodiesRecord, HeldBodyRow, HeldBodySource, VerifiedHeldBodies, write as write_held_bodies};
+use crate::items_record::{CurrentFile, ItemsRecord, ItemsRecordError, LoadItems, RecordItems, SelfHead, VerifiedItems, encode};
+use crate::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
 use crate::package_path::PackagePath;
-use crate::resolve::{At, CrateInput, CrateNames, Names, aligned};
-use crate::task::Serial;
+use crate::resolve::{At, CrateInput, CrateNames, Names, RecordHost, aligned, resolve_crates};
+use crate::surface::BlockScopes;
+use crate::task::{Par, Serial};
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const CRATES: [&str; 4] = ["k0", "k1", "k2", "k3"];
@@ -717,25 +720,23 @@ macro_rules! binds_top { () => { macro_rules! inner { () => { 1 } } } }
     assert!(saw_expr && saw_impl && saw_binds, "expected all three macros in ItemsRecord v21");
 }
 
+struct BodiesPar;
+
+impl Par for BodiesPar {
+    fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
+        Serial.map(n, f, out);
+    }
+
+    fn block_scopes(&self) -> BlockScopes {
+        BlockScopes::Bodies
+    }
+}
+
 #[test]
 fn d189_held_bodies_record_and_solve_from_records_match_in_memory() {
     use crate::body_scope::{body_scope, body_scope_from_records};
-    use crate::held_bodies_record::{HeldBodiesRecord, VerifiedHeldBodies, write as write_held_bodies};
-    use crate::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
     use crate::prepares::Prepares;
-    use crate::resolve::{BodyDeps, RecordHost, resolve_crates};
-    use crate::surface::BlockScopes;
-    use crate::task::Par;
-
-    struct BodiesPar;
-    impl Par for BodiesPar {
-        fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
-            Serial.map(n, f, out);
-        }
-        fn block_scopes(&self) -> BlockScopes {
-            BlockScopes::Bodies
-        }
-    }
+    use crate::resolve::BodyDeps;
 
     const SRC: &str = "\
 #![no_core]
@@ -753,6 +754,10 @@ pub fn with_nested_block() {
         let _ = LocalB;
     }
 }
+macro_rules! write_body {
+    () => { pub fn from_expansion() { struct ExpandedLocal; let _ = ExpandedLocal; } }
+}
+write_body!();
 ";
     let bump = super::SyncFrame::leaked();
     let alloc = bump.alloc();
@@ -763,37 +768,45 @@ pub fn with_nested_block() {
     let c = names.krate(0);
     assert!(!c.bodies.is_empty(), "expected held bodies under BlockScopes::Bodies");
 
-    // Persist NamesRecord, ItemsRecord, TreeRecord, and HeldBodiesRecord (`BZHB` v1).
+    // Persist NamesRecord, ItemsRecord, TreeRecord, and HeldBodiesRecord (`BZHB` v2).
     let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
     let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
     let items_bytes = encode(c, alloc).expect("encode ItemsRecord");
-    let mut items_rec = ItemsRecord::open(aligned(&items_bytes, bump), alloc).expect("open ItemsRecord");
-    items_rec.use_solved_texts(c, bump);
-    let items_ref: &_ = bump.alloc_val(items_rec);
-
-    let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v1");
+    let items_rec = ItemsRecord::open_with_files(aligned(&items_bytes, bump), alloc, move |index, _, _, _| {
+        let Some(file) = c.files.get(index as usize) else { return Ok(None) };
+        CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
+    }).expect("open ItemsRecord");
+    let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
     let hb_aligned = aligned(&hb_bytes, bump);
-    let hb_rec = HeldBodiesRecord::open(VerifiedHeldBodies::check(hb_aligned).expect("check BZHB v1"));
+    let hb_rec = HeldBodiesRecord::open(VerifiedHeldBodies::check(hb_aligned).expect("check BZHB v2"));
     assert_eq!(hb_rec.len(), c.bodies.len());
 
-    // Build RecordHost from persisted records alone.
-    let mut exp_map = blaze_hash::HashMap::new_in(alloc);
-    for (&call, exp) in c.expansions.iter() {
-        if let Some(made) = exp.made {
-            exp_map.insert(call, made);
+    struct CountExpansions<'a> {
+        names: &'a crate::resolve::CrateNames<'a>,
+        reads: core::cell::Cell<usize>,
+    }
+    impl<'a> crate::resolve::ExpansionSlices<'a> for CountExpansions<'a> {
+        fn expansion(&self, call: ItemKey) -> Option<crate::resolve::ExpansionSlice<'a>> {
+            self.reads.set(self.reads.get() + 1);
+            self.names.expansion(call)
         }
     }
-    let exp_ref: &_ = bump.alloc_val(exp_map);
+    let expansions = bump.alloc_val(CountExpansions { names: c, reads: core::cell::Cell::new(0) });
     let files_slice: &_ = bump.alloc_slice_copy(c.files.as_slice());
-    let host = RecordHost::new(names_rec, items_ref, c.tree_record, exp_ref, files_slice, bump).expect("RecordHost::new");
+    let host = RecordHost::new(names_rec, items_rec, c.tree_record, expansions, files_slice, bump).expect("RecordHost::new");
+    assert_eq!(expansions.reads.get(), 0, "opening a host does not read expansion records");
 
     let deps = BodyDeps::of_names(&names, 0, alloc);
     let prepares = Prepares::new_in(bump);
 
+    let mut expanded_bodies = 0;
     for &held_body in c.bodies.iter() {
         let row = hb_rec.get(held_body.src.key).expect("held body row present in BZHB");
+        if matches!(row.source, HeldBodySource::Expansion(_)) {
+            expanded_bodies += 1;
+        }
         let in_mem = body_scope(c, &deps, &krate, 0, held_body, &texts, prepares, bump).expect("in-memory body_scope");
-        let from_rec = body_scope_from_records(&host, row, &deps, &krate, 0, &texts, prepares, &crate::task::Scratch::kept, bump)
+        let from_rec = body_scope_from_records(&host, row, &deps, krate.into(), 0, &texts, prepares, &crate::task::Scratch::kept, bump)
             .expect("record-backed body_scope_from_records");
         assert_eq!(from_rec.key, in_mem.key, "BodyScope key must match");
         assert_eq!(from_rec.reads, in_mem.reads, "BodyScope reads digest must match");
@@ -804,5 +817,80 @@ pub fn with_nested_block() {
         let mem_bytes = in_mem.write(alloc).expect("write in_mem");
         let rec_bytes = from_rec.write(alloc).expect("write from_rec");
         assert_eq!(rec_bytes.as_slice(), mem_bytes.as_slice(), "BodyScope serialized bytes must match bit-for-bit");
+    }
+    assert_eq!(expanded_bodies, 1, "the macro-written function must be held");
+    assert_eq!(expansions.reads.get(), 1, "only the held body's writing expansion is read");
+}
+
+fn d189_solve(src: &'static str, bump: blaze_own::Bump<'static>) -> &'static CrateNames<'static> {
+    let krate = input("d189_held_sources", "/d189/lib.rs", &[]);
+    let files: &'static [(&'static str, &'static str)] = bump.alloc_slice_copy(&[("/d189/lib.rs", src)]);
+    let per_crate: &'static [&'static [(&'static str, &'static str)]] = bump.alloc_slice_copy(&[files]);
+    let texts = bump.alloc_val(Texts(per_crate));
+    let sysroot = Sysroot { core: None, alloc: None, std: None, proc_macro: None, bstd: None };
+    let resolved = bump.alloc_val(resolve_crates(&[krate], sysroot, texts, &BodiesPar, bump).expect("resolve held bodies"));
+    resolved.krate(0)
+}
+
+fn d189_held_expansion(bump: blaze_own::Bump<'static>) -> (&'static CrateNames<'static>, NamesRecord<'static>, HeldBodyRow<'static>) {
+    let names = d189_solve(
+        "#![no_core]\nmacro_rules! make_body { () => { pub fn from_expansion() { struct ExpandedLocal; } } }\nmake_body!();",
+        bump,
+    );
+    let names_bytes = encode_names(blaze_own::Arena::of(bump), names).expect("encode names");
+    let names_record = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("verify names"));
+    let held_bytes = write_held_bodies(names, bump.alloc()).expect("encode held bodies");
+    let held_record = HeldBodiesRecord::open(VerifiedHeldBodies::check(aligned(&held_bytes, bump)).expect("verify held bodies"));
+    assert_eq!(held_record.len(), 1);
+    (names, names_record, held_record.at(0).expect("held body"))
+}
+
+#[test]
+fn held_expansion_uses_call_key_with_different_items_expansions() {
+    let bump = super::SyncFrame::leaked();
+    let (names, names_record, row) = d189_held_expansion(bump);
+    let (&call, _) = names.expansions.iter().find(|(_, entry)| entry.made.is_some()).expect("writing call");
+    assert_eq!(row.source, HeldBodySource::Expansion(call));
+
+    let other_names = d189_solve(
+        "#![no_core]\nmod decoy_mod { macro_rules! decoy { () => { pub struct Decoy; } } decoy!(); }",
+        bump,
+    );
+    let items_bytes = encode(other_names, bump.alloc()).expect("encode alternate items");
+    let items = ItemsRecord::open(aligned(&items_bytes, bump), bump.alloc()).expect("open alternate items");
+    assert_eq!(items.key(), names.key);
+    assert_eq!(items.expansions(), 1, "the only ordinal now points at the decoy");
+    assert!(items.expansion(call).is_none());
+
+    let files = bump.alloc_slice_copy(names.files.as_slice());
+    let host = RecordHost::new(names_record, items, names.tree_record, names, files, bump).expect("open host");
+    let (text, expansion) = host.held_source(row).expect("find held body by its writing call");
+    assert_eq!(text, names.bodies[0].src.text);
+    assert!(expansion.expect("writing expansion").origins.is_some());
+}
+
+#[test]
+fn held_source_leaves_expansion_text_memos_cold() {
+    let bump = super::SyncFrame::leaked();
+    let alloc = bump.alloc();
+    let (names, names_record, row) = d189_held_expansion(bump);
+    let HeldBodySource::Expansion(call) = row.source else { panic!("expected expansion source") };
+    let items_bytes = encode(names, alloc).expect("encode items");
+    let proof = VerifiedItems::check(aligned(&items_bytes, bump)).expect("verify items");
+    let external = ItemsRecord::from_verified(proof, alloc);
+    let private = ItemsRecord::from_verified(proof, alloc);
+    let files = bump.alloc_slice_copy(names.files.as_slice());
+    let host = RecordHost::new(names_record, private, names.tree_record, names, files, bump).expect("open host");
+    let (_, expansion) = host.held_source(row).expect("read held body source");
+    let text = expansion.expect("writing expansion").text;
+
+    // Each first read must invoke its loader. The external loader collects the origin parts there.
+    for items in [&host.items, &external] {
+        let reads = core::cell::Cell::new(0);
+        assert_eq!(items.whole(At::Expansion(call), &|_| {
+            reads.set(reads.get() + 1);
+            Some(text)
+        }).expect("read expansion text"), text);
+        assert_eq!(reads.get(), 1, "first expansion read must reach the loader");
     }
 }

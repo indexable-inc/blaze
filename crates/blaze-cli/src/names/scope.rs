@@ -108,7 +108,7 @@ pub(crate) enum Resolution {
     /// Resolved (or failed, its failure filed in `resolved`); `ok`: the resolution itself
     /// succeeded; `unresolved`: its unresolved paths; `oracle`: under `--names-oracle`, the
     /// comparison its check reported (`None` when none did); `d189`: when solved with
-    /// `BlockScopes::Bodies`, the persisted D189 sidecar (`BZHB` v1, `BZMT` v5, `MacroEffect`
+    /// `BlockScopes::Bodies`, the persisted D189 sidecar (`BZHB` v2, `BZMT` v5, `MacroEffect`
     /// `ItemsRecord` v21) encoded from that pass.
     Made {
         resolved: Resolved,
@@ -871,7 +871,7 @@ fn resolve_metered(
         SinglePass::NeedModulesSections { d189 } => {
             debug_assert!(job.block_scopes == blaze_scope::surface::BlockScopes::Bodies);
             // The crate has held bodies (`!done.names.bodies.is_empty()`): we already encoded its
-            // D189 sidecar (`BZHB` v1, `BZMT` v5, and `ItemsRecord` v21 with `MacroEffect`s) from
+            // D189 sidecar (`BZHB` v2, `BZMT` v5, and `ItemsRecord` v21 with `MacroEffect`s) from
             // the `BlockScopes::Bodies` pass. Emit Sections 2/3 under `BlockScopes::Modules` in a
             // dedicated frame until `blaze-ladder` wires `BodyFrame::body_scopes` into
             // `Locals::read_body_scopes` (so `front2::scope_table::direct_name_in` never hits
@@ -1031,7 +1031,7 @@ fn resolve_single_pass(
         let words = bstd::mem::format_in!(frame, "crate `{crate_name}`: {why}");
         return failed_with(String::from(words.as_str()));
     }
-    // Single-pass D189 sidecar encoding (`BZHB` v1, `BZMT` v5, and `ItemsRecord` v21 with
+    // Single-pass D189 sidecar encoding (`BZHB` v2, `BZMT` v5, and `ItemsRecord` v21 with
     // `MacroEffect`s) directly from this `BlockScopes::Bodies` solve.
     let d189 = if block_scopes == blaze_scope::surface::BlockScopes::Bodies
         && let Ok(done_ok) = done.as_ref()

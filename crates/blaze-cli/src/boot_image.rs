@@ -23,7 +23,7 @@
 //! - Stored in the command's CAS under [`ReservedTag::Image`] (`Namespace::LOCAL`) via pointer +
 //!   content record and rooted under [`crate::store::roots::WarmBootImage`] (`boot.<id>`).
 //! - Materialized atomically at `<home>/.blaze/run/records/<64hex>.bzbi` for direct read-only
-//!   `mmap` by `blaze-launcher` via `BLAZE_LAUNCH_IMAGE`.
+//!   `mmap` via `BLAZE_LAUNCH_IMAGE`. The filename carries the expected CAS record digest.
 
 use core::fmt;
 
@@ -352,15 +352,15 @@ impl ImageKey {
     pub(crate) fn root_id(self) -> ContentId {
         ContentId::of(ROOT_DOMAIN, &self.0.0)
     }
+}
 
-    /// File name under `<home>/.blaze/run/records/`: `<64hex>.bzbi`.
-    pub(crate) fn file_name(self) -> [u8; 69] {
-        let digits: [u8; 64] = blaze_hex::encode_array(&self.0.0);
-        let mut out = [0u8; 69];
-        out[..64].copy_from_slice(&digits);
-        out[64..69].copy_from_slice(b".bzbi");
-        out
-    }
+/// Name a materialized image by its immutable CAS record digest.
+pub(crate) fn record_file_name(record: CasKey) -> [u8; 69] {
+    let digits: [u8; 64] = blaze_hex::encode_array(&record.0.0);
+    let mut out = [0u8; 69];
+    out[..64].copy_from_slice(&digits);
+    out[64..69].copy_from_slice(b".bzbi");
+    out
 }
 
 fn hash_head(h: &mut Hasher, head: StartHead) {
@@ -2461,40 +2461,27 @@ pub(crate) fn load_bin_frontier<'m, D: Driver>(
     Ok(Some((ptr, frec, held.bytes)))
 }
 
-/// Ensures the materialized `.bzbi` file for `key` exists in `records_dir` (`.blaze/run/records`),
-/// writing `bytes` atomically if absent.
-pub(crate) fn materialize_file(
+/// Publish the complete image atomically and leave an existing digest path in place.
+pub(crate) fn materialize_record(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
-    key: ImageKey,
+    record: CasKey,
     bytes: &[u8],
 ) -> Result<(), BootImageError> {
-    let name_buf = key.file_name();
+    let name_buf = record_file_name(record);
     let name = core::str::from_utf8(&name_buf).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
     let rel = Path::new(name).map_err(BootImageError::Path)?;
     if records_dir.stat(cx, &rel).map_err(BootImageError::Fs)?.is_none() {
-        records_dir.publish(cx, &rel, Content::bytes(bytes), Durable::No).map_err(BootImageError::Fs)?;
+        if ContentId::of(REC_DOMAIN, bytes) != record.0 {
+            return Err(BootImageError::DigestMismatch);
+        }
+        records_dir.publish_new(cx, &rel, Content::bytes(bytes), Durable::No).map_err(BootImageError::Fs)?;
     }
     Ok(())
 }
 
-/// Atomically replaces the materialized `.bzbi` file for `key` (e.g. when upgrading a `-O0` image
-/// to embed newly opt-promoted `CodeRecord`s); existing `mmap` readers keep their prior inode.
-pub(crate) fn materialize_file_replace(
-    cx: &Cx,
-    records_dir: &Dir<ReadWrite>,
-    key: ImageKey,
-    bytes: &[u8],
-) -> Result<(), BootImageError> {
-    let name_buf = key.file_name();
-    let name = core::str::from_utf8(&name_buf).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
-    let rel = Path::new(name).map_err(BootImageError::Path)?;
-    records_dir.publish(cx, &rel, Content::bytes(bytes), Durable::No).map_err(BootImageError::Fs)?;
-    Ok(())
-}
-
-/// Checks if `key`'s `.bzbi` image is available (in CAS and/or materialized on disk), restoring
-/// the `.bzbi` file from CAS if needed. Validates structural integrity once (Rule 74 `verify-once`)
+/// Resolves `key` in CAS and materializes the image under its record digest if needed.
+/// Validates structural integrity once (Rule 74 `verify-once`)
 /// and returns `Ok(Some((ptr_key, rec_key, view)))` on hit so callers reuse the proof-carrying view.
 pub(crate) fn find_and_materialize<'m, D: Driver>(
     cx: &Cx,
@@ -2513,7 +2500,7 @@ pub(crate) fn find_and_materialize<'m, D: Driver>(
             return Ok(None);
         }
     };
-    materialize_file(cx, records_dir, key, bytes)?;
+    materialize_record(cx, records_dir, rec, bytes)?;
     Ok(Some((ptr, rec, view)))
 }
 
@@ -2962,6 +2949,73 @@ mod tests {
         assert_eq!(view.slot(1).symbol, cold_sym);
         assert_eq!(view.slot(1).record_id, o0_cold_id, "cold symbol stays on -O0 record");
         assert_eq!(view.slot(1).flags & SLOT_FLAG_OPT, 0, "cold slot must NOT carry SLOT_FLAG_OPT");
+    }
+
+    #[test]
+    fn revisions_under_one_start_list_key_keep_both_materialized_images() {
+        use blaze_cas::plain::{Liveness, Settings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+        use bstd::io::{Io, Limits, SimWorld};
+        use crate::store::plain_place::{Facts, config, open};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cfg = config(
+            FileName::new("store").expect("store path"),
+            &Settings::default(),
+            Facts { boot: Some(1), nonce: 9 },
+            alloc,
+        );
+        cfg.liveness = Liveness::Reached;
+        let Ok(lent) = open(Sim::new(2040, Faults::default()), cfg, alloc) else {
+            panic!("open store");
+        };
+        let io = Io::simulated(SimWorld::new(2040, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let records = io.need_fs().expect("files").root();
+
+        let entry = [0x11; 32];
+        let head = StartHead {
+            line: EntryLine { form: EntryForm::Unit, symbol: CodeSymbol(entry) },
+            personality: None,
+        };
+        let geom = Geometry::for_page_size(16_384).expect("geometry");
+        let isa = Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
+        let cert = Certificate::for_tests([0x5a; 32]);
+        let key = ImageKey::full(&cert, head, b"one start list", geom, isa, None);
+        let static_symbol = [0x33; 32];
+        let code = make_test_code_record(alloc, entry, static_symbol, "getpid", false, false);
+        let datum = make_test_datum(alloc, DatumPlace::ReadOnly, entry);
+        let datums = [DatumInput { symbol: static_symbol, bytes: &datum }];
+        let save_revision = |slot_flags| {
+            let group = GroupInput {
+                symbol: entry,
+                record_id: blaze_blake3::hash(&code),
+                code_bytes: &code,
+                values: &[],
+                datums: &datums,
+                names_tls_desc: false,
+                slot_flags,
+            };
+            let mut image = Vec::new_in(alloc);
+            build_image(head, &[group], geom, false, alloc, &mut image).expect("build image");
+            let (_, rec) = save_cas(&lent, key, &image).expect("save CAS revision");
+            let (_, selected, _) = find_and_materialize(&cx, &records, &lent, key)
+                .expect("materialize revision")
+                .expect("cached image");
+            assert_eq!(rec, selected);
+            (record_file_name(rec), image)
+        };
+
+        let (old_name, old_image) = save_revision(0);
+        let (new_name, new_image) = save_revision(SLOT_FLAG_NO_TIERUP);
+        assert_ne!(old_name, new_name);
+        for (name, image) in [(old_name, old_image), (new_name, new_image)] {
+            let path = Path::new(core::str::from_utf8(&name).expect("ASCII filename")).expect("image path");
+            let mut read = bstd::mem::Bytes::new_in(cx.frame(), "materialized image revision");
+            records.read_all(&cx, &path, &mut read).expect("read both revisions");
+            assert_eq!(read.as_slice(), image.as_slice());
+        }
     }
 
     #[test]

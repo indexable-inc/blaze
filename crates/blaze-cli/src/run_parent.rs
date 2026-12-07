@@ -584,7 +584,7 @@ pub(crate) fn launch_env<'e, A: Allocator>(
     out: &mut Vec<(&'e str, &'e str), A>,
 ) {
     // BLAZE_LAUNCH_NATIVE, BLAZE_LAUNCH_IMAGE and BLAZE_LAUNCH_TELEMETRY are the parent's word
-    // alone: one of the command's own is never passed on.
+    // alone: one of the command's own is never passed on. The image path carries its CAS digest.
     const OURS: [&str; 13] = [
         "BLAZE_LAUNCH_FD",
         "BLAZE_LAUNCH_STORE",
@@ -6292,8 +6292,8 @@ impl<'a> Needs<'a> {
     }
 
     /// Synchronizes parent slot, static, and start-list bookkeeping with a `WarmBootImage`
-    /// (`BZBI01`) that the child maps directly via `BLAZE_LAUNCH_IMAGE` — emitting ZERO bytes
-    /// on the wire. All image slots `0..slot_count` are registered as already declared on the
+    /// (`BZBI01`) that the child maps via `BLAZE_LAUNCH_IMAGE` and verifies against the CAS
+    /// digest in its filename. All image slots `0..slot_count` are registered as already declared on the
     /// child (bound slots as `Met::Published`, stubbed slots as `Met::Declared`), all image
     /// statics (including `tls_desc_symbol` when present) are marked sent, and `groups` are
     /// recorded into `self.first` so the start list written at exit stays complete.

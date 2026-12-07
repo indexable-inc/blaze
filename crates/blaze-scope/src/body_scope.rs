@@ -56,7 +56,7 @@ pub use world::{BodyWorld, RecordBodyWorld};
 
 /// The record's version: in its key and its bytes. 4: a block's declared names hold the names
 /// its `extern crate`s bind.
-pub const BODY_SCOPE_VERSION: u32 = 4;
+pub const BODY_SCOPE_VERSION: u32 = 5;
 
 const KEY_DOMAIN: &str = "blaze-scope body scope 1";
 const READS_DOMAIN: &str = "blaze-scope body scope reads 1";
@@ -420,13 +420,11 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
 /// directly from [`crate::resolve::RecordHost`] + [`crate::held_bodies_record::HeldBodyRow`]
 /// without retaining [`CrateNames`] in memory.
 #[expect(clippy::too_many_arguments, reason = "record-backed BodyScope inputs, each named")]
-use crate::resolve::BodySolveHost as _;
-
 pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
     host: &crate::resolve::RecordHost<'a>,
     row: crate::held_bodies_record::HeldBodyRow<'a>,
     deps: &BodyDeps<'_, 'a>,
-    input: &CrateInput<'a>,
+    input: crate::resolve::RecordBodyInput<'a>,
     source: usize,
     sources: &S,
     prepares: &'a Prepares<'a>,
@@ -436,23 +434,7 @@ pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
     let alloc = bump.alloc();
     let krate = host.names.key();
     let at = row.key;
-    let body_text = match row.source {
-        crate::held_bodies_record::HeldBodySource::File(file_idx) => host
-            .file_at(file_idx)
-            .and_then(|f| row.slice_text(f.text))
-            .ok_or(BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "file body slice unavailable" } })?,
-        crate::held_bodies_record::HeldBodySource::Expansion(exp_idx) => {
-            let exp_i = usize::try_from(exp_idx)
-                .map_err(|_| BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "expansion index overflow" } })?;
-            let exp_row = host
-                .items
-                .expansion_at(exp_i)
-                .ok_or(BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "expansion row missing" } })?;
-            host.expansion_at(exp_row.call)
-                .and_then(|e| row.slice_text(e.text))
-                .ok_or(BodyScopeRefusal::Undecided { body: at, error: BodySolveError::HeldBodySource { body: at, why: "expansion body slice unavailable" } })?
-        }
-    };
+    let (body_text, _) = host.held_source(row).map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;
     let key = body_scope_key_from_parts(krate, row.key, row.module, body_text);
     let mut solved = crate::resolve::solve_held_body_from_records(host, row, deps, input, source, sources, prepares, hook, bump)
         .map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;

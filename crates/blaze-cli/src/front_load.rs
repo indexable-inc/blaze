@@ -2040,6 +2040,16 @@ impl<'n> StoreLoad<'n> {
     }
 }
 
+/// The owning crate is at slot zero in a stretch's records.
+pub(crate) struct OwnExpansionSlices<'n>(pub(crate) &'n StoreLoad<'n>);
+
+impl<'n> blaze_scope::resolve::ExpansionSlices<'n> for OwnExpansionSlices<'n> {
+    fn expansion(&self, call: ItemKey) -> Option<blaze_scope::resolve::ExpansionSlice<'n>> {
+        let LoadedExpansion { text, origins } = self.0.expansion(0, call)?;
+        Some(blaze_scope::resolve::ExpansionSlice { text, origins })
+    }
+}
+
 impl<'n> Load<'n> for StoreLoad<'n> {
     fn names(&self, krate: usize) -> Option<&'n [u8]> {
         self.records_of(krate).map(|c| c.names)
