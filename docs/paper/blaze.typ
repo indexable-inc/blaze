@@ -1,5 +1,5 @@
 #import "template.typ": paper, booktable, formal-block
-#import "figures.typ": fig-pipeline, fig-cas-soundness, fig-confinement, fig-witness
+#import "figures.typ": fig-pipeline, fig-cas-soundness, fig-confinement, fig-witness, fig-chart-rebuilds, fig-chart-floor, fig-chart-payoffs
 
 #show: paper.with(
   title: [Blaze: Co-Designing a Language, Compiler, Standard Library, and Sandboxed Runtime],
@@ -17,7 +17,7 @@
     Indexable, Inc. · #link("https://github.com/indexable-inc/blaze")[github.com/indexable-inc/blaze] · #link("https://ix.dev/blaze")[ix.dev/blaze] · #link("https://ix.dev/blaze/charter")[charter]
   ],
   abstract: [
-    Conventional Rust toolchains compose independent horizontal layers—Cargo, `rustc`, LLVM, system linkers, and ambient OS libraries—inheriting crate-level rebuilds, multi-gigabyte `target/` directories, C-oriented backend assumptions, and unsandboxed compile-time execution. High-concurrency CI and automated coding agents amplify these costs, while lower software-authoring costs make co-designing the full stack practical. We present *Blaze*, a self-hosted Rust system co-designing four layers across 260 workspace crates with zero `rustc` invocations: (1) an opt-in *language* superset adding linear, range, and error-union types, explicit layouts and capabilities, compile-time reflection, and checked contracts while preserving drop-in standard Rust compatibility; (2) a content-addressed *compiler* backed by the OS page cache, succinct storage and synchronization, a non-LLVM backend with streaming cold instruction selection, and witness-table generics; (3) a capability-based `#![no_std]` *standard library* (`bstd`) built on direct OS interfaces and sans-IO cores; and (4) a *sandboxed runtime* unifying lazy JIT execution, profile-guided tier-up, Lean-4-verified AArch64 Software Fault Isolation with deterministic instruction fuel, and fault-injected simulation. Blaze achieves 4.69~ms warm no-op checks, 24--39~ms incremental edits, 0.11~s warm and 30.5~s clean-cold `blaze check -p blaze-cli`, 0.96--1.01#sym.times `rustc`/LLVM throughput on `blaze-zstd`, and self-hosted Linux ARM64 releases.
+    Conventional Rust toolchains compose independent horizontal layers—Cargo, `rustc`, LLVM, system linkers, and ambient OS libraries—inheriting crate-level rebuilds, multi-gigabyte `target/` directories, C-oriented backend assumptions, and unsandboxed compile-time execution. High-concurrency CI and automated coding agents amplify these costs, while lower software-authoring costs make co-designing the full stack practical. We present *Blaze*, a self-hosted Rust system co-designing four layers across 260 workspace crates with zero `rustc` invocations: (1) an opt-in *language* superset adding linear, range, and error-union types, explicit layouts and capabilities, compile-time reflection, and checked contracts while preserving drop-in standard Rust compatibility; (2) a content-addressed *compiler* backed by the OS page cache, succinct storage and synchronization, a non-LLVM backend with streaming cold instruction selection, and witness-table generics; (3) a capability-based *standard library* (`bstd`) with no ambient OS globals—where allocation, I/O, clocks, and randomness are passed explicitly—built on direct OS interfaces and sans-IO cores; and (4) a *sandboxed runtime* unifying lazy JIT execution, profile-guided tier-up, Lean-4-verified AArch64 Software Fault Isolation with deterministic instruction fuel, and fault-injected simulation. Blaze achieves 19--83#sym.times faster one-function incremental rebuilds than Cargo across six open-source repositories, 4.69~ms warm no-op checks, 0.96--1.01#sym.times `rustc`/LLVM throughput on `blaze-zstd`, and self-hosted Linux ARM64 releases.
   ],
 )
 
@@ -59,7 +59,7 @@ Blaze is governed by two explicit commitments documented in its public #link("ht
     rows: (
       ([*1. Language* (@sec-lang)], [Drop-in standard Rust; opt-in linear, range (`u32 is 0..=100`), and error-union (`ErrA | ErrB`) types; explicit capabilities and contextual allocation regions; `#[repr(soa)]`/`#[repr(wire)]`; `#[blaze::reflect]` + `inline for`; `requires`/`ensures` contracts; direct-style actors.], [Intent declared and checked statically; eliminates proc macros and feeds verified facts (`Op::Assume`) to the backend.]),
       ([*2. Compiler* (@sec-compiler)], [Item-granular page-cache CAS, read-addressed keys, DBSP Code DB over Daciuk FST, rateless IBLT & $"GF"(2^8)$ RLNC, `RibbonFilter`/`PtrHash`/`RE-PGM`/BP tree/rANS/Elias--Fano, `MiDAS` + `S3-FIFO`, flat `ZIR`/`AIR`, 231 fused $O(1)$ lints, colored e-graphs, TPDE cold isel, VWT generics, ARM64 TBI, incremental `mmap` linker.], [Millisecond shared-worktree checks, LLVM-competitive AArch64 hot code without paying opt-tier cost on cold code, 16.5~ms incremental Mach-O patches.]),
-      ([*3. Standard Library* (@sec-bstd)], [Capability-based `#![no_std]` `bstd` over direct kernel ABIs (`io_uring`, `AF_XDP`, `mlx5`, `kqueue`, APFS, IOCP, WHPX, NVMe), sans-IO cores, zero ambient state, dual typed non-terminal (`blaze-api`, REPL, RPC, MCP) and terminal (`blaze-shell`) surfaces.], [Identical business logic on production hardware and deterministic simulator; structured tooling over one typed core.]),
+      ([*3. Standard Library* (@sec-bstd)], [Capability-based standard library (`bstd`, independent of Rust's `std`) with explicit allocation, I/O, clocks, and randomness over direct kernel ABIs (`io_uring`, `AF_XDP`, `mlx5`, `kqueue`, APFS, IOCP, WHPX, NVMe), sans-IO cores, dual typed non-terminal (`blaze-api`, REPL, RPC, MCP) and terminal (`blaze-shell`) surfaces.], [Identical business logic on production hardware and deterministic simulator; structured tooling over one typed core.]),
       ([*4. Sandboxed Runtime* (@sec-runtime)], [Lazy JIT over `CodeRecord`s + `--bundle`, `BPG3` profiles with shared profile seeding, Tier-0 reflection, Tier-1 Lean-4-verified AArch64 SFI (`x26` slice, 0 `SVC`, `x27` instruction fuel), Tier-2 `hvbox`/KVM/WHPX, `blaze-cert` CIC kernel, 230 Lean~4 theorems, `blaze-sim` DST + `blaze-check` DPOR.], [Fail-closed native sandboxing with zero WASM tax, un-hangable exact-instruction tests, and crash-tested durability.]),
     ),
   ),
@@ -126,19 +126,19 @@ Hashing an item together with all reachable callees causes harmless signature ed
 
 == Code Database, Succinct Storage, and Incremental Linking
 
-Blaze's Code DB treats source files on disk as a lossless Git projection over a transactional item-Merkle store with alpha-equivalent canonical identity, so renaming local bindings invalidates zero callers, proofs, or code slots. An in-RAM DBSP-style differential overlay @dbsp sits atop an immutable Daciuk minimal finite-state transducer (1.38~B/key, a 132#sym.times state reduction over an unminimized trie) and homomorphic `LtHash` digests, completing a warm single edit over 10,000 files in 405.3~μs (one FST lookup, two `LtHash` updates, and one drain visit).
+Blaze's Code DB treats source files on disk as a lossless Git projection over a transactional item-Merkle store with alpha-equivalent canonical identity, so renaming local bindings invalidates zero callers, proofs, or code slots. An in-RAM DBSP-style differential overlay @dbsp sits atop an immutable Daciuk minimal finite-state transducer (1.38~B/key) and homomorphic `LtHash` digests, completing a warm single edit over 10,000 files in 405.3~μs.
 
-Owning the store and transport protocol lets Blaze use compact, zero-copy structures across synchronization, indexing, and reclamation. A rateless invertible Bloom lookup table (IBLT) streams reconciliation symbols so peers decode exact set differences in 0.5~RTT (1.00--1.46#sym.times symbol overhead across 1--5,000 deltas), paired with systematic random linear network coding (RLNC) over $"GF"(2^8)$ (168/168 trials recovered at 30% packet loss). Sealed segments combine homogeneous `RibbonFilter`s over $bb(F)_2$ (8.30--10.37~bits/key, 31% smaller than a practical 12--15~bit/key Bloom filter with zero false negatives), `PtrHash` minimal perfect hashing (2.63~bits/key, zero collisions), `RE-PGM` learned indexes (68~B uniform and 2.5~KB skewed for 100,000 keys), succinct balanced-parentheses trees (2.28~bits/node, 56--84#sym.times smaller than 128--192~bit pointer trees), 4-way interleaved rANS (5.05#sym.times compression), and Partitioned Elias--Fano offsets (3.77~bits/entry). Background reclamation uses three-stream hot/cold `MiDAS` single-pass EOF compaction (`merge_passes == 1`, >10#sym.times lower write amplification than multi-level compaction) and scan-resistant `S3-FIFO` root eviction (8/8 hot roots retained under a scan vs. 0/8 for LRU).
+Owning the store and transport protocol lets Blaze replace generic caches with compact, zero-copy structures across synchronization, indexing, and reclamation. A rateless invertible Bloom lookup table (IBLT) streams reconciliation symbols so peers decode exact set differences in 0.5~RTT (1.00--1.46#sym.times symbol overhead across 1--5,000 deltas), paired with systematic random linear network coding (RLNC) over $"GF"(2^8)$ (168/168 trials recovered at 30% packet loss). Sealed segments use homogeneous `RibbonFilter`s over $bb(F)_2$, `PtrHash` minimal perfect hashing, `RE-PGM` learned indexes, succinct balanced-parentheses trees, 4-way interleaved rANS, and Partitioned Elias--Fano offsets (@fig-chart-payoffs). Background reclamation uses three-stream hot/cold `MiDAS` single-pass EOF compaction (>10#sym.times lower write amplification than multi-level compaction) and scan-resistant `S3-FIFO` root eviction (8/8 hot roots retained under a scan vs. 0/8 for LRU).
 
-For standalone binaries, Blaze consumes the same position-independent `CodeRecord`s used by the JIT (@sec-runtime) via Zig-style exponentially padded in-place `mmap` incremental linking @kelley2024zig for Mach-O and ELF alongside a `#![no_std]`, zero-`unsafe` parallel linker modeled on `mold` @ueyama2022mold. On Mach-O, unchanged pages remain shared via APFS copy-on-write and the linker re-hashes only dirty 4~KiB pages in `LC_CODE_SIGNATURE`, patching a 1-function edit on a 256-function binary in 16.5~ms median versus 44.4~ms for a full padded link.
+For standalone binaries, Blaze consumes the same position-independent `CodeRecord`s used by the JIT (@sec-runtime) via Zig-style exponentially padded in-place `mmap` incremental linking @kelley2024zig for Mach-O and ELF alongside a `#![no_std]`, zero-`unsafe` parallel linker modeled on `mold` @ueyama2022mold (5.27--7.32#sym.times faster than single-thread linking). On Mach-O, unchanged pages remain shared via APFS copy-on-write and the linker re-hashes only dirty 4~KiB pages in `LC_CODE_SIGNATURE` (@fig-chart-payoffs).
 
 == Flat IRs, Non-LLVM Backend, Witness Generics, and Accelerators
 
-Blaze's front end is consolidating onto flat Structure-of-Arrays IRs (`ZIR` and two-stage `AIR`, validated across 5,760 deterministic simulation seeds and 225 `#![no_std]` files containing 7,201 items with zero-allocation lowering). A fused $O(1)$ single-pass lint automaton registers 838 Clippy lints and implements 231 (including 100% of `clippy::correctness`), retiring 26 legacy rescans and 4,200 lines of code. Lexing composes pure associative bracket summaries without `unsafe`, while cyclic dataflow uses bit-packed semiring repeated squaring, reducing 64-node cycles from 64 worklist rounds to 6 steps and 128-node cycles from 128 rounds to 7.
+Blaze's front end is consolidating onto flat Structure-of-Arrays IRs (`ZIR` and two-stage `AIR`, validated across 5,760 deterministic simulation seeds and 225 `#![no_std]` files containing 7,201 items with zero-allocation lowering). A fused $O(1)$ single-pass lint automaton registers 838 Clippy lints and implements 231 (including 100% of `clippy::correctness`), retiring 26 legacy rescans and 4,200 lines of code. Lexing composes pure associative bracket summaries without `unsafe`, while cyclic dataflow uses bit-packed semiring repeated squaring (cutting 64- and 128-node cycles to 6 and 7 steps).
 
-In the mid-end and backend, dominator-scoped colored acyclic e-graphs @fallin2023aegraphs propagate branch equalities and ranges with $O(1)$ rollback (−133 net lines, 9.05#sym.times faster than Blaze's previous three-round fixpoint optimizer), paired with unified MemorySSA and a pure-SSA typed machine IR. On AArch64, hardware Top-Byte-Ignore packs tagged-pointer enums (`Result<&u64, &u32>`) from 16~B into 8~B using a single `lsr #56` decode and zero-mask dereferencing.
+In the mid-end and backend, dominator-scoped colored acyclic e-graphs @fallin2023aegraphs propagate branch equalities and ranges with $O(1)$ rollback (9.05#sym.times faster than Blaze's prior three-round fixpoint optimizer), paired with unified MemorySSA and a pure-SSA typed machine IR. On AArch64, hardware Top-Byte-Ignore packs tagged-pointer enums (`Result<&u64, &u32>`) from 16~B into 8~B using a single `lsr #56` decode and zero-mask dereferencing.
 
-For the \~98% cold path, a TPDE-inspired single-pass streaming cold selector lowers directly into machine code with zero LIR allocation. On a high-register-pressure fixture, forward reference-counted allocation with immediate last-use freeing reduced spill stores 10#sym.times (788 to 80), spill slots by 65% (81 to 28 vs. Blaze's prior linear-scan fast allocator), and frame bytes by 54% (800~B to 368~B), running 219--254#sym.times faster than the optimizing tier across 86.8% of cold functions in Rust's `std`.
+For the \~98% cold path, a TPDE-inspired single-pass streaming cold selector lowers directly into machine code with zero LIR allocation, running 219--254#sym.times faster than the optimizing tier across 86.8% of cold functions in Rust's `std` while cutting spill stores 10#sym.times (@fig-chart-payoffs).
 
 To address the measured 11.0#sym.times monomorphization blowup, Blaze applies Swift-style value witness tables @swift2019abi across `Vec<T>`, extra-inhabitant niched `Option<T>`, and `Result<T, E>` (@fig-witness). Cold instantiations share one compiled polymorphic body through two-instruction trampolines; hot specializations promote atomically to devirtualized native code under profile guidance.
 
@@ -149,14 +149,14 @@ To address the measured 11.0#sym.times monomorphization blowup, Blaze applies Sw
   caption: [Swift-style witness-table generics with profile-guided tier-up. Cold instantiations share one compiled body via two-instruction trampolines; hot specializations promote atomically to devirtualized native code.],
 ) <fig-witness>
 
-Because Blaze owns both layout attributes and lowering, the same `#![no_std]` codebase extends cleanly to accelerators. On Apple Silicon CPUs, the backend emits SME2 `ZA` matrix tiles (`FMOPA`, `BFMOPA`, `SMOPA`, `UMOPA`). For GPUs, `crates/gpu` implements a zero-`unsafe` CuTe coordinate layout algebra @cute (`CuteLayout`, `TvLayout`, XOR `Swizzle`) with static `ConflictFreeProof` tokens certifying shared-memory bank-conflict freedom, TileLang-style three-stage layout inference @tilelang, linear `AsyncCopyToken` DMA handles, and automatic differentiation—targeting Metal 2.4/4.1 (`cooperative_tensor`), WGSL, SPIR-V 1.6, PTX 8.4/8.7, live Metal ray tracing, and Apple ANE MIL over `IOSurface`, exercised internally by `#![no_std]` UI, rendering, and CAD applications.
+Because Blaze owns both layout attributes and lowering, the same `bstd`-based codebase extends cleanly to accelerators. On Apple Silicon CPUs, the backend emits SME2 `ZA` matrix tiles (`FMOPA`, `BFMOPA`, `SMOPA`, `UMOPA`). For GPUs, `crates/gpu` implements a zero-`unsafe` CuTe coordinate layout algebra @cute (`CuteLayout`, `TvLayout`, XOR `Swizzle`) with static `ConflictFreeProof` tokens certifying shared-memory bank-conflict freedom, TileLang-style three-stage layout inference @tilelang, linear `AsyncCopyToken` DMA handles, and automatic differentiation—targeting Metal 2.4/4.1 (`cooperative_tensor`), WGSL, SPIR-V 1.6, PTX 8.4/8.7, live Metal ray tracing, and Apple ANE MIL over `IOSurface`, exercised internally by `bstd`-native UI, rendering, and CAD applications.
 
 // ============================================================================
 // 4. STANDARD LIBRARY
 // ============================================================================
 = Standard Library Co-Design (`bstd`) <sec-bstd>
 
-Standard `std` assumes an ambient global heap, ambient filesystem and clock access, and lowest-common-denominator `libc` wrappers. Owning `#![no_std]` `bstd` (enforced across 159 capability-clean workspace crates) lets Blaze align the library layer directly with the language's capability model and the host kernel's native interfaces.
+Standard Rust `std` assumes an ambient global heap, ambient filesystem and clock access, and lowest-common-denominator `libc` wrappers. Blaze ships its own capability-based standard library (`bstd`)—independent of Rust's `std` and already adopted across 159 workspace crates—with no ambient OS globals: allocation, I/O, clocks, and randomness are passed explicitly, aligning the library layer directly with the language's capability model and the host kernel's native interfaces.
 
 Platform drivers speak directly to optimal OS primitives with zero `libc` shims: Linux `io_uring`, `AF_XDP`, and `mlx5`; macOS `kqueue`, APFS clonefiles, and Metal; Windows IOCP and WHPX; and bare-metal NVMe rings. All core logic—storage engines, compression codecs, network protocols, and parsers—is structured as pure sans-IO state machines that accept explicit capabilities for allocation, clocks, randomness, and I/O. Because no ambient authority exists inside a core, the exact same code executes unchanged against production kernel queues or Blaze's deterministic simulator (@sec-runtime).
 
@@ -204,80 +204,47 @@ Alongside deterministic testing, formal assurance follows a proportional 99% / 1
 // ============================================================================
 = Evaluation and Implementation Status <sec-eval>
 
-All measurements in @tab-latency–@tab-fixtures were recorded directly by repository harnesses, benchmark baselines, or continuous-integration runs. For self-hosting, Blaze builds and publishes its Linux ARM64 release binary with zero `rustc` invocations.
+We evaluate Blaze on the metrics that matter most to day-to-day users and automated agents: incremental rebuild speed on real open-source repositories, interactive latency relative to the OS process-spawn floor, disk and test-suite footprint, and native AArch64 code quality relative to `rustc`/LLVM. All numbers were measured directly by repository harnesses, benchmark baselines, or continuous-integration runs. For self-hosting, Blaze builds and publishes its Linux ARM64 release binary with zero `rustc` invocations.
 
-== Interactive Latency, Native Code Quality, and Mechanism Fixtures
+== Real-World Incremental Rebuilds and Spawn-Floor Latency
 
-@tab-latency reports startup, incremental edit, outlining, and package-check timings across Apple Silicon (M5 Max, 18 cores) and a 128-core Linux AArch64 host. A warm no-op check completes in 4.69~ms (only 1.20~ms inside `main`), approaching the 1.81~ms macOS process-spawn floor; a controlled experiment removing 15.7~MB of binary size confirmed that macOS chained dynamic-linker fixups impose a \~2.2~ms per-process floor, motivating persistent REPL/RPC sessions for sub-2~ms queries.
-
-@tab-zstd evaluates Blaze's non-LLVM V3 AArch64 optimizer against `rustc`/LLVM on `blaze-zstd` (21-pass interleaved single P-core medians on unmodified 4.85~MB and 19.39~MB corpora, output bit-identical to `rustc` and RFC~8878). Blaze achieves 0.96--1.01#sym.times of LLVM throughput with zero legacy instruction-selection fallbacks while emitting 14--113 fewer instructions on hot leaf kernels. @tab-fixtures summarizes isolated storage, sync, compiler, and linking measurements with explicit baselines.
+@fig-chart-rebuilds compares Cargo and Blaze on the same one-function incremental edit across six open-source Rust projects (`bevy`, `bun`, `nushell`, `helix`, `just`, and `ripgrep`) at pinned commits on a 16-core Linux AArch64 host (both warm, same linker, median of 5 edits). Replacing crate-level invalidation with item-granular records cuts rebuild latency by *19#sym.times to 83#sym.times*—from 22.8~s to 884~ms on `bevy` and from 6.84~s to 82~ms on `helix`.
 
 #figure(
+  kind: image,
   scope: "parent",
   placement: top,
-  booktable(
-    columns: (1.50fr, 1.05fr, 2.35fr),
-    align: (left, right, left),
-    text-size: 7.9pt,
-    header: ([Workload], [Measured Time], [Platform, Memory, and Explicit Baseline]),
-    rows: (
-      ([Warm no-op check], [*4.69 ms*], [Apple M5 Max (18c), 7.9~MB RSS; +2.88~ms above `/usr/bin/true` (1.81~ms spawn floor)]),
-      ([CLI startup (`--version`, 64.2~MB)], [*3.17 ms*], [Apple M5 Max (18c), 4.59~MB RSS; +0.97~ms above 784~KB minimal Rust binary (2.20~ms)]),
-      ([1-file edit, 500-submodule crate], [*24.1 ms*], [Apple M5 Max (18c), 34.0~MB RSS; $O(1)$ submodule invalidation]),
-      ([1-file edit, `ripgrep` regex crate], [*39.1 ms*], [Apple M5 Max (18c), 40.0~MB RSS (cold RSS: 753~MB)]),
-      ([Warm package check], [*29.9 ms*], [128-core Linux AArch64; 4.34#sym.times faster than prior 129.8~ms before `statx` sweep]),
-      ([`blaze check -p blaze-cli`], [*0.11 s* / *30.5 s*], [Apple Silicon Mac: warm check / clean-cold check across 7 profiled cold phases]),
-      ([Single-thread item outlining], [*1.67 s* / *3.33 s*], [Apple Silicon (1c): 1.53M lines (`library/`) & 2.63M lines (workspace), \~1~μs/line]),
-    ),
-  ),
-  caption: [*Startup, incremental edit, outlining, and package-check latency.* Warm checks approach the macOS process-spawn floor.],
-) <tab-latency>
+  fig-chart-rebuilds(),
+  caption: [Incremental rebuild latency for the same one-function edit across six open-source Rust projects at pinned commits (Linux AArch64, 16 cores, both warm, same linker, median of 5 edits). Item-granular reuse delivers 19--83#sym.times speedups over Cargo.],
+) <fig-chart-rebuilds>
+
+@fig-chart-floor zooms into Blaze's interactive latency on Apple Silicon (M5 Max, 18 cores) against the 1.81~ms macOS `/usr/bin/true` process-spawn floor. A warm no-op check completes in 4.69~ms (7.9~MB RSS, only 1.20~ms inside `main`), and single-file edits on a 500-submodule crate and `ripgrep` finish in 24.1~ms and 39.1~ms. A controlled experiment removing 15.7~MB of binary size confirmed that macOS chained dynamic-linker fixups impose a \~2.2~ms per-process floor, explaining why sub-2~ms queries use persistent REPL/RPC sessions. On the full `blaze-cli` package, `blaze check -p blaze-cli` takes 0.11~s warm and 30.5~s clean cold (on a 128-core Linux AArch64 server, warm package checks dropped from 129.8~ms to 29.9~ms via `statx` sweeps; single-threaded item outlining runs at \~1~μs/line).
 
 #figure(
+  kind: image,
+  placement: top,
+  fig-chart-floor(),
+  caption: [Interactive latency on Apple M5 Max relative to the macOS `/usr/bin/true` spawn floor (1.81~ms, dotted vertical line) on a logarithmic scale. Warm no-op checks sit within 2.88~ms of OS process spawn.],
+) <fig-chart-floor>
+
+== Footprint, Code Quality, and Compact Storage
+
+@fig-chart-payoffs summarizes three cross-layer payoffs:
+- *Disk, test suite, and cold codegen (@fig-chart-payoffs a).* Consolidating 1,699 identical integration test cases onto shared records cut disk usage by 93.3% (88~GB to 5.9~GB) and runtime by 6.6#sym.times (975~s to 146.5~s). Zig-style in-place `mmap` patching reduced a 1-function Mach-O relink on a 256-function binary from 44.4~ms to 16.5~ms, and TPDE forward refcount allocation cut high-pressure cold spill stores 10#sym.times (788 to 80; spill slots −65%, frame −54%).
+- *Non-LLVM AArch64 code quality (@fig-chart-payoffs b).* On `blaze-zstd` (Apple M5 Max, 1 P-core, 21-pass interleaved medians on 4.85~MB and 19.39~MB corpora), Blaze's V3 optimizer produces output bit-identical to `rustc` and RFC~8878 while matching LLVM `-O3` within 0.96--1.01#sym.times (792.6 vs. 787.4~MB/s fast compress; 564.6 vs. 588.7~MB/s default compress; 3,122--3,165 vs. 3,157.5~MB/s decompress) with zero legacy instruction-selection fallbacks and 14--113 fewer instructions on hot leaf kernels.
+- *Compact CAS indexes (@fig-chart-payoffs c).* Zero-copy segment metadata shrinks negative-lookup filters from 12--15~b/key (practical Bloom) to 8.30~b/key (`RibbonFilter`, 0.4% empirical FP, zero false negatives), slot lookup to 2.63~b/key (`PtrHash`, zero collisions), and file item trees to 2.28~b/node (succinct balanced-parentheses tree, 56--84#sym.times smaller than 128--192~bit pointers).
+
+#figure(
+  kind: image,
+  scope: "parent",
   placement: bottom,
-  booktable(
-    columns: (1.72fr, 0.64fr, 0.68fr, 0.72fr),
-    align: (left, right, right, right),
-    text-size: 7.8pt,
-    header: ([`blaze-zstd` Metric], [Blaze V3], [`rustc`/LLVM], [Ratio / #sym.Delta]),
-    rows: (
-      ([Compress Fast $-1$ (MB/s)], [*792.6*], [787.4], [*1.007#sym.times*]),
-      ([Compress Default $-3$ (MB/s)], [564.6], [588.7], [0.959#sym.times]),
-      ([Decompress median (MB/s)], [3,122--3,165], [3,157.5], [0.989--1.002#sym.times]),
-      ([Hot leaves (instructions)], [*180--884*], [208--997], [$-14$ to $-113$]),
-    ),
-  ),
-  caption: [*Non-LLVM AArch64 code quality on `blaze-zstd` (Apple M5 Max, 1 P-core, 21-pass medians).* Output is bit-identical to `rustc` with zero legacy fallbacks.],
-) <tab-zstd>
-
-#figure(
-  scope: "parent",
-  placement: top,
-  booktable(
-    columns: (1.28fr, 1.32fr, 2.50fr),
-    align: (left, left, left),
-    text-size: 7.8pt,
-    header: ([Subsystem], [Workload / Fixture], [Measured Result and Explicit Baseline]),
-    rows: (
-      ([Rateless IBLT & RLNC], [1--5,000 deltas / 30% packet loss], [1.00--1.46#sym.times symbol overhead over exact delta size; 168/168 RLNC trials recovered]),
-      ([`RibbonFilter` & `PtrHash`], [10k--20k keys, 400k negative probes], [8.30 / 10.37~b/key (31% smaller than 12--15~b/key Bloom, 0 FN); 2.63~b/key, 0 collisions]),
-      ([`RE-PGM` & BP tree], [100k sorted keys / 50k tree nodes], [68~B uniform & 2.5~KB skewed index (vs. 8--16~B/key B-tree); 2.28~b/node (56--84#sym.times smaller than 128--192~b pointers)]),
-      ([rANS, Elias--Fano & FST], [131~KB manifests / 8,192 offsets / paths], [5.05#sym.times compression (25,954~B); 3.77~b/entry; 1.38~B/key vs. 27.5~B raw (132#sym.times fewer FST states)]),
-      ([`MiDAS` & `S3-FIFO`], [EOF compaction / hot-root scan], [`merge_passes == 1` (>10#sym.times lower write amp vs. multi-level); 8/8 hot roots retained vs. 0/8 LRU]),
-      ([Code DB DBSP overlay], [Warm single edit, 10,000 files], [405.3~μs warm edit vs. 475.3~μs over 100 files ($O(1)$ scaling: 1 FST lookup, 2 `LtHash` ops)]),
-      ([TPDE streaming cold isel], [High-pressure fn / 4,292 `std` cold fns], [788 #sym.arrow.r 80 spill stores (10#sym.times vs. no-freeing); 81 #sym.arrow.r 28 slots (−65%) & 800 #sym.arrow.r 368~B frame (−54% vs. prior fast RA); 86.8% real-`std` cold coverage]),
-      ([Fast tier & Acyclic e-graph], [3.8k--19k inst fns / 198-inst loop], [52.1 / 150.1~ms vs. 11.42 / 38.08~s opt tier (219--254#sym.times); 77.9 vs. 704.7~ms 3-round fixpoint (9.05#sym.times)]),
-      ([Semiring `SpGEMM` & `FactoredTree`], [Cyclic CFGs / 55,360-node AST], [64 #sym.arrow.r 6 and 128 #sym.arrow.r 7 rounds vs. worklist; 472 vs. 1,329~KB (2.81#sym.times) & 2.68#sym.times faster leaf map vs. `Box<Expr>`]),
-      ([Incremental & parallel link], [256-fn patch / 8,000-fn 63.4~MiB], [16.5~ms median Mach-O `mmap` patch vs. 44.4~ms full padded link; 1.24--1.72~s vs. 9.07~s single-thread link (5.27--7.32#sym.times)]),
-      ([Self-hosting & test runner], [Cold `hello` / workspace / 1,699 tests], [4.1 vs. 35.1~s prior Blaze AOT (8.56#sym.times); 404 vs. 802~s prior front end (1.99#sym.times); 146.5 vs. 975~s & 5.9 vs. 88~GB (6.6#sym.times, −93.3% disk)]),
-    ),
-  ),
-  caption: [*Storage, sync, compiler, and linking measurements with explicit baselines.* Every row reports a directly measured workspace fixture or harness run.],
-) <tab-fixtures>
+  fig-chart-payoffs(),
+  caption: [Systems co-design payoffs across (a) test footprint, incremental Mach-O linking, and cold-tier spills; (b) `blaze-zstd` AArch64 throughput relative to `rustc`/LLVM `-O3` (dotted line = 1.00#sym.times); and (c) CAS index density in bits per entry.],
+) <fig-chart-payoffs>
 
 == Implementation Status and Limitations
 
-Blaze is an active system with concrete remaining gaps (@tab-status). Four caveats bound our evaluation. First, startup and `blaze-zstd` results were measured on Apple Silicon (M5 Max), where the AArch64 backend is most mature; x86-64 and Windows MSVC pass cross-compilation checks but lag on streaming cold-path parity. Second, `blaze-zstd` exercises branch- and compute-intensive compression rather than a full SPEC-style suite; broader evaluations on `reth`, `tempo`, and `ripgrep` remain ongoing. Third, storage and linking fixtures reflect their stated distributions, packet-loss rates, and padded layouts. Fourth, full 174-crate cold self-hosted AOT compilation still takes minutes on CI runners until unwind landing pads in the streaming cold selector and full witness-table deployment complete.
+Blaze is an active system with concrete remaining gaps (@tab-status). Four caveats bound our evaluation. First, startup and `blaze-zstd` results were measured on Apple Silicon (M5 Max), where the AArch64 backend is most mature; x86-64 and Windows MSVC pass cross-compilation checks but lag on streaming cold-path parity. Second, `blaze-zstd` exercises branch- and compute-intensive compression rather than a full SPEC-style suite; broader full-binary evaluations on `reth`, `tempo`, and `ripgrep` remain ongoing. Third, the six-project rebuild scoreboard reflects pinned commits on 16-core Linux AArch64 with warm caches and a shared linker, while mechanism fixtures reflect their stated inputs and layouts. Fourth, full 174-crate cold self-hosted AOT compilation still takes minutes on CI runners until unwind landing pads in the streaming cold selector and full witness-table deployment complete.
 
 #figure(
   scope: "parent",
@@ -289,7 +256,7 @@ Blaze is an active system with concrete remaining gaps (@tab-status). Four cavea
     header: ([Area], [Implemented Today], [Remaining Work and Limitations]),
     rows: (
       ([*Backend & targets*], [Fast and Optimizer tiers live on AArch64; zero `rustc` call sites; self-hosted Linux ARM64 release.], [Wire unwind landing pads into the streaming cold selector (lifting cold `std` coverage from 86.8% toward \~98%); x86-64 and Windows MSVC fast-path parity.]),
-      ([*Workspace migration*], [159 `#![no_std]` `bstd`-clean crates; flat `ZIR`/`AIR` verified on 5,760 DST seeds.], [Retire remaining 21 legacy compiler transition switches and migrate the remaining 100 workspace crates off legacy `std`.]),
+      ([*Workspace migration*], [159 workspace crates on `bstd` (independent of Rust's `std`); flat `ZIR`/`AIR` verified on 5,760 DST seeds.], [Retire remaining 21 legacy compiler transition switches and migrate the remaining 100 workspace crates off legacy `std`.]),
       ([*Cold self-hosting*], [Single-binary real-`std` AOT builds in 5.21~s; `blaze check -p blaze-cli` in 30.5~s clean cold.], [Bring full 174-crate cold workspace self-hosted AOT under 30~s via unwind-complete cold isel and full witness generics.]),
       ([*Confinement & security*], [Tier-1 Lean-4 AArch64 SFI (`x26` slice, `x27` fuel, 0 `SVC`), capability broker, OIDC SLSA v1 attestation.], [macOS `Hypervisor.framework` remains opt-in pending further anonymous-memory hardening; `Secret<T>` constant-time checking and `blaze-audit` are partial; extend SFI verifier to x86-64 and RISC-V.]),
       ([*Experimental components*], [Core Rust/LLVM/Clang tool pins live; `blaze-c-front`, `pg`, `sqlite`, and `h3` built.], [`blaze-js`, `blaze-compute-quic`, and `blaze-tts` remain experimental; three auxiliary external tool pins remain pending.]),

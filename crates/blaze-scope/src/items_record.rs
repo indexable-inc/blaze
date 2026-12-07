@@ -633,23 +633,12 @@ fn scan_attr_bracket(s: &str) -> Option<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut i = 0usize;
     let mut depth = 1usize;
-    let mut in_str = false;
-    let mut escape = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if escape {
-                escape = false;
-            } else if b == b'\\' {
-                escape = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+        if let Some(next_i) = crate::task::skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
             continue;
         }
-        match b {
-            b'"' => in_str = true,
+        match bytes[i] {
             b'[' => depth += 1,
             b']' => {
                 depth -= 1;
@@ -686,75 +675,28 @@ fn has_leading_inner_sans_io(mut text: &str) -> bool {
 }
 
 /// Scans `text[..target_offset]` with a tiny stack of enclosing `{` offsets (skipping comments,
-/// strings, and char literals) and returns `true` iff any enclosing `{ ... }` block starts with
-/// `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
+/// strings, raw strings, and char literals) and returns `true` iff any enclosing `{ ... }` block
+/// starts with `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
 fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     let limit = target_offset.min(text.len());
     if !text[..limit].contains("sans_io") {
         return false;
     }
-    let bytes = text.as_bytes();
+    let bytes = &text.as_bytes()[..limit];
     let mut stack = [0usize; 64];
     let mut depth = 0usize;
     let mut i = 0usize;
-    while i < limit {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < limit && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < limit && bytes[i] != b'\n' {
-                i += 1;
-            }
+    while i < bytes.len() {
+        if let Some(next_i) = crate::task::skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
             continue;
         }
-        if b == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut cdepth = 1usize;
-            while i < limit && cdepth > 0 {
-                if bytes[i] == b'/' && i + 1 < limit && bytes[i + 1] == b'*' {
-                    cdepth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < limit && bytes[i + 1] == b'/' {
-                    cdepth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            while i < limit {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        if b == b'\'' {
-            if i + 2 < limit && bytes[i + 1] == b'\\' {
-                if i + 3 < limit && bytes[i + 3] == b'\'' {
-                    i += 4;
-                    continue;
-                }
-            } else if i + 2 < limit && bytes[i + 2] == b'\'' {
-                i += 3;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'{' {
+        if bytes[i] == b'{' {
             if depth < stack.len() {
                 stack[depth] = i;
             }
             depth += 1;
-        } else if b == b'}' && depth > 0 {
+        } else if bytes[i] == b'}' && depth > 0 {
             depth -= 1;
         }
         i += 1;

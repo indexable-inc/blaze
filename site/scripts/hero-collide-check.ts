@@ -416,7 +416,7 @@ const REHEARSAL: Part[] = [
 	// machine's roof, asked for from the first second; over a few seconds after it is.
 	spellPart('still'),
 	spellPart('palm'),
-	...sceneParts(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof']),
+	...sceneParts(['pet', 'comfort', 'greet', 'sleep', 'tailFire', 'bird', 'roof', 'thorn']),
 	// The squirrel's visits (squirrel.ts `SQ_REHEARSAL`): asked for from the first second, the two held at the robot's
 	// keys; to the wood's edge again. The feeder's raid with the feeder built and its tray full.
 	...SQ_REHEARSAL.map(({ name, kind, secs, feeder, baffle }): Part => ({

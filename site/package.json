@@ -10,6 +10,7 @@
     "check": "tsc -p tsconfig.json && tsc -p client/tsconfig.json && tsc -p gen/tsconfig.json && tsc -p graph/tsconfig.json && tsc -p explore/tsconfig.json && tsc -p content --runExternalCode",
     "check:wgsl": "bun scripts/film-wgsl-check.ts && bun scripts/hero-wgsl-check.ts",
     "check:hero": "bun scripts/check-hero.ts",
+    "og": "bun scripts/update-readme-og.ts",
     "dev": "wrangler dev",
     "deploy": "bun gen/build.ts && wrangler deploy"
   },

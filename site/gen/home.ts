@@ -606,6 +606,7 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
       </span>
     </div>
     <nav class="bar-links" aria-label="Primary">
+      <a class="lnk hud-chip" href="${esc(href('/paper.pdf'))}">Paper</a>
       ${charter}
       <a class="lnk hud-chip" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub<span class="chip-ext" aria-hidden="true">↗</span></a>${here === 'home' ? `\n      ${soundKey('hud-chip bar-sound')}` : ''}
       ${pianoKey('hud-chip bar-piano', here === 'home' ? 'data-tip' : 'title')}
@@ -776,14 +777,21 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 	 * The install command: one line on a dark plate, and the line is the control. In the HTML it is only text (select
 	 * it and copy it); client/home.ts makes the plate a button (click, tap, Enter, Space or C), shows the hint at its
 	 * end (the copy mark and "Copy"; the key C beside it when the keyboard brought the focus) and, after a copy, says
-	 * so in the plate for two seconds and to screen readers. Under it, one quiet line: the repository on GitHub and its
-	 * stars (client/home.ts puts the live count in `[data-gh-stars]`; the built-in one is the count when the site was
-	 * built). It stands twice, in the opening and in the ending; `where` tells the two apart in analytics.
+	 * so in the plate for two seconds and to screen readers. A minimal HUD tab strip above it switches between
+	 * macOS / Linux (default) and Windows PowerShell (experimental); switching updates both install blocks and what
+	 * Copy copies. Under it, one quiet line: the repository on GitHub and its stars (client/home.ts puts the live
+	 * count in `[data-gh-stars]`; the built-in one is the count when the site was built). It stands twice, in the
+	 * opening and in the ending; `where` tells the two apart in analytics.
 	 */
-	const INSTALL = 'curl -fsSL https://ix.dev/blaze | sh';
+	const INSTALL_UNIX = 'curl -fsSL https://ix.dev/blaze | sh';
+	const INSTALL_WIN = 'irm https://ix.dev/blaze/install.ps1 | iex';
 	const renderInstall = (where: 'top' | 'end') =>
-		`<div class="install">
-        <code class="cmd" data-copy="${esc(INSTALL)}" data-track="${where === 'top' ? 'copy-install' : 'copy-install-end'}"><span class="cmd-text"><span class="cmd-prompt" aria-hidden="true">$ </span>${esc(INSTALL)}</span><span class="cmd-hint" aria-hidden="true" hidden><kbd class="cmd-key">C</kbd>${px('px-copy', 16, 18, 'cmd-mark')}<span class="cmd-label">Copy</span></span><span class="cmd-done" aria-hidden="true">Copied. Paste it in a terminal.</span></code>
+		`<div class="install" data-os="unix">
+        <div class="install-os" role="tablist" aria-label="Install platform">
+          <button type="button" class="os-tab" role="tab" aria-selected="true" data-os-pick="unix" data-cmd="${esc(INSTALL_UNIX)}" data-prompt="$ " data-done="Copied. Paste it in a terminal." data-track="${where === 'top' ? 'install-os-unix' : 'install-os-unix-end'}">macOS / Linux</button>
+          <button type="button" class="os-tab" role="tab" aria-selected="false" data-os-pick="windows" data-cmd="${esc(INSTALL_WIN)}" data-prompt="&gt; " data-done="Copied. Paste it in PowerShell." data-track="${where === 'top' ? 'install-os-windows' : 'install-os-windows-end'}">Windows <span class="os-note">(experimental)</span></button>
+        </div>
+        <code class="cmd" data-copy="${esc(INSTALL_UNIX)}" data-track="${where === 'top' ? 'copy-install' : 'copy-install-end'}"><span class="cmd-text"><span class="cmd-prompt" aria-hidden="true">$ </span><span class="cmd-line">${esc(INSTALL_UNIX)}</span></span><span class="cmd-hint" aria-hidden="true" hidden><kbd class="cmd-key">C</kbd>${px('px-copy', 16, 18, 'cmd-mark')}<span class="cmd-label">Copy</span></span><span class="cmd-done" aria-hidden="true">Copied. Paste it in a terminal.</span></code>
         <span class="sr" role="status" data-cmd-said></span>
         <a class="repo" data-track="${where === 'top' ? 'github-card' : 'github-card-end'}" href="${esc(githubJson.html_url)}" target="_blank" rel="noopener noreferrer" data-gh-endpoint="${esc(href('/github.json'))}"><span class="repo-name">indexable-inc/blaze on GitHub</span><span class="sr">, </span><span class="repo-stars">${px('px-star', 18, 18, 'repo-star')}<span data-gh-stars>${githubJson.stars.toLocaleString('en-US')}</span><span class="sr"> stars</span></span></a>
       </div>`;
@@ -889,7 +897,7 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
+    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-hero-sound="${esc(opening('/js/hero-sound.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone.webp'))}" width="400" height="500" />
         <img src="${esc(opening('/brand/first-fire.webp'))}" width="1200" height="675" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
@@ -1004,6 +1012,7 @@ ${renderDefs()}
     <div class="footer-in">
       <a class="logo foot-logo lnk" href="#top" aria-label="blaze: back to the top">${flame(2, 'logo-flame')}<span class="logo-word" aria-hidden="true">blaze</span></a>
       <span class="footer-links">
+        <a class="lnk" href="${esc(href('/paper.pdf'))}">Paper</a>
         <a class="lnk" href="${esc(href('/charter'))}">Charter</a>
         <a class="lnk" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub</a>
       </span>
@@ -1109,6 +1118,7 @@ ${renderDefs()}
     ${dither('dither-foot')}
     <span class="footer-links">
       <a class="lnk" href="${esc(href('/'))}">← blaze</a>
+      <a class="lnk" href="${esc(href('/paper.pdf'))}">Paper</a>
     </span>
     <span class="footer-copy">&copy; 2026 Indexable, Inc.</span>
   </footer>

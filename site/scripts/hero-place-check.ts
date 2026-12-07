@@ -36,28 +36,21 @@
  * behind its middle; a stand 5 cm nearer them than `back` allows put it 38 mm in as it turned to leave).
  */
 import '../client/lib/hero/engine';
-import { OPENING, SPOTS, Sim, hidesFire } from '../client/lib/hero/behave';
+import { OPENING, SPOTS, Sim } from '../client/lib/hero/behave';
 import { bodySolids } from '../client/lib/hero/body';
 import { FRAMES, type FrameName, cameraAxes, inFrame } from '../client/lib/hero/frames';
 import { frameView } from '../client/lib/hero/mount';
+import { BACK_SPEC, BOW_SPEC, FIRE_MARGIN, ROBOT_TALL, ahead, backRoom, bowRoom, hidesFire, nearestSolid, turnDeg, turned } from '../client/lib/hero/place';
 import { AT, ARMS, FOOTING, PARTS, STANDS, worksBalls } from '../client/lib/hero/projects';
 import { RB } from '../client/lib/hero/rig';
-import { FLOOR, SOLIDS, type Solid, WORKS } from '../client/lib/hero/world';
+import { FLOOR, SOLIDS, type Solid, WORKS, WORKS_ROOF_SOLID } from '../client/lib/hero/world';
 
 /** The robot as a box for what covers it on the picture: half its width, its height. */
 const BODY = { half: 0.21, h: 1.25 };
-/** The head when it bows to the ground: this far ahead of its middle, as low as this, and this far from a solid's side. */
-const BOW = { fwd: 0.37, y: 0.6, clear: 0.42 };
-/** The key on its back: this far behind its middle, at this height, this far from a solid's side. */
-const BACK = { fwd: 0.6, y: 0.55, clear: 0.06 };
 /** A part within this of the way (past its own size) is under a foot: the robot's feet land this far either side of its way. */
 const FEET = 0.2;
-/** The fire's margin: `Walker.clearMirror` keeps this far out of the image beyond the robot's radius. */
-const FIRE_MARGIN = 0.05;
-/** The robot's height for what it hides behind it (behave.ts `Robot.tall`). */
-const TALL = 1.05;
 
-const solids = bodySolids(SOLIDS);
+const solids = [...bodySolids(SOLIDS), WORKS_ROOF_SOLID];
 const FEEDER = WORKS.feeder;
 
 /**
@@ -68,28 +61,8 @@ function wayFrom(a: [number, number], b: [number, number], things: readonly Thin
 	const soft = [{ x: FEEDER.x, z: FEEDER.z, r: ARMS }, ...things.map((t) => ({ x: t.x, z: t.z, r: t.r + FOOTING }))];
 	return (grid.path(a, b, soft) ?? grid.path(a, b, [])) as [number, number][] | null;
 }
-/** From (x, z) to the side of solid s, flat; and whether s stands up to height y. */
-function sideDist(s: Solid, x: number, z: number): number {
-	if (s.r !== undefined) return Math.hypot(x - s.x, z - s.z) - s.r;
-	const c = Math.cos(s.yaw);
-	const sn = Math.sin(s.yaw);
-	const dx = x - s.x;
-	const dz = z - s.z;
-	const lx = dx * c - dz * sn;
-	const lz = dx * sn + dz * c;
-	return Math.hypot(Math.max(0, Math.abs(lx) - s.hx), Math.max(0, Math.abs(lz) - s.hz));
-}
-/** The nearest solid to (x, z) standing up to height y (the feeder with its tray on), and how far. */
-function nearest(x: number, z: number, y = 0): { d: number; name: string } {
-	let best = { d: Infinity, name: '' };
-	for (const s of solids) {
-		if (s.h < y) continue;
-		// (Up where the tray is, the feeder is as wide as its tray.)
-		const d = s.name === 'works-feeder' && y > FEEDER.len / 2 ? Math.hypot(x - s.x, z - s.z) - Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz) : sideDist(s, x, z);
-		if (d < best.d) best = { d, name: s.name };
-	}
-	return best;
-}
+/** The nearest solid to (x, z) standing up to height y (shared with `place.ts`). */
+const nearest = (x: number, z: number, y = 0) => nearestSolid(solids, x, z, y);
 
 // The pictures: each point's place in pixels of a still of the whole frame, and what is nearer the eye.
 const PICS: { name: FrameName; w: number; h: number }[] = [
@@ -126,7 +99,7 @@ function seen(x: number, z: number, half: number, y0: number, y1: number) {
 		let hid = 0;
 		let by = '';
 		for (const s of solids) {
-			if (s.x + s.z <= x + z || s.name === 'works-feeder') continue;
+			if (s.x + s.z <= x + z || s.name === 'works-feeder' || s.name === 'works-roof') continue;
 			const a = area(meet(box, rectOf(project[i], solidPts(s)))) / Math.max(1e-9, area(box));
 			if (a > hid) [hid, by] = [a, s.name];
 		}
@@ -142,7 +115,7 @@ const segDist = (p: [number, number], a: [number, number], b: [number, number]) 
 	const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / (dx * dx + dz * dz || 1)));
 	return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dz);
 };
-const deg = (face: number) => Math.round(((((face + Math.PI / 4) * 180) / Math.PI + 540) % 360) - 180);
+const deg = (face: number) => Math.round(turnDeg(face));
 const f2 = (v: number) => v.toFixed(2);
 
 /** A stand: where the robot stands, facing `face` (projects.ts `Stand`), named. */
@@ -150,9 +123,12 @@ export type Stand = { name: string; x: number; z: number; face: number };
 /** A part or thing on the ground at (x, z), `h` high and `r` round; `of`: the stand it is laid out from, if any. */
 export type Thing = { name: string; x: number; z: number; h: number; r: number; of: string | null };
 /** A stand from x, z and its turn from facing the eye (degrees, to its left). */
-export const standAt = (name: string, x: number, z: number, turn: number): Stand => ({ name, x, z, face: -Math.PI / 4 + (turn * Math.PI) / 180 });
+export const standAt = (name: string, x: number, z: number, turn: number): Stand => ({ name, x, z, face: turned(turn) });
 /** A part `fwd` ahead of stand s and `right` to its right, laid out from it. */
-export const partAt = (s: Stand, name: string, fwd: number, right: number, r = 0.1): Thing => ({ name, x: s.x + fwd * Math.cos(s.face) + right * Math.sin(s.face), z: s.z - fwd * Math.sin(s.face) + right * Math.cos(s.face), h: 0.1, r, of: s.name });
+export const partAt = (s: Stand, name: string, fwd: number, right: number, r = 0.1): Thing => {
+	const p = ahead(s, fwd, right, 0);
+	return { name, x: p[0], z: p[2], h: 0.1, r, of: s.name };
+};
 type Seen = { pic: FrameName; hid: number; by: string; inside: number };
 export type StandRow = { name: string; x: number; z: number; deg: number; fails: string[]; fire: boolean; seen: Seen[]; room: { d: number; by: string; open: boolean }; bow: { d: number; by: string; need: number; judged: boolean }; back: { d: number; by: string }; feeder: { d: number; off: number }; ways: { from: string; path: string[] | null; over: string[] }[] };
 export type PartRow = { name: string; x: number; z: number; seen: Seen[]; room: { d: number; by: string }; stands: string[]; feeder: number };
@@ -161,15 +137,15 @@ export function placeCheck(stands: readonly Stand[], things: readonly Thing[]): 
 	const out = { failed: false, stands: [] as StandRow[], parts: [] as PartRow[] };
 	for (const s of stands) {
 		const fails: string[] = [];
-		const fire = hidesFire(s.x, s.z, RB.radius + FIRE_MARGIN, TALL);
+		const fire = hidesFire(s.x, s.z, RB.radius + FIRE_MARGIN, ROBOT_TALL);
 		if (fire) fails.push('fire');
 		const room = nearest(s.x, s.z);
 		const open = grid.open(s.x, s.z);
 		if (room.d < RB.radius || !open) fails.push('room');
-		const bow = nearest(s.x + BOW.fwd * Math.cos(s.face), s.z - BOW.fwd * Math.sin(s.face), BOW.y);
+		const bow = bowRoom(solids, s);
 		// (Judged where it bows: a stand parts are laid out from.)
 		const judged = things.some((t) => t.of === s.name);
-		if (judged && bow.d < BOW.clear) fails.push('bow');
+		if (judged && bow.d < BOW_SPEC.clear) fails.push('bow');
 		// The ways to it, and the parts within a foot of them.
 		const froms: [string, [number, number]][] = [['keys', [SPOTS.terminal.x, SPOTS.terminal.z]], ...stands.filter((o) => o !== s).map((o): [string, [number, number]] => [o.name, [o.x, o.z]])];
 		const ways = froms.map(([from, p]) => {
@@ -186,10 +162,7 @@ export function placeCheck(stands: readonly Stand[], things: readonly Thing[]): 
 			if (!path || over.length) fails.push(`way from ${from}`);
 			return { from, path: path?.map((q) => q.map(f2).join(',')) ?? null, over };
 		});
-		// The key as it turns on the spot between its facing and each way, the clearer way round (behave.ts
-		// `Robot.turnTo`): from the last leg of each way in, and to the first leg of each way out (the way back to
-		// there). The least room it has along the worst of them.
-		const keyRoom = (h: number) => nearest(s.x - BACK.fwd * Math.cos(h), s.z + BACK.fwd * Math.sin(h), BACK.y);
+		// The key as it turns on the spot between its facing and each way, the clearer way round (`place.ts` `backRoom`).
 		const heading = (a: number[], b: number[]) => (Math.hypot(b[0] - a[0], b[1] - a[1]) < 1e-3 ? null : Math.atan2(-(b[1] - a[1]), b[0] - a[0]));
 		const legs: number[] = [];
 		for (const [, p] of froms) {
@@ -198,24 +171,11 @@ export function placeCheck(stands: readonly Stand[], things: readonly Thing[]): 
 			if (into && into.length > 1) legs.push(heading(into[into.length - 2], into[into.length - 1]) ?? s.face);
 			if (out && out.length > 1) legs.push(heading(out[0], out[1]) ?? s.face);
 		}
-		let back = keyRoom(s.face);
-		for (const leg of legs) {
-			const turn = ((((s.face - leg) % (2 * Math.PI)) + 3 * Math.PI) % (2 * Math.PI)) - Math.PI;
-			const arcs = [turn, turn - Math.sign(turn) * 2 * Math.PI].map((t) => {
-				let worst = keyRoom(leg);
-				for (let k = 1; k <= 24; k++) {
-					const r = keyRoom(leg + (t * k) / 24);
-					if (r.d < worst.d) worst = r;
-				}
-				return worst;
-			});
-			const best = arcs[0].d >= arcs[1].d ? arcs[0] : arcs[1];
-			if (best.d < back.d) back = best;
-		}
-		if (back.d < BACK.clear) fails.push('back');
+		const back = backRoom(solids, s, legs);
+		if (back.d < BACK_SPEC.clear) fails.push('back');
 		const feeder = { d: +f2(Math.hypot(FEEDER.x - s.x, FEEDER.z - s.z)), off: Math.round(((((Math.atan2(-(FEEDER.z - s.z), FEEDER.x - s.x) - s.face) * 180) / Math.PI + 540) % 360) - 180) };
 		if (fails.length) out.failed = true;
-		out.stands.push({ name: s.name, x: +f2(s.x), z: +f2(s.z), deg: deg(s.face), fails, fire, seen: seen(s.x, s.z, BODY.half, FLOOR, BODY.h), room: { d: +f2(room.d - RB.radius), by: room.name, open }, bow: { d: +f2(bow.d), by: bow.name, need: BOW.clear, judged }, back: { d: +f2(back.d), by: back.name }, feeder, ways });
+		out.stands.push({ name: s.name, x: +f2(s.x), z: +f2(s.z), deg: deg(s.face), fails, fire, seen: seen(s.x, s.z, BODY.half, FLOOR, BODY.h), room: { d: +f2(room.d - RB.radius), by: room.name, open }, bow: { d: +f2(bow.d), by: bow.name, need: BOW_SPEC.clear, judged }, back: { d: +f2(back.d), by: back.name }, feeder, ways });
 	}
 	for (const t of things) {
 		const room = nearest(t.x, t.z);
@@ -240,8 +200,21 @@ export function worksPlaces(): { stands: Stand[]; things: Thing[] } {
 	}
 	for (const [name, ps] of by) {
 		const part = PARTS.find((p) => p.name === name);
-		const ends = part?.hands === 2 ? [ps[0], ps[Math.floor(ps.length / 2)], ps.at(-1) as [number, number]] : [ps.reduce((a, p) => [a[0] + p[0] / ps.length, a[1] + p[1] / ps.length], [0, 0])];
-		const r = name === 'tray' ? Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz) : name === 'tin' ? FEEDER.tin.r : name === 'vane' ? WORKS.spinner.vane.r : name === 'baffle' ? WORKS.baffle.r : 0.05;
+		const ends = part?.hands === 2 && part.len > 0 ? [ps[0], ps[Math.floor(ps.length / 2)], ps.at(-1) as [number, number]] : [ps.reduce((a, p) => [a[0] + p[0] / ps.length, a[1] + p[1] / ps.length], [0, 0])];
+		const r =
+			name === 'tray'
+				? Math.hypot(FEEDER.tray.hx, FEEDER.tray.hz)
+				: name === 'tin'
+					? FEEDER.tin.r
+					: name === 'vane'
+						? WORKS.spinner.vane.r
+						: name === 'baffle'
+							? WORKS.baffle.r
+							: name === 'roofBrace'
+								? 0.14
+								: name === 'roofSheet'
+									? 0.28
+									: 0.05;
 		ends.forEach((p, j) => things.push({ name: ends.length > 1 ? `${name}${['A', 'M', 'B'][j]}` : name, x: p[0], z: p[1], h: 0.1, r, of: part?.at ?? null }));
 	}
 	return { stands, things };
@@ -320,7 +293,7 @@ if (import.meta.main) {
 	else {
 		for (const r of res.stands) {
 			console.log(`${r.fails.length ? 'FAIL' : 'ok  '} ${r.name} at (${f2(r.x)}, ${f2(r.z)}) turned ${r.deg} deg${r.fails.length ? `: ${r.fails.join(', ')}` : ''}`);
-			console.log(`     fire ${r.fire ? 'IN the image' : 'clear'}; room ${f2(r.room.d)} m past its radius (${r.room.by})${r.room.open ? '' : ', shut on the way grid'}; bow ${f2(r.bow.d)} m of ${BOW.clear} (${r.bow.by}${r.bow.judged ? '' : '; it lays nothing here'}); back ${f2(r.back.d)} m (${r.back.by})`);
+			console.log(`     fire ${r.fire ? 'IN the image' : 'clear'}; room ${f2(r.room.d)} m past its radius (${r.room.by})${r.room.open ? '' : ', shut on the way grid'}; bow ${f2(r.bow.d)} m of ${BOW_SPEC.clear} (${r.bow.by}${r.bow.judged ? '' : '; it lays nothing here'}); back ${f2(r.back.d)} m (${r.back.by})`);
 			console.log(`     seen: ${r.seen.map((p) => `${p.pic} ${p.hid}% covered${p.hid ? ` by ${p.by}` : ''}, ${p.inside} m inside`).join('; ')}; the feeder ${r.feeder.d} m off, ${Math.abs(r.feeder.off)} deg to its ${r.feeder.off < 0 ? 'right' : 'left'}`);
 			for (const w of r.ways) console.log(`     way from ${w.from}: ${w.path ? `${w.path.length} points${w.over.length ? `, over ${w.over.join(', ')}` : ''}` : 'NONE'}`);
 		}

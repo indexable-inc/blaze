@@ -88,6 +88,86 @@ export function armPlaces(arm: Arm): Reach {
 const IDENT = translate(0, 0, 0);
 /** Where an elbow points when nothing says otherwise: out from the body, a little back and down. (For the right arm.) */
 export const POLE: V3 = [-0.35, -0.45, 1];
+/** Analytical 2-bone elbow circle `E(phi) = C + r * (cos(phi) * u + sin(phi) * v)` with `u` aligned to the preferred pole (`phi = 0`). */
+export type SwivelCircle = {
+	sx: number; sy: number; sz: number;
+	hx: number; hy: number; hz: number;
+	cx: number; cy: number; cz: number;
+	ux: number; uy: number; uz: number;
+	vx: number; vy: number; vz: number;
+	r: number;
+};
+/** Wraps angle `a` into `(-pi, pi]`. */
+export const wrapAngle = (a: number): number => Math.atan2(Math.sin(a), Math.cos(a));
+/**
+ * Builds the exact 2-bone elbow circle from root `(sx, sy, sz)` to target `(tx, ty, tz)` with segment lengths `l1`, `l2`
+ * and preferred pole `(px, py, pz)` (`u` points along the pole perpendicular to the chord so `phi = 0` is the preferred pole).
+ * Clamps the target along the chord to `[|l1 - l2| + 0.02, l1 + l2 - 0.002]`, writing all fields into `out` (zero allocation).
+ */
+export function buildSwivelCircle(
+	sx: number, sy: number, sz: number,
+	tx: number, ty: number, tz: number,
+	l1: number, l2: number,
+	px: number, py: number, pz: number,
+	fallbackSide: number,
+	out: SwivelCircle,
+	minSpan = 0.02,
+	maxMargin = 0.002,
+): SwivelCircle {
+	let nx = tx - sx, ny = ty - sy, nz = tz - sz;
+	const far = Math.hypot(nx, ny, nz) || 1e-6;
+	nx /= far;
+	ny /= far;
+	nz /= far;
+	const d = clamp(far, Math.abs(l1 - l2) + minSpan, l1 + l2 - maxMargin);
+	const a = (l1 * l1 - l2 * l2 + d * d) / (2 * d);
+	const r = Math.sqrt(Math.max(0, l1 * l1 - a * a));
+	const along = px * nx + py * ny + pz * nz;
+	let ux = px - along * nx, uy = py - along * ny, uz = pz - along * nz;
+	let ul = Math.hypot(ux, uy, uz);
+	if (ul < 1e-5) {
+		// Pole collinear with chord: fall back to lateral/up perpendicular vector.
+		ux = -nz * nx * fallbackSide;
+		uy = -nz * ny * fallbackSide;
+		uz = fallbackSide - nz * nz * fallbackSide;
+		ul = Math.hypot(ux, uy, uz);
+		if (ul < 1e-5) {
+			ux = 1 - nx * nx;
+			uy = -nx * ny;
+			uz = -nx * nz;
+			ul = Math.hypot(ux, uy, uz) || 1;
+		}
+	}
+	ux /= ul;
+	uy /= ul;
+	uz /= ul;
+	// v = n x u (unit vector completing right-handed circle basis)
+	const vx = ny * uz - nz * uy;
+	const vy = nz * ux - nx * uz;
+	const vz = nx * uy - ny * ux;
+	out.sx = sx; out.sy = sy; out.sz = sz;
+	out.hx = sx + nx * d; out.hy = sy + ny * d; out.hz = sz + nz * d;
+	out.cx = sx + nx * a; out.cy = sy + ny * a; out.cz = sz + nz * a;
+	out.ux = ux; out.uy = uy; out.uz = uz;
+	out.vx = vx; out.vy = vy; out.vz = vz;
+	out.r = r;
+	return out;
+}
+/** Evaluates elbow position `E(phi) = C + r * (cos(phi) * u + sin(phi) * v)` into `out[0..2]` (zero allocation). */
+export function swivelElbow(c: SwivelCircle, phi: number, out: Float64Array): void {
+	const cs = Math.cos(phi);
+	const sn = Math.sin(phi);
+	out[0] = c.cx + c.r * (cs * c.ux + sn * c.vx);
+	out[1] = c.cy + c.r * (cs * c.uy + sn * c.vy);
+	out[2] = c.cz + c.r * (cs * c.uz + sn * c.vz);
+}
+/** Projects an existing elbow position `(ex, ey, ez)` onto circle `c`'s swivel angle `phi in (-pi, pi]`. */
+export function swivelAngleOf(c: SwivelCircle, ex: number, ey: number, ez: number): number {
+	const dx = ex - c.cx, dy = ey - c.cy, dz = ez - c.cz;
+	return Math.atan2(dx * c.vx + dy * c.vy + dz * c.vz, dx * c.ux + dy * c.uy + dz * c.uz);
+}
+const FOX_SWIVEL: SwivelCircle = { sx: 0, sy: 0, sz: 0, hx: 0, hy: 0, hz: 0, cx: 0, cy: 0, cz: 0, ux: 0, uy: 1, uz: 0, vx: 1, vy: 0, vz: 0, r: 0 };
+const FOX_ELBOW_SCR = new Float64Array(3);
 /**
  * The two-bone solve: the elbow for a hand place, on the circle the arm's two lengths leave it, on the side of the
  * line from shoulder to hand that `pole` points to. A hand further off than the arm is long is brought in along that
@@ -532,22 +612,22 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		const dh = Math.hypot(ankle[0] - joint[0], ankle[2] - joint[2]);
 		if (dh < reach && air < 1) ankle[1] = Math.max(ankle[1], joint[1] - Math.sqrt(reach * reach - dh * dh));
 		let k = leg2(joint, ankle, l1, l2, pole);
-		// Lying, a fore elbow keeps `ELBOW_OVER` over the ground its paw is on: its bend is turned up (the pole raised,
-		// by as little as does it, found by halving) rather than the chest lifted, which with the paw held would only
-		// bring the elbow down toward the line from shoulder to paw (`Fox.fitBody` asked more every round and the
-		// trunk jumped). Weighed by how far it lies, so lying down and getting up move it smoothly.
+		// Lying, a fore elbow keeps `ELBOW_OVER` over the ground its paw is on: closed-form analytical swivel on the
+		// 2-bone elbow circle `E_y(phi) = C_y + R*(u_y cos phi + v_y sin phi) >= over` (exact single acos, zero bisection).
 		const over = p.ground[i] + ELBOW_OVER;
 		if (front && wl > 0 && air === 0 && k.knee[1] < over) {
-			const at = (up: number) => leg2(joint, ankle, l1, l2, [pole[0], pole[1] + up, pole[2]]);
-			let lo = 0;
-			let hi = 4;
-			if (at(hi).knee[1] < over) lo = hi;
-			else for (let n = 0; n < 7; n++) {
-				const mid = (lo + hi) / 2;
-				if (at(mid).knee[1] < over) lo = mid;
-				else hi = mid;
+			const c = buildSwivelCircle(joint[0], joint[1], joint[2], ankle[0], ankle[1], ankle[2], l1, l2, pole[0], pole[1], pole[2], side, FOX_SWIVEL, 1e-4, 1e-4);
+			const amp = Math.hypot(c.uy, c.vy);
+			if (c.r * amp > 1e-7) {
+				const alpha = Math.atan2(c.vy, c.uy);
+				const req = clamp((over - c.cy) / (c.r * amp), -1, 1);
+				const delta = Math.acos(req);
+				const p1 = wrapAngle(alpha + delta);
+				const p2 = wrapAngle(alpha - delta);
+				const phi = (Math.abs(p1) <= Math.abs(p2) ? p1 : p2) * wl;
+				swivelElbow(c, phi, FOX_ELBOW_SCR);
+				k = { knee: [FOX_ELBOW_SCR[0], FOX_ELBOW_SCR[1], FOX_ELBOW_SCR[2]], foot: [c.hx, c.hy, c.hz] };
 			}
-			k = at(hi * wl);
 		}
 		out[legBones[i][0]] = hang(joint, k.knee, fw);
 		out[legBones[i][1]] = hang(k.knee, k.foot, fw);

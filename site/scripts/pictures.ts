@@ -122,7 +122,7 @@ export const PICTURES: Record<string, Recipe> = {
 	// Clear, in firelight (the hour held at og.png's second), by the desk: the robot typing, the fox at its side. Which
 	// seconds is the story's to say (scripts/og-video.ts --seams lists them), as every lane's change moves them. At
 	// 1200x675 the art's pixel is one of the file's, as in og.png; 24 frames a second is two a story step.
-	'og-video': { kind: 'video', file: 'static/og.mp4', size: [1200, 630], frame: [1200, 675], fps: 24, weather: 'clear', light: 44, search: [450, 600], length: [5, 8], fade: 0.5, near: 2.5, seamMax: 250, spread: 1, tries: 8, crf: 28, crfEnds: 14, crfMax: 30, budget: 2_000_000, fonts: OG_FONTS },
+	'og-video': { kind: 'video', file: 'static/og.mp4', size: [1200, 630], frame: [1200, 675], fps: 24, weather: 'clear', light: 44, search: [600, 760], length: [5, 8], fade: 0.5, near: 2.5, seamMax: 250, spread: 1, tries: 8, crf: 28, crfEnds: 14, crfMax: 30, budget: 2_000_000, fonts: OG_FONTS },
 };
 
 export const commandOf = (name: string): string => {

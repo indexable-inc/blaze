@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 92 22" width="92" height="22" role="img" aria-label="SUPPORTED">
+  <title>SUPPORTED</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0.5" y="0.5" width="91" height="21" fill="#f4f0e4" stroke="#c5baa0" stroke-width="1"/>
+  <rect x="8" y="8" width="6" height="6" fill="#4d5d70"/>
+  <text x="20" y="14.5" class="mono" font-size="10" font-weight="700" fill="#20241f" letter-spacing="0.6">SUPPORTED</text>
+</svg>

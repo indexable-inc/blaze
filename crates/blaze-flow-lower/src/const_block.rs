@@ -67,6 +67,7 @@ pub fn lower_const_block<A: Allocator + Copy, F: Facts>(
     let stats = l.stats;
     let b = core::mem::replace(&mut l.b, crate::builder::Builder::new(crate::FlowBuilder::new_in(1, 0, alloc)));
     let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range })?;
+    l.verify_copy_unknown(&flow)?;
     let params = core::mem::replace(&mut l.param_origs, blaze_own::Vec::new_in(alloc));
     Ok(Lowered { flow, stats, params, coarse: l.coarse.get() })
 }

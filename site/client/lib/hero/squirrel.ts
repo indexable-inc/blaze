@@ -1261,12 +1261,13 @@ export function squirrelPose(legs: readonly SqLeg[], t: number): SqPose {
 		const speed = clamp(R.v / 2.6);
 		const ph = (R.dist / 0.34) * TAU;
 		const b = Math.sin(ph);
-		const lift = 0.045 * speed * Math.max(0, Math.sin(ph + 0.6));
+		const climb = Math.abs(l.f[1]) > 0.5;
+		const lift = (climb ? 0.012 : 0.045) * speed * Math.max(0, Math.sin(ph + 0.6));
 		p = add(p, mulS(u, lift));
-		pose.arch = 0.22 * speed * b;
-		pose.fore = 0.75 * speed * Math.sin(ph + 0.5);
-		pose.hind = -0.85 * speed * Math.sin(ph - 0.7);
-		pose.pitch = -0.1 * speed;
+		pose.arch = (climb ? 0.1 : 0.22) * speed * b;
+		pose.fore = (climb ? 0.42 : 0.75) * speed * Math.sin(ph + 0.5);
+		pose.hind = (climb ? -0.48 : -0.85) * speed * Math.sin(ph - 0.7);
+		pose.pitch = (climb ? -0.04 : -0.1) * speed;
 		// Streaming behind, rippling.
 		pose.tail = [0.5 * speed + 0.1 * Math.sin(ph - 1), -0.5 * speed + 0.25 * speed * Math.sin(ph - 2), -0.25 * speed + 0.3 * speed * Math.sin(ph - 2.8)];
 		pose.crouch = 0.01 * speed;
@@ -1274,10 +1275,22 @@ export function squirrelPose(legs: readonly SqLeg[], t: number): SqPose {
 	} else if (l.kind === 'leap') {
 		const k = clamp(tau / T);
 		const stretch = Math.sin(Math.PI * k);
-		pose.fore = 0.9 * stretch;
-		pose.hind = -1.0 * stretch;
-		pose.arch = -0.15 * stretch;
-		pose.tail = [0.9 * stretch, -0.3 * stretch, -0.2 * stretch];
+		const drop = l.pts[1][1] < l.pts[0][1] - 0.05;
+		if (drop) {
+			// Descending: hind legs trail smoothly and tuck before landing; forepaws reach down to brace softly.
+			const easeIn = smooth(0.52, 0.92, k);
+			const brace = easeIn * (1 - smooth(0.92, 1, k));
+			pose.fore = 0.38 * stretch * (1 - 0.7 * easeIn) - 0.1 * brace;
+			pose.hind = -0.62 * stretch * (1 - 0.45 * smooth(0.6, 0.95, k));
+			pose.arch = -0.1 * stretch + 0.08 * brace;
+			pose.crouch = 0.012 * brace;
+			pose.tail = [0.65 * stretch, -0.25 * stretch, -0.15 * stretch];
+		} else {
+			pose.fore = 0.9 * stretch;
+			pose.hind = -1.0 * stretch;
+			pose.arch = -0.15 * stretch;
+			pose.tail = [0.9 * stretch, -0.3 * stretch, -0.2 * stretch];
+		}
 		pose.stand = null;
 	} else {
 		const k = T > 0 ? clamp(tau / T) : 1;
@@ -1302,9 +1315,10 @@ export function squirrelPose(legs: readonly SqLeg[], t: number): SqPose {
 			pose.tail = [0.35 * up, -0.1, 0];
 			pose.sway = 0;
 		} else if (act === 'forage') {
-			pose.pitch = -0.75 * up + 0.08 * Math.sin(t * 13);
-			pose.yaw = 0.35 * Math.sin(t * 2.1 + sd);
-			pose.fore = 0.1 + 0.1 * Math.sin(t * 5);
+			pose.crouch = 0.008 * up;
+			pose.pitch = (-0.68 + 0.07 * Math.sin(t * 11)) * up;
+			pose.yaw = 0.32 * up * Math.sin(t * 2.1 + sd);
+			pose.fore = (0.04 + 0.04 * Math.sin(t * 5)) * up;
 		} else if (act === 'dig' || act === 'bury' || act === 'unearth') {
 			// Bury: dig (to 0.3), the nut put in (to 0.45), patted down (to the end). Unearth: dig (to 0.75), the nut taken up.
 			const digTo = act === 'unearth' ? 0.75 : act === 'bury' ? 0.3 : 1;
@@ -1327,25 +1341,26 @@ export function squirrelPose(legs: readonly SqLeg[], t: number): SqPose {
 		} else if (act === 'eat') {
 			pose.rear = 1.2 * up;
 			pose.paws = up;
-			pose.pitch = -0.2 + 0.07 * Math.sin(t * 17);
-			pose.yaw = 0.15 * Math.sin(t * 0.7 + sd);
+			pose.pitch = (-0.2 + 0.07 * Math.sin(t * 17)) * up;
+			pose.yaw = 0.15 * up * Math.sin(t * 0.7 + sd);
 			pose.nut = 2;
 			pose.nutSize = 1 - 0.55 * k;
 			pose.crumbs = smooth(0.08, 0.15, k) * (1 - smooth(0.9, 0.97, k));
-			pose.tail = [0.05, -0.1, 0.1 + 0.2 * fk];
+			pose.tail = [0.06 * up, -0.14 * up, 0.12 * up + 0.2 * fk];
 		} else if (act === 'stuff') {
 			// Sat on the feeder's tray at the seed: down into it for a pawful, then up on its haunches to stuff it in, paws
 			// at its mouth, chewing, what it drops falling; over and over, its cheeks filling. Its tail up behind it.
 			const c = ((tau + 0.4 * sd) % 1.7) / 1.7;
-			const sat = smooth(0.18, 0.32, c) * (1 - smooth(0.86, 1, c));
-			pose.rear = (0.25 + 0.95 * sat) * up;
-			pose.paws = (0.15 + 0.85 * sat) * up;
-			pose.pitch = (-0.75 + 0.55 * sat + 0.07 * sat * Math.sin(t * 17)) * up;
-			pose.yaw = 0.12 * Math.sin(t * 0.8 + sd);
-			pose.fore = 0.15 * (1 - sat) * up;
+			const sat = smooth(0.18, 0.34, c) * (1 - smooth(0.84, 0.98, c));
+			pose.rear = (0.08 + 1.08 * sat) * up;
+			pose.crouch = 0.01 * (1 - sat) * up;
+			pose.paws = sat * up;
+			pose.pitch = (-0.68 + 0.48 * sat + 0.07 * sat * Math.sin(t * 17)) * up;
+			pose.yaw = 0.12 * up * Math.sin(t * 0.8 + sd);
+			pose.fore = (0.02 + 0.04 * Math.sin(t * 12)) * (1 - sat) * up;
 			pose.cheeks = smooth(0.1, 0.85, k);
 			pose.crumbs = sat * smooth(0.05, 0.12, k) * (1 - smooth(0.88, 0.95, k));
-			pose.tail = [0.05, -0.1, 0.1 + 0.2 * fk];
+			pose.tail = [0.06 * up, -0.14 * up, 0.12 * up + 0.2 * fk];
 		} else if (act === 'scold') {
 			// Chattering in bursts, the tail flicked with each.
 			const burst = (tau % 0.55) / 0.55;
@@ -1405,9 +1420,12 @@ function squirrelMats(o: SqPose) {
 	const root = mul(o.root, translate(0, -o.crouch, 0));
 	// (Reared up, it sits a little higher on its haunches: its tail's root rests on the ground, not in it.)
 	const body = chain(root, translate(0, 0.03 * Math.min(1, o.rear), 0), about(HIP, rotZ(o.rear)), about([0.07, 0.1, 0], rotZ(o.arch)));
-	// (Crouched, the body goes down over its feet; they stay on what they stand on, the fore paws too unless reared.)
+	// (Crouched, the body goes down over its feet; they stay on what they stand on, the fore paws too unless reared.
+	// While low/dipping down to forage or eat, forelegs counter-rotate against small body pitch so paws stay grounded;
+	// only once reared upright do the forepaws tuck cleanly up to the mouth.)
+	const upright = smooth(0.25, 0.95, o.rear);
 	const hind = chain(o.root, about(HIP, rotZ(o.hind)));
-	const fore = chain(body, translate(0, o.crouch * (1 - Math.min(1, o.rear)), 0), about(SHOULDER, rotZ(o.fore + o.paws * (2.0 - 0.9 * Math.min(1, o.rear)))));
+	const fore = chain(body, translate(0, o.crouch * (1 - Math.min(1, o.rear)), 0), about(SHOULDER, rotZ(o.fore - o.rear * (1 - upright) + o.paws * upright * 1.12)));
 	// (Its cheeks stuffed: the head fuller across, about its cheeks.)
 	const head = chain(body, about(NECK, chain(rotY(o.yaw), rotZ(o.pitch - 0.85 * o.rear))), about(CHEEK, scale(1, 1 + 0.06 * o.cheeks, 1 + 0.3 * o.cheeks)));
 	// (The tail stays up its back as the body rears.)

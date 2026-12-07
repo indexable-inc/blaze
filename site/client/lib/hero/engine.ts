@@ -140,7 +140,8 @@ function half(b: number): number {
 
 /** To the sun: low, from the front left, so the faces toward the left of the picture are in gold. */
 /** Where the sun stands in the afternoon: what the wood's unseen crowns and the leaves' baked shading are laid out for. */
-export const SUN: V3 = norm([-0.62, 0.66, 0.42]);
+import { SUN } from './frames';
+export { SUN };
 
 /**
  * Where a lightning stroke's bolt stands in the picture, from its bearing and the eye's: drawn beyond the clearing, so

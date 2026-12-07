@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 176 40" width="176" height="40" role="img" aria-label="JOIN DISCORD">
+  <title>JOIN DISCORD</title>
+  <defs><style>.mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }</style></defs>
+  <rect x="0" y="0" width="176" height="40" fill="#20241f"/>
+  <rect x="2" y="2" width="172" height="36" fill="#5865f2"/>
+  <rect x="2" y="2" width="172" height="2" fill="#7d88f8"/>
+  <rect x="2" y="2" width="2" height="36" fill="#7d88f8"/>
+  <rect x="2" y="36" width="172" height="2" fill="#3c45a5"/>
+  <rect x="172" y="2" width="2" height="36" fill="#3c45a5"/>
+  <g transform="translate(22, 11) scale(0.72)" fill="#ffffff"><path d="M20.3 4.4A19.8 19.8 0 0 0 15.4 2.9a13.7 13.7 0 0 0-.6 1.3 18.3 18.3 0 0 0-5.5 0c-.2-.5-.4-.9-.6-1.3a19.7 19.7 0 0 0-4.9 1.5C.7 9.1-.1 13.7.3 18.2a19.9 19.9 0 0 0 6 3c.5-.7.9-1.4 1.3-2.1-.7-.3-1.4-.6-2-1 .2-.1.3-.3.5-.4 3.9 1.8 8.2 1.8 12.1 0 .2.1.3.3.5.4-.6.4-1.3.7-2 1 .4.8.8 1.5 1.3 2.1a19.8 19.8 0 0 0 6-3c.5-5.2-.8-9.8-3.7-13.8ZM8.1 15.4c-1.2 0-2.1-1.1-2.1-2.4s.9-2.4 2.1-2.4 2.2 1.1 2.1 2.4c0 1.3-.9 2.4-2.1 2.4Zm7.8 0c-1.2 0-2.1-1.1-2.1-2.4s.9-2.4 2.1-2.4 2.2 1.1 2.1 2.4c0 1.3-.9 2.4-2.1 2.4Z"/></g><text x="103" y="24" text-anchor="middle" class="mono" font-size="12.5" font-weight="800" fill="#ffffff" letter-spacing="0.9">JOIN DISCORD</text>
+</svg>

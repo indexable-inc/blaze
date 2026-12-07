@@ -1098,3 +1098,245 @@ fn cost_bevy_query_data_stress_env_and_auto_traits() {
     }
     same_reads("bevy_stress_all", &all_text);
 }
+
+/// Builds a self-contained solver fixture matching `hmac 0.12` + `sha2 0.10` + `digest 0.10` +
+/// `typenum`: `CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, U32>>>>`
+/// with binary `UInt`/`UTerm`/`IsLess<U256>`/`NonZero`/`BlockSizeUser`/`CoreProxy` projections,
+/// blanket `Digest` (fails: `HmacCore` is not `Default`/`HashMarker`) and blanket `Mac` (holds).
+fn hmac_sha2_text(goal_line: &str) -> String {
+    let mut s = String::new();
+    // typenum binary integers and comparison traits
+    s.push_str("struct UTerm\n");
+    s.push_str("struct B0\n");
+    s.push_str("struct B1\n");
+    s.push_str("struct UInt<U, B>(U, B)\n");
+    s.push_str("struct Less\n");
+    s.push_str("struct Equal\n");
+    s.push_str("struct Greater\n");
+    s.push_str("struct True\n");
+    s.push_str("struct False\n");
+    s.push_str("trait NonZero\n");
+    s.push_str("impl NonZero for True\n");
+    s.push_str("trait PrivateCmp<Rhs, SoFar> { type Output; }\n");
+    s.push_str("impl<SoFar> PrivateCmp<UTerm, SoFar> for UTerm { type Output = SoFar; }\n");
+    s.push_str("impl<U, B, SoFar> PrivateCmp<UInt<U, B>, SoFar> for UTerm { type Output = Less; }\n");
+    s.push_str("impl<U, B, SoFar> PrivateCmp<UTerm, SoFar> for UInt<U, B> { type Output = Greater; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B0>, SoFar> for UInt<Ul, B0> where Ul: PrivateCmp<Ur, SoFar> { type Output = <Ul as PrivateCmp<Ur, SoFar>>::Output; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B1>, SoFar> for UInt<Ul, B1> where Ul: PrivateCmp<Ur, SoFar> { type Output = <Ul as PrivateCmp<Ur, SoFar>>::Output; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B1>, SoFar> for UInt<Ul, B0> where Ul: PrivateCmp<Ur, Less> { type Output = <Ul as PrivateCmp<Ur, Less>>::Output; }\n");
+    s.push_str("impl<Ul, Ur, SoFar> PrivateCmp<UInt<Ur, B0>, SoFar> for UInt<Ul, B1> where Ul: PrivateCmp<Ur, Greater> { type Output = <Ul as PrivateCmp<Ur, Greater>>::Output; }\n");
+    s.push_str("trait IsLessPrivate<Rhs, Ord> { type Output; }\n");
+    s.push_str("impl<A, B> IsLessPrivate<B, Less> for A { type Output = True; }\n");
+    s.push_str("impl<A, B> IsLessPrivate<B, Equal> for A { type Output = False; }\n");
+    s.push_str("impl<A, B> IsLessPrivate<B, Greater> for A { type Output = False; }\n");
+    s.push_str("trait IsLess<Rhs> { type Output; }\n");
+    s.push_str("impl<A, B> IsLess<B> for A where A: PrivateCmp<B, Equal>; A: IsLessPrivate<B, <A as PrivateCmp<B, Equal>>::Output> { type Output = <A as IsLessPrivate<B, <A as PrivateCmp<B, Equal>>::Output>>::Output; }\n");
+    s.push_str("trait IsLessOrEqualPrivate<Rhs, Ord> { type Output; }\n");
+    s.push_str("impl<A, B> IsLessOrEqualPrivate<B, Less> for A { type Output = True; }\n");
+    s.push_str("impl<A, B> IsLessOrEqualPrivate<B, Equal> for A { type Output = True; }\n");
+    s.push_str("impl<A, B> IsLessOrEqualPrivate<B, Greater> for A { type Output = False; }\n");
+    s.push_str("trait IsLessOrEqual<Rhs> { type Output; }\n");
+    s.push_str("impl<A, B> IsLessOrEqual<B> for A where A: PrivateCmp<B, Equal>; A: IsLessOrEqualPrivate<B, <A as PrivateCmp<B, Equal>>::Output> { type Output = <A as IsLessOrEqualPrivate<B, <A as PrivateCmp<B, Equal>>::Output>>::Output; }\n");
+
+    let u32_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>";
+    let u64_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>, B0>";
+    let u256_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>, B0>, B0>, B0>";
+
+    // digest + crypto-common + hmac traits & wrappers
+    s.push_str("struct Eager\n");
+    s.push_str("struct Sha256VarCore\n");
+    s.push_str("struct CtVariableCoreWrapper<T, OutSize>(T, OutSize)\n");
+    s.push_str("struct CoreWrapper<T>(T)\n");
+    s.push_str("struct HmacCore<D>(D)\n");
+    s.push_str("trait HashMarker\n");
+    s.push_str("trait MacMarker\n");
+    s.push_str("trait BlockSizeUser { type BlockSize; }\n");
+    s.push_str("trait OutputSizeUser { type OutputSize; }\n");
+    s.push_str("trait BufferKindUser: BlockSizeUser { type BufferKind; }\n");
+    s.push_str("trait CoreProxy { type Core; }\n");
+    s.push_str("trait UpdateCore: BlockSizeUser\n");
+    s.push_str("trait FixedOutputCore: UpdateCore + OutputSizeUser\n");
+    s.push_str("trait VariableOutputCore: UpdateCore + OutputSizeUser + BufferKindUser\n");
+    s.push_str("trait Update\n");
+    s.push_str("trait FixedOutput: OutputSizeUser\n");
+    s.push_str("trait Digest: OutputSizeUser\n");
+    s.push_str("trait Mac: OutputSizeUser\n");
+
+    // Sha256VarCore leaf impls
+    s.push_str("impl HashMarker for Sha256VarCore\n");
+    s.push_str("impl Clone for Sha256VarCore\n");
+    s.push_str("impl Default for Sha256VarCore\n");
+    s.push_str(&format!("impl BlockSizeUser for Sha256VarCore {{ type BlockSize = {u64_ty}; }}\n"));
+    s.push_str(&format!("impl OutputSizeUser for Sha256VarCore {{ type OutputSize = {u32_ty}; }}\n"));
+    s.push_str("impl BufferKindUser for Sha256VarCore { type BufferKind = Eager; }\n");
+    s.push_str("impl UpdateCore for Sha256VarCore\n");
+    s.push_str("impl VariableOutputCore for Sha256VarCore\n");
+
+    // CtVariableCoreWrapper impls
+    let ct_where = format!(
+        "T: VariableOutputCore; OutSize: IsLessOrEqual<<T as OutputSizeUser>::OutputSize>; <OutSize as IsLessOrEqual<<T as OutputSizeUser>::OutputSize>>::Output: NonZero; <T as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<T as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
+    );
+    s.push_str(&format!("impl<T, OutSize> HashMarker for CtVariableCoreWrapper<T, OutSize> where T: HashMarker; {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> Clone for CtVariableCoreWrapper<T, OutSize> where T: Clone; {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> Default for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> BlockSizeUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type BlockSize = <T as BlockSizeUser>::BlockSize; }}\n"));
+    s.push_str(&format!("impl<T, OutSize> OutputSizeUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type OutputSize = OutSize; }}\n"));
+    s.push_str(&format!("impl<T, OutSize> BufferKindUser for CtVariableCoreWrapper<T, OutSize> where {ct_where} {{ type BufferKind = <T as BufferKindUser>::BufferKind; }}\n"));
+    s.push_str(&format!("impl<T, OutSize> UpdateCore for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
+    s.push_str(&format!("impl<T, OutSize> FixedOutputCore for CtVariableCoreWrapper<T, OutSize> where {ct_where}\n"));
+
+    // CoreWrapper impls
+    let cw_where = format!(
+        "T: BufferKindUser; <T as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<T as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
+    );
+    s.push_str(&format!("impl<T> CoreProxy for CoreWrapper<T> where {cw_where} {{ type Core = T; }}\n"));
+    s.push_str(&format!("impl<T> HashMarker for CoreWrapper<T> where T: HashMarker; {cw_where}\n"));
+    s.push_str(&format!("impl<T> MacMarker for CoreWrapper<T> where T: MacMarker; {cw_where}\n"));
+    s.push_str(&format!("impl<T> Default for CoreWrapper<T> where T: Default; {cw_where}\n"));
+    s.push_str(&format!("impl<T> BlockSizeUser for CoreWrapper<T> where T: HashMarker; {cw_where} {{ type BlockSize = <T as BlockSizeUser>::BlockSize; }}\n"));
+    s.push_str(&format!("impl<T> OutputSizeUser for CoreWrapper<T> where T: OutputSizeUser; {cw_where} {{ type OutputSize = <T as OutputSizeUser>::OutputSize; }}\n"));
+    s.push_str(&format!("impl<T> Update for CoreWrapper<T> where T: UpdateCore; {cw_where}\n"));
+    s.push_str(&format!("impl<T> FixedOutput for CoreWrapper<T> where T: FixedOutputCore; <T as BufferKindUser>::BufferKind == Eager; {cw_where}\n"));
+
+    // HmacCore impls (no Default, no HashMarker!)
+    let hmac_where = format!(
+        "D: CoreProxy; <D as CoreProxy>::Core: HashMarker; <D as CoreProxy>::Core: UpdateCore; <D as CoreProxy>::Core: FixedOutputCore; <D as CoreProxy>::Core: BufferKindUser; <<D as CoreProxy>::Core as BufferKindUser>::BufferKind == Eager; <D as CoreProxy>::Core: Default; <D as CoreProxy>::Core: Clone; <<D as CoreProxy>::Core as BlockSizeUser>::BlockSize: IsLess<{u256_ty}>; <<<D as CoreProxy>::Core as BlockSizeUser>::BlockSize as IsLess<{u256_ty}>>::Output: NonZero"
+    );
+    s.push_str(&format!("impl<D> MacMarker for HmacCore<D> where {hmac_where}\n"));
+    s.push_str(&format!("impl<D> BufferKindUser for HmacCore<D> where {hmac_where} {{ type BufferKind = Eager; }}\n"));
+    s.push_str(&format!("impl<D> BlockSizeUser for HmacCore<D> where {hmac_where} {{ type BlockSize = <<D as CoreProxy>::Core as BlockSizeUser>::BlockSize; }}\n"));
+    s.push_str(&format!("impl<D> OutputSizeUser for HmacCore<D> where {hmac_where} {{ type OutputSize = <<D as CoreProxy>::Core as OutputSizeUser>::OutputSize; }}\n"));
+    s.push_str(&format!("impl<D> UpdateCore for HmacCore<D> where {hmac_where}\n"));
+    s.push_str(&format!("impl<D> FixedOutputCore for HmacCore<D> where {hmac_where}\n"));
+
+    // Blanket impls for Digest & Mac
+    s.push_str("impl<D: FixedOutput + Default + Update + HashMarker> Digest for D\n");
+    s.push_str("impl<T: Update + FixedOutput + MacMarker> Mac for T\n");
+
+    s.push_str("case hmac_sha2 = fixture (cost.rs)\n");
+    s.push_str(goal_line);
+    s
+}
+
+/// Regression for `hmac 0.12` + `sha2 0.10` solver step exhaustion (`4,194,304` steps):
+/// when `Digest` and `Mac` are both in scope, probing `Hmac<Sha256>: Digest` (and its `why_no`
+/// explanation walk) previously disabled the global cache under `why_on`, re-solving the shared
+/// `CoreWrapper`/`HmacCore`/`CtVariableCoreWrapper`/`typenum::IsLess<U256>` sub-DAG
+/// exponentially past `MAX_STEPS` (`4,194,304`). With cache reuse for already-proven `Yes` and
+/// already-recorded `No` subgoals in `why_no`, both warm and cold `why_no` stay tiny and hit
+/// the global cache (Rule 23).
+#[test]
+fn cost_hmac_sha2_why_no_uses_global_cache() {
+    let u32_ty = "UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>";
+    let hmac_sha2 = format!("CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, {u32_ty}>>>>");
+    let text = hmac_sha2_text(&format!("goal {hmac_sha2}: Mac => yes\ngoal {hmac_sha2}: Digest => no\n"));
+
+    let prelude = parse_file(PRELUDE).expect("prelude");
+    let f = parse_file(&text).expect("fixture");
+    let [case] = f.cases.as_slice() else { panic!("expected one case") };
+    let mut decls: Vec<(u32, &DeclA)> = Vec::new();
+    decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
+    let world = World::build(&decls).expect("world");
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let parse_goal = |tys: &mut TestTys, vars: &mut std::collections::HashMap<String, crate::term::Ty>, idx: usize| -> Clause {
+        let CheckA::Goal(p) = &case.goals[idx].check else { panic!("goal") };
+        let mut out = Vec::new();
+        let mut a = Arena { tys, vars };
+        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[idx].line, p, &mut out).expect("pred");
+        out.remove(0)
+    };
+
+    // Warm solver: normal `evaluate` for `Mac` (Yes) and `Digest` (No), followed by `why_no` on `Digest`.
+    let mut tys = TestTys::new();
+    let mut vars = std::collections::HashMap::new();
+    let mut solver = Solver::new_in(alloc);
+    let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+    let mac_cl = parse_goal(&mut tys, &mut vars, 0);
+    let digest_cl = parse_goal(&mut tys, &mut vars, 1);
+
+    let mac_ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: mac_cl.pred, bound: mac_cl.bound }, &mut reads).expect("Mac");
+    assert_eq!(mac_ans, Answer::Yes, "Hmac<Sha256>: Mac must hold");
+    let digest_ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads).expect("Digest");
+    assert_eq!(digest_ans, Answer::No, "Hmac<Sha256>: Digest must not hold");
+
+    let before_warm = solver.stats();
+    let warm_why = solver
+        .why_no(&mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env, pred: digest_cl.pred, bound: digest_cl.bound }, &mut reads)
+        .expect("warm why_no must not exhaust MAX_STEPS");
+    let after_warm = solver.stats();
+    let warm_steps = (after_warm.frames - before_warm.frames)
+        + (after_warm.candidates - before_warm.candidates)
+        + (after_warm.reruns - before_warm.reruns);
+    let warm_hits = after_warm.cache_hits - before_warm.cache_hits;
+    assert_eq!(warm_why.leaf, crate::why_no::Leaf::NoImpl, "warm why_no leaf: {:?}", warm_why.leaf);
+    assert!(warm_why.steps.len() >= 2, "warm why_no chain should descend into failing clause: {:?}", warm_why.steps);
+    assert!(warm_hits > 0, "warm why_no must reuse cached Yes subgoals (Rule 23), got 0 hits");
+    assert!(warm_steps < 1_000, "warm why_no expected < 1,000 steps, got {warm_steps}");
+
+    // Cold solver: `why_no` directly with an empty global cache must still memoize subgoals.
+    let mut cold_tys = TestTys::new();
+    let mut cold_vars = std::collections::HashMap::new();
+    let mut cold_solver = Solver::new_in(alloc);
+    let mut cold_reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let cold_env = cold_solver.env(&mut cold_tys, &world, &[], &mut cold_reads).expect("cold env");
+    let cold_digest = parse_goal(&mut cold_tys, &mut cold_vars, 1);
+    let cold_why = cold_solver
+        .why_no(&mut cold_tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env: cold_env, pred: cold_digest.pred, bound: cold_digest.bound }, &mut cold_reads)
+        .expect("cold why_no must not exhaust MAX_STEPS");
+    let cold_st = cold_solver.stats();
+    let cold_steps = cold_st.frames + cold_st.candidates + cold_st.reruns;
+    assert_eq!(cold_why.leaf, crate::why_no::Leaf::NoImpl, "cold why_no leaf: {:?}", cold_why.leaf);
+    assert_eq!(cold_why.steps.len(), warm_why.steps.len(), "cold and warm why_no chains must agree");
+    assert!(cold_st.cache_hits > 0, "cold why_no must hit global cache on repeated Yes subgoals (Rule 23)");
+    assert!(cold_steps < 5_000, "cold why_no expected < 5,000 steps, got {cold_steps}");
+}
+
+/// Companion regression for `why_maybe`: an ambiguous `Hmac<Sha256>` goal with an unresolved
+/// output size reuses cached decided (`Yes`/`No`) subgoals instead of re-solving the `typenum`
+/// and `CoreWrapper` DAG exponentially.
+#[test]
+fn cost_hmac_sha2_why_maybe_uses_global_cache() {
+    let hmac_ambig = "CoreWrapper<HmacCore<CoreWrapper<CtVariableCoreWrapper<Sha256VarCore, ?0>>>>";
+    let text = hmac_sha2_text(&format!("goal {hmac_ambig}: Mac => maybe\n"));
+
+    let prelude = parse_file(PRELUDE).expect("prelude");
+    let f = parse_file(&text).expect("fixture");
+    let [case] = f.cases.as_slice() else { panic!("expected one case") };
+    let mut decls: Vec<(u32, &DeclA)> = Vec::new();
+    decls.extend(prelude.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(f.decls.iter().map(|(l, d)| (*l, d)));
+    decls.extend(case.decls.iter().map(|(l, d)| (*l, d)));
+    let world = World::build(&decls).expect("world");
+    let alloc = blaze_own::testing::heap().alloc();
+
+    let mut tys = TestTys::new();
+    let mut vars = std::collections::HashMap::new();
+    let mut solver = Solver::new_in(alloc);
+    let mut reads: blaze_own::Vec<Read, Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+    let CheckA::Goal(p) = &case.goals[0].check else { panic!("goal") };
+    let mut out = Vec::new();
+    {
+        let mut a = Arena { tys: &mut tys, vars: &mut vars };
+        world.names.pred(&mut a, Scope { params: &[], bound: &[] }, case.goals[0].line, p, &mut out).expect("pred");
+    }
+    let cl = out.remove(0);
+
+    let ans = solver.evaluate(&mut tys, &world, TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads).expect("eval");
+    assert!(matches!(ans, Answer::Maybe(_)), "expected Maybe, got {ans:?}");
+
+    let before = solver.stats();
+    let why = solver
+        .why_maybe(&mut tys, &mut crate::facts::Stopping(&world), TypingMode::Analysis, Goal { env, pred: cl.pred, bound: cl.bound }, &mut reads)
+        .expect("why_maybe must not exhaust MAX_STEPS");
+    let after = solver.stats();
+    let steps = (after.frames - before.frames) + (after.candidates - before.candidates) + (after.reruns - before.reruns);
+    let hits = after.cache_hits - before.cache_hits;
+    assert!(!matches!(why.leaf, crate::why_maybe::Leaf::NotMaybe), "expected ambiguous leaf, got {:?}", why.leaf);
+    assert!(hits > 0, "why_maybe must reuse cached decided subgoals (Rule 23), got 0 hits");
+    assert!(steps < 2_000, "why_maybe expected < 2,000 steps, got {steps}");
+}

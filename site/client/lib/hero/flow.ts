@@ -29,7 +29,7 @@
 import { Math } from './dmath';
 import { bodySolids } from './body';
 import { solidDist } from './nav';
-import { FLOOR, MACHINE_AIR, PAD, SLAB, SOLIDS, type Solid, TRUNKS_AIR, grows, heightAt, slabAt } from './world';
+import { FLOOR, MACHINE_AIR, PAD, SLAB, SOLIDS, type Solid, TRUNKS_AIR, grows, heightAt, slabAt, underNestRoof } from './world';
 
 /** The ground the air is solved over, metres (outside it the wind is free and nothing stands). */
 export const AIR = { x0: -16, z0: -15, size: 30 } as const;
@@ -300,10 +300,11 @@ function shelterOf(air: Air, dir: readonly [number, number], x: number, z: numbe
 }
 
 /** How sheltered (x, y, z) is from the wind along `dir`, the shelter fading above what gives it (as the shader's `shelterAt` reads it), for one point. */
-export function leePoint(air: Air, dir: readonly [number, number], x: number, y: number, z: number): number {
+export function leePoint(air: Air, dir: readonly [number, number], x: number, y: number, z: number, roofBuilt = false): number {
 	const [best, hs] = shelterOf(air, dir, x, z);
 	const k = Math.max(0, Math.min(1, (y - 0.6 * hs) / (0.5 * hs + 0.2)));
-	return best * (1 - k * k * (3 - 2 * k));
+	const base = best * (1 - k * k * (3 - 2 * k));
+	return roofBuilt && underNestRoof(x, y, z) ? Math.max(base, 0.72) : base;
 }
 
 const w = (v: number) => (Number.isInteger(v) ? `${v}.0` : `${+v.toFixed(6)}`);

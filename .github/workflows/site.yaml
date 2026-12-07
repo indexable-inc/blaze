@@ -13,7 +13,9 @@ on:
       - "apps/Cargo.lock"
       - "README.md"
       - "site/install.sh"
+      - "site/install.ps1"
       - "docs/demo*"
+      - "docs/paper/blaze.pdf"
       - ".github/workflows/site.yaml"
   pull_request:
     paths:
@@ -23,7 +25,9 @@ on:
       - "apps/Cargo.lock"
       - "README.md"
       - "site/install.sh"
+      - "site/install.ps1"
       - "docs/demo*"
+      - "docs/paper/blaze.pdf"
       - ".github/workflows/site.yaml"
   workflow_dispatch:
 

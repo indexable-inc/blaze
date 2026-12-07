@@ -162,6 +162,8 @@ mod variance_tests;
 mod grain;
 #[cfg(test)]
 mod grain_tests;
+#[cfg(test)]
+mod top100_soundness_tests;
 
 /// The call rule as a type parameter at one seam (D156, rule 78): `OneRule` (production) and
 /// `Erased` (region-erased async witnesses).
@@ -1441,7 +1443,10 @@ pub(crate) fn lower_with<A: Allocator + Copy, F: Facts, R: one_call::CallRule>(
     }
     let stats = l.stats;
     let b = core::mem::replace(&mut l.b, builder::Builder::new(FlowBuilder::new_in(1, 0, alloc)));
-    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range: range_of(body, body.root) });
+    let flow = b.finish().map_err(|_| Refusal { form: Form::Builder, range: range_of(body, body.root) }).and_then(|flow| {
+        l.verify_copy_unknown(&flow)?;
+        Ok(flow)
+    });
     let coarse = l.coarse.get();
     let params = core::mem::replace(&mut l.param_origs, Vec::new_in(alloc));
     (flow.map(|flow| Lowered { flow, stats, params, coarse }), log)
@@ -2050,6 +2055,15 @@ pub struct CopyWalk<'a, 'c, F: Facts, A: Allocator + Copy> {
     pub alloc: A,
 }
 
+/// Outcome of checking whether a type is `Copy`, separating a definitive non-`Copy` answer from
+/// an unresolved conditional `Copy` proof ([`InstCopy::Unknown`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CopyAns {
+    Copy,
+    NonCopy,
+    InstUnknown,
+}
+
 /// Whether a value of `root` is `Copy`, memoized in `walk.copy_memo`
 /// (`0` = unknown, `1` = false, `2` = true).
 pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
@@ -2059,11 +2073,28 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     list: impl Fn(List) -> Option<&'a [PTy]>,
     on_err: impl Fn(CopyWalkError) -> E,
 ) -> Result<bool, E> {
-    let root_ix = root.0 as usize;
+    match pty_is_copy_ans(walk, root, node, list, &on_err)? {
+        CopyAns::Copy => Ok(true),
+        CopyAns::NonCopy => Ok(false),
+        CopyAns::InstUnknown => Err(on_err(CopyWalkError::Bound)),
+    }
+}
+
+fn pty_is_copy_ans<'a, 'c, F: Facts, A: Allocator + Copy, E>(
+    walk: CopyWalk<'a, 'c, F, A>,
+    root: PTy,
+    node: impl Fn(PTy) -> Option<PNode>,
+    list: impl Fn(List) -> Option<&'a [PTy]>,
+    on_err: &impl Fn(CopyWalkError) -> E,
+) -> Result<CopyAns, E> {
+    let root_ix = match usize::try_from(root.0) {
+        Ok(ix) => ix,
+        Err(_overflow) => usize::MAX,
+    };
     if let Some(cell) = walk.copy_memo.get(root_ix) {
         let v = cell.get();
         if v != 0 {
-            return Ok(v == 2);
+            return Ok(if v == 2 { CopyAns::Copy } else { CopyAns::NonCopy });
         }
     }
     let quick = match node(root).ok_or_else(|| on_err(CopyWalkError::Malformed))? {
@@ -2094,22 +2125,27 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
         if let Some(cell) = walk.copy_memo.get(root_ix) {
             cell.set(if ans { 2 } else { 1 });
         }
-        return Ok(ans);
+        return Ok(if ans { CopyAns::Copy } else { CopyAns::NonCopy });
     }
-    let set_false = || -> Result<bool, E> {
+    let set_false = || -> Result<CopyAns, E> {
         if let Some(rc) = walk.copy_memo.get(root_ix) {
             rc.set(1);
         }
-        Ok(false)
+        Ok(CopyAns::NonCopy)
     };
     let mut stack = TyStack::new(root, walk.alloc);
     let mut steps = 0u32;
+    let mut saw_unknown = false;
     while let Some(t) = stack.pop() {
         steps += 1;
         if steps > MOST_POSITIONS {
             return Err(on_err(CopyWalkError::Bound));
         }
-        if let Some(cell) = walk.copy_memo.get(t.0 as usize) {
+        let cell_opt = match usize::try_from(t.0) {
+            Ok(ix) => walk.copy_memo.get(ix),
+            Err(_overflow) => None,
+        };
+        if let Some(cell) = cell_opt {
             let v = cell.get();
             if v == 1 {
                 return set_false();
@@ -2154,7 +2190,9 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
                         None => match walk.facts.inst_is_copy(t) {
                             Some(InstCopy::Yes) => {}
                             Some(InstCopy::No | InstCopy::IfOutlives(_)) => return set_false(),
-                            Some(InstCopy::Unknown) => return Err(on_err(CopyWalkError::Bound)),
+                            Some(InstCopy::Unknown) => {
+                                saw_unknown = true;
+                            }
                             None => stack.extend_from_slice(args),
                         },
                         Some(need) if need.len() == args.len() => {
@@ -2185,7 +2223,10 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
             // b.map_err(invalid)?`: the second use read a moved closure (E0382).
             PNode::Closure { owner, ordinal, .. } => match walk.closures {
                 ClosureCopy::ByValueCaptures { owner: body_owner, ck, cap_offsets, cap_rows } if owner == body_owner => {
-                    let Some(&ce) = ck.closures.column::<0>().get(ordinal as usize) else {
+                    let Ok(ix) = usize::try_from(ordinal) else {
+                        return Err(on_err(CopyWalkError::Malformed));
+                    };
+                    let Some(&ce) = ck.closures.column::<0>().get(ix) else {
                         return Err(on_err(CopyWalkError::Malformed));
                     };
                     let _ = (cap_offsets, cap_rows);
@@ -2205,10 +2246,13 @@ pub fn pty_is_copy<'a, 'c, F: Facts, A: Allocator + Copy, E>(
             _ => return set_false(),
         }
     }
+    if saw_unknown {
+        return Ok(CopyAns::InstUnknown);
+    }
     if let Some(rc) = walk.copy_memo.get(root_ix) {
         rc.set(2);
     }
-    Ok(true)
+    Ok(CopyAns::Copy)
 }
 
 /// Why a type walk in [`pty_needs_drop`] stopped.
@@ -2558,6 +2602,12 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// The first STRICTER relation this flow used where the precise one could not be made
     /// ([`Lowered::coarse`]): a `Cell` because the type walks that meet one take `&self`.
     coarse: core::cell::Cell<Option<Refusal>>,
+    /// The first site where `Facts::inst_is_copy` returned `InstCopy::Unknown` and the lowering
+    /// conservatively treated a value as moved (`Operand::Move` / moving pattern). Checked at the
+    /// end of lowering via [`Lower::verify_copy_unknown`]: if the conservative `Move` caused zero
+    /// move findings and zero loan invalidations, the body is sound under both `Copy` and `!Copy`;
+    /// otherwise the body is refused with this `Form::Bound` refusal.
+    copy_unknown: core::cell::Cell<Option<Refusal>>,
     /// Places projected from an ADT field (`(place, adt, variant, field)`), so pattern bindings
     /// extracting a fn pointer (e.g. `let Some(dup) = self.duplicator`) can trace back to the
     /// field's declared region column.
@@ -2568,6 +2618,10 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     /// or a parameterless body with no fn head): shared borrows of local-free `Freeze` non-drop
     /// temporaries in a constant initializer are implicitly promoted to `'static` (RFC 3027).
     const_init: bool,
+    /// Cached RFC 1214 ADT-implied `Alias: Region` bounds extracted once from the body owner's
+    /// head signature (e.g. `MutexGuard<'g, C::RawMutex, T>` -> `C::RawMutex: 'g`), exposed via
+    /// `CallOwner::clauses` so `blaze-borrow`'s `alias_assumed_outlives` sees them.
+    sig_alias_outlives: Option<Vec<(blaze_typeck::regions::RegionCol<A>, Region), A>>,
 }
 
 /// Every type walk visits each node at most once per position: bounded by the table's size.
@@ -2688,9 +2742,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             awaiting: Vec::new_in(alloc),
             awaited: Vec::new_in(alloc),
             coarse: core::cell::Cell::new(None),
+            copy_unknown: core::cell::Cell::new(None),
             place_field_source: Vec::new_in(alloc),
             local_fn_field: Vec::new_in(alloc),
             const_init: false,
+            sig_alias_outlives: None,
         };
         blaze_own::Box::new_in(l, alloc)
     }
@@ -3174,26 +3230,69 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         Ok(self.npos(t.ty, e)? + u32::from(t.wrap.is_some()))
     }
 
+    /// Notes the first expression where `Facts::inst_is_copy` returned `InstCopy::Unknown` and
+    /// lowering conservatively treated the value as moved.
+    fn note_copy_unknown(&self, e: ExprId) {
+        if self.copy_unknown.get().is_none() {
+            self.copy_unknown.set(Some(Refusal { form: Form::Bound, range: range_of(self.body, e) }));
+        }
+    }
+
+    /// Verifies that any conservative `Move` emitted for `InstCopy::Unknown` caused no move
+    /// finding or loan invalidation in `flow`. Because `Move` is strictly stronger than `Copy`
+    /// (it triggers strictly more move errors and write-vs-borrow invalidations while preserving
+    /// identical region constraints), a clean flow check proves the body sound under both `Copy`
+    /// and `!Copy`; any move finding or loan invalidation refuses by name (`Form::Bound`) so we
+    /// neither emit a false error nor silently accept an invalid copy/move.
+    pub(crate) fn verify_copy_unknown(&self, flow: &Flow<A>) -> Result<(), Refusal> {
+        let Some(refusal) = self.copy_unknown.get() else {
+            return Ok(());
+        };
+        let Ok(rec) = blaze_flow::check(flow, self.alloc) else {
+            return Err(refusal);
+        };
+        if !rec.moves.is_empty()
+            || rec.borrows.iter().any(|b| matches!(b, blaze_flow::BorrowFinding::Invalidated { .. }))
+        {
+            return Err(refusal);
+        }
+        Ok(())
+    }
+
     /// The Reference, "Moved and copied types": a value whose type implements `Copy` is copied.
+    /// On `InstCopy::Unknown`, conservatively returns `false` (move) and records `copy_unknown`
+    /// for end-of-body verification ([`Self::verify_copy_unknown`]).
     fn is_copy(&self, t: TyD, e: ExprId) -> Result<bool, Refusal> {
         if let Some(m) = t.wrap {
             return Ok(m == Mutbl::Not);
         }
-        self.is_copy_pty(t.ty, e)
+        match self.is_copy_pty_ans(t.ty, e)? {
+            CopyAns::Copy => Ok(true),
+            CopyAns::NonCopy => Ok(false),
+            CopyAns::InstUnknown => {
+                self.note_copy_unknown(e);
+                Ok(false)
+            }
+        }
     }
 
-    fn is_copy_pty(&self, root: PTy, e: ExprId) -> Result<bool, Refusal> {
+    fn is_copy_pty_ans(&self, root: PTy, e: ExprId) -> Result<CopyAns, Refusal> {
         let inline_slot = if self.copy_memo.is_empty() {
-            let slot = &self.copy_inline[(root.0 as usize) & (INLINE_MEMO - 1)];
-            let (k, v) = slot.get();
-            if k == root.0 && v != 0 {
-                return Ok(v == 2);
+            let slot_opt = match usize::try_from(root.0) {
+                Ok(ix) => self.copy_inline.get(ix & (INLINE_MEMO - 1)),
+                Err(_overflow) => None,
+            };
+            if let Some(slot) = slot_opt {
+                let (k, v) = slot.get();
+                if k == root.0 && v != 0 {
+                    return Ok(if v == 2 { CopyAns::Copy } else { CopyAns::NonCopy });
+                }
             }
-            Some(slot)
+            slot_opt
         } else {
             None
         };
-        let ans = pty_is_copy(
+        let ans = pty_is_copy_ans(
             CopyWalk {
                 facts: self.facts,
                 copy_memo: &self.copy_memo,
@@ -3209,7 +3308,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             root,
             |t| self.tys.node(t).ok(),
             |l| self.tys.list(l).ok(),
-            |err| match err {
+            &|err| match err {
                 CopyWalkError::Malformed => Refusal { form: Form::Malformed, range: range_of(self.body, e) },
                 CopyWalkError::UnknownAdt => Refusal { form: Form::UnknownAdt, range: range_of(self.body, e) },
                 CopyWalkError::Bound => Refusal { form: Form::Bound, range: range_of(self.body, e) },
@@ -3219,7 +3318,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             },
         )?;
         if let Some(slot) = inline_slot {
-            slot.set((root.0, if ans { 2 } else { 1 }));
+            match ans {
+                CopyAns::Copy => slot.set((root.0, 2)),
+                CopyAns::NonCopy => slot.set((root.0, 1)),
+                CopyAns::InstUnknown => {}
+            }
         }
         Ok(ans)
     }
@@ -3255,14 +3358,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 alloc: self.alloc,
             },
             root,
-            || match self.is_copy_pty(root, e) {
-                Ok(b) => Ok(b),
+            || match self.is_copy_pty_ans(root, e)? {
+                CopyAns::Copy => Ok(true),
                 // `is_copy` is only an early `!needs_drop` shortcut; an `InstCopy::Unknown`
                 // conditional `Copy` proof (e.g. `generic-array`'s `GenericArray<u8, U32>`, #3162)
-                // must not refuse a drop-only body — decline the shortcut and let the drop walk
-                // consult `inst_needs_drop` / `drop_args` (and enforce its own `MOST_POSITIONS`).
-                Err(Refusal { form: Form::Bound, .. }) => Ok(false),
-                Err(err) => Err(err),
+                // declines the shortcut and lets the drop walk consult `inst_needs_drop` /
+                // `drop_args` (while real `MOST_POSITIONS` overflow still propagates `Form::Bound`).
+                CopyAns::NonCopy | CopyAns::InstUnknown => Ok(false),
             },
             |t| self.tys.node(t).ok(),
             |l| self.tys.list(l).ok(),
@@ -4288,12 +4390,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// verifies [`InstCopy::IfOutlives`] obligations on ADTs and traverses closure by-value
     /// captures with their concrete capture origins.
     fn ty_origs_is_copy(&mut self, root_ty: PTy, origs: &[Origin], e: ExprId) -> Result<bool, Refusal> {
-        if self.is_copy_pty(root_ty, e)? {
-            return Ok(true);
+        match self.is_copy_pty_ans(root_ty, e)? {
+            CopyAns::Copy => return Ok(true),
+            CopyAns::InstUnknown => {
+                self.note_copy_unknown(e);
+                return Ok(false);
+            }
+            CopyAns::NonCopy => {}
         }
         let mut stack: Vec<(PTy, u32), A> = Vec::new_in(self.alloc);
         stack.push((root_ty, 0));
         let mut steps = 0u32;
+        let mut saw_unknown = false;
         while let Some((t, off)) = stack.pop() {
             steps += 1;
             if steps > MOST_POSITIONS {
@@ -4346,7 +4454,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     return Ok(false);
                                 }
                             }
-                            Some(InstCopy::Unknown) => return self.refuse(Form::Bound, e),
+                            Some(InstCopy::Unknown) => {
+                                saw_unknown = true;
+                            }
                             None => {
                                 for &(a, ao) in arg_offs.iter() {
                                     stack.push((a, ao));
@@ -4402,6 +4512,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 _ => return Ok(false),
             }
         }
+        if saw_unknown {
+            self.note_copy_unknown(e);
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -4412,8 +4526,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if let Some(m) = ty.wrap {
             return Ok(m == Mutbl::Not);
         }
-        if self.is_copy_pty(ty.ty, e)? {
-            return Ok(true);
+        match self.is_copy_pty_ans(ty.ty, e)? {
+            CopyAns::Copy => return Ok(true),
+            CopyAns::InstUnknown => {
+                self.note_copy_unknown(e);
+                return Ok(false);
+            }
+            CopyAns::NonCopy => {}
         }
         let pi = self.info(p);
         if !pi.exact {
@@ -7889,6 +8008,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             && let Some(imp) = self.facts.deref_impl(adt)
             && let Some(slots) = self.map_impl_assoc_slots(imp, Name::of("Target"), v.ty.ty, bi.len - 1, ri.len - 1, e)?
         {
+            let mut target_vars: Vec<Variance, A> = Vec::new_in(self.alloc);
+            let have_vars = if m {
+                false
+            } else {
+                self.position_variances(out, &mut target_vars, e).is_ok() && target_vars.len() == slots.len()
+            };
             for (k, slot) in slots.iter().enumerate() {
                 let to_idx = usize::try_from(ri.start).ok().and_then(|s| s.checked_add(1)).and_then(|s| s.checked_add(k));
                 let Some(&to) = to_idx.and_then(|i| self.origs.get(i)) else { continue };
@@ -7903,9 +8028,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                     generic_call::ImplAssocSlot::Static => self.universal(Region::Static),
                 };
-                self.b.subset(b, to);
                 if m {
+                    self.b.subset(b, to);
                     self.b.subset(to, b);
+                } else {
+                    match if have_vars { target_vars.get(k).copied().unwrap_or(Variance::In) } else { Variance::In } {
+                        Variance::Co => self.b.subset(b, to),
+                        Variance::Contra => self.b.subset(to, b),
+                        Variance::In => {
+                            self.b.subset(b, to);
+                            self.b.subset(to, b);
+                        }
+                    }
                 }
             }
             true
@@ -8680,8 +8814,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     /// `Copy` (`InstCopy::IfOutlives`) while requiring every generic type parameter in an `Arg`
     /// outlives obligation to outlive `'static` and every `SlotEqOwner` to equal `'static`.
     fn ty_is_copy_static(&mut self, root_ty: PTy, e: ExprId) -> Result<bool, Refusal> {
-        if self.is_copy_pty(root_ty, e)? {
-            return Ok(true);
+        match self.is_copy_pty_ans(root_ty, e)? {
+            CopyAns::Copy => return Ok(true),
+            CopyAns::InstUnknown => return Ok(false),
+            CopyAns::NonCopy => {}
         }
         let mut stack = TyStack::new(root_ty, self.alloc);
         let mut steps = 0u32;
@@ -8756,7 +8892,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                                     }
                                 }
                             }
-                            Some(InstCopy::Unknown) => return self.refuse(Form::Bound, e),
+                            Some(InstCopy::Unknown) => return Ok(false),
                             None => stack.extend_from_slice(args),
                         },
                         Some(need) if need.len() == args.len() => {
@@ -9253,6 +9389,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             && bi.len > 1
             && let Some(slots) = self.map_index_output_slots(e, base.ty.ty, idx.ty.ty, idx_len > 0, bi.len - 1, ri.len - 1)?
         {
+            let mut target_vars: Vec<Variance, A> = Vec::new_in(self.alloc);
+            let have_vars = if m {
+                false
+            } else {
+                self.position_variances(ty, &mut target_vars, e).is_ok() && target_vars.len() == slots.len()
+            };
             for (k, slot) in slots.iter().enumerate() {
                 let to_idx = usize::try_from(ri.start).ok().and_then(|s| s.checked_add(1)).and_then(|s| s.checked_add(k));
                 let Some(&to) = to_idx.and_then(|i| self.origs.get(i)) else { continue };
@@ -9267,9 +9409,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                     generic_call::ImplAssocSlot::Static => self.universal(Region::Static),
                 };
-                self.b.subset(b, to);
                 if m {
+                    self.b.subset(b, to);
                     self.b.subset(to, b);
+                } else {
+                    match if have_vars { target_vars.get(k).copied().unwrap_or(Variance::In) } else { Variance::In } {
+                        Variance::Co => self.b.subset(b, to),
+                        Variance::Contra => self.b.subset(to, b),
+                        Variance::In => {
+                            self.b.subset(b, to);
+                            self.b.subset(to, b);
+                        }
+                    }
                 }
             }
             true

@@ -889,23 +889,13 @@ impl<'a> CLex<'a> {
                     };
                     return Some(CTok::Str { body: &text[start..end], token });
                 }
-                b'r' if raw_str_hashes(bytes, self.at).is_some() => {
+                b'r' if raw_str_open(bytes, self.at).is_some() => {
                     let tok_start = self.at;
-                    let hashes = raw_str_hashes(bytes, tok_start).unwrap_or(0);
-                    let body_start = tok_start + 2 + hashes;
-                    let mut end = body_start;
-                    let mut found = None;
-                    while let Some(&b) = bytes.get(end) {
-                        if b == b'"' {
-                            let after = end + 1;
-                            if bytes.get(after..after + hashes).is_some_and(|s| s.iter().all(|&x| x == b'#')) {
-                                found = Some((end, after + hashes));
-                                break;
-                            }
-                        }
-                        end += 1;
-                    }
-                    let Some((body_end, tok_end)) = found else {
+                    let Some((body_start, hashes)) = raw_str_open(bytes, tok_start) else {
+                        self.bad = true;
+                        return None;
+                    };
+                    let Some((body_end, tok_end)) = raw_str_close(bytes, body_start, hashes) else {
                         self.bad = true;
                         return None;
                     };
@@ -933,13 +923,142 @@ impl<'a> CLex<'a> {
     }
 }
 
-/// If `bytes[at..]` starts a raw string literal (`r"..."` or `r#"..."#`), returns its `#` count.
-fn raw_str_hashes(bytes: &[u8], at: usize) -> Option<usize> {
+/// Whether `b` can continue a Rust identifier (ASCII ident byte or non-ASCII UTF-8 byte).
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// If `bytes[at..]` starts a Rust raw string literal (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`),
+/// returns `(body_start, hashes)` where `bytes[body_start - 1] == b'"'`. Requires the preceding
+/// byte not to be an identifier byte so identifiers ending in `r`/`br`/`cr` never trigger.
+fn raw_str_open(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    if at > 0 && is_ident_byte(bytes[at - 1]) {
+        return None;
+    }
+    let prefix_len = match bytes.get(at)? {
+        b'r' => 1,
+        b'b' | b'c' if bytes.get(at + 1) == Some(&b'r') => 2,
+        _ => return None,
+    };
     let mut hashes = 0usize;
-    while bytes.get(at + 1 + hashes) == Some(&b'#') {
+    while bytes.get(at + prefix_len + hashes) == Some(&b'#') {
         hashes += 1;
     }
-    (bytes.get(at + 1 + hashes) == Some(&b'"')).then_some(hashes)
+    (bytes.get(at + prefix_len + hashes) == Some(&b'"'))
+        .then_some((at + prefix_len + hashes + 1, hashes))
+}
+
+/// Scans from `body_start` (immediately after the opening `"`) to the matching `"` followed by
+/// `hashes` `#` bytes, returning `Some((body_end, tok_end))`, or `None` if unclosed.
+fn raw_str_close(bytes: &[u8], body_start: usize, hashes: usize) -> Option<(usize, usize)> {
+    let mut end = body_start;
+    while let Some(&b) = bytes.get(end) {
+        if b == b'"' {
+            let after = end + 1;
+            if let Some(tok_end) = after.checked_add(hashes)
+                && bytes.get(after..tok_end).is_some_and(|s| s.iter().all(|&x| x == b'#'))
+            {
+                return Some((end, tok_end));
+            }
+        }
+        end += 1;
+    }
+    None
+}
+
+/// One home for skipping Rust comments (`//..`, nested `/*..*/`), raw string literals
+/// (`r".."`, `r#".."#`, `br#".."#`, `cr#".."#`), quoted string literals (`".."`, `b".."`, `c".."`),
+/// and char/byte literals (`','`, `'"'`, `'\''`, `'\u{..}'`, without confusing lifetimes like `'a`
+/// or `'static`) inside attribute text. Returns the byte index immediately after the skipped token
+/// or comment (`bytes.len()` if unclosed), or `None` if `bytes[at..]` does not begin one.
+pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
+    let &c = bytes.get(at)?;
+    if c == b'/' {
+        match bytes.get(at + 1) {
+            Some(&b'/') => {
+                let mut i = at + 2;
+                while bytes.get(i).is_some_and(|&ch| ch != b'\n') {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            Some(&b'*') => {
+                let mut open = 1u32;
+                let mut i = at + 2;
+                while open > 0 {
+                    match (bytes.get(i), bytes.get(i + 1)) {
+                        (Some(&b'/'), Some(&b'*')) => {
+                            open += 1;
+                            i += 2;
+                        }
+                        (Some(&b'*'), Some(&b'/')) => {
+                            open -= 1;
+                            i += 2;
+                        }
+                        (Some(_), Some(_)) => i += 1,
+                        _ => return Some(bytes.len()),
+                    }
+                }
+                return Some(i);
+            }
+            _ => return None,
+        }
+    }
+    if let Some((body_start, hashes)) = raw_str_open(bytes, at) {
+        return Some(match raw_str_close(bytes, body_start, hashes) {
+            Some((_, tok_end)) => tok_end,
+            None => bytes.len(),
+        });
+    }
+    if c == b'"' {
+        let mut i = at + 1;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+            } else if b == b'"' {
+                return Some(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        return Some(bytes.len());
+    }
+    if c == b'\'' {
+        if bytes.get(at + 1) == Some(&b'\\') {
+            let mut i = at + 2;
+            if bytes.get(i).is_some() {
+                i += 1;
+            }
+            let limit = (at + 16).min(bytes.len());
+            while i < limit {
+                match bytes[i] {
+                    b'\'' => return Some(i + 1),
+                    b'\n' => return None,
+                    _ => i += 1,
+                }
+            }
+            return None;
+        }
+        let &first = bytes.get(at + 1)?;
+        if first != b'\'' && first != b'\n' {
+            let width = if first < 0x80 {
+                1
+            } else if first & 0xE0 == 0xC0 {
+                2
+            } else if first & 0xF0 == 0xE0 {
+                3
+            } else if first & 0xF8 == 0xF0 {
+                4
+            } else {
+                return None;
+            };
+            if bytes.get(at + 1 + width) == Some(&b'\'') {
+                return Some(at + 1 + width + 1);
+            }
+        }
+        return None;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1266,34 +1385,89 @@ pub fn prelude_attr(path: &str) -> &str {
 /// What is inside an attribute's outer parentheses, or nothing.
 pub fn args(content: &str) -> &str {
     let content = skip_attr_trivia(content);
-    match (content.find('('), content.rfind(')')) {
-        (Some(open), Some(close)) if close > open => &content[open + 1..close],
-        _ => "",
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let open = i;
+            let mut depth = 1u32;
+            i += 1;
+            while i < bytes.len() {
+                if let Some(next_i) = skip_attr_token_or_comment(bytes, i) {
+                    i = next_i;
+                    continue;
+                }
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &content[open + 1..i];
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            return "";
+        }
+        i += 1;
     }
+    ""
 }
 
-/// The first string literal's inside.
+/// The first string literal's inside (plain `".."` or raw `r".."`, `r#".."#`).
 pub fn string_value(content: &str) -> Option<&str> {
-    let open = content.find('"')?;
-    let rest = &content[open + 1..];
-    let close = rest.find('"')?;
-    Some(&rest[..close])
+    let bytes = content.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
+            && let Some(next_i) = skip_attr_token_or_comment(bytes, i)
+        {
+            i = next_i;
+            continue;
+        }
+        if let Some((body_start, hashes)) = raw_str_open(bytes, i) {
+            let (body_end, _) = raw_str_close(bytes, body_start, hashes)?;
+            return content.get(body_start..body_end);
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            let mut end = start;
+            while let Some(&b) = bytes.get(end) {
+                if b == b'\\' {
+                    end = (end + 2).min(bytes.len());
+                } else if b == b'"' {
+                    return content.get(start..end);
+                } else {
+                    end += 1;
+                }
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
-/// `text` split at the commas outside brackets and strings; a last part only when it is not
-/// blank.
+/// `text` split at the commas outside brackets, comments, char literals, and strings (plain or
+/// raw); a last part only when it is not blank.
 #[derive(Clone, Debug)]
 pub struct SplitTop<'t> {
     text: &'t str,
     at: usize,
     start: usize,
-    depth: i32,
-    in_str: bool,
+    paren_depth: u32,
+    angle_depth: u32,
 }
 
 impl<'t> SplitTop<'t> {
     pub fn new(text: &'t str) -> SplitTop<'t> {
-        SplitTop { text, at: 0, start: 0, depth: 0, in_str: false }
+        SplitTop { text, at: 0, start: 0, paren_depth: 0, angle_depth: 0 }
     }
 }
 
@@ -1305,49 +1479,20 @@ impl<'t> Iterator for SplitTop<'t> {
         let bytes = text.as_bytes();
         while self.at < bytes.len() {
             let at = self.at;
-            let c = bytes[at];
-            self.at += 1;
-            if self.in_str {
-                if c == b'\\' {
-                    self.at += 1;
-                } else if c == b'"' {
-                    self.in_str = false;
-                }
+            if let Some(next_at) = skip_attr_token_or_comment(bytes, at) {
+                self.at = next_at;
                 continue;
             }
+            let c = bytes[at];
+            self.at += 1;
             match c {
-                b'"' => self.in_str = true,
-                b'/' if bytes.get(self.at) == Some(&b'/') => {
-                    self.at += 1;
-                    while bytes.get(self.at).is_some_and(|&ch| ch != b'\n') {
-                        self.at += 1;
-                    }
+                b'(' | b'[' | b'{' => self.paren_depth += 1,
+                b')' | b']' | b'}' => self.paren_depth = self.paren_depth.saturating_sub(1),
+                b'<' if self.paren_depth == 0 => self.angle_depth += 1,
+                b'>' if self.paren_depth == 0 && (at == 0 || !matches!(bytes[at - 1], b'-' | b'=')) => {
+                    self.angle_depth = self.angle_depth.saturating_sub(1);
                 }
-                b'/' if bytes.get(self.at) == Some(&b'*') => {
-                    let mut open = 1u32;
-                    self.at += 1;
-                    while open > 0 {
-                        match (bytes.get(self.at), bytes.get(self.at + 1)) {
-                            (Some(&b'/'), Some(&b'*')) => {
-                                open += 1;
-                                self.at += 2;
-                            }
-                            (Some(&b'*'), Some(&b'/')) => {
-                                open -= 1;
-                                self.at += 2;
-                            }
-                            (Some(_), Some(_)) => self.at += 1,
-                            _ => break,
-                        }
-                    }
-                    if open > 0 {
-                        self.at = bytes.len();
-                    }
-                }
-                b'(' | b'[' | b'{' | b'<' => self.depth += 1,
-                b')' | b']' | b'}' => self.depth -= 1,
-                b'>' if at == 0 || bytes[at - 1] != b'-' => self.depth -= 1,
-                b',' if self.depth == 0 => {
+                b',' if self.paren_depth == 0 && self.angle_depth == 0 => {
                     let part = &text[self.start..at];
                     self.start = at + 1;
                     return Some(part);

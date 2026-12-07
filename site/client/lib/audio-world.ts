@@ -43,6 +43,8 @@ export type SharedAudioGraph = {
 
 export type SharedAudioWorld = {
 	readonly ctx: AudioContext | null;
+	/** True while the ambient felt piano is actively playing (used by hero ambience for gentle ~2.5 dB mix breathing). */
+	readonly pianoPlaying: boolean;
 	/** Returns or creates the single shared AudioContext (lightweight — does not bake reverb IR yet). */
 	ensureContext(): AudioContext | null;
 	/** Silently unlocks/primes the shared AudioContext inside a user gesture with zero heavy buffer work. */
@@ -51,6 +53,10 @@ export type SharedAudioWorld = {
 	ensureGraph(): SharedAudioGraph | null;
 	/** Subscribes to AudioContext state transitions (e.g. suspended -> running). */
 	onStateChange(fn: (state: AudioContextState) => void): () => void;
+	/** Updates whether the felt piano is currently playing and notifies subscribers. */
+	setPianoPlaying(playing: boolean): void;
+	/** Subscribes to felt-piano playback state for gentle ambient mix ducking. */
+	onPianoChange(fn: (playing: boolean) => void): () => void;
 };
 
 function getAudioContextCtor(): typeof AudioContext | null {
@@ -270,7 +276,9 @@ export function getSharedAudioWorld(): SharedAudioWorld {
 	let ctx: AudioContext | null = null;
 	let graph: SharedAudioGraph | null = null;
 	let primed = false;
+	let pianoPlaying = false;
 	const listeners = new Set<(state: AudioContextState) => void>();
+	const pianoListeners = new Set<(playing: boolean) => void>();
 
 	const ensureContext = (): AudioContext | null => {
 		if (ctx && ctx.state !== 'closed') return ctx;
@@ -381,12 +389,24 @@ export function getSharedAudioWorld(): SharedAudioWorld {
 		get ctx() {
 			return ctx;
 		},
+		get pianoPlaying() {
+			return pianoPlaying;
+		},
 		ensureContext,
 		prime,
 		ensureGraph,
 		onStateChange(fn) {
 			listeners.add(fn);
 			return () => listeners.delete(fn);
+		},
+		setPianoPlaying(playing: boolean) {
+			if (pianoPlaying === playing) return;
+			pianoPlaying = playing;
+			for (const fn of pianoListeners) fn(playing);
+		},
+		onPianoChange(fn) {
+			pianoListeners.add(fn);
+			return () => pianoListeners.delete(fn);
 		},
 	};
 	g[SHARED_AUDIO_WORLD_KEY] = world;
