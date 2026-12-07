@@ -902,7 +902,7 @@ fn run_recovery_history(tape: &Tape, rec_plant: RecoveryPlant) -> Result<(), Bro
     Ok(())
 }
 
-/// Proves oversized commits (streamed + non-streamed) and oversized `carry()` rounds rotate
+/// The invariant: oversized commits (streamed + non-streamed) and oversized `carry()` rounds rotate
 /// seamlessly across multiple segments `<= segment_most()`, survive crashes, and still refuse
 /// single records larger than the segment cap.
 #[test]
@@ -919,8 +919,8 @@ fn the_oracle_catches_commit_no_split_plant() {
     blaze_sim::controls(SimConfig::cases(16), run_cap_history);
 }
 
-/// Proves missing index/root segments never poison the store: segment loss on open/scrub prunes
-/// affected fate groups atomically, and pre-existing dangling roots on disk neither block
+/// The invariant: missing index/root segments never poison the store: segment loss on open/scrub
+/// prunes affected fate groups atomically, and pre-existing dangling roots on disk neither block
 /// unrelated commits nor block `plan_gc`/`compact`, which self-heal cleanly.
 #[test]
 fn missing_index_segment_recovers_cleanly_without_poisoning_store() {

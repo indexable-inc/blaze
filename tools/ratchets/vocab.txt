@@ -14,7 +14,7 @@ blaze-core	2
 blaze-ctx	3
 blaze-env	3
 blaze-fmt	9
-blaze-ladder	6
+blaze-ladder	5
 blaze-launch-rt	1
 blaze-launcher	12
 blaze-lint-defs	5
@@ -31,6 +31,7 @@ blaze-sh	6
 blaze-shell	34
 blaze-sim	4
 blaze-std	5
+blaze-sys	5
 blaze-unit-graph	2
 blaze-world	6
 harness	21

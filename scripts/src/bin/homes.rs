@@ -17,6 +17,7 @@
 /// What the usage error prints.
 const DOC: &str = r#"homes: one concept, one home (AGENTS.md rules 24 whole-ports and 30 one-concept-one-home).
 
+    blaze run -q -p scripts --bin homes -- '{"command": "all", "base": "<rev>"}'
     blaze run -q -p scripts --bin homes -- '{"command": "orphans-check"}'
     blaze run -q -p scripts --bin homes -- '{"command": "orphans-write"}'
     blaze run -q -p scripts --bin homes -- '{"command": "switches-check", "base": "<rev>"}'
@@ -24,7 +25,8 @@ const DOC: &str = r#"homes: one concept, one home (AGENTS.md rules 24 whole-port
     blaze run -q -p scripts --bin homes -- '{"command": "maker-sites-check"}'
     blaze run -q -p scripts --bin homes -- selftest
 
-    command   orphans-check   every orphan (below) has its line in tools/ratchets/orphans.txt
+    command   all             runs orphans-check, switches-check (with optional `base`), and
+                              homes-check in one pass
                               with a reason, and every line there is an orphan of the tree:
                               an orphan not listed, a line with no reason, a line whose crate
                               is gone, is a binary, or has a dependent now, are each refused
@@ -114,7 +116,7 @@ impl Input for Args {
         Ok(Args {
             command: f.one_of(
                 "command",
-                &["orphans-check", "orphans-write", "switches-check", "homes-check", "maker-sites-check"],
+                &["all", "orphans-check", "orphans-write", "switches-check", "homes-check", "maker-sites-check"],
                 None,
             )?,
             root: f.str("root", Some("."))?,
@@ -1397,10 +1399,15 @@ fn homes(root: &Path) {
 fn main_with(it: &Args) {
     let root: PathBuf =
         std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
-    if it.base.is_some() && it.command != "switches-check" {
-        fail(SCRIPT, &format!("`base` is for switches-check only, not {}", it.command));
+    if it.base.is_some() && !matches!(it.command.as_str(), "all" | "switches-check") {
+        fail(SCRIPT, &format!("`base` is for `all` or `switches-check` only, not {}", it.command));
     }
     match it.command.as_str() {
+        "all" => {
+            orphans(&root, false);
+            switches(&root, it.base.as_deref());
+            homes(&root);
+        }
         "orphans-check" => orphans(&root, false),
         "orphans-write" => orphans(&root, true),
         "switches-check" => switches(&root, it.base.as_deref()),

@@ -197,7 +197,7 @@ fn scan(p: &Patterns, root: &Path) -> Found {
         let mut tests_from: Option<usize> = None;
         let mut test_line: Option<usize> = None;
         for (at, line) in lines.iter().enumerate() {
-            if p.cfg_test.is_match(line) {
+            if line.contains("cfg(") && p.cfg_test.is_match(line) {
                 let following = lines[at + 1..].iter().find(|it| !strip(it).starts_with("#[")).copied().unwrap_or("");
                 if p.module.is_match(following) {
                     tests_from = tests_from.or(Some(at));
@@ -210,13 +210,15 @@ fn scan(p: &Patterns, root: &Path) -> Found {
                 continue;
             }
             let test = in_test_file || tests_from.is_some_and(|from| at >= from) || test_line == Some(at);
-            for domain in p.domains_in(line) {
-                found.entry(domain.to_owned()).or_default().push(Site { path: parts.join("/"), line: at + 1, test });
+            if line.contains("\"blaze") {
+                for domain in p.domains_in(line) {
+                    found.entry(domain.to_owned()).or_default().push(Site { path: parts.join("/"), line: at + 1, test });
+                }
             }
             if !test && let Some(named) = hasher_in(line) {
                 hashers.entry(parts.join("/")).or_insert((at + 1, named));
             }
-            if !test {
+            if !test && line.contains("\"BLAZE_") {
                 for name in envs_in(line) {
                     envs.entry(name.to_owned()).or_insert_with(|| format!("{}:{}", parts.join("/"), at + 1));
                 }
@@ -462,9 +464,10 @@ fn places(sites: &[&Site]) -> String {
     sites.iter().map(|it| format!("{}:{}", it.path, it.line)).collect::<Vec<_>>().join(", ")
 }
 
-fn problems(p: &Patterns, root: &Path) -> Vec<String> {
+fn problems(p: &Patterns, root: &Path) -> (Vec<String>, usize) {
     let mut out = Vec::new();
     let Found { domains: found, hashers, envs } = scan(p, root);
+    let domain_count = found.len();
     match std::fs::read(root.join(LEDGER)) {
         Ok(bytes) => {
             let doc = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
@@ -504,7 +507,7 @@ fn problems(p: &Patterns, root: &Path) -> Vec<String> {
             out.push(format!("ALLOWED[{}] ({path}): no such literal is left; remove the entry", repr_str(domain)));
         }
     }
-    out
+    (out, domain_count)
 }
 
 pub(crate) fn run_cli(args: &[String]) {
@@ -517,14 +520,13 @@ pub(crate) fn run_cli(args: &[String]) {
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
-    let found = problems(&p, &root);
+    let (found, count) = problems(&p, &root);
     for problem in &found {
         println!("{SCRIPT}: {problem}");
     }
     if !found.is_empty() {
         std::process::exit(1);
     }
-    let count = sites(&p, &root).len();
     println!("{SCRIPT}: {count} hash domains, each written once outside tests");
     println!("{SCRIPT}: each is under a cache of {LEDGER} with its grain, and each hasher that is not BLAKE3 has its class there");
 }

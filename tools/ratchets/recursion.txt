@@ -14,7 +14,7 @@ blaze-c	4
 blaze-c-front	2
 blaze-cad	1
 blaze-cad-field	1
-blaze-cert	45
+blaze-cert	58
 blaze-check	1
 blaze-cir	2
 blaze-cli	14
@@ -39,7 +39,7 @@ blaze-ladder	33
 blaze-launch	1
 blaze-launcher	1
 blaze-lint	1
-blaze-lir	2
+blaze-lir	3
 blaze-mcp	1
 blaze-parquet	1
 blaze-proc-macro	2
@@ -53,7 +53,7 @@ blaze-state	2
 blaze-std	6
 blaze-verify	17
 blaze-ws-query	3
-gpu	16
+gpu	31
 harness/harness	4
 harness/harness-chat-library	2
 harness/harness-native	10

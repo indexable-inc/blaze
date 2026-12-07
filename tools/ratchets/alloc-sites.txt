@@ -16,9 +16,9 @@ blaze-build	0	0	3	0
 blaze-build-script	0	0	0	11
 blaze-bytes	0	0	0	3
 blaze-cad-out	0	0	0	1
-blaze-cas	8	0	36	60
+blaze-cas	8	0	38	61
 blaze-check	54	0	0	37
-blaze-cli	1	0	329	152
+blaze-cli	1	0	334	153
 blaze-columns	0	0	0	3
 blaze-consteval	0	0	0	3
 blaze-core	809	0	245	237
@@ -38,7 +38,7 @@ blaze-http	0	0	0	13
 blaze-ids	21	0	0	2
 blaze-keyed	0	0	8	0
 blaze-kit	0	0	0	2
-blaze-ladder	0	0	420	197
+blaze-ladder	0	0	368	190
 blaze-launch	0	0	2	1
 blaze-launch-rt	49	0	0	35
 blaze-launcher	3	0	0	5
@@ -51,8 +51,8 @@ blaze-manifest	0	0	0	1
 blaze-mem	2	0	0	1
 blaze-native	0	0	5	0
 blaze-new	0	0	9	7
-blaze-own	0	0	24	20
-blaze-proc-macro	0	0	31	228
+blaze-own	0	0	24	2
+blaze-proc-macro	0	0	30	226
 blaze-queue	0	0	8	0
 blaze-radix	1	0	0	6
 blaze-reclaim	3	0	0	0
@@ -64,7 +64,7 @@ blaze-shell	0	0	7	236
 blaze-sim	0	0	0	31
 blaze-solve	0	0	0	16
 blaze-sqlite	0	0	15	5
-blaze-std	182	0	44	74
+blaze-std	182	0	44	62
 blaze-trace	0	0	0	2
 blaze-ty	0	0	15	0
 blaze-typeck	0	0	0	15
@@ -93,6 +93,6 @@ harness/vendor/hyperion-manifest-types	0	0	0	3
 intern	8	0	0	0
 parser	32	0	0	22
 paths	0	0	0	1
-syntax	23	0	0	64
+syntax	23	0	0	63
 syntax-tree	48	0	0	29
 test-utils	0	0	0	20

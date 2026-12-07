@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-299 invariants, 51 refinements, 13 reference models.
-By level: 241 tested, 92 simulated, 1 model-checked, 16 proved.
+301 invariants, 51 refinements, 13 reference models.
+By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 
@@ -47,6 +47,10 @@ By level: 241 tested, 92 simulated, 1 model-checked, 16 proved.
   Controls: `enospc_writing_root_before_segment`, `renew_dropping_evicted_root`, `gc_ignoring_foreign_root`, `holed_roots_splitting_fate_group`, `renew_clobbering_newer_root`, `spurious_pointer_swept_under`.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
+- **`segment_cap_rotation_handles_oversized_commits_and_carry`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): oversized commits (streamed + non-streamed) and oversized `carry()` rounds rotate seamlessly across multiple segments `<= segment_most()`, survive crashes, and still refuse single records larger than the segment cap.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`.
+- **`missing_index_segment_recovers_cleanly_without_poisoning_store`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): missing index/root segments never poison the store: segment loss on open/scrub prunes affected fate groups atomically, and pre-existing dangling roots on disk neither block unrelated commits nor block `plan_gc`/`compact`, which self-heal cleanly.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`.
 - **`already_named_never_resurrects_unlinked_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): an `already_named` commit (`start_write_par`, including `carry()` and `Pointer` re-commits) or compaction copy (`named_copy`) NEVER resurrects a segment whose file was retired and unlinked on disk — even when `now_ns - started_ns == 0`. Every fresh reader opens cleanly and reads every committed record byte-for-byte.
   Controls: `already_named_resurrection`, `direct_canonical_segment_write`, `rematerialize_and_unsynced_rename_ordering_bugs`.
 - **`large_segment_crash_never_leaves_partial_canonical_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): multi-piece large segment writes (`> SMALL_SEGMENT_COALESCE_BYTES` or `> commit_piece_bytes`) stage into a unique temporary file, barrier it when durable, and only atomically rename to canonical `seg-<id>` once all pieces complete — so a crash or SIGKILL at any step NEVER leaves a 0-byte, partial, or torn canonical `seg-<id>` on disk.
@@ -972,7 +976,7 @@ By level: 241 tested, 92 simulated, 1 model-checked, 16 proved.
 
 ### blaze-git
 
-- **`naive_flatten_b3_tree`** (`crates/blaze-git/src/merkle_tests.rs`): flattens a `B3Tree` completely into sorted `(path, mode, b3)` rows.
+- **`FlatRow`** (`crates/blaze-git/src/merkle_tests.rs`): flattens a `B3Tree` completely into sorted `(path, mode, b3)` rows.
 - **`ref_ahead_behind`** (`crates/blaze-git/src/tests.rs`): pure sequential symmetric difference on an in-memory DAG.
 
 ### blaze-memchr
@@ -995,7 +999,7 @@ Every promise of a doc comment or an effect attribute and how it is held
 `Evidence:` or `Unverified:`, an effect attribute, a `# Safety` obligation, a proved contract.
 A checked attribute and an obligation are counted, not listed.
 
-6366 claims. By level: 30 none, 481 unverified, 429 obligation, 5379 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
+6367 claims. By level: 30 none, 481 unverified, 430 obligation, 5379 checked, 7 tested, 2 simulated, 0 model-checked, 38 proved.
 
 ### Totals
 
@@ -1009,7 +1013,7 @@ A checked attribute and an obligation are counted, not listed.
 | blaze-cas | 0 | 0 | 1 | 0 | 0 | 2 | 0 | 0 |
 | blaze-check | 0 | 0 | 9 | 0 | 0 | 0 | 0 | 0 |
 | blaze-comptime-sys | 0 | 0 | 2 | 0 | 0 | 0 | 0 | 0 |
-| blaze-core | 0 | 0 | 40 | 0 | 0 | 0 | 0 | 16 |
+| blaze-core | 0 | 0 | 41 | 0 | 0 | 0 | 0 | 16 |
 | blaze-env | 0 | 0 | 0 | 11 | 0 | 0 | 0 | 0 |
 | blaze-expand | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
 | blaze-fixed | 0 | 8 | 1 | 8 | 0 | 0 | 0 | 0 |
@@ -1102,7 +1106,7 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-kit::chunked::Block#3`** *none* none (`crates/blaze-kit/src/chunked.rs:65`): Bits past the domain (in a set's last chunk) are 0.
 - **`blaze-kit::chunked::Block#4`** *none* none (`crates/blaze-kit/src/chunked.rs:66`): `alloc` made this block, for `Layout::new::<Block<A>>()`, and frees it.
 - **`blaze-kit::chunked::Block#5`** *none* none (`crates/blaze-kit/src/chunked.rs:67`): `next` links the block into a list of spare blocks while a combine holds it, else null.
-- **`blaze-ladder::argv::Argv#1`** *none* none (`crates/blaze-ladder/src/argv.rs:30`): 1. `text` holds `name` and each of `rest`, in order, each followed by one NUL byte, and none holds a NUL of its own ([`Argv::new_in`] refuses one). 2. `pointers` holds `1 + rest.len()` pointers, the `i`th to the first byte of argument `i` in `text`, then one null pointer: C's `argv` with `argv[argc] == NULL` (C17 5.1.2.2.1: "argv[argc] shall be a null pointer"). 3. Neither vector grows after `new_in` returns, so the pointers stay where they point until the `Argv` is dropped (moving the `Argv` moves no heap bytes). 4. `1 + rest.len() <= i32::MAX`: `argc` is a C `int`.
+- **`blaze-ladder::argv::Argv#1`** *none* none (`crates/blaze-ladder/src/argv.rs:33`): 1. `text` holds `name` and each of `rest`, in order, each followed by one NUL byte, and none holds a NUL of its own ([`Argv::new_in`] refuses one). 2. `pointers` holds `1 + rest.len()` pointers, the `i`th to the first byte of argument `i` in `text`, then one null pointer: C's `argv` with `argv[argc] == NULL` (C17 5.1.2.2.1: "argv[argc] shall be a null pointer"). 3. Neither vector grows after `new_in` returns, so the pointers stay where they point until the `Argv` is dropped (moving the `Argv` moves no heap bytes). 4. `1 + rest.len() <= i32::MAX`: `argc` is a C `int`.
 - **`blaze-own::alloc_ref::allocate#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:566`): `allocate` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
 - **`blaze-own::alloc_ref::allocate_zeroed#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:573`): `allocate_zeroed` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
 - **`blaze-own::alloc_ref::deallocate#1`** *unverified* trusted (`crates/blaze-own/src/alloc_ref.rs:581`): `deallocate` is pure Unverified: erased Allocator vtable entry never blocks, suspends, or mutates ambient state.
@@ -1232,9 +1236,9 @@ A checked attribute and an obligation are counted, not listed.
 - **`blaze-std::rng::fill#1`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is pure Unverified: SplitMix64::fill writes little-endian u64 draws into out without blocking, suspending, or ambient state.
 - **`blaze-std::rng::fill#2`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is noalloc Unverified: SplitMix64::fill writes directly into out and never allocates.
 - **`blaze-std::rng::fill#3`** *unverified* trusted (`crates/blaze-std/src/rng.rs:59`): `fill` is nonblocking Unverified: SplitMix64::fill is in-memory PRNG arithmetic and never blocks.
-- **`blaze-std::rt::panicking#1`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1137`): `panicking` is nopanic Unverified: std::thread::panicking reads the per-thread panic counter without panicking.
-- **`blaze-std::rt::panicking#2`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1137`): `panicking` is noalloc Unverified: std::thread::panicking reads the per-thread panic counter without allocating.
-- **`blaze-std::rt::panicking#3`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1137`): `panicking` is nonblocking Unverified: std::thread::panicking reads the per-thread panic counter without blocking.
+- **`blaze-std::rt::panicking#1`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1141`): `panicking` is nopanic Unverified: std::thread::panicking reads the per-thread panic counter without panicking.
+- **`blaze-std::rt::panicking#2`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1141`): `panicking` is noalloc Unverified: std::thread::panicking reads the per-thread panic counter without allocating.
+- **`blaze-std::rt::panicking#3`** *unverified* trusted (`crates/blaze-std/src/rt.rs:1141`): `panicking` is nonblocking Unverified: std::thread::panicking reads the per-thread panic counter without blocking.
 - **`blaze-std::streams::handler#1`** *unverified* trusted (`crates/blaze-std/src/streams.rs:94`): `handler` is pure Unverified: Arc::new allocates a fresh Arc for the handler and never mutates ambient state.
 - **`blaze-std::task::said#1`** *unverified* trusted (`crates/blaze-std/src/task.rs:859`): `said` is nopanic Unverified: Any::type_id is a compiler-generated constant TypeId read.
 - **`blaze-std::task::said#2`** *unverified* trusted (`crates/blaze-std/src/task.rs:859`): `said` is noalloc Unverified: Any::type_id allocates nothing.

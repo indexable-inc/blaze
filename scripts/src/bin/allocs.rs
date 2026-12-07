@@ -368,6 +368,7 @@ fn global_lines(text: &str) -> Vec<usize> {
 /// <Type>` block (its signature is the trait's), not a function pointer type (`fn` with no name
 /// after it), not `fn main`.
 fn signature_lines(text: &str, out: &mut Vec<usize>) {
+    let own = own_containers(text);
     let bytes = text.as_bytes();
     // For each `{` open, outermost first: whether it opens an `impl <Trait> for <Type>` block.
     let mut blocks = Vec::new();
@@ -413,7 +414,7 @@ fn signature_lines(text: &str, out: &mut Vec<usize>) {
                         if named
                             && name != "main"
                             && let Some(close) = signature_end(text, end)
-                            && fixes_allocator(&text[end..close])
+                            && fixes_allocator_with(&text[end..close], &own)
                         {
                             line += text[counted..at].matches('\n').count();
                             counted = at;
@@ -429,6 +430,141 @@ fn signature_lines(text: &str, out: &mut Vec<usize>) {
             _ => at + 1,
         };
     }
+}
+
+/// Container names (`Vec`, `String`, `Box`, ...) imported from non-`std`/`alloc` modules (e.g.
+/// `blaze_own::cap::{Vec, String, Box}` or `bstd::vec::Vec`) in `text`. Bare occurrences of these
+/// names are unified 0-byte `using alloc` containers, not `std`'s implicit-allocator types.
+fn own_containers(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        at = match byte {
+            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'*') => comment_end(bytes, at),
+            b'"' => string_end(bytes, at + 1),
+            b'\'' => quote_end(text, at),
+            b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let end = word_end(text, at);
+                if &text[at..end] == "use" {
+                    let semi = find_semi(text, end);
+                    collect_own_use(&text[end..semi], &mut out);
+                    semi.min(bytes.len())
+                } else {
+                    end
+                }
+            }
+            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            _ => at + 1,
+        };
+    }
+    out
+}
+
+/// Byte offset after the `;` ending a `use` item starting at `from` (comments/strings skipped).
+fn find_semi(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        at = match byte {
+            b'/' if next == Some(b'/') => text[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'*') => comment_end(bytes, at),
+            b'"' => string_end(bytes, at + 1),
+            b'\'' => quote_end(text, at),
+            b';' => return at + 1,
+            _ => at + 1,
+        };
+    }
+    bytes.len()
+}
+
+/// Records container leaf names from a non-`std`/`alloc`/`core` `use` tree into `out`.
+fn collect_own_use(tree: &str, out: &mut BTreeSet<String>) {
+    let trimmed = tree.trim().strip_prefix("::").unwrap_or(tree.trim()).trim_start();
+    let head_len = ident_len(trimmed.as_bytes());
+    let head = &trimmed[..head_len];
+    if head.is_empty() || matches!(head, "std" | "alloc" | "core") {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        at = match byte {
+            b'/' if next == Some(b'/') => trimmed[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'*') => comment_end(bytes, at),
+            b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let end = word_end(trimmed, at);
+                let word = &trimmed[at..end];
+                let after = trimmed[end..].trim_start();
+                let is_leaf = after.is_empty() || after.starts_with(',') || after.starts_with('}') || after.starts_with(';');
+                if is_leaf && (word == TEXT || ALLOCATING.iter().any(|(name, _)| *name == word)) {
+                    out.insert(word.to_owned());
+                }
+                end
+            }
+            _ => at + 1,
+        };
+    }
+}
+
+/// Whether `signature` contains a `using` clause binding an explicit allocator (e.g.
+/// `using alloc: Alloc<'_>`), where bare unified containers (`Vec<T>`, `String`, `Box<T>`) are
+/// 0-byte `using alloc` types rather than `std`'s implicit-allocator types.
+fn has_using_alloc(signature: &str) -> bool {
+    let bytes = signature.as_bytes();
+    let mut at = 0;
+    let mut saw_using = false;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        at = match byte {
+            b'/' if next == Some(b'/') => signature[at..].find('\n').map_or(bytes.len(), |n| at + n),
+            b'/' if next == Some(b'*') => comment_end(bytes, at),
+            b'"' => string_end(bytes, at + 1),
+            b'\'' => quote_end(signature, at),
+            b'_' | b'a'..=b'z' | b'A'..=b'Z' => {
+                let end = word_end(signature, at);
+                let word = &signature[at..end];
+                if word == "using" {
+                    saw_using = true;
+                } else if saw_using && (word == "Alloc" || word == "SharedAlloc" || word == "alloc") {
+                    return true;
+                }
+                end
+            }
+            b'0'..=b'9' => at + ident_len(&bytes[at..]),
+            _ => at + 1,
+        };
+    }
+    false
+}
+
+/// Whether the identifier at `at` in `signature` is preceded by `::` (i.e. path-qualified) and,
+/// if so, returns whether the qualifying prefix is `std` or `alloc`.
+fn path_qualifier(signature: &str, at: usize) -> Option<bool> {
+    let before = signature[..at].trim_end();
+    let before = before.strip_suffix("::")?.trim_end();
+    // Walk back to the start of the qualifying path (`std::vec`, `blaze_own::cap`, etc.).
+    let bytes = before.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 {
+        let b = bytes[start - 1];
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b':' {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    let path = before[start..].trim_start_matches(':');
+    let first = path.split("::").next().unwrap_or("");
+    Some(matches!(first, "std" | "alloc"))
 }
 
 /// The byte of the `{` or `;` that ends the signature whose text (after the word `fn`) starts
@@ -467,8 +603,15 @@ fn signature_end(text: &str, from: usize) -> Option<usize> {
 
 /// Whether the signature text `signature` names a type of [`ALLOCATING`] with one type argument
 /// fewer than its form with an allocator, or with `Global` as its last argument, or [`TEXT`]
-/// with no `<..>` after it. Comments, strings and characters are skipped.
+/// with no `<..>` after it. Unified 0-byte `using alloc` containers (imported from non-`std`/
+/// `alloc` modules, or bare in a signature with a `using alloc` clause, or explicitly qualified
+/// with a non-`std`/`alloc` path like `blaze_own::cap::Vec`) are not counted unless given `Global`.
 fn fixes_allocator(signature: &str) -> bool {
+    fixes_allocator_with(signature, &BTreeSet::new())
+}
+
+fn fixes_allocator_with(signature: &str, own: &BTreeSet<String>) -> bool {
+    let using_alloc = has_using_alloc(signature);
     let bytes = signature.as_bytes();
     let mut at = 0;
     // Bounded: every turn moves `at` forward, to the end of the text at most.
@@ -484,15 +627,23 @@ fn fixes_allocator(signature: &str) -> bool {
                 let end = word_end(signature, at);
                 let word = &signature[at..end];
                 let after = signature[end..].trim_start();
-                if word == TEXT && !after.starts_with('<') {
+                let qual = path_qualifier(signature, at);
+                let is_own_cap = match qual {
+                    Some(is_std_or_alloc) => !is_std_or_alloc,
+                    None => using_alloc || own.contains(word),
+                };
+                if word == TEXT && !after.starts_with('<') && !is_own_cap {
                     return true;
                 }
                 if let Some(&(_, arity)) = ALLOCATING.iter().find(|(name, _)| *name == word)
                     && after.starts_with('<')
                     && let Some((count, last)) = type_args(after)
-                    && (count + 1 == arity || (count == arity && (last == GLOBAL || last.ends_with("::Global"))))
                 {
-                    return true;
+                    let explicit_global = count == arity && (last == GLOBAL || last.ends_with("::Global"));
+                    let implicit_default = count + 1 == arity && !is_own_cap;
+                    if explicit_global || implicit_default {
+                        return true;
+                    }
                 }
                 end
             }
@@ -1148,6 +1299,15 @@ fn signatures_selftest(p: &Patterns) {
     expect(lines == [2, 8, 9, 11, 14, 17, 28], &format!("an inherent impl's method is counted: {lines:?}"));
     // Planted: `From`'s impl made inherent, its `from` is counted, at line 24.
     let planted = SIGNATURES.replace("impl<T> From<T> for Kept where T: for<'a> Fn(&'a u8) {", "impl<T> Kept<T> {");
+    // Unified `using alloc` containers (`blaze_own::cap::{Vec, String, Box}` and `using alloc: Alloc<'_>`):
+    // bare `Vec<u8>` / `String` are not counted, while `std::vec::Vec<u8>` and `Vec<u8, Global>` still are.
+    let cap_file = "use blaze_own::cap::{Vec, String};\n\
+                    pub fn ok_cap(v: &mut Vec<u8>) -> String { loop {} }\n\
+                    pub fn ok_using(v: &mut Box<u8>) using alloc: Alloc<'_> {}\n\
+                    pub fn bad_std() -> std::vec::Vec<u8> { loop {} }\n\
+                    pub fn bad_global() -> Vec<u8, Global> { loop {} }\n";
+    let cap_lines = signatures_of(cap_file);
+    expect(cap_lines == [4, 5], &format!("unified using-alloc cap types skipped while std/Global caught: {cap_lines:?}"));
     let lines = signatures_of(&planted);
     expect(lines == [2, 8, 9, 14, 17, 24, 28], &format!("an inherent impl's `from` is counted: {lines:?}"));
     // Planted: the test module's attribute removed, `helper` is a site.

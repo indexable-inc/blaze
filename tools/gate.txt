@@ -1,5 +1,6 @@
-# The gate: every check the tree is held to without compiling the workspace, one row a check, in
-# order. blaze.yaml's `ci` job runs this exact list via scripts/src/bin/gate.rs (zero Python).
+# The gate: every check the tree is held to without compiling the workspace, collapsed to 6
+# parallel rows (one multicall `blaze-scripts` binary; zero Python, zero redundant cold starts).
+# blaze.yaml's `ci` job runs this exact list via scripts/src/bin/gate.rs.
 #
 # A row:  name | seconds | base | command
 #   name     unique, what the run prints
@@ -7,60 +8,19 @@
 #   base     `base`: appends `"base": "<sha>"` to the trailing JSON object; `-`: takes none
 #   command  bash, run from the checkout's root; `$BLAZE_SCRIPTS` is the built scripts' directory
 
-# The agent rules: scripts/src/bin/rules.rs selftest and AGENTS.md / skills match what it generates.
-agent rules selftest | 120 | - | "$BLAZE_SCRIPTS/rules" selftest
-agent rules | 120 | - | "$BLAZE_SCRIPTS/rules" '{"command": "check"}'
-# Live Reality ledger: scripts/src/bin/reality.rs selftest and agents/LIVE_REALITY.md matches live tree.
-reality selftest | 120 | - | "$BLAZE_SCRIPTS/reality" selftest
-reality check | 120 | - | "$BLAZE_SCRIPTS/reality" '{"command": "check"}'
-# The agent knowledge base: scripts/src/bin/kb.rs selftest and agents/kb/*.jsonl schema + sort + staleness ratchet.
-kb selftest | 120 | - | "$BLAZE_SCRIPTS/kb" selftest
-kb check | 120 | - | "$BLAZE_SCRIPTS/kb" '{"command": "check", "max_stale": 0, "max_facts_bytes": 65536, "strict_crates": true}'
-# Docs front matter, index (docs/README.md), and Python allowlist (only shrinks).
-docs selftest | 120 | - | "$BLAZE_SCRIPTS/docs" selftest
-docs | 300 | - | "$BLAZE_SCRIPTS/docs" check
-# Which packages a change touches.
-changed selftest | 120 | - | "$BLAZE_SCRIPTS/changed" selftest
-# Every stated invariant has a control beside it, and docs/plan/invariants.md lists them.
-invariants selftest | 120 | - | "$BLAZE_SCRIPTS/invariants" selftest
-invariants | 300 | - | "$BLAZE_SCRIPTS/invariants" '{"command": "check"}'
-# The Lean proof sources (pure Rust port: zero Python).
-lean sources selftest | 120 | - | "$BLAZE_SCRIPTS/lean_gate" selftest
-lean sources | 300 | - | "$BLAZE_SCRIPTS/lean_gate" '{"command": "sources"}'
-# blaze's registry of rustc's lints matches library/UPSTREAM.
-lint table selftest | 120 | - | "$BLAZE_SCRIPTS/lint_table" selftest
-lint table | 300 | - | "$BLAZE_SCRIPTS/lint_table" '{"command": "check"}'
-# Each hash domain in crates/ is written once outside tests and documented in caches.md.
-hash domains | 300 | - | "$BLAZE_SCRIPTS/domains" '{"root": "."}'
-# The ratchets: global heap, untyped errors, third-party packages, manifests, sys imports,
-# single-pass ambient (std/alloc, sans-io/bare, tests, heap, reach, producers), single-pass
-# blaze-lint (stops, clones, casts, fmt, recursion, discarded, spelling, magic, rustcsites),
-# dups, layouts.
-global heap selftest | 120 | - | "$BLAZE_SCRIPTS/allocs" selftest
-global heap | 300 | base | "$BLAZE_SCRIPTS/allocs" '{"command": "check"}'
-untyped errors selftest | 120 | - | "$BLAZE_SCRIPTS/untyped" selftest
-untyped errors | 300 | base | "$BLAZE_SCRIPTS/untyped" '{"command": "check"}'
-third party selftest | 120 | - | "$BLAZE_SCRIPTS/thirdparty" selftest
-third party (and reached) | 300 | base | "$BLAZE_SCRIPTS/thirdparty" '{"command": "check"}'
-manifests | 120 | - | "$BLAZE_SCRIPTS/thirdparty" '{"command": "manifests-check"}'
-sys imports selftest | 120 | - | "$BLAZE_SCRIPTS/sys_imports" selftest
-ambient selftest | 120 | - | "$BLAZE_SCRIPTS/ambient" selftest
+# 1. All 17 active gate script selftests in one process (rules, reality, kb, docs, invariants,
+#    lean_gate, lint_table, allocs, untyped, thirdparty, ambient, lint_ratchet, homes, dups,
+#    layouts, shaders, gate).
+selftests | 180 | - | "$BLAZE_SCRIPTS/blaze_scripts" selftests
+# 2. Docs, rules, ledgers, invariants, Lean sources, lint table, hash domains, and shader digests.
+docs & ledgers | 300 | - | "$BLAZE_SCRIPTS/blaze_scripts" ledgers
+# 3. Workspace structure & dependencies: homes (orphans + switches + homes), thirdparty (check +
+#    manifests-check), and persisted layouts.
+structure & deps | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" structure '{"command": "all"}'
+# 4. Code ratchets: global heap (allocs), untyped errors, and cross-crate vocab duplicates (dups).
+code ratchets | 300 | base | "$BLAZE_SCRIPTS/blaze_scripts" ratchets '{"command": "all"}'
+# 5. Single-pass parallel ambient ratchets (std/alloc, sans-io/bare, tests, heap, reach, producers).
 ambient ratchets | 300 | base | "$BLAZE_SCRIPTS/ambient" '{"command": "check-all"}'
-# Single-pass blaze-lint ratchets (discarded, spelling, casts, clones, stops, recursion, fmt, magic, rustcsites).
-lint ratchet selftest | 120 | - | "$BLAZE_SCRIPTS/lint_ratchet" selftest
+# 6. Single-pass parallel blaze-lint ratchets (discarded, spelling, casts, clones, stops, recursion,
+#    fmt, magic, rustcsites).
 lint ratchets | 300 | base | "$BLAZE_SCRIPTS/lint_ratchet" '{"command": "check", "suite": "all"}'
-# One concept, one home (rules 24, 30): crates nothing uses, unfinished replacements, each concept's home.
-homes selftest | 120 | - | "$BLAZE_SCRIPTS/homes" selftest
-orphans | 300 | - | "$BLAZE_SCRIPTS/homes" '{"command": "orphans-check"}'
-switches | 120 | base | "$BLAZE_SCRIPTS/homes" '{"command": "switches-check"}'
-homes | 120 | - | "$BLAZE_SCRIPTS/homes" '{"command": "homes-check"}'
-dups selftest | 120 | - | "$BLAZE_SCRIPTS/dups" selftest
-vocab check | 300 | base | "$BLAZE_SCRIPTS/dups" '{"command": "vocab-check"}'
-layouts selftest | 120 | - | "$BLAZE_SCRIPTS/layouts" selftest
-layouts | 300 | base | "$BLAZE_SCRIPTS/layouts" '{"command": "check"}'
-# harness-native-render's checked-in MSL and binding tables (shaders/gen/) name the SHA-256 of the .slang they came from;
-# CI has no slangc, so this holds the digests (`{"command": "check", "slangc": ..}` regenerates where one is).
-shaders selftest | 120 | - | "$BLAZE_SCRIPTS/shaders" selftest
-shaders stale | 120 | - | "$BLAZE_SCRIPTS/shaders" '{"command": "stale"}'
-# The runner's own selftest.
-gate selftest | 120 | - | "$BLAZE_SCRIPTS/gate" selftest

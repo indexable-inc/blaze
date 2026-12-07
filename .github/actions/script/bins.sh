@@ -29,10 +29,13 @@ case "$job" in
   scripts)
     pkg="scripts"
     [ -f tools/gate.txt ] || die "no tools/gate.txt in $(pwd -P): run from the checkout's top"
+    [ -f scripts/src/bin/blaze_scripts.rs ] || die "no scripts/src/bin/blaze_scripts.rs in $(pwd -P)"
     bins=$(
       {
         echo gate
+        echo blaze_scripts
         sed -nE 's/.*\$BLAZE_SCRIPTS\/([A-Za-z0-9_-]+).*/\1/p' tools/gate.txt
+        sed -nE 's/^[[:space:]]*\("([a-z0-9_]+)",[[:space:]]+[a-z0-9_]+::run_cli\),$/\1/p' scripts/src/bin/blaze_scripts.rs
       } | LC_ALL=C sort -u
     )
     ;;
