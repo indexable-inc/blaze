@@ -756,10 +756,10 @@ pub(crate) fn target_of_for(
     frame: &Frame,
 ) -> Result<Targeted, CliError> {
     let triple = target.as_str();
-    let Some(home) = env.home else {
-        return Err(CliError::Text { what: "`HOME` is not set: the toolchain's shelf, which states the target's cfg, cannot be found" });
+    let Some(home_root) = env.home_root() else {
+        return Err(CliError::Text { what: "neither `BLAZE_HOME` nor `HOME` is set: the toolchain's shelf, which states the target's cfg, cannot be found" });
     };
-    let mut shelf = crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(CliError::Shelf)?;
+    let mut shelf = crate::toolchain::HomeShelf::open_root(cx, &env.fs, home_root, frame).map_err(CliError::Shelf)?;
     let id = env.toolchain;
     let manifest = blaze_toolchain::shelf::open_manifest(&mut shelf, id).map_err(CliError::Toolchain)?;
     let view = blaze_toolchain::ToolchainView::open(manifest.as_ref(), id)

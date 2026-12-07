@@ -314,6 +314,7 @@ pub(crate) fn command(
     let mut packages = blaze_own::Vec::new_in(cx.frame());
     // `-p` picks from the engine's unit graph for `run` and `test` alike (R3).
     let mut flags = crate::parse_flags_in(args, cx.frame(), |name| packages.push(name))?;
+    flags.apply_env(env)?;
     if flags.fix.is_some() {
         return Err(CliError::Usage("--fix is `blaze check`'s"));
     }

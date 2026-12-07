@@ -35,7 +35,8 @@ Only the latest release, and `main`, get fixes.
 - **The daemon's socket is for one user.** It lives in a directory that must be owned by
   you with mode 0700, the socket is 0600, and a connection from another user is refused
   before its request is read. `blaze serve --http ADDR` listens on TCP only with a bearer
-  token in `BLAZE_API_TOKEN`. On Windows the directory and peer checks are not implemented.- **The local store is trusted.** Its records carry checksums against damage, not against
+  token in `BLAZE_API_TOKEN`. On Windows the directory and peer checks are not implemented.
+- **The local store is trusted.** Its records carry checksums against damage, not against
   tampering: anyone who can write to blaze's root can put code into your builds. Keep it
   writable by you alone.
 - **There is no shared store.** The blaze of today pulls from and pushes to no remote cache,
@@ -46,3 +47,18 @@ Only the latest release, and `main`, get fixes.
 - **blaze refuses what its checks find, and they are not all of rustc's.** Its borrow checker
   refuses the errors it finds, which is not yet every error rustc gives, so a program rustc
   rejects may build. See [docs/plan/design/flow.md](../docs/plan/design/flow.md).
+
+## Release Signing, Provenance & Immutability
+
+- **OpenSSH `SSHSIG` signatures (`blaze-release` namespace):** Every release signs `SHA256SUMS`,
+  `B3SUMS`, and `manifest.json` (`*.sig`) with the official Ed25519 release signing key whose
+  public key is committed at [`keys/release-signing.pub`](../keys/release-signing.pub)
+  (`SHA256:w0E8nZs7CBtr1AJ7uCyKIsWOsKTNQrfG3ar61sNWncU`). See [`keys/README.md`](../keys/README.md)
+  for exact `ssh-keygen -Y verify` instructions.
+- **GitHub SLSA Build Provenance:** `.github/workflows/release.yaml` publishes signed build
+  provenance attestations via `actions/attest-build-provenance@v2` over all release archives,
+  checksums, and `manifest.json`. Verify with:
+  `gh attestation verify blaze-v<VERSION>-<TRIPLE>.tar.xz --repo indexable-inc/blaze`.
+- **Immutable releases:** Published GitHub Releases and `v*` release tags are immutable (never
+  mutated or clobbered), and immutable `v<version>/*` objects in Cloudflare R2 are written with
+  `--if-none-match "*"` so published release bytes can never be overwritten.

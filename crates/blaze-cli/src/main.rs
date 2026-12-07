@@ -236,6 +236,15 @@ pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&
     Ok(env_var(env, blaze_paths::env_vars::BLAZE_HOME)?.filter(|val| !val.is_empty()))
 }
 
+/// Whether `BLAZE_OFFLINE` is enabled (`1`, `true`, `TRUE`, `yes`, `YES`) in the command's
+/// environment (rule 75, rule 30): enforces hermetic offline mode globally across all subcommands.
+pub(crate) fn env_offline(env: Option<&bstd::env::Env>) -> Result<bool, CliError> {
+    Ok(matches!(
+        env_var(env, blaze_paths::env_vars::BLAZE_OFFLINE)?,
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    ))
+}
+
 /// Resolves the user's home root from the command's environment:
 /// - Unix: `HOME` (exact existing behavior).
 /// - Windows: `HOME` (if set and non-empty), else `USERPROFILE` (`%USERPROFILE%\.blaze`),
@@ -767,6 +776,14 @@ impl<'a> Flags<'a> {
     /// Resolves `--target <TRIPLE>` (defaulting to the host triple when omitted).
     pub(crate) fn target_triple(&self) -> Result<graph::TargetTriple, CliError> {
         graph::TargetTriple::resolve(self.target)
+    }
+
+    /// Applies global environment-variable flag overrides (`BLAZE_OFFLINE=1|true`) onto `self`.
+    pub(crate) fn apply_env(&mut self, env: Option<&bstd::env::Env>) -> Result<(), CliError> {
+        if env_offline(env)? {
+            self.offline = true;
+        }
+        Ok(())
     }
 
     /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments
@@ -1347,6 +1364,34 @@ mod process_name_tests {
             Some(130)
         );
         assert_eq!(exit_code(crate::CliError::Usage("bad flag")), None);
+    }
+
+    #[test]
+    fn blaze_offline_env_enables_flags_offline_globally() {
+        let heap = blaze_own::testing::heap();
+        let env_on = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(
+            &[("BLAZE_OFFLINE", "1")],
+            heap.shared(),
+        ));
+        let env_true = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(
+            &[("BLAZE_OFFLINE", "true")],
+            heap.shared(),
+        ));
+        let env_off = bstd::env::Env::from_vars(bstd::env::Vars::from_pairs_in(
+            &[("BLAZE_OFFLINE", "0")],
+            heap.shared(),
+        ));
+
+        let mut flags = crate::Flags::empty();
+        assert!(!flags.offline);
+        flags.apply_env(Some(&env_off)).expect("env_off");
+        assert!(!flags.offline);
+        flags.apply_env(Some(&env_on)).expect("env_on");
+        assert!(flags.offline);
+
+        let mut flags2 = crate::Flags::empty();
+        flags2.apply_env(Some(&env_true)).expect("env_true");
+        assert!(flags2.offline);
     }
 }
 

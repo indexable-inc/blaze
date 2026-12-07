@@ -652,7 +652,7 @@ pub(crate) fn before_first_phase(
     let named = NamedOrigin::published(cx, fs, net, origin, flags.origin_key, set, &opened.lent, heap)?;
     let clock = phases.clock().clone();
     let lan_peer = match (&named.at, net) {
-        (OriginAt::Http(_), Some(net)) if !cx.is_simulated() => Some(LanSegzPeer {
+        (OriginAt::Http(_), Some(net)) if !cx.is_simulated() && !flags.offline => Some(LanSegzPeer {
             net,
             targets: &DEFAULT_LAN_TARGETS,
             wait: LAN_SEGZ_PROBE_WAIT,

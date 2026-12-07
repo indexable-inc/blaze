@@ -74,6 +74,7 @@ fn env(io: &Io, checkout: &'static str) -> FetchEnv<'static> {
         cert_dir: None,
         rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
         home: Some(HOME),
+        blaze_home: None,
         cargo_home: Some(CARGO_HOME),
         start: Some("/"),
         toolchain: blaze_toolchain::PINNED,
@@ -83,6 +84,7 @@ fn env(io: &Io, checkout: &'static str) -> FetchEnv<'static> {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        offline: false,
         target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
         target_given: false,
         target_sysroot_env: None,
@@ -579,6 +581,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         cert_dir: None,
         rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
         home: Some(home_str),
+        blaze_home: None,
         cargo_home: Some(cargo_str),
         start: Some(checkout.to_str().expect("utf8 checkout")),
         toolchain: blaze_toolchain::PINNED,
@@ -588,6 +591,7 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
         exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
         lan_peer: crate::fetch::LanPeerConfig::DISABLED,
         shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+        offline: false,
         target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
         target_given: false,
         target_sysroot_env: None,
@@ -1640,4 +1644,61 @@ fn private_sparse_registry_crate_fetch_attaches_auth_and_reports_401_redacted() 
     );
     assert!(!rendered.as_str().contains(BAD_TOK), "must NEVER leak token bytes: {}", rendered.as_str());
     assert!(!rendered.as_str().contains(GOOD_TOK), "must NEVER leak token bytes: {}", rendered.as_str());
+}
+
+#[test]
+fn sources_dir_and_sources_native_honor_blaze_home_directly() {
+    let io = Io::simulated(SimWorld::new(710, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+    let mut fetch_env = env(&io, CHECKOUT);
+    fetch_env.home = None;
+    fetch_env.blaze_home = Some("/opt/blaze");
+
+    let native = super::sources_native(&fetch_env, cx.frame()).expect("sources_native with BLAZE_HOME");
+    assert_eq!(native.as_str(), "/opt/blaze/sources", "BLAZE_HOME must not nest an extra `.blaze/`");
+
+    let dir = sources_dir(&cx, &fetch_env).expect("sources_dir under BLAZE_HOME without HOME");
+    let key = Path::new("0123456789abcdef").expect("key path");
+    dir.publish(&cx, &key, Content::bytes(b"pack"), Durable::No).expect("publish into BLAZE_HOME/sources");
+    let direct = Path::new("opt/blaze/sources/0123456789abcdef").expect("direct path");
+    assert!(
+        io.need_fs().expect("fs").root().stat(&cx, &direct).expect("stat").is_some(),
+        "sources record must live directly under BLAZE_HOME/sources"
+    );
+}
+
+#[test]
+fn offline_mode_hard_refuses_uncached_crate_without_network() {
+    let io = Io::simulated(SimWorld::new(711, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+    let sha = [0xab; 32];
+    let lock = lock_text(sha);
+    let mut lockfile = match Lockfile::read(lock.as_str().as_bytes(), blaze_own::testing::heap(), cx.frame()) {
+        Ok(l) => l,
+        Err(words) => panic!("lock refused: {}", words.as_str()),
+    };
+    let unit = unit_c(lockfile.units);
+    let name = Name::new(blaze_drive::Kind::Fetch, unit.key());
+
+    let mut fetch_env = env(&io, CHECKOUT);
+    fetch_env.offline = true;
+    fetch_env.blaze_home = Some("/opt/blaze");
+    fetch_env.home = None;
+
+    // `want_ahead` must not instantiate any network client in offline mode.
+    lockfile.want_ahead(&[unit.key()], &fetch_env);
+
+    let did = run(&cx, &mut lockfile, &fetch_env, name, cx.frame()).expect("offline fetch returns Did, not fatal error");
+    match did {
+        Did::Hole(_, words) => {
+            assert!(
+                words.contains("c 1.0.0") && words.contains("offline mode"),
+                "offline refusal must name missing crate/version and offline mode; got: {words}"
+            );
+        }
+        Did::Done(record) => {
+            assert!(!record.findings.is_empty(), "uncached crate in offline mode must fail loudly");
+        }
+        Did::Failed(failure) => panic!("expected actionable Did::Hole refusal, got {failure:?}"),
+    }
 }

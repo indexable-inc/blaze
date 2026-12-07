@@ -1,33 +1,48 @@
 //! library_archive: archive `library/` as a deterministic `.tar.xz`, check/update `library/DIGEST`,
-//! and generate release `SHA256SUMS` + `B3SUMS` (pure Rust replacement for `harness/library.py`
-//! archive/digest/check and the inline `release.yaml` blake3 Python snippet).
+//! generate release `SHA256SUMS` + `B3SUMS` + `manifest.json`, and sign/verify release metadata
+//! with pure-Blaze OpenSSH `SSHSIG` v1 Ed25519 signatures.
 //!
 //!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "archive", "out": "/tmp/out"}'
 //!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "sums", "dir": "out"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "manifest", "dir": "out", "version": "0.2", "channel": "stable", "commit": "<40-hex>"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "sign", "dir": "out"}'
+//!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "verify", "dir": "out"}'
 //!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "check"}'
 //!     blaze run -q -p scripts-release --bin library_archive -- '{"command": "digest"}'
 //!     blaze run -q -p scripts-release --bin library_archive -- selftest
 
-const DOC: &str = r#"library_archive: deterministic library/ archive, library/DIGEST, and release checksums.
+const DOC: &str = r#"library_archive: deterministic library/ archive, library/DIGEST, release checksums, manifest.json, and SSHSIG signing.
 
     blaze run -q -p scripts-release --bin library_archive -- '{"command": "archive", "out": "<dir>"}'
     blaze run -q -p scripts-release --bin library_archive -- '{"command": "sums", "dir": "<dir>"}'
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "manifest", "dir": "<dir>", "version": "0.2", "channel": "stable", "commit": "<sha>"}'
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "sign", "dir": "<dir>"}'
+    blaze run -q -p scripts-release --bin library_archive -- '{"command": "verify", "dir": "<dir>"}'
     blaze run -q -p scripts-release --bin library_archive -- '{"command": "check"}'
     blaze run -q -p scripts-release --bin library_archive -- '{"command": "digest"}'
     blaze run -q -p scripts-release --bin library_archive -- selftest
 
 The input is one JSON object:
 
-    command   archive  verify library/DIGEST and write <out>/library-<digest>.tar.xz, printing
-                       `digest=<digest>` and `archive=<path>`
-              sums     hash every `blaze-*.tar.{gz,xz}` in <dir>, writing <dir>/SHA256SUMS and
-                       <dir>/B3SUMS in sorted filename order
-              check    verify library/DIGEST matches the BLAKE3 tree digest of library/
-              digest   recompute and write library/DIGEST
-    out       output directory for `archive` (required for `archive`)
-    dir       directory containing release archives for `sums` (required for `sums`)
-    tree      shipped tree name for `archive` ("library")
-    root      repository root (".")
+    command      archive   verify library/DIGEST and write <out>/library-<digest>.tar.xz
+                 sums      hash every `blaze-*.tar.{gz,xz}` in <dir> into SHA256SUMS and B3SUMS
+                 manifest  write deterministic <dir>/manifest.json describing the release & targets
+                 sign      sign SHA256SUMS, B3SUMS, and manifest.json in <dir> into *.sig using
+                           OpenSSH SSHSIG v1 (Ed25519 key from BLAZE_RELEASE_SIGNING_KEY)
+                 verify    verify SHA256SUMS.sig, B3SUMS.sig, and manifest.json.sig in <dir>
+                 check     verify library/DIGEST matches the BLAKE3 tree digest of library/
+                 digest    recompute and write library/DIGEST
+    out          output directory for `archive` (required for `archive`)
+    dir          directory containing release archives (required for `sums`, `manifest`, `sign`, `verify`)
+    version      release version without leading `v`, e.g. "0.2" (required for `manifest`)
+    channel      release channel: "stable" or "canary" (default "canary")
+    commit       full git commit SHA for `manifest`
+    published_at RFC 3339 UTC timestamp for `manifest` (default current UTC time)
+    namespace    OpenSSH SSHSIG namespace for `sign`/`verify`/`manifest` (default "blaze-release")
+    pubkey       optional OpenSSH public key line for `verify`/`manifest` (default keys/release-signing.pub)
+    key_env      env var name carrying the OpenSSH Ed25519 private key PEM (default "BLAZE_RELEASE_SIGNING_KEY")
+    tree         shipped tree name for `archive` ("library")
+    root         repository root (".")
 "#;
 
 use std::{
@@ -39,30 +54,70 @@ use std::{
     process::{Command, Stdio},
 };
 
+use blaze_base64::STANDARD;
 use blaze_fetch::digest::Blake3;
+use blaze_git::ssh_sign::{
+    Ed25519SigningKey, SshKeyError, openssh_ed25519_public_key_blob, parse_openssh_public_key,
+    sign_sshsig_in, verify_sshsig,
+};
 use blaze_script::{
     TempDir, fail,
     input::{self, Fields, Input, InputError},
 };
 
 const SCRIPT: &str = "library_archive";
+const DEFAULT_SIGNING_NAMESPACE: &str = "blaze-release";
+const DEFAULT_KEY_ENV: &str = "BLAZE_RELEASE_SIGNING_KEY";
+const RELEASE_PUBKEY_REL: &str = "keys/release-signing.pub";
+const SIGNED_FILES: [&str; 3] = ["SHA256SUMS", "B3SUMS", "manifest.json"];
 
 struct Args {
     command: String,
     out: String,
     dir: String,
+    version: String,
+    channel: String,
+    commit: String,
+    published_at: String,
+    namespace: String,
+    pubkey: String,
+    key_env: String,
     tree: String,
     root: String,
 }
 
 impl Input for Args {
-    const FIELDS: &'static [&'static str] = &["command", "out", "dir", "tree", "root"];
+    const FIELDS: &'static [&'static str] = &[
+        "command",
+        "out",
+        "dir",
+        "version",
+        "channel",
+        "commit",
+        "published_at",
+        "namespace",
+        "pubkey",
+        "key_env",
+        "tree",
+        "root",
+    ];
 
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
         Ok(Args {
-            command: f.one_of("command", &["archive", "sums", "check", "digest"], None)?,
+            command: f.one_of(
+                "command",
+                &["archive", "sums", "manifest", "sign", "verify", "check", "digest"],
+                None,
+            )?,
             out: f.str("out", Some(""))?,
             dir: f.str("dir", Some(""))?,
+            version: f.str("version", Some(""))?,
+            channel: f.one_of("channel", &["stable", "canary"], Some("canary"))?,
+            commit: f.str("commit", Some(""))?,
+            published_at: f.str("published_at", Some(""))?,
+            namespace: f.str("namespace", Some(DEFAULT_SIGNING_NAMESPACE))?,
+            pubkey: f.str("pubkey", Some(""))?,
+            key_env: f.str("key_env", Some(DEFAULT_KEY_ENV))?,
             tree: f.one_of("tree", &["library"], Some("library"))?,
             root: f.str("root", Some("."))?,
         })
@@ -395,6 +450,334 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
     Ok((sha_path, b3_path, archives.len()))
 }
 
+/// Computes OpenSSH's `SHA256:<unpadded-base64>` fingerprint (identical to `ssh-keygen -lf`)
+/// from a raw 32-byte Ed25519 public key.
+fn openssh_fingerprint_sha256(public_key: &[u8; 32]) -> String {
+    let blob = openssh_ed25519_public_key_blob(public_key);
+    let digest = blaze_sha256::digest(&blob);
+    let mut b64 = [0u8; 64];
+    let len = STANDARD.encode_into(&digest, &mut b64).expect("sha256 base64 fits in 64 bytes");
+    let encoded = std::str::from_utf8(&b64[..len]).expect("base64 ascii").trim_end_matches('=');
+    format!("SHA256:{encoded}")
+}
+
+fn format_ssh_key_error(err: SshKeyError) -> &'static str {
+    match err {
+        SshKeyError::Malformed => "malformed OpenSSH key or SSHSIG envelope",
+        SshKeyError::EncryptedPassphraseRequired => "OpenSSH private key is passphrase-encrypted (unencrypted key required for CI signing)",
+        SshKeyError::HardwareKeyRequiresTouch => "hardware FIDO/Touch-ID OpenSSH key is unsupported for CI signing",
+        SshKeyError::UnsupportedAlgorithm => "unsupported OpenSSH algorithm or SSHSIG namespace (expected ssh-ed25519 + sha512)",
+        SshKeyError::CheckFailed => "Ed25519 key or signature cryptographic verification failed",
+    }
+}
+
+fn with_scratch_alloc<T>(f: impl FnOnce(blaze_own::Alloc<'_>) -> Result<T, String>) -> Result<T, String> {
+    let frame = blaze_mem::Frame::with_reserve(4 << 20, blaze_mem::Tag::Other)
+        .map_err(|e| format!("reserving signing scratch frame: {e:?}"))?;
+    let erased = blaze_own::Erased::new(&frame);
+    f(erased.handle())
+}
+
+fn load_expected_pubkey(root: &Path, explicit_pubkey: &str) -> Result<Option<[u8; 32]>, String> {
+    let line = if !explicit_pubkey.trim().is_empty() {
+        explicit_pubkey.to_owned()
+    } else {
+        let path = root.join(RELEASE_PUBKEY_REL);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?
+    };
+    with_scratch_alloc(|alloc| {
+        parse_openssh_public_key(line.as_bytes(), alloc)
+            .map(Some)
+            .map_err(|e| format!("parsing release public key: {}", format_ssh_key_error(e)))
+    })
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn target_triple_from_archive(version: &str, name: &str) -> Option<String> {
+    let prefix = format!("blaze-v{version}-");
+    let rest = name.strip_prefix(&prefix)?;
+    let triple = rest
+        .strip_suffix(".tar.xz")
+        .or_else(|| rest.strip_suffix(".tar.gz"))
+        .or_else(|| rest.strip_suffix(".zip"))?;
+    if triple.is_empty() {
+        None
+    } else {
+        Some(triple.to_owned())
+    }
+}
+
+fn min_os_for_triple(triple: &str) -> &'static str {
+    match triple {
+        "aarch64-apple-darwin" => "macOS 13.0+",
+        "aarch64-unknown-linux-gnu" | "x86_64-unknown-linux-gnu" => "Linux glibc 2.34+",
+        "x86_64-pc-windows-msvc" => "Windows 10+",
+        "aarch64-pc-windows-msvc" => "Windows 11+",
+        _ => "unknown",
+    }
+}
+
+struct ManifestOpts<'a> {
+    root: &'a Path,
+    dir: &'a Path,
+    version: &'a str,
+    channel: &'a str,
+    commit: &'a str,
+    published_at: &'a str,
+    namespace: &'a str,
+    explicit_pubkey: &'a str,
+}
+
+/// Generates a deterministic, pretty-printed `<dir>/manifest.json` describing the release,
+/// pinned toolchain, compatibility policy, signing identity, and target archives.
+fn write_manifest(opts: &ManifestOpts<'_>) -> Result<PathBuf, String> {
+    if opts.version.is_empty() {
+        return Err("field `version` is required for `manifest`".to_owned());
+    }
+    let clean_ver = opts.version.trim().trim_start_matches('v');
+    let pinned_nightly = fs::read_to_string(opts.root.join("pins/toolchain"))
+        .map_err(|e| format!("reading pins/toolchain: {e}"))?
+        .trim()
+        .to_owned();
+    let toolchain_pin_digest = fs::read_to_string(opts.root.join("crates/blaze-toolchain/PINNED"))
+        .map_err(|e| format!("reading crates/blaze-toolchain/PINNED: {e}"))?
+        .trim()
+        .to_owned();
+    let library_digest = fs::read_to_string(opts.root.join("library/DIGEST"))
+        .map_err(|e| format!("reading library/DIGEST: {e}"))?
+        .trim()
+        .to_owned();
+
+    let signing_key_fingerprint = match load_expected_pubkey(opts.root, opts.explicit_pubkey)? {
+        Some(pk) => openssh_fingerprint_sha256(&pk),
+        None => String::new(),
+    };
+    let published_at = if opts.published_at.trim().is_empty() {
+        utc_now_rfc3339()
+    } else {
+        opts.published_at.trim().to_owned()
+    };
+    let namespace = if opts.namespace.is_empty() { DEFAULT_SIGNING_NAMESPACE } else { opts.namespace };
+
+    let mut targets = Vec::new();
+    for entry in fs::read_dir(opts.dir).map_err(|e| format!("reading {}: {e}", opts.dir.display()))? {
+        let entry = entry.map_err(|e| format!("reading entry in {}: {e}", opts.dir.display()))?;
+        let path = entry.path();
+        let meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(triple) = target_triple_from_archive(clean_ver, &name) else {
+            continue;
+        };
+        let data = fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let per_archive_sig = format!("{name}.sig");
+        let signature = if opts.dir.join(&per_archive_sig).is_file() {
+            per_archive_sig
+        } else {
+            "SHA256SUMS.sig".to_owned()
+        };
+        targets.push((
+            name,
+            triple,
+            sha256_hex(&data),
+            blake3_hex(&data),
+            data.len() as u64,
+            signature,
+        ));
+    }
+    targets.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    if targets.is_empty() {
+        return Err(format!(
+            "{}: no blaze-v{clean_ver}-<triple>.tar.{{xz,gz}} archives found for manifest.json",
+            opts.dir.display()
+        ));
+    }
+
+    let rustc_version = blaze_pins::RUSTC_VERSION;
+    let rustc_release = blaze_pins::RELEASE;
+    let (maj, min, patch) = blaze_pins::RUSTC_RELEASE_TRIPLE;
+    let msrv_ceiling = format!("{maj}.{min}.{patch}");
+
+    let mut json = String::new();
+    let _ = writeln!(json, "{{");
+    let _ = writeln!(json, "  \"schema_version\": 1,");
+    let _ = writeln!(json, "  \"version\": {},", json_escape(clean_ver));
+    let _ = writeln!(json, "  \"channel\": {},", json_escape(opts.channel));
+    let _ = writeln!(json, "  \"commit\": {},", json_escape(opts.commit.trim()));
+    let _ = writeln!(json, "  \"published_at\": {},", json_escape(&published_at));
+    let _ = writeln!(json, "  \"pinned_nightly\": {},", json_escape(&pinned_nightly));
+    let _ = writeln!(json, "  \"rustc_version\": {},", json_escape(rustc_version));
+    let _ = writeln!(json, "  \"supported_rust_editions\": [\"2015\", \"2018\", \"2021\", \"2024\"],");
+    let _ = writeln!(json, "  \"supported_rust_versions\": {{");
+    let _ = writeln!(json, "    \"max_supported\": {},", json_escape(&msrv_ceiling));
+    let _ = writeln!(json, "    \"rustc_release\": {},", json_escape(rustc_release));
+    let _ = writeln!(json, "    \"min_tested\": \"1.56.0\",");
+    let _ = writeln!(
+        json,
+        "    \"msrv_policy\": {}",
+        json_escape("Supports Rust editions 2015, 2018, 2021, and 2024 up to the bundled pinned std/rustc release; crates declaring a newer package.rust-version are refused with a diagnostic.")
+    );
+    let _ = writeln!(json, "  }},");
+    let _ = writeln!(json, "  \"toolchain_pin_digest\": {},", json_escape(&toolchain_pin_digest));
+    let _ = writeln!(json, "  \"library_digest\": {},", json_escape(&library_digest));
+    let _ = writeln!(json, "  \"signing_key_fingerprint\": {},", json_escape(&signing_key_fingerprint));
+    let _ = writeln!(json, "  \"signing_namespace\": {},", json_escape(namespace));
+    let _ = writeln!(json, "  \"targets\": [");
+    for (idx, (archive, triple, sha256, blake3, bytes, signature)) in targets.iter().enumerate() {
+        let min_os = min_os_for_triple(triple);
+        let _ = writeln!(json, "    {{");
+        let _ = writeln!(json, "      \"triple\": {},", json_escape(triple));
+        let _ = writeln!(json, "      \"archive\": {},", json_escape(archive));
+        let _ = writeln!(json, "      \"sha256\": {},", json_escape(sha256));
+        let _ = writeln!(json, "      \"blake3\": {},", json_escape(blake3));
+        let _ = writeln!(json, "      \"bytes\": {bytes},");
+        let _ = writeln!(json, "      \"signature\": {},", json_escape(signature));
+        let _ = writeln!(json, "      \"min_os\": {}", json_escape(min_os));
+        if idx + 1 < targets.len() {
+            let _ = writeln!(json, "    }},");
+        } else {
+            let _ = writeln!(json, "    }}");
+        }
+    }
+    let _ = writeln!(json, "  ]");
+    let _ = writeln!(json, "}}");
+
+    let manifest_path = opts.dir.join("manifest.json");
+    fs::write(&manifest_path, json).map_err(|e| format!("writing {}: {e}", manifest_path.display()))?;
+    Ok(manifest_path)
+}
+
+/// Signs `SHA256SUMS`, `B3SUMS`, and `manifest.json` in `dir` using an OpenSSH Ed25519 private
+/// key PEM, self-verifies every generated `*.sig`, and checks against `keys/release-signing.pub`
+/// if present.
+fn sign_release_dir(
+    root: &Path,
+    dir: &Path,
+    namespace: &str,
+    private_key_pem: &[u8],
+    explicit_pubkey: &str,
+) -> Result<String, String> {
+    let key = with_scratch_alloc(|alloc| {
+        Ed25519SigningKey::parse_openssh_private_key(private_key_pem, alloc)
+            .map_err(|e| format!("parsing signing private key: {}", format_ssh_key_error(e)))
+    })?;
+    let fp = openssh_fingerprint_sha256(key.public_key());
+    if let Some(expected_pk) = load_expected_pubkey(root, explicit_pubkey)?
+        && expected_pk != *key.public_key()
+    {
+        return Err(format!(
+            "signing key fingerprint mismatch: private key is {fp}, expected {}",
+            openssh_fingerprint_sha256(&expected_pk)
+        ));
+    }
+
+    for file_name in SIGNED_FILES {
+        let target = dir.join(file_name);
+        if !target.is_file() {
+            return Err(format!("missing required release metadata file to sign: {}", target.display()));
+        }
+        let payload = fs::read(&target).map_err(|e| format!("reading {}: {e}", target.display()))?;
+        let armored = with_scratch_alloc(|alloc| {
+            let sig = sign_sshsig_in(&key, namespace, &payload, alloc);
+            let mut text = sig.as_str().to_owned();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let verified_pk = verify_sshsig(text.as_bytes(), namespace, &payload, alloc)
+                .map_err(|e| format!("self-verifying {file_name}.sig: {}", format_ssh_key_error(e)))?;
+            if verified_pk != *key.public_key() {
+                return Err(format!("self-verification public key mismatch for {file_name}.sig"));
+            }
+            Ok(text)
+        })?;
+        let sig_path = dir.join(format!("{file_name}.sig"));
+        fs::write(&sig_path, armored.as_bytes())
+            .map_err(|e| format!("writing {}: {e}", sig_path.display()))?;
+    }
+    Ok(fp)
+}
+
+/// Verifies `SHA256SUMS.sig`, `B3SUMS.sig`, and `manifest.json.sig` in `dir` against the
+/// expected OpenSSH Ed25519 public key.
+fn verify_release_dir(
+    root: &Path,
+    dir: &Path,
+    namespace: &str,
+    explicit_pubkey: &str,
+) -> Result<String, String> {
+    let expected_pk = load_expected_pubkey(root, explicit_pubkey)?.ok_or_else(|| {
+        format!("no public key given and {} does not exist", root.join(RELEASE_PUBKEY_REL).display())
+    })?;
+    let expected_fp = openssh_fingerprint_sha256(&expected_pk);
+    for file_name in SIGNED_FILES {
+        let payload_path = dir.join(file_name);
+        let sig_path = dir.join(format!("{file_name}.sig"));
+        let payload = fs::read(&payload_path)
+            .map_err(|e| format!("reading {}: {e}", payload_path.display()))?;
+        let sig_bytes = fs::read(&sig_path)
+            .map_err(|e| format!("reading {}: {e}", sig_path.display()))?;
+        let got_pk = with_scratch_alloc(|alloc| {
+            verify_sshsig(&sig_bytes, namespace, &payload, alloc)
+                .map_err(|e| format!("verifying {}: {}", sig_path.display(), format_ssh_key_error(e)))
+        })?;
+        if got_pk != expected_pk {
+            return Err(format!(
+                "{}: signed by key {}, expected {}",
+                sig_path.display(),
+                openssh_fingerprint_sha256(&got_pk),
+                expected_fp
+            ));
+        }
+    }
+    Ok(expected_fp)
+}
+
 fn run_archive(root: &Path, out: &str) -> Result<(), String> {
     if out.is_empty() {
         return Err("field `out` is required for `archive`".to_owned());
@@ -535,6 +918,65 @@ fn verify_selftest() -> Result<(), String> {
         return Err(format!("B3SUMS mismatch:\ngot:\n{got_b3}\nwant:\n{want_b3}"));
     }
 
+    // Verify `manifest` + pure-Blaze SSHSIG `sign` + `verify` round-trip.
+    let rel_root = tmp.path().join("repo");
+    fs::create_dir_all(rel_root.join("pins")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(rel_root.join("crates/blaze-toolchain")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(rel_root.join("library")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(rel_root.join("keys")).map_err(|e| e.to_string())?;
+    fs::write(rel_root.join("pins/toolchain"), "nightly-2026-10-27\n").map_err(|e| e.to_string())?;
+    fs::write(rel_root.join("crates/blaze-toolchain/PINNED"), "0".repeat(64) + "\n").map_err(|e| e.to_string())?;
+    fs::write(rel_root.join("library/DIGEST"), "1".repeat(64) + "\n").map_err(|e| e.to_string())?;
+
+    let test_key = Ed25519SigningKey::from_seed([0x42u8; 32]);
+    let (test_priv_pem, test_pub_line) = with_scratch_alloc(|alloc| {
+        let priv_pem = test_key.encode_openssh_private_key("test@blaze.ix.dev", 0x1234_5678, alloc);
+        let pub_line = test_key.encode_openssh_public_key("test@blaze.ix.dev", alloc);
+        Ok((priv_pem.as_str().to_owned(), pub_line.as_str().to_owned()))
+    })?;
+    fs::write(rel_root.join(RELEASE_PUBKEY_REL), &test_pub_line).map_err(|e| e.to_string())?;
+
+    let rel_dir = tmp.path().join("release_out");
+    fs::create_dir_all(&rel_dir).map_err(|e| e.to_string())?;
+    fs::write(rel_dir.join("blaze-v0.2-aarch64-apple-darwin.tar.xz"), b"fake-macos-tar").map_err(|e| e.to_string())?;
+    fs::write(rel_dir.join("blaze-v0.2-x86_64-unknown-linux-gnu.tar.xz"), b"fake-linux-tar").map_err(|e| e.to_string())?;
+    write_sums(&rel_dir)?;
+    let manifest_path = write_manifest(&ManifestOpts {
+        root: &rel_root,
+        dir: &rel_dir,
+        version: "0.2",
+        channel: "stable",
+        commit: "abcdef0123456789abcdef0123456789abcdef01",
+        published_at: "2026-12-07T18:00:00Z",
+        namespace: DEFAULT_SIGNING_NAMESPACE,
+        explicit_pubkey: "",
+    })?;
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    for required in [
+        "\"version\": \"0.2\"",
+        "\"channel\": \"stable\"",
+        "\"pinned_nightly\": \"nightly-2026-10-27\"",
+        "\"supported_rust_editions\": [\"2015\", \"2018\", \"2021\", \"2024\"]",
+        "\"signing_namespace\": \"blaze-release\"",
+        "\"triple\": \"aarch64-apple-darwin\"",
+        "\"min_os\": \"macOS 13.0+\"",
+        "\"triple\": \"x86_64-unknown-linux-gnu\"",
+        "\"min_os\": \"Linux glibc 2.34+\"",
+    ] {
+        if !manifest_text.contains(required) {
+            return Err(format!("manifest.json missing expected entry {required}:\n{manifest_text}"));
+        }
+    }
+    let fp = sign_release_dir(&rel_root, &rel_dir, DEFAULT_SIGNING_NAMESPACE, test_priv_pem.as_bytes(), "")?;
+    let verified_fp = verify_release_dir(&rel_root, &rel_dir, DEFAULT_SIGNING_NAMESPACE, "")?;
+    if fp != verified_fp || !fp.starts_with("SHA256:") {
+        return Err(format!("signing fingerprint mismatch: {fp} vs {verified_fp}"));
+    }
+    fs::write(rel_dir.join("SHA256SUMS"), b"tampered\n").map_err(|e| e.to_string())?;
+    if verify_release_dir(&rel_root, &rel_dir, DEFAULT_SIGNING_NAMESPACE, "").is_ok() {
+        return Err("tampered SHA256SUMS unexpectedly passed signature verification".to_owned());
+    }
+
     // Strict input parsing refuses unknown fields.
     let bad = input::read(r#"{"command": "check", "extra": true}"#).and_then(|v| input::of::<Args>(&v, ""));
     if bad.is_ok() {
@@ -567,6 +1009,51 @@ fn main() {
                 Err("field `dir` is required for `sums`".to_owned())
             } else {
                 write_sums(Path::new(&given.dir)).map(|_| ())
+            }
+        }
+        "manifest" => {
+            if given.dir.is_empty() {
+                Err("field `dir` is required for `manifest`".to_owned())
+            } else {
+                write_manifest(&ManifestOpts {
+                    root,
+                    dir: Path::new(&given.dir),
+                    version: &given.version,
+                    channel: &given.channel,
+                    commit: &given.commit,
+                    published_at: &given.published_at,
+                    namespace: &given.namespace,
+                    explicit_pubkey: &given.pubkey,
+                })
+                .map(|path| println!("manifest={}", path.display()))
+            }
+        }
+        "sign" => {
+            if given.dir.is_empty() {
+                Err("field `dir` is required for `sign`".to_owned())
+            } else {
+                match std::env::var(&given.key_env) {
+                    Ok(pem) if !pem.trim().is_empty() => sign_release_dir(
+                        root,
+                        Path::new(&given.dir),
+                        &given.namespace,
+                        pem.as_bytes(),
+                        &given.pubkey,
+                    )
+                    .map(|fp| println!("fingerprint={fp}")),
+                    _ => Err(format!(
+                        "signing key environment variable `{}` is unset or empty",
+                        given.key_env
+                    )),
+                }
+            }
+        }
+        "verify" => {
+            if given.dir.is_empty() {
+                Err("field `dir` is required for `verify`".to_owned())
+            } else {
+                verify_release_dir(root, Path::new(&given.dir), &given.namespace, &given.pubkey)
+                    .map(|fp| println!("verified={fp}"))
             }
         }
         "check" => run_check(root),
@@ -606,5 +1093,67 @@ mod tests {
         let expected = blake3_hex(expected_manifest.as_bytes());
         let actual = digest_of(root).expect("digest_of");
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn sshsig_release_signatures_verify_with_system_ssh_keygen() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("workspace root");
+        let committed_pk = load_expected_pubkey(repo_root, "")
+            .expect("load keys/release-signing.pub")
+            .expect("keys/release-signing.pub must exist");
+        assert_eq!(
+            openssh_fingerprint_sha256(&committed_pk),
+            "SHA256:w0E8nZs7CBtr1AJ7uCyKIsWOsKTNQrfG3ar61sNWncU"
+        );
+
+        let tmp = TempDir::new("blaze-sshsig-interop").expect("tempdir");
+        let key = Ed25519SigningKey::from_seed([0x99u8; 32]);
+        let (priv_pem, pub_line) = with_scratch_alloc(|alloc| {
+            Ok((
+                key.encode_openssh_private_key("blaze-release@ix.dev", 0xCAFE_BABE, alloc).as_str().to_owned(),
+                key.encode_openssh_public_key("blaze-release@ix.dev", alloc).as_str().to_owned(),
+            ))
+        })
+        .expect("encode test key");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+        fs::write(out_dir.join("SHA256SUMS"), b"deadbeef  blaze-v0.2-aarch64-apple-darwin.tar.xz\n").expect("sums");
+        fs::write(out_dir.join("B3SUMS"), b"cafebabe  blaze-v0.2-aarch64-apple-darwin.tar.xz\n").expect("b3");
+        fs::write(out_dir.join("manifest.json"), b"{\"version\":\"0.2\"}\n").expect("manifest");
+
+        sign_release_dir(tmp.path(), &out_dir, DEFAULT_SIGNING_NAMESPACE, priv_pem.as_bytes(), &pub_line)
+            .expect("sign_release_dir");
+        verify_release_dir(tmp.path(), &out_dir, DEFAULT_SIGNING_NAMESPACE, &pub_line)
+            .expect("verify_release_dir");
+
+        if Command::new("ssh-keygen").arg("-V").output().is_ok() {
+            let allowed = tmp.path().join("allowed_signers");
+            fs::write(&allowed, format!("blaze-release@ix.dev {}", pub_line.trim())).expect("allowed_signers");
+            for name in SIGNED_FILES {
+                let payload_file = fs::File::open(out_dir.join(name)).expect("open payload");
+                let status = Command::new("ssh-keygen")
+                    .args([
+                        "-Y",
+                        "verify",
+                        "-f",
+                        allowed.to_str().expect("utf8"),
+                        "-I",
+                        "blaze-release@ix.dev",
+                        "-n",
+                        DEFAULT_SIGNING_NAMESPACE,
+                        "-s",
+                        out_dir.join(format!("{name}.sig")).to_str().expect("utf8"),
+                    ])
+                    .stdin(Stdio::from(payload_file))
+                    .output()
+                    .expect("run ssh-keygen -Y verify");
+                assert!(
+                    status.status.success(),
+                    "ssh-keygen -Y verify failed for {name}: stdout={} stderr={}",
+                    String::from_utf8_lossy(&status.stdout),
+                    String::from_utf8_lossy(&status.stderr)
+                );
+            }
+        }
     }
 }

@@ -25,6 +25,7 @@
       BLAZE_VERSION         Specific release version (e.g. '0.2' or 'v0.2.0')
       BLAZE_HOME            Installation root (default: %USERPROFILE%\.blaze)
       BLAZE_ARCHIVE         Local .zip, .tar.gz, or .tar.xz release archive to install directly
+      BLAZE_VERIFY_SIG      Set to '1' to require OpenSSH signature verification of SHA256SUMS
       BLAZE_NO_TOOLCHAIN    Set to '1' to skip initial toolchain warm-up
       BLAZE_NO_COMPLETIONS  Set to '1' to skip installing shell completions
 
@@ -41,6 +42,7 @@ param(
     [string]$Channel = $env:BLAZE_CHANNEL,
     [ValidateSet('releases', 'github')]
     [string]$Source = $(if ($env:BLAZE_RELEASE_SOURCE) { $env:BLAZE_RELEASE_SOURCE } else { 'releases' }),
+    [switch]$VerifySig,
     [switch]$NoToolchain,
     [switch]$NoCompletions,
     [switch]$NoPathUpdate,
@@ -56,6 +58,11 @@ if (([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType
 
 $Repo = if ($env:BLAZE_REPO) { $env:BLAZE_REPO } else { 'indexable-inc/blaze' }
 $Releases = if ($env:BLAZE_RELEASES) { $env:BLAZE_RELEASES.TrimEnd('/') } else { 'https://blaze-releases.ix.dev' }
+# Official Ed25519 release signing public key (keys/release-signing.pub; SHA256:w0E8nZs7CBtr1AJ7uCyKIsWOsKTNQrfG3ar61sNWncU).
+$SigningPubKey = if ($env:BLAZE_RELEASE_SIGNING_PUBKEY) { $env:BLAZE_RELEASE_SIGNING_PUBKEY } else { 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMJpoalwWeJ1VzOol1EQh6vDYgcnn9fTxWWfNDzOrSJk blaze-release@ix.dev' }
+$SigningIdentity = if ($env:BLAZE_RELEASE_SIGNING_IDENTITY) { $env:BLAZE_RELEASE_SIGNING_IDENTITY } else { 'blaze-release@ix.dev' }
+$SigningNamespace = 'blaze-release'
+$RequireSig = $VerifySig.IsPresent -or ($env:BLAZE_VERIFY_SIG -and $env:BLAZE_VERIFY_SIG -ne '0')
 $ArchiveOverride = $env:BLAZE_ARCHIVE
 $SkipToolchain = $NoToolchain.IsPresent -or ($env:BLAZE_NO_TOOLCHAIN -eq '1')
 $SkipCompletions = $NoCompletions.IsPresent -or ($env:BLAZE_NO_COMPLETIONS -eq '1')
@@ -157,6 +164,56 @@ function Verify-Sha256([string]$FilePath, [string]$ExpectedHash, [string]$AssetL
     }
 }
 
+function Verify-OpenSshSig([string]$SigUrl, [string]$PayloadPath, [string]$WorkDir, [string]$ReleaseTag) {
+    $SigPath = Join-Path $WorkDir 'SHA256SUMS.sig'
+    $HasSig = $false
+    try {
+        Invoke-WebRequest -Uri $SigUrl -OutFile $SigPath -Headers $Headers -UseBasicParsing -TimeoutSec 60
+        $HasSig = $true
+    } catch {
+        if ($RequireSig) {
+            Fail "BLAZE_VERIFY_SIG=1 was requested, but $SigUrl could not be downloaded." $_.Exception.Message
+        }
+        Step "no SHA256SUMS.sig published for $ReleaseTag; verifying download with SHA256SUMS"
+        return
+    }
+    if ($HasSig) {
+        $SshKeygen = Get-Command ssh-keygen.exe -ErrorAction SilentlyContinue
+        if (-not $SshKeygen) {
+            $SshKeygen = Get-Command ssh-keygen -ErrorAction SilentlyContinue
+        }
+        if (-not $SshKeygen) {
+            if ($RequireSig) {
+                Fail 'BLAZE_VERIFY_SIG=1 requires ssh-keygen on PATH to verify SHA256SUMS.sig, and ssh-keygen was not found.' `
+                    'Enable Windows OpenSSH Client or unset BLAZE_VERIFY_SIG.'
+            }
+            Step 'ssh-keygen not found; skipping OpenSSH signature verification (set BLAZE_VERIFY_SIG=1 to require it)'
+            return
+        }
+        $AllowedPath = Join-Path $WorkDir 'allowed_signers'
+        Write-Utf8NoBom -FilePath $AllowedPath -Text "$SigningIdentity $SigningPubKey`n"
+        $Psi = New-Object System.Diagnostics.ProcessStartInfo
+        $Psi.FileName = $SshKeygen.Source
+        $Psi.Arguments = "-Y verify -f `"$AllowedPath`" -I `"$SigningIdentity`" -n `"$SigningNamespace`" -s `"$SigPath`""
+        $Psi.RedirectStandardInput = $true
+        $Psi.RedirectStandardOutput = $true
+        $Psi.RedirectStandardError = $true
+        $Psi.UseShellExecute = $false
+        $Proc = [System.Diagnostics.Process]::Start($Psi)
+        $PayloadBytes = [System.IO.File]::ReadAllBytes($PayloadPath)
+        $Proc.StandardInput.BaseStream.Write($PayloadBytes, 0, $PayloadBytes.Length)
+        $Proc.StandardInput.Close()
+        $StdOut = $Proc.StandardOutput.ReadToEnd()
+        $StdErr = $Proc.StandardError.ReadToEnd()
+        $Proc.WaitForExit()
+        if ($Proc.ExitCode -ne 0) {
+            Fail "OpenSSH signature verification of SHA256SUMS failed for $ReleaseTag; refusing to install." `
+                "$StdOut`n$StdErr`nExpected signer: $SigningIdentity ($SigningNamespace)"
+        }
+        Step "verified OpenSSH signature on SHA256SUMS ($SigningIdentity)"
+    }
+}
+
 # Create isolated temp directory.
 $TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("blaze-install-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
@@ -209,6 +266,8 @@ try {
             Fail "the list of blaze's releases could not be read; is the network up?" `
                 "$($_.Exception.Message)`n$SumsUrl"
         }
+
+        Verify-OpenSshSig -SigUrl "$Releases/$Tag/SHA256SUMS.sig" -PayloadPath $SumsPath -WorkDir $TempDir -ReleaseTag $Tag
 
         $Sums = Parse-Sha256Sums (Get-Content -LiteralPath $SumsPath -Raw)
         $Candidates = @("blaze-$Tag-$Target.zip", "blaze-$Tag-$Target.tar.xz", "blaze-$Tag-$Target.tar.gz")

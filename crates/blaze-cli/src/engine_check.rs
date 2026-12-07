@@ -790,13 +790,14 @@ pub(crate) fn warm_toolchain(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    let (flags, fresh, target) = match parse_warm_toolchain_args(args)? {
+    let (mut flags, fresh, target) = match parse_warm_toolchain_args(args)? {
         WarmToolchainParsed::Help => {
             out.line(cx, WARM_TOOLCHAIN_USAGE)?;
             return Ok(Status::OK);
         }
         WarmToolchainParsed::Run { flags, fresh, target } => (flags, fresh, target),
     };
+    flags.apply_env(env)?;
     let request = request_frame()?;
     let home_var = crate::user_home(env)?;
     let home_root = crate::store::HomeRoot::from_env(env)?;
@@ -891,7 +892,8 @@ fn serve(
 ) -> Result<Status, CliError> {
     let request = request_frame()?;
     let mut raw_packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&request);
-    let flags = crate::parse_flags_in(args, &request, |pkg| raw_packages.push(pkg))?;
+    let mut flags = crate::parse_flags_in(args, &request, |pkg| raw_packages.push(pkg))?;
+    flags.apply_env(env)?;
     let check_packages: &[&str] = raw_packages.into_bump_slice();
     let status = edge(cx, fs, env, net, host, out, err, phases, heap, &flags, why, &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, unsafe_policy, .. } = edge;
@@ -1295,6 +1297,7 @@ fn edge_at<'l, R>(
     then: impl for<'f> FnOnce(Edge<'f>, &mut Phases) -> Result<R, CliError>,
 ) -> Result<R, CliError> {
     let var = |name: &str| -> Result<Option<&str>, CliError> { crate::env_var(env, name) };
+    let offline = flags.offline || crate::env_offline(env)?;
     // The named origin, opened as `check-old` opens it (main.rs): a miss is read from it.
     // Declared before `shown`: the request's options and what it prints share one lifetime
     // (`checking` takes `&mut Shown<'f>`), so the origin must outlive the printer's state.
@@ -1305,7 +1308,7 @@ fn edge_at<'l, R>(
     crate::store::remote_cas_client::with_remote_cas_session(
         env,
         flags.remote_cache,
-        flags.offline || cx.is_simulated(),
+        offline || cx.is_simulated(),
         heap,
         |remote_cas| {
     // The open checkout's parts, each a phase (rule 17): its 22 ms on tempo (score-c1725wave42)
@@ -1432,7 +1435,7 @@ fn edge_at<'l, R>(
     };
     let cert_file = var("SSL_CERT_FILE")?;
     let cert_dir = var("SSL_CERT_DIR")?;
-    let shelf_mode = if flags.offline || cx.is_simulated() {
+    let shelf_mode = if offline || cx.is_simulated() {
         blaze_proc_macro::clang_shelf::ShelfMode::Offline
     } else {
         blaze_proc_macro::clang_shelf::ShelfMode::Online
@@ -1482,8 +1485,13 @@ fn edge_at<'l, R>(
         sdk,
         linux_sysroot: Ok(None),
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
-        lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
+        lan_peer: if offline {
+            crate::fetch::LanPeerConfig::DISABLED
+        } else {
+            crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?)
+        },
         shelf_mode,
+        offline,
         target,
         target_given,
         target_sysroot_env,
@@ -3418,7 +3426,8 @@ pub(crate) fn open_pinned_standing<R>(
     };
     let cert_file = var("SSL_CERT_FILE")?;
     let cert_dir = var("SSL_CERT_DIR")?;
-    let shelf_mode = if cx.is_simulated() {
+    let offline = crate::env_offline(env)?;
+    let shelf_mode = if offline || cx.is_simulated() {
         blaze_proc_macro::clang_shelf::ShelfMode::Offline
     } else {
         blaze_proc_macro::clang_shelf::ShelfMode::Online
@@ -3460,8 +3469,13 @@ pub(crate) fn open_pinned_standing<R>(
         sdk,
         linux_sysroot: Ok(None),
         exe_dir: exe_dir.as_ref().map(|dir| dir.as_str()).map_err(|why| *why),
-        lan_peer: crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?),
+        lan_peer: if offline {
+            crate::fetch::LanPeerConfig::DISABLED
+        } else {
+            crate::fetch::LanPeerConfig::from_env(var("BLAZE_NO_LAN_PEER")?)
+        },
         shelf_mode,
+        offline,
         target: pinned_target,
         target_given: false,
         target_sysroot_env: None,
@@ -5002,6 +5016,7 @@ pub(crate) struct Place<'f> {
     pub(crate) exe_dir: Result<&'f str, crate::fetch::ExeDirWhy>,
     pub(crate) lan_peer: crate::fetch::LanPeerConfig,
     pub(crate) shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
+    pub(crate) offline: bool,
     pub(crate) target: crate::graph::TargetTriple,
     pub(crate) target_given: bool,
     pub(crate) target_sysroot_env: Option<&'f str>,
@@ -5025,6 +5040,7 @@ impl<'f> Place<'f> {
             cert_dir: self.cert_dir,
             rustflags: self.rustflags,
             home: self.home,
+            blaze_home: self.blaze_home,
             cargo_home: self.cargo_home,
             start: self.start,
             toolchain,
@@ -5034,6 +5050,7 @@ impl<'f> Place<'f> {
             exe_dir: self.exe_dir,
             lan_peer: self.lan_peer,
             shelf_mode: self.shelf_mode,
+            offline: self.offline,
             target: self.target,
             target_given: self.target_given,
             target_sysroot_env: self.target_sysroot_env,
@@ -16956,6 +16973,7 @@ mod r4_tests {
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: crate::fetch::LanPeerConfig::DISABLED,
                 shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+                offline: true,
                 target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
                 target_given: false,
                 target_sysroot_env: None,

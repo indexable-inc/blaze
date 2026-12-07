@@ -7,17 +7,18 @@
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.2
 #
 # It downloads the release built for this machine (macOS on Apple silicon, Linux on x86-64 or
-# ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), checks it
-# against the checksums published with it, puts `blaze` and the programs
-# it runs in ${BLAZE_HOME:-~/.blaze}/bin, and has blaze download the Rust it builds
-# with, once (125 to 160 MB; none when rustup already has it). It never asks anything. Running it
-# again installs the newest release of the channel over the one there.
+# ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), verifies its
+# OpenSSH signature (when available, or strictly with --verify-sig / BLAZE_VERIFY_SIG=1) and
+# SHA-256 checksum against the published SHA256SUMS, puts `blaze`, its sibling binaries, and its
+# self-contained pinned standard library shelf into ${BLAZE_HOME:-~/.blaze} (zero rustup needed).
+# It never asks anything. Running it again installs the newest release of the channel over the one there.
 #
 #   --channel C        stable (the default: releases that passed the heavy tests) or canary (the
 #                      newest release, a prerelease until it is promoted); or BLAZE_CHANNEL=C.
 #                      docs/release.md says what each is.
 #   --version V        install release V (or BLAZE_VERSION=V), whatever the channel
-#   --no-toolchain     download Rust at the first build instead (BLAZE_NO_TOOLCHAIN=1)
+#   --verify-sig       require OpenSSH signature verification of SHA256SUMS (BLAZE_VERIFY_SIG=1)
+#   --no-toolchain     skip initial toolchain check (BLAZE_NO_TOOLCHAIN=1)
 #   --no-completions   do not install shell completions (BLAZE_NO_COMPLETIONS=1)
 #   --no-man           do not install manual pages (BLAZE_NO_MAN=1)
 #   --verbose          say each step
@@ -46,6 +47,11 @@ case "$RELEASES" in
     https://*) ;;
     *) fail "BLAZE_RELEASES is $RELEASES, which is not an https:// address." "A release and its checksums come from there together, so they are fetched over HTTPS only." ;;
 esac
+# Official Ed25519 release signing public key (keys/release-signing.pub; SHA256:w0E8nZs7CBtr1AJ7uCyKIsWOsKTNQrfG3ar61sNWncU).
+RELEASE_SIGNING_PUBKEY="${BLAZE_RELEASE_SIGNING_PUBKEY:-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMJpoalwWeJ1VzOol1EQh6vDYgcnn9fTxWWfNDzOrSJk blaze-release@ix.dev}"
+RELEASE_SIGNING_IDENTITY="${BLAZE_RELEASE_SIGNING_IDENTITY:-blaze-release@ix.dev}"
+RELEASE_SIGNING_NAMESPACE="blaze-release"
+VERIFY_SIG="${BLAZE_VERIFY_SIG:-}"
 VERSION="${BLAZE_VERSION:-}"
 CHANNEL="${BLAZE_CHANNEL:-}"
 NO_TOOLCHAIN="${BLAZE_NO_TOOLCHAIN:-}"
@@ -68,6 +74,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --channel=*) CHANNEL="${1#--channel=}"; shift ;;
+        --verify-sig) VERIFY_SIG=1; shift ;;
         --no-toolchain) NO_TOOLCHAIN=1; shift ;;
         --no-completions) NO_COMPLETIONS=1; shift ;;
         --no-man) NO_MAN=1; shift ;;
@@ -77,7 +84,7 @@ while [ $# -gt 0 ]; do
             sed -n '2,/^$/s/^# \{0,1\}//p' "$0" 2>/dev/null || say "See https://ix.dev/blaze"
             exit 0
             ;;
-        *) fail "this installer has no option $1" "It takes --channel C, --version V, --no-toolchain, --no-completions, --no-man, --verbose and --yes." ;;
+        *) fail "this installer has no option $1" "It takes --channel C, --version V, --verify-sig, --no-toolchain, --no-completions, --no-man, --verbose and --yes." ;;
     esac
 done
 
@@ -199,6 +206,29 @@ $releases/channels/$CHANNEL"
         fail "the list of blaze's releases could not be read; is the network up?" \
             "$(cat "$tmp/error")
 $releases/$tag/SHA256SUMS"
+    fi
+
+    # Verify OpenSSH SSHSIG signature of SHA256SUMS when available (strict when BLAZE_VERIFY_SIG=1 / --verify-sig).
+    if fetch "$releases/$tag/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" 2>"$tmp/sig_error"; then
+        if command -v ssh-keygen >/dev/null 2>&1; then
+            printf '%s %s\n' "$RELEASE_SIGNING_IDENTITY" "$RELEASE_SIGNING_PUBKEY" > "$tmp/allowed_signers"
+            if ! ssh-keygen -Y verify -f "$tmp/allowed_signers" -I "$RELEASE_SIGNING_IDENTITY" -n "$RELEASE_SIGNING_NAMESPACE" -s "$tmp/SHA256SUMS.sig" < "$tmp/SHA256SUMS" >"$tmp/sig_out" 2>&1; then
+                fail "OpenSSH signature verification of SHA256SUMS failed for $tag; refusing to install." \
+                    "$(cat "$tmp/sig_out")
+Expected signer: $RELEASE_SIGNING_IDENTITY ($RELEASE_SIGNING_NAMESPACE)"
+            fi
+            step "verified OpenSSH signature on SHA256SUMS ($RELEASE_SIGNING_IDENTITY)"
+        elif [ -n "$VERIFY_SIG" ] && [ "$VERIFY_SIG" != "0" ]; then
+            fail "BLAZE_VERIFY_SIG=1 requires ssh-keygen on PATH to verify SHA256SUMS.sig, and ssh-keygen was not found." \
+                "Install OpenSSH client tools or unset BLAZE_VERIFY_SIG."
+        else
+            step "ssh-keygen not found; skipping OpenSSH signature verification (set BLAZE_VERIFY_SIG=1 to require it)"
+        fi
+    elif [ -n "$VERIFY_SIG" ] && [ "$VERIFY_SIG" != "0" ]; then
+        fail "BLAZE_VERIFY_SIG=1 was requested, but $releases/$tag/SHA256SUMS.sig could not be downloaded." \
+            "$(cat "$tmp/sig_error")"
+    else
+        step "no SHA256SUMS.sig published for $tag; verifying download with SHA256SUMS"
     fi
 
     # Releases ship .tar.xz (multi-threaded xz, ~3x smaller than gzip); fall back to .tar.gz only
@@ -367,15 +397,15 @@ if [ "$CHANNEL" = canary ] && [ -z "$VERSION" ] && ! { [ -f "$blaze_home/config.
 fi
 
 # ---------------------------------------------------------------------------------------------
-# The Rust blaze builds with
+# Pinned toolchain check
 
-# blaze downloads its own copy, once, unless rustup has the one it builds with.
+# Blaze ships its own bundled standard library shelf in the release archive (no rustup required).
 if [ -n "$NO_TOOLCHAIN" ]; then
-    step "Rust (the nightly blaze pins) is downloaded at the first build"
+    step "skipping initial toolchain check (--no-toolchain)"
 elif "$bin/blaze" toolchain >"$tmp/toolchain"; then
     step "$(cat "$tmp/toolchain")"
 else
-    fail "blaze is installed, but the Rust it builds with could not be downloaded; the first build tries again."
+    fail "blaze is installed, but its bundled toolchain check failed; re-run 'blaze toolchain' for details."
 fi
 
 if [ -z "$NO_MAN" ]; then

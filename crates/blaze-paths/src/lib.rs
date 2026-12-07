@@ -335,6 +335,9 @@ pub mod env_vars {
     /// Override for Blaze's home directory (when unset, `$HOME` on Unix or `%USERPROFILE%` /
     /// `%LOCALAPPDATA%` on Windows is used).
     pub const BLAZE_HOME: &str = "BLAZE_HOME";
+    /// Global offline enforcement (`1` / `true` / `yes`): equivalent to passing `--offline` to
+    /// every subcommand, suppressing update checks, LAN probing, and all network fetches.
+    pub const BLAZE_OFFLINE: &str = "BLAZE_OFFLINE";
     /// POSIX / shell user home directory variable.
     pub const HOME: &str = "HOME";
     /// Windows user profile directory (`%USERPROFILE%\.blaze`).

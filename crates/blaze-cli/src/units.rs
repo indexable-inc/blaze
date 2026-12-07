@@ -41,6 +41,10 @@ pub const TARGET_REFUSED: u16 = 15;
 /// `[workspace.metadata.blaze] std = "bstd"` requires bstd. Its arguments: the member's package
 /// name and its current Rust edition (`2015`, `2018`, `2021`, `2024`).
 pub const STD_NOT_BSTD: u16 = 49;
+/// The finding number of a package whose declared `package.rust-version` (MSRV) is newer than
+/// Blaze's bundled pinned Rust release (`pins/toolchain` / `pins/rust.txt`). Its arguments:
+/// package name, declared `rust-version`, and Blaze's bundled Rust release.
+pub const RUST_VERSION_UNSUPPORTED: u16 = 52;
 /// The workspace's lock, at its root.
 const LOCK: &str = "Cargo.lock";
 
@@ -1918,6 +1922,17 @@ fn member_units<'f>(
             made.find(UNREAD, (member.span.start, member.span.end), &[words.as_str()]);
         }
     }
+    // Enforce `package.rust-version` (MSRV) against Blaze's bundled Rust release (`pins/rust.txt`).
+    let rust_version = member.meta.vars().rust_version;
+    if let blaze_manifest::layout::meta::RustVersionCheck::NewerThanSupported { .. } =
+        blaze_manifest::layout::meta::check_rust_version(rust_version, blaze_pins::RUSTC_RELEASE_TRIPLE)
+    {
+        made.find(
+            RUST_VERSION_UNSUPPORTED,
+            (member.span.start, member.span.end),
+            &[member.name.as_str(), "\x1f", rust_version, "\x1f", blaze_pins::RELEASE],
+        );
+    }
     // What reads the units sees what each crate is given with nothing in the manifest, by the
     // one rule (blaze-unit-graph `implicit`), and from which toolchain: the toolchain's id is in
     // this record's output and in no other key (toolchain.md, section 1). The member's `std`
@@ -2791,6 +2806,47 @@ version = \"0.1.0\"
         assert!(headline.as_str().contains("bstd"), "headline: {}", headline.as_str());
         assert!(label.as_str().contains("blaze-2026.11"), "label: {}", label.as_str());
         assert!(label.as_str().contains("[workspace.package]"), "label: {}", label.as_str());
+    }
+
+    #[test]
+    fn rust_version_newer_than_bundled_emits_msrv_finding() {
+        use blaze_report::frame::words::{Area, Kind, say, wording};
+
+        let row = wording(Area::Cli, RUST_VERSION_UNSUPPORTED)
+            .expect("RUST_VERSION_UNSUPPORTED wording registered in WORDINGS");
+        assert_eq!(row.name, "rust-version-unsupported");
+        assert_eq!(row.kind, Kind::Error);
+        assert_eq!(row.args, 3);
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut headline = blaze_own::AString::new_in(alloc);
+        let mut label = blaze_own::AString::new_in(alloc);
+        let name = say(
+            Area::Cli,
+            RUST_VERSION_UNSUPPORTED,
+            &["future-crate", "9.99", blaze_pins::RELEASE],
+            &mut headline,
+            &mut label,
+        )
+        .expect("wording renders with 3 args");
+        assert_eq!(name, "rust-version-unsupported");
+        assert!(headline.as_str().contains("`future-crate`"));
+        assert!(headline.as_str().contains("`9.99`"));
+        assert!(headline.as_str().contains(blaze_pins::RELEASE));
+
+        const FUTURE_TOML: &str = "[package]\nname = \"future-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"9.99\"\n";
+        laid_of(&[("Cargo.toml", FUTURE_TOML), ("src/lib.rs", "")], |laid| {
+            let member = laid.members.first().expect("one member");
+            let found = member.findings.iter().any(|(rule, ..)| *rule == RUST_VERSION_UNSUPPORTED);
+            assert!(found, "expected RUST_VERSION_UNSUPPORTED finding, got {:?}", member.findings);
+        });
+
+        const OK_TOML: &str = "[package]\nname = \"ok-crate\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version = \"1.70\"\n";
+        laid_of(&[("Cargo.toml", OK_TOML), ("src/lib.rs", "")], |laid| {
+            let member = laid.members.first().expect("one member");
+            let found = member.findings.iter().any(|(rule, ..)| *rule == RUST_VERSION_UNSUPPORTED);
+            assert!(!found, "rust-version 1.70 must be accepted, got {:?}", member.findings);
+        });
     }
 
     /// Registry proc-macro crates (`sqlx-macros`, `rasn-derive`) reaching disjoint

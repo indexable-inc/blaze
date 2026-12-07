@@ -730,16 +730,60 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+/// Encodes the OpenSSH wire public key blob (`string "ssh-ed25519" || string pk32`) for an
+/// Ed25519 public key (51 bytes total: 4 + 11 + 4 + 32).
+pub fn openssh_ed25519_public_key_blob(public_key: &[u8; 32]) -> [u8; 51] {
+    let mut out = [0u8; 51];
+    out[0..4].copy_from_slice(&(11u32).to_be_bytes());
+    out[4..15].copy_from_slice(b"ssh-ed25519");
+    out[15..19].copy_from_slice(&(32u32).to_be_bytes());
+    out[19..51].copy_from_slice(public_key);
+    out
+}
+
+/// Parses an OpenSSH `ssh-ed25519 <base64> [comment]` public key line into the raw 32-byte
+/// Ed25519 public key.
+pub fn parse_openssh_public_key<'a>(
+    line: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<[u8; 32], SshKeyError> {
+    let text = core::str::from_utf8(line).map_err(|_| SshKeyError::Malformed)?.trim();
+    let mut parts = text.split_ascii_whitespace();
+    let alg = parts.next().ok_or(SshKeyError::Malformed)?;
+    let b64 = parts.next().ok_or(SshKeyError::Malformed)?;
+    if alg.starts_with("sk-") {
+        return Err(SshKeyError::HardwareKeyRequiresTouch);
+    }
+    if alg != "ssh-ed25519" {
+        return Err(SshKeyError::UnsupportedAlgorithm);
+    }
+    let raw = with alloc = alloc {
+        let mut decoded = Scratch::with_capacity(STANDARD.decoded_len_most(b64.len()));
+        decoded.resize(STANDARD.decoded_len_most(b64.len()), 0);
+        let len = STANDARD
+            .decode_into(b64.as_bytes(), decoded.as_mut_slice())
+            .map_err(|_| SshKeyError::Malformed)?;
+        decoded.truncate(len);
+        decoded
+    };
+    let (wire_alg, rest) = read_ssh_str(raw.as_slice())?;
+    let (pk_bytes, _) = read_ssh_str(rest)?;
+    if wire_alg != b"ssh-ed25519" || pk_bytes.len() != 32 {
+        return Err(SshKeyError::UnsupportedAlgorithm);
+    }
+    Ok(pk_bytes.try_into().expect("32 bytes"))
+}
+
 /// Builds the exact OpenSSH `PROTOCOL.sshsig` v1 pre-image bytes signed by Ed25519 for
-/// `namespace = "git"` and `hash = "sha512"`.
-fn build_sshsig_preimage<'a>(payload: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
+/// `namespace` and `hash = "sha512"`.
+fn build_sshsig_preimage<'a>(namespace: &[u8], payload: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
     let mut hash = Sha512::new();
     hash.update(payload);
     let digest = hash.finalize();
 
-    let mut msg = Scratch::with_capacity(128);
+    let mut msg = Scratch::with_capacity(128 + namespace.len());
     msg.extend_from_slice(b"SSHSIG");
-    push_ssh_str(&mut msg, b"git");
+    push_ssh_str(&mut msg, namespace);
     push_ssh_str(&mut msg, b"");
     push_ssh_str(&mut msg, b"sha512");
     push_ssh_str(&mut msg, &digest);
@@ -747,30 +791,28 @@ fn build_sshsig_preimage<'a>(payload: &[u8]) -> Scratch<'a, u8> using alloc: All
 }
 
 /// Produces an armored OpenSSH `SSHSIG` v1 signature (`-----BEGIN SSH SIGNATURE-----` ...
-/// `-----END SSH SIGNATURE-----`) for `payload` under namespace `"git"` (`sha512`).
+/// `-----END SSH SIGNATURE-----`) for `payload` under `namespace` (`sha512`).
 ///
-/// Bit-for-bit compatible with `ssh-keygen -Y sign -n git` and GitHub's native SSH commit
-/// signature verification!
-pub fn sign_sshsig_git(
+/// Bit-for-bit compatible with `ssh-keygen -Y sign -n <namespace>`.
+pub fn sign_sshsig(
     key: &Ed25519SigningKey,
+    namespace: &str,
     payload: &[u8],
 ) -> String using alloc: Alloc<'_> {
-    let preimage = build_sshsig_preimage(payload);
+    let preimage = build_sshsig_preimage(namespace.as_bytes(), payload);
     let sig64 = key.sign(&preimage);
 
-    let mut pub_blob = Scratch::with_capacity(51);
-    push_ssh_str(&mut pub_blob, b"ssh-ed25519");
-    push_ssh_str(&mut pub_blob, &key.public_key);
+    let pub_blob = openssh_ed25519_public_key_blob(&key.public_key);
 
     let mut sig_blob = Scratch::with_capacity(83);
     push_ssh_str(&mut sig_blob, b"ssh-ed25519");
     push_ssh_str(&mut sig_blob, &sig64);
 
-    let mut wire = Scratch::with_capacity(192);
+    let mut wire = Scratch::with_capacity(192 + namespace.len());
     wire.extend_from_slice(b"SSHSIG");
     wire.extend_from_slice(&1u32.to_be_bytes());
     push_ssh_str(&mut wire, &pub_blob);
-    push_ssh_str(&mut wire, b"git");
+    push_ssh_str(&mut wire, namespace.as_bytes());
     push_ssh_str(&mut wire, b"");
     push_ssh_str(&mut wire, b"sha512");
     push_ssh_str(&mut wire, &sig_blob);
@@ -783,10 +825,36 @@ pub fn sign_sshsig_git(
     out.dismiss().0
 }
 
-/// Verifies an armored OpenSSH `SSHSIG` v1 signature over `payload` (`namespace = "git"`) using
-/// `blaze_ed25519::verify` and returns the verified 32-byte Ed25519 public key!
-pub fn verify_sshsig_git<'a>(
+/// Explicit-allocator wrapper around [`sign_sshsig`] for callers outside `using` contexts.
+pub fn sign_sshsig_in<'a>(
+    key: &Ed25519SigningKey,
+    namespace: &str,
+    payload: &[u8],
+    alloc: Alloc<'a>,
+) -> AString<'a> {
+    with alloc = alloc {
+        let sig = guard(sign_sshsig(key, namespace, payload), alloc);
+        blaze_own::String::from_str_in(sig.0.as_str(), alloc)
+    }
+}
+
+/// Produces an armored OpenSSH `SSHSIG` v1 signature (`-----BEGIN SSH SIGNATURE-----` ...
+/// `-----END SSH SIGNATURE-----`) for `payload` under namespace `"git"` (`sha512`).
+///
+/// Bit-for-bit compatible with `ssh-keygen -Y sign -n git` and GitHub's native SSH commit
+/// signature verification!
+pub fn sign_sshsig_git(
+    key: &Ed25519SigningKey,
+    payload: &[u8],
+) -> String using alloc: Alloc<'_> {
+    sign_sshsig(key, "git", payload)
+}
+
+/// Verifies an armored OpenSSH `SSHSIG` v1 signature over `payload` under `expected_namespace`
+/// using `blaze_ed25519::verify` and returns the verified 32-byte Ed25519 public key!
+pub fn verify_sshsig<'a>(
     armored_sig: &[u8],
+    expected_namespace: &str,
     payload: &[u8],
     alloc: Alloc<'a>,
 ) -> Result<[u8; 32], SshKeyError> {
@@ -807,7 +875,7 @@ pub fn verify_sshsig_git<'a>(
     let (hash_alg, rest) = read_ssh_str(rest)?;
     let (sig_blob, _) = read_ssh_str(rest)?;
 
-    if namespace != b"git" || hash_alg != b"sha512" {
+    if namespace != expected_namespace.as_bytes() || hash_alg != b"sha512" {
         return Err(SshKeyError::UnsupportedAlgorithm);
     }
     let (pub_alg, pub_rest) = read_ssh_str(pub_blob)?;
@@ -822,9 +890,19 @@ pub fn verify_sshsig_git<'a>(
     }
     let pk32: [u8; 32] = pk_bytes.try_into().expect("32 bytes");
     let sig64: [u8; 64] = sig_bytes.try_into().expect("64 bytes");
-    let preimage = with alloc = alloc { build_sshsig_preimage(payload) };
+    let preimage = with alloc = alloc { build_sshsig_preimage(expected_namespace.as_bytes(), payload) };
     blaze_ed25519::verify(&pk32, &preimage, &sig64).map_err(|_| SshKeyError::CheckFailed)?;
     Ok(pk32)
+}
+
+/// Verifies an armored OpenSSH `SSHSIG` v1 signature over `payload` (`namespace = "git"`) using
+/// `blaze_ed25519::verify` and returns the verified 32-byte Ed25519 public key!
+pub fn verify_sshsig_git<'a>(
+    armored_sig: &[u8],
+    payload: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<[u8; 32], SshKeyError> {
+    verify_sshsig(armored_sig, "git", payload, alloc)
 }
 
 /// Signs an unsigned raw Git commit body by embedding a GitHub-verifiable `gpgsig` OpenSSH

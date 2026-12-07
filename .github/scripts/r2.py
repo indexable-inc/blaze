@@ -4,8 +4,9 @@
 The bucket is served at https://blaze-releases.ix.dev, the one place blaze fetches a release, the
 library's source and a pinned native input from (GitHub's copies are no fallback). Its keys:
 
-    v<version>/<asset>      each asset of a release: blaze-v<version>-<triple>.tar.xz and .tar.gz (+ .sha256),
-                            SHA256SUMS, B3SUMS, library-<digest>.tar.xz      immutable
+    v<version>/<asset>      each asset of a release: blaze-v<version>-<triple>.tar.xz and .tar.gz (+ .sha256/.sig),
+                            SHA256SUMS(+ .sig), B3SUMS(+ .sig), manifest.json(+ .sig),
+                            library-<digest>.tar.xz                                    immutable (--if-none-match "*")
     channels/<channel>      the version `stable` or `canary` names, and a newline     60 s
     latest.json             what every daemon checks (promote.py latest)              60 s
     native/<name>           a pinned native input's archive (llvm.json's targets), its
@@ -47,7 +48,11 @@ IMMUTABLE = "public,max-age=31536000,immutable"
 FRESH = "public,max-age=60"
 TAG = re.compile(r"v\d+\.\d+(?:\.\d+)?")
 # What a release publishes (release.yaml's `publish`), by name: nothing else in its directory is put.
-RELEASE_ASSET = re.compile(r"blaze-v\d+\.\d+(?:\.\d+)?-[a-z0-9_]+-[a-z0-9_-]+\.tar\.(gz|xz)(\.sha256)?|SHA256SUMS|B3SUMS|library-[0-9a-f]{64}\.tar\.xz")
+RELEASE_ASSET = re.compile(
+    r"blaze-v\d+\.\d+(?:\.\d+)?-[a-z0-9_]+-[a-z0-9_-]+\.tar\.(gz|xz)(\.sha256|\.sig)?"
+    r"|(?:SHA256SUMS|B3SUMS|manifest\.json)(?:\.sig)?"
+    r"|library-[0-9a-f]{64}\.tar\.xz"
+)
 # A native archive's name ends in its sha256's first 16 hex digits (llvm.py archive_stem).
 NATIVE = re.compile(r"[A-Za-z0-9._-]+-[0-9a-f]{16}\.tar\.xz")
 CHANNELS = ("stable", "canary")
@@ -104,6 +109,7 @@ class Put:
     file: Path
     cache: str
     type: str
+    immutable: bool = False
 
     def command(self) -> list[str]:
         return ["r2", "object", "put", f"{BUCKET}/{self.key}", f"--file={self.file}",
@@ -120,6 +126,9 @@ class Put:
             "--content-type", self.type,
             "--cache-control", self.cache,
         ])
+        if self.immutable:
+            # Refuse overwriting any existing immutable `v<version>/*` or `native/*` object in R2.
+            cmd.extend(["--if-none-match", "*"])
         return cmd
 
 
@@ -157,6 +166,8 @@ def content_type(name: str) -> str:
         return "application/gzip"
     if name.endswith(".tar.xz"):
         return "application/x-xz"
+    if name.endswith(".json"):
+        return "application/json"
     return "text/plain"
 
 
@@ -176,21 +187,21 @@ def planned(it: Input) -> list[Put]:
             sys.exit(f"r2.py: {root} has no {' or '.join(missing)} of {it.tag}")
         if wrong := [n for n in names if n.startswith("blaze-") and not n.startswith(f"blaze-{it.tag}-")]:
             sys.exit(f"r2.py: {root} has {', '.join(sorted(wrong))}, which are not {it.tag}'s")
-        puts = [Put(f"{it.tag}/{p.name}", p, IMMUTABLE, content_type(p.name)) for p in files]
+        puts = [Put(f"{it.tag}/{p.name}", p, IMMUTABLE, content_type(p.name), immutable=True) for p in files]
     elif it.kind == "native":
         files = sorted(root.rglob("*.tar.xz"))
         if not files:
             sys.exit(f"r2.py: {root} has no native archive (*.tar.xz)")
         if wrong := [p.name for p in files if not NATIVE.fullmatch(p.name)]:
             sys.exit(f"r2.py: {', '.join(wrong)} do not end in their sha256's 16 hex digits, so they are no native archive")
-        puts = [Put(f"native/{p.name}", p, IMMUTABLE, content_type(p.name)) for p in files]
+        puts = [Put(f"native/{p.name}", p, IMMUTABLE, content_type(p.name), immutable=True) for p in files]
     else:
         puts = []
         for channel in ("canary",) if it.canary_only else CHANNELS:
             p = root / channel
             if not p.is_file() or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?\n", p.read_text()):
                 sys.exit(f"r2.py: {p} is not the version the {channel} channel names and a newline")
-            puts.append(Put(f"channels/{channel}", p, FRESH, content_type(channel)))
+            puts.append(Put(f"channels/{channel}", p, FRESH, content_type(channel), immutable=False))
     keys = [p.key for p in puts]
     if len(set(keys)) != len(keys):
         sys.exit(f"r2.py: two files for one key among {keys}")
@@ -237,6 +248,11 @@ async def put(one: Put, gate: asyncio.Semaphore, s3: S3Config | None) -> None:
             raise Failed(f"r2.py: putting {one.key}: `{shlex.join(cmd)}` took over 30 minutes") from None
     if proc.returncode:
         tail = (err or out).decode(errors="replace")[-2000:]
+        if one.immutable and ("PreconditionFailed" in tail or "412" in tail):
+            raise Failed(
+                f"r2.py: refusing to overwrite immutable object {one.key} "
+                f"(already exists in {BUCKET}; cut a new version instead):\n{tail}"
+            )
         raise Failed(f"r2.py: putting {one.key}: `{shlex.join(cmd)}` exited {proc.returncode}:\n{tail}")
 
 

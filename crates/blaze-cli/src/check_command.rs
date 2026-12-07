@@ -56,7 +56,8 @@ pub(crate) fn run(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    let flags = crate::flags_in(args, cx.frame())?;
+    let mut flags = crate::flags_in(args, cx.frame())?;
+    flags.apply_env(env)?;
     refuse_not_taken(&flags)?;
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
