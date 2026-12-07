@@ -5,6 +5,8 @@ lint = "clippy --all-targets -- --cap-lints warn"
 
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+# MSVC's default 1 MiB main thread stack overflows on deep compiler/AST recursions (STATUS_STACK_OVERFLOW).
+rustflags = ["-C", "link-arg=/STACK:16777216"]
 
 # Rust defaults to `MACOSX_DEPLOYMENT_TARGET=11.0`, emitting legacy opcode `LC_DYLD_INFO_ONLY`
 # which forces dyld to eagerly rebase ~49,830 pointers before `main()`. Passing `-Wl,-fixup_chains`

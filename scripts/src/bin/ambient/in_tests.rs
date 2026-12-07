@@ -162,6 +162,10 @@ fn fixture(krate: &str) -> bool {
 /// Each crate's sites in test code, in file, line and column order; a crate with none is absent.
 pub(super) fn count_tests(root: &Path) -> Result<BTreeMap<String, Vec<TestSite>>, TreeError> {
     let walked = walk(root)?;
+    count_tests_from(root, &walked)
+}
+
+fn count_tests_from(root: &Path, walked: &Walked) -> Result<BTreeMap<String, Vec<TestSite>>, TreeError> {
     let index: BTreeMap<String, usize> =
         walked.scanned.iter().enumerate().map(|(at, (parts, _))| (parts.join("/"), at)).collect();
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
@@ -628,38 +632,48 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
             }
         }
         _ => {
-            let Some(text) = read_text(&path) else {
-                fail(SCRIPT, &format!("{TESTS_LIST} could not be read: `{{\"command\": \"tests-write\"}}` makes the first snapshot"))
-            };
-            let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            let (base_rows, since, moves) = match base {
-                Some(base) => {
-                    let (_, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-                    let rows = base_tests_rows(root, base);
-                    let moves = match rows {
-                        Some(_) => ratchet::moves_since(root, base, &since, &test_files(&counts), |at| {
-                            test_files(&count_tests(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))))
-                        })
-                        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-                        None => Moves::none(),
-                    };
-                    (rows, Some(since), moves)
-                }
-                None => (None, None, Moves::none()),
-            };
-            let found = tests_problems(&counts, &list, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
-            for line in &found.notes {
-                println!("{SCRIPT}: {line}");
-            }
-            println!("{SCRIPT}: {}", totals_line(&counts));
-            if !found.wrong.is_empty() {
-                let lines: Vec<String> = found.wrong.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
-                eprintln!("{}", lines.join("\n"));
+            let walked = walk(root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            if !check_with_walked(root, base, &walked) {
                 std::process::exit(1);
             }
-            println!("{SCRIPT}: each crate's tests at or under its row in {TESTS_LIST}");
         }
     }
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_tests_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let path = root.join(TESTS_LIST);
+    let Some(text) = read_text(&path) else {
+        fail(SCRIPT, &format!("{TESTS_LIST} could not be read: `{{\"command\": \"tests-write\"}}` makes the first snapshot"))
+    };
+    let list = parse_tests_list(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (base_rows, since, moves) = match base {
+        Some(base) => {
+            let (_, since) = at_base(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+            let rows = base_tests_rows(root, base);
+            let moves = match rows {
+                Some(_) => ratchet::moves_since(root, base, &since, &test_files(&counts), |at| {
+                    test_files(&count_tests(at).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}"))))
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                None => Moves::none(),
+            };
+            (rows, Some(since), moves)
+        }
+        None => (None, None, Moves::none()),
+    };
+    let found = tests_problems(&counts, &list, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
+    for line in &found.notes {
+        println!("{SCRIPT}: {line}");
+    }
+    println!("{SCRIPT}: {}", totals_line(&counts));
+    if !found.wrong.is_empty() {
+        let lines: Vec<String> = found.wrong.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
+        eprintln!("{}", lines.join("\n"));
+        return false;
+    }
+    println!("{SCRIPT}: each crate's tests at or under its row in {TESTS_LIST}");
+    true
 }
 
 /// The tests' count on a small tree, crate `a`:

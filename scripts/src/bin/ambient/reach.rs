@@ -14,7 +14,7 @@
 
 use super::heap::{
     ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, check_table_problems, entry_file, load_table_rows, table_base,
-    parse_table_rows, render_table, report_problems, row_text, tally_table, write_table,
+    parse_table_rows, render_table, report_problems, report_problems_ok, row_text, tally_table, write_table,
 };
 use super::*;
 
@@ -440,7 +440,12 @@ type ReachSite = RatchetSite<ReachUse>;
 type ReachCounts = RatchetCounts<ReachUse>;
 
 fn count_reach(root: &Path) -> Result<ReachCounts, TreeError> {
-    let Walked { scanned, skipped, .. } = walk(root)?;
+    let walked = walk(root)?;
+    count_reach_from(root, &walked)
+}
+
+fn count_reach_from(root: &Path, walked: &Walked) -> Result<ReachCounts, TreeError> {
+    let Walked { scanned, skipped, .. } = walked;
     let mut out: ReachCounts = BTreeMap::new();
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
     for (parts, found) in scanned {
@@ -449,7 +454,7 @@ fn count_reach(root: &Path) -> Result<ReachCounts, TreeError> {
         }
         let path = parts.join("/");
         let whole_test = skipped.contains(&path);
-        let krate = crate_of(root, &parts, &mut manifests);
+        let krate = crate_of(root, parts, &mut manifests);
         let is_bstd = krate == "blaze-std";
         let (outside, inside) = out.entry(krate).or_default();
         // An entry file's `fn main` takes the OS root freely: that is where it is taken.
@@ -584,6 +589,27 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     over.extend(grown());
     report_problems(&over, &under);
     println!("{SCRIPT}: outside tests {}, each crate at or under its row in {REACH_LIST}", summary(totals(|it| &it.0)));
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_reach_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let mut total_out = [0usize; 6];
+    for it in counts.values() {
+        for (sum, n) in total_out.iter_mut().zip(tally_reach(&it.0)) {
+            *sum += n;
+        }
+    }
+    let (_, rows) = load_table_rows(&REACH_POLICY, root, false);
+    let at_base = base.map(|base| table_base(&REACH_POLICY, root, base, &counts, |it: &ReachUse| it.column().at(), count_reach));
+    let (mut over, under) = reach_problems(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
+    if let Some(at) = &at_base {
+        over.extend(at.moves.grown(REACH_LIST, &REACH_POLICY.columns.map(|it| it.name), REACH_POLICY.rule));
+    }
+    if !report_problems_ok(&over, &under) {
+        return false;
+    }
+    println!("{SCRIPT}: outside tests {}, each crate at or under its row in {REACH_LIST}", summary(total_out));
+    true
 }
 
 /// The cases of the reach count, for the script's selftest. The last is the tool caught

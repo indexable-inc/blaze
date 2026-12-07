@@ -43,7 +43,7 @@ use std::{
 };
 
 use blaze_lint::{
-    Findings, RootMarks, Rule, RuleSet, Scope, TestBits, Unit, kind_of, lint,
+    Findings, RootMarks, Rule, RuleSet, Scope, Scratch, TestBits, Unit, Variants, kind_of, lint, lint_in_with,
     scan::{
         core_fmt::{self, CoreFmtKind},
         magic,
@@ -58,7 +58,7 @@ use blaze_script::{
     json,
     pyjson::dumps_indent,
     pystr::{is_space, is_word, lstrip},
-    ratchet::{self, Counts, CrateScope, Hit, MovedCount, Moves, Policy, Run, Tests, Workspaces},
+    ratchet::{self, Counts, CrateScope, Hit, MovedCount, Moves, Policy, Tests, Workspaces},
     read_text,
     regex::Regex,
     universal_newlines,
@@ -605,62 +605,6 @@ fn clones_problems(
     out
 }
 
-fn run_spec(spec: &LintSpec, root: &Path, tests: &Tests, write: bool, base: Option<&str>, alloc: Alloc<'_>) {
-    let counts = count(spec, root, tests, alloc);
-    let total: usize = counts.values().map(Vec::len).sum();
-    let summary = format!("{total} {} ({}), in {} crates", spec.policy.noun, spec.rule.name(), counts.len());
-    if !spec.new_crate_at_count {
-        let run = Run {
-            script: SCRIPT,
-            policy: &spec.policy,
-            header: spec.header,
-            root,
-            write,
-            base,
-            summary: &summary,
-        };
-        ratchet::write_or_check(&run, &counts, named, |at| count(spec, at, tests, alloc));
-        return;
-    }
-    let text = ratchet::render(spec.header, &counts, spec.policy.at_zero);
-    if write {
-        if let Err(e) = std::fs::write(root.join(spec.policy.list), &text) {
-            fail(SCRIPT, &format!("{} is not written: {e}", spec.policy.list));
-        }
-        println!("{SCRIPT}: wrote {}: {summary}", spec.policy.list);
-        return;
-    }
-    let Some(listed) = read_text(&root.join(spec.policy.list)) else {
-        fail(SCRIPT, &format!("{} could not be read", spec.policy.list));
-    };
-    let rows = ratchet::parse_rows(spec.policy.list, &listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, since, moves) = match base {
-        Some(b) => {
-            let (rows, since) = ratchet::at_base(root, b, spec.policy.list).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-            let moves = match rows {
-                Some(_) => ratchet::moves_since(root, b, &since, &ratchet::by_file(&counts, |_| 0), |at| {
-                    ratchet::by_file(&count(spec, at, tests, alloc), |_| 0)
-                })
-                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-                None => Moves::none(),
-            };
-            (rows, Some(since), moves)
-        }
-        None => (None, None, Moves::none()),
-    };
-    let mut wrong = clones_problems(&spec.policy, &counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
-    if wrong.is_empty() && listed != text {
-        wrong.push(format!("{} is not as command `write` writes it: run it", spec.policy.list));
-    }
-    if !wrong.is_empty() {
-        for w in &wrong {
-            eprintln!("{SCRIPT}: {w}");
-        }
-        std::process::exit(1);
-    }
-    println!("{SCRIPT}: {summary}, each crate at its row in {}", spec.policy.list);
-}
-
 // ---- findings (`advise` compatibility) -----------------------------------------------------
 
 fn emit_findings(suite: &str, root: &Path, tests: &Tests, alloc: Alloc<'_>) {
@@ -845,14 +789,6 @@ fn fmt_sites(text: &str, alloc: Alloc<'_>) -> Vec<(usize, CoreFmtKind)> {
     out
 }
 
-fn fmt_count(tests: &Tests, root: &Path, alloc: Alloc<'_>) -> BTreeMap<String, Vec<FmtSite>> {
-    ratchet::walk_with(SCRIPT, root, CrateScope::AllDirs, tests, |file| is_fmt_bridge(file.parts), |file, emit| {
-        for (line, kind) in fmt_sites(file.text, alloc) {
-            emit(line, kind);
-        }
-    })
-}
-
 fn fmt_tally(sites: &[FmtSite]) -> FmtRow {
     let mut row = [0; 5];
     for s in sites {
@@ -913,25 +849,6 @@ fn fmt_parse_rows(text: &str) -> Result<BTreeMap<String, FmtRow>, FmtListError> 
     Ok(rows)
 }
 
-fn fmt_at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, FmtRow>>, ratchet::Since), String> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| format!("base {base} does not resolve: {why}"))?;
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", FMT_LIST])
-        .map_err(|why| format!("git ls-tree at {base}: {why}"))?;
-    let rows = if listed.trim().is_empty() {
-        None
-    } else {
-        let spec = format!("{base}:{FMT_LIST}");
-        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(|why| format!("git show {spec}: {why}"))?;
-        Some(fmt_parse_rows(&text).map_err(|e| format!("at base {base}: {e}"))?)
-    };
-    let since = ratchet::since(root, base).map_err(|e| e.to_string())?;
-    Ok((rows, since))
-}
-
 fn fmt_problems(
     counts: &BTreeMap<String, Vec<FmtSite>>,
     rows: &BTreeMap<String, FmtRow>,
@@ -966,58 +883,6 @@ fn fmt_problems(
         }));
     }
     out
-}
-
-fn run_fmt(root: &Path, tests: &Tests, write: bool, base: Option<&str>, alloc: Alloc<'_>) {
-    let counts = fmt_count(tests, root, alloc);
-    let text = fmt_render(&counts);
-    let mut totals = [0usize; 5];
-    for sites in counts.values() {
-        for (sum, n) in totals.iter_mut().zip(fmt_tally(sites)) {
-            *sum += n;
-        }
-    }
-    let [d, di, dd, m, p] = totals;
-    let summary = format!(
-        "{d} `impl Display`, {di} `impl Debug`, {dd} `derive(Debug)`, {m} format macros and {p} `core::fmt` paths, outside tests, in {} crates",
-        counts.len()
-    );
-    if write {
-        if let Err(e) = std::fs::write(root.join(FMT_LIST), &text) {
-            fail(SCRIPT, &format!("{FMT_LIST} is not written: {e}"));
-        }
-        println!("{SCRIPT}: wrote {FMT_LIST}: {summary}");
-        return;
-    }
-    let Some(listed) = read_text(&root.join(FMT_LIST)) else {
-        fail(SCRIPT, &format!("{FMT_LIST} could not be read"));
-    };
-    let rows = fmt_parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, since, moves) = match base {
-        Some(b) => {
-            let (br, since) = fmt_at_base(root, b).unwrap_or_else(|e| fail(SCRIPT, &e));
-            let moves = match br {
-                Some(_) => ratchet::moves_since(root, b, &since, &ratchet::by_file(&counts, |it| it.column()), |at| {
-                    ratchet::by_file(&fmt_count(tests, at, alloc), |it| it.column())
-                })
-                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-                None => Moves::none(),
-            };
-            (br, Some(since), moves)
-        }
-        None => (None, None, Moves::none()),
-    };
-    let mut wrong = fmt_problems(&counts, &rows, base_rows.as_ref(), since.as_ref().map(|it| &it.added), &moves);
-    if wrong.is_empty() && listed != text {
-        wrong.push(format!("{FMT_LIST} is not as command `write` writes it: run it"));
-    }
-    if !wrong.is_empty() {
-        for w in &wrong {
-            eprintln!("{SCRIPT}: {w}");
-        }
-        std::process::exit(1);
-    }
-    println!("{SCRIPT}: {summary}, each crate at its row in {FMT_LIST}");
 }
 
 // ---- suite = "magic" (`blaze_lint::scan::magic`, cross-file uniqueness) --------------------
@@ -1087,17 +952,6 @@ fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
     (found.len(), problems)
 }
 
-fn run_magic(root: &Path, alloc: Alloc<'_>) {
-    let (count, problems) = check_magic_tree(root, alloc);
-    for problem in &problems {
-        println!("{SCRIPT}: {problem}");
-    }
-    if !problems.is_empty() {
-        std::process::exit(1);
-    }
-    println!("{SCRIPT}: magic: {count} unique magic headers, 0 cross-file duplicates");
-}
-
 // ---- suite = "rustcsites" (`harness/norustc/sites.json`, docs/no-rustc.md) -----------------
 
 fn rustcsites_regex() -> Regex {
@@ -1163,60 +1017,67 @@ fn asks_blaze(lines: &[&str], index: usize) -> bool {
     })
 }
 
-fn rustcsites_files(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut todo = vec!["crates".to_owned()];
-    while let Some(dir) = todo.pop() {
-        let Ok(listed) = std::fs::read_dir(root.join(&dir)) else { continue };
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let link = entry.file_type().is_ok_and(|t| t.is_symlink());
-            if entry.path().is_dir() {
-                if !link && name != "target" && !(dir == "crates/harness" && name == "vendor") {
-                    dirs.push(name);
+fn contains_rustcsites_keyword(text: &str) -> bool {
+    let b = text.as_bytes();
+    let len = b.len();
+    let mut i = 0;
+    while i + 5 <= len {
+        match b[i] {
+            b'r' | b'R' => {
+                if b[i..i + 5].eq_ignore_ascii_case(b"rustc") {
+                    return true;
                 }
-            } else {
-                files.push(name);
+                if i + 6 <= len && b[i..i + 6].eq_ignore_ascii_case(b"rustup") {
+                    return true;
+                }
+                if i + 7 <= len && b[i..i + 7].eq_ignore_ascii_case(b"rustdoc") {
+                    return true;
+                }
             }
+            b'c' | b'C' => {
+                if b[i..i + 5].eq_ignore_ascii_case(b"cargo") {
+                    return true;
+                }
+            }
+            b'm' | b'M' => {
+                if i + 15 <= len && b[i..i + 15].eq_ignore_ascii_case(b"metadatacommand") {
+                    return true;
+                }
+            }
+            _ => {}
         }
-        files.sort();
-        out.extend(files.into_iter().filter(|it| it.ends_with(".rs")).map(|it| format!("{dir}/{it}")));
-        dirs.sort();
-        todo.extend(dirs.into_iter().rev().map(|it| format!("{dir}/{it}")));
+        i += 1;
     }
-    out
+    false
 }
 
-fn run_rustcsites(root: &Path, write: bool) {
-    let sites_path = root.join("harness/norustc/sites.json");
-    let place = rustcsites_regex();
-    let (mut found, mut asks): (Vec<(String, Vec<usize>)>, Vec<(String, Vec<usize>)>) = (Vec::new(), Vec::new());
-    for rel in rustcsites_files(root) {
-        let path = root.join(&rel);
-        let text = match std::fs::read(&path).map(String::from_utf8) {
-            Ok(Ok(t)) => universal_newlines(t),
-            Ok(Err(_)) => fail(SCRIPT, &format!("{} is not UTF-8", path.display())),
-            Err(e) => fail(SCRIPT, &blaze_script::os_error(&e, &path.to_string_lossy())),
-        };
-        let raw_lines: Vec<&str> = text.split('\n').collect();
-        let (mut lines, mut asked) = (Vec::new(), Vec::new());
-        for (idx, line) in blank_multiline_raw(&text).split('\n').enumerate() {
-            if !place.is_match(&line.replace("CARGO_BIN_EXE_", "")) {
-                continue;
-            }
-            if asks_blaze(&raw_lines, idx) { asked.push(idx + 1) } else { lines.push(idx + 1) }
-        }
-        if !lines.is_empty() {
-            found.push((rel.clone(), lines));
-        }
-        if !asked.is_empty() {
-            asks.push((rel, asked));
-        }
+fn scan_rustcsites_text(text: &str, place: &Regex) -> (Vec<usize>, Vec<usize>) {
+    if !contains_rustcsites_keyword(text) {
+        return (Vec::new(), Vec::new());
     }
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let (mut lines, mut asked) = (Vec::new(), Vec::new());
+    for (idx, line) in blank_multiline_raw(text).split('\n').enumerate() {
+        if !contains_rustcsites_keyword(line) {
+            continue;
+        }
+        let cleaned = if line.contains("CARGO_BIN_EXE_") {
+            std::borrow::Cow::Owned(line.replace("CARGO_BIN_EXE_", ""))
+        } else {
+            std::borrow::Cow::Borrowed(line)
+        };
+        if !place.is_match(&cleaned) {
+            continue;
+        }
+        if asks_blaze(&raw_lines, idx) { asked.push(idx + 1) } else { lines.push(idx + 1) }
+    }
+    (lines, asked)
+}
+
+fn check_rustcsites_results(root: &Path, write: bool, found: &[(String, Vec<usize>)], asks: &[(String, Vec<usize>)]) -> bool {
+    let sites_path = root.join("harness/norustc/sites.json");
     let joined = |ls: &[usize]| ls.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-    for (path, lines) in &asks {
+    for (path, lines) in asks {
         println!("{path}: {} place(s) ask blaze as `rustc`, not rustc (lines {})", lines.len(), joined(lines));
     }
     let total: usize = found.iter().map(|(_, ls)| ls.len()).sum();
@@ -1229,7 +1090,7 @@ fn run_rustcsites(root: &Path, write: bool) {
             fail(SCRIPT, &blaze_script::os_error(&e, &sites_path.to_string_lossy()));
         }
         println!("recorded {total} places in {} files", found.len());
-        return;
+        return true;
     }
     let recorded: Map = match std::fs::read_to_string(&sites_path).map(|it| json::parse(&it).map(Value::into_map)) {
         Ok(Ok(Some(m))) => m,
@@ -1239,7 +1100,7 @@ fn run_rustcsites(root: &Path, write: bool) {
     };
     let was_of = |path: &str| recorded.get(path).and_then(Value::as_i64).unwrap_or(0);
     let mut more = Vec::new();
-    for (path, lines) in &found {
+    for (path, lines) in found {
         let was = was_of(path);
         let now = i64::try_from(lines.len()).unwrap_or(i64::MAX);
         if now > was {
@@ -1258,9 +1119,607 @@ fn run_rustcsites(root: &Path, write: bool) {
     }
     if !more.is_empty() {
         println!("a new place starts rustc, rustdoc, cargo or rustup: docs/no-rustc.md says why that is refused");
-        std::process::exit(1);
+        return false;
     }
     println!("{total} places start rustc, rustdoc, cargo or rustup, none new");
+    true
+}
+
+// ---- single-pass parallel multi-suite engine -----------------------------------------------
+
+#[derive(Clone, Copy)]
+struct ScanPlan {
+    spec_mask: u16,
+    want_fmt: bool,
+    want_magic: bool,
+    want_rustcsites: bool,
+}
+
+impl ScanPlan {
+    fn for_suite(suite: &str) -> ScanPlan {
+        let mut spec_mask = 0u16;
+        for (i, spec) in SPECS.iter().enumerate() {
+            let want = match suite {
+                "all" => true,
+                "discarded" => spec.suite == Suite::Discarded,
+                "spelling" => spec.suite == Suite::Spelling,
+                "casts" => spec.suite == Suite::Casts,
+                "clones" => spec.suite == Suite::Clones,
+                "stops" => spec.suite == Suite::Stops,
+                "recursion" => spec.suite == Suite::Recursion,
+                _ => false,
+            };
+            if want {
+                spec_mask |= 1u16 << i;
+            }
+        }
+        ScanPlan {
+            spec_mask,
+            want_fmt: suite == "all" || suite == "fmt",
+            want_magic: suite == "all" || suite == "magic",
+            want_rustcsites: suite == "all" || suite == "rustcsites",
+        }
+    }
+
+    fn wants_spec(&self, idx: usize) -> bool {
+        (self.spec_mask & (1u16 << idx)) != 0
+    }
+
+    fn wants_non_test_walk(&self) -> bool {
+        self.want_fmt || (self.spec_mask & ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8))) != 0
+    }
+
+    fn wants_all_dirs_walk(&self) -> bool {
+        self.want_fmt || self.wants_spec(5) || self.wants_spec(6)
+    }
+}
+
+fn spec_index_for_rule(rule: Rule) -> Option<usize> {
+    match rule {
+        Rule::DiscardedError => Some(0),
+        Rule::PathBySpelling => Some(1),
+        Rule::HostTargetFact => Some(2),
+        Rule::CapabilityShadowed => Some(3),
+        Rule::CoreAssertEq => Some(4),
+        Rule::Casts => Some(5),
+        Rule::Clones => Some(6),
+        Rule::Stops => Some(7),
+        Rule::Recursion => Some(8),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct FileScanResult {
+    whole_test: bool,
+    mods: Vec<(String, bool)>,
+    spec_hits: [Vec<(usize, String)>; 9],
+    fmt_hits: Vec<(usize, CoreFmtKind)>,
+    magic_hits: Vec<(Vec<u8>, usize)>,
+    rustcsites_found: Vec<usize>,
+    rustcsites_asks: Vec<usize>,
+}
+
+struct TreeScan {
+    specs: [Counts<String>; 9],
+    fmt: BTreeMap<String, Vec<FmtSite>>,
+    magic: BTreeMap<Vec<u8>, Vec<(String, usize)>>,
+    rustcsites_found: Vec<(String, Vec<usize>)>,
+    rustcsites_asks: Vec<(String, Vec<usize>)>,
+}
+
+fn propagate_skipped(mut skipped: BTreeSet<String>, children: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
+    let mut todo: Vec<String> = skipped.iter().cloned().collect();
+    while let Some(path) = todo.pop() {
+        for child in children.get(&path).into_iter().flatten() {
+            if skipped.insert(child.clone()) {
+                todo.push(child.clone());
+            }
+        }
+    }
+    skipped
+}
+
+fn is_harness_vendor(parts: &[String]) -> bool {
+    parts.len() >= 3 && parts[0] == "crates" && parts[1] == "harness" && parts[2] == "vendor"
+}
+
+fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
+    let members = Workspaces::load(SCRIPT, root);
+    let all_files = ratchet::rust_files(root);
+    let n = all_files.len();
+    let is_member: Vec<bool> = all_files.iter().map(|parts| parts.len() < 2 || members.holds_file(parts)).collect();
+    let is_bstd: Vec<bool> = if plan.wants_spec(4) {
+        let mut manifests = BTreeMap::new();
+        let mut bstd_cache: BTreeMap<String, bool> = BTreeMap::new();
+        all_files
+            .iter()
+            .enumerate()
+            .map(|(i, parts)| {
+                if !is_member[i] || parts.len() < 2 {
+                    return false;
+                }
+                let Some(dir) = ratchet::crate_dir_of(root, parts, &mut manifests) else { return false };
+                *bstd_cache.entry(dir.clone()).or_insert_with(|| manifest_on_bstd(root, &dir))
+            })
+            .collect()
+    } else {
+        vec![false; n]
+    };
+
+    let want_tests = plan.wants_non_test_walk();
+    let want_all_dirs = plan.wants_all_dirs_walk();
+    let place = plan.want_rustcsites.then(rustcsites_regex);
+
+    let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut slots: Vec<Option<FileScanResult>> = (0..n).map(|_| None).collect();
+    let slots_mutex = std::sync::Mutex::new(&mut slots);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let all_files_ref = &all_files;
+            let is_member_ref = &is_member;
+            let is_bstd_ref = &is_bstd;
+            let next_ref = &next;
+            let slots_ref = &slots_mutex;
+            let place_ref = place.as_ref();
+            scope.spawn(move || {
+                let heap = blaze_own::Heap::process();
+                let alloc = heap.alloc();
+                let mut scratch = Scratch::new_in(alloc);
+                let mut out = Findings::new_in(alloc);
+                let empty_variants = Variants::new_in(alloc);
+                let mut local: Vec<(usize, FileScanResult)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let parts = &all_files_ref[idx];
+                    let in_member = is_member_ref[idx];
+                    let need_magic = plan.want_magic && !is_magic_test_path(parts);
+                    let need_rustcsites = plan.want_rustcsites && !is_harness_vendor(parts);
+                    let need_member_or_all = want_all_dirs || (in_member && (want_tests || plan.wants_spec(3) || (plan.wants_spec(4) && is_bstd_ref[idx])));
+                    if !need_magic && !need_rustcsites && !need_member_or_all {
+                        continue;
+                    }
+                    let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
+                    let bytes = match std::fs::read(&full) {
+                        Ok(b) => b,
+                        Err(e) => fail(SCRIPT, &blaze_script::os_error(&e, &full.to_string_lossy())),
+                    };
+                    let raw = match String::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if need_rustcsites {
+                                fail(SCRIPT, &format!("{} is not UTF-8", full.display()));
+                            }
+                            String::from_utf8_lossy(e.as_bytes()).into_owned()
+                        }
+                    };
+                    let text = universal_newlines(raw);
+                    let mut res = FileScanResult::default();
+
+                    let file_tests = if want_tests && (want_all_dirs || in_member) {
+                        let ft = tests.of(&text);
+                        res.whole_test = ft.whole;
+                        res.mods = ft.mods.clone();
+                        Some(ft)
+                    } else {
+                        None
+                    };
+                    let is_test_file = ratchet::test_path(parts) || res.whole_test;
+
+                    let mut rules = RuleSet::only(&[]);
+                    let mut any_marks = false;
+                    if !is_test_file {
+                        if plan.wants_spec(0) && in_member {
+                            rules = rules.with(SPECS[0].rule);
+                        }
+                        if plan.wants_spec(1) && in_member && held_file(parts, false) {
+                            rules = rules.with(SPECS[1].rule);
+                            any_marks = true;
+                        }
+                        if plan.wants_spec(2) && in_member && held_file(parts, true) {
+                            rules = rules.with(SPECS[2].rule);
+                            any_marks = true;
+                        }
+                        if plan.wants_spec(5) {
+                            rules = rules.with(SPECS[5].rule);
+                        }
+                        if plan.wants_spec(6) {
+                            rules = rules.with(SPECS[6].rule);
+                        }
+                        if plan.wants_spec(7) && in_member {
+                            rules = rules.with(SPECS[7].rule);
+                        }
+                        if plan.wants_spec(8) && in_member {
+                            rules = rules.with(SPECS[8].rule);
+                        }
+                    }
+                    if plan.wants_spec(3) && in_member && parts.len() >= 2 {
+                        rules = rules.with(SPECS[3].rule);
+                        any_marks = true;
+                    }
+                    if plan.wants_spec(4) && in_member && is_bstd_ref[idx] && parts.len() >= 2 {
+                        rules = rules.with(SPECS[4].rule);
+                        any_marks = true;
+                    }
+
+                    if !rules.is_empty() {
+                        out.clear();
+                        let base_scope = Scope::file(TestBits::NONE, false, false);
+                        let scope = if any_marks { RootMarks::read(&text).scope(base_scope) } else { base_scope };
+                        let unit = Unit { text: &text, holes: &[], scope };
+                        if let Err(error) = lint_in_with(&rules, &unit, &empty_variants, 0, &mut scratch, &mut out) {
+                            fail(SCRIPT, &format!("blaze-lint refused a file: {error:?}"));
+                        }
+                        if !out.list.is_empty() {
+                            let mut cursor = LineCursor::new(&text);
+                            for f in out.list.iter() {
+                                let Some(sidx) = spec_index_for_rule(f.template.rule()) else { continue };
+                                let line = cursor.line_of(f.range.start as usize);
+                                let non_test_spec = !matches!(sidx, 3 | 4);
+                                if non_test_spec
+                                    && let Some(ft) = &file_tests
+                                    && ft.test.get(line - 1).copied().unwrap_or(false)
+                                {
+                                    continue;
+                                }
+                                let kind = kind_of(f.template, out.args_of(f)).unwrap_or_else(|| f.template.kind());
+                                let detail = format!("{kind} `{}`", f.range.of(&text));
+                                res.spec_hits[sidx].push((line, detail));
+                            }
+                        }
+                    }
+
+                    if plan.want_fmt && !is_test_file && !is_fmt_bridge(parts) {
+                        for (line, kind) in fmt_sites(&text, alloc) {
+                            if let Some(ft) = &file_tests
+                                && ft.test.get(line - 1).copied().unwrap_or(false)
+                            {
+                                continue;
+                            }
+                            res.fmt_hits.push((line, kind));
+                        }
+                    }
+
+                    if need_magic {
+                        let scanned = magic::scan(&text, alloc);
+                        if !scanned.hits.is_empty() {
+                            let mut cursor = LineCursor::new(&text);
+                            for &hit in scanned.hits.iter() {
+                                let line = cursor.line_of(hit.byte);
+                                res.magic_hits.push((scanned.bytes_of(hit).to_vec(), line));
+                            }
+                        }
+                    }
+
+                    if need_rustcsites && let Some(re) = place_ref {
+                        let (found_lines, asked_lines) = scan_rustcsites_text(&text, re);
+                        res.rustcsites_found = found_lines;
+                        res.rustcsites_asks = asked_lines;
+                    }
+
+                    local.push((idx, res));
+                }
+                if let Ok(mut guard) = slots_ref.lock() {
+                    for (idx, res) in local {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    // Phase 2: build module-skip sets & group hits in exact deterministic sorted file order.
+    let paths: Vec<String> = all_files.iter().map(|p| p.join("/")).collect();
+    let known_all: BTreeSet<String> = paths.iter().cloned().collect();
+    let known_members: BTreeSet<String> = paths.iter().enumerate().filter(|(i, _)| is_member[*i]).map(|(_, p)| p.clone()).collect();
+
+    let mut children_all: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut children_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut init_all: BTreeSet<String> = BTreeSet::new();
+    let mut init_fmt: BTreeSet<String> = BTreeSet::new();
+    let mut init_members: BTreeSet<String> = BTreeSet::new();
+    let mut init_comp: BTreeSet<String> = BTreeSet::new();
+    let mut init_comp_eng: BTreeSet<String> = BTreeSet::new();
+
+    if want_tests {
+        for (i, parts) in all_files.iter().enumerate() {
+            let Some(res) = slots[i].as_ref() else { continue };
+            let path = &paths[i];
+            let base_skip = ratchet::test_path(parts) || res.whole_test;
+            if want_all_dirs {
+                if base_skip {
+                    init_all.insert(path.clone());
+                    init_fmt.insert(path.clone());
+                } else if is_fmt_bridge(parts) {
+                    init_fmt.insert(path.clone());
+                }
+                for (name, in_test) in &res.mods {
+                    for child in ratchet::module_files(parts, name) {
+                        if !known_all.contains(&child) {
+                            continue;
+                        }
+                        if *in_test {
+                            init_all.insert(child.clone());
+                            init_fmt.insert(child.clone());
+                        }
+                        children_all.entry(path.clone()).or_default().push(child);
+                    }
+                }
+            }
+            if is_member[i] {
+                if base_skip {
+                    init_members.insert(path.clone());
+                    init_comp.insert(path.clone());
+                    init_comp_eng.insert(path.clone());
+                } else {
+                    if !held_file(parts, false) {
+                        init_comp.insert(path.clone());
+                    }
+                    if !held_file(parts, true) {
+                        init_comp_eng.insert(path.clone());
+                    }
+                }
+                for (name, in_test) in &res.mods {
+                    for child in ratchet::module_files(parts, name) {
+                        if !known_members.contains(&child) {
+                            continue;
+                        }
+                        if *in_test {
+                            init_members.insert(child.clone());
+                            init_comp.insert(child.clone());
+                            init_comp_eng.insert(child.clone());
+                        }
+                        children_members.entry(path.clone()).or_default().push(child);
+                    }
+                }
+            }
+        }
+    }
+
+    let skip_all = if want_all_dirs { propagate_skipped(init_all, &children_all) } else { BTreeSet::new() };
+    let skip_fmt = if plan.want_fmt { propagate_skipped(init_fmt, &children_all) } else { BTreeSet::new() };
+    let skip_members = if want_tests { propagate_skipped(init_members, &children_members) } else { BTreeSet::new() };
+    let skip_comp = if plan.wants_spec(1) { propagate_skipped(init_comp, &children_members) } else { BTreeSet::new() };
+    let skip_comp_eng = if plan.wants_spec(2) { propagate_skipped(init_comp_eng, &children_members) } else { BTreeSet::new() };
+
+    let mut specs: [Counts<String>; 9] = Default::default();
+    let mut fmt_counts: BTreeMap<String, Vec<FmtSite>> = BTreeMap::new();
+    let mut magic_found: BTreeMap<Vec<u8>, Vec<(String, usize)>> = BTreeMap::new();
+    let mut rustcsites_found: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut rustcsites_asks: Vec<(String, Vec<usize>)> = Vec::new();
+
+    let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
+    let mut pkg_cache: BTreeMap<Vec<String>, Option<String>> = BTreeMap::new();
+
+    for (i, parts) in all_files.iter().enumerate() {
+        let Some(res) = slots[i].take() else { continue };
+        let path = &paths[i];
+        for (sidx, hits) in res.spec_hits.into_iter().enumerate() {
+            if hits.is_empty() {
+                continue;
+            }
+            let is_skipped = match SPECS[sidx].held {
+                Held::MembersNonTest => skip_members.contains(path),
+                Held::AllDirsNonTest => skip_all.contains(path),
+                Held::Compiler => skip_comp.contains(path),
+                Held::CompilerAndEngine => skip_comp_eng.contains(path),
+                Held::Everywhere | Held::OnBstd => false,
+            };
+            if is_skipped {
+                continue;
+            }
+            let krate = match SPECS[sidx].held {
+                Held::Everywhere | Held::OnBstd => ratchet::package_of(root, parts, &mut pkg_cache),
+                _ => ratchet::crate_of(root, parts, &mut manifests),
+            };
+            let row = specs[sidx].entry(krate).or_default();
+            row.extend(hits.into_iter().map(|(line, what)| Hit { path: path.clone(), line, what }));
+        }
+        if !res.fmt_hits.is_empty() && !skip_fmt.contains(path) {
+            let krate = ratchet::crate_of(root, parts, &mut manifests);
+            fmt_counts
+                .entry(krate)
+                .or_default()
+                .extend(res.fmt_hits.into_iter().map(|(line, what)| Hit { path: path.clone(), line, what }));
+        }
+        for (bytes, line) in res.magic_hits {
+            magic_found.entry(bytes).or_default().push((path.clone(), line));
+        }
+        if !res.rustcsites_found.is_empty() {
+            rustcsites_found.push((path.clone(), res.rustcsites_found));
+        }
+        if !res.rustcsites_asks.is_empty() {
+            rustcsites_asks.push((path.clone(), res.rustcsites_asks));
+        }
+    }
+
+    for (sidx, spec) in SPECS.iter().enumerate() {
+        if matches!(spec.held, Held::Compiler | Held::CompilerAndEngine) {
+            let engine = matches!(spec.held, Held::CompilerAndEngine);
+            specs[sidx].retain(|krate, _| {
+                let leaf = krate.rsplit('/').next().unwrap_or(krate);
+                compiler(leaf) || (engine && leaf == "blaze-cli")
+            });
+        }
+    }
+
+    TreeScan { specs, fmt: fmt_counts, magic: magic_found, rustcsites_found, rustcsites_asks }
+}
+
+fn check_spec_counts(
+    spec: &LintSpec,
+    spec_idx: usize,
+    counts: &Counts<String>,
+    root: &Path,
+    write: bool,
+    base: Option<&str>,
+    since: Option<&ratchet::Since>,
+    base_scan: &mut Option<TreeScan>,
+    tests: &Tests,
+    plan: ScanPlan,
+) -> bool {
+    let total: usize = counts.values().map(Vec::len).sum();
+    let summary = format!("{total} {} ({}), in {} crates", spec.policy.noun, spec.rule.name(), counts.len());
+    let text = ratchet::render(spec.header, counts, spec.policy.at_zero);
+    if write {
+        if let Err(e) = std::fs::write(root.join(spec.policy.list), &text) {
+            fail(SCRIPT, &format!("{} is not written: {e}", spec.policy.list));
+        }
+        println!("{SCRIPT}: wrote {}: {summary}", spec.policy.list);
+        return true;
+    }
+    let Some(listed) = read_text(&root.join(spec.policy.list)) else {
+        fail(SCRIPT, &format!("{} could not be read", spec.policy.list));
+    };
+    let rows = ratchet::parse_rows(spec.policy.list, &listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (base_rows, moves) = match base {
+        Some(b) => {
+            let base_rows = base_rows_only(root, b, spec.policy.list);
+            let moves = match (&base_rows, since) {
+                (Some(_), Some(s)) => ratchet::moves_since(root, b, s, &ratchet::by_file(counts, |_| 0), |at| {
+                    let bs = base_scan.get_or_insert_with(|| {
+                        scan_tree(at, tests, ScanPlan { want_magic: false, want_rustcsites: false, ..plan })
+                    });
+                    ratchet::by_file(&bs.specs[spec_idx], |_| 0)
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                _ => Moves::none(),
+            };
+            (base_rows, moves)
+        }
+        None => (None, Moves::none()),
+    };
+    let added = since.map(|it| &it.added);
+    let mut wrong = if spec.new_crate_at_count {
+        clones_problems(&spec.policy, counts, &rows, base_rows.as_ref(), added, &moves)
+    } else {
+        ratchet::problems(&spec.policy, counts, &rows, base_rows.as_ref(), added, &moves, named)
+    };
+    if wrong.is_empty() && listed != text {
+        wrong.push(format!("{} is not as command `write` writes it: run it", spec.policy.list));
+    }
+    if !wrong.is_empty() {
+        for w in &wrong {
+            eprintln!("{SCRIPT}: {w}");
+        }
+        return false;
+    }
+    println!("{SCRIPT}: {summary}, each crate at its row in {}", spec.policy.list);
+    true
+}
+
+fn base_rows_only(root: &Path, base: &str, list: &str) -> Option<BTreeMap<String, usize>> {
+    let root_arg = root.to_string_lossy();
+    let dir = root_arg.as_ref();
+    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", list])
+        .unwrap_or_else(|why| fail(SCRIPT, &format!("git ls-tree at {base}: {why}")));
+    if listed.trim().is_empty() {
+        return None;
+    }
+    let spec = format!("{base}:{list}");
+    let text = git(root, &["-C", dir, "show", spec.as_str()]).unwrap_or_else(|why| fail(SCRIPT, &format!("git show {spec}: {why}")));
+    Some(ratchet::parse_rows(list, &text).unwrap_or_else(|e| fail(SCRIPT, &format!("at base {base}: {e}"))))
+}
+
+fn check_fmt_counts(
+    counts: &BTreeMap<String, Vec<FmtSite>>,
+    root: &Path,
+    write: bool,
+    base: Option<&str>,
+    since: Option<&ratchet::Since>,
+    base_scan: &mut Option<TreeScan>,
+    tests: &Tests,
+    plan: ScanPlan,
+) -> bool {
+    let text = fmt_render(counts);
+    let mut totals = [0usize; 5];
+    for sites in counts.values() {
+        for (sum, n) in totals.iter_mut().zip(fmt_tally(sites)) {
+            *sum += n;
+        }
+    }
+    let [d, di, dd, m, p] = totals;
+    let summary = format!(
+        "{d} `impl Display`, {di} `impl Debug`, {dd} `derive(Debug)`, {m} format macros and {p} `core::fmt` paths, outside tests, in {} crates",
+        counts.len()
+    );
+    if write {
+        if let Err(e) = std::fs::write(root.join(FMT_LIST), &text) {
+            fail(SCRIPT, &format!("{FMT_LIST} is not written: {e}"));
+        }
+        println!("{SCRIPT}: wrote {FMT_LIST}: {summary}");
+        return true;
+    }
+    let Some(listed) = read_text(&root.join(FMT_LIST)) else {
+        fail(SCRIPT, &format!("{FMT_LIST} could not be read"));
+    };
+    let rows = fmt_parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let (base_rows, moves) = match base {
+        Some(b) => {
+            let root_arg = root.to_string_lossy();
+            let dir = root_arg.as_ref();
+            let has = git(root, &["-C", dir, "ls-tree", "--name-only", b, "--", FMT_LIST])
+                .unwrap_or_else(|why| fail(SCRIPT, &format!("git ls-tree at {b}: {why}")));
+            let br = if has.trim().is_empty() {
+                None
+            } else {
+                let spec = format!("{b}:{FMT_LIST}");
+                let t = git(root, &["-C", dir, "show", spec.as_str()]).unwrap_or_else(|why| fail(SCRIPT, &format!("git show {spec}: {why}")));
+                Some(fmt_parse_rows(&t).unwrap_or_else(|e| fail(SCRIPT, &format!("at base {b}: {e}"))))
+            };
+            let moves = match (&br, since) {
+                (Some(_), Some(s)) => ratchet::moves_since(root, b, s, &ratchet::by_file(counts, |it| it.column()), |at| {
+                    let bs = base_scan.get_or_insert_with(|| {
+                        scan_tree(at, tests, ScanPlan { want_magic: false, want_rustcsites: false, ..plan })
+                    });
+                    ratchet::by_file(&bs.fmt, |it| it.column())
+                })
+                .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+                _ => Moves::none(),
+            };
+            (br, moves)
+        }
+        None => (None, Moves::none()),
+    };
+    let mut wrong = fmt_problems(counts, &rows, base_rows.as_ref(), since.map(|it| &it.added), &moves);
+    if wrong.is_empty() && listed != text {
+        wrong.push(format!("{FMT_LIST} is not as command `write` writes it: run it"));
+    }
+    if !wrong.is_empty() {
+        for w in &wrong {
+            eprintln!("{SCRIPT}: {w}");
+        }
+        return false;
+    }
+    println!("{SCRIPT}: {summary}, each crate at its row in {FMT_LIST}");
+    true
+}
+
+fn check_magic_found(found: &BTreeMap<Vec<u8>, Vec<(String, usize)>>) -> bool {
+    let mut problems = Vec::new();
+    for (bytes, sites) in found {
+        if sites.len() >= 2 {
+            let where_ = sites.iter().map(|(p, l)| format!("{p}:{l}")).collect::<Vec<_>>().join(", ");
+            problems.push(format!(
+                "magic {} appears in {} non-test files ({where_}): define ONE `pub const` in its owning crate and import it everywhere else",
+                format_magic(bytes),
+                sites.len()
+            ));
+        }
+    }
+    for problem in &problems {
+        println!("{SCRIPT}: {problem}");
+    }
+    if !problems.is_empty() {
+        return false;
+    }
+    println!("{SCRIPT}: magic: {} unique magic headers, 0 cross-file duplicates", found.len());
+    true
 }
 
 // ---- driver --------------------------------------------------------------------------------
@@ -1278,30 +1737,42 @@ fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
     }
     let write = it.command == "write";
     let base = it.base.as_deref();
-    let suite = it.suite.as_str();
-    for spec in &SPECS {
-        let want = match suite {
-            "all" => true,
-            "discarded" => spec.suite == Suite::Discarded,
-            "spelling" => spec.suite == Suite::Spelling,
-            "casts" => spec.suite == Suite::Casts,
-            "clones" => spec.suite == Suite::Clones,
-            "stops" => spec.suite == Suite::Stops,
-            "recursion" => spec.suite == Suite::Recursion,
-            _ => false,
-        };
-        if want {
-            run_spec(spec, &root, tests, write, base, alloc);
+    let plan = ScanPlan::for_suite(&it.suite);
+    let scan = scan_tree(&root, tests, plan);
+
+    let need_since = !write && base.is_some() && (plan.spec_mask != 0 || plan.want_fmt);
+    let since = if need_since {
+        let b = base.unwrap_or("");
+        let root_arg = root.to_string_lossy();
+        let commit = format!("{b}^{{commit}}");
+        if let Err(why) = git(&root, &["-C", root_arg.as_ref(), "rev-parse", "--verify", "--quiet", commit.as_str()]) {
+            fail(SCRIPT, &format!("base {b} does not resolve: {why}"));
+        }
+        Some(ratchet::since(&root, b).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())))
+    } else {
+        None
+    };
+    let mut base_scan: Option<TreeScan> = None;
+
+    let mut failed: Vec<&'static str> = Vec::new();
+    for (idx, spec) in SPECS.iter().enumerate() {
+        if plan.wants_spec(idx)
+            && !check_spec_counts(spec, idx, &scan.specs[idx], &root, write, base, since.as_ref(), &mut base_scan, tests, plan)
+        {
+            failed.push(spec.rule.name());
         }
     }
-    if suite == "all" || suite == "fmt" {
-        run_fmt(&root, tests, write, base, alloc);
+    if plan.want_fmt && !check_fmt_counts(&scan.fmt, &root, write, base, since.as_ref(), &mut base_scan, tests, plan) {
+        failed.push("fmt");
     }
-    if suite == "all" || suite == "magic" {
-        run_magic(&root, alloc);
+    if plan.want_magic && !check_magic_found(&scan.magic) {
+        failed.push("magic");
     }
-    if suite == "all" || suite == "rustcsites" {
-        run_rustcsites(&root, write);
+    if plan.want_rustcsites && !check_rustcsites_results(&root, write, &scan.rustcsites_found, &scan.rustcsites_asks) {
+        failed.push("rustcsites");
+    }
+    if !failed.is_empty() {
+        fail(SCRIPT, &format!("{} suite(s) failed: {}", failed.len(), failed.join(", ")));
     }
 }
 
@@ -1348,6 +1819,8 @@ fn selftest(tests: &Tests, alloc: Alloc<'_>) {
     put("crates/blaze-cas/Cargo.toml", "[package]\nname = \"blaze-cas\"\n");
     put("crates/blaze-cas/src/lib.rs", "fn s() { let t = clock.now().ok(); }\n");
     let counts = count(disc, tmp.path(), tests, alloc);
+    let single = scan_tree(tmp.path(), tests, ScanPlan::for_suite("all"));
+    expect(single.specs[0] == counts, "single-pass scan_tree matches legacy single-suite count for discarded");
     let at = |krate: &str| counts.get(krate).map(|it| it.iter().map(|h| h.line).collect::<Vec<usize>>()).unwrap_or_default();
     expect(at("a") == DISCARDED_FIXTURE_LINES && at("blaze-cas") == [1], &format!("the tree's sites: {counts:?}"));
     let rows = ratchet::parse_rows(disc.policy.list, &ratchet::render(disc.header, &counts, &DISCARDED_AT_ZERO))

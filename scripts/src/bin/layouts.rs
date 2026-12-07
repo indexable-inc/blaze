@@ -173,13 +173,28 @@ fn value_end(text: &str, from: usize) -> Option<usize> {
 /// of a name is the one kept; one that starts a line, as rustfmt writes every item.
 fn consts(p: &Patterns, text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    for found in p.konst.captures_iter(text) {
-        let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else { continue };
-        // The type's own `;` (`[u8; 8]`) is inside brackets, so the first one outside ends it.
-        let Some(end) = value_end(text, whole.end()) else { continue };
-        let item = &text[whole.end()..end];
-        let value = item.find('=').map_or("", |eq| &item[eq + 1..]);
-        out.entry(name.as_str().to_owned()).or_insert_with(|| value.split_whitespace().collect::<Vec<_>>().join(" "));
+    let mut offset = 0usize;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start();
+        if (trimmed.starts_with("const ") || trimmed.starts_with("const\t") || trimmed.starts_with("pub"))
+            && (line.contains("SCHEMA")
+                || line.contains("LAYOUT")
+                || line.contains("FORMAT")
+                || line.contains("MAGIC")
+                || line.contains("VERSION"))
+            && let Some(found) = p.konst.captures(line)
+            && let (Some(whole), Some(name)) = (found.get(0), found.get(1))
+        {
+            // The type's own `;` (`[u8; 8]`) is inside brackets, so the first one outside ends it.
+            let abs_end = offset + whole.end();
+            if let Some(end) = value_end(text, abs_end) {
+                let item = &text[abs_end..end];
+                let value = item.find('=').map_or("", |eq| &item[eq + 1..]);
+                out.entry(name.as_str().to_owned())
+                    .or_insert_with(|| value.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+        }
+        offset += line.len() + 1;
     }
     out
 }
@@ -313,11 +328,26 @@ fn read_head(p: &Patterns, root: &Path, dir: &str) -> Head {
     for path in files.iter().filter(|path| path.ends_with(".rs")) {
         // A tracked file deleted in the working tree is gone: not read.
         let Some(text) = read_text(&root.join(path)) else { continue };
-        if let Some(krate) = crate_of(path, &head.manifests).cloned() {
-            let named = p.func.captures_iter(&text).filter_map(|it| it.get(1)).map(|it| it.as_str()).filter(|it| says_earlier(it));
-            head.tests.entry(krate).or_default().extend(named.map(str::to_owned));
+        let has_earlier = EARLIER.iter().any(|w| text.contains(w)) && WHAT.iter().any(|w| text.contains(w));
+        if has_earlier && let Some(krate) = crate_of(path, &head.manifests).cloned() {
+            for line in text.split('\n') {
+                if !line.contains("fn ") && !line.contains("fn\t") {
+                    continue;
+                }
+                if !EARLIER.iter().any(|w| line.contains(w)) {
+                    continue;
+                }
+                let named = p.func.captures_iter(line).filter_map(|it| it.get(1)).map(|it| it.as_str()).filter(|it| says_earlier(it));
+                head.tests.entry(krate.clone()).or_default().extend(named.map(str::to_owned));
+            }
         }
-        if scanned(path) && text.contains("const") {
+        let has_layout_const = text.contains("const")
+            && (text.contains("SCHEMA")
+                || text.contains("LAYOUT")
+                || text.contains("FORMAT")
+                || text.contains("MAGIC")
+                || text.contains("VERSION"));
+        if scanned(path) && has_layout_const {
             for (name, value) in consts(p, &text) {
                 head.consts.insert((path.clone(), name), value);
             }
