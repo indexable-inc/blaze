@@ -214,7 +214,7 @@ pub struct Driven<D: Driver, A: Allocator + Clone> {
     #[cfg(test)]
     cut: Option<Cut>,
     /// Test-only knob to suppress automatic tiered merging on commit when a test intentionally
-    /// constructs many unmerged segments (e.g. `bloom_tests` exercising 120-segment skipping).
+    /// constructs many unmerged segments (e.g. `sidecar_tests` exercising 120-segment skipping).
     #[cfg(test)]
     auto_merge: bool,
 }
@@ -312,7 +312,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
     }
 
     /// Parallel twin of [`Driven::commit`]: runs `TwoValues` verification, BLAKE3 segment sealing,
-    /// and Bloom construction through `par`, then opens the new segments for `pread`.
+    /// and Ribbon construction through `par`, then opens the new segments for `pread`.
     pub fn commit_par<P: Par>(&mut self, batches: &[&Batch], par: &P) -> Result<Committed<A>, StoreError> {
         let committed = self.commit_with_par(batches, par)?;
         self.open_files()?;
@@ -354,7 +354,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     /// Suppresses automatic tiered merging on commit for tests that deliberately construct many
-    /// unmerged segments to measure multi-segment probing / Bloom skipping.
+    /// unmerged segments to measure multi-segment probing and Ribbon rejection.
     #[cfg(test)]
     pub(crate) fn disable_auto_merge(&mut self) {
         self.auto_merge = false;
@@ -534,10 +534,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.report()
     }
 
-    /// [`Plain::bloom_corrupt`]: the `bloom` records whose CRC failed, so their segments are
+    /// [`Plain::sidecar_corrupt`]: the `ribbon` records whose validation failed, so their segments are
     /// probed instead.
-    pub fn bloom_corrupt(&self) -> u32 {
-        self.core.bloom_corrupt()
+    pub fn sidecar_corrupt(&self) -> u32 {
+        self.core.sidecar_corrupt()
     }
 
     /// The record under `key` in the namespaces read, found by [`Plain::find`]: a segment
@@ -551,7 +551,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// [`Driven::get`] with an optional segment-generation locality hint (e.g. a manifest root's
     /// generation): probes already-mapped segments first, then the hinted generation's segment,
-    /// then remaining segments in probe order (Bloom-filtered).
+    /// then remaining segments in probe order with Ribbon filtering.
     pub fn get_hinted(&mut self, key: &Key, hint_gen: Option<u64>) -> Result<Option<Found>, StoreError> {
         let before = self.core.probes().probes;
         let lost = self.core.report().lost.len();
@@ -750,14 +750,14 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     /// Parallel twin of [`Driven::commit_with`]: runs `TwoValues` verification, BLAKE3 segment
-    /// sealing, Bloom construction, and targeted prior-boot segment checks through `par`.
+    /// sealing, Ribbon construction, and targeted prior-boot segment checks through `par`.
     pub fn commit_with_par<P: Par>(&mut self, batches: &[&Batch], par: &P) -> Result<Committed<A>, StoreError> {
         self.commit_records_par(batches, &[], par)
     }
 
-    /// Maps and verifies ONLY the unmapped/parked local segments whose Bloom filter matches at
+    /// Maps and verifies ONLY the unmapped/parked local segments whose Ribbon filter matches at
     /// least one key being committed in `batches`, `records`, or `self.core.held` (plus any
-    /// segment lacking a valid Bloom filter), leaving non-matching prior-boot segments unmapped
+    /// segment lacking a valid Ribbon filter), leaving non-matching prior-boot segments unmapped
     /// and unhashed during foreground commits ([`Plain::map_for_commit_par`]).
     fn map_for_commit_par<P: Par>(&mut self, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<(), StoreError> {
         if self.core.whole() && self.core.broken().is_none() && self.core.ready() {
@@ -772,9 +772,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         Ok(())
     }
 
-    /// Maps ONLY the Bloom-matching segments needed to probe pending `Liveness::Reached` root
+    /// Maps ONLY the segments whose Ribbon filter matches pending `Liveness::Reached` root
     /// edits in [`Plain::reused_par`], falling back to [`Driven::map_all_par`] only when committed
-    /// keys still require probing unbloomed `other_roots` (dead-key resurrection / cross-checkout).
+    /// keys still require probing unfiltered `other_roots` (dead-key resurrection / cross-checkout).
     fn map_for_commit_roots_par<P: Par>(&mut self, par: &P) -> Result<(), StoreError> {
         if self.core.whole() && self.core.broken().is_none() && self.core.ready() {
             return Ok(());
@@ -822,10 +822,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     }
 
     /// Parallel twin of [`Driven::commit_records`]: runs `TwoValues` verification, BLAKE3 segment
-    /// sealing, Bloom construction, and targeted prior-boot segment verification through `par`.
+    /// sealing, Ribbon construction, and targeted prior-boot segment verification through `par`.
     pub fn commit_records_par<P: Par>(&mut self, batches: &[&Batch], records: &[LentRecord<'_>], par: &P) -> Result<Committed<A>, StoreError> {
         // After the answer: only map/verify segments that can conflict with the batch or pending
-        // roots being committed (Bloom-filtered), unless `Plant::CommitMapsAll` or emergency
+        // roots being committed (Ribbon-filtered), unless `Plant::CommitMapsAll` or emergency
         // auto-tier-merge requires a whole store.
         let writing = self.core.holds_uncommitted() || batches.iter().any(|it| !it.is_empty()) || !records.is_empty();
         let mut auto_folded = false;
@@ -1734,7 +1734,7 @@ mod sota10_commit_floor_tests {
         }
     }
 
-    /// `Liveness::Reached` root-edit commits map ONLY Bloom-matching segments (leaving unrelated
+    /// `Liveness::Reached` root-edit commits map ONLY Ribbon-matching segments (leaving unrelated
     /// prior-boot segments unmapped and unhashed) while skipping unchanged page indexes and
     /// subtracting replaced prior-index keys before segment probes. `Plant::CommitMapsAll` control
     /// eagerly maps every segment, and resurrecting a dead key still marks its exact segment touched.
@@ -1768,7 +1768,7 @@ mod sota10_commit_floor_tests {
             let dead_commit = w.commit_with(&[]).expect("commit dead");
             let dead_seg_id = dead_commit.segments[0];
 
-            // 1 indexed reach root with 20 page indexes (>= ROOT_BLOOM_MIN_INDEXES) + answer root.
+            // 1 indexed reach root with 20 page indexes + answer root.
             let mut indexes = [test_key(0); 20];
             let mut kept_in_page0 = test_key(0);
             for i in 0..20usize {
@@ -1963,19 +1963,19 @@ mod par_commit_and_open_dst_tests {
 
     /// Runs a multi-segment workload exercising EVERY parallel CAS seam:
     /// 1. Commit 1: 4200 x 64B (~268 KiB) via `Batch` -> triggers `seal_entries_par` (>= 128 KiB)
-    ///    and `BloomBuilder::build_par_from` (>= 4096 keys, both Stage 1 and Stage 2).
+    ///    and builds its Ribbon filter from the sorted keys.
     /// 2. Commit 2: 40 new x 8 KiB (~320 KiB) + 24 already-committed duplicates + 8 intra-batch
     ///    duplicates via `Batch` + indexed reach root + direct root -> triggers `check_committed_par`
     ///    (>= 32 keys), `seal_entries_par`, and `reused_par`.
     /// 3. Crash/reboot (`boot: 1 -> 2`) without sealing + `Driven::with_par` + `map_all_par` ->
     ///    triggers `Verified::check_par` -> `format::check_segment_par` on both >= 128 KiB segments.
     ///
-    /// Returns the reopened `Driven` (all segments mapped & verified) and segment IDs committed.
+    /// Returns the reopened driver, committed segment IDs, and Ribbon bytes before the cut.
     fn run_workload<'a, P: Par>(
         sim_seed: u64,
         par: &P,
         root: &'a Frame,
-    ) -> (Driven<Sim, &'a Frame>, Vec<u64, &'a Frame>) {
+    ) -> (Driven<Sim, &'a Frame>, Vec<u64, &'a Frame>, std::vec::Vec<u8>) {
         let mut store = Driven::with_par(
             Sim::new(sim_seed, Faults::default()),
             Path::new("/sim"),
@@ -2023,8 +2023,11 @@ mod par_commit_and_open_dst_tests {
         assert_eq!(c2.segments.len(), 1);
 
         // Commit 3: pin an indexed root and a direct root referencing both segments.
-        let idx_key = store.index(root_keys.as_slice()).expect("index");
-        store.root_through("par.reach", &[idx_key], ROOT_LIFE_NS).expect("root_through");
+        let mut indexes = Vec::with_capacity_in(16, root);
+        for keys in root_keys.chunks(4) {
+            indexes.push(store.index(keys).expect("index"));
+        }
+        store.root_through("par.reach", &indexes, ROOT_LIFE_NS).expect("root_through");
         store.root_for("par.answer", &[k(0), k(10_000)], ROOT_LIFE_NS).expect("root_for");
         let c3 = store.commit_with_par(&[], par).expect("commit 3 roots");
 
@@ -2035,6 +2038,9 @@ mod par_commit_and_open_dst_tests {
 
         // Simulate crash / reboot (boot 1 -> boot 2, unsealed segments) and verify via check_segment_par.
         let mut sim = store.into_driver();
+        let ribbon = sim.contents(&FileName::new("plain/ribbon").expect("ribbon path"));
+        assert!(!sim.exists(&FileName::new("plain/bloom").expect("legacy path")));
+        super::super::sidecar_tests::assert_indexed_root_filter(&ribbon);
         sim.crash();
         let mut reopened = Driven::with_par(
             sim,
@@ -2055,13 +2061,13 @@ mod par_commit_and_open_dst_tests {
         let want2 = payload_bytes(10_039, 8192, root);
         assert_eq!(reopened.got(g2).bytes, want2.as_slice());
 
-        (reopened, seg_ids)
+        (reopened, seg_ids, ribbon)
     }
 
     #[test]
-    fn shuffled_par_matches_serial_bit_for_bit_across_large_commits_blooms_roots_and_cold_reopen() {
+    fn shuffled_par_matches_serial_bit_for_bit_across_large_commits_ribbon_roots_and_cold_reopen() {
         let root = test_root();
-        let (serial_store, serial_segs) = run_workload(4242, &Serial, &root);
+        let (serial_store, serial_segs, serial_ribbon) = run_workload(4242, &Serial, &root);
         let serial_gen = serial_store.core().generation();
         let serial_roots = serial_store.core().roots();
         let serial_mapped_count = serial_store.core().mapped_count();
@@ -2077,15 +2083,16 @@ mod par_commit_and_open_dst_tests {
             serial_seg_bytes.push(bytes_copy);
         }
         let serial_sim = serial_store.into_driver();
-        let bloom_file = FileName::new("plain/bloom").expect("bloom name");
+        let ribbon_file = FileName::new("plain/ribbon").expect("ribbon name");
+        let legacy_file = FileName::new("plain/bloom").expect("legacy name");
         let head_file = FileName::new("plain/head").expect("head name");
-        let serial_bloom = serial_sim.contents(&bloom_file);
         let serial_head = serial_sim.contents(&head_file);
-        assert!(!serial_bloom.is_empty(), "bloom sidecar must be written");
+        assert!(serial_ribbon.starts_with(b"BLPR"), "Ribbon sidecar must be written");
+        assert!(!serial_sim.exists(&legacy_file));
 
         for shuffle_seed in 0..4u64 {
             let par = ShuffledPar::from_seed(8, 0x507a_1200 + shuffle_seed);
-            let (par_store, par_segs) = run_workload(4242, &par, &root);
+            let (par_store, par_segs, par_ribbon) = run_workload(4242, &par, &root);
             assert_eq!(par_segs.as_slice(), serial_segs.as_slice(), "seed {shuffle_seed}: segment IDs must match Serial");
             assert_eq!(par_store.core().generation(), serial_gen, "seed {shuffle_seed}: generation must match Serial");
             assert_eq!(par_store.core().roots(), serial_roots, "seed {shuffle_seed}: roots must match Serial");
@@ -2107,10 +2114,12 @@ mod par_commit_and_open_dst_tests {
                 );
             }
             assert_eq!(
-                par_sim.contents(&bloom_file),
-                serial_bloom,
-                "seed {shuffle_seed}: bloom sidecar must match Serial bit-for-bit",
+                par_ribbon,
+                serial_ribbon,
+                "seed {shuffle_seed}: Ribbon sidecar must match Serial bit-for-bit",
             );
+            assert_eq!(par_sim.contents(&ribbon_file), serial_sim.contents(&ribbon_file));
+            assert!(!par_sim.exists(&legacy_file));
             assert_eq!(
                 par_sim.contents(&head_file),
                 serial_head,

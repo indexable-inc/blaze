@@ -27,7 +27,8 @@
 //! - (b) A sealed segment's bytes never change: plain.rs, "On disk": `seg-<id>`, "written once,
 //!   never changed"; blaze-core lib.rs, `Mapping::map_file`: "the bytes below the length it had
 //!   when mapped are never written again and it is never truncated". The snapshot lists only
-//!   segments proved once ([`super::verified::Verified`], decision 18), so a read checks nothing.
+//!   segments proved once ([`super::verified::Verified`], decision 18), so a read never rechecks
+//!   segment bytes. A mapped accelerator frame is verified before its first use.
 //! - (c) A key put after the snapshot was taken is ABSENT through it, by design: the list is
 //!   fixed at the take. Under `Visibility::AfterCommit` (arena.rs), a key put before it and not
 //!   yet committed is absent too: a private arena put is in no segment. Evidence: the same test
@@ -74,10 +75,10 @@ use blaze_keyed::kind::{Namespace, ReservedTag};
 use blaze_keyed::store::{ENTRY, Generation};
 
 use super::arena::ArenaView;
-use super::bloom::{BloomMapped, BloomRef};
 use super::core::Plain;
 use super::format::{self, Entry, Segment};
 use super::lent::{Lent, LentError};
+use super::sidecar::{SidecarMapped, SnapshotSidecar};
 use super::verified::Proof;
 use crate::Key;
 
@@ -157,12 +158,12 @@ pub(crate) enum SnapshotPlant {
 
 /// One listed segment: its manifest row (where its index lies), its mapping, shared, the
 /// proof its [`super::verified::Verified`] gave when the snapshot was taken, and its optional
-/// verified per-segment Bloom filter for O(1) negative rejection.
+/// verified per-segment Ribbon filter and lookup accelerator.
 struct Listed {
     seg: Segment,
     map: Mapping,
     proof: Proof,
-    bloom: Option<BloomRef>,
+    sidecar: Option<SnapshotSidecar>,
 }
 
 /// A record read through a snapshot with the store's proof beside its bytes: the bytes lie in a
@@ -181,7 +182,7 @@ pub struct Proved<'s> {
 ///
 /// `Send + Sync` by construction (plain data and [`Mapping`]s, which blaze-core makes `Send +
 /// Sync`; checked below at compile time), so `&Snapshot` is handed to every worker of a pool.
-/// Reads take `&self`, touch nothing shared that is written, and allocate nothing.
+/// Reads take `&self` and allocate nothing. The first sidecar probe verifies its record.
 ///
 /// # Guarantees
 ///
@@ -193,9 +194,9 @@ pub struct Proved<'s> {
 pub struct Snapshot<A: Allocator> {
     /// In probe order: the namespaces read, in order; within one, the generation's probe order.
     listed: Vec<Listed, A>,
-    /// Shared mapped `bloom` sidecar and lazy per-slot atomic verification states (one handle per
+    /// Shared mapped `ribbon` sidecar and lazy per-slot atomic verification states (one handle per
     /// snapshot, zero per-segment `Mapping` clones).
-    bloom_mapped: Option<BloomMapped>,
+    sidecar_mapped: Option<SidecarMapped>,
     generation: u64,
     plant: SnapshotPlant,
     /// `Visibility::InArena`: what the take saw of the shared arena of puts not yet committed
@@ -228,17 +229,17 @@ impl<A: Allocator> Snapshot<A> {
         let mut listed = Vec::new_in(alloc);
         listed.try_reserve_exact(segments).map_err(|_| SnapshotError::Alloc { segments })?;
         let branded = Generation(generation);
-        let bloom_mapped = plain.bloom_shared_mapped();
+        let sidecar_mapped = plain.sidecar_shared_mapped();
         for &space in reads {
             for at in in_space(plain, space) {
                 let verified = plain.mapped_at(at);
                 let seg = *verified.seg();
-                let bloom = plain.bloom_ref_for(&seg);
+                let sidecar = plain.sidecar_ref_for(&seg);
                 // Within the reserve: no reallocation.
-                listed.push(Listed { seg, map: verified.mapping().share(), proof: verified.proof(branded), bloom });
+                listed.push(Listed { seg, map: verified.mapping().share(), proof: verified.proof(branded), sidecar });
             }
         }
-        Ok(Snapshot { listed, bloom_mapped, generation, plant, arena: None })
+        Ok(Snapshot { listed, sidecar_mapped, generation, plant, arena: None })
     }
 
     /// This snapshot with `view` of the shared arena beside its segments.
@@ -251,10 +252,15 @@ impl<A: Allocator> Snapshot<A> {
         self.arena.as_ref().map_or((0, 0), ArenaView::seen)
     }
 
+    #[cfg(test)]
+    pub(crate) fn arena_slabs(&self) -> usize {
+        self.arena.as_ref().map_or(0, ArenaView::slabs)
+    }
+
     /// The bytes committed under `key` in the first listed segment that holds it, in place from
     /// its mapping, for the life of this borrow of the snapshot. `None`: absent from every
-    /// listed segment (a key committed after the take included). A pure read: no lock, no
-    /// interior mutability, no allocation, no syscall.
+    /// listed segment (a key committed after the take included). Reads need no lock,
+    /// allocation, or syscall.
     ///
     /// The bytes start where the segment's payload does, at a multiple of `ALIGN` (16) in a
     /// mapping that begins on a page (or, for a copied mapping, a sixteen-byte boundary): where
@@ -275,11 +281,11 @@ impl<A: Allocator> Snapshot<A> {
             // A key is put once (a put of a held key is `Same`), so where it lies the order of
             // the probe does not change: the arena's runs first, a few bisections.
             let unbounded = self.plant == SnapshotPlant::SeesLater;
-            if let Some(entry) = view.find(&key.0.0, unbounded) {
+            if let Some((slab, entry)) = view.find(&key.0.0, unbounded) {
                 if ReservedTag::Pointer.is(entry.tag) {
                     return Err(SnapshotError::PointerTag { key: *key });
                 }
-                let Some(bytes) = view.bytes(&entry, unbounded) else { return Err(SnapshotError::Unpublished { key: *key }) };
+                let Some(bytes) = view.bytes(slab, &entry, unbounded) else { return Err(SnapshotError::Unpublished { key: *key }) };
                 // This process's own put, copied by this tool (blaze-cli plain_place.rs
                 // `Checked`, way 2): the proof of a record not yet in any segment.
                 return Ok(Some(Proved { bytes, proof: Proof::own(Generation(self.generation)) }));
@@ -289,14 +295,21 @@ impl<A: Allocator> Snapshot<A> {
             if listed.seg.count == 0 {
                 continue;
             }
-            if let Some(bloom) = &listed.bloom
-                && !bloom.may_contain(self.bloom_mapped.as_ref(), &key.0.0)
-            {
-                continue;
-            }
             let file = listed.map.bytes();
             let run = listed.seg.run(file);
-            let Some(i) = self.find(run, &key.0) else { continue };
+            let row = if self.plant == SnapshotPlant::ShortPrefix {
+                if listed.sidecar.as_ref().is_some_and(|sidecar| {
+                    !sidecar.may_contain(self.sidecar_mapped.as_ref(), &key.0.0)
+                }) {
+                    continue;
+                }
+                find_by_prefix(run, &key.0)
+            } else if let Some(sidecar) = &listed.sidecar {
+                sidecar.probe_segment(self.sidecar_mapped.as_ref(), run, key).row()
+            } else {
+                format::find(run, &key.0)
+            };
+            let Some(i) = row else { continue };
             let entry = Entry::read(&run[i * ENTRY..(i + 1) * ENTRY]);
             if ReservedTag::Pointer.is(entry.tag) {
                 // Found in probe order, which may be an older value of the name.
@@ -320,14 +333,6 @@ impl<A: Allocator> Snapshot<A> {
         self.listed.len()
     }
 
-    /// The position of `key` in `run`: the store's one lookup (`format::find`), or the planted
-    /// prefix-only search.
-    fn find(&self, run: &[u8], key: &ContentId) -> Option<usize> {
-        match self.plant {
-            SnapshotPlant::ShortPrefix => find_by_prefix(run, key),
-            SnapshotPlant::None | SnapshotPlant::CommitsFirst | SnapshotPlant::SkipsMapAll | SnapshotPlant::SeesLater | SnapshotPlant::ShortWatermark => format::find(run, key),
-        }
-    }
 }
 
 /// The indexes (in `plain`'s maps) of the generation's mapped, proved local segments of `space`,

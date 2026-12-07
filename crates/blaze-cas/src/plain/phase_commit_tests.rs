@@ -653,13 +653,13 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
 
 /// Post-reboot foreground commits MUST NOT run `map_all()` + full-segment BLAKE3 verification over
 /// unrelated unsealed prior-boot segments; instead `Driven::commit_records` maps and verifies ONLY
-/// segments whose Bloom filter matches a key being committed (or segments lacking a Bloom filter),
+/// segments whose Ribbon filter matches a key being committed (or segments lacking a Ribbon filter),
 /// while still detecting and refusing `TwoValues` conflicts on matching keys (rules 21, 43).
 ///
 /// Control (`Plant::CommitMapsAll`): reproducing the old eager `map_all()` hashes all 24 prior-boot
 /// unsealed segments on a single disjoint foreground commit and is caught by the oracle.
 #[test]
-fn post_reboot_foreground_commit_only_maps_bloom_matching_segments_and_refuses_two_values() {
+fn post_reboot_foreground_commit_only_maps_ribbon_matching_segments_and_refuses_two_values() {
     use blaze_keyed::store::StoreError;
 
     const SEGS: u32 = 24;
@@ -682,7 +682,7 @@ fn post_reboot_foreground_commit_only_maps_bloom_matching_segments_and_refuses_t
         w.into_driver()
     };
 
-    // 1. Disjoint foreground commit after reboot (boot 2): targeted Bloom mapping vs Plant::CommitMapsAll.
+    // 1. Disjoint foreground commit after reboot (boot 2): targeted Ribbon mapping vs Plant::CommitMapsAll.
     let run_disjoint = |plant: Plant| {
         let root = test_root();
         let sim = seed_boot1(&root);
@@ -737,23 +737,23 @@ fn post_reboot_foreground_commit_only_maps_bloom_matching_segments_and_refuses_t
         );
     }
 
-    // 3. Missing Bloom sidecar: falls back to mapping Bloom-less segments so TwoValues is still refused.
+    // 3. Missing Ribbon sidecar: maps unfiltered segments so TwoValues is still refused.
     {
         let root = test_root();
         let mut sim = seed_boot1(&root);
-        sim.delete(&FileName::new("plain/bloom").expect("bloom name"));
-        let mut w4 = Driven::with(sim, Path::new("/sim"), boot_cfg(4, 2, &root), &root).expect("boot2 no-bloom open");
+        sim.delete(&FileName::new("plain/ribbon").expect("ribbon name"));
+        let mut w4 = Driven::with(sim, Path::new("/sim"), boot_cfg(4, 2, &root), &root).expect("boot2 open without sidecar");
         let target_n = 300_011u32;
         let target_k = record(target_n);
         let mut bad_bytes = value(target_n);
         bad_bytes.push(0xaa);
-        w4.put(target_k, Namespace::LOCAL, TAG, &bad_bytes).expect("no-bloom conflicting put");
+        w4.put(target_k, Namespace::LOCAL, TAG, &bad_bytes).expect("conflicting put without sidecar");
         let refused = w4.commit_with(&[]);
         assert!(
             matches!(refused, Err(StoreError::TwoValues(_))),
-            "without Bloom sidecar, conflicting foreground commit must still map and refuse TwoValues: {refused:?}"
+            "without Ribbon sidecar, conflicting foreground commit must still map and refuse TwoValues: {refused:?}"
         );
-        assert_eq!(w4.core().checks().full, u64::from(SEGS), "all Bloom-less prior-boot segments checked");
+        assert_eq!(w4.core().checks().full, u64::from(SEGS), "all unfiltered prior-boot segments checked");
     }
 }
 

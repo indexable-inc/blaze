@@ -210,6 +210,14 @@ impl<A: Allocator + Clone> PtrHash<A> {
 }
 
 impl<'a> PtrHashRef<'a> {
+    pub(crate) fn len(&self) -> usize {
+        self.n
+    }
+
+    pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Option<Self> {
+        Self::view(bytes)
+    }
+
     fn view(bytes: &'a [u8]) -> Option<Self> {
         let count = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
         let seed = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);

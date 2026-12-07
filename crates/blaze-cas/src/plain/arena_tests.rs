@@ -44,10 +44,11 @@ use blaze_mem::{Frame, Kept};
 use blaze_sim::{Broken, Config as SimConfig, Tape};
 
 use super::{
-    Visibility,
+    ArenaMemError, Visibility,
+    arena::ArenaCaps,
     core::{Liveness, PlainConfig, Plant, TAGS},
     driven::{Cut, Driven},
-    lent::{Lent, LentError, NotInPlace},
+    lent::{Lent, LentError, LentPlant, NotInPlace},
     snapshot::{Snapshot, SnapshotError, SnapshotPlant},
     test_root,
 };
@@ -95,6 +96,10 @@ enum ArenaBroken {
     Lost { key: u32 },
     /// A cut commit kept part of itself, or one that returned lost any of it.
     CutPartial { kept: usize, of: usize, returned: bool },
+    /// Commit retained the wrong slabs or changed a lent address or its contents.
+    SlabRetention { kept: usize, freed: u32, held: u64 },
+    /// A pointer in the active slab chain did not point at its target.
+    WrongPointer { key: u32 },
     /// A kill kept a record put after the last commit.
     KeptUncommitted { key: u32 },
     /// The two visibilities' puts of one key said different things.
@@ -138,6 +143,8 @@ impl fmt::Display for ArenaBroken {
             ArenaBroken::InPlaceElsewhere { key } => write!(f, "key {key}: in place is not the bytes lent"),
             ArenaBroken::Lost { key } => write!(f, "a kill lost a record of a commit that returned (key {key})"),
             ArenaBroken::CutPartial { kept, of, returned } => write!(f, "a cut commit kept {kept} of {of} (returned: {returned}): a commit is all or nothing, and all when it returned"),
+            ArenaBroken::SlabRetention { kept, freed, held } => write!(f, "incorrect slab retention after commit: {kept} kept, {freed} freed, {held} bytes held"),
+            ArenaBroken::WrongPointer { key } => write!(f, "the pointer for key {key} read another target"),
             ArenaBroken::KeptUncommitted { key } => write!(f, "a kill kept a record put after the last commit (key {key})"),
             ArenaBroken::PutsDiffer { key, after, arena } => write!(f, "key {key}: AfterCommit's put said {after:?}, InArena's {arena:?}"),
             ArenaBroken::SegmentsDiffer { commit, after, arena } => write!(f, "commit {commit}: AfterCommit wrote {after} segments, InArena {arena}, or other ones"),
@@ -251,9 +258,15 @@ fn open_durable(sim: Sim, process: u64, boot: u64, root: &Frame, visibility: Vis
     Ok(Lent::with_visibility(store, root, visibility))
 }
 
+fn open_chained(sim: Sim, process: u64, boot: u64, root: &Frame, caps: ArenaCaps, plant: LentPlant) -> Result<Store<'_>, Broke> {
+    let store = Driven::with(sim, Path::new("/sim"), cfg(process, boot, root, true), root).map_err(|why| oracle(ArenaBroken::Open { process, why }))?;
+    Ok(Lent::planted_in(store, root, plant, IN_ARENA).with_arena_caps(caps))
+}
+
 #[derive(Clone, Debug)]
 enum Op {
     Put(u32),
+    Point(u32),
     /// A commit: a checkpoint's (by bytes or age) or the answer's; where it falls is drawn.
     Commit,
     Take(usize),
@@ -263,12 +276,13 @@ enum Op {
 }
 
 fn op(tape: &Tape) -> Op {
-    match tape.below(14, "op") {
+    match tape.below(15, "op") {
         0..=5 => Op::Put(tape.below(u64::from(KEYS), "key") as u32),
         6 | 7 => Op::Commit,
         8..=10 => Op::Take(tape.index(READERS, "reader")),
         11 => Op::Drop(tape.index(READERS, "reader")),
         12 => Op::Crash { power: tape.coin("power cut") },
+        13 => Op::Point(tape.below(u64::from(KEYS), "target") as u32),
         _ => Op::CutCommit(tape.int_in(0..=40u32, "cut after")),
     }
 }
@@ -338,7 +352,7 @@ fn take<'f>(lent: &Store<'f>, plant: SnapshotPlant) -> Result<Snapshot<&'f Frame
     lent.snapshot_planted(*lent.alloc(), plant).map_err(|why| oracle(ArenaBroken::Snapshot { key: None, why }))
 }
 
-fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64) -> Result<Store<'f>, Broke> {
+fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64, caps: ArenaCaps) -> Result<Store<'f>, Broke> {
     let root: &'f Frame = *lent.alloc();
     let mut sim = lent.into_store().into_driver();
     if power {
@@ -348,7 +362,7 @@ fn reopen<'f>(lent: Store<'f>, power: bool, process: &mut u64, boot: &mut u64) -
         sim.processes_died();
     }
     *process += 1;
-    open(sim, *process, *boot, root, IN_ARENA)
+    open_chained(sim, *process, *boot, root, caps, LentPlant::None)
 }
 
 /// After a kill: the store holds exactly `committed` (a prefix of whole commits) and nothing
@@ -367,12 +381,16 @@ fn after_kill(lent: &Store<'_>, committed: &BTreeSet<u32>, lost: &BTreeSet<u32>)
 }
 
 fn history(tape: &Tape, plant: ArenaPlant) -> Result<(), Broke> {
+    history_with_caps(tape, plant, ArenaCaps::DEFAULT)
+}
+
+fn history_with_caps(tape: &Tape, plant: ArenaPlant, caps: ArenaCaps) -> Result<(), Broke> {
     let plant = plant.snapshot();
     let seed = tape.next_u64("sim seed");
     let ops = tape.vec(1..=60, "ops", op);
     let (mut process, mut boot) = (1u64, 1u64);
     let root = test_root();
-    let mut lent = open(Sim::new(seed, Faults::default()), process, boot, &root, IN_ARENA)?;
+    let mut lent = open_chained(Sim::new(seed, Faults::default()), process, boot, &root, caps, LentPlant::None)?;
     let mut committed: BTreeSet<u32> = BTreeSet::new();
     let mut pending: BTreeSet<u32> = BTreeSet::new();
     let mut readers: Vec<Option<Reader<'_>>> = (0..READERS).map(|_| None).collect();
@@ -384,6 +402,11 @@ fn history(tape: &Tape, plant: ArenaPlant) -> Result<(), Broke> {
                     pending.insert(n);
                 }
             }
+            Op::Point(n) => {
+                if committed.contains(&n) || pending.contains(&n) {
+                    point_at(&lent, n)?;
+                }
+            }
             Op::Commit => {
                 lent.commit().map_err(|why| refused("a commit", None, why))?;
                 committed.append(&mut pending);
@@ -391,13 +414,17 @@ fn history(tape: &Tape, plant: ArenaPlant) -> Result<(), Broke> {
             Op::Take(at) => {
                 readers[at] = None;
                 let seen: BTreeSet<u32> = committed.union(&pending).copied().collect();
-                readers[at] = Some(Reader { snapshot: take(&lent, plant)?, seen });
+                let snapshot = take(&lent, plant)?;
+                if lent.shared_slabs() > 1 && snapshot.arena_slabs() > 1 {
+                    tape.reached("a snapshot captured multiple arena slabs");
+                }
+                readers[at] = Some(Reader { snapshot, seen });
             }
             Op::Drop(at) => readers[at] = None,
             Op::Crash { power } => {
                 readers.iter_mut().for_each(|reader| *reader = None);
                 let lost = core::mem::take(&mut pending);
-                lent = reopen(lent, power, &mut process, &mut boot)?;
+                lent = reopen(lent, power, &mut process, &mut boot, caps)?;
                 after_kill(&lent, &committed, &lost)?;
                 if !lost.is_empty() {
                     tape.reached("a kill lost the puts after the last commit");
@@ -408,7 +435,7 @@ fn history(tape: &Tape, plant: ArenaPlant) -> Result<(), Broke> {
                 let cut: BTreeSet<u32> = core::mem::take(&mut pending);
                 lent.cut(Some(Cut::After(after)));
                 let returned = super::lent::reached_or_cut(lent.commit()).map_err(|why| refused("a cut commit (by more than the cut)", None, why))?;
-                lent = reopen(lent, true, &mut process, &mut boot)?;
+                lent = reopen(lent, true, &mut process, &mut boot, caps)?;
                 // All of the cut commit or none of it (all when it returned: durable).
                 let mut kept = 0usize;
                 for &n in &cut {
@@ -451,6 +478,141 @@ fn the_shared_arena_reads_every_put_before_the_take_and_a_kill_keeps_whole_commi
 #[test]
 fn the_oracle_catches_every_arena_plant() {
     blaze_sim::controls(SimConfig::cases(256), history);
+}
+
+fn hostile_caps(tape: &Tape) -> ArenaCaps {
+    ArenaCaps {
+        blocks: tape.tiny_cap(16u32, 48, "slab blocks") as usize,
+        records: tape.tiny_cap(4u32, 10, "slab records") as usize,
+        runs: tape.tiny_cap(2u32, 4, "slab runs") as usize,
+    }
+}
+
+fn point_at(lent: &Store<'_>, target: u32) -> Result<(), Broke> {
+    let name = key(KEYS + 1 + target);
+    lent.point(TAG, &name, &key(target)).map_err(|why| refused("a point", Some(target), why))?;
+    check_pointer(lent, target)
+}
+
+fn check_pointer(lent: &Store<'_>, target: u32) -> Result<(), Broke> {
+    let name = key(KEYS + 1 + target);
+    if lent.pointed(TAG, &name).map_err(|why| refused("a pointer read", Some(target), why))? != Some(key(target)) {
+        return Err(oracle(ArenaBroken::WrongPointer { key: target }));
+    }
+    Ok(())
+}
+
+fn mixed_slab_lends(tape: &Tape, caps: ArenaCaps, plant: LentPlant) -> Result<(), Broke> {
+    let root = test_root();
+    let lent = open_chained(Sim::new(tape.next_u64("slab seed"), Faults::default()), 1, 1, &root, caps, plant)?;
+    // Both records occupy 25 blocks. Even the largest hostile cap must rotate before the second put.
+    let first = 15;
+    let second = 30;
+    lent.put(&key(first), Namespace::LOCAL, TAG, &value(first)).map_err(|why| refused("a put", Some(first), why))?;
+    let held = lent.get(&key(first)).map_err(|why| refused("a lend", Some(first), why))?
+        .ok_or_else(|| oracle(ArenaBroken::PutAbsent { key: first }))?;
+    let address = held.bytes.as_ptr();
+    let early = Reader { snapshot: take(&lent, SnapshotPlant::None)?, seen: BTreeSet::from([first]) };
+    lent.put(&key(second), Namespace::LOCAL, TAG, &value(second)).map_err(|why| refused("a put", Some(second), why))?;
+    let target = if tape.coin("point to the early slab") { first } else { second };
+    point_at(&lent, target)?;
+    let put = BTreeSet::from([first, second]);
+    let late = Reader { snapshot: take(&lent, SnapshotPlant::None)?, seen: put.clone() };
+    let slabs = lent.shared_slabs();
+    if slabs > 1 && late.snapshot.arena_slabs() == slabs {
+        tape.reached("a snapshot captured multiple arena slabs");
+    }
+    sweep(tape, &early, &put, &BTreeSet::new())?;
+    sweep(tape, &late, &put, &BTreeSet::new())?;
+    drop((early, late));
+    lent.commit().map_err(|why| refused("a commit", None, why))?;
+    let counts = lent.counts();
+    let kept = lent.kept_arenas();
+    if lent.shared_slabs() != 0 || kept != 1 || counts.freed_chunks as usize + kept != slabs
+        || counts.held_bytes != value(first).len().div_ceil(16) as u64 * 16
+        || held.bytes.as_ptr() != address || held.bytes != value(first).as_slice()
+    {
+        return Err(oracle(ArenaBroken::SlabRetention { kept, freed: counts.freed_chunks, held: counts.held_bytes }));
+    }
+    tape.reached("commit released unlent slabs and retained a live lend");
+    check_pointer(&lent, target)
+}
+
+#[test]
+fn tiny_slab_chains_preserve_watermarks_across_commits_and_crashes() {
+    const REACH: &[&str] = &[
+        "a snapshot captured multiple arena slabs",
+        "commit released unlent slabs and retained a live lend",
+        "a kill lost the puts after the last commit",
+        "a cut commit was resolved",
+    ];
+    blaze_sim::check(SimConfig::DEFAULT.must_reach(REACH), |tape| {
+        let caps = hostile_caps(tape);
+        mixed_slab_lends(tape, caps, LentPlant::None)?;
+        history_with_caps(tape, ArenaPlant::None, caps)
+    });
+}
+
+blaze_sim::plants! {
+    enum SlabPlant breaks ArenaBroken {
+        None,
+        SingleSlab => ArenaBroken::Refused { why: LentError::ArenaReserve { .. }, .. },
+    }
+}
+
+#[test]
+fn the_slab_oracle_catches_refusal_to_rotate() {
+    blaze_sim::controls(SimConfig::cases(16), |tape, plant: SlabPlant| {
+        let plant = match plant {
+            SlabPlant::None => LentPlant::None,
+            SlabPlant::SingleSlab => LentPlant::SingleSlab,
+        };
+        mixed_slab_lends(tape, hostile_caps(tape), plant)
+    });
+}
+
+#[test]
+fn repointing_an_uncommitted_pointer_across_slabs_commits_the_latest_target() {
+    let root = test_root();
+    let caps = ArenaCaps { blocks: 3, records: 2, runs: 1 };
+    let lent = open_chained(Sim::new(73, Faults::default()), 1, 1, &root, caps, LentPlant::None)
+        .expect("open with tiny slabs");
+    let (first, second, name) = (key(1), key(2), key(KEYS + 1));
+    lent.put(&first, Namespace::LOCAL, TAG, b"a").expect("put first target");
+    lent.point(TAG, &name, &first).expect("point in the first slab");
+    lent.put(&second, Namespace::LOCAL, TAG, b"b").expect("put second target");
+    lent.point(TAG, &name, &second).expect("repoint in the second slab");
+    assert_eq!(lent.shared_slabs(), 2);
+
+    let snapshot = lent.snapshot_in(&root).expect("seal both slabs");
+    assert_eq!(snapshot.arena_slabs(), 2);
+    assert_eq!(snapshot.get(&first).expect("read first target"), Some(&b"a"[..]));
+    assert_eq!(snapshot.get(&second).expect("read second target"), Some(&b"b"[..]));
+    lent.commit().expect("commit both slabs");
+    assert_eq!(lent.pointed(TAG, &name).expect("read committed pointer"), Some(second));
+}
+
+#[test]
+fn arena_reserve_preserves_the_memory_error_and_os_source() {
+    use core::error::Error;
+    use blaze_mem::{MemError, OsError};
+
+    let os = OsError::Kept { code: 12 };
+    let memory = MemError::Commit { tag: blaze_mem::Tag::Store, bytes: 4096, os };
+    let expected = memory.to_string();
+    let why = ArenaMemError::from(memory);
+    assert_eq!(why.to_string(), expected);
+    let err = LentError::ArenaReserve { what: "arena blocks", wanted: 4096, why: Some(why) };
+    match err {
+        err @ LentError::ArenaReserve { why: Some(_), .. } => {
+            assert!(err.to_string().contains(expected.as_str()));
+            let cause = err.source().expect("arena memory cause");
+            assert_eq!(cause.downcast_ref::<ArenaMemError>(), Some(&why));
+            let os_cause = cause.source().expect("underlying OS refusal");
+            assert_eq!(os_cause.downcast_ref::<OsError>(), Some(&os));
+        }
+        other => panic!("missing arena memory cause: {other}"),
+    }
 }
 
 /// Under `InArena`, a snapshot of puts NOT committed is read from eight threads at once (only

@@ -871,7 +871,7 @@ fn cpu_work_inside_on_done_does_not_trip_false_stall_while_real_io_stall_does() 
 /// Multi-slice foreground compaction on a store with many segments, direct roots, indexed roots,
 /// expired roots, a permanent root, an active toolchain root, and dead bytes reclaims dead bytes
 /// quickly and soundly, and every surviving root remains readable through both `Driven` and
-/// `Snapshot` (exercising lazy Bloom CRC verification and `map_all`).
+/// `Snapshot` (exercising lazy sidecar CRC verification and `map_all`).
 #[test]
 fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
     use super::{driven::Driven, format::NEVER, lent::Lent};
@@ -1015,7 +1015,7 @@ fn multi_slice_compact_foreground_reclaims_many_segments_and_roots_soundly() {
     let sim = gc.into_driver();
 
     // Fresh reader opens lazily, verifies every surviving root via both `Plain` and `Snapshot`
-    // (exercising `map_all`, `Snapshot::of`, and lazy atomic Bloom CRC verification).
+    // (exercising `map_all`, `Snapshot::of`, and lazy atomic sidecar CRC verification).
     let lent = Lent::new(
         Driven::with(sim, "/sim".as_ref(), cfg(201, 1, CAP, false, &root), &root).expect("reader opens"),
         &root,
