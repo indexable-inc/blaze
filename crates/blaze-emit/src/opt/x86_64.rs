@@ -794,14 +794,42 @@ fn x64_mask_lanes(view: &View<'_>, v: usize, has_avx2: bool, has_avx512: bool) -
 }
 
 /// Whether instruction `inst` makes or takes a 64-bit vector in an op that would read or write
-/// the 8 bytes its register holds past its lanes: only load, store, shuffle, extract and the
-/// integer reduces are built for one (`emit_x64` takes a function with any other to its lanes).
+/// the 8 bytes its register holds past its lanes: only load, store, shuffle, extract, widening
+/// `zext`/`sext` (which read only the low 64 bits), and the integer reduces are built for one
+/// (`emit_x64` takes a function with any other to its lanes).
 pub(super) fn x64_vec64_unbuilt(view: &View<'_>, inst: usize) -> bool {
     let op = view.op(inst);
     let mut takes = false;
     view.each_value(inst, |v| takes |= is_vec64_ty(ty_at(view.tys, to_idx(v))).is_some());
     (is_vec64_ty(ty_at(view.tys, inst)).is_some() && !matches!(op, Op::Load | Op::Shuffle | Op::Uninit | Op::Freeze))
-        || (takes && !matches!(op, Op::Store | Op::Shuffle | Op::Extract | Op::ReduceAdd | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmax))
+        || (takes
+            && !matches!(
+                op,
+                Op::Store
+                    | Op::Shuffle
+                    | Op::Extract
+                    | Op::Zext
+                    | Op::Sext
+                    | Op::ReduceAdd
+                    | Op::ReduceAnd
+                    | Op::ReduceOr
+                    | Op::ReduceXor
+                    | Op::ReduceUmax
+                    | Op::ReduceUmin
+                    | Op::ReduceSmax
+                    | Op::ReduceSmin
+            ))
+}
+
+pub(super) fn x64_is_vec_target_intrinsic(view: &View<'_>, inst: usize) -> bool {
+    if view.op(inst) != Op::TargetIntrinsic {
+        return false;
+    }
+    let mut is_vec = ty_at(view.tys, inst).is_vector();
+    if !is_vec {
+        view.each_value(inst, |v| is_vec |= ty_at(view.tys, to_idx(v)).is_vector());
+    }
+    is_vec
 }
 
 #[inline]
@@ -861,6 +889,51 @@ fn x64_vec_int_trunc_ok(src_ty: Ty, dst_ty: Ty, has_avx2: bool, has_avx512: bool
         return false;
     };
     dv < sv && src_ty.lanes() == dst_ty.lanes()
+}
+
+/// Single source of truth for integer vector reduction opcode selection (`ReduceAdd`, `ReduceAnd`,
+/// `ReduceOr`, `ReduceXor`, `ReduceUmax`, `ReduceUmin`, `ReduceSmax`, `ReduceSmin`).
+/// Returns `Some((is_0f38, opcode))` when supported for `(op, vsize, vw, has_avx2)`.
+#[inline]
+fn x64_reduce_int_opc(op: Op, vsize: u32, vw: VecW, has_avx2: bool) -> Option<(bool, u8)> {
+    match op {
+        Op::ReduceAdd => {
+            if vw == VecW::W512 && vsize < 2 {
+                return None;
+            }
+            let opc = match vsize {
+                0 => 0xfc,
+                1 => 0xfd,
+                2 => 0xfe,
+                _ => 0xd4,
+            };
+            Some((false, opc))
+        }
+        Op::ReduceXor => (vw != VecW::W512 || vsize >= 2).then_some((false, 0xef)),
+        Op::ReduceOr => (vw != VecW::W512 || vsize >= 2).then_some((false, 0xeb)),
+        Op::ReduceAnd => (vw != VecW::W512 || vsize >= 2).then_some((false, 0xdb)),
+        Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax => {
+            if vw == VecW::W512 {
+                return None;
+            }
+            match (op, vsize) {
+                (Op::ReduceUmin, 0) => Some((false, 0xda)), // [v]pminub (SSE2/AVX2)
+                (Op::ReduceUmax, 0) => Some((false, 0xde)), // [v]pmaxub (SSE2/AVX2)
+                (Op::ReduceSmin, 1) => Some((false, 0xea)), // [v]pminsw (SSE2/AVX2)
+                (Op::ReduceSmax, 1) => Some((false, 0xee)), // [v]pmaxsw (SSE2/AVX2)
+                (Op::ReduceSmin, 0) if has_avx2 => Some((true, 0x38)), // vpminsb
+                (Op::ReduceSmax, 0) if has_avx2 => Some((true, 0x3c)), // vpmaxsb
+                (Op::ReduceUmin, 1) if has_avx2 => Some((true, 0x3a)), // vpminuw
+                (Op::ReduceUmax, 1) if has_avx2 => Some((true, 0x3e)), // vpmaxuw
+                (Op::ReduceSmin, 2) if has_avx2 => Some((true, 0x39)), // vpminsd
+                (Op::ReduceSmax, 2) if has_avx2 => Some((true, 0x3d)), // vpmaxsd
+                (Op::ReduceUmin, 2) if has_avx2 => Some((true, 0x3b)), // vpminud
+                (Op::ReduceUmax, 2) if has_avx2 => Some((true, 0x3f)), // vpmaxud
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Single source of truth for whether a vector-typed LIR instruction `inst` is natively lowered by
@@ -923,10 +996,24 @@ pub(super) fn x64_vec_op_supported(
                 let a = view.operands(inst).value();
                 is_x64_vec_ty(ty_at(view.tys, to_idx(a.0)), has_avx2, has_avx512).is_some_and(|(_, _, aw)| aw != VecW::W512)
             }
+            Op::Insert => {
+                let at = to_idx(at_u32(view.data, inst));
+                let vec_ty_in = ty_at(view.tys, to_idx(at_u32(view.extra, at)));
+                let val_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 1)));
+                let lane = at_u32(view.extra, at + 2);
+                let total_bytes: u32 = if vw == VecW::W256 { 32 } else { 16 };
+                vec_ty_in == ty
+                    && lane < (total_bytes >> vsize)
+                    && is_supported_x64_scalar(val_ty)
+                    && (is_fp_ty(val_ty).is_some() == vfp)
+            }
             Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Not | Op::Neg => !vfp,
+            Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
+                !vfp && (vsize <= 1 || (has_avx2 && vsize == 2 && matches!(op, Op::UaddSat | Op::UsubSat)))
+            }
             Op::Mul => !vfp && (vsize == 1 || (has_avx2 && vsize == 2)), // pmullw / vpmulld
             Op::Smin | Op::Smax | Op::Umin | Op::Umax => !vfp && has_avx2 && vsize <= 2,
-            Op::Fadd | Op::Fsub | Op::Fmul => vfp,
+            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Sqrt | Op::Fneg | Op::Fabs => vfp,
             Op::Fma => vfp && has_fma,
             Op::Fmuladd => vfp,
             Op::Select => {
@@ -949,6 +1036,71 @@ pub(super) fn x64_vec_op_supported(
             }
             _ => false,
         }
+    }
+}
+
+/// Complete instruction-level vector support check shared by `opt::x64_lanes_needed` so ANY
+/// instruction consuming or producing a vector/mask that `check_x64_subset` would refuse
+/// (vector ops, mask ops, `Bitmask`, `Reduce*`, `Extract`, vector-to-scalar `Bitcast`, masked/
+/// gathered accesses) triggers lane legalization rather than failing at x86-64 selection.
+pub(super) fn x64_inst_vec_supported(
+    view: &View<'_>,
+    inst: usize,
+    has_fma: bool,
+    has_avx2: bool,
+    has_avx512: bool,
+) -> bool {
+    let ty = ty_at(view.tys, inst);
+    let op = view.op(inst);
+    if is_vec_mask_ty(ty).is_some() {
+        if op != Op::Icmp {
+            return false;
+        }
+        let at = to_idx(at_u32(view.data, inst));
+        let a_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 1)));
+        return is_x64_vec_ty(a_ty, has_avx2, has_avx512)
+            .is_some_and(|(vsize, vfp, vw)| !vfp && vw != VecW::W512 && (has_avx2 || vsize < 3));
+    }
+    if is_x64_vec_ty(ty, has_avx2, has_avx512).is_some() {
+        return x64_vec_op_supported(view, inst, has_fma, has_avx2, has_avx512);
+    }
+    match op {
+        Op::Bitmask => x64_mask_lanes(view, to_idx(at_u32(view.data, inst)), has_avx2, has_avx512)
+            .is_some_and(|(bits, vw)| matches!(bits, 8 | 32 | 64) || (bits == 16 && vw == VecW::W128)),
+        Op::ReduceAdd
+        | Op::ReduceAnd
+        | Op::ReduceOr
+        | Op::ReduceXor
+        | Op::ReduceUmax
+        | Op::ReduceUmin
+        | Op::ReduceSmax
+        | Op::ReduceSmin => {
+            let src_v = to_idx(at_u32(view.data, inst));
+            is_x64_vec_ty(ty_at(view.tys, src_v), has_avx2, has_avx512)
+                .is_some_and(|(vsize, vfp, vw)| !vfp && x64_reduce_int_opc(op, vsize, vw, has_avx2).is_some())
+        }
+        Op::ReduceFadd => {
+            let src_v = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1));
+            is_x64_vec_ty(ty_at(view.tys, src_v), has_avx2, has_avx512)
+                .is_some_and(|(_, vfp, vw)| vfp && vw != VecW::W512)
+        }
+        Op::ReduceMul | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax => false,
+        Op::Extract => {
+            let at = to_idx(at_u32(view.data, inst));
+            let vec_v = to_idx(at_u32(view.extra, at));
+            let lane = at_u32(view.extra, at + 1);
+            is_x64_vec_ty(ty_at(view.tys, vec_v), has_avx2, has_avx512).is_some_and(|(vsize, vfp, vw)| {
+                let total_bytes: u32 = match vw {
+                    VecW::W128 => 16,
+                    VecW::W256 => 32,
+                    VecW::W512 => 64,
+                };
+                lane < (total_bytes >> vsize) && (is_fp_ty(ty).is_some() == vfp) && (vw != VecW::W512 || has_avx2)
+            })
+        }
+        Op::Bitcast => !ty_at(view.tys, to_idx(at_u32(view.data, inst))).is_vector(),
+        Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Vconst | Op::Swizzle => false,
+        _ => true,
     }
 }
 
@@ -1112,6 +1264,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Trap
                 | Op::Unreachable
                 | Op::Splat
+                | Op::Insert
                 | Op::Extract
                 | Op::Shuffle
                 | Op::Bitmask
@@ -1120,6 +1273,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::ReduceOr
                 | Op::ReduceXor
                 | Op::ReduceUmax
+                | Op::ReduceUmin
+                | Op::ReduceSmax
+                | Op::ReduceSmin
                 | Op::ReduceFadd
                 | Op::Call
                 | Op::CallIndirect
@@ -1287,7 +1443,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 fp-to-int" });
                 }
             }
-            Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fcopysign | Op::FminNum | Op::FmaxNum => {
+            Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fcopysign | Op::FminNum | Op::FmaxNum if vec_ty.is_none() => {
                 if is_fp_ty(ty).is_none() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 fp op" });
                 }
@@ -1301,7 +1457,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 overflow op" });
                 }
             }
-            Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
+            Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat if vec_ty.is_none() => {
                 if (!matches!(ty.bits(64), 8 | 16 | 32 | 64) && !is_i128_ty(ty)) || is_fp_ty(ty).is_some() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 sat/bitrev width" });
                 }
@@ -1398,7 +1554,18 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 });
             }
         }
-        if matches!(op, Op::ReduceAdd | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmax | Op::ReduceFadd) {
+        if matches!(
+            op,
+            Op::ReduceAdd
+                | Op::ReduceAnd
+                | Op::ReduceOr
+                | Op::ReduceXor
+                | Op::ReduceUmax
+                | Op::ReduceUmin
+                | Op::ReduceSmax
+                | Op::ReduceSmin
+                | Op::ReduceFadd
+        ) {
             let src_v = if op == Op::ReduceFadd {
                 to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst)) + 1))
             } else {
@@ -1407,7 +1574,12 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             let Some((vsize, vfp, vw)) = is_x64_vec_ty(ty_at(view.tys, src_v), has_avx2, has_avx512) else {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-vector x86-64 reduce" });
             };
-            if (op == Op::ReduceFadd) != vfp || (op == Op::ReduceUmax && vsize != 0) || (vw == VecW::W512 && (vfp || vsize < 2)) {
+            let ok_red = if op == Op::ReduceFadd {
+                vfp && vw != VecW::W512
+            } else {
+                !vfp && x64_reduce_int_opc(op, vsize, vw, has_avx2).is_some()
+            };
+            if !ok_red {
                 return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "mismatched SSE2 reduce kind" });
             }
         }
@@ -4332,6 +4504,109 @@ fn emit_x64_vec_inst<'a>(
                         }
                         store_vec_spill(&mut code, vd, sp);
                     }
+                    Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let a_v = at_u32(view.extra, at);
+                        let b_v = at_u32(view.extra, at + 1);
+                        let (vd, sp) = dst_vec(inst)?;
+                        if vsize <= 1 {
+                            let va = load_vec(&mut code, a_v, XMM14)?;
+                            let vb = load_vec(&mut code, b_v, XMM15)?;
+                            let opc = match (op, vsize) {
+                                (Op::UaddSat, 0) => 0xdcu8, // [v]paddusb
+                                (Op::UaddSat, _) => 0xdd,   // [v]paddusw
+                                (Op::SaddSat, 0) => 0xec,   // [v]paddsb
+                                (Op::SaddSat, _) => 0xed,   // [v]paddsw
+                                (Op::UsubSat, 0) => 0xd8,   // [v]psubusb
+                                (Op::UsubSat, _) => 0xd9,   // [v]psubusw
+                                (Op::SsubSat, 0) => 0xe8,   // [v]psubsb
+                                _ => 0xe9,                  // [v]psubsw
+                            };
+                            if has_avx2 {
+                                x64::avx_vec_int_bin_w(&mut code, l256, opc, vd, va, vb);
+                            } else if vd == vb && vd != va {
+                                x64::movdqa_rr(&mut code, XMM15, vb);
+                                x64::movdqa_rr(&mut code, vd, va);
+                                x64::vec_int_bin(&mut code, opc, vd, XMM15);
+                            } else {
+                                if vd != va {
+                                    x64::movdqa_rr(&mut code, vd, va);
+                                }
+                                x64::vec_int_bin(&mut code, opc, vd, vb);
+                            }
+                        } else if has_avx2 && vsize == 2 && op == Op::UsubSat {
+                            // `usub_sat(a, b) = umax(a, b) - b`: `XMM14` never aliases `vb` (`xmm0..13` or `XMM15`).
+                            let va = load_vec(&mut code, a_v, XMM14)?;
+                            let vb = load_vec(&mut code, b_v, XMM15)?;
+                            x64::vpmaxud(&mut code, l256, XMM14, va, vb);
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xfa, vd, XMM14, vb); // vpsubd
+                        } else if has_avx2 && vsize == 2 && op == Op::UaddSat {
+                            // `uadd_sat(a, b) = b + umin(a, !b)`: zero overflow, zero register aliasing.
+                            let vb_tmp = load_vec(&mut code, b_v, XMM14)?;
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0x76, XMM15, XMM15, XMM15); // all 1s
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xef, XMM14, vb_tmp, XMM15); // !b
+                            let va = load_vec(&mut code, a_v, XMM15)?;
+                            x64::vpminud(&mut code, l256, XMM14, va, XMM14); // umin(a, !b)
+                            let vb = load_vec(&mut code, b_v, XMM15)?;
+                            x64::avx_vec_int_bin_w(&mut code, l256, 0xfe, vd, vb, XMM14); // vpaddd
+                        } else {
+                            return Err(TierError::Refused {
+                                tier: TIER,
+                                inst: Some(u32_of(inst)),
+                                what: "unsupported x86-64 vector saturating op",
+                            });
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Insert => {
+                        let at = to_idx(at_u32(view.data, inst));
+                        let vec_v = at_u32(view.extra, at);
+                        let val_v = at_u32(view.extra, at + 1);
+                        let lane = at_u32(view.extra, at + 2);
+                        let (vd, sp) = dst_vec(inst)?;
+                        let vs = load_vec(&mut code, vec_v, XMM14)?;
+                        let vec_bytes: i32 = if l256 { 32 } else { 16 };
+                        let lane_bytes: i32 = 1i32 << vsize;
+                        let lane_off = i32_of(lane) * lane_bytes;
+                        let lane_u8 = u8::try_from(lane_bytes).map_err(|_| TierError::Refused {
+                            tier: TIER,
+                            inst: Some(u32_of(inst)),
+                            what: "x86-64 vector insert lane width",
+                        })?;
+                        // Load scalar before adjusting `RSP` so any frame-relative spill load stays valid.
+                        if vfp {
+                            let vf = load_xmm(&mut code, val_v, vsize == 3, XMM15)?;
+                            x64::alu_ri(&mut code, true, 5, RSP, vec_bytes);
+                            if has_avx2 {
+                                x64::vmovdqu_store(&mut code, l256, vs, RSP, 0);
+                            } else {
+                                x64::movdqu_store(&mut code, vs, RSP, 0);
+                            }
+                            x64::store_fp_disp(&mut code, vsize == 3, vf, RSP, lane_off);
+                            if has_avx2 {
+                                x64::vmovdqu_load(&mut code, l256, vd, RSP, 0);
+                            } else {
+                                x64::movdqu_load(&mut code, vd, RSP, 0);
+                            }
+                            x64::alu_ri(&mut code, true, 0, RSP, vec_bytes);
+                        } else {
+                            let rv = load_gpr(&mut code, val_v, R10)?;
+                            x64::alu_ri(&mut code, true, 5, RSP, vec_bytes);
+                            if has_avx2 {
+                                x64::vmovdqu_store(&mut code, l256, vs, RSP, 0);
+                            } else {
+                                x64::movdqu_store(&mut code, vs, RSP, 0);
+                            }
+                            x64::store_disp(&mut code, lane_u8, rv, RSP, lane_off);
+                            if has_avx2 {
+                                x64::vmovdqu_load(&mut code, l256, vd, RSP, 0);
+                            } else {
+                                x64::movdqu_load(&mut code, vd, RSP, 0);
+                            }
+                            x64::alu_ri(&mut code, true, 0, RSP, vec_bytes);
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
                     Op::Not => {
                         let (vd, sp) = dst_vec(inst)?;
                         let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
@@ -4522,7 +4797,7 @@ fn emit_x64_vec_inst<'a>(
                         }
                         store_vec_spill(&mut code, vd, sp);
                     }
-                    Op::Fadd | Op::Fsub | Op::Fmul | Op::Fma | Op::Fmuladd => {
+                    Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fma | Op::Fmuladd => {
                         let at = to_idx(at_u32(view.data, inst));
                         let (vd, sp) = dst_vec(inst)?;
                         let double = vsize == 3;
@@ -4607,6 +4882,7 @@ fn emit_x64_vec_inst<'a>(
                                 Op::Fadd => 0x58u8,
                                 Op::Fmul => 0x59,
                                 Op::Fsub => 0x5c,
+                                Op::Fdiv => 0x5e,
                                 _ => {
                                     return Err(TierError::Refused {
                                         tier: TIER,
@@ -4627,6 +4903,45 @@ fn emit_x64_vec_inst<'a>(
                                 }
                                 x64::vec_fp_bin(&mut code, double, opc, vd, vb);
                             }
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Sqrt => {
+                        let (vd, sp) = dst_vec(inst)?;
+                        let double = vsize == 3;
+                        let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        if has_avx2 {
+                            x64::avx_vec_fp_bin_w(&mut code, l256, double, 0x51, vd, 0, va); // vsqrtps/vsqrtpd
+                        } else {
+                            x64::vec_fp_bin(&mut code, double, 0x51, vd, va); // sqrtps/sqrtpd
+                        }
+                        store_vec_spill(&mut code, vd, sp);
+                    }
+                    Op::Fneg | Op::Fabs => {
+                        let (vd, sp) = dst_vec(inst)?;
+                        let double = vsize == 3;
+                        let va = load_vec(&mut code, at_u32(view.data, inst), XMM14)?;
+                        let (mask, bit_opc) = match (op, double) {
+                            (Op::Fneg, true) => (0x8000_0000_0000_0000u64, 0xefu8), // [v]pxor sign bit
+                            (Op::Fneg, false) => (0x8000_0000u64, 0xefu8),
+                            (Op::Fabs, true) => (0x7fff_ffff_ffff_ffffu64, 0xdbu8), // [v]pand clear sign bit
+                            _ => (0x7fff_ffffu64, 0xdbu8),
+                        };
+                        x64::mov_imm64(&mut code, R10, mask);
+                        x64::mov_gpr_to_xmm(&mut code, double, XMM15, R10);
+                        if has_avx2 {
+                            x64::avx2_vpbroadcast(&mut code, l256, vsize, XMM15, XMM15);
+                            x64::avx_vec_int_bin_w(&mut code, l256, bit_opc, vd, va, XMM15);
+                        } else {
+                            if double {
+                                x64::punpcklqdq(&mut code, XMM15, XMM15);
+                            } else {
+                                x64::pshufd(&mut code, XMM15, XMM15, 0x00);
+                            }
+                            if vd != va {
+                                x64::movdqa_rr(&mut code, vd, va);
+                            }
+                            x64::vec_int_bin(&mut code, bit_opc, vd, XMM15);
                         }
                         store_vec_spill(&mut code, vd, sp);
                     }
@@ -4874,7 +5189,18 @@ fn emit_x64_vec_inst<'a>(
                 }
                 return Ok((code, true));
             }
-            if matches!(op, Op::ReduceAdd | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmax | Op::ReduceFadd) {
+            if matches!(
+                op,
+                Op::ReduceAdd
+                    | Op::ReduceAnd
+                    | Op::ReduceOr
+                    | Op::ReduceXor
+                    | Op::ReduceUmax
+                    | Op::ReduceUmin
+                    | Op::ReduceSmax
+                    | Op::ReduceSmin
+                    | Op::ReduceFadd
+            ) {
                 if op == Op::ReduceFadd {
                     let at = to_idx(at_u32(view.data, inst));
                     let start_v = at_u32(view.extra, at);
@@ -4916,36 +5242,34 @@ fn emit_x64_vec_inst<'a>(
                     )?;
                     let (rd, sp) = dst_gpr(inst)?;
                     let vs = load_vec(&mut code, vec_v, XMM14)?;
-                    let opc = match op {
-                        Op::ReduceAdd => match vsize {
-                            0 => 0xfc,
-                            1 => 0xfd,
-                            2 => 0xfe,
-                            _ => 0xd4,
-                        },
-                        Op::ReduceXor => 0xef,
-                        Op::ReduceOr => 0xeb,
-                        Op::ReduceAnd => 0xdb,
-                        Op::ReduceUmax => 0xde,
-                        _ => {
-                            return Err(TierError::Refused {
-                                tier: TIER,
-                                inst: Some(u32_of(inst)),
-                                what: "unsupported x86-64 reduce op",
-                            });
+                    let (is_0f38, opc) = x64_reduce_int_opc(op, vsize, vw, has_avx2).ok_or(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "unsupported x86-64 reduce op",
+                    })?;
+                    let emit_red_bin = |buf: &mut Vec<u8, Alloc<'a>>, l256_w: bool, dst: XReg, a: XReg, b: XReg| {
+                        if is_0f38 {
+                            x64::avx_vec_int_0f38(buf, l256_w, opc, dst, a, b);
+                        } else if has_avx2 || l256_w {
+                            x64::avx_vec_int_bin_w(buf, l256_w, opc, dst, a, b);
+                        } else {
+                            if dst != a {
+                                x64::movdqa_rr(buf, dst, a);
+                            }
+                            x64::vec_int_bin(buf, opc, dst, b);
                         }
                     };
                     match vw {
                         VecW::W512 => {
                             // 512b -> 256b -> 128b horizontal AVX-512 reduction!
                             x64::avx512_vextracti64x4(&mut code, XMM15, vs, 1);
-                            x64::avx_vec_int_bin_w(&mut code, true, opc, XMM14, vs, XMM15);
+                            emit_red_bin(&mut code, true, XMM14, vs, XMM15);
                             x64::avx2_vextracti128(&mut code, XMM15, XMM14, 1);
-                            x64::avx_vec_int_bin_w(&mut code, false, opc, XMM14, XMM14, XMM15);
+                            emit_red_bin(&mut code, false, XMM14, XMM14, XMM15);
                         }
                         VecW::W256 => {
                             x64::avx2_vextracti128(&mut code, XMM15, vs, 1);
-                            x64::avx_vec_int_bin_w(&mut code, false, opc, XMM14, vs, XMM15);
+                            emit_red_bin(&mut code, false, XMM14, vs, XMM15);
                         }
                         VecW::W128 => {
                             x64::movdqa_rr(&mut code, XMM14, vs);
@@ -4957,7 +5281,7 @@ fn emit_x64_vec_inst<'a>(
                     while step >= elem_bytes {
                         x64::movdqa_rr(&mut code, XMM15, XMM14);
                         x64::psrldq(&mut code, XMM15, step);
-                        x64::vec_int_bin(&mut code, opc, XMM14, XMM15);
+                        emit_red_bin(&mut code, false, XMM14, XMM14, XMM15);
                         step >>= 1;
                     }
                     x64::mov_xmm_to_gpr(&mut code, vsize == 3, rd, XMM14);
@@ -11916,5 +12240,265 @@ mod tests {
         let func = b.finish_verified().expect("trunc LIR verifies");
         emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
             .expect("AVX2 Trunc v4i64->v4i32 must emit cleanly");
+
+        // 64-bit -> 128-bit & 64-bit -> 256-bit widening `Zext`/`Sext` (`vpmov[sz]x*` reads low 64 bits).
+        let widen64_cases: &[(Scalar, Scalar, u32, Op, bool, u8)] = &[
+            (Scalar::I8, Scalar::I16, 8, Op::Zext, false, 0x30),
+            (Scalar::I8, Scalar::I16, 8, Op::Sext, false, 0x20),
+            (Scalar::I16, Scalar::I32, 4, Op::Zext, false, 0x33),
+            (Scalar::I32, Scalar::I64, 2, Op::Zext, false, 0x35),
+            (Scalar::I8, Scalar::I32, 8, Op::Zext, true, 0x31),
+            (Scalar::I16, Scalar::I64, 4, Op::Sext, true, 0x24),
+        ];
+        for &(src_s, dst_s, lanes, op, want_l256, want_opc) in widen64_cases {
+            let src_ty = Ty::vector(src_s, lanes).expect("src vec64");
+            let dst_ty = Ty::vector(dst_s, lanes).expect("dst vec");
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p_in = b.param(Ty::PTR);
+            let p_out = b.param(Ty::PTR);
+            let v = b.load(src_ty, Flags::NONE, p_in, 0, MemAttrs::aligned(3));
+            let widened = b.convert(op, Flags::NONE, dst_ty, v);
+            b.store(Flags::NONE, widened, p_out, 0, MemAttrs::aligned(if want_l256 { 5 } else { 4 }));
+            b.ret(&[]);
+            let func = b.finish_verified().expect("widen64 LIR verifies");
+            let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                .unwrap_or_else(|e| panic!("AVX2 64-bit {op:?} {src_ty:?}->{dst_ty:?} failed: {e:?}"));
+            assert!(
+                has_vex3(&em.code, 2, false, want_l256, want_opc),
+                "expected VEX.{}.66.0F38 {want_opc:#x} for {op:?} {src_ty:?}->{dst_ty:?}",
+                if want_l256 { 256 } else { 128 }
+            );
+        }
+    }
+
+    #[test]
+    fn emits_x64_vector_saturating_insert_fp_and_reduces() {
+        let alloc = test_alloc();
+
+        // 1. Vector saturating add/sub (`UaddSat`/`SaddSat`/`UsubSat`/`SsubSat`) across i8/i16 (SSE2 & AVX2)
+        //    plus i32 unsigned saturating add/sub (AVX2) and combined with `llvm.x86.avx2.pshuf.b`
+        //    (the exact `blaze_lex::utf8::first_invalid_avx2` pattern!).
+        let sat_cases: &[(Scalar, u32, Op, u8, bool)] = &[
+            (Scalar::I8, 16, Op::UaddSat, 0xdc, false),
+            (Scalar::I8, 32, Op::UaddSat, 0xdc, true),
+            (Scalar::I8, 16, Op::SaddSat, 0xec, false),
+            (Scalar::I8, 32, Op::SaddSat, 0xec, true),
+            (Scalar::I8, 16, Op::UsubSat, 0xd8, false),
+            (Scalar::I8, 32, Op::UsubSat, 0xd8, true),
+            (Scalar::I8, 16, Op::SsubSat, 0xe8, false),
+            (Scalar::I8, 32, Op::SsubSat, 0xe8, true),
+            (Scalar::I16, 8, Op::UaddSat, 0xdd, false),
+            (Scalar::I16, 16, Op::UaddSat, 0xdd, true),
+            (Scalar::I16, 8, Op::SaddSat, 0xed, false),
+            (Scalar::I16, 16, Op::SaddSat, 0xed, true),
+            (Scalar::I16, 8, Op::UsubSat, 0xd9, false),
+            (Scalar::I16, 16, Op::UsubSat, 0xd9, true),
+            (Scalar::I16, 8, Op::SsubSat, 0xe9, false),
+            (Scalar::I16, 16, Op::SsubSat, 0xe9, true),
+        ];
+        for &(scalar, lanes, op, want_opc, l256) in sat_cases {
+            let vty = Ty::vector(scalar, lanes).expect("sat vec ty");
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let po = b.param(Ty::PTR);
+            let va = b.load(vty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(vty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let res = b.binary(op, Flags::NONE, va, vb);
+            b.store(Flags::NONE, res, po, 0, MemAttrs::aligned(0));
+            b.ret(&[]);
+            let func = b.finish_verified().expect("sat LIR verifies");
+
+            // AVX2 (`X64_LEVEL`) encoding check.
+            let em_avx = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
+            assert!(
+                has_vex3(&em_avx.code, 1, false, l256, want_opc),
+                "expected VEX.{}.66.0F {want_opc:#x} for {op:?} {vty:?}",
+                if l256 { 256 } else { 128 }
+            );
+            assert!(blaze_tier::record::seal(em_avx).is_ok());
+
+            // Baseline SSE2 (`features = 0`) for 128-bit vectors.
+            if !l256 {
+                let em_sse = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                    .unwrap_or_else(|e| panic!("SSE2 {op:?} {vty:?} failed: {e:?}"));
+                assert!(
+                    em_sse.code.windows(2).any(|w| w == [0x0f, want_opc]),
+                    "expected SSE2 0F {want_opc:#x} for {op:?} {vty:?}"
+                );
+                assert!(blaze_tier::record::seal(em_sse).is_ok());
+            }
+        }
+
+        // AVX2 `i32` unsigned saturating add/sub (`vpminud`/`vpmaxud`) for 128-bit & 256-bit.
+        for (lanes, l256) in [(4u32, false), (8, true)] {
+            let vty = Ty::vector(Scalar::I32, lanes).expect("v32");
+            for (op, want_0f38) in [(Op::UaddSat, 0x3bu8), (Op::UsubSat, 0x3fu8)] {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let pa = b.param(Ty::PTR);
+                let pb = b.param(Ty::PTR);
+                let po = b.param(Ty::PTR);
+                let va = b.load(vty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+                let vb = b.load(vty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+                let res = b.binary(op, Flags::NONE, va, vb);
+                b.store(Flags::NONE, res, po, 0, MemAttrs::aligned(0));
+                b.ret(&[]);
+                let func = b.finish_verified().expect("i32 sat LIR verifies");
+                let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                    .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
+                assert!(has_vex3(&em.code, 2, false, l256, want_0f38));
+                assert!(blaze_tier::record::seal(em).is_ok());
+            }
+        }
+
+        // Exact `blaze_lex::utf8::first_invalid_avx2` combination: `llvm.x86.avx2.pshuf.b` + `<32 x i8> UsubSat`.
+        {
+            let v32 = Ty::vector(Scalar::I8, 32).expect("v32i8");
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let isig = b.sig(Conv::C, Variadic::No, &[Param::of(v32), Param::of(v32)], &[Param::of(v32)]);
+            let pshufb = b.intrinsic("llvm.x86.avx2.pshuf.b", isig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pt = b.param(Ty::PTR);
+            let pi = b.param(Ty::PTR);
+            let po = b.param(Ty::PTR);
+            let vt = b.load(v32, Flags::NONE, pt, 0, MemAttrs::aligned(0));
+            let vi = b.load(v32, Flags::NONE, pi, 0, MemAttrs::aligned(0));
+            let shuf = b.target_intrinsic(pshufb, &[vt, vi]);
+            let sat = b.binary(Op::UsubSat, Flags::NONE, shuf, vi);
+            b.store(Flags::NONE, sat, po, 0, MemAttrs::aligned(0));
+            b.ret(&[]);
+            let func = b.finish_verified().expect("utf8 avx2 pattern verifies");
+            let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                .expect("vpshufb + UsubSat <32 x i8> must emit cleanly");
+            assert!(has_vex3(&em.code, 2, false, true, 0x00), "expected vpshufb ymm");
+            assert!(has_vex3(&em.code, 1, false, true, 0xd8), "expected vpsubusb ymm");
+            assert!(blaze_tier::record::seal(em).is_ok());
+        }
+
+        // 2. Vector `Op::Insert` across 128-bit & 256-bit int & FP lanes.
+        for (scalar, lanes, lane) in [
+            (Scalar::I8, 16u32, 13u32),
+            (Scalar::I32, 4, 2),
+            (Scalar::I64, 4, 3),
+            (Scalar::F32, 4, 1),
+            (Scalar::F64, 4, 2),
+        ] {
+            let vty = Ty::vector(scalar, lanes).expect("insert vec");
+            let sty = Ty::scalar(scalar);
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(sty), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pin = b.param(Ty::PTR);
+            let sval = b.param(sty);
+            let pout = b.param(Ty::PTR);
+            let v = b.load(vty, Flags::NONE, pin, 0, MemAttrs::aligned(0));
+            let ins = b.insert(v, sval, lane);
+            b.store(Flags::NONE, ins, pout, 0, MemAttrs::aligned(0));
+            b.ret(&[]);
+            let func = b.finish_verified().expect("insert LIR verifies");
+            let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                .unwrap_or_else(|e| panic!("Op::Insert {vty:?} lane {lane} failed: {e:?}"));
+            assert!(blaze_tier::record::seal(em).is_ok());
+        }
+
+        // 3. Vector FP `Fdiv`, `Sqrt`, `Fneg`, `Fabs` on 128-bit & 256-bit `f32`/`f64`.
+        for (scalar, lanes, l256) in [(Scalar::F32, 4u32, false), (Scalar::F64, 2, false), (Scalar::F32, 8, true), (Scalar::F64, 4, true)] {
+            let vty = Ty::vector(scalar, lanes).expect("fp vec");
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let po = b.param(Ty::PTR);
+            let va = b.load(vty, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(vty, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let d = b.binary(Op::Fdiv, Flags::NONE, va, vb);
+            let a = b.unary(Op::Fabs, Flags::NONE, d);
+            let s = b.unary(Op::Sqrt, Flags::NONE, a);
+            let n = b.unary(Op::Fneg, Flags::NONE, s);
+            b.store(Flags::NONE, n, po, 0, MemAttrs::aligned(0));
+            b.ret(&[]);
+            let func = b.finish_verified().expect("vec fp LIR verifies");
+            let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                .unwrap_or_else(|e| panic!("AVX2 vec FP {vty:?} failed: {e:?}"));
+            assert!(em.code.contains(&0x5e), "expected vdivps/vdivpd opcode 0x5e");
+            assert!(em.code.contains(&0x51), "expected vsqrtps/vsqrtpd opcode 0x51");
+            assert!(blaze_tier::record::seal(em).is_ok());
+            if !l256 {
+                let em_sse = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                    .unwrap_or_else(|e| panic!("SSE2 vec FP {vty:?} failed: {e:?}"));
+                assert!(blaze_tier::record::seal(em_sse).is_ok());
+            }
+        }
+
+        // 4. Vector `ReduceUmin`, `ReduceUmax`, `ReduceSmin`, `ReduceSmax` across i8/i16/i32 (128 & 256-bit).
+        for (scalar, lanes) in [(Scalar::I8, 16u32), (Scalar::I8, 32), (Scalar::I16, 8), (Scalar::I16, 16), (Scalar::I32, 4), (Scalar::I32, 8)] {
+            let vty = Ty::vector(scalar, lanes).expect("red vec");
+            let sty = Ty::scalar(scalar);
+            for op in [Op::ReduceUmin, Op::ReduceUmax, Op::ReduceSmin, Op::ReduceSmax] {
+                let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(sty)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let pin = b.param(Ty::PTR);
+                let v = b.load(vty, Flags::NONE, pin, 0, MemAttrs::aligned(0));
+                let r = b.convert(op, Flags::NONE, sty, v);
+                b.ret(&[r]);
+                let func = b.finish_verified().expect("reduce LIR verifies");
+                let em = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, Machine::X64_LEVEL, alloc)
+                    .unwrap_or_else(|e| panic!("AVX2 {op:?} {vty:?} failed: {e:?}"));
+                assert!(blaze_tier::record::seal(em).is_ok());
+            }
+        }
+
+        // 5. `x64_lanes_needed` regression: scalar `TargetIntrinsic` (`llvm.x86.sse2.pause`) in the same
+        //    function as an unsupported vector op (`Op::ReduceMul`) MUST still legalize cleanly via Optimizer.
+        {
+            use blaze_tier::Tier as _;
+            let v4 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+            b.set_signature(sig);
+            let psig = b.sig(Conv::C, Variadic::No, &[], &[]);
+            let pause = b.intrinsic("llvm.x86.sse2.pause", psig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pin = b.param(Ty::PTR);
+            b.target_intrinsic(pause, &[]);
+            let v = b.load(v4, Flags::NONE, pin, 0, MemAttrs::aligned(0));
+            let prod = b.convert(Op::ReduceMul, Flags::NONE, Ty::I32, v);
+            b.ret(&[prod]);
+            let func = b.finish_verified().expect("scalar intrinsic + reduce_mul verifies");
+            let x64_mach = Machine { arch: crate::Arch::X86_64, os: blaze_tier::Os::Linux, features: Machine::X64_LEVEL };
+            assert!(
+                crate::opt::x64_lanes_needed(&func.view(), x64_mach),
+                "scalar TargetIntrinsic must NOT disable x64_lanes_needed for unsupported ReduceMul"
+            );
+            let em = crate::opt::Optimizer::standalone()
+                .emit(func.verified(), &NoNames, x64_mach, alloc)
+                .expect("Optimizer must legalize ReduceMul despite scalar pause TargetIntrinsic");
+            assert!(blaze_tier::record::seal(em).is_ok());
+        }
     }
 }
