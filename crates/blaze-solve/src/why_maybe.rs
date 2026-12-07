@@ -22,6 +22,7 @@
 //! Every table is bounded (rule 18): past [`MAX_WHY_ROWS`] rows nothing more is kept and a walk
 //! that needs a row not kept ends at [`Leaf::NotKept`], named, never a guess.
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::Cand;
@@ -170,6 +171,7 @@ pub(crate) struct Note {
 /// The rows of one `why_maybe` evaluation.
 pub(crate) struct MaybeLog<'a> {
     rows: Vec<Row, Alloc<'a>>,
+    index: Map<u32, u32, FixedState, Alloc<'a>>,
     /// The cause of each candidate response of the frames on the stack, by the response's
     /// index in the solver's `dones`; popped at its frame's merge.
     cands: Vec<(u32, Choice, Cause), Alloc<'a>>,
@@ -179,14 +181,30 @@ pub(crate) struct MaybeLog<'a> {
 
 impl<'a> MaybeLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> MaybeLog<'a> {
-        MaybeLog { rows: Vec::new_in(alloc), cands: Vec::new_in(alloc), notes: Vec::new_in(alloc) }
+        MaybeLog {
+            rows: Vec::new_in(alloc),
+            index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            cands: Vec::new_in(alloc),
+            notes: Vec::new_in(alloc),
+        }
     }
 
     /// Empty, for the next `why_maybe`.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.index.clear();
         self.cands.clear();
         self.notes.clear();
+    }
+
+    /// Whether `input` already has a recorded ambiguous verdict in this `why_maybe` evaluation.
+    pub fn has_row(&self, input: u32) -> bool {
+        self.index.get(&input).is_some()
+    }
+
+    /// Whether `rows` has reached [`MAX_WHY_ROWS`] and can record no further inputs.
+    pub fn is_full(&self) -> bool {
+        self.rows.len() >= MAX_WHY_ROWS
     }
 
     /// The note of the frame at stack index `top`, made if new.
@@ -226,20 +244,37 @@ impl<'a> MaybeLog<'a> {
         }
     }
 
-    /// `input`'s verdict, its last framing's.
+    /// `input`'s verdict, its last framing's. Decided (`Verdict::None`) goals never occupy new
+    /// [`MAX_WHY_ROWS`] slots and clear any stale entry from an earlier cycle iteration.
     pub fn verdict(&mut self, input: u32, verdict: Verdict) {
-        match self.rows.iter_mut().find(|r| r.input == input) {
-            Some(r) => r.verdict = verdict,
-            None => {
-                if self.rows.len() < MAX_WHY_ROWS {
-                    self.rows.push(Row { input, verdict });
-                }
+        if matches!(verdict, Verdict::None) {
+            let Some(idx) = self.index.remove(&input) else { return };
+            let Ok(i) = usize::try_from(idx) else { return };
+            let Some(last) = self.rows.pop() else { return };
+            if last.input != input
+                && let Some(slot) = self.rows.get_mut(i)
+            {
+                *slot = last;
+                self.index.insert(last.input, idx);
             }
+            return;
+        }
+        if let Some(&idx) = self.index.get(&input) {
+            if let Some(r) = usize::try_from(idx).ok().and_then(|i| self.rows.get_mut(i)) {
+                r.verdict = verdict;
+            }
+            return;
+        }
+        if self.rows.len() < MAX_WHY_ROWS
+            && let Ok(idx) = u32::try_from(self.rows.len())
+        {
+            self.rows.push(Row { input, verdict });
+            self.index.insert(input, idx);
         }
     }
 
     fn row(&self, input: u32) -> Option<&Row> {
-        self.rows.iter().find(|r| r.input == input)
+        self.index.get(&input).and_then(|&idx| usize::try_from(idx).ok()).and_then(|i| self.rows.get(i))
     }
 
     /// The chain from `root` (see the module doc). `maybe`: the root's answer was ambiguous.

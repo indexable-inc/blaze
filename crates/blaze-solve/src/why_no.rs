@@ -18,6 +18,7 @@
 //! Every table is bounded (rule 18): past [`MAX_WHY_ROWS`] rows nothing more is kept and a walk
 //! that needs a row not kept ends at [`Leaf::NotKept`], named, never a guess.
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::assembly::{BuiltinSource, Source};
@@ -181,30 +182,58 @@ pub(crate) struct Row {
 /// The rows of one `why_no` evaluation.
 pub(crate) struct NoLog<'a> {
     rows: Vec<Row, Alloc<'a>>,
+    index: Map<u32, u32, FixedState, Alloc<'a>>,
 }
 
 impl<'a> NoLog<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> NoLog<'a> {
-        NoLog { rows: Vec::new_in(alloc) }
+        NoLog {
+            rows: Vec::new_in(alloc),
+            index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        }
     }
 
     /// Empty, for the next `why_no`.
     pub fn clear(&mut self) {
         self.rows.clear();
+        self.index.clear();
+    }
+
+    /// Whether `input` already has a recorded row in this `why_no` evaluation.
+    pub fn has_row(&self, input: u32) -> bool {
+        self.index.get(&input).is_some()
+    }
+
+    /// Whether `rows` has reached [`MAX_WHY_ROWS`] and can record no further inputs.
+    pub fn is_full(&self) -> bool {
+        self.rows.len() >= MAX_WHY_ROWS
+    }
+
+    /// Drops `input`'s row when its frame succeeded (`ans.is_some()`), so passing subgoals never
+    /// occupy [`MAX_WHY_ROWS`] slots needed by the failing chain.
+    pub fn discard(&mut self, input: u32) {
+        let Some(idx) = self.index.remove(&input) else { return };
+        let Ok(i) = usize::try_from(idx) else { return };
+        let Some(last) = self.rows.pop() else { return };
+        if last.input != input
+            && let Some(slot) = self.rows.get_mut(i)
+        {
+            *slot = last;
+            self.index.insert(last.input, idx);
+        }
     }
 
     fn row_mut(&mut self, input: u32) -> Option<&mut Row> {
-        let at = match self.rows.iter().position(|r| r.input == input) {
-            Some(at) => at,
-            None => {
-                if self.rows.len() >= MAX_WHY_ROWS {
-                    return None;
-                }
-                self.rows.push(Row { input, failed: None, refused: 0, first_refused: None, negative: None });
-                self.rows.len() - 1
-            }
-        };
-        self.rows.get_mut(at)
+        if let Some(&idx) = self.index.get(&input) {
+            return usize::try_from(idx).ok().and_then(|i| self.rows.get_mut(i));
+        }
+        if self.rows.len() >= MAX_WHY_ROWS {
+            return None;
+        }
+        let idx = u32::try_from(self.rows.len()).ok()?;
+        self.rows.push(Row { input, failed: None, refused: 0, first_refused: None, negative: None });
+        self.index.insert(input, idx);
+        self.rows.last_mut()
     }
 
     /// A frame for `input` began: its row exists even if no candidate comes (a leaf of
@@ -239,7 +268,7 @@ impl<'a> NoLog<'a> {
     }
 
     fn row(&self, input: u32) -> Option<&Row> {
-        self.rows.iter().find(|r| r.input == input)
+        self.index.get(&input).and_then(|&idx| usize::try_from(idx).ok()).and_then(|i| self.rows.get(i))
     }
 
     /// The chain from `root` (see the module doc). `holds`: the root's answer was not No.
