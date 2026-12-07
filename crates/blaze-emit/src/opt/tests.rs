@@ -1,5 +1,5 @@
 //! Live Apple Silicon hardware verification & head-to-head benchmarks for `TierName::Optimizer`
-//! against `blaze_lir::eval`, `Reference`, and `Fast`.
+//! against `blaze_lir::eval`, the cell emitter, and the Fast profile.
 
 use std::alloc::Global;
 use std::time::Instant;
@@ -24,7 +24,6 @@ use blaze_tier::{
 
 use super::Optimizer;
 use crate::POLL_PAGE;
-use crate::Reference;
 
 struct NoNames;
 impl Names for NoNames {
@@ -256,7 +255,12 @@ fn opt_beats_reference_and_fast_on_hot_loop_hardware_benchmark() {
 
     // Compile with Reference and Optimizer (non-LLVM optimizing)!
     let t0 = Instant::now();
-    let ref_em = Reference.emit(v, &NoNames, machine, alloc).unwrap();
+    let isa = crate::Isa {
+        arch: Arch::Arm64,
+        lse: false,
+        os: if cfg!(target_os = "macos") { crate::Os::MacOs } else { crate::Os::Linux },
+    };
+    let (ref_em, _) = crate::emit_record(v, &NoNames, &RoutinePlaces::NONE, isa, alloc).unwrap();
     let ref_compile_us = t0.elapsed().as_micros();
 
     let t2 = Instant::now();
@@ -1629,8 +1633,10 @@ pub(super) mod std_readiness_tests {
         assert_eq!(f_opt(&a_word, wide_val, &b_word), want, "host -> Optimizer (ptr, u128, ptr) mismatch");
 
         // 2. Reference callee -> host `extern "C"`.
-        let ref_callee_em = Reference
-            .emit(verify(callee_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
+        let isa = crate::Isa { arch: Arch::Arm64, lse: MAC_ARM64.features & Machine::LSE != 0, os: crate::Os::MacOs };
+        let (ref_callee_em, _) = crate::emit_record(
+            verify(callee_fn.view()).unwrap(), &NoNames, &NoNames.routines(), isa, alloc,
+        )
             .expect("Reference emits (ptr, i128, ptr) -> i128");
         let (ref_callee_ex, _ks2) = load_exec_with_syms(ref_callee_em, &[]);
         let ref_callee_addr = unsafe { ref_callee_ex.as_fn::<extern "C" fn()>() as usize as u64 };
@@ -1658,8 +1664,10 @@ pub(super) mod std_readiness_tests {
         };
 
         // 3. Cross-tier: Reference caller -> Optimizer callee (exact `finalize_variable_core` -> `len128_padding_be` crash).
-        let ref_caller_em = Reference
-            .emit(verify(caller_fn.view()).unwrap(), &CalleeName(sym), MAC_ARM64, alloc)
+        let names = CalleeName(sym);
+        let (ref_caller_em, _) = crate::emit_record(
+            verify(caller_fn.view()).unwrap(), &names, &names.routines(), isa, alloc,
+        )
             .expect("Reference emits caller");
         let (ref_caller_ex, _ks3) = load_exec_with_syms(ref_caller_em, &[(sym, opt_callee_addr)]);
         let f_ref_to_opt: extern "C" fn(*const u64, u128, *const u64) -> u128 = unsafe { ref_caller_ex.as_fn() };
@@ -2915,15 +2923,19 @@ block4 normal:
         let sym = Symbol::of_name("add_pair");
 
         // 1. Baseline (Reference) tier: record form + native execution.
-        let ref_direct = crate::Reference
-            .emit(verify(direct_fn.view()).unwrap(), &OneSym(sym), MAC_ARM64, alloc)
+        let isa = crate::Isa { arch: Arch::Arm64, lse: MAC_ARM64.features & Machine::LSE != 0, os: crate::Os::MacOs };
+        let names = OneSym(sym);
+        let (ref_direct, _) = crate::emit_record(
+            verify(direct_fn.view()).unwrap(), &names, &names.routines(), isa, alloc,
+        )
             .expect("Reference emits Op::TailCall");
         let (ex_rd, _k1) = load_exec_with_syms(ref_direct, &[(sym, target_addr)]);
         let f_rd: extern "C" fn(u64, u64) -> u64 = unsafe { ex_rd.as_fn() };
         assert_eq!(f_rd(19, 22), 42, "Reference Op::TailCall mismatch");
 
-        let ref_indirect = crate::Reference
-            .emit(verify(indirect_fn.view()).unwrap(), &NoNames, MAC_ARM64, alloc)
+        let (ref_indirect, _) = crate::emit_record(
+            verify(indirect_fn.view()).unwrap(), &NoNames, &NoNames.routines(), isa, alloc,
+        )
             .expect("Reference emits Op::TailCallIndirect");
         let (ex_ri, _k2) = load_exec_with_syms(ref_indirect, &[]);
         let f_ri: extern "C" fn(*const (), u64, u64) -> u64 = unsafe { ex_ri.as_fn() };
@@ -4255,11 +4267,12 @@ block4 normal:
             expected.push(v as u64);
         }
 
-        // 2. Compile under BOTH `FastTier` (`EmitProfile::Fast`) AND `Optimizer::for_jit_hot` (`EmitProfile::Opt`).
+        // 2. Compile under both the Fast and Opt profiles.
         // Both run mandatory `mverify(PostRa) == Ok(())` before binary encoding!
-        let emitted_fast = crate::FastTier
-            .emit(verified, &NoNames, MAC_ARM64, alloc)
-            .expect("FastTier emits dyn_alloca with mverify(PostRa) == Ok(())");
+        let (emitted_fast, _, _) = crate::emit_opt_record_with_profile(
+            verified, &NoNames, &NoNames.routines(), MAC_ARM64, crate::EmitProfile::Fast, &[], alloc,
+        )
+        .expect("Fast emits dyn_alloca with mverify(PostRa) == Ok(())");
         let emitted_opt = Optimizer::for_jit_hot()
             .emit(verified, &NoNames, MAC_ARM64, alloc)
             .expect("Optimizer(Opt) emits dyn_alloca with mverify(PostRa) == Ok(())");

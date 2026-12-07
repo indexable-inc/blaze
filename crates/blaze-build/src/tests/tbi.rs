@@ -4,10 +4,10 @@ use super::{
     Arm, BindAnn, BodyBuf, Built, CtorKind, Expr, ExprId, Global, Intrinsic, ItemKey, List, MAIN, Mutbl, Name, PNode, Pat,
     PatId, TestWorld, U32, U8, UintTy, build,
 };
-use blaze_emit::{FastTier, Optimizer, Reference};
+use blaze_emit::{EmitProfile, Isa, emit_opt_record_with_profile, emit_record};
 use blaze_launch_rt::exec::Executable;
 use blaze_own::Alloc;
-use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces, Tier, TierName};
+use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 use blaze_typeck::UnOp;
 
 const U64: PNode = PNode::Uint(UintTy::U64);
@@ -163,16 +163,23 @@ fn build_match(left: &str, right: &str, empty: bool, compare: bool) -> Built<Glo
     build(&world, &body, root).unwrap()
 }
 
-fn native(built: &Built<Global>, tier: TierName, check: impl FnOnce(&[u8])) -> Executable {
+fn native(built: &Built<Global>, profile: Option<EmitProfile>, check: impl FnOnce(&[u8])) -> Executable {
     assert!(built.refs.is_empty());
     let func = built.func.verified();
     let alloc = Alloc::global();
-    let emitted = match tier {
-        TierName::Fast => FastTier.emit(func, &LeafNames, MACHINE, alloc),
-        TierName::Optimizer => Optimizer::standalone().emit(func, &LeafNames, MACHINE, alloc),
-        TierName::Reference => Reference.emit(func, &LeafNames, MACHINE, alloc),
-    }
-    .unwrap();
+    let emitted = match profile {
+        Some(profile) => emit_opt_record_with_profile(
+            func, &LeafNames, &RoutinePlaces::NONE, MACHINE, profile, &[], alloc,
+        ).unwrap().0,
+        None => {
+            let isa = Isa {
+                arch: MACHINE.arch,
+                lse: MACHINE.features & Machine::LSE != 0,
+                os: if cfg!(target_os = "macos") { blaze_emit::Os::MacOs } else { blaze_emit::Os::Linux },
+            };
+            emit_record(func, &LeafNames, &RoutinePlaces::NONE, isa, alloc).unwrap().0
+        }
+    };
     assert!(emitted.relocs.is_empty() && emitted.words.is_empty() && emitted.relro.is_empty());
     check(&emitted.code);
     Executable::new(&emitted.code, 0).unwrap()
@@ -189,16 +196,16 @@ fn tbi_aarch64_native_construct_match_deref_and_compare() {
         let constructor = build_constructor(left, right, empty);
         let deref = build_match(left, right, empty, false);
         let compare = build_match(left, right, empty, true);
-        for tier in [TierName::Reference, TierName::Fast, TierName::Optimizer] {
-            let make_exec = native(&constructor, tier, |_| {});
-            let get_exec = native(&deref, tier, |code| {
-                assert!(contains_instruction(code, 0xffff_fc00, 0xd378_fc00), "missing lsr #56 ({tier:?})");
+        for profile in [None, Some(EmitProfile::Fast), Some(EmitProfile::Opt)] {
+            let make_exec = native(&constructor, profile, |_| {});
+            let get_exec = native(&deref, profile, |code| {
+                assert!(contains_instruction(code, 0xffff_fc00, 0xd378_fc00), "missing lsr #56 ({profile:?})");
                 // Match bindings can materialize canonical pointers in local slots.
                 // The emitter's direct-address test checks mask elimination when no such use exists.
             });
-            let equal_exec = native(&compare, tier, |code| {
+            let equal_exec = native(&compare, profile, |code| {
                 assert!(contains_instruction(code, 0xffff_fc00, 0x9240_dc00)
-                    || contains_instruction(code, 0xffe0_fc00, 0x8a00_0000), "missing canonical address mask ({tier:?})");
+                    || contains_instruction(code, 0xffe0_fc00, 0x8a00_0000), "missing canonical address mask ({profile:?})");
             });
             // SAFETY: the three emitted functions have these scalar/pointer ABI signatures,
             // and the live objects passed to them outlast every call.

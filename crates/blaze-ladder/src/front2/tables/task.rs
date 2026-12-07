@@ -3466,7 +3466,7 @@ mod kept_body_tests {
         /// True if the rung calls extern C functions (e.g. `write`, `puts`) that LIR eval does not execute.
         has_extern_call: bool,
         /// True if LIR eval does not support an op in this rung (e.g. Vtable `DataAddr` or stack-slot `Expose`),
-        /// in which case we still verify both builders + AArch64 emit succeed.
+        /// in which case we still verify that both builders and AArch64 record emission succeed.
         eval_skip: bool,
     }
 
@@ -4768,16 +4768,35 @@ mod kept_body_tests {
                     Err((_, msg)) => return Err(msg),
                 }
             };
-            // Verify AArch64 baseline code emission succeeds for every built LIR function.
-            let mut via = AVec::with_capacity_in(built.refs.len(), out_alloc);
-            for _ in 0..built.refs.len() {
-                via.push(blaze_emit::Via::Slot);
+            // This oracle only emits the record. The evaluator resolves the actual callees below.
+            struct RecordNames;
+            impl blaze_emit::Names for RecordNames {
+                fn name(&self, outside: blaze_emit::Outside) -> Option<blaze_emit::Named<'_>> {
+                    use blaze_emit::Outside::*;
+                    let (kind, place) = match outside {
+                        Func(place) => (0, place),
+                        Static(place) => (1, place),
+                        Vtable(place) => (2, place),
+                        Tls(place) => (3, place),
+                        TlsDesc => (4, 0),
+                        TlsGetter => (5, 0),
+                    };
+                    let mut symbol = [0; 32];
+                    symbol[..4].copy_from_slice(&place.to_le_bytes());
+                    symbol[4] = kind;
+                    Some(blaze_emit::Named::Symbol(blaze_code::record::Symbol(symbol)))
+                }
+
+                fn routines(&self) -> blaze_emit::RoutinePlaces {
+                    blaze_emit::RoutinePlaces::NONE
+                }
             }
-            let mut code = blaze_emit::Code::new_in(out_alloc);
             let isa = blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs };
-            blaze_emit::emit(built.func.verified(), &via, isa, &mut code).map_err(|e| {
+            blaze_emit::emit_opt_record_measured(
+                built.func.verified(), &RecordNames, &blaze_emit::RoutinePlaces::NONE, isa, &built.traps, out_alloc,
+            ).map_err(|e| {
                 let mut s = AString::new_in(out_alloc);
-                let _ = write!(s, "emit `{}`: {e:?}", program.function(i).path);
+                let _ = write!(s, "emit `{}`: {e}", program.function(i).path);
                 s
             })?;
 
@@ -5044,7 +5063,7 @@ mod kept_body_tests {
     }
 
     /// Oracle 3: side-by-side execution oracle comparing legacy `blaze_build::build` vs
-    /// `blaze_body_build::build` (from kept + drop-elaborated bodies) + AArch64 emit +
+    /// `blaze_body_build::build` (from kept + drop-elaborated bodies), checked by AArch64 record emission and run through
     /// `blaze_lir::eval::run_calls_in` across the pure `#![no_core]` ladder rungs.
     #[test]
     fn d119_ladder_body_build_vs_legacy_build_oracle() {

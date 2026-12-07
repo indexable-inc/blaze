@@ -1,6 +1,5 @@
-//! The tier equality harness (WAVE-BACKEND.md piece A; backend-next.md D97 point 1, D100 points
-//! 1 and 14): every tier in [`TIERS`] compiles the same generated LIR programs through piece 0's
-//! seam, each record is sealed, encoded, read and placed by the ONE new placer
+//! Every emitter in [`TIERS`] compiles the same generated LIR programs.
+//! Each record is sealed, encoded, read and placed by
 //! (`blaze_tier::record::place`), run as machine code in this process, and compared with LIR's
 //! evaluator (`blaze_lir::eval::run_in`) on the same arguments. Every later tier and every LIR
 //! rewrite stands on this harness, so:
@@ -10,12 +9,7 @@
 //!   counted, per tier and per reason, printed at the end of the run, and the counts are checked
 //!   to account for every program; a tier that compared no program fails the test (a vacuous
 //!   pass).
-//! - The generator (`blaze_lir::random::flat` with `random::BASELINE`) is cut to the Reference tier's subset, so a
-//!   Reference refusal is a finding, not a count; the Fast tier's refusals are counted.
-//! - The control (rule 8): a `Table` wrapper whose `add` templates have their bytes' bit 30 set
-//!   (arm64 `add` becomes `sub`) is served to the Fast tier, and the run must catch it with "differs
-//!   from the evaluator" (`blaze_sim::control`). A second control keeps the bytes and renumbers
-//!   one field (`WrongField`: an `add`'s second input filled from its first), caught the same way.
+//! - The Fast profile must cover the generator's `random::BASELINE` subset.
 //!
 //! The ladder's rungs are not here: blaze-ladder exposes no rung's LIR, and it depends on this
 //! crate (a dev-dependency on it would be a cycle).
@@ -33,16 +27,15 @@ use blaze_own::cap::{BTreeMap, String};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_tier::record::{encode, place, read, seal};
 use blaze_tier::{
-    Arch, Emitted, Machine, Named, Names, Os, Outside, Tier, TierError,
+    Arch, Emitted, Machine, Named, Names, Os, Outside, TierError,
     TierName,
 };
 
 use crate::POLL_PAGE;
 use crate::tests::{FUEL, mask, run, sum_func};
-use crate::Reference;
+use crate::{EmitError, EmitProfile, RecordEmitError, emit_opt_record_with_profile};
 
-/// The routine table as the seam's input (D197 root 6, piece (a)): Reference's record through
-/// the seam equals `emit_record`'s, an `f128` add runs through `__addtf3`, and the control.
+/// The routine table feeds both emitters and an `f128` add runs through `__addtf3`.
 mod routines;
 
 /// The function's own data in the record form's columns, run: a row aligned past
@@ -53,8 +46,8 @@ mod own_data;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 mod thread_locals;
 
-/// One tier as the harness calls it: piece 0's `Tier::emit` as a plain function.
-type TierFn = for<'a> fn(View<'_>, &dyn Names, Machine, Alloc<'a>) -> Result<Emitted<'a>, TierError>;
+/// A record emitter as the harness calls it.
+type TierFn = for<'a> fn(View<'_>, &dyn Names, Machine, Alloc<'a>) -> Result<Emitted<'a>, RecordEmitError>;
 
 /// One row of the tier list.
 struct Row {
@@ -67,7 +60,7 @@ struct Row {
 
 /// Every tier the harness runs.
 const TIERS: [Row; 1] = [
-    Row { name: TierName::Reference, emit: reference, covers_the_generator: true },
+    Row { name: TierName::Fast, emit: emit_fast, covers_the_generator: true },
 ];
 
 fn host_arm64() -> Machine {
@@ -78,12 +71,14 @@ fn host_arm64() -> Machine {
     }
 }
 
-fn reference<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, TierError> {
-    Reference.emit(blaze_lir::verify(func).expect("the harness's function is LIR"), names, machine, alloc)
+fn emit_fast<'a>(func: View<'_>, names: &dyn Names, machine: Machine, alloc: Alloc<'a>) -> Result<Emitted<'a>, RecordEmitError> {
+    let verified = blaze_lir::verify(func).expect("the harness's function is LIR");
+    emit_opt_record_with_profile(verified, names, &names.routines(), machine, EmitProfile::Fast, &[], alloc)
+        .map(|(record, _, _)| record)
 }
 
 /// Generated programs name nothing outside themselves: a tier that asks for a name has made a
-/// reference the program does not have, and is refused by name (`TierError::NoName`).
+/// reference the program does not have.
 struct Nameless;
 
 impl Names for Nameless {
@@ -282,9 +277,10 @@ fn reason_text(args: core::fmt::Arguments<'_>) -> String {
 
 /// A tier's refusal as its count's reason: the reason without the instruction's number, so one
 /// form is one line.
-fn reason(error: TierError) -> String {
+fn reason(error: RecordEmitError) -> String {
     match error {
-        TierError::Refused { what, .. } => reason_text(format_args!("refused: {what}")),
+        RecordEmitError::Emit(EmitError::Selector { error: TierError::Refused { what, .. }, .. }) =>
+            reason_text(format_args!("refused: {what}")),
         other => reason_text(format_args!("{other}")),
     }
 }
@@ -419,15 +415,12 @@ fn sum_agrees_in_every_tier() {
     println!("sum: every tier agrees with the evaluator on {} arguments", ns.len());
 }
 
-/// The Reference tier refuses a machine it does not compile for by name.
-/// Expected: passes. Fails if an x86-64 machine reaches the arm64 emitter.
+/// The Fast profile sends x86-64 LIR to the x86-64 emitter.
 #[test]
-fn reference_refuses_x86_64() {
+fn fast_emits_x86_64_record() {
     let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
     let func = sum_func();
-    match Reference.emit(blaze_lir::verify(func.view()).expect("the test's function is LIR"), &Nameless, machine, Alloc::global()) {
-        Err(TierError::Machine { tier: TierName::Reference, machine: refused }) => assert_eq!(refused, machine),
-        Err(other) => panic!("the wrong refusal: {other}"),
-        Ok(_) => panic!("the Reference tier emitted for x86-64"),
-    }
+    let emitted = emit_fast(func.view(), &Nameless, machine, Alloc::global()).unwrap();
+    assert!(!emitted.code.is_empty());
+    assert!(seal(emitted).unwrap().is_x86_64());
 }

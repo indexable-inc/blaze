@@ -161,7 +161,7 @@ impl Settings {
 }
 
 /// The default cold-JIT tier whose emitter makes entries (`make_entry_with_vtables` ->
-/// `EmitProfile::Fast` / `FastTier`). [`Builder::emits`] accepts both [`TierName::Fast`] and
+/// `EmitProfile::Fast`). [`Builder::emits`] accepts both [`TierName::Fast`] and
 /// [`TierName::Reference`] (the baseline oracle tier) and refuses optimizing tiers whose records
 /// must never be stored under baseline code keys.
 pub const EMITTING: TierName = TierName::Fast;

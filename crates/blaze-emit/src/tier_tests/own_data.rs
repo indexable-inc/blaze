@@ -1,18 +1,14 @@
-//! The function's own data in the record form's columns, through the seam, by both tiers (piece
-//! (d): the Fast tier's classes "own data aligned past 8 bytes" and "a source position in the
-//! function's own data", lifted by `bzcode08`'s `code_align`/`relro_align` and source-position
-//! slots; blaze-tier record/form.rs):
+//! Fast emission preserves own-data alignment and source-position slots through record placement.
 //!
 //! - ALIGNMENT, RUN: `f(_) -> &ROW`, `ROW` a 64-aligned row behind a 5-byte one (data_align_tests.rs's
 //!   function). Each tier's record asks 64 of the part holding the row; placed where the record
 //!   asks, the row's address is a multiple of 64 and its bytes read back. A page-aligned row is
-//!   taken the same way; 2^13 is refused by both tiers by the one reason ([`DATA_ALIGN_PAST`]).
+//!   taken the same way. The Fast entry point routes 2^13 to the cell emitter, which refuses it.
 //! - THE CONTROLS (rule 23): the same record placed 16 bytes past where it asks is refused by the
 //!   placer (`Misaligned`); the record with its alignments set back to the least before the seal
 //!   is placed there and the row lands off 64. The column is what puts the row on 64.
-//! - SOURCE POSITIONS, RUN: `f() -> u32` loading a row's line field (a 4-aligned row of no
-//!   address, which both tiers put in the code part) and a column field (an 8-aligned row holding
-//!   an address: the relro part). Each tier's record holds the field as a slot (item, site,
+//! - SOURCE POSITIONS, RUN: `f() -> u32` loads a line field from an address-free row or a column
+//!   field from a row holding an address. Fast puts both rows in relro. Each record holds the field as a slot (item, site,
 //!   field), its four bytes zero whatever the LIR row held; placed with a number, the run returns
 //!   that number. THE CONTROL: placed with another number it returns the other, and with none the
 //!   placer refuses by `PositionBytes`: the slot is where the run's number comes from.
@@ -27,14 +23,15 @@ use blaze_lir::builder::{DataPosition, DataReloc, MemAttrs};
 use blaze_lir::{Flags, Ty};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{encode, place_resolved, read, seal};
-use blaze_tier::{Emitted, TierError, TierName};
+use blaze_tier::{Emitted, TierName};
 
-use super::{Nameless, POLL_PAGE_ROOM, PollOnly, TierFn, carve_poll_page, host_arm64, reference};
+use super::{Nameless, POLL_PAGE_ROOM, PollOnly, TierFn, carve_poll_page, emit_fast, host_arm64};
+use crate::{EmitError, RecordEmitError};
 use crate::pass::DATA_ALIGN_PAST;
 use crate::tests::one;
 
 /// Tiers, by name.
-const TIERS: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
+const TIERS: [(TierName, TierFn); 1] = [(TierName::Fast, emit_fast)];
 
 /// The 64 bytes of the aligned row: `0..64`.
 const ROW: [u8; 64] = {
@@ -67,15 +64,13 @@ fn returns_row(align: u32) -> blaze_lir::Func<impl core::alloc::Allocator + Clon
     })
 }
 
-/// `f() -> u32`: the `field` position of a row, loaded. `in_relro` gives the row an address
-/// (of a byte row), which puts it in the relro part; otherwise it is 4-aligned with no address
-/// and goes to the code part.
-fn returns_position(field: blaze_lir::PositionField, in_relro: bool) -> blaze_lir::Func<impl core::alloc::Allocator + Clone> {
+/// `f() -> u32` loads the `field` position of a row that optionally holds an address.
+fn returns_position(field: blaze_lir::PositionField, has_address: bool) -> blaze_lir::Func<impl core::alloc::Allocator + Clone> {
     one(&[], Ty::I32, |b, _| {
         let mut bytes = [0u8; 16];
         bytes[8..12].copy_from_slice(&PLANTED.to_le_bytes());
         let position = [DataPosition { offset: 8, item: ITEM, site: SITE, field }];
-        let row = match in_relro {
+        let row = match has_address {
             true => {
                 let text = b.data(b"src/lib.rs", 0, &[]);
                 b.data_with_positions(&bytes, 3, &[DataReloc { offset: 0, target: text, addend: 0 }], &position)
@@ -130,7 +125,7 @@ fn call(exec: &Executable, entry: u64, arg: u64) -> u64 {
 
 /// ALIGNMENT, RUN, the bound and THE CONTROLS (the module's documentation).
 #[test]
-fn both_tiers_place_an_aligned_row_where_its_record_asks() {
+fn fast_places_an_aligned_row_where_its_record_asks() {
     let machine = host_arm64();
     for (tier, emit) in TIERS {
         let name = tier.as_str();
@@ -172,7 +167,7 @@ fn both_tiers_place_an_aligned_row_where_its_record_asks() {
         // The bound: past a page, refused by the one reason.
         let past = returns_row(13);
         match emit(past.view(), &Nameless, machine, Alloc::global()) {
-            Err(TierError::Refused { tier: by, what, .. }) if by == tier && what == DATA_ALIGN_PAST => {}
+            Err(RecordEmitError::Emit(EmitError::Unsupported { why: DATA_ALIGN_PAST, .. })) => {}
             Err(error) => panic!("the {name} tier, a 2^13-aligned row: the wrong refusal: {error}"),
             Ok(_) => panic!("the {name} tier took a row aligned past a page"),
         }
@@ -181,31 +176,23 @@ fn both_tiers_place_an_aligned_row_where_its_record_asks() {
 
 /// SOURCE POSITIONS, RUN, and THE CONTROL (the module's documentation).
 #[test]
-fn both_tiers_leave_a_source_position_to_the_placer() {
+fn fast_leaves_a_source_position_to_the_placer() {
     let machine = host_arm64();
     for (tier, emit) in TIERS {
         let name = tier.as_str();
-        for (lir_field, field, in_relro) in [
+        for (lir_field, field, has_address) in [
             (blaze_lir::PositionField::Line, PositionField::Line, false),
             (blaze_lir::PositionField::Col, PositionField::Col, true),
         ] {
-            let func = returns_position(lir_field, in_relro);
+            let func = returns_position(lir_field, has_address);
             let emitted = emit(func.view(), &Nameless, machine, Alloc::global()).unwrap_or_else(|error| panic!("the {name} tier refused a row holding a {field:?} position: {error}"));
             let record = sealed(emitted, tier);
             let view = read(&record).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
             assert_eq!(view.position_slots(), 1, "the {name} tier's record holds the one position as a slot");
             let slot = view.position_slot(0);
             assert_eq!((slot.item, slot.site, slot.field), (ITEM, SITE, field), "the {name} tier's slot names the item, the site and the field");
-            let want_part = match in_relro {
-                true => PositionPart::Relro,
-                false => PositionPart::Code,
-            };
-            assert_eq!(slot.part, want_part, "the {name} tier: a {field:?} row's part");
-            let part = match slot.part {
-                PositionPart::Code => view.code(),
-                PositionPart::Relro => view.relro(),
-            };
-            assert_eq!(&part[slot.at as usize..slot.at as usize + 4], &[0; 4], "the {name} tier's record holds zero where the position goes, not the row's bytes");
+            assert_eq!(slot.part, PositionPart::Relro, "the {name} tier: a {field:?} row's part");
+            assert_eq!(&view.relro()[slot.at as usize..slot.at as usize + 4], &[0; 4], "the {name} tier's record holds zero where the position goes, not the row's bytes");
             for number in [42u32, 1000] {
                 let (exec, entry) = placed(&record, tier, &number.to_le_bytes(), 0).unwrap_or_else(|error| panic!("the {name} tier's record does not place: {error}"));
                 let got = call(&exec, entry, 0) as u32;

@@ -1,8 +1,6 @@
-//! `tls_addr` through the seam, by both tiers (the worklist's `tls_addr`, support/s5-thread-local).
-//! tls_index_tests.rs's `bump() { N += 1; N }` of thread-local place 0, emitted by the Reference
-//! tier (pass/tls_index.rs) and the Fast tier (compose/emit.rs `tls_addr`, table_gen/arm64.rs
-//! `thread_locals`) with names that give the descriptor, the getter and place 0 a symbol each,
-//! placed by the one new placer with their import words bound (the descriptor's address, the
+//! The Fast profile emits tls_index_tests.rs's `bump() { N += 1; N }` at thread-local place 0
+//! with names that give the descriptor, the getter and place 0 a symbol each.
+//! The placer binds their import words (the descriptor's address, the
 //! getter's, index 0), and run three times on each of two threads: each thread counts 1, 2, 3
 //! from its own copy, the getter is called once per thread (the later accesses take the in-line
 //! path), and the two threads' tables differ.
@@ -17,7 +15,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, place, read, seal};
 use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces, TierName};
 
-use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, host_arm64, reference};
+use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, emit_fast, host_arm64};
 use crate::POLL_PAGE;
 use crate::tls_index_tests::bump;
 use crate::tls_index_tests::run::{Desc, GETTER_CALLS, getter, pthread_getspecific};
@@ -122,10 +120,10 @@ fn placed(mut e: Emitted<'static>, tier: TierName, desc: &'static Desc) -> Execu
 
 /// Each tier's `bump`, on its own key, run three times on each of two threads.
 #[test]
-fn both_tiers_give_each_thread_its_own_copy() {
+fn fast_gives_each_thread_its_own_copy() {
     let func = bump();
     let machine = host_arm64();
-    let tiers: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
+    let tiers: [(TierName, TierFn); 1] = [(TierName::Fast, emit_fast)];
     for (name, emit) in tiers {
         let tier = name.as_str();
         let emitted = emit(func.view(), &ThreadLocals, machine, Alloc::global()).unwrap_or_else(|error| panic!("the {tier} tier refused `bump`: {error}"));

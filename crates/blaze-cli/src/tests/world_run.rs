@@ -245,9 +245,9 @@ pub(super) struct Ran {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Gap {
     /// G1. blaze-ladder run/make_one.rs `build_one` hands `&built.func` (blaze-build `Built`)
-    /// to code_records.rs `make_entry_with_vtables`, which emits it (blaze-emit
-    /// record_check.rs `emit_record_measured`) and keeps no LIR; a found record is machine
-    /// code only. The missing piece: a sink the maker carries (a `LirSink` beside its
+    /// to code_records.rs `make_entry_with_vtables`, which emits its code record and
+    /// keeps no LIR; a found record is machine code only. The missing piece is a sink the
+    /// maker carries (a `LirSink` beside its
     /// `entry` out-parameter) that receives each made instance's verified `Func` and its
     /// references by symbol, filled only in a test build; then this file's [`LirSource`] is
     /// the run parent's `Lazy` (its gate, its walk, its make) with that sink.

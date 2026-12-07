@@ -1,8 +1,8 @@
 //! The record form's promise, checked from a record's bytes alone (docs/plan/design/run.md,
 //! "End state", "The code record"): no instruction of a code record loads a literal word, and
-//! every `adrp` begins a site row of the kind it is written as. [`emit_record_measured`] gives
-//! the count of instruction bytes at the code's start that [`no_address_word`] needs (what
-//! follows them is the function's data holding no address).
+//! every `adrp` begins a site row of the kind it is written as. [`no_address_word`] takes the
+//! count of instruction bytes at the code's start (what follows them is the function's data
+//! holding no address).
 //!
 //! The emitter's own tests check more (record_tests.rs `holds`: the data after the
 //! instructions, the round trip); this is the part a caller outside the crate checks a record
@@ -10,26 +10,7 @@
 
 use core::fmt;
 
-use blaze_code::record::TrapSource;
-use blaze_lir::Verified;
-use blaze_own::Alloc;
-use blaze_tier::record::{Emitted, RecordView, RelocKind};
-
-use crate::{BULK_INLINE_MOST, Called, Isa, Names, RecordEmitError, RoutinePlaces, record::emit_record_sourced};
-
-/// [`crate::emit_record`], and the bytes of instructions at the start of the record's code;
-/// the routines the record calls ([`Called`]) last. Each of the build's `traps` becomes its
-/// `unreachable`'s trap row (blaze-code record.rs `TrapSource`).
-pub fn emit_record_measured<'a>(
-    func: Verified<'_>,
-    names: &dyn Names,
-    routines: &RoutinePlaces,
-    isa: Isa,
-    traps: &[TrapSource],
-    alloc: Alloc<'a>,
-) -> Result<(Emitted<'a>, u32, Called), RecordEmitError> {
-    emit_record_sourced(func, names, routines, isa, BULK_INLINE_MOST, traps, alloc)
-}
+use blaze_tier::record::{RecordView, RelocKind};
 
 /// The first broken promise of a record's instructions, by its offset in the code.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
