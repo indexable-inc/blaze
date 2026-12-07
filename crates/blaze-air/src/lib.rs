@@ -9,12 +9,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
-mod compile;
+#[path = "compile/mod.rs"]
+mod compiler;
 mod record;
-mod verify;
+mod sink;
+mod verifier;
 
-pub use compile::compile;
+pub use compiler::compile;
 pub use record::AirRecordError;
+pub use sink::{AirInstruction, AirLayout, AirToSink, SsaSink};
 
 /// High-level ownership operations are legal in this stage.
 #[derive(Debug)]
@@ -32,6 +35,35 @@ pub enum Ty {
     Bool,
     SharedRef,
     MutRef,
+    /// Arrays contain only i64 elements; the length is part of their type.
+    Array(u32),
+    Slice,
+    MutSlice,
+    RawConst,
+    RawMut,
+    /// File-local enum declaration identity.
+    Enum(u32),
+    /// Explicit capability parameter, identified by its declared type.
+    Capability(u32),
+    /// File-local identity of a single-field i64 struct.
+    Newtype(u32),
+    SharedNewtypeRef(u32),
+    MutNewtypeRef(u32),
+}
+
+impl Ty {
+    pub(crate) fn scalar(self) -> bool {
+        matches!(self, Self::I64 | Self::U64 | Self::Bool)
+    }
+
+    pub(crate) fn capability(self) -> bool {
+        matches!(self, Self::SharedRef | Self::MutRef | Self::Slice | Self::MutSlice | Self::RawConst | Self::RawMut
+            | Self::SharedNewtypeRef(_) | Self::MutNewtypeRef(_))
+    }
+
+    pub(crate) fn exclusive(self) -> bool {
+        matches!(self, Self::MutRef | Self::MutSlice | Self::RawMut | Self::MutNewtypeRef(_))
+    }
 }
 
 macro_rules! opcodes {
@@ -89,6 +121,27 @@ opcodes! {
     Live,
     Dead,
     Take,
+    ArrayEmpty,
+    ArrayAppend,
+    ArrayRepeat,
+    Index,
+    SetIndex,
+    Slice,
+    Len,
+    RawAddress,
+    RefToRaw,
+    RawRead,
+    RawWrite,
+    UnsafeEnter,
+    UnsafeExit,
+    EnumStart,
+    EnumAppend,
+    Discriminant,
+    Payload,
+    CallArg,
+    CapabilityValue,
+    NewtypePack,
+    NewtypeField,
     LoadPlace = 0x80,
     StorePlace,
     BorrowPlace,
@@ -101,7 +154,7 @@ opcodes! {
 impl Op {
     pub(crate) fn arity(self) -> usize {
         match self {
-            Self::Nop => 0,
+            Self::Nop | Self::ArrayEmpty | Self::UnsafeEnter | Self::UnsafeExit => 0,
             Self::Const => 2,
             Self::Add
             | Self::Sub
@@ -121,8 +174,14 @@ impl Op {
             | Self::Shr
             | Self::Store
             | Self::StorePlace
-            | Self::Write => 2,
-            Self::Branch => 3,
+            | Self::Write
+            | Self::RawWrite
+            | Self::ArrayAppend
+            | Self::ArrayRepeat
+            | Self::EnumAppend
+            | Self::Payload
+            | Self::Index => 2,
+            Self::Branch | Self::SetIndex | Self::Slice | Self::CallArg => 3,
             _ => 1,
         }
     }
@@ -178,6 +237,7 @@ pub struct AirFunc<S> {
     pub places: Vec<Place>,
     pub params: Vec<Ty>,
     pub return_ty: Ty,
+    pub metadata: blaze_zir::ItemMetadata,
     stage: PhantomData<S>,
 }
 
@@ -224,6 +284,7 @@ impl AirFunc<StageA> {
             places: Vec::new(),
             params,
             return_ty,
+            metadata: blaze_zir::ItemMetadata::default(),
             stage: PhantomData,
         }
     }
@@ -244,8 +305,8 @@ impl AirFunc<StageA> {
     /// Checks ownership before rewriting high-level operations in the same
     /// columns. No instruction is inserted, removed, or copied during lowering.
     pub fn lower(mut self) -> Result<AirFunc<StageB>, Error> {
-        verify::structure(&self, true)?;
-        verify::ownership(&self)?;
+        verifier::structure(&self, true)?;
+        verifier::ownership(&self)?;
         for op in &mut self.ops {
             *op = match *op {
                 Op::LoadPlace => Op::Load,
@@ -271,6 +332,7 @@ impl AirFunc<StageA> {
             places: self.places,
             params: self.params,
             return_ty: self.return_ty,
+            metadata: self.metadata,
             stage: PhantomData,
         })
     }
@@ -278,8 +340,8 @@ impl AirFunc<StageA> {
 
 impl AirFunc<StageB> {
     pub fn verify(&self) -> Result<VerifiedAir<'_, StageB>, Error> {
-        verify::structure(self, false)?;
-        verify::ownership(self)?;
+        verifier::structure(self, false)?;
+        verifier::ownership(self)?;
         Ok(VerifiedAir { func: self })
     }
 }
@@ -315,6 +377,8 @@ pub enum Error {
     EscapingReference { inst: usize },
     Arguments { expected: usize, actual: usize },
     Arithmetic { inst: usize },
+    Bounds { inst: usize },
+    Unsafe { inst: usize },
     StepLimit,
     MissingReturn,
 }
@@ -327,8 +391,67 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// Local capabilities are interpreter data, never encoded host addresses.
+/// Cloning an array copies its elements; cloning a capability retains its place.
+#[derive(Clone, Debug)]
+enum Value {
+    Scalar(i64),
+    Array(Vec<i64>),
+    Enum { tag: u32, fields: Vec<(Ty, i64)> },
+    Local { place: usize, generation: u64, range: Option<(usize, usize)> },
+}
+
+impl Value {
+    fn scalar(&self, inst: usize) -> Result<i64, Error> {
+        match self {
+            Self::Scalar(value) => Ok(*value),
+            _ => Err(Error::Type { inst }),
+        }
+    }
+
+    fn local(&self, slots: &[Option<Value>], generations: &[u64], inst: usize)
+        -> Result<(usize, Option<(usize, usize)>), Error>
+    {
+        match self {
+            Self::Local { place, generation, range }
+                if generations.get(*place) == Some(generation)
+                    && slots.get(*place).is_some_and(Option::is_some) => Ok((*place, *range)),
+            _ => Err(Error::Operand { inst }),
+        }
+    }
+}
+
+fn indexed_place(slots: &[Option<Value>], generations: &[u64], place: usize, index: usize, inst: usize)
+    -> Result<(usize, usize), Error>
+{
+    let value = slots.get(place).and_then(Option::as_ref).ok_or(Error::Operand { inst })?;
+    let (base, offset, len) = match value {
+        Value::Array(values) => (place, 0, values.len()),
+        Value::Local { .. } => {
+            let (base, range) = value.local(slots, generations, inst)?;
+            let (start, end) = range.ok_or(Error::Type { inst })?;
+            match slots[base].as_ref() {
+                Some(Value::Array(values)) if start <= end && end <= values.len() =>
+                    (base, start, end - start),
+                _ => return Err(Error::Operand { inst }),
+            }
+        }
+        _ => return Err(Error::Type { inst }),
+    };
+    if index >= len {
+        return Err(Error::Bounds { inst });
+    }
+    Ok((base, offset + index))
+}
+
 impl VerifiedAir<'_, StageB> {
     pub fn evaluate(&self, args: &[i64]) -> Result<Outcome, Error> {
+        self.evaluate_tagged(args).map(|(outcome, _)| outcome)
+    }
+
+    /// Reports the discriminant of an enum return alongside its first scalar
+    /// payload (zero for a unit variant) and the usual drop trace.
+    pub fn evaluate_tagged(&self, args: &[i64]) -> Result<(Outcome, Option<u32>), Error> {
         let f = self.func;
         if args.len() != f.params.len() {
             return Err(Error::Arguments { expected: f.params.len(), actual: args.len() });
@@ -337,8 +460,9 @@ impl VerifiedAir<'_, StageB> {
         {
             return Err(Error::Type { inst: 0 });
         }
-        let mut values = vec![0i64; f.ops.len()];
+        let mut values = vec![Value::Scalar(0); f.ops.len()];
         let mut slots = vec![None; f.places.len()];
+        let mut generations = vec![0u64; f.places.len()];
         let mut drops = Vec::new();
         let mut pc = 0usize;
         // Execution is bounded even for a valid infinite loop. This is a typed
@@ -348,54 +472,140 @@ impl VerifiedAir<'_, StageB> {
             let a = f.operands(pc);
             let mut next = pc + 1;
             let value = match op {
-                Op::Const => Some((u64::from(a[0]) | (u64::from(a[1]) << 32)) as i64),
-                Op::Param => Some(args[a[0] as usize]),
+                Op::Const => Some(Value::Scalar((u64::from(a[0]) | (u64::from(a[1]) << 32)) as i64)),
+                Op::Param => Some(Value::Scalar(args[a[0] as usize])),
+                Op::EnumStart => Some(Value::Enum { tag: a[0], fields: Vec::new() }),
+                Op::EnumAppend => {
+                    let Value::Enum { tag, mut fields } = values[a[0] as usize].clone() else {
+                        return Err(Error::Type { inst: pc });
+                    };
+                    let field = a[1] as usize;
+                    fields.push((f.tys[field], values[field].scalar(pc)?));
+                    Some(Value::Enum { tag, fields })
+                }
+                Op::Discriminant => {
+                    let Value::Enum { tag, .. } = &values[a[0] as usize] else {
+                        return Err(Error::Type { inst: pc });
+                    };
+                    Some(Value::Scalar(i64::from(*tag)))
+                }
+                Op::Payload => {
+                    let Value::Enum { fields, .. } = &values[a[0] as usize] else {
+                        return Err(Error::Type { inst: pc });
+                    };
+                    let &(ty, value) = fields.get(a[1] as usize).ok_or(Error::Bounds { inst: pc })?;
+                    if ty != f.tys[pc] { return Err(Error::Type { inst: pc }); }
+                    Some(Value::Scalar(value))
+                }
+                Op::CallArg => Some(values[a[2] as usize].clone()),
+                Op::CapabilityValue | Op::NewtypePack | Op::NewtypeField =>
+                    Some(Value::Scalar(values[a[0] as usize].scalar(pc)?)),
                 op if op.binary() => {
-                    let lhs = values[a[0] as usize];
-                    let rhs = values[a[1] as usize];
+                    let lhs = values[a[0] as usize].scalar(pc)?;
+                    let rhs = values[a[1] as usize].scalar(pc)?;
                     let value = if f.tys[a[0] as usize] == Ty::U64 {
                         unsigned_binary(op, lhs as u64, rhs as u64).map(|bits| bits as i64)
                     } else {
                         binary(op, lhs, rhs)
                     };
-                    Some(value.ok_or(Error::Arithmetic { inst: pc })?)
+                    Some(Value::Scalar(value.ok_or(Error::Arithmetic { inst: pc })?))
                 }
-                Op::Neg => Some(
-                    values[a[0] as usize].checked_neg().ok_or(Error::Arithmetic { inst: pc })?,
-                ),
-                Op::Not => Some(if f.tys[pc] == Ty::Bool {
-                    i64::from(values[a[0] as usize] == 0)
+                Op::Neg => Some(Value::Scalar(
+                    values[a[0] as usize].scalar(pc)?.checked_neg().ok_or(Error::Arithmetic { inst: pc })?,
+                )),
+                Op::Not => Some(Value::Scalar(if f.tys[pc] == Ty::Bool {
+                    i64::from(values[a[0] as usize].scalar(pc)? == 0)
                 } else {
-                    !values[a[0] as usize]
-                }),
+                    !values[a[0] as usize].scalar(pc)?
+                })),
                 Op::Load => Some(
-                    slots[a[0] as usize].ok_or(Error::Uninitialized { inst: pc, place: a[0] })?,
+                    slots[a[0] as usize].clone().ok_or(Error::Uninitialized { inst: pc, place: a[0] })?,
                 ),
-                Op::Take => Some(
-                    slots[a[0] as usize]
+                Op::Take => {
+                    generations[a[0] as usize] += 1;
+                    Some(slots[a[0] as usize]
                         .take()
-                        .ok_or(Error::Uninitialized { inst: pc, place: a[0] })?,
-                ),
+                        .ok_or(Error::Uninitialized { inst: pc, place: a[0] })?)
+                }
                 Op::Store => {
-                    slots[a[0] as usize] = Some(values[a[1] as usize]);
+                    slots[a[0] as usize] = Some(values[a[1] as usize].clone());
                     None
                 }
-                Op::Address => Some(i64::from(a[0])),
-                Op::Read => {
-                    let place = values[a[0] as usize] as usize;
-                    Some(slots.get(place).copied().flatten().ok_or(Error::Operand { inst: pc })?)
+                Op::Address | Op::RawAddress => Some(Value::Local {
+                    place: a[0] as usize, generation: generations[a[0] as usize], range: None,
+                }),
+                Op::RefToRaw => Some(values[a[0] as usize].clone()),
+                Op::Read | Op::RawRead => {
+                    let (place, range) = values[a[0] as usize].local(&slots, &generations, pc)?;
+                    if range.is_some() { return Err(Error::Type { inst: pc }); }
+                    Some(Value::Scalar(slots[place].as_ref().ok_or(Error::Operand { inst: pc })?.scalar(pc)?))
                 }
-                Op::Write => {
-                    let place = values[a[0] as usize] as usize;
-                    *slots.get_mut(place).ok_or(Error::Operand { inst: pc })? =
-                        Some(values[a[1] as usize]);
+                Op::Write | Op::RawWrite => {
+                    let (place, range) = values[a[0] as usize].local(&slots, &generations, pc)?;
+                    if range.is_some() { return Err(Error::Type { inst: pc }); }
+                    slots[place] = Some(Value::Scalar(values[a[1] as usize].scalar(pc)?));
+                    None
+                }
+                Op::ArrayEmpty => Some(Value::Array(Vec::new())),
+                Op::ArrayAppend => {
+                    let Value::Array(mut array) = values[a[0] as usize].clone() else {
+                        return Err(Error::Type { inst: pc });
+                    };
+                    array.push(values[a[1] as usize].scalar(pc)?);
+                    Some(Value::Array(array))
+                }
+                Op::ArrayRepeat => {
+                    let mut array = Vec::new();
+                    array.try_reserve_exact(a[1] as usize).map_err(|_| Error::Bounds { inst: pc })?;
+                    array.resize(a[1] as usize, values[a[0] as usize].scalar(pc)?);
+                    Some(Value::Array(array))
+                }
+                Op::Index | Op::SetIndex => {
+                    let index = usize::try_from(values[a[1] as usize].scalar(pc)?)
+                        .map_err(|_| Error::Bounds { inst: pc })?;
+                    let (base, index) = indexed_place(&slots, &generations, a[0] as usize, index, pc)?;
+                    if op == Op::Index {
+                        let Some(Value::Array(array)) = &slots[base] else { return Err(Error::Type { inst: pc }); };
+                        Some(Value::Scalar(array[index]))
+                    } else {
+                        let value = values[a[2] as usize].scalar(pc)?;
+                        let Some(Value::Array(array)) = &mut slots[base] else { return Err(Error::Type { inst: pc }); };
+                        array[index] = value;
+                        None
+                    }
+                }
+                Op::Slice => {
+                    let start = usize::try_from(values[a[1] as usize].scalar(pc)?)
+                        .map_err(|_| Error::Bounds { inst: pc })?;
+                    let end = usize::try_from(values[a[2] as usize].scalar(pc)?)
+                        .map_err(|_| Error::Bounds { inst: pc })?;
+                    let Some(Value::Array(array)) = &slots[a[0] as usize] else { return Err(Error::Type { inst: pc }); };
+                    if start > end || end > array.len() { return Err(Error::Bounds { inst: pc }); }
+                    Some(Value::Local { place: a[0] as usize, generation: generations[a[0] as usize], range: Some((start, end)) })
+                }
+                Op::Len => {
+                    let value = slots[a[0] as usize].as_ref().ok_or(Error::Operand { inst: pc })?;
+                    let len = match value {
+                        Value::Array(array) => array.len(),
+                        Value::Local { .. } => {
+                            let (_, range) = value.local(&slots, &generations, pc)?;
+                            let (start, end) = range.ok_or(Error::Type { inst: pc })?;
+                            end - start
+                        }
+                        _ => return Err(Error::Type { inst: pc }),
+                    };
+                    Some(Value::Scalar(len as i64))
+                }
+                Op::UnsafeEnter | Op::UnsafeExit => {
                     None
                 }
                 Op::Live | Op::Dead => {
+                    generations[a[0] as usize] += 1;
                     slots[a[0] as usize] = None;
                     None
                 }
                 Op::Drop => {
+                    generations[a[0] as usize] += 1;
                     if slots[a[0] as usize].take().is_some() {
                         if let Some(id) = f.places[a[0] as usize].drop_id {
                             drops.push(id);
@@ -408,10 +618,17 @@ impl VerifiedAir<'_, StageB> {
                     None
                 }
                 Op::Branch => {
-                    next = a[if values[a[0] as usize] != 0 { 1 } else { 2 }] as usize;
+                    next = a[if values[a[0] as usize].scalar(pc)? != 0 { 1 } else { 2 }] as usize;
                     None
                 }
-                Op::Return => return Ok(Outcome { value: values[a[0] as usize], drops }),
+                Op::Return => {
+                    let (value, tag) = match &values[a[0] as usize] {
+                        Value::Enum { tag, fields } =>
+                            (fields.first().map_or(0, |&(_, value)| value), Some(*tag)),
+                        value => (value.scalar(pc)?, None),
+                    };
+                    return Ok((Outcome { value, drops }, tag));
+                }
                 Op::Nop => None,
                 _ => return Err(Error::Stage { inst: pc }),
             };

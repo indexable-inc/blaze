@@ -103,6 +103,8 @@ pub enum ZirTag {
     FnSig, AdtSig, TraitSig, ImplHead, Block, MatchArm, Closure, Async,
     UsingClause, Refine, Machine, Bind, Name, Literal, Call, Binary, Unary,
     Return, If, Loop, Match, Borrow, Field, Index, Assign, Await, LazyBody,
+    Pattern, Array, Slice, Range, Try, PointerType, Cast, Capability, Generic, Where,
+    MatchGuard, MethodCall, Receiver, Tuple, Record, RecordField, PatternField,
 }
 impl ZirTag {
     pub fn from_byte(tag: u8) -> Option<Self> {
@@ -116,7 +118,13 @@ impl ZirTag {
             22 => Self::Literal, 23 => Self::Call, 24 => Self::Binary, 25 => Self::Unary,
             26 => Self::Return, 27 => Self::If, 28 => Self::Loop, 29 => Self::Match,
             30 => Self::Borrow, 31 => Self::Field, 32 => Self::Index, 33 => Self::Assign,
-            34 => Self::Await, 35 => Self::LazyBody, _ => return None,
+            34 => Self::Await, 35 => Self::LazyBody, 36 => Self::Pattern,
+            37 => Self::Array, 38 => Self::Slice, 39 => Self::Range, 40 => Self::Try,
+            41 => Self::PointerType, 42 => Self::Cast, 43 => Self::Capability,
+            44 => Self::Generic, 45 => Self::Where, 46 => Self::MatchGuard,
+            47 => Self::MethodCall, 48 => Self::Receiver, 49 => Self::Tuple,
+            50 => Self::Record, 51 => Self::RecordField, 52 => Self::PatternField,
+            _ => return None,
         })
     }
 }
@@ -156,6 +164,74 @@ pub mod inst_flags {
     pub const PURE: u8 = 16;
     pub const EXTENSION: u8 = 32;
     pub const TOKEN: u8 = 64;
+    /// An explicit `move` modifier on a closure or effect block.
+    pub const MOVE: u8 = 128;
+}
+
+/// Syntactic representation hints. Multiple bits are retained even when a later
+/// semantic check will reject their combination. `OTHER` requires inspecting the
+/// original attribute tokens; an unrecognized hint never looks like no hint.
+pub mod repr_flags {
+    pub const C: u32 = 1 << 0;
+    pub const RUST: u32 = 1 << 1;
+    pub const TRANSPARENT: u32 = 1 << 2;
+    pub const SIMD: u32 = 1 << 3;
+    pub const SOA: u32 = 1 << 4;
+    pub const WIRE: u32 = 1 << 5;
+    pub const U8: u32 = 1 << 6;
+    pub const U16: u32 = 1 << 7;
+    pub const U32: u32 = 1 << 8;
+    pub const U64: u32 = 1 << 9;
+    pub const U128: u32 = 1 << 10;
+    pub const USIZE: u32 = 1 << 11;
+    pub const I8: u32 = 1 << 12;
+    pub const I16: u32 = 1 << 13;
+    pub const I32: u32 = 1 << 14;
+    pub const I64: u32 = 1 << 15;
+    pub const I128: u32 = 1 << 16;
+    pub const ISIZE: u32 = 1 << 17;
+    pub const OTHER: u32 = 1 << 18;
+    pub const ALL: u32 = (1 << 19) - 1;
+}
+
+/// Compiler-owned Blaze attributes, never unresolved attribute macro calls.
+/// Payloads and unknown attributes remain in the ordinary attribute token rows.
+pub mod blaze_flags {
+    pub const PURE: u32 = 1 << 0;
+    pub const LINEAR: u32 = 1 << 1;
+    pub const SANS_IO: u32 = 1 << 2;
+    pub const CONSUMES: u32 = 1 << 3;
+    pub const CAPABILITY: u32 = 1 << 4;
+    pub const NOALLOC: u32 = 1 << 5;
+    pub const NOPANIC: u32 = 1 << 6;
+    pub const NONBLOCKING: u32 = 1 << 7;
+    pub const HOT_LOOP: u32 = 1 << 8;
+    pub const REFLECT: u32 = 1 << 9;
+    pub const ARGS: u32 = 1 << 10;
+    pub const OTHER: u32 = 1 << 11;
+    pub const ALL: u32 = (1 << 12) - 1;
+}
+
+blaze_format::record! {
+    /// Unevaluated layout hints. Zero means absent for `align` and `packed`;
+    /// bare `packed` is one. Repeated numeric hints retain the largest value,
+    /// with `OTHER` set if their values disagree. Exact tokens are always kept.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ReprMetadata: 1 {
+        pub flags: u32,
+        pub align: u32,
+        pub packed: u32,
+    }
+}
+blaze_format::record! {
+    /// Per-item syntactic metadata, independent of resolution, target and cfg.
+    /// Only attributes belonging to the item contribute; nested items and
+    /// conditional `cfg_attr` payloads do not leak into their parent's hints.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ItemMetadata: 1 {
+        pub repr: ReprMetadata,
+        pub blaze: u32,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +283,7 @@ pub struct ZirFile {
     pub extra: Vec<u32>,
     pub item_kind: Vec<u8>,
     pub item_flags: Vec<u16>,
+    pub item_metadata: Vec<ItemMetadata>,
     pub item_parent: Vec<u32>,
     pub item_name: Vec<u32>,
     pub item_disambig: Vec<u32>,
@@ -244,6 +321,7 @@ impl ZirFile {
     pub fn item_name_text(&self, index: usize) -> &str { self.view().item_name_text(index) }
     pub fn item_count(&self) -> usize { self.item_kind.len() }
     pub fn inst_count(&self) -> usize { self.tags.len() }
+    pub fn item_metadata(&self, item: usize) -> ItemMetadata { self.item_metadata[item] }
 
     /// Lower only the requested outlined function body. The parent remains byte-identical.
     /// A body slab has the same record schema as a file or macro expansion slab.
@@ -263,7 +341,7 @@ impl ZirFile {
     pub(crate) fn empty(edition: Edition, extensions: Extensions) -> Self {
         Self {
             tags: Vec::new(), flags: Vec::new(), data: Vec::new(), extra: Vec::new(),
-            item_kind: Vec::new(), item_flags: Vec::new(), item_parent: Vec::new(),
+            item_kind: Vec::new(), item_flags: Vec::new(), item_metadata: Vec::new(), item_parent: Vec::new(),
             item_name: Vec::new(), item_disambig: Vec::new(), item_sig_range: Vec::new(),
             item_body_range: Vec::new(), item_sig_hash: Vec::new(), item_body_hash: Vec::new(),
             inst_span_delta: Vec::new(), span_overflow: Vec::new(), span_overflow_inst: Vec::new(),
@@ -280,6 +358,7 @@ impl DropWith<Alloc<'_>> for ZirFile {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.tags.drop_with(alloc); self.flags.drop_with(alloc); self.data.drop_with(alloc);
         self.extra.drop_with(alloc); self.item_kind.drop_with(alloc); self.item_flags.drop_with(alloc);
+        self.item_metadata.drop_with(alloc);
         self.item_parent.drop_with(alloc); self.item_name.drop_with(alloc); self.item_disambig.drop_with(alloc);
         self.item_sig_range.drop_with(alloc); self.item_body_range.drop_with(alloc);
         self.item_sig_hash.drop_with(alloc); self.item_body_hash.drop_with(alloc);

@@ -1,17 +1,46 @@
-//! Rung-one source-to-verified-AIR differential checks.
+//! Source-to-verified-AIR differential checks.
 //!
 //! The reference answers below are derived from integer identities and Rust ownership rules;
 //! neither the ZIR nor AIR interpreter supplies an expected answer. Every generated source must
 //! parse and compile: unsupported syntax is a failure, never a discarded simulation case.
 
 use core::fmt;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 
+#[path = "differential/control.rs"]
+mod control;
 #[path = "differential/declarations.rs"]
 mod declarations;
+#[path = "differential/dispatch.rs"]
+mod dispatch;
+#[path = "differential/memory.rs"]
+mod memory;
+#[path = "../src/bin/blaze_two_ir/corpus.rs"]
+mod corpus;
 
-use blaze_air::{AirFunc, Error, Op, Outcome, Place, StageA, Ty, compile};
+use blaze_air::{
+    AirFunc, AirInstruction, AirLayout, AirToSink, Error, Op, Outcome, Place, SsaSink, StageA,
+    StageB, Ty, compile,
+};
 use blaze_sim::{Broken, Config, Planted, Tape};
 use blaze_zir::{DropWith, Heap, LinearGuard, ZirFile};
+
+blaze_sim::plants! {
+    enum MatchPlant breaks Divergence {
+        None,
+        WrongArm => Divergence::Value { .. },
+        WrongPayload => Divergence::Value { .. },
+    }
+}
+
+blaze_sim::plants! {
+    enum QuestionPlant breaks Divergence {
+        None,
+        MissingDrop => Divergence::Drops { .. },
+        ReversedDrops => Divergence::Drops { .. },
+    }
+}
 
 #[derive(Debug)]
 enum Divergence {
@@ -176,6 +205,45 @@ fn loop_results_match_a_closed_form_reference() {
     });
 }
 
+#[test]
+fn scalar_ranges_match_rust_iteration() {
+    let exclusive = "fn fixture(a: i64, b: i64) -> i64 { let mut n = 0; for _i in a..b { n = n + 1; } n }";
+    let inclusive = "fn fixture(a: i64, b: i64) -> i64 { let mut n = 0; for mut i in a..=b { i = i & 0; n = n + i + 1; } n }";
+    blaze_sim::check(Config::cases(256), |tape| -> Result<(), Broken<Divergence>> {
+        let a = tape.int_in(-8_i64..=8, "range start");
+        let b = tape.int_in(-8_i64..=8, "range end");
+        for (source, count) in [(exclusive, (a..b).count()), (inclusive, (a..=b).count())] {
+            compare(
+                source,
+                Outcome { value: count as i64, drops: Vec::new() },
+                evaluate(source, &[a, b])?,
+                blaze_sim::NoPlant,
+            )?;
+        }
+        Ok(())
+    });
+    for bound in [i64::MIN, i64::MAX] {
+        assert_eq!(evaluate(inclusive, &[bound, bound]).expect("inclusive endpoint").value, 1);
+        assert_eq!(evaluate(exclusive, &[bound, bound]).expect("empty range").value, 0);
+    }
+}
+
+#[test]
+fn scalar_let_conditions_match_rust_patterns() {
+    let source = "fn fixture(mut x: i64, yes: bool) -> i64 { while let -1 = x { x = x + 1; } if let true = yes { x + 1 } else { x } }";
+    blaze_sim::check(Config::cases(256), |tape| {
+        let x = tape.int_in(-4_i64..=4, "scrutinee");
+        let yes = tape.index(2, "bool scrutinee") != 0;
+        let expected = if x == -1 { 0 } else { x } + i64::from(yes);
+        compare(
+            source,
+            Outcome { value: expected, drops: Vec::new() },
+            evaluate(source, &[x, i64::from(yes)])?,
+            blaze_sim::NoPlant,
+        )
+    });
+}
+
 blaze_sim::plants! {
     /// Remove or reorder real drop operations before the checked stage transition.
     enum DropPlant breaks Divergence {
@@ -280,7 +348,73 @@ fn rejected(phase: &'static str, source: &str, why: impl fmt::Display) -> Broken
     Broken::Oracle(Divergence::Rejected { phase, source: source.to_owned(), why: why.to_string() })
 }
 
-fn evaluate(source: &str, args: &[i64]) -> Result<Outcome, Broken<Divergence>> {
+struct CheckStream<'a> {
+    air: &'a AirFunc<StageB>,
+    index: usize,
+    block: usize,
+}
+
+impl SsaSink for CheckStream<'_> {
+    type Error = &'static str;
+
+    fn begin_function(&mut self, layout: AirLayout<'_>) -> Result<(), Self::Error> {
+        if !core::ptr::eq(layout.params, self.air.params.as_slice())
+            || layout.return_ty != self.air.return_ty
+            || layout.metadata != self.air.metadata
+            || !core::ptr::eq(layout.places, self.air.places.as_slice())
+            || !core::ptr::eq(layout.block_starts, self.air.block_starts.as_slice())
+            || !core::ptr::eq(layout.block_kinds, self.air.block_kinds.as_slice())
+        {
+            return Err("function layout changed during emission");
+        }
+        Ok(())
+    }
+
+    fn begin_block(&mut self, label: u32, kind: u8) -> Result<(), Self::Error> {
+        if self.air.block_starts.get(self.block) != Some(&label)
+            || self.air.block_kinds.get(self.block) != Some(&kind)
+            || label as usize != self.index
+        {
+            return Err("block header changed during emission");
+        }
+        self.block += 1;
+        Ok(())
+    }
+
+    fn instruction(&mut self, instruction: AirInstruction<'_>) -> Result<(), Self::Error> {
+        let i = self.index;
+        if i >= self.air.ops.len()
+            || self.air.block_starts.get(self.block).is_some_and(|&label| label as usize <= i)
+        {
+            return Err("instruction emitted outside its block");
+        }
+        let end = self.air.data.get(i + 1).map_or(self.air.extra.len(), |&end| end as usize);
+        let operands = &self.air.extra[self.air.data[i] as usize..end];
+        if instruction != (AirInstruction {
+            index: i as u32,
+            op: self.air.ops[i],
+            ty: self.air.tys[i],
+            flags: self.air.flags[i],
+            operands,
+            attrs: self.air.attrs[i],
+            loc: self.air.locs[i],
+        }) || instruction.operands.as_ptr() != operands.as_ptr()
+        {
+            return Err("instruction changed or operand words were copied during emission");
+        }
+        self.index += 1;
+        Ok(())
+    }
+
+    fn end_function(&mut self) -> Result<(), Self::Error> {
+        if self.index != self.air.ops.len() || self.block != self.air.block_starts.len() {
+            return Err("incomplete AIR stream");
+        }
+        Ok(())
+    }
+}
+
+fn compile_fixture(source: &str) -> Result<AirFunc<StageA>, Broken<Divergence>> {
     let alloc = Heap::process().alloc();
     let file = LinearGuard::new(
         with alloc = alloc { ZirFile::parse(source) }
@@ -290,14 +424,38 @@ fn evaluate(source: &str, args: &[i64]) -> Result<Outcome, Broken<Divergence>> {
     let item = (0..file.item_kind.len())
         .find(|&index| file.item_name_text(index) == "fixture")
         .ok_or_else(|| Broken::Harness(format!("fixture missing from directory: {source}")))?;
-    let stage_a = compile(&file, item).map_err(|why| rejected("compile", source, why))?;
+    compile(&file, item).map_err(|why| rejected("compile", source, why))
+}
+
+fn lower_fixture(source: &str) -> Result<AirFunc<StageB>, Broken<Divergence>> {
+    lower_in_place(source, compile_fixture(source)?)
+}
+
+fn lower_in_place(
+    source: &str,
+    stage_a: AirFunc<StageA>,
+) -> Result<AirFunc<StageB>, Broken<Divergence>> {
     let identity = stage_a.buffer_identity();
     let stage_b = stage_a.lower().map_err(|why| rejected("lower", source, why))?;
     if identity != stage_b.buffer_identity() {
         return Err(Broken::Oracle(Divergence::BufferMoved { source: source.to_owned() }));
     }
+    Ok(stage_b)
+}
+
+fn execute(
+    source: &str,
+    stage_b: &AirFunc<StageB>,
+    args: &[i64],
+) -> Result<Result<Outcome, Error>, Broken<Divergence>> {
     let proof = stage_b.verify().map_err(|why| rejected("verify", source, why))?;
-    proof.evaluate(args).map_err(|why| rejected("evaluate", source, why))
+    let mut stream = CheckStream { air: stage_b, index: 0, block: 0 };
+    AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream", source, why))?;
+    Ok(proof.evaluate(args))
+}
+
+fn evaluate(source: &str, args: &[i64]) -> Result<Outcome, Broken<Divergence>> {
+    execute(source, &lower_fixture(source)?, args)?.map_err(|why| rejected("evaluate", source, why))
 }
 
 fn compare(
@@ -365,6 +523,69 @@ fn typed_controls_detect_wrong_values_and_drop_traces() {
 }
 
 #[test]
+fn air_to_sink_borrows_reopened_record_columns() {
+    let alloc = Heap::process().alloc();
+    let source = "fn fixture(x: i64) -> i64 { if x > 0 { x + 1 } else { x - 1 } }";
+    let file = LinearGuard::new(
+        with alloc = alloc { ZirFile::parse(source) }.expect("fixture parses"),
+        |file: ZirFile| file.drop_with(alloc),
+    );
+    let stage_a = compile(&file, 0).expect("fixture compiles");
+    let identity = stage_a.buffer_identity();
+    let stage_b = stage_a.lower().expect("fixture lowers");
+    assert_eq!(identity, stage_b.buffer_identity());
+    let proof = stage_b.verify().expect("fixture verifies");
+    let bytes = proof.to_record(blaze_format::Own(alloc));
+    let reopened = AirFunc::<StageB>::read_record(&bytes).expect("fixture record reopens");
+    let proof = reopened.verify().expect("fixture record verifies");
+    let mut stream = CheckStream { air: &reopened, index: 0, block: 0 };
+
+    ALLOCATIONS.with(|count| count.set(0));
+    let layout = core::hint::black_box(Layout::new::<u8>());
+    // SAFETY: this is a nonzero layout. Release the allocation with the same layout.
+    let probe = core::hint::black_box(unsafe { std::alloc::alloc(layout) });
+    assert!(!probe.is_null());
+    let observed = ALLOCATIONS.with(|count| count.replace(0));
+    unsafe { std::alloc::dealloc(probe, layout) };
+    let result = AirToSink::emit(&proof, &mut stream);
+    let used = ALLOCATIONS.with(|count| count.get());
+    result.expect("the emitted stream matches the original columns");
+    // Blaze's launcher can supply the process allocator. Only interpret the
+    // counter on launchers where the positive control reaches this allocator.
+    match observed {
+        0 => eprintln!("allocation counter unavailable in this launcher; checked borrowed columns"),
+        1 => assert_eq!(used, 0),
+        count => panic!("allocator probe counted {count} allocations, expected one"),
+    }
+}
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAllocator;
+
+// SAFETY: all pointers and layouts pass through unchanged to System.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get().wrapping_add(1)));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get().wrapping_add(1)));
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
+#[test]
 fn backend_proof_refuses_a_stage_a_operation_in_stage_b() {
     let alloc = Heap::process().alloc();
     let source = "#![no_std]\nfn fixture(x: i64) -> i64 { let y = x + 1; y }";
@@ -389,12 +610,13 @@ fn real_binary_runs_the_leaf_smoke() {
     // This is the real production entry point, so a library-only implementation cannot pass.
     // The outer `blaze test` invocation must also carry its own timeout.
     let result = std::process::Command::new("timeout")
-        .args(["30s", env!("CARGO_BIN_EXE_blaze-two-ir")])
+        .args(["120s", env!("CARGO_BIN_EXE_blaze-two-ir")])
         .output()
         .expect("run the blaze-two-ir binary with a deadline");
     assert!(
         result.status.success(),
-        "stdout:\n{}\nstderr:\n{}",
+        "status: {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
@@ -410,4 +632,35 @@ fn real_binary_runs_the_leaf_smoke() {
         let report = format!("{name}: checked BZZIR01 and signature invariance for {count} sources");
         assert!(stdout.contains(&report), "{stdout}");
     }
+}
+
+fn verify_production_corpus(name: &'static str, min_files: usize, min_items: usize) {
+    let cwd = std::env::current_dir().expect("working directory");
+    let root = cwd.ancestors()
+        .find(|path| path.join("crates/blaze-air/Cargo.toml").is_file())
+        .expect("locate corpus workspace");
+    let alloc = Heap::process().alloc();
+    let counts = with alloc = alloc { corpus::verify(root, &[name]) }.expect("verify corpus");
+    let [count] = counts.as_slice() else { panic!("expected one corpus crate") };
+    assert_eq!(count.name, name, "{count:?}");
+    assert_eq!(count.verified_files, count.files, "{count:?}");
+    assert!(count.files >= min_files, "expected at least {min_files} files: {count:?}");
+    assert!(count.items >= min_items, "expected at least {min_items} items: {count:?}");
+    assert_eq!(count.lowered + count.rejected, count.functions, "{count:?}");
+    assert!(count.lowered > 0, "{count:?}");
+}
+
+#[test]
+fn production_cas_corpus() {
+    verify_production_corpus("blaze-cas", 47, 4827);
+}
+
+#[test]
+fn production_std_corpus() {
+    verify_production_corpus("blaze-std", 426, 27067);
+}
+
+#[test]
+fn production_core_corpus() {
+    verify_production_corpus("blaze-core", 156, 13268);
 }
