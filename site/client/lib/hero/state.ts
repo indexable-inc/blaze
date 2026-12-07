@@ -24,6 +24,12 @@
  * both sides walk (`order`), so that it stays that very object. Classes are named the same way, by the first object of
  * theirs in that order: the shipped bundle is minified and its classes have other names.
  *
+ * A record holds what this code's graph held, and a reader of other code would go wrong on it however well it read (an
+ * array of points a point shorter than the code that steps it walks: the step after it throws). So the record is
+ * stamped with its code's layout (`layoutOf` the writer's reference: every object's kind, its keys' names, every
+ * array's length and every Map's and Set's size), and `fits` holds the reader's reference to it before anything of
+ * the graph is read: a record of other code, or of an older format, is refused by name, never half read.
+ *
  * `same` says whether two graphs are one state: the same shape, each object of one paired with one of the other's
  * (or the very same object, where neither owns it), every number the same bits.
  */
@@ -58,6 +64,10 @@ const DROPPED = 16;
 const HOLE = 17;
 const NEW = 32;
 const MAGIC = 0x4d495342; // 'BSIM'
+/** The record's format: 2 added the layout stamp (`layoutOf`). */
+const VERSION = 2;
+/** The head's words: magic, version, the six counts and sizes, and the layout stamp's two. */
+const HEAD_WORDS = 10;
 
 const isObj = (v: unknown): v is object => v !== null && (typeof v === 'object' || typeof v === 'function');
 /** Every generator's prototypes lead here. */
@@ -79,6 +89,35 @@ export function order(root: object): object[] {
 	};
 	go(root);
 	return out;
+}
+/**
+ * The layout of `root`'s graph as two 32-bit hashes (16 hex digits): each object in `order`, by what it is and its
+ * keys' names (a function's own keys too), an array's length, a typed array's kind and length, a Map's or Set's size.
+ * No value but those lengths, and no class's name (the shipped bundle's are minified). Two references made by the
+ * same code have the same; code that adds, drops or renames a field, or holds one more point in an array, has another.
+ */
+export function layoutOf(root: object): string {
+	let a = 0x811c9dc5;
+	let b = 0x9e3779b9;
+	const mix = (x: number) => {
+		a = Math.imul(a ^ x, 16777619) >>> 0;
+		b = Math.imul(b ^ x, 2246822519) >>> 0;
+	};
+	for (const o of order(root)) {
+		if (ArrayBuffer.isView(o)) (mix(1), mix(typedKind(o)), mix((o as Typed).length));
+		else if (Array.isArray(o)) (mix(2), mix(o.length));
+		else if (o instanceof Map) (mix(3), mix(o.size));
+		else if (o instanceof Set) (mix(4), mix(o.size));
+		else {
+			mix(typeof o === 'function' ? 5 : 6);
+			for (const k of Object.keys(o)) {
+				for (let i = 0; i < k.length; i++) mix(k.charCodeAt(i));
+				mix(0xfffe);
+			}
+			mix(0xffff);
+		}
+	}
+	return a.toString(16).padStart(8, '0') + b.toString(16).padStart(8, '0');
 }
 /** The objects that two or more of `graphs` hold. */
 export function sharedOf(graphs: readonly object[]): Set<object> {
@@ -148,6 +187,12 @@ export type WriteOpts = {
 	head?: readonly number[];
 	/** A planted fault (scripts/hero-state-check.ts `--plant omit`): the key at this place is written as the reference has it. */
 	omit?: string;
+	/**
+	 * A planted fault (scripts/hero-state-check.ts `--plant short`): the array at this place (as `omit` names one) a
+	 * point shorter, in the graph and in the reference, as code whose array is a point shorter would write it. The
+	 * reader's code holds one more point there: `fits` must refuse the record.
+	 */
+	short?: string;
 	/** Why no running routine in the graph is resumed after the record's moment, if that is so: they are dropped then (see the top). */
 	drop?: string;
 };
@@ -163,6 +208,16 @@ export function unheldFn(key: string, fns: Fns): string | null {
 }
 /** `w` as a record against `o.ref`; throws naming the place of anything it cannot hold. */
 export function write(w: object, o: WriteOpts): Uint8Array {
+	if (o.short !== undefined)
+		for (const g of [w, o.ref]) {
+			const a = o.short
+				.split('.')
+				.slice(1)
+				.reduce<unknown>((x, k) => (isObj(x) ? (x as Record<string, unknown>)[k] : undefined), g);
+			if (!Array.isArray(a) || a.length === 0) throw new Error(`state: the planted short array ${o.short} is no array with a point in it`);
+			a.pop();
+		}
+	const stamp = layoutOf(o.ref);
 	const refOrder = order(o.ref);
 	const shared = sharedOf([w, o.ref, ...o.apart]);
 	const extOf = new Map<object, number>();
@@ -323,7 +378,7 @@ export function write(w: object, o: WriteOpts): Uint8Array {
 		s.uint(b.length);
 		s.bytes(b);
 	}
-	const top = 4 * 8;
+	const top = HEAD_WORDS * 4;
 	const headAt = top;
 	const numsAt = headAt + head.length * 8;
 	const payAt = numsAt + nums.length * 8;
@@ -331,7 +386,7 @@ export function write(w: object, o: WriteOpts): Uint8Array {
 	const tagAt = strAt + s.n;
 	const out = new Uint8Array(tagAt + tags.n);
 	const dv = new DataView(out.buffer);
-	[MAGIC, 1, head.length, nums.length, payload.n, strings.size, s.n, tags.n].forEach((x, i) => dv.setUint32(i * 4, x, true));
+	[MAGIC, VERSION, head.length, nums.length, payload.n, strings.size, s.n, tags.n, Number.parseInt(stamp.slice(0, 8), 16), Number.parseInt(stamp.slice(8), 16)].forEach((x, i) => dv.setUint32(i * 4, x, true));
 	head.forEach((x, i) => dv.setFloat64(headAt + i * 8, x, true));
 	nums.forEach((x, i) => dv.setFloat64(numsAt + i * 8, x, true));
 	out.set(payload.done(), payAt);
@@ -347,28 +402,50 @@ const sameBytes = (a: Uint8Array, t: Typed) => {
 	return true;
 };
 
-type Layout = { head: number[]; numsAt: number; nNums: number; payAt: number; strAt: number; nStr: number; tagAt: number; end: number };
+type Layout = { head: number[]; stamp: string; numsAt: number; nNums: number; payAt: number; strAt: number; nStr: number; tagAt: number; end: number };
 function layout(rec: Uint8Array): Layout {
 	const dv = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
 	const u = (i: number) => dv.getUint32(i * 4, true);
-	if (rec.byteLength < 32 || u(0) !== MAGIC) throw new Error('state: not a record (its first bytes are not BSIM)');
-	if (u(1) !== 1) throw new Error(`state: a record of version ${u(1)}, this reader reads 1`);
+	if (rec.byteLength < 8 || u(0) !== MAGIC) throw new Error('state: not a record (its first bytes are not BSIM)');
+	if (u(1) !== VERSION) throw new Error(`state: a record of version ${u(1)}, this reader reads ${VERSION}`);
+	const headAt = HEAD_WORDS * 4;
+	if (rec.byteLength < headAt) throw new Error(`state: a record of ${rec.byteLength} bytes, shorter than its head`);
 	const nHead = u(2);
-	const headAt = 32;
 	const numsAt = headAt + nHead * 8;
 	const payAt = numsAt + u(3) * 8;
 	const strAt = payAt + Math.ceil(u(4) / 8) * 8;
 	const tagAt = strAt + u(6);
 	const end = tagAt + u(7);
 	if (end !== rec.byteLength) throw new Error(`state: a record of ${rec.byteLength} bytes whose head says ${end}`);
-	return { head: Array.from({ length: nHead }, (_, i) => dv.getFloat64(headAt + i * 8, true)), numsAt, nNums: u(3), payAt, strAt, nStr: u(5), tagAt, end };
+	const stamp = u(8).toString(16).padStart(8, '0') + u(9).toString(16).padStart(8, '0');
+	return { head: Array.from({ length: nHead }, (_, i) => dv.getFloat64(headAt + i * 8, true)), stamp, numsAt, nNums: u(3), payAt, strAt, nStr: u(5), tagAt, end };
 }
 
 /** The numbers the record was written with (`WriteOpts.head`), read before anything else. */
 export const headOf = (rec: Uint8Array): number[] => layout(rec).head;
 
-/** Makes `ref` the graph the record holds, in place (`ref` must be made as the writer's was). */
-export function read(rec: Uint8Array, ref: object): void {
+/**
+ * Why the record cannot be read into `ref`, or null when it can: not a record, of another format, or of code whose
+ * layout is not `ref`'s (its stamp, `layoutOf` the writer's reference). Reads nothing of the graph, and never throws.
+ */
+export function fits(rec: Uint8Array, ref: object): string | null {
+	let L: Layout;
+	try {
+		L = layout(rec);
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+	const mine = layoutOf(ref);
+	return L.stamp === mine ? null : `state: a record of other code (its layout ${L.stamp}, this code's ${mine}): a field added, dropped or renamed, or an array of another length, since it was written`;
+}
+
+/**
+ * Makes `ref` the graph the record holds, in place (`ref` must be made as the writer's was); throws, before reading any
+ * of it, where it does not `fits` (`fitted`: the caller has just asked `fits` of this `ref`, and it walks no graph again).
+ */
+export function read(rec: Uint8Array, ref: object, fitted = false): void {
+	const why = fitted ? null : fits(rec, ref);
+	if (why) throw new Error(why);
 	const L = layout(rec);
 	const dv = new DataView(rec.buffer, rec.byteOffset, rec.byteLength);
 	const refOrder = order(ref);

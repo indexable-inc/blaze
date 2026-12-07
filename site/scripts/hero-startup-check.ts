@@ -22,7 +22,8 @@
  *   bun scripts/hero-startup-check.ts --film <dir>          # also a filmstrip of each config's first 2 s (first run)
  *   bun scripts/hero-startup-check.ts --trace <dir>         # also a Chrome trace of each config's first run
  *   bun scripts/hero-startup-check.ts --measure --swap      # also the swap's pixel diff (below)
- *   bun scripts/hero-startup-check.ts --plant nopreload|serial|floor   # a planted fault: the check must fail
+ *   bun scripts/hero-startup-check.ts --plant nopreload|serial|floor|slow   # a planted fault: the check must fail
+ *   bun scripts/hero-startup-check.ts --base <site dir>     # the check against a built base tree, timed alternately (below)
  *
  * Profiles: `desktop` is 1440x900 at 2x, unthrottled; `phone` is 390x844 at 3x, touch, with Lighthouse's mobile
  * throttling (150 ms round trip, 1.6 Mbit/s down, 750 kbit/s up, the main thread 4x slower; the GPU is not slowed).
@@ -101,6 +102,15 @@ const BUDGET: Record<`${Profile}-${Cache}`, { live: number; moving: number; stil
 	'phone-warm': { live: 3650, moving: 3700 },
 };
 const STILL_LAG = 50;
+/**
+ * `--base <site dir>` (or STARTUP_BASE, as site-ship sets it to the last shipped commit, built): each run of this tree
+ * is followed by one of the base in the same minute, and a median over `BUDGET` fails only when it is also more than
+ * `LOAD_MARGIN` over the base's median. On a Mac busy with other lanes' runs both go over together (the same tree
+ * measured live 945 to 1117 ms desktop cold within ten minutes, 2026-12-06), so the absolute budget alone is load, not
+ * the change; against the base it is the change. The run's own failures (never live, no preload, start-up in series,
+ * the still) hold either way.
+ */
+const LOAD_MARGIN: Record<Profile, number> = { desktop: 100, phone: 400 };
 /**
  * The share of the picture's 16 px boxes that may change when the live scene takes over from the still (`swap`).
  * Measured: 0.16 to 0.18% on the desktop (the art pixels' lattice) and none on the phone; the floor plant, its first
@@ -296,8 +306,9 @@ const TLS = makeTls();
  * the first frame is a step behind the still.
  */
 const PLANTS = {
-	serial: ['const made = Engine.create(canvas, off.model.then(', 'const made = Engine.create(canvas, await off.model.then('],
+	serial: ['const made = Engine.create(canvas, model, false, hdr).then(', 'const made = model.then(() => Engine.create(canvas, model, false, hdr)).then('],
 	floor: ['const s = Math.round(clock * FPS);', 'const s = Math.floor(clock * FPS);'],
+	slow: ['const made = Engine.create(canvas, model, false, hdr).then(', 'const made = new Promise((r) => setTimeout(r, 1500)).then(() => Engine.create(canvas, model, false, hdr)).then('],
 } as const;
 type Plant = keyof typeof PLANTS | 'nopreload';
 
@@ -544,6 +555,9 @@ async function main() {
 	for (const p of profiles) for (const c of caches) if (measureOnly || has('profiles') || has('cache') || !(p === 'phone' && c === 'warm')) configs.push([p, c]);
 	const served = arg('url') ? null : serve(dir, plant, plant && plant !== 'nopreload' ? await plantedHero(dir, plant) : undefined);
 	const url = arg('url') ?? (await served!.url);
+	const baseDir = measureOnly ? undefined : (arg('base') ?? process.env.STARTUP_BASE);
+	const baseServed = baseDir ? serve(resolve(baseDir), undefined, undefined) : null;
+	const baseUrl = baseServed ? await baseServed.url : null;
 	const fails: string[] = [];
 	const table: Record<string, Record<string, number>> = {};
 	try {
@@ -555,7 +569,14 @@ async function main() {
 			}
 		if (plant === 'floor') configs.length = 0;
 		for (const [profile, cache] of configs) {
-			const got = await measure(url, profile, cache, runs, { film: arg('film'), trace: arg('trace'), label });
+			let got: Run[] = [];
+			const baseGot: Run[] = [];
+			if (baseUrl) {
+				for (let i = 0; i < runs; i++) {
+					got.push(...(await measure(url, profile, cache, 1, { film: i ? undefined : arg('film'), trace: i ? undefined : arg('trace'), label })));
+					baseGot.push(...(await measure(baseUrl, profile, cache, 1, { label: 'base' })));
+				}
+			} else got = await measure(url, profile, cache, runs, { film: arg('film'), trace: arg('trace'), label });
 			const key = `${profile}-${cache}` as const;
 			const med: Record<string, number> = {};
 			for (const c of COLUMNS) med[c] = Math.round(median(got.map((r) => r[c] ?? Number.NaN)));
@@ -575,11 +596,17 @@ async function main() {
 				if (cache === 'cold' && !(r.heroJs0 < r.homeJs1)) fails.push(`${where}: hero.js was asked for at ${Math.round(r.heroJs0)} ms, after home.js arrived at ${Math.round(r.homeJs1)} ms (no preload: the scene waits on the page's script)`);
 				if (!(r.adapter0 < r.model)) fails.push(`${where}: the GPU adapter was asked for at ${Math.round(r.adapter0)} ms, after the meshes were built at ${Math.round(r.model)} ms (start-up in series)`);
 			}
-			if (med.live > b.live) fails.push(`${key}: live at ${med.live} ms (median), budget ${b.live}`);
-			if (med.moving > b.moving) fails.push(`${key}: moving at ${med.moving} ms (median), budget ${b.moving}`);
+			const baseMed = baseGot.length ? { live: Math.round(median(baseGot.map((r) => r.live))), moving: Math.round(median(baseGot.map((r) => r.moving))) } : null;
+			if (baseMed) console.log(`base ${key} (median of ${baseGot.length}, alternating with these): live ${baseMed.live}, moving ${baseMed.moving}`);
+			for (const m of ['live', 'moving'] as const) {
+				if (med[m] <= b[m]) continue;
+				if (baseMed && med[m] <= baseMed[m] + LOAD_MARGIN[profile]) console.log(`${key}: ${m} at ${med[m]} ms is over its budget ${b[m]}, but within ${LOAD_MARGIN[profile]} ms of the base's ${baseMed[m]} timed alongside: the machine's load, not the change`);
+				else fails.push(`${key}: ${m} at ${med[m]} ms (median), budget ${b[m]}${baseMed ? `; the base timed alongside ${baseMed[m]}` : ''}`);
+			}
 		}
 	} finally {
 		served?.stop();
+		baseServed?.stop();
 	}
 	if (has('table-json')) console.log(JSON.stringify(table));
 	if (measureOnly) return;

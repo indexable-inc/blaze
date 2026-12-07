@@ -1125,4 +1125,71 @@ export class Hull {
 		const c = this.caps[i];
 		return `${HULL_WHO[c.who]} ${c.part}`;
 	}
+	/** The world's solids whose boxes meet the box `lo`..`hi` (the tree of boxes): all a limb that stays in that box can meet. */
+	solidsNear(lo: V3, hi: V3, out: Solid[] = []): Solid[] {
+		const walk = (nd: Node) => {
+			if (lo[0] > nd.hi[0] || nd.lo[0] > hi[0] || lo[1] > nd.hi[1] || nd.lo[1] > hi[1] || lo[2] > nd.hi[2] || nd.lo[2] > hi[2]) return;
+			if (nd.s) out.push(nd.s);
+			else if (nd.kids) {
+				walk(nd.kids[0]);
+				walk(nd.kids[1]);
+			}
+		};
+		if (this.tree) walk(this.tree);
+		return out;
+	}
+	/**
+	 * The way out of the world's solids for a ball of radius `r` at `p`, as the check measures a mesh in them
+	 * (`solidAt`, the same world): each of `among` (`solidsNear`) it is within `r` of pushes it out along that
+	 * solid's distance's gradient, by what it lacks, one after another from where the last left it; then each raised
+	 * place's plate (`plateAt`), which a mesh under its top is measured into (`meshGround`). Null: clear of all.
+	 * What a solver keeps a limb out of the world by (behave.ts `Fox.fitTail`), so that the solver and the check are
+	 * one world.
+	 */
+	ballOut(p: V3, r: number, among: readonly Solid[]): V3 | null {
+		const q: V3 = [p[0], p[1], p[2]];
+		let hit = false;
+		const E = 1e-3;
+		for (const s of among) {
+			const d = this.solidAt(s, q);
+			if (d >= r) continue;
+			const g: V3 = [this.solidAt(s, [q[0] + E, q[1], q[2]]) - this.solidAt(s, [q[0] - E, q[1], q[2]]), this.solidAt(s, [q[0], q[1] + E, q[2]]) - this.solidAt(s, [q[0], q[1] - E, q[2]]), this.solidAt(s, [q[0], q[1], q[2] + E]) - this.solidAt(s, [q[0], q[1], q[2] - E])];
+			const l = Math.hypot(g[0], g[1], g[2]);
+			if (l < 1e-9) continue;
+			const k = (r - d) / l;
+			q[0] += g[0] * k;
+			q[1] += g[1] * k;
+			q[2] += g[2] * k;
+			hit = true;
+		}
+		for (let i = 0; i < this.raised.length; i++) {
+			const d = this.plateAt(i, q);
+			if (d >= r) continue;
+			const g: V3 = [this.plateAt(i, [q[0] + E, q[1], q[2]]) - this.plateAt(i, [q[0] - E, q[1], q[2]]), this.plateAt(i, [q[0], q[1] + E, q[2]]) - this.plateAt(i, [q[0], q[1] - E, q[2]]), this.plateAt(i, [q[0], q[1], q[2] + E]) - this.plateAt(i, [q[0], q[1], q[2] - E])];
+			const l = Math.hypot(g[0], g[1], g[2]);
+			if (l < 1e-9) continue;
+			const k = (r - d) / l;
+			q[0] += g[0] * k;
+			q[1] += g[1] * k;
+			q[2] += g[2] * k;
+			hit = true;
+		}
+		return hit ? [q[0] - p[0], q[1] - p[1], q[2] - p[2]] : null;
+	}
+	/**
+	 * The signed distance from a point to raised place i's plate as `levelAt` has it: its footprint out to its overhang
+	 * (less what is cut out of it), from its top down `TOP_DEPTH`. Negative inside.
+	 */
+	private plateAt(i: number, p: V3): number {
+		const { at, top } = this.raised[i];
+		const box = (x0: number, x1: number, z0: number, z1: number) => {
+			const dx = Math.max(x0 - p[0], p[0] - x1);
+			const dz = Math.max(z0 - p[2], p[2] - z1);
+			return dx > 0 || dz > 0 ? Math.hypot(Math.max(dx, 0), Math.max(dz, 0)) : Math.max(dx, dz);
+		};
+		let h = box(at.x0, at.x1, at.z0, at.z1);
+		for (const o of at.out ?? []) h = Math.max(h, -box(o.x0, o.x1, o.z0, o.z1));
+		const dy = Math.max(top - TOP_DEPTH - p[1], p[1] - top);
+		return h > 0 || dy > 0 ? Math.hypot(Math.max(h, 0), Math.max(dy, 0)) : Math.max(h, dy);
+	}
 }

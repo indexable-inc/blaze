@@ -3,14 +3,16 @@
  * for, in headless Chrome (the engine the page runs; another engine's Math may round otherwise). Each run is a page
  * of its own, so nothing one simulation left in a module reaches the other:
  *
- *   1. the shipped record is the one this code makes (its bytes, made again here);
+ *   1. the shipped record is the one this code makes (its bytes, made again here), and the page's restore takes it;
  *   2. a simulation restored from it and walked on to the opening, as the page does, and one walked there from the
  *      start, are one state at the opening (a digest of every own field, in the record's order) and give the same
  *      frame, and the same state at the end, for `SECONDS` after it, with presses, pokes, the pointer and a
  *      changing weather on the way (the same in both);
  *   3. plants that must fail it: `omit` writes one field (the fox's random source) as the reference has it, and the
  *      restored simulation must part from the walked one; `closure` gives the simulation a field that keeps state
- *      where no key shows it (a closure), and the record must refuse to be written.
+ *      where no key shows it (a closure), and the record must refuse to be written; `short` writes it as code whose
+ *      array of an arm's points is a point shorter would (state.ts `WriteOpts.short`), and the page's restore must
+ *      refuse it by its layout stamp, before reading it, and say so (the page then walks from the start), not throw.
  *
  * Why a field another lane adds cannot rot the record: the record lists no fields (state.ts walks every own key), a
  * function or a running routine it cannot see into is refused or dropped by name, and what still hides (a module's
@@ -18,6 +20,7 @@
  *
  *   bun scripts/hero-state-check.ts                 # the check (in check:hero)
  *   bun scripts/hero-state-check.ts --plant omit    # the planted omission alone: exit 1 when it is caught (it must be)
+ *   bun scripts/hero-state-check.ts --plant short   # the record of other code alone: exit 1 when it is refused (it must be)
  *   bun scripts/hero-state-check.ts --seconds 60    # a longer after
  */
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -35,7 +38,9 @@ const arg = (k: string) => {
 };
 const SECONDS = Number(arg('seconds') ?? 20);
 const plantOnly = arg('plant');
-if (plantOnly && plantOnly !== 'omit' && plantOnly !== 'closure') throw new Error('--plant omit|closure');
+if (plantOnly && plantOnly !== 'omit' && plantOnly !== 'closure' && plantOnly !== 'short') throw new Error('--plant omit|closure|short');
+/** The array the planted record of other code holds a point fewer of: the robot's left arm's points, which every step's solve walks. */
+const SHORT = 'sim.robot.arms.0.pts';
 /** The field the planted omission leaves out: the fox's random source, which every choice it makes draws on. */
 const OMIT = 'sim.fox.r.st.a';
 const recipe = PICTURES['first-fire-state'];
@@ -49,7 +54,8 @@ await Bun.write(
 	entry,
 	`import '${path.join(root, 'client/hero.ts')}';
 import { Sim } from '${path.join(root, 'client/lib/hero/behave.ts')}';
-import { OPENING, frameOf, opening, openingSim, type Input } from '${path.join(root, 'client/lib/hero/story.ts')}';
+import { OPENING, OPENING_TICK, frameOf, opening, openingSim, restore, type Input } from '${path.join(root, 'client/lib/hero/story.ts')}';
+import { DT } from '${path.join(root, 'client/lib/hero/behave.ts')}';
 import { weatherAt } from '${path.join(root, 'client/lib/hero/sky.ts')}';
 import { order } from '${path.join(root, 'client/lib/hero/state.ts')}';
 const f64 = new Float64Array(1);
@@ -106,7 +112,18 @@ export function bake(plant: string): string {
 			return step.call(this, input);
 		};
 	}
-	return b64(opening(plant === 'omit' ? '${OMIT}' : undefined));
+	return b64(opening(plant === 'omit' ? { omit: '${OMIT}' } : plant === 'short' ? { short: '${SHORT}' } : {}));
+}
+/** Whether the page's restore takes the record, and what it said on the console when it did not (it must not throw). */
+export function restores(rec: string): [boolean, string] {
+	const said: string[] = [];
+	const warn = console.warn;
+	console.warn = (...a: unknown[]) => void said.push(a.map(String).join(' '));
+	try {
+		return [restore(unb64(rec), OPENING_TICK * DT), said.join(' | ')];
+	} finally {
+		console.warn = warn;
+	}
 }
 /** The digests of a simulation at the opening, of each frame (every fifth step) for \`seconds\`, and at the end. */
 export function run(rec: string | null, seconds: number): string[] {
@@ -148,7 +165,7 @@ const server = Bun.serve({
 });
 const browser = await chromium.launch({ executablePath: CHROME, headless: true });
 /** One fresh page (its own modules) calling the check's `fn`. */
-async function inPage<T>(fn: 'bake' | 'run', ...args: unknown[]): Promise<T | { err: string }> {
+async function inPage<T>(fn: 'bake' | 'run' | 'restores', ...args: unknown[]): Promise<T | { err: string }> {
 	const ctx = await browser.newContext();
 	try {
 		const page = await ctx.newPage();
@@ -172,6 +189,14 @@ const isErr = (x: unknown): x is { err: string } => typeof x === 'object' && x !
 const firstDiff = (a: string[], b: string[]) => a.findIndex((x, i) => x !== b[i]);
 const where = (i: number, n: number) => (i === 0 ? 'at the opening' : i === n - 1 ? `at the end (${SECONDS} s on)` : `at frame ${i} (${((i * 5) / 60).toFixed(2)} s on)`);
 
+/** The page's restore of a record written as code with one array a point shorter would (`SHORT`): what it said refusing it, or null when it took it. */
+async function shortRefused(): Promise<string | null> {
+	const baked = await inPage<string>('bake', 'short');
+	if (isErr(baked)) throw new Error(baked.err);
+	const r = await inPage<[boolean, string]>('restores', baked);
+	if (isErr(r)) throw new Error(`plant short: the page's restore threw on it (it must refuse, not throw): ${r.err}`);
+	return r[0] ? null : r[1] || '(refused, and said nothing)';
+}
 let failed = 0;
 const fail = (why: string) => {
 	failed++;
@@ -182,14 +207,18 @@ try {
 	const shipped = Bun.gunzipSync(new Uint8Array(await Bun.file(path.join(root, recipe.file)).arrayBuffer()));
 	const shippedB64 = Buffer.from(shipped).toString('base64');
 	if (!plantOnly) {
-		const [fresh, walked, restored] = await Promise.all([inPage<string>('bake', ''), inPage<string[]>('run', null, SECONDS), inPage<string[]>('run', shippedB64, SECONDS)]);
-		for (const x of [fresh, walked, restored]) if (isErr(x)) throw new Error(x.err);
+		const [fresh, walked, restored, takes] = await Promise.all([inPage<string>('bake', ''), inPage<string[]>('run', null, SECONDS), inPage<string[]>('run', shippedB64, SECONDS), inPage<[boolean, string]>('restores', shippedB64)]);
+		for (const x of [fresh, walked, takes]) if (isErr(x)) throw new Error(x.err);
 		const freshB = Buffer.from(fresh as string, 'base64');
-		if (!freshB.equals(Buffer.from(shipped))) fail(`${recipe.file} is not the record this code makes (${shipped.length} bytes shipped, ${freshB.length} made): \`bun scripts/site-ship.ts --pictures-only\``);
+		const stale = `\`bun scripts/site-ship.ts --pictures-only\` makes it again`;
+		if (!freshB.equals(Buffer.from(shipped))) fail(`${recipe.file} is not the record this code makes (${shipped.length} bytes shipped, ${freshB.length} made): ${stale}`);
+		const [took, said] = takes as [boolean, string];
+		if (!took) fail(`the page's restore refuses ${recipe.file} (${said}): ${stale}`);
 		const w = walked as string[];
-		const r = restored as string[];
-		const d = firstDiff(w, r);
-		if (d >= 0) fail(`the restored simulation parts from the walked one ${where(d, w.length)}`);
+		const r = isErr(restored) ? null : (restored as string[]);
+		const d = r ? firstDiff(w, r) : -1;
+		if (!r) fail(`${recipe.file} cannot be read into this code's simulation (${(restored as { err: string }).err.slice(0, 240)})`);
+		else if (d >= 0) fail(`the restored simulation parts from the walked one ${where(d, w.length)}`);
 		else console.log(`hero-state-check: restored = walked: the state at the opening, ${w.length - 2} frames over ${SECONDS} s, and the state at the end (${shipped.length} bytes, ${(await Bun.file(path.join(root, recipe.file)).arrayBuffer()).byteLength} gzipped)`);
 		// The plants, each of which must fail.
 		const [omitted, closure] = await Promise.all([inPage<string>('bake', 'omit'), inPage<string>('bake', 'closure')]);
@@ -201,6 +230,13 @@ try {
 		else console.log(`hero-state-check: plant omit (${OMIT}): caught, the two part ${where(pd, w.length)}`);
 		if (!isErr(closure)) fail('the planted closure (a field keeping state no key shows) was written into a record');
 		else console.log(`hero-state-check: plant closure: refused (${closure.err.slice(0, 160)})`);
+		const sr = await shortRefused();
+		if (sr) console.log(`hero-state-check: plant short (${SHORT}): refused (${sr.slice(0, 200)})`);
+		else fail(`the planted record of other code (${SHORT} a point shorter) was taken by the page's restore`);
+	} else if (plantOnly === 'short') {
+		const sr = await shortRefused();
+		if (sr) fail(`plant short: refused (${sr.slice(0, 200)})`);
+		else console.log('hero-state-check: plant short was NOT refused');
 	} else {
 		// One plant alone: exit 1 when it is caught, as a planted fault in a check must make it.
 		const baked = await inPage<string>('bake', plantOnly);
