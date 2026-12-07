@@ -26,9 +26,13 @@ use core::fmt::{self, Write as _};
 use core::num::NonZeroU32;
 
 use blaze_drive::{Kind, Locate, Name, Why};
+use blaze_engine::pages::FilePlace;
 use blaze_engine::{Answer, Buffer, CellId, Done, Edit, Engine, EngineError, Everything, Phase, Planned, Pool, SMap, SSet, SVec, Stage, StoredPages, Task};
 use blaze_own::{SharedAlloc, Vec};
-use blaze_world::crate_list::CrateGraph as _;
+use blaze_manifest::layout::{Entry, ExtraKind, Layout, Need, Pass};
+use blaze_report::query::{Counts, Outcome, outcome};
+use blaze_unit_graph::record::ScannedKind;
+use blaze_world::crate_list::CrateGraph;
 use bstd::entry::Status;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::Cx;
@@ -38,15 +42,19 @@ use bstd::path::Path;
 use bstd::task::Class;
 
 use crate::engine_names::{Handles, NamesStage, keep_first};
-use crate::engine_ready_edit::ReadyRefused;
-use crate::engine_scripts::ScriptsStage;
 use crate::engine_pool::{Workers, WorkersOpts};
+use crate::engine_ready_edit::{READY_KINDS, ReadyRefused};
+use crate::engine_scripts::ScriptsStage;
+use crate::engine_status::CoordinatorOp;
 use crate::engine_store::Put;
 use crate::engine_tasks::{Outlined, Tasks, WHOLE};
+use crate::engine_times::{Coordinator, ns};
 use crate::fetch::FetchEnv;
 use crate::journal_sweep::ChangedSince as _;
 use crate::phases::Phases;
-use crate::sweep::{self, FromMeta, Rows};
+use crate::run_package::FastTestSelection;
+use crate::store::Store as _;
+use crate::sweep::{self, FromMeta, Rows, Stamps as _};
 use crate::work::{self, Job, Unread};
 use crate::{CliError, print};
 
@@ -184,9 +192,8 @@ pub enum EngineCheckError {
     Unoutlined(crate::engine_body_plan::Unoutlined),
     /// Writing or reading `.blaze/causal.parquet` failed (`blaze-causal`).
     Causal(blaze_causal::CausalParquetError),
-    /// A stage stopped making forward progress with zero workers running while tasks remain queued
-    /// (rule 18 bounded-progress watchdog, engine_scripts.rs `Pipeline::collect`).
-    Stalled { stage: Stage, done: u64, known: u64, why: &'static str },
+    /// Admission or dispatch left a stage with work but no producer that could make progress.
+    Stalled { stage: Stage, pending: usize, first: Option<Name> },
 }
 
 /// The request's tables a stage looks an entry up in, each named where it lives
@@ -367,8 +374,12 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::Lines(why) => write!(f, "{why} (engine_check.rs `lines_of`, `ready_setup`)"),
             EngineCheckError::Unoutlined(why) => write!(f, "{why}"),
             EngineCheckError::Causal(why) => write!(f, "causal provenance ({CAUSAL}): {why}"),
-            EngineCheckError::Stalled { stage, done, known, why } => {
-                write!(f, "stage {stage:?} stalled at {done}/{known} tasks: {why}")
+            EngineCheckError::Stalled { stage, pending, first } => {
+                write!(f, "stage {stage:?} stalled with {pending} pending task(s) and no runnable producer")?;
+                if let Some(first) = first {
+                    write!(f, ". First stuck task {first:?}")?;
+                }
+                Ok(())
             }
         }
     }
@@ -1145,7 +1156,6 @@ impl<'f> LazySdk<'f> {
                 Ok(blaze_build_script::facts::sdk_id_digest(""))
             }
             Err(refused) => {
-                use core::fmt::Write as _;
                 let mut msg = blaze_own::String::new_in(self.heap.shared());
                 let _ = write!(
                     msg,
@@ -1835,7 +1845,6 @@ pub(crate) struct ScopedUnits {
 
 impl ScopedUnits {
     pub(crate) fn of(scope: CheckScope<'_>, list: &blaze_world::crate_list::CrateList<'_>, alloc: blaze_own::Alloc<'static>) -> Option<ScopedUnits> {
-        use blaze_world::crate_list::CrateGraph as _;
         if scope.is_whole() {
             return None;
         }
@@ -1931,7 +1940,6 @@ impl ScopedUnits {
         scoped: Option<&ScopedUnits>,
         alloc: blaze_own::Alloc<'static>,
     ) -> Option<ScopedUnits> {
-        use blaze_world::crate_list::CrateGraph as _;
         let package = match scope {
             CheckScope::Bin { package, .. } => package,
             CheckScope::Export { .. } => return Some(Self { allowed: blaze_own::Vec::new_in(alloc) }),
@@ -2080,38 +2088,36 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
     alloc: SharedAlloc<'a>,
     heap_alloc: blaze_own::Alloc<'static>,
 ) -> Result<ScopedWholeLines<'a>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
-    use ScopedWholeLines::{Filtered, Skipped};
     if !pointer.facts.printed.names {
-        return Ok(Skipped("whole-lines cert skipped: names not printed"));
+        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: names not printed"));
     }
     let Ok(whole_dir) = crate::engine_answer::open_root(cx, store, pointer.root, alloc)? else {
-        return Ok(Skipped("whole-lines cert skipped: root unreadable"));
+        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: root unreadable"));
     };
     let graph_key = {
         let snapshot = store.snapshot_in(alloc)?;
         let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
         let Some(header) = stored.header(Name::unit_graph()).map_err(crate::engine_answer::page_error)? else {
-            return Ok(Skipped("whole-lines cert skipped: no unit_graph header"));
+            return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: no unit_graph header"));
         };
         let Some(key) = header.record else {
-            return Ok(Skipped("whole-lines cert skipped: no unit_graph record"));
+            return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: no unit_graph record"));
         };
         key
     };
     let Ok((_view, sections)) = crate::engine_units::stored_graph_at(cx, store, graph_key)? else {
-        return Ok(Skipped("whole-lines cert skipped: unit_graph record unreadable"));
+        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: unit_graph record unreadable"));
     };
     if sections.list.is_empty() {
-        return Ok(Skipped("whole-lines cert skipped: empty crate list"));
+        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: empty crate list"));
     }
     let mut list_bytes: SVec<'a, u8> = SVec::with_capacity_in(sections.list.len(), alloc);
     list_bytes.extend_from_slice(sections.list);
     let Ok(list) = blaze_world::crate_list::CrateList::open(&list_bytes) else {
-        return Ok(Skipped("whole-lines cert skipped: crate list invalid"));
+        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: crate list invalid"));
     };
     let Some(scoped) = ScopedUnits::of(check_scope, &list, heap_alloc) else {
-        return Ok(Skipped("whole-lines cert skipped: whole scope"));
+        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: whole scope"));
     };
     let n = list.len();
     let mut crate_allowed: SMap<'_, Name, bool> = SMap::new_in(alloc);
@@ -2195,13 +2201,13 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                         filtered.keep(name, block);
                     }
                 } else {
-                    return Ok(Skipped("whole-lines cert skipped: unknown Units manifest"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: unknown Units manifest"));
                 }
             }
             Kind::CrateScope => match crate_allowed.get(&name).copied() {
                 Some(true) => filtered.keep(name, block),
                 Some(false) => {}
-                None => return Ok(Skipped("whole-lines cert skipped: unknown CrateScope")),
+                None => return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: unknown CrateScope")),
             },
             Kind::BodyCheck => {
                 let row = stored
@@ -2230,17 +2236,17 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                             map
                         });
                         let Some(&path) = notes.get(&name) else {
-                            return Ok(Skipped("whole-lines cert skipped: unknown BodyCheck told note"));
+                            return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: unknown BodyCheck told note"));
                         };
                         let Some(dir) = pkg_dir_of(path) else {
-                            return Ok(Skipped("whole-lines cert skipped: BodyCheck note outside package"));
+                            return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck note outside package"));
                         };
                         if pkg_status.get(dir).is_some_and(|&(has_allowed, _)| has_allowed) {
                             filtered.keep(name, block);
                         }
                         continue;
                     }
-                    return Ok(Skipped("whole-lines cert skipped: BodyCheck missing row"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck missing row"));
                 };
                 let mut seen_crates = 0u32;
                 let mut any_disallowed = false;
@@ -2257,7 +2263,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                 };
                 if row.is_gen_reads() {
                     let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck missing task table"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck missing task table"));
                     };
                     for id in row.gen_reads_with_tasks(tasks) {
                         visit_read(id);
@@ -2268,14 +2274,14 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     }
                 }
                 if unknown_crate {
-                    return Ok(Skipped("whole-lines cert skipped: BodyCheck unknown crate read"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck unknown crate read"));
                 }
                 if seen_crates == 0 {
                     // A body that stopped before recording reads (e.g. `FrameUsedUp`): classify by
                     // the `CrateScope` readers of its file when all agree on scope membership.
                     let surface = CellId { of: row.facts.file, cell: crate::engine_tasks::SURFACE };
                     let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? else {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) missing file readers page"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck(0-reads) missing file readers page"));
                     };
                     let mut file_allowed = false;
                     let mut file_disallowed = false;
@@ -2292,13 +2298,13 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                         })
                         .map_err(crate::engine_answer::page_error)?;
                     if unknown_reader {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) unknown reader"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck(0-reads) unknown reader"));
                     }
                     if !file_allowed && file_disallowed {
                         continue;
                     }
                     if !(file_allowed && !file_disallowed) {
-                        return Ok(Skipped("whole-lines cert skipped: BodyCheck(0-reads) split file"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: BodyCheck(0-reads) split file"));
                     }
                 } else if any_disallowed {
                     continue;
@@ -2343,7 +2349,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                             // At most one unit holding this file is in scope (e.g. a workspace
                             // library dependency narrowed from lib+test to lib alone): strip VIEW.
                             let Ok(stripped) = strip_leading_view(block) else {
-                                return Ok(Skipped("whole-lines cert skipped: strip_leading_view failed"));
+                                return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: strip_leading_view failed"));
                             };
                             if !stripped.is_empty() {
                                 filtered.keep(name, stripped);
@@ -2364,7 +2370,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                                     let a = allowed_labels.contains(&label);
                                     let d = disallowed_labels.contains(&label);
                                     if a && d {
-                                        return Ok(Skipped("whole-lines cert skipped: ambiguous VIEW label"));
+                                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: ambiguous VIEW label"));
                                     }
                                     a
                                 };
@@ -2376,13 +2382,13 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                                 }
                             }
                             let Some(new_at) = new_at else {
-                                return Ok(Skipped("whole-lines cert skipped: VIEW at not kept"));
+                                return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: VIEW at not kept"));
                             };
                             if kept_units.len() == view_units.len() {
                                 filtered.keep(name, block);
                             } else if kept_units.len() < 2 {
                                 let Ok(stripped) = strip_leading_view(block) else {
-                                    return Ok(Skipped("whole-lines cert skipped: strip_leading_view failed"));
+                                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: strip_leading_view failed"));
                                 };
                                 if !stripped.is_empty() {
                                     filtered.keep(name, stripped);
@@ -2396,15 +2402,15 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                         }
                     }
                     Ok(None) => filtered.keep(name, block),
-                    Err(_) => return Ok(Skipped("whole-lines cert skipped: parse_leading_view failed")),
+                    Err(_) => return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: parse_leading_view failed")),
                 }
             }
             Kind::Signature | Kind::ImplBucket => {
                 let Some(page) = stored.page(name).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing page"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Signature/ImplBucket missing page"));
                 };
                 let Some(row) = stored.row_on(page, name).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing row"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Signature/ImplBucket missing row"));
                 };
                 let mut any_allowed = false;
                 let mut any_disallowed = false;
@@ -2420,7 +2426,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                 };
                 if row.is_gen_reads() {
                     let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else {
-                        return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket missing task table"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Signature/ImplBucket missing task table"));
                     };
                     for id in row.gen_reads_with_tasks(tasks) {
                         visit_read(id);
@@ -2431,23 +2437,23 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     }
                 }
                 if unknown_crate {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket unknown crate"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Signature/ImplBucket unknown crate"));
                 }
                 if any_allowed && !any_disallowed {
                     filtered.keep(name, block);
                 } else if !any_allowed && any_disallowed {
                     // Out of scope.
                 } else {
-                    return Ok(Skipped("whole-lines cert skipped: Signature/ImplBucket split file"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Signature/ImplBucket split file"));
                 }
             }
             Kind::Lint => {
                 let Some(header) = stored.header(name).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint missing header"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Lint missing header"));
                 };
                 let surface = CellId { of: header.facts.file, cell: crate::engine_tasks::SURFACE };
                 let Some(file_page) = stored.page_for(blaze_engine::pages::readers_slot(&surface), blaze_engine::Ask::Readers).map_err(crate::engine_answer::page_error)? else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint missing file readers page"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Lint missing file readers page"));
                 };
                 let mut any_allowed = false;
                 let mut any_disallowed = false;
@@ -2464,14 +2470,14 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     })
                     .map_err(crate::engine_answer::page_error)?;
                 if unknown_reader {
-                    return Ok(Skipped("whole-lines cert skipped: Lint unknown reader"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Lint unknown reader"));
                 }
                 if any_allowed {
                     filtered.keep(name, block);
                 } else if any_disallowed {
                     // Out of scope.
                 } else {
-                    return Ok(Skipped("whole-lines cert skipped: Lint 0 readers"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: Lint 0 readers"));
                 }
             }
             Kind::FileItems => {
@@ -2494,7 +2500,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                         .map_err(crate::engine_answer::page_error)?;
                 }
                 if unknown_reader {
-                    return Ok(Skipped("whole-lines cert skipped: FileItems unknown reader"));
+                    return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems unknown reader"));
                 }
                 if any_allowed {
                     filtered.keep(name, block);
@@ -2505,24 +2511,24 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     // (stored under the skipped target's root file with no `FileItems` row).
                     let marker = b" of package `";
                     let Some(pos) = block.windows(marker.len()).position(|w| w == marker) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin no marker"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems skipped-bin no marker"));
                     };
                     let Some(after) = block.get(pos + marker.len()..) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin truncated"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems skipped-bin truncated"));
                     };
                     let Some(end) = after.iter().position(|&b| b == b'`') else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin no closing tick"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems skipped-bin no closing tick"));
                     };
                     let Some(pkg_bytes) = after.get(..end) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin pkg slice"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems skipped-bin pkg slice"));
                     };
                     let Ok(pkg) = core::str::from_utf8(pkg_bytes) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin non-utf8"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems skipped-bin non-utf8"));
                     };
                     if allowed_packages.contains(&pkg) {
                         // A skipped bin inside an active package: let the phase path decide
                         // whether this specific scope selects it.
-                        return Ok(Skipped("whole-lines cert skipped: FileItems skipped-bin in allowed pkg"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems skipped-bin in allowed pkg"));
                     }
                 } else {
                     let paths = slot_paths.get_or_insert_with(|| {
@@ -2536,10 +2542,10 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                         map
                     });
                     let Some(&path) = paths.get(&name) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems unreached path missing"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems unreached path missing"));
                     };
                     let Some(dir) = pkg_dir_of(path) else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems outside package"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems outside package"));
                     };
                     let (has_allowed, has_disallowed) = pkg_status.get(dir).copied().unwrap_or((false, false));
                     if !has_allowed {
@@ -2549,14 +2555,14 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
                     } else if crate::engine_lines::has_told(block).unwrap_or(false) && contains_bytes(block, b"no unit checks this file") {
                         filtered.keep(name, block);
                     } else {
-                        return Ok(Skipped("whole-lines cert skipped: FileItems unreached partial pkg"));
+                        return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: FileItems unreached partial pkg"));
                     }
                 }
             }
-            _ => return Ok(Skipped("whole-lines cert skipped: unhandled task kind")),
+            _ => return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: unhandled task kind")),
         }
     }
-    Ok(Filtered(filtered, scoped_bodies_whole))
+    Ok(ScopedWholeLines::Filtered(filtered, scoped_bodies_whole))
 }
 
 /// When a scoped check runs over a stored answer (such as this checkout's own whole-workspace
@@ -2587,7 +2593,6 @@ fn preserve_standing_sibling_names<'a, 'f, 's, 'r>(
     alloc: SharedAlloc<'a>,
     heap_alloc: blaze_own::Alloc<'static>,
 ) -> Result<Option<ScopedUnits>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
     let Some(world) = stage.names.as_ref() else { return Ok(None) };
     let list = world.list();
     let n = list.len();
@@ -3160,7 +3165,6 @@ pub(crate) fn seed_pinned_dep_probes<D: blaze_core::Driver, S: crate::store::Sha
     probes: &crate::scripts::SharedCommandProbes,
     frame: &Frame,
 ) -> Result<Option<crate::native_module_compile::Hex64>, CliError> {
-    use crate::store::Store as _;
     let scoped_root = crate::engine_answer::scoped_root_name(checkout, scope, frame);
     let whole_root = crate::engine_answer::root_name(checkout, frame);
     let roots: [&str; 2] = [scoped_root.as_str(), whole_root.as_str()];
@@ -3613,7 +3617,6 @@ fn manifest_stamp_matches(
     leaves: &crate::sweep::Leaves<'_>,
     path: &str,
 ) -> Result<bool, CliError> {
-    use crate::sweep::Stamps as _;
     let mut found: Option<crate::sweep::Stamp> = None;
     for i in 0..leaves.len() {
         let row = leaves.row(i);
@@ -3640,7 +3643,6 @@ fn all_manifest_stamps_match(
     stamps: &FromMeta,
     leaves: &crate::sweep::Leaves<'_>,
 ) -> Result<bool, CliError> {
-    use crate::sweep::Stamps as _;
     for i in 0..leaves.len() {
         let row = leaves.row(i);
         if row.kind != crate::sweep::LeafKind::Manifest {
@@ -3673,7 +3675,6 @@ fn all_member_packages_from_graph<'f, D: blaze_core::Driver, S: crate::store::Sh
     graph: blaze_drive::Input,
     frame: &'f Frame,
 ) -> Result<Option<&'f [&'f str]>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
     let Ok((_view, sections)) = crate::engine_units::stored_graph_at(cx, store, graph.at)? else {
         return Ok(None);
     };
@@ -3713,8 +3714,6 @@ fn try_test_selection_from_stored<'f>(
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Option<(CheckScope<'f>, &'f [&'f str])>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
-    use crate::run_package::FastTestSelection;
     if select.bin.is_some() {
         return Ok(None);
     }
@@ -3864,8 +3863,6 @@ fn try_test_target_selection_from_stored<'f>(
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Option<(CheckScope<'f>, &'f [&'f str])>, CliError> {
-    use blaze_unit_graph::record::ScannedKind;
-    use blaze_world::crate_list::CrateGraph as _;
 
     if filter.is_empty() {
         return Ok(None);
@@ -4137,7 +4134,6 @@ fn resolve_test_target_selection<'f>(
     filter: crate::test_args::TestTargetFilter<'_>,
     frame: &'f Frame,
 ) -> Result<(CheckScope<'f>, &'f [&'f str]), CliError> {
-    use blaze_manifest::layout::{Entry, ExtraKind, Layout, Need, Pass};
 
     let cx = cx.span("blaze test: target-scoped selection");
     // Reuse `run_package::test_selection` (with `bin: None`) for Cargo-exact package selection
@@ -4282,7 +4278,6 @@ fn listing_stamp_matches_if_tracked(
     leaves: &crate::sweep::Leaves<'_>,
     dir: &str,
 ) -> Result<bool, CliError> {
-    use crate::sweep::Stamps as _;
     let mut tracked: Option<(bool, Option<crate::sweep::Stamp>)> = None;
     for i in 0..leaves.len() {
         let row = leaves.row(i);
@@ -4327,7 +4322,6 @@ fn try_bin_selection_from_stored<'f>(
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Option<crate::run_package::Program<'f>>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
     if select.test_packages.len() > 1 {
         return Ok(None);
     }
@@ -5651,7 +5645,6 @@ fn check_live<'f, 's: 'f>(
     let board: &crate::engine_status::Board<'_> = board.get_or_insert_with(|| board_in(heap, &asking, phases.now().since_start(), total_workers));
     // The scope has joined. Its live counts include the phase that failed before merge.
     // Use the caller's heap here: a full request frame can itself be the reason for the stop.
-    use core::fmt::Write as _;
     let mut text = match (active, board.stage()) {
         (Some(phase), _) => bstd::mem::format_in!(heap.alloc(), "failed in phase {:?} wave {}: {error}\n", phase.stage, phase.wave),
         (None, Some(stage)) => bstd::mem::format_in!(heap.alloc(), "failed after stage {stage:?}: {error}\n"),
@@ -9181,7 +9174,6 @@ fn prune_lazy_dep_body_tasks(
     eager_bodies: Option<&ScopedUnits>,
     frame: &Frame,
 ) -> u32 {
-    use blaze_world::crate_list::CrateGraph as _;
     if eager_bodies.is_some_and(|eager| eager.allowed.is_empty()) {
         let before = planned.len();
         planned.retain(|one| one.name.kind != Kind::BodyCheck);
@@ -9385,7 +9377,6 @@ impl PipelinedDag {
         alloc: blaze_own::Alloc<'static>,
         frame: &Frame,
     ) -> Self {
-        use blaze_world::crate_list::CrateGraph;
         let crate_count = CrateGraph::len(list);
         let mut scope_names = blaze_own::Vec::with_capacity_in(crate_count, alloc);
         let mut impl_names = blaze_own::Vec::with_capacity_in(crate_count, alloc);
@@ -10321,7 +10312,6 @@ where
     'f: 's,
     'm: 's,
 {
-    use crate::engine_times::{Coordinator, ns};
     #[cfg(test)]
     stack_probe::at("one_phase");
     let (cx, board, alloc, heap) = (rq.cx, rq.board, rq.alloc, rq.heap);
@@ -10330,16 +10320,32 @@ where
     // The coordinator's stretches (engine_times.rs `Coordinator`): from here to the phase's
     // dispatch it plans the next round.
     let planning = clock.now();
+    let planning_op = board.enter_coordinator(CoordinatorOp::Planning, board.now(clock));
     stop_point(rq)?;
     let mut prior = engine.next_phase_in(Stage::Units, &mut |_, _| true)?;
     if prior.is_none() { prior = engine.next_phase_in(Stage::Outlines, &mut |_, _| true)?; }
     rq.pipelined |= rq.names.is_some() && (engine.has_pending_stage(Stage::Scripts) || engine.has_pending_stage(Stage::Names));
     let mut mixed = None;
     if prior.is_none() && rq.pipelined && let Some(stage) = rq.names.as_mut() {
+        let _admit = board.enter_coordinator(CoordinatorOp::AdmitPipeline, board.now(clock));
         pipeline.admit(cx, &mut *engine, &mut *rq.scripts, &mut *stage, &mut *store, &mut *read, rq.handles, alloc, rq.frame)?;
         mixed = pipeline.first(stage);
-        if mixed.is_none() && (engine.has_pending_stage(Stage::Scripts) || engine.has_pending_stage(Stage::Names)) {
-            return Err(CliError::Text { what: "Scripts and Names have pending readers with no runnable producer (engine_check.rs)" });
+        if mixed.is_none() {
+            for stage in [Stage::Scripts, Stage::Names] {
+                if engine.has_pending_stage(stage) {
+                    let mut pending = 0;
+                    let mut first = None;
+                    // Visit the pending names in wave order without admitting any of them.
+                    let _ = engine.next_phase_in(stage, &mut |name, _| {
+                        pending += 1;
+                        if first.is_none() {
+                            first = Some(name);
+                        }
+                        false
+                    })?;
+                    return Err(EngineCheckError::Stalled { stage, pending, first }.into());
+                }
+            }
         }
     }
     // Per-crate pipelined `Heads` + `Bodies` overlapped with in-flight `Scripts`/`Names`:
@@ -10416,11 +10422,15 @@ where
         // Flush only large uncommitted Names/Outlines arenas (>= `STAGE_FLUSH_BYTES`, 16 MiB)
         // before Heads/Bodies begin; small edits remain in the shared `InArena` (visible to all
         // downstream readers and snapshots) and commit once durably in `after_answer`.
+        let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(clock));
         store.flush_puts()?;
     }
     let mut phase = match prior.or_else(|| mixed.map(|task| task.planned.phase)) {
         Some(phase) => phase,
-        None => match engine.next_phase()? { Some(phase) => phase, None => return Ok(false) },
+        None => {
+            let _next = board.enter_coordinator(CoordinatorOp::NextPhase, board.now(clock));
+            match engine.next_phase()? { Some(phase) => phase, None => return Ok(false) }
+        }
     };
     // The driver's scheduling point (engine_status.rs): a stop asked during the last merge or
     // put.
@@ -10430,7 +10440,10 @@ where
     // records are committed, below. A local of this call: a stop's return, an error's `?` or an
     // unwind drops it too, its pages back to the kernel.
     let request_mem = rq.request_mem;
-    let mem = request_mem.phase(phase.stage)?;
+    let mem = {
+        let _arena = board.enter_coordinator(CoordinatorOp::PhaseArena, board.now(clock));
+        request_mem.phase(phase.stage)?
+    };
     let at_phase = mem.shared();
     #[cfg(test)]
     if let Some(leak) = crate::engine_phase_mem::planted_leak(phase.stage, heap) {
@@ -10442,9 +10455,12 @@ where
     let mark = board.phase_began(phase.stage, entered.len() as u64, board.now(clock));
     let began = clock.now();
     rq.times.coordinator(Coordinator::Planning, ns(planning.since_start()), ns(began.since_start()));
+    drop(planning_op);
     // The Bodies phase's run facts, in this phase's arena: made by `run_phase`, copied into the
     // put below, dropped with the phase's other buffers.
+    let dispatch = board.enter_coordinator(CoordinatorOp::Dispatch, board.now(clock));
     let phase_facts = run_stage(rq, engine, store, read, records, pipeline, last_lines, stored, files, &mut phase, mixed, &mut entered, at_phase, heads_snaps, heads_snap_stale, heads_lazy, heads_once)?;
+    drop(dispatch);
     *ran_stage = Some(phase.stage);
     *rq.active = Some(phase);
     // Pipelined: the coordinator filed finished Scripts and Names tasks in order; else it ran
@@ -10463,7 +10479,9 @@ where
         crate::engine_status::put(cx, rq.root, rq.err, text.as_bytes())?;
     }
     let merging = clock.now();
+    let merge_op = board.enter_coordinator(CoordinatorOp::Merge, board.now(clock));
     if mixed.is_some() { engine.merge_tasks(phase, &mut *rq.buffers)?; } else { engine.merge(&mut *rq.buffers)?; }
+    drop(merge_op);
     let merge = clock.now().since(merging).map_or(0, ns);
     let merged_from = ns(merging.since_start());
     rq.times.coordinator(Coordinator::Merge, merged_from, merged_from.saturating_add(merge));
@@ -10473,6 +10491,7 @@ where
     rq.ran.push((phase, 0, count));
     // The phase's records to the store, sorted by key, before the next phase reads them.
     let putting = clock.now();
+    let put_op = board.enter_coordinator(CoordinatorOp::PutPhase, board.now(clock));
     put_phase(rq, engine, store, read, records, phase, &entered, phase_facts.as_ref(), &mem, heads_once)?;
     if let Some(dag) = pipelined_dag.as_mut() {
         dag.note_stage_finished(phase.stage, &entered);
@@ -10493,9 +10512,11 @@ where
     let folding = clock.now();
     rq.times.coordinator(Coordinator::Put, ns(putting.since_start()), ns(folding.since_start()));
     rq.phase_times.push(rq.times.fold(phase, ns(began.since_start()), ns(merging.since_start()), merge, folding.since(putting).map_or(0, ns)));
+    drop(put_op);
     // The phase's records are committed: its arena ends here. A value over `at_phase` still
     // alive at `end` is a borrow across its move, refused at compile time (engine_phase_mem.rs's
     // doc).
+    let _arena = board.enter_coordinator(CoordinatorOp::PhaseArena, board.now(clock));
     drop(entered);
     drop(phase_facts);
     let row = mem.end();
@@ -10530,7 +10551,8 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
 ) -> Result<(), CliError> {
-    use blaze_engine::pages::FilePlace;
+    let board = rq.board;
+    let _serve = board.enter_coordinator(CoordinatorOp::ServeFound, board.now(&rq.env.clock));
     rq.found_served = true;
     let (cx, alloc, heap, serve) = (rq.cx, rq.alloc, rq.heap, rq.serve);
     let old: &[(Name, FilePlace)] = rq.handles.found;
@@ -10876,9 +10898,16 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     if !filed.is_empty() {
         rq.bodies.note_entered(filed.iter().map(|task| task.planned.name), heap.alloc());
         let request_mem = rq.request_mem;
-        let mem = request_mem.phase(Stage::Outlines)?;
+        let mem = {
+            let _arena = board.enter_coordinator(CoordinatorOp::PhaseArena, board.now(&rq.env.clock));
+            request_mem.phase(Stage::Outlines)?
+        };
         let mut no_heads_once = None;
-        put_phase(rq, &*engine, store, read, records, Phase::new(Stage::Outlines, 0), &filed, None, &mem, &mut no_heads_once)?;
+        {
+            let _put = board.enter_coordinator(CoordinatorOp::PutPhase, board.now(&rq.env.clock));
+            put_phase(rq, &*engine, store, read, records, Phase::new(Stage::Outlines, 0), &filed, None, &mem, &mut no_heads_once)?;
+        }
+        let _arena = board.enter_coordinator(CoordinatorOp::PhaseArena, board.now(&rq.env.clock));
         drop(filed);
         let row = mem.end();
         rq.board.phase_mem(row.stage, rq.phase_mem.add(row));
@@ -11609,7 +11638,6 @@ fn ready_setup<'f, 'h, 'a>(
     alloc: SharedAlloc<'h>,
     frame: &'f Frame,
 ) -> Result<Result<ReadySetup<'f, 'h>, crate::engine_ready_edit::ReadyRefused>, CliError> {
-    use crate::engine_ready_edit::ReadyRefused;
     let cx = cx.span(READY_SETUP_SPAN);
     // 1. The graph's row, its record and the crate list sealed in it.
     let name = Name::unit_graph();
@@ -12789,8 +12817,6 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     last_lines: Option<&crate::engine_lines::Last<'_, '_>>,
     plant: crate::engine_ready_edit::CommitPlant,
 ) -> Result<ReadyDrove<'r>, CliError> {
-    use crate::engine_ready_edit::READY_KINDS;
-    use crate::engine_times::ns;
     let (cx, frame, alloc, heap, tools) = (rq.cx, rq.frame, rq.alloc, rq.heap, rq.tools);
     let env = rq.env;
     let clock = &env.clock;
@@ -13287,6 +13313,8 @@ fn put_phase<'m>(
     let flush_stage_end = matches!(phase.stage, Stage::Names | Stage::Heads) && !engine.has_pending_stage(phase.stage);
     if put_now > 0 || flush_stage_end {
         {
+            let board = rq.board;
+            let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(&rq.env.clock));
             let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
             if flush_stage_end {
                 store.flush_puts()?;
@@ -13490,7 +13518,6 @@ fn stopped(
     clock: &bstd::clock::Clock,
     frame: &Frame,
 ) -> Result<CliError, CliError> {
-    use core::fmt::Write as _;
     let now = board.now(clock);
     let error = EngineCheckError::Stopped { by, stage: board.stage(), at_ms: now / 1_000_000 };
     if !board.claim(crate::engine_status::Claim::Driver) {
@@ -13510,7 +13537,6 @@ fn stopped(
 /// came out the bytes they had (a wasted entry), the top groups of why tasks were entered, then
 /// the command's phases.
 fn profile_text<'f>(ran: &[(Phase, u32, u32)], report: &blaze_engine::Report, because: &[(Because, u32)], causes: &[blaze_engine::Entered], outlined: &[Outlined<'_>], phases: &Phases, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
-    use core::fmt::Write as _;
     let mut text = blaze_own::String::new_in(frame);
     // A `fmt::Write` into a frame string fails only when the frame is full; the profile is a
     // report, so a full frame cuts it short where it stood.
@@ -13957,7 +13983,6 @@ fn publish<'a>(discovered: &crate::engine_units::Discovered<'_>, task: &Task, al
 /// The outcome is a function of the findings' tally (blaze_report::query `outcome`, D164); this
 /// only maps it onto the exit statuses.
 pub(crate) fn status_of(tally: &crate::engine_lines::Tally, unprinted: u32, shown: &print::Shown<'_>, partial: bool) -> Status {
-    use blaze_report::query::{Counts, Outcome, outcome};
     let counts = Counts {
         errors: u64::from(shown.counts.errors),
         failures: u64::from(shown.counts.failures) + u64::from(tally.failures),
@@ -14261,7 +14286,6 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     request: SharedAlloc<'q>,
     frame: &'f Frame,
 ) -> Result<Option<StandingUnitsReadBack<'f>>, CliError> {
-    use blaze_world::crate_list::CrateGraph as _;
     #[cfg(test)]
     if crate::engine_units::PLAN_PLANT.with(core::cell::Cell::get) != crate::engine_units::PlanPlant::Built {
         return Ok(None);
@@ -17443,6 +17467,8 @@ fn main() { let _ = dep_lib::used(); }
 
 #[cfg(test)]
 mod pipelined_dag_tests {
+    use blaze_proc_macro::clang_shelf::{ArchiveFetcher, ArchiveUnpacker, ClangShelfError, EnsureOutcome, ShelfMode};
+    use crate::graph::TargetTriple;
     use blaze_drive::{Kind, Name};
     use blaze_engine::{Phase, Planned, Stage, Task};
     use blaze_ids::ContentId;
@@ -17907,7 +17933,6 @@ mod pipelined_dag_tests {
 
     #[test]
     fn warm_toolchain_clang_shelf_offline_error_online_fetch_and_idempotent_hit() {
-        use blaze_proc_macro::clang_shelf::{ArchiveFetcher, ArchiveUnpacker, ClangShelfError, EnsureOutcome, ShelfMode};
 
         struct FixedFetcher {
             bytes: std::vec::Vec<u8>,
@@ -18073,7 +18098,6 @@ mod pipelined_dag_tests {
     /// parses both `--target <triple>` and `--target=<triple>` cleanly (plus CLI spec parity).
     #[test]
     fn toolchain_base_root_and_warm_toolchain_target_parsing_are_target_keyed() {
-        use crate::graph::TargetTriple;
         let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("test frame");
         let heap = blaze_own::testing::heap();
         let producers = blaze_ids::producer::Producers::for_tests(b"cross-tool-base");

@@ -20,17 +20,23 @@
 //!   names/scope.rs `prepare` by its key (the store holds it after the phase's put).
 
 use blaze_drive::{Input, Key, Kind, Locate, Name, TaskFailure, Why};
-use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, Task as EngineTask, Tools};
+use blaze_engine::{Buffer, CellId, Done, Phase, Planned, SVec, Stage, StoredPages as _, Task as EngineTask, Tools};
 use blaze_ids::ContentId;
 use blaze_own::{Arena, BTreeMap, FrameSoa, SharedAlloc, Vec};
+use blaze_text::PutDisplay as _;
 use blaze_unit_graph::UnitId;
 use blaze_world::Side;
+use blaze_world::crate_list::CrateGraph as _;
 use bstd::cx::Cx;
 use bstd::mem::Frame;
+use core::fmt::Write as _;
+use core::num::NonZeroUsize;
 
 use crate::CliError;
 use crate::engine_check::{EngineCheckError, Table};
 use crate::engine_names::{Handles, NamesStage};
+use crate::engine_script_reads::ReadKind;
+use crate::engine_status::CoordinatorOp;
 use crate::engine_tasks::WHOLE;
 use crate::engine_units::{Discovered, Failure, Published, drive_task, published};
 use crate::fetch::FetchEnv;
@@ -265,6 +271,9 @@ pub(crate) fn wait_finished(
     let cancel_slice = core::time::Duration::from_millis(25);
     while !ready() {
         crate::check_cancelled()?;
+        if running == 0 {
+            return Err(CliError::Text { what: "worker completion wait has no running producer (engine_scripts.rs `wait_finished`)" });
+        }
         let now = blaze_core::wait::Clock::now(&wait_clock);
         let overall = cx.deadline().finite();
         let slice_end = blaze_core::wait::Deadline::after(now, cancel_slice);
@@ -272,10 +281,14 @@ pub(crate) fn wait_finished(
             Some(limit) if limit < slice_end => Some(limit),
             _ => Some(slice_end),
         };
+        // Parker retains an unpark token if completion arrives before park.
         let why = match waiter.park(task, bounded, &wait_clock) {
             Ok(blaze_core::wait::Waited::Ready(())) => continue,
             Ok(blaze_core::wait::Waited::Deadline) => {
                 crate::check_cancelled()?;
+                if ready() {
+                    return Ok(());
+                }
                 if overall.is_none_or(|limit| !limit.passed(blaze_core::wait::Clock::now(&wait_clock))) {
                     continue;
                 }
@@ -746,7 +759,6 @@ fn scoped_module_sets<'f>(
     scoped: &crate::engine_check::ScopedUnits,
     frame: &'f Frame,
 ) -> ScopedModuleSets<'f> {
-    use blaze_world::crate_list::CrateGraph as _;
     let list = world.list();
     let mut allowed_scripts: Vec<Name, &'f Frame> = Vec::new_in(frame);
     let mut stack: Vec<Name, &'f Frame> = Vec::new_in(frame);
@@ -907,7 +919,6 @@ pub(crate) fn plan_dep_probe_tags_at<'f>(
     let has_proc_macros = match &scoped_sets {
         Some(sets) => !sets.macro_modules.is_empty(),
         None => {
-            use blaze_world::crate_list::CrateGraph as _;
             let list = world.list();
             (0..list.len()).any(|at| list.proc_macro(at))
         }
@@ -1047,7 +1058,6 @@ pub(crate) fn ready_dep_probe_mismatch(
     graph_source: ContentId,
     planned: &PlannedDepProbes<'_>,
 ) -> Result<Option<Name>, CliError> {
-    use blaze_engine::StoredPages as _;
     for (subject, _) in planned.script_modules.iter() {
         let name = crate::script_modules::name(*subject);
         let closure_source = match script_source(*subject) {
@@ -1181,8 +1191,6 @@ impl<'f> ScriptsStage<'f> {
     /// The profile's line of the scripts' reads of the checkout: the cells this request planned
     /// or made, by kind; the runs kept; the holes, and the first one's words.
     pub(crate) fn profile(&self, text: &mut blaze_own::String<&Frame>) {
-        use core::fmt::Write as _;
-        use crate::engine_script_reads::ReadKind;
         let mut cells = blaze_own::BTreeMap::new_in(*text.allocator());
         for (name, _, kind) in self.given.iter() {
             cells.insert(*name, *kind);
@@ -1325,7 +1333,6 @@ impl<'f> ScriptsStage<'f> {
             reads
         };
         let scoped_sets = scoped.map(|scoped| {
-            use blaze_world::crate_list::CrateGraph as _;
             let list = names.list();
             let mut allowed_scripts: blaze_engine::SSet<'h, Name> = blaze_engine::SSet::new_in(alloc);
             let mut stack: Vec<Name, &'f Frame> = Vec::new_in(frame);
@@ -1584,7 +1591,6 @@ impl<'f> ScriptsStage<'f> {
 
     /// Human-readable task label and [`blaze_screen::WorkKind`] for the live inline status UI.
     fn status_info(&self, name: Name, job: Option<&ScriptWork<'_>>) -> (blaze_screen::WorkKind, crate::engine_status::Label) {
-        use core::fmt::Write as _;
         match name.kind {
             Kind::Given => (blaze_screen::WorkKind::BuildScript, crate::engine_status::Label::of("script inputs")),
             Kind::Script => {
@@ -1810,10 +1816,7 @@ impl<'f> ScriptsStage<'f> {
                 && let Some(Ok(scripts)) = &self.scripts
                 && let Err(why) = scripts.verify_linux_sysroot_unchanged(crate::graph::TRIPLE, handles.env.heap.alloc())
             {
-                let text = blaze_text::text_in(frame, |out| {
-                    use blaze_text::PutDisplay as _;
-                    out.put_display(&why)
-                });
+                let text = blaze_text::text_in(frame, |out| out.put_display(&why));
                 let words = work::held_str(text.as_str(), frame);
                 made = Err(Failure {
                     failure: TaskFailure {
@@ -2586,17 +2589,21 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         entered: &mut SVec<'_, EngineTask>, buffer: &mut Buffer<'a>, times: &mut crate::engine_times::Times,
         alloc: SharedAlloc<'a>, frame: &'f Frame,
     ) -> Result<blaze_engine::Phase, CliError> {
+        let board = handles.board;
+        let clock = &handles.env.clock;
         scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
         self.names.dispatch();
         while self.first_ready(names).is_none() {
-            check_pipeline_stall(
-                false,
-                self.scripts.running.len(),
-                self.names.running_len(),
-                self.scripts.queued_len(),
-                self.names.queued_len(),
-                handles.board,
-            )?;
+            // Both queues have just dispatched all work that can use a free slot.
+            // Only submitted workers can signal the shared completion parker.
+            let running = check_pipeline_stall(self.scripts.running.len() + self.names.running_len(), || {
+                let scripts = self.scripts.queued_len();
+                if scripts > 0 {
+                    (Stage::Scripts, scripts, self.scripts.first().map(|task| task.planned.name))
+                } else {
+                    (Stage::Names, self.names.queued_len(), self.names.first().map(|task| task.planned.name))
+                }
+            })?;
             let observed_name = || self.names.has_completion();
             #[cfg(test)]
             let virtual_order = match (self.names.next_tick(), self.scripts.next_tick()) {
@@ -2607,16 +2614,17 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             };
             #[cfg(not(test))]
             let virtual_order: Option<bool> = None;
+            let wait = board.enter_coordinator(CoordinatorOp::CollectWait, board.now(clock));
             let take_name = if let Some(take_name) = virtual_order {
                 take_name
             } else {
                 wait_finished(
                     cx,
-                    &handles.env.clock,
+                    clock,
                     self.scripts.waiter(),
                     || observed_name() || self.scripts.has_completion(),
                     "a Names or Scripts worker to finish",
-                    self.scripts.running.len() + usize::from(!self.names.is_empty()),
+                    running.get(),
                 )?;
                 observed_name()
             };
@@ -2625,6 +2633,7 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             } else {
                 scripts.observe_next(cx, store, handles, names, &mut self.scripts, frame)?;
             }
+            drop(wait);
             scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
             self.names.dispatch();
         }
@@ -2689,46 +2698,16 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
     }
 }
 
-/// Rule-18 bounded-progress watchdog for `Pipeline::collect`: if no task is ready to file and
-/// zero workers are running across `Scripts` and `Names` while tasks remain queued, blocking in
-/// `wait_finished` can never wake up. Return a typed `EngineCheckError::Stalled` immediately.
+/// After dispatch, a collect with no ready result can only wait on submitted workers.
 fn check_pipeline_stall(
-    has_ready: bool,
-    scripts_running: usize,
-    names_running: usize,
-    scripts_queued: usize,
-    names_queued: usize,
-    board: &crate::engine_status::Board,
-) -> Result<(), crate::engine_check::EngineCheckError> {
-    if has_ready || scripts_running > 0 || names_running > 0 {
-        return Ok(());
+    running: usize,
+    pending: impl FnOnce() -> (Stage, usize, Option<Name>),
+) -> Result<NonZeroUsize, EngineCheckError> {
+    if let Some(running) = NonZeroUsize::new(running) {
+        return Ok(running);
     }
-    let (stage, why) = if scripts_queued > 0 && names_queued > 0 {
-        (
-            Stage::Scripts,
-            "Scripts and Names tasks remain queued with zero workers running and no ready completion (engine_scripts.rs `Pipeline::collect`)",
-        )
-    } else if scripts_queued > 0 {
-        (
-            Stage::Scripts,
-            "Scripts tasks remain queued with zero workers running and no ready completion (engine_scripts.rs `Pipeline::collect`)",
-        )
-    } else if names_queued > 0 {
-        (
-            Stage::Names,
-            "Names tasks remain queued with zero workers running and no ready completion (engine_scripts.rs `Pipeline::collect`)",
-        )
-    } else {
-        (
-            Stage::Names,
-            "Pipeline::collect waited with zero running workers, zero queued tasks, and no ready completion (engine_scripts.rs `Pipeline::collect`)",
-        )
-    };
-    let progress = board.stage_progress(stage);
-    let done = progress.done;
-    let queued_total = u64::try_from(scripts_queued.saturating_add(names_queued)).unwrap_or(u64::MAX);
-    let known = progress.known.max(done.saturating_add(queued_total));
-    Err(crate::engine_check::EngineCheckError::Stalled { stage, done, known, why })
+    let (stage, pending, first) = pending();
+    Err(EngineCheckError::Stalled { stage, pending, first })
 }
 
 fn next_dispatchable_from(
@@ -2961,50 +2940,22 @@ mod readiness_tests {
     }
 
     #[test]
-    fn pipeline_stall_watchdog_fires_when_zero_running_and_tasks_queued() {
-        let board = crate::engine_status::Board::new(&crate::engine_status::Asking::NONE, core::time::Duration::ZERO);
-        let _mark = board.phase_began(Stage::Names, 12, 0);
-        let _script_mark = board.phase_began(Stage::Scripts, 3, 0);
-
-        // Ready task available or any worker still running: NOT stalled.
-        assert!(check_pipeline_stall(true, 0, 0, 0, 5, &board).is_ok());
-        assert!(check_pipeline_stall(false, 1, 0, 2, 0, &board).is_ok());
-        assert!(check_pipeline_stall(false, 0, 1, 0, 4, &board).is_ok());
-
-        // Zero workers running while `Names` tasks remain queued: immediate `EngineCheckError::Stalled`.
-        let err = check_pipeline_stall(false, 0, 0, 0, 7, &board)
-            .expect_err("running == 0 with queued Names tasks must fire EngineCheckError::Stalled");
-        match &err {
-            crate::engine_check::EngineCheckError::Stalled { stage, done, known, why } => {
-                assert_eq!(*stage, Stage::Names);
-                assert_eq!(*done, 0);
-                assert_eq!(*known, 12);
-                assert!(why.contains("Names"), "unexpected why: {why}");
-                let rendered = std::format!("{err}");
-                assert!(rendered.contains("stalled") && rendered.contains("Names"), "unexpected Display: {rendered}");
-            }
-            other => panic!("expected EngineCheckError::Stalled, got {other:?}"),
+    fn pipeline_refuses_to_wait_when_pending_tasks_have_no_producer() {
+        let subject = Name::units().subject;
+        for (stage, pending, kind) in [(Stage::Names, 7, Kind::CrateScope), (Stage::Scripts, 4, Kind::Script)] {
+            let task = Name::new(kind, subject);
+            let queued = || (stage, pending, Some(task));
+            assert!(check_pipeline_stall(1, queued).is_ok());
+            let error = check_pipeline_stall(0, queued).expect_err("zero producers must fail before parking");
+            assert!(matches!(
+                &error,
+                EngineCheckError::Stalled { stage: got_stage, pending: got_pending, first: Some(first) }
+                    if *got_stage == stage && *got_pending == pending && *first == task
+            ));
+            let rendered = std::format!("{error}");
+            assert_eq!(rendered, std::format!(
+                "stage {stage:?} stalled with {pending} pending task(s) and no runnable producer. First stuck task {task:?}"
+            ));
         }
-
-        // Zero workers running while `Scripts` tasks remain queued: immediate `EngineCheckError::Stalled`.
-        let err = check_pipeline_stall(false, 0, 0, 4, 0, &board)
-            .expect_err("running == 0 with queued Scripts tasks must fire EngineCheckError::Stalled");
-        match err {
-            crate::engine_check::EngineCheckError::Stalled { stage, done, known, why } => {
-                assert_eq!(stage, Stage::Scripts);
-                assert_eq!(done, 0);
-                assert_eq!(known, 4);
-                assert!(why.contains("Scripts"), "unexpected why: {why}");
-            }
-            other => panic!("expected EngineCheckError::Stalled, got {other:?}"),
-        }
-
-        // Both `Scripts` and `Names` queued with zero workers running: fires `Stalled` on `Stage::Scripts`.
-        let err = check_pipeline_stall(false, 0, 0, 2, 5, &board)
-            .expect_err("running == 0 with queued Scripts+Names tasks must fire EngineCheckError::Stalled");
-        assert!(matches!(
-            err,
-            crate::engine_check::EngineCheckError::Stalled { stage: Stage::Scripts, done: 0, known: 7, .. }
-        ));
     }
 }

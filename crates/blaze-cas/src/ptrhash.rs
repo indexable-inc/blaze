@@ -8,6 +8,8 @@ use core::alloc::Allocator;
 
 const HEADER: usize = 8;
 const EMPTY: usize = usize::MAX;
+const SEEDS: u32 = 8;
+const MAX_BUCKET_MEMBERS: usize = 64;
 
 pub struct PtrHash<A: Allocator> {
     bytes: Vec<u8, A>,
@@ -24,12 +26,12 @@ pub struct PtrHashRef<'a> {
 
 fn sizes(n: u32) -> Option<(usize, usize, usize)> {
     let buckets = (u64::from(n) * 4).div_ceil(13) as usize;
-    let slots = (n as usize).checked_add(n as usize / 99)?;
+    let slots = (n as usize).checked_add((n as usize / 50).max(usize::from(n > 0)))?;
     Some((buckets, slots, remap_width(n as usize)))
 }
 
 fn remap_width(n: usize) -> usize {
-    if n <= 65536 { 2 } else { 4 }
+    if n <= 1 << 16 { 2 } else if n <= 1 << 24 { 3 } else { 4 }
 }
 
 fn reduce(hash: u64, size: usize) -> usize {
@@ -91,7 +93,7 @@ impl<A: Allocator + Clone> PtrHash<A> {
         // A displaced bucket is either queued or placed, never both.
         let mut pending = Vec::try_with_capacity_in(buckets, alloc).ok()?;
         let salts: [u64; 256] = core::array::from_fn(|i| mix(i as u64));
-        for seed in 0u32..32 {
+        for seed in 0..SEEDS {
             let pilots = &mut bytes[HEADER..HEADER + buckets];
             pilots.fill(0);
             owner.fill(EMPTY);
@@ -110,11 +112,18 @@ impl<A: Allocator + Clone> PtrHash<A> {
             }
             let members_of = |b: usize| &members[offsets[b]..offsets[b + 1]];
             order.sort_unstable_by_key(|&b| members_of(b).len());
+            // Bound the work per pilot and per eviction, even for skewed inputs.
+            if order.last().is_some_and(|&b| members_of(b).len() > MAX_BUCKET_MEMBERS) {
+                continue;
+            }
             pending.extend(order.iter().copied().filter(|&b| !members_of(b).is_empty()));
             let mut steps = 0usize;
+            // Protect recently placed and evicted buckets from short eviction cycles.
+            let mut recent: [usize; 16] = [EMPTY; 16];
+            let mut recent_at = 0usize;
             while let Some(b) = pending.pop() {
                 steps += 1;
-                if steps > buckets * 16 {
+                if steps > (buckets * 4).max(256) {
                     break;
                 }
                 let group = members_of(b);
@@ -134,6 +143,10 @@ impl<A: Allocator + Clone> PtrHash<A> {
                         }
                         let displaced = owner[at];
                         if displaced != EMPTY {
+                            if recent.contains(&displaced) {
+                                cost = usize::MAX;
+                                break;
+                            }
                             let size = members_of(displaced).len();
                             cost = cost.saturating_add(size.saturating_mul(size));
                             if cost >= cost_most {
@@ -162,11 +175,15 @@ impl<A: Allocator + Clone> PtrHash<A> {
                             owner[slot(old, old_salt, slots)] = EMPTY;
                         }
                         pending.push(displaced);
+                        recent[recent_at] = displaced;
+                        recent_at = (recent_at + 1) % recent.len();
                     }
                 }
                 for &(_, h) in group {
                     owner[slot(h, salt, slots)] = b;
                 }
+                recent[recent_at] = b;
+                recent_at = (recent_at + 1) % recent.len();
                 pilots[b] = pilot;
             }
             if owner.iter().filter(|&&b| b != EMPTY).count() != keys.len() {
@@ -198,13 +215,14 @@ impl<'a> PtrHashRef<'a> {
         let seed = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
         let (buckets, slots, width) = sizes(count)?;
         let n = count as usize;
-        if seed >= 32 || bytes.len() != HEADER + buckets + (slots - n) * width {
+        if seed >= SEEDS || bytes.len() != HEADER + buckets + (slots - n) * width {
             return None;
         }
         let (pilots, remap) = bytes[HEADER..].split_at(buckets);
         Some(Self { n, slots, seed, pilots, remap })
     }
 
+    /// Validates the layout and remap bounds. Bijectivity depends on the original keys.
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
         let view = Self::view(bytes)?;
         let width = remap_width(view.n);

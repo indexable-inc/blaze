@@ -146,6 +146,7 @@ impl SealedIndex {
     // Interpolation search is cheap for short runs, and building a hash for
     // every short-lived compaction run costs much more than probing it.
     const MIN_ENTRIES: usize = 256;
+    const MAX_ENTRIES: usize = 16_384;
 
     fn build(run: &[u8]) -> Option<Self> {
         let count = run.len() / ENTRY;
@@ -165,6 +166,8 @@ impl SealedIndex {
         Some(Self { filter, hash, rows })
     }
 }
+
+const RE_PGM_MAX_ENTRIES: usize = 65_536;
 
 /// How many full checks one process made: one per segment of an earlier boot at most.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -292,7 +295,8 @@ impl Verified {
     pub(crate) fn find(&self, key: &Key) -> IndexProbe {
         let run = self.run();
         let count = run.len() / ENTRY;
-        if self.seg.sealed && count >= SealedIndex::MIN_ENTRIES
+        // Keep first-read construction bounded. Large sealed runs use the sorted index.
+        if self.seg.sealed && (SealedIndex::MIN_ENTRIES..=SealedIndex::MAX_ENTRIES).contains(&count)
             && let Some(index) = self.index.get_or_init(|| SealedIndex::build(run))
         {
             if !index.filter.as_ref().may_contain(&key.0.0) {
@@ -301,9 +305,9 @@ impl Verified {
             let row = index.rows[index.hash.as_ref().index(&key.0.0)] as usize;
             return IndexProbe::Perfect((format::key_at(run, row) == key.0).then_some(row));
         }
-        // A short sealed run can use the learned directory without paying to
-        // build a hash table. Equal prefixes stay on the digest-sorted path.
-        if self.seg.sealed && count >= 64
+        // A bounded sealed run can use the learned directory without a hash table.
+        // Larger runs and runs with equal prefixes stay on the digest-sorted path.
+        if self.seg.sealed && (64..=RE_PGM_MAX_ENTRIES).contains(&count)
             && let Some(index) = self.learned.get_or_init(|| {
                 RePgm::build_by(count, |i| digest_prefix(&format::key_at(run, i).0), 8, BLOOM_ALLOC).ok()
             })

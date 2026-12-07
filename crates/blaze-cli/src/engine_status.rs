@@ -260,18 +260,54 @@ pub(crate) enum Claim {
     Watcher = 2,
 }
 
+/// Work on the coordinator thread, including gaps between worker phases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CoordinatorOp {
+    Idle = 0,
+    Planning,
+    AdmitPipeline,
+    Dispatch,
+    CollectWait,
+    Merge,
+    PutPhase,
+    FlushStore,
+    ServeFound,
+    NextPhase,
+    PhaseArena,
+}
+
+impl CoordinatorOp {
+    /// Four low bits hold the operation; the remaining bits hold exact nanoseconds for
+    /// commands lasting up to ~36 years. Saturate rather than wrap beyond that range.
+    fn pack(self, now_ns: u64) -> u64 {
+        (now_ns.min(u64::MAX >> 4) << 4) | u64::from(self as u8)
+    }
+
+    fn unpack(packed: u64) -> (Self, u64) {
+        let op = match packed & 15 {
+            0 => Self::Idle,
+            1 => Self::Planning,
+            2 => Self::AdmitPipeline,
+            3 => Self::Dispatch,
+            4 => Self::CollectWait,
+            5 => Self::Merge,
+            6 => Self::PutPhase,
+            7 => Self::FlushStore,
+            8 => Self::ServeFound,
+            9 => Self::NextPhase,
+            10 => Self::PhaseArena,
+            _ => Self::Idle,
+        };
+        (op, packed >> 4)
+    }
+}
+
 /// Stage-end memory and phase-arena recordings kept under one lock on [`Board`].
 #[derive(Clone, Copy)]
 struct StageStats {
     at_end: [AtEnd; STAGES],
     phase_mem: [crate::engine_phase_mem::StageMem; STAGES],
-}
-
-/// Snapshot of a stage's `done` and `known` task counts on [`Board`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StageProgress {
-    pub(crate) done: u64,
-    pub(crate) known: u64,
 }
 
 /// Cold-path sliding-window worker-slot duty cycle state held on [`Board`].
@@ -327,6 +363,8 @@ pub(crate) struct Board<'r> {
     unslotted: CachePadded<AtomicU64>,
     /// The stage whose phase began last, plus 1 (0: none yet).
     stage: AtomicU8,
+    /// Coordinator start time and operation in one atomic word (see `CoordinatorOp::pack`).
+    coordinator: AtomicU64,
     claimed: AtomicU8,
     /// The work is over: the watcher ends.
     over: AtomicBool,
@@ -400,6 +438,20 @@ pub(crate) struct ActivityGuard<'b> {
     ticket: usize,
 }
 
+/// A lexically nested operation on the single coordinator thread. Restores both the outer
+/// operation and its original start time, so inner work does not reset its elapsed time.
+#[must_use = "keep the guard alive while the coordinator operation runs"]
+pub(crate) struct CoordinatorGuard<'b> {
+    state: &'b AtomicU64,
+    previous: u64,
+}
+
+impl Drop for CoordinatorGuard<'_> {
+    fn drop(&mut self) {
+        self.state.store(self.previous, Ordering::Release);
+    }
+}
+
 impl<'b> ActivityGuard<'b> {
     /// Handle for updating this live sub-activity's label in place while it runs.
     #[inline]
@@ -462,6 +514,7 @@ impl<'r> Board<'r> {
             cursor: CachePadded::new(AtomicUsize::new(0)),
             unslotted: CachePadded::new(AtomicU64::new(0)),
             stage: AtomicU8::new(0),
+            coordinator: AtomicU64::new(0),
             claimed: AtomicU8::new(0),
             over: AtomicBool::new(false),
         }
@@ -475,6 +528,18 @@ impl<'r> Board<'r> {
     /// Total worker pool size / core count (`0` when unset).
     pub(crate) fn workers(&self) -> u16 {
         self.workers.load(Ordering::Relaxed)
+    }
+
+    /// Enters an operation on the single coordinator thread; drop guards in nesting order.
+    pub(crate) fn enter_coordinator(&self, op: CoordinatorOp, now_ns: u64) -> CoordinatorGuard<'_> {
+        let previous = self.coordinator.swap(op.pack(now_ns), Ordering::AcqRel);
+        CoordinatorGuard { state: &self.coordinator, previous }
+    }
+
+    /// One bounded atomic load: a watcher cannot see a mixed operation and timestamp or
+    /// spin waiting for a stalled coordinator to finish publishing its status.
+    fn coordinator(&self) -> (CoordinatorOp, u64) {
+        CoordinatorOp::unpack(self.coordinator.load(Ordering::Acquire))
     }
 
     /// Records `count` completed items satisfied from cache/store for `stage`.
@@ -525,15 +590,6 @@ impl<'r> Board<'r> {
     /// The stage whose phase began last.
     pub(crate) fn stage(&self) -> Option<Stage> {
         Stage::ALL.get(usize::from(self.stage.load(Ordering::Acquire)).checked_sub(1)?).copied()
-    }
-
-    /// Snapshot of `done` and `known` task counts for `stage` (rule 18 watchdog reporting).
-    pub(crate) fn stage_progress(&self, stage: Stage) -> StageProgress {
-        self.counts.get(stage.index()).map_or(StageProgress { done: 0, known: 0 }, |c| {
-            let done = c.done.load(Ordering::Acquire);
-            let known = c.known.load(Ordering::Acquire).max(done);
-            StageProgress { done, known }
-        })
     }
 
     /// `who` writes the stopped status, unless the other claimed it first.
@@ -687,7 +743,7 @@ impl<'r> Board<'r> {
             [[None; blaze_screen::MAX_GROUP_ITEMS]; blaze_screen::WORK_KINDS];
         let mut counts = [0u32; blaze_screen::WORK_KINDS];
         for slot in self.slots.iter() {
-            let Some(one) = *slot.lock() else { continue };
+            let Some(one) = slot.try_lock().and_then(|slot| *slot) else { continue };
             let k = one.kind.index();
             if let Some(count) = counts.get_mut(k) {
                 *count = count.saturating_add(1);
@@ -705,18 +761,23 @@ impl<'r> Board<'r> {
     }
 
     /// Each running task, the longest first (ties by slot), at most [`LONGEST`]; and how many
-    /// run, named or not.
-    fn longest(&self) -> ([Option<Slot>; LONGEST], u64) {
+    /// run, named or not. A busy slot is reported separately so status never waits for it.
+    fn longest(&self) -> ([Option<Slot>; LONGEST], u64, usize) {
         let mut kept: [Option<Slot>; LONGEST] = [None; LONGEST];
         let mut running = self.unslotted.load(Ordering::Acquire);
+        let mut busy = 0;
         for slot in self.slots.iter() {
-            let Some(one) = *slot.lock() else { continue };
+            let Some(slot) = slot.try_lock() else {
+                busy += 1;
+                continue;
+            };
+            let Some(one) = *slot else { continue };
             running += 1;
             let Some(at) = kept.iter().position(|k| k.is_none_or(|k| one.from_ns < k.from_ns)) else { continue };
             kept.copy_within(at..LONGEST - 1, at + 1);
             kept[at] = Some(one);
         }
-        (kept, running)
+        (kept, running, busy)
     }
 
     /// The work is over: the watcher ends at its next wake.
@@ -804,6 +865,12 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         },
         Heading::End => writeln!(into, "stages at the end, {at} s:")?,
     }
+    // Diagnose the coordinator before taking any board locks: it may be stalled holding
+    // stage_stats or a worker slot, even after the last stage ended with no running tasks.
+    let (op, since_ns) = board.coordinator();
+    if op != CoordinatorOp::Idle {
+        writeln!(into, "coordinator: {op:?} ({} s)", Secs(now.saturating_sub(since_ns)))?;
+    }
     let running = board.stage();
     for stage in Stage::ALL {
         let c = &board.counts[stage.index()];
@@ -820,22 +887,21 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
             Secs(c.cpu_ns.load(Ordering::Acquire))
         )?;
     }
-    let stage_stats = *board.stage_stats.lock();
-    let at_end = stage_stats.at_end;
-    for stage in Stage::ALL {
-        if at_end[stage.index()].seen {
-            crate::engine_memory::at_end_row(stage, &at_end[stage.index()], into)?;
-            writeln!(into)?;
+    if let Some(stats) = board.stage_stats.try_lock().map(|stats| *stats) {
+        for stage in Stage::ALL {
+            if stats.at_end[stage.index()].seen {
+                crate::engine_memory::at_end_row(stage, &stats.at_end[stage.index()], into)?;
+                writeln!(into)?;
+            }
         }
-    }
-    // A stage's phases' arenas and what the heap kept past them: one line a stage that ran a
-    // phase (engine_phase_mem.rs `row`).
-    let phase_mem = stage_stats.phase_mem;
-    for stage in Stage::ALL {
-        if phase_mem[stage.index()].phases > 0 {
-            crate::engine_phase_mem::row(stage, &phase_mem[stage.index()], into)?;
-            writeln!(into)?;
+        for stage in Stage::ALL {
+            if stats.phase_mem[stage.index()].phases > 0 {
+                crate::engine_phase_mem::row(stage, &stats.phase_mem[stage.index()], into)?;
+                writeln!(into)?;
+            }
         }
+    } else {
+        writeln!(into, "stage memory: snapshot busy")?;
     }
     // What a checked body leaves past its task, by part, and its scratch (engine_bodies.rs
     // `BodyMemLive`): nothing when no body was checked.
@@ -857,8 +923,11 @@ pub(crate) fn write_status(board: &Board<'_>, heading: Heading, now: u64, into: 
         write!(into, " · {tag:?} live {live} (most {}, reserved {}, regions {}, heap {})", c.high_water, c.reserved, c.regions, c.heap)?;
     }
     writeln!(into)?;
-    let (longest, count) = board.longest();
+    let (longest, count, busy) = board.longest();
     write!(into, "running: {count} task(s)")?;
+    if busy > 0 {
+        write!(into, " · {busy} worker slot(s) busy during snapshot")?;
+    }
     for one in longest.iter().flatten() {
         match one.stage {
             Some(stage) => write!(into, " · `{}` ({stage:?}) {} s, frame {} bytes", one.label.as_str(), Secs(now.saturating_sub(one.from_ns)), one.frame)?,
@@ -886,6 +955,10 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
         let c = &board.counts[stage.index()];
         write!(into, " · {stage:?} {}/{} tasks", c.done.load(Ordering::Acquire), c.known.load(Ordering::Acquire))?;
     }
+    let (op, since_ns) = board.coordinator();
+    if op != CoordinatorOp::Idle {
+        write!(into, " · coordinator: {op:?} ({} s)", Secs(now.saturating_sub(since_ns)))?;
+    }
     match blaze_core::own_footprint() {
         Some((now_bytes, most)) => write!(into, " · footprint {} GB (most {})", Gb(now_bytes), Gb(most))?,
         None => write!(into, " · footprint unknown")?,
@@ -894,11 +967,12 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
     write!(into, " · frames {} GB · heap {} GB", Gb(s.get(blaze_mem::Tag::Frames).live), Gb(s.heap_outside.saturating_add(s.heap())))?;
     // The stage whose ended phases kept the most on the heap (engine_phase_mem.rs): the debt
     // named as it grows; the whole row a stage is the status's.
-    let phase_mem = board.stage_stats.lock().phase_mem;
-    let most = Stage::ALL.into_iter().filter(|stage| phase_mem[stage.index()].phases > 0).max_by_key(|stage| phase_mem[stage.index()].kept_on_heap);
-    if let Some(stage) = most {
-        let kept = u64::try_from(phase_mem[stage.index()].kept_on_heap.max(0)).unwrap_or(0);
-        write!(into, " · kept past its phases: {stage:?} {} GB", Gb(kept))?;
+    if let Some(phase_mem) = board.stage_stats.try_lock().map(|stats| stats.phase_mem) {
+        let most = Stage::ALL.into_iter().filter(|stage| phase_mem[stage.index()].phases > 0).max_by_key(|stage| phase_mem[stage.index()].kept_on_heap);
+        if let Some(stage) = most {
+            let kept = u64::try_from(phase_mem[stage.index()].kept_on_heap.max(0)).unwrap_or(0);
+            write!(into, " · kept past its phases: {stage:?} {} GB", Gb(kept))?;
+        }
     }
     let grouped = board.grouped();
     // Explicitly attribute slow external work (`build.rs`, `fetch`, `proc-macro`) on periodic
@@ -930,7 +1004,7 @@ pub(crate) fn line(board: &Board<'_>, now: u64, into: &mut impl fmt::Write) -> f
             write!(into, " +{extra}")?;
         }
     }
-    let (longest, _) = board.longest();
+    let (longest, _, _) = board.longest();
     if let Some(one) = longest[0] {
         write!(into, " · longest: {} {} s", one.label.as_str(), now.saturating_sub(one.from_ns) / 1_000_000_000)?;
     }
@@ -1088,7 +1162,7 @@ pub(crate) fn fill_dashboard_snapshot(
     let mut worker_len = 0usize;
 
     for slot in board.slots.iter() {
-        let Some(one) = *slot.lock() else { continue };
+        let Some(one) = slot.try_lock().and_then(|slot| *slot) else { continue };
         total_active = total_active.saturating_add(1);
         if let Some(stage) = one.stage {
             if let Some(cnt) = stage_active_slots.get_mut(stage.index()) {
@@ -1170,8 +1244,7 @@ pub(crate) fn fill_dashboard_snapshot(
     // Update Blaze's own per-worker-slot sliding-window busy % on the cold snapshot path so
     // live saturation is always tracked even when OS CPU sampling is unavailable.
     let pool_slots = usize::from(out.total_workers.max(out.active_workers)).min(blaze_screen::MAX_WORKERS);
-    if pool_slots > 0 {
-        let mut duty = board.worker_duty.lock();
+    if pool_slots > 0 && let Some(mut duty) = board.worker_duty.try_lock() {
         if !duty.initialized || out.elapsed_ms.saturating_sub(duty.last_sample_ms) >= WORKER_DUTY_SAMPLE_MS {
             duty.tracker.record_active_count(usize::from(out.active_workers), pool_slots);
             duty.last_sample_ms = out.elapsed_ms;
@@ -1220,9 +1293,10 @@ pub(crate) fn fill_dashboard_snapshot(
     }
 
     // Copy completed slow items (>= 200 ms) from the cold-path TOP_SLOWEST ring.
-    let slowest = *board.slowest.lock();
-    for item in slowest.as_slice() {
-        _ = out.push_slowest(*item);
+    if let Some(slowest) = board.slowest.try_lock().map(|slowest| *slowest) {
+        for item in slowest.as_slice() {
+            _ = out.push_slowest(*item);
+        }
     }
 
     // Build concise Blaze sub-stage hint (e.g. `names / bodies`), falling back to the latest
@@ -1475,6 +1549,46 @@ impl fmt::Display for Gb {
 #[cfg(test)]
 mod board_fast_path_tests {
     use super::*;
+
+    #[test]
+    fn coordinator_status_after_names_ended_restores_nested_operation_and_timestamp() {
+        let board = Board::new(&Asking::NONE, Duration::ZERO);
+        let names = board.phase_began(Stage::Names, 1, 0);
+        board.phase_ended(names, 1, 1_000_000_000);
+        assert_eq!(board.stage(), Some(Stage::Names));
+        assert_eq!(board.counts[Stage::Names.index()].phase_from.load(Ordering::Acquire), 0);
+        assert_eq!(board.longest().1, 0);
+        assert_eq!(board.coordinator(), (CoordinatorOp::Idle, 0));
+
+        // Nonzero low timestamp bits must survive packing and restoration exactly.
+        let outer_since = 2_000_000_003;
+        let outer = board.enter_coordinator(CoordinatorOp::NextPhase, outer_since);
+        let inner_since = 3_000_000_007;
+        let inner = board.enter_coordinator(CoordinatorOp::FlushStore, inner_since);
+        assert_eq!(board.coordinator(), (CoordinatorOp::FlushStore, inner_since));
+
+        let now = inner_since + 12_300_000_000;
+        let mut text = FixedString::<TEXT>::new();
+        write_status(&board, Heading::Asked { by: By::Info }, now, &mut text).expect("it fits");
+        assert!(text.as_str().contains("coordinator: FlushStore (12.3 s)\n"), "{}", text.as_str());
+        assert!(text.as_str().contains("stage Names: tasks 1 done / 1 started / 1 known"), "{}", text.as_str());
+        assert!(text.as_str().contains("running: 0 task(s)\n"), "{}", text.as_str());
+
+        drop(inner);
+        assert_eq!(board.coordinator(), (CoordinatorOp::NextPhase, outer_since));
+        let mut restored = FixedString::<TEXT>::new();
+        let held = board.stage_stats.lock();
+        write_status(&board, Heading::Stopped { by: By::Terminate, stuck: true }, now, &mut restored).expect("it fits");
+        drop(held);
+        assert!(restored.as_str().contains("coordinator: NextPhase (13.3 s)\n"), "{}", restored.as_str());
+        assert!(restored.as_str().contains("stage memory: snapshot busy\n"), "{}", restored.as_str());
+
+        drop(outer);
+        assert_eq!(board.coordinator(), (CoordinatorOp::Idle, 0));
+        let mut idle = FixedString::<TEXT>::new();
+        write_status(&board, Heading::Asked { by: By::Info }, now, &mut idle).expect("it fits");
+        assert!(!idle.as_str().contains("coordinator:"), "{}", idle.as_str());
+    }
 
     #[test]
     fn board_counters_and_slots_are_128_byte_cache_padded() {
