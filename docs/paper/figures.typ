@@ -97,7 +97,7 @@
       #grid(
         columns: (1fr, 1fr),
         column-gutter: 6pt,
-        node([Cold Path], [Deforested isel (0 LIR allocs) → linear-scan RA], width: 100%, fill: surface, inset: 5pt),
+        node([Cold Path], [Streaming cold isel (0 LIR allocs) → linear-scan RA], width: 100%, fill: surface, inset: 5pt),
         node([Hot Path], [Acyclic e-graph, MemorySSA, Kahn + LPT LTO → full RA], width: 100%, fill: surface, inset: 5pt),
       )
     ],
@@ -230,7 +230,7 @@
       spacing: 4pt,
       node(
         [Cold: One Shared Witness Body],
-        [References & by-value dynamic stack alloc via deforested fast path],
+        [References & by-value dynamic stack alloc via streaming cold path],
         width: 100%,
         fill: white,
         stroke: 0.5pt + hairline-mid,
