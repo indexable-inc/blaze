@@ -439,9 +439,9 @@ const SEAM_LANGS: [LangItem; 13] = [
 
 fn lang_of(front: &Front2<'_>, item: LangItem) -> Result<Option<ItemKey>, crate::seam::LangRefusal> {
     match super::langs::find(&front.index, front.resolver, item) {
-        // A `#[lang]` member (`Future::poll`) is asked by its member key, as the lazy program asks
-        // it (keys.rs `asked_key`).
-        Ok(found) => Ok(found.map(|lib| super::keys::asked_key(front.names, lib))),
+        // A `#[lang]` member (`Future::poll`) is asked by its member key, filing its origin so
+        // `resolve_instance` / `assoc_parent` always sees its trait container.
+        Ok(found) => Ok(found.map(|lib| front.keys.file_asked_key(front.names, lib))),
         Err(why) => Err(crate::seam::LangRefusal { item, why }),
     }
 }
@@ -2517,7 +2517,7 @@ impl FrontEnd for Front2Program<'_> {
 
     /// By the library's `#[lang]` table, as [`super::langs::find`] reads a marked item.
     fn lang_named(&self, name: &str) -> Option<ItemKey> {
-        self.front.index.lang(name).map(|lib| super::keys::asked_key(self.front.names, lib))
+        self.front.index.lang(name).map(|lib| self.front.keys.file_asked_key(self.front.names, lib))
     }
 
     /// The Rust start the program was made with (start.rs [`super::start::Entry2::Rust`]);
@@ -2585,7 +2585,11 @@ impl FrontEnd for Front2Program<'_> {
         let lib = self.front.keys.library_in(names, tr)?;
         let mut declared = false;
         super::source::NamesSource::each_member(names, lib, &mut |m| declared |= m.kind == blaze_surface::ItemKind::Function && m.name == Some(name));
-        declared.then(|| super::keys::member_key_of(tr, MemberKind::Fn, name))
+        if !declared {
+            return None;
+        }
+        let tr = self.front.keys.item(lib).unwrap_or(tr);
+        Some(self.front.keys.member(tr, MemberKind::Fn, name).unwrap_or_else(|_| super::keys::member_key_of(tr, MemberKind::Fn, name)))
     }
 
     fn termination_report(&self) -> Option<ItemKey> {
@@ -2596,7 +2600,11 @@ impl FrontEnd for Front2Program<'_> {
         }
         let mut declared = false;
         super::source::NamesSource::each_member(self.front.names, lib, &mut |m| declared |= m.kind == blaze_surface::ItemKind::Function && m.name == Some("report"));
-        declared.then(|| super::keys::member_key_of(tr, MemberKind::Fn, "report"))
+        if !declared {
+            return None;
+        }
+        let tr = self.front.keys.item(lib).unwrap_or(tr);
+        Some(self.front.keys.member(tr, MemberKind::Fn, "report").unwrap_or_else(|_| super::keys::member_key_of(tr, MemberKind::Fn, "report")))
     }
 
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
@@ -2966,5 +2974,205 @@ fn main() {
             "object_table must build and cache BlobLike"
         );
         assert!(lazy.object_trait(trait_key).is_some(), "BlobLike object trait must be available");
+    }
+
+    fn resolve_with_fills<F: FrontEnd>(
+        lazy: &mut F,
+        anchor_row: usize,
+        item: blaze_typeck::ItemKey,
+        args: blaze_typeck::List,
+        ground: &mut blaze_typeck::PortableTys<'_>,
+    ) -> blaze_typeck::ItemKey {
+        for _ in 0..16 {
+            match lazy.resolve(anchor_row, item, args, ground) {
+                Ok((resolved, _)) => return resolved,
+                Err(blaze_typeck::ResolveError::Missing(_)) => {
+                    assert!(lazy.make_asked(anchor_row).expect("make_asked"), "expected fills for {item:?}");
+                }
+                Err(other) => panic!("unexpected resolve error for {item:?}: {other:?}"),
+            }
+        }
+        panic!("resolve did not converge for {item:?}");
+    }
+
+    /// Causal regression test for Linux `stage Scripts` 0%-CPU deadlock (Wave 14A):
+    /// `LazyProgram::drop_trait` / `lang_trait_fn` must file `Origin::Member` for `Drop::drop`,
+    /// `can_share_resolve` must refuse identity caching for unfiled/unloaded trait methods, and
+    /// `LazyProgram::resolve` must locate & file any unfiled member key BEFORE calling
+    /// `resolve_instance` so defaulted trait methods (notably `core::ops::Drop::drop`'s default
+    /// `pin_drop` no-op body) never misresolve to themselves instead of `impl Drop for Guard`.
+    #[test]
+    fn lazy_resolve_files_unfiled_defaulted_trait_and_drop_member_origins() {
+        use crate::front2::keys::{MemberKind, Origin, member_key_of};
+        use blaze_id::{ContentId, CrateItemKey};
+        use blaze_scope::graph::{CrateId, Sysroot};
+        use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};
+        use blaze_scope::task::Serial;
+        use blaze_surface::Edition;
+        use blaze_typeck::{PNode, PortableTys};
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+
+        const CORE: &str = r#"#![no_core]
+#![feature(no_core, lang_items)]
+pub mod marker {
+    #[lang = "pointee_sized"]
+    pub trait PointeeSized {}
+    #[lang = "meta_sized"]
+    pub trait MetaSized: PointeeSized {}
+    #[lang = "sized"]
+    pub trait Sized: MetaSized {}
+}
+pub mod ops {
+    #[lang = "drop"]
+    pub trait Drop {
+        fn drop(&mut self) {}
+    }
+}
+pub mod prelude {
+    pub mod v1 {
+        pub use crate::marker::Sized;
+        pub use crate::ops::Drop;
+    }
+    pub mod rust_2021 {
+        pub use super::v1::*;
+    }
+    pub mod rust_2024 {
+        pub use super::v1::*;
+    }
+}
+"#;
+
+        const APP: &str = r#"#![no_std]
+pub struct Guard<'a>(pub &'a mut u32);
+
+impl<'a> Drop for Guard<'a> {
+    fn drop(&mut self) {
+        *self.0 = 1;
+    }
+}
+
+pub trait Defaulted {
+    fn run(&self) -> u32 {
+        0
+    }
+}
+
+impl<'a> Defaulted for Guard<'a> {
+    fn run(&self) -> u32 {
+        42
+    }
+}
+
+pub fn anchor() {}
+"#;
+
+        struct MiniTexts;
+        impl<'a> SourceTexts<'a> for MiniTexts {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                match (krate, path) {
+                    (0, "/app/lib.rs") => Some(APP),
+                    (1, "/core/lib.rs") => Some(CORE),
+                    _ => None,
+                }
+            }
+        }
+
+        let mk = |name: &'static str, root: &'static str, deps: &'static [(&'static str, usize)]| CrateInput {
+            name,
+            key: CrateItemKey(ContentId::of("blaze-ladder drop origin test", name.as_bytes())),
+            edition: Edition::E2021,
+            implicit: Implicit {
+                std: StdIs::Rust,
+                prelude: Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false,
+                entry: false,
+            },
+            root,
+            shown_from: "/",
+            features: &[],
+            deps,
+            cfg: &[],
+            script: None,
+        };
+        let crates = [mk("app", "/app/lib.rs", &[("core", 1)]), mk("core", "/core/lib.rs", &[])];
+        let sysroot = Sysroot { core: Some(CrateId(1)), ..Sysroot::default() };
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let names = resolve_crates(&crates, sysroot, &MiniTexts, &Serial, erased.bump()).expect("resolve mini crates");
+        let sources = [SourceFile { path: "lib.rs", text: APP }];
+
+        let find_item = |target: &str| {
+            names
+                .items(0)
+                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(target)).then_some(checker_of(item)))
+                .unwrap_or_else(|| panic!("fixture item `{target}`"))
+        };
+        let guard_key = find_item("Guard");
+        let defaulted_key = find_item("Defaulted");
+        let anchor_key = find_item("anchor");
+
+        let mut lazy = LazyProgram::new(&names, &frame, &sources, Some(anchor_key), alloc).expect("lazy program");
+        let _checked = lazy.check_one(anchor_key).expect("check anchor");
+        let anchor_row = lazy.fn_index(anchor_key).expect("anchor row");
+
+        // 1. `drop_trait()` -> `lang_trait_fn(LangItem::Drop, "drop")` must file `Origin::Member`.
+        let (drop_tr, drop_fn) = lazy.drop_trait().expect("core Drop lang trait");
+        let drop_fn = drop_fn.expect("Drop::drop method key");
+        assert!(
+            matches!(
+                lazy.debug_origin(drop_fn),
+                Some(Origin::Member { container, kind: MemberKind::Fn, name })
+                    if *container == drop_tr && name.as_ref() == "drop"
+            ),
+            "lang_trait_fn must file Origin::Member for Drop::drop"
+        );
+
+        let mut ground = PortableTys::new_in(alloc);
+        let guard_ty = ground.intern(PNode::Adt(guard_key, blaze_typeck::List::EMPTY)).expect("Guard PTy");
+        let guard_args = ground.intern_list(&[guard_ty]).expect("Guard args");
+
+        // 2. Resolving `Drop::drop` for `Guard` must select `impl<'a> Drop for Guard<'a>::drop`,
+        //    NEVER `Drop::drop`'s default no-op body.
+        let resolved_drop = resolve_with_fills(&mut lazy, anchor_row, drop_fn, guard_args, &mut ground);
+        assert_ne!(
+            resolved_drop, drop_fn,
+            "Drop::drop for Guard must resolve to impl Drop::drop, not the trait default body"
+        );
+        assert!(
+            matches!(
+                lazy.debug_origin(resolved_drop),
+                Some(Origin::Member { container, kind: MemberKind::Fn, name })
+                    if *container != drop_tr && name.as_ref() == "drop"
+            ),
+            "resolved Drop::drop must be an impl member fn, got {:?}",
+            lazy.debug_origin(resolved_drop)
+        );
+
+        // 3. Unfiled non-lang defaulted trait method key: `can_share_resolve` refuses identity
+        //    poisoning and `resolve` locates + files its `Origin::Member` to select `impl Defaulted`.
+        let unfiled_run = member_key_of(defaulted_key, MemberKind::Fn, "run");
+        assert!(
+            lazy.debug_origin(unfiled_run).is_none(),
+            "precondition: Defaulted::run origin must not be filed yet"
+        );
+        assert!(
+            !lazy.can_share_resolve(unfiled_run, Some(unfiled_run)),
+            "unfiled member key must never poison SharedLazyFront with an identity resolution"
+        );
+        let resolved_run = resolve_with_fills(&mut lazy, anchor_row, unfiled_run, guard_args, &mut ground);
+        assert_ne!(
+            resolved_run, unfiled_run,
+            "unfiled Defaulted::run for Guard must resolve to impl Defaulted::run, not default body"
+        );
+        assert!(
+            matches!(
+                lazy.debug_origin(resolved_run),
+                Some(Origin::Member { container, kind: MemberKind::Fn, name })
+                    if *container != defaulted_key && name.as_ref() == "run"
+            ),
+            "resolved Defaulted::run must be an impl member fn, got {:?}",
+            lazy.debug_origin(resolved_run)
+        );
     }
 }
