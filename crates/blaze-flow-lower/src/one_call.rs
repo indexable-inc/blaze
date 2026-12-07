@@ -43,8 +43,8 @@ use blaze_query::Answer;
 use blaze_borrow::inst::{AskArgs, ImplWhere, Keyed, SelfHead, Unkeyed};
 use blaze_flow::{Origin, Place};
 use blaze_own::Vec;
-use blaze_typeck::region_facts::{ClauseView, Outlives, RegionsUnread};
-use blaze_typeck::regions::{Arity, Count, Region};
+use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, RegionsUnread};
+use blaze_typeck::regions::{Arity, Count, Region, RegionCol};
 use blaze_typeck::{ExprId, ItemKey, List, Name, PNode, PTy, PTys, Projected};
 
 use crate::builder::{Builder, Label, Site};
@@ -127,6 +127,7 @@ pub(crate) struct CallOneScratch<'b, A: Allocator> {
     seen: Vec<u32, A>,
     types: Vec<Arg, A>,
     args: Vec<Arg, A>,
+    filtered_args: Vec<Arg, A>,
     body_rows: Vec<(PTy, u32, u32), A>,
     held: Vec<u32, A>,
     closure_rows: Vec<(u32, PTy, u32, u32, u32, u32), A>,
@@ -148,6 +149,7 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
             seen: Vec::new_in(alloc),
             types: Vec::new_in(alloc),
             args: Vec::new_in(alloc),
+            filtered_args: Vec::new_in(alloc),
             body_rows: Vec::new_in(alloc),
             held: Vec::new_in(alloc),
             closure_rows: Vec::new_in(alloc),
@@ -168,6 +170,7 @@ impl<'b, A: Allocator + Copy> CallOneScratch<'b, A> {
         self.seen.clear();
         self.types.clear();
         self.args.clear();
+        self.filtered_args.clear();
         self.body_rows.clear();
         self.held.clear();
         self.closure_rows.clear();
@@ -491,6 +494,9 @@ struct CallSel<'s, F: Facts> {
     /// The checked record's table: a row's arguments and impl arguments are its types, and the
     /// caller's values' types are its types too (the walk's `Cx::types`).
     tys: PTys<'s>,
+    /// Synthetic augmented clause slices for associated items whose declared trait bounds
+    /// transitively imply `'static` via supertraits (`(assoc_item, lifetimes, views)`).
+    extra_assoc: &'s [(ItemKey, u32, &'s [ClauseView<'s>])],
 }
 
 /// Encodes a closure's laid [`crate::closure::SigSlot`]s into `out` as [`Region`]s for
@@ -698,6 +704,9 @@ impl<F: Facts> Selected for CallSel<'_, F> {
     /// (tools/switches.txt), so this one absence is as good as that answer.
     fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> blaze_borrow::Clauses<'_> {
         let Some(assoc_item) = self.facts.assoc_item(trait_, name) else { return Ok(Answer::absent()) };
+        if let Some(&(_, lts, views)) = self.extra_assoc.iter().find(|&&(k, _, _)| k == assoc_item) {
+            return Ok(Answer::have((lts, views)));
+        }
         self.item_clauses(assoc_item)
     }
     fn opaque_clauses(&self, opaque: ItemKey) -> blaze_borrow::Clauses<'_> {
@@ -1451,14 +1460,61 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, e),
         };
         self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &sc.closure_rows, &mut sc.seen, e)?;
-        let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+        let c_variadic = facts.callee(item).is_some_and(|c| c.c_variadic);
+        let use_filtered = !c_variadic
+            && sc.args.len() > sc.inputs.len()
+            && self.strip_legacy_const_args(e, g, &heads, &sc.args, &sc.inputs, &mut sc.filtered_args)?;
+        if !self.in_nested && self.sig_alias_outlives.is_none() {
+            let collected = self.collect_sig_alias_outlives(head_tys, own.regions().col, own.params().outlives());
+            self.sig_alias_outlives = Some(collected);
+        }
+        let mut all_bounds: Vec<ClauseView<'_>, A> = Vec::new_in(self.alloc);
+        let has_sig_alias_override = !self.in_nested
+            && self.sig_alias_outlives.as_ref().is_some_and(|extra| !extra.is_empty());
+        let effective_bounds: &[ClauseView<'_>] = if has_sig_alias_override
+            && let Some(extra) = self.sig_alias_outlives.as_ref()
+        {
+            all_bounds.extend_from_slice(bounds);
+            for (rc, rhs) in extra.iter() {
+                all_bounds.push(ClauseView { nth: u32::MAX, binders: 0, col: ColView::of(rc), outlives: Some(*rhs) });
+            }
+            &all_bounds[..]
+        } else {
+            bounds
+        };
+        let mut extra_assoc_cols: Vec<RegionCol<A>, A> = Vec::new_in(self.alloc);
+        let mut extra_assoc_meta: Vec<(ItemKey, u32, &[ClauseView<'_>], usize), A> = Vec::new_in(self.alloc);
+        self.collect_assoc_supertrait_static(g, head_tys, &mut extra_assoc_cols, &mut extra_assoc_meta, e)?;
+        let mut extra_assoc_views: Vec<ClauseView<'_>, A> = Vec::new_in(self.alloc);
+        let mut extra_assoc_ranges: Vec<(ItemKey, u32, usize, usize), A> = Vec::new_in(self.alloc);
+        for &(assoc_item, lts, orig_views, col_idx) in extra_assoc_meta.iter() {
+            let Some(rc) = extra_assoc_cols.get(col_idx) else { continue };
+            let lo = extra_assoc_views.len();
+            extra_assoc_views.extend_from_slice(orig_views);
+            extra_assoc_views.push(ClauseView { nth: u32::MAX, binders: 0, col: ColView::of(rc), outlives: Some(Region::Static) });
+            let hi = extra_assoc_views.len();
+            extra_assoc_ranges.push((assoc_item, lts, lo, hi));
+        }
+        let mut extra_assoc_slices: Vec<(ItemKey, u32, &[ClauseView<'_>]), A> = Vec::new_in(self.alloc);
+        for &(assoc_item, lts, lo, hi) in extra_assoc_ranges.iter() {
+            if let Some(slice) = extra_assoc_views.get(lo..hi) {
+                extra_assoc_slices.push((assoc_item, lts, slice));
+            }
+        }
+        let sel = CallSel {
+            rows: self.ck.call_selections(e),
+            body_rows: &self.ck.selected,
+            facts,
+            tys: self.tys,
+            extra_assoc: &extra_assoc_slices[..],
+        };
         let res = {
             let who = CallOwner {
                 item: owner,
                 uni: &self.uni,
                 params: &self.param_origs,
-                bounds,
-                sig: (!self.in_nested).then(|| {
+                bounds: effective_bounds,
+                sig: (!self.in_nested && !has_sig_alias_override).then(|| {
                     let c = own.regions().col;
                     Typed { ty: c.ty(), col: c.as_slice() }
                 }),
@@ -1468,10 +1524,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let mut sink = Sink { b: &mut self.b, static_, dyn_ph: &mut self.dyn_bound_placeholders, drop_next: drop_first };
             let mut cx = Cx { types: &caller, sig_types: &heads, selected: &sel, owner: &who, origins: &sc.col, out: &mut sink };
-            let c_variadic = facts.callee(item).is_some_and(|c| c.c_variadic);
-            let call_args = match sc.args.split_at_checked(sc.inputs.len()) {
-                Some((fixed, rest)) if c_variadic && !rest.is_empty() && rest.iter().all(|a| a.at.count().get() == 0) => fixed,
-                _ => &sc.args[..],
+            let call_args = if use_filtered {
+                &sc.filtered_args[..]
+            } else {
+                match sc.args.split_at_checked(sc.inputs.len()) {
+                    Some((fixed, rest)) if c_variadic && !rest.is_empty() && rest.iter().all(|a| a.at.count().get() == 0) => fixed,
+                    _ => &sc.args[..],
+                }
             };
             blaze_borrow::call_in(&mut cx, Callee::Fn(sig), GenericArgs { lifetimes, types: &sc.types }, call_args, dest, &mut sc.borrow)
         };
@@ -1482,6 +1541,513 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             return Ok(());
         }
         self.tie_closure_args(item, g, params, lifetimes, &sc.types, &sc.col, e)
+    }
+
+    /// Strips `#[rustc_legacy_const_generics]` arguments (e.g. `core::arch::aarch64::vget_lane_u64(v, 0)`,
+    /// `vshrn_n_u16(v, 4)`) from `args` so `blaze_borrow::call_in` sees only the fn's value inputs.
+    ///
+    /// Type-checking keeps legacy const arguments in `Expr::Call { args }` so every expression is
+    /// typed, while binding their constant values into the callee's generic argument list `g`
+    /// (`blaze-typeck/src/rules/legacy_const.rs`). This strips `extra = args.len() - inputs.len()`
+    /// arguments ONLY when:
+    /// 1. `e` is a plain-path call with no written generic arguments (`!last.has_args`, no
+    ///    anchor/lang — the exact rule of `rustc_ast_lowering::lower_legacy_const_generics`),
+    /// 2. `g` carries at least `extra` const generic arguments (`ConstValue`/`ConstParam`),
+    /// 3. every stripped argument has `0` region slots, a primitive scalar const type
+    ///    (`Int`/`Uint`/`Bool`/`Char`) matching its const generic's type, and a constant-form AST
+    ///    expression (literal, negated int literal, non-local path, or `BodyView::legacy_args`),
+    /// 4. the remaining `inputs.len()` arguments align slot-count- and head-compatibly with `inputs`.
+    fn strip_legacy_const_args(
+        &self,
+        e: ExprId,
+        g: List,
+        heads: &dyn RegionTypes,
+        args: &[Arg],
+        inputs: &[Typed<'_>],
+        out: &mut Vec<Arg, A>,
+    ) -> Result<bool, Refusal> {
+        const MAX_ARGS: usize = 64;
+        const MAX_EXTRA: usize = 16;
+        out.clear();
+        let n = args.len();
+        let m = inputs.len();
+        let Some(extra) = n.checked_sub(m) else {
+            return Ok(false);
+        };
+        if extra == 0 || n > MAX_ARGS || extra > MAX_EXTRA {
+            return Ok(false);
+        }
+        let blaze_typeck::Expr::Call { callee, args: ast_args_list } = self.expr(e)? else {
+            return Ok(false);
+        };
+        let blaze_typeck::Expr::Path(path_idx) = self.expr(callee)? else {
+            return Ok(false);
+        };
+        let Some(path) = usize::try_from(path_idx.0).ok().and_then(|ix| self.body.paths.get(ix)) else {
+            return Ok(false);
+        };
+        if path.anchor.is_some() || path.lang.is_some() {
+            return Ok(false);
+        }
+        let seg_start = usize::try_from(path.segments.start).unwrap_or(usize::MAX);
+        let seg_end = seg_start.checked_add(usize::try_from(path.segments.len).unwrap_or(usize::MAX));
+        let Some(segs) = seg_end.and_then(|end| self.body.segments.get(seg_start..end)) else {
+            return Ok(false);
+        };
+        if !segs.last().is_some_and(|last| !last.has_args) {
+            return Ok(false);
+        }
+        let arg_start = usize::try_from(ast_args_list.start).unwrap_or(usize::MAX);
+        let arg_end = arg_start.checked_add(usize::try_from(ast_args_list.len).unwrap_or(usize::MAX));
+        let Some(ast_args) = arg_end.and_then(|end| self.body.expr_lists.get(arg_start..end)) else {
+            return Ok(false);
+        };
+        if ast_args.len() != n {
+            return Ok(false);
+        }
+        // Collect the callee's const generic arguments (`ConstValue` carries its scalar type).
+        let mut const_tys: [Option<PTy>; MAX_EXTRA] = [None; MAX_EXTRA];
+        let mut n_const = 0usize;
+        for &ga in self.list(g, e)? {
+            match self.node(ga, e)? {
+                PNode::ConstValue { ty, .. } => {
+                    if n_const < MAX_EXTRA {
+                        const_tys[n_const] = Some(ty);
+                    }
+                    n_const += 1;
+                }
+                PNode::ConstParam(_) => {
+                    if n_const < MAX_EXTRA {
+                        const_tys[n_const] = None;
+                    }
+                    n_const += 1;
+                }
+                _ => {}
+            }
+        }
+        if n_const < extra {
+            return Ok(false);
+        }
+        let is_const_form = |arg_expr: ExprId| -> Result<bool, Refusal> {
+            if self.body.legacy_args.binary_search_by_key(&arg_expr, |&(id, _)| id).is_ok() {
+                return Ok(true);
+            }
+            let mut cur = arg_expr;
+            for _ in 0..16 {
+                match self.expr(cur)? {
+                    blaze_typeck::Expr::Paren(inner) => cur = inner,
+                    blaze_typeck::Expr::Lit(blaze_typeck::Lit::Int(_) | blaze_typeck::Lit::Bool(_) | blaze_typeck::Lit::Char) => {
+                        return Ok(true);
+                    }
+                    blaze_typeck::Expr::Unary { op: blaze_typeck::UnOp::Neg, operand } => {
+                        let mut o = operand;
+                        for _ in 0..16 {
+                            match self.expr(o)? {
+                                blaze_typeck::Expr::Paren(inner) => o = inner,
+                                blaze_typeck::Expr::Lit(blaze_typeck::Lit::Int(_)) => return Ok(true),
+                                _ => return Ok(false),
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    blaze_typeck::Expr::Path(_) => {
+                        return Ok(matches!(self.expr_def(cur), Some(blaze_typeck::Def::Const(_) | blaze_typeck::Def::TyParam(_))));
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            Ok(false)
+        };
+        let mut can_drop_mask: [u32; MAX_ARGS] = [0; MAX_ARGS];
+        for i in 0..n {
+            if args[i].at.count().get() != 0 {
+                continue;
+            }
+            let anode = self.node(args[i].ty, e)?;
+            if !matches!(anode, PNode::Int(_) | PNode::Uint(_) | PNode::Bool | PNode::Char) {
+                continue;
+            }
+            if !is_const_form(ast_args[i])? {
+                continue;
+            }
+            let mut mask = 0u32;
+            for (k, &cty_opt) in const_tys[..extra].iter().enumerate() {
+                let ty_ok = match cty_opt {
+                    Some(cty) => self.node(cty, e)? == anode,
+                    None => true,
+                };
+                if ty_ok {
+                    mask |= 1u32 << k;
+                }
+            }
+            can_drop_mask[i] = mask;
+        }
+        let matches_input = |arg: &Arg, input: Typed<'_>| -> Result<bool, Refusal> {
+            let Ok(in_count) = heads.count(input.ty) else {
+                return Ok(false);
+            };
+            let Ok(inode) = heads.node(input.ty) else {
+                return Ok(false);
+            };
+            if matches!(inode, PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer) {
+                return Ok(true);
+            }
+            if arg.at.count().get() < in_count.get() {
+                return Ok(false);
+            }
+            let anode = self.node(arg.ty, e)?;
+            Ok(match (anode, inode) {
+                (PNode::Bool, PNode::Bool)
+                | (PNode::Char, PNode::Char)
+                | (PNode::Str, PNode::Str)
+                | (PNode::Never, PNode::Never)
+                | (PNode::OutRef(_), PNode::OutRef(_))
+                | (PNode::Slice(_), PNode::Slice(_))
+                | (PNode::Array(_, _), PNode::Array(_, _))
+                | (PNode::Tuple(_), PNode::Tuple(_))
+                | (PNode::Record(_, _), PNode::Record(_, _))
+                | (PNode::Union(_), PNode::Union(_))
+                | (PNode::FnPtr(_, _), PNode::FnPtr(_, _))
+                | (PNode::Dynamic(_), PNode::Dynamic(_))
+                | (PNode::Pat(_, _), PNode::Pat(_, _)) => true,
+                (PNode::Int(a), PNode::Int(b)) => a == b,
+                (PNode::Uint(a), PNode::Uint(b)) => a == b,
+                (PNode::Float(a), PNode::Float(b)) => a == b,
+                (PNode::Ref(a, _), PNode::Ref(b, _)) | (PNode::Ptr(a, _), PNode::Ptr(b, _)) => a == b,
+                (PNode::Adt(a, _), PNode::Adt(b, _)) | (PNode::Foreign(a), PNode::Foreign(b)) => a == b,
+                _ => false,
+            })
+        };
+        // DP over `(i, k)` where `i` is argument index (`0..=n`) and `k` is number of dropped
+        // legacy const arguments so far (`0..=extra`), so matched value input index is `j = i - k`.
+        let stride = extra + 1;
+        let mut can: Vec<bool, A> = Vec::from_elem_in(false, (n + 1) * stride, self.alloc);
+        can[n * stride + extra] = true;
+        for i in (0..n).rev() {
+            let k_lo = i.saturating_sub(m);
+            let k_hi = i.min(extra);
+            for k in k_lo..=k_hi {
+                let j = i - k;
+                let keep_ok = j < m && can[(i + 1) * stride + k] && matches_input(&args[i], inputs[j])?;
+                let drop_ok = k < extra && can[(i + 1) * stride + (k + 1)] && ((can_drop_mask[i] & (1u32 << k)) != 0);
+                can[i * stride + k] = keep_ok || drop_ok;
+            }
+        }
+        if !can[0] {
+            return Ok(false);
+        }
+        // Reconstruct `m` value arguments (preferring keeping non-const args and dropping const
+        // args when both match an identical 0-slot scalar input).
+        let mut k = 0usize;
+        for i in 0..n {
+            let j = i - k;
+            let keep_ok = j < m && can[(i + 1) * stride + k] && matches_input(&args[i], inputs[j])?;
+            let drop_ok = k < extra && can[(i + 1) * stride + (k + 1)] && ((can_drop_mask[i] & (1u32 << k)) != 0);
+            if keep_ok && (!drop_ok || can_drop_mask[i] == 0) {
+                out.push(args[i]);
+            } else if drop_ok {
+                k += 1;
+            } else {
+                out.clear();
+                return Ok(false);
+            }
+        }
+        if out.len() != m || k != extra {
+            out.clear();
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Walks the body owner's head signature column (`head_tys`, `sig_col`) once per body and
+    /// extracts RFC 1214 ADT-implied outlives bounds on `PNode::Alias` type arguments (e.g.
+    /// `&mut MutexGuard<'g, C::RawMutex, T>` where `MutexGuard` holds `&'a Mutex<R, T>` implies
+    /// `C::RawMutex: 'g`). When at least one ADT-implied alias bound is present, also captures
+    /// `&'r <Alias>` bounds from the signature and prunes any weaker bound strictly dominated by a
+    /// known `long: short` region outlives edge (e.g. `'g: 'm`), so `blaze-borrow`'s
+    /// `alias_assumed_outlives` sees the maximal unique bound `C::RawMutex: 'g` directly.
+    fn collect_sig_alias_outlives(
+        &self,
+        head_tys: PTys<'_>,
+        sig_col: ColView<'_>,
+        own_outlives: &[(Region, Region)],
+    ) -> Vec<(RegionCol<A>, Region), A> {
+        let mut raw: Vec<(RegionCol<A>, Region), A> = Vec::new_in(self.alloc);
+        let facts: &'b F = self.facts;
+        let arity = FactsArity { facts };
+        let slots = sig_col.as_slice();
+        let mut stack: Vec<(PTy, Option<Region>), A> = Vec::new_in(self.alloc);
+        stack.push((sig_col.ty(), None));
+        let mut cursor = 0usize;
+        let mut steps = 0u32;
+        let mut has_adt_alias = false;
+        let mut extracted: Vec<(u32, Region), A> = Vec::new_in(self.alloc);
+        let mut edges: Vec<(Region, Region), A> = Vec::new_in(self.alloc);
+        edges.extend_from_slice(own_outlives);
+        if let Some((_, implied_rs)) = facts.implied_bounds() {
+            edges.extend_from_slice(implied_rs);
+        }
+        while let Some((t, under)) = stack.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                break;
+            }
+            let Ok(node) = head_tys.node(t) else { break };
+            let Ok(own_u32) = blaze_typeck::regions::region_arity(t, node, &arity) else { break };
+            let Ok(own_len) = usize::try_from(own_u32) else { break };
+            let Some(end) = cursor.checked_add(own_len) else { break };
+            let Some(own_slots) = slots.get(cursor..end) else { break };
+            let node_start = cursor;
+            cursor = end;
+            if let Some(u) = under {
+                for &r in own_slots {
+                    if matches!(r, Region::Param(_) | Region::Static) && r != u && !edges.contains(&(r, u)) {
+                        edges.push((r, u));
+                    }
+                }
+            }
+            match node {
+                PNode::Alias { args: l, .. } => {
+                    if let Some(u) = under
+                        && let Ok(total_u32) = blaze_typeck::regions::slots(head_tys, t, &arity, self.alloc)
+                        && let Ok(total) = usize::try_from(total_u32)
+                        && let Some(alias_end) = node_start.checked_add(total)
+                        && let Some(alias_slots) = slots.get(node_start..alias_end)
+                        && let Ok(rc) = RegionCol::lay(head_tys, t, &arity, alias_slots, self.alloc)
+                    {
+                        raw.push((rc, u));
+                    }
+                    let Ok(xs) = head_tys.list(l) else { break };
+                    for &c in xs.iter().rev() {
+                        stack.push((c, under));
+                    }
+                }
+                PNode::Adt(adt_key, args_list) => {
+                    let Ok(args) = head_tys.list(args_list) else { break };
+                    if let Some(af) = facts.adt(adt_key)
+                        && af.lifetimes > 0
+                        && args.iter().any(|&a| matches!(head_tys.node(a), Ok(PNode::Alias { .. })))
+                    {
+                        extracted.clear();
+                        crate::param_outlives::extract_adt_param_outlives(facts, head_tys, adt_key, af.is_enum, &mut extracted, self.alloc);
+                        if !extracted.is_empty() {
+                            // Compute each type argument's slot slice inside `slots[cursor..]`.
+                            let mut arg_spans: Vec<(usize, usize), A> = Vec::with_capacity_in(args.len(), self.alloc);
+                            let mut cur_off = cursor;
+                            let mut spans_ok = true;
+                            for &a in args.iter() {
+                                let Ok(ac) = blaze_typeck::regions::slots(head_tys, a, &arity, self.alloc) else {
+                                    spans_ok = false;
+                                    break;
+                                };
+                                let Ok(ac_usize) = usize::try_from(ac) else {
+                                    spans_ok = false;
+                                    break;
+                                };
+                                let Some(next_off) = cur_off.checked_add(ac_usize) else {
+                                    spans_ok = false;
+                                    break;
+                                };
+                                if next_off > slots.len() {
+                                    spans_ok = false;
+                                    break;
+                                }
+                                arg_spans.push((cur_off, next_off));
+                                cur_off = next_off;
+                            }
+                            if spans_ok {
+                                for &(p, r) in extracted.iter() {
+                                    let Ok(p_ix) = usize::try_from(p) else { continue };
+                                    let (Some(&arg_ty), Some(&(alo, ahi))) = (args.get(p_ix), arg_spans.get(p_ix)) else { continue };
+                                    if !matches!(head_tys.node(arg_ty), Ok(PNode::Alias { .. })) {
+                                        continue;
+                                    }
+                                    let rhs = match r {
+                                        Region::Static => Region::Static,
+                                        Region::Param(li) => {
+                                            let Some(&mapped) = usize::try_from(li).ok().and_then(|ix| own_slots.get(ix)) else { continue };
+                                            if !matches!(mapped, Region::Param(_) | Region::Static) {
+                                                continue;
+                                            }
+                                            mapped
+                                        }
+                                        Region::Late { .. } => continue,
+                                    };
+                                    let Some(arg_slots) = slots.get(alo..ahi) else { continue };
+                                    if let Ok(rc) = RegionCol::lay(head_tys, arg_ty, &arity, arg_slots, self.alloc) {
+                                        has_adt_alias = true;
+                                        raw.push((rc, rhs));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for &c in args.iter().rev() {
+                        stack.push((c, under));
+                    }
+                }
+                PNode::Ref(_, c) | PNode::OutRef(c) => {
+                    let next_under = own_slots.first().copied().filter(|r| matches!(r, Region::Param(_) | Region::Static));
+                    stack.push((c, next_under));
+                }
+                PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+                    stack.push((c, under));
+                }
+                PNode::Tuple(l)
+                | PNode::Record(_, l)
+                | PNode::Union(l)
+                | PNode::FnDef(_, l)
+                | PNode::FnPtr(l, _)
+                | PNode::Opaque(_, l)
+                | PNode::Dynamic(l)
+                | PNode::ExTrait(_, l) => {
+                    let Ok(xs) = head_tys.list(l) else { break };
+                    for &c in xs.iter().rev() {
+                        stack.push((c, under));
+                    }
+                }
+                PNode::ExProj { args, term, .. } => {
+                    stack.push((term, under));
+                    let Ok(xs) = head_tys.list(args) else { break };
+                    for &c in xs.iter().rev() {
+                        stack.push((c, under));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !has_adt_alias {
+            return Vec::new_in(self.alloc);
+        }
+        let region_outlives = |long: Region, short: Region| -> bool {
+            if long == short || long == Region::Static {
+                return true;
+            }
+            let mut visited: [Option<Region>; 16] = [None; 16];
+            let mut vlen = 1usize;
+            visited[0] = Some(long);
+            let mut i = 0usize;
+            while i < vlen {
+                let Some(cur) = visited[i] else { break };
+                i += 1;
+                for &(a, b) in edges.iter() {
+                    if a != cur {
+                        continue;
+                    }
+                    if b == short {
+                        return true;
+                    }
+                    if !visited[..vlen].contains(&Some(b)) && vlen < visited.len() {
+                        visited[vlen] = Some(b);
+                        vlen += 1;
+                    }
+                }
+            }
+            false
+        };
+        let mut out: Vec<(RegionCol<A>, Region), A> = Vec::new_in(self.alloc);
+        for (idx, (rc, rhs)) in raw.iter().enumerate() {
+            let dominated = raw.iter().enumerate().any(|(j, (orc, orhs))| {
+                if j == idx || orc.ty() != rc.ty() || orc.as_slice() != rc.as_slice() {
+                    return false;
+                }
+                if *orhs == *rhs {
+                    j < idx
+                } else {
+                    region_outlives(*orhs, *rhs) && !region_outlives(*rhs, *orhs)
+                }
+            });
+            if !dominated {
+                if let Ok(cloned) = RegionCol::lay(head_tys, rc.ty(), &arity, rc.as_slice(), self.alloc) {
+                    out.push((cloned, *rhs));
+                }
+            }
+        }
+        out
+    }
+
+    /// Scans the call's generic arguments `g` for associated-type projections `PNode::Alias`
+    /// whose declared item bounds transitively imply `'static` via supertraits (e.g.
+    /// `type OutputSize: ArraySize` where `ArraySize: Unsigned` and `Unsigned: 'static`).
+    /// When the associated item's head clauses lack a direct `outlives: Some(..)` entry, builds
+    /// a synthetic `RegionCol` for `Self::Assoc` so `CallSel::assoc_clauses` surfaces the
+    /// transitive `Self::Assoc: 'static` bound to `blaze-borrow`'s `alias_assumed_outlives`.
+    fn collect_assoc_supertrait_static<'h>(
+        &self,
+        g: List,
+        head_tys: PTys<'h>,
+        cols_out: &mut Vec<RegionCol<A>, A>,
+        meta_out: &mut Vec<(ItemKey, u32, &'b [ClauseView<'b>], usize), A>,
+        e: ExprId,
+    ) -> Result<(), Refusal> {
+        let facts: &'b F = self.facts;
+        let regions = facts.regions();
+        let arity = FactsArity { facts };
+        let mut seen_items: Vec<ItemKey, A> = Vec::new_in(self.alloc);
+        let mut work: Vec<PTy, A> = Vec::new_in(self.alloc);
+        work.extend_from_slice(self.list(g, e)?);
+        let mut steps = 0u32;
+        let mut super_regs: Vec<Region, A> = Vec::new_in(self.alloc);
+        while let Some(t) = work.pop() {
+            steps += 1;
+            if steps > MOST_POSITIONS {
+                break;
+            }
+            match self.node(t, e)? {
+                PNode::Alias { trait_, name, args } => {
+                    work.extend_from_slice(self.list(args, e)?);
+                    let Some(assoc_item) = facts.assoc_item(trait_, name) else { continue };
+                    if seen_items.contains(&assoc_item) {
+                        continue;
+                    }
+                    seen_items.push(assoc_item);
+                    let Ok(views) = regions.clauses(assoc_item) else { continue };
+                    let Ok(lp) = regions.lifetime_params(assoc_item) else { continue };
+                    if views.iter().any(|cv| cv.outlives.is_some() && cv.binders == 0) {
+                        continue;
+                    }
+                    for cv in views.iter() {
+                        if cv.binders != 0 || cv.outlives.is_some() {
+                            continue;
+                        }
+                        let Ok(PNode::ExTrait(bound_tr, tr_args_list)) = head_tys.node(cv.col.ty()) else { continue };
+                        let Ok(tr_args) = head_tys.list(tr_args_list) else { continue };
+                        let Some(&self_ty) = tr_args.first() else { continue };
+                        let Ok(PNode::Alias { trait_: st_tr, name: st_name, .. }) = head_tys.node(self_ty) else { continue };
+                        if st_tr != trait_ || st_name != name {
+                            continue;
+                        }
+                        super_regs.clear();
+                        crate::param_outlives::collect_supertrait_self_outlives(
+                            regions,
+                            head_tys,
+                            bound_tr,
+                            cv.col.own(),
+                            &mut super_regs,
+                            self.alloc,
+                        );
+                        if !super_regs.contains(&Region::Static) {
+                            continue;
+                        }
+                        let Some(self_slots) = cv.col.child(0) else { continue };
+                        if let Ok(rc) = RegionCol::lay(head_tys, self_ty, &arity, self_slots, self.alloc) {
+                            let col_idx = cols_out.len();
+                            cols_out.push(rc);
+                            meta_out.push((assoc_item, lp.count(), views, col_idx));
+                            break;
+                        }
+                    }
+                }
+                PNode::Ref(_, c) | PNode::OutRef(c) | PNode::Ptr(_, c) | PNode::Slice(c) | PNode::Array(c, _) | PNode::Pat(c, _) => {
+                    work.push(c);
+                }
+                PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) | PNode::Adt(_, l) | PNode::Opaque(_, l) => {
+                    work.extend_from_slice(self.list(l, e)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Relates a call through an `Fn*` callable (`F: Fn*(..)` or `dyn Fn*(..)`) using
@@ -1589,7 +2155,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let head_tys = facts.region_tys().unwrap_or(self.tys);
             self.seed_owner_params(head_tys, own_opt.map(|own| own.regions().col.ty()), bounds, &[], &mut sc.seen, e)?;
-            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
             let output = match out_match {
                 Some((ty, col)) => Typed { ty, col },
                 // When the callable has no `Output = ..` clause (so returns `()`, 0 slots), pass
@@ -1892,7 +2458,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &sc.closure_rows, &mut sc.seen, e)?;
             let own_opt = Some(own);
-            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
             let mut buffered_subsets: Vec<(Origin, Origin), A> = Vec::new_in(self.alloc);
             let proven = {
                 let who = CallOwner {
@@ -2067,7 +2633,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             self.seed_owner_params(head_tys, Some(own.regions().col.ty()), bounds, &[], &mut sc.seen, e)?;
             let own_opt = Some(own);
-            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys };
+            let sel = CallSel { rows: self.ck.call_selections(e), body_rows: &self.ck.selected, facts, tys: self.tys, extra_assoc: &[] };
             let field_typed = Typed { ty: col.ty(), col: col.as_slice() };
             let fields = [field_typed];
             let callee = Callee::Ctor { adt, variant, lifetimes, fields: &fields, output: field_typed };
@@ -2686,7 +3252,7 @@ mod keyed {
     }
 
     fn ask(r: &Rows, args: &dyn AskArgs) -> Selection<'static> {
-        let sel = CallSel { rows: &r.rows, body_rows: &[], facts: &World, tys: r.fx.t.view() };
+        let sel = CallSel { rows: &r.rows, body_rows: &[], facts: &World, tys: r.fx.t.view(), extra_assoc: &[] };
         match sel.select_keyed(Ask { trait_: r.trait_, name: None, written: r.u8_ }, args) {
             Selection::Not(why) => Selection::Not(why),
             Selection::Impl { .. } => panic!("no row here selects an impl"),

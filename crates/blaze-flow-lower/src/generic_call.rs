@@ -568,6 +568,9 @@ pub(crate) enum ImplAssocSlot {
 impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'b, 'c, F, A, R> {
     /// Maps each position of `<Self as Trait>::assoc_name` to an exact position of `self_arg_ty`
     /// (or `'static`) by reading `imp`'s filed `impl_header` and `impl_assoc` columns.
+    /// Also resolves forwarding `Deref::Target` projections (such as `impl<P: Deref> Deref for
+    /// Pin<P> { type Target = P::Target; }` over `&'a mut T`, `&'a T`, or another `Deref` ADT)
+    /// up to bounded depth.
     /// Returns `Ok(None)` when either column is unread or cannot be aligned position-for-position.
     pub(crate) fn map_impl_assoc_slots(
         &self,
@@ -578,6 +581,24 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         expected_out: u32,
         e: ExprId,
     ) -> Result<Option<Vec<ImplAssocSlot, A>>, Refusal> {
+        self.map_impl_assoc_slots_depth(imp, assoc_name, self_arg_ty, self_pos_count, Some(expected_out), 0, e)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bounded recursive associated-type slot mapping")]
+    fn map_impl_assoc_slots_depth(
+        &self,
+        imp: ItemKey,
+        assoc_name: blaze_typeck::Name,
+        self_arg_ty: PTy,
+        self_pos_count: u32,
+        expected_out: Option<u32>,
+        depth: u32,
+        e: ExprId,
+    ) -> Result<Option<Vec<ImplAssocSlot, A>>, Refusal> {
+        const MAX_ASSOC_DEPTH: u32 = 8;
+        if depth > MAX_ASSOC_DEPTH {
+            return Ok(None);
+        }
         let facts: &'b F = self.facts;
         let regions = facts.regions();
         let Ok((self_col, _)) = regions.impl_header(imp) else {
@@ -589,9 +610,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         let arity = crate::one_call::FactsArity { facts };
         let heads = blaze_borrow::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
         // Step 1: align `self_col.ty()` (in `heads`) with `self_arg_ty` (in `self.tys`) to bind
-        // each impl type param `Param(ip)` to `(pos_start, pos_len)` and each impl lifetime param
-        // `Region::Param(ir)` to `pos_idx` in `0..self_pos_count`.
-        let mut param_span: Vec<(u32, u32, u32), A> = Vec::new_in(self.alloc);
+        // each impl type param `Param(ip)` to `(pos_start, pos_len, actual_ty)` and each impl
+        // lifetime param `Region::Param(ir)` to `pos_idx` in `0..self_pos_count`.
+        let mut param_span: Vec<(u32, u32, u32, PTy), A> = Vec::new_in(self.alloc);
         let mut reg_pos: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
         let mut work: Vec<(PTy, &[Region], PTy, u32), A> = Vec::new_in(self.alloc);
         work.push((self_col.ty(), self_col.as_slice(), self_arg_ty, 0));
@@ -607,12 +628,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             match (dnode, self.node(act, e)?) {
                 (PNode::Param(ip), _) => {
                     let len = self.npos(act, e)?;
-                    if let Some(&(_, ps, pl)) = param_span.iter().find(|&&(q, _, _)| q == ip) {
-                        if ps != pos_off || pl != len {
+                    if let Some(&(_, ps, pl, pa)) = param_span.iter().find(|&&(q, _, _, _)| q == ip) {
+                        if ps != pos_off || pl != len || pa != act {
                             return Ok(None);
                         }
                     } else {
-                        param_span.push((ip, pos_off, len));
+                        param_span.push((ip, pos_off, len, act));
                     }
                 }
                 (PNode::Ref(_, di), PNode::Ref(_, ai)) => {
@@ -701,13 +722,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             Ty(PTy, &'r [Region]),
             Slot(ImplAssocSlot),
         }
-        let mut out: Vec<ImplAssocSlot, A> = Vec::with_capacity_in(expected_out as usize, self.alloc);
+        let cap = expected_out.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let mut out: Vec<ImplAssocSlot, A> = Vec::with_capacity_in(cap, self.alloc);
         let mut ostack: Vec<OutStep<'_>, A> = Vec::new_in(self.alloc);
         ostack.push(OutStep::Ty(assoc_col.ty(), assoc_col.as_slice()));
         let mut osteps = 0u32;
+        let out_limit = expected_out.unwrap_or(MOST_POSITIONS);
         while let Some(step) = ostack.pop() {
             osteps += 1;
-            if osteps > MOST_POSITIONS || out.len() as u32 > expected_out {
+            if osteps > MOST_POSITIONS || u32::try_from(out.len()).is_err_and(|_| true) || u32::try_from(out.len()).is_ok_and(|n| n > out_limit) {
                 return Ok(None);
             }
             let (decl, dslots) = match step {
@@ -729,14 +752,71 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             };
             match dnode {
                 PNode::Param(ip) => {
-                    let Some(&(_, start, len)) = param_span.iter().find(|&&(q, _, _)| q == ip) else {
+                    let Some(&(_, start, len, _)) = param_span.iter().find(|&&(q, _, _, _)| q == ip) else {
                         return Ok(None);
                     };
-                    if start + len > self_pos_count {
+                    if start.checked_add(len).is_none_or(|end| end > self_pos_count) {
                         return Ok(None);
                     }
                     for j in 0..len {
                         out.push(ImplAssocSlot::SelfPos(start + j));
+                    }
+                }
+                PNode::Alias { trait_: inner_tr, name: inner_name, .. } if inner_name == blaze_typeck::Name::of("Target") && dslots.is_empty() => {
+                    let Ok(dkids) = blaze_borrow::RegionTypes::kids(&heads, decl) else { return Ok(None) };
+                    if dkids.len() != 1 {
+                        return Ok(None);
+                    }
+                    let Some(d0) = dkids.get(0) else { return Ok(None) };
+                    let Ok(PNode::Param(ip)) = blaze_borrow::RegionTypes::node(&heads, d0) else { return Ok(None) };
+                    let Some(&(_, start, len, act_ty)) = param_span.iter().find(|&&(q, _, _, _)| q == ip) else {
+                        return Ok(None);
+                    };
+                    if start.checked_add(len).is_none_or(|end| end > self_pos_count) {
+                        return Ok(None);
+                    }
+                    match self.node(act_ty, e)? {
+                        // Builtin `impl<T: ?Sized> Deref for &T / &mut T { type Target = T; }`:
+                        // slot `start` is the reference's own lifetime; `start + 1 .. start + len`
+                        // are `T`'s exact positions in pre-order.
+                        PNode::Ref(_, inner_ty) => {
+                            let Some(target_len) = len.checked_sub(1) else { return Ok(None) };
+                            if self.npos(inner_ty, e)? != target_len {
+                                return Ok(None);
+                            }
+                            for j in 0..target_len {
+                                out.push(ImplAssocSlot::SelfPos(start + 1 + j));
+                            }
+                        }
+                        // Forwarding `Deref::Target` through another ADT (e.g. `Pin<Box<T, A>>` or
+                        // `Pin<Pin<&mut T>>`): verify the inner impl implements `inner_tr` when its
+                        // trait header is filed, then map and offset its slots into `start..start+len`.
+                        PNode::Adt(inner_adt, _) => {
+                            let Some(inner_imp) = facts.deref_impl(inner_adt) else { return Ok(None) };
+                            if let Ok((_, Some(inner_tc))) = regions.impl_header(inner_imp) {
+                                let Ok(PNode::ExTrait(impl_tr, _)) = blaze_borrow::RegionTypes::node(&heads, inner_tc.ty()) else {
+                                    return Ok(None);
+                                };
+                                if impl_tr != inner_tr {
+                                    return Ok(None);
+                                }
+                            }
+                            let Some(inner_slots) = self.map_impl_assoc_slots_depth(inner_imp, inner_name, act_ty, len, None, depth + 1, e)? else {
+                                return Ok(None);
+                            };
+                            for slot in inner_slots.iter() {
+                                match *slot {
+                                    ImplAssocSlot::SelfPos(p) => {
+                                        if p >= len {
+                                            return Ok(None);
+                                        }
+                                        out.push(ImplAssocSlot::SelfPos(start + p));
+                                    }
+                                    ImplAssocSlot::Static => out.push(ImplAssocSlot::Static),
+                                }
+                            }
+                        }
+                        _ => return Ok(None),
                     }
                 }
                 PNode::Ref(_, di) => {
@@ -811,7 +891,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
                 _ => return Ok(None),
             }
         }
-        if out.len() as u32 != expected_out {
+        if let Some(exp) = expected_out
+            && u32::try_from(out.len()).ok() != Some(exp)
+        {
             return Ok(None);
         }
         Ok(Some(out))
