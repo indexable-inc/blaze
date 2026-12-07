@@ -64,7 +64,8 @@ pub mod head {
     /// The length of the item's text the record was lowered from: a view is made only with
     /// a text of this length ([`super::open`]).
     pub const ITEM_LEN: usize = 30;
-    /// Item-relative offset of a fn body's opening brace. Absent for declarations.
+    /// Item-relative offset of a function body's opening brace or a static's initializer `=`.
+    /// Absent for declarations.
     pub const FN_TEXT_PREFIX: usize = 31;
     /// `requires(...)` precondition expression ids in `ids` (`start`, `len`).
     pub const REQUIRES: usize = 32;
@@ -576,13 +577,18 @@ impl<'b> View<'b> {
         self.item
     }
 
-    /// The text checked by a frozen function definition ends at its body's opening brace.
-    /// Declarations and const/static initializers keep their whole-text check.
+    /// A frozen function definition checks its text up to the opening brace, and a static
+    /// definition up to its initializer's equals sign. Consts and declarations check all text.
     pub fn fn_text_prefix(&self, detail: blaze_surface::ItemDetail) -> Result<Option<u32>, TextAt> {
-        let (blaze_surface::ItemDetail::Fn { .. }, Some(end)) = (detail, self.head_opt(head::FN_TEXT_PREFIX)) else {
+        let delimiter = match detail {
+            blaze_surface::ItemDetail::Fn { .. } => b'{',
+            blaze_surface::ItemDetail::Static { .. } => b'=',
+            _ => return Ok(None),
+        };
+        let Some(end) = self.head_opt(head::FN_TEXT_PREFIX) else {
             return Ok(None);
         };
-        if self.item.as_bytes().get(end as usize) != Some(&b'{') {
+        if self.item.as_bytes().get(end as usize) != Some(&delimiter) {
             return Err(TextAt::Malformed(self.range(Range::new(0, end))));
         }
         Ok(Some(end))

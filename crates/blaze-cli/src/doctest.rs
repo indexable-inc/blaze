@@ -15,8 +15,8 @@
 //!   is reported as `NOT RUN` (failing the run) and never silently reported green (Rule 3).
 
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicU64, Ordering};
 
+use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass};
 use blaze_own::{AString, Alloc, String as OwnString};
 use blaze_own::cap::{String, Vec};
@@ -33,9 +33,6 @@ use bstd::path::Path;
 use crate::test_args::TestArgs;
 use crate::{CliError, Command, Flags, Phases, Status};
 
-/// Monotonic sequence counter for ephemeral doctest workspace directories.
-static DOCTEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
 /// Maximum number of source files walked for one library crate (Rule 18).
 const MAX_CRATE_FILES: usize = 1024;
 
@@ -49,6 +46,15 @@ pub(crate) enum DoctestEdition {
 }
 
 impl DoctestEdition {
+    const fn syntax(self) -> edition::Edition {
+        match self {
+            Self::E2015 => edition::Edition::Edition2015,
+            Self::E2018 => edition::Edition::Edition2018,
+            Self::E2021 => edition::Edition::Edition2021,
+            Self::E2024 => edition::Edition::Edition2024,
+        }
+    }
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::E2015 => "2015",
@@ -88,6 +94,8 @@ pub(crate) struct Doctest<'a> {
     pub(crate) file: Guarded<'a, String>,
     /// 1-based source line number of the opening fence.
     pub(crate) line: u32,
+    /// Byte offset of the physical comment or doc attribute holding the opening fence.
+    source_at: usize,
     /// Execution mode (`Run`, `NoRun`, `CompileFail`, `ShouldPanic`).
     pub(crate) kind: DoctestKind<'a>,
     /// Fence carried `ignore` or `ignore-*`.
@@ -112,6 +120,7 @@ impl<'a> Doctest<'a> {
 /// One logical doc-comment line with its 1-based source line number.
 struct DocLine<'a> {
     line: u32,
+    source_at: usize,
     text: AString<'a>,
 }
 
@@ -125,6 +134,7 @@ struct DocBlock<'a> {
 pub(crate) struct DoctestSummary {
     pub(crate) total: u32,
     pub(crate) passed: u32,
+    pub(crate) reused: u32,
     pub(crate) failed: u32,
     pub(crate) ignored: u32,
     pub(crate) not_run: u32,
@@ -224,6 +234,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
                     blocks: &mut Vec<DocBlock<'a>>,
                     inner: bool,
                     doc_line: u32,
+                    source_at: usize,
                     text: &str| {
         if let Some((cur_inner, _)) = cur.as_ref()
             && *cur_inner != inner
@@ -232,7 +243,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
         }
         let (_, block) = cur.get_or_insert_with(|| with alloc = alloc { (inner, DocBlock { lines: Scratch::new() }) });
         with alloc = alloc {
-            block.lines.push(DocLine { line: doc_line, text: OwnString::from_str_in(text, alloc) });
+            block.lines.push(DocLine { line: doc_line, source_at, text: OwnString::from_str_in(text, alloc) });
         }
     };
 
@@ -266,14 +277,14 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
                 if !rest.starts_with('/') {
                     let body = rest.strip_suffix('\r').unwrap_or(rest);
                     let body = body.strip_prefix(' ').unwrap_or(body);
-                    push_doc(&mut cur, &mut blocks, false, start_line, body);
+                    push_doc(&mut cur, &mut blocks, false, start_line, i, body);
                 } else {
                     flush(&mut cur, &mut blocks);
                 }
             } else if let Some(rest) = raw.strip_prefix("//!") {
                 let body = rest.strip_suffix('\r').unwrap_or(rest);
                 let body = body.strip_prefix(' ').unwrap_or(body);
-                push_doc(&mut cur, &mut blocks, true, start_line, body);
+                push_doc(&mut cur, &mut blocks, true, start_line, i, body);
             } else {
                 flush(&mut cur, &mut blocks);
             }
@@ -288,10 +299,10 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
             let raw = &source[i..end_idx];
             if raw.len() >= 5 && raw.starts_with("/**") && !raw.starts_with("/***") && raw.ends_with("*/") {
                 let inner_text = &raw[3..raw.len() - 2];
-                push_block_comment_lines(&mut cur, &mut blocks, false, start_line, inner_text, alloc);
+                push_block_comment_lines(&mut cur, &mut blocks, false, start_line, i, inner_text, alloc);
             } else if raw.len() >= 5 && raw.starts_with("/*!") && raw.ends_with("*/") {
                 let inner_text = &raw[3..raw.len() - 2];
-                push_block_comment_lines(&mut cur, &mut blocks, true, start_line, inner_text, alloc);
+                push_block_comment_lines(&mut cur, &mut blocks, true, start_line, i, inner_text, alloc);
             } else {
                 flush(&mut cur, &mut blocks);
             }
@@ -307,7 +318,7 @@ fn collect_doc_blocks<'a>(source: &str, alloc: Alloc<'a>) -> Scratch<'a, DocBloc
             let mut attr_line = line;
             for piece in decoded.as_str().split('\n') {
                 let clean = piece.strip_suffix('\r').unwrap_or(piece);
-                push_doc(&mut cur, &mut blocks, inner, attr_line, clean);
+                push_doc(&mut cur, &mut blocks, inner, attr_line, i, clean);
                 attr_line = attr_line.saturating_add(1);
             }
             i = next_i;
@@ -377,6 +388,7 @@ fn push_block_comment_lines<'a>(
     blocks: &mut Vec<DocBlock<'a>>,
     inner: bool,
     start_line: u32,
+    source_at: usize,
     text: &str,
     alloc: Alloc<'a>,
 ) {
@@ -404,7 +416,7 @@ fn push_block_comment_lines<'a>(
             s = s.strip_prefix(' ').unwrap_or(s);
         }
         with alloc = alloc {
-            block.lines.push(DocLine { line: line_no, text: OwnString::from_str_in(s, alloc) });
+            block.lines.push(DocLine { line: line_no, source_at, text: OwnString::from_str_in(s, alloc) });
         }
         line_no = line_no.saturating_add(1);
     }
@@ -781,6 +793,7 @@ fn extract_fenced_blocks<'a>(
             && let Some((fence_char, fence_len, info)) = parse_opening_fence(stripped)
         {
             let fence_line = block.lines[idx].line;
+            let source_at = block.lines[idx].source_at;
             idx += 1;
             let mut raw_code = guard(String::new(), alloc);
             let mut closed = false;
@@ -813,6 +826,7 @@ fn extract_fenced_blocks<'a>(
                 out.push(Doctest {
                     file: guard(String::from_str(file_path), alloc),
                     line: fence_line,
+                    source_at,
                     kind: attrs.kind,
                     ignore: attrs.ignore,
                     edition: attrs.edition.unwrap_or(default_edition),
@@ -1420,7 +1434,7 @@ impl bstd::out::OutSink for DoctestCaptureSink {
     }
 }
 
-/// RAII cleanup guard for an ephemeral `.blaze/doctests/run-...` directory inside `root`,
+/// RAII cleanup guard for a generated `.blaze/doctest-...` directory inside `root`,
 /// operating strictly through the capability `Dir<ReadWrite>` (Rule 75, works identically on
 /// native disks and `SimWorld`).
 struct ScratchGuard<'c, 'a> {
@@ -1459,9 +1473,62 @@ impl bstd::error::Why for DoctestIgnore {
 
 /// Outcome of executing one doctest case through Blaze's own check or test pipeline.
 enum CaseVerdict {
-    Passed,
+    Passed { reused: bool },
     Failed(std::string::String),
     NotRun(std::string::String),
+}
+
+const STAGED_PREFIX: &str = ".blaze/doctest-";
+
+pub(crate) fn is_staged_manifest(path: Option<&str>) -> bool {
+    path.and_then(|path| path.strip_prefix(STAGED_PREFIX))
+        .and_then(|path| path.strip_suffix("/Cargo.toml"))
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn staged_case_id(
+    lib: &LibDoctestTarget<'_>,
+    dt: &Doctest<'_>,
+    parent: ContentId,
+    parent_at: usize,
+    toolchain: blaze_toolchain::ToolchainId,
+    flags: &Flags<'_>,
+    deadline_ms: u64,
+) -> ContentId {
+    let mut hash = Hasher::new("blaze doctest generated crate 1");
+    hash.part(lib.package.as_bytes())
+        .part(lib.version.as_bytes())
+        .part(lib.crate_name.as_bytes())
+        .part(lib.pkg_dir.as_bytes())
+        .part(dt.file.0.as_bytes())
+        .id(&parent)
+        .part(&((dt.source_at - parent_at) as u64).to_le_bytes())
+        .part(dt.raw_code.0.as_bytes())
+        .part(dt.edition.as_str().as_bytes())
+        .part(&toolchain.0)
+        .part(&[u8::from(flags.allow_unsafe)])
+        .part(flags.target.unwrap_or("").as_bytes())
+        .part(&deadline_ms.to_le_bytes());
+    match &dt.kind {
+        DoctestKind::Run => hash.part(&[0]),
+        DoctestKind::NoRun => hash.part(&[1]),
+        DoctestKind::CompileFail { expected_code } => {
+            hash.part(&[2]).part(expected_code.as_ref().map_or("", |code| code.as_str()).as_bytes())
+        }
+        DoctestKind::ShouldPanic => hash.part(&[3]),
+    };
+    hash.finish()
+}
+
+fn parent_of(outline: &blaze_file_items::Outline<'_>, source: &str, dt: &Doctest<'_>) -> (ContentId, usize) {
+    // Outlines list enclosing entries first. Reverse order picks the innermost entry,
+    // including the method or field in an impl or struct, rather than its enclosing item.
+    outline.items().iter().rev()
+        .find(|item| item.range.start as usize <= dt.source_at && dt.source_at < item.range.end as usize)
+        .map_or_else(
+            || (ContentId::of("blaze doctest crate doc source 1", source.as_bytes()), 0),
+            |item| (item.hash, item.range.start as usize),
+        )
 }
 
 /// Runs extracted doctests for all selected library packages in the checkout using Blaze's own
@@ -1522,10 +1589,15 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         let files = collect_crate_sources(cx, root, lib.lib_root.as_str(), frame, alloc)?;
         for (file_rel, source) in files.iter() {
             let mut extracted = extract_file(file_rel.as_str(), source.as_str(), lib.edition, alloc);
+            if extracted.is_empty() {
+                continue;
+            }
+            let outline = blaze_file_items::outline(source.as_str(), crate::units::syntax_of(lib.edition.syntax()), alloc);
             extracted.reverse();
             while let Some(dt) = extracted.pop() {
+                let (parent, parent_at) = parent_of(&outline, source.as_str(), &dt);
                 with alloc = alloc {
-                    cases.push((lib, dt));
+                    cases.push((lib, dt, parent, parent_at));
                 }
             }
         }
@@ -1547,7 +1619,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
     let mut summary = DoctestSummary { total, ..DoctestSummary::default() };
 
     if test_args.list {
-        for (lib, dt) in cases.iter() {
+        for (lib, dt, _, _) in cases.iter() {
             let name = dt.display_name(lib.package.as_str(), alloc);
             if !matches_name_filter(name.0.as_str(), &test_args) {
                 continue;
@@ -1565,18 +1637,10 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         return Ok(summary);
     }
 
-    // Stage ephemeral doctest crates under `.blaze-doctest-run-<pid>-<seq>/` through `root`
-    // (NOT under `.blaze/`, which `sweep::wanted` excludes from workspace root listings).
-    let seq = DOCTEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let mut run_rel = OwnString::new_in(alloc);
-    let _ = write!(run_rel, ".blaze-doctest-run-{pid}-{seq}");
-    let _guard = ScratchGuard {
-        cx,
-        root,
-        frame,
-        rel_dir: OwnString::from_str_in(run_rel.as_str(), alloc),
-    };
+    // A named manifest can be read explicitly under .blaze without changing the enclosing
+    // workspace's root listing. Hold a lock while publishing, checking and cleaning the stage
+    // so another doctest command cannot remove a fixture that a nested command is still using.
+    let mut lock = None;
 
     // Check if root Cargo.lock exists so we can copy it into each ephemeral doctest crate.
     let root_lock_bytes: Option<std::vec::Vec<u8>> = {
@@ -1587,7 +1651,7 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         }
     };
 
-    for (idx, (lib, dt)) in cases.iter().enumerate() {
+    for (lib, dt, parent, parent_at) in cases.iter() {
         let name = dt.display_name(lib.package.as_str(), alloc);
         if !matches_name_filter(name.0.as_str(), &test_args) {
             summary.filtered = summary.filtered.saturating_add(1);
@@ -1605,6 +1669,19 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             _ => {}
         }
 
+        if lock.is_none() {
+            match root.make_dir(cx, &Path::new(".blaze")?, Durable::No) {
+                Ok(_) => {}
+                Err(error) if error.kind == bstd::fs::FsKind::Exists => {}
+                Err(error) => return Err(error.into()),
+            }
+            lock = Some(root.lock_exclusive(cx, &Path::new(".blaze/doctests.lock")?)?);
+        }
+        let deadline_ms = (test_args.deadline.0 / 1_000_000).max(1);
+        let id = staged_case_id(lib, dt, *parent, *parent_at, toolchain, flags, deadline_ms);
+        let mut case_rel = OwnString::new_in(alloc);
+        let _ = write!(case_rel, "{STAGED_PREFIX}{id:x}");
+        let _guard = ScratchGuard { cx, root, frame, rel_dir: OwnString::from_str_in(case_rel.as_str(), alloc) };
         let verdict = execute_single_doctest(
             cx,
             fs,
@@ -1617,8 +1694,8 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             phases,
             heap,
             flags,
-            run_rel.as_str(),
-            idx,
+            case_rel.as_str(),
+            id,
             lib,
             dt,
             root_lock_bytes.as_deref(),
@@ -1628,8 +1705,9 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         );
 
         match verdict {
-            CaseVerdict::Passed => {
+            CaseVerdict::Passed { reused } => {
                 summary.passed = summary.passed.saturating_add(1);
+                summary.reused = summary.reused.saturating_add(u32::from(reused));
             }
             CaseVerdict::Failed(reason) => {
                 summary.failed = summary.failed.saturating_add(1);
@@ -1642,6 +1720,9 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         }
     }
 
+    if let Some(lock) = lock {
+        lock.unlock(cx)?;
+    }
     report_summary(cx, out, test_args.format, summary)?;
     Ok(summary)
 }
@@ -1659,8 +1740,8 @@ fn execute_single_doctest(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     flags: &Flags<'_>,
-    run_rel: &str,
-    idx: usize,
+    case_rel: &str,
+    id: ContentId,
     lib: &LibDoctestTarget<'_>,
     dt: &Doctest<'_>,
     root_lock_bytes: Option<&[u8]>,
@@ -1675,9 +1756,10 @@ fn execute_single_doctest(
             .map_err(|e| format!("writing `{rel}`: {e}"))
     };
 
-    // `.blaze-doctest-run-<pid>-<seq>/dt_<idx>` is 2 path segments deep beneath checkout root.
-    let mut case_rel = OwnString::new_in(alloc);
-    let _ = write!(case_rel, "{run_rel}/dt_{idx}");
+    // The full digest names the stage. Its first 128 bits distinguish generated package names
+    // without exceeding Cargo's package name length limit.
+    let mut package = OwnString::new_in(alloc);
+    let _ = write!(package, "blaze_doctest_{:032x}", id.fingerprint().0);
 
     let rel_pkg = rel_path_to_pkg(2, lib.pkg_dir.as_str(), alloc);
     let mut manifest = OwnString::new_in(alloc);
@@ -1687,19 +1769,19 @@ fn execute_single_doctest(
     // for compiling cleanly from falsely passing due to `error[unused-dependency]`.
     let _ = write!(
         manifest,
-        "[workspace]\n\n[package]\nname = \"blaze_doctest_{idx}\"\nversion = \"0.0.0\"\nedition = \"{}\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{} = {{ package = \"{}\", path = \"{}\" }}\n",
+        "[workspace]\n\n[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"{}\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{} = {{ package = \"{}\", path = \"{}\" }}\n",
         dt.edition.as_str(),
         lib.crate_name.as_str(),
         lib.package.as_str(),
         rel_pkg.as_str(),
     );
     let mut manifest_rel = OwnString::new_in(alloc);
-    let _ = write!(manifest_rel, "{}/Cargo.toml", case_rel.as_str());
+    let _ = write!(manifest_rel, "{case_rel}/Cargo.toml");
     if let Err(why) = publish_file(manifest_rel.as_str(), manifest.as_str().as_bytes()) {
         return CaseVerdict::NotRun(why);
     }
     let mut lock_rel = OwnString::new_in(alloc);
-    let _ = write!(lock_rel, "{}/Cargo.lock", case_rel.as_str());
+    let _ = write!(lock_rel, "{case_rel}/Cargo.lock");
     let mut lock_text = OwnString::new_in(alloc);
     match root_lock_bytes.and_then(|b| core::str::from_utf8(b).ok()) {
         Some(existing) => {
@@ -1709,14 +1791,14 @@ fn execute_single_doctest(
             }
             let _ = write!(
                 lock_text,
-                "\n[[package]]\nname = \"blaze_doctest_{idx}\"\nversion = \"0.0.0\"\ndependencies = [\n \"{}\",\n]\n",
+                "\n[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\ndependencies = [\n \"{}\",\n]\n",
                 lib.package.as_str(),
             );
         }
         None => {
             let _ = write!(
                 lock_text,
-                "version = 4\n\n[[package]]\nname = \"blaze_doctest_{idx}\"\nversion = \"0.0.0\"\ndependencies = [\n \"{}\",\n]\n\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n",
+                "version = 4\n\n[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\ndependencies = [\n \"{}\",\n]\n\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n",
                 lib.package.as_str(),
                 lib.package.as_str(),
                 lib.version.as_str(),
@@ -1742,38 +1824,44 @@ fn execute_single_doctest(
         heap.shared(),
     );
 
-    let _manifest_guard = crate::units::ActiveManifestGuard::enter(Some(manifest_rel.as_str()), heap.shared());
     let is_check_only = matches!(dt.kind, DoctestKind::CompileFail { .. } | DoctestKind::NoRun);
+    let subcommand = if is_check_only { "check" } else { "test" };
+    let mut argv = std::vec!["blaze".to_owned(), subcommand.to_owned()];
+    if let Some(dir) = flags.dir {
+        argv.push(dir.to_owned());
+    }
+    argv.push("--manifest-path".to_owned());
+    argv.push(manifest_rel.as_str().to_owned());
+    argv.push("--color".to_owned());
+    argv.push("never".to_owned());
+    if let Some(target) = flags.target {
+        argv.push("--target".to_owned());
+        argv.push(target.to_owned());
+    }
+    if flags.allow_unsafe {
+        argv.push("--allow-unsafe".to_owned());
+    }
+    if flags.offline {
+        argv.push("--offline".to_owned());
+    }
+    if let Some(workers) = flags.workers {
+        argv.push("--workers".to_owned());
+        argv.push(format!("{}", workers.get()));
+    }
+    if let Some(driver) = flags.driver {
+        argv.push("--driver".to_owned());
+        argv.push(match driver {
+            crate::engine_ready_edit::Driver::Phases => "phases".to_owned(),
+            crate::engine_ready_edit::Driver::Ready => "ready".to_owned(),
+        });
+    }
+    let _manifest_guard = crate::units::ActiveManifestGuard::enter(Some(manifest_rel.as_str()), heap.shared());
     if is_check_only {
         let src = with alloc = alloc { wrap_for_check(dt) };
         let mut main_rel = OwnString::new_in(alloc);
-        let _ = write!(main_rel, "{}/src/main.rs", case_rel.as_str());
+        let _ = write!(main_rel, "{case_rel}/src/main.rs");
         if let Err(why) = publish_file(main_rel.as_str(), src.0.as_bytes()) {
             return CaseVerdict::NotRun(why);
-        }
-        let mut argv: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-        argv.push("blaze".to_owned());
-        argv.push("check".to_owned());
-        if let Some(dir) = flags.dir {
-            argv.push(dir.to_owned());
-        }
-        argv.push("--manifest-path".to_owned());
-        argv.push(manifest_rel.as_str().to_owned());
-        argv.push("--color".to_owned());
-        argv.push("never".to_owned());
-        if flags.allow_unsafe {
-            argv.push("--allow-unsafe".to_owned());
-        }
-        if let Some(workers) = flags.workers {
-            argv.push("--workers".to_owned());
-            argv.push(format!("{}", workers.get()));
-        }
-        if let Some(driver) = flags.driver {
-            argv.push("--driver".to_owned());
-            argv.push(match driver {
-                crate::engine_ready_edit::Driver::Phases => "phases".to_owned(),
-                crate::engine_ready_edit::Driver::Ready => "ready".to_owned(),
-            });
         }
         let refs: std::vec::Vec<&str> = argv.iter().map(std::string::String::as_str).collect();
         let arg_list = ArgList::from_slices_in(refs.as_slice(), heap.shared());
@@ -1783,7 +1871,7 @@ fn execute_single_doctest(
         );
         let captured = join_captured(&out_buf, &err_buf);
         match (&dt.kind, outcome) {
-            (DoctestKind::CompileFail { .. }, Ok(Status::FAILED)) => CaseVerdict::Passed,
+            (DoctestKind::CompileFail { .. }, Ok(Status::FAILED)) => CaseVerdict::Passed { reused: false },
             (DoctestKind::CompileFail { .. }, Ok(Status::OK)) => {
                 CaseVerdict::Failed("compile_fail doctest compiled unexpectedly".to_owned())
             }
@@ -1791,7 +1879,7 @@ fn execute_single_doctest(
                 let snippet: std::string::String = captured.chars().take(600).collect();
                 CaseVerdict::NotRun(format!("compile_fail doctest check ended with unexpected status {status:?}: {snippet}"))
             }
-            (DoctestKind::NoRun, Ok(Status::OK)) => CaseVerdict::Passed,
+            (DoctestKind::NoRun, Ok(Status::OK)) => CaseVerdict::Passed { reused: false },
             (DoctestKind::NoRun, Ok(_)) => CaseVerdict::Failed(first_diagnostic_summary(&captured, "no_run doctest failed to compile")),
             (DoctestKind::Run | DoctestKind::ShouldPanic, Ok(_)) => {
                 CaseVerdict::NotRun("internal error: runnable doctest entered check-only path".to_owned())
@@ -1805,36 +1893,12 @@ fn execute_single_doctest(
     } else {
         let src = with alloc = alloc { wrap_for_test(dt) };
         let mut lib_rel = OwnString::new_in(alloc);
-        let _ = write!(lib_rel, "{}/src/lib.rs", case_rel.as_str());
+        let _ = write!(lib_rel, "{case_rel}/src/lib.rs");
         if let Err(why) = publish_file(lib_rel.as_str(), src.0.as_bytes()) {
             return CaseVerdict::NotRun(why);
         }
-        let mut argv: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-        argv.push("blaze".to_owned());
-        argv.push("test".to_owned());
-        if let Some(dir) = flags.dir {
-            argv.push(dir.to_owned());
-        }
-        argv.push("--manifest-path".to_owned());
-        argv.push(manifest_rel.as_str().to_owned());
         // `--lib` prevents recursive doctest extraction while running our generated `#[test]`.
         argv.push("--lib".to_owned());
-        argv.push("--color".to_owned());
-        argv.push("never".to_owned());
-        if flags.allow_unsafe {
-            argv.push("--allow-unsafe".to_owned());
-        }
-        if let Some(workers) = flags.workers {
-            argv.push("--workers".to_owned());
-            argv.push(format!("{}", workers.get()));
-        }
-        if let Some(driver) = flags.driver {
-            argv.push("--driver".to_owned());
-            argv.push(match driver {
-                crate::engine_ready_edit::Driver::Phases => "phases".to_owned(),
-                crate::engine_ready_edit::Driver::Ready => "ready".to_owned(),
-            });
-        }
         for grant in &flags.raw_grants {
             argv.push("--grant".to_owned());
             argv.push((*grant).to_owned());
@@ -1844,6 +1908,17 @@ fn execute_single_doctest(
             argv.push((*spec).to_owned());
         }
         argv.push("--".to_owned());
+        argv.push("--format".to_owned());
+        argv.push("json".to_owned());
+        if test_args.run_all {
+            argv.push("--run-all".to_owned());
+        }
+        if test_args.nocapture {
+            argv.push("--nocapture".to_owned());
+        }
+        if test_args.show_output {
+            argv.push("--show-output".to_owned());
+        }
         argv.push("--deadline".to_owned());
         let deadline_ms = (test_args.deadline.0 / 1_000_000).max(1);
         argv.push(format!("{deadline_ms}ms"));
@@ -1856,7 +1931,7 @@ fn execute_single_doctest(
         );
         let captured = join_captured(&out_buf, &err_buf);
         match outcome {
-            Ok(Status::OK) => CaseVerdict::Passed,
+            Ok(Status::OK) => CaseVerdict::Passed { reused: reused_pass(&captured, alloc) },
             Ok(_) => CaseVerdict::Failed(first_diagnostic_summary(&captured, "doctest execution failed")),
             Err(error) => {
                 let msg = format!("blaze test error: {error}");
@@ -1865,6 +1940,18 @@ fn execute_single_doctest(
             }
         }
     }
+}
+
+fn reused_pass(report: &str, alloc: Alloc<'_>) -> bool {
+    use bstd::data::Value;
+    report.lines().rev().filter(|line| line.starts_with('{')).any(|line| {
+        let Ok(Value::Map(ref fields)) = bstd::json::read_in(line.as_bytes(), bstd::json::Limits::SHIPPED, alloc) else {
+            return false;
+        };
+        matches!(fields.get("event"), Some(Value::Text(event)) if event.as_str() == "summary")
+            && matches!(fields.get("reused"), Some(Value::Int(n)) if n.as_u64() == Some(1))
+            && matches!(fields.get("ran"), Some(Value::Int(n)) if n.as_u64() == Some(0))
+    })
 }
 
 fn join_captured(
@@ -1920,15 +2007,15 @@ fn report_case_not_run(cx: &Cx, out: &Out, format: Format, name: &str, reason: &
 }
 
 fn report_summary(cx: &Cx, out: &Out, format: Format, s: DoctestSummary) -> Result<(), CliError> {
-    let ran = s.passed.saturating_add(s.failed);
+    let ran = s.passed.saturating_sub(s.reused).saturating_add(s.failed);
     match format {
         Format::Text => {
             let verdict = if s.ok() { "ok" } else { "FAILED" };
             out.line(
                 cx,
                 format_args!(
-                    "doctest result: {verdict}. ran {ran}: {} passed, {} failed; {} ignored; {} not run; {} filtered out",
-                    s.passed, s.failed, s.ignored, s.not_run, s.filtered
+                    "doctest result: {verdict}. ran {ran}: {} passed, {} failed; {} reused from kept results; {} ignored; {} not run; {} filtered out",
+                    s.passed - s.reused, s.failed, s.reused, s.ignored, s.not_run, s.filtered
                 ),
             )
             .map_err(CliError::Out)
@@ -1937,10 +2024,11 @@ fn report_summary(cx: &Cx, out: &Out, format: Format, s: DoctestSummary) -> Resu
             .line(
                 cx,
                 format_args!(
-                    "{{\"event\":\"doctest_summary\",\"ok\":{},\"ran\":{ran},\"passed\":{},\"failed\":{},\"ignored\":{},\"not_run\":{},\"filtered\":{}}}",
+                    "{{\"event\":\"doctest_summary\",\"ok\":{},\"ran\":{ran},\"passed\":{},\"failed\":{},\"reused\":{},\"ignored\":{},\"not_run\":{},\"filtered\":{}}}",
                     s.ok(),
-                    s.passed,
+                    s.passed - s.reused,
                     s.failed,
+                    s.reused,
                     s.ignored,
                     s.not_run,
                     s.filtered

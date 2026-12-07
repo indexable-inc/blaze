@@ -655,11 +655,10 @@ pub(crate) fn parse_bzts_v4_header(bytes: &[u8], expected_suite_cert: &[u8; 32])
     Some((CasKey(ContentId(head)), CasKey(ContentId(postings))))
 }
 
-/// Walks a suite's `SuiteReceipt` bundle `(BZTS, BZTH, BZPS, [canonical 16-byte BZTR v2 passes])`
+/// Walks a suite's `SuiteReceipt` bundle `(BZTS, BZTH, BZPS, [kept BZTR passes without output])`
 /// starting from the checkout's suite head pointer `test.head.<checkout_hash>.<suite_id>`.
 ///
-/// Strictly enforces that ONLY canonical 16-byte `BZTR` v2 `Verdict::Pass(Passed { kept: Ok(()) })`
-/// records are bundled — local `Slot::Failure` and `NotKept` records are NEVER published.
+/// Failure records, unkept passes and passing-test captures stay local.
 #[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 SuiteReceipt publish walk wired in Phase 3"))]
 pub fn walk_test_receipts<'l, D: Driver>(
     lent: &'l Lent<D, StoreAlloc>,
@@ -679,8 +678,7 @@ pub fn walk_test_receipts<'l, D: Driver>(
 }
 
 /// Walks a suite's `SuiteReceipt` bundle directly from its `BZTS` v4 `state_key`, bundling
-/// `(BZTS, BZTH, BZPS, [canonical 16-byte BZTR v2 kept passes])` and NEVER publishing `Slot::Failure`
-/// or `NotKept` local records.
+/// `(BZTS, BZTH, BZPS, [kept BZTR passes without output])`.
 #[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 SuiteReceipt direct state walk wired in Phase 3"))]
 pub fn walk_test_receipts_from_state<'l, D: Driver>(
     lent: &'l Lent<D, StoreAlloc>,
@@ -765,12 +763,12 @@ pub fn walk_test_receipts_from_state<'l, D: Driver>(
     for &pass_key in pass_keys.iter() {
         let Some(rec) = lent
             .get(&pass_key)
-            .map_err(|why| PublishedError::RecordStore { what: "BZTR v2 pass record", key: pass_key, why })?
+            .map_err(|why| PublishedError::RecordStore { what: "BZTR pass record", key: pass_key, why })?
         else {
             skipped_non_pass = skipped_non_pass.saturating_add(1);
             continue;
         };
-        // Defense in depth: verify exact canonical 16-byte BZTR v2 kept `Verdict::Pass` before publishing.
+        // The fixed-size form has no captured stdout or stderr.
         if rec.tag != TestRun::TAG || rec.bytes.len() != PASS_LEN {
             skipped_non_pass = skipped_non_pass.saturating_add(1);
             continue;
@@ -1478,7 +1476,7 @@ mod tests {
         let postings_bytes = test_postings::encode(&[(fn_ask, t_pass), (read_ask, t_pass), (fn_ask, t_flaky)], alloc)
             .expect("encode BZPS");
 
-        let pass_bytes = Verdict::Pass(Passed::KEPT).encode(alloc).expect("encode BZTR v2 pass");
+        let pass_bytes = Verdict::Pass(Passed::KEPT).encode(alloc).expect("encode BZTR pass");
         assert_eq!(pass_bytes.len(), PASS_LEN);
         let fail_bytes = Verdict::Fail(Failed {
             run: CheckoutKey([0x77; 32]),

@@ -2604,6 +2604,16 @@ pub(crate) fn outline_head_source(outline: &blaze_file_items::Outline<'_>, at: I
     h.update(&crate::signature::signature_source(outline, at, text).0);
     if let ItemDetail::Fn { body_holds_items } = item.detail {
         h.update(&[u8::from(item.body.is_some()), u8::from(body_holds_items)]);
+    } else if matches!(item.detail, ItemDetail::Static { body_holds_items: false })
+        && matches!(item.visibility, blaze_surface::WrittenVis::Private)
+        && !item.flags.contains(blaze_surface::ItemFlags::MACRO_CALL)
+        && !work::may_expand(outline, item, text)
+        && let Some(body) = work::checked_body(outline, item)
+        && let Some(prefix) = static_head_prefix(item, text, body.start)
+    {
+        // The frozen head verifies only the declaration prefix. Readers evaluating the
+        // initializer record the definition cell through read_const_body.
+        h.part(prefix);
     } else if work::checked_body(outline, item).is_some() || work::expansion_entry(outline, item, text) {
         h.update(&item.hash.0);
     }
@@ -2638,6 +2648,27 @@ pub(crate) fn outline_head_source(outline: &blaze_file_items::Outline<'_>, at: I
         }
     }
     h.finish()
+}
+
+/// The frozen static head checks the exact prefix through the initializer delimiter.
+/// The outline's signature stops at the preceding token, so scan just the gap for `=`.
+fn static_head_prefix<'t>(item: &blaze_surface::Item, text: &'t str, body_start: u32) -> Option<&'t [u8]> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+
+    if item.signature.end > body_start {
+        return None;
+    }
+    let gap = item.text(text, blaze_surface::Range::new(item.signature.end, body_start));
+    let mut end = item.signature.end;
+    for token in tokenize(gap, FrontmatterAllowed::No, Cpu::BASELINE) {
+        end += token.len;
+        match token.kind {
+            TokenKind::Eq => return Some(item.text(text, blaze_surface::Range::new(0, end)).as_bytes()),
+            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => {}
+            _ => break,
+        }
+    }
+    None
 }
 
 /// One `Signature` task an outline entry that has a head (signature.rs `is_signature_entry`), in

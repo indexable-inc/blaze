@@ -1112,7 +1112,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             return;
         }
-        self.on_token(kind);
+        self.on_token(kind, range);
         if kind == ENSURES_KW
             && self.mode == Mode::Body
             && self.buffers.0.frames.last().is_some_and(|f| f.kind == SPEC_CLAUSE)
@@ -1340,14 +1340,19 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
     }
 
-    fn on_token(&mut self, kind: SyntaxKind) {
+    fn on_token(&mut self, kind: SyntaxKind, range: Range) {
         let depth = self.buffers.0.frames.len();
         let mode = self.mode;
         let root = self.root_depth.wrapping_add(1);
         let Some(top) = self.buffers.0.frames.last_mut() else { return };
         match (top.kind, kind) {
             (VARIANT | RECORD_FIELD | KEY_VALUE_META, EQ) => top.flags |= F_EQ,
-            (CONST | STATIC, EQ) if depth == root && mode == Mode::Signature => top.flags |= F_EQ,
+            (CONST | STATIC, EQ) if depth == root && mode == Mode::Signature => {
+                top.flags |= F_EQ;
+                if top.kind == STATIC {
+                    self.out.head[head::FN_TEXT_PREFIX] = range.start;
+                }
+            }
             (BLOCK_EXPR | CLOSURE_EXPR, ASYNC_KW) => top.flags |= F_ASYNC,
             (BLOCK_EXPR | CLOSURE_EXPR, GEN_KW) => top.flags |= F_GEN,
             (BLOCK_EXPR | CLOSURE_EXPR, CONST_KW) => top.flags |= F_CONST,

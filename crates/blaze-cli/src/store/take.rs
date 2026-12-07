@@ -714,14 +714,14 @@ fn verify_test_receipt_record(
     if tag == TestRun::TAG {
         if payload.len() != test_result::PASS_LEN {
             return Err(TakeError::ReceiptInvalid {
-                what: "BZTR record is not a canonical 16-byte v2 pass (Slot::Fail is never accepted from remote)",
+                what: "remote BZTR records must be kept passes without captured output",
                 key,
             });
         }
         match test_result::open(payload) {
             Ok(test_result::Verdict::Pass(passed)) if passed.kept.is_ok() => Ok(()),
             _ => Err(TakeError::ReceiptInvalid {
-                what: "BZTR record is not a kept BZTR v2 Verdict::Pass",
+                what: "remote BZTR records must be kept passes",
                 key,
             }),
         }
@@ -3540,7 +3540,7 @@ mod pipeline_tests {
         let head_bytes = test_head::encode(&[HeadRow { test: t1, last: Last::Passed { address: addr1 }, micros: 10, asks: &[fn1] }], &[], alloc)
             .expect("BZTH");
         let postings_bytes = test_postings::encode(&[(fn1, t1)], alloc).expect("BZPS");
-        let pass_bytes = Verdict::Pass(Passed::KEPT).encode(alloc).expect("BZTR v2 pass");
+        let pass_bytes = Verdict::Pass(Passed::KEPT).encode(alloc).expect("BZTR pass");
         assert_eq!(pass_bytes.len(), PASS_LEN);
 
         let head_key = CasKey(ContentId::of("take receipt test BZTH", head_bytes.as_slice()));

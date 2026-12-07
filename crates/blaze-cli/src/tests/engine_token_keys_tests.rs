@@ -11,6 +11,124 @@ use super::*;
 use super::engine_edit_rows_tests::{A_LIB, A_LIB_ABOVE, A_LIB_DOC, A_LIB_WRONG, A_LIB_WRONG_INSIDE, Oracle, Seen, cold, entered_existing, findings, request, seen, settle, world};
 use blaze_engine::Stage;
 
+#[test]
+fn file_items_whole_ignores_part_placement() {
+    let io = world(A_LIB);
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+    let root = io.need_fs().expect("files").open_dir(&cx, &Path::new(WS.dir).expect("checkout path")).expect("checkout");
+    let slot = "a/src/lib.rs";
+    let outline = |text: &str| {
+        write(&io, slot, text);
+        let job = crate::work::Job {
+            name: blaze_drive::Name::file(slot.as_bytes()), slot, flags: 0,
+            edition: blaze_surface::Edition::E2024.byte(),
+            expect: blaze_ids::ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()),
+            lints: None,
+        };
+        crate::work::outline_file(&cx, &root, &job, cx.frame(), std::alloc::Global)
+            .unwrap_or_else(|_| panic!("outline input")).expect("outline")
+    };
+    let old = outline("fn f() {}\n");
+    let prefix = "// moved down\n\n";
+    let new = outline(&format!("{prefix}fn f() {{}}\n"));
+    let place = |row: &crate::work::Record<std::alloc::Global>| {
+        row.parts.iter().find(|part| part.name.kind == blaze_drive::Kind::Signature).expect("function part").place
+    };
+    assert_eq!(old.out, new.out, "the file's WHOLE cell must stand");
+    assert_eq!(new.parts.len(), old.parts.len());
+    assert_eq!(place(&new) - place(&old), prefix.len() as u32);
+    assert_ne!(old.out, outline("fn g() {}\n").out, "a renamed part moves WHOLE");
+}
+
+#[test]
+fn private_static_initializer_does_not_move_its_head() {
+    use super::engine_check_tests::{engine_opts, opts};
+
+    let digest = |text: &str| {
+        let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+        let at = blaze_surface::ItemIndex(0);
+        (crate::engine_heads::outline_head_source(&outline, at, text), outline.item(at).hash)
+    };
+    let old = digest("static N: usize /* = */ = 1;");
+    let edited = digest("static N: usize /* = */ = /* initializer trivia */ { 200 };");
+    assert_eq!(old.0, edited.0);
+    assert_ne!(old.1, edited.1, "the initializer's definition must still move");
+    assert_ne!(old.0, digest("static N: u32 /* = */ = 1;").0);
+    assert_ne!(digest("pub static N: usize = 1;").0, digest("pub static N: usize = 2;").0);
+    assert_ne!(digest("const N: usize = 1; type A = [u8; N];").0, digest("const N: usize = 2; type A = [u8; N];").0);
+
+    let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
+    write(&io, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write(&io, "src/lib.rs", "static N: u8 = 1;\npub fn get() -> u8 { N }\n");
+    let (_, cold) = engine_opts(&io, opts(&io, 2, false));
+    assert_ne!(cold.status.0, Status::FAILED.0);
+    assert!(cold.stages[Stage::Heads.index()].entered > 0);
+
+    write(&io, "src/lib.rs", "static N: u8 = /* new initializer */ true;\npub fn get() -> u8 { N }\n");
+    let (findings, edit) = engine_opts(&io, opts(&io, 2, false));
+    assert!(edit.from_last, "the edit must start with the frozen head");
+    assert_eq!(edit.stages[Stage::Heads.index()].entered, 0);
+    assert!(edit.stages[Stage::Bodies.index()].entered > 0);
+    assert_eq!(edit.status.0, Status::FAILED.0);
+    assert!(findings.iter().any(|(code, _)| code == "types") && stdout(&io).contains("E0308"),
+        "the initializer must still be type checked: {findings:?}");
+}
+
+#[test]
+fn private_static_value_edits_invalidate_array_heads() {
+    use super::engine_check_tests::{CALLSITE_SUPPORT, engine_opts, opts};
+
+    fn check_edit(before: &str, after: &str) {
+        let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
+        write(&io, "Cargo.toml", MANIFEST);
+        write(&io, "src/lib.rs", before);
+        let toolchain = lang_shelf(&io);
+        let check_opts = || {
+            let mut options = opts(&io, 2, false);
+            options.toolchain = toolchain;
+            options
+        };
+        let (_, cold) = engine_opts(&io, check_opts());
+        assert_ne!(cold.status.0, Status::FAILED.0, "{}", stdout(&io));
+        write(&io, "src/lib.rs", after);
+        let (_, edit) = engine_opts(&io, check_opts());
+        assert!(edit.from_last && edit.stages[Stage::Heads.index()].entered > 0);
+        assert_eq!(edit.status.0, Status::FAILED.0, "{}", stdout(&io));
+        assert!(stdout(&io).contains("E0308"), "{}", stdout(&io));
+    }
+
+    const READER: &str = "pub fn takes(_: [u8; N]) {}\npub fn check() { takes([0; 1]); }\n";
+    check_edit(&format!("static N: usize = 1;\n{READER}"), &format!("static N: usize = 2;\n{READER}"));
+
+    let line = CALLSITE_SUPPORT.lines().count() + 1;
+    let static_and_reader = format!("static N: usize = line!() as usize;\npub fn takes(_: [u8; N]) {{}}\npub fn check() {{ takes([0; {line}]); }}\n");
+    check_edit(&format!("{CALLSITE_SUPPORT}{static_and_reader}"), &format!("{CALLSITE_SUPPORT}\n{static_and_reader}"));
+}
+
+#[test]
+fn plain_rust_main_body_edit_keeps_crate_scope() {
+    use super::engine_check_tests::{engine_opts, opts};
+
+    let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
+    write(&io, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write(&io, "src/main.rs", "fn main() { let _ = 1u8; }\n");
+    let (_, cold) = engine_opts(&io, opts(&io, 2, false));
+    assert_ne!(cold.status.0, Status::FAILED.0);
+    assert!(cold.stages[Stage::Names.index()].entered > 0);
+
+    write(&io, "src/main.rs", "fn main() { let _ = 2u8; }\n");
+    let (_, edit) = engine_opts(&io, opts(&io, 2, false));
+    assert_ne!(edit.status.0, Status::FAILED.0);
+    assert!(edit.from_last, "the edit must start with the saved crate scope");
+    assert_eq!(edit.stages[Stage::Names.index()].entered, 0);
+    assert!(edit.stages[Stage::Bodies.index()].entered > 0);
+
+    write(&io, "src/main.rs", "fn main() { fn local() {} local(); }\n");
+    let (_, new_item) = engine_opts(&io, opts(&io, 2, false));
+    assert_ne!(new_item.status.0, Status::FAILED.0);
+    assert!(new_item.stages[Stage::Names.index()].entered > 0, "a local item changes the scope");
+}
+
 /// How many `error[` lines `lines` prints, and the first.
 fn errors(lines: &[std::string::String]) -> (usize, Option<&str>) {
     (findings(lines).filter(|line| line.contains("error[")).count(), findings(lines).find(|line| line.contains("error[")))

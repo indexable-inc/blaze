@@ -55,6 +55,7 @@ pub(crate) struct LoopConfig<'r> {
     /// From test_args.rs `TestArgs::config`.
     pub plan: Config<'r>,
     pub style: Style,
+    pub output: crate::test_args::OutputMode,
     /// `--list`: list what the filters let through; run nothing.
     pub list: bool,
     /// The checkout this request runs on: how a result and a finding name the run.
@@ -179,7 +180,7 @@ pub(crate) enum Effect<'a> {
     /// answer [`Event::Ended`] with `Exit::Killed`.
     Kill { suite: SuiteId, test: TestId },
     /// Write `bytes` (a result record) into `slot` of `address`; a slot is written once.
-    File { suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: AVec<'a, u8> },
+    File { suite: SuiteId, test: TestId, address: Address, slot: Slot, bytes: AVec<'a, u8>, output: Option<AVec<'a, u8>> },
     /// File this `Flaky` finding (rule 81) on the test's item.
     Flaky { suite: SuiteId, finding: Finding },
     /// Print these bytes on the command's output.
@@ -761,6 +762,13 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         } else {
             current.head.kept_into(&mut kept);
         }
+        // A remote receipt can carry the head alone for a local output-bearing pass.
+        // An output request needs the result record before the plan can serve a hit.
+        if self.config.output != crate::test_args::OutputMode::Quiet {
+            for row in &mut kept {
+                row.last = head::unsettle(row.last);
+            }
+        }
         if plant == Plant::KeepFailures {
             for row in kept.iter_mut() {
                 if row.last == Last::Failed {
@@ -907,17 +915,34 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                 // A kept pass: filed in its address's pass slot.
                 let Some(ended) = ended.filter(|ended| ended.test == test) else { return Err(LoopError::NoAddress { test }) };
                 let Some(address) = ended.address else { return Err(LoopError::NoAddress { test }) };
-                let pass = Verdict::Pass(Passed { run, micros: ended.ran.micros, kept: Ok(()) });
+                let output = (self.config.output != crate::test_args::OutputMode::Quiet && ended.output.total != 0)
+                    .then(|| crate::test_cache::encode_pass_output(ended.output, alloc));
+                let pass = Verdict::Pass(Passed {
+                    run,
+                    micros: ended.ran.micros,
+                    kept: Ok(()),
+                    output: output.as_ref().map(|bytes| crate::test_cache::pass_output_key(bytes).0.0),
+                });
                 let asks = with alloc = alloc { current.keep_asks(ended) };
                 let owner = current.owner(test)?;
                 with alloc = alloc {
                     current.changes.push(Change { suite: owner, test, last: Some(Last::Passed { address }), micros: ended.ran.micros, asks: Some(asks) });
                 }
-                file(owner, test, address, &ended.held, &pass, alloc, out, &mut self.flaky)?;
+                file(owner, test, address, &ended.held, &pass, output, alloc, out, &mut self.flaky)?;
             }
             plan::Effect::Report { test, outcome } => {
                 let path = current.path_of(test)?;
-                match (outcome, ended.filter(|ended| ended.test == test)) {
+                let ended = ended.filter(|ended| ended.test == test);
+                if self.config.output != crate::test_args::OutputMode::Quiet
+                    && matches!(outcome, Outcome::Passed { .. })
+                    && let Some(ended) = ended
+                    && ended.output.total != 0
+                {
+                    let mut text = Vec::new_in(alloc);
+                    report::passed_output(&mut Text(&mut text), style.format, path, ended.output).map_err(ReportError::from)?;
+                    out.push(Effect::Print { text });
+                }
+                match (outcome, ended) {
                     (Outcome::Failed { why, .. }, Some(ended)) => {
                         let failed = failed_of(ended, why, run)?;
                         let mut text = Vec::new_in(alloc);
@@ -935,7 +960,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
                         // Filed BESIDE any pass at its address; a kill before the marks were read
                         // has no address and is reported only.
                         if let Some(address) = ended.address {
-                            file(owner, test, address, &ended.held, &Verdict::Fail(failed), alloc, out, &mut self.flaky)?;
+                            file(owner, test, address, &ended.held, &Verdict::Fail(failed), None, alloc, out, &mut self.flaky)?;
                         }
                         self.failed += 1;
                     }
@@ -1007,6 +1032,10 @@ impl<'a, 'r> TestLoop<'a, 'r> {
 
     pub(crate) fn entries(&self) -> &[Entry<'r>] {
         self.entries.as_slice()
+    }
+
+    pub(crate) fn pass_output_format(&self) -> Option<Format> {
+        (self.config.output != crate::test_args::OutputMode::Quiet).then_some(self.config.style.format)
     }
 
     pub(crate) fn not_run(&self) -> &[NotRun<'r>] {
@@ -1464,6 +1493,7 @@ fn file<'a>(
     address: Address,
     held: &AtAddress<'_>,
     verdict: &Verdict<'_>,
+    output: Option<AVec<'a, u8>>,
     alloc: Alloc<'a>,
     out: &mut AVec<'_, Effect<'a>>,
     flaky: &mut AVec<'_, Finding>,
@@ -1475,7 +1505,7 @@ fn file<'a>(
     };
     if let Filing::Write(slot) = filed.filing {
         let bytes = verdict.encode(alloc).map_err(|error| LoopError::Result { test, error })?;
-        out.push(Effect::File { suite, test, address, slot, bytes });
+        out.push(Effect::File { suite, test, address, slot, bytes, output });
     }
     if let Some(finding) = filed.flaky {
         flaky.push(finding);
@@ -1601,6 +1631,7 @@ mod filtered_cache_tests {
                 fail_fast: plan::FailFast::Off,
             },
             style: Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: CheckoutKey([1; 32]),
             suites: 1,

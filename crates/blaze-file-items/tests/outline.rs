@@ -627,16 +627,18 @@ fn skipping_bodies_outlines_as_parsing_them() {
         skipping_equals_parsing("a drawn file", &text).map_err(Broke::Oracle)?;
         digests_are_the_definition("a drawn file", &text).map_err(Broke::Oracle)
     });
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/core");
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let root = workspace.join("library/core");
     let mut stack = vec![root.clone()];
     let mut files = 0usize;
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).flatten() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let entry = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().unwrap_or_else(|e| panic!("{}: {e}", path.display())).is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 skipping_equals_parsing(&path.display().to_string(), &text).unwrap_or_else(|why| panic!("{why}"));
                 digests_are_the_definition(&path.display().to_string(), &text).unwrap_or_else(|why| panic!("{why}"));
                 files += 1;
@@ -739,9 +741,26 @@ fn defined_tokens(digest: &mut blaze_ids::Hasher, bytes: &[u8], lexed: &parser::
         digest.update(&bytes[..len]);
     };
     let left = |kind: parser::SyntaxKind| kind.is_punct() && !matches!(kind, L_PAREN | R_PAREN | L_CURLY | R_CURLY | L_BRACK | R_BRACK);
+    // Restrict both passes to this run. Scanning the entire file for every item would
+    // make the reference quadratic on large files with many small items.
+    let partition = |before: &dyn Fn(usize) -> bool| {
+        let (mut lower, mut upper) = (0, lexed.len());
+        while lower < upper {
+            let mid = lower + (upper - lower) / 2;
+            if before(mid) {
+                lower = mid + 1;
+            } else {
+                upper = mid;
+            }
+        }
+        lower
+    };
+    let start = partition(&|at| lexed.text_start(at) < from);
+    let end = partition(&|at| lexed.text_range(at).end <= to);
+    let run = start..end;
     digest.update(&[2]);
-    leb(digest, (0..lexed.len()).filter(|&at| inside(at).is_some()).count());
-    for (at, (kind, start, end)) in (0..lexed.len()).filter_map(|at| inside(at).map(|it| (at, it))) {
+    leb(digest, run.clone().filter(|&at| inside(at).is_some()).count());
+    for (at, (kind, start, end)) in run.filter_map(|at| inside(at).map(|it| (at, it))) {
         // The raw next token: a token right against this one, or trivia, which parts them.
         let joined = (at + 1 < lexed.len()).then(|| token(at + 1)).flatten().is_some_and(|(next, next_start, next_end)| {
             left(kind) && next_start == end && next_end <= limit && (left(next) || next == LIFETIME_IDENT)
@@ -785,8 +804,10 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
         ));
     }
     // The incremental path: each part outlined alone, put together by `Assembled`.
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scratch = OutlineScratch::new_in(alloc);
     let alone: Vec<Outline<'static>> =
-        parts.iter().map(|part| OutlineScratch::new_in(blaze_own::testing::heap().alloc()).outline_item(&text[part.to_usize()], Edition::E2024, blaze_own::testing::heap().alloc())).collect();
+        parts.iter().map(|part| scratch.outline_item(&text[part.to_usize()], Edition::E2024, alloc)).collect();
     let put = Assembled::new(parts.iter().zip(&alone).map(|(part, it)| (part.start, it)), blaze_own::testing::heap().alloc())
         .to_outline(blaze_own::testing::heap().alloc());
     if put != whole {
@@ -806,23 +827,50 @@ fn a_file_outlined_by_parts_equals_its_whole_walk() {
         let (text, _) = text(&file(tape), "", false);
         parts_equal_whole("a drawn file", &text).map(|_| ()).map_err(Broke::Oracle)
     });
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    library_parts_equal_whole(0);
+}
+
+#[test]
+fn library_parts_equal_whole_shard_one() {
+    library_parts_equal_whole(1);
+}
+
+#[test]
+fn library_parts_equal_whole_shard_two() {
+    library_parts_equal_whole(2);
+}
+
+#[test]
+fn library_parts_equal_whole_shard_three() {
+    library_parts_equal_whole(3);
+}
+
+/// Every library file is visited by one test. Each shard has its own test deadline.
+fn library_parts_equal_whole(shard: usize) {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+    let root = workspace.join("library");
     let mut stack = vec![root.clone()];
-    let (mut files, mut parts) = (0usize, 0usize);
+    let mut paths = Vec::new();
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())).flatten() {
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let entry = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type().unwrap_or_else(|e| panic!("{}: {e}", path.display())).is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|it| it == "rs") {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                parts += parts_equal_whole(&path.display().to_string(), &text).unwrap_or_else(|why| panic!("{why}"));
-                files += 1;
+                paths.push(path);
             }
         }
     }
-    assert!(files > 3000, "library/ under {} holds only {files} .rs files", root.display());
-    assert!(parts > 10 * files, "library/'s {files} files split into only {parts} parts");
+    assert!(paths.len() > 3000, "library/ under {} holds only {} .rs files", root.display(), paths.len());
+    paths.sort_unstable();
+    let (mut files, mut parts) = (0usize, 0usize);
+    for path in paths.into_iter().skip(shard).step_by(4) {
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        parts += parts_equal_whole(&path.display().to_string(), &text).unwrap_or_else(|why| panic!("{why}"));
+        files += 1;
+    }
+    assert!(parts > 10 * files, "library/ shard {shard}'s {files} files split into only {parts} parts");
 }
 
 /// The invariant: editing one function's body changes that entry's whole hash and no other

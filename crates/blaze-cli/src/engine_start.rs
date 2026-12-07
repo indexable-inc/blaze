@@ -1485,7 +1485,7 @@ pub(crate) fn body_ids<'a, 'r: 'a, 'm: 'a>(
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     bump: blaze_own::Bump<'a>,
 ) -> Result<ReadableRunIds<'a>, CliError> {
-    let (ids, _, _) = body_ids_with_root(cx, standing, list, asked, snapshot, bump)?;
+    let (ids, _) = body_ids_with_root(cx, standing, list, asked, snapshot, bump)?;
     Ok(ids)
 }
 
@@ -1529,9 +1529,7 @@ impl<'n> crate::run_ids::CrateTable<'n> for LazyDepCrateTable<'_, 'n> {
 }
 
 /// Like [`body_ids`], also returning the decoded current engine [`blaze_engine::pages::Root`]
-/// when decoded and the sorted, deduplicated set of changed workspace [`blaze_typeck::ItemKey`]s
-/// when the incremental sharded delta path ran, so `run_tests_status` reuses both without
-/// decoding `standing.root` a second time (rule 77).
+/// when decoded, so `run_tests_status` can reuse it without decoding `standing.root` again.
 fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
@@ -1539,7 +1537,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     asked: &'a crate::run_ids::Asked,
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     bump: blaze_own::Bump<'a>,
-) -> Result<(ReadableRunIds<'a>, Option<blaze_engine::pages::Root<'static>>, Option<blaze_own::AVec<'a, blaze_typeck::ItemKey>>), CliError> {
+) -> Result<(ReadableRunIds<'a>, Option<blaze_engine::pages::Root<'static>>), CliError> {
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
@@ -1595,7 +1593,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
             let whole_last_ptr = body_ids_last_ptr(checkout_id, crate::engine_check::CheckScope::Whole, toolchain, &tools);
             let whole_ws_ptr = ws_anchor.map(|ws| body_ids_workspace_ptr(ws, crate::engine_check::CheckScope::Whole, toolchain, &tools));
             save_anchors(lent, &whole_last_ptr, whole_ws_ptr.as_ref(), standing.root, whole_table_key)?;
-            return Ok((reading(ids)?, None, None));
+            return Ok((reading(ids)?, None));
         }
     }
     let existing = match snapshot {
@@ -1604,7 +1602,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     };
     if let Some(ids) = existing {
         save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-        return Ok((reading(ids)?, None, None));
+        return Ok((reading(ids)?, None));
     }
     // Each active member unit's root and view: the walk asks each unit's row of a body at its view (D191).
     let scoped = crate::engine_check::ScopedUnits::of(standing.scope, list, standing.heap.alloc());
@@ -1672,9 +1670,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
                 drop(answer);
                 ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
                 save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-                let ids = reading(ids)?;
-                let changed = crate::test_cache::compute_changed_items(&prev_ids, &ids, &oracle, alloc);
-                return Ok((ids, cached_curr_root, Some(changed)));
+                return Ok((reading(ids)?, cached_curr_root));
             }
         }
     }
@@ -1695,7 +1691,51 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     drop(answer);
     ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
     save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-    Ok((reading(ids)?, cached_curr_root, None))
+    Ok((reading(ids)?, cached_curr_root))
+}
+
+/// Load the RunIds belonging to the suite's prior checked root, independently of the mutable
+/// RunIds anchors. A reclaimed root or manifest leaves preparation to validate every candidate.
+fn suite_item_delta<'a, 'r: 'a, 'm: 'a>(
+    cx: &Cx,
+    standing: &mut Standing<'r, 'm>,
+    ids: &RunIds<'_>,
+    snapshot: Option<&'a crate::store::StoreSnapshot>,
+    prior: ContentId,
+    bump: blaze_own::Bump<'a>,
+) -> Result<Option<blaze_own::AVec<'a, blaze_typeck::ItemKey>>, CliError> {
+    let alloc = bump.alloc();
+    let frame = standing.frame;
+    let refused = |error: RunIdsError<'_>| {
+        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        bstd::error::ignored(error, Ignore::KeptAsWords);
+        CliError::Start(StartError::BodyIds { shown })
+    };
+    let toolchain = standing.toolchain;
+    let tools = standing.tools;
+    let read = |store: &mut dyn crate::store::Store<'m>, cert| match snapshot {
+        Some(snap) => RunIds::from_record_with_snapshot(cx, store, snap, cert, toolchain, &tools, bump),
+        None => RunIds::from_record(cx, store, cert, toolchain, &tools, bump),
+    };
+    let scoped = body_ids_cert(prior, standing.scope);
+    let mut previous = read(&mut *standing.store, scoped).map_err(refused)?;
+    if previous.is_none() && scoped != Key(prior) {
+        previous = read(&mut *standing.store, Key(prior)).map_err(refused)?;
+    }
+    let Some(previous) = previous else { return Ok(None) };
+    let shared = standing.heap.shared();
+    let (oracle, _) = build_page_reuse_oracle(cx, &mut *standing.store, prior, standing.root, shared, alloc)?;
+    let Some(oracle) = oracle else { return Ok(None) };
+    let Some(prior_root) = decode_root_from_store(cx, &mut *standing.store, Key(prior), shared)? else { return Ok(None) };
+    let prior_snapshot = standing.lent.snapshot_in(shared).map_err(|why| CliError::Store(
+        crate::store::StoreFailure::SnapshotRead { reading: "the prior test suite", of: "RunIds", key: scoped, why },
+    ))?;
+    let headers = blaze_engine::pages::Headers::Absent { since: prior_root.serial };
+    let stored = crate::engine_answer::Stored::new(&prior_root, &prior_snapshot, &headers, blaze_engine::pages::Check::Store, shared);
+    let prior_answer = stored.answer();
+    let changed = crate::test_cache::compute_changed_items(&previous, ids, &oracle, Some(&prior_answer), alloc)
+        .map_err(|why| refused(RunIdsError::Table(why)))?;
+    Ok(Some(changed))
 }
 
 /// CAS memo domain for native image results (both `send: None` pure-Rust and `send: Some`
@@ -3186,7 +3226,7 @@ pub(crate) fn run_tests_status(
         blaze_run::report::Format::Json => blaze_run::report::Style::json(),
     };
     let suites = u32::try_from(inventory.suites.len()).map_err(|_| CliError::Text { what: "more than u32::MAX test units in this request" })?;
-    let config = crate::test_loop::LoopConfig { plan, style, list: args.list, run: blaze_run::CheckoutKey(standing.root.0), suites };
+    let config = crate::test_loop::LoopConfig { plan, style, list: args.list, run: blaze_run::CheckoutKey(standing.root.0), suites, output: args.output_mode() };
     let asked = crate::run_ids::Asked::default();
     let mut ids_line = None;
     let status = if args.list {
@@ -3214,7 +3254,7 @@ pub(crate) fn run_tests_status(
         let ids_erased = blaze_own::Erased::new(frame);
         let ids_bump = ids_erased.bump();
         let began = phases.now();
-        let (ids, decoded_curr_root, changed_items) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), ids_bump)?;
+        let (ids, decoded_curr_root) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), ids_bump)?;
         let ids_ns = phases.since(began);
         phases.mark_cx(cx, "body_ids", frame);
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);
@@ -3234,6 +3274,7 @@ pub(crate) fn run_tests_status(
         };
         let tools_digest = prefetched_tools_digest.unwrap_or_else(|| crate::test_cache::tools_digest(&standing.tools));
         let grants_digest = crate::test_cache::grants_digest(test_grants_wire.as_deref());
+        let staged_doctest = crate::doctest::is_staged_manifest(crate::units::active_manifest_path(frame));
         let curr_root = match decoded_curr_root {
             Some(root) => Some(root),
             None => decode_root_from_store(cx, &mut *standing.store, Key(standing.root), standing.heap.shared())?,
@@ -3253,6 +3294,14 @@ pub(crate) fn run_tests_status(
                 &digest_ctx,
                 alloc,
             );
+            let grants_digest = if staged_doctest {
+                blaze_ids::Hasher::new("blaze doctest execution inputs 1")
+                    .part(&grants_digest)
+                    .part(&digests.suite_cert)
+                    .finish().0
+            } else {
+                grants_digest
+            };
             specs.push(crate::test_drive::SuiteSpec { unit: *unit, builder, digests, grants_digest });
         }
         let bin_panic = blaze_ladder::panic_strategy::of_profile(profile);
@@ -3280,6 +3329,25 @@ pub(crate) fn run_tests_status(
         let lent = standing.lent;
         let checkout_id = standing.place.served.root_text().unwrap_or(standing.place.checkout);
         let checkout_hash = crate::test_cache::CheckoutHash::of_path(checkout_id);
+        // A suite's BZSR certificate is the baseline. Check/build may have advanced either
+        // RunIds anchor, and separate test invocations may have advanced different suites.
+        let mut suite_changes = blaze_own::Vec::new_in(alloc);
+        for spec in &specs {
+            let prior = crate::test_cache::prior_suite_certificate(lent, checkout_hash, spec, standing.root.0, tools_digest)
+                .map_err(|why| CliError::Test(blaze_own::Box::new_in(crate::test_drive::DriveError::CacheStore {
+                    what: "reading the previous test suite certificate",
+                    why: crate::test_cache::CacheError::Store(why),
+                }, heap.alloc())))?;
+            let Some(prior) = prior else { continue };
+            if suite_changes.iter().any(|(root, _)| *root == prior) {
+                continue;
+            }
+            let changed = suite_item_delta(cx, &mut standing, &ids, ids_snap.as_deref(), ContentId(prior), ids_bump)?;
+            suite_changes.push((prior, changed));
+        }
+        let changed_items = |prior| {
+            suite_changes.iter().find(|(root, _)| *root == prior).and_then(|(_, items)| items.as_deref())
+        };
         let env_secret = standing.env_secret;
         let read_source = crate::test_cache::FsEnvReadSource {
             cx,
@@ -3294,7 +3362,7 @@ pub(crate) fn run_tests_status(
         let prep_bump = prep_erased.bump();
         let open_opts = crate::test_cache::OpenOpts {
             checkout: checkout_hash,
-            changed_items: changed_items.as_deref(),
+            changed_items: Some(&changed_items),
             reads: &read_source,
             #[cfg(test)]
             plant: crate::test_cache::TestCachePlant::None,
@@ -3333,7 +3401,6 @@ pub(crate) fn run_tests_status(
             }
             prepared
         };
-        drop(changed_items);
         phases.mark_cx(cx, "test_prepare", frame);
         match prepared {
             // Zero-spawn fast path: every targeted test hit `TestCache` (or was filtered/ignored);

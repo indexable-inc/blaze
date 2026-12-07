@@ -173,6 +173,64 @@ fn run(dir: &Path, home: &Path, args: &[&str]) -> Said {
     Said { stdout: tests, ..said }
 }
 
+#[test]
+fn runnable_doctest_reuses_pass_until_source_or_parent_changes() {
+    const DOC: &str = "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn documented() {}\n";
+    fixture("doctest-kept-result", &[("Cargo.toml", MANIFEST), ("src/lib.rs", DOC)], |dir, home| {
+        let check = |args: &[&str], ran, reused| {
+            let said = run_cmd(dir, home, "test", args);
+            assert_eq!(said.code, Some(0), "{}", evidence("doctest passes", &said));
+            let counts = format!(
+                "\"event\":\"doctest_summary\",\"ok\":true,\"ran\":{ran},\"passed\":{ran},\"failed\":0,\"reused\":{reused}"
+            );
+            assert!(said.stdout.contains(&counts), "{}", evidence(&counts, &said));
+        };
+        let normal = ["--doc", "--", "--format", "json", "--deadline", "20s"];
+        check(&normal, 1, 0);
+        check(&normal, 0, 1);
+        check(&["--doc", "--", "--format", "json", "--deadline", "20s", "--no-cache"], 1, 0);
+
+        let src = dir.join("src/lib.rs");
+        let parent_edited = DOC.replace("documented() {}", "documented() -> u32 { 42 }");
+        write_source(&src, &parent_edited, "the doctest's parent item");
+        check(&normal, 1, 0);
+        check(&normal, 0, 1);
+        write_source(&src, &parent_edited.replace("2 + 2, 4", "3 + 3, 6"), "the doctest snippet");
+        check(&normal, 1, 0);
+    });
+}
+
+#[test]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cached_test_output_replays_and_capture_modes_get_distinct_passes() {
+    const SOURCE: &str = r#"
+#[test]
+fn prints() {
+    println!("a captured stdout line");
+    eprintln!("a captured stderr line");
+}
+"#;
+    fixture("test-captured-pass", &[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)], |dir, home| {
+        let run_mode = |mode: &[&str], ran, reused| {
+            let mut args = vec!["--", "--deadline", "20s"];
+            args.extend_from_slice(mode);
+            let said = run_cmd(dir, home, "test", &args);
+            assert_eq!(said.code, Some(0), "{}", evidence("passing test", &said));
+            let counts = format!("ran {ran}: {ran} passed, 0 failed; {reused} reused from kept results");
+            assert!(said.stdout.contains(&counts), "{}", evidence(&counts, &said));
+            for marker in ["a captured stdout line", "a captured stderr line"] {
+                assert_eq!(said.stdout.contains(marker), !mode.is_empty(), "{}", evidence(marker, &said));
+            }
+        };
+        run_mode(&[], 1, 0);
+        run_mode(&[], 0, 1);
+        run_mode(&["--show-output"], 1, 0);
+        run_mode(&["--show-output"], 0, 1);
+        run_mode(&["--nocapture"], 1, 0);
+        run_mode(&["--no-capture"], 0, 1);
+    });
+}
+
 /// Quote each stream as ASCII so binary data and long lines survive the test log.
 fn evidence(why: &str, said: &Said) -> String {
     byte_evidence(why, said.code, said.stderr.as_bytes(), said.stdout.as_bytes())
@@ -735,9 +793,11 @@ fn incremental_reruns_only_changed_test_and_reuses_unchanged() {
         assert_eq!(warm.code, Some(0), "{}", evidence("warm rerun passes", &warm));
         assert_eq!(warm.stdout, expect_warm, "{}", evidence(expect_warm, &warm));
 
-        // 3. Edit helper_a only: only test_a reruns; test_b is reused from kept results.
+        // 3. Check the edited tree first, then test against the previous test suite's snapshot.
         let edit_1 = make_lib("21 * 2", "100");
         write_source(&lib_path, &edit_1, "edit helper_a");
+        let checked = run_cmd(dir, home, "check", &[]);
+        assert_eq!(checked.code, Some(0), "{}", evidence("intervening check passes", &checked));
         let edited = run(dir, home, &["--", "--deadline", "20s"]);
         let expect_edited = "test result: ok. ran 1: 1 passed, 0 failed; 1 reused from kept results; 0 not kept; 0 ignored; 0 benches not run; 0 filtered out; 0 flaky\n";
         assert_eq!(edited.code, Some(0), "{}", evidence("only test_a reruns after helper_a edit", &edited));

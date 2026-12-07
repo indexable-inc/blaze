@@ -1081,15 +1081,19 @@ enum Text {
     InProcess,
 }
 
-/// A prefix ends immediately before the brace recorded by the parser. Checking the brace
-/// also rejects a longer signature that begins with all the bytes of the old one.
+/// A prefix ends immediately before the body delimiter recorded by the parser. A static's
+/// text digest includes the equals sign to distinguish it from a function prefix.
 fn fn_record_text(text: &str, prefix: Option<u32>) -> Option<&[u8]> {
     let bytes = text.as_bytes();
     match prefix {
         None => Some(bytes),
         Some(end) => {
             let (signature, body) = bytes.split_at_checked(end as usize)?;
-            (body.first() == Some(&b'{')).then_some(signature)
+            match body.first() {
+                Some(b'{') => Some(signature),
+                Some(b'=') => bytes.get(..signature.len() + 1),
+                _ => None,
+            }
         }
     }
 }
@@ -1331,8 +1335,9 @@ fn encode_into_scratch<'b>(
             } else {
                 match slot {
                     Text::Kept => {
-                        let text = fn_record_text(head.text, head.text_prefix).ok_or(E::Shape { what: "a fn text prefix must end at the body's opening brace" })?;
-                        let len = u32::try_from(text.len()).map_err(|_| E::TooBig { what: "a fn's text" })?;
+                        let text = fn_record_text(head.text, head.text_prefix).ok_or(E::Shape { what: "a text prefix must end at the function body or static initializer" })?;
+                        let len = u32::try_from(head.text_prefix.map_or(text.len(), |end| end as usize))
+                            .map_err(|_| E::TooBig { what: "a fn's text" })?;
                         let z_start = o.body.len();
                         o.byte(u8::from(head.text_prefix.is_some()));
                         o.u32(len);
@@ -2727,8 +2732,10 @@ pub fn decode_with_origins_boxed<'n>(
 
 /// Verifies that `text` matches a frozen `FnHead`'s recorded length and `TEXT_DOMAIN` digest.
 pub fn verify_fn_text(text: &str, want_len: u32, text_prefix: Option<u32>, want: [u8; 32]) -> bool {
-    fn_record_text(text, text_prefix)
-        .is_some_and(|part| u32::try_from(part.len()) == Ok(want_len) && ContentId::of(TEXT_DOMAIN, part).0 == want)
+    if text_prefix.map_or_else(|| u32::try_from(text.len()).ok(), Some) != Some(want_len) {
+        return false;
+    }
+    fn_record_text(text, text_prefix).is_some_and(|part| ContentId::of(TEXT_DOMAIN, part).0 == want)
 }
 
 /// As [`decode_with_origins_boxed`], using `keep_text` to retain inline synthetic text (such as

@@ -109,8 +109,6 @@ const DRAIN_EVERY: Duration = Duration::from_millis(5);
 /// After a test's process ended, how long its pipes may stay open (a child it left holds them)
 /// before the rest is not read: a bound, not a wait for anything owed.
 const DRAIN_AFTER: Duration = Duration::from_secs(2);
-/// The output kept per test: twice what a result holds; the rest is hashed and counted.
-const KEEP: usize = 2 * OUTPUT_CAP;
 /// The loop's steps per test, plus a fixed allowance: past it the command stops naming the
 /// bound (rule 18; a step is one batch of effects).
 const STEPS_PER_TEST: usize = 64;
@@ -756,8 +754,15 @@ pub(crate) trait Filed {
     fn postings(&mut self, suite: SuiteId, bytes: &[u8]) -> Result<(), DriveError>;
 }
 
-fn asked<'s>(unit: TestUnit<'s>, row: blaze_scope::tests_record::TestRow<'s>, builder: &Builder, grants_digest: [u8; 32], args: &[&str]) -> blaze_run::plan::Asked<'s> {
-    let test = crate::test_cache::test_id(unit, row, builder, grants_digest, args);
+fn asked<'s>(
+    unit: TestUnit<'s>,
+    row: blaze_scope::tests_record::TestRow<'s>,
+    builder: &Builder,
+    grants_digest: [u8; 32],
+    args: &[&str],
+    output: crate::test_args::OutputMode,
+) -> blaze_run::plan::Asked<'s> {
+    let test = crate::test_cache::test_id(unit, row, builder, grants_digest, args, output);
     asked_with_id(row, test)
 }
 
@@ -1036,8 +1041,8 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
             match &effect {
                 Effect::Open { suite } => return Err(DriveError::NoSuite { suite: *suite }),
                 Effect::Moved { .. } => return Err(DriveError::NoHead { effect: "the moved asks" }),
-                Effect::Look { suite, test, .. } => {
-                    let found = cache.look(*suite, *test)?;
+                Effect::Look { suite, test, row } => {
+                    let found = look_test_pass(machine, cache, *suite, *test, *row, print, alloc)?;
                     machine.step(Event::Looked { test: *test, found }, runner.zygotes().now(), &mut out)?;
                 }
                 Effect::Run { test, row, .. } => {
@@ -1068,7 +1073,12 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
                     }
                 }
                 Effect::Kill { .. } => runner.effect(&effect)?,
-                Effect::File { suite, test, address, slot, bytes } => cache.file(*suite, *test, *address, *slot, bytes.as_slice())?,
+                Effect::File { suite, test, address, slot, bytes, output } => {
+                    if let Some(output) = output {
+                        cache.put_pass_output(output.as_slice())?;
+                    }
+                    cache.file(*suite, *test, *address, *slot, bytes.as_slice())?;
+                }
                 Effect::Flaky { suite, finding } => cache.flaky(*suite, finding.flaky.test)?,
                 Effect::WriteHead { suite, bytes } => cache.head(*suite, bytes.as_slice())?,
                 Effect::WritePostings { suite, bytes } => cache.postings(*suite, bytes.as_slice())?,
@@ -1100,32 +1110,91 @@ fn drive_pending<'a, 'r, 'm, 'z, Z: Zygotes, D: blaze_core::Driver>(
     Err(DriveError::Steps { most })
 }
 
-/// A test's output: the last [`KEEP`] bytes of its standard output and error (the two
-/// interleaved in the order they were read), and a hash and count of all of it.
+fn look_test_pass<D: blaze_core::Driver>(
+    machine: &TestLoop<'_, '_>,
+    cache: &crate::test_cache::TestCache<'_, '_, D>,
+    suite: SuiteId,
+    test: TestId,
+    row: u32,
+    print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
+    alloc: Alloc<'_>,
+) -> Result<bool, DriveError> {
+    let pass = cache.look_pass(suite, test)?;
+    if let Some(digest) = pass.and_then(|pass| pass.output)
+        && let Some(format) = machine.pass_output_format()
+        && let Some(path) = machine.path_of_row(row)
+    {
+        let mut text = String::new_in(alloc);
+        blaze_run::report::passed_output(&mut text, format, path, cache.pass_output(digest)?).map_err(|_| DriveError::Print)?;
+        print(text.as_bytes())?;
+    }
+    Ok(pass.is_some())
+}
+
+/// A test's output, grouped by stream so pipe polling cannot change a kept result's bytes.
 pub(crate) struct Output<'o> {
+    stdout: OutputStream<'o>,
+    stderr: OutputStream<'o>,
+}
+
+struct OutputStream<'o> {
     tail: AVec<'o, u8>,
     total: u64,
     hasher: Hasher,
 }
 
-impl<'o> Output<'o> {
-    pub(crate) fn new(alloc: Alloc<'o>) -> Output<'o> {
-        Output { tail: Vec::new_in(alloc), total: 0, hasher: Hasher::new(OUTPUT_DOMAIN) }
+impl<'o> OutputStream<'o> {
+    fn new(alloc: Alloc<'o>) -> Self {
+        Self { tail: Vec::new_in(alloc), total: 0, hasher: Hasher::new(OUTPUT_DOMAIN) }
     }
 
-    pub(crate) fn push(&mut self, bytes: &[u8]) {
+    fn push(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
         self.total += bytes.len() as u64;
-        let bytes = &bytes[bytes.len().saturating_sub(KEEP)..];
-        let over = (self.tail.len() + bytes.len()).saturating_sub(KEEP);
+        let bytes = &bytes[bytes.len().saturating_sub(OUTPUT_CAP)..];
+        let over = (self.tail.len() + bytes.len()).saturating_sub(OUTPUT_CAP);
         self.tail.drain(..over);
         self.tail.extend_from_slice(bytes);
     }
+}
 
-    /// As a result's capture: the digest of all of it, its count, its tail.
+impl<'o> Output<'o> {
+    pub(crate) fn new(alloc: Alloc<'o>) -> Self {
+        Self { stdout: OutputStream::new(alloc), stderr: OutputStream::new(alloc) }
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.stdout.push(bytes);
+    }
+
+    fn finish(mut self) -> FinishedOutput<'o> {
+        let total = self.stdout.total + self.stderr.total;
+        if self.stderr.total == 0 {
+            return FinishedOutput { tail: self.stdout.tail, total, digest: self.stdout.hasher.finish().0 };
+        }
+        if self.stdout.total == 0 {
+            return FinishedOutput { tail: self.stderr.tail, total, digest: self.stderr.hasher.finish().0 };
+        }
+        let digest = Hasher::new("blaze test output streams 1")
+            .id(&self.stdout.hasher.finish())
+            .id(&self.stderr.hasher.finish())
+            .finish().0;
+        let over = (self.stdout.tail.len() + self.stderr.tail.len()).saturating_sub(OUTPUT_CAP);
+        self.stdout.tail.drain(..over);
+        self.stdout.tail.extend_from_slice(self.stderr.tail.as_slice());
+        FinishedOutput { tail: self.stdout.tail, total, digest }
+    }
+}
+
+struct FinishedOutput<'o> {
+    tail: AVec<'o, u8>,
+    total: u64,
+    digest: [u8; 32],
+}
+
+impl FinishedOutput<'_> {
     pub(crate) fn captured(&self) -> Captured<'_> {
-        let tail = self.tail.as_slice();
-        Captured { digest: self.hasher.finish().0, total: self.total, tail: &tail[tail.len().saturating_sub(OUTPUT_CAP)..] }
+        Captured { digest: self.digest, total: self.total, tail: self.tail.as_slice() }
     }
 }
 
@@ -1341,7 +1410,7 @@ async fn next_turn() {
 /// What [`OneEach`] heard, kept until the runner reads it.
 enum Item {
     Ready,
-    Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, keep_detail: Option<AString<'static>>, text: AString<'static>, entered: AVec<'static, FnName>, reads: AVec<'static, ReadName>, output: Output<'static> },
+    Ended { row: u32, test: TestId, micros: u64, how: How, keep: Result<(), NotKept>, keep_detail: Option<AString<'static>>, text: AString<'static>, entered: AVec<'static, FnName>, reads: AVec<'static, ReadName>, output: FinishedOutput<'static> },
     CannotBuild { row: u32, test: TestId, why: InstanceRefusal },
     /// A workspace binary the test started could not be served; the test's process is stopped.
     NotServed { row: u32, test: TestId, why: crate::test_bins::BinServeError },
@@ -1546,7 +1615,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
                     text: outcome.panic_text,
                     entered: outcome.entered,
                     reads: outcome.reads,
-                    output,
+                    output: output.finish(),
                 },
                 Err(OneError::CannotBuild(why)) => Item::CannotBuild { row, test, why },
                 Err(OneError::BinServe(why)) if why.is_tests() => Item::NotServed { row, test, why },
@@ -2086,6 +2155,7 @@ mod pool_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: blaze_run::CheckoutKey([1; 32]),
             suites: 1,
@@ -4116,9 +4186,11 @@ fn drain_pipes(cx: &Cx, pipes: &mut [Option<OutPipe>; 2], output: &mut Output<'_
             match pipe.read(&mut chunk, by).map_err(OneError::Pipe)? {
                 Piped::Bytes(n) => {
                     active = true;
-                    output.push(&chunk[..n]);
                     if stream == 1 {
+                        output.stderr.push(&chunk[..n]);
                         stderr.push(cx, &chunk[..n])?;
+                    } else {
+                        output.push(&chunk[..n]);
                     }
                 }
                 Piped::Closed => {
@@ -4413,7 +4485,7 @@ impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
         self
     }
 
-    /// Disables live alt-screen TUI when `--nocapture` lets test processes write directly to stdout/stderr.
+    /// Disables the live alt-screen TUI for `--nocapture`.
     pub(crate) fn with_nocapture(mut self, nocapture: bool) -> Self {
         self.nocapture = nocapture;
         self
@@ -4585,7 +4657,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         let effective_grants = spec.grants_digest;
         let mut suite_selected = 0u32;
         for at in 0..tests.len() {
-            let mut row = asked(unit, record_row(tests, at)?, &spec.builder, effective_grants, args);
+            let mut row = asked(unit, record_row(tests, at)?, &spec.builder, effective_grants, args, config.output);
             // Custom harnesses receive the raw arguments themselves.
             if tests.harnessed() && !select.lets_through(&row) {
                 filtered = filtered
@@ -4631,15 +4703,18 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
             match effect {
                 Effect::Open { suite } => return Err(DriveError::NoSuite { suite }),
                 Effect::Moved { .. } => return Err(DriveError::NoHead { effect: "the moved asks" }),
-                Effect::Look { suite, test, .. } => {
-                    let found = cache.look(suite, test)?;
+                Effect::Look { suite, test, row } => {
+                    let found = look_test_pass(&machine, &cache, suite, test, row, print, alloc)?;
                     if !found {
                         looked_misses.push(test);
                     }
                     machine.step(Event::Looked { test, found }, now(), &mut out_effects)?;
                 }
                 Effect::Run { .. } | Effect::Kill { .. } => pending_runs.push(effect),
-                Effect::File { suite, test, address, slot, bytes } => {
+                Effect::File { suite, test, address, slot, bytes, output } => {
+                    if let Some(output) = output {
+                        cache.put_pass_output(output.as_slice())?;
+                    }
                     cache.file(suite, test, address, slot, bytes.as_slice())?;
                 }
                 Effect::Flaky { suite, finding } => cache.flaky(suite, finding.flaky.test)?,
@@ -5509,6 +5584,7 @@ mod should_panic_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: blaze_run::CheckoutKey([2; 32]),
             suites: 1,
@@ -5880,8 +5956,10 @@ mod zero_spawn_tests {
     }
 
     impl RunOne for CountingPureRun<'_, '_> {
-        async fn run(&self, row: u32, _budget: Nanos, _output: &mut Output<'_>, _signals: &Signals) -> Result<RunOutcome, OneError> {
+        async fn run(&self, row: u32, _budget: Nanos, output: &mut Output<'_>, _signals: &Signals) -> Result<RunOutcome, OneError> {
             self.spawns.set(self.spawns.get().saturating_add(1));
+            output.push(b"test stdout\n");
+            output.stderr.push(b"test stderr\n");
             let idx = usize::try_from(row).unwrap_or(0);
             let sym = self.syms.get(idx).copied().unwrap_or(FnName([0; 32]));
             let tabled = self.items.get(idx).copied().unwrap_or(ItemKey(0));
@@ -5917,12 +5995,13 @@ mod zero_spawn_tests {
     ///    tests and persists `SuiteState` + `BZTH` + `BZPS` + `BZTR` into simulated CAS.
     /// 2. Repeat run where all targeted tests hit `TestCache` returns `PreparedSuites::Done`
     ///    directly with ZERO worker/process spawns and ZERO suite materializations, printing the
-    ///    exact `test result: ok. ran 0:` / `2 reused from kept results` summary.
+    ///    exact `test result: ok. ran 0:` / `2 reused from kept results` summary and replaying
+    ///    both output streams from the persisted passes.
     /// 3. Partial edit moving only suite 0's body key returns `PreparedSuites::Dirty` with
     ///    `is_suite_dirty(0) == true` and `is_suite_dirty(1) == false` (`pending_count() == 1`),
     ///    so unchanged suite 1 skips all native-image / names-record setup.
     #[test]
-    fn all_cached_tests_hit_zero_spawn_fast_path_and_partial_edit_dirties_only_changed_suite() {
+    fn cached_passes_replay_output_without_spawning_and_partial_edit_dirties_one_suite() {
         let heap = blaze_own::testing::heap().alloc();
         let cx = test_cx();
         let Ok(builder) = test_builder() else { panic!("builder_for must succeed") };
@@ -5972,6 +6051,7 @@ mod zero_spawn_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Show,
             list: false,
             run: blaze_run::CheckoutKey([root_byte; 32]),
             suites: 2,
@@ -6051,6 +6131,7 @@ mod zero_spawn_tests {
             if let Err(err) = dirty1.cache.commit(&ids1) {
                 panic!("commit cold cache failed: {err}");
             }
+            assert_eq!(cold_out.matches("test stdout\ntest stderr").count(), 2, "{cold_out}");
         }
         if let Err(err) = after_answer(&cx, &lent1, 0) {
             panic!("after_answer failed: {err}");
@@ -6072,6 +6153,7 @@ mod zero_spawn_tests {
                 assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
                 assert!(warm_out.contains("test result: ok. ran 0:"), "missing ran 0 summary: {warm_out}");
                 assert!(warm_out.contains("2 reused from kept results"), "missing reused count: {warm_out}");
+                assert_eq!(warm_out.matches("test stdout\ntest stderr").count(), 2, "missing replayed pass output: {warm_out}");
             }
             Ok(PreparedSuites::Dirty(_)) => panic!("all-cached run must return PreparedSuites::Done without spawning workers"),
             Err(err) => panic!("warm prepare failed: {err}"),
@@ -6209,6 +6291,7 @@ mod zero_spawn_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: blaze_run::CheckoutKey([0x44; 32]),
             suites: 1,
@@ -6415,6 +6498,7 @@ mod zero_spawn_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: blaze_run::CheckoutKey([9; 32]),
             suites: 1,
@@ -6620,6 +6704,7 @@ mod zero_spawn_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: blaze_run::CheckoutKey([0xaa; 32]),
             suites: 2,
@@ -6988,6 +7073,7 @@ mod process_per_test_tests {
         let config = LoopConfig {
             plan,
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: false,
             run: blaze_run::CheckoutKey([0x55; 32]),
             suites: 1,
@@ -7365,6 +7451,7 @@ mod process_per_test_tests {
                 fail_fast: blaze_run::plan::FailFast::Off,
             },
             style: blaze_run::report::Style::text(80, false),
+            output: crate::test_args::OutputMode::Quiet,
             list: true,
             run: blaze_run::CheckoutKey([0x77; 32]),
             suites: 0,
