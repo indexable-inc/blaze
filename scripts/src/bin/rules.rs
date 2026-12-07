@@ -250,7 +250,7 @@ blaze owns every layer of a 2040 Rust stack (lang, comptime, std, bstd, MIR/LIR,
 
 ## Communication
 
-- **Answer first, in plain English.** Lead with the outcome, not internal file names, compiler passes, or git plumbing. Only go low-level when asked or when debugging a specific bug.
+- **Short and high-level by default (3–6 lines).** Answer first in plain English with the outcome, real bottleneck, or root cause; skip status walls, checklists, and internal plumbing unless asked.
 - **Separate facts from guesses naturally.** State clearly what was directly verified vs. what is a guess, in normal English (no emoji or forced percentage tags).
 - **Use human numbers.** Round times and counts (`~10 minutes`, `~700 files`) and leave out commit hashes, run IDs, and PR lists unless asked.
 - **When something fails, explain why and how to prevent it for good** — in plain prose, without performative emojis.
