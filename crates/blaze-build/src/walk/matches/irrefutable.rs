@@ -242,6 +242,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// has no value (`ls`'s `uninhabited`, which a struct, tuple or array of one inherits).
     fn others_uninhabited(&mut self, p: PatId, g: PTy, variant: u32) -> Result<bool, BuildError> {
         let l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
+        if self.layouts.0[l as usize].shape.witness_enum() {
+            return Ok(false);
+        }
         let Shape::Enum { first, len, .. } = self.layouts.0[l as usize].shape else {
             return Err(malformed("a variant pattern of an enum over a value not laid out as an enum"));
         };
@@ -468,7 +471,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         };
         let l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
         let (first, len, _) = match self.layouts.0[l as usize].shape {
-            Shape::Fields { .. } | Shape::Enum { .. } => self.variant_rows(l, variant)?,
+            Shape::Fields { .. } | Shape::Enum { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. } => self.variant_rows(l, variant)?,
             Shape::Array { .. } | Shape::WitnessByVal { .. } => {
                 return Err(malformed("a tuple or variant pattern over an array or witness type"))
             }

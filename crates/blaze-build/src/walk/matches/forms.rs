@@ -315,7 +315,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                                 }
                             }
                         }
-                        Shape::WitnessByVal { .. } => {
+                        Shape::WitnessByVal { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. } => {
                             return Err(malformed("a constant pattern of a witness-erased type"));
                         }
                         Shape::Array { len, stride, .. } => {

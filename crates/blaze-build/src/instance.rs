@@ -558,7 +558,7 @@ pub fn mono_outline_key_args(target: MonoOutlineTarget, ground: &mut PortableTys
 /// `held_owners_slice` automatically demand `FrontEnd::object_table(principal)` before lowering
 /// and keeps the instance name 100% self-describing across `symbols.rs` and `body_ids::each_item`
 /// with zero key collision against monomorphic `(owner, concrete_args)` (Rules 21, 25).
-pub const WITNESS_BODY_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build wtb1"));
+pub const WITNESS_BODY_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build wtb2"));
 
 /// Decoded identity of a [`WITNESS_BODY_ITEM`] instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

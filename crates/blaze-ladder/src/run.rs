@@ -12,7 +12,7 @@ use std::alloc::Global;
 use blaze_build::data::{DataAlloc, DataError, DataRecord, DataTarget, ImageTarget, StaticImage};
 use blaze_build::tls::{self, TlsError};
 use blaze_build::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
-use blaze_build::vtable::{Shape, Vtable, VtableKey, VtableRef, VtableTarget};
+use blaze_build::vtable::{Shape, VWT_ENUM_TAG_ITEM, Vtable, VtableKey, VtableRef, VtableTarget, VwtEnumTag};
 use blaze_consteval::{
     Answer, Codes, ConstError, ConstRecord, ConstWorld, FnKind as ConstFnKind, Limits, Lits, Need, NeedKind, RecordKey, Settle,
     Typed, value_of,
@@ -1279,6 +1279,49 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     fn intrinsic(&self, item: ItemKey) -> Option<Intrinsic> {
         self.0.intrinsic(item)
     }
+
+    fn witness_builtin(&self, item: ItemKey) -> Option<blaze_build::WitnessBuiltin> {
+        witness_builtin(self.0, item)
+    }
+}
+
+pub(crate) fn witness_builtin<P: FrontEnd>(program: &P, item: ItemKey) -> Option<blaze_build::WitnessBuiltin> {
+    if Some(item) == program.fn_lang(FnLang::DropInPlace) {
+        return Some(blaze_build::WitnessBuiltin::DropInPlace);
+    }
+    let path = program.item_named(item)?;
+    let builtin = match path.as_ref() {
+        "core::mem::size_of" => blaze_build::WitnessBuiltin::SizeOf,
+        "core::mem::align_of" => blaze_build::WitnessBuiltin::AlignOf,
+        "core::mem::size_of_val" => blaze_build::WitnessBuiltin::SizeOfVal,
+        "core::mem::align_of_val" => blaze_build::WitnessBuiltin::AlignOfVal,
+        "core::mem::drop" => blaze_build::WitnessBuiltin::Drop,
+        "core::mem::forget" => blaze_build::WitnessBuiltin::Forget,
+        "core::ptr::read" => blaze_build::WitnessBuiltin::PtrRead,
+        "core::ptr::write" => blaze_build::WitnessBuiltin::PtrWrite,
+        "core::ptr::copy" => blaze_build::WitnessBuiltin::Copy,
+        "core::ptr::copy_nonoverlapping" => blaze_build::WitnessBuiltin::CopyNonoverlapping,
+        "core::ptr::drop_in_place" => blaze_build::WitnessBuiltin::DropInPlace,
+        _ if path.starts_with("core::ptr::const_ptr::") || path.starts_with("core::ptr::mut_ptr::") => {
+            let row = program.fn_index(item)?;
+            let sig = program.sig(row);
+            let &first = sig.inputs.first()?;
+            if !matches!(sig.types.node(first), Ok(PNode::Ptr(_, _))) {
+                return None;
+            }
+            match path.rsplit("::").next()? {
+                "add" => blaze_build::WitnessBuiltin::PtrAdd,
+                "sub" => blaze_build::WitnessBuiltin::PtrSub,
+                "offset" => blaze_build::WitnessBuiltin::PtrOffset,
+                "read" => blaze_build::WitnessBuiltin::PtrRead,
+                "write" => blaze_build::WitnessBuiltin::PtrWrite,
+                "copy_to" | "copy_from" => return None,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(builtin)
 }
 
 /// What this build of blaze runs today: the closing line of a refusal.
@@ -1992,7 +2035,8 @@ fn build_vtable_in_tables<P: FrontEnd>(
         let shape = Shape::of(t.principal, |k| program.object_trait(k), alloc).map_err(|e| fail(VtableFail::Shape(e)))?;
         let mut cx = LayoutCx { ground, facts: adts, scratch: alloc };
         let id = layouts.of(t.concrete, &mut cx).map_err(|e| fail(VtableFail::Layout(e)))?;
-        let (size, align) = (layouts.get(id).size, layouts.get(id).align_bytes());
+        let layout = *layouts.get(id);
+        let (size, align) = (layout.size, layout.align_bytes());
         // Word 0: `drop_in_place::<T>` (a no-op glue when `T` needs none). With no
         // glue fn AND no `Drop` trait, no type of the program can need drop: word 0
         // is 0, which the built object drop skips (walk.rs `dyn_glue`).
@@ -2006,7 +2050,8 @@ fn build_vtable_in_tables<P: FrontEnd>(
         let glue_item = glue.map(|g| g.item);
         let args = ground.view().list(t.args).map_err(|_| full())?;
         let targs = guard(with alloc = alloc { CapVec::from_slice(args) }, alloc);
-        let table = Vtable::build(&shape, t.concrete, &targs.0, size, align, glue, t.slot_mask, ground, adts, alloc, Global)
+        let witness = t.slot_mask.map(|mask| (mask, layout));
+        let table = Vtable::build(&shape, t.concrete, &targs.0, size, align, glue, witness, ground, adts, alloc, Global)
             .map_err(|e| fail(VtableFail::Build(e)))?;
         let mut pushed_super = false;
         for &(_, to) in table.relocs.iter() {
@@ -2024,6 +2069,11 @@ fn build_vtable_in_tables<P: FrontEnd>(
         let mut words = Vec::with_capacity_in(table.relocs.len(), Global);
         for &(offset, to) in table.relocs.iter() {
             let word = match to {
+                VtableTarget::Fn(f) if f.item == VWT_ENUM_TAG_ITEM => {
+                    let tag = VwtEnumTag::of(f, ground.view())
+                        .ok_or_else(|| fail(VtableFail::Build(BuildError::Malformed { what: "invalid value witness enum tag instance" })))?;
+                    VtableWord::Slot(reached.slot(f, caller_i, tag.key())?)
+                }
                 VtableTarget::Fn(f) | VtableTarget::ByValueShim(f) => {
                     let by_value_shim = matches!(to, VtableTarget::ByValueShim(_));
                     let f = crate::fn_item_resolve::resolved_shim_self(program, adts, caller_i, f, ground)
@@ -2296,6 +2346,11 @@ fn instance_key_with<P: FrontEnd>(
         BuildError::Projection { .. } if let Some(why) = program.last_projection() => RunError::Projection { function: program.function(c).named(), why },
         error => RunError::Build { function: program.function(c).named(), error, range: None },
     };
+    if instance.item == VWT_ENUM_TAG_ITEM {
+        return VwtEnumTag::of(instance, ground.view())
+            .map(VwtEnumTag::key)
+            .ok_or_else(|| fail(BuildError::Malformed { what: "invalid value witness enum tag instance" }));
+    }
     if let Some(target) = blaze_build::vtable_shim_of(instance, ground.view()) {
         let args = blaze_build::vtable_shim_key_args(target, ground, alloc).map_err(fail)?;
         return blaze_build::instance_key_normalized(code, args, PTys::EMPTY, ground, facts, alloc).map_err(fail);
@@ -2335,6 +2390,7 @@ fn instance_key_with<P: FrontEnd>(
 type BuiltLir = blaze_build::Built<Global>;
 
 struct StepDispatch {
+    vwt_enum_tag: Option<VwtEnumTag>,
     vtable_shim: Option<VtableShimPlan>,
     reify: Option<Instance>,
     test_report: Option<ItemKey>,
@@ -2733,6 +2789,11 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         let fail = |error| RunError::CodeRecord { function: function.named(), error };
         let symbol = crate::symbols::fn_symbol(instance.item, instance.args, self.ground.view(), self.alloc)
             .map_err(|e| fail(crate::code_records::CodeRecordError::Symbol(e)))?;
+        if let Some(tag) = VwtEnumTag::of(instance, self.ground.view()) {
+            let body = tag.key().0;
+            let parts = crate::code_records::KeyParts { symbol, body, ground: body };
+            return Ok((parts, crate::code_records::code_key(&parts, &run.builder)));
+        }
         // A ctor row has no body, so no read list: its code is its fields' layout, which
         // the ground facts below key.
         let reads = match done {
@@ -2906,6 +2967,15 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         // A shim reader's `Err` (the instance's arguments past the ground table) is this step's
         // refusal, never "not this shim".
         let shim_refused = |error| RunError::Build { function: name(), error, range: None };
+        if instance.item == VWT_ENUM_TAG_ITEM {
+            let tag = VwtEnumTag::of(instance, self.ground.view())
+                .ok_or_else(|| shim_refused(BuildError::Malformed { what: "invalid value witness enum tag instance" }))?;
+            return Ok(StepDispatch {
+                vwt_enum_tag: Some(tag), vtable_shim: None, reify: None, test_report: None,
+                mono_outline: None, witness_body: None, coroutine: None, shim: None,
+                closure: None, owner_args: List::EMPTY,
+            });
+        }
         // A closure's `Fn*` method instance (`[closure, (A..)]`, tabled as its owner): built
         // from the owner's body at the owner's arguments the closure's type holds.
         // A fn item's or fn pointer's `Fn*` method instance: a shim (fn_shim.rs).
@@ -2982,7 +3052,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 },
             }
         };
-        Ok(StepDispatch { vtable_shim, reify, test_report, mono_outline, witness_body, coroutine, shim, closure, owner_args })
+        Ok(StepDispatch { vwt_enum_tag: None, vtable_shim, reify, test_report, mono_outline, witness_body, coroutine, shim, closure, owner_args })
     }
 
     #[inline(never)]
@@ -3078,6 +3148,9 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         dispatch: &StepDispatch,
         has_builtin_row: bool,
     ) -> Result<CoroPrep, RunError> {
+        if dispatch.vwt_enum_tag.is_some() {
+            return Ok(CoroPrep::Ready(None));
+        }
         // A coroutine's function: its instance is built once for all three (here, when no
         // body asked for its state before), and this slot takes its own.
         if let Some((of, part)) = dispatch.coroutine {
@@ -3162,7 +3235,9 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         let mut subst = Subst { args: &self.args, ground: &mut self.ground, scratch: self.alloc };
         let g = Global;
         // `drop_in_place::<T>` is built as `T`'s drop glue, never from its written body.
-        let res = if let Some(taken) = from_coroutine {
+        let res = if let Some(tag) = dispatch.vwt_enum_tag {
+            tag.build(g)
+        } else if let Some(taken) = from_coroutine {
             Ok(taken)
         } else if let Some(s) = dispatch.shim {
             match s.item {
@@ -3891,7 +3966,7 @@ fn build_from<P: FrontEnd>(
                 let is_reify_shim = !is_own_instance && blaze_build::reify_shim_of(instance, state.ground.view()).is_some();
                 let is_fn_shim = crate::fn_shim::fn_shim_for(&keyer, instance, &state.ground, is_own_instance).map_err(shim_refused)?.is_some();
                 let has_builtin_row = clone_row.is_some() || from_row.is_some() || fn_ptr_row.is_some();
-                let has_special_row = ctor_row.is_some() || has_builtin_row || is_test_report || is_vtable_shim || is_reify_shim || is_fn_shim;
+                let has_special_row = ctor_row.is_some() || has_builtin_row || is_test_report || is_vtable_shim || is_reify_shim || is_fn_shim || instance.item == VWT_ENUM_TAG_ITEM;
                 let done = match (function.body, state.checked_bodies.checked[i].as_ref()) {
                     (Some(_), Some(done)) => Some(done),
                     _ if has_special_row => None,

@@ -49,8 +49,10 @@
 //! `BuiltParts` coroutine stash, `Needs`) outlive a single function.
 
 use super::*;
+use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
+use crate::front2::poly_canon::{CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, analyze_witness_plan};
 use crate::guarded::{Covariant, dedup_sorted, format_into, guard};
 
 #[cfg(any(test, feature = "testing"))]
@@ -1595,6 +1597,85 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     name: &[u8],
     sink: &mut BuildSink<'_, 'a, A>,
 ) -> Result<(), RunError> {
+    if tabled == blaze_build::vtable::VWT_ENUM_TAG_ITEM {
+        let synthetic = || Named { path: Box::from("vwt_enum_tag"), at: At { file: 0, place: 0 } };
+        let (item, args) = decode_instance(name, &mut core.work.ground, fn_alloc)
+            .map_err(|e| RunError::CodeRecord { function: synthetic(), error: CodeRecordError::Symbol(e) })?;
+        let tag = blaze_build::vtable::VwtEnumTag::of(Instance { item, args }, core.work.ground.view())
+            .ok_or_else(|| RunError::Build {
+                function: synthetic(),
+                error: BuildError::Malformed { what: "invalid value witness enum tag instance" },
+                range: None,
+            })?;
+        match sink {
+            BuildSink::Lir { out, alloc, .. } => {
+                let out_alloc = *alloc;
+                let built = tag.build(out_alloc)
+                    .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
+                **out = Some(BuiltLir {
+                    func: built.func.view().to_func_in(out_alloc),
+                    funcs: blaze_own::Vec::new_in(out_alloc),
+                    statics: blaze_own::Vec::new_in(out_alloc),
+                    c_statics: blaze_own::Vec::new_in(out_alloc),
+                    vtables: blaze_own::Vec::new_in(out_alloc),
+                    vtable_data: blaze_own::Vec::new_in(out_alloc),
+                    tls: blaze_own::Vec::new_in(out_alloc),
+                    traps: blaze_own::Vec::new_in(out_alloc),
+                    c_text: blaze_own::Vec::new_in(out_alloc),
+                });
+            }
+            BuildSink::Entry { entry, lir_capture } => {
+                let built = tag.build(fn_alloc)
+                    .map_err(|error| RunError::Build { function: synthetic(), error, range: None })?;
+                if let Some(cap) = lir_capture.as_mut() {
+                    let mut owned = BuiltLir {
+                        func: built.func.view().to_func_in(cap.shared),
+                        funcs: blaze_own::Vec::new_in(cap.shared),
+                        statics: blaze_own::Vec::new_in(cap.shared),
+                        c_statics: blaze_own::Vec::new_in(cap.shared),
+                        vtables: blaze_own::Vec::new_in(cap.shared),
+                        vtable_data: blaze_own::Vec::new_in(cap.shared),
+                        tls: blaze_own::Vec::new_in(cap.shared),
+                        traps: blaze_own::Vec::new_in(cap.shared),
+                        c_text: blaze_own::Vec::new_in(cap.shared),
+                    };
+                    *cap.out = export_lto::prepare_and_encode_built_lir(
+                        &mut owned,
+                        &[],
+                        cap.machine,
+                        fn_alloc,
+                        cap.shared,
+                    );
+                }
+                let names = InstanceNames {
+                    funcs: &[],
+                    statics: &[],
+                    c_statics: &[],
+                    vtables: &[],
+                    tls: &[],
+                };
+                let mut declared: AVec<'f, Declared<'_>> = blaze_own::Vec::new_in(fn_alloc);
+                let mut carried: AVec<'f, VtableDatum<'_>> = blaze_own::Vec::new_in(fn_alloc);
+                core.work.reads.clear();
+                let read_list = core.work.reads.seal(&mut core.work.ground, fn_alloc)
+                    .map_err(|error| RunError::CodeRecord { function: synthetic(), error: CodeRecordError::Reads(error) })?;
+                let (made, _) = make_entry_with_vtables_tracked(
+                    built.func.verified(),
+                    &names,
+                    &mut carried,
+                    crate::front2::builtins_shim::Routines::NONE,
+                    &mut declared,
+                    &read_list,
+                    &[],
+                    core.work.isa,
+                    fn_alloc,
+                )
+                .map_err(|error| RunError::CodeRecord { function: synthetic(), error })?;
+                entry.extend_from_slice(&made);
+            }
+        }
+        return Ok(());
+    }
     // The bodies this ONE instance reads: its fn's, and each owner its name holds.
     let Some(i) = core.ensure(program, typing, tabled, checks, fn_alloc)? else {
         return Err(RunError::OneBody { key: tabled, why: "the record walk reached an instance of a fn the front end holds no checked body for" });
@@ -1901,6 +1982,9 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
     instance: Instance,
     pull_owners: &mut usize,
 ) -> Result<(usize, Instance), RunError> {
+    if instance.item == blaze_build::vtable::VWT_ENUM_TAG_ITEM {
+        return Ok((i, instance));
+    }
     // A test report shim calls `Termination::report` (the trait method, which `name_ref` then
     // resolves to the selected impl): ensure its trait head and row exist before the build asks
     // for its signature and ABI.
@@ -2707,6 +2791,9 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
     fn const_fn_instance(&self, key: blaze_build::InstanceKey, ground: &mut PortableTys<'_>) -> Option<Instance> { self.front.const_fn_instance(key, ground) }
     fn const_vtable_ref(&self, key: blaze_build::vtable::VtableKey, ground: &mut PortableTys<'_>) -> Option<blaze_build::vtable::VtableRef> { self.front.const_vtable_ref(key, ground) }
     fn intrinsic(&self, item: ItemKey) -> Option<blaze_build::Intrinsic> { self.front.intrinsic(item) }
+    fn witness_builtin(&self, item: ItemKey) -> Option<blaze_build::WitnessBuiltin> {
+        self.front.witness_builtin(item)
+    }
 }
 
 fn shared_resolve_lookup(
@@ -3626,6 +3713,14 @@ fn build_lir_phase<'f, P: FrontEnd>(
 ) -> Result<Phase1<'f>, RunError> {
     let function = program.function(i);
     let name = || function.named();
+    if instance.item == blaze_build::vtable::VWT_ENUM_TAG_ITEM {
+        work.reads.clear();
+        let tag = blaze_build::vtable::VwtEnumTag::of(instance, work.ground.view())
+            .ok_or(BuildError::Malformed { what: "invalid value witness enum tag instance" });
+        let built = tag.and_then(|tag| tag.build(fn_alloc))
+            .map_err(|error| build_refusal(program, name(), None, error))?;
+        return Ok(Phase1::Built(BuiltPhase { own: Some(built), from_coroutine: None }));
+    }
     if let Some(trampoline) = witness_trampoline {
         let malformed = |_| RunError::Build {
             function: name(),
@@ -3638,7 +3733,9 @@ fn build_lir_phase<'f, P: FrontEnd>(
         work.reads.ask_poly_body_text(function.key, trampoline.poly_digest);
         let tables = &trampoline.tables[..usize::from(trampoline.table_count)];
         for &table in tables {
-            let _ = adts.object_trait(table.principal);
+            if table.principal != blaze_build::vtable::WITNESS_LAYOUT_PRINCIPAL {
+                let _ = adts.object_trait(table.principal);
+            }
         }
         let mut args: AVec<'_, PTy> = blaze_own::Vec::new_in(fn_alloc);
         args.extend_from_slice(work.ground.view().list(instance.args).map_err(malformed)?);
@@ -5938,6 +6035,101 @@ struct WitnessTrampolinePlan {
 /// Checks whether concrete generic instantiation `(tabled, instance.args)` is eligible for Phase 2
 /// reference/Box witness-table generics (`fn<T: Tr>(&T | &mut T | *const T | *mut T | &Box<T>)`)
 /// on the cold JIT path, returning the 1× `WITNESS_BODY_ITEM` target and concrete witness tables.
+struct WitnessFacts<'p, 'a, P> {
+    program: &'p P,
+    row: usize,
+    alloc: Alloc<'a>,
+    phantom_data: Option<ItemKey>,
+    manually_drop: Option<ItemKey>,
+    own_box: Option<ItemKey>,
+    non_null: Option<ItemKey>,
+    drop_trait: Option<ItemKey>,
+    adts: &'a [(ItemKey, AVec<'a, crate::front2::poly_canon::AdtParamUse>, bool)],
+}
+
+impl<P: FrontEnd> crate::front2::poly_canon::AnalysisFacts for WitnessFacts<'_, '_, P> {
+    fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
+    fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
+    fn own_box(&self) -> Option<ItemKey> { self.own_box }
+    fn non_null(&self) -> Option<ItemKey> { self.non_null }
+    fn adt_summary(&self, adt: ItemKey) -> Option<(&[crate::front2::poly_canon::AdtParamUse], bool)> {
+        self.adts.iter().find(|(k, ..)| *k == adt).map(|(_, uses, drop)| (uses.as_slice(), *drop))
+    }
+    fn witness_trivial_zst(&self, key: ItemKey) -> bool {
+        self.program.adt(key).is_some_and(|adt| {
+            adt.kind == blaze_typeck::AdtKind::Struct && adt.generics == 0 && adt.fields.is_empty()
+        }) && self.program.repr(key) == Ok(blaze_build::layout::ReprAttrs::RUST)
+            && self.drop_trait.is_none_or(|tr| matches!(
+                self.program.adt_drop_impl(self.row, tr, key, self.alloc), Ok(None)
+            ))
+    }
+    fn witness_enum(&self, key: ItemKey) -> Option<[crate::front2::poly_canon::WitnessEnumPayload; 2]> {
+        let adt = self.program.adt(key)?;
+        if adt.kind != blaze_typeck::AdtKind::Enum || adt.variants.len() != 2
+            || !self.adt_summary(key).is_some_and(|(_, drop)| !drop)
+            || self.program.repr(key) != Ok(blaze_build::layout::ReprAttrs::RUST)
+        {
+            return None;
+        }
+        let mut payloads = [crate::front2::poly_canon::WitnessEnumPayload::Empty; 2];
+        for (i, variant) in adt.variants.iter().enumerate() {
+            match self.program.discriminant(key, i as u32) {
+                Ok(None) => {}
+                Ok(Some(d)) if d == i as i128 => {}
+                _ => return None,
+            }
+            payloads[i] = match adt.fields.get(variant.fields.range())? {
+                [] => crate::front2::poly_canon::WitnessEnumPayload::Empty,
+                [field] => match adt.types.node(field.ty).ok()? {
+                    PNode::Param(p) => crate::front2::poly_canon::WitnessEnumPayload::Parameter(p),
+                    PNode::Tuple(List::EMPTY) => crate::front2::poly_canon::WitnessEnumPayload::Empty,
+                    PNode::Adt(k, List::EMPTY) if self.witness_trivial_zst(k) => {
+                        crate::front2::poly_canon::WitnessEnumPayload::Empty
+                    }
+                    PNode::Int(_) | PNode::Uint(_) | PNode::Bool | PNode::Char | PNode::Float(_) => {
+                        crate::front2::poly_canon::WitnessEnumPayload::Concrete
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+        }
+        Some(payloads)
+    }
+    fn witness_constructor(&self, item: ItemKey) -> bool {
+        self.program.ctor_of(item).is_some_and(|(key, _)| self.witness_enum(key).is_some())
+    }
+    fn witness_builtin(&self, item: ItemKey) -> Option<blaze_build::WitnessBuiltin> {
+        super::witness_builtin(self.program, item)
+    }
+    fn intrinsic_which(&self, item: ItemKey) -> Option<blaze_build::intrinsics::Which> {
+        self.program.intrinsic(item).and_then(|intr| match intr {
+            blaze_build::Intrinsic::Table(w) => Some(w),
+            _ => None,
+        })
+    }
+    fn is_trait_method(&self, item: ItemKey) -> bool {
+        self.program.trait_of_method(item).is_some()
+    }
+    fn trait_of_method(&self, item: ItemKey) -> Option<ItemKey> {
+        self.program.trait_of_method(item)
+    }
+    fn object_trait(&self, trait_: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
+        self.program.object_trait(trait_)
+    }
+    fn trait_method_direct_witness_ok(&self, item: ItemKey) -> bool {
+        let Some(row) = self.program.fn_index(item) else {
+            return false;
+        };
+        let f = self.program.function(row);
+        let sig = self.program.sig(row);
+        f.abi == blaze_build::Abi::Rust
+            && !sig.c_variadic
+            && sig.using_params.is_empty()
+            && self.program.track_caller(item) != Some(true)
+    }
+}
+
 fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     program: &mut P,
     core: &mut MakerCore,
@@ -5946,11 +6138,6 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     instance: Instance,
     fn_alloc: Alloc<'f>,
 ) -> Result<Option<WitnessTrampolinePlan>, RunError> {
-    use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound, VtableRef};
-    use crate::front2::poly_canon::{
-        AnalysisFacts, CanonLevel, OPAQUE_THIN_FOREIGN_KEY, ParamKind, analyze_witness_plan,
-    };
-
     if instance.item != tabled || instance.args == List::EMPTY {
         return Ok(None);
     }
@@ -6010,41 +6197,53 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     let manually_drop = program.lang_item(LangItem::ManuallyDrop).map_err(RunError::Lang)?;
     let own_box = program.lang_item(LangItem::OwnedBox).map_err(RunError::Lang)?;
 
-    struct WitnessFacts<'p, P> {
-        program: &'p P,
-        phantom_data: Option<ItemKey>,
-        manually_drop: Option<ItemKey>,
-        own_box: Option<ItemKey>,
+    let drop_trait = match program.drop_trait().map(|(tr, _)| tr) {
+        Some(tr) => Some(tr),
+        None => program.lang_item(LangItem::Drop).map_err(RunError::Lang)?,
+    };
+    let mut adt_keys: AVec<'_, ItemKey> = AVec::new_in(fn_alloc);
+    {
+        let sig = program.sig(i);
+        let mut collect = |node| {
+            if let PNode::Adt(k, args) = node && args != List::EMPTY
+                && Some(k) != phantom_data && Some(k) != manually_drop
+                && adt_keys.len() < MAX_POLY_ADTS && !adt_keys.contains(&k)
+            {
+                adt_keys.push(k);
+            }
+        };
+        walk_ty_roots(sig.types, sig.inputs, &[], fn_alloc, &mut collect);
+        walk_ty_roots(sig.types, &[sig.output], &[], fn_alloc, &mut collect);
+        if let Some(done) = core.checked.as_slice().get(i).and_then(Option::as_ref) {
+            let mut roots = guard(CapVec::new(), fn_alloc);
+            let mut lists = guard(CapVec::new(), fn_alloc);
+            with alloc = fn_alloc { collect_checked_ty_roots(done, &mut roots.0, &mut lists.0); }
+            walk_ty_roots(done.types.view(), roots.0.as_slice(), lists.0.as_slice(), fn_alloc, collect);
+        }
     }
-    impl<P: FrontEnd> AnalysisFacts for WitnessFacts<'_, P> {
-        fn phantom_data(&self) -> Option<ItemKey> { self.phantom_data }
-        fn manually_drop(&self) -> Option<ItemKey> { self.manually_drop }
-        fn own_box(&self) -> Option<ItemKey> { self.own_box }
-        fn intrinsic_which(&self, item: ItemKey) -> Option<blaze_build::intrinsics::Which> {
-            self.program.intrinsic(item).and_then(|intr| match intr {
-                blaze_build::Intrinsic::Table(w) => Some(w),
-                _ => None,
-            })
+    let cache = &core.work.query_cache;
+    let name = || program.function(i).named();
+    for &k in adt_keys.iter() {
+        if program.adt(k).is_some() {
+            let _ = cached_witness_free_adt_summary(
+                program, cache, i, k, phantom_data, manually_drop, own_box, drop_trait, fn_alloc, &name,
+            );
         }
-        fn is_trait_method(&self, item: ItemKey) -> bool {
-            self.program.trait_of_method(item).is_some()
-        }
-        fn trait_of_method(&self, item: ItemKey) -> Option<ItemKey> {
-            self.program.trait_of_method(item)
-        }
-        fn object_trait(&self, trait_: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
-            self.program.object_trait(trait_)
-        }
-        fn trait_method_direct_witness_ok(&self, item: ItemKey) -> bool {
-            let Some(row) = self.program.fn_index(item) else {
-                return false;
-            };
-            let f = self.program.function(row);
-            let sig = self.program.sig(row);
-            f.abi == blaze_build::Abi::Rust
-                && !sig.c_variadic
-                && sig.using_params.is_empty()
-                && self.program.track_caller(item) != Some(true)
+    }
+    let mut adts: AVec<'_, (ItemKey, AVec<'_, AdtParamUse>, bool)> = AVec::new_in(fn_alloc);
+    {
+        let c = cache.borrow();
+        for &k in adt_keys.iter() {
+            let Some(entry) = c.adt_param_use.get().0.get(&k) else { continue };
+            // An owned wrapper's glue can reach another generic ADT's destructor even though
+            // the enclosing wrapper has no Drop impl of its own. Borrowing the wrapper remains
+            // eligible because walk_drop_ty does not follow borrowed storage.
+            let has_drop = entry.has_drop_impl || entry.adt_deps.as_slice().iter().any(|dep| {
+                c.drop_impl.get().0.get(dep).map_or(drop_trait.is_some(), Option::is_some)
+            });
+            let mut uses = AVec::with_capacity_in(entry.uses.len(), fn_alloc);
+            uses.extend_from_slice(entry.uses.as_slice());
+            adts.push((k, uses, has_drop));
         }
     }
 
@@ -6057,7 +6256,10 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         };
         let sig = program.sig(i);
         let view = body.view(program.body_types(i));
-        let wfacts = WitnessFacts { program: &*program, phantom_data, manually_drop, own_box };
+        let wfacts = WitnessFacts {
+            program: &*program, row: i, alloc: fn_alloc, phantom_data, manually_drop, own_box,
+            non_null: program.lang_named("non_null"), drop_trait, adts: adts.as_slice(),
+        };
         match analyze_witness_plan(
             tabled,
             &sig,
@@ -6150,7 +6352,9 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
     }
 
-    if !active_witness.iter().any(Option::is_some) {
+    if active_witness.iter().zip(plan.levels.iter()).any(|(active, level)| {
+        matches!(level, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) && active.is_none()
+    }) {
         return Ok(None);
     }
 
@@ -7332,8 +7536,9 @@ fn vtable_rows<'f, P: FrontEnd>(
             let mut cx = LayoutCx { ground: &mut *ground, facts: adts, scratch: alloc };
             layouts.of(t.concrete, &mut cx).map_err(|e| fail(VtableFail::Layout(e)))?
         };
-        let (size, align) = (layouts.get(id).size, layouts.get(id).align_bytes());
-        let is_thin = layouts.get(id).tail == blaze_build::layout::Tail::Sized;
+        let layout = *layouts.get(id);
+        let (size, align) = (layout.size, layout.align_bytes());
+        let is_thin = layout.tail == blaze_build::layout::Tail::Sized;
         let glue = match program.fn_lang(FnLang::DropInPlace) {
             Some(item) => {
                 // Every sized `!needs_drop` vtable drop slot points to ONE shared canonical
@@ -7355,7 +7560,8 @@ fn vtable_rows<'f, P: FrontEnd>(
         let glue_item = glue.map(|g| g.item);
         let args = ground.view().list(t.args).map_err(|_| full())?;
         let targs = with alloc = alloc { guard(CapVec::from_slice(args), alloc) };
-        let table = Vtable::build(&shape, t.concrete, targs.0.as_slice(), size, align, glue, t.slot_mask, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
+        let witness = t.slot_mask.map(|mask| (mask, layout));
+        let table = Vtable::build(&shape, t.concrete, targs.0.as_slice(), size, align, glue, witness, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
         // The table's datum (code_records.rs `VtableDatum`): its bytes as built (the header's
         // size and alignment, every address word 0), each address word a target by symbol.
         let mut datum = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 3, alloc);
@@ -7381,6 +7587,10 @@ fn vtable_rows<'f, P: FrontEnd>(
                 let target = datum.target(blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol });
                 datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 });
             };
+            if f.item == blaze_build::vtable::VWT_ENUM_TAG_ITEM {
+                word(reach.declare(f.item, f, ground, alloc).map_err(|e| named(e, f, &*ground))?);
+                continue;
+            }
             // As a call's callee (`name_ref` above): a fn item of a trait's method resolved
             // to the body that runs, then what the language gives (`language_owner`).
             let f = match asking.shim_self(f, ground, alloc) {

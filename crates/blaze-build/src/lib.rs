@@ -516,6 +516,12 @@ pub trait Adts {
         None
     }
 
+    /// Standard library entry points whose layout-dependent operations can use an active witness.
+    fn witness_builtin(&self, item: ItemKey) -> Option<WitnessBuiltin> {
+        let _ = item;
+        None
+    }
+
     /// What layout reads of the program's ADTs ([`layout::LayoutFacts`]): their definitions,
     /// `repr` attributes, explicit discriminants and valid ranges. Every size, alignment,
     /// offset, tag and niche the build uses is [`layout::Layouts`]' answer from these (rule 30:
@@ -877,6 +883,26 @@ pub enum Intrinsic {
     /// A target intrinsic (a foreign fn of an `"unadjusted"` block whose `link_name` is
     /// `llvm.*`, THREADS.md D1), built by [`intrinsics::target::build`].
     Target(intrinsics::target::Target),
+}
+
+/// A library wrapper whose operation is available in a witness body. The front end identifies
+/// the actual core item, including the receiver type for methods on primitive pointers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WitnessBuiltin {
+    SizeOf,
+    AlignOf,
+    SizeOfVal,
+    AlignOfVal,
+    PtrAdd,
+    PtrSub,
+    PtrOffset,
+    PtrRead,
+    PtrWrite,
+    Copy,
+    CopyNonoverlapping,
+    DropInPlace,
+    Drop,
+    Forget,
 }
 
 /// The ABI a fn is declared with.

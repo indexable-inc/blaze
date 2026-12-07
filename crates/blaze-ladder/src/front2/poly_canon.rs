@@ -255,7 +255,7 @@ impl ParamUse {
     pub const UNSIZED_META: ParamUse = ParamUse(1 << 11);
     /// Parameter dispatched at least one direct object-safe trait method behind a fixed 8-byte
     /// pointer (`CanonLevel::WitnessRef` when no `CONCRETE_MASK` or `LAYOUT_MASK` bits are set, or
-    /// `CanonLevel::WitnessByVal` when bare by-value with no `COMPOUND_EMBED` / `SIZE_ALIGN`).
+    /// `CanonLevel::WitnessByVal` when its layout is observed and no `COMPOUND_EMBED` is set).
     pub const WITNESS_REF: ParamUse = ParamUse(1 << 12);
     /// Parameter appeared embedded inside a compound type (`Option<T>`, `(T, U)`, `[T; N]`,
     /// `&[T]`, non-pointer ADT): allowed for Phase 1 `LayoutOnly`, forbidden for Phase 3
@@ -321,7 +321,7 @@ impl ParamUse {
         if self.intersects(Self::CONCRETE_MASK) {
             CanonLevel::Concrete
         } else if self.contains(Self::WITNESS_REF) {
-            if self.contains(Self::COMPOUND_EMBED) || self.contains(Self::SIZE_ALIGN) {
+            if self.contains(Self::COMPOUND_EMBED) {
                 CanonLevel::Concrete
             } else if self.intersects(Self::LAYOUT_MASK) {
                 CanonLevel::WitnessByVal
@@ -966,6 +966,23 @@ pub trait AnalysisFacts {
 
     /// Well-known `core::ptr::NonNull` ADT key, if present.
     fn non_null(&self) -> Option<ItemKey> {
+        None
+    }
+
+    /// The two declared payloads of a default-repr two-variant witness enum, if supported.
+    fn witness_enum(&self, _adt: ItemKey) -> Option<[WitnessEnumPayload; 2]> {
+        None
+    }
+
+    fn witness_trivial_zst(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
+    fn witness_constructor(&self, _item: ItemKey) -> bool {
+        false
+    }
+
+    fn witness_builtin(&self, _item: ItemKey) -> Option<blaze_build::WitnessBuiltin> {
         None
     }
 
@@ -3246,7 +3263,7 @@ pub fn canonicalize_instance_key<'a>(
     })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 3";
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 4";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
 /// generic function's item text (without whitespace or comments), its optional enclosing `impl`
@@ -8238,21 +8255,70 @@ fn is_strictly_ground_ty(tys: PTys<'_>, root: PTy, stack: &mut AVec<'_, PTy>) ->
     Ok(true)
 }
 
-/// Marks any generic parameter `PNode::Param(p)` appearing embedded inside a compound type
-/// (`Option<T>`, `(T, U)`, `[T; N]`, `&[T]`, non-pointer ADT, `FnPtr`, `Pat`) with
-/// [`ParamUse::COMPOUND_EMBED`], while allowing bare top-level `T`, `&T`, `&mut T`, `*const T`,
-/// `*mut T`, `&Box<T>`, `NonNull<T>`, and `PhantomData<T>` for Phase 2/3 witness generics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WitnessEnumPayload {
+    Empty,
+    Parameter(u32),
+    Concrete,
+}
+
+fn witness_enum_is_single_payload(
+    tys: PTys<'_>, args: &[PTy], payloads: [WitnessEnumPayload; 2], facts: &dyn AnalysisFacts,
+) -> bool {
+    payloads.iter().filter(|&&payload| match payload {
+        WitnessEnumPayload::Empty => true,
+        WitnessEnumPayload::Parameter(i) => args.get(i as usize).is_some_and(|&arg| match tys.node(arg) {
+            Ok(PNode::Tuple(List::EMPTY)) => true,
+            Ok(PNode::Adt(k, List::EMPTY)) => facts.witness_trivial_zst(k),
+            _ => false,
+        }),
+        WitnessEnumPayload::Concrete => false,
+    }).count() == 1
+}
+
+/// Layout operations must observe the concrete layout. The internal representation of a
+/// multi-payload enum is suitable only for operations that transfer or drop the value itself.
+fn witness_layout_arguments(
+    cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
+    args: List,
+    allow_multi: bool,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
+    for &arg in cx.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))? {
+        let target = match cx.tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+            PNode::Ptr(_, p) | PNode::Ref(_, p) => p,
+            _ => arg,
+        };
+        let supported = match cx.tys.node(target).map_err(|_| PolyError::Ty(TyError::NotInRecord(target)))? {
+            PNode::Param(_) => true,
+            PNode::Adt(k, l) => {
+                let inner = cx.tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
+                cx.facts.witness_enum(k).is_some_and(|payloads| {
+                    allow_multi || witness_enum_is_single_payload(cx.tys, inner, payloads, cx.facts)
+                })
+            }
+            _ => false,
+        };
+        let ctx = if supported { WalkCtx::ByValue } else { WalkCtx::Concrete };
+        cx.walk_ty(target, ctx, ParamUse::SIZE_ALIGN | ParamUse::WITNESS_REF, ParamUse::UNANALYZED_CALLEE)?;
+    }
+    Ok(())
+}
+
+/// Marks compounds whose locations or ABI depend on an erased parameter. A single-payload
+/// enum can live at a concrete address, while a multi-payload enum needs an owned trampoline
+/// boundary or an internal reference to its canonical storage.
 fn mark_compound_embedded_params(
     tys: PTys<'_>,
     root: PTy,
     facts: &dyn AnalysisFacts,
     local_use: &mut [ParamUse],
-    stack: &mut AVec<'_, (PTy, bool)>,
+    stack: &mut AVec<'_, (PTy, bool, bool)>,
+    external: bool,
 ) -> Result<(), PolyError> {
     stack.clear();
-    stack.push((root, false));
+    stack.push((root, false, true));
     let mut visited: usize = 0;
-    while let Some((ty, embedded)) = stack.pop() {
+    while let Some((ty, embedded, allow_multi)) = stack.pop() {
         visited += 1;
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
@@ -8280,9 +8346,9 @@ fn mark_compound_embedded_params(
                 // Behind a thin pointer: bare `T`, `Box<T>`, `NonNull<T>`, `PhantomData<T>` are
                 // un-embedded; `Slice(T)` (`&[T]`) or `Tuple`/`Adt` IS compound-embedded.
                 if let Ok(PNode::Slice(elem)) = tys.node(inner) {
-                    stack.push((elem, true));
+                    stack.push((elem, true, false));
                 } else {
-                    stack.push((inner, embedded));
+                    stack.push((inner, embedded, allow_multi && !external && !matches!(node, PNode::Ptr(..))));
                 }
             }
             PNode::Adt(k, l) => {
@@ -8295,9 +8361,27 @@ fn mark_compound_embedded_params(
                         pu.len() == args.len()
                             && pu.iter().all(|&u| matches!(u, AdtParamUse::Unused | AdtParamUse::OpaquePtr))
                     });
+                if !embedded && let Some(payloads) = facts.witness_enum(k)
+                    && (allow_multi || witness_enum_is_single_payload(tys, args, payloads, facts))
+                {
+                    for (i, &arg) in args.iter().enumerate() {
+                        if payloads.contains(&WitnessEnumPayload::Parameter(i as u32)) {
+                            if let Ok(PNode::Param(p)) = tys.node(arg)
+                                && let Some(slot) = local_use.get_mut(p as usize)
+                            {
+                                slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
+                            } else {
+                                // The lowering only recognizes a bare erased payload. It cannot
+                                // embed another runtime layout inside this enum.
+                                stack.push((arg, true, false));
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let next_embedded = embedded || !pointer_wrapper;
                 for &arg in args {
-                    stack.push((arg, next_embedded));
+                    stack.push((arg, next_embedded, false));
                 }
             }
             PNode::Tuple(l)
@@ -8313,33 +8397,33 @@ fn mark_compound_embedded_params(
             | PNode::Coroutine { args: l, .. } => {
                 let items = tys.list(l).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(l)))?;
                 for &child in items {
-                    stack.push((child, true));
+                    stack.push((child, true, false));
                 }
             }
             PNode::Future(_, a, b) => {
-                stack.push((a, true));
-                stack.push((b, true));
+                stack.push((a, true, false));
+                stack.push((b, true, false));
             }
             PNode::Array(elem, len) => {
-                stack.push((elem, true));
-                stack.push((len, true));
+                stack.push((elem, true, false));
+                stack.push((len, true, false));
             }
             PNode::Slice(elem) | PNode::ConstValue { ty: elem, .. } => {
-                stack.push((elem, true));
+                stack.push((elem, true, false));
             }
             PNode::Pat(base, ranges) => {
-                stack.push((base, true));
+                stack.push((base, true, false));
                 let items = tys.list(ranges).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(ranges)))?;
                 for &r in items {
-                    stack.push((r, true));
+                    stack.push((r, true, false));
                 }
             }
             PNode::ExProj { args, term, .. } => {
                 let items = tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))?;
                 for &child in items {
-                    stack.push((child, true));
+                    stack.push((child, true, false));
                 }
-                stack.push((term, true));
+                stack.push((term, true, false));
             }
         }
     }
@@ -8411,7 +8495,7 @@ pub fn analyze_witness_plan<'a>(
     local_use.resize(param_count as usize, ParamUse::NONE);
     let mut call_edges: AVec<'a, CallEdge> = Vec::new_in(alloc);
     let mut edge_args: AVec<'a, PTy> = Vec::new_in(alloc);
-    let mut embed_stack: AVec<'_, (PTy, bool)> = Vec::new_in(alloc);
+    let mut embed_stack: AVec<'_, (PTy, bool, bool)> = Vec::new_in(alloc);
     let mut ground_stack: AVec<'_, PTy> = Vec::new_in(alloc);
     let mut raw_bounds: AVec<'a, WitnessBoundSpec> = Vec::new_in(alloc);
     let mut bound_arg_tys: AVec<'a, PTy> = Vec::new_in(alloc);
@@ -8424,9 +8508,9 @@ pub fn analyze_witness_plan<'a>(
         // 1. Walk signature inputs & output (`sig.types`).
         {
             for &inp in sig.inputs {
-                mark_compound_embedded_params(sig.types, inp, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+                mark_compound_embedded_params(sig.types, inp, facts, local_use.as_mut_slice(), &mut embed_stack, true)?;
             }
-            mark_compound_embedded_params(sig.types, sig.output, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            mark_compound_embedded_params(sig.types, sig.output, facts, local_use.as_mut_slice(), &mut embed_stack, true)?;
             let mut sig_cx = CheckedWalkCx {
                 tys: sig.types,
                 facts,
@@ -8458,20 +8542,20 @@ pub fn analyze_witness_plan<'a>(
 
         // 2. Walk locals, patterns, and non-callee expression types.
         for &ty in checked.local_ty.iter() {
-            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         for &ty in checked.pat_ty.iter() {
-            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         for (idx, &ty) in checked.expr_ty.iter().enumerate() {
             let is_direct_callee = direct_call_callees.binary_search(&(idx as u32)).is_ok();
             if is_direct_callee && matches!(checked_tys.node(ty), Ok(PNode::FnDef(..))) {
                 continue;
             }
-            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         for &ty in checked.adjusts.column::<2>().iter() {
-            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack)?;
+            mark_compound_embedded_params(checked_tys, ty, facts, local_use.as_mut_slice(), &mut embed_stack, false)?;
         }
         let mut cx = CheckedWalkCx {
             tys: checked_tys,
@@ -8668,8 +8752,30 @@ pub fn analyze_witness_plan<'a>(
                                         arg_list: List|
          -> Result<(), PolyError> {
             with alloc = alloc {
-                if facts.intrinsic_which(callee_item).is_some() {
-                    return cx.visit_callee_item(callee_item, arg_list);
+                if let Some(builtin) = facts.witness_builtin(callee_item) {
+                    let allow_multi = matches!(
+                        builtin,
+                        blaze_build::WitnessBuiltin::Drop | blaze_build::WitnessBuiltin::Forget
+                    );
+                    return witness_layout_arguments(cx, arg_list, allow_multi);
+                }
+                if let Some(which) = facts.intrinsic_which(callee_item) {
+                    return match which {
+                        Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal
+                        | Which::Copy | Which::CopyNonoverlapping | Which::WriteBytes
+                        | Which::ReadViaCopy | Which::WriteViaMove | Which::Offset
+                        | Which::ArithOffset | Which::PtrOffsetFrom | Which::PtrOffsetFromUnsigned
+                        | Which::VolatileCopyMemory | Which::VolatileCopyNonoverlappingMemory
+                        | Which::VolatileSetMemory => witness_layout_arguments(cx, arg_list, false),
+                        Which::Forget => witness_layout_arguments(cx, arg_list, true),
+                        _ if IntrinsicClass::of(which) == IntrinsicClass::LayoutOnly => {
+                            cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)
+                        }
+                        _ => cx.visit_callee_item(callee_item, arg_list),
+                    };
+                }
+                if facts.witness_constructor(callee_item) {
+                    return Ok(());
                 }
                 let items = checked_tys
                     .list(arg_list)
@@ -8772,6 +8878,17 @@ pub fn analyze_witness_plan<'a>(
             Some(CanonLevel::WitnessRef | CanonLevel::WitnessByVal)
         ) {
             bounds.push(b);
+        }
+    }
+    for (param_index, &level) in levels.iter().enumerate() {
+        if level == CanonLevel::WitnessByVal && !bounds.iter().any(|b| b.param_index as usize == param_index) {
+            bounds.push(WitnessBoundSpec {
+                param_index: param_index as u32,
+                trait_: blaze_build::vtable::WITNESS_LAYOUT_PRINCIPAL,
+                args_start: 0,
+                args_len: 0,
+                slot_mask: 0,
+            });
         }
     }
     if bounds.is_empty() || bounds.len() > blaze_build::vtable::MAX_WITNESS_BOUNDS {

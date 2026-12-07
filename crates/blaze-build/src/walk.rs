@@ -71,6 +71,8 @@ mod val_stack;
 mod await_spill;
 mod state_names;
 mod validity;
+mod witness_enum;
+mod witness_ptr;
 mod wide_cmp;
 mod track_caller;
 
@@ -322,6 +324,28 @@ enum Shape {
     /// at `witness + 0`. Allocated with `Op::DynAlloca`, copied with `Op::Memcpy`, dropped via
     /// `dyn_glue`.
     WitnessByVal { param_index: u32 },
+    /// Two variants sharing the concrete Rust ABI, with tag operations in the payload witness.
+    WitnessSinglePayloadEnum { first: u32, param_index: u32, payload_variant: u32 },
+    /// Two variants sharing a dynamic payload area after one byte of explicit tag.
+    WitnessMultiPayloadEnum { first: u32, payloads: [witness_enum::PayloadLayout; 2] },
+}
+
+impl Shape {
+    fn enum_rows(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Enum { first, len, .. } => Some((first, len)),
+            Self::WitnessSinglePayloadEnum { first, .. } | Self::WitnessMultiPayloadEnum { first, .. } => Some((first, 2)),
+            _ => None,
+        }
+    }
+
+    fn witness_enum(self) -> bool {
+        matches!(self, Self::WitnessSinglePayloadEnum { .. } | Self::WitnessMultiPayloadEnum { .. })
+    }
+
+    fn dynamic(self) -> bool {
+        matches!(self, Self::WitnessByVal { .. }) || self.witness_enum()
+    }
 }
 
 /// Where a binding lives: its own slot, or memory it was given (a caller's copy of an
@@ -1464,6 +1488,10 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 let (f, n) = self.layout_variants.0[(first + variant) as usize];
                 Ok((f, n, Some(id)))
             }
+            Shape::WitnessSinglePayloadEnum { first, .. } | Shape::WitnessMultiPayloadEnum { first, .. } if variant < 2 => {
+                let (f, n) = self.layout_variants.0[(first + variant) as usize];
+                Ok((f, n, None))
+            }
             _ => Err(malformed("a variant past its type's variants")),
         }
     }
@@ -1569,6 +1597,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 todo.0.pop();
                 continue;
             }
+            if let PNode::Foreign(key) = self.ground_node(t)?
+                && let Some(param_index) = crate::vtable::witness_byval_param_index(key)
+                && self.has_witness_bound_for(param_index)
+            {
+                self.witness_byval_layout(t, param_index);
+                todo.0.pop();
+                continue;
+            }
             parts.0.clear();
             variant_ends.0.clear();
             let mut is_enum = false;
@@ -1579,6 +1615,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let mut keeps_fields = false;
             // `repr(packed(n))`'s log2 of `n`: the most alignment a part's access may claim.
             let mut packed: Option<u8> = None;
+            let mut witness_enum = false;
             match self.ground_node(t)? {
                 PNode::Adt(k, l) => {
                     args.0.clear();
@@ -1591,7 +1628,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     // A packed struct's or union's parts may sit below their alignment: `ls`
                     // places them (layout.rs `univariant`), and once the row is made every
                     // plain access of this function claims at most the cap (below).
-                    packed = adts.facts().repr(k).map_err(|m| TyErr::Other(BuildError::NoAdt { adt: m.item }))?.packed;
+                    let attrs = adts.facts().repr(k).map_err(|m| TyErr::Other(BuildError::NoAdt { adt: m.item }))?;
+                    packed = attrs.packed;
                     drop_fn = adts.drop_impl(t, self.ground).map_err(TyErr::Other)?;
                     keeps_fields = adts.lang_adt(LangItem::ManuallyDrop) == Some(k);
                     let adt = adts.adt(k).ok_or(TyErr::Other(BuildError::NoAdt { adt: k }))?;
@@ -1605,7 +1643,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                         // modifiers can be used to respectively raise or lower the alignment of
                         // structs and unions": a packed enum is no Rust program's.
                         AdtKind::Enum if packed.is_some() => return Err(TyErr::Malformed("a `repr(packed)` enum")),
-                        AdtKind::Enum => is_enum = true,
+                        AdtKind::Enum => {
+                            is_enum = true;
+                            if attrs == crate::layout::ReprAttrs::RUST && adt.variants.len() == 2 && drop_fn.is_none() {
+                                witness_enum = true;
+                                for variant in 0..2 {
+                                    let discriminant = adts.facts().discriminant(k, variant)
+                                        .map_err(|m| TyErr::Other(BuildError::NoAdt { adt: m.item }))?;
+                                    witness_enum &= discriminant.is_none_or(|d| d == i128::from(variant));
+                                }
+                            }
+                        }
                         // Every field at offset 0 (`ls`'s); a copy copies each field's leaves,
                         // so every byte some field holds; its fields are never dropped.
                         AdtKind::Union => {
@@ -1730,6 +1778,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 with alloc = self.cap_alloc {
                     todo.0.push(inner);
                 }
+                continue;
+            }
+            if parts.0.iter().any(|&(_, part)| self.find_layout(part).is_some_and(|l| self.layouts.0[l as usize].shape.dynamic())) {
+                if !witness_enum {
+                    return Err(TyErr::Unsupported("a witness-erased payload in an unsupported aggregate"));
+                }
+                self.layout_witness_enum(t, &parts.0, &variant_ends.0)?;
+                todo.0.pop();
                 continue;
             }
             // Every aggregate part is laid out by now: whether one needs drop is known.
@@ -2059,7 +2115,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         match v {
             V::Place(p, off) => Ok((p, off)),
             V::None if !self.live => {
-                if self.witness_byval_param(repr).is_some() {
+                if self.dynamic_repr(repr) {
                     return Ok((self.b.null(), 0));
                 }
                 let (size, align) = self.size_align(repr);
@@ -2109,7 +2165,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// produces a real `SlotAddr` instead of hiding the slot behind a block parameter.
     fn join_slot(&mut self, repr: Repr) -> Option<SlotId> {
         let Repr::Agg(_) = repr else { return None };
-        if self.witness_byval_param(repr).is_some() {
+        if self.dynamic_repr(repr) {
             return None;
         }
         let (size, align) = self.size_align(repr);
@@ -2221,14 +2277,13 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// avoids exploding nested enums into exponential per-variant switch trees, and lets LIR's
     /// `sroa`/`memopt` and the backends lower small constant-length copies to loads and stores.
     fn copy_bytes(&mut self, l: u32, from: (Value, i32), to: (Value, i32)) {
-        if let Shape::WitnessByVal { param_index } = self.layouts.0[l as usize].shape {
+        if self.layouts.0[l as usize].shape.dynamic() {
             if self.same_place(from, to) {
                 return;
             }
-            let Some(witness) = self.witness_val_for_opt(param_index) else {
+            let Some((size, _)) = self.runtime_size_align(Repr::Agg(l)) else {
                 return;
             };
-            let size = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_SIZE_OFFSET, MemAttrs::aligned(3));
             // Skip memcpy completely for ZSTs (size == 0).
             let zero = self.b.iconst(Ty::I64, 0);
             let non_zero = self.b.icmp(IntCond::Ne, size, zero);
@@ -2319,10 +2374,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         (i, fp, tp, header, exit)
     }
 
-    /// A fresh slot (or `Op::DynAlloca` scratch for `Shape::WitnessByVal`) for `repr`.
+    /// A fresh slot, or `Op::DynAlloca` scratch for a witness-sized value.
     fn temp(&mut self, repr: Repr) -> (Value, i32) {
-        if let Some(param_index) = self.witness_byval_param(repr) {
-            return (self.dyn_alloc_witness_raw(param_index), 0);
+        if self.dynamic_repr(repr) {
+            let ptr = match self.runtime_size_align(repr) {
+                Some((size, align)) => self.b.dyn_alloca(size, align),
+                None => self.b.null(),
+            };
+            return (ptr, 0);
         }
         let (size, align) = self.size_align(repr);
         let slot = self.b.slot(size, align, SlotKind::Temp);
@@ -2650,8 +2709,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return Ok(found);
         }
         let repr = self.local_repr(p)?;
-        if let Some(param_index) = self.witness_byval_param(repr) {
-            let ptr = self.dyn_alloc_witness(param_index)?;
+        if self.dynamic_repr(repr) {
+            let ptr = self.dyn_alloc_witness(repr)?;
             let home = Home::At(ptr, 0);
             self.pat_state.slots_mut()[p.ix()] = Some((home, repr));
             return Ok((home, repr));
@@ -2890,7 +2949,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                             }
                         }
                     }
-                    Shape::Enum { .. } | Shape::WitnessByVal { .. } => {
+                    Shape::Enum { .. } | Shape::WitnessByVal { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. } => {
                         return Err(malformed("a tuple or array pattern of an enum or witness type"))
                     }
                 },
@@ -3009,6 +3068,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             TyErr::Other(error) => error,
         })? {
             return Ok(());
+        }
+        if let Some(l) = self.find_layout(g)
+            && self.layouts.0[l as usize].shape.witness_enum()
+        {
+            let p = self.address(at);
+            return self.drop_parts(l as usize, p);
         }
         let item = self.adts.lang_fn(DROP_FN).ok_or(BuildError::NoLangFn { expr: None, name: DROP_FN })?;
         let args = self.ground.intern_list(&[g]).map_err(|_| malformed("the ground table is full"))?;
@@ -3182,7 +3247,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// (switched on by discriminant before testing bits, and `hold_all` resets on overwrite);
     /// `None` at or past `REST_BITS`.
     fn field_bit(&self, l: u32, variant: u32, j: u32) -> Result<Option<u32>, BuildError> {
-        let Shape::Enum { first, len, .. } = self.layouts.0[l as usize].shape else {
+        let Some((first, len)) = self.layouts.0[l as usize].shape.enum_rows() else {
             return Err(malformed("field flags of other than an enum"));
         };
         if variant >= len {
@@ -3204,7 +3269,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return self.drop_moved(g, at, slot, true);
         }
         let l = self.layout(g).map_err(|_| malformed("a binding with field flags and no layout"))?;
-        let Shape::Enum { id, first, len } = self.layouts.0[l as usize].shape else {
+        let Some((first, len)) = self.layouts.0[l as usize].shape.enum_rows() else {
             return Err(malformed("field flags on other than an enum"));
         };
         let exit = self.create();
@@ -3221,18 +3286,18 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             }
             let block = self.create();
             with alloc = self.cap_alloc {
-                cases.0.push((self.discriminant_case(id, v)?, block));
+                cases.0.push((self.variant_case(l, v)?, block));
             }
             with alloc = self.cap_alloc {
                 bodies.0.push((block, v, ff, fl));
             }
         }
-        let d = self.read_discriminant(id, at)?;
+        let d = self.read_variant_discriminant(l, at)?;
         self.switch(d, exit, &cases.0);
         for &(block, v, ff, fl) in bodies.0.iter() {
             self.begin(block);
             for j in 0..fl {
-                let (_, off, repr) = self.layout_fields.0[(ff + j) as usize];
+                let (_, _, repr) = self.layout_fields.0[(ff + j) as usize];
                 let Repr::Agg(fr) = repr else { continue };
                 if !self.layouts.0[fr as usize].needs_drop {
                     continue;
@@ -3240,7 +3305,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 let ft = self.layouts.0[fr as usize].ty;
                 // A field past `REST_BITS` is never moved (`arm` refuses it), so always held.
                 let Some(bit) = self.field_bit(l, v, j)? else {
-                    self.drop_at(ft, (at.0, at.1 + off as i32))?;
+                    let part = self.variant_field_place(l, ff + j, at)?;
+                    self.drop_at(ft, part)?;
                     continue;
                 };
                 let set = self.test_bit(slot, bit);
@@ -3248,7 +3314,8 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 let next = self.create();
                 self.br(set, (yes, &[]), (next, &[]));
                 self.begin(yes);
-                self.drop_at(ft, (at.0, at.1 + off as i32))?;
+                let part = self.variant_field_place(l, ff + j, at)?;
+                self.drop_at(ft, part)?;
                 self.jump(next, &[]);
                 self.begin(next);
             }
@@ -4425,7 +4492,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let passed = self.take_passed(repr, pass, &mut next)?;
             if matches!(pass, Pass::Ref | Pass::Memory { .. })
                 && let V::Place(at, 0) = passed
-                && self.witness_byval_param(repr).is_none()
+                && !self.dynamic_repr(repr)
             {
                 let (size, align) = self.size_align(repr);
                 with alloc = self.cap_alloc {
@@ -4598,7 +4665,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             let passed = self.take_passed(repr, pass, &mut next)?;
             if matches!(pass, Pass::Ref | Pass::Memory { .. })
                 && let V::Place(at, 0) = passed
-                && self.witness_byval_param(repr).is_none()
+                && !self.dynamic_repr(repr)
             {
                 let (size, align) = self.size_align(repr);
                 with alloc = self.cap_alloc {
@@ -4798,7 +4865,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             Repr::None => Pass::Ignore,
             Repr::Agg(row) => {
                 let row = &self.layouts.0[row as usize];
-                if matches!(row.shape, Shape::WitnessByVal { .. }) {
+                if row.shape.dynamic() {
                     return Ok(Pass::Ref);
                 }
                 self.ls.get(row.id).rust_pass(self.ground.view())
@@ -6821,14 +6888,16 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             self.unreachable_of(TrapKind::AfterPanic, Some(e));
             self.begin(ok);
         }
-        let (stride, _) = self.size_align(elem);
-        let v = if stride == 0 {
-            V::Place(at.0, at.1)
-        } else {
-            let s = self.b.iconst(Ty::I64, u128::from(stride));
+        let stride = self.runtime_size_align(elem).map(|(size, _)| size).or_else(|| {
+            let (size, _) = self.size_align(elem);
+            (size != 0).then(|| self.b.iconst(Ty::I64, u128::from(size)))
+        });
+        let v = if let Some(s) = stride {
             let off = self.b.binary(Op::Mul, Flags::NONE, i, s);
             let p = self.b.ptr_add(Flags::NONE, at.0, off);
             V::Place(p, at.1)
+        } else {
+            V::Place(at.0, at.1)
         };
         self.push_val(v, None);
         Ok(())
@@ -6855,7 +6924,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 if args.len() != len as usize {
                     return Err(malformed("a ctor call whose arguments are not its variant's fields"));
                 }
-                if self.co.is_some() {
+                if self.co.is_some() || self.layouts.0[l as usize].shape.witness_enum() {
                     with alloc = self.cap_alloc {
                         self.work.0.push(Task::BuildAgg { expr: e, l, variant });
                     }
@@ -6930,13 +6999,19 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 let (first, _, tag) = self.variant_rows(l, variant)?;
                 let first_ix = usize::try_from(first).map_err(|_| malformed("a variant's field index past `usize`"))?;
                 let at = self.temp(repr);
-                self.write_tag(tag, variant, at);
+                let witness_enum = self.layouts.0[l as usize].shape.witness_enum();
+                if !witness_enum {
+                    self.write_tag(tag, variant, at);
+                }
                 for (i, &v) in vs.0.iter().enumerate() {
                     let row_ix = first_ix.checked_add(i).ok_or(malformed("a ctor field index overflow"))?;
-                    let &(_, off, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
-                    let off_i32 = i32::try_from(off).map_err(|_| malformed("a field offset past `i32`"))?;
-                    self.store(v, frepr, (at.0, at.1 + off_i32))?;
+                    let &(_, _, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a ctor field past `layout_fields`"))?;
+                    let field = self.variant_field_place(l, row_ix as u32, at)?;
+                    self.store(v, frepr, field)?;
                     self.end_temp_val(v);
+                }
+                if witness_enum {
+                    self.write_variant_tag(l, tag, variant, at)?;
                 }
                 let owned = self.owned_arg(repr);
                 self.push_val(V::Place(at.0, at.1), owned);
@@ -6959,16 +7034,22 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 }
                 let (first, len, tag) = self.variant_rows(l, variant)?;
                 let at = self.temp(repr);
-                self.write_tag(tag, variant, at);
+                let witness_enum = self.layouts.0[l as usize].shape.witness_enum();
+                if !witness_enum {
+                    self.write_tag(tag, variant, at);
+                }
                 for (init, &v) in inits.iter().zip(vs.0.iter()) {
                     let row = (first..first.saturating_add(len))
                         .find(|&i| usize::try_from(i).ok().and_then(|ix| self.layout_fields.0.get(ix)).is_some_and(|f| f.0 == init.name))
                         .ok_or(malformed("a struct literal naming a field its struct lacks"))?;
                     let row_ix = usize::try_from(row).map_err(|_| malformed("a field row past `usize`"))?;
-                    let &(_, off, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
-                    let off_i32 = i32::try_from(off).map_err(|_| malformed("a field offset past `i32`"))?;
-                    self.store(v, frepr, (at.0, at.1 + off_i32))?;
+                    let &(_, _, frepr) = self.layout_fields.0.get(row_ix).ok_or(malformed("a struct field past `layout_fields`"))?;
+                    let field = self.variant_field_place(l, row, at)?;
+                    self.store(v, frepr, field)?;
                     self.end_temp_val(v);
+                }
+                if witness_enum {
+                    self.write_variant_tag(l, tag, variant, at)?;
                 }
                 let owned = self.owned_arg(repr);
                 self.push_val(V::Place(at.0, at.1), owned);
@@ -7188,11 +7269,15 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     Repr::None => Arg::None,
                     Repr::Agg(_) => {
                         let place = self.place(v, repr)?;
-                        let id = self.ls_of(g).map_err(|error| Self::ty_err(a, error))?;
-                        let l = *self.ls.get(id);
-                        match l.scalar {
-                            Some(s) => Arg::Scalar(self.b.load(prim_ty(s.prim), Flags::NONE, place.0, place.1, MemAttrs::aligned(l.align))),
-                            None => Arg::Place(self.address(place)),
+                        if let Repr::Agg(l) = repr && self.layouts.0[l as usize].shape.dynamic() {
+                            Arg::Place(self.address(place))
+                        } else {
+                            let id = self.ls_of(g).map_err(|error| Self::ty_err(a, error))?;
+                            let l = *self.ls.get(id);
+                            match l.scalar {
+                                Some(s) => Arg::Scalar(self.b.load(prim_ty(s.prim), Flags::NONE, place.0, place.1, MemAttrs::aligned(l.align))),
+                                None => Arg::Place(self.address(place)),
+                            }
                         }
                     }
                     scalar => Arg::Scalar(self.scalar(v, scalar.scalar().ok_or(malformed("a scalar of no type"))?)?),
@@ -7232,11 +7317,17 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             _ => None,
         };
         let call = Call { which, generics: &generics.0, args: &cargs.0, ret, site };
+        let runtime = if let Some((ty, slice)) = intrinsics::runtime_layout_type(&call, self.ground.view()) {
+            self.witness_memory_layout(e, ty)?.map(|(_, size, align)| intrinsics::RuntimeLayout { size, align, slice })
+        } else {
+            None
+        };
+        let owned = if which == Which::ReadViaCopy && runtime.is_some() { self.owned_arg(rrepr) } else { None };
         let adts = self.adts;
         let built = {
             let mut lcx = LayoutCx { ground: &mut *self.ground, facts: adts.facts(), scratch: self.scratch };
             let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut lcx, needs_drop: &needs_drop, ub_checks: adts.ub_checks(), overflow_checks: adts.overflow_checks(), va_list };
-            intrinsics::build(&mut self.b, &call, &mut icx)
+            intrinsics::build_with_runtime_layout(&mut self.b, &call, &mut icx, runtime)
         };
         let out = built.map_err(|error| match error {
             IntrinsicError::Shape { which, why } => BuildError::Intrinsic { expr: e, which, why, unsupported: false },
@@ -7313,7 +7404,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                 self.end_temp_slot(slot);
             }
         }
-        self.push_val(v, None);
+        self.push_val(v, owned);
         Ok(())
     }
 
@@ -7929,7 +8020,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                             Repr::Agg(l) => {
                                 let (_, _, tag) = self.variant_rows(l, variant)?;
                                 let at = self.temp(Repr::Agg(l));
-                                self.write_tag(tag, variant, at);
+                                self.write_variant_tag(l, tag, variant, at)?;
                                 self.push_val(V::Place(at.0, at.1), None);
                             }
                             Repr::None => self.push_val(V::None, None),
@@ -8465,7 +8556,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                         if inits.len() + taken != named {
                             return Err(malformed("a struct literal that does not name every field, or a union literal not one"));
                         }
-                        if self.co.is_some() {
+                        if self.co.is_some() || self.layouts.0[l as usize].shape.witness_enum() {
                             if defaults {
                                 with alloc = self.cap_alloc {
                                     self.work.0.push(Task::InitDefaults(e));
@@ -8939,6 +9030,12 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
             return self.dyn_call(e, instance, &list.0, slot, spread, by_value);
         }
         let item = instance.item;
+        if !self.witness_bounds_spec.0.is_empty()
+            && let Some(builtin) = self.adts.witness_builtin(item)
+            && self.witness_builtin_call(e, instance, &list.0, builtin)?
+        {
+            return Ok(());
+        }
         // Direct call to `drop_glue::<T>` / `drop_in_place::<T>` when `!needs_drop::<T>()`:
         // elide statically (zero LIR call instructions, zero `built.refs` entries). The pointer
         // argument was already evaluated onto `self.vals` (preserving any side effects in the
@@ -9182,22 +9279,9 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         idx
     }
 
-    /// Emits `Op::DynAlloca(witness.size, witness.align)` for by-value witness parameter
-    /// `param_index` (handling ZST `size == 0` with zero stack movement inside `Op::DynAlloca`).
-    fn dyn_alloc_witness(&mut self, param_index: u32) -> Result<Value, BuildError> {
-        let witness = self.witness_val_for(param_index)?;
-        let size = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_SIZE_OFFSET, MemAttrs::aligned(3));
-        let align = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_ALIGN_OFFSET, MemAttrs::aligned(3));
+    fn dyn_alloc_witness(&mut self, repr: Repr) -> Result<Value, BuildError> {
+        let (size, align) = self.runtime_size_align(repr).ok_or(malformed("a dynamic layout missing its witness"))?;
         Ok(self.b.dyn_alloca(size, align))
-    }
-
-    fn dyn_alloc_witness_raw(&mut self, param_index: u32) -> Value {
-        let Some(witness) = self.witness_val_for_opt(param_index) else {
-            return self.b.null();
-        };
-        let size = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_SIZE_OFFSET, MemAttrs::aligned(3));
-        let align = self.b.load(Ty::I64, Flags::NONE, witness, crate::vtable::WITNESS_ALIGN_OFFSET, MemAttrs::aligned(3));
-        self.b.dyn_alloca(size, align)
     }
 
     /// Resolves a trait method call inside a 1× witness-parameterized generic body (`build_witness_body`)

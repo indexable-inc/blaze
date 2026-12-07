@@ -837,8 +837,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             Some(found) => found,
             None => {
                 let repr = self.local_repr(p)?;
-                let home = if let Some(param_index) = self.witness_byval_param(repr) {
-                    let ptr = self.dyn_alloc_witness(param_index)?;
+                let home = if self.dynamic_repr(repr) {
+                    let ptr = self.dyn_alloc_witness(repr)?;
                     Home::At(ptr, 0)
                 } else {
                     let (size, align) = self.size_align(repr);
@@ -962,15 +962,20 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             what: "a path pattern to other than a struct or a variant (a constant)",
         })?;
         let l = self.layout(at.g).map_err(|error| Self::pat_ty_err(p, error))?;
-        let Shape::Enum { id, .. } = self.layouts.0[l as usize].shape else { return Ok(None) };
+        let shape = self.layouts.0[l as usize].shape;
+        if shape.enum_rows().is_none() {
+            return Ok(None);
+        }
         if at.no_read {
-            if matches!(self.ls.get(id).variants, Variants::Single { index } if index == v) {
+            if let Shape::Enum { id, .. } = shape
+                && matches!(self.ls.get(id).variants, Variants::Single { index } if index == v)
+            {
                 return Ok(None);
             }
             return Err(malformed("a local used before its binding"));
         }
-        let d = self.read_discriminant(id, at.at)?;
-        let case = self.discriminant_case(id, v)?;
+        let d = self.read_variant_discriminant(l, at.at)?;
+        let case = self.variant_case(l, v)?;
         let k = self.b.iconst(Ty::I64, case);
         Ok(Some(self.b.icmp(IntCond::Eq, d, k)))
     }
@@ -997,6 +1002,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     fn field_part(&mut self, p: PatId, at: At, l: u32, row: u32, is_tail: bool) -> Result<At, BuildError> {
         let off = self.layout_fields.0[row as usize].1;
         let g = self.layout_field_tys.0[row as usize];
+        if self.layouts.0[l as usize].shape.witness_enum() {
+            let place = if at.no_read { at.at } else { self.variant_field_place(l, row, at.at)? };
+            return Ok(At { at: place, g, ..at });
+        }
         if self.has_unsized_tail(l) {
             if at.no_read {
                 return Ok(At { at: at.at, g, by_ref: at.by_ref, copy: false, no_read: true });
