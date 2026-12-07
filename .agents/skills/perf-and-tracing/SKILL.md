@@ -121,25 +121,26 @@ See [docs/plan/design/auto-perf.md](../../../docs/plan/design/auto-perf.md).
 **Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
 In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
 and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
-graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> s targeted
-unit/DST/check -> min full build/release/real-project run**) so cheap invariants fail at millisecond
-0. **Never hide a cheap check behind an expensive stage** (e.g. never wait for a full `std` compile,
-workspace build, or multi-minute release job to discover a broken dependency graph, mismatched
-pin/hash/schema, bad CLI flag, unwired caller, or syntax/signature error that a µs/ms check catches
-up front). Never pay for a huge loop (compiling all of `std`, checking the full workspace, or
-building a standalone AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate
-test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to
-the large loop only *after* cheaper falsifiers and the tight loop are green. Always optimize the
-edit-verify feedback loop before iterating on a bug, feature, or perf target: if verifying a single
-change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite
-that fails only at the very end), STOP immediately and build a faster loop first — an isolated
-`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
-fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
-doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
-when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
-(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
-`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
-so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
+`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
+full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
+cheap check behind an expensive stage** (e.g. never wait for a full `std` compile, workspace build,
+or multi-minute release job to discover a broken dependency graph, mismatched pin/hash/schema, bad
+CLI flag, unwired caller, or obvious bug/missing edge case/compile error that a µs/ms check or fast
+pre-test diff review catches up front). Never pay for a huge loop (compiling all of `std`, checking
+the full workspace, or building a standalone AOT/release binary) when a smaller loop (`#![no_std]`
+fixture, single-crate test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or
+seconds; escalate to the large loop only *after* cheaper falsifiers and the tight loop are green.
+Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target: if
+verifying a single change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or
+an end-to-end suite that fails only at the very end), STOP immediately and build a faster loop first
+— an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution
+(seconds), fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck —
+**even when doing so requires a substantial rearchitecture up front**. Never accept multi-minute
+blind loops when a smaller interval or rearchitecture can make verification fast. Reach for `blaze
+query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`,
+and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function
+symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
 (`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
 pays for itself on iteration two and compounds across every agent that touches the tree.
 
