@@ -1,10 +1,8 @@
-use alloc::string::ToString;
-use alloc::vec;
-use alloc::vec::Vec;
-
-use blaze_zir::{ItemKind, ZirFile};
 #[cfg(test)]
-use blaze_zir::{DropWith, Heap, LinearGuard};
+use blaze_own::Heap;
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_zir::{ItemKind, ZirFile};
 
 use crate::{AirFunc, Error, Op, Place, StageA, Ty};
 
@@ -12,6 +10,21 @@ mod calls;
 mod closures;
 mod matching;
 mod methods;
+
+fn guard<'a, T: DropWith<Alloc<'a>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'a>,
+) -> LinearGuard<T, impl FnOnce(T) + 'a> {
+    LinearGuard::new(value, move |value: T| value.drop_with(alloc))
+}
+
+fn numeric_token(text: &str) -> String using alloc: Alloc<'_> {
+    let mut result = String::with_capacity(text.len());
+    for ch in text.chars().filter(|&ch| ch != '_') {
+        result.push(ch);
+    }
+    result
+}
 
 impl Ty {
     fn moves_from_place(self) -> bool {
@@ -30,10 +43,16 @@ struct Cursor<'a> {
     at: usize,
 }
 
+impl DropWith<Alloc<'_>> for Cursor<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.tokens.drop_with(alloc);
+    }
+}
+
 impl<'a> Cursor<'a> {
-    fn new(file: &'a ZirFile, start: u32, end: u32) -> Self {
+    fn new(file: &'a ZirFile, start: u32, end: u32) -> Self using alloc: Alloc<'_> {
         let view = file.view();
-        let mut tokens = Vec::new();
+        let mut tokens = guard(Vec::new(), alloc);
         let mut index = start as usize;
         let end = end as usize;
         while index < end {
@@ -59,7 +78,7 @@ impl<'a> Cursor<'a> {
                 tokens.push(Token { text, index: first });
             }
         }
-        Self { tokens, at: 0 }
+        Self { tokens: LinearGuard::dismiss(tokens), at: 0 }
     }
     fn peek(&self) -> &str {
         self.tokens.get(self.at).map_or("", |t| t.text)
@@ -87,10 +106,10 @@ impl<'a> Cursor<'a> {
             Err(Error::Syntax { token: self.position(), expected: text })
         }
     }
-    fn unsupported(&self) -> Error {
-        Error::Unsupported { token: self.position(), feature: self.peek().to_string() }
+    fn unsupported(&self) -> Error using alloc: Alloc<'_> {
+        Error::Unsupported { token: self.position(), feature: String::from_str(self.peek()) }
     }
-    fn name(&mut self) -> Result<&'a str, Error> {
+    fn name(&mut self) -> Result<&'a str, Error> using alloc: Alloc<'_> {
         let token = *self
             .tokens
             .get(self.at)
@@ -101,7 +120,7 @@ impl<'a> Cursor<'a> {
         self.at += 1;
         Ok(token.text)
     }
-    fn ty(&mut self, enums: &matching::Enums<'a>) -> Result<Ty, Error> {
+    fn ty(&mut self, enums: &matching::Enums<'a>) -> Result<Ty, Error> using alloc: Alloc<'_> {
         let ty = match self.peek() {
             "i64" => Ty::I64,
             "u64" => Ty::U64,
@@ -143,8 +162,8 @@ impl<'a> Cursor<'a> {
         Ok(ty)
     }
 
-    fn count(&mut self) -> Result<u32, Error> {
-        let text = self.peek().replace('_', "");
+    fn count(&mut self) -> Result<u32, Error> using alloc: Alloc<'_> {
+        let text = guard(numeric_token(self.peek()), alloc);
         let text = text.strip_suffix("usize").or_else(|| text.strip_suffix("u64")).unwrap_or(&text);
         let count = if let Some(text) = text.strip_prefix("0x") {
             u32::from_str_radix(text, 16)
@@ -205,6 +224,7 @@ struct Binding<'a> {
     place: u32,
 }
 
+#[derive(Clone, Copy)]
 struct Parameter<'a> {
     name: &'a str,
     mutable: bool,
@@ -218,6 +238,13 @@ struct Signature<'a> {
     body: Cursor<'a>,
 }
 
+impl DropWith<Alloc<'_>> for Signature<'_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.params.drop_with(alloc);
+        self.body.drop_with(alloc);
+    }
+}
+
 struct Frame {
     item: usize,
     method: Option<methods::MethodContext>,
@@ -225,6 +252,12 @@ struct Frame {
     return_ty: Ty,
     return_slot: Option<u32>,
     exits: Vec<u32>,
+}
+
+impl DropWith<Alloc<'_>> for Frame {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.exits.drop_with(alloc);
+    }
 }
 
 struct LoopScope {
@@ -235,11 +268,18 @@ struct LoopScope {
     continues: Vec<u32>,
 }
 
-struct Compiler<'a> {
+impl DropWith<Alloc<'_>> for LoopScope {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.breaks.drop_with(alloc);
+        self.continues.drop_with(alloc);
+    }
+}
+
+struct Compiler<'a, 'air> {
     file: &'a ZirFile,
     enums: &'a matching::Enums<'a>,
     cursor: Cursor<'a>,
-    air: AirFunc<StageA>,
+    air: &'air mut AirFunc<StageA>,
     bindings: Vec<Binding<'a>>,
     terminated: bool,
     unsafe_depth: u32,
@@ -250,12 +290,23 @@ struct Compiler<'a> {
     active_closures: Vec<(usize, usize)>,
 }
 
+impl DropWith<Alloc<'_>> for Compiler<'_, '_> {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.cursor.drop_with(alloc);
+        self.bindings.drop_with(alloc);
+        self.frames.drop_with_alloc_elems(alloc);
+        self.loops.drop_with_alloc_elems(alloc);
+        self.closures.drop_with_alloc_elems(alloc);
+        self.active_closures.drop_with(alloc);
+    }
+}
+
 fn signature<'a>(
     file: &'a ZirFile,
     enums: &matching::Enums<'a>,
     item: usize,
     receiver: Option<Ty>,
-) -> Result<Signature<'a>, Error> {
+) -> Result<Signature<'a>, Error> using alloc: Alloc<'_> {
     if file.item_kind.get(item) != Some(&(ItemKind::Fn as u8)) {
         return Err(Error::InvalidItem(item));
     }
@@ -267,7 +318,7 @@ fn signature<'a>(
     if body.start == body.end && receiver.is_none() {
         return Err(Error::InvalidItem(item));
     }
-    let mut cursor = Cursor::new(file, sig.start, all.end);
+    let mut cursor = guard(Cursor::new(file, sig.start, all.end), alloc);
     // Inert attributes do not affect the scalar semantics. Other attributes
     // require expansion/resolution and cannot be silently ignored here.
     while cursor.eat("#") {
@@ -299,7 +350,7 @@ fn signature<'a>(
     cursor.expect("fn")?;
     cursor.name()?;
     cursor.expect("(")?;
-    let mut params = Vec::new();
+    let mut params = guard(Vec::new(), alloc);
     let scope = methods::namespace(file, item);
     if let Some(Ty::Newtype(id)) = receiver {
         let borrowed = cursor.peek() == "&";
@@ -332,7 +383,12 @@ fn signature<'a>(
         }
     }
     cursor.expect(")")?;
-    let mut signature = Signature { ordinary: params.len(), params, return_ty: Ty::Unit, body: cursor };
+    let mut signature = guard(Signature {
+        ordinary: params.len(),
+        params: LinearGuard::dismiss(params),
+        return_ty: Ty::Unit,
+        body: LinearGuard::dismiss(cursor),
+    }, alloc);
     let leading_using = signature.body.eat("using");
     if leading_using {
         signature.capability_params(file)?;
@@ -346,11 +402,11 @@ fn signature<'a>(
     if signature.body.peek() != "{" && !(receiver.is_some() && signature.body.peek() == ";") {
         return Err(signature.body.unsupported());
     }
-    Ok(signature)
+    Ok(LinearGuard::dismiss(signature))
 }
 
 impl Signature<'_> {
-    fn capability_params(&mut self, file: &ZirFile) -> Result<(), Error> {
+    fn capability_params(&mut self, file: &ZirFile) -> Result<(), Error> using alloc: Alloc<'_> {
         let cursor = &mut self.body;
         let closing = if cursor.eat("{") { Some("}") } else if cursor.eat("(") { Some(")") } else { None };
         while closing != Some(cursor.peek()) {
@@ -362,7 +418,7 @@ impl Signature<'_> {
             let type_name = cursor.name()?;
             let item = (0..file.item_count()).find(|&i| {
                 file.item_kind[i] == ItemKind::Struct as u8 && file.item_name_text(i) == type_name
-            }).ok_or_else(|| Error::UnknownName { token: cursor.position(), name: type_name.to_string() })?;
+            }).ok_or_else(|| Error::UnknownName { token: cursor.position(), name: String::from_str(type_name) })?;
             self.params.push(Parameter { name, mutable: false, ty: Ty::Capability(item as u32) });
             if !cursor.eat(",") {
                 break;
@@ -376,25 +432,41 @@ impl Signature<'_> {
 }
 
 /// Compile one function directly from its ZIR token ranges.
-pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> {
-    let enums = matching::Enums::new(file);
+pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> using alloc: Alloc<'_> {
+    let enums = guard(matching::Enums::new(file), alloc);
     let Signature { params, return_ty, body, .. } = signature(file, &enums, item, None)?;
-    let mut compiler = Compiler {
-        file,
-        enums: &enums,
-        cursor: body,
-        air: AirFunc::new(params.iter().map(|param| param.ty), return_ty),
-        bindings: Vec::new(),
-        terminated: false,
-        unsafe_depth: 0,
-        literal_hint: None,
-        frames: vec![Frame { item, method: None, bindings: 0, return_ty, return_slot: None, exits: Vec::new() }],
-        loops: Vec::new(),
-        closures: Vec::new(),
-        active_closures: Vec::new(),
-    };
+    let params = guard(params, alloc);
+    let cursor = guard(body, alloc);
+    let mut param_tys = guard(Vec::with_capacity(params.len()), alloc);
+    param_tys.extend_from_iter(params.iter().map(|param| param.ty));
+    let mut air = guard(AirFunc::new(&param_tys, return_ty), alloc);
+    let mut compiler = guard(
+        Compiler {
+            file,
+            enums: &enums,
+            cursor: LinearGuard::dismiss(cursor),
+            air: &mut air,
+            bindings: Vec::new(),
+            terminated: false,
+            unsafe_depth: 0,
+            literal_hint: None,
+            frames: Vec::new(),
+            loops: Vec::new(),
+            closures: Vec::new(),
+            active_closures: Vec::new(),
+        },
+        alloc,
+    );
+    compiler.frames.push(Frame {
+        item,
+        method: None,
+        bindings: 0,
+        return_ty,
+        return_slot: None,
+        exits: Vec::new(),
+    });
     compiler.air.metadata = file.item_metadata(item);
-    for (index, param) in params.into_iter().enumerate() {
+    for (index, &param) in params.iter().enumerate() {
         let value = compiler.emit(Op::Param, param.ty, &[index as u32]);
         compiler.bind(param, value);
     }
@@ -405,11 +477,12 @@ pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> {
     if !compiler.cursor.peek().is_empty() {
         return Err(compiler.cursor.unsupported());
     }
-    Ok(compiler.air)
+    drop(compiler);
+    Ok(LinearGuard::dismiss(air))
 }
 
-impl<'a> Compiler<'a> {
-    fn emit(&mut self, op: Op, ty: Ty, args: &[u32]) -> u32 {
+impl<'a> Compiler<'a, '_> {
+    fn emit(&mut self, op: Op, ty: Ty, args: &[u32]) -> u32 using alloc: Alloc<'_> {
         let i = self.air.push(op, ty, args);
         self.air.locs[i as usize] = self.cursor.position() as u32;
         if op.terminator() {
@@ -417,24 +490,29 @@ impl<'a> Compiler<'a> {
         }
         i
     }
-    fn constant(&mut self, value: i64, ty: Ty) -> u32 {
+    fn constant(&mut self, value: i64, ty: Ty) -> u32 using alloc: Alloc<'_> {
         let bits = value as u64;
         self.emit(Op::Const, ty, &[bits as u32, (bits >> 32) as u32])
     }
-    fn place(&mut self, ty: Ty, mutable: bool, drop_id: Option<u32>) -> u32 {
+    fn place(&mut self, ty: Ty, mutable: bool, drop_id: Option<u32>) -> u32 using alloc: Alloc<'_> {
         let place = self.air.places.len() as u32;
         self.air.places.push(Place { ty, mutable, drop_id });
         self.emit(Op::StorageLive, Ty::Unit, &[place]);
         place
     }
-    fn lookup(&self, name: &str) -> Result<u32, Error> {
+    fn find_binding(&self, name: &str) -> Option<u32> {
         self.bindings[self.frame().bindings..].iter().rev()
             .find(|b| b.name == name)
             .map(|b| b.place)
             .or_else(|| self.capture_place(name))
-            .ok_or_else(|| Error::UnknownName { token: self.cursor.position(), name: name.to_string() })
     }
-    fn bind(&mut self, parameter: Parameter<'a>, value: u32) {
+    fn lookup(&self, name: &str) -> Result<u32, Error> using alloc: Alloc<'_> {
+        self.find_binding(name).ok_or_else(|| Error::UnknownName {
+            token: self.cursor.position(),
+            name: String::from_str(name),
+        })
+    }
+    fn bind(&mut self, parameter: Parameter<'a>, value: u32) using alloc: Alloc<'_> {
         let place = self.place(parameter.ty, parameter.mutable, None);
         self.emit(Op::StorePlace, Ty::Unit, &[place, value]);
         self.bindings.push(Binding { name: parameter.name, place });
@@ -444,7 +522,7 @@ impl<'a> Compiler<'a> {
         self.frames.last().expect("function frame")
     }
 
-    fn return_value(&mut self, value: u32) -> Result<(), Error> {
+    fn return_value(&mut self, value: u32) -> Result<(), Error> using alloc: Alloc<'_> {
         let Frame { bindings, return_ty, return_slot, .. } = *self.frame();
         if self.air.tys[value as usize] != return_ty {
             return Err(Error::Type { inst: value as usize });
@@ -463,7 +541,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn question_mark(&mut self, value: u32) -> Result<u32, Error> {
+    fn question_mark(&mut self, value: u32) -> Result<u32, Error> using alloc: Alloc<'_> {
         self.check_closure_return()?;
         let ty = self.air.tys[value as usize];
         let Some((tag, payload)) = self.enums.try_spec(ty) else {
@@ -497,14 +575,14 @@ impl<'a> Compiler<'a> {
         self.patch(branch, 1, continuation);
         Ok(self.emit(Op::Payload, payload, &[value, 0]))
     }
-    fn cleanup(&mut self, from: usize) {
-        let places: Vec<_> = self.bindings[from..].iter().rev().map(|b| b.place).collect();
-        for place in places {
+    fn cleanup(&mut self, from: usize) using alloc: Alloc<'_> {
+        for binding in (from..self.bindings.len()).rev() {
+            let place = self.bindings[binding].place;
             self.emit(Op::DropPlace, Ty::Unit, &[place]);
             self.emit(Op::StorageDead, Ty::Unit, &[place]);
         }
     }
-    fn start_block(&mut self) -> u32 {
+    fn start_block(&mut self) -> u32 using alloc: Alloc<'_> {
         let start = self.air.ops.len() as u32;
         if self.air.block_starts.last() != Some(&start) {
             self.air.block_starts.push(start);
@@ -517,7 +595,7 @@ impl<'a> Compiler<'a> {
         let offset = self.air.data[inst as usize] as usize;
         self.air.extra[offset + arg] = value;
     }
-    fn block(&mut self) -> Result<u32, Error> {
+    fn block(&mut self) -> Result<u32, Error> using alloc: Alloc<'_> {
         self.cursor.expect("{")?;
         let scope = self.bindings.len();
         let mut value = self.constant(0, Ty::Unit);
@@ -629,7 +707,7 @@ impl<'a> Compiler<'a> {
         self.bindings.truncate(scope);
         Ok(value)
     }
-    fn let_binding(&mut self) -> Result<(), Error> {
+    fn let_binding(&mut self) -> Result<(), Error> using alloc: Alloc<'_> {
         let mutable = self.cursor.eat("mut");
         let name = self.cursor.name()?;
         let declared = if self.cursor.eat(":") { Some(self.local_type()?) } else { None };
@@ -661,7 +739,7 @@ impl<'a> Compiler<'a> {
         self.bindings.push(Binding { name, place });
         self.cursor.expect(";")
     }
-    fn expression(&mut self, min: u8) -> Result<u32, Error> {
+    fn expression(&mut self, min: u8) -> Result<u32, Error> using alloc: Alloc<'_> {
         let mut lhs = self.prefix()?;
         if self.terminated {
             return Ok(lhs);
@@ -703,7 +781,7 @@ impl<'a> Compiler<'a> {
         }
         Ok(lhs)
     }
-    fn prefix(&mut self) -> Result<u32, Error> {
+    fn prefix(&mut self) -> Result<u32, Error> using alloc: Alloc<'_> {
         if self.cursor.eat("return") {
             self.check_closure_return()?;
             let value = if matches!(self.cursor.peek(), ";" | "}" | ")" | "," | "]") {
@@ -761,7 +839,8 @@ impl<'a> Compiler<'a> {
         }
         if self.cursor.eat("-") {
             // The magnitude of MIN is not representable as a positive i64.
-            if self.cursor.peek().replace('_', "").trim_end_matches("i64") == "9223372036854775808"
+            let text = guard(numeric_token(self.cursor.peek()), alloc);
+            if text.trim_end_matches("i64") == "9223372036854775808"
             {
                 self.cursor.at += 1;
                 return Ok(self.constant(i64::MIN, Ty::I64));
@@ -865,7 +944,7 @@ impl<'a> Compiler<'a> {
             return Ok(self.constant(0, Ty::Unit));
         }
         if self.cursor.peek().starts_with(|c: char| c.is_ascii_digit()) {
-            let text = self.cursor.peek().replace('_', "");
+            let text = guard(numeric_token(self.cursor.peek()), alloc);
             let (text, ty) = if let Some(text) = text.strip_suffix("i64") {
                 (text, Ty::I64)
             } else if let Some(text) = text.strip_suffix("u64") {
@@ -951,7 +1030,7 @@ impl<'a> Compiler<'a> {
             _ => Err(Error::Type { inst: value as usize }),
         }
     }
-    fn condition(&mut self) -> Result<u32, Error> {
+    fn condition(&mut self) -> Result<u32, Error> using alloc: Alloc<'_> {
         let condition = if self.cursor.eat("let") {
             // Scalar literal patterns need no binding scope or place projection.
             if !matches!(self.cursor.peek(), "true" | "false" | "-")
@@ -972,7 +1051,7 @@ impl<'a> Compiler<'a> {
         Ok(condition)
     }
 
-    fn if_expression(&mut self) -> Result<u32, Error> {
+    fn if_expression(&mut self) -> Result<u32, Error> using alloc: Alloc<'_> {
         let condition = self.condition()?;
         // The merge slot is scoped to the expression, with branch-local stores.
         // Its type is patched after the first returning branch is known.
@@ -1023,7 +1102,7 @@ impl<'a> Compiler<'a> {
         self.emit(Op::StorageDead, Ty::Unit, &[slot]);
         Ok(value)
     }
-    fn loop_scope(&mut self, bindings: usize) {
+    fn loop_scope(&mut self, bindings: usize) using alloc: Alloc<'_> {
         self.loops.push(LoopScope {
             frame_depth: self.frames.len(),
             bindings,
@@ -1033,7 +1112,7 @@ impl<'a> Compiler<'a> {
         });
     }
 
-    fn loop_exit(&mut self, breaking: bool) -> Result<(), Error> {
+    fn loop_exit(&mut self, breaking: bool) -> Result<(), Error> using alloc: Alloc<'_> {
         let scope = self.loops.last().filter(|scope| scope.frame_depth == self.frames.len())
             .ok_or_else(|| self.cursor.unsupported())?;
         let unsafe_depth = scope.unsafe_depth;
@@ -1047,7 +1126,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn repeat_loop(&mut self, conditional: bool) -> Result<(), Error> {
+    fn repeat_loop(&mut self, conditional: bool) -> Result<(), Error> using alloc: Alloc<'_> {
         let entry = self.emit(Op::Jump, Ty::Unit, &[0]);
         let head = self.start_block();
         self.patch(entry, 0, head);
@@ -1062,22 +1141,22 @@ impl<'a> Compiler<'a> {
         };
         self.loop_scope(self.bindings.len());
         let value = self.block()?;
-        let scope = self.loops.pop().expect("loop scope");
+        let scope = guard(self.loops.pop().expect("loop scope"), alloc);
         if !self.terminated {
             if self.air.tys[value as usize] != Ty::Unit {
                 return Err(Error::Type { inst: value as usize });
             }
             self.emit(Op::Jump, Ty::Unit, &[head]);
         }
-        for jump in scope.continues { self.patch(jump, 0, head); }
+        for &jump in scope.continues.iter() { self.patch(jump, 0, head); }
         if branch.is_none() && scope.breaks.is_empty() { return Ok(()); }
         let exit = self.start_block();
         if let Some(branch) = branch { self.patch(branch, 2, exit); }
-        for jump in scope.breaks { self.patch(jump, 0, exit); }
+        for &jump in scope.breaks.iter() { self.patch(jump, 0, exit); }
         Ok(())
     }
 
-    fn for_range(&mut self) -> Result<(), Error> {
+    fn for_range(&mut self) -> Result<(), Error> using alloc: Alloc<'_> {
         let mutable = self.cursor.eat("mut");
         let name = self.cursor.name()?;
         self.cursor.expect("in")?;
@@ -1109,7 +1188,7 @@ impl<'a> Compiler<'a> {
         self.bindings.push(Binding { name, place });
         self.loop_scope(scope);
         let value = self.block()?;
-        let loop_scope = self.loops.pop().expect("range loop scope");
+        let loop_scope = guard(self.loops.pop().expect("range loop scope"), alloc);
         let mut exhausted = None;
         if !self.terminated {
             if self.air.tys[value as usize] != Ty::Unit {
@@ -1122,7 +1201,7 @@ impl<'a> Compiler<'a> {
         }
         if !loop_scope.continues.is_empty() {
             let step = self.start_block();
-            for jump in loop_scope.continues { self.patch(jump, 0, step); }
+            for &jump in loop_scope.continues.iter() { self.patch(jump, 0, step); }
         }
         if !self.terminated {
             // Inclusive ranges stop at the bound without incrementing MAX.
@@ -1141,7 +1220,7 @@ impl<'a> Compiler<'a> {
         self.bindings.truncate(scope);
         let exit = self.start_block();
         self.patch(branch, 2, exit);
-        for jump in loop_scope.breaks { self.patch(jump, 0, exit); }
+        for &jump in loop_scope.breaks.iter() { self.patch(jump, 0, exit); }
         if let Some(done) = exhausted {
             self.patch(done, 1, exit);
         }
@@ -1173,13 +1252,8 @@ fn operator(text: &str) -> Option<(Op, u8)> {
 }
 
 #[cfg(test)]
-pub(crate) fn fixture(source: &str) -> Result<AirFunc<StageA>, Error> {
-    let alloc = Heap::process().alloc();
-    let parsed = with alloc = alloc { ZirFile::parse(source) };
-    let file = LinearGuard::new(
-        parsed.expect("AIR source fixture parses"),
-        |file: ZirFile| file.drop_with(alloc),
-    );
+pub(crate) fn fixture(source: &str) -> Result<AirFunc<StageA>, Error> using alloc: Alloc<'_> {
+    let file = guard(ZirFile::parse(source).expect("AIR source fixture parses"), alloc);
     compile(&file, 0)
 }
 
@@ -1201,13 +1275,17 @@ mod tests {
             ("fn f() -> i64 { let x = 4; let r = &x; let p = r as *const i64; unsafe { *p } }", 4),
             ("fn f() -> i64 { let mut x = 3; let p = (&mut x) as *mut i64; unsafe { *p = 8; } x }", 8),
         ] {
-            let a = fixture(source).expect(source);
-            let identity = a.buffer_identity();
-            let metadata = a.metadata;
-            let b = a.lower().expect(source);
-            assert_eq!(identity, b.buffer_identity(), "{source}");
-            assert_eq!(metadata, b.metadata, "{source}");
-            assert_eq!(b.verify().expect(source).evaluate(&[]).expect(source).value, expected, "{source}");
+            let alloc = Heap::process().alloc();
+            with alloc = alloc {
+                let a = fixture(source).expect(source);
+                let identity = a.buffer_identity();
+                let metadata = a.metadata;
+                let b = guard(a.lower().expect(source), alloc);
+                assert_eq!(identity, b.buffer_identity(), "{source}");
+                assert_eq!(metadata, b.metadata, "{source}");
+                let outcome = guard(b.verify().expect(source).evaluate(&[]).expect(source), alloc);
+                assert_eq!(outcome.value, expected, "{source}");
+            }
         }
     }
 
@@ -1232,7 +1310,16 @@ mod tests {
             "fn f() -> &[i64] { let a = [1]; &a[..] }",
             "fn f(p: *const i64) -> i64 { unsafe { *p } }",
         ] {
-            assert!(fixture(source).and_then(AirFunc::lower).is_err(), "{source}");
+            let alloc = Heap::process().alloc();
+            with alloc = alloc {
+                match fixture(source).and_then(|air| air.lower()) {
+                    Ok(air) => {
+                        air.drop_with(alloc);
+                        panic!("expected an error for {source}");
+                    }
+                    Err(error) => error.drop_with(alloc),
+                }
+            }
         }
     }
 
@@ -1247,23 +1334,38 @@ mod tests {
             "fn f() -> i64 { let a = [1, 2]; let s = &a[..3]; s[0] }",
             "fn f() -> i64 { let a = [1, 2]; let s = &a[-1..1]; s[0] }",
         ] {
-            let b = fixture(source).expect(source).lower().expect(source);
-            assert!(matches!(b.verify().expect(source).evaluate(&[]), Err(Error::Bounds { .. })), "{source}");
+            let alloc = Heap::process().alloc();
+            with alloc = alloc {
+                let b = guard(fixture(source).expect(source).lower().expect(source), alloc);
+                match b.verify().expect(source).evaluate(&[]) {
+                    Ok(outcome) => {
+                        outcome.drop_with(alloc);
+                        panic!("expected a bounds error for {source}");
+                    }
+                    Err(error) => {
+                        let bounds = matches!(&error, Error::Bounds { .. });
+                        error.drop_with(alloc);
+                        assert!(bounds, "{source}");
+                    }
+                }
+            }
         }
     }
 
     #[test]
     fn compilation_and_lowering_preserve_item_metadata() {
         let alloc = Heap::process().alloc();
-        let parsed = with alloc = alloc { ZirFile::parse("#[inline] fn f() -> i64 { 7 }") };
-        let file = LinearGuard::new(
-            parsed.expect("metadata source"),
-            |file: ZirFile| file.drop_with(alloc),
-        );
-        let a = compile(&file, 0).expect("metadata compiles");
-        assert_eq!(a.metadata, file.item_metadata(0));
-        let b = a.lower().expect("metadata lowers");
-        assert_eq!(b.metadata, file.item_metadata(0));
-        assert_eq!(b.verify().expect("metadata verifies").evaluate(&[]).expect("metadata executes").value, 7);
+        with alloc = alloc {
+            let file = guard(ZirFile::parse("#[inline] fn f() -> i64 { 7 }").expect("metadata source"), alloc);
+            let a = compile(&file, 0).expect("metadata compiles");
+            assert_eq!(a.metadata, file.item_metadata(0));
+            let b = guard(a.lower().expect("metadata lowers"), alloc);
+            assert_eq!(b.metadata, file.item_metadata(0));
+            let outcome = guard(
+                b.verify().expect("metadata verifies").evaluate(&[]).expect("metadata executes"),
+                alloc,
+            );
+            assert_eq!(outcome.value, 7);
+        }
     }
 }

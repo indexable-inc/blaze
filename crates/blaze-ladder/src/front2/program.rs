@@ -2810,7 +2810,7 @@ impl FrontEnd for Front2Program<'_> {
         lazy::seam_rules::caller_site(self.front.names, &self.front.keys, &self.store, anchor_owner, body, expr, None)
     }
 
-    /// By seam_rules.rs `caller_site_at`, for `blaze-body-build` statement spans.
+    /// By seam_rules.rs `caller_site_at`, for item-relative AIR statement spans.
     fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         let (anchor_owner, offset) = match self.by_key.get(&owner).and_then(|&i| self.fns.get(i)).and_then(|r| r.body.as_ref()) {
             Some(body) => {

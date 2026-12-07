@@ -1,5 +1,5 @@
 //! Rule 23 causal & E2E native execution tests for Phase 1A General MIR/Body Monomorphic Region
-//! Outlining (`walk/mono_outline.rs` + `build_mono_outline`).
+//! Outlining through `plan_mono_outlines` and `build_mono_outline`.
 //!
 //! Proves:
 //! 1. A generic function with a conversion prefix (`convert(&p)` — modeling `AsRef<Path>` /
@@ -202,7 +202,7 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     // Check plan directly (Rule 23).
     let checked = check_body(&w, &b, PROCESS_FN, proc_root);
     let proc_sig = w.sig(PROCESS_FN).unwrap();
-    let opts = blaze_body::OutlineOpts::for_generic(1);
+    let opts = crate::OutlineOpts::for_generic(1);
     let plan = crate::plan_mono_outlines(&b.view(PROCESS_FN, proc_root), &checked, &proc_sig, &opts, Global);
     assert_eq!(plan.stats.outlined_regions, 1, "must outline 1 monomorphic suffix");
     assert_eq!(plan.regions[0].live_ins.len(), 2, "live-ins: (base: i32, extracted: i32)");
@@ -393,7 +393,7 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
 
     let checked = check_body(&w, &b, COLD_CHECK_FN, root);
     let sig = w.sig(COLD_CHECK_FN).unwrap();
-    let opts = blaze_body::OutlineOpts::for_generic(1);
+    let opts = crate::OutlineOpts::for_generic(1);
     let plan = crate::plan_mono_outlines(&b.view(COLD_CHECK_FN, root), &checked, &sig, &opts, Global);
     assert_eq!(plan.stats.outlined_regions, 1);
     assert_eq!(plan.stats.cold_regions, 1);
@@ -450,7 +450,7 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
     w.generic_func(ItemKey(731).0, "calls_type_id", 1, &[PNode::Param(0), I32], I32);
     w.generic_func(ItemKey(732).0, "drops_t_mid_region", 1, &[PNode::Param(0), I32], I32);
 
-    let opts = blaze_body::OutlineOpts::for_generic(1);
+    let opts = crate::OutlineOpts::for_generic(1);
 
     // 1. Uses T throughout (returns T).
     {

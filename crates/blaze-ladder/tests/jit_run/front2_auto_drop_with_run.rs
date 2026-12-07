@@ -1,7 +1,6 @@
 //! Automatic `DropWith<C>` elaboration BUILD AND RUN tests.
 //!
-//! Proves end-to-end live native execution (`blaze-body-lower` ->
-//! `blaze-body-drops` -> `blaze-body-build` -> LIR -> machine code -> run) of `#[blaze::linear]`
+//! Proves end-to-end live native execution (Stage A AIR -> Stage B AIR -> machine code -> run) of `#[blaze::linear]`
 //! values implementing `#[blaze::drop_with] trait DropWith<C>` across:
 //! - normal scope exit & reverse drop order
 //! - early `return` (auto-dropped on early exit, not double-dropped on explicit consume)
@@ -409,7 +408,11 @@ pub extern "C" fn main() -> i32 {
 }
 "#,
     );
-    assert_eq!(got, Ok(68), "expected multi-impl DropWith<&HeapA> and DropWith<&HeapB> => 68: {got:?}");
+    assert_eq!(
+        got,
+        Ok(68),
+        "expected multi-impl DropWith<&HeapA> and DropWith<&HeapB> => 68: {got:?}"
+    );
 
     // Negative control: both HeapA and HeapB in scope WITHOUT `in r` pinning MUST fail as ambiguous!
     let ambig = run_main(
@@ -435,7 +438,10 @@ pub extern "C" fn main() -> i32 {
 }
 "#,
     );
-    assert!(ambig.is_err(), "expected ambiguous multi-impl DropWith without pinning to fail: {ambig:?}");
+    assert!(
+        ambig.is_err(),
+        "expected ambiguous multi-impl DropWith without pinning to fail: {ambig:?}"
+    );
 }
 
 #[test]
@@ -533,7 +539,11 @@ pub extern "C" fn main() -> i32 {
 }
 "#,
     );
-    assert_eq!(got, Ok(51), "expected 0 calls for POD on BumpArena, 1 call for NeedsDropPayload on BumpArena, 1 call on Heap => 51: {got:?}");
+    assert_eq!(
+        got,
+        Ok(51),
+        "expected 0 calls for POD on BumpArena, 1 call for NeedsDropPayload on BumpArena, 1 call on Heap => 51: {got:?}"
+    );
 }
 
 #[test]
@@ -665,7 +675,11 @@ pub extern "C" fn main() -> i32 {
 }
 "#,
     );
-    assert_eq!(got, Ok(88), "expected structural 4-field & nested struct auto-DropWith across all paths => 88: {got:?}");
+    assert_eq!(
+        got,
+        Ok(88),
+        "expected structural 4-field & nested struct auto-DropWith across all paths => 88: {got:?}"
+    );
 }
 
 #[test]
@@ -787,7 +801,11 @@ pub extern "C" fn main() -> i32 {
 }
 "#,
     );
-    assert_eq!(got, Ok(99), "expected structural enum + mixed Drop/DropWith auto teardown => 99: {got:?}");
+    assert_eq!(
+        got,
+        Ok(99),
+        "expected structural enum + mixed Drop/DropWith auto teardown => 99: {got:?}"
+    );
 }
 
 #[test]

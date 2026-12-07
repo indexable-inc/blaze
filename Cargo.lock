@@ -166,60 +166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-body"
-version = "0.0.0"
-dependencies = [
- "blaze-format-core",
- "blaze-hash",
- "blaze-hex",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-build"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-build",
- "blaze-ids",
- "blaze-lir",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-drops"
-version = "0.0.0"
-dependencies = [
- "blaze-air",
- "blaze-body",
- "blaze-flow",
- "blaze-own",
-]
-
-[[package]]
-name = "blaze-body-eval"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-build",
- "blaze-consteval",
- "blaze-ids",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
-name = "blaze-body-lower"
-version = "0.0.0"
-dependencies = [
- "blaze-body",
- "blaze-own",
- "blaze-typeck",
-]
-
-[[package]]
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [
@@ -234,10 +180,11 @@ dependencies = [
 name = "blaze-build"
 version = "0.0.0"
 dependencies = [
- "blaze-body",
+ "blaze-air",
  "blaze-borrow",
  "blaze-code",
  "blaze-emit",
+ "blaze-flow",
  "blaze-format-core",
  "blaze-ids",
  "blaze-launch-rt",
@@ -493,11 +440,11 @@ dependencies = [
 name = "blaze-cli"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-answer",
  "blaze-api",
  "blaze-apple-sdk",
  "blaze-blake3",
- "blaze-body",
  "blaze-build-script",
  "blaze-cap",
  "blaze-cas",
@@ -519,6 +466,7 @@ dependencies = [
  "blaze-expand",
  "blaze-export",
  "blaze-fetch",
+ "blaze-format",
  "blaze-git",
  "blaze-git-fetch",
  "blaze-h1",
@@ -774,8 +722,9 @@ dependencies = [
 name = "blaze-effects"
 version = "0.0.0"
 dependencies = [
- "blaze-body",
+ "blaze-air",
  "blaze-cap",
+ "blaze-ids",
  "blaze-int",
  "blaze-own",
  "blaze-ty",
@@ -1178,13 +1127,9 @@ dependencies = [
 name = "blaze-ladder"
 version = "0.0.0"
 dependencies = [
+ "blaze-air",
  "blaze-alloc-count",
  "blaze-ask",
- "blaze-body",
- "blaze-body-build",
- "blaze-body-drops",
- "blaze-body-eval",
- "blaze-body-lower",
  "blaze-borrow",
  "blaze-build",
  "blaze-build-script",
@@ -1200,6 +1145,7 @@ dependencies = [
  "blaze-export",
  "blaze-fetch",
  "blaze-flow",
+ "blaze-format",
  "blaze-hash",
  "blaze-hex",
  "blaze-id",

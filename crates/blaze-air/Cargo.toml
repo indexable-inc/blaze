@@ -31,6 +31,7 @@ blaze-tier.workspace = true
 blaze-zir.workspace = true
 
 [dev-dependencies]
+blaze-lir = { workspace = true, features = ["eval"] }
 blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 

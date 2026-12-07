@@ -66,7 +66,7 @@ use crate::body_ids::{Grant, Make, WalkError};
 use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, ReadsError, Recorded, Verdict};
 #[cfg(any(test, feature = "testing"))]
 use crate::code_records::CodeStore;
-use crate::code_records::{Builder, Callee, CodeRecordError, Declared, DirectIselCounters, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables_tracked};
+use crate::code_records::{Builder, Callee, CodeBody, CodeRecordError, Declared, DirectIselCounters, EntryView, InstanceNames, VtableDatum, make_body_entry_with_vtables, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::{LazyRefusal, StaticMade};
@@ -393,6 +393,7 @@ struct MadeSizes {
 #[derive(Clone, Copy)]
 struct BuiltRef<'b> {
     func: blaze_lir::Verified<'b>,
+    stage_b: Option<&'b blaze_air::lower_stage_b::VerifiedStageB<'b>>,
     refs: &'b [Instance],
     statics: &'b [ItemKey],
     thread_locals: &'b [ItemKey],
@@ -405,12 +406,26 @@ impl<'b> BuiltRef<'b> {
     fn of<A: core::alloc::Allocator>(built: &'b blaze_build::Built<A>) -> Self {
         Self {
             func: built.func.verified(),
+            stage_b: None,
             refs: &built.refs,
             statics: &built.statics,
             thread_locals: &built.thread_locals,
             vtables: &built.vtables,
             traps: &built.traps,
             copy_insts: built.copy_insts,
+        }
+    }
+
+    fn of_air(built: &'b blaze_build::AirStageB<'b, Alloc<'b>>) -> Self {
+        Self {
+            func: built.lir.verified(),
+            stage_b: Some(&built.lir),
+            refs: &built.refs,
+            statics: &[],
+            thread_locals: &[],
+            vtables: &[],
+            traps: &[],
+            copy_insts: 0,
         }
     }
 }
@@ -890,14 +905,19 @@ pub struct MakerState {
 }
 
 /// Outcome of Phase 1 (LIR construction) before reference resolution and emission.
-struct BuiltPhase<A: core::alloc::Allocator> {
-    own: Option<blaze_build::Built<A>>,
+struct BuiltPhase<'f> {
+    own: Option<OwnBuilt<'f>>,
     from_coroutine: Option<(usize, usize)>,
+}
+
+enum OwnBuilt<'f> {
+    Air(blaze_build::AirStageB<'f, Alloc<'f>>),
+    Generated(blaze_build::Built<Alloc<'f>>),
 }
 
 /// Phase 1 step outcome.
 enum Phase1<'f> {
-    Built(BuiltPhase<Alloc<'f>>),
+    Built(BuiltPhase<'f>),
     /// The lay of a coroutine state met owner fn `.0` not checked yet (lay_states.rs
     /// `Lay::Unchecked`): check it, then build again.
     Check(ItemKey),
@@ -2032,7 +2052,7 @@ fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
 }
 
 /// Phase 1 loop: lays out coroutine states and builds LIR ONCE into an owned
-/// [`BuiltPhase<Alloc<'f>>`] inside `fn_alloc`. Any missing fact (`Missing` /
+/// [`BuiltPhase`] inside `fn_alloc`. Any missing fact (`Missing` /
 /// `OpaqueOwnerUnchecked` / `NoTrait` / `Check` / `PullConstants`) retries only Phase 1.
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "Phase 1 build loop threads front end, core state, witness trampoline plan, and retry counters")]
@@ -2048,7 +2068,7 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
     witness_trampoline: Option<&WitnessTrampolinePlan>,
     owners: &mut usize,
     pull_owners: &mut usize,
-) -> Result<BuiltPhase<Alloc<'f>>, RunError> {
+) -> Result<BuiltPhase<'f>, RunError> {
     let mut asked = AskProgress::new_in(fn_alloc);
     loop {
         let MakerCore { checked, tables, work, .. } = &mut *core;
@@ -2121,7 +2141,7 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
     tabled: ItemKey,
     build_i: usize,
     build_instance: Instance,
-    built_phase: BuiltPhase<Alloc<'f>>,
+    built_phase: BuiltPhase<'f>,
     skip_lir_capture: bool,
     owners: &mut usize,
     sink: &mut BuildSink<'_, 'a, A>,
@@ -2747,6 +2767,15 @@ impl<P: FrontEnd> blaze_build::Adts for CachedFront<'_, P> {
         f.map(Some).ok_or(BuildError::Malformed { what: "the `drop` lang trait has no `drop` fn" })
     }
 
+    fn drop_with_impl(
+        &self,
+        ty: PTy,
+        context: PTy,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<Instance, BuildError> {
+        self.front.drop_with_impl(ty, context, ground)
+    }
+
     fn index_fn(&self, mutbl: blaze_typeck::Mutbl) -> Option<ItemKey> { self.front.index_fn(mutbl) }
     fn deref_fn(&self, mutbl: blaze_typeck::Mutbl) -> Option<ItemKey> { self.front.deref_fn(mutbl) }
     fn lang_adt(&self, item: LangItem) -> Option<ItemKey> { self.front.lang_adt(item) }
@@ -3191,6 +3220,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
             | ReadKind::Resolve
             | ReadKind::Normalize
             | ReadKind::DropImpl
+            | ReadKind::DropWithImpl
             | ReadKind::CVariadic
             | ReadKind::LegacyConstGenerics
             | ReadKind::ForeignFn
@@ -3234,7 +3264,7 @@ pub fn verify_instance<'n, T: Typing<RecordsProgram<'n>>>(
                 }
                 continue;
             }
-            ReadKind::Resolve | ReadKind::Normalize | ReadKind::DropImpl => {
+            ReadKind::Resolve | ReadKind::Normalize | ReadKind::DropImpl | ReadKind::DropWithImpl => {
                 let args = core.work.ground.view().list(list).map_err(|_| refused(&*program, CodeRecordError::Reads(ReadsError::Question)))?;
                 if !args.is_empty() {
                     held_kind.get_or_insert(kind);
@@ -3707,7 +3737,7 @@ fn verify_rows<'n>(program: &mut RecordsProgram<'n>, core: &mut MakerCore, i: us
 
 /// Phase 1 of making one instance: lays out coroutine states and lowers the body to LIR
 /// (`blaze_build::build`) inside the per-function bump frame `fn_alloc`, recording Phase 1's reads
-/// in `work.reads`. Returns an owned [`BuiltPhase<Alloc<'f>>`] so Phase 2 can retry
+/// in `work.reads`. Returns an owned [`BuiltPhase`] so Phase 2 can retry
 /// reference/vtable resolution without ever rebuilding LIR.
 #[inline(never)]
 fn build_lir_phase<'f, P: FrontEnd>(
@@ -3727,7 +3757,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
             .ok_or(BuildError::Malformed { what: "invalid value witness enum tag instance" });
         let built = tag.and_then(|tag| tag.build(fn_alloc))
             .map_err(|error| build_refusal(program, name(), None, error))?;
-        return Ok(Phase1::Built(BuiltPhase { own: Some(built), from_coroutine: None }));
+        return Ok(Phase1::Built(BuiltPhase { own: Some(OwnBuilt::Generated(built)), from_coroutine: None }));
     }
     if let Some(trampoline) = witness_trampoline {
         let malformed = |_| RunError::Build {
@@ -3758,7 +3788,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
             fn_alloc,
         )
         .map_err(|error| build_refusal(program, name(), None, error))?;
-        let owned = BuiltPhase { own: Some(built), from_coroutine: None };
+        let owned = BuiltPhase { own: Some(OwnBuilt::Generated(built)), from_coroutine: None };
         return Ok(Phase1::Built(owned));
     }
     let ctor_row = match (function.kind, function.body) {
@@ -3977,72 +4007,43 @@ fn build_lir_phase<'f, P: FrontEnd>(
             } else if let Some(target) = witness_body {
                 blaze_build::build_witness_body(view, done, &program.sig(i), target.bounds(), &mut subst, &adts, g)
             } else if let Some((of, which)) = closure {
-                let is_own_closure_body = done
-                    .closures
-                    .column::<1>()
-                    .get(of.ordinal as usize)
-                    .is_some_and(|&ck| {
-                        matches!(
-                            (ck, which),
-                            (blaze_typeck::ClosureKind::Fn, blaze_build::FnTrait::Fn)
-                                | (blaze_typeck::ClosureKind::FnMut, blaze_build::FnTrait::FnMut)
-                                | (blaze_typeck::ClosureKind::FnOnce, blaze_build::FnTrait::FnOnce)
-                        )
-                    });
-                let dw_built = if is_own_closure_body {
-                    crate::front2::drop_with::build_drop_with_body_if_needed(
-                        program,
-                        i,
-                        function.key,
-                        Some(of.ordinal),
-                        view,
-                        done,
-                        bodies.checked,
-                        &mut subst,
-                        &adts,
-                        fn_alloc,
-                        g,
-                    )
-                } else {
-                    Ok(None)
-                };
-                match dw_built {
-                    Ok(Some(built)) => Ok(built),
-                    Ok(None) => blaze_build::build_closure(view, done, of.ordinal, which, &program.sig(i), &mut subst, &adts, g),
-                    Err(e) => Err(e),
-                }
+                blaze_build::build_closure(view, done, of.ordinal, which, &program.sig(i), &mut subst, &adts, g)
             } else if Some(function.key) == program.fn_lang(FnLang::DropInPlace) {
                 blaze_build::build_drop_glue(view, done, &program.sig(i), &mut subst, &adts, g)
             } else if blaze_build::has_do_exprs(view) {
                 build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
-                match crate::front2::drop_with::build_drop_with_body_if_needed(
-                    program,
-                    i,
-                    function.key,
-                    None,
-                    view,
-                    done,
-                    bodies.checked,
-                    &mut subst,
-                    &adts,
-                    fn_alloc,
-                    g,
-                ) {
-                    Ok(Some(built)) => Ok(built),
-                    Ok(None) => blaze_build::build(view, done, &program.sig(i), &mut subst, &adts, g),
-                    Err(e) => Err(e),
+                let lowered = build_regular_air(view, done, &program.sig(i), &mut subst, &adts, g)
+                    .map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?;
+                if let (Some(c), Some(from)) = (work.clock, built_from) {
+                    work.times.build += c.now().saturating_sub(from);
                 }
+                return Ok(Phase1::Built(BuiltPhase { own: Some(OwnBuilt::Air(lowered)), from_coroutine }));
             }
         } else {
             Err(BuildError::Malformed { what: "a row with no body built as other than a ctor or its shim" })
         };
-        Some(made.map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?)
+        Some(OwnBuilt::Generated(made.map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?))
     };
     if let (Some(c), Some(from)) = (work.clock, built_from) {
         work.times.build += c.now().saturating_sub(from);
     }
     Ok(Phase1::Built(BuiltPhase { own, from_coroutine }))
+}
+
+fn build_regular_air<'a>(
+    view: &blaze_typeck::BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &blaze_typeck::FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: Alloc<'a>,
+) -> Result<blaze_build::AirStageB<'a, Alloc<'a>>, BuildError> {
+    use blaze_own::{DropWith, LinearGuard};
+
+    let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
+    let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+    blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc)
 }
 
 /// Parses a decimal `u32` literal (allowing `_` separators) with zero allocation.
@@ -4166,7 +4167,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     work: &mut Work,
     i: usize,
     instance: Instance,
-    built_slot: &mut Option<BuiltPhase<Alloc<'f>>>,
+    built_slot: &mut Option<BuiltPhase<'f>>,
     skip_lir_capture: bool,
     fn_alloc: Alloc<'f>,
     sink: &mut BuildSink<'_, 'a, A>,
@@ -4177,7 +4178,8 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     let built_phase = built_slot.as_ref().ok_or_else(twice)?;
     let from_coroutine = built_phase.from_coroutine;
     let built = match (&built_phase.own, from_coroutine) {
-        (Some(b), _) => BuiltRef::of(b),
+        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(b),
+        (Some(OwnBuilt::Generated(b)), _) => BuiltRef::of(b),
         (None, Some((at, part))) => BuiltRef::of(work.stash[at].parts[part].as_ref().ok_or_else(twice)?),
         (None, None) => return Err(twice()),
     };
@@ -4551,7 +4553,8 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
                 work.times.lower_breakdown.resolve_refs += c.now().saturating_sub(from);
             }
             let emitted_from = work.clock.map(|c| c.now());
-            let (made, direct_attempt) = make_entry_with_vtables_tracked(built.func, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
+            let body = built.stage_b.map_or(CodeBody::Lir(built.func), CodeBody::Air);
+            let (made, direct_attempt) = make_body_entry_with_vtables(body, &names, &mut carried, routines, &mut declared, &read_list, built.traps, work.isa, fn_alloc)
                 .map_err(|error| RunError::CodeRecord { function: name(), error })?;
             if work.isa.arch == blaze_emit::Arch::Arm64 {
                 work.direct_isel_stats.record(direct_attempt);
@@ -8092,16 +8095,8 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         self.names.records
     }
 
-    /// Encodes a deterministic, drop-elaborated `BZIR01` unified body IR record for `tabled`
-    /// (when `tabled` already has a lowered and checked body in this maker's state) into
-    /// `out_alloc`.
-    ///
-    /// Runs `FrontEndKeepFacts` -> `blaze_body_lower::lower_bundle` -> `blaze_body::verify_ref` ->
-    /// `blaze_body_drops::project` -> `blaze_flow::moves::inits` -> `blaze_body_drops::elaborate_with_inits`
-    /// -> `UnifiedBundle::encode_bzir01`, keeping all transient scratch inside `MakerState::fn_frame`
-    /// (reset in O(1) on exit, zero `std::alloc::Global` allocations). Returns `None` for non-bodied
-    /// items, partial-move drops (`DropKind::Open`), or constructs unsupported by `BZIR01`.
-    pub fn encode_bzir01_in<A: core::alloc::Allocator + Copy>(
+    /// Encode the checked body as a portable Stage A BZAIR01 record.
+    pub fn encode_air_in<A: core::alloc::Allocator + Copy>(
         &mut self,
         tabled: ItemKey,
         out_alloc: A,
@@ -8109,126 +8104,57 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         if self.void(tabled).is_some() {
             return None;
         }
-        let (program, state) = self.made.as_mut()?;
+        let (program, MakerState { core, fn_frame }) = self.made.as_mut()?;
         let i = program.fn_index(tabled)?;
         let function = program.function(i);
-        if program.ctor_of(tabled).is_some()
+        if function.body.is_none()
+            || program.ctor_of(tabled).is_some()
             || Some(tabled) == program.fn_lang(FnLang::DropInPlace)
             || matches!(function.kind, FnKind::Foreign)
         {
             return None;
         }
-        let (body, _) = function.body?;
-        let MakerState { core, fn_frame } = state;
         let done = core.checked.as_slice().get(i)?.as_ref()?;
         let fn_guard = ResetOnDrop(fn_frame);
         let fn_erased = blaze_own::Erased::new(&*fn_guard.0);
-        let fn_alloc = fn_erased.handle();
-
-        let view = body.view(program.body_types(i));
-        let facts = crate::front2::tables::task::FrontEndKeepFacts {
-            program: &*program,
-            fn_index: i,
-            owner: tabled,
-            done,
+        let alloc = fn_erased.handle();
+        let work = &core.work;
+        let sig = program.sig(i);
+        let mut ground = PortableTys::new_in(alloc);
+        let count = sig.parent_count.checked_add(sig.own_count)?;
+        let mut args = AVec::with_capacity_in(count as usize, alloc);
+        if count != 0 {
+            let mut params = AVec::with_capacity_in(count as usize, alloc);
+            params.extend((0..count).map(PNode::Param));
+            for &node in sig.types.nodes().chain(done.types.view().nodes()) {
+                if let PNode::ConstParam(index) = node
+                    && let Some(param) = params.get_mut(index as usize)
+                {
+                    *param = node;
+                }
+            }
+            for &param in &params {
+                args.push(ground.intern(param).ok()?);
+            }
+        }
+        let mut subst = Subst { args: &args, ground: &mut ground, scratch: alloc };
+        let tables = core.tables.take()?;
+        let bodies = Bodies {
             checked: core.checked.as_slice(),
-            alloc: fn_alloc,
+            closures: tables.closures,
+            coroutines: tables.coroutines,
+            const_at: tables.const_at,
+            overflow: work.overflow,
+            ub: work.ub,
+            panic: work.panic,
+            alloc,
         };
-        let mut bundle = blaze_body_lower::lower_bundle(
-            &view,
-            done,
-            &facts,
-            &blaze_body_lower::DefaultKeys,
-            fn_alloc,
-        )
-        .ok()?;
-        if bundle.owner != tabled {
-            return None;
-        }
-        let verified = blaze_body::verify_ref(bundle.root.view()).ok()?;
-        let proj = blaze_body_drops::project(verified, fn_alloc).ok()?;
-        let raw_drops = proj.drop_kinds(fn_alloc).ok()?;
-        let mut drop_states = with alloc = fn_alloc { guard(CapVec::with_capacity(raw_drops.len()), fn_alloc) };
-        for &(stmt, kind) in raw_drops.iter() {
-            let st = match kind {
-                blaze_flow::DropKind::Static => blaze_body_drops::MoveInitState::Init,
-                blaze_flow::DropKind::Nothing => blaze_body_drops::MoveInitState::Uninit,
-                blaze_flow::DropKind::Flag => blaze_body_drops::MoveInitState::Maybe,
-                // Partial-move drops require field-level `DropState::Partial` plans; skip
-                // `BZIR01` persistence rather than approximating them (Rule 4).
-                blaze_flow::DropKind::Open => return None,
-            };
-            with alloc = fn_alloc { drop_states.0.push((stmt, st)); }
-        }
-        drop_states.0.sort_unstable_by_key(|&(s, _)| s.0);
-
-        let tys = done.types.view();
-        let mut found_bool: Option<blaze_typeck::PTy> = None;
-        for (idx, n) in tys.nodes().enumerate() {
-            if *n == blaze_typeck::PNode::Bool
-                && let Ok(idx_u32) = u32::try_from(idx)
-            {
-                found_bool = Some(blaze_typeck::PTy(idx_u32));
-                break;
-            }
-        }
-        if found_bool.is_none()
-            && let Some(base) = verified.body().ty_base()
-        {
-            for off in 0..verified.own_tys() {
-                let t = blaze_typeck::PTy(base.saturating_add(off));
-                if matches!(verified.own_ty(t), Ok(Some(blaze_typeck::PNode::Bool))) {
-                    found_bool = Some(t);
-                    break;
-                }
-            }
-        }
-        let dw_plans = crate::front2::drop_with::compute_body_drop_with_plans(
-            &*program,
-            i,
-            verified,
-            tys,
-            &proj,
-            view.params,
-            done.local_region_owners.as_slice(),
-            fn_alloc,
-        )
-        .ok()?;
-        let bool_ty = match found_bool {
-            Some(b) => b,
-            None => {
-                if !dw_plans.is_empty() {
-                    blaze_typeck::PTy(u32::MAX)
-                } else {
-                    for s_idx in 0..verified.stmts() {
-                        if matches!(verified.stmt(blaze_body::Stmt(s_idx)).kind, blaze_body::StmtKind::Drop { .. }) {
-                            return None;
-                        }
-                    }
-                    blaze_typeck::PTy(0)
-                }
-            }
-        };
-
-        let elaborated = blaze_body_drops::elaborate_with_inits_drop_with(
-            verified,
-            drop_states.0.as_slice(),
-            bool_ty,
-            tys,
-            |ty| classify_needs_drop_iter(&*program, i, verified, tys, ty, fn_alloc),
-            |ty, proj_step| project_body_ty(verified, tys, ty, proj_step),
-            |stmt| dw_plans.plan_for(stmt),
-            dw_plans.tree(),
-            fn_alloc,
-        )
-        .ok()?;
-        let _ = blaze_body::verify(&elaborated).ok()?;
-        bundle.root = elaborated;
-        bundle.flags |= blaze_body::unified_flags::DROP_ELABORATED;
-        let encoded_in_frame = bundle.encode_bzir01(tys, fn_alloc).ok()?;
-        let _ = blaze_body::unified::open(encoded_in_frame.as_slice()).ok()?;
-        let mut out = blaze_own::Vec::with_capacity_in(encoded_in_frame.len(), out_alloc);
-        out.extend_from_slice(encoded_in_frame.as_slice());
+        let adts = FrontAdts(&*program, i, &[], &work.langs, &bodies);
+        let bytes = crate::front2::tables::task::keep_frontend_body(&*program, i, done, &mut subst, &adts, alloc);
+        core.tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
+        let bytes = bytes.ok()?;
+        let mut out = blaze_own::Vec::with_capacity_in(bytes.len(), out_alloc);
+        out.extend_from_slice(&bytes);
         Some(out)
     }
 
@@ -8872,136 +8798,6 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Make for Maker<'n, G, T> {
     }
 }
 
-/// Iterative, bounded `NeedsDrop` classifier for `Maker::encode_bzir01_in` (Rule 18: no recursion).
-fn classify_needs_drop_iter<P: FrontEnd>(
-    program: &P,
-    fn_index: usize,
-    body: blaze_body::Verified<'_>,
-    tys: blaze_typeck::PTys<'_>,
-    root_ty: blaze_typeck::PTy,
-    alloc: Alloc<'_>,
-) -> blaze_body_drops::NeedsDrop {
-    use blaze_body_drops::NeedsDrop;
-    use blaze_typeck::PNode;
-
-    let mut stack = [root_ty; 32];
-    let mut sp = 1usize;
-    let mut steps = 0usize;
-    let mut saw_generic = false;
-    let mut inside_adt_arg = false;
-
-    while sp > 0 {
-        sp -= 1;
-        let Some(&cur) = stack.get(sp) else {
-            return NeedsDrop::Yes;
-        };
-        steps += 1;
-        if steps > 64 {
-            return NeedsDrop::Yes;
-        }
-        let Ok(node) = body.body().ty(&tys, cur) else {
-            return NeedsDrop::Yes;
-        };
-        match node {
-            PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Never
-            | PNode::Ref(..)
-            | PNode::Ptr(..)
-            | PNode::FnDef(..)
-            | PNode::FnPtr(..)
-            | PNode::Str => {}
-            PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::ConstParam(_) => {
-                saw_generic = true;
-            }
-            PNode::Tuple(l) => {
-                let Ok(entries) = body.body().ty_list(&tys, l) else {
-                    return NeedsDrop::Yes;
-                };
-                for sub in entries.iter() {
-                    let Some(slot) = stack.get_mut(sp) else {
-                        return NeedsDrop::Yes;
-                    };
-                    *slot = sub;
-                    sp += 1;
-                }
-            }
-            PNode::Array(elem, _) | PNode::Slice(elem) => {
-                let Some(slot) = stack.get_mut(sp) else {
-                    return NeedsDrop::Yes;
-                };
-                *slot = elem;
-                sp += 1;
-            }
-            PNode::Adt(k, args) => {
-                if program.lang_item(LangItem::ManuallyDrop).ok().flatten() == Some(k) {
-                    continue;
-                }
-                if program.lang_item(LangItem::OwnedBox).ok().flatten() == Some(k) {
-                    return if inside_adt_arg { NeedsDrop::Generic } else { NeedsDrop::Yes };
-                }
-                if let Some((drop_trait, _)) = program.drop_trait()
-                    && program.adt_drop_impl(fn_index, drop_trait, k, alloc).ok().flatten().is_some()
-                {
-                    return if inside_adt_arg { NeedsDrop::Generic } else { NeedsDrop::Yes };
-                }
-                let Some(info) = program.adt(k) else {
-                    return NeedsDrop::Yes;
-                };
-                if matches!(info.kind, blaze_typeck::AdtKind::Union) {
-                    continue;
-                }
-                if args.len > 0 {
-                    saw_generic = true;
-                    inside_adt_arg = true;
-                    let Ok(entries) = body.body().ty_list(&tys, args) else {
-                        return NeedsDrop::Yes;
-                    };
-                    for a in entries.iter() {
-                        let Some(slot) = stack.get_mut(sp) else {
-                            return NeedsDrop::Generic;
-                        };
-                        *slot = a;
-                        sp += 1;
-                    }
-                }
-                for f in info.fields {
-                    if let Ok(fn_node) = info.types.node(f.ty)
-                        && matches!(fn_node, PNode::Param(_) | PNode::Adt(..))
-                    {
-                        saw_generic = true;
-                    }
-                }
-            }
-            _ => return NeedsDrop::Yes,
-        }
-    }
-    if saw_generic { NeedsDrop::Generic } else { NeedsDrop::No }
-}
-
-/// Non-field projection type resolver for `Maker::encode_bzir01_in`.
-fn project_body_ty(
-    body: blaze_body::Verified<'_>,
-    tys: blaze_typeck::PTys<'_>,
-    ty: blaze_typeck::PTy,
-    proj: blaze_body::Proj,
-) -> Option<blaze_typeck::PTy> {
-    use blaze_body::Proj;
-    use blaze_typeck::PNode;
-
-    let node = body.body().ty(&tys, ty).ok()?;
-    match (proj, node) {
-        (Proj::Deref, PNode::Ref(_, inner) | PNode::Ptr(_, inner)) => Some(inner),
-        (Proj::DerefBox, PNode::Adt(_, args)) => body.body().ty_list(&tys, args).ok()?.iter().next(),
-        (Proj::Index(_) | Proj::ConstIndex { .. }, PNode::Array(elem, _) | PNode::Slice(elem)) => Some(elem),
-        (Proj::Subslice { .. }, PNode::Slice(_)) => Some(ty),
-        (Proj::Downcast(_), _) => Some(ty),
-        _ => None,
-    }
-}
 
 /// Why the record walk over `blaze run`'s records stopped.
 #[derive(Debug)]
@@ -11546,7 +11342,7 @@ pub extern "C" fn main() -> i32 {
 
         let vf_arith = blaze_lir::VerifiedFunc::new(lir_arith.func).expect("verify arith");
         let (dir_arith, _, _) = try_emit_direct_fast_isel_a64(
-            vf_arith.verified(), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+            CodeBody::Lir(vf_arith.verified()), &empty_names, &lir_arith.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
         )
         .expect("direct arith ok")
         .expect("arith_mix must hit DirectFastIselSink");
@@ -11557,7 +11353,7 @@ pub extern "C" fn main() -> i32 {
 
         let vf_struct = blaze_lir::VerifiedFunc::new(lir_struct.func).expect("verify struct");
         let (dir_struct, _, _) = try_emit_direct_fast_isel_a64(
-            vf_struct.verified(), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+            CodeBody::Lir(vf_struct.verified()), &empty_names, &lir_struct.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
         )
         .expect("direct struct ok")
         .expect("struct_fold must hit DirectFastIselSink");
@@ -11568,7 +11364,7 @@ pub extern "C" fn main() -> i32 {
 
         let vf_float = blaze_lir::VerifiedFunc::new(lir_float.func).expect("verify float");
         let (dir_float, _, _) = try_emit_direct_fast_isel_a64(
-            vf_float.verified(), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, true, alloc,
+            CodeBody::Lir(vf_float.verified()), &empty_names, &lir_float.traps, machine, blaze_emit::CallMode::GotSlot, None, false, &[], false, alloc,
         )
         .expect("direct float ok")
         .expect("float_blend must hit DirectFastIselSink");

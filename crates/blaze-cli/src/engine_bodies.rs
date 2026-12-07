@@ -691,10 +691,6 @@ struct BodyResult<'a, 'b, 's> {
     /// into the body's scratch: appended to [`RunOut::typed`] only when the body's result
     /// stands, so a panicked or refused body puts none.
     typed: Vec<(Name, &'s [u8]), &'s Frame>,
-    /// Each clean body's drop-elaborated `BZIR01` unified body record as (its check's name,
-    /// canonical `BZIR01` bytes), copied into the body's scratch and persisted via
-    /// `engine_body_record::put_body_ir` in [`BodiesStage::join_runs`].
-    body_ir: Vec<(Name, &'s [u8]), &'s Frame>,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` for
     /// `InterfaceCell::ModNames` and `InterfaceCell::ModExports` cells, sorted and unioned.
     mod_blooms: Vec<(CellId, blaze_engine::ModBloom), &'s Frame>,
@@ -762,17 +758,6 @@ struct TypedPut<'a> {
     bytes: SVec<'a, u8>,
 }
 
-/// One clean body's drop-elaborated `BZIR01` unified body record in the phase's arena, keyed,
-/// verified, and CRC-32C'd on its Bodies worker via `engine_body_record::body_ir_key(bytes)` and
-/// batch-put in [`BodiesStage::join_runs`], its CAS key written into `BodyFacts::body_ir`.
-struct BodyIrPut<'a> {
-    check: Name,
-    owner: Key,
-    key: blaze_cas::Key,
-    crc: u32,
-    bytes: SVec<'a, u8>,
-}
-
 /// One checked body task's content-addressed `BSD1` semantic dependency-prefix record, keyed and
 /// CRC-32C'd on its Bodies worker and batch-put in [`BodiesStage::join_runs`].
 struct SemanticDepsPut<'a> {
@@ -811,8 +796,6 @@ pub(crate) struct RunOut<'a> {
     /// The run's clean bodies' typed records ([`BodyResult::typed`]): a slice's are its own, and
     /// [`join_slices`] carries every slice's into its entry's run.
     typed: SVec<'a, TypedPut<'a>>,
-    /// The run's clean bodies' `BZIR01` unified IR records ([`BodyResult::body_ir`]).
-    body_ir: SVec<'a, BodyIrPut<'a>>,
     /// Pillar #4 `ModBloom` filters recorded from `Recorder::mod_blooms()` per body read of
     /// `InterfaceCell::ModNames`/`ModExports`.
     mod_blooms: SVec<'a, (CellId, Name, blaze_engine::ModBloom)>,
@@ -856,7 +839,6 @@ impl<'a> RunOut<'a> {
             scratch_most: 0,
             frames: FramesHeld::default(),
             typed: SVec::new_in(alloc),
-            body_ir: SVec::new_in(alloc),
             mod_blooms: SVec::new_in(alloc),
             semantic_deps: SVec::new_in(alloc),
             slice_semantic_deps: SVec::new_in(alloc),
@@ -5075,10 +5057,6 @@ pub(crate) struct BodiesStage<'f> {
     typed: Option<Vec<Key, blaze_own::Alloc<'static>>>,
     typed_bytes: u64,
     untyped_clean: u32,
-    /// Unified `BZIR01` body IR records persisted via `engine_body_record::put_body_ir` and named
-    /// in Form 4 `BodyFacts::body_ir` via `engine_body_facts::write_with_body_ir`.
-    body_ir_count: u64,
-    body_ir_bytes: u64,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` on
     /// `InterfaceCell::ModNames`/`ModExports` reads, sorted and unioned via [`BodiesStage::reader_blooms`].
     reader_blooms: Option<Vec<(CellId, Name, blaze_engine::ModBloom), blaze_own::Alloc<'static>>>,
@@ -7229,8 +7207,6 @@ impl<'f> BodiesStage<'f> {
             typed: None,
             typed_bytes: 0,
             untyped_clean: 0,
-            body_ir_count: 0,
-            body_ir_bytes: 0,
             reader_blooms: None,
             d189_held_bodies: 0,
             setup: StretchSetup::default(),
@@ -8444,11 +8420,10 @@ impl<'f> BodiesStage<'f> {
         findings.try_reserve_exact(total - findings.len()).map_err(|_| EngineCheckError::Grow { what: "the Bodies stage's findings", had: findings.len() })?;
         let mut made = MadeFacts { bytes: SVec::new_in(at_phase), index: SVec::new_in(at_phase) };
         let mut covers: SVec<'p, [u8; 16]> = SVec::new_in(at_phase);
-        // A run's typed, BZIR01, and BSD1 records' keys by check, sorted: what each body's run facts name.
+        // A run's typed and BSD1 records' keys by check, sorted: what each body's run facts name.
         let mut typed_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
-        let mut body_ir_keys: SVec<'p, (Name, blaze_cas::Key)> = SVec::new_in(at_phase);
         let mut semantic_deps_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
-        // Collect all pre-CRC'd typed, BZIR01, and BSD1 records across all runs into ONE flat
+        // Collect all pre-CRC'd typed and BSD1 records across all runs into ONE flat
         // batch so CAS segment probing and commits execute in parallel via `CxPar` instead of
         // serial per-body `store.put` calls on the coordinator thread.
         let total_puts: usize = buffers
@@ -8457,7 +8432,6 @@ impl<'f> BodiesStage<'f> {
                 run_out
                     .typed
                     .len()
-                    .saturating_add(run_out.body_ir.len())
                     .saturating_add(run_out.semantic_deps.len())
             })
             .sum();
@@ -8468,9 +8442,6 @@ impl<'f> BodiesStage<'f> {
             for (_, _, run_out) in buffers.iter() {
                 for one in run_out.typed.iter() {
                     put_batch.push((one.key, drive_tag, one.bytes.as_slice(), one.crc));
-                }
-                for one in run_out.body_ir.iter() {
-                    put_batch.push((Key(one.key.0), drive_tag, one.bytes.as_slice(), one.crc));
                 }
                 for one in run_out.semantic_deps.iter() {
                     put_batch.push((one.key, drive_tag, one.bytes.as_slice(), one.crc));
@@ -8525,18 +8496,6 @@ impl<'f> BodiesStage<'f> {
                     typed_keys.push((one.check, key));
                 }
             }
-            body_ir_keys.clear();
-            for one in run_out.body_ir.iter() {
-                let cas_key = one.key;
-                let drive_key = Key(cas_key.0);
-                store.index_beside(cx, one.owner, &[drive_key])?;
-                self.body_ir_count = self.body_ir_count.saturating_add(1);
-                self.body_ir_bytes = self.body_ir_bytes.saturating_add(u64::try_from(one.bytes.len()).unwrap_or(u64::MAX));
-                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(drive_key);
-                if !preencoded {
-                    body_ir_keys.push((one.check, cas_key));
-                }
-            }
             semantic_deps_keys.clear();
             for one in run_out.semantic_deps.iter() {
                 self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(one.key);
@@ -8546,7 +8505,6 @@ impl<'f> BodiesStage<'f> {
             }
             if !preencoded {
                 typed_keys.sort_unstable_by_key(|one| one.0);
-                body_ir_keys.sort_unstable_by_key(|one| one.0);
                 semantic_deps_keys.sort_unstable_by_key(|one| one.0);
             }
             self.items += run_out.items;
@@ -8620,10 +8578,9 @@ impl<'f> BodiesStage<'f> {
                     covers.sort_unstable();
                     covers.dedup();
                     let typed = typed_keys.binary_search_by_key(&one.name, |typed| typed.0).ok().map(|at| typed_keys[at].1);
-                    let body_ir = body_ir_keys.binary_search_by_key(&one.name, |ir| ir.0).ok().map(|at| body_ir_keys[at].1);
                     let semantic_deps = semantic_deps_keys.binary_search_by_key(&one.name, |sd| sd.0).ok().map(|at| semantic_deps_keys[at].1);
                     let from = made.bytes.len();
-                    crate::engine_body_facts::write_with_body_ir(class, &covers, typed, body_ir, semantic_deps, &mut made.bytes)
+                    crate::engine_body_facts::write_with_body_ir(class, &covers, typed, None, semantic_deps, &mut made.bytes)
                         .map_err(|why| EngineCheckError::BodyFacts { body: one.name, why: crate::engine_body_facts::MakeError::Bytes(why) })?;
                     made.index.push((one.name, u32::try_from(from).unwrap_or(u32::MAX), u32::try_from(made.bytes.len()).unwrap_or(u32::MAX)));
                 }
@@ -9572,14 +9529,8 @@ impl<'f> BodiesStage<'f> {
             self.typed_bytes,
             self.untyped_clean,
         );
-        if self.body_ir_count > 0 || self.d189_held_bodies > 0 {
-            let _ = writeln!(
-                into,
-                "bodies: bzir01 records put {} ({} bytes); d189 held bodies matched {}",
-                self.body_ir_count,
-                self.body_ir_bytes,
-                self.d189_held_bodies,
-            );
+        if self.d189_held_bodies > 0 {
+            let _ = writeln!(into, "bodies: d189 held bodies matched {}", self.d189_held_bodies);
         }
         for (ns, _, file) in checked.iter().take(10) {
             let path = outlined.get(*file as usize).map_or("?", |one| core::str::from_utf8(&one.path).unwrap_or("?"));
@@ -11047,7 +10998,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut total_made = 0usize;
         let mut total_locals = 0usize;
         let mut total_typed = 0usize;
-        let mut total_body_ir = 0usize;
         let mut total_mod_blooms = 0usize;
         let mut total_data_files = 0usize;
         let mut total_found = 0usize;
@@ -11055,7 +11005,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut stopped_at = None;
         for (at, (out, ran, run_out)) in slices.iter().enumerate() {
             total_typed = total_typed.saturating_add(run_out.typed.len());
-            total_body_ir = total_body_ir.saturating_add(run_out.body_ir.len());
             if stopped_at.is_none() {
                 if ran.len() != 1 || out.done.len() != 1 {
                     return Err(EngineCheckError::Sliced { body: name, what: "a slice's run did not file exactly one row" });
@@ -11077,7 +11026,6 @@ fn join_slices<'a, 'b, 'f>(
         let mut joined = RunOut::new(at_phase);
         joined.locals.reserve_exact(total_locals);
         joined.typed.reserve_exact(total_typed);
-        joined.body_ir.reserve_exact(total_body_ir);
         joined.mod_blooms.reserve_exact(total_mod_blooms);
         joined.data_files.reserve_exact(total_data_files);
         // Concatenate, sort, and deduplicate slice reads in `join_frame` so `RequestMem` receives
@@ -11096,10 +11044,9 @@ fn join_slices<'a, 'b, 'f>(
             joined.frames.fold(run_out.frames);
             raw_reads.extend_from_slice(&out.done[0].reads);
             joined.locals.extend(run_out.locals.iter().map(|local| (0, local.1)));
-            // Each slice's bodies' typed and BZIR01 records are their own (keyed by each body's check
+            // Each slice's bodies' typed records are their own (keyed by each body's check
             // name and content): the join keeps every one, a stopped slice's earlier bodies' too.
             joined.typed.append(&mut run_out.typed);
-            joined.body_ir.append(&mut run_out.body_ir);
             joined.mod_blooms.extend(run_out.mod_blooms.drain(..).map(|(cell, _, bloom)| (cell, name, bloom)));
             joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
             joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
@@ -11114,12 +11061,11 @@ fn join_slices<'a, 'b, 'f>(
                 break;
             }
         }
-        // The slices past a stopped one ran too: their clean bodies' typed and BZIR01 records are kept
+        // The slices past a stopped one ran too: their clean bodies' typed records are kept
         // (each under its own body's check name), and their stretches' setup counted.
         if let Some(at) = stopped {
             for (_, _, run_out) in slices.iter_mut().skip(at + 1) {
                 joined.typed.append(&mut run_out.typed);
-                joined.body_ir.append(&mut run_out.body_ir);
                 joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
                 joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
                 joined.setup.add(run_out.setup);
@@ -11950,9 +11896,8 @@ where
             let mut found: Vec<BodyFinding<'_>, &Frame> = Vec::new_in(sc);
             // The fns declared in its bodies that the check reached: its covers too.
             let mut locals: Vec<ItemKey, &Frame> = Vec::new_in(sc);
-            // Its clean bodies' typed and `BZIR01` records, copied out of the checker's work.
+            // Its clean bodies' typed records, copied out of the checker's work.
             let mut typed: Vec<(Name, &[u8]), &Frame> = Vec::new_in(sc);
-            let mut body_ir: Vec<(Name, &[u8]), &Frame> = Vec::new_in(sc);
             let mut untyped_clean = 0u32;
             let mut d189_held_bodies = 0u32;
             let mut frozen_collapsed = 0u64;
@@ -12033,12 +11978,6 @@ where
                             Some(bytes) => typed.push((asked.planned.name, sc.alloc_slice_copy(bytes.as_slice()))),
                             None if !body.failed => untyped_clean = untyped_clean.saturating_add(1),
                             None => {}
-                        }
-                        if !body.failed
-                            && let Some(ir_bytes) = collect_body_ir_bytes(&body, sc)
-                        {
-                            mem.allocating = "the body's BZIR01 record";
-                            body_ir.push((asked.planned.name, ir_bytes));
                         }
                         // The constants' defining texts the body's evaluator read are reads of the
                         // body (K1h): placed like a head's, or the body is refused by name.
@@ -12346,7 +12285,6 @@ where
                     findings = findings.saturating_add(1);
                     failed = true;
                     typed.clear();
-                    body_ir.clear();
                     single = Some(whole.finish());
                 }
             }
@@ -12510,11 +12448,11 @@ where
                 let note = Some((said.map_task(|error| blaze_own::Box::new_in(error, at_phase)), head_failed));
                 // Its locals keep the entry's class: a call of one is refused naming it, not
                 // as a fn the table holds nothing for.
-                // Not checked whole: no typed or BZIR01 record of it is put.
+                // Not checked whole: no typed record of it is put.
                 if let Some(active) = recording.as_ref() {
                     active.clear_mod_blooms();
                 }
-                return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
+                return Ok(BodyResult { done, note, found: Vec::new_in(sc), locals, typed: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies, checked: false, stands });
             }
             // Rule 25: the lines record's bytes a function of the findings alone.
             found.sort_unstable_by(|a, b| (a.at, a.rule, a.message).cmp(&(b.at, b.rule, b.message)));
@@ -12602,7 +12540,7 @@ where
                 }
                 None => Vec::new_in(sc),
             };
-            Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, body_ir, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
+            Ok(BodyResult { done, note: said.map(|said| (said, None)), found, locals, typed, mod_blooms, semantic_deps, untyped_clean, d189_held_bodies, checked: true, stands: data_stands(Stands::ByReads, data_unnamed) })
         };
         #[cfg(test)]
         let outcome = if shared.plants.check_only_guard {
@@ -12688,7 +12626,7 @@ where
                 };
                 #[cfg(test)]
                 let stands = if shared.plants.checked_on_panic && matches!(said, Said::Panicked) { Stands::ByKey } else { stands };
-                BodyResult { done, note: Some((said, None)), found: Vec::new_in(sc), locals: Vec::new_in(sc), typed: Vec::new_in(sc), body_ir: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies: 0, checked: false, stands }
+                BodyResult { done, note: Some((said, None)), found: Vec::new_in(sc), locals: Vec::new_in(sc), typed: Vec::new_in(sc), mod_blooms: Vec::new_in(sc), semantic_deps: Vec::new_in(sc), untyped_clean: 0, d189_held_bodies: 0, checked: false, stands }
             }
         };
         opened.sources.0.data.borrow_mut().truncate(data_at);
@@ -12710,7 +12648,6 @@ where
             run_out.found.push((index, finding.rule, finding.at, run_out.messages.len()));
         }
         let mut entry_typed: Option<Key> = None;
-        let mut entry_body_ir: Option<blaze_cas::Key> = None;
         let mut entry_semantic_deps: Option<Key> = None;
         run_out.d189_held_bodies = run_out.d189_held_bodies.saturating_add(u64::from(result.d189_held_bodies));
         if result.checked {
@@ -12737,22 +12674,6 @@ where
                 }
                 let crc = blaze_cas::plain::record_crc(&key.0, drive_tag, kept.as_slice());
                 run_out.typed.push(TypedPut { check, key, crc, bytes: kept });
-            }
-            if !result.body_ir.is_empty() {
-                run_out.body_ir.reserve(result.body_ir.len());
-                for &(check, bytes) in result.body_ir.iter() {
-                    if blaze_body::unified::open(bytes).is_err() {
-                        continue;
-                    }
-                    let cas_key = crate::engine_body_record::body_ir_key(bytes);
-                    if check == name {
-                        entry_body_ir = Some(cas_key);
-                    }
-                    let mut kept = SVec::with_capacity_in(bytes.len(), at_phase);
-                    kept.extend_from_slice(bytes);
-                    let crc = blaze_cas::plain::record_crc(&cas_key.0, drive_tag, kept.as_slice());
-                    run_out.body_ir.push(BodyIrPut { check, owner: one.task.key, key: cas_key, crc, bytes: kept });
-                }
             }
             if !result.mod_blooms.is_empty() {
                 run_out.mod_blooms.reserve(result.mod_blooms.len());
@@ -12786,7 +12707,7 @@ where
             covers.sort_unstable();
             covers.dedup();
             let from = run_out.facts_bytes.len();
-            match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, entry_body_ir, entry_semantic_deps, &mut run_out.facts_bytes) {
+            match crate::engine_body_facts::write_with_body_ir(class, &covers, entry_typed, None, entry_semantic_deps, &mut run_out.facts_bytes) {
                 Ok(()) => {
                     let end = run_out.facts_bytes.len();
                     if let (Ok(from), Ok(end)) = (u32::try_from(from), u32::try_from(end)) {
@@ -13347,20 +13268,6 @@ fn add_work(into: &mut WorkBytes, more: &WorkBytes) {
     into.said += more.said;
     into.verdict = into.verdict.max(more.verdict);
     into.goal_hits += more.goal_hits;
-}
-
-/// Extracts canonical `BZIR01` unified body IR bytes emitted during a clean body check into `sc`
-/// so the coordinator persists them via [`crate::engine_body_record::put_body_ir`] and records
-/// their CAS key in Form 4 [`crate::engine_body_facts::BodyFacts::body_ir`].
-///
-/// Returns `None` when the checker produced no `BZIR01` bytes (e.g. an explicit refusal from
-/// `borrows::lower_and_encode_bzir01` for an uncommon construct like an `AsyncBlock` closure, or
-/// before `BodyReads::body_ir` is populated by `blaze-ladder`), keeping `check` verdicts clean.
-fn collect_body_ir_bytes<'s>(
-    _body: &blaze_ladder::front2::tables::task::BodyReads<'_>,
-    _sc: &'s Frame,
-) -> Option<&'s [u8]> {
-    None
 }
 
 /// Translates per-module 128-bit Bloom masks accumulated by `Recorder::mod_blooms()` into exact
@@ -14854,16 +14761,11 @@ mod worker_frame_caps_tests {
     }
 
     #[test]
-    fn bzir01_body_ir_put_and_form4_facts_roundtrip() {
+    fn air_body_batch_put_and_facts_round_trip() {
         use crate::engine_body_facts::{Class as FactsClass, read as read_facts, write_with_body_ir};
-        use crate::engine_body_record::{open_body_ir, put_body_ir};
-        use crate::store::{CommandStore, Facts, Home};
-        use blaze_body::{BlockKind, BodyBuilder, ConstDecl, ConstKind, LocalDecl, LocalKind, Operand, Span, StmtKind, Value};
-        use blaze_typeck::{Mutbl, PNode, PTy, PTys, UintTy};
+        use crate::engine_body_record::{body_ir_key, open_body_ir, test_air_body};
+        use crate::store::{CommandStore, Facts, Home, Store};
         use bstd::io::{Io, Limits, SimWorld};
-
-        const TABLE: [PNode; 2] = [PNode::Bool, PNode::Uint(UintTy::U8)];
-        const NO_LISTS: [PTy; 0] = [];
 
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root context");
@@ -14874,47 +14776,18 @@ mod worker_frame_caps_tests {
         let lent = home.open_store(&blaze_cas::plain::Settings::default(), Facts { boot: Some(1), nonce: 91 }, alloc).expect("store");
         let mut store = CommandStore::new(&cx, &lent, false, 0, None, io.need_clock().expect("clock"), &err, alloc).expect("command store");
 
-        let tys = PTys::flat(&TABLE, &NO_LISTS);
-        let mut b = BodyBuilder::new_with_types_in(tys, Global);
-        let u8_ = b.intern_ty(PNode::Uint(UintTy::U8)).expect("u8");
-        let ret = b.new_local(LocalDecl { ty: u8_, kind: LocalKind::Return, mutbl: Mutbl::Not });
-        let entry = b.new_block(BlockKind::Normal);
-        b.start(entry);
-        let c = b.new_const(ConstDecl { kind: ConstKind::Scalar { bits: 42 }, ty: u8_ });
-        let dest = b.local_place(ret);
-        b.assign(dest, Value::Use(Operand::Const(c)), Span::default());
-        b.terminate(StmtKind::Return, Span::default());
-        let body = b.finish().expect("body");
-
-        let unified_in = blaze_body::UnifiedInput {
-            owner: blaze_typeck::ItemKey(0x99),
-            flags: blaze_body::unified_flags::DROP_ELABORATED,
-            tys,
-            record_schemas: &[],
-            record_names: &[],
-            root_body: body.view(),
-            sub_bodies: &[],
-            refs: &[],
-            ref_strings: &[],
-            closures: &[],
-            coroutines: &[],
-            sub_consts: &[],
-            local_items: &[],
-            opaques: &[],
-            fmt_templates: &[],
-            fmt_data: &[],
-            item_sites: &[],
-            poly_usage: &[],
-            inline_for_tpl: &[],
-        };
-        let bzir = blaze_body::unified::encode(&unified_in, alloc).expect("encode BZIR01");
+        let bytes = test_air_body(42, alloc);
         let body_name = Name::new(Kind::BodyCheck, ContentId([0x42; 32]));
         let owner_key = Key(ContentId([0x43; 32]));
-
-        // Persist BZIR01 via put_body_ir and link into Form 4 BodyFacts.
-        let cas_key = put_body_ir(&cx, &mut store, body_name, owner_key, bzir.as_slice()).expect("put_body_ir");
-        let opened = open_body_ir(body_name, cas_key, bzir.as_slice()).expect("open_body_ir");
-        assert_eq!(opened.owner(), blaze_typeck::ItemKey(0x99));
+        let cas_key = body_ir_key(bytes.as_slice());
+        let drive_key = Key(cas_key.0);
+        let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+        let crc = blaze_cas::plain::record_crc(&cas_key.0, tag, bytes.as_slice());
+        store.put_local_batch_with_crc(&cx, &[(drive_key, tag, bytes.as_slice(), crc)]).expect("put AIR batch");
+        store.index_beside(&cx, owner_key, &[drive_key]).expect("index AIR beside body");
+        let held = store.get(&cx, drive_key).expect("read AIR key").expect("stored AIR");
+        let opened = open_body_ir(body_name, cas_key, held.bytes).expect("open AIR");
+        assert!(matches!(opened.consts().next().expect("constant").kind, blaze_air::tys::ConstKind::Scalar { bits: 42 }));
 
         let mut facts_with = Vec::new_in(alloc);
         write_with_body_ir(FactsClass::Clean, &[], None, Some(cas_key), None, &mut facts_with).expect("write Form 5");
@@ -14923,7 +14796,7 @@ mod worker_frame_caps_tests {
         assert_eq!(decoded_with.typed, None);
         assert_eq!(decoded_with.body_ir, Some(cas_key));
 
-        // Explicit unsupported-construct refusal records body_ir: None without failing check.
+        // Facts can also describe a checked body with no persisted AIR.
         let mut facts_none = Vec::new_in(alloc);
         write_with_body_ir(FactsClass::Clean, &[], None, None, None, &mut facts_none).expect("write Form 5 None");
         let decoded_none = read_facts(facts_none.as_slice()).expect("read Form 5 None");

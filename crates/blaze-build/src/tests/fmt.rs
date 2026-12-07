@@ -1,4 +1,4 @@
-//! `format_args!` (walk/fmt.rs), built from a body the checker types against STAND-INS of the
+//! `format_args!`, built from a body the checker types against stand-ins of the
 //! pinned library's `core::fmt::Arguments` and `rt::Argument` of the same shape, then run
 //! natively.
 //!
@@ -211,30 +211,6 @@ impl Adts for FmtAdts<'_> {
     }
 }
 
-/// The pinned template encoding (module doc): `"a{}b"` is `[1, b'a', 0xC0, 1, b'b', 0]`.
-#[test]
-fn the_template_is_encoded_as_the_pinned_library_reads_it() {
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-    with alloc = alloc {
-        crate::walk::fmt_encode_text_for_tests("a", &mut out.0);
-        out.0.push(0xC0);
-        crate::walk::fmt_encode_text_for_tests("b", &mut out.0);
-        crate::walk::fmt_encode_text_for_tests("", &mut out.0);
-        out.0.push(0);
-    }
-    assert_eq!(out.0.as_slice(), &[1, b'a', 0xC0, 1, b'b', 0]);
-    // 200 bytes: past the one-byte form, `0x80` and a little-endian `u16` length.
-    let long = "x".repeat(200);
-    let alloc = blaze_own::testing::heap().alloc();
-    let mut out = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-    with alloc = alloc {
-        crate::walk::fmt_encode_text_for_tests(&long, &mut out.0);
-    }
-    assert_eq!(&out.0[..3], &[0x80, 200, 0]);
-    assert_eq!(out.0.len(), 203);
-}
-
 /// ```text
 /// struct Arguments { template: *const u8, args: *const Argument }   // lang format_arguments
 /// struct Argument { value: usize, code: u64 }                        // lang format_argument
@@ -393,7 +369,7 @@ fn format_args_builds_the_pinned_arguments_from_one_display_argument() {
 ///         + (*t)[0] as u64                         // the head: 0xD3 = 211 (flags, width, indirect)
 /// }
 /// ```
-/// 1_121_211. The template is `fmt::write`'s (module doc of walk/fmt.rs): head `0xC0 | 1 | 2 |
+/// 1_121_211. The template consumed by `fmt::write` has head `0xC0 | 1 | 2 |
 /// 16`, flags `0x6800_0020` (fill ' ', width set, alignment unset), width field 1. A build that
 /// refuses the count, puts the count first (the value would format entry 0, a `Count`), or
 /// writes the width without its indirect bit fails it.

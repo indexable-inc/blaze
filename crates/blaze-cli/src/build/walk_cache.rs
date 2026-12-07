@@ -1,5 +1,5 @@
 //! Walk caching, root checkpointing, LIR-only stub storage, `BLZCEG01` call-graph edge cache,
-//! unified `BZIR01` fast-path state, and bounded periodic CAS flushing for `blaze build`.
+//! dependency AIR writeback, and bounded periodic CAS flushing for `blaze build`.
 
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_hash::cap::Set;
@@ -16,10 +16,7 @@ use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
 use blaze_typeck::ItemKey;
 use bstd::mem::Frame;
 
-use crate::code_pool::{
-    DepBodyIrPool, DepBodyIrRecord, PoolGrant, SerialMaker, UnifiedMakeOutcome, UnifiedScratch,
-    VerifyCandidate, try_make_unified,
-};
+use crate::code_pool::{DepBodyIrRecord, PoolGrant, SerialMaker, VerifyCandidate};
 use crate::code_store::HomeCodeStore;
 use crate::{CliError, run_package};
 
@@ -193,7 +190,7 @@ pub(super) fn flush_worker_typed_batches<'a, D: blaze_core::Driver>(
     Ok(())
 }
 
-/// Flushes buffered parallel-worker `core`/`std`/dependency `BZIR01` records into `Namespace::LOCAL`
+/// Flushes buffered parallel-worker `core`/`std`/dependency `BZAIR01` records into `Namespace::LOCAL`
 /// in deterministic ascending key order (Rule 25), deduplicating keys and registering exact program /
 /// toolchain GC roots without blocking the walk coordinator during parallel codegen (Rule 16).
 pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
@@ -216,11 +213,11 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
         prev = Some(put.key.0.0);
         if lent.uncommitted_bytes() > crate::store::plain_place::COMMIT_BYTES {
             lent.commit()
-                .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZIR01 body", why }, heap))?;
+                .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
         }
         let exists = lent
             .tag_of(&put.key)
-            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZIR01 body", why }, heap))?;
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
         let wrote = if exists.is_some() {
             false
         } else {
@@ -231,7 +228,7 @@ pub(super) fn flush_dep_body_ir_puts<'a, D: blaze_core::Driver>(
                 blaze_keyed::kind::ReservedTag::Drive.tag(),
                 put.bytes.as_slice(),
             )
-            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZIR01 body", why }, heap))?;
+            .map_err(|why| box_err(ExportCliError::KeepStore { class: "dep/toolchain BZAIR01 body", why }, heap))?;
             true
         };
         match put.class {
@@ -1053,118 +1050,13 @@ impl<'a> WalkEdgeRecorder<'a> {
 /// Domain separator for persisted `BZTV` verified-entry cache pointers on `blaze build`.
 pub(super) const EXPORT_VERIFIED_DOMAIN: &str = "blaze build verified cache 1";
 
-/// Reusable Pillar #1 `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast-path state for `blaze build`.
-/// Holds zero-copy CAS access (`SyncTypedFrom` + `StoreSnapshot`), builder settings, reusable
-/// per-function bump frames reset in O(1), optional `BLZLIR02` side-car capture for
-/// `EmitMode::LirOnly`, and exact `unified_hits` vs. `legacy_fallback` telemetry.
-pub(super) struct ExportUnifiedState<'h, 't, 'n> {
-    sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
-    snapshot: &'h crate::store::StoreSnapshot,
-    dep_bzir_pool: &'h DepBodyIrPool,
-    shared_front: &'h SharedLazyFrontHandle,
-    records: &'n blaze_ladder::front2::source::Records<'n>,
-    builder: blaze_ladder::code_records::Builder,
-    lto_machine: Option<ExportLtoMachine>,
-    emit_mode: EmitMode,
-    scratch: UnifiedScratch,
-    captured_lir: Option<Vec<u8, SharedAlloc<'static>>>,
-    hit_program_bzir: Option<blaze_cas::Key>,
-    stats: crate::run_parent::UnifiedFastPathStats,
-    shared: SharedAlloc<'static>,
-}
-
-impl<'h, 't, 'n> ExportUnifiedState<'h, 't, 'n> {
-    #[expect(clippy::too_many_arguments, reason = "constructs Pillar #1 unified export state over read-only snapshot, dep BZIR01 pool, shared front, and builder settings")]
-    pub(super) fn new(
-        sync_typed: crate::engine_body_record::SyncTypedFrom<'t>,
-        snapshot: &'h crate::store::StoreSnapshot,
-        dep_bzir_pool: &'h DepBodyIrPool,
-        shared_front: &'h SharedLazyFrontHandle,
-        records: &'n blaze_ladder::front2::source::Records<'n>,
-        builder: blaze_ladder::code_records::Builder,
-        lto_machine: Option<ExportLtoMachine>,
-        emit_mode: EmitMode,
-        shared: SharedAlloc<'static>,
-    ) -> Self {
-        Self {
-            sync_typed,
-            snapshot,
-            dep_bzir_pool,
-            shared_front,
-            records,
-            builder,
-            lto_machine,
-            emit_mode,
-            scratch: UnifiedScratch::new(),
-            captured_lir: None,
-            hit_program_bzir: None,
-            stats: crate::run_parent::UnifiedFastPathStats::default(),
-            shared,
-        }
-    }
-
-    pub(super) fn set_emit_mode(&mut self, mode: EmitMode, lto_machine: Option<ExportLtoMachine>) {
-        self.emit_mode = mode;
-        self.lto_machine = lto_machine;
-    }
-
-    pub(super) fn take_captured_lir(&mut self) -> Option<Vec<u8, SharedAlloc<'static>>> {
-        self.captured_lir.take()
-    }
-
-    pub(super) fn take_hit_program_bzir(&mut self) -> Option<blaze_cas::Key> {
-        self.hit_program_bzir.take()
-    }
-
-    pub(super) fn merge_stats(&mut self, other: crate::run_parent::UnifiedFastPathStats) {
-        self.stats.merge(other);
-    }
-
-    pub(super) fn stats(&self) -> crate::run_parent::UnifiedFastPathStats {
-        self.stats
-    }
-
-    /// Attempts to lower `(tabled, name)` directly from zero-copy mmap'd `BZIR01` bytes (or
-    /// `DepBodyIrPool`) via `UnifiedCatalog` + `MonoWorker`.
-    pub(super) fn try_make(&mut self, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> bool {
-        self.captured_lir = None;
-        self.hit_program_bzir = None;
-        match try_make_unified(
-            self.sync_typed,
-            self.snapshot,
-            Some(self.dep_bzir_pool),
-            self.shared_front,
-            self.records,
-            &self.builder,
-            self.lto_machine,
-            self.emit_mode,
-            &mut self.scratch,
-            tabled,
-            name,
-            entry,
-            self.shared,
-            &mut self.stats,
-            &mut self.hit_program_bzir,
-        ) {
-            UnifiedMakeOutcome::Made { captured_lir } => {
-                self.captured_lir = captured_lir;
-                true
-            }
-            UnifiedMakeOutcome::Fallback => false,
-        }
-    }
-}
-
-/// Defers `maker.prepare_local(...)` during serial `Walk::one`, tries the Pillar #1
-/// `UnifiedCatalog` / `MonoWorker` (`BZIR01`) fast path before touching legacy `Maker`, and
-/// checks `VerifiedCache` (`BZTV`) in O(1) before ever running `verify_instance`.
-pub(super) struct LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> {
+/// Defers local preparation until a BZTV cache miss or a request for the AIR maker.
+pub(super) struct LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, 'v, 'c> {
     pub(super) maker: &'m mut SerialMaker<'n, crate::run_ids::Runnable, SharedTyping<crate::engine_body_record::StoreTyped<'n>>>,
     pub(super) shared: &'s SharedLazyFrontHandle,
     pub(super) enclosers: &'e crate::test_drive::suite_cache::LocalEnclosers,
     pub(super) ids: &'i crate::run_ids::RunIds<'id>,
     pub(super) verified: &'v mut crate::test_cache::VerifiedCache,
-    pub(super) unified: Option<&'u mut ExportUnifiedState<'uh, 'ut, 'n>>,
     pub(super) clock: &'c bstd::clock::Clock,
     pub(super) prepared: bool,
     pub(super) uncached_verifies: usize,
@@ -1172,7 +1064,7 @@ pub(super) struct LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c>
     pub(super) last_verified_closed: Option<bool>,
 }
 
-impl<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> {
+impl<'m, 'n, 's, 'e, 'i, 'id, 'v, 'c> LazyVerifyMaker<'m, 'n, 's, 'e, 'i, 'id, 'v, 'c> {
     pub(super) fn ensure_prepared(&mut self) {
         if !self.prepared {
             self.prepared = true;
@@ -1187,10 +1079,7 @@ impl<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> LazyVerifyMaker<'m, 'n, 's, 
     }
 
     pub(super) fn take_captured_lir(&mut self) -> Option<Vec<u8, SharedAlloc<'static>>> {
-        self.unified
-            .as_deref_mut()
-            .and_then(|u| u.take_captured_lir())
-            .or_else(|| self.maker.take_captured_lir())
+        self.maker.take_captured_lir()
     }
 
     pub(super) fn make_order(
@@ -1200,27 +1089,16 @@ impl<'m, 'n, 's, 'e, 'i, 'id, 'v, 'u, 'uh, 'ut, 'c> LazyVerifyMaker<'m, 'n, 's, 
         name: &[u8],
         entry: &mut AVec<'_, u8>,
     ) -> Result<(), body_ids::WalkError<RunError>> {
-        if order.kind == RowKind::Instance
-            && let Some(unified) = self.unified.as_deref_mut()
-            && unified.try_make(order.tabled, name, entry)
-        {
-            return Ok(());
-        }
         self.ensure_prepared();
         self.maker.make_order(order, proof, name, entry)
     }
 }
 
-impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_> {
+impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_, '_> {
     type Error = RunError;
     type Grant = PoolGrant<crate::run_ids::Runnable>;
 
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
-        if let Some(unified) = self.unified.as_deref_mut()
-            && unified.try_make(tabled, name, entry)
-        {
-            return Ok(());
-        }
         self.ensure_prepared();
         self.maker.make(grant, tabled, name, entry)
     }
@@ -1391,7 +1269,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
     lir_only_instance: bool,
     lir_key_ctx: Option<LirKeyCtx<'_>>,
     builder: &blaze_ladder::code_records::Builder,
-    verify_maker: &mut LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_, '_, '_, '_, '_>,
+    verify_maker: &mut LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_, '_>,
     proof: &crate::run_ids::Runnable,
     edge_cache: &WalkEdgeCache<'_>,
     most: usize,

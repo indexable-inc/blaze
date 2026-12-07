@@ -669,7 +669,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// evaluator's `Records` world, a callee asked before its `check_one`, as `fn_abi` says)
     /// is not proven to have one, so an `expect` here could fail a job that is right. The
     /// end state: `Adts::fn_attrs -> Option<FnAttrs>`, `None` refused by blaze-build by name
-    /// for a `Kind::Body` owner (walk.rs naked/nounwind, blaze-body-build `set_attrs`).
+    /// for a `Kind::Body` owner that needs attributes such as naked or nounwind.
     fn fn_attrs(&self, key: ItemKey) -> blaze_lir::func::FnAttrs {
         self.rows
             .by_key
@@ -711,7 +711,7 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         super::seam_rules::caller_site(self.front.names, &self.front.keys, &self.store, anchor_owner, &live.made, expr, Some(&mut cache))
     }
 
-    /// By program/seam_rules.rs `caller_site_at`, for `blaze-body-build` statement spans.
+    /// By program/seam_rules.rs `caller_site_at`, for item-relative AIR statement spans.
     fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         let (anchor_owner, offset) = match self.live_by_key(owner) {
             Some(live) => {

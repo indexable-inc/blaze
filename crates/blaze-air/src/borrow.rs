@@ -1109,7 +1109,14 @@ pub fn from_stage_a<A: Allocator + Copy>(
     {
         return Err(FlowError::InvalidStageA);
     }
-    verifier::structure(func, true).map_err(|_| FlowError::InvalidStageA)?;
+    let verifier_alloc = blaze_own::Erased::new(alloc);
+    let verify_cap = verifier_alloc.handle();
+    with alloc = verify_cap {
+        verifier::structure(func, true).map_err(|error| {
+            blaze_own::DropWith::drop_with(error, verify_cap);
+            FlowError::InvalidStageA
+        })
+    }?;
 
     let mut builder = BorrowAirBuilder::new_in((results + count) as u32, args as u32, alloc);
     let mut origins = Vec::new_in(alloc);
@@ -1332,29 +1339,33 @@ mod tests {
     #[test]
     fn stage_a_projects_moves_loans_region_edges_and_branches() {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut func = AirFunc::<StageA>::new(Default::default(), Ty::I64);
-        for ty in [Ty::I64, Ty::MutRef] {
-            func.places.push(crate::Place { ty, mutable: true, drop_id: None });
-        }
-        func.push(Op::StorageLive, Ty::Unit, &[0]);
-        let initial = func.push(Op::Const, Ty::I64, &[42, 0]);
-        func.push(Op::StorePlace, Ty::Unit, &[0, initial]);
-        let loan = func.push(Op::BorrowPlace, Ty::MutRef, &[0]);
-        func.push(Op::StorePlace, Ty::Unit, &[1, loan]);
-        let loaded = func.push(Op::LoadPlace, Ty::MutRef, &[1]);
-        func.push(Op::Write, Ty::Unit, &[loaded, initial]);
-        func.push(Op::StorageDead, Ty::Unit, &[1]);
-        let condition = func.push(Op::Const, Ty::Bool, &[1, 0]);
-        func.push(Op::Branch, Ty::Unit, &[condition, 10, 12]);
-        func.block_starts.extend([10, 12]);
-        func.block_kinds.extend([0, 0]);
-        let moved = func.push(Op::MovePlace, Ty::I64, &[0]);
-        func.push(Op::Return, Ty::Unit, &[moved]);
-        func.push(Op::BorrowPlace, Ty::SharedRef, &[0]);
-        func.push(Op::DropPlace, Ty::Unit, &[0]);
-        func.push(Op::Return, Ty::Unit, &[initial]);
+        let func = with alloc = alloc {
+            let mut func = AirFunc::<StageA>::new(&[], Ty::I64);
+            for ty in [Ty::I64, Ty::MutRef] {
+                func.places.push(crate::Place { ty, mutable: true, drop_id: None });
+            }
+            func.push(Op::StorageLive, Ty::Unit, &[0]);
+            let initial = func.push(Op::Const, Ty::I64, &[42, 0]);
+            func.push(Op::StorePlace, Ty::Unit, &[0, initial]);
+            let loan = func.push(Op::BorrowPlace, Ty::MutRef, &[0]);
+            func.push(Op::StorePlace, Ty::Unit, &[1, loan]);
+            let loaded = func.push(Op::LoadPlace, Ty::MutRef, &[1]);
+            func.push(Op::Write, Ty::Unit, &[loaded, initial]);
+            func.push(Op::StorageDead, Ty::Unit, &[1]);
+            let condition = func.push(Op::Const, Ty::Bool, &[1, 0]);
+            func.push(Op::Branch, Ty::Unit, &[condition, 10, 12]);
+            func.block_starts.extend_from_slice(&[10, 12]);
+            func.block_kinds.extend_from_slice(&[0, 0]);
+            let moved = func.push(Op::MovePlace, Ty::I64, &[0]);
+            func.push(Op::Return, Ty::Unit, &[moved]);
+            func.push(Op::BorrowPlace, Ty::SharedRef, &[0]);
+            func.push(Op::DropPlace, Ty::Unit, &[0]);
+            func.push(Op::Return, Ty::Unit, &[initial]);
+            func
+        };
 
         let air = from_stage_a(&func, alloc).unwrap();
+        blaze_own::DropWith::drop_with(func, alloc);
         assert_eq!(air.loan(Loan(0)).kind, BorrowKind::Mut);
         assert_eq!(air.loan(Loan(0)).place, Place(1));
         assert_eq!(air.loan(Loan(1)).kind, BorrowKind::Shared);

@@ -1,0 +1,1942 @@
+//! Portable types and full-Rust checked AIR bodies.
+#![blaze::sans_io]
+
+use core::mem::offset_of;
+
+use blaze_format::{FormatError, Placed, Record, Rel, Slice, SpanRef, Writer, WriterIn, WriterOpts, field};
+use blaze_lir::func::{
+    AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, DataPositionRec, DataRec, DataRelocRec,
+    InlinedRec, IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec, SigRec,
+    SlotRec, VarRec,
+};
+use blaze_lir::{Head, LirTablesView};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, DropWith};
+use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
+
+use crate::record::{AirRecordError, LirMetaRecord, STAGE_B_SCHEMA, open_stage_b_record};
+use crate::{StageB, VerifiedAir};
+
+pub const BZAIR_MAGIC: [u8; 8] = *b"BZAIR01\0";
+pub const BZAIR_VERSION: u32 = 1;
+
+pub mod record_flags {
+    pub const DROP_ELABORATED: u32 = 1 << 0;
+    pub const STAGE_B: u32 = 1 << 1;
+    pub const HAS_WITNESSES: u32 = 1 << 2;
+    pub const ALL: u32 = DROP_ELABORATED | STAGE_B | HAS_WITNESSES;
+}
+
+pub use crate::borrow::FieldMask;
+pub use crate::record::OpenAirRecord;
+
+macro_rules! air_lir_meta {
+    ($($column:ident: $ty:ty),* $(,)?) => {
+        /// Owned LIR metadata. Operation columns stay with the Stage A or Stage B body.
+        #[blaze::linear]
+        pub struct AirLirMeta {
+            pub head: Head,
+            $(pub $column: Vec<$ty>,)*
+        }
+
+        impl AirLirMeta {
+            pub fn new(head: Head) -> Self {
+                Self { head, $($column: Vec::new(),)* }
+            }
+
+            pub fn view(&self) -> LirTablesView<'_> {
+                LirTablesView { head: self.head, $($column: &self.$column,)* }
+            }
+        }
+
+        impl Default for AirLirMeta {
+            fn default() -> Self {
+                Self::new(Head::default())
+            }
+        }
+
+        impl core::fmt::Debug for AirLirMeta {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                core::fmt::Debug::fmt(&self.view(), f)
+            }
+        }
+
+        impl DropWith<Alloc<'_>> for AirLirMeta {
+            fn drop_with(self, alloc: Alloc<'_>) {
+                $(self.$column.drop_with(alloc);)*
+            }
+        }
+    };
+}
+
+macro_rules! air_lir_columns {
+    ($m:ident) => {$m! {
+    compounds: CompoundRec,
+    compound_tys: u16,
+    sigs: SigRec,
+    sig_params: ParamRec,
+    param_facts: ParamFactsRec,
+    mem_attrs: MemAttrsRec,
+    ranges: RangeRec,
+    refs: RefRec,
+    datas: DataRec,
+    data_bytes: u8,
+    data_relocs: DataRelocRec,
+    data_positions: DataPositionRec,
+    intrinsics: IntrinsicRec,
+    slots: SlotRec,
+    asms: AsmRec,
+    asm_pieces: AsmPieceRec,
+    asm_operands: AsmOperandRec,
+    names: u8,
+    asm_text: u8,
+    spans: SpanRef,
+    span_scopes: u32,
+    span_inlined: u32,
+    variables: VarRec,
+    scope_parents: u32,
+    inlined: InlinedRec,
+    features: u8,
+    }};
+}
+
+pub(crate) use air_lir_columns;
+air_lir_columns!(air_lir_meta);
+
+macro_rules! ids {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[repr(transparent)]
+            #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+            pub struct $name(pub u32);
+            impl $name {
+                pub const fn index(self) -> usize { self.0 as usize }
+            }
+        )*
+    };
+}
+
+// ItemId is a record-local reference directory row, never a process-local item index.
+ids!(AirTy, ItemId, Local, PlaceId, Block, CalleeId, ConstId, ConstBitsId);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Range {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Range {
+    pub const EMPTY: Self = Self { start: 0, end: 0 };
+
+    pub const fn range(self) -> core::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    pub const fn len(self) -> u32 {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+
+    const fn fits(self, len: usize) -> bool {
+        self.start <= self.end && self.end as usize <= len
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PortableTy {
+    Unit,
+    Bool,
+    Char,
+    Never,
+    I8,
+    I16,
+    I32,
+    I64,
+    I128,
+    Isize,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    Usize,
+    F16,
+    F32,
+    F64,
+    F128,
+    Str,
+    SharedRef(AirTy),
+    MutRef(AirTy),
+    RawConst(AirTy),
+    RawMut(AirTy),
+    OutRef(AirTy),
+    Slice(AirTy),
+    Array(AirTy, u64),
+    ArrayGeneric(AirTy, AirTy),
+    Tuple(Range),
+    Adt { item: ItemId, args: Range },
+    FnDef { item: ItemId, args: Range },
+    FnPtr { sig: Range, header: u8 },
+    Closure { item: ItemId, ordinal: u32, args: Range },
+    Coroutine { item: ItemId, ordinal: u32, args: Range },
+    Future { ordinal: u32, env: AirTy, output: AirTy },
+    DynTrait(Range),
+    Param(u32),
+    ConstParam(u32),
+    ConstValue { ty: AirTy, bits: ConstBitsId },
+    Opaque { item: ItemId, args: Range },
+    Alias { item: ItemId, member: ItemId, args: Range },
+    ExTrait { item: ItemId, args: Range },
+    ExProjection { item: ItemId, args: Range, term: AirTy },
+    ExAuto(ItemId),
+    Foreign(ItemId),
+    Record { schema: u64, fields: Range },
+    Union(Range),
+    Pattern { base: AirTy, members: Range },
+    Capability(u32),
+    Secret(AirTy),
+}
+
+/// Existing portable type tag assignments are retained where their meaning is unchanged.
+pub mod ty_tag {
+    pub const BOOL: u8 = 1;
+    pub const CHAR: u8 = 2;
+    pub const INT: u8 = 3;
+    pub const UINT: u8 = 4;
+    pub const FLOAT: u8 = 5;
+    pub const STR: u8 = 6;
+    pub const NEVER: u8 = 7;
+    pub const TUPLE: u8 = 8;
+    pub const REF: u8 = 9;
+    pub const PTR: u8 = 10;
+    pub const ARRAY: u8 = 11;
+    pub const SLICE: u8 = 12;
+    pub const PAT: u8 = 13;
+    pub const ADT: u8 = 14;
+    pub const FN_DEF: u8 = 15;
+    pub const FN_PTR: u8 = 16;
+    pub const CLOSURE: u8 = 17;
+    pub const FUTURE: u8 = 18;
+    pub const COROUTINE: u8 = 19;
+    pub const PARAM: u8 = 20;
+    pub const ALIAS: u8 = 21;
+    pub const OPAQUE: u8 = 22;
+    pub const CONST_VALUE: u8 = 25;
+    pub const CONST_PARAM: u8 = 26;
+    pub const DYNAMIC: u8 = 27;
+    pub const EX_TRAIT: u8 = 28;
+    pub const EX_PROJ: u8 = 29;
+    pub const EX_AUTO: u8 = 30;
+    pub const FOREIGN: u8 = 31;
+    pub const RECORD: u8 = 32;
+    pub const UNION: u8 = 33;
+    pub const OUT_REF: u8 = 34;
+    pub const UNIT: u8 = 35;
+    pub const CAPABILITY: u8 = 36;
+    pub const SECRET: u8 = 37;
+    pub const ARRAY_GENERIC: u8 = 38;
+}
+
+blaze_format::record! {
+    /// Canonical encoding of one portable type. Unused words and reserved bytes are zero.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TyWords: 1 {
+        pub w: [u32; 4],
+        pub tag: u8,
+        reserved: [u8; 3],
+    }
+}
+
+impl TyWords {
+    pub const fn new(tag: u8, w: [u32; 4]) -> Self {
+        Self { w, tag, reserved: [0; 3] }
+    }
+}
+
+const SIGNED: [PortableTy; 6] = [
+    PortableTy::Isize, PortableTy::I8, PortableTy::I16, PortableTy::I32,
+    PortableTy::I64, PortableTy::I128,
+];
+const UNSIGNED: [PortableTy; 6] = [
+    PortableTy::Usize, PortableTy::U8, PortableTy::U16, PortableTy::U32,
+    PortableTy::U64, PortableTy::U128,
+];
+const FLOATS: [PortableTy; 4] = [
+    PortableTy::F16, PortableTy::F32, PortableTy::F64, PortableTy::F128,
+];
+
+pub fn encode_ty(ty: PortableTy) -> TyWords {
+    use PortableTy::*;
+    use ty_tag::*;
+    let (tag, w) = match ty {
+        Unit => (UNIT, [0; 4]),
+        Bool => (BOOL, [0; 4]),
+        Char => (CHAR, [0; 4]),
+        Never => (NEVER, [0; 4]),
+        Str => (STR, [0; 4]),
+        I8 | I16 | I32 | I64 | I128 | Isize => {
+            (INT, [numeric_index(&SIGNED, ty), 0, 0, 0])
+        }
+        U8 | U16 | U32 | U64 | U128 | Usize => {
+            (UINT, [numeric_index(&UNSIGNED, ty), 0, 0, 0])
+        }
+        F16 | F32 | F64 | F128 => (FLOAT, [numeric_index(&FLOATS, ty), 0, 0, 0]),
+        SharedRef(t) => (REF, [0, t.0, 0, 0]),
+        MutRef(t) => (REF, [1, t.0, 0, 0]),
+        RawConst(t) => (PTR, [0, t.0, 0, 0]),
+        RawMut(t) => (PTR, [1, t.0, 0, 0]),
+        OutRef(t) => (OUT_REF, [t.0, 0, 0, 0]),
+        Slice(t) => (SLICE, [t.0, 0, 0, 0]),
+        Array(t, n) => (ARRAY, [t.0, n as u32, (n >> 32) as u32, 0]),
+        ArrayGeneric(t, n) => (ARRAY_GENERIC, [t.0, n.0, 0, 0]),
+        Tuple(r) => (TUPLE, [r.start, r.end, 0, 0]),
+        Union(r) => (UNION, [r.start, r.end, 0, 0]),
+        Pattern { base, members } => (PAT, [base.0, members.start, members.end, 0]),
+        Adt { item, args } => (ADT, [item.0, args.start, args.end, 0]),
+        FnDef { item, args } => (FN_DEF, [item.0, args.start, args.end, 0]),
+        FnPtr { sig, header } => (FN_PTR, [sig.start, sig.end, u32::from(header), 0]),
+        Closure { item, ordinal, args } => (CLOSURE, [item.0, ordinal, args.start, args.end]),
+        Coroutine { item, ordinal, args } => (COROUTINE, [item.0, ordinal, args.start, args.end]),
+        Future { ordinal, env, output } => (FUTURE, [ordinal, env.0, output.0, 0]),
+        DynTrait(args) => (DYNAMIC, [args.start, args.end, 0, 0]),
+        Param(index) => (PARAM, [index, 0, 0, 0]),
+        ConstParam(index) => (CONST_PARAM, [index, 0, 0, 0]),
+        ConstValue { ty, bits } => (CONST_VALUE, [ty.0, bits.0, 0, 0]),
+        Opaque { item, args } => (OPAQUE, [item.0, args.start, args.end, 0]),
+        Alias { item, member, args } => (ALIAS, [item.0, member.0, args.start, args.end]),
+        ExTrait { item, args } => (EX_TRAIT, [item.0, args.start, args.end, 0]),
+        ExProjection { item, args, term } => (EX_PROJ, [item.0, args.start, args.end, term.0]),
+        ExAuto(item) => (EX_AUTO, [item.0, 0, 0, 0]),
+        Foreign(item) => (FOREIGN, [item.0, 0, 0, 0]),
+        Record { schema, fields } => (RECORD, [schema as u32, (schema >> 32) as u32, fields.start, fields.end]),
+        Capability(cap) => (CAPABILITY, [cap, 0, 0, 0]),
+        Secret(ty) => (SECRET, [ty.0, 0, 0, 0]),
+    };
+    TyWords::new(tag, w)
+}
+
+fn numeric_index(types: &[PortableTy], ty: PortableTy) -> u32 {
+    types.iter().position(|&candidate| candidate == ty).expect("numeric type") as u32
+}
+
+pub fn decode_ty(words: TyWords) -> Option<PortableTy> {
+    let ty = decode_ty_form(words)?;
+    (encode_ty(ty) == words).then_some(ty)
+}
+
+fn decode_ty_form(words: TyWords) -> Option<PortableTy> {
+    use PortableTy::*;
+    use ty_tag::*;
+    let [a, b, c, d] = words.w;
+    let range = |start, end| Range { start, end };
+    let item = ItemId(a);
+    let ty = match words.tag {
+        UNIT => Unit,
+        BOOL => Bool,
+        CHAR => Char,
+        NEVER => Never,
+        STR => Str,
+        INT => *SIGNED.get(a as usize)?,
+        UINT => *UNSIGNED.get(a as usize)?,
+        FLOAT => *FLOATS.get(a as usize)?,
+        REF if a == 0 => SharedRef(AirTy(b)),
+        REF if a == 1 => MutRef(AirTy(b)),
+        PTR if a == 0 => RawConst(AirTy(b)),
+        PTR if a == 1 => RawMut(AirTy(b)),
+        OUT_REF => OutRef(AirTy(a)),
+        SLICE => Slice(AirTy(a)),
+        ARRAY => Array(AirTy(a), u64::from(b) | (u64::from(c) << 32)),
+        ARRAY_GENERIC => ArrayGeneric(AirTy(a), AirTy(b)),
+        TUPLE => Tuple(range(a, b)),
+        UNION => Union(range(a, b)),
+        PAT => Pattern { base: AirTy(a), members: range(b, c) },
+        ADT => Adt { item, args: range(b, c) },
+        FN_DEF => FnDef { item, args: range(b, c) },
+        FN_PTR => FnPtr { sig: range(a, b), header: u8::try_from(c).ok()? },
+        CLOSURE => Closure { item, ordinal: b, args: range(c, d) },
+        COROUTINE => Coroutine { item, ordinal: b, args: range(c, d) },
+        FUTURE => Future { ordinal: a, env: AirTy(b), output: AirTy(c) },
+        DYNAMIC => DynTrait(range(a, b)),
+        PARAM => Param(a),
+        CONST_PARAM => ConstParam(a),
+        CONST_VALUE => ConstValue { ty: AirTy(a), bits: ConstBitsId(b) },
+        OPAQUE => Opaque { item, args: range(b, c) },
+        ALIAS => Alias { item, member: ItemId(b), args: range(c, d) },
+        EX_TRAIT => ExTrait { item, args: range(b, c) },
+        EX_PROJ => ExProjection { item, args: range(b, c), term: AirTy(d) },
+        EX_AUTO => ExAuto(item),
+        FOREIGN => Foreign(item),
+        RECORD => Record { schema: u64::from(a) | (u64::from(b) << 32), fields: range(c, d) },
+        CAPABILITY => Capability(a),
+        SECRET => Secret(AirTy(a)),
+        _ => return None,
+    };
+    Some(ty)
+}
+
+/// The indexed type nodes and the shared side column of type arguments.
+#[blaze::linear]
+pub struct PortableTys {
+    nodes: Vec<TyWords>,
+    lists: Vec<u32>,
+    const_bits: Vec<[u32; 4]>,
+}
+
+impl PortableTys {
+    pub const fn new() -> Self {
+        Self { nodes: Vec::new(), lists: Vec::new(), const_bits: Vec::new() }
+    }
+
+    pub fn push(&mut self, ty: PortableTy) -> AirTy using alloc: Alloc<'_> {
+        let id = AirTy(u32::try_from(self.nodes.len()).expect("AIR type handle overflow"));
+        self.nodes.push(encode_ty(ty));
+        id
+    }
+
+    pub fn push_list(&mut self, tys: &[AirTy]) -> Range using alloc: Alloc<'_> {
+        let start = u32::try_from(self.lists.len()).expect("AIR type list overflow");
+        let len = u32::try_from(tys.len()).expect("AIR type list overflow");
+        let end = start.checked_add(len).expect("AIR type list overflow");
+        self.lists.extend_from_iter(tys.iter().map(|ty| ty.0));
+        Range { start, end }
+    }
+
+    /// Encode a const-generic argument with a full-width scalar payload.
+    pub fn push_const(&mut self, ty: AirTy, bits: u128) -> AirTy using alloc: Alloc<'_> {
+        let id = ConstBitsId(u32::try_from(self.const_bits.len()).expect("AIR const handle overflow"));
+        self.const_bits.push(split_wide(bits));
+        self.push(PortableTy::ConstValue { ty, bits: id })
+    }
+
+    pub fn const_bits(&self, id: ConstBitsId) -> Option<u128> {
+        self.view().const_bits(id)
+    }
+
+    pub fn get(&self, ty: AirTy) -> Option<PortableTy> {
+        self.view().get(ty)
+    }
+
+    pub fn view(&self) -> PortableTysView<'_> {
+        PortableTysView { nodes: &self.nodes, lists: &self.lists, const_bits: &self.const_bits }
+    }
+}
+
+impl DropWith<Alloc<'_>> for PortableTys {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.nodes.drop_with(alloc);
+        self.lists.drop_with(alloc);
+        self.const_bits.drop_with(alloc);
+    }
+}
+
+impl Default for PortableTys {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for PortableTys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&self.view(), f)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PortableTysView<'a> {
+    nodes: &'a [TyWords],
+    lists: &'a [u32],
+    const_bits: &'a [[u32; 4]],
+}
+
+impl<'a> PortableTysView<'a> {
+    pub fn get(self, ty: AirTy) -> Option<PortableTy> {
+        decode_ty_form(*self.nodes.get(ty.index())?)
+    }
+
+    pub fn list(self, range: Range) -> Option<impl ExactSizeIterator<Item = AirTy> + 'a> {
+        Some(self.lists.get(range.range())?.iter().copied().map(AirTy))
+    }
+
+    pub fn words(self) -> &'a [TyWords] {
+        self.nodes
+    }
+
+    pub fn list_words(self) -> &'a [u32] {
+        self.lists
+    }
+
+    pub fn const_bits(self, id: ConstBitsId) -> Option<u128> {
+        self.const_bits.get(id.index()).copied().map(join_wide)
+    }
+
+    pub fn const_words(self) -> &'a [[u32; 4]] {
+        self.const_bits
+    }
+
+    pub fn len(self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+const fn split_wide(bits: u128) -> [u32; 4] {
+    [bits as u32, (bits >> 32) as u32, (bits >> 64) as u32, (bits >> 96) as u32]
+}
+
+const fn join_wide([a, b, c, d]: [u32; 4]) -> u128 {
+    a as u128 | (b as u128) << 32 | (c as u128) << 64 | (d as u128) << 96
+}
+
+/// Enumerate word-level representations alongside their Rust forms. The only persisted values
+/// are integer words. Opening a record never casts arbitrary bytes to Rust enums.
+trait Wire: Copy {
+    fn write(self, out: &mut WordWriter<'_>);
+    fn read(input: &mut WordReader<'_>) -> Option<Self>;
+}
+
+struct WordWriter<'a>(&'a mut [u32]);
+type WordReader<'a> = core::iter::Copied<core::slice::Iter<'a, u32>>;
+
+impl WordWriter<'_> {
+    fn put(&mut self, word: u32) {
+        let (first, rest) = core::mem::take(&mut self.0)
+            .split_first_mut()
+            .expect("AIR wire row width");
+        *first = word;
+        self.0 = rest;
+    }
+}
+
+macro_rules! word_id {
+    ($($id:ident),* $(,)?) => {$(
+        impl Wire for $id {
+            fn write(self, out: &mut WordWriter<'_>) { out.put(self.0); }
+            fn read(input: &mut WordReader<'_>) -> Option<Self> { Some(Self(input.next()?)) }
+        }
+    )*};
+}
+
+word_id!(AirTy, ItemId, Local, PlaceId, Block, CalleeId, ConstId);
+
+impl Wire for u32 {
+    fn write(self, out: &mut WordWriter<'_>) { out.put(self); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> { input.next() }
+}
+
+impl Wire for bool {
+    fn write(self, out: &mut WordWriter<'_>) { out.put(u32::from(self)); }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        match input.next()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+impl Wire for u128 {
+    fn write(self, out: &mut WordWriter<'_>) {
+        for word in split_wide(self) {
+            out.put(word);
+        }
+    }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(join_wide([input.next()?, input.next()?, input.next()?, input.next()?]))
+    }
+}
+
+impl Wire for FieldMask {
+    fn write(self, out: &mut WordWriter<'_>) {
+        for word in self.words() {
+            out.put(word as u32);
+            out.put((word >> 32) as u32);
+        }
+    }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        let mut words = [0; 4];
+        for word in &mut words {
+            *word = u64::from(input.next()?) | (u64::from(input.next()?) << 32);
+        }
+        Some(Self(words))
+    }
+}
+
+impl<T: Wire> Wire for Option<T> {
+    fn write(self, out: &mut WordWriter<'_>) {
+        self.is_some().write(out);
+        if let Some(value) = self {
+            value.write(out);
+        }
+    }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        if bool::read(input)? {
+            Some(Some(T::read(input)?))
+        } else {
+            Some(None)
+        }
+    }
+}
+
+impl Wire for Range {
+    fn write(self, out: &mut WordWriter<'_>) {
+        out.put(self.start);
+        out.put(self.end);
+    }
+    fn read(input: &mut WordReader<'_>) -> Option<Self> {
+        Some(Self { start: input.next()?, end: input.next()? })
+    }
+}
+
+macro_rules! wire_enum {
+    ($(#[$meta:meta])* pub enum $name:ident {
+        $($variant:ident $(($($arg:ident: $arg_ty:ty),+))?
+            $({$($field:ident: $ty:ty),* $(,)?})? = $tag:literal),* $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub enum $name {
+            $($variant $(($($arg_ty),+))? $({$($field: $ty),*})?,)*
+        }
+
+        impl Wire for $name {
+            fn write(self, out: &mut WordWriter<'_>) {
+                match self {
+                    $(Self::$variant $(($($arg),+))? $({$($field),*})? => {
+                        out.put($tag);
+                        $($($arg.write(out);)+)?
+                        $($($field.write(out);)*)?
+                    },)*
+                }
+            }
+
+            fn read(input: &mut WordReader<'_>) -> Option<Self> {
+                Some(match input.next()? {
+                    $($tag => Self::$variant $(( $(<$arg_ty as Wire>::read(input)?,)+ ))?
+                        $({$($field: <$ty as Wire>::read(input)?),*})?,)*
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
+macro_rules! wire_struct {
+    ($(#[$meta:meta])* pub struct $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub struct $name { $(pub $field: $ty,)* }
+        impl Wire for $name {
+            fn write(self, out: &mut WordWriter<'_>) { $(self.$field.write(out);)* }
+            fn read(input: &mut WordReader<'_>) -> Option<Self> {
+                Some(Self { $($field: <$ty as Wire>::read(input)?,)* })
+            }
+        }
+    };
+}
+
+wire_enum! {
+    pub enum LocalKind {
+        Return = 0,
+        Param(index: u32) = 1,
+        Var(binding: u32) = 2,
+        Temp(expression: u32) = 3,
+        DropFlag(local: Local) = 4,
+    }
+}
+
+wire_struct! {
+    pub struct DropContext { binding: Local, slot: u32 }
+}
+
+wire_struct! {
+    pub struct LocalDecl {
+        ty: AirTy,
+        kind: LocalKind,
+        mutable: bool,
+        drop_context: Option<DropContext>,
+        region_alloc: bool,
+    }
+}
+
+wire_enum! {
+    pub enum Proj {
+        Field(index: u32) = 0,
+        Fields(mask: FieldMask) = 1,
+        Deref = 2,
+        DerefBox = 3,
+        Index(local: Local) = 4,
+        ConstIndex { offset: u32, min_length: u32, from_end: bool } = 5,
+        Subslice { from: u32, to: u32, from_end: bool } = 6,
+        Downcast(variant: u32) = 7,
+    }
+}
+
+wire_struct! {
+    /// A root local or a projection of a preceding place in the same local.
+    pub struct Place {
+        local: Local,
+        parent: Option<PlaceId>,
+        projection: Option<Proj>,
+        ty: AirTy,
+    }
+}
+
+wire_enum! {
+    pub enum ConstKind {
+        Scalar { bits: u128 } = 0,
+        Bytes(bytes: Range) = 1,
+        Item { item: ItemId, args: Range } = 2,
+        Promoted(index: u32) = 3,
+        FnItem { item: ItemId, args: Range } = 4,
+        StaticAddr(item: ItemId) = 5,
+        Anon(expression: u32) = 6,
+        Param(index: u32) = 7,
+        CStr(bytes: Range) = 8,
+    }
+}
+
+wire_struct! {
+    pub struct ConstDecl { ty: AirTy, kind: ConstKind }
+}
+
+wire_enum! {
+    pub enum Operand {
+        Copy(place: PlaceId) = 0,
+        Move(place: PlaceId) = 1,
+        Const(value: ConstId) = 2,
+    }
+}
+
+wire_enum! {
+    pub enum Callee {
+        FnItem { item: ItemId, args: Range } = 0,
+        Method { item: ItemId, args: Range } = 1,
+        Intrinsic { item: ItemId, args: Range } = 2,
+        Value(value: Operand) = 3,
+        WitnessMethod { witness: Operand, method: u32 } = 4,
+    }
+}
+
+wire_enum! {
+    pub enum BorrowKind { Shared = 0, Mut = 1, TwoPhase = 2, Shallow = 3, Out = 4 }
+}
+
+wire_enum! {
+    pub enum BinOp {
+        Add = 0, Sub = 1, Mul = 2, Div = 3, Rem = 4, BitXor = 5, BitAnd = 6, BitOr = 7,
+        Shl = 8, Shr = 9, Eq = 10, Lt = 11, Le = 12, Ne = 13, Ge = 14, Gt = 15,
+        Cmp = 16, Offset = 17,
+    }
+}
+
+wire_enum! {
+    pub enum UnOp { Not = 0, Neg = 1, PtrMetadata = 2 }
+}
+
+wire_enum! {
+    pub enum CastKind {
+        IntToInt = 0, IntToFloat = 1, FloatToInt = 2, FloatToFloat = 3,
+        PtrToPtr = 4, FnPtrToPtr = 5, ExposeAddr = 6, FromExposedAddr = 7,
+        Transmute = 8, Unsize = 9, ReifyFnPointer = 10, ClosureFnPointer = 11,
+        UnsafeFnPointer = 12, MutToConstPointer = 13, ArrayToPointer = 14,
+    }
+}
+
+wire_enum! {
+    pub enum AggregateKind { Tuple = 0, Array = 1, Adt(variant: u32) = 2, Closure = 3, Coroutine = 4 }
+}
+
+wire_enum! {
+    pub enum Value {
+        Use(operand: Operand) = 0,
+        RawAddress { place: PlaceId, mutable: bool } = 1,
+        Binary { op: BinOp, lhs: Operand, rhs: Operand } = 2,
+        CheckedBinary { op: BinOp, lhs: Operand, rhs: Operand } = 3,
+        Unary { op: UnOp, operand: Operand } = 4,
+        Cast { kind: CastKind, operand: Operand, ty: AirTy } = 5,
+        Aggregate { kind: AggregateKind, ty: AirTy, operands: Range } = 6,
+        Repeat { operand: Operand, count: ConstId } = 7,
+        Len(place: PlaceId) = 8,
+        Discriminant(place: PlaceId) = 9,
+        SizeOf(ty: AirTy) = 10,
+        AlignOf(ty: AirTy) = 11,
+        ThreadLocalAddr(value: ConstId) = 12,
+        OffsetOf { ty: AirTy, fields: Range } = 13,
+        FormatArgs { template: u32, args: Range } = 14,
+    }
+}
+
+wire_enum! {
+    pub enum Unwind { Continue = 0, Cleanup(block: Block) = 1, Unreachable = 2, Terminate = 3 }
+}
+
+wire_enum! {
+    pub enum ClosureKind { Fn = 0, FnMut = 1, FnOnce = 2 }
+}
+
+wire_enum! {
+    pub enum SuspendKind { Await = 0, Do { operand: Operand, dest: PlaceId } = 1 }
+}
+
+wire_enum! {
+    pub enum AssertKind {
+        Overflow(op: BinOp) = 0,
+        OverflowNeg = 1,
+        Bounds = 2,
+        DivisionByZero = 3,
+        RemainderByZero = 4,
+        ResumedAfterReturn = 5,
+        ResumedAfterPanic = 6,
+        User = 7,
+    }
+}
+
+wire_enum! {
+    pub enum StmtKind {
+        Nop = 0,
+        Assign { dest: PlaceId, value: Value } = 1,
+        BorrowPlace { dest: PlaceId, place: PlaceId, kind: BorrowKind, loan: u32 } = 2,
+        TwoPhaseActivate(loan: u32) = 3,
+        LoadPlace { dest: PlaceId, place: PlaceId } = 4,
+        StorePlace { place: PlaceId, value: Operand } = 5,
+        MovePlace { dest: PlaceId, place: PlaceId } = 6,
+        DropPlace { place: PlaceId, next: Block, unwind: Unwind } = 7,
+        DropWith { place: PlaceId, ctx: Local, is_bump_alloc: bool, needs_drop: bool, next: Block, unwind: Unwind } = 8,
+        StorageLive(local: Local) = 9,
+        StorageDead(local: Local) = 10,
+        CallPoly { callee: CalleeId, witness_args: Range, using_args: Range, args: Range, dest: Option<PlaceId>, next: Option<Block>, unwind: Unwind } = 11,
+        MakeClosure { dest: PlaceId, callee: CalleeId, captures: Range, kind: ClosureKind } = 12,
+        Suspend { kind: SuspendKind, resume: Block, drop: Block } = 13,
+        SwitchInt { on: Operand, cases: Range, otherwise: Block } = 14,
+        Goto(next: Block) = 15,
+        Return = 16,
+        Resume = 17,
+        Unreachable = 18,
+        InlineAsm { asm: u32, operands: Range, next: Option<Block>, unwind: Unwind } = 19,
+        Intrinsic { callee: CalleeId, args: Range, dest: Option<PlaceId>, next: Option<Block>, unwind: Unwind } = 20,
+        Assert { cond: Operand, expected: bool, kind: AssertKind, msg: Range, next: Block, unwind: Unwind } = 21,
+        Assume(cond: Operand) = 22,
+        RefineCheck { cond: Operand, next: Block, unwind: Unwind } = 23,
+        SetDiscriminant { place: PlaceId, variant: u32 } = 24,
+        Cancelled = 25,
+        Terminate = 26,
+        FakeRead(place: PlaceId) = 27,
+        Deinit(place: PlaceId) = 28,
+        Defer(block: Block) = 29,
+        TailCall { callee: CalleeId, args: Range } = 30,
+    }
+}
+
+impl StmtKind {
+    pub const fn is_terminator(self) -> bool {
+        matches!(
+            self,
+            Self::DropPlace { .. } | Self::DropWith { .. } | Self::CallPoly { .. }
+                | Self::Suspend { .. } | Self::SwitchInt { .. } | Self::Goto(_)
+                | Self::Return | Self::Resume | Self::Unreachable | Self::InlineAsm { .. }
+                | Self::Intrinsic { .. } | Self::Assert { .. } | Self::RefineCheck { .. }
+                | Self::Cancelled | Self::Terminate | Self::TailCall { .. }
+        )
+    }
+}
+
+wire_struct! {
+    /// Byte positions relative to the owning item.
+    #[derive(Default)]
+    pub struct Span { lo: u32, hi: u32 }
+}
+
+wire_struct! {
+    pub struct Statement { kind: StmtKind, span: Span }
+}
+
+wire_enum! {
+    pub enum BlockKind { Normal = 0, Cleanup = 1, Catch = 2, Terminate = 3 }
+}
+
+wire_struct! {
+    pub struct BlockDecl { stmts: Range, kind: BlockKind }
+}
+
+wire_struct! {
+    pub struct SwitchCase { value: u128, target: Block }
+}
+
+wire_struct! {
+    pub struct LoanDecl { place: PlaceId, kind: BorrowKind, origin: u32, statement: u32 }
+}
+
+wire_struct! {
+    pub struct Subset { statement: u32, from: u32, into: u32 }
+}
+
+blaze_format::record! {
+    /// Global identity and metadata for a record-local ItemId.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct RefEntry: 1 {
+        pub key: [u32; 4],
+        pub name_start: u32,
+        pub name_end: u32,
+        pub arity: u32,
+        pub kind: u16,
+        pub flags: u16,
+    }
+}
+
+pub mod ref_kind {
+    pub const FN: u16 = 0;
+    pub const METHOD: u16 = 1;
+    pub const INTRINSIC: u16 = 2;
+    pub const STATIC: u16 = 3;
+    pub const CONST: u16 = 4;
+    pub const ADT: u16 = 5;
+    pub const TRAIT: u16 = 6;
+    pub const OPAQUE: u16 = 7;
+    pub const FOREIGN: u16 = 8;
+    pub const CLOSURE_OWNER: u16 = 9;
+    pub const COROUTINE_OWNER: u16 = 10;
+}
+
+pub mod ref_flags {
+    pub const IS_EXTERN: u16 = 1 << 0;
+    pub const IS_THREAD_LOCAL: u16 = 1 << 1;
+    pub const HAS_CONST_VALUE: u16 = 1 << 2;
+    pub const IS_TRACK_CALLER: u16 = 1 << 3;
+    pub const ALL: u16 = IS_EXTERN | IS_THREAD_LOCAL | HAS_CONST_VALUE | IS_TRACK_CALLER;
+}
+
+impl RefEntry {
+    pub const fn new(
+        key: blaze_ids::Fingerprint,
+        name: Range,
+        arity: u32,
+        kind: u16,
+        flags: u16,
+    ) -> Self {
+        Self {
+            key: split_wide(key.0),
+            name_start: name.start,
+            name_end: name.end,
+            arity,
+            kind,
+            flags,
+        }
+    }
+
+    pub const fn fingerprint(self) -> blaze_ids::Fingerprint {
+        blaze_ids::Fingerprint(join_wide(self.key))
+    }
+}
+
+blaze_format::record! {
+    /// An embedded local item, with its nested record in the body's byte column.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct LocalItemEntry: 1 {
+        pub item: u32,
+        pub body_start: u32,
+        pub body_end: u32,
+    }
+}
+
+macro_rules! body_columns {
+    ($m:ident) => {
+        $m! {
+            locals: LocalDecl => 8,
+            places: Place => 14,
+            consts: ConstDecl => 6,
+            callees: Callee => 4,
+            blocks: BlockDecl => 3,
+            statements: Statement => 16,
+            operands: Operand => 2,
+            cases: SwitchCase => 5,
+            loans: LoanDecl => 4,
+            subsets: Subset => 3,
+        }
+    };
+}
+
+macro_rules! define_body {
+    ($($column:ident: $ty:ty => $width:literal,)*) => {
+        /// Incremental construction of flat Stage A tables.
+        #[blaze::linear]
+        pub struct AirBodyBuilder {
+            pub tys: PortableTys,
+            pub lir: AirLirMeta,
+            pub metadata: ItemMetadata,
+            pub flags: u32,
+            pub origins: u32,
+            pub refs: Vec<RefEntry>,
+            pub local_items: Vec<LocalItemEntry>,
+            pub data: Vec<u8>,
+            $(pub $column: Vec<$ty>,)*
+        }
+
+        impl AirBodyBuilder {
+            pub fn new(tys: PortableTys) -> Self {
+                Self {
+                    tys,
+                    lir: AirLirMeta::default(),
+                    metadata: ItemMetadata::default(),
+                    flags: 0,
+                    origins: 0,
+                    refs: Vec::new(),
+                    local_items: Vec::new(),
+                    data: Vec::new(),
+                    $($column: Vec::new(),)*
+                }
+            }
+
+            pub fn finish(self) -> AirBody {
+                AirBody { body: self, verified: false }
+            }
+
+            /// Add an embedded item's record. Directory rows are in increasing ItemId order.
+            pub fn push_local_item(&mut self, item: ItemId, bytes: &[u8])
+                -> Result<(), AirBodyRecordError> using alloc: Alloc<'_> {
+                if item.index() >= self.refs.len()
+                    || self.local_items.last().is_some_and(|last| last.item >= item.0)
+                    || bytes.is_empty()
+                {
+                    return Err(AirBodyRecordError::Header);
+                }
+                let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
+                if header.schema != AirBodyRecord::SCHEMA {
+                    return Err(AirBodyRecordError::Header);
+                }
+                let align = blaze_format::ALIGN;
+                let start = self.data.len().checked_next_multiple_of(align)
+                    .and_then(|start| u32::try_from(start).ok())
+                    .ok_or(AirBodyRecordError::Header)?;
+                let end = u32::try_from(bytes.len()).ok().and_then(|len| start.checked_add(len))
+                    .ok_or(AirBodyRecordError::Header)?;
+                let padding = start as usize - self.data.len();
+                self.data.extend_from_slice(&[0; blaze_format::ALIGN][..padding]);
+                self.data.extend_from_slice(bytes);
+                self.local_items.push(LocalItemEntry { item: item.0, body_start: start, body_end: end });
+                Ok(())
+            }
+        }
+
+        impl DropWith<Alloc<'_>> for AirBodyBuilder {
+            fn drop_with(self, alloc: Alloc<'_>) {
+                self.tys.drop_with(alloc);
+                self.lir.drop_with(alloc);
+                self.refs.drop_with(alloc);
+                self.local_items.drop_with(alloc);
+                self.data.drop_with(alloc);
+                $(self.$column.drop_with(alloc);)*
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct AirBodyView<'a> {
+            pub tys: PortableTysView<'a>,
+            pub lir: LirTablesView<'a>,
+            pub metadata: ItemMetadata,
+            pub flags: u32,
+            pub origins: u32,
+            pub refs: &'a [RefEntry],
+            pub local_items: &'a [LocalItemEntry],
+            pub data: &'a [u8],
+            $(pub $column: &'a [$ty],)*
+        }
+
+        impl<'a> AirBodyView<'a> {
+            fn columns(self) -> Columns<'a> {
+                Columns {
+                    tys: self.tys,
+                    lir: self.lir,
+                    metadata: self.metadata,
+                    flags: self.flags,
+                    origins: self.origins,
+                    refs: self.refs,
+                    local_items: self.local_items,
+                    data: self.data,
+                    $($column: Rows::Typed(self.$column),)*
+                }
+            }
+        }
+
+        impl AirBody {
+            fn view(&self) -> AirBodyView<'_> {
+                let body = &self.body;
+                AirBodyView {
+                    tys: body.tys.view(),
+                    lir: body.lir.view(),
+                    metadata: body.metadata,
+                    flags: body.flags,
+                    origins: body.origins,
+                    refs: &body.refs,
+                    local_items: &body.local_items,
+                    data: &body.data,
+                    $($column: &body.$column,)*
+                }
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct Columns<'a> {
+            tys: PortableTysView<'a>,
+            lir: LirTablesView<'a>,
+            metadata: ItemMetadata,
+            flags: u32,
+            origins: u32,
+            refs: &'a [RefEntry],
+            local_items: &'a [LocalItemEntry],
+            data: &'a [u8],
+            $($column: Rows<'a, $ty, $width>,)*
+        }
+
+        /// A Stage A record whose tables have been checked, borrowed in place.
+        #[derive(Clone, Copy)]
+        pub struct OpenAirBody<'a>(Columns<'a>);
+
+        impl<'a> OpenAirBody<'a> {
+            pub fn tys(self) -> PortableTysView<'a> { self.0.tys }
+            pub fn lir(self) -> LirTablesView<'a> { self.0.lir }
+            pub fn metadata(self) -> ItemMetadata { self.0.metadata }
+            pub fn flags(self) -> u32 { self.0.flags }
+            pub fn origins(self) -> u32 { self.0.origins }
+            pub fn refs(self) -> &'a [RefEntry] { self.0.refs }
+            pub fn local_items(self) -> &'a [LocalItemEntry] { self.0.local_items }
+            pub fn data(self) -> &'a [u8] { self.0.data }
+            $(pub fn $column(self) -> impl ExactSizeIterator<Item = $ty> + 'a {
+                let rows = self.0.$column;
+                (0..rows.len()).map(move |index| rows.verified(index))
+            })*
+
+            /// Materialize a body for a pass that will mutate its columns.
+            pub fn to_owned(self) -> AirBody using alloc: Alloc<'_> {
+                let body = AirBodyBuilder {
+                    tys: PortableTys {
+                        nodes: Vec::from_slice(self.0.tys.nodes),
+                        lists: Vec::from_slice(self.0.tys.lists),
+                        const_bits: Vec::from_slice(self.0.tys.const_bits),
+                    },
+                    lir: LirMetaRecord::copy(self.0.lir),
+                    metadata: self.0.metadata,
+                    flags: self.0.flags,
+                    origins: self.0.origins,
+                    refs: Vec::from_slice(self.0.refs),
+                    local_items: Vec::from_slice(self.0.local_items),
+                    data: Vec::from_slice(self.0.data),
+                    $($column: {
+                        let rows = self.$column();
+                        let mut out = Vec::with_capacity(rows.len());
+                        out.extend_from_iter(rows);
+                        out
+                    },)*
+                };
+                AirBody { body, verified: true }
+            }
+
+            /// Look up an embedded item and open its own checked AIR body.
+            pub fn local_body(self, item: ItemId) -> Result<Option<OpenAirBody<'a>>, AirBodyRecordError> {
+                let Ok(index) = self.0.local_items.binary_search_by_key(&item.0, |row| row.item) else {
+                    return Ok(None);
+                };
+                let row = self.0.local_items[index];
+                open_stage_a_record(&self.0.data[row.body_start as usize..row.body_end as usize])
+                    .map(Some)
+            }
+        }
+    };
+}
+
+/// Owned Stage A body. Verification returns a borrow so editing and proof cannot overlap.
+#[blaze::linear]
+pub struct AirBody {
+    body: AirBodyBuilder,
+    verified: bool,
+}
+
+body_columns!(define_body);
+
+impl DropWith<Alloc<'_>> for AirBody {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.body.drop_with(alloc);
+    }
+}
+
+impl AirBody {
+    /// Validate the owned columns once before sharing borrowed verification proofs.
+    pub fn check(&mut self) -> Result<(), BodyError> {
+        self.verify()?;
+        self.verified = true;
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<VerifiedAirBody<'_>, BodyError> {
+        if !self.verified {
+            self.view().columns().verify()?;
+        }
+        Ok(VerifiedAirBody(self))
+    }
+
+    pub fn into_builder(self) -> AirBodyBuilder {
+        self.body
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct VerifiedAirBody<'a>(&'a AirBody);
+
+impl<'a> VerifiedAirBody<'a> {
+    pub fn view(self) -> AirBodyView<'a> {
+        self.0.view()
+    }
+
+    pub fn tys(self) -> &'a PortableTys {
+        &self.0.body.tys
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Rows<'a, T, const N: usize> {
+    Typed(&'a [T]),
+    Wire(&'a [[u32; N]]),
+}
+
+impl<T: Wire, const N: usize> Rows<'_, T, N> {
+    fn len(self) -> usize {
+        match self {
+            Self::Typed(rows) => rows.len(),
+            Self::Wire(rows) => rows.len(),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<T> {
+        match self {
+            Self::Typed(rows) => rows.get(index).copied(),
+            Self::Wire(rows) => {
+                let mut words = rows.get(index)?.iter().copied();
+                let row = T::read(&mut words)?;
+                words.all(|word| word == 0).then_some(row)
+            }
+        }
+    }
+
+    fn verified(self, index: usize) -> T {
+        match self {
+            Self::Typed(rows) => rows[index],
+            Self::Wire(rows) => T::read(&mut rows[index].iter().copied()).expect("verified AIR row"),
+        }
+    }
+}
+
+fn write_words<T: Wire, const N: usize>(row: T) -> [u32; N] {
+    let mut words = [0; N];
+    row.write(&mut WordWriter(&mut words));
+    words
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyColumn {
+    Types,
+    TypeLists,
+    Refs,
+    LocalItems,
+    Locals,
+    Places,
+    Constants,
+    Callees,
+    Blocks,
+    Statements,
+    Operands,
+    Cases,
+    Loans,
+    Subsets,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyError {
+    StageFlags(u32),
+    Metadata,
+    MissingEntry,
+    BadRow { column: BodyColumn, index: u32 },
+}
+
+impl core::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::StageFlags(flags) => write!(f, "invalid Stage A flags {flags:#x}"),
+            Self::Metadata => f.write_str("invalid Stage A item metadata"),
+            Self::MissingEntry => f.write_str("Stage A body requires a return local and entry block"),
+            Self::BadRow { column, index } => write!(f, "invalid Stage A {column:?} row {index}"),
+        }
+    }
+}
+
+impl core::error::Error for BodyError {}
+
+fn bad_row(column: BodyColumn, index: usize) -> BodyError {
+    BodyError::BadRow { column, index: index as u32 }
+}
+
+fn verify_rows<T: Wire, const N: usize>(
+    rows: Rows<'_, T, N>,
+    column: BodyColumn,
+    mut valid: impl FnMut(usize, T) -> bool,
+) -> Result<(), BodyError> {
+    for index in 0..rows.len() {
+        let row = rows.get(index).ok_or_else(|| bad_row(column, index))?;
+        if !valid(index, row) {
+            return Err(bad_row(column, index));
+        }
+    }
+    Ok(())
+}
+
+impl PortableTy {
+    fn children_valid(
+        self,
+        ty: impl Fn(AirTy) -> bool,
+        list: impl Fn(Range) -> bool,
+        item: impl Fn(ItemId) -> bool,
+    ) -> bool {
+        use PortableTy::*;
+        match self {
+            SharedRef(t) | MutRef(t) | RawConst(t) | RawMut(t) | OutRef(t) | Slice(t)
+            | Array(t, _) | Secret(t) => ty(t),
+            ArrayGeneric(t, n) => ty(t) && ty(n),
+            ConstValue { ty: value_ty, .. } => ty(value_ty),
+            Future { env, output, .. } => ty(env) && ty(output),
+            Tuple(args) | Union(args) | DynTrait(args) | Record { fields: args, .. } => list(args),
+            Pattern { base, members } => ty(base) && list(members),
+            Adt { item: id, args } | FnDef { item: id, args } | Opaque { item: id, args }
+            | ExTrait { item: id, args } | Closure { item: id, args, .. }
+            | Coroutine { item: id, args, .. } => item(id) && list(args),
+            Alias { item: id, member, args } => item(id) && item(member) && list(args),
+            ExProjection { item: id, args, term } => item(id) && list(args) && ty(term),
+            ExAuto(id) | Foreign(id) => item(id),
+            FnPtr { sig, .. } => list(sig) && !sig.is_empty(),
+            Unit | Bool | Char | Never | I8 | I16 | I32 | I64 | I128 | Isize | U8 | U16
+            | U32 | U64 | U128 | Usize | F16 | F32 | F64 | F128 | Str | Param(_)
+            | ConstParam(_) | Capability(_) => true,
+        }
+    }
+}
+
+impl Columns<'_> {
+    fn verify(self) -> Result<(), BodyError> {
+        if self.flags & !(record_flags::ALL & !record_flags::STAGE_B) != 0 {
+            return Err(BodyError::StageFlags(self.flags));
+        }
+        let repr = self.metadata.repr;
+        if self.metadata.blaze & !blaze_flags::ALL != 0 || repr.flags & !repr_flags::ALL != 0
+            || (repr.align != 0 && !repr.align.is_power_of_two())
+            || (repr.packed != 0 && !repr.packed.is_power_of_two())
+        {
+            return Err(BodyError::Metadata);
+        }
+        if self.locals.len() == 0 || self.blocks.len() == 0 {
+            return Err(BodyError::MissingEntry);
+        }
+        let item = |id: ItemId| id.index() < self.refs.len();
+        let ty = |id: AirTy| id.index() < self.tys.len();
+        let local = |id: Local| id.index() < self.locals.len();
+        let place = |id: PlaceId| id.index() < self.places.len();
+        let name = |r: Range| {
+            self.data.get(r.range()).is_some_and(|s| core::str::from_utf8(s).is_ok())
+        };
+        for (index, entry) in self.refs.iter().enumerate() {
+            if !name(Range { start: entry.name_start, end: entry.name_end })
+                || entry.kind > ref_kind::COROUTINE_OWNER || entry.flags & !ref_flags::ALL != 0
+                || index > 0 && self.refs[index - 1].fingerprint().0 >= entry.fingerprint().0
+            {
+                return Err(bad_row(BodyColumn::Refs, index));
+            }
+        }
+        let mut last_body_end = 0;
+        for (index, entry) in self.local_items.iter().enumerate() {
+            if !item(ItemId(entry.item))
+                || entry.body_start < last_body_end
+                || entry.body_start >= entry.body_end
+                || !(entry.body_start as usize).is_multiple_of(blaze_format::ALIGN)
+                || entry.body_end as usize > self.data.len()
+                || index > 0 && self.local_items[index - 1].item >= entry.item
+            {
+                return Err(bad_row(BodyColumn::LocalItems, index));
+            }
+            last_body_end = entry.body_end;
+        }
+        for (index, &id) in self.tys.lists.iter().enumerate() {
+            if !ty(AirTy(id)) {
+                return Err(bad_row(BodyColumn::TypeLists, index));
+            }
+        }
+        for index in 0..self.tys.len() {
+            let Some(node) = decode_ty(self.tys.nodes[index]) else {
+                return Err(bad_row(BodyColumn::Types, index));
+            };
+            let before = |id: AirTy| id.index() < index;
+            if let PortableTy::ConstValue { bits, .. } = node {
+                if self.tys.const_bits(bits).is_none() {
+                    return Err(bad_row(BodyColumn::Types, index));
+                }
+            }
+            if !node.children_valid(before, |r| self.tys.list(r).is_some_and(|mut list| list.all(before)), item) {
+                return Err(bad_row(BodyColumn::Types, index));
+            }
+        }
+        let mut param_count = 0;
+        let mut params_finished = false;
+        verify_rows(self.locals, BodyColumn::Locals, |index, row| {
+            if !ty(row.ty) || !row.drop_context.is_none_or(|cx| local(cx.binding)) {
+                return false;
+            }
+            match row.kind {
+                LocalKind::Return => index == 0,
+                _ if index == 0 => false,
+                LocalKind::Param(param) => {
+                    let valid = !params_finished && param == param_count;
+                    param_count += 1;
+                    valid
+                }
+                kind => {
+                    params_finished = true;
+                    match kind {
+                        LocalKind::DropFlag(id) => local(id)
+                            && id.index() != index
+                            && self.tys.get(row.ty) == Some(PortableTy::Bool),
+                        _ => true,
+                    }
+                }
+            }
+        })?;
+        verify_rows(self.places, BodyColumn::Places, |index, row| {
+            let Some(root_local) = self.locals.get(row.local.index()) else { return false; };
+            if !ty(row.ty) {
+                return false;
+            }
+            match (row.parent, row.projection) {
+                (None, None) => row.ty == root_local.ty,
+                (Some(parent), Some(projection)) => {
+                    parent.index() < index
+                        && self.places.get(parent.index()).is_some_and(|p| p.local == row.local)
+                        && match projection {
+                            Proj::Index(id) => local(id),
+                            Proj::ConstIndex { offset, min_length, from_end } => {
+                                if from_end { offset != 0 && offset <= min_length } else { offset < min_length }
+                            }
+                            Proj::Subslice { from, to, from_end } => from_end || from <= to,
+                            _ => true,
+                        }
+                }
+                _ => false,
+            }
+        })?;
+        verify_rows(self.consts, BodyColumn::Constants, |_, row| {
+            ty(row.ty) && match row.kind {
+                ConstKind::Bytes(bytes) => bytes.fits(self.data.len()),
+                ConstKind::CStr(bytes) => self.data.get(bytes.range()).is_some_and(|data| {
+                    data.split_last().is_some_and(|(last, interior)| *last == 0 && !interior.contains(&0))
+                }),
+                ConstKind::Item { item: id, args } | ConstKind::FnItem { item: id, args } => {
+                    item(id) && args.fits(self.tys.lists.len())
+                }
+                ConstKind::StaticAddr(id) => item(id),
+                _ => true,
+            }
+        })?;
+        verify_rows(self.callees, BodyColumn::Callees, |_, callee| {
+            match callee {
+                Callee::FnItem { item: id, args } | Callee::Method { item: id, args }
+                | Callee::Intrinsic { item: id, args } => item(id) && args.fits(self.tys.lists.len()),
+                Callee::Value(op) | Callee::WitnessMethod { witness: op, .. } => self.operand(op),
+            }
+        })?;
+        verify_rows(self.operands, BodyColumn::Operands, |_, op| self.operand(op))?;
+        verify_rows(self.cases, BodyColumn::Cases, |_, case| self.block(case.target))?;
+        verify_rows(self.loans, BodyColumn::Loans, |index, loan| {
+            place(loan.place)
+                && loan.origin < self.origins
+                && self.statements.get(loan.statement as usize).is_some_and(|row| {
+                    matches!(
+                        row.kind,
+                        StmtKind::BorrowPlace { place, kind, loan: id, .. }
+                            if place == loan.place && kind == loan.kind && id as usize == index
+                    )
+                })
+        })?;
+        verify_rows(self.subsets, BodyColumn::Subsets, |_, subset| {
+            (subset.statement as usize) < self.statements.len()
+                && subset.from < self.origins
+                && subset.into < self.origins
+        })?;
+        let mut end = 0;
+        verify_rows(self.blocks, BodyColumn::Blocks, |index, block| {
+            if block.stmts.start != end || block.stmts.is_empty()
+                || !block.stmts.fits(self.statements.len())
+                || index == 0 && block.kind != BlockKind::Normal
+            {
+                return false;
+            }
+            end = block.stmts.end;
+            true
+        })?;
+        if end as usize != self.statements.len() {
+            return Err(bad_row(BodyColumn::Statements, end as usize));
+        }
+        for index in 0..self.blocks.len() {
+            let block = self.blocks.get(index).ok_or_else(|| bad_row(BodyColumn::Blocks, index))?;
+            for statement in block.stmts.range() {
+                let row = self.statements.get(statement)
+                    .ok_or_else(|| bad_row(BodyColumn::Statements, statement))?;
+                if row.span.lo > row.span.hi
+                    || row.kind.is_terminator() != (statement + 1 == block.stmts.end as usize)
+                    || !self.statement(statement, row.kind)
+                {
+                    return Err(bad_row(BodyColumn::Statements, statement));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn operand(self, operand: Operand) -> bool {
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => place.index() < self.places.len(),
+            Operand::Const(id) => id.index() < self.consts.len(),
+        }
+    }
+
+    fn block(self, block: Block) -> bool {
+        block.index() < self.blocks.len()
+    }
+
+    fn unwind(self, unwind: Unwind) -> bool {
+        match unwind {
+            Unwind::Cleanup(block) => self.blocks.get(block.index())
+                .is_some_and(|row| row.kind != BlockKind::Normal),
+            _ => true,
+        }
+    }
+
+    fn value(self, value: Value) -> bool {
+        let place = |id: PlaceId| id.index() < self.places.len();
+        let ty = |id: AirTy| id.index() < self.tys.len();
+        match value {
+            Value::Use(op) | Value::Unary { operand: op, .. } => self.operand(op),
+            Value::Binary { lhs, rhs, .. } | Value::CheckedBinary { lhs, rhs, .. } => {
+                self.operand(lhs) && self.operand(rhs)
+            }
+            Value::RawAddress { place: id, .. } | Value::Len(id) | Value::Discriminant(id) => place(id),
+            Value::Cast { operand, ty: id, .. } => self.operand(operand) && ty(id),
+            Value::Aggregate { ty: id, operands, .. } => ty(id) && operands.fits(self.operands.len()),
+            Value::Repeat { operand, count } => self.operand(operand) && count.index() < self.consts.len(),
+            Value::SizeOf(id) | Value::AlignOf(id) => ty(id),
+            Value::ThreadLocalAddr(id) => self.consts.get(id.index()).is_some_and(|constant| {
+                matches!(constant.kind, ConstKind::StaticAddr(_))
+            }),
+            Value::OffsetOf { ty: id, fields } => ty(id) && fields.fits(self.data.len()),
+            Value::FormatArgs { args, .. } => args.fits(self.operands.len()),
+        }
+    }
+
+    fn statement(self, index: usize, stmt: StmtKind) -> bool {
+        let place = |id: PlaceId| id.index() < self.places.len();
+        let local = |id: Local| id.index() < self.locals.len();
+        let callee = |id: CalleeId| id.index() < self.callees.len();
+        let operands = |args: Range| args.fits(self.operands.len());
+        let block = |id| self.block(id);
+        let call = |id, args, dest: Option<PlaceId>, next: Option<Block>, unwind| {
+            callee(id) && operands(args) && dest.is_none_or(place)
+                && next.is_none_or(block) && (dest.is_none() || next.is_some())
+                && self.unwind(unwind)
+        };
+        match stmt {
+            StmtKind::Assign { dest, value } => place(dest) && self.value(value),
+            StmtKind::BorrowPlace { dest, place: src, kind, loan } => {
+                place(dest) && place(src) && self.loans.get(loan as usize).is_some_and(|row| {
+                    row.place == src && row.kind == kind && row.statement as usize == index
+                })
+            }
+            StmtKind::TwoPhaseActivate(loan) => self.loans.get(loan as usize)
+                .is_some_and(|row| row.kind == BorrowKind::TwoPhase),
+            StmtKind::LoadPlace { dest, place: src } | StmtKind::MovePlace { dest, place: src } => {
+                place(dest) && place(src)
+            }
+            StmtKind::StorePlace { place: dest, value } => place(dest) && self.operand(value),
+            StmtKind::StorageLive(id) | StmtKind::StorageDead(id) => local(id),
+            StmtKind::DropPlace { place: id, next, unwind } => place(id) && block(next) && self.unwind(unwind),
+            StmtKind::DropWith { place: id, ctx, next, unwind, .. } => {
+                place(id) && local(ctx) && block(next) && self.unwind(unwind)
+            }
+            StmtKind::CallPoly { callee: id, witness_args, using_args, args, dest, next, unwind } => {
+                operands(witness_args) && operands(using_args)
+                    && (witness_args.is_empty() || self.flags & record_flags::HAS_WITNESSES != 0)
+                    && call(id, args, dest, next, unwind)
+            }
+            StmtKind::Intrinsic { callee: id, args, dest, next, unwind } => call(id, args, dest, next, unwind),
+            StmtKind::MakeClosure { dest, callee: id, captures, .. } => {
+                place(dest) && callee(id) && operands(captures)
+            }
+            StmtKind::Suspend { kind, resume, drop } => {
+                block(resume) && block(drop) && match kind {
+                    SuspendKind::Await => true,
+                    SuspendKind::Do { operand, dest } => self.operand(operand) && place(dest),
+                }
+            }
+            StmtKind::SwitchInt { on, cases, otherwise } => {
+                self.operand(on) && block(otherwise) && cases.fits(self.cases.len())
+                    && cases.range().zip(cases.range().skip(1)).all(|(left, right)| {
+                        self.cases.get(left).zip(self.cases.get(right))
+                            .is_some_and(|(a, b)| a.value < b.value)
+                    })
+            }
+            StmtKind::Goto(id) | StmtKind::Defer(id) => block(id),
+            StmtKind::InlineAsm { asm, operands: ops, next, unwind } => {
+                (asm as usize) < self.lir.asms.len() && operands(ops)
+                    && next.is_none_or(block) && self.unwind(unwind)
+            }
+            StmtKind::Assert { cond, msg, next, unwind, .. } => {
+                self.operand(cond) && operands(msg) && block(next) && self.unwind(unwind)
+            }
+            StmtKind::Assume(cond) => self.operand(cond),
+            StmtKind::RefineCheck { cond, next, unwind } => {
+                self.operand(cond) && block(next) && self.unwind(unwind)
+            }
+            StmtKind::SetDiscriminant { place: id, .. } | StmtKind::FakeRead(id)
+            | StmtKind::Deinit(id) => place(id),
+            StmtKind::TailCall { callee: id, args } => callee(id) && operands(args),
+            StmtKind::Nop | StmtKind::Return | StmtKind::Resume | StmtKind::Unreachable
+            | StmtKind::Cancelled | StmtKind::Terminate => true,
+        }
+    }
+}
+
+macro_rules! air_body_record {
+    ($($column:ident: $ty:ty => $width:literal,)*) => {
+        blaze_format::record! {
+            struct AirBodyRecord: 1 {
+                magic: [u8; 8],
+                version: u32,
+                flags: u32,
+                metadata: ItemMetadata,
+                lir: Rel<LirMetaRecord>,
+                origins: u32,
+                nodes: Slice<TyWords>,
+                lists: Slice<u32>,
+                const_bits: Slice<[u32; 4]>,
+                refs: Slice<RefEntry>,
+                local_items: Slice<LocalItemEntry>,
+                data: Slice<u8>,
+                $($column: Slice<[u32; $width]>,)*
+            }
+        }
+
+        fn write_stage_a<P: WriterIn>(body: VerifiedAirBody<'_>, alloc: P) -> P::Buffer {
+            let body = body.view();
+            let mut out = Writer::new(WriterOpts {
+                schema: AirBodyRecord::SCHEMA,
+                alloc,
+                capacity: None,
+            });
+            let nodes = Placed::push(&mut out, body.tys.nodes);
+            let lists = Placed::push(&mut out, body.tys.lists);
+            let const_bits = Placed::push(&mut out, body.tys.const_bits);
+            let refs = Placed::push(&mut out, body.refs);
+            let local_items = Placed::push(&mut out, body.local_items);
+            out.pad(blaze_format::ALIGN);
+            let data = Placed::push(&mut out, body.data);
+            $(let $column = Placed::push_each(
+                &mut out,
+                body.$column.len(),
+                body.$column.iter().copied().map(write_words::<$ty, $width>),
+            );)*
+            let lir = LirMetaRecord::write(&mut out, body.lir);
+            let at = out.next::<AirBodyRecord>();
+            let root = out.push(&AirBodyRecord {
+                magic: BZAIR_MAGIC,
+                version: BZAIR_VERSION,
+                flags: body.flags,
+                metadata: body.metadata,
+                origins: body.origins,
+                lir: Rel::between(at + offset_of!(AirBodyRecord, lir) as u64, lir),
+                nodes: nodes.slice(at + offset_of!(AirBodyRecord, nodes) as u64),
+                lists: lists.slice(at + offset_of!(AirBodyRecord, lists) as u64),
+                const_bits: const_bits.slice(at + offset_of!(AirBodyRecord, const_bits) as u64),
+                refs: refs.slice(at + offset_of!(AirBodyRecord, refs) as u64),
+                local_items: local_items.slice(at + offset_of!(AirBodyRecord, local_items) as u64),
+                data: data.slice(at + offset_of!(AirBodyRecord, data) as u64),
+                $($column: $column.slice(at + offset_of!(AirBodyRecord, $column) as u64),)*
+            });
+            out.finish(root)
+        }
+
+        fn open_stage_a_record(bytes: &[u8]) -> Result<OpenAirBody<'_>, AirBodyRecordError> {
+            let root = blaze_format::open::<AirBodyRecord>(bytes).map_err(AirBodyRecordError::Format)?;
+            if root.magic != BZAIR_MAGIC || root.version != BZAIR_VERSION {
+                return Err(AirBodyRecordError::Header);
+            }
+            let lir = field!(root, AirBodyRecord, lir).target().ok_or(AirBodyRecordError::Header)?;
+            let columns = Columns {
+                tys: PortableTysView {
+                    nodes: field!(root, AirBodyRecord, nodes).items().as_slice(),
+                    lists: field!(root, AirBodyRecord, lists).items().as_slice(),
+                    const_bits: field!(root, AirBodyRecord, const_bits).items().as_slice(),
+                },
+                lir: LirMetaRecord::view(lir),
+                metadata: root.metadata,
+                flags: root.flags,
+                origins: root.origins,
+                refs: field!(root, AirBodyRecord, refs).items().as_slice(),
+                local_items: field!(root, AirBodyRecord, local_items).items().as_slice(),
+                data: field!(root, AirBodyRecord, data).items().as_slice(),
+                $($column: Rows::Wire(field!(root, AirBodyRecord, $column).items().as_slice()),)*
+            };
+            columns.verify().map_err(AirBodyRecordError::StageA)?;
+            for entry in columns.local_items {
+                let bytes = &columns.data[entry.body_start as usize..entry.body_end as usize];
+                let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
+                if header.schema != AirBodyRecord::SCHEMA {
+                    return Err(AirBodyRecordError::Header);
+                }
+            }
+            Ok(OpenAirBody(columns))
+        }
+    };
+}
+
+body_columns!(air_body_record);
+
+/// A checked input to the common record writer.
+pub enum AirRecordInput<'a> {
+    StageA(VerifiedAirBody<'a>),
+    StageB(VerifiedAir<'a, StageB>),
+}
+
+/// A zero-copy view over either BZAIR01 record schema. The Stage B view checks wire
+/// shape. Obtaining the Stage B SSA and ownership proof calls `OpenAirRecord::to_owned`.
+pub enum AirRecordView<'a> {
+    StageA(OpenAirBody<'a>),
+    StageB(OpenAirRecord<'a>),
+}
+
+#[derive(Debug)]
+pub enum AirBodyRecordError {
+    Format(FormatError),
+    Header,
+    StageA(BodyError),
+    StageB(AirRecordError),
+}
+
+impl DropWith<Alloc<'_>> for AirBodyRecordError {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        if let Self::StageB(error) = self {
+            error.drop_with(alloc);
+        }
+    }
+}
+
+impl core::fmt::Display for AirBodyRecordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Format(error) => write!(f, "BZAIR01 envelope: {error}"),
+            Self::Header => f.write_str("invalid BZAIR01 header"),
+            Self::StageA(error) => write!(f, "BZAIR01 Stage A: {error}"),
+            Self::StageB(error) => core::fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl core::error::Error for AirBodyRecordError {}
+
+pub fn encode_air_record<P: WriterIn>(input: AirRecordInput<'_>, alloc: P) -> P::Buffer {
+    match input {
+        AirRecordInput::StageA(body) => write_stage_a(body, alloc),
+        AirRecordInput::StageB(func) => func.to_record(alloc),
+    }
+}
+
+pub fn open_air_record(bytes: &[u8]) -> Result<AirRecordView<'_>, AirBodyRecordError> {
+    let header = blaze_format::header(bytes).map_err(AirBodyRecordError::Format)?;
+    if header.schema == AirBodyRecord::SCHEMA {
+        open_stage_a_record(bytes).map(AirRecordView::StageA)
+    } else if header.schema == STAGE_B_SCHEMA {
+        open_stage_b_record(bytes).map(AirRecordView::StageB).map_err(AirBodyRecordError::StageB)
+    } else {
+        Err(AirBodyRecordError::Format(FormatError::Schema {
+            found: header.schema,
+            wanted: AirBodyRecord::SCHEMA,
+        }))
+    }
+}
+
+/// Profitability thresholds and semantic exclusions for monomorphic regions of a generic body.
+#[derive(Clone, Copy, Debug)]
+pub struct OutlineOpts<'a> {
+    pub generic_param_count: u32,
+    pub min_stmts: u32,
+    pub min_blocks: u32,
+    pub min_cold_stmts: u32,
+    pub min_cold_blocks: u32,
+    pub max_live_ins: u32,
+    pub is_rust_abi: bool,
+    pub has_inline_for: bool,
+    pub is_track_caller: bool,
+    pub reflection_items: &'a [ItemId],
+}
+
+impl OutlineOpts<'static> {
+    pub const fn for_generic(generic_param_count: u32) -> Self {
+        Self {
+            generic_param_count,
+            min_stmts: 12,
+            min_blocks: 3,
+            min_cold_stmts: 4,
+            min_cold_blocks: 2,
+            max_live_ins: 16,
+            is_rust_abi: true,
+            has_inline_for: false,
+            is_track_caller: false,
+            reflection_items: &[],
+        }
+    }
+}
+
+/// Facts from CFG and liveness analysis for a candidate region.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionFacts<'a> {
+    pub blocks: u32,
+    pub statements: u32,
+    pub live_ins: &'a [AirTy],
+    pub used_types: &'a [AirTy],
+    pub referenced_items: &'a [ItemId],
+    pub cold_diverging: bool,
+    pub outlineable_edges: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionClass {
+    Ineligible,
+    ParamDependent,
+    Concrete,
+    ColdDiverging,
+}
+
+/// Classify a region using transitive type dependence, with one scan of the ordered type table.
+pub fn classify_region(
+    body: VerifiedAirBody<'_>,
+    facts: RegionFacts<'_>,
+    opts: OutlineOpts<'_>,
+) -> RegionClass using alloc: Alloc<'_> {
+    if opts.generic_param_count == 0 || !opts.is_rust_abi || opts.has_inline_for
+        || opts.is_track_caller || !facts.outlineable_edges
+        || facts.live_ins.len() > opts.max_live_ins as usize
+    {
+        return RegionClass::Ineligible;
+    }
+    let (min_stmts, min_blocks) = if facts.cold_diverging {
+        (opts.min_cold_stmts, opts.min_cold_blocks)
+    } else {
+        (opts.min_stmts, opts.min_blocks)
+    };
+    if facts.statements < min_stmts || facts.blocks < min_blocks {
+        return RegionClass::Ineligible;
+    }
+    if facts.referenced_items.iter().any(|id| opts.reflection_items.contains(id)) {
+        return RegionClass::ParamDependent;
+    }
+    if !concrete_types(body.view().tys, facts.live_ins.iter().chain(facts.used_types)) {
+        return RegionClass::ParamDependent;
+    }
+    if facts.cold_diverging {
+        RegionClass::ColdDiverging
+    } else {
+        RegionClass::Concrete
+    }
+}
+
+fn concrete_types<'a>(
+    types: PortableTysView<'_>,
+    used: impl Iterator<Item = &'a AirTy>,
+) -> bool using alloc: Alloc<'_> {
+    let mut concrete = Vec::with_capacity(types.len());
+    for (index, &words) in types.nodes.iter().enumerate() {
+        let ty = decode_ty_form(words).expect("verified AIR type");
+        let dependent = matches!(ty,
+            PortableTy::Param(_) | PortableTy::ConstParam(_) | PortableTy::Opaque { .. }
+                | PortableTy::Alias { .. }
+        );
+        let concrete_child = |child: AirTy| {
+            debug_assert!(child.index() < index);
+            concrete[child.index()]
+        };
+        let is_concrete = !dependent && ty.children_valid(
+            concrete_child,
+            |r| types.list(r).is_some_and(|mut list| list.all(concrete_child)),
+            |_| true,
+        );
+        concrete.push(is_concrete);
+    }
+    let result = used.copied().all(|id| concrete.get(id.index()).copied().unwrap_or(false));
+    concrete.drop_with(alloc);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::{Heap, LinearGuard};
+
+    #[test]
+    fn portable_type_words_preserve_wide_lengths_and_reject_unused_bits() {
+        let args = Range { start: 17, end: 29 };
+        for ty in [
+            PortableTy::Array(AirTy(7), u64::MAX - 3),
+            PortableTy::Coroutine { item: ItemId(3), ordinal: 4, args },
+            PortableTy::FnPtr { sig: args, header: 31 },
+            PortableTy::Record { schema: u64::MAX - 4, fields: args },
+        ] {
+            assert_eq!(decode_ty(encode_ty(ty)), Some(ty));
+        }
+        let mut bad = encode_ty(PortableTy::Unit);
+        bad.w[3] = 1;
+        assert!(decode_ty(bad).is_none());
+    }
+
+    #[test]
+    fn checked_stage_a_record_borrows_tables_and_preserves_statements() {
+        let alloc = Heap::process().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let unit = types.push(PortableTy::Unit);
+            let wide = types.push_const(unit, u128::MAX - 7);
+            let mut builder = AirBodyBuilder::new(types);
+            builder.locals.push(LocalDecl {
+                ty: unit,
+                kind: LocalKind::Return,
+                mutable: false,
+                drop_context: None,
+                region_alloc: false,
+            });
+            builder.places.push(Place { local: Local(0), parent: None, projection: None, ty: unit });
+            let ret = Statement { kind: StmtKind::Return, span: Span { lo: 1, hi: 3 } };
+            builder.statements.push(ret);
+            builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
+            let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
+            let proof = body.verify().unwrap();
+            let bytes = encode_air_record(AirRecordInput::StageA(proof), blaze_format::Own(alloc));
+            let AirRecordView::StageA(opened) = open_air_record(&bytes).unwrap() else {
+                panic!("expected Stage A");
+            };
+            assert_eq!(opened.statements().next(), Some(ret));
+            assert_eq!(opened.tys().get(unit), Some(PortableTy::Unit));
+            let Some(PortableTy::ConstValue { bits, .. }) = opened.tys().get(wide) else {
+                panic!("expected const generic argument");
+            };
+            assert_eq!(opened.tys().const_bits(bits), Some(u128::MAX - 7));
+            let start = bytes.as_ptr() as usize;
+            let type_address = opened.tys().words().as_ptr() as usize;
+            assert!((start..start + bytes.len()).contains(&type_address));
+        }
+    }
+}

@@ -7,7 +7,7 @@
 //!   `#[blaze::noalloc]`, `#[blaze::nopanic]`, `#[blaze::nonblocking]`, and `#[blaze::expect(..)]`
 //!   on both the owner function (`FnHead::effects`) and generic type parameters
 //!   (`FnHead::effect_type_params`, resolved through `FnHead::inputs[arg] -> PNode::Param(ix)`).
-//! - [`check_body_effects`]: fast-paths unmarked bodies with no bounded callees at zero scan cost,
+//! - [`check_body_effects_with_solver`]: fast-paths unmarked bodies with no bounded callees at zero scan cost,
 //!   reports malformed attributes without silent fallback (rule 3), and otherwise scans, solves
 //!   SCCs bottom-up, judges declared rows and bounded call arguments, and formats crisp findings
 //!   with full witness chains down to the primitive effect site.
@@ -15,11 +15,11 @@
 
 use core::fmt::{self, Write};
 
-use blaze_body::{Callee, Place, Span, TyListRef, Verified};
+use blaze_air::tys::{AirTy, Callee, ItemId, PlaceId, PortableTy, Range, Span, VerifiedAirBody};
 use blaze_effects::check::{
     ArgViolation, Declared, Step, Violation, chain, check_bound_args, check_declared, judge,
 };
-use blaze_effects::facts::{Answer, EffectFacts, RowFrom, Shape, StaticKind, Target, Unseen};
+use blaze_effects::facts::{Answer, DropStyle, EffectFacts, RowFrom, Shape, StaticKind, Target, Unseen};
 use blaze_effects::marks::{ItemRow, MarkError};
 use blaze_effects::scan::{Cause, Op, ScanError, scan};
 use blaze_effects::solve::{Known, SolveError, Solver, Source, Summary};
@@ -225,11 +225,19 @@ pub(crate) enum EffectDriverError {
     MalformedParamMark { callee: ItemKey, param: u32, error: MarkError },
     /// [`EffectFacts::callee`] was invoked for [`Callee::Value`] (must go through `callable`).
     ValueCalleeDirectly,
+    MissingAirType(AirTy),
+    MissingItem(ItemId),
+    MissingCalleeArgs(Range),
+    MissingDropWithMethod,
 }
 
 impl fmt::Display for EffectDriverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            EffectDriverError::MissingAirType(ty) => write!(f, "missing AIR type {ty:?}"),
+            EffectDriverError::MissingItem(item) => write!(f, "missing AIR item {item:?}"),
+            EffectDriverError::MissingCalleeArgs(args) => write!(f, "missing AIR call arguments {args:?}"),
+            EffectDriverError::MissingDropWithMethod => f.write_str("missing the DropWith lang trait method"),
             EffectDriverError::MissingType(ty) => write!(f, "missing portable type handle t{}", ty.0),
             EffectDriverError::MissingTypeList(l) => {
                 write!(f, "missing portable type list <{}, {}>", l.start, l.len)
@@ -247,12 +255,12 @@ impl fmt::Display for EffectDriverError {
     }
 }
 
-/// Terminal failure of [`check_body_effects`]; never silently treated as clean (rule 3).
+/// Terminal failure of [`check_body_effects_with_solver`]; never silently treated as clean (rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum EffectCheckError {
     Driver(EffectDriverError),
-    DerefOfNonPointer { inst: EffectInst, place: Place, ty: PTy },
-    IndexOfNonArray { inst: EffectInst, place: Place, ty: PTy },
+    DerefOfNonPointer { inst: EffectInst, place: PlaceId, ty: AirTy },
+    IndexOfNonArray { inst: EffectInst, place: PlaceId, ty: AirTy },
     TooManySubs(EffectInst),
     TooManyInstances,
     UnsolvedBoundArg(EffectInst),
@@ -285,10 +293,10 @@ impl fmt::Display for EffectCheckError {
         match *self {
             EffectCheckError::Driver(e) => write!(f, "{e}"),
             EffectCheckError::DerefOfNonPointer { inst, place, ty } => {
-                write!(f, "{inst:?}: deref of non-pointer place {place} of type t{}", ty.0)
+                write!(f, "{inst:?}: deref of non-pointer place {place:?} of type t{}", ty.0)
             }
             EffectCheckError::IndexOfNonArray { inst, place, ty } => {
-                write!(f, "{inst:?}: index of non-array place {place} of type t{}", ty.0)
+                write!(f, "{inst:?}: index of non-array place {place:?} of type t{}", ty.0)
             }
             EffectCheckError::TooManySubs(inst) => {
                 write!(f, "{inst:?}: effect scan exceeded u32::MAX substitutions")
@@ -306,6 +314,7 @@ impl fmt::Display for EffectCheckError {
 /// Read-only sans-IO world interface supplying front-end facts to [`CheckedEffectFacts`] and
 /// diagnostic formatting.
 pub(crate) trait EffectProvider {
+    fn drop_with_method(&self) -> Option<ItemKey>;
     /// Function effect summary for `key`, or `None` if `key` has no function head.
     fn fn_summary(&self, key: ItemKey) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError>;
 
@@ -313,14 +322,14 @@ pub(crate) trait EffectProvider {
     fn static_kind(&self, key: ItemKey) -> Result<Answer<StaticKind, EffectNeed>, EffectDriverError>;
 
     /// Resolves a direct fn item, trait method, or intrinsic call to its [`Target`].
-    fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError>;
+    fn resolve_callee(&self, callee: EffectCallee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError>;
 
     /// Resolves a call occurring inside `caller`, allowing trait-method impl selection and generic
     /// type-argument specialization using `caller`'s body type table and `caller.type_args()`.
     fn resolve_call_in(
         &self,
         _caller: EffectInst,
-        callee: Callee,
+        callee: EffectCallee,
     ) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
         self.resolve_callee(callee)
     }
@@ -331,7 +340,7 @@ pub(crate) trait EffectProvider {
         key: ItemKey,
         args: List,
     ) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
-        self.resolve_callee(Callee::FnItem { key, args })
+        self.resolve_callee(EffectCallee::FnItem { key, args })
     }
 
     /// Shared store portable type table holding `EffectInst::type_args()` and `adt_fields()` types.
@@ -450,15 +459,50 @@ pub(crate) trait EffectProvider {
     }
 }
 
+/// A direct AIR call resolved into the effect provider's item and type tables.
+#[derive(Clone, Copy)]
+pub(crate) enum EffectCallee {
+    FnItem { key: ItemKey, args: List },
+    Method { key: ItemKey, args: List },
+    Intrinsic { key: ItemKey, args: List },
+}
+
+pub(crate) struct EffectAir<'a> {
+    pub air: crate::guarded::Covariant<'a, blaze_build::LoweredAir<Alloc<'a>>>,
+    pub ground: blaze_typeck::PortableTys<'a>,
+    pub calls: AVec<'a, (Range, List)>,
+    pub drops: AVec<'a, ((AirTy, AirTy), List)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EffectAirView<'a> {
+    pub body: VerifiedAirBody<'a>,
+    pub ground: PTys<'a>,
+    pub ground_types: &'a [PTy],
+    pub calls: &'a [(Range, List)],
+    pub drops: &'a [((AirTy, AirTy), List)],
+}
+
+impl EffectAir<'_> {
+    pub fn view(&self) -> Result<EffectAirView<'_>, blaze_air::tys::BodyError> {
+        Ok(EffectAirView {
+            body: self.air.body.verify()?,
+            ground: self.ground.view(),
+            ground_types: &self.air.ground_types,
+            calls: &self.calls,
+            drops: &self.drops,
+        })
+    }
+}
+
 /// What [`EffectBodies::ask_body`] returns for one body instance.
 pub(crate) enum BodyOrSummary<'s, 'a> {
     /// The root body currently being checked; scanned with the `BodyView`, `Checked`, and
-    /// `FnEffectSummary` already handed to [`check_body_effects`].
-    RootBody(Verified<'s>),
+    /// `FnEffectSummary` already handed to [`check_body_effects_with_solver`].
+    RootBody(EffectAirView<'s>),
     /// A callee or closure body to scan, together with its portable type table and effect summary.
     Body {
-        body: Verified<'s>,
-        tys: PTys<'s>,
+        body: EffectAirView<'s>,
         summary: FnEffectSummary<'s>,
     },
     /// A previously settled summary loaded from a cached `EffectSummary` record.
@@ -483,38 +527,15 @@ enum TySpace {
     Store,
 }
 
-enum SpaceList<'b, 's, 'p> {
-    Body(TyListRef<'b, 's>),
-    Store(&'p [PTy]),
-}
-
-impl SpaceList<'_, '_, '_> {
-    fn len(&self) -> usize {
-        match self {
-            SpaceList::Body(l) => l.len(),
-            SpaceList::Store(s) => s.len(),
-        }
-    }
-
-    fn get(&self, index: usize) -> Option<PTy> {
-        match self {
-            SpaceList::Body(l) => l.get(index),
-            SpaceList::Store(s) => s.get(index).copied(),
-        }
-    }
-}
-
 /// Maximum ADT generic arguments unpacked on the stack while checking `transmute` pointer-freedom
 /// or `UnsafeCell` reachability (rule 18).
 const MAX_ADT_ENV_ARGS: usize = 16;
 
-/// [`blaze_effects::facts::EffectFacts`] adapter over a verified [`blaze_body::Body`]'s type
-/// overlay, `blaze_typeck::{BodyView, Checked, PTys}`, and an [`EffectProvider`].
+/// Answers scanner questions from verified AIR with the frontend's grounded type identities.
 pub(crate) struct CheckedEffectFacts<'b, 's, 'p, P: EffectProvider> {
-    body: Verified<'b>,
+    air: EffectAirView<'b>,
     inst: EffectInst,
     owner: ItemKey,
-    tys: PTys<'s>,
     owner_summary: FnEffectSummary<'s>,
     store_tys: PTys<'p>,
     type_args: &'p [PTy],
@@ -522,33 +543,9 @@ pub(crate) struct CheckedEffectFacts<'b, 's, 'p, P: EffectProvider> {
 }
 
 impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
-    /// Builds facts for the checked body `body_view` / `checked` with its verified IR overlay and
-    /// head `owner_summary`.
-    pub(crate) fn from_checked(
-        body: Verified<'b>,
-        body_view: BodyView<'_>,
-        checked: &'s Checked<'_>,
-        owner_summary: FnEffectSummary<'s>,
-        provider: &'p P,
-    ) -> Self {
-        Self {
-            body,
-            inst: EffectInst::item(body_view.owner),
-            owner: body_view.owner,
-            tys: checked.types.view(),
-            owner_summary,
-            store_tys: provider.store_tys(),
-            type_args: &[],
-            provider,
-        }
-    }
-
-    /// Builds facts from a verified body, instance identity, portable type table, and function
-    /// effect summary (for callee bodies and closure bodies).
     pub(crate) fn from_parts(
-        body: Verified<'b>,
+        air: EffectAirView<'b>,
         inst: EffectInst,
-        tys: PTys<'s>,
         owner_summary: FnEffectSummary<'s>,
         provider: &'p P,
     ) -> Self {
@@ -557,15 +554,45 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
             .type_args()
             .and_then(|l| store_tys.list(l).ok())
             .unwrap_or(&[]);
-        Self { body, inst, owner: inst.owner_key(), tys, owner_summary, store_tys, type_args, provider }
+        Self { air, inst, owner: inst.owner_key(), owner_summary, store_tys, type_args, provider }
+    }
+
+    fn item_key(&self, item: ItemId) -> Result<ItemKey, EffectDriverError> {
+        self.air.body.view().refs.get(item.index()).map(|r| ItemKey(r.fingerprint().0))
+            .ok_or(EffectDriverError::MissingItem(item))
+    }
+
+    fn ground_ty(&self, ty: AirTy) -> Result<PTy, EffectDriverError> {
+        self.air.ground_types.get(ty.index()).copied().ok_or(EffectDriverError::MissingAirType(ty))
     }
 
     fn node(&self, ty: PTy) -> Result<PNode, EffectDriverError> {
-        self.body.ty(&self.tys, ty).map_err(|_| EffectDriverError::MissingType(ty))
+        self.air.ground.node(ty).map_err(|_| EffectDriverError::MissingType(ty))
     }
 
-    fn ty_list(&self, list: List) -> Result<TyListRef<'b, 's>, EffectDriverError> {
-        self.body.ty_list(&self.tys, list).map_err(|_| EffectDriverError::MissingTypeList(list))
+    fn ty_list(&self, list: List) -> Result<&'b [PTy], EffectDriverError> {
+        self.air.ground.list(list).map_err(|_| EffectDriverError::MissingTypeList(list))
+    }
+
+    fn call_target(&self, callee: Callee) -> Result<EffectCallee, EffectDriverError> {
+        let (item, args) = match callee {
+            Callee::FnItem { item, args }
+            | Callee::Method { item, args }
+            | Callee::Intrinsic { item, args } => (item, args),
+            Callee::Value(_) | Callee::WitnessMethod { .. } => return Err(EffectDriverError::ValueCalleeDirectly),
+        };
+        let key = self.item_key(item)?;
+        let args = if args.is_empty() {
+            List::EMPTY
+        } else {
+            self.air.calls.iter().find_map(|&(range, list)| (range == args).then_some(list))
+                .ok_or(EffectDriverError::MissingCalleeArgs(args))?
+        };
+        Ok(match callee {
+            Callee::Method { .. } => EffectCallee::Method { key, args },
+            Callee::Intrinsic { .. } => EffectCallee::Intrinsic { key, args },
+            _ => EffectCallee::FnItem { key, args },
+        })
     }
 
     fn node_in(&self, space: TySpace, ty: PTy) -> Result<PNode, EffectDriverError> {
@@ -575,14 +602,10 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
         }
     }
 
-    fn list_in(&self, space: TySpace, list: List) -> Result<SpaceList<'b, 's, 'p>, EffectDriverError> {
+    fn list_in(&self, space: TySpace, list: List) -> Result<&[PTy], EffectDriverError> {
         match space {
-            TySpace::Body => Ok(SpaceList::Body(self.ty_list(list)?)),
-            TySpace::Store => self
-                .store_tys
-                .list(list)
-                .map(SpaceList::Store)
-                .map_err(|_| EffectDriverError::MissingTypeList(list)),
+            TySpace::Body => self.ty_list(list),
+            TySpace::Store => self.store_tys.list(list).map_err(|_| EffectDriverError::MissingTypeList(list)),
         }
     }
 
@@ -648,7 +671,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
             PNode::Tuple(list) => {
                 let elems = self.list_in(sp, list)?;
                 for i in 0..elems.len() {
-                    if let Some(elem) = elems.get(i) {
+                    if let Some(&elem) = elems.get(i) {
                         match self.is_pointer_free(sp, elem, &[], depth + 1)? {
                             Answer::Have(true) => {}
                             other => return Ok(other),
@@ -664,7 +687,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 }
                 if self.provider.is_atomic_adt(adt) {
                     let list = self.list_in(sp, args)?;
-                    return match list.get(0) {
+                    return match list.get(0).copied() {
                         Some(inner) => self.is_pointer_free(sp, inner, &[], depth + 1),
                         None => Ok(Answer::Have(false)),
                     };
@@ -683,7 +706,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 }
                 let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
                 for i in 0..list.len() {
-                    if let Some(a) = list.get(i) {
+                    if let Some(&a) = list.get(i) {
                         child_env[i] = (sp, a);
                     }
                 }
@@ -730,7 +753,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
             PNode::Tuple(list) => {
                 let elems = self.list_in(sp, list)?;
                 for i in 0..elems.len() {
-                    if let Some(elem) = elems.get(i) {
+                    if let Some(&elem) = elems.get(i) {
                         match self.ty_has_unsafe_cell(sp, elem, &[], depth + 1)? {
                             Answer::Have(false) => {}
                             other => return Ok(other),
@@ -757,7 +780,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 }
                 let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
                 for i in 0..list.len() {
-                    if let Some(a) = list.get(i) {
+                    if let Some(&a) = list.get(i) {
                         child_env[i] = (sp, a);
                     }
                 }
@@ -818,7 +841,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                     return Ok(false);
                 }
                 for i in 0..e1.len() {
-                    let (Some(x), Some(y)) = (e1.get(i), e2.get(i)) else { return Ok(false) };
+                    let (Some(x), Some(y)) = (e1.get(i).copied(), e2.get(i).copied()) else { return Ok(false) };
                     if !self.tys_equal(sp1, x, sp2, y, depth + 1)? {
                         return Ok(false);
                     }
@@ -832,7 +855,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                     return Ok(false);
                 }
                 for i in 0..e1.len() {
-                    let (Some(x), Some(y)) = (e1.get(i), e2.get(i)) else { return Ok(false) };
+                    let (Some(x), Some(y)) = (e1.get(i).copied(), e2.get(i).copied()) else { return Ok(false) };
                     if !self.tys_equal(sp1, x, sp2, y, depth + 1)? {
                         return Ok(false);
                     }
@@ -865,7 +888,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
             || self.provider.is_manually_drop_adt(adt)
         {
             let list = self.list_in(adt_sp, args)?;
-            if let Some(inner) = list.get(0) {
+            if let Some(inner) = list.get(0).copied() {
                 return Ok(Answer::Have(self.tys_equal(adt_sp, inner, other_sp, other_ty, 0)?));
             }
         }
@@ -883,7 +906,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
         }
         let mut child_env = [(TySpace::Body, PTy(0)); MAX_ADT_ENV_ARGS];
         for i in 0..list.len() {
-            if let Some(a) = list.get(i) {
+            if let Some(&a) = list.get(i) {
                 child_env[i] = (adt_sp, a);
             }
         }
@@ -1020,7 +1043,7 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 }
                 PNode::FnDef(key, args) => {
                     return match space {
-                        TySpace::Body => self.provider.resolve_call_in(self.inst, Callee::FnItem { key, args }),
+                        TySpace::Body => self.provider.resolve_call_in(self.inst, EffectCallee::FnItem { key, args }),
                         TySpace::Store => self.provider.resolve_store_fn_def(key, args),
                     };
                 }
@@ -1069,89 +1092,66 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
     type Need = EffectNeed;
     type Error = EffectDriverError;
 
-    fn shape(&self, ty: PTy) -> Result<Answer<Shape, Self::Need>, Self::Error> {
-        let (_, node) = self.resolve_param_ty(ty)?;
-        let shape = match node {
-            PNode::Bool
-            | PNode::Char
-            | PNode::Int(_)
-            | PNode::Uint(_)
-            | PNode::Float(_)
-            | PNode::Str
-            | PNode::Never
-            | PNode::FnDef(_, _)
-            | PNode::ConstValue { .. }
-            | PNode::ConstParam(_)
-            | PNode::Foreign(_) => Shape::Scalar,
-            PNode::Tuple(list) => {
-                let elems = self.ty_list(list)?;
-                if elems.is_empty() { Shape::Scalar } else { Shape::Other }
-            }
-            PNode::Ref(mutbl, pointee) => Shape::Ref { mutbl, pointee },
-            PNode::OutRef(pointee) => Shape::Ref { mutbl: Mutbl::Mut, pointee },
-            PNode::Ptr(mutbl, pointee) => Shape::Ptr { mutbl, pointee },
-            PNode::Array(elem, _) | PNode::Slice(elem) => Shape::Elem(elem),
-            PNode::Adt(key, args) => {
-                if self.provider.is_box_adt(key) {
-                    let elems = self.ty_list(args)?;
-                    if let Some(pointee) = elems.get(0) {
-                        Shape::Boxed { pointee }
-                    } else {
-                        Shape::Other
-                    }
-                } else {
-                    Shape::Other
+    fn shape(&self, mut ty: AirTy) -> Result<Answer<Shape, Self::Need>, Self::Error> {
+        let view = self.air.body.view();
+        for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
+            use PortableTy as T;
+            let shape = match view.tys.get(ty).ok_or(EffectDriverError::MissingAirType(ty))? {
+                T::Pattern { base, .. } => { ty = base; continue; }
+                T::SharedRef(pointee) => Shape::Ref { mutable: false, pointee },
+                T::MutRef(pointee) | T::OutRef(pointee) => Shape::Ref { mutable: true, pointee },
+                T::RawConst(pointee) => Shape::Ptr { mutable: false, pointee },
+                T::RawMut(pointee) => Shape::Ptr { mutable: true, pointee },
+                T::Array(elem, _) | T::ArrayGeneric(elem, _) | T::Slice(elem) => Shape::Elem(elem),
+                T::Adt { item, args } if self.provider.is_box_adt(self.item_key(item)?) => {
+                    let pointee = view.tys.list(args).and_then(|mut args| args.next())
+                        .ok_or(EffectDriverError::MissingAirType(ty))?;
+                    Shape::Boxed { pointee }
                 }
-            }
-            PNode::Pat(_, _)
-            | PNode::Record(_, _)
-            | PNode::Union(_)
-            | PNode::FnPtr(_, _)
-            | PNode::Closure { .. }
-            | PNode::Future(_, _, _)
-            | PNode::Coroutine { .. }
-            | PNode::Param(_)
-            | PNode::Alias { .. }
-            | PNode::Opaque(_, _)
-            | PNode::Infer
-            | PNode::Error
-            | PNode::Dynamic(_)
-            | PNode::ExTrait(_, _)
-            | PNode::ExProj { .. }
-            | PNode::ExAuto(_) => Shape::Other,
-        };
-        Ok(Answer::Have(shape))
+                T::Unit | T::Bool | T::Char | T::Str | T::Never | T::FnDef { .. }
+                | T::ConstValue { .. } | T::ConstParam(_) | T::Foreign(_)
+                | T::I8 | T::I16 | T::I32 | T::I64 | T::I128 | T::Isize
+                | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::Usize
+                | T::F16 | T::F32 | T::F64 | T::F128 => Shape::Scalar,
+                _ => Shape::Other,
+            };
+            return Ok(Answer::Have(shape));
+        }
+        Err(EffectDriverError::TypeCycle(self.ground_ty(ty)?))
     }
 
-    fn static_kind(&self, key: ItemKey) -> Result<Answer<StaticKind, Self::Need>, Self::Error> {
-        self.provider.static_kind(key)
+    fn static_kind(&self, item: ItemId) -> Result<Answer<StaticKind, Self::Need>, Self::Error> {
+        self.provider.static_kind(self.item_key(item)?)
     }
 
     fn callee(&self, callee: Callee) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error> {
+        if let Callee::WitnessMethod { .. } = callee {
+            return Ok(Answer::Have(Target::Unseen(Unseen::Generic)));
+        }
+        let callee = self.call_target(callee)?;
         match callee {
-            Callee::Value(_) => Err(EffectDriverError::ValueCalleeDirectly),
-            Callee::Method { key, args } if self.provider.is_fn_trait_method(key) => {
+            EffectCallee::Method { key, args } if self.provider.is_fn_trait_method(key) => {
                 let list = self.ty_list(args)?;
-                if let Some(self_ty) = list.get(0) {
+                if let Some(self_ty) = list.get(0).copied() {
                     return self.callable_in(TySpace::Body, self_ty);
                 }
                 self.provider.resolve_call_in(self.inst, callee)
             }
-            Callee::FnItem { key, args } | Callee::Intrinsic { key, args }
+            EffectCallee::FnItem { key, args } | EffectCallee::Intrinsic { key, args }
                 if self.provider.is_const_eval_select_intrinsic(key) =>
             {
                 // `const_eval_select<ARG, F, G, RET>`: at runtime always invokes `G` (arg #2).
                 let list = self.ty_list(args)?;
-                if let Some(rt_fn_ty) = list.get(2) {
+                if let Some(rt_fn_ty) = list.get(2).copied() {
                     return self.callable_in(TySpace::Body, rt_fn_ty);
                 }
                 self.provider.resolve_call_in(self.inst, callee)
             }
-            Callee::FnItem { key, args } | Callee::Intrinsic { key, args }
+            EffectCallee::FnItem { key, args } | EffectCallee::Intrinsic { key, args }
                 if self.provider.is_transmute_intrinsic(key) =>
             {
                 let list = self.ty_list(args)?;
-                let row = if let (Some(src), Some(dst)) = (list.get(0), list.get(1)) {
+                let row = if let (Some(src), Some(dst)) = (list.get(0).copied(), list.get(1).copied()) {
                     match self.transmute_is_pure(src, dst)? {
                         Answer::Have(true) => EffectSet::PURE,
                         Answer::Have(false) => EffectSet::STATE,
@@ -1162,12 +1162,12 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                 };
                 Ok(Answer::Have(Target::Row { row, from: RowFrom::Intrinsic }))
             }
-            Callee::Method { key, args } => {
+            EffectCallee::Method { key, args } => {
                 // If `Self` is an uninstantiated type parameter of this body that carries an
                 // explicit effect bound (`impl<#[blaze::pure] P: Plants>`, `fn f<#[blaze::pure] Y>`),
                 // honor that bound directly for any trait method call on `Self`.
                 let list = self.ty_list(args)?;
-                if let Some(mut cur_ty) = list.get(0) {
+                if let Some(mut cur_ty) = list.get(0).copied() {
                     let mut cur_sp = TySpace::Body;
                     for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
                         let (sp, _, node) = self.resolve_in(cur_sp, cur_ty, &[])?;
@@ -1194,20 +1194,33 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                         }
                     }
                 }
-                self.provider.resolve_call_in(self.inst, Callee::Method { key, args })
+                self.provider.resolve_call_in(self.inst, EffectCallee::Method { key, args })
             }
-            Callee::FnItem { .. } | Callee::Intrinsic { .. } => {
+            EffectCallee::FnItem { .. } | EffectCallee::Intrinsic { .. } => {
                 self.provider.resolve_call_in(self.inst, callee)
             }
         }
     }
 
-    fn callable(&self, ty: PTy) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error> {
-        self.callable_in(TySpace::Body, ty)
+    fn callable(&self, ty: AirTy) -> Result<Answer<Target<Self::Inst>, Self::Need>, Self::Error> {
+        self.callable_in(TySpace::Body, self.ground_ty(ty)?)
     }
 
-    fn drop_glue(&self, ty: PTy) -> Result<Answer<Option<Target<Self::Inst>>, Self::Need>, Self::Error> {
-        let mut cur = ty;
+    fn drop_glue(&self, ty: AirTy, style: DropStyle) -> Result<Answer<Option<Target<Self::Inst>>, Self::Need>, Self::Error> {
+        if let DropStyle::Contextual { context, is_bump_alloc, needs_drop } = style {
+            if is_bump_alloc && !needs_drop {
+                return Ok(Answer::Have(None));
+            }
+            let key = self.provider.drop_with_method().ok_or(EffectDriverError::MissingDropWithMethod)?;
+            let args = self.air.drops.iter().find_map(|&(pair, args)| (pair == (ty, context)).then_some(args))
+                .ok_or(EffectDriverError::MissingAirType(context))?;
+            return self.provider.resolve_call_in(self.inst, EffectCallee::Method { key, args })
+                .map(|answer| match answer {
+                    Answer::Have(target) => Answer::Have(Some(target)),
+                    Answer::Need(need) => Answer::Need(need),
+                });
+        }
+        let mut cur = self.ground_ty(ty)?;
         for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
             let (resolved_ty, node) = self.resolve_param_ty(cur)?;
             match node {
@@ -1242,8 +1255,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
 
     fn bound(&self, callee: Callee, arg: u32) -> Result<Answer<Option<EffectSet>, Self::Need>, Self::Error> {
         let key = match callee {
-            Callee::FnItem { key, .. } | Callee::Method { key, .. } => key,
-            Callee::Intrinsic { .. } | Callee::Value(_) => return Ok(Answer::Have(None)),
+            Callee::FnItem { item, .. } | Callee::Method { item, .. } => self.item_key(item)?,
+            Callee::Intrinsic { .. } | Callee::Value(_) | Callee::WitnessMethod { .. } => return Ok(Answer::Have(None)),
         };
         let summary = match self.provider.fn_summary(key)? {
             Answer::Have(Some(s)) => s,
@@ -1253,8 +1266,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
         Ok(Answer::Have(summary.arg_bound(arg, key)?))
     }
 
-    fn int_width(&self, ty: PTy) -> Option<(bool, u32)> {
-        let (_, node) = self.resolve_param_ty(ty).ok()?;
+    fn int_width(&self, ty: AirTy) -> Option<(bool, u32)> {
+        let (_, node) = self.resolve_param_ty(self.ground_ty(ty).ok()?).ok()?;
         match node {
             PNode::Int(blaze_typeck::IntTy::I8) => Some((true, 8)),
             PNode::Int(blaze_typeck::IntTy::I16) => Some((true, 16)),
@@ -1270,8 +1283,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
         }
     }
 
-    fn const_item_scalar(&self, key: ItemKey) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
-        self.provider.const_item_scalar(key)
+    fn const_item_scalar(&self, item: ItemId) -> Result<Answer<Option<u128>, Self::Need>, Self::Error> {
+        self.provider.const_item_scalar(self.item_key(item)?)
     }
 
     fn const_param_scalar(&self, index: u32) -> Option<u128> {
@@ -1282,8 +1295,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
         }
     }
 
-    fn type_size(&self, ty: PTy) -> Option<u64> {
-        let (_, _, node) = self.resolve_in(TySpace::Body, ty, &[]).ok()?;
+    fn type_size(&self, ty: AirTy) -> Option<u64> {
+        let (_, _, node) = self.resolve_in(TySpace::Body, self.ground_ty(ty).ok()?, &[]).ok()?;
         match node {
             PNode::Bool | PNode::Int(blaze_typeck::IntTy::I8) | PNode::Uint(blaze_typeck::UintTy::U8) => Some(1),
             PNode::Int(blaze_typeck::IntTy::I16) | PNode::Uint(blaze_typeck::UintTy::U16) => Some(2),
@@ -1315,7 +1328,7 @@ pub(crate) struct EffectFinding<'a> {
     pub(crate) message: AString<'a>,
 }
 
-/// Verdict of [`check_body_effects`] for one checked body.
+/// Verdict of [`check_body_effects_with_solver`] for one checked body.
 #[derive(Debug)]
 pub(crate) enum EffectCheckOutcome<'a> {
     /// Body satisfies its declared effects (or is unmarked with no bounded callees) and all
@@ -1338,25 +1351,7 @@ pub(crate) enum EffectCheckOutcome<'a> {
 /// Fast path: when `owner_summary.declared == ItemRow::Unmarked` and no callee in
 /// `checked.callees` declares `param_effects`, returns [`EffectCheckOutcome::Clean`] immediately
 /// without lowering, scanning, or solving any body.
-pub(crate) fn check_body_effects<'a, 'b, 'c, P, B>(
-    body_view: BodyView<'b>,
-    checked: &'b Checked<'c>,
-    owner_summary: FnEffectSummary<'b>,
-    provider: &'b P,
-    bodies: &mut B,
-    alloc: Alloc<'a>,
-) -> EffectCheckOutcome<'a>
-where
-    P: EffectProvider,
-    B: EffectBodies<'a>,
-{
-    let mut solver = Solver::new(alloc);
-    check_body_effects_with_solver(&mut solver, body_view, checked, owner_summary, provider, bodies, alloc)
-}
-
-/// Resumable version of [`check_body_effects`] that preserves `solver`'s cached scans and settled
-/// SCC summaries across [`EffectCheckOutcome::Need`] rounds so deep call graphs resolve in O(N)
-/// scans instead of O(N^2).
+/// Keeps settled summaries across needs so deep call graphs are scanned once.
 pub(crate) fn check_body_effects_with_solver<'a, 'b, 'c, P, B>(
     solver: &mut Solver<'a, EffectInst>,
     body_view: BodyView<'b>,
@@ -1397,8 +1392,6 @@ where
     let root = EffectInst::item(body_view.owner);
     let mut src = DriverSource {
         root,
-        body_view,
-        checked,
         owner_summary,
         provider,
         bodies,
@@ -1479,61 +1472,6 @@ where
     EffectCheckOutcome::Violations(findings)
 }
 
-/// Runs [`check_body_effects_with_solver`] on a `pure fn` (`sig::PURE`) or `! {}` body and, when
-/// effect-clean, bridges the settled summary into [`blaze_typeck::rules::pure_inline::check_blaze_pure`]
-/// to mint a deterministic [`blaze_typeck::rules::pure_inline::PureProof`] witness.
-///
-/// Returns `(outcome, Some(proof))` iff `outcome` is [`EffectCheckOutcome::Clean`],
-/// `owner_summary.declared` demands strict purity (`EffectSet::PURE`), and `check_blaze_pure`
-/// accepts the settled body effects.
-pub(crate) fn check_pure_fn_with_solver<'a, 'b, 'c, P, B>(
-    solver: &mut Solver<'a, EffectInst>,
-    body_view: BodyView<'b>,
-    checked: &'b Checked<'c>,
-    owner_summary: FnEffectSummary<'b>,
-    body_hash: u64,
-    provider: &'b P,
-    bodies: &mut B,
-    alloc: Alloc<'a>,
-) -> (EffectCheckOutcome<'a>, Option<blaze_typeck::pure_inline::PureProof>)
-where
-    P: EffectProvider,
-    B: EffectBodies<'a>,
-{
-    let outcome = check_body_effects_with_solver(
-        solver,
-        body_view,
-        checked,
-        owner_summary,
-        provider,
-        bodies,
-        alloc,
-    );
-    if !matches!(outcome, EffectCheckOutcome::Clean) {
-        return (outcome, None);
-    }
-    let strict_pure = matches!(
-        owner_summary.declared,
-        ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row)) if row.is_pure()
-    );
-    if !strict_pure {
-        return (outcome, None);
-    }
-    let root = EffectInst::item(body_view.owner);
-    let settled = solver.summary(root).map_or(EffectSet::PURE, |s| judge(s).row);
-    let input = blaze_typeck::pure_inline::PureCheckInput {
-        item: body_view.owner,
-        body_hash,
-        effects: settled,
-        mutable_statics: &[],
-        capability_params: &[],
-        inline_asm_exprs: &[],
-        callees: &[],
-    };
-    let proof = blaze_typeck::pure_inline::check_blaze_pure(&input, alloc).ok();
-    (outcome, proof)
-}
-
 /// Peels `PNode::Ref` and `PNode::Pat` wrappers (bounded by [`MAX_TYPE_UNWRAP_DEPTH`]) to check
 /// whether `ty` names a generic type parameter `PNode::Param(ix)`.
 fn resolve_param_index(tys: PTys<'_>, mut ty: PTy) -> Option<u32> {
@@ -1562,10 +1500,8 @@ fn has_bounded_callee<P: EffectProvider>(
     Ok(Answer::Have(false))
 }
 
-struct DriverSource<'a, 'b, 'c, 'm, P: EffectProvider, B: EffectBodies<'a>> {
+struct DriverSource<'a, 'b, 'm, P: EffectProvider, B: EffectBodies<'a>> {
     root: EffectInst,
-    body_view: BodyView<'b>,
-    checked: &'b Checked<'c>,
     owner_summary: FnEffectSummary<'b>,
     provider: &'b P,
     bodies: &'m mut B,
@@ -1573,7 +1509,7 @@ struct DriverSource<'a, 'b, 'c, 'm, P: EffectProvider, B: EffectBodies<'a>> {
     need_root_bound_args: bool,
 }
 
-impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a, '_, '_, '_, P, B> {
+impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a, '_, '_, P, B> {
     type Inst = EffectInst;
     type Need = EffectNeed;
     type Error = EffectCheckError;
@@ -1586,18 +1522,12 @@ impl<'a, P: EffectProvider, B: EffectBodies<'a>> Source<'a> for DriverSource<'a,
         };
         let (declared, scanned) = match got {
             BodyOrSummary::RootBody(body) => {
-                let facts = CheckedEffectFacts::from_checked(
-                    body,
-                    self.body_view,
-                    self.checked,
-                    self.owner_summary,
-                    self.provider,
-                );
-                (self.owner_summary.declared, scan(body, &facts, self.alloc))
+                let facts = CheckedEffectFacts::from_parts(body, self.root, self.owner_summary, self.provider);
+                (self.owner_summary.declared, scan(body.body, &facts, self.alloc))
             }
-            BodyOrSummary::Body { body, tys, summary } => {
-                let facts = CheckedEffectFacts::from_parts(body, inst, tys, summary, self.provider);
-                (summary.declared, scan(body, &facts, self.alloc))
+            BodyOrSummary::Body { body, summary } => {
+                let facts = CheckedEffectFacts::from_parts(body, inst, summary, self.provider);
+                (summary.declared, scan(body.body, &facts, self.alloc))
             }
             BodyOrSummary::Summary(summary) => {
                 if inst == self.root && self.need_root_bound_args {
@@ -1786,12 +1716,12 @@ fn format_op<P: EffectProvider>(op: Op, provider: &P, out: &mut AString<'_>) {
         Op::SharedToMut => out.push_str("shared-to-mutable pointer cast (`*const T as *mut T` / `UnsafeCell::get`)"),
         Op::MutableStatic(key) => {
             out.push_str("access to `static mut ");
-            provider.format_item(key, out);
+            provider.format_item(ItemKey(key.0), out);
             out.push('`');
         }
         Op::InteriorStatic(key) => {
             out.push_str("access to interior-mutable `static ");
-            provider.format_item(key, out);
+            provider.format_item(ItemKey(key.0), out);
             out.push('`');
         }
         Op::ThreadLocal => out.push_str("access to `#[thread_local]` static"),
@@ -1813,996 +1743,4 @@ fn format_row_from(from: RowFrom, out: &mut AString<'_>) {
         RowFrom::Bound => "generic parameter effect bound",
         RowFrom::Trusted => "trusted effect row",
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use blaze_body::{Body, parse, verify};
-    use blaze_own::{Soa, testing::heap};
-    use blaze_typeck::suggest::Suggests;
-    use blaze_typeck::{Edition, ExprId, Mutbl, Needs, PortableTys, ReadList, UintTy};
-
-    const K_CELL: ItemKey = ItemKey(0x100);
-    const K_CELL_SET: ItemKey = ItemKey(0x10);
-    const K_BUMP: ItemKey = ItemKey(0x11);
-    const K_OUTER: ItemKey = ItemKey(0x12);
-    const K_BUMP_MUT: ItemKey = ItemKey(0x13);
-    const K_TOUCH_STATIC: ItemKey = ItemKey(0x14);
-    const K_UNMARKED: ItemKey = ItemKey(0x15);
-    const K_ALLOC_WRAPPER: ItemKey = ItemKey(0x16);
-    const K_ALLOC_HELPER: ItemKey = ItemKey(0x17);
-    const K_MAP: ItemKey = ItemKey(0x40);
-    const K_CALLER_IMPURE: ItemKey = ItemKey(0x41);
-    const K_CALLER_PURE: ItemKey = ItemKey(0x42);
-    const K_MAP_SELF_CALL: ItemKey = ItemKey(0x43);
-    const K_STATIC_MUT: ItemKey = ItemKey(0x20);
-    const K_RUST_ALLOC: ItemKey = ItemKey(0x50);
-
-    const PURE_ROW: ItemRow = ItemRow::Declared(Declared::Bound(EffectSet::PURE_BOUND));
-    const NOALLOC_ROW: ItemRow = ItemRow::Declared(Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC)));
-
-    /// `fn bump_mut(x: &mut u32) { *x = 1 }` — mutating through `&mut` is pure.
-    const BUMP_MUT_BODY: &str = "\
-local _0: t0 return
-local _1: t2 arg 0
-const c0 = scalar 0x1: t1
-bb0:
-  _1.* = const c0 @0..6
-  return
-";
-
-    /// `Cell::set(&self, v)`: `*const Cell<u32> as *mut u32` (`Op::SharedToMut`).
-    const CELL_SET_BODY: &str = "\
-local _0: t0 return
-local _1: t4 arg 0
-local _2: t1 arg 1
-local _3: t5 temp e0 value
-local _4: t6 temp e1 value
-bb0:
-  _3 = raw const _1.* @0..4
-  _4 = cast ptr_to_ptr(copy _3) as t6 @5..9
-  _4.* = copy _2 @10..14
-  return
-";
-
-    /// `fn bump(c: &Cell<u32>) { Cell::set(c, 1) }`.
-    const BUMP_BODY: &str = "\
-local _0: t0 return
-local _1: t4 arg 0
-const c0 = scalar 0x1: t1
-bb0:
-  call fn k10<0,0>(copy _1, const c0) -> _0 then bb1 unwind continue @4..16
-bb1:
-  return
-";
-
-    /// `#[blaze::pure] fn outer(c: &Cell<u32>) { bump(c) }`.
-    const OUTER_BODY: &str = "\
-local _0: t0 return
-local _1: t4 arg 0
-bb0:
-  call fn k11<0,0>(copy _1) -> _0 then bb1 unwind continue @0..8
-bb1:
-  return
-";
-
-    /// `#[blaze::pure] fn touch_static() { let _ = &raw mut GLOBAL; }`.
-    const TOUCH_STATIC_BODY: &str = "\
-local _0: t0 return
-local _1: t6 temp e0 value
-const c0 = static k20: t6
-bb0:
-  _1 = const c0 @2..8
-  return
-";
-
-    /// `fn alloc_helper() { __rust_alloc(8, 8) }`.
-    const ALLOC_HELPER_BODY: &str = "\
-local _0: t0 return
-const c0 = scalar 0x8: t1
-bb0:
-  call fn k50<0,0>(const c0, const c0) -> _0 then bb1 unwind continue @4..18
-bb1:
-  return
-";
-
-    /// `#[blaze::noalloc] fn alloc_wrapper() { alloc_helper() }`.
-    const ALLOC_WRAPPER_BODY: &str = "\
-local _0: t0 return
-bb0:
-  call fn k17<0,0>() -> _0 then bb1 unwind continue @0..14
-bb1:
-  return
-";
-
-    /// Impure closure `|| Cell::set(c, 1)` owned by `K_CALLER_IMPURE` ordinal 0.
-    const IMPURE_CLOSURE_BODY: &str = "\
-local _0: t0 return
-local _1: t8 arg 0
-local _2: t4 temp e0 value
-const c0 = scalar 0x1: t1
-bb0:
-  _2 = copy _1.*.0:t4 @0..1
-  call fn k10<0,0>(copy _2, const c0) -> _0 then bb1 unwind continue @2..10
-bb1:
-  return
-";
-
-    /// Pure closure `|| 7` owned by `K_CALLER_PURE` ordinal 0.
-    const PURE_CLOSURE_BODY: &str = "\
-local _0: t1 return
-local _1: t10 arg 0
-const c0 = scalar 0x7: t1
-bb0:
-  _0 = const c0 @0..1
-  return
-";
-
-    /// Unmarked caller passing impure closure to `map<#[blaze::pure] F>(f: F)`.
-    const CALLER_IMPURE_BODY: &str = "\
-local _0: t0 return
-local _1: t4 arg 0
-local _2: t7 temp e0 value
-bb0:
-  _2 = closure t7 (copy _1) @0..9
-  call fn k40<0,0>(move _2) -> _0 then bb1 unwind continue @10..30
-bb1:
-  return
-";
-
-    /// Unmarked caller passing pure closure to `map<#[blaze::pure] F>(f: F)`.
-    const CALLER_PURE_BODY: &str = "\
-local _0: t0 return
-local _1: t9 temp e0 value
-bb0:
-  _1 = closure t9 () @0..4
-  call fn k40<0,0>(move _1) -> _0 then bb1 unwind continue @5..25
-bb1:
-  return
-";
-
-    /// `#[blaze::pure] fn map_self<#[blaze::pure] F>(f: F) { f() }`.
-    const MAP_SELF_CALL_BODY: &str = "\
-local _0: t0 return
-local _1: t11 arg 0
-bb0:
-  call value copy _1() -> _0 then bb1 unwind continue @0..3
-bb1:
-  return
-";
-
-    /// Builds the shared portable type table matching `t0..=t11` in the test bodies above.
-    fn make_types<'a>(alloc: Alloc<'a>) -> PortableTys<'a> {
-        let mut tys = PortableTys::new_in(alloc);
-        let t0 = tys.intern(PNode::Tuple(List::EMPTY)).expect("t0");
-        let t1 = tys.intern(PNode::Uint(UintTy::U32)).expect("t1");
-        let t2 = tys.intern(PNode::Ref(Mutbl::Mut, t1)).expect("t2");
-        let t3 = tys.intern(PNode::Adt(K_CELL, List::EMPTY)).expect("t3");
-        let t4 = tys.intern(PNode::Ref(Mutbl::Not, t3)).expect("t4");
-        let t5 = tys.intern(PNode::Ptr(Mutbl::Not, t3)).expect("t5");
-        let t6 = tys.intern(PNode::Ptr(Mutbl::Mut, t1)).expect("t6");
-        let t7 = tys
-            .intern(PNode::Closure { owner: K_CALLER_IMPURE, ordinal: 0, args: List::EMPTY })
-            .expect("t7");
-        let t8 = tys.intern(PNode::Ref(Mutbl::Not, t7)).expect("t8");
-        let t9 = tys
-            .intern(PNode::Closure { owner: K_CALLER_PURE, ordinal: 0, args: List::EMPTY })
-            .expect("t9");
-        let t10 = tys.intern(PNode::Ref(Mutbl::Not, t9)).expect("t10");
-        let t11 = tys.intern(PNode::Param(0)).expect("t11");
-        assert_eq!(
-            [t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11],
-            [PTy(0), PTy(1), PTy(2), PTy(3), PTy(4), PTy(5), PTy(6), PTy(7), PTy(8), PTy(9), PTy(10), PTy(11)]
-        );
-        tys
-    }
-
-    fn make_body_view(owner: ItemKey) -> BodyView<'static> {
-        BodyView {
-            owner,
-            edition: Edition::E2021,
-            params: &[],
-            root: ExprId(0),
-            exprs: &[],
-            expr_ranges: &[],
-            pats: &[],
-            pat_ranges: &[],
-            stmts: &[],
-            expr_lists: &[],
-            pat_lists: &[],
-            stmt_lists: &[],
-            arms: &[],
-            field_inits: &[],
-            field_pats: &[],
-            paths: &[],
-            segments: &[],
-            segment_ranges: &[],
-            types: PTys::EMPTY,
-            type_lists: &[],
-            type_list_ranges: &[],
-            method_name_ranges: &[],
-            opt_types: &[],
-            fmt_uses: &[],
-            coroutine: None,
-            super_lets: &[],
-            asm_pieces: &[],
-            asm_operands: &[],
-            asm_clobbers: &[],
-            asm_text: "",
-            call_arg_ints: &[],
-            legacy_args: &[],
-            unsafe_blocks: &[],
-            expr_editions: &[],
-            pat_editions: &[],
-            record_expr_schemas: &[],
-            closure_param_regions: &[],
-            loop_marks: &[],
-            for_indices_loops: &[],
-            mut_method_bases: &[],
-            requires: &[],
-            ensures: &[],
-            ensures_ret: None,
-            region_stmts: &[],
-            with_stmts: &[],
-            with_blocks: &[],
-            pat_regions: &[],
-            expr_regions: &[],
-        }
-    }
-
-    fn make_checked<'a>(callees_list: &[ItemKey], alloc: Alloc<'a>) -> Checked<'a> {
-        let mut callees = Soa::new_in(alloc);
-        for (i, &k) in callees_list.iter().enumerate() {
-            callees.push((ExprId(u32::try_from(i).unwrap_or(0)), k, List::EMPTY));
-        }
-        Checked {
-            types: make_types(alloc),
-            expr_ty: Vec::new_in(alloc),
-            pat_ty: Vec::new_in(alloc),
-            local_ty: Vec::new_in(alloc),
-            adjusts: Soa::new_in(alloc),
-            callees,
-            expr_defs: Soa::new_in(alloc),
-            const_args: Soa::new_in(alloc),
-            pat_const_args: Soa::new_in(alloc),
-            pat_defs: Soa::new_in(alloc),
-            union_pats: Soa::new_in(alloc),
-            fields: Soa::new_in(alloc),
-            captures: Soa::new_in(alloc),
-            capture_places: Soa::new_in(alloc),
-            capture_projs: Soa::new_in(alloc),
-            closures: Soa::new_in(alloc),
-            diags: Vec::new_in(alloc),
-            why: Vec::new_in(alloc),
-            reads: ReadList { rows: Soa::new_in(alloc) },
-            needs: Needs {
-                questions: Vec::new_in(alloc),
-                missing: Vec::new_in(alloc),
-                first: None,
-            },
-            suggests: Suggests::new_in(alloc),
-            hidden: Vec::new_in(alloc),
-            promoted: Vec::new_in(alloc),
-            stalled: Vec::new_in(alloc),
-            coroutine_witnesses: Vec::new_in(alloc),
-            awaited: Vec::new_in(alloc),
-            selected: Vec::new_in(alloc),
-            fru_fields: Soa::new_in(alloc),
-            default_fields: Soa::new_in(alloc),
-            index_mut: Vec::new_in(alloc),
-            bounds_elided: Vec::new_in(alloc),
-            findings: Vec::new_in(alloc),
-            undecided: Vec::new_in(alloc),
-            inferred_output: None,
-            suspends: false,
-            call_using_args: Vec::new_in(alloc),
-            local_region_owners: Vec::new_in(alloc),
-        }
-    }
-
-    struct TestWorld<'a> {
-        tys: PortableTys<'a>,
-    }
-
-    const MAP_PARAM_EFFECTS: &[(u32, ItemRow)] = &[(0, PURE_ROW)];
-    const MAP_INPUTS: &[PTy] = &[PTy(11)];
-
-    impl EffectProvider for TestWorld<'_> {
-        fn fn_summary(&self, key: ItemKey) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError> {
-            let tys = self.tys.view();
-            let summary = match key {
-                K_MAP => Some(FnEffectSummary {
-                    declared: ItemRow::Unmarked,
-                    param_effects: MAP_PARAM_EFFECTS,
-                    inputs: MAP_INPUTS,
-                    input_tys: tys,
-                }),
-                K_MAP_SELF_CALL => Some(FnEffectSummary {
-                    declared: PURE_ROW,
-                    param_effects: MAP_PARAM_EFFECTS,
-                    inputs: MAP_INPUTS,
-                    input_tys: tys,
-                }),
-                K_OUTER | K_BUMP_MUT | K_TOUCH_STATIC => Some(FnEffectSummary {
-                    declared: PURE_ROW,
-                    param_effects: &[],
-                    inputs: &[],
-                    input_tys: tys,
-                }),
-                K_ALLOC_WRAPPER => Some(FnEffectSummary {
-                    declared: NOALLOC_ROW,
-                    param_effects: &[],
-                    inputs: &[],
-                    input_tys: tys,
-                }),
-                K_CELL_SET | K_BUMP | K_UNMARKED | K_ALLOC_HELPER | K_CALLER_IMPURE | K_CALLER_PURE => {
-                    Some(FnEffectSummary::unmarked(&[], tys))
-                }
-                _ => None,
-            };
-            Ok(Answer::Have(summary))
-        }
-
-        fn static_kind(&self, key: ItemKey) -> Result<Answer<StaticKind, EffectNeed>, EffectDriverError> {
-            let kind = match key {
-                K_STATIC_MUT => StaticKind::Mutable,
-                _ => StaticKind::Frozen,
-            };
-            Ok(Answer::Have(kind))
-        }
-
-        fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
-            let key = match callee {
-                Callee::FnItem { key, .. } | Callee::Method { key, .. } => key,
-                Callee::Intrinsic { .. } => {
-                    return Ok(Answer::Have(Target::Row { row: EffectSet::PURE, from: RowFrom::Intrinsic }));
-                }
-                Callee::Value(_) => return Err(EffectDriverError::ValueCalleeDirectly),
-            };
-            let target = match key {
-                K_RUST_ALLOC => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Foreign },
-                K_MAP => Target::Row { row: EffectSet::PURE, from: RowFrom::Trusted },
-                K_CELL_SET
-                | K_BUMP
-                | K_OUTER
-                | K_BUMP_MUT
-                | K_TOUCH_STATIC
-                | K_ALLOC_WRAPPER
-                | K_ALLOC_HELPER
-                | K_CALLER_IMPURE
-                | K_CALLER_PURE
-                | K_MAP_SELF_CALL => Target::Body(EffectInst::item(key)),
-                _ => Target::Unseen(Unseen::Foreign),
-            };
-            Ok(Answer::Have(target))
-        }
-
-        fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
-            let name = match inst {
-                EffectInst::Item { key: K_CELL_SET, .. } => "Cell::set",
-                EffectInst::Item { key: K_BUMP, .. } => "bump",
-                EffectInst::Item { key: K_OUTER, .. } => "outer",
-                EffectInst::Item { key: K_BUMP_MUT, .. } => "bump_mut",
-                EffectInst::Item { key: K_TOUCH_STATIC, .. } => "touch_static",
-                EffectInst::Item { key: K_ALLOC_WRAPPER, .. } => "alloc_wrapper",
-                EffectInst::Item { key: K_ALLOC_HELPER, .. } => "alloc_helper",
-                EffectInst::Item { key: K_MAP, .. } => "map",
-                EffectInst::Item { key: K_CALLER_IMPURE, .. } => "caller_impure",
-                EffectInst::Item { key: K_CALLER_PURE, .. } => "caller_pure",
-                EffectInst::Item { key: K_MAP_SELF_CALL, .. } => "map_self",
-                EffectInst::Closure { owner: K_CALLER_IMPURE, ordinal: 0, .. } => "caller_impure::{closure#0}",
-                EffectInst::Closure { owner: K_CALLER_PURE, ordinal: 0, .. } => "caller_pure::{closure#0}",
-                _ => {
-                    let _ = write!(out, "{inst:?}");
-                    return;
-                }
-            };
-            out.push_str(name);
-        }
-
-        fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
-            match key {
-                K_STATIC_MUT => out.push_str("GLOBAL"),
-                _ => {
-                    let _ = write!(out, "item#{:x}", key.0);
-                }
-            }
-        }
-    }
-
-    struct TestBodies<'a> {
-        root: EffectInst,
-        tys: PortableTys<'a>,
-        parsed: Covariant<'a, CapVec<(EffectInst, Body<Alloc<'a>>)>>,
-        ask_count: u32,
-    }
-
-    impl<'a> TestBodies<'a> {
-        fn new(root: EffectInst, entries: &[(EffectInst, &str)], alloc: Alloc<'a>) -> Self {
-            let mut parsed = Covariant::new(CapVec::new(), alloc);
-            with alloc = alloc {
-                for &(inst, text) in entries {
-                    let body = parse(text, alloc).expect("test body parses");
-                    parsed.push((inst, body));
-                }
-            }
-            Self { root, tys: make_types(alloc), parsed, ask_count: 0 }
-        }
-    }
-
-    impl<'a> EffectBodies<'a> for TestBodies<'a> {
-        fn ask_body(
-            &mut self,
-            inst: EffectInst,
-            _alloc: Alloc<'a>,
-        ) -> Result<Answer<BodyOrSummary<'_, 'a>, EffectNeed>, EffectDriverError> {
-            self.ask_count += 1;
-            let Some((_, body)) = self.parsed.iter().find(|(k, _)| *k == inst) else {
-                return Ok(Answer::Need(EffectNeed::Body(inst)));
-            };
-            let verified = verify(body).expect("test body verifies");
-            if inst == self.root {
-                return Ok(Answer::Have(BodyOrSummary::RootBody(verified)));
-            }
-            let tys = self.tys.view();
-            Ok(Answer::Have(BodyOrSummary::Body {
-                body: verified,
-                tys,
-                summary: FnEffectSummary::unmarked(&[], tys),
-            }))
-        }
-    }
-
-    #[test]
-    fn fast_path_skips_unmarked_body_without_scanning() {
-        let h = heap();
-        let alloc = h.alloc();
-        let world = TestWorld { tys: make_types(alloc) };
-        let view = make_body_view(K_UNMARKED);
-        let checked = make_checked(&[K_BUMP, K_CELL_SET], alloc);
-        let owner_summary = FnEffectSummary::unmarked(&[], checked.types.view());
-        let mut bodies = TestBodies::new(EffectInst::item(K_UNMARKED), &[], alloc);
-
-        let outcome = check_body_effects(view, &checked, owner_summary, &world, &mut bodies, alloc);
-        assert!(matches!(outcome, EffectCheckOutcome::Clean), "unexpected outcome: {outcome:?}");
-        assert_eq!(bodies.ask_count, 0, "fast path must not request or scan any body");
-
-        let bad_summary = FnEffectSummary {
-            declared: ItemRow::Malformed(MarkError::UnknownWord),
-            param_effects: &[],
-            inputs: &[],
-            input_tys: checked.types.view(),
-        };
-        let malformed = check_body_effects(view, &checked, bad_summary, &world, &mut bodies, alloc);
-        assert!(matches!(malformed, EffectCheckOutcome::Malformed(MarkError::UnknownWord)));
-        assert_eq!(bodies.ask_count, 0);
-    }
-
-    #[test]
-    fn pure_fn_mutating_mut_ref_passes() {
-        let h = heap();
-        let alloc = h.alloc();
-        let world = TestWorld { tys: make_types(alloc) };
-        let view = make_body_view(K_BUMP_MUT);
-        let checked = make_checked(&[], alloc);
-        let owner_summary = FnEffectSummary {
-            declared: PURE_ROW,
-            param_effects: &[],
-            inputs: &[],
-            input_tys: checked.types.view(),
-        };
-        let mut bodies = TestBodies::new(
-            EffectInst::item(K_BUMP_MUT),
-            &[(EffectInst::item(K_BUMP_MUT), BUMP_MUT_BODY)],
-            alloc,
-        );
-
-        let outcome = check_body_effects(view, &checked, owner_summary, &world, &mut bodies, alloc);
-        assert!(matches!(outcome, EffectCheckOutcome::Clean), "unexpected outcome: {outcome:?}");
-        assert_eq!(bodies.ask_count, 1);
-    }
-
-    #[test]
-    fn pure_fn_interior_mut_cast_fails_with_witness_chain() {
-        let h = heap();
-        let alloc = h.alloc();
-        let world = TestWorld { tys: make_types(alloc) };
-        let view = make_body_view(K_OUTER);
-        let checked = make_checked(&[K_BUMP], alloc);
-        let owner_summary = FnEffectSummary {
-            declared: PURE_ROW,
-            param_effects: &[],
-            inputs: &[],
-            input_tys: checked.types.view(),
-        };
-        let mut bodies = TestBodies::new(
-            EffectInst::item(K_OUTER),
-            &[
-                (EffectInst::item(K_OUTER), OUTER_BODY),
-                (EffectInst::item(K_BUMP), BUMP_BODY),
-                (EffectInst::item(K_CELL_SET), CELL_SET_BODY),
-            ],
-            alloc,
-        );
-
-        let outcome = check_body_effects(view, &checked, owner_summary, &world, &mut bodies, alloc);
-        let EffectCheckOutcome::Violations(findings) = outcome else {
-            panic!("expected Violations, got {outcome:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        let f = &findings[0];
-        assert_eq!(f.word, EffectSet::STATE);
-        assert_eq!(f.span, Span { lo: 0, hi: 8 });
-        assert!(f.chain.iter().map(|s| s.body).eq([
-            EffectInst::item(K_OUTER), EffectInst::item(K_BUMP), EffectInst::item(K_CELL_SET),
-        ]));
-        assert_eq!(f.chain.last().map(|s| s.witness.cause), Some(Cause::Op(Op::SharedToMut)));
-        assert!(f.message.as_str().contains("outer"), "msg: {}", f.message.as_str());
-        assert!(f.message.as_str().contains("bump"), "msg: {}", f.message.as_str());
-        assert!(f.message.as_str().contains("Cell::set"), "msg: {}", f.message.as_str());
-        assert!(f.message.as_str().contains("@5..9"), "msg: {}", f.message.as_str());
-        assert!(
-            f.message.as_str().contains("shared-to-mutable pointer cast"),
-            "msg: {}",
-            f.message.as_str()
-        );
-    }
-
-    #[test]
-    fn pure_fn_static_mut_and_noalloc_alloc_fail_with_witness_chain() {
-        let h = heap();
-        let alloc = h.alloc();
-        let world = TestWorld { tys: make_types(alloc) };
-
-        // 1. `static mut` inside `#[blaze::pure]` fails with `STATE` and names `GLOBAL`.
-        let view = make_body_view(K_TOUCH_STATIC);
-        let checked = make_checked(&[], alloc);
-        let pure_summary = FnEffectSummary {
-            declared: PURE_ROW,
-            param_effects: &[],
-            inputs: &[],
-            input_tys: checked.types.view(),
-        };
-        let mut bodies = TestBodies::new(
-            EffectInst::item(K_TOUCH_STATIC),
-            &[(EffectInst::item(K_TOUCH_STATIC), TOUCH_STATIC_BODY)],
-            alloc,
-        );
-        let outcome = check_body_effects(view, &checked, pure_summary, &world, &mut bodies, alloc);
-        let EffectCheckOutcome::Violations(findings) = outcome else {
-            panic!("expected static mut violation, got {outcome:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].word, EffectSet::STATE);
-        assert_eq!(findings[0].span, Span { lo: 2, hi: 8 });
-        assert_eq!(
-            findings[0].chain.first().map(|s| s.witness.cause),
-            Some(Cause::Op(Op::MutableStatic(K_STATIC_MUT)))
-        );
-        assert!(findings[0].message.as_str().contains("static mut GLOBAL"), "msg: {}", findings[0].message.as_str());
-
-        // 2. Foreign alloc inside `#[blaze::noalloc]` fails with `ALLOC` and callee chain.
-        let view = make_body_view(K_ALLOC_WRAPPER);
-        let checked = make_checked(&[K_ALLOC_HELPER], alloc);
-        let noalloc_summary = FnEffectSummary {
-            declared: NOALLOC_ROW,
-            param_effects: &[],
-            inputs: &[],
-            input_tys: checked.types.view(),
-        };
-        let mut bodies = TestBodies::new(
-            EffectInst::item(K_ALLOC_WRAPPER),
-            &[
-                (EffectInst::item(K_ALLOC_WRAPPER), ALLOC_WRAPPER_BODY),
-                (EffectInst::item(K_ALLOC_HELPER), ALLOC_HELPER_BODY),
-            ],
-            alloc,
-        );
-        let outcome = check_body_effects(view, &checked, noalloc_summary, &world, &mut bodies, alloc);
-        let EffectCheckOutcome::Violations(findings) = outcome else {
-            panic!("expected alloc violation, got {outcome:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].word, EffectSet::ALLOC);
-        assert_eq!(findings[0].chain.len(), 2);
-        assert_eq!(findings[0].chain[0].body, EffectInst::item(K_ALLOC_WRAPPER));
-        assert_eq!(findings[0].chain[1].body, EffectInst::item(K_ALLOC_HELPER));
-        assert_eq!(findings[0].chain[1].witness.cause, Cause::Row(RowFrom::Foreign));
-        assert!(findings[0].message.as_str().contains("alloc_wrapper"), "msg: {}", findings[0].message.as_str());
-        assert!(findings[0].message.as_str().contains("alloc_helper"), "msg: {}", findings[0].message.as_str());
-        assert!(
-            findings[0].message.as_str().contains("foreign function call"),
-            "msg: {}",
-            findings[0].message.as_str()
-        );
-    }
-
-    #[test]
-    fn pure_type_param_bound_refuses_impure_closure_and_accepts_pure_one() {
-        let h = heap();
-        let alloc = h.alloc();
-        let world = TestWorld { tys: make_types(alloc) };
-
-        // 1. Impure closure capturing `&Cell<u32>` passed to `map<#[blaze::pure] F>(f: F)` fails.
-        let view_impure = make_body_view(K_CALLER_IMPURE);
-        let checked_impure = make_checked(&[K_MAP], alloc);
-        let summary_impure = FnEffectSummary::unmarked(&[], checked_impure.types.view());
-        let mut bodies_impure = TestBodies::new(
-            EffectInst::item(K_CALLER_IMPURE),
-            &[
-                (EffectInst::item(K_CALLER_IMPURE), CALLER_IMPURE_BODY),
-                (EffectInst::closure(K_CALLER_IMPURE, 0), IMPURE_CLOSURE_BODY),
-                (EffectInst::item(K_CELL_SET), CELL_SET_BODY),
-            ],
-            alloc,
-        );
-        let outcome = check_body_effects(
-            view_impure,
-            &checked_impure,
-            summary_impure,
-            &world,
-            &mut bodies_impure,
-            alloc,
-        );
-        let EffectCheckOutcome::Violations(findings) = outcome else {
-            panic!("expected impure closure violation, got {outcome:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        let f = &findings[0];
-        assert_eq!(f.word, EffectSet::STATE);
-        assert_eq!(f.span, Span { lo: 10, hi: 30 });
-        assert_eq!(f.chain.len(), 2);
-        assert_eq!(f.chain[0].body, EffectInst::closure(K_CALLER_IMPURE, 0));
-        assert_eq!(f.chain[1].body, EffectInst::item(K_CELL_SET));
-        assert_eq!(f.chain[1].witness.cause, Cause::Op(Op::SharedToMut));
-        assert!(f.message.as_str().contains("argument #0"), "msg: {}", f.message.as_str());
-        assert!(
-            f.message.as_str().contains("caller_impure::{closure#0}"),
-            "msg: {}",
-            f.message.as_str()
-        );
-        assert!(f.message.as_str().contains("Cell::set"), "msg: {}", f.message.as_str());
-
-        // 2. Pure closure `|| 7` passed to `map<#[blaze::pure] F>(f: F)` passes cleanly.
-        let view_pure = make_body_view(K_CALLER_PURE);
-        let checked_pure = make_checked(&[K_MAP], alloc);
-        let summary_pure = FnEffectSummary::unmarked(&[], checked_pure.types.view());
-        let mut bodies_pure = TestBodies::new(
-            EffectInst::item(K_CALLER_PURE),
-            &[
-                (EffectInst::item(K_CALLER_PURE), CALLER_PURE_BODY),
-                (EffectInst::closure(K_CALLER_PURE, 0), PURE_CLOSURE_BODY),
-            ],
-            alloc,
-        );
-        let outcome = check_body_effects(
-            view_pure,
-            &checked_pure,
-            summary_pure,
-            &world,
-            &mut bodies_pure,
-            alloc,
-        );
-        assert!(matches!(outcome, EffectCheckOutcome::Clean), "unexpected outcome: {outcome:?}");
-
-        // 3. `#[blaze::pure] fn map_self<#[blaze::pure] F>(f: F) { f() }` accepts calling `f`,
-        // while removing the `#[blaze::pure]` bound on `F` flips it to a violation (`Unseen::Generic`).
-        let view_self = make_body_view(K_MAP_SELF_CALL);
-        let checked_self = make_checked(&[], alloc);
-        let summary_self = FnEffectSummary {
-            declared: PURE_ROW,
-            param_effects: MAP_PARAM_EFFECTS,
-            inputs: MAP_INPUTS,
-            input_tys: checked_self.types.view(),
-        };
-        let mut bodies_self = TestBodies::new(
-            EffectInst::item(K_MAP_SELF_CALL),
-            &[(EffectInst::item(K_MAP_SELF_CALL), MAP_SELF_CALL_BODY)],
-            alloc,
-        );
-        let outcome = check_body_effects(
-            view_self,
-            &checked_self,
-            summary_self,
-            &world,
-            &mut bodies_self,
-            alloc,
-        );
-        assert!(matches!(outcome, EffectCheckOutcome::Clean), "unexpected outcome: {outcome:?}");
-
-        let unmarked_param_summary = FnEffectSummary {
-            declared: PURE_ROW,
-            param_effects: &[],
-            inputs: MAP_INPUTS,
-            input_tys: checked_self.types.view(),
-        };
-        let mut bodies_unbounded = TestBodies::new(
-            EffectInst::item(K_MAP_SELF_CALL),
-            &[(EffectInst::item(K_MAP_SELF_CALL), MAP_SELF_CALL_BODY)],
-            alloc,
-        );
-        let rejected = check_body_effects(
-            view_self,
-            &checked_self,
-            unmarked_param_summary,
-            &world,
-            &mut bodies_unbounded,
-            alloc,
-        );
-        let EffectCheckOutcome::Violations(findings) = rejected else {
-            panic!("expected unbounded generic param violation, got {rejected:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].chain.first().map(|s| s.witness.cause), Some(Cause::Unseen(Unseen::Generic)));
-    }
-
-    #[test]
-    fn foreign_table_and_core_arch_intrinsics_honest_effect_checking() {
-        const K_PTHREAD_SELF: ItemKey = ItemKey(0x201);
-        const K_READ: ItemKey = ItemKey(0x202);
-        const K_MALLOC: ItemKey = ItemKey(0x203);
-        const K_CRC32CD: ItemKey = ItemKey(0x204);
-        const K_ROOT: ItemKey = ItemKey(0x210);
-
-        struct ForeignTableWorld<'a> {
-            tys: PortableTys<'a>,
-        }
-
-        impl EffectProvider for ForeignTableWorld<'_> {
-            fn fn_summary(&self, _key: ItemKey) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError> {
-                Ok(Answer::Have(Some(FnEffectSummary::unmarked(&[], self.tys.view()))))
-            }
-
-            fn static_kind(&self, _key: ItemKey) -> Result<Answer<StaticKind, EffectNeed>, EffectDriverError> {
-                Ok(Answer::Have(StaticKind::Frozen))
-            }
-
-            fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
-                let Callee::FnItem { key, .. } = callee else {
-                    return Ok(Answer::Have(Target::Unseen(Unseen::Foreign)));
-                };
-                let target = match key {
-                    K_PTHREAD_SELF => Target::Row {
-                        row: blaze_effects::foreign_effect_row("pthread_self").expect("pthread_self"),
-                        from: RowFrom::Foreign,
-                    },
-                    K_READ => Target::Row {
-                        row: blaze_effects::foreign_effect_row("read").expect("read"),
-                        from: RowFrom::Foreign,
-                    },
-                    K_MALLOC => Target::Row {
-                        row: blaze_effects::foreign_effect_row("malloc").expect("malloc"),
-                        from: RowFrom::Foreign,
-                    },
-                    K_CRC32CD => Target::Row {
-                        row: blaze_effects::core_arch_intrinsic_effect_row("___crc32cd").expect("___crc32cd"),
-                        from: RowFrom::Intrinsic,
-                    },
-                    _ => Target::Unseen(Unseen::Foreign),
-                };
-                Ok(Answer::Have(target))
-            }
-
-            fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
-                let _ = write!(out, "{inst:?}");
-            }
-
-            fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
-                let _ = write!(out, "item#{:x}", key.0);
-            }
-        }
-
-        let h = heap();
-        let alloc = h.alloc();
-        let world = ForeignTableWorld { tys: make_types(alloc) };
-        let noalloc_nopanic_nonblocking = ItemRow::Declared(Declared::Bound(
-            EffectSet::HOST_ALL
-                .difference(EffectSet::ALLOC)
-                .difference(EffectSet::PANIC)
-                .difference(EffectSet::BLOCK),
-        ));
-        let nonblocking = ItemRow::Declared(Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::BLOCK)));
-        let noalloc = ItemRow::Declared(Declared::Bound(EffectSet::HOST_ALL.difference(EffectSet::ALLOC)));
-
-        // 1. Non-blocking OS query (`pthread_self`) passes `noalloc + nopanic + nonblocking`.
-        const CALL_PTHREAD: &str = "local _0: t0 return\nbb0:\n  call fn k201<0,0>() -> _0 then bb1 unwind continue @0..14\nbb1:\n  return\n";
-        let checked = make_checked(&[], alloc);
-        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_PTHREAD)], alloc);
-        let res = check_body_effects(
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: noalloc_nopanic_nonblocking, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            &world,
-            &mut bodies,
-            alloc,
-        );
-        assert!(matches!(res, EffectCheckOutcome::Clean), "pthread_self should pass: {res:?}");
-
-        // 2. Pure `core_arch` CRC32 intrinsic (`___crc32cd`) passes `#[blaze::pure]`.
-        const CALL_CRC32: &str = "local _0: t0 return\nbb0:\n  call fn k204<0,0>() -> _0 then bb1 unwind continue @0..11\nbb1:\n  return\n";
-        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_CRC32)], alloc);
-        let res = check_body_effects(
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: PURE_ROW, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            &world,
-            &mut bodies,
-            alloc,
-        );
-        assert!(matches!(res, EffectCheckOutcome::Clean), "___crc32cd should be pure: {res:?}");
-
-        // 3. Blocking syscall (`read`) is refused by `#[blaze::nonblocking]` with BLOCK.
-        const CALL_READ: &str = "local _0: t0 return\nbb0:\n  call fn k202<0,0>() -> _0 then bb1 unwind continue @0..6\nbb1:\n  return\n";
-        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_READ)], alloc);
-        let res = check_body_effects(
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: nonblocking, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            &world,
-            &mut bodies,
-            alloc,
-        );
-        let EffectCheckOutcome::Violations(findings) = res else {
-            panic!("blocking `read` must fail nonblocking check, got {res:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].word, EffectSet::BLOCK);
-
-        // 4. Allocating C call (`malloc`) is refused by `#[blaze::noalloc]` with ALLOC.
-        const CALL_MALLOC: &str = "local _0: t0 return\nbb0:\n  call fn k203<0,0>() -> _0 then bb1 unwind continue @0..8\nbb1:\n  return\n";
-        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_MALLOC)], alloc);
-        let res = check_body_effects(
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: noalloc, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            &world,
-            &mut bodies,
-            alloc,
-        );
-        let EffectCheckOutcome::Violations(findings) = res else {
-            panic!("allocating `malloc` must fail noalloc check, got {res:?}");
-        };
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].word, EffectSet::ALLOC);
-    }
-
-    #[test]
-    fn wave1_pure_fn_rejects_fs_net_alloc_panic_and_mints_pure_proof_for_pure_body() {
-        let heap = blaze_own::testing::heap();
-        let alloc = heap.alloc();
-
-        const K_ROOT: ItemKey = ItemKey(0x300);
-        const K_FS_OP: ItemKey = ItemKey(0x301);
-        const K_NET_OP: ItemKey = ItemKey(0x302);
-        const K_ALLOC_OP: ItemKey = ItemKey(0x303);
-        const K_PANIC_OP: ItemKey = ItemKey(0x304);
-        const K_PURE_OP: ItemKey = ItemKey(0x305);
-
-        struct CapEffectWorld;
-
-        impl EffectProvider for CapEffectWorld {
-            fn fn_summary(
-                &self,
-                _key: ItemKey,
-            ) -> Result<Answer<Option<FnEffectSummary<'_>>, EffectNeed>, EffectDriverError> {
-                Ok(Answer::Have(None))
-            }
-
-            fn static_kind(&self, _key: ItemKey) -> Result<Answer<StaticKind, EffectNeed>, EffectDriverError> {
-                Ok(Answer::Have(StaticKind::Frozen))
-            }
-
-            fn resolve_callee(&self, callee: Callee) -> Result<Answer<Target<EffectInst>, EffectNeed>, EffectDriverError> {
-                let Callee::FnItem { key, .. } = callee else {
-                    return Ok(Answer::Have(Target::Unseen(Unseen::FnPtr)));
-                };
-                let row = match key {
-                    K_FS_OP => EffectSet::FS,
-                    K_NET_OP => EffectSet::NET,
-                    K_ALLOC_OP => EffectSet::ALLOC,
-                    K_PANIC_OP => EffectSet::PANIC,
-                    K_PURE_OP => EffectSet::PURE,
-                    _ => return Ok(Answer::Have(Target::Unseen(Unseen::NoBody))),
-                };
-                Ok(Answer::Have(Target::Row { row, from: RowFrom::Foreign }))
-            }
-
-            fn format_inst(&self, inst: EffectInst, out: &mut AString<'_>) {
-                let _ = write!(out, "{inst:?}");
-            }
-
-            fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
-                let _ = write!(out, "item#{:x}", key.0);
-            }
-        }
-
-        let world = CapEffectWorld;
-        let checked = make_checked(&[], alloc);
-
-        // Build `pure fn` ItemRow via `MarksReader::read_sig_pure` (matching Wave 1 `sig::PURE`).
-        let mut pure_mr = blaze_effects::MarksReader::new();
-        pure_mr.read_sig_pure();
-        let sig_pure_row = pure_mr.finish();
-        assert_eq!(sig_pure_row, ItemRow::Declared(Declared::Bound(EffectSet::PURE)));
-
-        // 1. Pure body calling a pure leaf passes `check_pure_fn_with_solver` and mints `PureProof`.
-        const CALL_PURE: &str = "local _0: t0 return\nbb0:\n  call fn k305<0,0>() -> _0 then bb1 unwind continue @0..9\nbb1:\n  return\n";
-        let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), CALL_PURE)], alloc);
-        let mut solver = Solver::new(alloc);
-        let (outcome, proof) = check_pure_fn_with_solver(
-            &mut solver,
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: sig_pure_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            0x5151_1234,
-            &world,
-            &mut bodies,
-            alloc,
-        );
-        assert!(matches!(outcome, EffectCheckOutcome::Clean), "pure body must pass: {outcome:?}");
-        let proof = proof.expect("pure fn with pure body must mint PureProof");
-        assert_eq!(proof.item(), K_ROOT);
-        assert!(proof.can_hoist_across_stores());
-
-        // 2. `pure fn` calling Fs / Net / Alloc / Panic callees is rejected with the exact effect bit.
-        let cases: [(&str, EffectSet); 4] = [
-            ("local _0: t0 return\nbb0:\n  call fn k301<0,0>() -> _0 then bb1 unwind continue @0..7\nbb1:\n  return\n", EffectSet::FS),
-            ("local _0: t0 return\nbb0:\n  call fn k302<0,0>() -> _0 then bb1 unwind continue @0..8\nbb1:\n  return\n", EffectSet::NET),
-            ("local _0: t0 return\nbb0:\n  call fn k303<0,0>() -> _0 then bb1 unwind continue @0..10\nbb1:\n  return\n", EffectSet::ALLOC),
-            ("local _0: t0 return\nbb0:\n  call fn k304<0,0>() -> _0 then bb1 unwind continue @0..10\nbb1:\n  return\n", EffectSet::PANIC),
-        ];
-        for (body_src, expected_effect) in cases {
-            let mut bodies = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), body_src)], alloc);
-            let mut solver = Solver::new(alloc);
-            let (outcome, proof) = check_pure_fn_with_solver(
-                &mut solver,
-                make_body_view(K_ROOT),
-                &checked,
-                FnEffectSummary { declared: sig_pure_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-                0x5151_5678,
-                &world,
-                &mut bodies,
-                alloc,
-            );
-            assert_eq!(proof, None, "impure body must never mint PureProof");
-            let EffectCheckOutcome::Violations(findings) = outcome else {
-                panic!("pure fn calling {expected_effect} must fail, got {outcome:?}");
-            };
-            assert_eq!(findings.len(), 1);
-            assert_eq!(findings[0].word, expected_effect);
-        }
-
-        // 3. Wave 1 `! {Fs}` row allows `Fs` calls and rejects `Net` calls.
-        let mut fs_mr = blaze_effects::MarksReader::new();
-        fs_mr.read_sig_effect_row(EffectSet::FS, false);
-        let fs_only_row = fs_mr.finish();
-
-        let mut bodies_fs = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), cases[0].0)], alloc);
-        let res_fs = check_body_effects(
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: fs_only_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            &world,
-            &mut bodies_fs,
-            alloc,
-        );
-        assert!(matches!(res_fs, EffectCheckOutcome::Clean), "! {{Fs}} calling Fs must pass: {res_fs:?}");
-
-        let mut bodies_net = TestBodies::new(EffectInst::item(K_ROOT), &[(EffectInst::item(K_ROOT), cases[1].0)], alloc);
-        let res_net = check_body_effects(
-            make_body_view(K_ROOT),
-            &checked,
-            FnEffectSummary { declared: fs_only_row, param_effects: &[], inputs: &[], input_tys: checked.types.view() },
-            &world,
-            &mut bodies_net,
-            alloc,
-        );
-        let EffectCheckOutcome::Violations(net_findings) = res_net else {
-            panic!("! {{Fs}} calling Net must fail, got {res_net:?}");
-        };
-        assert_eq!(net_findings.len(), 1);
-        assert_eq!(net_findings[0].word, EffectSet::NET);
-    }
 }

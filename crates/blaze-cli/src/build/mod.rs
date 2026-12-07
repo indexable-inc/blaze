@@ -79,7 +79,7 @@ use walk::{
     run_export_walk_phase, seed_export_walk_roots,
 };
 use walk_cache::{
-    EXPORT_VERIFIED_DOMAIN, ExportUnifiedState, RowOutcome, WALK_ROW_SCRATCH_FRAME,
+    EXPORT_VERIFIED_DOMAIN, RowOutcome, WALK_ROW_SCRATCH_FRAME,
     WalkEdgeRecorder, build_program_shape_for_target, checkpoint_export_roots, export_lto_machine,
 };
 
@@ -383,7 +383,6 @@ struct ExportSummary<'f> {
     shared_front_stats: SharedLazyFrontStats,
     completeness: completeness::Stats,
     eager_target_bodies_skipped: usize,
-    unified_stats: crate::run_parent::UnifiedFastPathStats,
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
@@ -458,9 +457,9 @@ fn load_export_pgo<D: blaze_core::Driver>(
 /// Runs Lane A (whole-program reachability walk + codegen) and Lane B (target-package
 /// completeness drain) concurrently over one shared `SharedLazyFront` singleflight cache,
 /// joining Lane B before returning so no target type/borrow error can slip past linking.
-fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, 'uh, 'ut, D: blaze_core::Driver>(
+fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
     walk_inputs: &WalkInputs<'r, 'f, 'p, 'n, 's>,
-    walk_state: &mut WalkState<'a, 'm, 'n, 'uh, 'ut, D>,
+    walk_state: &mut WalkState<'a, 'm, 'n, D>,
     package: &'r str,
     defer_target_bodies: bool,
     err: &'r Out,
@@ -806,19 +805,7 @@ fn export_program<'f>(
         maker.enable_lto_lir_only(machine, heap.shared());
     }
     let sync_typed_export = crate::engine_body_record::SyncTypedFrom { records: standing.records(), ids: ids.lookup() };
-    let dep_bzir_pool = DepBodyIrPool::new_in(heap.shared());
-    let unified = ExportUnifiedState::new(
-        sync_typed_export,
-        crates.snapshot(),
-        &dep_bzir_pool,
-        &shared_front,
-        names.records,
-        builder,
-        walk_lto_capture.map(|(m, _, _)| m),
-        walk_lto_capture.map_or(EmitMode::Full, |(_, _, mode)| mode),
-        heap.shared(),
-    );
-
+    let dep_air_pool = DepBodyIrPool::new_in(heap.shared());
     let row_lir_keys = with alloc = heap.alloc() { crate::guarded::Scratch::new() };
     let pending_typed_batches: Vec<crate::engine_body_record::WorkerTypedBatch, SharedAlloc<'static>> =
         Vec::new_in(heap.shared());
@@ -839,7 +826,6 @@ fn export_program<'f>(
         dep_typed_program,
         dep_typed_toolchain,
         maker,
-        unified,
         verified,
         edge_recorder,
         scratch,
@@ -855,7 +841,7 @@ fn export_program<'f>(
             root,
             crates,
             sync_typed_export,
-            dep_bzir_pool: &dep_bzir_pool,
+            dep_air_pool: &dep_air_pool,
             shared_front: &shared_front,
             impl_shelf,
             maker_procs: &maker_procs,
@@ -897,7 +883,6 @@ fn export_program<'f>(
         mut dep_typed_program,
         mut dep_typed_toolchain,
         mut maker,
-        unified,
         verified,
         edge_recorder,
         scratch,
@@ -941,7 +926,7 @@ fn export_program<'f>(
         root,
         crates,
         sync_typed_export,
-        &dep_bzir_pool,
+        &dep_air_pool,
         &shared_front,
         impl_shelf,
         names.records,
@@ -972,7 +957,6 @@ fn export_program<'f>(
         &mut dep_typed_program,
         &mut dep_typed_toolchain,
         &mut maker,
-        unified,
         verified,
         edge_recorder,
         scratch,
@@ -1254,7 +1238,6 @@ fn export_program<'f>(
         shared_front_stats: shared_front.stats(),
         completeness,
         eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
-        unified_stats: lto_phase.unified_stats,
     })
 }
 
@@ -1475,16 +1458,6 @@ fn print_summary(
                     sf.poly_usage_puts,
                     sf.poly_canonicalized_calls,
                     sf.poly_generic_calls,
-                ),
-            )?;
-        }
-        let us = summary.unified_stats;
-        if us.unified_hits + us.legacy_fallback > 0 {
-            err.line(
-                cx,
-                format_args!(
-                    "build unified-ir: hits={} legacy_fallback={}",
-                    us.unified_hits, us.legacy_fallback
                 ),
             )?;
         }

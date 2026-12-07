@@ -816,12 +816,12 @@ fn dedup_walked(records: &mut blaze_own::cap::Vec<Walked<'_>>) {
 
 /// Classification of a `Namespace::PUBLIC` record walked under `tool.<toolchain>` (`std` + `bstd`
 /// transitive closure published to R2 / folder origins).
-#[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
+#[cfg(any(test, feature = "publish"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolchainRecordKind {
     /// Checked/typechecked body record (`CHECKED_RECORD_MAGIC` or `BZR1`-enveloped `Typed`).
     Typed,
-    /// Unified MIR / body IR record (`BZIR01\0\0`).
+    /// Structurally validated AIR record (`BZAIR01`).
     BodyIr,
     /// Pre-LTO verified LIR payload (`BLZLIR02`).
     Lir,
@@ -836,7 +836,7 @@ pub(crate) enum ToolchainRecordKind {
 }
 
 /// Counts of `Namespace::PUBLIC` toolchain records (`std` + `bstd` transitive closure) by kind.
-#[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
+#[cfg(any(test, feature = "publish"))]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct ToolchainRecordCounts {
     pub typed: usize,
@@ -848,18 +848,18 @@ pub(crate) struct ToolchainRecordCounts {
     pub drive_other: usize,
 }
 
-#[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
+#[cfg(any(test, feature = "publish"))]
 impl ToolchainRecordCounts {
-    /// Returns `true` when any prebuilt `std` + `bstd` artifact (`Typed`, `BZIR01`, `BLZLIR02`,
+    /// Returns `true` when any prebuilt `std` + `bstd` artifact (`Typed`, `BZAIR01`, `BLZLIR02`,
     /// opt `CodeRecord`, or `CodeEntry`) is present in the published set.
     pub(crate) fn has_std_bstd_artifacts(self) -> bool {
         self.typed > 0 || self.body_ir > 0 || self.lir > 0 || self.opt_code > 0 || self.code_entries > 0
     }
 }
 
-/// Classifies one walked toolchain record by its `(tag, bytes)` header so `blaze store publish`
-/// can account for `std` + `bstd` `Typed`, `BZIR01`, `BLZLIR02`, and opt `CodeRecord` coverage.
-#[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
+/// Classifies a walked toolchain record so `blaze store publish`
+/// can account for `std` + `bstd` `Typed`, `BZAIR01`, `BLZLIR02`, and opt `CodeRecord` coverage.
+#[cfg(any(test, feature = "publish"))]
 pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainRecordKind {
     if ReservedTag::Expansion.is(tag) {
         return ToolchainRecordKind::Expansion;
@@ -878,7 +878,7 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
         }
         return ToolchainRecordKind::CodeEntry;
     }
-    if bytes.starts_with(&blaze_body::UNIFIED_MAGIC) {
+    if blaze_air::tys::open_air_record(bytes).is_ok() {
         return ToolchainRecordKind::BodyIr;
     }
     if bytes.starts_with(&blaze_typeck::checked_record::CHECKED_RECORD_MAGIC)
@@ -890,7 +890,7 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
 }
 
 /// Summarizes all `Namespace::PUBLIC` records in `walked` by [`ToolchainRecordKind`].
-#[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "used by `blaze store publish` and tests"))]
+#[cfg(any(test, feature = "publish"))]
 pub(crate) fn summarize_toolchain_records(walked: &[Walked<'_>]) -> ToolchainRecordCounts {
     let mut counts = ToolchainRecordCounts::default();
     for item in walked {
@@ -914,7 +914,7 @@ pub(crate) fn summarize_toolchain_records(walked: &[Walked<'_>]) -> ToolchainRec
 /// layout sorts): through each index it names to each key the index holds. Deduplicates repeated
 /// keys across indexes and resolves any `PointerTag` entries pointing at `ReservedTag::Code`
 /// targets cleanly. No root: nothing.
-#[cfg_attr(not(any(test, feature = "publish")), allow(dead_code, reason = "called by `blaze store publish`, in a trusted builder's blaze (the `publish` feature)"))]
+#[cfg(any(test, feature = "publish"))]
 pub(crate) fn walk_toolchain<'l, D: Driver>(lent: &'l Lent<D, StoreAlloc>, toolchain: ToolchainId, out: &mut std::vec::Vec<Walked<'l>, StoreAlloc>) -> Result<(), PublishedError> {
     let root = RootName::toolchain(toolchain);
     let store = |why| PublishedError::Store { root, why };
@@ -1542,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn walk_toolchain_walks_std_bstd_typed_bzir_blzlir_and_opt_public_records() {
+    fn walk_toolchain_walks_std_bstd_typed_air_blzlir_and_opt_public_records() {
         let io = Io::simulated(SimWorld::new(79, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let fs = io.need_fs().expect("fs");
@@ -1553,7 +1553,7 @@ mod tests {
         let tc = ToolchainId([0x44; 32]);
 
         let typed_key = CasKey(ContentId([0x01; 32]));
-        let bzir_key = CasKey(ContentId([0x02; 32]));
+        let air_key = CasKey(ContentId([0x02; 32]));
         let lir_key = CasKey(ContentId([0x03; 32]));
         let opt_key = CasKey(ContentId([0x04; 32]));
         let local_key = CasKey(ContentId([0x05; 32]));
@@ -1561,8 +1561,7 @@ mod tests {
 
         let mut typed_bytes = blaze_typeck::checked_record::CHECKED_RECORD_MAGIC.to_vec();
         typed_bytes.extend_from_slice(b"std-typed-payload");
-        let mut bzir_bytes = blaze_body::UNIFIED_MAGIC.to_vec();
-        bzir_bytes.extend_from_slice(b"bstd-bzir-payload");
+        let air_bytes = crate::engine_body_record::test_air_body(42, alloc);
         let mut lir_bytes = blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC.to_vec();
         lir_bytes.extend_from_slice(b"std-bstd-lir-payload");
 
@@ -1572,7 +1571,7 @@ mod tests {
         blaze_tier::record::encode(&blaze_tier::record::seal(opt_rec).expect("seal opt code record"), &mut opt_buf);
 
         lent.put(&typed_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &typed_bytes).expect("put typed");
-        lent.put(&bzir_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &bzir_bytes).expect("put bzir");
+        lent.put(&air_key, Namespace::PUBLIC, ReservedTag::Drive.tag(), &air_bytes).expect("put air");
         lent.put(&lir_key, Namespace::PUBLIC, ReservedTag::Code.tag(), &lir_bytes).expect("put blzlir");
         lent.put(&opt_key, Namespace::PUBLIC, ReservedTag::Code.tag(), opt_buf.as_slice()).expect("put opt");
         lent.put(&local_key, Namespace::LOCAL, ReservedTag::Drive.tag(), &typed_bytes).expect("put local");
@@ -1581,7 +1580,7 @@ mod tests {
         let root_name = super::RootName::toolchain(tc);
         // Include a duplicate key across indexes and a PointerTag key to verify dedup + pointer resolution.
         let idx1 = lent
-            .index(&[typed_key, bzir_key, lir_key, opt_key, local_key])
+            .index(&[typed_key, air_key, lir_key, opt_key, local_key])
             .expect("index toolchain records");
         let idx2 = lent
             .index(&[opt_key, ptr_key])
@@ -1594,7 +1593,7 @@ mod tests {
         super::walk_toolchain(&lent, tc, &mut walked).expect("walk_toolchain");
         let counts = super::summarize_toolchain_records(&walked);
         assert_eq!(counts.typed, 1, "std/bstd Typed PUBLIC record");
-        assert_eq!(counts.body_ir, 1, "std/bstd BZIR01 PUBLIC record");
+        assert_eq!(counts.body_ir, 1, "std/bstd BZAIR01 PUBLIC record");
         assert_eq!(counts.lir, 1, "std/bstd BLZLIR02 PUBLIC record");
         assert_eq!(counts.opt_code, 1, "std/bstd opt CodeRecord PUBLIC record (deduped across direct + pointer)");
         assert!(counts.has_std_bstd_artifacts());

@@ -1,6 +1,7 @@
-use super::{Divergence, compare, compile_fixture, control::ReplayStream, execute, lower_in_place, rejected};
-use blaze_air::{AirFunc, AirToSink, Error, Op, Outcome, StageB, Ty};
+use super::{Divergence, Observation, compare, compile_fixture, control::ReplayStream, execute, lower_in_place, observe, reject_air, rejected};
+use blaze_air::{AirFunc, AirToSink, Error, Op, StageB};
 use blaze_sim::{Broken, Config, Planted, Tape};
+use blaze_zir::{Heap, LinearGuard};
 
 #[path = "closures.rs"]
 mod closures;
@@ -58,7 +59,8 @@ fn methods(tape: &Tape, plant: impl Planted<DispatchPlant>) -> Result<(), Broken
         let [biased, unbiased] = sites.as_slice() else { panic!("expected both default bodies"); };
         assert_eq!(stage_a.ops[biased + 1], Op::Add);
         assert_eq!(stage_a.ops[unbiased + 1], Op::Sub);
-        stage_a.ops[biased + 1] = stage_a.ops[unbiased + 1];
+        let replacement = stage_a.ops[unbiased + 1];
+        stage_a.ops[biased + 1] = replacement;
     }
     let stage_b = lower_in_place(SOURCE, stage_a)?;
     assert_dispatch(SOURCE, &stage_b, &[x, y], reference(x, y))
@@ -67,17 +69,24 @@ fn methods(tape: &Tape, plant: impl Planted<DispatchPlant>) -> Result<(), Broken
 fn assert_dispatch(source: &str, stage_b: &AirFunc<StageB>, args: &[i64], expected: i64)
     -> Result<(), Broken<Divergence>>
 {
-    let direct = execute(source, stage_b, args)?;
-    let proof = stage_b.verify().map_err(|why| rejected("verify dispatch", source, why))?;
-    let mut stream = ReplayStream { air: AirFunc::new(Vec::new(), Ty::Unit) };
+    let alloc = Heap::process().alloc();
+    let direct = execute(source, stage_b, args)?
+        .map_err(|why| reject_air("evaluate dispatch", source, why))?;
+    let proof = with alloc = alloc { stage_b.verify() }
+        .map_err(|why| reject_air("verify dispatch", source, why))?;
+    let mut stream = ReplayStream::new(alloc);
     AirToSink::emit(&proof, &mut stream).map_err(|why| rejected("stream dispatch", source, why))?;
-    let replay = lower_in_place(source, stream.air)?;
-    let replay = replay.verify().map_err(|why| rejected("verify replay", source, why))?;
-    for result in [direct, replay.evaluate(args)] {
+    let replay = lower_in_place(source, stream.finish())?;
+    let replay = with alloc = alloc { replay.verify() }
+        .map_err(|why| reject_air("verify replay", source, why))?;
+    let replay = with alloc = alloc { replay.evaluate(args) }
+        .map(|outcome| observe(outcome, alloc))
+        .map_err(|why| reject_air("evaluate replay", source, why))?;
+    for actual in [direct, replay] {
         compare(
             source,
-            Outcome { value: expected, drops: Vec::new() },
-            result.map_err(|why| rejected("evaluate dispatch", source, why))?,
+            Observation { value: expected, drops: Vec::new() },
+            actual,
             blaze_sim::NoPlant,
         )?;
     }
@@ -88,13 +97,18 @@ fn assert_dispatch(source: &str, stage_b: &AirFunc<StageB>, args: &[i64], expect
 fn trait_impl_method_dispatch_matches_rust() {
     blaze_sim::check(Config::cases(128), |tape| methods(tape, blaze_sim::NoPlant));
 
+    let alloc = Heap::process().alloc();
     let immutable = SOURCE.replace("let mut meter:", "let meter:");
     let stage_a = compile_fixture(&immutable).expect("resolve immutable receiver");
-    assert!(matches!(stage_a.lower(), Err(Error::Immutable { .. })));
+    let error = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
+        .map(super::guard_air).err().expect("reject immutable receiver");
+    assert!(error.describe(alloc, |error| matches!(error, Error::Immutable { .. })));
 
     let consumed = SOURCE.replace("Meter::finish(meter) +", "meter.finish() + meter.read(y) +");
     let stage_a = compile_fixture(&consumed).expect("resolve consumed receiver");
-    assert!(matches!(stage_a.lower(), Err(Error::Uninitialized { .. })));
+    let error = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
+        .map(super::guard_air).err().expect("reject consumed receiver");
+    assert!(error.describe(alloc, |error| matches!(error, Error::Uninitialized { .. })));
 }
 
 #[test]

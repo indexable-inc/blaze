@@ -83,7 +83,10 @@ impl Statics {
 /// it is a place at that symbol (code_records.rs `InstanceNames::c_statics`). secp256k1-sys's
 /// `extern "C" { pub static secp256k1_context_no_precomp: *const Context; }` was evaluated
 /// as a Rust static and refused for its missing initializer (tempo t1855d).
-pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bodies: impl Iterator<Item = &'c Checked<'static>>) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
+pub fn static_values<'c, 'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    bodies: impl Iterator<Item = &'c Checked<'static>>,
+) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
     // The work list, the done set and the refusals live across `ensure_want`, which may check
     // bodies and so reset the per-body scratch (`work_alloc`), and the refusals are returned:
     // they take the store's own allocator.
@@ -107,7 +110,11 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, bod
         let Err(at) = done.binary_search(&k) else { continue };
         done.insert(at, k);
         if done.len() > MOST_STATICS {
-            refused.push((k, format!("more than {MOST_STATICS} statics reached (the work list's bound)").into_boxed_str()));
+            refused.push((
+                k,
+                format!("more than {MOST_STATICS} statics reached (the work list's bound)")
+                    .into_boxed_str(),
+            ));
             break;
         }
         let mut out = blaze_own::String::new_in(lists);
@@ -158,15 +165,27 @@ enum StaticHeadError {
 ///   evaluated as a Rust constant body).
 /// - `Ok(None)`: `k` is a Rust static (`out` untouched).
 /// - `Err(())`: `k`'s head or attributes were refused; the refusal words are written into `out`.
-pub(crate) fn foreign_static_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: ItemKey, out: &mut blaze_own::String<Alloc<'a>>) -> Result<Option<StaticItem>, ()> {
+pub(crate) fn foreign_static_of<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    k: ItemKey,
+    out: &mut blaze_own::String<Alloc<'a>>,
+) -> Result<Option<StaticItem>, ()> {
     out.clear();
     if let Err(err) = ensure_static_head(r, k) {
         match err {
             StaticHeadError::Want(e) => {
                 let _ = core::fmt::write(out, format_args!("{e}"));
             }
-            StaticHeadError::Ensure(want, super::program::WantError::Const { key: c, error: e }) => {
-                let _ = core::fmt::write(out, format_args!("static head asked {want:?}: the constant {c:x} its head names: {e:?}"));
+            StaticHeadError::Ensure(
+                want,
+                super::program::WantError::Const { key: c, error: e },
+            ) => {
+                let _ = core::fmt::write(
+                    out,
+                    format_args!(
+                        "static head asked {want:?}: the constant {c:x} its head names: {e:?}"
+                    ),
+                );
             }
             StaticHeadError::Ensure(want, super::program::WantError::Head(e)) => {
                 let shown = super::item_shown::head_error_shown(r.names, &e);
@@ -197,7 +216,10 @@ pub(crate) fn foreign_static_of<'n, 'a, S: NamesSource<'n>>(r: &mut Records<'_, 
 /// Ensures static `k`'s head is filed in `r.store.fns` and `r.store.statics` (including for
 /// cold cached-`Typed` runs and transitive `DataTarget::Static` relocations pointing to foreign
 /// statics whose heads were never loaded by `check_body`), via the shared [`super::program::ensure_want`].
-fn ensure_static_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: ItemKey) -> Result<(), StaticHeadError> {
+fn ensure_static_head<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    k: ItemKey,
+) -> Result<(), StaticHeadError> {
     if r.store.fns.contains_key(&k) && r.store.statics.contains_key(&k) {
         return Ok(());
     }
@@ -207,7 +229,10 @@ fn ensure_static_head<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: Ite
 
 /// Static `k`'s record (copied out of the evaluator's arena) and its kind. The run's static
 /// rows (lazy/fill.rs `static_value`) ask one static by this, the work list above many.
-pub(crate) fn one_static<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: ItemKey) -> Result<(DataRecord<Global>, StaticItem), Box<str>> {
+pub(crate) fn one_static<'n, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    k: ItemKey,
+) -> Result<(DataRecord<Global>, StaticItem), Box<str>> {
     let Some((consts, prepared)) = r.consts.take() else {
         return Err(Box::from("no evaluator: the program's records hold none"));
     };
@@ -228,7 +253,14 @@ pub(crate) fn one_static<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: 
     if extern_weak {
         return Err("`#[linkage = \"extern_weak\"]` is only supported on foreign statics".into());
     }
-    Ok((record, StaticItem { thread_local: thread_local && !single_threaded_wasm, mutable: matches!(m, tc::Mutbl::Mut), extern_weak: false }))
+    Ok((
+        record,
+        StaticItem {
+            thread_local: thread_local && !single_threaded_wasm,
+            mutable: matches!(m, tc::Mutbl::Mut),
+            extern_weak: false,
+        },
+    ))
 }
 
 /// Static `k`'s kind when an `extern` block declares it: its head's mutability, nothing
@@ -236,13 +268,18 @@ pub(crate) fn one_static<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, k: 
 /// `#[thread_local]` is refused on multi-threaded targets (no foreign TLS is built), while on
 /// single-threaded WebAssembly targets (`target_family = "wasm"` without `target_feature = "atomics"`)
 /// thread-locals are plain statics.
-pub(crate) fn foreign_kind<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -> Result<StaticItem, Box<str>> {
+pub(crate) fn foreign_kind<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    k: ItemKey,
+) -> Result<StaticItem, Box<str>> {
     let Some(&m) = r.store.statics.get(&k) else {
         return Err(Box::from("no static head in the store (heads.rs `Store::statics`)"));
     };
     let (thread_local, extern_weak, single_threaded_wasm) = static_attrs_of(r, k)?;
     if thread_local && !single_threaded_wasm {
-        return Err(Box::from("a `#[thread_local]` static an `extern` block declares: no foreign thread-local is built (statics.rs `foreign_kind`)"));
+        return Err(Box::from(
+            "a `#[thread_local]` static an `extern` block declares: no foreign thread-local is built (statics.rs `foreign_kind`)",
+        ));
     }
     Ok(StaticItem { thread_local: false, mutable: matches!(m, tc::Mutbl::Mut), extern_weak })
 }
@@ -251,11 +288,17 @@ pub(crate) fn foreign_kind<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: It
 /// (its attribute rows, read as program.rs `symbols_of` reads a fn's; any other `#[linkage]`
 /// but `external` is refused, program.rs `Linkage::carried`), plus whether its crate
 /// targets single-threaded WebAssembly (`target_family = "wasm"` without `target_feature = "atomics"`).
-fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -> Result<(bool, bool, bool), Box<str>> {
+pub(super) fn static_attrs_of<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    k: ItemKey,
+) -> Result<(bool, bool, bool), Box<str>> {
     let refuse = |why: String| Box::<str>::from(format!("its attributes: {why}"));
     let f = r.store.fns.get(&k).ok_or_else(|| refuse(String::from("no head in the store")))?;
-    let krate = r.names.crate_of(f.lib).ok_or_else(|| refuse(format!("no crate holds {:x}", f.lib)))?;
-    let atoms = r.names.cfg_atoms(krate).ok_or_else(|| refuse(format!("crate {krate}'s cfg was not answered by the names source")))?;
+    let krate =
+        r.names.crate_of(f.lib).ok_or_else(|| refuse(format!("no crate holds {:x}", f.lib)))?;
+    let atoms = r.names.cfg_atoms(krate).ok_or_else(|| {
+        refuse(format!("crate {krate}'s cfg was not answered by the names source"))
+    })?;
     let mut is_wasm = false;
     let mut has_atomics = false;
     for &(name, value) in atoms {
@@ -266,9 +309,16 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
         }
     }
     let single_threaded_wasm = is_wasm && !has_atomics;
-    let edition = r.names.edition_of(krate).ok_or_else(|| refuse(format!("crate {krate}'s edition was not answered by the names source")))?;
-    let sig = blaze_lower::lower_signature(f.text, edition, &mut CrateCfg::of(r.names, krate, atoms), r.store.work_alloc())
-        .map_err(|_| refuse(String::from("its signature needs a `cfg` the crate does not answer")))?;
+    let edition = r.names.edition_of(krate).ok_or_else(|| {
+        refuse(format!("crate {krate}'s edition was not answered by the names source"))
+    })?;
+    let sig = blaze_lower::lower_signature(
+        f.text,
+        edition,
+        &mut CrateCfg::of(r.names, krate, atoms),
+        r.store.work_alloc(),
+    )
+    .map_err(|_| refuse(String::from("its signature needs a `cfg` the crate does not answer")))?;
     let v = sig.view();
     let mut thread_local = false;
     let mut extern_weak = false;
@@ -282,10 +332,17 @@ fn static_attrs_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, k: ItemKey) -
             // Every value read, none taken as absent (program.rs `linkage_of`): `external` is
             // what the static already is, `extern_weak` is a foreign static's (refused on a Rust
             // static by `one_static`), and the rest are refused.
-            match super::program::linkage_of(a.meta, text(a.args)?).map_err(|refused| refuse(format!("{refused}")))? {
+            match super::program::linkage_of(a.meta, text(a.args)?)
+                .map_err(|refused| refuse(format!("{refused}")))?
+            {
                 super::program::Linkage::ExternWeak => extern_weak = true,
                 super::program::Linkage::External => {}
-                value => return Err(refuse(format!("{}", super::program::LinkageRefused::Unsupported { value }))),
+                value => {
+                    return Err(refuse(format!(
+                        "{}",
+                        super::program::LinkageRefused::Unsupported { value }
+                    )));
+                }
             }
         }
     }

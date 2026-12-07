@@ -122,25 +122,43 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
             // The scalar subset is admitted by the same compiler used by the DST.
             let stage_a = match compile(&file, item) {
                 Ok(stage) => stage,
-                Err(_) if !reference => continue,
-                Err(why) => return Err(format!("{}::{name}: compile: {why}", path.display())),
+                Err(why) if !reference => {
+                    why.drop_with(alloc);
+                    continue;
+                }
+                Err(why) => {
+                    return Err(why.describe(alloc, |why| {
+                        format!("{}::{name}: compile: {why}", path.display())
+                    }));
+                }
             };
             let identity = stage_a.buffer_identity();
-            let stage_b = stage_a
-                .lower()
-                .map_err(|why| format!("{}::{name}: lower: {why}", path.display()))?;
+            let stage_b = LinearGuard::new(
+                stage_a.lower().map_err(|why| {
+                    why.describe(alloc, |why| format!("{}::{name}: lower: {why}", path.display()))
+                })?,
+                |air: AirFunc<StageB>| air.drop_with(alloc),
+            );
             if identity != stage_b.buffer_identity() {
                 return Err(format!("{}::{name}: Stage A to B moved the buffer", path.display()));
             }
-            let proof = stage_b
-                .verify()
-                .map_err(|why| format!("{}::{name}: verify: {why}", path.display()))?;
+            let proof = stage_b.verify().map_err(|why| {
+                why.describe(alloc, |why| format!("{}::{name}: verify: {why}", path.display()))
+            })?;
             let bytes = proof.to_record(blaze_format::Own(alloc));
-            let reopened = AirFunc::<StageB>::read_record(&bytes)
-                .map_err(|why| format!("{}::{name}: {why}", path.display()))?;
-            let proof = reopened
-                .verify()
-                .map_err(|why| format!("{}::{name}: verify reopened AIR: {why}", path.display()))?;
+            let reopened = LinearGuard::new(
+                AirFunc::<StageB>::read_record(&bytes).map_err(|why| {
+                    let message = format!("{}::{name}: {why}", path.display());
+                    why.drop_with(alloc);
+                    message
+                })?,
+                |air: AirFunc<StageB>| air.drop_with(alloc),
+            );
+            let proof = reopened.verify().map_err(|why| {
+                why.describe(alloc, |why| {
+                    format!("{}::{name}: verify reopened AIR: {why}", path.display())
+                })
+            })?;
             let mut stream = StreamSummary::default();
             AirToSink::emit(&proof, &mut stream)
                 .map_err(|why| format!("{}::{name}: stream AIR: {why}", path.display()))?;
@@ -166,14 +184,17 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
                 assert_eq!(native.stats.lir_op_allocs, 0);
             }
             for &argument in leaf.arguments {
-                let actual = proof
-                    .evaluate(&[argument])
-                    .map_err(|why| format!("{}::{name}({argument}): {why}", leaf.name))?;
+                let actual = LinearGuard::new(
+                    proof.evaluate(&[argument]).map_err(|why| {
+                        why.describe(alloc, |why| format!("{}::{name}({argument}): {why}", leaf.name))
+                    })?,
+                    |outcome: blaze_air::Outcome| outcome.drop_with(alloc),
+                );
                 let expected = (leaf.reference)(argument);
                 if actual.value != expected || !actual.drops.is_empty() {
                     return Err(format!(
                         "{}::{name}({argument}): value {}, drops {:?}, expected {expected} and no drops",
-                        leaf.name, actual.value, actual.drops,
+                        leaf.name, actual.value, actual.drops.as_slice(),
                     ));
                 }
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
