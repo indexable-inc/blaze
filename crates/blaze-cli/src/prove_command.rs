@@ -6034,7 +6034,7 @@ fn resolve_check_verify_scope<'a, 'f>(
     let checkout = crate::checkout::checkout(dir, frame)?;
     let located = crate::run_package::locate_with_manifest(cx, fs, &checkout, manifest_path, frame)?;
     let root = located.root;
-    let effective_manifest = manifest_path.or(located.manifest);
+    let effective_manifest = located.manifest.or(manifest_path);
     let manifest_rel: &'f str = match effective_manifest {
         Some(mp) => frame.alloc_str(clean_rel(mp, frame).0.as_str()),
         None => "Cargo.toml",

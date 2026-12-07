@@ -319,27 +319,74 @@ pub fn toolchain_line(blaze_edition: bool, name: &str, package: &str) -> bool {
     blaze_edition && (name == "bstd" || package == "blaze-std")
 }
 
-/// Whether any member names a dependency outside the workspace and the toolchain: with none,
-/// the lock is not read and there is no graph to walk (units.rs `lay`).
+/// Whether any member or local path package names a dependency outside the checkout's local
+/// packages and the toolchain (or duplicate package names that require a lockfile to disambiguate):
+/// with none, the lock is not read and [`members_lock`] synthesizes the exact lock from the
+/// already-read manifests (units.rs `lay`).
 pub fn reaches_outside(units: &layout::Units<'_>) -> bool {
-    units.members.iter().any(|member| {
+    if !units.outside_patches.is_empty() {
+        return true;
+    }
+    let has_path_dir = |dir: &str| {
+        units.members.iter().any(|m| m.dir.as_str() == dir)
+            || units.path_packages.iter().any(|p| p.dir.as_str() == dir)
+    };
+    let dep_reaches_outside = |blaze: bool, dep: &layout::Dependency<'_>| {
+        if toolchain_line(blaze, dep.name.as_str(), dep.package.as_str()) {
+            return false;
+        }
+        match &dep.source {
+            layout::Source::Member(_) => false,
+            layout::Source::Path(dir) => !has_path_dir(dir.as_str()),
+            layout::Source::Registry { .. } | layout::Source::Git { .. } | layout::Source::Outside(_) => true,
+        }
+    };
+    for member in units.members.iter() {
         let blaze = member.edition.blaze.is_some();
-        member.dependencies.iter().any(|dep| !matches!(dep.source, layout::Source::Member(_)) && !toolchain_line(blaze, dep.name.as_str(), dep.package.as_str()))
-    })
+        if member.dependencies.iter().any(|dep| dep_reaches_outside(blaze, dep)) {
+            return true;
+        }
+    }
+    for pkg in units.path_packages.iter() {
+        let blaze = pkg.edition.blaze.is_some();
+        if pkg
+            .dependencies
+            .iter()
+            .filter(|dep| dep.kind != layout::DepKind::Dev)
+            .any(|dep| dep_reaches_outside(blaze, dep))
+        {
+            return true;
+        }
+    }
+    // Duplicate package names across members and path packages require Cargo.lock disambiguation.
+    for (i, a) in units.members.iter().chain(units.path_packages.iter()).enumerate() {
+        for b in units.members.iter().chain(units.path_packages.iter()).skip(i + 1) {
+            if a.name.as_str() == b.name.as_str() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// The lock a workspace that reaches nothing outside stands on: its members alone, each a path
-/// package with its member dependencies, in name order, as cargo writes it. Made from the
-/// manifests (already the layout's reads), so no file is read: a stale `Cargo.lock` beside such a
-/// workspace is never one, and the world (names.rs) is the toolchain's crates and the members.
+/// The lock a workspace that reaches nothing outside stands on: its members and local path
+/// packages alone, each a path package with its local dependencies, in name order, as cargo
+/// writes it. Made from the manifests (already the layout's reads), so no file is read: a stale
+/// `Cargo.lock` beside such a workspace is never one, and the world (names.rs) is the toolchain's
+/// crates and the local packages.
 pub fn members_lock<'f>(units: &layout::Units<'_>, frame: &'f Frame) -> &'f [u8] {
-    let mut order: Vec<usize, &Frame> = Vec::with_capacity_in(units.members.len(), frame);
-    order.extend(0..units.members.len());
-    order.sort_unstable_by(|a, b| units.members[*a].name.as_str().cmp(units.members[*b].name.as_str()));
+    let total = units.members.len() + units.path_packages.len();
+    let mut order: Vec<(bool, usize), &Frame> = Vec::with_capacity_in(total, frame);
+    order.extend((0..units.members.len()).map(|i| (false, i)));
+    order.extend((0..units.path_packages.len()).map(|i| (true, i)));
+    let pkg_of = |is_path: bool, idx: usize| -> &layout::Member<'_> {
+        if is_path { &units.path_packages[idx] } else { &units.members[idx] }
+    };
+    order.sort_unstable_by(|&(pa, a), &(pb, b)| pkg_of(pa, a).name.as_str().cmp(pkg_of(pb, b).name.as_str()));
     let mut text: Vec<u8, &'f Frame> = Vec::new_in(frame);
     text.extend_from_slice(b"version = 4\n");
-    for at in order.iter() {
-        let member = &units.members[*at];
+    for &(is_path, at) in order.iter() {
+        let member = pkg_of(is_path, at);
         text.extend_from_slice(b"\n[[package]]\nname = \"");
         text.extend_from_slice(member.name.as_str().as_bytes());
         text.extend_from_slice(b"\"\nversion = \"");
@@ -347,8 +394,22 @@ pub fn members_lock<'f>(units: &layout::Units<'_>, frame: &'f Frame) -> &'f [u8]
         text.extend_from_slice(b"\"\n");
         let mut deps: Vec<&str, &Frame> = Vec::new_in(frame);
         for dep in member.dependencies.iter() {
-            if let layout::Source::Member(index) = dep.source {
-                deps.push(units.members[index].name.as_str());
+            if is_path && dep.kind == layout::DepKind::Dev {
+                continue;
+            }
+            match &dep.source {
+                layout::Source::Member(index) => deps.push(units.members[*index].name.as_str()),
+                layout::Source::Path(dir) => {
+                    if let Some(target) = units
+                        .path_packages
+                        .iter()
+                        .chain(units.members.iter())
+                        .find(|p| p.dir.as_str() == dir.as_str())
+                    {
+                        deps.push(target.name.as_str());
+                    }
+                }
+                layout::Source::Registry { .. } | layout::Source::Git { .. } | layout::Source::Outside(_) => {}
             }
         }
         deps.sort_unstable();

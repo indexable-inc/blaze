@@ -2981,9 +2981,9 @@ pub(crate) fn profile_settings(
     profile: blaze_manifest::layout::profile::BuiltinProfile,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    const ROOT_MANIFEST: &str = "Cargo.toml";
+    let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = bstd::mem::Bytes::new_in(frame, "the root manifest");
-    root.read_all(cx, &bstd::path::Path::new(ROOT_MANIFEST)?, &mut bytes)?;
+    root.read_all(cx, &bstd::path::Path::new(root_manifest)?, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
     parse_profile_settings(text, profile, frame)
 }
