@@ -140,6 +140,7 @@ const HEAD_SURE = 0.024;
  */
 /** Reusable scratch buffers for fox clearance queries (module-level so `state.ts` ignores them). */
 const FOX_PUSH = new Float64Array(3);
+const FOX_PUSH_V3: V3 = [0, 0, 0];
 let FOX_WORKS_AVOID: Disc[] = [];
 let FOX_ROBOT_GROW: Float64Array | null = null;
 let FOX_ROBOT_OFF: boolean[] | null = null;
@@ -166,6 +167,59 @@ function foxRobotClear(hull: Hull, laidHand: number): { grow: Float64Array; off:
 		FOX_ROBOT_OFF![i] = pc.who !== WHO_HULL.robot || pc.bone === skipBone;
 	}
 	return { grow: FOX_ROBOT_GROW, off: FOX_ROBOT_OFF!, most: 0.035 };
+}
+
+/** Single enclosing sphere in head-local coordinates covering head, jaw, and both ears (for zero-alloc fast-path when `!this.head.ang`). */
+const headEnclosing = (() => {
+	let sph: { c: V3; r: number } | null = null;
+	return (): { c: V3; r: number } => {
+		if (sph) return sph;
+		const pts = headMesh(IDENT, 0, [0, 0], [0, 0], 1);
+		const c: V3 = [0, 0, 0];
+		for (const p of pts) {
+			c[0] += p[0] / pts.length;
+			c[1] += p[1] / pts.length;
+			c[2] += p[2] / pts.length;
+		}
+		let r2 = 0;
+		for (const p of pts) {
+			const dx = p[0] - c[0];
+			const dy = p[1] - c[1];
+			const dz = p[2] - c[2];
+			const d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 > r2) r2 = d2;
+		}
+		// Pad by 0.06 m to conservatively cover any jaw opening and ear swivel range.
+		sph = { c, r: Math.sqrt(r2) + 0.06 };
+		return sph;
+	};
+})();
+function headAllClear(headM: M4, shrink: number, hull: Hull, among: readonly Solid[], otherBalls: readonly Ball[], checkRobotHull: boolean): boolean {
+	const sp = headEnclosing();
+	const k = shrink;
+	const x = sp.c[0] * k;
+	const y = sp.c[1] * k;
+	const z = sp.c[2] * k;
+	const cx = headM[0] * x + headM[4] * y + headM[8] * z + headM[12];
+	const cy = headM[1] * x + headM[5] * y + headM[9] * z + headM[13];
+	const cz = headM[2] * x + headM[6] * y + headM[10] * z + headM[14];
+	const r = sp.r * k + HEAD_SURE;
+	const c: V3 = [cx, cy, cz];
+	if (!hull.ballClear(c, r, among) || cy < floorUnder(cx, cz, r)) return false;
+	if (checkRobotHull && hull.on[WHO_HULL.robot]) {
+		const rB = WHO_HULL.robot * 6;
+		const g = r + 0.04;
+		if (cx >= hull.bodyBox[rB] - g && cx <= hull.bodyBox[rB + 3] + g && cy >= hull.bodyBox[rB + 1] - g && cy <= hull.bodyBox[rB + 4] + g && cz >= hull.bodyBox[rB + 2] - g && cz <= hull.bodyBox[rB + 5] + g) return false;
+	}
+	for (let i = 0; i < otherBalls.length; i++) {
+		const o = otherBalls[i];
+		const d = o.r + r;
+		const dx = cx - o.p[0];
+		const dy = cy - o.p[1];
+		const dz = cz - o.p[2];
+		if (dx * dx + dy * dy + dz * dz < d * d) return false;
+	}
+	return true;
 }
 
 function headSure(pts: readonly V3[], hull: Hull, among: readonly Solid[], otherBalls: readonly Ball[], checkRobotHull: boolean): Uint8Array {
@@ -975,6 +1029,7 @@ export class Fox extends Walker {
 		// (Each bone's places tried in one ball first: those it answers for need no test of their own, `headSure`. A
 		// place the fit asks about is one of the last few calls' points: `Give.fit` tests what it just posed.)
 		const tried: { pts: V3[]; sure: Uint8Array }[] = [];
+		const headCrowd = (hAmong.length > 0 || robot || grounded) && (this.head.ang !== null || !headAllClear(foxHead(nb, base.chestH, base.pitch, pose).head, shrink, sim.hull, hAmong, fallbackLimbs, useRobotHull));
 		const hd = this.head.fit(
 			[pose.headYaw, pose.headPitch, pose.neck],
 			[-1.6, -1, -1],
@@ -993,9 +1048,13 @@ export class Fox extends Walker {
 							if (tried[q].sure[j]) return null;
 							break;
 						}
-				return sim.hull.clearancePush(p[0], p[1], p[2], R, hMask, hCtx, FOX_PUSH) ? [FOX_PUSH[0], FOX_PUSH[1], FOX_PUSH[2]] : null;
+				if (!sim.hull.clearancePush(p[0], p[1], p[2], R, hMask, hCtx, FOX_PUSH)) return null;
+				FOX_PUSH_V3[0] = FOX_PUSH[0];
+				FOX_PUSH_V3[1] = FOX_PUSH[1];
+				FOX_PUSH_V3[2] = FOX_PUSH[2];
+				return FOX_PUSH_V3;
 			},
-			hAmong.length > 0 || robot || grounded,
+			headCrowd,
 			moved,
 		);
 		if (hd) {
@@ -1058,12 +1117,16 @@ export class Fox extends Walker {
 			[...pose.tailYaw, ...pose.tailUp],
 			[-2.6, -2.4, -2.4, -1.3, -1.3, -1.3],
 			[2.6, 2.4, 2.4, 1.45, 1.45, 1.45],
-			(a) => tailHull(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]], fl, this.tailBuf).at,
+			(a) => tailHullAt(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]], fl, this.tailBuf),
 			(p, j, slack) => {
 				const R = rs[j] + slack;
 				// (Its root's two bones are against its rump: kept out of its own body from the second length on.)
 				const mask = j < ownFrom ? tBaseMask : tBaseMask | CLEAR.FOX_SELF;
-				return sim.hull.clearancePush(p[0], p[1], p[2], R, mask, tCtx, FOX_PUSH) ? [FOX_PUSH[0], FOX_PUSH[1], FOX_PUSH[2]] : null;
+				if (!sim.hull.clearancePush(p[0], p[1], p[2], R, mask, tCtx, FOX_PUSH)) return null;
+				FOX_PUSH_V3[0] = FOX_PUSH[0];
+				FOX_PUSH_V3[1] = FOX_PUSH[1];
+				FOX_PUSH_V3[2] = FOX_PUSH[2];
+				return FOX_PUSH_V3;
 			},
 			among.length > 0 || robot,
 			Math.hypot(tb[0] - this.tBase[0], tb[1] - this.tBase[1], tb[2] - this.tBase[2]),
@@ -3086,17 +3149,33 @@ const tailLiesFrom = () => tailOwnFrom() + Math.floor(tailBallCount()[2] / 2);
  * its bones' mesh (hull.ts `boneBalls`, the ones the check measures the drawn tail by), root to tip, their middles
  * and their radii. What its solver keeps out of things (`Fox.fitTail`). `buf` is scratch.
  */
-export function tailHull(tb: V3, hH: number, yaw: readonly number[], up: readonly number[], fluff: number, buf: number[]): { at: V3[]; radii: number[] } {
+const TAIL_MUL = new Float32Array(16);
+function tailHullAt(tb: V3, hH: number, yaw: readonly number[], up: readonly number[], fluff: number, buf: number[]): V3[] {
 	const fr = tailFrames(tb, hH, yaw, up);
-	const fl = scale(1, fluff, fluff);
 	buf.length = 0;
-	for (let i = 0; i < TAIL_BONES.length; i++) boneBalls(TAIL_BONES[i], mul(fr[i], fl), buf);
-	const at: V3[] = [];
-	const radii: number[] = [];
-	for (let k = 0; k < buf.length; k += 4) {
-		at.push([buf[k], buf[k + 1], buf[k + 2]]);
-		radii.push(buf[k + 3]);
+	for (let i = 0; i < TAIL_BONES.length; i++) {
+		const m = fr[i];
+		if (fluff === 1) {
+			boneBalls(TAIL_BONES[i], m, buf);
+		} else {
+			// Scale local Y and Z columns by `fluff` in place into `TAIL_MUL` (zero Float32Array allocation).
+			TAIL_MUL[0] = m[0]; TAIL_MUL[1] = m[1]; TAIL_MUL[2] = m[2]; TAIL_MUL[3] = m[3];
+			TAIL_MUL[4] = m[4] * fluff; TAIL_MUL[5] = m[5] * fluff; TAIL_MUL[6] = m[6] * fluff; TAIL_MUL[7] = m[7] * fluff;
+			TAIL_MUL[8] = m[8] * fluff; TAIL_MUL[9] = m[9] * fluff; TAIL_MUL[10] = m[10] * fluff; TAIL_MUL[11] = m[11] * fluff;
+			TAIL_MUL[12] = m[12]; TAIL_MUL[13] = m[13]; TAIL_MUL[14] = m[14]; TAIL_MUL[15] = m[15];
+			boneBalls(TAIL_BONES[i], TAIL_MUL, buf);
+		}
 	}
+	const n = buf.length >> 2;
+	const at = new Array<V3>(n);
+	for (let i = 0, k = 0; i < n; i++, k += 4) at[i] = [buf[k], buf[k + 1], buf[k + 2]];
+	return at;
+}
+export function tailHull(tb: V3, hH: number, yaw: readonly number[], up: readonly number[], fluff: number, buf: number[]): { at: V3[]; radii: number[] } {
+	const at = tailHullAt(tb, hH, yaw, up, fluff, buf);
+	const n = at.length;
+	const radii = new Array<number>(n);
+	for (let i = 0, k = 3; i < n; i++, k += 4) radii[i] = buf[k];
 	return { at, radii };
 }
 /**

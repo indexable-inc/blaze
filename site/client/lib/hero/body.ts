@@ -383,7 +383,13 @@ export class Give {
 		for (let i = 0; i < n; i++) this.lastPosed[i] = posed[i];
 		this.gave = false;
 		if (!crowd && !this.ang) {
-			this.pts = null;
+			if (toward) {
+				SCR_POSED.length = n;
+				for (let i = 0; i < n; i++) SCR_POSED[i] = posed[i];
+				this.pts = at(SCR_POSED);
+			} else {
+				this.pts = null;
+			}
 			this.prevOffJ.fill(0);
 			this.vel.fill(0);
 			this.off1 = null;
@@ -501,15 +507,20 @@ export class Give {
 		const stiff = this.stiff;
 		// Minimize E(θ) = ½ Σ r(u_j(θ))² + ½ Σ s_i (θ_i - aim_i)² via Gauss-Newton, where r(u) is the C¹ quadratic
 		// cushion on [CUSHION_M0, CUSHION_M1] with smooth steepening inside CUSHION_M0. Mutates `dst` in place.
-		const relax = (dst: number[], passes: number, wide = 0, useSpring = true, startPts: V3[] | null = null): V3[] => {
-			let curPts = startPts ?? at(dst);
-			for (let it = 0; it < passes; it++) {
+		const relax = (dst: number[], passes: number, wide = 0, useSpring = true, startPts: V3[] | null = null): { pts: V3[]; pen: number } => {
+			const scan = (pts: V3[]): { nc: number; contactE: number; pen: number } => {
 				let nc = 0;
+				let contactE = 0;
+				let pen = 0;
 				for (let j = 0; j < m; j++) {
-					const d = out(curPts[j], j, CUSHION_M1);
+					const d = out(pts[j], j, CUSHION_M1);
 					if (!d) continue;
 					const u = Math.hypot(d[0], d[1], d[2]);
 					if (u <= 1e-7) continue;
+					if (u > CUSHION_W) {
+						const p0 = u - CUSHION_W;
+						if (p0 > pen) pen = p0;
+					}
 					if (nc >= SCR_C_IDX.length) {
 						const cap = SCR_C_IDX.length * 2;
 						SCR_C_IDX = new Int32Array(cap);
@@ -537,8 +548,15 @@ export class Give {
 					SCR_C_NZ[nc] = d[2] * invU;
 					SCR_C_RR[nc] = r * rp;
 					SCR_C_RP[nc] = rp;
+					contactE += r * r;
 					nc++;
 				}
+				return { nc, contactE, pen };
+			};
+			let curPts = startPts ?? at(dst);
+			let scanned = scan(curPts);
+			for (let it = 0; it < passes; it++) {
+				const nc = scanned.nc;
 				if (this.log) {
 					this.log(`    pass ${it}: angles ${dst.map((v) => v.toFixed(2)).join(' ')}; contacts ${nc}`);
 				}
@@ -559,6 +577,7 @@ export class Give {
 					}
 					if (!moved) break;
 					curPts = at(dst);
+					scanned = scan(curPts);
 					continue;
 				}
 				if (n * nc > SCR_J.length) SCR_J = new Float64Array(n * nc * 2);
@@ -624,21 +643,18 @@ export class Give {
 				const maxStep = useSpring ? 0.24 : 0.1;
 				const k0 = most > maxStep ? maxStep / most : 1;
 				// Compute current energy E(θ) = ½ Σ r² + ½ Σ sPose (θ - aim)² so backtracking prevents active-set oscillation.
-				let curE = 0;
-				for (let c = 0; c < nc; c++) {
-					const rc = SCR_C_RP[c] > 0 ? SCR_C_RR[c] / SCR_C_RP[c] : 0;
-					curE += rc * rc;
-				}
+				let curE = scanned.contactE;
 				if (useSpring) {
 					for (let i = 0; i < n; i++) {
 						const dd = dst[i] - SCR_AIM[i];
 						curE += POSE_SPRING * stiff[i] * dd * dd;
 					}
 				}
-				// Save current angles in `SCR_PROBE` while trying full step (then half-step on overshoot).
+				// Save current angles in `SCR_PROBE` while trying full step (then half-step on overshoot), reusing the scanned contacts for the next pass.
 				for (let i = 0; i < n; i++) SCR_PROBE[i] = dst[i];
 				let stepScale = k0;
 				let nextPts = curPts;
+				let nextScanned = scanned;
 				for (let bt = 0; bt < 2; bt++) {
 					for (let i = 0; i < n; i++) {
 						const hiLim = Math.max(SCR_HIGH[i], SCR_START[i]) + wide;
@@ -646,16 +662,9 @@ export class Give {
 						dst[i] = Math.min(hiLim, Math.max(loLim, SCR_PROBE[i] + SCR_X[i] * stepScale));
 					}
 					nextPts = at(dst);
+					nextScanned = scan(nextPts);
 					if (bt === 1) break;
-					let nextE = 0;
-					for (let j = 0; j < m; j++) {
-						const d = out(nextPts[j], j, CUSHION_M1);
-						if (!d) continue;
-						const u = Math.hypot(d[0], d[1], d[2]);
-						if (u <= 1e-7) continue;
-						const rc = u <= CUSHION_W ? (0.5 * u * u) / CUSHION_W : u - 0.5 * CUSHION_W;
-						nextE += rc * rc;
-					}
+					let nextE = nextScanned.contactE;
 					if (useSpring) {
 						for (let i = 0; i < n; i++) {
 							const dd = dst[i] - SCR_AIM[i];
@@ -666,9 +675,10 @@ export class Give {
 					stepScale *= 0.45;
 				}
 				curPts = nextPts;
+				scanned = nextScanned;
 				if (most * stepScale < 1e-4) break;
 			}
-			return curPts;
+			return { pts: curPts, pen: scanned.pen };
 		};
 		// Helper: worst penetration measured against 2 mm skin (pen > 0.0015 means clearance < 0.5 mm) and 3 mm clearance.
 		const penOf = (cp: V3[], slack: number): number => {
@@ -683,13 +693,13 @@ export class Give {
 			return deep;
 		};
 		// 1. Solve the C¹ cushion + pose-spring equilibrium (and fold past joint limits if clearance drops below 3 mm).
-		let targetPts = relax(SCR_TH, 6, 0, true);
+		let targetPts = relax(SCR_TH, 6, 0, true).pts;
 		let targetPen = penOf(targetPts, CUSHION_M0);
 		let folded = false;
 		if (targetPen > SAFE_PEN) {
 			SCR_CAND.length = n;
 			for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_TH[i];
-			const fp = relax(SCR_CAND, 10, 0.9, true, targetPts);
+			const fp = relax(SCR_CAND, 10, 0.9, true, targetPts).pts;
 			const fPen = penOf(fp, CUSHION_M0);
 			this.log?.(`    past its joints' limits: ${(fPen * 1000).toFixed(1)} mm in`);
 			if (fPen + 0.001 < targetPen) {
@@ -772,10 +782,11 @@ export class Give {
 					for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_START[i];
 					const startPts = at(SCR_CAND);
 					const startMet = metric(startPts);
-					const startPen = penOf(startPts, CUSHION_M0);
+					let startPen = -1;
+					const getStartPen = () => (startPen < 0 ? (startPen = penOf(startPts, CUSHION_M0)) : startPen);
 					// Never let velocity extrapolation shove the anchor into the cushion (`> SAFE_PEN`) worse than `SCR_START`:
 					// first try `posed + ePrev` (no extrapolation), accepted as long as it stays out of the solid (`<= CUSHION_M0`).
-					if (startMet.acc < predMet.acc || predMet.moved > allowed || (predPen > SAFE_PEN && predPen > startPen + 0.0005)) {
+					if (startMet.acc < predMet.acc || predMet.moved > allowed || (predPen > SAFE_PEN && predPen > getStartPen() + 0.0005)) {
 						for (let i = 0; i < n; i++) {
 							const hiLim = Math.max(SCR_HIGH[i], SCR_START[i]) + wideLim;
 							const loLim = Math.min(SCR_LOW[i], SCR_START[i]) - wideLim;
@@ -784,7 +795,7 @@ export class Give {
 						const basePts = at(SCR_CAND);
 						const baseMet = metric(basePts);
 						const basePen = penOf(basePts, CUSHION_M0);
-						if (baseMet.acc <= startMet.acc && baseMet.moved <= allowed && (basePen <= CUSHION_M0 + 0.002 || basePen <= startPen + 0.0005)) {
+						if (baseMet.acc <= startMet.acc && baseMet.moved <= allowed && (basePen <= CUSHION_M0 + 0.002 || basePen <= getStartPen() + 0.0005)) {
 							for (let i = 0; i < n; i++) SCR_ANCHOR[i] = SCR_CAND[i];
 						} else {
 							for (let i = 0; i < n; i++) SCR_ANCHOR[i] = SCR_START[i];
@@ -847,7 +858,7 @@ export class Give {
 					SCR_CAND[i] = base;
 					SCR_TH[i] = base;
 				}
-				const pushed = relax(SCR_CAND, 6, wideLim, false, cp);
+				const pushed = relax(SCR_CAND, 6, wideLim, false, cp).pts;
 				const pPen = penOf(pushed, CUSHION_M0);
 				if (pPen < cPen) {
 					for (let i = 0; i < n; i++) SCR_PUSH_DST[i] = SCR_CAND[i];
@@ -909,7 +920,7 @@ export class Give {
 						let mp = evalAt(mid);
 						let mPen = penOf(mp, CUSHION_M0);
 						if (mPen > jumpTol && targetPen > jumpTol) {
-							mp = relax(SCR_CAND, 3, wideLim, false, mp);
+							mp = relax(SCR_CAND, 3, wideLim, false, mp).pts;
 							mPen = penOf(mp, CUSHION_M0);
 						}
 						const mMet = metric(mp);
@@ -956,7 +967,7 @@ export class Give {
 			for (let ai = 0; ai < alts.length; ai++) {
 				const alt = alts[ai];
 				for (let i = 0; i < n; i++) SCR_ALT[i] = Math.min(SCR_HIGH[i], Math.max(SCR_LOW[i], alt[i]));
-				const cp = relax(SCR_ALT, 6, 0, false);
+				const cp = relax(SCR_ALT, 6, 0, false).pts;
 				let clear = true;
 				for (let j = 0; j < m && clear; j++) clear = !out(cp[j], j, CUSHION_M0);
 				this.log?.(`    another way to hold itself: ${clear ? 'free' : 'not free'}`);

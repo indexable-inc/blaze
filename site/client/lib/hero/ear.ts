@@ -36,12 +36,26 @@ import { cameraAxes } from './frames';
 import { type M4, type V3, clamp, dot, smooth, sub, xform } from './math';
 import { ABONE, RB } from './rig';
 import { CLEAR, DAY, hour } from './sky';
-import type { SimEvent } from './behave';
-import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKind, THORN_HEARD, createHeroSound } from './sound';
+import type { Beat, SimEvent } from './behave';
+import type { ActCue, HeroSound, KeyCue, SoundFrame, SoundKind } from './sound';
 import { type Head, type Spot, headOf, occlusion, spotOf } from './space';
 import { type Input, cues as simCues } from './story';
 import { inWater } from './water';
 import { BONE, FLOOR, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, SOLIDS, STOVE, TREE, WORKS, grows, slabAt } from './world';
+
+/**
+ * The thorn scene's beats that are heard (played as these cues); the others are silent: the paw shaken,
+ * taken, tested and the thorn drawn are too small to hear over the place.
+ */
+export const THORN_HEARD: Partial<Record<Beat, SoundKind>> = {
+	thorn_yelp: 'thorn-yelp',
+	fox_whimper: 'thorn-whimper',
+	paw_lick: 'lick',
+	hand_lick: 'lick',
+	thorn_tink: 'thorn-tink',
+	bandage_wrap: 'bandage-wrap',
+	bandage_pull: 'bandage-pull',
+};
 
 export type Cue = { kind: SoundKind; at: Spot; strength: number; to?: Spot; key?: KeyCue; act?: ActCue };
 /** What stands between a source and the head: the solid things a metre high or more (the machine, cabinets, trees). */
@@ -553,6 +567,8 @@ export function heroEar(figure: HTMLElement): Ear {
 	const buttons = [...document.querySelectorAll<HTMLButtonElement>('button.print-sound')];
 	const listener = new Listener();
 	let sound: HeroSound | null = null;
+	let loading: Promise<void> | null = null;
+	let stopped = false;
 	let wanted = remembered() === 'on';
 	let pending: Cue[] = [];
 
@@ -582,7 +598,9 @@ export function heroEar(figure: HTMLElement): Ear {
 		wanted = true;
 		remember('on');
 		show();
-		if (!sound) {
+		if (!sound && !loading) {
+			const soundUrl = figure.dataset.heroSound;
+			if (!soundUrl) throw new Error('ear.ts: the hero figure has no data-hero-sound (gen/home.ts: the URL of /js/hero-sound.js)');
 			// The igniter's recorded snaps and catch (sound.ts `IGNITER_BANK`), fetched now: the lighting is seconds away.
 			const bank = figure.dataset.igniter;
 			if (!bank) throw new Error('ear.ts: the hero figure has no data-igniter (gen/home.ts: the URL of static/sound/igniter.wav)');
@@ -604,13 +622,21 @@ export function heroEar(figure: HTMLElement): Ear {
 				if (!r.ok) throw new Error(`ear.ts: ${squirrelAt}: HTTP ${r.status}`);
 				return r.arrayBuffer();
 			});
+			// Unlock the shared AudioContext synchronously inside the user gesture before loading the lazy sound chunk.
 			const shared = getSharedAudioWorld().ensureGraph() ?? undefined;
-			sound = createHeroSound({ shared, igniter, thorn, squirrel });
-			listener.reset();
-			// `?hero-sound-debug` lets a script ask what is sounding (`heroSound.debug()`).
-			if (new URLSearchParams(location.search).has('hero-sound-debug')) Object.assign(globalThis, { heroSound: sound });
-			sync();
-			void sound.start();
+			loading = (import(/* @vite-ignore */ soundUrl) as Promise<{ createHeroSound: typeof import('./sound').createHeroSound }>)
+				.then(({ createHeroSound }) => {
+					if (stopped) return;
+					sound = createHeroSound({ shared, igniter, thorn, squirrel });
+					listener.reset();
+					// `?hero-sound-debug` lets a script ask what is sounding (`heroSound.debug()`).
+					if (new URLSearchParams(location.search).has('hero-sound-debug')) Object.assign(globalThis, { heroSound: sound });
+					sync();
+					void sound.start();
+				})
+				.finally(() => {
+					loading = null;
+				});
 		}
 		sync();
 		figure.dispatchEvent(new CustomEvent('hero-sound', { detail: { on: true, via } }));
@@ -626,18 +652,18 @@ export function heroEar(figure: HTMLElement): Ear {
 
 	const onButton = (e: MouseEvent) => {
 		e.stopPropagation();
-		if (wanted && sound) stopSound();
+		if (wanted && (sound || loading)) stopSound();
 		else start('button');
 	};
 	// The first click or tap on the scene starts it, unless the visitor turned it off this visit.
 	const onScene = (e: MouseEvent) => {
 		const t = e.target;
 		if (t instanceof Node && (buttons.some((b) => b.contains(t)) || (t instanceof Element && t.closest('button.piano-toggle')))) return;
-		if (!sound && remembered() !== 'off') start('scene');
+		if (!sound && !loading && remembered() !== 'off') start('scene');
 	};
 	// Turned on earlier this visit: the browser still wants a gesture, so the first one anywhere starts it.
 	const onPage = () => {
-		if (wanted && !sound) start('page');
+		if (wanted && !sound && !loading) start('page');
 	};
 	for (const b of buttons) b.addEventListener('click', onButton);
 	figure.addEventListener('click', onScene);
@@ -685,6 +711,7 @@ export function heroEar(figure: HTMLElement): Ear {
 			pending.push({ kind, at, strength: 1 });
 		},
 		stop() {
+			stopped = true;
 			for (const b of buttons) b.removeEventListener('click', onButton);
 			figure.removeEventListener('click', onScene);
 			document.removeEventListener('pointerdown', onPage, { capture: true });

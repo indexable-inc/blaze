@@ -889,7 +889,7 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
+    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-hero-sound="${esc(opening('/js/hero-sound.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
       <picture class="print-still">
         <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone.webp'))}" width="400" height="500" />
         <img src="${esc(opening('/brand/first-fire.webp'))}" width="1200" height="675" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />

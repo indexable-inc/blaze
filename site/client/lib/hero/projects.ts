@@ -1284,9 +1284,57 @@ export function worksSoft(sim: Sim, forFox = false): { x: number; z: number; r: 
 export function worksLaidPosts(sim: Sim): { x: number; z: number; r: number; top: number }[] {
 	const w = sim.works;
 	const out: { x: number; z: number; r: number; top: number }[] = [];
-	for (const b of worksBalls(sim)) {
-		const k = PARTS.findIndex((p) => p.name === b.part);
-		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + 0.04, top: b.p[1] + b.r + 0.1 });
+	for (let k = 0; k < PARTS.length; k++) {
+		const p = PARTS[k];
+		if (p.project !== w.project || !(w.at[k] === AT.laid || (w.at[k] === AT.start && !p.onHeap))) continue;
+		const m = placeOf(w, k);
+		if (p.name === 'post') {
+			for (let y = 0.05; y < F.len; y += 0.06) {
+				const q = xform(m, [0, y, 0]);
+				out.push({ x: q[0], z: q[2], r: F.r + 0.04, top: q[1] + F.r + 0.1 });
+			}
+		} else if (p.name === 'tray') {
+			const r = F.tray.t / 2;
+			for (const x of [-0.12, 0, 0.12])
+				for (const z of [-0.07, 0.07]) {
+					const q = xform(m, [x, r, z]);
+					out.push({ x: q[0], z: q[2], r: r + 0.04, top: q[1] + r + 0.1 });
+				}
+		} else if (p.name === 'mast') {
+			for (let y = 0.05; y < SP.len; y += 0.06) {
+				const q = xform(m, [0, y, 0]);
+				out.push({ x: q[0], z: q[2], r: SP.r + 0.04, top: q[1] + SP.r + 0.1 });
+			}
+		} else if (p.name === 'vane') {
+			for (const b of VANE_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else if (p.name === 'baffle') {
+			for (const b of BAFFLE_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else if (p.name === 'roofPost') {
+			for (let y = 0.06; y < RF.len; y += 0.07) {
+				const q = xform(m, [0, y, 0]);
+				out.push({ x: q[0], z: q[2], r: RF.r + 0.04, top: q[1] + RF.r + 0.1 });
+			}
+		} else if (p.name === 'roofBrace') {
+			for (const b of BRACE_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else if (p.name === 'roofSheet') {
+			for (const b of SHEET_BALLS) {
+				const q = xform(m, b.p);
+				out.push({ x: q[0], z: q[2], r: b.r + 0.04, top: q[1] + b.r + 0.1 });
+			}
+		} else {
+			const r = Math.min(F.tin.r, F.tin.h / 2);
+			const q = xform(m, [0, F.tin.h / 2, 0]);
+			out.push({ x: q[0], z: q[2], r: r + 0.04, top: q[1] + r + 0.1 });
+		}
 	}
 	return out;
 }

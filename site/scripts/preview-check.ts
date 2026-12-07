@@ -224,6 +224,28 @@ async function checkBrowserHome(base: string): Promise<Result> {
 			if (r.url().startsWith(base) && r.status() >= 400) failures.push(`HTTP ${r.status()} ${r.url()}`);
 		});
 		await page.goto(`${base}/`, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+		// Verify no install command text overlaps or clips into its Copy button (on both hero and ending blocks)
+		// at both standard 1280px and wide 1920px (`--cmd-size: 22px`) desktop viewports.
+		await page.evaluate(() => document.fonts.ready);
+		for (const vp of [{ width: 1280, height: 800 }, { width: 1920, height: 1080 }] as const) {
+			await page.setViewportSize(vp);
+			const cmdOverlaps = await page.evaluate((w) => {
+				const issues: string[] = [];
+				for (const cmd of document.querySelectorAll<HTMLElement>('.install .cmd')) {
+					const text = cmd.querySelector<HTMLElement>('.cmd-text');
+					const hint = cmd.querySelector<HTMLElement>('.cmd-hint');
+					if (!text || !hint || hint.hidden) continue;
+					const tr = text.getBoundingClientRect();
+					const hr = hint.getBoundingClientRect();
+					if (tr.width === 0 || hr.width === 0) continue;
+					if (tr.right > hr.left - 4) issues.push(`@${w}px cmd-text overlaps cmd-hint (${tr.right.toFixed(1)} > ${(hr.left - 4).toFixed(1)})`);
+					if (text.scrollWidth > text.clientWidth + 1) issues.push(`@${w}px cmd-text clipped (${text.scrollWidth} > ${text.clientWidth})`);
+				}
+				return issues;
+			}, vp.width);
+			for (const issue of cmdOverlaps) failures.push(issue);
+		}
+		await page.setViewportSize({ width: 1280, height: 800 });
 		const pianoUrl = await page.$eval('[data-piano]', (el) => el.getAttribute('data-piano')).catch(() => null);
 		if (!pianoUrl || !pianoUrl.includes('/_/')) {
 			failures.push(`missing hashed [data-piano] attribute (got ${JSON.stringify(pianoUrl)})`);

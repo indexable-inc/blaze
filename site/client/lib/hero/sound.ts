@@ -60,7 +60,7 @@
  */
 import { type SharedAudioGraph, F_MAJOR_LYDIAN_SCALE, getSharedAudioWorld, midiToFreq, playHarmonicTone } from '../audio-world';
 import { mulberry32 } from '../film-voices';
-import type { Beat, FoxAct } from './behave';
+import type { FoxAct } from './behave';
 import { BARK, GROWL, HAPPY, JUMP, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
 import type { V3 } from './math';
 import type { Strike, Weather } from './sky';
@@ -256,20 +256,6 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	'sq-crack': 'wild',
 	'sq-baffle': 'wild',
 	'robot-chime': 'machine',
-};
-
-/**
- * The thorn scene's beats that are heard (ear.ts plays them as these cues); the others are silent: the paw shaken,
- * taken, tested and the thorn drawn are too small to hear over the place.
- */
-export const THORN_HEARD: Partial<Record<Beat, SoundKind>> = {
-	thorn_yelp: 'thorn-yelp',
-	fox_whimper: 'thorn-whimper',
-	paw_lick: 'lick',
-	hand_lick: 'lick',
-	thorn_tink: 'thorn-tink',
-	bandage_wrap: 'bandage-wrap',
-	bandage_pull: 'bandage-pull',
 };
 
 /** What is sounding: each running voice's gain now, and how many one-shots of each kind have played. */

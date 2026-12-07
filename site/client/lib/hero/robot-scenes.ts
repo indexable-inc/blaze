@@ -134,14 +134,14 @@ export function* robotStoryPart(rob: Robot): Run {
 	while (st.s < 8.7) yield;
 	yield* rob.play('nod', 0.9);
 	rob.rest();
-	// It stays to watch until the fire dies down: the day's one event.
+	// It stays to watch until the fire dies down: the day's one event (unless morning light is already up with a work beat waiting).
 	rob.mover.turn(round + 0.25);
-	while (st.phase === 'run' && st.s < S.settle + 1.2 && !rob.sim.isNight && !rob.sim.storm) {
+	while (st.phase === 'run' && st.s < S.settle + 1.2 && !rob.sim.isNight && !rob.sim.storm && !worksDue(rob.sim)) {
 		if (!rob.gaze && rob.r() < 0.012) rob.look(rob.r() < 0.6 ? [door[0], door[1], door[2] + 0.5] : [fox.x, 0.4, fox.z], 1.5 + 2 * rob.r());
 		yield;
 	}
 	st.robotDone = true;
-	if (!rob.sim.isNight && !rob.sim.mirror && (yield* rob.goTo(t.x, t.z, t.face, 0.5))) yield* rob.typeFor(2.5, () => false);
+	if (!rob.sim.isNight && !rob.sim.mirror && !worksDue(rob.sim) && (yield* rob.goTo(t.x, t.z, t.face, 0.5))) yield* rob.typeFor(2.5, () => false);
 }
 /**
  * Before it sets off: its head goes first to where it is going, and it sinks a little onto its feet; then the
