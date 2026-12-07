@@ -1411,6 +1411,40 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// ABI where needed, loads each concrete witness table's address via `DataAddr(Vtable)` into
     /// the trailing hidden argument register(s), and tail-calls (or calls when owning scratch
     /// stack slots) the 1× witness body.
+    fn witness_trampoline_byval_flags(
+        gv: PTys<'_>,
+        witness_target: Instance,
+        sig: &FnSig<'_>,
+        alloc: A,
+    ) -> Result<(Vec<bool, A>, bool), BuildError> {
+        let target = crate::witness_body_of(witness_target, gv)
+            .ok_or(malformed("a witness trampoline whose target is not a WITNESS_BODY_ITEM"))?;
+        let erased = gv
+            .list(target.erased_args)
+            .map_err(|_| malformed("a witness target's erased args past the ground table"))?;
+        let mut erased_byval: Vec<bool, A> = Vec::with_capacity_in(erased.len(), alloc);
+        for &ty in erased {
+            let is_bv = matches!(
+                gv.node(ty),
+                Ok(PNode::Foreign(k)) if crate::vtable::witness_byval_param_index(k).is_some()
+            );
+            erased_byval.push(is_bv);
+        }
+        let mut input_is_byval = Vec::with_capacity_in(sig.inputs.len(), alloc);
+        for &t in sig.inputs.iter() {
+            let bv = matches!(
+                sig.types.node(t),
+                Ok(PNode::Param(p)) if erased_byval.get(p as usize).copied().unwrap_or(false)
+            );
+            input_is_byval.push(bv);
+        }
+        let out_is_byval = matches!(
+            sig.types.node(sig.output),
+            Ok(PNode::Param(p)) if erased_byval.get(p as usize).copied().unwrap_or(false)
+        );
+        Ok((input_is_byval, out_is_byval))
+    }
+
     fn run_witness_trampoline(
         &mut self,
         owner: ItemKey,
@@ -1423,51 +1457,26 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             TyErr::Malformed(what) => malformed(what),
             TyErr::Other(error) => error,
         };
-        let target = crate::witness_body_of(witness_target, self.ground.view())
-            .ok_or(malformed("a witness trampoline whose target is not a WITNESS_BODY_ITEM"))?;
-        let mut erased_byval: Vec<bool, A> = Vec::new_in(self.alloc);
-        {
-            let gv = self.ground.view();
-            let erased = gv
-                .list(target.erased_args)
-                .map_err(|_| malformed("a witness target's erased args past the ground table"))?;
-            erased_byval.reserve(erased.len());
-            for &ty in erased {
-                let is_bv = matches!(
-                    gv.node(ty),
-                    Ok(PNode::Foreign(k)) if crate::vtable::witness_byval_param_index(k).is_some()
-                );
-                erased_byval.push(is_bv);
-            }
-        }
-        let is_byval_sig_ty = |t: PTy| -> bool {
-            matches!(
-                sig.types.node(t),
-                Ok(PNode::Param(p)) if erased_byval.get(p as usize).copied().unwrap_or(false)
-            )
-        };
-
+        let (input_is_byval, out_is_byval) =
+            Self::witness_trampoline_byval_flags(self.ground.view(), witness_target, sig, self.alloc)?;
         let abi = self.adts.abi(owner).ok_or(BuildError::NoAbi { item: owner })?;
         let mut concrete_reprs = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
         let mut concrete_tys = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
         let mut passes = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
         let mut callee_passes = Vec::with_capacity_in(sig.inputs.len() + tables.len(), self.alloc);
-        let mut input_is_byval = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
-        for &t in sig.inputs.iter() {
+        for (idx, &t) in sig.inputs.iter().enumerate() {
             let g = self.ground_in(sig.types, t).map_err(sig_err)?;
             let repr = self.repr(g).map_err(sig_err)?;
             let pass = self.pass(g, repr, abi, Some(owner))?;
-            let bv = is_byval_sig_ty(t);
+            let bv = input_is_byval[idx];
             concrete_tys.push(g);
             concrete_reprs.push(repr);
             passes.push(pass);
             callee_passes.push(if bv { Pass::Ref } else { pass });
-            input_is_byval.push(bv);
         }
         let out_g = self.ground_in(sig.types, sig.output).map_err(sig_err)?;
         self.ret = self.repr(out_g).map_err(sig_err)?;
         self.ret_pass = self.pass(out_g, self.ret, abi, Some(owner))?;
-        let out_is_byval = is_byval_sig_ty(sig.output);
         let callee_ret_pass = if out_is_byval { Pass::Ref } else { self.ret_pass };
         for _ in tables {
             callee_passes.push(self.rust_pass(Repr::Ptr)?);
