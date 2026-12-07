@@ -2432,9 +2432,9 @@ mod tests {
         use blaze_ladder::run::{OverflowChecks, Panic};
 
         assert_ne!(
-            crate::producers::LTO_DRIVER_SOURCE,
+            crate::producers::lto_driver_source(),
             [0u8; 32],
-            "LTO_DRIVER_SOURCE must be a non-zero compile-time source digest"
+            "lto_driver_source() must be a non-zero binary-bound digest"
         );
         let isa = Isa { arch: Arch::Arm64, os: Os::MacOs, lse: true };
         let machine = export_lto_machine(isa);
@@ -2458,7 +2458,7 @@ mod tests {
         let p_live_1 = crate::producers::lto_producer_id(&b1);
         let p_live_2 = crate::producers::lto_producer_id(&b2);
         let p_alt_driver = LtoProducerId::derive(&b1, b"alt-lto-driver-source", env!("CARGO_PKG_VERSION").as_bytes());
-        let p_alt_ver = LtoProducerId::derive(&b1, &crate::producers::LTO_DRIVER_SOURCE, b"0.99.0-next");
+        let p_alt_ver = LtoProducerId::derive(&b1, &crate::producers::lto_driver_source(), b"0.99.0-next");
 
         assert_ne!(p_live_1, p_live_2, "different CodeBuilder producer MUST change HomeLtoCache LtoProducerId");
         assert_ne!(p_live_1, p_alt_driver, "different LTO driver source MUST change HomeLtoCache LtoProducerId");

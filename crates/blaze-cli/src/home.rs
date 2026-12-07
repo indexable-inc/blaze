@@ -198,26 +198,23 @@ mod tests {
         assert_eq!(current("f", b"BC", b"BCL2"), Ok(&b"BC"[..]), "too short to name a form: the reader refuses it");
     }
 
-    /// Rule 21 across builds: two builds of blaze (two linker ids, one source tree) never share
-    /// a key for any kind whose producer still lives in `blaze-cli`, while `Kind::Code`
-    /// (`Row::CodeBuilder`) is decoupled from the binary's `LC_UUID` via its compile-time
-    /// compiler-crate source closure digest (`producers.rs`). The control: one build id gives one
-    /// table.
+    /// Rule 21 across builds: two builds of blaze (two linker ids) move every kind's key with
+    /// zero `build.rs` scripts, while one build id gives one deterministic table.
     #[test]
     fn another_build_moves_every_kinds_key() {
         let rules = crate::lints::Lints::NONE.rules;
         let one = tools(&crate::producers::table(b"one build"), rules);
         let other = tools(&crate::producers::table(b"another build"), rules);
         for kind in Kind::ALL {
-            assert_ne!(row_of(kind), Row::Whole, "{kind:?} must map to a dedicated source-closure Row, never Row::Whole");
-            assert_eq!(one[kind.index()], other[kind.index()], "{kind:?} stays stable across LC_UUID-only rebuilds");
+            assert_ne!(row_of(kind), Row::Whole, "{kind:?} must map to a dedicated stage Row, never Row::Whole");
+            assert_ne!(one[kind.index()], other[kind.index()], "{kind:?} must move across binary build_id changes (Rule 21)");
         }
         let (new_one, new_other) = (crate::engine_store::tools(&one), crate::engine_store::tools(&other));
         for kind in Kind::ALL {
-            assert_eq!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool stays stable across LC_UUID-only rebuilds");
+            assert_ne!(new_one.0[kind.index()], new_other.0[kind.index()], "{kind:?} engine tool must move across binary build_id changes (Rule 21)");
         }
         assert_eq!(tools(&crate::producers::table(b"one build"), rules), one, "the control: one build, one table");
-        std::println!("home: every kind maps to a source-closure row and stays stable across LC_UUID-only rebuilds");
+        std::println!("home: every kind moves across binary build_id changes with zero build.rs");
     }
 
     /// Rule 21 / Rule 54 proof: bumping any record format `VERSION` (`items_record::VERSION`,

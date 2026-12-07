@@ -814,7 +814,7 @@ pub(crate) fn warm_toolchain(
         Some(root) => root.format_subpath(rel_ws, &request),
         None => bstd::mem::format_in!(&request, "{}/{rel_ws}", blaze_paths::ROOT),
     };
-    let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None };
+    let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None, source_tree: None };
     edge_at(cx, fs, env, net, host, out, err, phases, heap, &flags, None, Some(located), &request, |edge, phases| {
         let Edge { root, opts, mut shown, err, frame, lazy_sdk, unsafe_policy, .. } = edge;
         configure_warm_toolchain_shown(&mut shown);
@@ -1364,6 +1364,10 @@ fn edge_at<'l, R>(
     phases.mark_cx(cx, "open checkout: the workspace's root (run_package.rs `locate`: one manifest at a `[workspace]` root, else the layout whole)", frame);
     let (checkout_at, member): (&str, &str) = (located.at, located.member);
     let root = located.root;
+    let active_source_tree = located.source_tree.unwrap_or_else(|| {
+        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(cx, &root, user_home_dir, frame))
+    });
+    let _source_tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(active_source_tree));
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
     let workers = flags.workers.unwrap_or(NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN));
     let target = flags.target_triple()?;
@@ -16504,10 +16508,9 @@ fn outline_one_extra<'h>(
     if flags & (sweep::ABSENT | sweep::BOTH) == 0
         && !crate::data_include::is_data(want.edition)
         && let Ok(real_path_str) = core::str::from_utf8(&path)
-        && let Ok(fs_path) = Path::new(real_path_str)
     {
         let mut bytes = bstd::mem::Bytes::new_in(scratch, "a source file");
-        root.read_all(cx, &fs_path, &mut bytes).map_err(|e| Stopped::Unread(Unread::from(e)))?;
+        crate::sweep::read_checkout_file(cx, root, real_path_str, &mut bytes).map_err(Stopped::Unread)?;
         if blaze_ids::ContentId::of(crate::sweep::FILE_DOMAIN, bytes.as_slice()) != raw_source {
             return Ok((
                 Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made: Err(Why::Changed) },
