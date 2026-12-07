@@ -29,7 +29,7 @@ use blaze_keyed::store::{Holder, Put, StoreError, TwoValues};
 use blaze_mem::Kept;
 use blaze_own::Arc;
 
-use super::arena::{Arena, ArenaView, RunEntry, Visibility};
+use super::arena::{Arena, ArenaCaps, ArenaMemError, ArenaView, RunEntry, Visibility};
 use super::core::{Batch, CommitDurability, Committed, GcPlan, LentRecord, Named, POINTER_LEN, PidCheck, Probes, PutPath, ReadProbeHit, Renewed, Report, Sliced};
 use super::driven::{Driven, HeadIdentity};
 use super::format::record_crc;
@@ -55,7 +55,7 @@ pub enum LentError {
     Arena { bytes: usize },
     /// The shared arena (`Visibility::InArena`, arena.rs) could not take `wanted` more of
     /// `what`: a reservation used up, or memory the kernel would not commit.
-    ArenaReserve { what: &'static str, wanted: usize },
+    ArenaReserve { what: &'static str, wanted: usize, why: Option<ArenaMemError> },
     /// A namespace this store does not write (a trusted builder's).
     NotWritable { namespace: Namespace },
     /// A pointer met where a record was asked, or a record where a pointer was: a pointer is
@@ -84,13 +84,28 @@ impl fmt::Display for LentError {
                 }
             }
             LentError::Arena { bytes } => write!(f, "this command's records could not take {bytes} more bytes: the allocator refused"),
-            LentError::ArenaReserve { what, wanted } => write!(f, "this command's shared arena could not take {wanted} more {what} (a reservation used up, or memory not committed)"),
+            LentError::ArenaReserve { what, wanted, why } => {
+                write!(f, "this command's shared arena could not take {wanted} more {what}")?;
+                match why {
+                    Some(error) => write!(f, ": {error}"),
+                    None => f.write_str(" (a reservation used up)"),
+                }
+            }
             LentError::NotWritable { namespace } => write!(f, "namespace {} is a trusted builder's; this machine writes only its own", namespace.0),
             LentError::PointerTag { key } => write!(f, "{:?}: a pointer met as a record, or a record as a pointer (a pointer is written by point and read by pointed alone)", key.0),
             LentError::PointsAtNothing { name, target } => write!(f, "pointer {:?}: its target {:?} is not in the store (a pointer is put after its target)", name.0, target.0),
             LentError::TargetGone { name, target } => write!(f, "pointer {:?}: its target {:?} is no longer in the store", name.0, target.0),
             LentError::TargetTag { name, target, want, found } => write!(f, "pointer {:?}: its target {:?} is a record of tag {} where tag {} was asked", name.0, target.0, found.0, want.0),
             LentError::PointerForm { name, len } => write!(f, "pointer {:?}: its record holds {len} bytes, not one 32-byte key", name.0),
+        }
+    }
+}
+
+impl core::error::Error for LentError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::ArenaReserve { why: Some(why), .. } => Some(why),
+            _ => None,
         }
     }
 }
@@ -434,6 +449,8 @@ pub(crate) enum LentPlant {
     /// 2026-11-18: a later get of any key of that chunk is answered from the arena, which a
     /// reader in place refuses (aligned_tests: the key beside the one lent shows it).
     KeepsLentKeys,
+    /// The shared arena refuses a put at the first slab's capacity instead of rotating.
+    SingleSlab,
 }
 
 /// Sixteen bytes at sixteen-byte alignment: a put's payload starts as a segment's does.
@@ -446,10 +463,10 @@ struct Block([u8; 16]);
 enum Place {
     /// In the private arena's chunk of this index (`Visibility::AfterCommit`).
     Chunk(u32),
-    /// In the current shared arena (`Inner::shared`, `Visibility::InArena`), with its record's
+    /// In a slab of the current shared arena (`Inner::shared`, `Visibility::InArena`), with its record's
     /// CRC (`format::record_crc`), made at the put while its parts were in cache: the commit's
     /// layout takes it and reads the bytes once, to copy them (core.rs `LentRecord`).
-    Shared { crc: u32 },
+    Shared { slab: u32, crc: u32 },
 }
 
 #[derive(Clone, Copy)]
@@ -479,11 +496,13 @@ struct Inner<D: Driver, A: Allocator + Clone> {
     committed: usize,
     uncommitted_bytes: u64,
     counts: LentCounts,
-    /// `Visibility::InArena`: the shared arena of the puts since the last commit (made at the
-    /// first put after it), whether a get lent from it, and `order`'s index below which its
-    /// puts are sealed into runs (each snapshot take seals the rest: [`Lent::seal_run`]).
-    shared: Option<Arc<Arena, Kept>>,
-    shared_lent: bool,
+    /// `Visibility::InArena`: slabs in creation order, with the last one accepting puts.
+    shared: Vec<Arc<Arena, Kept>, A>,
+    /// Whether a get lent from the slab at the same index.
+    shared_lent: Vec<bool, A>,
+    /// Per slab, puts since its last run. This bounds run entries even when pointers change.
+    shared_pending: Vec<usize, A>,
+    /// The prefix of `order` already sealed in a snapshot.
     sealed: usize,
     /// Arenas a get lent from, kept to the `Lent`'s end (`lend`'s contract), in the arena's
     /// shared allocator: a commit drops the current one otherwise.
@@ -497,10 +516,8 @@ impl<D: Driver, A: Allocator + Clone> Inner<D, A> {
             Place::Chunk(chunk) => block_bytes(&self.chunks[chunk as usize][at.block as usize..], at.len as usize),
             // A shared put is in the current arena, published whole before its key entered
             // `puts` (`Lent::copy_in`), and every key leaves `puts` at the commit that drops it.
-            Place::Shared { .. } => self
-                .shared
-                .as_ref()
-                .and_then(|arena| arena.bytes(u32::MAX, at.block, at.len))
+            Place::Shared { slab, .. } => self.shared[slab as usize]
+                .bytes(u32::MAX, at.block, at.len)
                 .expect("an own put in the shared arena lies in the current arena, published whole (lent.rs copy_in)"),
         }
     }
@@ -513,6 +530,7 @@ pub struct Lent<D: Driver, A: Allocator + Clone> {
     plant: LentPlant,
     /// Where readers find this command's own puts (arena.rs, the put path's seam).
     visibility: Visibility,
+    arena_caps: ArenaCaps,
 }
 
 /// `len` bytes at `ptr`, lent for `'l`.
@@ -573,12 +591,19 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             committed: 0,
             uncommitted_bytes: 0,
             counts: LentCounts::default(),
-            shared: None,
-            shared_lent: false,
+            shared: Vec::new_in(alloc.clone()),
+            shared_lent: Vec::new_in(alloc.clone()),
+            shared_pending: Vec::new_in(alloc.clone()),
             sealed: 0,
             kept_arenas: Vec::new_in(alloc.clone()),
         };
-        Lent { inner: RefCell::new(inner), alloc, plant, visibility }
+        Lent { inner: RefCell::new(inner), alloc, plant, visibility, arena_caps: ArenaCaps::DEFAULT }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_arena_caps(mut self, caps: ArenaCaps) -> Self {
+        self.arena_caps = caps;
+        self
     }
 
     /// Where readers find this command's own puts.
@@ -671,6 +696,11 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow().kept_arenas.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn shared_slabs(&self) -> usize {
+        self.inner.borrow().shared.len()
+    }
+
     /// The record under `key`, for the life of this borrow: this command's own put while it
     /// is not yet committed (from the arena: not in place), else the committed record of the
     /// first namespace read that holds it (a segment mapped at its first probe, `Driven::get`),
@@ -708,7 +738,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             // end (`lend`'s contract).
             match at.place {
                 Place::Chunk(chunk) => inner.lent[chunk as usize] = true,
-                Place::Shared { .. } => inner.shared_lent = true,
+                Place::Shared { slab, .. } => inner.shared_lent[slab as usize] = true,
             }
             // SAFETY: `ptr..ptr + len` is in this `Lent`'s arena chunk `at.place` names, or in
             // its current shared arena, written by the put before this lend, marked lent just
@@ -963,19 +993,41 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let len = u32::try_from(total).map_err(|_| LentError::Arena { bytes: total })?;
             inner.puts.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
             inner.order.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-            if inner.shared.is_none() {
-                inner.kept_arenas.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
-                let arena = Arc::try_new_in(Arena::new()?, shared).map_err(|_| LentError::Arena { bytes: total })?;
-                inner.shared = Some(arena);
-                inner.shared_lent = false;
+            let fits = inner.shared.last().zip(inner.shared_pending.last())
+                .is_some_and(|(arena, pending)| arena.can_fit_put(need, *pending));
+            let block = if inner.shared.is_empty() || (!fits && self.plant != LentPlant::SingleSlab) {
+                let caps = ArenaCaps {
+                    blocks: self.arena_caps.blocks.max(need),
+                    records: self.arena_caps.records.max(1),
+                    runs: self.arena_caps.runs.max(1),
+                };
+                let _ = u32::try_from(inner.shared.len()).map_err(|_| LentError::ArenaReserve {
+                    what: "shared arena slabs", wanted: 1, why: None,
+                })?;
+                let arena = if caps == ArenaCaps::DEFAULT { Arena::new()? } else { Arena::with_caps(caps)? };
+                let arena = Arc::try_new_in(arena, shared).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.shared.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.shared_lent.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                inner.shared_pending.try_reserve(1).map_err(|_| LentError::Arena { bytes: total })?;
+                // Every current slab could become lent before the next commit.
+                inner.kept_arenas.try_reserve(inner.shared.len() + 1).map_err(|_| LentError::Arena { bytes: total })?;
+                let block = arena.append(parts, total)?;
+                inner.shared.push(arena);
+                inner.shared_lent.push(false);
+                inner.shared_pending.push(0);
                 inner.counts.chunks += 1;
-            }
-            let arena = inner.shared.as_ref().expect("made just above");
-            let block = arena.append(parts, total)?;
-            inner.counts.arena_bytes += (need * 16) as u64;
-            inner.counts.held_bytes += (need * 16) as u64;
+                block
+            } else if !fits {
+                return Err(LentError::ArenaReserve { what: "puts in a single shared slab", wanted: 1, why: None });
+            } else {
+                inner.shared.last().expect("a fitting shared slab exists").append(parts, total)?
+            };
+            let slab = inner.shared.len() - 1;
+            inner.shared_pending[slab] += 1;
+            inner.counts.arena_bytes += need as u64 * 16;
+            inner.counts.held_bytes += need as u64 * 16;
             inner.counts.copied += 1;
-            return Ok((Place::Shared { crc }, block, len));
+            return Ok((Place::Shared { slab: slab as u32, crc }, block, len));
         }
         let chunk_at = match self.plant {
             LentPlant::OneBuffer => {
@@ -989,7 +1041,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 inner.chunks[0].try_reserve(need).map_err(|_| LentError::Arena { bytes: total })?;
                 0
             }
-            LentPlant::None | LentPlant::RootFirst | LentPlant::PointerFirst | LentPlant::FreesLent | LentPlant::KeepsLentKeys => {
+            LentPlant::None | LentPlant::RootFirst | LentPlant::PointerFirst | LentPlant::FreesLent | LentPlant::KeepsLentKeys | LentPlant::SingleSlab => {
                 // A chunk that lent takes no more puts: they would be kept with it.
                 let fits = inner.chunks.last().is_some_and(|chunk| chunk.capacity() - chunk.len() >= need) && inner.lent.last() == Some(&false);
                 if !fits {
@@ -1154,7 +1206,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     }
 
     /// Parallel twin of [`Lent::commit`]: runs `TwoValues` verification, BLAKE3 segment sealing,
-    /// Bloom construction, and targeted prior-boot segment checks through `par`.
+    /// Ribbon construction, and targeted prior-boot segment checks through `par`.
     pub fn commit_par<P: Par>(&self, par: &P) -> Result<Committed<A>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
@@ -1217,7 +1269,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // no key: its lends are read until then (`lend`'s contract), and nothing new reaches it.
         let free_lent = self.plant == LentPlant::FreesLent;
         let keep_lent_keys = self.plant == LentPlant::KeepsLentKeys;
-        let Inner { chunks, lent, puts, counts, shared, shared_lent, sealed, kept_arenas, .. } = inner;
+        let Inner { chunks, lent, puts, counts, shared, shared_lent, shared_pending, sealed, kept_arenas, .. } = inner;
         for (chunk, lent) in chunks.iter_mut().zip(lent.iter()) {
             if (!*lent || free_lent) && chunk.capacity() > 0 {
                 counts.held_bytes = counts.held_bytes.saturating_sub(chunk.len() as u64 * 16);
@@ -1225,20 +1277,19 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 *chunk = Vec::new_in(self.alloc.clone());
             }
         }
-        // The shared arena's puts are in segments now: the next put starts a new arena. This
-        // one lives on in every snapshot that holds it, and to the `Lent`'s end when a get
-        // lent from it (`lend`'s contract; room reserved when it was made).
+        // The next put starts a fresh chain. A slab lives on in each snapshot that holds it
+        // and to the `Lent`'s end if a get lent from it (room reserved when it was made).
         // (`LentPlant::FreesLent` is the private arena's control alone: a shared arena that lent
         // is always kept, as its drop would free what a lend still reads.)
-        if let Some(arena) = shared.take() {
-            if *shared_lent {
+        for (arena, lent) in shared.drain(..).zip(shared_lent.drain(..)) {
+            if lent {
                 kept_arenas.push(arena);
             } else {
                 counts.held_bytes = counts.held_bytes.saturating_sub(u64::from(arena.blocks()) * 16);
                 counts.freed_chunks += 1;
             }
         }
-        *shared_lent = false;
+        shared_pending.clear();
         *sealed = upto;
         puts.retain(|_, at| match at.place {
             Place::Chunk(chunk) => keep_lent_keys && chunks[chunk as usize].capacity() > 0,
@@ -1260,14 +1311,13 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         records.try_reserve_exact(upto - from).map_err(|_| LentError::Arena { bytes: (upto - from) * core::mem::size_of::<LentRecord<'_>>() })?;
         for key in &order[from..upto] {
             let Some(at) = puts.get(key) else { continue };
-            let Place::Shared { crc } = at.place else {
+            let Place::Shared { slab, crc } = at.place else {
                 // Under `InArena` every own put is the shared arena's (`copy_in`); a chunk's here
                 // is this file's bug, named, never laid out from another place (rule 3).
                 panic!("lent.rs commit_shared: an own put of the private arena under Visibility::InArena (copy_in places every put in the shared arena)");
             };
-            let bytes = shared
-                .as_ref()
-                .and_then(|arena| arena.bytes(u32::MAX, at.block, at.len))
+            let bytes = shared[slab as usize]
+                .bytes(u32::MAX, at.block, at.len)
                 .expect("an own put in the shared arena lies in the current arena, published whole (lent.rs copy_in)");
             records.push(LentRecord { key: Key(ContentId(*key)), tag: at.tag, namespace: at.namespace, crc, bytes });
         }
@@ -1281,30 +1331,43 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         store.commit_records_par(&[], &records, par).map_err(stopped("committing"))
     }
 
-    /// `Visibility::InArena`: the puts since the last take sealed into one run of the current
-    /// shared arena (sorted by key; arena.rs `Arena::seal`), and the view a snapshot takes of
-    /// it: every run and block published now. `None`: no shared arena (no put since the last
+    /// `Visibility::InArena`: seal a run per slab from the puts since the last take and
+    /// return the view a snapshot takes of every slab. `None`: no slab (no put since the last
     /// commit, or `Visibility::AfterCommit`). A pointer pointed again after its name was sealed
     /// keeps its sealed entry: a snapshot never reads a pointer (`SnapshotError::PointerTag`).
     pub(super) fn seal_run(&self) -> Result<Option<ArenaView>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
-        let Some(arena) = inner.shared.as_ref() else { return Ok(None) };
+        let Visibility::InArena { shared } = self.visibility else { return Ok(None) };
+        if inner.shared.is_empty() {
+            return Ok(None);
+        }
         let from = inner.sealed.max(inner.committed);
-        let mut run: Vec<RunEntry, &A> = Vec::new_in(&self.alloc);
+        let mut entries: Vec<(u32, RunEntry), &A> = Vec::new_in(&self.alloc);
         let count = inner.order.len().saturating_sub(from);
-        run.try_reserve_exact(count).map_err(|_| LentError::Arena { bytes: count * core::mem::size_of::<RunEntry>() })?;
+        entries.try_reserve_exact(count).map_err(|_| LentError::Arena {
+            bytes: count.saturating_mul(core::mem::size_of::<(u32, RunEntry)>()),
+        })?;
         for key in &inner.order[from.min(inner.order.len())..] {
             let Some(at) = inner.puts.get(key) else { continue };
-            if matches!(at.place, Place::Shared { .. }) {
-                run.push(RunEntry { key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace });
+            if let Place::Shared { slab, .. } = at.place
+                && inner.shared_pending[slab as usize] != 0
+            {
+                entries.push((slab, RunEntry { key: *key, block: at.block, len: at.len, tag: at.tag, namespace: at.namespace }));
             }
         }
-        // Sorted by key: a run is searched by bisection, and the commit's layout merges runs.
-        run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        arena.seal(&run)?;
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.key.cmp(&b.1.key)));
+        // Finish slabs in creation order. On failure each successful slab is already closed
+        // to puts and skipped by a retry, with the newest slab still pending.
+        for run in entries.chunk_by(|a, b| a.0 == b.0) {
+            let slab = run[0].0 as usize;
+            inner.shared[slab].seal(run.iter().map(|(_, entry)| *entry))?;
+            inner.shared_pending[slab] = 0;
+        }
+        // A slab with only superseded pointers can have pending puts but no run entries.
+        inner.shared_pending.fill(0);
         inner.sealed = inner.order.len();
-        Ok(Some(ArenaView::of(arena)))
+        ArenaView::of_slabs(&inner.shared, shared)
     }
 
     /// Every segment mapped and every parked one checked (probe.rs): asked once, when the
@@ -1607,11 +1670,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 }
             }
         }
-        if inner.kept_arenas.capacity() > 16 && inner.kept_arenas.len() <= 16 {
-            inner.kept_arenas.shrink_to_fit();
-        }
-        if let Some(arena) = inner.shared.take() {
-            inner.shared_lent = false;
+        inner.shared_lent.clear();
+        inner.shared_pending.clear();
+        for arena in inner.shared.drain(..) {
             match Arc::try_unwrap(arena) {
                 Ok(owned) => {
                     inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(u64::from(owned.blocks()) * 16);
@@ -1620,6 +1681,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 }
                 Err(shared) => inner.kept_arenas.push(shared),
             }
+        }
+        if inner.kept_arenas.capacity() > 16 && inner.kept_arenas.len() <= 16 {
+            inner.kept_arenas.shrink_to_fit();
         }
         while let Some(chunk) = inner.chunks.pop() {
             if chunk.capacity() > 0 {
