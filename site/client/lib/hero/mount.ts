@@ -936,8 +936,8 @@ export async function burst(
 	return { parts: out, frames, ...(o.still ? { shift: { changed: [], flips: [], lum: [], moved, resizedAt } } : {}) };
 }
 
-/** What `film` draws: the whole wide picture (no closer look), `n` frames `1 / fps` apart from second `from`. */
-export type FilmOpts = { width: number; height: number; from: number; n: number; fps: number; weather?: Held; seed?: number; fire?: boolean; light?: number };
+/** What `film` draws: the whole picture (wide or phone), `n` frames `1 / fps` apart from second `from`. */
+export type FilmOpts = { width: number; height: number; from: number; n: number; fps: number; weather?: Held; seed?: number; fire?: boolean; light?: number; phone?: boolean };
 /**
  * Draws a run of frames as the page draws them in a row (the story's steps, the lamps eased between them, the weather
  * and the water on the smooth clock, as `burst` steps them) and hands each to `sink` as it is drawn, `canvas` holding
@@ -949,11 +949,12 @@ export async function film(canvas: HTMLCanvasElement, o: FilmOpts, sink: (i: num
 	const gl = document.createElement('canvas');
 	gl.width = o.width;
 	gl.height = o.height;
-	const engine = await Engine.create(gl, buildModel(false));
+	const engine = await Engine.create(gl, buildModel(!!o.phone));
 	if (typeof engine === 'string') return engine;
 	holdFire(!!o.fire);
-	const art = Math.max(1, Math.round((FRAMES.wide.art * o.width) / FRAMES.wide.w));
-	const view = viewFor('wide', o.width, o.height, fullRect(o.width, o.height), art, art, [0, 0]);
+	const frameKind: FrameName = o.phone ? 'phone' : 'wide';
+	const art = Math.max(1, Math.round((FRAMES[frameKind].art * o.width) / FRAMES[frameKind].w));
+	const view = viewFor(frameKind, o.width, o.height, fullRect(o.width, o.height), art, art, [0, 0]);
 	canvas.width = o.width;
 	canvas.height = o.height;
 	const c2 = canvas.getContext('2d');

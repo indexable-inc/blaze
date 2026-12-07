@@ -6,13 +6,10 @@
  * - The page's small motions: `live` on <html> where motion is allowed, then `in` on each `[data-reveal]` (a plate) the
  *   first time it scrolls into view
  * - The scoreboard: its six projects as a picker, and "Run it", a replay of one rebuild at the measured times
- * - The opening scene: the module named in `figure[data-hero]` (the hero lane's, dist/js/hero.js) is fetched and
- *   mounted when the figure is on screen, the browser has WebGPU and motion is allowed; otherwise its still stays
- * - The marquee's drift, the GitHub line's live numbers, analytics, and the film's entry
+ * - The opening video plays while visible when motion is allowed
  */
 import type { AmbientPiano, MountOptions } from './lib/ambient-piano';
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
-import { modelOff, phoneOf } from './lib/hero/modelstart';
 import { startTracking, track } from './lib/track';
 
 const pop = document.getElementById('tip-pop');
@@ -20,16 +17,14 @@ const pop = document.getElementById('tip-pop');
 // The install line (`code.cmd[data-copy]`, in the opening and in the ending; gen/home.ts renderInstall). In the HTML
 // it is text; here the whole plate becomes the button: a click or tap, or Enter, Space or C with the focus on it,
 // copies the active command. A drag that selects part of it is a selection, not a press. After a copy the plate says so
-// for two seconds (`data-state="copied"`), the status line says it to screen readers, and the opening's also tells
-// the scene: a `hero-copy` event on the figure (client/lib/hero/mount.ts: the robot types the line and the fire
-// catches). Where the clipboard is refused, the command is selected (`data-state="selected"`) to copy with the keys.
+// for two seconds (`data-state="copied"`), and the status line says it to screen readers.
+// Where the clipboard is refused, the command is selected (`data-state="selected"`) to copy with the keys.
 // The OS tabs above the plate switch all install blocks on the page between macOS / Linux and Windows PowerShell.
 const installBoxes = [...document.querySelectorAll<HTMLElement>('.install')];
 const resetCmdState = new Map<HTMLElement, () => void>();
 for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]')) {
 	const said = cmd.parentElement?.querySelector<HTMLElement>('[data-cmd-said]') ?? null;
 	const done = cmd.querySelector<HTMLElement>('.cmd-done');
-	const scene = cmd.closest('.hero')?.querySelector<HTMLElement>('figure.print') ?? null;
 	cmd.setAttribute('role', 'button');
 	cmd.tabIndex = 0;
 	cmd.setAttribute('aria-label', `Copy the install command: ${cmd.dataset.copy ?? ''}`);
@@ -72,7 +67,6 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 		cmd.removeAttribute('data-lit');
 		void cmd.offsetWidth;
 		cmd.setAttribute('data-lit', '');
-		scene?.dispatchEvent(new CustomEvent('hero-copy'));
 	};
 	cmd.addEventListener('animationend', () => cmd.removeAttribute('data-lit'));
 	cmd.addEventListener('click', () => {
@@ -134,8 +128,6 @@ for (const box of installBoxes) {
 	}
 }
 
-/** The opening scene's figure: the menu tells it of a choice and of the cursor moving, for its sound (client/lib/hero/ear.ts). */
-const sceneFigure = document.querySelector<HTMLElement>('.hero figure.print');
 /** Reduced motion: the glides are jumps, the reveals and loops stop. */
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -145,10 +137,9 @@ const calm = matchMedia('(prefers-reduced-motion: reduce)');
  * the section's top at its `scroll-margin-top` (there is no fixed bar on this page), the address takes the hash with
  * no jump of its own, and the focus moves to the section, so Tab goes on from there. A wheel, a touch, a key or a
  * scroll by anything else stops it where it is, at once. Where motion is reduced it is the jump itself.
- * Returns how long it takes, in seconds (0 for a jump).
  */
 let gliding: (() => void) | null = null;
-function glideTo(el: HTMLElement): number {
+function glideTo(el: HTMLElement): void {
 	gliding?.();
 	const id = el.id;
 	if (id && location.hash !== `#${id}`) history.pushState(null, '', `#${id}`);
@@ -164,7 +155,7 @@ function glideTo(el: HTMLElement): number {
 	const way = Math.abs(at() - from);
 	if (calm.matches || way < 2) {
 		window.scrollTo({ top: at(), behavior: 'instant' });
-		return 0;
+		return;
 	}
 	const seconds = 0.6 + 0.3 * Math.min(1, way / (3 * window.innerHeight));
 	const t0 = performance.now();
@@ -200,7 +191,6 @@ function glideTo(el: HTMLElement): number {
 	addEventListener('scroll', onScroll, { passive: true });
 	gliding = stop;
 	frame = requestAnimationFrame(step);
-	return seconds;
 }
 /** A plain click on an in-page link (a new tab or window keeps the browser's own behaviour): the target, or null. */
 const glideTarget = (e: MouseEvent, a: HTMLAnchorElement) => {
@@ -212,21 +202,11 @@ const glideTarget = (e: MouseEvent, a: HTMLAnchorElement) => {
 // The title screen's menu (`nav.paths`): the cursor (`path-on`) stands at one choice. Pointing at a choice or
 // focusing it moves the cursor there; with the focus in the menu, Up and Down move it (and the focus) and Enter
 // follows the link, as it does on any link. Keys are read only inside the menu: the page's scrolling keys stay its own.
-// Following a choice (click, tap, Enter) glides to its section (`glideTo`); the scene hears it (`hero-select`, with
-// the glide's length) and the cursor moving (`hero-tick`), and plays them only when the visitor has its sound on.
 for (const menu of document.querySelectorAll<HTMLElement>('nav.paths')) {
 	const items = [...menu.querySelectorAll<HTMLAnchorElement>('a.path')];
-	// A tap focuses the choice it is about to follow (a touch's focus comes after its pointerup, before its click):
-	// that cursor move is the choice's sound, not a tick of its own. The press counts until its click, or 0.8 s.
-	let downAt = Number.NEGATIVE_INFINITY;
 	const put = (on: HTMLAnchorElement) => {
-		const moved = !on.classList.contains('path-on');
 		for (const a of items) a.classList.toggle('path-on', a === on);
-		if (moved && performance.now() - downAt > 800) sceneFigure?.dispatchEvent(new CustomEvent('hero-tick'));
 	};
-	menu.addEventListener('pointerdown', () => {
-		downAt = performance.now();
-	});
 	for (const a of items) {
 		a.addEventListener('pointerenter', (e) => {
 			if (e.pointerType !== 'touch') put(a);
@@ -235,11 +215,9 @@ for (const menu of document.querySelectorAll<HTMLElement>('nav.paths')) {
 		a.addEventListener('click', (e) => {
 			const to = glideTarget(e, a);
 			put(a);
-			downAt = Number.NEGATIVE_INFINITY;
 			if (!to) return;
 			e.preventDefault();
-			const glide = glideTo(to);
-			sceneFigure?.dispatchEvent(new CustomEvent('hero-select', { detail: { glide } }));
+			glideTo(to);
 		});
 	}
 	menu.addEventListener('keydown', (e) => {
@@ -305,9 +283,7 @@ window.addEventListener(
 	{ passive: true },
 );
 
-// Ambient felt-piano background music (one-shot 2-pass piece, triggered once 10 s into the hero's first rain/storm
-// or immediately on button click). Lazy-loaded as its own chunk (`piano.js`) only when needed so `home.js` stays lean
-// and dry page loads never start music unprompted.
+// Ambient felt-piano background music. Load piano.js on the first button press.
 const pianoButtons = [...document.querySelectorAll<HTMLButtonElement>('button.piano-toggle')];
 const pianoTipTpl = document.querySelector<HTMLTemplateElement>('template[data-tip-key="piano"]');
 const pianoAttr = document.querySelector<HTMLElement>('[data-piano]')?.dataset.piano;
@@ -359,16 +335,6 @@ for (const b of pianoButtons) {
 		}
 	});
 }
-sceneFigure?.addEventListener(
-	'hero-first-storm',
-	() => {
-		if (pianoClicked) return;
-		void loadPiano().then((p) => {
-			if (!pianoClicked) p?.trigger();
-		});
-	},
-	{ once: true },
-);
 const piano = {
 	setExternalPause(paused: boolean) {
 		pianoPaused = paused;
@@ -398,37 +364,40 @@ if (!calm.matches && 'IntersectionObserver' in window) {
 	for (const el of waiting) seen.observe(el);
 }
 
-/**
- * The opening picture, live. The figure names its module in `data-hero`; that module's default export is
- * `mount(figure): { stop(): void }`, which draws on the figure's `canvas.print-live` over the still and sets
- * `data-live` on the figure once its first frame is shown (styles/home.css then fades the canvas in). It is fetched
- * only when the figure is on screen and the browser has WebGPU, and it pauses itself off screen. It plays under
- * `prefers-reduced-motion` too (the owner's decision, 2026-12-05: the scene is the page's content, and its motion is
- * slow and ambient); the page's own reveals and loops still stop for that setting.
- * A failed fetch or mount leaves the still, which is the same picture.
- */
-const heroFigure = document.querySelector<HTMLElement>('figure[data-hero]');
-if (heroFigure?.dataset.hero && 'gpu' in navigator && 'IntersectionObserver' in window) {
-	const src = new URL(heroFigure.dataset.hero, location.href).href;
-	const near = new IntersectionObserver((entries) => {
-		if (!entries.some((e) => e.isIntersecting)) return;
-		near.disconnect();
-		// The model's worker first (it runs the same script, and makes the model there): its start then waits for
-		// nothing the page does, not this import nor the mount (lib/hero/modelstart.ts).
-		const off = modelOff(src, phoneOf(heroFigure));
-		(import(src) as Promise<{ default(figure: HTMLElement, off: ReturnType<typeof modelOff>): { stop(): void } }>)
-			.then((m) => m.default(heroFigure, off))
-			.catch((e: unknown) => (off.stop(), console.warn('blaze: the opening picture stays a still:', e)));
+const heroFigure = document.querySelector<HTMLElement>('figure.print');
+const heroVideo = heroFigure?.querySelector<HTMLVideoElement>(':scope > video.print-live');
+if (heroFigure && heroVideo) {
+	let onScreen = !('IntersectionObserver' in window);
+	const showFrame = () => {
+		if (!calm.matches && heroVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) heroFigure.dataset.live = '';
+	};
+	const syncPlayback = () => {
+		if (calm.matches) delete heroFigure.dataset.live;
+		else showFrame();
+
+		if (calm.matches || !onScreen || document.hidden) heroVideo.pause();
+		else void heroVideo.play().catch(() => {});
+	};
+
+	// Playback is controlled here after the initial HTML load.
+	heroVideo.removeAttribute('autoplay');
+	heroVideo.addEventListener('loadeddata', showFrame);
+	heroVideo.addEventListener('playing', showFrame);
+	heroVideo.addEventListener('error', () => delete heroFigure.dataset.live);
+	document.addEventListener('visibilitychange', syncPlayback);
+	calm.addEventListener('change', syncPlayback);
+	matchMedia('(max-width: 700px)').addEventListener('change', () => {
+		delete heroFigure.dataset.live;
+		heroVideo.load();
+		syncPlayback();
 	});
-	near.observe(heroFigure);
-	// The scene's sound switched on or off (client/lib/hero/ear.ts): by the button, a click on the scene, or a later
-	// gesture when it was left on earlier this visit.
-	heroFigure.addEventListener('hero-sound', (e) => {
-		if (!(e instanceof CustomEvent)) return;
-		const d: unknown = e.detail;
-		if (typeof d !== 'object' || d === null || !('on' in d) || !('via' in d)) return;
-		track('hero_sound', { on: d.on === true, via: String(d.via) });
-	});
+	if ('IntersectionObserver' in window) {
+		new IntersectionObserver(([entry]) => {
+			onScreen = entry.isIntersecting;
+			syncPlayback();
+		}).observe(heroFigure);
+	}
+	syncPlayback();
 }
 
 // The side rail's scroll-spy (desktop)

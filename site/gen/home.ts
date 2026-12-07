@@ -3,16 +3,14 @@
  * about an overgrown world of old machines. English only: a title screen in the scene, a scoreboard, a manual, an
  * ending in the scene's night. Below the opening the page has two themes, chosen by the reader's system with CSS alone.
  *
- * `/` opens on the scene "First fire" edge to edge (the hero lane's picture: a still, then its WebGPU canvas where
- * there is one) as the game's title screen, with no scrim, strip or panel: the logo top left (the pixel flame and
+ * `/` opens on "First fire", a responsive WebP poster followed by a muted looping video. The scene fills the
+ * game's title screen with no scrim, strip or panel: the logo top left (the pixel flame and
  * "blaze") with who is behind it, the links as chips top right, and down the right side the title card (the headline
  * in the title face, a pixel face set on the scene's own pixel grid with a ring and a hard drop; the sentence in the
  * pixel text face) and, at the foot, the dock: the install command as one line that copies itself when pressed
  * (`renderInstall`, the repository and its stars on a quiet line under it) and the three ways in as a menu with a
- * cursor (Up, Down, Enter), on one left edge. A copy tells the scene (`hero-copy` on the figure, client/home.ts),
- * and the scene tells the words its light (`--scene-light`, `--scene-warm` on `.hero`). The scene's sound key
- * (`soundKey`) is the last key of the side rail, or a chip in the top row where there is no rail. On a phone the
- * logo and chips stand on the dark above the scene, the headline lies over the scene's top and the rest below it.
+ * cursor (Up, Down, Enter), on one left edge. On a phone the logo and chips stand on the dark above the scene,
+ * the headline lies over the scene's top and the rest below it.
  * Then:
  *
  * - the scoreboard (`renderScoreboard`): the claim across all the measured projects (the range of the multiples,
@@ -30,7 +28,7 @@
  * the two themes and the `machine` class); styles/fonts.css the faces. scripts/world-art.ts renders the manual's
  * art and the link preview from the scene.
  *
- * Zero WebGPU until the scene is on screen or the film's entry is hovered or pressed, zero WASM, strict CSP: no inline
+ * The film's entry loads WebGPU on hover or press, zero WASM, strict CSP: no inline
  * script but the film's JSON, no style attributes, every decoration CSS or inline SVG. The pixel drawings (flame,
  * check, cross, sprout, play, star) and the dither are symbols and patterns in one hidden <svg> (`renderDefs`), each drawn
  * from rows of characters, one per pixel (`pixelPaths`).
@@ -565,24 +563,8 @@ function renderFilmPoster(repoRoot: string, film: FilmScript, href: (p: string) 
 }
 
 /**
- * The top line both pages share: the logo (the pixel flame and "blaze" in the pixel face) with who is behind it, and
- * the links as small HUD chips. On `/` it lies over the scene with no strip behind it; `here` marks the current page.
- */
-/**
- * The scene's sound key (client/lib/hero/ear.ts drives every `button.print-sound` on the page: `aria-pressed`): a
- * speaker, crossed while off, with waves while on. It stands twice, as the last key of the side rail and as a chip in
- * the top row for windows without the rail; the sheet shows one of them, and only once the scene is live.
- */
-const soundKey = (cls: string, inner: (icon: string) => string = (icon) => icon) =>
-	`<button class="print-sound ${cls}" type="button" aria-pressed="false" aria-label="Sound" data-tip="sound">` +
-	inner(
-		`<svg class="print-sound-icon" viewBox="0 0 12 10" width="24" height="20" aria-hidden="true" shape-rendering="crispEdges"><path class="print-sound-box" d="M1 3h2v4H1zM3 3h1V2h1V1h1v8H5V8H4V7H3z"/><path class="print-sound-waves" d="M8 4h1v2H8zM9 2h1v1H9zM10 3h1v4h-1zM9 7h1v1H9z"/><path class="print-sound-cross" d="M8 3h1v1H8zM9 4h1v2H9zM10 3h1v1h-1zM8 6h1v1H8zM10 6h1v1h-1z"/></svg>`,
-	) +
-	`</button>`;
-
-/**
  * Ambient felt-piano toggle (client/lib/ambient-piano.ts drives every `button.piano-toggle` on the page):
- * a crisp pixel eighth note on the same 12x10 grid as `soundKey`, with a subtle glowing pixel pulse while playing
+ * a crisp pixel eighth note on a 12x10 grid, with a subtle glowing pixel pulse while playing
  * and a tiny mute cross when explicitly muted.
  */
 const pianoKey = (cls: string, tip: 'data-tip' | 'title', inner: (icon: string) => string = (icon) => icon) =>
@@ -592,6 +574,7 @@ const pianoKey = (cls: string, tip: 'data-tip' | 'title', inner: (icon: string) 
 	) +
 	`</button>`;
 
+/** Both pages share the logo, credits and navigation chips. `here` marks the current page. */
 function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'charter'): string {
 	const charter =
 		here === 'charter'
@@ -608,27 +591,18 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
     <nav class="bar-links" aria-label="Primary">
       <a class="lnk hud-chip" href="${esc(href('/paper.pdf'))}">Paper</a>
       ${charter}
-      <a class="lnk hud-chip" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub<span class="chip-ext" aria-hidden="true">↗</span></a>${here === 'home' ? `\n      ${soundKey('hud-chip bar-sound')}` : ''}
+      <a class="lnk hud-chip" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub<span class="chip-ext" aria-hidden="true">↗</span></a>
       ${pianoKey('hud-chip bar-piano', here === 'home' ? 'data-tip' : 'title')}
     </nav>
   </header>`;
 }
 
-/**
- * The opening picture's still, asked for before anything else: it is the page's first picture and stands in for the
- * scene until the scene's first frame (client/lib/hero/mount.ts), so it is fetched first and at high priority, the
- * phone's or the wide one as the `<picture>` below picks (the same media query). The scene's script is asked for
- * at the end of the head (`modulepreload`), so it loads while the page does rather than after home.js has run.
- * scripts/hero-startup-check.ts measures both and fails without them.
- */
+/** Preload the poster selected by the opening picture’s media query. */
 function stillFirst(opening: (p: string) => string): string {
 	const phone = '(max-width: 700px)';
-	return `<link rel="preload" href="${esc(opening('/brand/first-fire-phone.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
-<link rel="preload" href="${esc(opening('/brand/first-fire.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />
-<link rel="preload" href="${esc(opening(OPENING_STATE))}" as="fetch" crossorigin />`;
+	return `<link rel="preload" href="${esc(opening('/brand/first-fire-phone-poster.webp'))}" as="image" type="image/webp" media="${phone}" fetchpriority="high" />
+<link rel="preload" href="${esc(opening('/brand/first-fire-poster.webp'))}" as="image" type="image/webp" media="not all and ${phone}" fetchpriority="high" />`;
 }
-/** The record of the opening's simulation (scripts/pictures.ts `first-fire-state`): the scene restores it instead of walking the story to the still's moment. */
-const OPENING_STATE = '/brand/first-fire.sim';
 
 /** What both pages' heads share after their titles: the faces to fetch early (the pixel face sets the logo; `title` adds the home title's face) and the sheet. */
 function headAssets(href: (p: string) => string, title: boolean): string {
@@ -645,7 +619,7 @@ function headAssets(href: (p: string) => string, title: boolean): string {
 
 /**
  * The home page. `immutable(p)` names the file at site path `p` by its bytes (gen/build.ts): the opening's files
- * (the stills, the scene's script, its record, the page's script) are asked for so, and a later visit has them all.
+ * (the posters, videos and page script) use those URLs for caching across visits.
  */
 export function renderHomeHtml(repoRoot: string, base: string, origin: string, film: FilmScript, immutable: (p: string) => string): string {
 	const href = (p: string) => (p.startsWith('/') && !p.startsWith('//') ? `${base}${p}` : p);
@@ -839,7 +813,6 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 		railSep +
 		railLink('install', railMark(px('px-play', 5, 9)), 'Install') +
 		railSep +
-		soundKey('rail-sound', (icon) => railMark(icon)) +
 		pianoKey('rail-piano', 'data-tip', (icon) => railMark(icon));
 
 	/** The manual's contents: the seven entries as a menu. */
@@ -888,7 +861,6 @@ ${canonical}<meta property="og:type" content="video.other" />
 ${stillFirst(opening)}
 ${headAssets(href, true)}
 <script type="module" src="${esc(opening('/js/home.js'))}"></script>
-<link rel="modulepreload" href="${esc(opening('/js/hero.js'))}" />
 </head>
 <body class="home">
 ${renderDefs()}
@@ -897,12 +869,17 @@ ${renderDefs()}
 
   <section class="hero machine" id="top">
     ${renderBar(href, ycSvg, 'home')}
-    <figure class="print" data-hero="${esc(opening('/js/hero.js'))}" data-hero-sound="${esc(opening('/js/hero-sound.js'))}" data-igniter="${esc(href('/sound/igniter.wav'))}" data-thorn="${esc(href('/sound/thorn.wav'))}" data-squirrel="${esc(href('/sound/squirrel.wav'))}" data-hero-state="${esc(opening(OPENING_STATE))}">
+    <figure class="print">
       <picture class="print-still">
-        <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone.webp'))}" width="400" height="500" />
-        <img src="${esc(opening('/brand/first-fire.webp'))}" width="1200" height="675" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
+        <source media="(max-width: 700px)" srcset="${esc(opening('/brand/first-fire-phone-poster.webp'))}" width="400" height="500" />
+        <img src="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" fetchpriority="high" alt="An isometric pixel-art scene: in an overgrown clearing a small robot types at an old terminal wired to a huge sleeping furnace-engine covered in vines. A little fox with a flame on its tail sits beside it." />
       </picture>
-      <canvas class="print-live" aria-hidden="true"></canvas>
+      <video class="print-live" autoplay loop muted playsinline preload="auto" poster="${esc(opening('/brand/first-fire-poster.webp'))}" width="1200" height="674" aria-hidden="true">
+        <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.webm'))}" type="video/webm" />
+        <source media="(max-width: 700px)" src="${esc(opening('/brand/first-fire-phone-hero.mp4'))}" type="video/mp4" />
+        <source src="${esc(opening('/brand/first-fire-hero.webm'))}" type="video/webm" />
+        <source src="${esc(opening('/brand/first-fire-hero.mp4'))}" type="video/mp4" />
+      </video>
       <span class="print-shade" aria-hidden="true"></span>
     </figure>
     ${dither('dither-hero', 'page')}
@@ -1022,7 +999,6 @@ ${renderDefs()}
 </main>
 
 <div class="tip-pop" id="tip-pop" hidden role="tooltip"></div>
-<template data-tip-key="sound"><div>Sound: the fire, the rain and the machines. Off until you turn it on.</div></template>
 <template data-tip-key="piano"><div>Ambient felt piano · Click to play</div></template>
 <template data-tip-key="note-1"><div>Not instant. Really f<span class="scramble">****</span>ng fast.</div></template>
 <script type="application/json" id="film-script">${filmJson(film)}</script>
