@@ -2,11 +2,13 @@
 
 <p>
   <a href="https://ix.dev/blaze/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-hero-dark.svg">
-      <img alt="blaze — The Rust compiler built for AI agents" src="docs/assets/blaze-hero-light.svg" width="100%">
-    </picture>
+    <img alt="blaze — The Rust compiler built for AI agents" src="site/static/og.png" width="100%">
   </a>
+</p>
+
+<p>
+  <strong>blaze</strong> rebuilds your edits in milliseconds, so you and your agents can check every change.<br>
+  A drop-in for existing Cargo workspaces — zero <code>rustc</code>, zero <code>cargo</code>, already self-hosting.
 </p>
 
 <p>
