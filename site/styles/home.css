@@ -508,8 +508,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 /* On the title screen the chips' words are set as words (the pixel face at its own size, in their own case). */
 .hero .hud-chip { font-size: 11px; letter-spacing: 0.02em; text-transform: none; }
 
-/* The picture (the hero lane's contract, gen/home.ts): a still, and over it the live canvas once it has drawn
-   (`data-live`). It fills the opening and is cropped to it, like a window into a larger world. */
+/* The poster fills the opening. The video fades in over it once a frame is available. */
 .print {
   position: absolute;
   inset: 0;
@@ -525,14 +524,9 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   height: 100%;
 }
 .print-still img, .print-live { object-fit: cover; }
-/* The still is pixel art, enlarged as the live picture is: in whole art pixels, never smoothed (smoothing greys its
-   dither, and the swap to the live picture would show it; scripts/hero-startup-check.ts `swap`). */
-/* The scene's stills are at the art's own resolution (one pixel an art pixel): enlarged unsmoothed, as the scene is. */
-.print-still img, .ending-still img { image-rendering: pixelated; }
-.print-live { opacity: 0; transition: opacity 0.8s ease; }
+.print-still img, .ending-still img, .print-live { image-rendering: pixelated; }
+.print-live { opacity: 0; transition: opacity 0.25s ease; }
 .print[data-live] .print-live { opacity: 1; }
-/* The live picture is the same picture: once it is fully in, the still under it goes, so nothing shows twice. */
-.print[data-live] .print-still { visibility: hidden; transition: visibility 0s 0.8s; }
 /* No scrim over the scene. This span is only the picture's foot running into the night on a phone (see there). */
 .print-shade { display: none; }
 /* The scene's foot breaks into the page in a dither. */
@@ -1729,6 +1723,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   /* client/home.ts puts `live` on <html>, then `in` on each [data-reveal] as it comes into view. */
 }
 @media (prefers-reduced-motion: reduce) {
+  .print-live { display: none; }
   *, *::before, *::after { transition: none !important; }
   .fp-loading .fp-play { animation: none; }
   .ci:hover, .ci:active { translate: none; }
@@ -2135,30 +2130,8 @@ html.film-open, html.film-open body { overflow: hidden; }
 .fl-hello .k { display: inline-block; width: 0.6em; height: 1.1em; margin: 0 0.04em -0.18em; background: currentColor; }
 .fl-hello .r { visibility: hidden; }
 
-/* The scene's sound key (client/lib/hero/ear.ts drives every `button.print-sound`: `aria-pressed`). No plate on the
-   scene: it is the last key of the side rail, and a chip in the top row where the rail is not shown. Icon only: a
-   speaker, crossed while off, with waves while on. Shown only once the live picture is in, since the sound follows
-   it; its tooltip is the page's (`data-tip`). */
-.print-sound { display: none; border: 0; border-radius: 0; margin: 0; padding: 0; background: none; color: inherit; cursor: pointer; }
-.print-sound-icon { display: block; fill: currentColor; }
-.print-sound-waves { display: none; }
-.print-sound[aria-pressed="true"] .print-sound-waves { display: inline; }
-.print-sound[aria-pressed="true"] .print-sound-cross { display: none; }
-@media (min-width: 1180px) {
-  body:has(.print[data-live]) .rail-sound { display: grid; place-items: center; width: 40px; height: 34px; }
-  .rail-sound .rail-no { background: var(--panel); box-shadow: 0 0 0 2px var(--hair); color: var(--ink-soft); }
-  .rail-sound .print-sound-icon { width: 12px; height: 10px; }
-  .rail-sound:hover .rail-no { background: var(--flame); box-shadow: 0 0 0 2px var(--flame); color: var(--on-flame); }
-  .rail-sound[aria-pressed="true"] .rail-no, .rail-sound[aria-pressed="true"]:hover .rail-no { background: var(--chip); box-shadow: 0 0 0 2px var(--chip); color: var(--flame); }
-  .rail-sound:focus-visible { outline-offset: -2px; }
-}
-@media (max-width: 1179.98px) {
-  body:has(.print[data-live]) .hero .bar-sound { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; padding-inline: 10px; }
-  .hero .bar-sound[aria-pressed="true"] { color: var(--flame); }
-}
-
 /* Ambient felt-piano toggle (client/lib/ambient-piano.ts drives every `button.piano-toggle`):
-   same pixel grid as `.print-sound`, always visible so visitors can start or mute the ambient piece at any time. */
+   12×10 pixel grid, always visible so visitors can start or mute the ambient piece at any time. */
 .piano-toggle { display: none; border: 0; border-radius: 0; margin: 0; padding: 0; background: none; color: inherit; cursor: pointer; }
 .piano-icon { display: block; fill: currentColor; }
 .piano-pulse, .piano-cross { display: none; }
