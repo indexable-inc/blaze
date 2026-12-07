@@ -6,7 +6,7 @@ use core::alloc::Allocator;
 
 use crate::cert::{FlowCertError, FlowSafetyProof, certify_flow};
 use crate::flow::{Bound, Flow};
-use crate::loans::{BorrowFinding, LoanParts, TierOne, facts, facts_with_inits, loan_parts, tier_one, tier_two};
+use crate::loans::{BorrowFinding, LoanParts, TierOne, facts_with_inits, loan_parts, tier_one, tier_two};
 use crate::moves::{MoveFinding, check_moves_planted, check_moves_with_inits, inits};
 
 /// Maximum word count of the dense TCB safety witness (`~2 MiB`) audited inline by [`check`].
@@ -131,12 +131,12 @@ pub fn check_planted<A: Allocator + Copy>(
     // planted, keep it isolated to moves so liveness still sees the unplanted init dataflow).
     let (moves, facts) = if plant == Plant::MovesIntersect {
         let moves = check_moves_planted(flow, plant, alloc)?;
-        let facts = facts(flow, alloc)?;
+        let facts = facts_with_inits(flow, inits(flow, Plant::None, alloc)?, plant, alloc)?;
         (moves, facts)
     } else {
         let st = inits(flow, Plant::None, alloc)?;
         let moves = check_moves_with_inits(flow, &st, plant, alloc);
-        let facts = facts_with_inits(flow, st, alloc)?;
+        let facts = facts_with_inits(flow, st, plant, alloc)?;
         (moves, facts)
     };
     let (borrows, tier) = match tier_one(flow, &facts, plant, alloc)? {

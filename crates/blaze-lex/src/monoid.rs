@@ -1,0 +1,599 @@
+//! Ordered summaries of delimiters after cancelling matching open/close pairs.
+
+use crate::lexer::{Cursor, Plant};
+use crate::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+
+/// Unmatched closes followed by unmatched opens for one delimiter kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackMonoid {
+    pub close: u32,
+    pub open: u32,
+}
+
+impl StackMonoid {
+    pub const IDENTITY: Self = Self { close: 0, open: 0 };
+    pub const OPEN: Self = Self { close: 0, open: 1 };
+    pub const CLOSE: Self = Self { close: 1, open: 0 };
+
+    pub const fn combine(self, rhs: Self) -> Self {
+        Self {
+            close: self.close + rhs.close.saturating_sub(self.open),
+            open: rhs.open + self.open.saturating_sub(rhs.close),
+        }
+    }
+
+    pub const fn from_byte(byte: u8, open: u8, close: u8) -> Self {
+        Self { close: ((byte != open) & (byte == close)) as u32, open: (byte == open) as u32 }
+    }
+
+    /// Apply this summary when the depth stays strictly positive throughout.
+    pub const fn apply_depth(self, depth: usize) -> Option<usize> {
+        if depth > self.close as usize {
+            Some(depth - self.close as usize + self.open as usize)
+        } else {
+            None
+        }
+    }
+
+    pub const fn net_delta(self) -> i64 {
+        self.open as i64 - self.close as i64
+    }
+}
+
+/// Independent cancellation summaries for the three Rust delimiter kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiStackMonoid {
+    pub brace: StackMonoid,
+    pub paren: StackMonoid,
+    pub bracket: StackMonoid,
+}
+
+impl MultiStackMonoid {
+    pub const IDENTITY: Self = Self {
+        brace: StackMonoid::IDENTITY,
+        paren: StackMonoid::IDENTITY,
+        bracket: StackMonoid::IDENTITY,
+    };
+
+    pub const fn combine(self, rhs: Self) -> Self {
+        Self {
+            brace: self.brace.combine(rhs.brace),
+            paren: self.paren.combine(rhs.paren),
+            bracket: self.bracket.combine(rhs.bracket),
+        }
+    }
+
+    fn from_byte(byte: u8) -> Self {
+        Self {
+            brace: StackMonoid::from_byte(byte, b'{', b'}'),
+            paren: StackMonoid::from_byte(byte, b'(', b')'),
+            bracket: StackMonoid::from_byte(byte, b'[', b']'),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkBraceSummary {
+    pub hazard: bool,
+    pub braces: StackMonoid,
+}
+
+#[inline(always)]
+fn hazard(byte: u8) -> bool {
+    (byte == b'/') | (byte == b'"') | (byte == b'\'') | (byte == b'#')
+}
+
+/// Counts opens, closes and lexical hazards in the low three bytes, respectively.
+/// The byte fields cannot carry into one another in a 16-lane reduction.
+#[inline(never)]
+pub fn classify_brace_lanes_16(chunk: &[u8; 16]) -> u32 {
+    let (opens, closes, hazards) = chunk
+        .iter()
+        .map(|&byte| (u8::from(byte == b'{'), u8::from(byte == b'}'), u8::from(hazard(byte))))
+        .fold((0u8, 0u8, 0u8), |(opens, closes, hazards), (open, close, hazard)| {
+            (opens.wrapping_add(open), closes.wrapping_add(close), hazards.wrapping_add(hazard))
+        });
+    u32::from(opens) | (u32::from(closes) << 8) | (u32::from(hazards) << 16)
+}
+
+/// Classify each byte independently into open, close and lexical hazard masks.
+/// Each mask stores one byte per lane, with values of zero or one.
+pub fn classify_brace_masks_16(chunk: &[u8; 16]) -> ([u8; 16], [u8; 16], [u8; 16]) {
+    (
+        core::array::from_fn(|lane| (chunk[lane] == b'{') as u8),
+        core::array::from_fn(|lane| (chunk[lane] == b'}') as u8),
+        core::array::from_fn(|lane| hazard(chunk[lane]) as u8),
+    )
+}
+
+/// Summarize the raw brace prefix ending at each lane, including that lane.
+pub fn prefix_scan_braces_16(chunk: &[u8; 16]) -> [StackMonoid; 16] {
+    let (opens, closes, _) = classify_brace_masks_16(chunk);
+    let lanes = core::array::from_fn(|lane| StackMonoid {
+        close: u32::from(closes[lane]),
+        open: u32::from(opens[lane]),
+    });
+
+    // Each Hillis–Steele stage reads only the previous stage. Combine earlier
+    // lanes first because delimiter cancellation depends on order.
+    fn stage<const STRIDE: usize>(previous: [StackMonoid; 16]) -> [StackMonoid; 16] {
+        core::array::from_fn(|lane| {
+            if lane < STRIDE {
+                previous[lane]
+            } else {
+                previous[lane - STRIDE].combine(previous[lane])
+            }
+        })
+    }
+
+    stage::<8>(stage::<4>(stage::<2>(stage::<1>(lanes))))
+}
+
+pub fn classify_hazard_and_braces_16(chunk: &[u8; 16]) -> ChunkBraceSummary {
+    summarize_braces(chunk).0
+}
+
+fn summarize_braces(chunk: &[u8; 16]) -> (ChunkBraceSummary, bool) {
+    let counts = classify_brace_lanes_16(chunk);
+    let hazard = counts >> 16 != 0;
+    let has_braces = counts & 0xffff != 0;
+    let braces = if !hazard && has_braces { fold_braces(chunk) } else { StackMonoid::IDENTITY };
+    (ChunkBraceSummary { hazard, braces }, has_braces)
+}
+
+fn fold_braces(bytes: &[u8]) -> StackMonoid {
+    bytes
+        .iter()
+        .map(|&byte| StackMonoid::from_byte(byte, b'{', b'}'))
+        .fold(StackMonoid::IDENTITY, StackMonoid::combine)
+}
+
+/// Summarize raw bytes, including delimiters inside literals or comments.
+pub fn reduce_braces_chunks(bytes: &[u8]) -> StackMonoid {
+    let chunks = bytes.chunks_exact(16);
+    let remainder = chunks.remainder();
+    chunks.map(fold_braces).fold(StackMonoid::IDENTITY, StackMonoid::combine).combine(fold_braces(remainder))
+}
+
+/// The summary is meaningful when the chunk has no lexical hazard.
+pub fn classify_all_brackets_16(chunk: &[u8; 16]) -> (bool, MultiStackMonoid) {
+    summarize_brackets(chunk, |_, _, _| {})
+}
+
+fn summarize_brackets(
+    chunk: &[u8; 16],
+    mut observe: impl FnMut(usize, BracketKind, bool),
+) -> (bool, MultiStackMonoid) {
+    let (hazard, brackets) = classify_bracket_lanes(chunk);
+    let summary = if hazard || !brackets {
+        MultiStackMonoid::IDENTITY
+    } else {
+        chunk.iter().enumerate().fold(MultiStackMonoid::IDENTITY, |summary, (index, &byte)| {
+            if let Some((kind, open)) = delimiter(byte) {
+                observe(index, kind, open);
+            }
+            summary.combine(MultiStackMonoid::from_byte(byte))
+        })
+    };
+    (hazard, summary)
+}
+
+fn classify_bracket_lanes(chunk: &[u8; 16]) -> (bool, bool) {
+    chunk
+        .iter()
+        .map(|&byte| {
+            let bracket = (byte == b'{') | (byte == b'}') | (byte == b'(') | (byte == b')')
+                | (byte == b'[') | (byte == b']');
+            (hazard(byte), bracket)
+        })
+        .fold((false, false), |(hazard, brackets), (next_hazard, next_bracket)| {
+            (hazard | next_hazard, brackets | next_bracket)
+        })
+}
+
+/// Return the scan cursor, or the exact closing byte with `depth == 0`.
+/// Keep the lexer restart at a proven boundary so a prefix split across chunks
+/// (even across a UTF-8 character) remains intact.
+pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &mut usize) -> usize {
+    let mut at = *boundary;
+    // Track the last chunk that contains braces. Net cancellation can make
+    // a pair's summary the identity, so use the classification counts.
+    let mut last_brace_chunk = None;
+    for chunk in bytes[at..].chunks_exact(16) {
+        let chunk = <&[u8; 16]>::try_from(chunk).expect("exact chunk");
+        let (summary, has_braces) = summarize_braces(chunk);
+        if summary.hazard {
+            break;
+        }
+        if has_braces {
+            if let Some(after) = summary.braces.apply_depth(*depth) {
+                *depth = after;
+                last_brace_chunk = Some((at, chunk));
+            } else {
+                let index = prefix_scan_braces_16(chunk)
+                    .iter()
+                    .position(|prefix| *depth <= prefix.close as usize)
+                    .expect("chunk summary reaches the closing depth");
+                *depth = 0;
+                return at + index;
+            }
+        }
+        at += 16;
+    }
+    if let Some((start, chunk)) = last_brace_chunk {
+        if let Some(index) = chunk.iter().rposition(|&byte| matches!(byte, b'{' | b'}')) {
+            *boundary = start + index + 1;
+        }
+    }
+    at
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BracketKind {
+    Brace,
+    Paren,
+    Bracket,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BracketScanResult {
+    /// Matching closes. A wrong-kind close consumes the top opener for recovery.
+    pub matched: usize,
+    /// First unmatched or wrong-kind close, in byte offsets.
+    pub first_mismatch: Option<usize>,
+    /// Whether all delimiters match, including their nesting order.
+    pub balanced: bool,
+    /// Independent peak depths in brace, parenthesis, square bracket order.
+    pub max_depths: [usize; 3],
+    pub summary: MultiStackMonoid,
+    pub fast_chunks: usize,
+}
+
+fn delimiter(byte: u8) -> Option<(BracketKind, bool)> {
+    use BracketKind::{Brace, Bracket, Paren};
+    match byte {
+        b'{' => Some((Brace, true)),
+        b'}' => Some((Brace, false)),
+        b'(' => Some((Paren, true)),
+        b')' => Some((Paren, false)),
+        b'[' => Some((Bracket, true)),
+        b']' => Some((Bracket, false)),
+        _ => None,
+    }
+}
+
+// Cache the top block of the mixed-delimiter stack. If nesting exceeds the
+// cache, recover older entries from the exact token prefix on demand.
+const STACK_BLOCK: usize = 64;
+
+struct Nesting {
+    stack: [BracketKind; STACK_BLOCK],
+    block: usize,
+    depth: usize,
+    depths: [usize; 3],
+}
+
+impl Nesting {
+    fn observe(
+        &mut self,
+        result: &mut BracketScanResult,
+        cpu: Cpu,
+        text: &str,
+        at: usize,
+        kind: BracketKind,
+        open: bool,
+    ) {
+        let index = kind as usize;
+        if open {
+            self.depths[index] += 1;
+            result.max_depths[index] = result.max_depths[index].max(self.depths[index]);
+            self.block = self.depth / STACK_BLOCK;
+            self.stack[self.depth % STACK_BLOCK] = kind;
+            self.depth += 1;
+            return;
+        }
+        self.depths[index] = self.depths[index].saturating_sub(1);
+        if self.depth != 0 {
+            self.depth -= 1;
+            let block = self.depth / STACK_BLOCK;
+            if self.block != block {
+                self.reload(cpu, text, at, block);
+            }
+            if self.stack[self.depth % STACK_BLOCK] == kind {
+                result.matched += 1;
+                return;
+            }
+        }
+        if result.first_mismatch.is_none() {
+            result.first_mismatch = Some(at);
+        }
+    }
+
+    fn reload(&mut self, cpu: Cpu, text: &str, until: usize, block: usize) {
+        let mut depth = 0usize;
+        let mut at = 0;
+        for token in tokenize(text, FrontmatterAllowed::No, cpu) {
+            if at >= until {
+                break;
+            }
+            if token.len == 1 {
+                match delimiter(text.as_bytes()[at]) {
+                    Some((kind, true)) => {
+                        if depth / STACK_BLOCK == block {
+                            self.stack[depth % STACK_BLOCK] = kind;
+                        }
+                        depth += 1;
+                    }
+                    Some((_, false)) => depth = depth.saturating_sub(1),
+                    None => {}
+                }
+            }
+            at += token.len as usize;
+        }
+        self.block = block;
+    }
+}
+
+/// Scan Rust delimiters, with the exact lexer's handling of literals and comments.
+pub fn scan_brackets(cpu: Cpu, text: &str) -> BracketScanResult {
+    let bytes = text.as_bytes();
+    let mut result = BracketScanResult {
+        matched: 0,
+        first_mismatch: None,
+        balanced: false,
+        max_depths: [0; 3],
+        summary: MultiStackMonoid::IDENTITY,
+        fast_chunks: 0,
+    };
+    let mut nesting = Nesting { stack: [BracketKind::Brace; STACK_BLOCK], block: 0, depth: 0, depths: [0; 3] };
+    let mut at = 0;
+    let mut boundary = 0;
+    while at < bytes.len() {
+        if let Some(chunk) = bytes.get(at..at + 16).and_then(|chunk| <&[u8; 16]>::try_from(chunk).ok()) {
+            let (hazard, summary) = summarize_brackets(chunk, |index, kind, open| {
+                nesting.observe(&mut result, cpu, text, at + index, kind, open);
+                boundary = at + index + 1;
+            });
+            if !hazard {
+                result.fast_chunks += 1;
+                result.summary = result.summary.combine(summary);
+                at += 16;
+                continue;
+            }
+        }
+        let start = crate::skip::resync(bytes, boundary, at);
+        let mut cursor = Cursor::new(text, start, false, cpu, Plant::Clean);
+        loop {
+            let offset = cursor.pos();
+            let token = cursor.advance_token();
+            if cursor.pos() > at {
+                if matches!(token.kind, TokenKind::OpenBrace | TokenKind::CloseBrace | TokenKind::OpenParen
+                    | TokenKind::CloseParen | TokenKind::OpenBracket | TokenKind::CloseBracket)
+                {
+                    let byte = bytes[offset];
+                    if let Some((kind, open)) = delimiter(byte) {
+                        nesting.observe(&mut result, cpu, text, offset, kind, open);
+                        result.summary = result.summary.combine(MultiStackMonoid::from_byte(byte));
+                    }
+                }
+                at = cursor.pos();
+                boundary = at;
+                break;
+            }
+        }
+    }
+    result.balanced = nesting.depth == 0 && result.first_mismatch.is_none();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::{Structure, select_at};
+    use crate::{SkipError, skip_body};
+    use rustc_lexer::{FrontmatterAllowed as ReferenceFrontmatter, TokenKind as ReferenceKind};
+    use std::{format, vec::Vec};
+
+    #[test]
+    fn monoid_laws_and_ordered_chunk_reduction() {
+        let bytes = b"}{a}{}{{{}}}a}{}}{}}}}}{a{{a}}}}{}a";
+        let full = fold_braces(bytes);
+        assert_eq!(reduce_braces_chunks(bytes), full);
+        assert_eq!(full.combine(StackMonoid::IDENTITY), full);
+        assert_eq!(StackMonoid::IDENTITY.combine(full), full);
+        assert_eq!(
+            full.net_delta(),
+            bytes.iter().map(|&b| i64::from(b == b'{') - i64::from(b == b'}')).sum::<i64>()
+        );
+        for i in 0..=bytes.len() {
+            for j in i..=bytes.len() {
+                let a = fold_braces(&bytes[..i]);
+                let b = fold_braces(&bytes[i..j]);
+                let c = fold_braces(&bytes[j..]);
+                assert_eq!(a.combine(b).combine(c), a.combine(b.combine(c)));
+                assert_eq!(a.combine(b.combine(c)), full);
+            }
+        }
+        assert_eq!(StackMonoid::CLOSE.combine(StackMonoid::OPEN).apply_depth(1), None);
+        assert_eq!(StackMonoid::OPEN.combine(StackMonoid::CLOSE).apply_depth(1), Some(1));
+    }
+
+    #[test]
+    fn lane_counts_and_chunk_summaries() {
+        for byte in 0..=u8::MAX {
+            for lane in 0..16 {
+                let mut chunk = *b" neutral bytes  ";
+                chunk[lane] = byte;
+                let counts = classify_brace_lanes_16(&chunk);
+                let hazardous = matches!(byte, b'/' | b'"' | b'\'' | b'#');
+                assert_eq!(counts, match byte {
+                    b'{' => 1,
+                    b'}' => 256,
+                    _ if hazardous => 65536,
+                    _ => 0,
+                });
+                assert_eq!(classify_hazard_and_braces_16(&chunk).hazard, hazardous);
+                let (hazard, summary) = classify_all_brackets_16(&chunk);
+                assert_eq!(hazard, hazardous);
+                assert_eq!(summary.brace, classify_hazard_and_braces_16(&chunk).braces);
+            }
+        }
+        assert_eq!(classify_brace_lanes_16(&[b'{'; 16]), 16);
+        assert_eq!(classify_brace_lanes_16(&[b'}'; 16]), 16 << 8);
+        assert_eq!(classify_brace_lanes_16(&[b'#'; 16]), 16 << 16);
+    }
+
+    #[test]
+    fn parallel_prefix_scan_matches_sequential_and_simd_classify() {
+        fn check_masks(bytes: &[u8]) {
+            for block in (0..bytes.len()).step_by(64) {
+                let [expected] = select_at::<Structure, 1>(Cpu::BASELINE, bytes, block);
+                let end = (block + 64).min(bytes.len());
+                let mut actual = 0u64;
+                for (index, part) in bytes[block..end].chunks(16).enumerate() {
+                    let mut chunk = [0; 16];
+                    chunk[..part.len()].copy_from_slice(part);
+                    let (opens, closes, hazards) = classify_brace_masks_16(&chunk);
+                    for (lane, &byte) in chunk.iter().enumerate() {
+                        assert_eq!(opens[lane], u8::from(byte == b'{'));
+                        assert_eq!(closes[lane], u8::from(byte == b'}'));
+                        assert_eq!(hazards[lane], u8::from(matches!(byte, b'/' | b'"' | b'\'' | b'#')));
+                        actual |= u64::from(opens[lane] | closes[lane] | hazards[lane]) << (16 * index + lane);
+                    }
+                }
+                assert_eq!(actual, expected, "structural mask at byte {block}");
+            }
+        }
+
+        for byte in 0..=u8::MAX {
+            for lane in 0..16 {
+                let mut chunk = [b' '; 16];
+                chunk[lane] = byte;
+                check_masks(&chunk);
+            }
+        }
+        for text in [
+            r###"fn nested() { let raw = r#"}{"#; if raw.is_empty() { /* } */ call(); } }"###,
+            "fn quoted() { let letter = '}'; let text = \"{\u{E9}}\"; // }\n consume(letter, text); }",
+        ] {
+            check_masks(text.as_bytes());
+        }
+
+        for chunk in [
+            b"{{{{{{{{}}}}}}}}",
+            b"}}}}{{{{}}}}{{{{",
+            b"{x}{{x}}}{x{{}}}",
+            b"{              }",
+            b"}              {",
+            &[b'}'; 16],
+        ] {
+            let prefixes = prefix_scan_braces_16(chunk);
+            for (lane, prefix) in prefixes.iter().enumerate() {
+                assert_eq!(*prefix, fold_braces(&chunk[..=lane]), "prefix through lane {lane} of {chunk:?}");
+            }
+        }
+        for lane in 0..16 {
+            let mut source = [b' '; 34];
+            source[0] = b'{';
+            source[1 + lane] = b'}';
+            source[17 + lane] = b'}';
+            let text = core::str::from_utf8(&source).expect("ASCII fixture");
+            assert_eq!(skip_body(Cpu::BASELINE, text), Ok(1 + lane));
+        }
+    }
+
+    fn reference(text: &str) -> (BracketScanResult, Result<usize, SkipError>) {
+        use ReferenceKind::*;
+        let mut stack = Vec::new();
+        let mut matched = 0;
+        let mut first_mismatch = None;
+        let mut max_depths = [0; 3];
+        let mut opens = [0u32; 3];
+        let mut closes = [0u32; 3];
+        let mut skip = if text.starts_with('{') { Err(SkipError::Unclosed) } else { Err(SkipError::NotAtBrace) };
+        let mut at = 0;
+        for token in rustc_lexer::tokenize(text, ReferenceFrontmatter::No) {
+            let offset = at;
+            at += token.len as usize;
+            let (index, open) = match token.kind {
+                OpenBrace => (0, true),
+                CloseBrace => (0, false),
+                OpenParen => (1, true),
+                CloseParen => (1, false),
+                OpenBracket => (2, true),
+                CloseBracket => (2, false),
+                _ => continue,
+            };
+            if open {
+                stack.push(index);
+                opens[index] += 1;
+                max_depths[index] = max_depths[index].max(opens[index] as usize);
+            } else {
+                if stack.pop() == Some(index) {
+                    matched += 1;
+                } else if first_mismatch.is_none() {
+                    first_mismatch = Some(offset);
+                }
+                if opens[index] == 0 {
+                    closes[index] += 1;
+                } else {
+                    opens[index] -= 1;
+                }
+                if index == 0 && opens[0] == 0 && skip == Err(SkipError::Unclosed) {
+                    skip = Ok(offset);
+                }
+            }
+        }
+        let [brace, paren, bracket] = core::array::from_fn(|i| StackMonoid { close: closes[i], open: opens[i] });
+        (BracketScanResult {
+            matched,
+            first_mismatch,
+            balanced: stack.is_empty() && first_mismatch.is_none(),
+            max_depths,
+            summary: MultiStackMonoid { brace, paren, bracket },
+            fast_chunks: 0,
+        }, skip)
+    }
+
+    fn assert_parity(text: &str) -> usize {
+        let (expected, skip) = reference(text);
+        let mut actual = scan_brackets(Cpu::SCALAR, text);
+        let fast_chunks = actual.fast_chunks;
+        actual.fast_chunks = 0;
+        assert_eq!(actual, expected, "{text:?}");
+        assert_eq!(skip_body(Cpu::SCALAR, text), skip, "{text:?}");
+        fast_chunks
+    }
+
+    #[test]
+    fn lexical_boundaries_match_the_token_oracle() {
+        let pieces = [
+            r###"r#" } }) ] " "#; {([])}"###,
+            r###"r" } }) ] "; {([])}"###,
+            r###"br#" } }) ] "#; {([])}"###,
+            r###"cr#" } }) ] "#; {([])}"###,
+            r###"" ) [ } \" "; b" } "; c" } "; {([])}"###,
+            r###"b'}'; '\''; '}'; 'a: loop { break 'a; }"###,
+            r###"k#"}]}"; r#name; 'r#lifetime: {([])}"###,
+            "/* [ /* } ( */ } ] */ // } [\n {([])}",
+            "érr\" } \"; 🦀r#\" }\"#; {([])}",
+            r###"r#"unterminated } ]"###,
+        ];
+        for padding in 0..48 {
+            for piece in pieces {
+                let text = format!("{{ {}{piece} }} }} ([)]", " ".repeat(padding));
+                assert_parity(&text);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_chunks_and_exact_mixed_nesting() {
+        let text = "{ let accumulator = input.iter().map(|value| [value, value + 1]);\n\
+                    match accumulator.next() { Some([first, second]) => { first + second } _ => 0 } }";
+        assert!(assert_parity(text) > 0);
+        assert_parity("([)]");
+        assert_parity(&format!("{}{}", "{([".repeat(80), "])}".repeat(80)));
+        assert_parity(&format!("{}{}", "{([".repeat(80), ")}]".repeat(80)));
+    }
+}

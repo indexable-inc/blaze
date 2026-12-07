@@ -1,7 +1,6 @@
 //! The first stage of the compiler at the speed of the vector unit.
 //!
-//! Four pieces, each written once in `core::simd` and once as a scalar twin that the tests hold
-//! it to:
+//! Byte classification, exact tokenization, structural scanning, and UTF-8 validation:
 //!
 //! - [`classify`]: the classes of 64 bytes at once as one `u64` mask per class. Two pairs of
 //!   16-entry nibble tables (`swizzle_dyn`: `tbl` on aarch64, `vpshufb` under AVX2), one `&`
@@ -10,9 +9,10 @@
 //! - [`lexer`]: [`tokenize`], `rustc_lexer::tokenize`'s exact tokens (kinds, lengths, error
 //!   kinds), with identifier, whitespace and digit runs taken by mask and `trailing_ones`, and
 //!   comments and strings by byte search.
-//! - [`skip`]: [`skip_body`], the offset of the `}` that closes the `{` a text starts with,
-//!   without making tokens: a structural scan over the bytes that can open or close anything,
-//!   handing one token at a time to the exact lexer where masks cannot decide.
+//! - [`skip`]: [`skip_body`], the offset of the `}` that closes the `{` a text starts with.
+//!   Clean chunks use brace summaries. Structural masks and the exact lexer handle hazards.
+//! - [`monoid`]: Ordered delimiter summaries and [`scan_brackets`], which validates mixed
+//!   nesting with the same lexical rules as [`tokenize`].
 //! - [`utf8`]: [`validate`], Keiser and Lemire's three-table check with all-ASCII blocks taken
 //!   by one test, the one proof from `&[u8]` to `&str` ([`Utf8`]).
 //!
@@ -58,6 +58,7 @@ extern crate std;
 pub mod classify;
 mod cpu;
 pub mod lexer;
+pub mod monoid;
 pub mod skip;
 pub mod utf8;
 mod vector;
@@ -68,5 +69,6 @@ mod tests;
 pub use classify::{Masks, classify};
 pub use cpu::Cpu;
 pub use lexer::{Base, DocStyle, FrontmatterAllowed, LiteralKind, Token, TokenKind, Tokens, tokenize};
+pub use monoid::{BracketKind, BracketScanResult, MultiStackMonoid, StackMonoid, scan_brackets};
 pub use skip::{SkipError, skip_body};
 pub use utf8::{Invalid, Utf8, validate};
