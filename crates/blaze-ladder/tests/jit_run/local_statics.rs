@@ -1293,6 +1293,209 @@ pub extern \"C-unwind\" fn main() -> i32 {
     assert_eq!(warm_walk.len(), cold_walk.len(), "warm walk must reach the exact same rows");
 }
 
+/// Regression for the exact Linux `std` shapes across `std::fs`, `thread_local!`, and `std::env`:
+/// - `std/src/sys/pal/unix/weak/{weak_linkage,syscall}.rs` + `std/src/sys/fs/unix.rs:117`:
+///   Rust 2.0 `decl_macro` (`macro weak` inside `macro syscall`) expanding `#[linkage = "extern_weak"]`
+///   inside a `let ref $name = { unsafe extern "C" { ... } };` block expression inside `try_statx`.
+/// - `std/src/sys/thread_local/destructors/linux_like.rs:15`:
+///   in-body `#[linkage = "extern_weak"] static __dso_handle` and `#[cfg_attr(all(), linkage = "extern_weak")]`
+///   beside a local `#[repr(transparent)] pub struct`.
+/// - `std/src/sys/env/unix.rs:57`:
+///   in-body `unsafe extern "C" { static mut environ: *const *const u8; }` reused by a brand-new
+///   second caller (`main_second_caller`) against a warm store with a fresh `Maker`.
+#[test]
+fn linux_std_decl_macro_extern_weak_and_second_caller_cached_environ() {
+    use blaze_ladder::seam::FrontEnd;
+
+    let text = "#![feature(no_core, lang_items, linkage, decl_macro)]
+#![no_core]
+#![no_main]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+impl Copy for i32 {}
+impl Copy for usize {}
+impl<T> Copy for *const T {}
+impl<T> Copy for *mut T {}
+impl Copy for unsafe extern \"C\" fn() -> i32 {}
+
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+impl<T: Copy> Copy for Opt<T> {}
+
+struct ExternWeak<F: Copy> {
+    weak_ptr: Opt<F>,
+}
+
+impl<F: Copy> ExternWeak<F> {
+    #[inline]
+    fn new(weak_ptr: Opt<F>) -> Self {
+        ExternWeak { weak_ptr }
+    }
+
+    #[inline]
+    fn is_some(&self) -> i32 {
+        match self.weak_ptr {
+            Opt::Some(_) => 1,
+            Opt::None => 0,
+        }
+    }
+}
+
+pub(crate) macro weak {
+    (fn $name:ident() -> $ret:ty;) => (
+        let ref $name: ExternWeak<unsafe extern \"C\" fn() -> $ret> = {
+            unsafe extern \"C\" {
+                #[linkage = \"extern_weak\"]
+                static $name: Opt<unsafe extern \"C\" fn() -> $ret>;
+            }
+            ExternWeak::new(unsafe { $name })
+        };
+    )
+}
+
+pub(crate) macro syscall {
+    (fn $name:ident() -> $ret:ty;) => (
+        #[inline(never)]
+        unsafe fn $name() -> $ret {
+            weak!(fn $name() -> $ret;);
+            $name.is_some()
+        }
+    )
+}
+
+#[inline(never)]
+pub unsafe fn environ() -> *mut *const *const u8 {
+    unsafe extern \"C\" {
+        static mut environ: *const *const u8;
+    }
+    &raw mut environ
+}
+
+#[inline(never)]
+pub unsafe fn register() -> usize {
+    #[repr(transparent)]
+    pub struct LocalCInt(pub i32);
+    let _c = LocalCInt(1);
+    unsafe extern \"C\" {
+        #[linkage = \"extern_weak\"]
+        static __dso_handle: *mut u8;
+        #[cfg_attr(all(), linkage = \"extern_weak\")]
+        static __cxa_thread_atexit_impl: *const u8;
+    }
+    unsafe { ((&raw const __dso_handle) as usize) ^ ((&raw const __cxa_thread_atexit_impl) as usize) }
+}
+
+#[inline(never)]
+pub unsafe fn try_statx() -> i32 {
+    syscall!(fn statx() -> i32;);
+    unsafe { statx() }
+}
+
+#[inline(never)]
+pub fn local_rust_static() -> i32 {
+    static LOCAL_VAL: i32 = 42;
+    LOCAL_VAL
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    unsafe {
+        let a = environ() as usize;
+        let b = register();
+        let c = try_statx();
+        (((a ^ b) & 1) as i32) + c + local_rust_static()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn second_caller() -> i32 {
+    unsafe {
+        let a = environ() as usize;
+        let b = register();
+        let c = try_statx();
+        (((a ^ b) & 1) as i32) + c + local_rust_static() + 1
+    }
+}
+";
+
+    let f = fixture(text);
+    let b = builder();
+    let main_key = fn_named(&f, "main");
+    let second_key = fn_named(&f, "second_caller");
+    let environ_key = fn_named(&f, "environ");
+    let register_key = fn_named(&f, "register");
+
+    let mut store = MemoryStore::new_in(alloc());
+
+    // 1. Cold walk from `main`: builds all reachable items including decl_macro-expanded `statx`.
+    let cold_names = reader(&f);
+    let mut cold_maker = Maker::new(cold_names, Some(main_key), &b, alloc());
+    let (cold_walk, cold_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut cold_maker, alloc())
+        .unwrap_or_else(|e| panic!("cold walk failed: {e}"));
+    assert!(cold_counts.made > 0, "expected cold makes: {cold_counts}");
+    let cold_prog = cold_maker.program().expect("cold program");
+
+    let has_target_in = |fn_key, want_space, want_name| {
+        let row = (0..cold_walk.len()).find(|&r| cold_walk.tabled(r) == fn_key).expect("fn reached");
+        let code_key = cold_walk.key(row).expect("fn code key");
+        let bytes = blaze_ladder::code_records::entry_of(&store, code_key).expect("store read").expect("entry bytes");
+        let entry = blaze_ladder::code_records::EntryView::read(bytes).expect("valid EntryView");
+        (0..entry.record.targets()).any(|i| {
+            let t = entry.record.target(i);
+            t.space == want_space && entry.record.name(t.symbol) == Some(want_name)
+        })
+    };
+    assert!(has_target_in(environ_key, blaze_code::record::Space::Outside, "environ"), "environ must emit Space::Outside(\"environ\")");
+    assert!(has_target_in(register_key, blaze_code::record::Space::WeakOutside, "__dso_handle"), "register must emit Space::WeakOutside(\"__dso_handle\")");
+    assert!(
+        has_target_in(register_key, blaze_code::record::Space::WeakOutside, "__cxa_thread_atexit_impl"),
+        "register cfg_attr extern_weak must emit Space::WeakOutside(\"__cxa_thread_atexit_impl\")"
+    );
+
+    // Verify macro-expanded `try_statx::statx` emitted `Space::WeakOutside("statx")`.
+    let found_statx_weak = (0..cold_walk.len()).any(|r| {
+        let Some(code_key) = cold_walk.key(r) else { return false };
+        let Ok(Some(bytes)) = blaze_ladder::code_records::entry_of(&store, code_key) else { return false };
+        let Ok(entry) = blaze_ladder::code_records::EntryView::read(bytes) else { return false };
+        (0..entry.record.targets()).any(|i| {
+            let t = entry.record.target(i);
+            t.space == blaze_code::record::Space::WeakOutside && entry.record.name(t.symbol) == Some("statx")
+        })
+    });
+    assert!(found_statx_weak, "decl_macro weak!/syscall! statx must emit Space::WeakOutside(\"statx\")");
+
+    // Control: `LOCAL_VAL` walks as a Rust static datum (not foreign).
+    let local_static_row = (0..cold_walk.len())
+        .find(|&r| cold_walk.kind(r) == blaze_ladder::body_ids::RowKind::Static)
+        .expect("control Rust static LOCAL_VAL must be walked as RowKind::Static");
+    assert_eq!(cold_prog.foreign_static(cold_walk.tabled(local_static_row)), None, "control Rust static must not be foreign");
+
+    // 2. Warm walk of `main` on a fresh `Maker`: 0 re-makes.
+    let warm_names = reader(&f);
+    let mut warm_maker = Maker::new(warm_names, Some(main_key), &b, alloc());
+    let (warm_walk, warm_counts) = walk_records(main_key, &EveryItem, &mut store, &b, &producer(), &mut warm_maker, alloc())
+        .unwrap_or_else(|e| panic!("warm walk failed: {e}"));
+    assert_eq!(warm_counts.made, 0, "warm walk must reuse all cached records: {warm_counts}");
+    assert_eq!(warm_walk.len(), cold_walk.len());
+
+    // 3. Brand-new second caller `second_caller` on a fresh `Maker` against the SAME warm store:
+    // compiles ONLY `second_caller` (1 make) while verifying cached `environ`, `register`, `try_statx`,
+    // and decl_macro `statx` without failing on `its text has no body`.
+    let second_names = reader(&f);
+    let mut second_maker = Maker::new(second_names, Some(main_key), &b, alloc());
+    let (_second_walk, second_counts) = walk_records(second_key, &EveryItem, &mut store, &b, &producer(), &mut second_maker, alloc())
+        .unwrap_or_else(|e| panic!("second-caller warm walk failed on cached in-body foreign statics: {e}"));
+    assert_eq!(second_counts.made, 1, "second caller must compile only second_caller and reuse cached std-like callees: {second_counts}");
+}
+
 /// Regression for cold cached-`Typed` lazy runs of bodies performing overloaded `Deref`,
 /// `DerefMut`, `Index`, and `IndexMut` calls (e.g. `std`'s `<impl CStringArray>::push` doing
 /// `self.ptrs.len()` via `Deref` and `self.ptrs[argc] = ...` via `IndexMut`): none of those
