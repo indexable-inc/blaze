@@ -50,7 +50,7 @@ crates/blaze-comptime	0	crates/blaze-blake3,crates/blaze-cbor,crates/blaze-own,c
 crates/blaze-comptime-sys	0	crates/blaze-blake3,crates/blaze-comptime,crates/blaze-own
 crates/blaze-compute-quic	0	crates/blaze-blake3,crates/blaze-id,crates/blaze-own
 crates/blaze-cond	0	crates/blaze-blake3,crates/blaze-int,crates/blaze-own
-crates/blaze-consteval	0	crates/blaze-build,crates/blaze-hash,crates/blaze-ids,crates/blaze-lower,crates/blaze-own,crates/blaze-typeck
+crates/blaze-consteval	0	crates/blaze-build,crates/blaze-hash,crates/blaze-ids,crates/blaze-own,crates/blaze-typeck,crates/blaze-zir
 crates/blaze-core	0	crates/blaze-base64,crates/blaze-check,crates/blaze-hash,crates/blaze-hex,crates/blaze-machine,crates/blaze-mem,crates/blaze-meter,crates/blaze-own,crates/blaze-paths,crates/blaze-queue,crates/blaze-radix,crates/blaze-rng,crates/blaze-spin,crates/blaze-sys
 crates/blaze-data	0	crates/blaze-hex,crates/blaze-own
 crates/blaze-deflate	0	crates/blaze-own
@@ -89,7 +89,7 @@ crates/blaze-item-merkle	0	crates/blaze-blake3,crates/blaze-id,crates/blaze-lex,
 crates/blaze-json	0	crates/blaze-base64,crates/blaze-data,crates/blaze-own,crates/blaze-text
 crates/blaze-keyed	0	crates/blaze-format,crates/blaze-hex,crates/blaze-ids
 crates/blaze-kit	0	crates/blaze-hash,crates/blaze-int,crates/blaze-leb128,crates/blaze-own
-crates/blaze-ladder	0	crates/blaze-ask,crates/blaze-body,crates/blaze-body-build,crates/blaze-body-drops,crates/blaze-body-eval,crates/blaze-body-flow,crates/blaze-body-lower,crates/blaze-build,crates/blaze-build-script,crates/blaze-code,crates/blaze-consteval,crates/blaze-core,crates/blaze-drive,crates/blaze-effects,crates/blaze-emit,crates/blaze-engine,crates/blaze-expand,crates/blaze-export,crates/blaze-fetch,crates/blaze-flow,crates/blaze-flow-lower,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-impls,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-lower,crates/blaze-manifest,crates/blaze-mem,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-run,crates/blaze-scope,crates/blaze-solve,crates/blaze-std,crates/blaze-surface,crates/blaze-sys,crates/blaze-tier,crates/blaze-toolchain,crates/blaze-typeck,crates/blaze-unit-graph,crates/blaze-zir,crates/edition,crates/parser
+crates/blaze-ladder	0	crates/blaze-ask,crates/blaze-body,crates/blaze-body-build,crates/blaze-body-drops,crates/blaze-body-eval,crates/blaze-body-flow,crates/blaze-body-lower,crates/blaze-build,crates/blaze-build-script,crates/blaze-code,crates/blaze-consteval,crates/blaze-core,crates/blaze-drive,crates/blaze-effects,crates/blaze-emit,crates/blaze-engine,crates/blaze-expand,crates/blaze-export,crates/blaze-fetch,crates/blaze-flow,crates/blaze-flow-lower,crates/blaze-hash,crates/blaze-hex,crates/blaze-id,crates/blaze-ids,crates/blaze-impls,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-lir,crates/blaze-manifest,crates/blaze-mem,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-run,crates/blaze-scope,crates/blaze-solve,crates/blaze-std,crates/blaze-surface,crates/blaze-sys,crates/blaze-tier,crates/blaze-toolchain,crates/blaze-typeck,crates/blaze-unit-graph,crates/blaze-zir,crates/edition,crates/parser
 crates/blaze-launch	0	crates/blaze-cbor,crates/blaze-hex,crates/blaze-leb128,crates/blaze-own
 crates/blaze-launch-rt	0	crates/blaze-base64,crates/blaze-blake3,crates/blaze-check,crates/blaze-code,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-hex,crates/blaze-launch,crates/blaze-leb128,crates/blaze-native,crates/blaze-own,crates/blaze-paths,crates/blaze-queue,crates/blaze-run,crates/blaze-sha1,crates/blaze-sys,crates/blaze-tier
 crates/blaze-launcher	0	crates/blaze-comptime,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-hex,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-own,crates/blaze-std,crates/blaze-sys
@@ -98,7 +98,6 @@ crates/blaze-lex	0	crates/blaze-int,crates/blaze-memchr,crates/blaze-unicode
 crates/blaze-lint	0	crates/blaze-blake3,crates/blaze-hash,crates/blaze-lex,crates/blaze-lint-defs,crates/blaze-memchr,crates/blaze-own,crates/blaze-std,crates/blaze-surface,crates/blaze-text,crates/blaze-zir
 crates/blaze-lint-defs	0	crates/blaze-ids,crates/blaze-own,crates/blaze-phf,crates/blaze-swiss,crates/edition
 crates/blaze-lir	0	crates/blaze-blake3,crates/blaze-cert,crates/blaze-format,crates/blaze-hash,crates/blaze-hex,crates/blaze-ids,crates/blaze-own,crates/blaze-sim
-crates/blaze-lower	0	crates/blaze-expand,crates/blaze-format-core,crates/blaze-hash,crates/blaze-ids,crates/blaze-own,crates/blaze-scope,crates/blaze-surface,crates/blaze-typeck,crates/blaze-zir,crates/parser
 crates/blaze-machine	0	crates/blaze-fixed
 crates/blaze-manifest	0	crates/blaze-cond,crates/blaze-data,crates/blaze-glob,crates/blaze-json,crates/blaze-own,crates/blaze-semver,crates/blaze-toml,crates/blaze-unicode,crates/edition
 crates/blaze-math	0	crates/blaze-own
@@ -152,7 +151,7 @@ crates/blaze-toml	0	crates/blaze-data,crates/blaze-own,crates/blaze-text
 crates/blaze-toolchain	0	crates/blaze-fetch,crates/blaze-hex,crates/blaze-own,crates/blaze-paths,crates/blaze-text,crates/blaze-unit-graph
 crates/blaze-trace	0	crates/blaze-own
 crates/blaze-ty	0	crates/blaze-id,crates/blaze-int,crates/blaze-own
-crates/blaze-typeck	0	crates/blaze-code-db,crates/blaze-formal,crates/blaze-format-core,crates/blaze-hash,crates/blaze-id,crates/blaze-ids,crates/blaze-machine,crates/blaze-own,crates/blaze-solve,crates/blaze-ty,crates/edition
+crates/blaze-typeck	0	crates/blaze-code-db,crates/blaze-formal,crates/blaze-format-core,crates/blaze-hash,crates/blaze-id,crates/blaze-ids,crates/blaze-lint-defs,crates/blaze-machine,crates/blaze-own,crates/blaze-phf,crates/blaze-solve,crates/blaze-surface,crates/blaze-ty,crates/blaze-zir,crates/edition
 crates/blaze-unicode	0	-
 crates/blaze-unit-graph	0	crates/blaze-cond,crates/blaze-fetch,crates/blaze-git-fetch,crates/blaze-hex,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-semver,crates/blaze-text,crates/blaze-toml,crates/edition
 crates/blaze-units	0	crates/blaze-own,crates/blaze-text

@@ -30,7 +30,7 @@
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf};
+use blaze_zir::body::{ZirBodyView, form as lf};
 use blaze_own::Alloc;
 use blaze_surface::Range;
 use blaze_typeck::{ItemKey, List, PNode, PTy, PortableTys};
@@ -64,7 +64,7 @@ pub fn of_alias(index: u32) -> bool {
 /// alias's own generic parameters (`generics` of them, the const ones `consts` by index, as
 /// heads.rs `own_generics` lists them). Empty for an alias that writes no `impl`. The list is
 /// the `Env::anon` the alias's type is built with, so each `impl` is its opaque.
-pub(super) fn alias_opaques<'a>(tys: &mut PortableTys<'_>, v: &View<'_>, t: lf::TypeId, alias: ItemKey, generics: u32, consts: &[(u32, PTy)], alloc: Alloc<'a>) -> Result<Vec<(lf::TypeId, PTy), Alloc<'a>>, Why> {
+pub(super) fn alias_opaques<'a>(tys: &mut PortableTys<'_>, v: &ZirBodyView<'_>, t: lf::TypeId, alias: ItemKey, generics: u32, consts: &[(u32, PTy)], alloc: Alloc<'a>) -> Result<Vec<(lf::TypeId, PTy), Alloc<'a>>, Why> {
     let mut written: Vec<lf::TypeId, Alloc<'a>> = Vec::new_in(alloc);
     // A type macro in the alias's type is expanded by its own reader (pattern_ty.rs
     // `macro_ty`), which refuses an `impl` its expansion writes by name: only the `impl`s
@@ -112,7 +112,7 @@ pub(super) fn alias_opaque_preds<'n, 'a, H: Heads, S: NamesSource<'n>>(
     b: &Builder<'_, H, S>,
     tys: &mut PortableTys<'_>,
     env: &Env<'_>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     alias: ItemKey,
     opaques: &[(lf::TypeId, PTy)],
     sized: Option<LibKey>,

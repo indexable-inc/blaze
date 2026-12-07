@@ -14,7 +14,7 @@ use core::fmt::{self, Write as _};
 use blaze_expand::seen::SeenRoot;
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, String as OwnString, Vec as OwnVec};
 use blaze_own::cap::Vec;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts};

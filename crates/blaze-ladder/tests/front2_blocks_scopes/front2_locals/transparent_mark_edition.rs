@@ -5,7 +5,7 @@
 //! (`edition = "2024"`): `clap_derive` emits `match self { Self::Check(ref mut __clap_arg) => ... }`
 //! with `Span::call_site()` (`TokenOrigin::Made(Transparency::Transparent)`). Dropping the
 //! transparent mark when projecting `TextMark` onto `OriginColumn` / `BodyWord` caused
-//! `View::mark_of_pat` to return `None`, falling back to the calling crate's `Edition::E2024`
+//! `ZirBodyView::mark_of_pat` to return `None`, falling back to the calling crate's `Edition::E2024`
 //! and firing `DiagCode::BindingModifier2024`.
 //!
 //! Positive cases (edition-2021 proc-macro invoked from edition-2024 crate):

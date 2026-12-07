@@ -31,7 +31,6 @@ blaze-ladder 109
 blaze-launch 4
 blaze-launch-rt 26
 blaze-lir 10
-blaze-lower 6
 blaze-manifest 2
 blaze-mem 1
 blaze-native 5

@@ -156,8 +156,8 @@ impl<'n> DefinitionSearch<'n, '_> {
                 let lowered = self.lower(decl, text)?;
                 let view = lowered.view();
                 let missing = || DefinitionLost::Missing { item: lib, what: "the variant's name range" };
-                let rows = view.rows(view.list(blaze_lower::head::FIELDS)).map_err(|_| missing())?;
-                let variant = blaze_lower::form::Variant::decode(*rows.get(index as usize).ok_or_else(missing)?).map_err(|_| missing())?;
+                let rows = view.rows(view.list(blaze_zir::body::head::FIELDS)).map_err(|_| missing())?;
+                let variant = blaze_zir::body::form::Variant::decode(*rows.get(index as usize).ok_or_else(missing)?).map_err(|_| missing())?;
                 let name = view.name_range(variant.name).map_err(|_| missing())?;
                 return self.show(decl, "variant", None, view.site(name).map_err(|_| missing())?, view.text_at(name).map_err(|_| missing())?);
             }
@@ -248,18 +248,18 @@ impl<'n> DefinitionSearch<'n, '_> {
             .ok_or(DefinitionLost::Missing { item: decl.lib, what: "the item text" })
     }
 
-    fn lower<'t>(&self, decl: Declaration<'_>, text: &'t str) -> Result<blaze_lower::Lowered<'_, 't>, DefinitionLost> {
+    fn lower<'t>(&self, decl: Declaration<'_>, text: &'t str) -> Result<blaze_zir::body::ZirBody<'_, 't>, DefinitionLost> {
         let missing = |what| DefinitionLost::Missing { item: decl.lib, what };
         let krate = self.names.crate_of(decl.container).ok_or(DefinitionLost::NoCrate)?;
         let atoms = self.names.cfg_atoms(krate).ok_or_else(|| missing("the crate's cfg"))?;
         let context = if decl.member.is_some()
             && matches!(self.names.detail_of(decl.container), Some(blaze_surface::ItemDetail::Trait))
         {
-            blaze_lower::ItemContext::Trait
+            blaze_zir::body::ItemContext::Trait
         } else {
-            blaze_lower::ItemContext::TopLevel
+            blaze_zir::body::ItemContext::TopLevel
         };
-        blaze_lower::lower_signature_in_context(text, self.record.edition(), context, &mut super::heads::CrateCfg::of(self.names, krate, atoms), self.alloc)
+        blaze_zir::body::lower_signature_in_context(text, self.record.edition(), context, &mut super::heads::CrateCfg::of(self.names, krate, atoms), self.alloc)
             .map_err(|_| missing("a readable signature"))
     }
 
@@ -279,7 +279,7 @@ impl<'n> DefinitionSearch<'n, '_> {
 
     fn opaque(&self, decl: Declaration<'n>) -> Result<Option<DefinitionSite>, DefinitionLost> {
         use super::keys::opaque_key;
-        use blaze_lower::{form::TypeId, head, machine::sig};
+        use blaze_zir::body::{form::TypeId, head, machine::sig};
         let text = self.text(decl)?;
         let alias = decl.kind == ItemKind::TypeAlias;
         let has_key = |n| self.owner.is_none_or(|(_, tagged)| super::tait::of_alias(tagged) == alias && (tagged & !super::tait::ALIAS_OPAQUE) == n)

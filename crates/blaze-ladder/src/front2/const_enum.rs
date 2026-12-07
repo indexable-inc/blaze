@@ -43,7 +43,7 @@
 //! OWED: the enum is not checked to implement `ConstParamTy` (the nightly's E0741).
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_surface::{ItemDetail, Range};
 use blaze_typeck::{ItemKey, PNode, PTy, PortableTys};
 
@@ -66,7 +66,7 @@ const MAX_SEGMENTS: usize = 16;
 /// parameters (`generics`: its own type and const parameter count; `v`: its lowered head),
 /// else `None`: a struct, a union, an enum with a tuple or record variant, an enum with
 /// generics. An enum with no variant is fieldless and has no value.
-pub(super) fn fieldless<'n, S: NamesSource<'n>>(names: S, key: LibKey, v: &View<'_>, generics: u32) -> Result<Option<u32>, Why> {
+pub(super) fn fieldless<'n, S: NamesSource<'n>>(names: S, key: LibKey, v: &ZirBodyView<'_>, generics: u32) -> Result<Option<u32>, Why> {
     if generics != 0 || !matches!(names.detail_of(key), Some(ItemDetail::Enum)) {
         return Ok(None);
     }

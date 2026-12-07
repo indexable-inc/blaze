@@ -42,7 +42,7 @@ use std::vec::Vec;
 use blaze_expand::origin_column::{ColumnError, OriginsRef};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_lower::mark_site::TextMark;
+use blaze_zir::body::mark_site::TextMark;
 use blaze_own::{AVec, Alloc, cap::{String as CapString, Vec as CapVec}};
 use crate::guarded::{Covariant, format_into, guard};
 use blaze_scope::crate_roots::TextMarks;
@@ -671,7 +671,7 @@ pub(super) fn file_parts_marks<'n>(
     let mut rows = guard(CapVec::new(), alloc);
     for &(prefix, part) in parts {
         let prefix_u32 = u32::try_from(prefix).map_err(|_| ColumnError::TooLarge { at: prefix })?;
-        let Ok(slice_marks) = blaze_lower::mark_site::ItemMarks::of(part, marks) else { continue };
+        let Ok(slice_marks) = blaze_zir::body::mark_site::ItemMarks::of(part, marks) else { continue };
         for (offset, mark) in slice_marks.marked() {
             let at = prefix_u32.checked_add(offset).ok_or(ColumnError::TooLarge { at: usize::MAX })?;
             with alloc = alloc {
@@ -683,7 +683,7 @@ pub(super) fn file_parts_marks<'n>(
         return Ok(());
     }
     rows.0.sort_unstable_by_key(|&(at, _)| at);
-    let bytes = blaze_lower::mark_site::column_of_copy(decl, rows.0.as_slice(), alloc)?;
+    let bytes = blaze_zir::body::mark_site::column_of_copy(decl, rows.0.as_slice(), alloc)?;
     let frame = *columns.allocator();
     let (column, _) = OriginsRef::open(frame.alloc_slice_copy(&bytes))?;
     columns.insert(item, TextMarks { text: decl, column });
@@ -708,7 +708,7 @@ fn file_marks<'n>(
         }
         rows
     };
-    let bytes = blaze_lower::mark_site::column_of_copy(text, rows.0.as_slice(), alloc)?;
+    let bytes = blaze_zir::body::mark_site::column_of_copy(text, rows.0.as_slice(), alloc)?;
     let frame = *columns.allocator();
     let (column, _) = OriginsRef::open(frame.alloc_slice_copy(&bytes))?;
     columns.insert(item, TextMarks { text, column });
@@ -788,7 +788,7 @@ pub(super) fn head_marks_with_edits(
     alloc: Alloc<'static>,
     r: blaze_surface::Range,
 ) -> Result<Option<AVec<'static, (u32, TextMark)>>, Why> {
-    let Ok(item) = blaze_lower::mark_site::ItemMarks::of(orig, marks) else { return Ok(None) };
+    let Ok(item) = blaze_zir::body::mark_site::ItemMarks::of(orig, marks) else { return Ok(None) };
     let mut rows = AVec::new_in(alloc);
     if edits.is_empty() {
         if orig != asked {

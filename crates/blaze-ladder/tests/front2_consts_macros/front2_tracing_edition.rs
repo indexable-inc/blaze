@@ -12,7 +12,7 @@
 //!
 //! The chain under test, end to end: the dependency's edition (its items record) -> the macro's
 //! definition (`DefAt::edition`) -> each transcribed word's mark (blaze-expand `body_words`) ->
-//! the lowered view's mark column (blaze-lower machine.rs `append_expansion`) -> the
+//! the lowered view's mark column (blaze-zir machine.rs `append_expansion`) -> the
 //! expression's edition (typeck.rs `expr_editions`, columns.rs `mark_of_expr`) -> the Block
 //! arm's `own_temps` (blaze-flow-lower lib.rs). tempo's c2300wave72 had 816 distinct notes on
 //! tracing calls, each with "taken" and "later used" both the whole call.

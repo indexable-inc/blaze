@@ -6,12 +6,15 @@
 //! as raw token rows. [`ZirFile::lower_body`] produces a separate immutable body slab on demand.
 //! All growing operations take the caller's allocator capability and store no allocator.
 #![no_std]
-#![feature(register_tool, custom_inner_attributes, portable_simd)]
+#![feature(allocator_api, register_tool, custom_inner_attributes, portable_simd)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
 #[cfg(test)]
 extern crate std;
+
+pub mod body;
+pub use body::{ZirBody, ZirBodyView};
 
 pub mod body_paths;
 mod bp_tree;
@@ -172,7 +175,7 @@ impl ZirTag {
 #[repr(u8)]
 pub enum ItemKind {
     Fn, Struct, Enum, Union, Trait, Impl, Mod, Use, Const, Static, Type,
-    MacroDef, MacroCall, ExternBlock, ExternCrate, Variant, Field, MacroRules, TraitAlias,
+    MacroDef, MacroCall, ExternBlock, ExternCrate, Variant, Field, MacroRules, TraitAlias, Machine,
 }
 impl ItemKind {
     pub fn from_byte(kind: u8) -> Option<Self> {
@@ -182,7 +185,7 @@ impl ItemKind {
             8 => Self::Const, 9 => Self::Static, 10 => Self::Type, 11 => Self::MacroDef,
             12 => Self::MacroCall, 13 => Self::ExternBlock, 14 => Self::ExternCrate,
             15 => Self::Variant, 16 => Self::Field, 17 => Self::MacroRules,
-            18 => Self::TraitAlias, _ => return None,
+            18 => Self::TraitAlias, 19 => Self::Machine, _ => return None,
         })
     }
 }
@@ -363,7 +366,7 @@ pub struct ZirFile {
 impl ZirFile {
     /// AIR compatibility entry: only an explicit source argument; allocation is a capability.
     pub fn parse(text: &str) -> Result<Self, ParseError> using alloc: Alloc<'_> {
-        lower::parse(text, Edition::CURRENT, Extensions::NONE, false, false)
+        lower::parse(text, Edition::CURRENT, Extensions::NONE, false)
     }
 
     pub fn token_text(&self, index: usize) -> &str { self.view().token_text(index) }
@@ -387,22 +390,29 @@ impl ZirFile {
         let tokens = self.inst_tokens[body.start as usize];
         let lo = self.token_ranges[tokens.start as usize].start;
         let hi = self.token_ranges[(tokens.end - 1) as usize].end;
-        let bytes = &self.strings[lo as usize..hi as usize];
-        let file = if self.rendered_expansion {
-            let mut file = Self::empty(self.edition, self.extensions);
-            file.rendered_expansion = true;
-            file.source_len = hi - lo;
-            file.strings.extend_from_slice(bytes);
-            file.raw_tokens.extend_from_slice(&self.raw_tokens[tokens.as_range()]);
-            file.token_ranges.extend_from_iter(self.token_ranges[tokens.as_range()].iter().map(|range| {
-                RangeU32 { start: range.start - lo, end: range.end - lo }
-            }));
+        let parent = self.view();
+        if let Some(surface) = parent.file_items()
+            && let Some(error) = surface.errors().find(|error| {
+                error.origin == blaze_surface::ErrorOrigin::Lexer && (lo..hi).contains(&error.range.start)
+            })
+        {
+            return Err(ParseError::Syntax { byte: error.range.start - lo,
+                message: parser::Message::Owned(surface.message(&error).into()) });
+        }
+        let mut file = Self::empty(self.edition, self.extensions);
+        file.rendered_expansion = self.rendered_expansion;
+        file.source_len = hi - lo;
+        file.strings.extend_from_slice(&self.strings[lo as usize..hi as usize]);
+        file.raw_tokens.extend_from_slice(&self.raw_tokens[tokens.as_range()]);
+        file.token_ranges.extend_from_iter(self.token_ranges[tokens.as_range()].iter().map(|range| {
+            RangeU32 { start: range.start - lo, end: range.end - lo }
+        }));
+        if self.rendered_expansion {
             file.hygiene.extend_from_slice(&self.hygiene);
             // These indexes are relative to the original expansion stream. Keep that coordinate
             // space even though the body owns only its slice of parser words.
             file.token_contexts.extend_from_slice(&self.token_contexts);
             file.origin_map.extend_from_slice(&self.origin_map);
-            let parent = self.view();
             file.token_inputs.extend_from_iter(tokens.as_range().map(|token| {
                 parent.token_input(token as u32).expect("rendered expansion token has provenance")
             }));
@@ -412,11 +422,8 @@ impl ZirFile {
                     ..*hole
                 })
             }));
-            lower::lower_tokens(file, parser::TopEntryPoint::Expr, false)?
-        } else {
-            let text = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
-            lower::parse(text, self.edition, self.extensions, false, true)?
-        };
+        }
+        let file = lower::lower_tokens(file, parser::TopEntryPoint::Expr, false)?;
         Ok(ZirSlab { file })
     }
 
@@ -464,7 +471,7 @@ impl DropWith<Alloc<'_>> for ZirFile {
 pub fn lower_file(bytes: &[u8], edition: Edition, ext: Extensions) -> Result<ZirFile, ParseError>
 using alloc: Alloc<'_> {
     let text = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
-    lower::parse(text, edition, ext, true, false)
+    lower::parse(text, edition, ext, true)
 }
 
 /// An expansion or deferred body is a side slab, never a splice into the parent.

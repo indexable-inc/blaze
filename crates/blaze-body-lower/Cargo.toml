@@ -34,10 +34,10 @@ blaze-typeck.workspace = true
 
 [dev-dependencies]
 blaze-lir = { workspace = true, features = ["eval"] }
-blaze-lower.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-silicon.workspace = true
 blaze-typeck = { workspace = true, features = ["testing"] }
+blaze-zir.workspace = true
 
 [lints]
 workspace = true

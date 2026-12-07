@@ -1,6 +1,6 @@
 [package]
 name = "blaze-zir"
-description = "Per-file untyped flat SoA ZIR, streamed from parser events and persisted as BZZIR01"
+description = "Untyped file ZIR and in-memory item bodies streamed from parser events"
 publish = false
 version.workspace = true
 authors.workspace = true
@@ -8,6 +8,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+
+[package.metadata.blaze]
+producer = ["lowering"]
 
 [lib]
 doctest = false

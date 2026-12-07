@@ -28,8 +28,8 @@ use blaze_hash::{HashMap, HashSet, cap::{Map, Set}};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::Covariant;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::machine::sig;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::machine::sig;
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_scope::items_record::{ImplRow, SelfHead};
 use blaze_scope::resolve::Names;
 use blaze_surface::ImplFlags;
@@ -377,7 +377,7 @@ impl Unread {
 /// filed by the aliased type's constructor.
 /// `Err` where it is a builtin the checker has no type for (blaze's `i80`): no question the
 /// checker asks is at that type.
-fn written_shape<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, t: lf::TypeId, alloc: blaze_own::Alloc<'_>) -> Result<Option<Shape>, NoCheckerType> {
+fn written_shape<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &ZirBodyView<'_>, t: lf::TypeId, alloc: blaze_own::Alloc<'_>) -> Result<Option<Shape>, NoCheckerType> {
     match shape_step(names, module, params, v, t) {
         None => Ok(None),
         Some(Written::Shape(s)) => Ok(Some(s)),
@@ -446,7 +446,7 @@ enum Written {
     NoCheckerType,
 }
 
-fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &View<'_>, mut t: lf::TypeId) -> Option<Written> {
+fn shape_step<'n, S: NamesSource<'n>>(names: S, module: LibKey, params: &[(Name, u32)], v: &ZirBodyView<'_>, mut t: lf::TypeId) -> Option<Written> {
     for _ in 0..16 {
         if let Ok(lf::TypeRef::InRegion { ty: inner, .. } | lf::TypeRef::Refined { base: inner, .. }) = v.ty(t) {
             t = inner;
@@ -550,7 +550,7 @@ fn file<'n, S: NamesSource<'n>>(names: S, key: LibKey, module: LibKey, alloc: bl
 /// known), so its empty list said `impl Rem<BigUint> for u64` was written bare, and a question
 /// `u64: Rem<BigUint>` dropped that impl as one only core could write (tempo census
 /// 2026-11-17: num-bigint's `u64 % BigUint`, `u16 - BigInt` and their forwarding impls).
-fn written_args(v: &View<'_>, p: lf::PathIdx) -> Result<usize, super::types::Why> {
+fn written_args(v: &ZirBodyView<'_>, p: lf::PathIdx) -> Result<usize, super::types::Why> {
     let mut n = 0usize;
     for &s in v.segments(v.path(p)?)? {
         n += super::types::written_type_args(v, &lf::Segment::decode(s)?)?;
@@ -561,7 +561,7 @@ fn written_args(v: &View<'_>, p: lf::PathIdx) -> Result<usize, super::types::Why
 /// Whether the written type `t` is a path that names an item (not one of the impl's own
 /// generic parameters `params`, not a qualified path `<T as Tr>::X`): the form [`PathSelf`]
 /// is about.
-fn is_named_path(params: &[(Name, u32)], v: &View<'_>, t: lf::TypeId) -> bool {
+fn is_named_path(params: &[(Name, u32)], v: &ZirBodyView<'_>, t: lf::TypeId) -> bool {
     let Ok(lf::TypeRef::Path(p)) = v.ty(t) else { return false };
     let Ok((abs, texts, segs, _)) = path_texts(v, p) else { return false };
     if segs.first().is_none_or(|s| s.kind == lf::SegKind::Anchor) {

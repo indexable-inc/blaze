@@ -6,14 +6,17 @@
 //! every other path is a `BodyPath` the driver resolves through the world. Desugarings (`for`,
 //! `while`, `?`, `async`) arrive as the lowering gives them, in terms of these nodes.
 
+#![deny(blaze::std_use)]
+
 use blaze_own::{Alloc, Vec};
 
 use crate::error::{CheckError, Malformed};
 use crate::ids::{
-    Edition, ExprId, FloatTy, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, Range,
-    ScopeId, StmtId, UintTy,
+    Edition, ExprId, FloatTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, Range, ScopeId, StmtId,
 };
 use crate::portable::{PTy, PTys};
+
+pub use blaze_zir::body::form::{BinOp, BindAnn, IntSuffix, LoopCost, UnOp};
 
 /// A literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,44 +34,6 @@ pub enum Lit {
     Int(Option<IntSuffix>),
     /// A float literal and its suffix, if any.
     Float(Option<FloatTy>),
-}
-
-/// An integer literal's suffix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IntSuffix {
-    Int(IntTy),
-    Uint(UintTy),
-}
-
-/// A binary operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BinOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Rem,
-    BitAnd,
-    BitOr,
-    BitXor,
-    Shl,
-    Shr,
-    Eq,
-    Ne,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    And,
-    Or,
-}
-
-/// A unary operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnOp {
-    Neg,
-    Not,
-    Deref,
 }
 
 /// An expression. Children by index; lists into `BodyView`'s side columns.
@@ -158,7 +123,7 @@ pub enum Expr {
     /// `const { stmts; tail }`: an inline constant, a block typed in this body's inference (as
     /// rustc types it with its typeck root) that sees no local of the body.
     ConstBlock { stmts: List, tail: Option<ExprId>, scope: ScopeId },
-    /// `asm!` (blaze-lower's `AsmForm`, asm.rs): `pieces` in `BodyView::asm_pieces`,
+    /// `asm!` (blaze-zir's `AsmForm`, body/asm.rs): `pieces` in `BodyView::asm_pieces`,
     /// `operands` in `asm_operands`, `clobber_abis` in `asm_clobbers` (ranges of `asm_text`),
     /// `options` the `AsmForm` bits (`ASM_NORETURN` ..), `arch` the target's, which the
     /// lowering read as `cfg` atoms at the `asm!`. `()`, or `!` with `noreturn`.
@@ -222,15 +187,6 @@ impl FmtTrait {
             FmtTrait::Count => return None,
         })
     }
-}
-
-/// A binding's annotation as written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BindAnn {
-    /// `ref` or `ref mut`.
-    pub by_ref: Option<Mutbl>,
-    /// `mut`.
-    pub mutable: bool,
 }
 
 /// A pattern.
@@ -410,7 +366,7 @@ pub struct BodyView<'b> {
     /// The const term of each call argument that is an anonymous constant at a
     /// `#[rustc_legacy_const_generics]` position (`f(a, 32 - 12)`'s `32 - 12`), keyed by the
     /// argument as written, ascending by its id: valued by the lowering's caller at the
-    /// parameter's type (blaze-lower `Types::legacy_term`); a hole (`PNode::Infer`) where it
+    /// parameter's type (`crate::zir` `Types::legacy_term`); a hole (`PNode::Infer`) where it
     /// left a gap, which `const_gaps` lists (rules/legacy_const.rs).
     pub legacy_args: &'b [(ExprId, PTy)],
     /// Every block written `unsafe { .. }` (or made so by a desugaring the lowering owns, as
@@ -468,30 +424,13 @@ pub struct BodyView<'b> {
     pub expr_regions: &'b [(ExprId, Name)],
 }
 
-/// A `for pat in col_root.indices() { .. }` loop descriptor preserved by `blaze-lower` so
+/// A `for pat in col_root.indices() { .. }` loop descriptor preserved by `blaze-zir` so
 /// `blaze-typeck` binds `pat: Idx<col_root>` directly in lexical scope without rank-2 closures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ForIndicesLoop {
     pub loop_expr: ExprId,
     pub pat: PatId,
     pub col_root: PatId,
-}
-
-/// Cost mark on a loop expression (`#[blaze::cost(..)]`), controlling how the loop compounds
-/// enclosing time and space loop depths (rules/cost.rs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum LoopCost {
-    /// Unmarked loop: compounds both time and space depth (`time + 1`, `space + 1`).
-    Normal = 0,
-    /// `#[blaze::cost(bounded)]` (or `bounded = ".."`): constant trip count (`+0` time, `+0` space).
-    Bounded = 1,
-    /// `#[blaze::cost(amortized)]` (or `amortized = ".."`): amortized across enclosing loop (`max(1)` time and space).
-    Amortized = 2,
-    /// `#[blaze::cost(reset)]` (or `reset = ".."`): scratch/frame reset per iteration (`time + 1`, `space + 0`).
-    Reset = 3,
-    /// Malformed or duplicate `#[blaze::cost(..)]` on a loop (Rule 3: never silently ignored).
-    Invalid = 4,
 }
 
 /// What kind of explicit non-elided lifetime a closure parameter type wrote at a region slot.

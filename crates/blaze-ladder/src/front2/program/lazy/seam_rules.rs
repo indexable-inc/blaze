@@ -556,7 +556,7 @@ fn past_outer_attributes(text: &str, from: u32, edition: blaze_surface::Edition,
 }
 
 /// THE TRAP-SITE RULE: [`caller_site`]'s offset alone, `expr`'s first byte from its item's
-/// (`View::site`), with no file: what a trap row keeps (blaze-build `Adts::expr_site`). It
+/// (`ZirBodyView::site`), with no file: what a trap row keeps (blaze-build `Adts::expr_site`). It
 /// needs no shown path, so a toolchain crate's body (core's `AlignmentEnum` copy) keeps its
 /// trap's site; the report places it by the item. `None`: the expression has no range.
 pub(in crate::front2::program) fn expr_offset(body: &Body<'_>, expr: ExprId) -> Option<u32> {

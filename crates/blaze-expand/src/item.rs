@@ -7,8 +7,8 @@
 //! order, each on the item as a derive sees it ([`ItemAttrs::derives`]).
 //!
 //! Which path names an attribute macro, and which definition a derive path names, is the
-//! caller's to answer (it resolves names); everything else is here, for every caller: the names
-//! library's fill and blaze-lower's `lower_file`. A cfg atom is asked of the caller's `atom`
+//! caller's to answer (it resolves names); everything else is here, shared by item resolution
+//! and body lowering. A cfg atom is asked of the caller's `atom`
 //! (`Err` when the cfg set cannot answer it yet), each attribute read once, no recursion.
 
 use core::{fmt, ops::Range};

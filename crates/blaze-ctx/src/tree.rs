@@ -863,7 +863,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
         || has("blaze-flow")
         || has("borrow")
         || has("consteval")
-        || has("blaze-lower")
+        || has("blaze-zir")
         || has("parser")
         || has("syntax")
         || has("rustc_")

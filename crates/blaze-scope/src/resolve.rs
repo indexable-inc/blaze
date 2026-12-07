@@ -6996,7 +6996,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // (an attribute's item without it, a derive's item as it sees it: the cfg answers the walk
     // took are in those tokens, and in the entry's asked list too).
     // The key the expansion's own marks are sealed with before a call written in it takes its
-    // tokens (as the body layer seals them, blaze-lower `by_name.rs`): every call has it, kept
+    // tokens (as the body layer seals them, blaze-zir `body/by_name.rs`): every call has it, kept
     // or not, so a mark names the expansion it came from.
     let own_key = blaze_expand::call_key(def.def(), &call_of);
     let call_key = keyed.then(|| match kept.planted() {
@@ -7699,7 +7699,7 @@ struct EagerDriver<'s, 'a, 'w> {
     shadowed: &'s dyn Fn(&str) -> bool,
     /// True for `format_args!` / `format_args_nl!` / `const_format_args!` expanded inside a block
     /// module: the template argument must expand to a string literal (0 items, 0 blocks) and is
-    /// expanded with full macro resolution during body lowering (`blaze-lower` `ByName::call`), so
+    /// expanded with full macro resolution during body lowering (`blaze-zir` `ByName::call`), so
     /// a user `macro_rules!` in the template (`format_args!(csi!("{}"), { struct Local; 1 })`)
     /// stands in as `""` here while the trailing value arguments are still expanded for their
     /// block modules.

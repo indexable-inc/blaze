@@ -1,5 +1,5 @@
 //! End-to-end acceptance tests (Rule 102 `failing-e2e-first`) for compiler-native Rust source ->
-//! `blaze-lower` -> `blaze-typeck` -> `blaze-body-lower::hlir` -> `blaze-hlir` ->
+//! `blaze-zir` -> `blaze-typeck` -> `blaze-body-lower::hlir` -> `blaze-hlir` ->
 //! `{MSL + live Metal GPU, WGSL, SPIR-V 1.6, PTX sm_90a, CPU LIR}` with ZERO `gpu-macros` and
 //! ZERO hand-built HLIR.
 
@@ -19,20 +19,20 @@ use blaze_lir::eval::{Bodies, BodyId, Outcome as LirOutcome, Val, run_calls_in};
 use blaze_lir::flags::Flags;
 use blaze_lir::func::{BlockKind, Conv, Func, RefId, RefKind, SlotKind};
 use blaze_lir::ty::Ty;
-use blaze_lower::View as LowerView;
-use blaze_lower::form::{ExprId as LowerExprId, TypeId as LowerTypeId};
-use blaze_lower::typeck::{Refused, Types, to_typeck};
-use blaze_lower::{Cfg, CfgAnswer, Edition, NoModule, lower_body};
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, with_brand};
 use blaze_silicon::metal::MetalDevice;
 use blaze_typeck::fixture::Fx;
+use blaze_typeck::zir::{Refused, TypeckBody, Types, no_const_arg, to_typeck};
 use blaze_typeck::{
     Checked, ExprId, FloatTy, InferCtx, IntTy, ItemKey, Mutbl, Name, Needs, Outcome, PNode, PTy,
     PortableTys, Range, UintTy,
 };
+use blaze_zir::ZirFile;
+use blaze_zir::body::form::{ConstIdx, ExprId as ZirExprId, TypeId as ZirTypeId};
+use blaze_zir::body::{Cfg, CfgAnswer, NoModule, ZirBodyView};
 
-/// Real Rust compute kernel source compiled through `blaze-lower` + `blaze-typeck` -> `blaze-hlir`.
+/// Real Rust compute kernel source compiled through `blaze-zir` + `blaze-typeck` -> `blaze-hlir`.
 const SAXPY_RELU_SRC: &str = r#"
 fn saxpy_relu_kernel(a: &[f32], b: &[f32], out: &mut [f32], alpha: f32, len: u32) {
     let gid: u32 = gpu_global_id_x();
@@ -78,14 +78,14 @@ impl Cfg for NoCfg {
     }
 }
 
-/// Resolves written primitive & slice types in real kernel source text for `blaze-lower::typeck`.
+/// Resolves written primitive & slice types in real kernel source text for `blaze-typeck::zir`.
 struct KernelTypes;
 
 impl Types for KernelTypes {
     fn ty(
         &mut self,
-        v: &LowerView<'_>,
-        t: LowerTypeId,
+        v: &ZirBodyView<'_>,
+        t: ZirTypeId,
         tys: &mut PortableTys<'_>,
     ) -> Result<PTy, Refused> {
         let bad = Refused::Form {
@@ -116,17 +116,17 @@ impl Types for KernelTypes {
         Ok(tys.intern(node)?)
     }
 
-    fn repeat_len(&mut self, _: &LowerView<'_>, _: LowerExprId) -> Result<u64, Refused> {
+    fn repeat_len(&mut self, _: &ZirBodyView<'_>, _: ZirExprId) -> Result<u64, Refused> {
         Err(Refused::Form { what: "repeat length unused in kernel E2E", range: Default::default() })
     }
 
     fn const_arg(
         &mut self,
-        view: &LowerView<'_>,
-        c: blaze_lower::ConstIdx,
+        view: &ZirBodyView<'_>,
+        c: ConstIdx,
         _: &mut PortableTys<'_>,
     ) -> Result<PTy, Refused> {
-        Err(blaze_lower::typeck::no_const_arg(view, c))
+        Err(no_const_arg(view, c))
     }
 }
 
@@ -283,19 +283,28 @@ fn gpu_kernel_world() -> (Fx, ItemKey, ItemKey) {
     (fx, saxpy, div_bar)
 }
 
-/// Parses, lowers (`blaze-lower`), and typechecks (`blaze-typeck`) real Rust kernel source text.
-fn parse_and_typecheck_rust(
+/// Parses and lowers (`blaze-zir`), then typechecks (`blaze-typeck`) real Rust kernel source text.
+fn parse_and_typecheck_rust<'s>(
     fx: &Fx,
     owner: ItemKey,
-    src: &str,
-) -> (blaze_lower::typeck::TypeckBody<'static>, PortableTys<'static>, Checked<'static>) {
+    src: &'s str,
+) -> (TypeckBody<'static>, PortableTys<'static>, Checked<'static>, &'s str) {
     let alloc = heap();
-    let lowered = lower_body(src, Edition::E2024, &mut NoCfg, &mut NoModule, alloc)
-        .unwrap_or_else(|need| panic!("lower_body needed cfg atoms {:?} for:\n{src}", need.atoms));
-    let view = lowered.view();
+    let file = with alloc = alloc { ZirFile::parse(src) }
+        .unwrap_or_else(|e| panic!("ZIR parse failed {e:?} for:\n{src}"));
+    assert_eq!(file.item_count(), 1, "kernel source must contain exactly one item");
+    let zir = file.view();
+    let range = zir.item_source_range(0).expect("kernel item source range");
+    // Literal facts must use the same item-relative source origin as the lowered body.
+    let item_src = &src[range.start as usize..range.end as usize];
     let mut tys = PortableTys::new_in(alloc);
-    let body = to_typeck(&view, owner, &mut tys, &mut KernelTypes, alloc)
-        .unwrap_or_else(|e| panic!("to_typeck refused {e:?} for:\n{src}"));
+    let body = {
+        let lowered = zir.lower_item_body(0, &mut NoCfg, &mut NoModule, alloc)
+            .unwrap_or_else(|need| panic!("ZIR body needed cfg atoms {:?} for:\n{src}", need.atoms));
+        to_typeck(&lowered.view(), owner, &mut tys, &mut KernelTypes, alloc)
+            .unwrap_or_else(|e| panic!("to_typeck refused {e:?} for:\n{src}"))
+    };
+    file.drop_with(alloc);
     let bv = body.view(tys.view());
     let mut cx = InferCtx::new_in(alloc);
     let ck = match blaze_typeck::check(&bv, fx, &mut cx, &Needs::new_in(alloc), alloc) {
@@ -306,7 +315,7 @@ fn parse_and_typecheck_rust(
         Ok(Outcome::Need(n)) => panic!("world missed {:?} for:\n{src}", n.questions),
         Err(e) => panic!("blaze_typeck::check failed {e:?} for:\n{src}"),
     };
-    (body, tys, ck)
+    (body, tys, ck, item_src)
 }
 
 /// Analytical scalar oracle for `saxpy_relu_kernel` at a single element `(ai, bi, alpha)`.
@@ -414,9 +423,9 @@ fn eval_saxpy_relu_cpu_lir(kernel: &Func<TestHeap>, ai: f32, bi: f32, alpha: f32
 #[test]
 fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
     let (fx, saxpy_key, _) = gpu_kernel_world();
-    let (body, tys, ck) = parse_and_typecheck_rust(&fx, saxpy_key, SAXPY_RELU_SRC);
+    let (body, tys, ck, src) = parse_and_typecheck_rust(&fx, saxpy_key, SAXPY_RELU_SRC);
     let bv = body.view(tys.view());
-    let facts = SourceFacts { src: SAXPY_RELU_SRC, expr_ranges: &body.expr_ranges };
+    let facts = SourceFacts { src, expr_ranges: &body.expr_ranges };
 
     let alloc_raw = Counting::new(TestHeap);
     with_brand(|brand| {
@@ -619,9 +628,9 @@ fn e2e_rust_source_to_hlir_all_four_gpu_backends_and_cpu_lir_oracle() {
 #[test]
 fn e2e_divergent_workgroup_barrier_rejected_by_hlir_verifier() {
     let (fx, _, div_bar_key) = gpu_kernel_world();
-    let (body, tys, ck) = parse_and_typecheck_rust(&fx, div_bar_key, DIVERGENT_BARRIER_SRC);
+    let (body, tys, ck, src) = parse_and_typecheck_rust(&fx, div_bar_key, DIVERGENT_BARRIER_SRC);
     let bv = body.view(tys.view());
-    let facts = SourceFacts { src: DIVERGENT_BARRIER_SRC, expr_ranges: &body.expr_ranges };
+    let facts = SourceFacts { src, expr_ranges: &body.expr_ranges };
 
     let alloc_raw = Counting::new(TestHeap);
     with_brand(|brand| {
@@ -657,9 +666,9 @@ fn e2e_divergent_workgroup_barrier_rejected_by_hlir_verifier() {
 #[test]
 fn e2e_zero_memory_leak_under_counting_allocator() {
     let (fx, saxpy_key, _) = gpu_kernel_world();
-    let (body, tys, ck) = parse_and_typecheck_rust(&fx, saxpy_key, SAXPY_RELU_SRC);
+    let (body, tys, ck, src) = parse_and_typecheck_rust(&fx, saxpy_key, SAXPY_RELU_SRC);
     let bv = body.view(tys.view());
-    let facts = SourceFacts { src: SAXPY_RELU_SRC, expr_ranges: &body.expr_ranges };
+    let facts = SourceFacts { src, expr_ranges: &body.expr_ranges };
 
     let alloc_raw = Counting::new(TestHeap);
     with_brand(|brand| {

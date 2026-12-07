@@ -27,7 +27,7 @@ use super::source::NamesSource;
 use super::spell::Spelling;
 use super::consts::{ConstFail, Consts, int_of};
 use super::types::{SelfTy, Why};
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use super::world_items::{BodyWorld, Fill, Gap};
 pub use super::body_reads::{check_body_asked, check_body_filed};
 
@@ -54,12 +54,12 @@ pub struct BodyScope<'s> {
     pub traits: &'s [ItemKey],
     /// The traits in scope at the body's blocks whose list is not `traits`.
     pub blocks: &'s super::block_traits::BlockTraits,
-    /// Parallel to the checked body's paths: each path's first word's mark (blaze-lower
+    /// Parallel to the checked body's paths: each path's first word's mark (blaze-zir
     /// `TypeckBody::path_marks`), where `BodyWorld::path` reads it.
-    pub path_marks: &'s [Option<blaze_lower::mark_site::TextMark>],
-    /// Parallel to the same paths: the namespace each is resolved in (blaze-lower
+    pub path_marks: &'s [Option<blaze_zir::body::mark_site::TextMark>],
+    /// Parallel to the same paths: the namespace each is resolved in (blaze-zir
     /// `TypeckBody::path_ns`).
-    pub path_ns: &'s [blaze_lower::typeck::PathNs],
+    pub path_ns: &'s [blaze_typeck::zir::PathNs],
 }
 
 /// Why a body did not check.

@@ -21,7 +21,7 @@
 //!   adds it unless `?Sized` is written).
 //! - An `async fn` (the Reference, "Async functions": `async fn f(x: A) -> T { body }` "is
 //!   roughly equivalent to" `fn f(x: A) -> impl Future<Output = T> { async move { body } }`):
-//!   blaze-lower makes the root that `async move` block (desugar.rs `async_fn`), so the fn
+//!   blaze-zir makes the root that `async move` block (body/desugar.rs `async_fn`), so the fn
 //!   defines its `impl Future` as any other opaque: the hidden type is the block's future
 //!   (`TyView::Future`), and the block's output is the written `T` (`async_fn_output`), so a
 //!   wrong returned value is E0308 at the value. A body marked async whose root is not an

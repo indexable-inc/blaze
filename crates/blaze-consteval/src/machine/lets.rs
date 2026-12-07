@@ -1,5 +1,5 @@
 //! `let` in a condition: `if let`, `while let` (the lowering's `loop { if COND BODY else {
-//! break } }`, blaze-lower desugar.rs `while_loop`, so it is an `if let` here) and let chains,
+//! break } }`, ZIR's `while_loop` desugaring) and let chains,
 //! compiled into the evaluator's code as blaze-build walk/lets.rs builds them. Rules from the
 //! Reference:
 //! - "If expressions", "if let": "If the value of the scrutinee matches the pattern, the

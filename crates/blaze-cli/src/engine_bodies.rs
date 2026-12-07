@@ -12879,7 +12879,7 @@ use blaze_ladder::front2::project::SYNTAX_CODE;
 /// entry's text, as [`work::SYNTAX`] with the parser's own words ("expected expression"), at its
 /// tokens (rule 71). The file's outline leaves a body's syntax errors to the body (work.rs
 /// `outline_file`), so this is where it is said, once. The lowering keeps no parser message
-/// (blaze-lower `Diag`), so the entry's text is parsed again here, bodies and all: only for a
+/// (blaze-zir body `Diag`), so the entry's text is parsed again here, bodies and all: only for a
 /// body that does not parse. `Err`: no parser error at or after the lowering's place (the two
 /// parses disagree), or the body is a macro's (its text is the expansion's, not the entry's).
 fn syntax_found<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&str, blaze_surface::Edition)>, scratch: &'s Frame) -> Result<BodyFinding<'s>, &'static str> {

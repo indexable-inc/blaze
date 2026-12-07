@@ -21,7 +21,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::keys::{Keys, MemberKind, checker_of};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};

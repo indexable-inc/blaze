@@ -58,7 +58,7 @@ patched = { path = "vendor/patched" }
 unreached = { path = "vendor/unreached" }
 "#;
 
-/// The workspace: blaze-lower depends on blaze-expand and blaze-typeck; blaze-ladder on
+/// The synthetic workspace: fixture-lowering depends on blaze-expand and blaze-typeck; blaze-ladder on
 /// blaze-typeck (under a target table); blaze-scope on an outside crate, and on blaze-typeck
 /// only for its tests; blaze-cli (an entry that names no row), blaze-other and tools/lone are in
 /// no closure; crates/parked is excluded and has no manifest. vendor/patched
@@ -88,10 +88,10 @@ const TREE: &[(&str, &str)] = &[
     ("crates/blaze-typeck/src/lib.rs", "pub fn check() {}\n"),
     ("crates/blaze-typeck/src/tests/mod.rs", "// unit tests in src count\n"),
     (
-        "crates/blaze-lower/Cargo.toml",
-        "[package]\nname = \"blaze-lower\"\n\n[package.metadata.blaze]\nproducer = [\"lowering\"]\n\n[dependencies]\nblaze-expand = { path = \"../blaze-expand\" }\nblaze-typeck.workspace = true\n",
+        "crates/fixture-lowering/Cargo.toml",
+        "[package]\nname = \"fixture-lowering\"\n\n[package.metadata.blaze]\nproducer = [\"lowering\"]\n\n[dependencies]\nblaze-expand = { path = \"../blaze-expand\" }\nblaze-typeck.workspace = true\n",
     ),
-    ("crates/blaze-lower/src/lib.rs", "pub fn lower() {}\n"),
+    ("crates/fixture-lowering/src/lib.rs", "pub fn lower() {}\n"),
     (
         "crates/blaze-scope/Cargo.toml",
         "[package]\nname = \"blaze-scope\"\n\n[package.metadata.blaze]\nproducer = [\"names\"]\n\n[dependencies]\noutside.workspace = true\n\n[dev-dependencies]\nblaze-typeck.workspace = true\n",
@@ -104,7 +104,7 @@ const TREE: &[(&str, &str)] = &[
     ("crates/blaze-ladder/src/lib.rs", "pub fn front() {}\n"),
     (
         "crates/blaze-cli/Cargo.toml",
-        "[package]\nname = \"blaze-cli\"\n\n[dependencies]\nblaze-ladder = { path = \"../blaze-ladder\" }\nblaze-lower = { path = \"../blaze-lower\" }\nblaze-scope = { path = \"../blaze-scope\" }\n",
+        "[package]\nname = \"blaze-cli\"\n\n[dependencies]\nblaze-ladder = { path = \"../blaze-ladder\" }\nfixture-lowering = { path = \"../fixture-lowering\" }\nblaze-scope = { path = \"../blaze-scope\" }\n",
     ),
     ("crates/blaze-cli/src/main.rs", "fn main() {}\n"),
     ("crates/blaze-cli/build.rs", "fn main() {}\n"),

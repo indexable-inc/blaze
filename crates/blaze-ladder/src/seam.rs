@@ -14,7 +14,7 @@ use std::vec::Vec;
 use blaze_build::layout::ReprAttrs;
 use blaze_build::{Abi, Intrinsic, PanicConst, StaticItem};
 use blaze_ids::ContentId;
-use blaze_lower::typeck::TypeckBody;
+use blaze_typeck::zir::TypeckBody;
 use blaze_own::Alloc;
 use blaze_typeck::{Adt, Checked, ExprId, FnSig, ItemKey, LangItem, List, PTy, PTys, PatId, PortableTys, ResolveError};
 

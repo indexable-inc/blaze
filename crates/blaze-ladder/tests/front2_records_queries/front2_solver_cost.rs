@@ -29,7 +29,7 @@ use blaze_ladder::front2::consts::Consts;
 use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, NamesSource, Records};
 use blaze_ladder::front2::spell::Spelling;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::resolve::aligned;
 use blaze_scope::{items_record, names_record};

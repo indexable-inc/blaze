@@ -14,8 +14,8 @@
 //!   record keyed by the definition's bytes; the output tables grow by reallocation and
 //!   `find_calls` runs after the write (`Out::finish`): size from a counting pass and index
 //!   calls as written. Cost now: 1.83x the floor's time, 1.48x its bytes.
-//! - Body-position calls (expression, statements, pattern, type) are being wired into
-//!   blaze-lower; see that crate's doc for where that stands.
+//! - Body-position calls (expression, statements, pattern, type) are expanded through
+//!   blaze-zir's body lowering.
 //!
 //! Macro expansion for the item layer (docs/plan/design/bottom.md, the `Expansion` and
 //! `MacroDef` rows): one pure function per macro call, from the macro's definition and the

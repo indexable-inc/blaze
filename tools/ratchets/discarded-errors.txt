@@ -97,7 +97,6 @@ blaze-leb128	2
 blaze-lex	3
 blaze-lint	26
 blaze-lir	495
-blaze-lower	59
 blaze-machine	52
 blaze-manifest	9
 blaze-mcp	5

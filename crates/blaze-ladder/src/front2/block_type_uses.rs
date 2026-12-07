@@ -32,7 +32,7 @@
 //! binding ([`NAMED_TYPE_TARGET`]).
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
+use blaze_zir::body::ZirBodyView;
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::guarded::guard;
@@ -119,7 +119,7 @@ pub fn through_use<'n, S: NamesSource<'n>>(
     marks: Option<TextMarks<'_>>,
     body: &BodyScope<'_>,
     scope: u32,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     p: PathIdx,
     abs: bool,
     texts: &[&str],

@@ -1,5 +1,5 @@
 //! `asm!` operands checked (INTRINSICS.md P9b): the Reference, inline-assembly, "Operand type"
-//! and "Register operands". The body form is blaze-lower's `AsmForm` converted (its
+//! and "Register operands". The body form is blaze-zir's `AsmForm` converted (its
 //! `typeck/asm.rs`): pieces, operands, options and `clobber_abi` names, the text of every
 //! piece and name in [`BodyView::asm_text`] (already cooked: escapes applied, `{{` one brace).
 //!
@@ -36,7 +36,7 @@
 //!   operands or two output operands."
 //! - The type is `!` with `noreturn`, else `()`.
 //!
-//! Template modifiers are not checked here (blaze-lower kept them; the builder, P10, maps
+//! Template modifiers are not checked here (blaze-zir kept them; the builder, P10, maps
 //! them): a modifier the class lacks reaches the builder, which refuses it by name.
 
 use crate::body::{BodyView, Expr};
@@ -54,7 +54,7 @@ pub enum AsmArch {
     X86_64,
 }
 
-/// `noreturn` in [`Expr::Asm`]'s `options`: the bits are blaze-lower `AsmForm`'s, which equal
+/// `noreturn` in [`Expr::Asm`]'s `options`: the bits are blaze-zir `AsmForm`'s, which equal
 /// blaze-lir `AsmRec`'s.
 pub const ASM_NORETURN: u16 = 1 << 4;
 /// `naked_asm!` in [`Expr::Asm`]'s `options` (implicitly `noreturn`).

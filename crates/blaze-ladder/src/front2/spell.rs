@@ -1,15 +1,15 @@
 //! A body's names as written: the checker asks `resolve_path` by name hashes
 //! (`Name::of(text)`), and the names library resolves written text, so each name the body's
 //! lowering interned is read back from its range in the lowering's own text (the item's text
-//! or a macro's expansion, [`View::text_at`]). A hash the table does not hold is the
+//! or a macro's expansion, [`ZirBodyView::text_at`]). A hash the table does not hold is the
 //! [`Unspelled`] refusal, never a guess.
 
 use std::boxed::Box;
 
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
-use blaze_lower::form::NameIdx;
+use blaze_zir::body::ZirBodyView;
+use blaze_zir::body::form::NameIdx;
 use blaze_own::Alloc;
 use blaze_typeck::Name;
 
@@ -18,7 +18,7 @@ use crate::guarded::Covariant;
 use super::source::NamesSource;
 use super::types::Why;
 
-/// The path heads blaze-lower writes as synthetic segments (blaze-lower's `push_segments`).
+/// The path heads blaze-zir writes as synthetic segments (blaze-zir's `push_segments`).
 const FIXED: [(Name, &str); 6] = [
     (Name::of("self"), "self"),
     (Name::of("super"), "super"),
@@ -52,12 +52,12 @@ pub struct Spelling<'b> {
 impl<'b> Spelling<'b> {
     /// The names `view`'s lowering interned with a range (a synthetic name has an empty one
     /// and is one of [`FIXED`] or no path segment).
-    pub fn of(view: &View<'b>) -> Result<Spelling<'b>, Why> {
+    pub fn of(view: &ZirBodyView<'b>) -> Result<Spelling<'b>, Why> {
         Self::of_in(view, Alloc::global())
     }
 
     /// Like [`Spelling::of`], allocating any overflow table in `alloc`.
-    pub fn of_in(view: &View<'b>, alloc: Alloc<'static>) -> Result<Spelling<'b>, Why> {
+    pub fn of_in(view: &ZirBodyView<'b>, alloc: Alloc<'static>) -> Result<Spelling<'b>, Why> {
         if view.names.len() <= INLINE_CAP {
             let mut entries = [(Name(0), ""); INLINE_CAP];
             let mut len = 0usize;

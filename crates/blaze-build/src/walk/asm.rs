@@ -28,8 +28,8 @@
 //!   `unreachable` follows.
 //!
 //! Template text, register and class names and `clobber_abi` names come from the body's
-//! `asm_text` (blaze-lower's `to_typeck` cooks the escapes and `{{`/`}}`); the option bits are
-//! blaze-lir's `AsmRec` bits (blaze-lower's `AsmForm` has the same). AArch64 and x86-64 reach
+//! `asm_text` (blaze-typeck's ZIR conversion cooks the escapes and `{{`/`}}`); the option bits are
+//! blaze-lir's `AsmRec` bits (blaze-zir's `AsmForm` has the same). AArch64 and x86-64 reach
 //! here (the checker's `AsmArch`): the block is built the same for both, register and class
 //! names kept as the source spells them; the emitter of each target places and assembles it.
 //!

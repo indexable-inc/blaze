@@ -42,7 +42,7 @@
 use std::alloc::Global;
 use std::vec::Vec;
 
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_typeck as tc;
 use blaze_typeck::{Checked, ItemKey};

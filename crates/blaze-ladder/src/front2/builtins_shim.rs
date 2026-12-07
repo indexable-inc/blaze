@@ -33,7 +33,7 @@ use blaze_code::record::Symbol;
 use blaze_tier::record::FormError;
 use blaze_emit::{RecordEmitError, RoutinePlaces};
 use blaze_lir::legalize::{LegalizeError, SoftFloat};
-use blaze_lower::head;
+use blaze_zir::body::head;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{ItemKey, List, PortableTys};
@@ -218,7 +218,7 @@ pub fn find<'n, S: NamesSource<'n>>(names: S, roots: &[usize], alloc: Alloc<'_>)
 }
 
 /// Whether fn `key`'s own attributes hold `no_mangle` (`#[unsafe(no_mangle)]`'s row has the
-/// inner path: blaze-lower's UNSAFE_META, as front2/links.rs reads it).
+/// inner path: blaze-zir's UNSAFE_META, as front2/links.rs reads it).
 fn no_mangle<'n, S: NamesSource<'n>>(
     names: S,
     krate: usize,
@@ -231,7 +231,7 @@ fn no_mangle<'n, S: NamesSource<'n>>(
     if !text.contains("no_mangle") {
         return Ok(false);
     }
-    let sig = blaze_lower::lower_signature(text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| Found::Attrs)?;
+    let sig = blaze_zir::body::lower_signature(text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| Found::Attrs)?;
     let v = sig.view();
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| Found::Attrs)? {
         let a = v.attr(n).map_err(|_| Found::Attrs)?;

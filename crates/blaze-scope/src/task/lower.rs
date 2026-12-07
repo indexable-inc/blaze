@@ -15,6 +15,7 @@
 //! in the output, never dropped. No IO: the text and the files come in through the caller.
 
 #![blaze::sans_io]
+#![forbid(unsafe_code)]
 
 use core::fmt;
 
@@ -3473,7 +3474,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                 let dollar_crate = if attrs.builtin {
                     None
                 } else if let Some(marks) = self.marks {
-                    match marks.dollar_crate_in(&[body], self.krate) {
+                    match crate::crate_roots::dollar_crate_in(&marks, &[body], self.krate) {
                         Ok(dc) => dc,
                         Err(_) => {
                             self.note(LowerNoteKind::MixedDollarCrate, at, name);
@@ -3515,7 +3516,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
                     let body = inside(item.text(text, body_range));
                     let dollar_crate = if let Some(marks) = self.marks {
                         let slices = [params.unwrap_or(""), body];
-                        match marks.dollar_crate_in(&slices, self.krate) {
+                        match crate::crate_roots::dollar_crate_in(&marks, &slices, self.krate) {
                             Ok(dc) => dc,
                             Err(_) => {
                                 self.note(LowerNoteKind::MixedDollarCrate, at, name);

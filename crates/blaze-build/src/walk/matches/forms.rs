@@ -12,7 +12,7 @@
 //!   refused by name.
 //! - "Or-patterns": "every binding in each pattern [alternative] must have the same type and
 //!   binding mode" and each alternative binds the same set of names. The lowering resolves a
-//!   use of such a name to its first binding in the pattern (blaze-lower machine.rs
+//!   use of such a name to its first binding in the pattern (blaze-zir body/machine.rs
 //!   `activate`: "one binding, the first's"), so every alternative stores into the first
 //!   binding's slot.
 //!

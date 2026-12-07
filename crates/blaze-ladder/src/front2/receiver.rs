@@ -27,8 +27,8 @@
 //! implementation of dyn-compatibility checks ... This is not intended for general use").
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
-use blaze_lower::form as lf;
+use blaze_zir::body::ZirBodyView;
+use blaze_zir::body::form as lf;
 use blaze_typeck::dyn_compat::{Receiver, Unread};
 
 use super::dyn_ty::is_self;
@@ -142,7 +142,7 @@ const PIN_DEPTH: u32 = 8;
 /// for one of the Reference's forms or [`Receiver::Other`] (a verdict: not dispatchable), or
 /// `Err(unread)` for a type whose meaning is not read here (module docs). `Err(Why)` only for a
 /// malformed table. No recursion: one step per `Pin`.
-pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, pointers: &Pointers, v: &View<'_>, ty: lf::TypeId) -> Result<Result<Receiver, Unread>, Why> {
+pub fn classify<'n, S: NamesSource<'n>>(resolver: &Paths<S>, module: LibKey, pointers: &Pointers, v: &ZirBodyView<'_>, ty: lf::TypeId) -> Result<Result<Receiver, Unread>, Why> {
     let mut t = ty;
     let mut pinned = false;
     for _ in 0..PIN_DEPTH {

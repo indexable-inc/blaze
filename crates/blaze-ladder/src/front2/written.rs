@@ -29,7 +29,7 @@
 use std::{alloc::Global, vec::Vec};
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_own::{Alloc, cap::Vec as CapVec};
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PNode, PTy, PortableTys};
@@ -57,7 +57,7 @@ enum Subject {
 
 /// The trait bounds written on `subject` in `v`'s header, as the types that name them, in
 /// writing order; `?Trait` and `!Trait` declare nothing of the subject and are left out.
-fn written_bounds(v: &View<'_>, subject: Subject, out: &mut CapVec<lf::TypeId>) -> Result<(), Why>
+fn written_bounds(v: &ZirBodyView<'_>, subject: Subject, out: &mut CapVec<lf::TypeId>) -> Result<(), Why>
 using alloc: Alloc<'_> {
     let mut lists = guard(CapVec::new(), alloc);
     let lists = &mut lists.0;
@@ -131,7 +131,7 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// `Builder::predicates`'s, and reading them here would ask for more than the language
     /// does to find a name's trait). `Fn(A) -> B` gives the one tuple argument, as
     /// [`segment_args`] reads it.
-    fn positional<'t>(&self, tys: &mut PortableTys<'t>, env: &Env<'_>, v: &View<'_>, seg: &lf::Segment, r: Range) -> Result<Vec<PTy, Alloc<'t>>, Why> {
+    fn positional<'t>(&self, tys: &mut PortableTys<'t>, env: &Env<'_>, v: &ZirBodyView<'_>, seg: &lf::Segment, r: Range) -> Result<Vec<PTy, Alloc<'t>>, Why> {
         if seg.parenthesized || seg.return_notation {
             return Ok(segment_args(tys, v, seg, r, &mut |tys, t| self.ty(tys, env, v, t))?.0);
         }
@@ -155,7 +155,7 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// `<me as Tr<..>>::name` for the one trait among them and their supertraits that declares
     /// `name`; `None` when no written bound declares it; two are the language's ambiguity.
     #[expect(clippy::too_many_arguments, reason = "the path, where it is written, and whose bounds are read")]
-    fn written_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, subject: Subject, me: PTy, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<Option<PTy>, Why> {
+    fn written_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, subject: Subject, me: PTy, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<Option<PTy>, Why> {
         let scratch = tys.alloc();
         let mut bounds = guard(CapVec::new(), scratch);
         with alloc = scratch {
@@ -223,7 +223,7 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// bounds are being lowered) and that does not declare `name` itself: through its
     /// supertrait list and `where Self: ..` as written.
     #[expect(clippy::too_many_arguments, reason = "the associated item's arguments and the site of Self's written bounds")]
-    pub(super) fn written_self_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
+    pub(super) fn written_self_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<PTy, Why> {
         let me = intern(tys, PNode::Param(0))?;
         match self.written_assoc(tys, env, v, Subject::TraitSelf, me, name, own, r, shown)? {
             Some(t) => Ok(t),
@@ -235,7 +235,7 @@ impl<'b, 'n, H: Heads, S: super::source::NamesSource<'n>> Builder<'b, H, S> {
     /// lowered: through the bounds written on `T` in `v`. `None` when none of them declares
     /// `name` (the parameter may be an outer item's, whose bounds `env` holds).
     #[expect(clippy::too_many_arguments, reason = "the path, where it is written, and the parameter")]
-    pub(super) fn written_param_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, param: u32, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<Option<PTy>, Why> {
+    pub(super) fn written_param_assoc(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, param: u32, name: Name, own: &[PTy], r: Range, shown: &str) -> Result<Option<PTy>, Why> {
         let Some(&(pname, _)) = env.params.iter().find(|(_, i)| *i == param) else { return Ok(None) };
         let me = intern(tys, PNode::Param(param))?;
         self.written_assoc(tys, env, v, Subject::Param(pname), me, name, own, r, shown)

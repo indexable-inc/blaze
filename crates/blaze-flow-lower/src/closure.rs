@@ -619,7 +619,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<'_, '_, 
         // `deduce_closure_signature` on `ty::Dynamic`): only the regions its `for<..>` binds
         // (written, or elided in `Fn(&T)`) are chosen per call; a lifetime it names (`dyn
         // Fn(&S<'a>)`'s `'a`) is the owner's, one region for every call. `sig_slots` reads the
-        // object from a `let`'s written type (blaze-lower's record, `let_sig_recorded`:
+        // object from a `let`'s written type (the ZIR conversion's record, `let_sig_recorded`:
         // blaze-remote cmd.rs `let connect: Connect<'_, '_, 'a> = &mut |settings| ..`), or
         // from a struct field, a call's argument or the owner's signature
         // (`object_expectation`). With neither, it laid every input per call, which may make a
@@ -879,7 +879,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     ///   type check inferred), every output position the owner's. For a trait object whose
     ///   expecting type was not found, that is the stricter reading, noted
     ///   (`Form::ClosureObjectSigUnread`).
-    /// - Expected by a fn pointer or a trait object a `let` writes (blaze-lower's record under
+    /// - Expected by a fn pointer or a trait object a `let` writes (the ZIR conversion's record under
     ///   `(closure, u32::MAX)`, [`Self::let_sig_recorded`]): each position as the record says
     ///   ([`Self::lay_let_sig_part`]), the object's read before `object_expectation`'s.
     pub(crate) fn sig_slots(&self, row: usize, e: ExprId, out: &mut Vec<SigSlot, A>) -> Result<(), Refusal> {
@@ -1036,9 +1036,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
         {
             if self.let_sig_recorded(ce, from, e) {
                 // `let f: fn(..) -> .. = |..| ..;` or `let f: &dyn Fn*(..) -> .. = &|..| ..;`
-                // (through a type alias, `&mut`, `Box::new`): `blaze-lower` recorded the
+                // (through a type alias, `&mut`, `Box::new`): `blaze-typeck::zir` recorded the
                 // expected type's regions under `(ce, u32::MAX)` with inputs at `step(ROOT, i)`
-                // and output at `step(ROOT, inputs.len())` (blaze-lower typeck.rs
+                // and output at `step(ROOT, inputs.len())` (blaze-typeck zir.rs
                 // `Types::let_closure_regions`), preserving exact elided `for<'a>` ties,
                 // explicit `'static`, and named enclosing lifetimes (one region for every call:
                 // the owner's, which the owner ties to the object or fn pointer it coerces to).
@@ -1155,10 +1155,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
     }
 
     /// Whether closure `ce`, whose signature `from` says it was expected by a fn pointer or a
-    /// trait object, is read from the `let` record blaze-lower made of the written type it
-    /// initializes (`(ce, u32::MAX)`, blaze-lower typeck.rs `Types::let_closure_regions`): a
+    /// trait object, is read from the `let` record the ZIR conversion made of the written type it
+    /// initializes (`(ce, u32::MAX)`, blaze-typeck zir.rs `Types::let_closure_regions`): a
     /// record exists, and for a trait object each layer between the closure and the `let`
-    /// that the written type did not spell is what blaze-lower took it for
+    /// that the written type did not spell is what the ZIR conversion took it for
     /// ([`Self::let_layers_typed`]). Otherwise the signature is laid by `sig_slots`' other
     /// readings (for a trait object, the stricter one, named).
     fn let_sig_recorded(&self, ce: ExprId, from: SigFrom, e: ExprId) -> bool {
@@ -1174,7 +1174,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
 
     /// Whether every call between closure `ce` and the expression it is coerced at, through
     /// parentheses, `&`/`&mut` and one-argument calls, is typed as the owned box (`Box::new(..)`:
-    /// blaze-lower records a `LetLayer::Box` for the spelling `Box::new` only, so a `Box` that
+    /// blaze-typeck's ZIR conversion records a `LetLayer::Box` for the spelling `Box::new` only, so a `Box` that
     /// names another type reads as no record). A call typed otherwise: `false`.
     fn let_layers_typed(&self, ce: ExprId, e: ExprId) -> bool {
         let facts: &'b F = self.facts;
@@ -1202,7 +1202,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::one_call::CallRule> Lower<
             let Some(p) = parent else { return true };
             cur = p;
         }
-        // Past the bound: blaze-lower records at most `LetPeel::MOST` layers, so a chain this
+        // Past the bound: the ZIR conversion records at most `LetPeel::MOST` layers, so a chain this
         // long is no record's.
         false
     }

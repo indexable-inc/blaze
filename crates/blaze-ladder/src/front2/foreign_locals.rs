@@ -25,7 +25,7 @@
 //! from the text) are those of any local fn or static: no second path.
 
 use blaze_expand::{CfgAttrError, CfgPredicateError, Delim, TokenKind};
-use blaze_lower::{Cfg, CfgAnswer};
+use blaze_zir::body::{Cfg, CfgAnswer};
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{AttrKind, Edition, ItemDetail, Range};
 
@@ -132,7 +132,7 @@ fn slice(text: &str, r: Range) -> Result<&str, Refused> {
 /// to a false `cfg` for, is not declared; the other attributes a `cfg_attr` leaves
 /// (`link_name`, as the pinned library's `core::arch` writes it) stay in the declaration's
 /// text for its signature's lowering, which applies them under the same cfg
-/// (`blaze_lower::lower_signature`).
+/// (`blaze_zir::body::lower_signature`).
 pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<(&'t str, AVec<'a, Declared<'t>>), Refused> {
     let outline = blaze_zir::file_items::outline_item(block, edition, alloc);
     if !outline.errors().is_empty() {

@@ -96,7 +96,6 @@ blaze-lex	13	0	0	24	2	0	1	0	0	0
 blaze-lint	1	0	1	0	0	0	0	0	0	0
 blaze-lint-defs	12	0	2	33	0	0	0	0	0	1
 blaze-lir	20	0	12	109	0	0	0	0	0	0
-blaze-lower	179	2	0	174	0	0	4	0	0	0
 blaze-manifest	48	1	0	49	7	0	0	0	0	0
 blaze-math	1	0	0	0	0	0	0	0	0	0
 blaze-mem	71	3	0	242	3	3	45	0	0	0

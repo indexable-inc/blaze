@@ -15,7 +15,7 @@ use blaze_build::layout::ReprAttrs;
 use blaze_build::{Abi, Intrinsic, StaticItem};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_scope::resolve::Names;
@@ -42,7 +42,7 @@ use crate::front_words::{At, FnKind, FnLang, HOSTED_START, LitTexts, int_value, 
 use blaze_hash::{HashMap, cap::Set};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Covariant, dedup_sorted, format_scratch};
-use blaze_lower::head;
+use blaze_zir::body::head;
 use std::boxed::Box;
 use std::format;
 use std::string::String;
@@ -1902,11 +1902,11 @@ impl core::fmt::Display for LinkageRefused {
     }
 }
 
-/// Parses a `#[linkage]` attribute's lowering (`meta` and `args`, where `blaze_lower` stores
+/// Parses a `#[linkage]` attribute's lowering (`meta` and `args`, where `blaze_zir::body` stores
 /// `AttrMeta::KeyValue` with `args` already stripped of the leading `=`) into one of the nine
 /// [`Linkage`] values Rust reads, or refuses an unknown or malformed attribute.
-pub fn parse_linkage(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
-    if meta != blaze_lower::AttrMeta::KeyValue {
+pub fn parse_linkage(meta: blaze_zir::body::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
+    if meta != blaze_zir::body::AttrMeta::KeyValue {
         return Err(LinkageRefused::Malformed { written: args.into() });
     }
     let lit = args.trim();
@@ -1937,7 +1937,7 @@ pub fn parse_linkage(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage,
 /// Reads a `#[linkage]` attribute (`meta`, `args`) into a value blaze builds as Rust does, or
 /// refuses it: an unknown or malformed value, or one blaze's records cannot carry
 /// ([`Linkage::carried`]).
-pub fn linkage_of(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
+pub fn linkage_of(meta: blaze_zir::body::AttrMeta, args: &str) -> Result<Linkage, LinkageRefused> {
     let value = parse_linkage(meta, args)?;
     if value.carried() { Ok(value) } else { Err(LinkageRefused::Unsupported { value }) }
 }
@@ -1945,9 +1945,9 @@ pub fn linkage_of(meta: blaze_lower::AttrMeta, args: &str) -> Result<Linkage, Li
 /// The identifier a signature's lowering declares, `r#` dropped: the symbol `#[no_mangle]`
 /// gives a fn (the Reference, [abi.no_mangle]: "the symbol name for the function ... will be
 /// the same as the item's name"), wherever the fn is declared, in a block too.
-fn declared_identifier<'b>(v: &blaze_lower::View<'b>) -> Option<&'b str> {
+fn declared_identifier<'b>(v: &blaze_zir::body::ZirBodyView<'b>) -> Option<&'b str> {
     let n = v.head_opt(head::NAME)?;
-    let name = v.name_text(blaze_lower::NameIdx(n)).ok()?;
+    let name = v.name_text(blaze_zir::body::NameIdx(n)).ok()?;
     Some(name.strip_prefix("r#").unwrap_or(name))
 }
 
@@ -1960,12 +1960,12 @@ fn symbols_of<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibKey, valu
     let atoms = names.cfg_atoms(krate).ok_or_else(|| refuse(format!("crate {krate}'s cfg atoms are not read")))?;
     let edition = names.edition_of(krate).ok_or_else(|| refuse(format!("crate {krate}'s edition is not read")))?;
     let extensions = names.blaze_extensions(krate);
-    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), scratch)
+    let sig = blaze_zir::body::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), scratch)
         .map_err(|_| refuse(String::from("its signature needs a `cfg` the crate does not answer")))?;
     let v = sig.view();
-    // A body (`{ .. }`, not `;`) is the signature lowering's own flag (blaze-lower machine.rs
+    // A body (`{ .. }`, not `;`) is the signature lowering's own flag (blaze-zir machine.rs
     // `sig::HAS_BODY`), as the frozen fn head's qualifiers read by const_fn_fact.rs.
-    let has_body = v.head[head::FLAGS] & blaze_lower::machine::sig::HAS_BODY != 0;
+    let has_body = v.head[head::FLAGS] & blaze_zir::body::machine::sig::HAS_BODY != 0;
     let intrinsic_declared = super::intrinsic_rule::Declared { has_body, must_be_overridden: false };
     let mut out = Symbols { export: None, link_name: None, intrinsic: false, intrinsic_declared, nounwind: false, track_caller: false, fn_attrs: blaze_lir::func::FnAttrs::default(), extern_weak: false };
     for &n in v.rows(v.list(head::ATTRS)).map_err(|e| refuse(format!("{e:?}")))? {
@@ -2792,7 +2792,7 @@ impl FrontEnd for Front2Program<'_> {
         lazy::seam_rules::track_caller_from(self.front.names, &self.front.keys, &self.store, key, |k| Some(self.fns.get(*self.by_key.get(&k)?)?.track_caller))
     }
 
-    /// From `owner`'s lowered body (`View::site`: item-relative, or the outermost macro call's
+    /// From `owner`'s lowered body (`ZirBodyView::site`: item-relative, or the outermost macro call's
     /// range) and the solved file the item is written in, by its shown name (seam_rules.rs).
     fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<blaze_build::CallerSite<'_>, blaze_build::SiteGap> {
         let not_live = blaze_build::SiteGap::NotLive { owner };

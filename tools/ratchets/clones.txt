@@ -50,7 +50,6 @@ blaze-launch-rt	5
 blaze-launcher	3
 blaze-lint-defs	3
 blaze-lir	58
-blaze-lower	7
 blaze-mcp	74
 blaze-mem	5
 blaze-native	1

@@ -33,7 +33,7 @@ use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::front2::types::Why;
 use blaze_ladder::front2::world_items::Gap;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::resolve::{At, Names};
 use blaze_surface::ItemDetail;
 

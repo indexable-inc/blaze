@@ -87,10 +87,10 @@ pub enum Gap {
     /// An associated type of an impl, asked as an associated item (its key is not made yet).
     ImplAssocType(ItemKey, Name),
     /// A const term of the body `owner` (a const generic argument, a repeat length) that its
-    /// conversion left a hole (blaze-lower `TypeckBody::const_gaps`): why, and where in the
+    /// conversion left a hole (blaze-typeck `zir::TypeckBody::const_gaps`): why, and where in the
     /// item's text the constant is written. The body was checked with a const variable
     /// there, which unifies with any value: its check is no answer.
-    BodyConst { owner: ItemKey, gap: blaze_lower::typeck::ConstGap },
+    BodyConst { owner: ItemKey, gap: blaze_typeck::zir::ConstGap },
     /// A name the body's lowering holds no text for.
     Unspelled(Unspelled),
     /// The names library named an item with no text (a gap in the library, not the program).
@@ -126,9 +126,9 @@ pub enum Gap {
     /// no answer, a variant index past its ADT's, an unfiled anonymous constant, ..
     Kind(super::by_origin::KindGap),
     /// The body path at `path` (its index in the checked body): `why` its mark gives it no
-    /// site (blaze-lower `mark_site::SiteRefused`), or `None`: the world holds no mark row
+    /// site (blaze-zir `mark_site::SiteRefused`), or `None`: the world holds no mark row
     /// for it (made without the body's `path_marks`).
-    Site { path: u32, why: Option<blaze_lower::mark_site::SiteRefused> },
+    Site { path: u32, why: Option<blaze_zir::body::mark_site::SiteRefused> },
     /// A base-less struct expression (`S { a: 1, .. }`) of an ADT whose head row was filed
     /// without its field defaults (every maker files both: heads.rs `Store::adt`, and a head
     /// record carries them since form 8, head_record.rs).
@@ -172,7 +172,7 @@ impl core::fmt::Display for Gap {
             Gap::AliasHead(k, why) => write!(f, "the type alias {k:x} named in a body path has a refused head: {why}"),
             Gap::ImplAssocType(k, n) => write!(f, "the associated type {n:?} of impl {k:?} has no key yet"),
             Gap::BodyConst { owner, gap } => {
-                use blaze_lower::typeck::{ConstGapWhy, ConstSite};
+                use blaze_typeck::zir::{ConstGapWhy, ConstSite};
                 let site = match gap.site {
                     ConstSite::Arg => "const argument",
                     ConstSite::RepeatLen => "array repeat length",
@@ -282,13 +282,13 @@ pub struct BodyWorld<'w, 'n, S = &'n Names<'n>> {
     pub traits: &'w [ItemKey],
     /// The traits in scope at the body's blocks whose list is not `traits` (a block's `use`).
     pub blocks: &'w super::block_traits::BlockTraits,
-    /// Parallel to the body's paths (blaze-lower `TypeckBody::path_marks`): where each is
-    /// read ([`Self::path`], by `blaze_lower::mark_site::site_of`). Empty for a world that
+    /// Parallel to the body's paths (blaze-typeck `zir::TypeckBody::path_marks`): where each is
+    /// read ([`Self::path`], by `blaze_zir::body::mark_site::site_of`). Empty for a world that
     /// resolves no path (a projection's, a selection's): a path asked there is a gap.
-    pub path_marks: &'w [Option<blaze_lower::mark_site::TextMark>],
-    /// Parallel to the same paths: the namespace each is resolved in (blaze-lower
+    pub path_marks: &'w [Option<blaze_zir::body::mark_site::TextMark>],
+    /// Parallel to the same paths: the namespace each is resolved in (blaze-zir
     /// `TypeckBody::path_ns`; rustc `PathSource::namespace`). Empty where `path_marks` is.
-    pub path_ns: &'w [blaze_lower::typeck::PathNs],
+    pub path_ns: &'w [blaze_typeck::zir::PathNs],
     pub fills: RefCell<Vec<Fill, Global>>,
     pub gaps: RefCell<Vec<Gap, Global>>,
     /// Which opaques this world answers the hidden type of: a body's check sees only its leak

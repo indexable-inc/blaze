@@ -1,5 +1,5 @@
 //! The evaluator on real code (rule 82): every constant of the given source trees that the
-//! evaluator can reach without naming generics, through the driver's path: `lower_file` (macros
+//! evaluator can reach without naming generics, through the driver's path: ZIR (macros
 //! expanded by name), `to_typeck`, the checker, then `value_of` in a `Settle` loop.
 //!
 //! `census <dir>...` (the example `census` of blaze-consteval, built in release), each `<dir>`
@@ -28,9 +28,13 @@ use blaze_expand::{
 use blaze_hash::{HashMap, HashSet};
 use blaze_id::CrateItemKey;
 use blaze_ids::ContentId;
-use blaze_lower::by_name::ByName;
-use blaze_lower::{Cfg, CfgAnswer, Edition, ItemRef, Outcome, Sink, Source, What, head, lower_file, open};
-use blaze_own::{AString, AVec, Alloc, BTreeMap, CollectIn, format_in};
+use blaze_zir::body::by_name::ByName;
+use blaze_zir::body::{
+    BodyCall, BodyOut, CallInput, Cfg, CfgAnswer, Edition, Expand, Expansion, Expansions,
+    InputMarks, NoModule, ZirBody, ZirBodyView, head, lower_anon_const_expanding,
+};
+use blaze_zir::{Bodies, ZirFile, ZirView, outline_auto_extensions};
+use blaze_own::{AString, AVec, Alloc, BTreeMap, CollectIn, DropWith, LinearGuard, format_in};
 use blaze_surface::{ItemDetail, Range};
 use blaze_typeck::{ItemKey, Mutbl, PNode, UintTy};
 use bstd::{
@@ -45,7 +49,7 @@ use bstd::{
     path::Path,
 };
 
-/// A 64-bit little-endian Unix host's cfg (as `blaze-lower`'s `lower_std` census answers it).
+/// A 64-bit little-endian macOS host's cfg.
 struct Host;
 
 impl Cfg for Host {
@@ -65,8 +69,7 @@ impl Cfg for Host {
     }
 }
 
-// The expander's host and the definitions found by name: as blaze-lower's `lower_std` census
-// (to become one library call of blaze-lower's `by_name`; asked of the expansion lane).
+// The expander's host; definitions are resolved by ZIR's body expander by name.
 struct NoHost;
 
 impl ExpandCx for NoHost {
@@ -142,8 +145,15 @@ fn prepared<'d>(defs: &'d [(&'d str, MacroDefinition<'static>)], alloc: Alloc<'s
     defs.iter().filter_map(|(name, def)| prepare(def).ok().map(|p| (*name, p))).collect_in(alloc)
 }
 
-/// One record of a file's lowering, kept after the callback.
-struct Rec {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    Signature,
+    Body,
+    AnonConst(Range),
+}
+
+/// One lowering and the text the census can use to interpret its ranges.
+struct Rec<'z> {
     /// The item's outline entry, by the text it is of and its index.
     id: (usize, u32),
     parent: Option<(usize, u32)>,
@@ -153,57 +163,182 @@ struct Rec {
     detail: ItemDetail,
     name: AString<'static>,
     what: What,
-    /// `None`: the lowering met a cfg atom not answered.
-    bytes: Option<AVec<'static, u8>>,
+    /// Signature or body columns borrowing a source file retained for this census world.
+    lowered: Option<ZirBody<'static, 'z>>,
+    /// The lowering met a cfg atom not answered.
+    need: bool,
     text: AString<'static>,
     /// The first unhandled form's kind, if any.
     unhandled: Option<AString<'static>>,
 }
 
-struct Keep {
-    recs: AVec<'static, Rec>,
-    /// Each macro call the expander refused, printed once the file is lowered (a sink is
-    /// handed no `Out`).
+struct Keep<'z> {
+    recs: AVec<'static, Rec<'z>>,
+    /// Each macro call the expander refused, printed once the file is lowered.
     refused: AVec<'static, AString<'static>>,
     alloc: Alloc<'static>,
 }
 
-impl Sink for Keep {
-    fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
-        let first = item.item_text().lines().next().unwrap_or("");
-        self.refused.push(format_in!(self.alloc, "macro call refused: {} on {first}: {}", refusal.path, refusal.why));
-    }
+/// Match a surface row to its cursor by byte range. The surface directory can
+/// contain error rows that have no corresponding ZIR item.
+fn cursor_index(zir: ZirView<'_>, range: Range) -> Option<usize> {
+    let first = zir.item_file_starts.partition_point(|&start| start < range.start);
+    (first..zir.item_file_starts.len())
+        .take_while(|&index| zir.item_file_starts[index] == range.start)
+        .find(|&index| zir.item_source_range(index).is_some_and(|item| item.end == range.end))
+}
 
-    fn record(&mut self, item: &ItemRef<'_>, what: What, _key: ContentId, outcome: Outcome<'_, '_>) {
-        let alloc = self.alloc;
-        // The text the record's ranges are of: the item's own, or, for an anonymous constant
-        // lowered from an expansion, the item's text with the expansion grown onto it.
-        let (bytes, unhandled, text) = match outcome {
-            Outcome::Record { bytes, view } => {
-                let u = view.unhandled().next().map(|u| format_in!(alloc, "{:?} ({:?})", blaze_zir::syntax_kind(u.syntax), u.why));
-                let mut held = AVec::new_in(alloc);
-                held.extend_from_slice(bytes);
-                (Some(held), u, view.item())
+/// Keep every source alive while the census borrows its ZIR bodies. Item expansions are
+/// bounded independently of body expansion and use the same by-name resolver and cfg set.
+fn sources(text: &str, expand: &mut dyn Expand, refused: &mut AVec<'static, AString<'static>>, alloc: Alloc<'static>) -> Result<AVec<'static, ZirFile>, blaze_zir::ParseError> {
+    let first = outline_auto_extensions(text, blaze_zir::Edition::CURRENT, Bodies::Parsed, alloc)?;
+    let mut files = AVec::new_in(alloc);
+    files.push(first);
+    let mut depths = AVec::new_in(alloc);
+    depths.push(0u32);
+    let mut next = 0;
+    while next < files.len() {
+        let zir = files[next].view();
+        let mut added = AVec::new_in(alloc);
+        let mut past = 0;
+        for (surface_index, item) in zir.outline().surface_items().enumerate() {
+            if surface_index < past {
+                continue;
             }
-            Outcome::Need(_) => (None, None, item.item_text()),
-        };
-        let base = item.text.as_ptr() as usize;
-        let name = match item.item.name {
-            Some(r) => AString::from_str_in(item.item.text(item.text, r), alloc),
-            None => AString::new_in(alloc),
-        };
+            let Some(index) = cursor_index(zir, item.range) else { continue };
+            // A disabled module, impl, trait or item suppresses all its descendants.
+            if zir.item_flags[index] & blaze_zir::item_flags::CFG_GATED != 0 {
+                let live = zir.lower_item_signature(index, &mut Host, alloc).ok().is_some_and(|s| !s.view().cfg_out());
+                if !live {
+                    past = item.end.0 as usize;
+                    continue;
+                }
+            }
+            let ItemDetail::MacroCall { path: Some(path), input: Some(input) } = item.detail else { continue };
+            let text = zir.item_source_text(index).expect("ZIR macro directory item");
+            let path = path.of(text);
+            if depths[next] >= blaze_zir::body::EXPANSION_DEPTH || files.len() + added.len() >= blaze_zir::body::EXPANSION_BUDGET as usize {
+                refused.push(format_in!(alloc, "macro call refused: {path}: expansion bound"));
+                continue;
+            }
+            let range = Range::new(0, text.len() as u32);
+            let call = BodyCall {
+                path, path_mark: None, input: CallInput::Text(input.of(text)), input_marks: InputMarks::NONE,
+                range, written: range, fragment: blaze_expand::Fragment::Items, edition: Edition::E2024,
+                locals: &[], expansions: Expansions { text, item_len: text.len() as u32, starts: &[], calls: &[] },
+            };
+            expand.begin_body();
+            let mut out = BodyOut::new_in(alloc);
+            match expand.expand_body(call, &mut Host, &mut out) {
+                Expansion::Expanded => {
+                    let mut rendered = AString::new_in(alloc);
+                    for word in &out.words.words {
+                        if word.space_before && !rendered.is_empty() {
+                            rendered.push(' ');
+                        }
+                        rendered.push_str(&out.words.text[word.text.0 as usize..word.text.1 as usize]);
+                    }
+                    match outline_auto_extensions(&rendered, blaze_zir::Edition::CURRENT, Bodies::Parsed, alloc) {
+                        Ok(file) => added.push(file),
+                        Err(why) => refused.push(format_in!(alloc, "macro call refused: {path}: {why:?}")),
+                    }
+                }
+                why => refused.push(format_in!(alloc, "macro call refused: {path}: {why:?}")),
+            }
+        }
+        let depth = depths[next] + 1;
+        for file in added {
+            files.push(file);
+            depths.push(depth);
+        }
+        next += 1;
+    }
+    Ok(files)
+}
+
+impl<'z> Keep<'z> {
+    fn record(
+        &mut self,
+        source: usize,
+        from_file: bool,
+        index: usize,
+        item: blaze_surface::FileItem<'_>,
+        what: What,
+        text: &str,
+        view: Option<&ZirBodyView<'_>>,
+    ) -> usize {
+        let alloc = self.alloc;
+        let unhandled = view.and_then(|v| v.unhandled().next()).map(|u| format_in!(alloc, "{:?} ({:?})", blaze_zir::syntax_kind(u.syntax), u.why));
+        let at = self.recs.len();
         self.recs.push(Rec {
-            id: (base, item.index.0),
-            parent: item.item.parent.map(|p| (base, p.0)),
-            from_file: matches!(item.source, Source::File),
+            id: (source, index as u32),
+            parent: item.item.parent.map(|p| (source, p.0)),
+            from_file,
             start: item.item.range.start,
             detail: item.item.detail,
-            name,
+            name: AString::from_str_in(item.name, alloc),
             what,
-            bytes,
+            lowered: None,
+            need: view.is_none(),
             text: AString::from_str_in(text, alloc),
             unhandled,
         });
+        at
+    }
+
+    fn collect(&mut self, source: usize, from_file: bool, zir: ZirView<'z>, expand: &mut dyn Expand) {
+        let alloc = self.alloc;
+        let mut past = 0;
+        for (surface_index, item) in zir.outline().surface_items().enumerate() {
+            if surface_index < past || matches!(item.detail, ItemDetail::Field { .. } | ItemDetail::Variant { .. }
+                | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. } | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef | ItemDetail::MacroCall { .. } | ItemDetail::Error | ItemDetail::Unhandled { .. }) {
+                continue;
+            }
+            let Some(index) = cursor_index(zir, item.range) else {
+                self.refused.push(format_in!(alloc, "surface row has no ZIR cursor: {}", item.name));
+                continue;
+            };
+            let text = zir.item_source_text(index).expect("ZIR directory item");
+            let sig = zir.lower_item_signature(index, &mut Host, alloc).ok();
+            let live = sig.as_ref().is_some_and(|s| !s.view().cfg_out());
+            let at = self.record(source, from_file, surface_index, item, What::Signature, text, sig.as_ref().map(ZirBody::view).as_ref());
+            let mut consts = AVec::new_in(alloc);
+            if let Some(sig) = &sig {
+                queue_consts(&sig.view(), &mut consts, alloc);
+            }
+            self.recs[at].lowered = sig;
+            if !live {
+                past = item.end.0 as usize;
+                continue;
+            }
+            if item.body.is_some() && matches!(item.detail, ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. }) {
+                let body = zir.lower_item_body_expanding(index, &mut Host, &mut NoModule, expand, alloc).ok();
+                let at = self.record(source, from_file, surface_index, item, What::Body, text, body.as_ref().map(ZirBody::view).as_ref());
+                if let Some(body) = &body {
+                    queue_consts(&body.view(), &mut consts, alloc);
+                }
+                self.recs[at].lowered = body;
+            }
+            while let Some((range, text)) = consts.pop() {
+                let body = lower_anon_const_expanding(&text, range, Edition::E2024, &mut Host, &mut NoModule, expand, alloc).ok();
+                self.record(source, from_file, surface_index, item, What::AnonConst(range), &text, body.as_ref().map(ZirBody::view).as_ref());
+                if let Some(body) = body {
+                    queue_consts(&body.view(), &mut consts, alloc);
+                }
+            }
+        }
+    }
+}
+
+fn queue_consts(view: &ZirBodyView<'_>, consts: &mut AVec<'static, (Range, AString<'static>)>, alloc: Alloc<'static>) {
+    let expanded = view.expanded_text().expect("ZIR expansion text is UTF-8");
+    for range in view.consts() {
+        let mut text = AString::from_str_in(view.item(), alloc);
+        if range.in_expansion() {
+            text.push_str(expanded);
+        }
+        consts.push((range.raw(), text));
     }
 }
 
@@ -216,10 +351,10 @@ type Verdict = Result<(), Why>;
 fn skip(s: &Skip, alloc: Alloc<'static>) -> Why {
     let said = |text: &str| AString::from_str_in(text, alloc);
     match s {
-        Skip::Open => ("lower", said("a record that does not open"), "expansion lane"),
+        Skip::Open => ("lower", said("a malformed ZIR row or text range"), "expansion lane"),
         Skip::Generic => ("world", said("a generic item (no instantiation named)"), "census world"),
         Skip::Signature(what) => ("world", format_in!(alloc, "signature: {what}"), "census world"),
-        Skip::Convert(blaze_lower::typeck::Refused::Form { what, .. }) => ("convert", said(what), "names (blaze-scope)"),
+        Skip::Convert(blaze_typeck::zir::Refused::Form { what, .. }) => ("convert", said(what), "names (blaze-scope)"),
         Skip::Convert(other) => ("convert", format_in!(alloc, "{other:?}"), "expansion lane"),
         Skip::Duplicate => ("world", said("a name declared twice in the file"), "census world"),
         Skip::Check(e) => ("check", format_in!(alloc, "{e}"), "checker"),
@@ -333,9 +468,24 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
     let mut eval_ns = 0u128;
     let mut evals = 0u64;
     for (fi, text) in texts.iter().enumerate() {
-        let mut keep = Keep { recs: AVec::new_in(alloc), refused: AVec::new_in(alloc), alloc };
         let mut by_name = ByName::new(&rules, def_at(), NoHost, alloc);
-        lower_file(text, Edition::E2024, &mut Host, &mut blaze_lower::NoModule, &mut by_name, &mut keep, alloc);
+        let mut refused = AVec::new_in(alloc);
+        let sources = match sources(text, &mut by_name, &mut refused, alloc) {
+            Ok(sources) => sources,
+            Err(why) => {
+                out.line(cx, format_args!("file refused before evaluation: {why:?}"))?;
+                continue;
+            }
+        };
+        let sources = LinearGuard::new(sources, move |sources| {
+            for file in sources {
+                file.drop_with(alloc);
+            }
+        });
+        let mut keep = Keep { recs: AVec::new_in(alloc), refused, alloc };
+        for (source, file) in sources.iter().enumerate() {
+            keep.collect(source, source == 0, file.view(), &mut by_name);
+        }
         for said in &keep.refused {
             out.line(cx, said.as_str())?;
         }
@@ -360,7 +510,11 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
                 if is_type != (pass == 0) || associated(r) {
                     continue;
                 }
-                let Some(Ok(v)) = r.bytes.as_deref().map(|b| open(b, &r.text)) else { continue };
+                let Some(body) = &r.lowered else { continue };
+                let v = body.view();
+                if v.cfg_out() {
+                    continue;
+                }
                 let got = match r.detail {
                     ItemDetail::Struct | ItemDetail::Enum => {
                         w.declare_adt(&r.name, r.detail == ItemDetail::Enum, &v).map(|ds| {
@@ -372,7 +526,7 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
                     }
                     ItemDetail::Const { .. } => w.declare_value(Value::Const, &r.name, &v),
                     ItemDetail::Static { .. } => {
-                        let m = if v.head[head::FLAGS] & blaze_lower::machine::sig::MUT != 0 { Mutbl::Mut } else { Mutbl::Not };
+                        let m = if v.head[head::FLAGS] & blaze_zir::body::machine::sig::MUT != 0 { Mutbl::Mut } else { Mutbl::Not };
                         w.declare_value(Value::Static(m), &r.name, &v)
                     }
                     ItemDetail::Fn { .. } => w.declare_fn(&r.name, &v),
@@ -383,6 +537,15 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
         }
         // The sites, each with its key or its verdict already.
         let mut todo: AVec<'static, (&'static str, ItemKey, AString<'static>)> = AVec::new_in(alloc);
+        let mut attached = HashSet::new_in(alloc);
+        for r in &recs {
+            if r.what == What::Body && matches!(r.detail, ItemDetail::Fn { .. }) && r.unhandled.is_none()
+                && let (Some(Ok(key)), Some(body)) = (declared.get(&r.id), &r.lowered)
+            {
+                w.attach(*key, &body.view());
+                attached.insert(*key);
+            }
+        }
         let mut verdict = |kind: &'static str, v: Verdict, at: AString<'static>, sites: &mut BTreeMap<&'static str, (u64, u64), Alloc<'static>>| -> Result<(), OutError> {
             let e = sites.entry(kind).or_default();
             match v {
@@ -429,7 +592,7 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
                 verdict(kind, Err(("lower", said("a doc comment recorded as an anonymous constant"), "expansion lane")), at, &mut sites)?;
                 continue;
             }
-            if r.bytes.is_none() {
+            if r.need {
                 verdict(kind, Err(("lower", said("a cfg atom not answered"), "census cfg")), at, &mut sites)?;
                 continue;
             }
@@ -466,11 +629,22 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOn
                     }
                 },
             };
-            w.attach(key, r.bytes.as_deref().unwrap_or_default(), &r.text);
+            if let What::AnonConst(range) = r.what {
+                let body = lower_anon_const_expanding(&r.text, range, Edition::E2024, &mut Host, &mut NoModule, &mut by_name, alloc);
+                match body {
+                    Ok(body) => w.attach(key, &body.view()),
+                    Err(_) => {
+                        verdict(kind, Err(("lower", said("a cfg atom not answered"), "census cfg")), at, &mut sites)?;
+                        continue;
+                    }
+                }
+            } else if let Some(body) = &r.lowered {
+                w.attach(key, &body.view());
+            }
+            attached.insert(key);
             todo.push((kind, key, at));
         }
         let failed: HashMap<ItemKey, Skip, Alloc<'static>> = HashMap::from_iter_in(w.try_build(), alloc);
-        let attached: HashSet<ItemKey, Alloc<'static>> = HashSet::from_iter_in(todo.iter().map(|t| t.1), alloc);
         for (kind, key, at) in todo {
             if let Some(s) = failed.get(&key) {
                 verdict(kind, Err(skip(s, alloc)), at, &mut sites)?;

@@ -203,7 +203,6 @@ rustc_lexer.opt-level = 3
 blaze-fixed.opt-level = 2
 blaze-own.opt-level = 2
 blaze-ids.opt-level = 2
-blaze-lower.opt-level = 2
 blaze-ty.opt-level = 2
 blaze-solve.opt-level = 2
 blaze-typeck.opt-level = 2
@@ -455,7 +454,6 @@ blaze-lex = { path = "crates/blaze-lex" }
 blaze-lint = { path = "crates/blaze-lint" }
 blaze-lint-defs = { path = "crates/blaze-lint-defs", version = "0.0.0" }
 blaze-lir = { path = "crates/blaze-lir" }
-blaze-lower = { path = "crates/blaze-lower" }
 blaze-machine = { path = "crates/blaze-machine" }
 blaze-manifest = { path = "crates/blaze-manifest" }
 blaze-math = { path = "crates/blaze-math" }

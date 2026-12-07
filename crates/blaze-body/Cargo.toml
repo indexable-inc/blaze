@@ -20,8 +20,7 @@ blaze-own.workspace = true
 # `PTy`, `ItemKey`, `List`, `ExprId`, `PatId`, `Mutbl`: the checked record's portable types and
 # ids, which a body's types and identities are (the handles blaze-flow-lower lowers with).
 blaze-typeck.workspace = true
-# `record!`, `Writer`, `Slice`, `open_as`: the record, on `core` alone. By path, as blaze-lower
-# names it.
+# `record!`, `Writer`, `Slice`, `open_as`: the record, on `core` alone.
 blaze-format-core.workspace = true
 # `HashMap`, `FixedState`: the builder's interning indexes (places, constants, the type overlay),
 # in the builder's allocator. By path, as blaze-typeck names it (no serde, no shared tables).

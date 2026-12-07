@@ -4574,7 +4574,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
 
 /// build_from's mapping of a build error to the run's refusal, by the body's ranges (a ctor's
 /// fn has no body, so no range).
-fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_lower::typeck::TypeckBody<'static>>, error: BuildError) -> RunError {
+fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_typeck::zir::TypeckBody<'static>>, error: BuildError) -> RunError {
     let ranges = |all: &[blaze_typeck::Range], i: u32| all.get(i as usize).copied();
     let range = match error {
         BuildError::Unsupported { expr, .. }

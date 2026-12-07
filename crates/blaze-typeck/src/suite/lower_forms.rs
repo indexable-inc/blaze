@@ -1,8 +1,8 @@
-//! Bodies in the forms blaze-lower makes (typeck.md, "Forms from blaze-lower"), checked by
+//! Bodies in the forms the ZIR conversion makes, checked by
 //! `InferCtx`, each with the expected type of every expression and binding and the rule it
 //! follows. The world is the ladder's rung 7c ([`crate::fixture::rung_7c`]).
 //!
-//! `?` reaches the body as blaze-lower's `try_op` builds it, its paths lang items
+//! `?` reaches the body as blaze-zir's `try_op` builds it, its paths lang items
 //! (`BodyPath::lang`), resolved by `World::lang_path`.
 
 use std::format;
@@ -53,7 +53,7 @@ fn a_clean_body_never_records_an_unknown_type() {
     }
 }
 
-/// An expression no list or parent holds is the lowering's mistake, refused by name: blaze-lower
+/// An expression no list or parent holds is the lowering's mistake, refused by name: the lowering
 /// once lowered a `format_args!` template as a string literal, read its text, and left the node
 /// in the body (core's `panic_bounds_check`, the first library body every program reaches,
 /// 2026-11-16). Without the `reached` scan this was `UnknownInCleanBody { at: ExprTy(..) }`,

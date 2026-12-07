@@ -204,7 +204,6 @@ crates/blaze-lir/src/pgo.rs	PGO_MAGIC	test bpg1_v2_indirect_site_round_trip_deca
 crates/blaze-lir/src/pgo.rs	PGO_VERSION	test bpg1_v2_indirect_site_round_trip_decay_and_previous_version_magic_rejection
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_MAGIC	none
 crates/blaze-lir/src/simplify/mach_egraph.rs	CACHE_VERSION	none
-crates/blaze-lower/src/form.rs	ROW_FORMAT	none
 crates/blaze-native/src/descriptor.rs	MAGIC	none
 crates/blaze-native/src/descriptor.rs	MAGIC_BNL1	none
 crates/blaze-native/src/descriptor.rs	MH_MAGIC_64	none
@@ -334,6 +333,9 @@ crates/blaze-world/src/crate_list.rs	MAGIC	none
 crates/blaze-world/src/crate_list.rs	VERSION	none
 crates/blaze-world/src/lib_features_record.rs	MAGIC	none
 crates/blaze-world/src/lib_features_record.rs	VERSION	none
+crates/blaze-zir/src/body/form.rs	ROW_FORMAT	not persisted: a tag of an in-memory ZIR body row
+crates/blaze-zir/src/record.rs	MAGIC	none
+crates/blaze-zir/src/record.rs	SCHEMA	none
 crates/harness/harness-chat-library/src/index.rs	SCHEMA	none
 crates/harness/harness-native-render/src/gpu.rs	PIXEL_FORMAT	not persisted: a GPU pixel format
 crates/harness/harness-native-render/src/paint.rs	LAYOUTS_KEPT	not persisted: a cache's size

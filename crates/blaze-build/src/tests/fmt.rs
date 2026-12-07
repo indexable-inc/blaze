@@ -15,7 +15,7 @@
 //! `argument_new!`'s transmute of `<T as Display>::fmt`), here a struct of the address and a
 //! code naming the constructor; the real constructors are `const fn`s in `impl Argument<'_>`
 //! whose instance at `[T]` the world must answer through `Adts::fmt_argument_new`, and
-//! `Adts::format_template` must come from blaze-lower's `FormatArgs` row (its `FmtPiece::Text`
+//! `Adts::format_template` must come from blaze-zir's `FormatArgs` row (its `FmtPiece::Text`
 //! texts and `FmtPiece::Arg` specs), which the checker's body form does not keep.
 
 use super::*;

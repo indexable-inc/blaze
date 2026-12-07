@@ -8,7 +8,7 @@
 //! check recorded them on `a`), and the reference it returns is dereferenced to the PLACE the
 //! expression denotes: read, written, borrowed or projected like any other place. A subslice
 //! (`&s[1..3]`, `&a[..n]`) is the same call: the range is the struct literal the lowering makes
-//! of `a..b` (blaze-lower desugar.rs `range_expr`: `Range { start: a, end: b }`), the impl is the
+//! of `a..b` (blaze-zir body/desugar.rs `range_expr`: `Range { start: a, end: b }`), the impl is the
 //! library's (`impl<T, I: SliceIndex<[T]>> Index<I> for [T]`), and the returned `&[T]` is a wide
 //! pointer, whose dereference is an unsized place (`V::Unsized`: walk.rs "Unsized places").
 //!

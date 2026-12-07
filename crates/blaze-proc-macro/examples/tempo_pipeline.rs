@@ -1,7 +1,9 @@
-//! Every proc-macro call of a checkout, found by the real expansion pipeline (blaze-lower's
-//! `lower_file` driver: item-position derives, attributes and calls, and body calls) and run
+//! Body proc-macro calls of a checkout, found through the parsed ZIR item directory
+//! and `ZirView::lower_item_body_expanding`, and run
 //! through the proc-macro hook (`hook::ProcMacros` behind `ByName::with_names` over `Lists`): found,
 //! expanded, failed by cause, per macro; then the same pass again, answered from the records.
+//! Item-position calls, attributes and derives are not expanded by this body API; their
+//! expansion census and generated-item bodies are unavailable. Each file uses its package edition.
 //!
 //! `tempo_pipeline <checkout> <module store> <unit list> <out>`: the unit list is
 //! blaze-unit-graph's listing (its `proc-macro u.. name version [features] ..` lines name every
@@ -44,12 +46,14 @@ use blaze_expand::{
     ProcCall, ProcDiagnostic, ProcKind, ProcLevel, Produced, TokenStream,
 };
 use blaze_id::CrateItemKey;
-use blaze_lower::{
-    BodyCall, BodyOut, Cfg, CfgAnswer, Expand, Expansion, ExprId, FileStats, ItemRef, Outcome, Sink, TypeId, View, What, by_name::ByName, by_name::Lists, by_name::MacroNames,
-    by_name::Resolved, lower_file,
-    typeck::{Refused, Types, to_typeck},
+use blaze_zir::{Bodies as ParseBodies, DropWith, ItemKind, ZirView, outline_auto_extensions};
+use blaze_zir::body::{
+    BodyCall, BodyOut, Cfg, CfgAnswer, ConstIdx, Expand, Expansion, ExprId, TypeId,
+    ZirBodyView as View,
+    by_name::{ByName, Lists, MacroNames, NoMacro, PathAt, Resolved},
 };
 use blaze_typeck::{ItemKey, PNode, PTy, PortableTys};
+use blaze_typeck::zir::{Refused, Types, no_const_arg, to_typeck};
 use blaze_own::Alloc;
 use blaze_proc_macro::{
     hook::{Finding, ProcCx, ProcMacros, Reached, crate_key},
@@ -183,14 +187,14 @@ impl<'d> MacroNames<'d> for Resolve<'_> {
     fn resolve<'a>(
         &self,
         path: &str,
-        _: blaze_lower::by_name::PathAt,
+        _: PathAt,
         kind: ProcKind,
         alloc: Alloc<'a>,
-    ) -> Result<Resolved<'d, 'a>, blaze_lower::by_name::NoMacro<'a>>
+    ) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
     where
         'd: 'a,
     {
-        self.find(path, kind, alloc).ok_or(blaze_lower::by_name::NoMacro::NotListed)
+        self.find(path, kind, alloc).ok_or(NoMacro::NotListed)
     }
 }
 
@@ -454,88 +458,39 @@ impl ExpandCx for Counted<'_, '_> {
 struct Noted<'n, E> {
     inner: E,
     failed: &'n Mutex<BTreeMap<String, u64>>,
-    /// The attribute calls this file made, by the path's last segment: checked against the
-    /// file's text for `tokio::test`'s census.
-    attrs: BTreeMap<String, u64>,
-}
-
-impl<E: Expand> Noted<'_, E> {
-    fn note(&self, what: &str, path: &str, e: Expansion) -> Expansion {
-        if e == Expansion::Failed {
-            *self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(format!("{what} {path}")).or_default() += 1;
-        }
-        e
-    }
+    expanded: u64,
+    unsupported: u64,
+    failed_calls: u64,
 }
 
 impl<E: Expand> Expand for Noted<'_, E> {
-    fn expand(
-        &mut self,
-        path: &str,
-        path_mark: Option<blaze_lower::mark_site::TextMark>,
-        input: &str,
-        input_marks: blaze_lower::InputMarks<'_>,
-        edition: Edition,
-        cfg: &mut dyn blaze_lower::Cfg,
-        out: &mut BodyOut<'_>,
-    ) -> Expansion {
-        let e = self.inner.expand(path, path_mark, input, input_marks, edition, cfg, out);
-        self.note("item call", path, e)
-    }
-
-    fn expand_body(&mut self, call: BodyCall<'_>, cfg: &mut dyn blaze_lower::Cfg, out: &mut BodyOut<'_>) -> Expansion {
+    fn expand_body(&mut self, call: BodyCall<'_>, cfg: &mut dyn Cfg, out: &mut BodyOut<'_>) -> Expansion {
         let e = self.inner.expand_body(call, cfg, out);
-        self.note("body call", call.path, e)
+        match e {
+            Expansion::Expanded => self.expanded += 1,
+            Expansion::Unsupported => self.unsupported += 1,
+            Expansion::Failed => {
+                self.failed_calls += 1;
+                *self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(format!("body call {}", call.path)).or_default() += 1;
+            }
+        }
+        e
     }
 
     fn begin_body(&mut self) {
         self.inner.begin_body();
     }
-
-    fn attr(
-        &mut self,
-        path: &str,
-        path_mark: Option<blaze_lower::mark_site::TextMark>,
-        args: Option<&TokenStream<'_>>,
-        item: &TokenStream<'_>,
-        edition: Edition,
-        out: &mut BodyOut<'_>,
-    ) -> Expansion {
-        let e = self.inner.attr(path, path_mark, args, item, edition, out);
-        if e == Expansion::Expanded {
-            *self.attrs.entry(path.replace(' ', "")).or_default() += 1;
-        }
-        self.note("attribute", path, e)
-    }
-
-    fn derive(
-        &mut self,
-        path: &str,
-        path_mark: Option<blaze_lower::mark_site::TextMark>,
-        item: &TokenStream<'_>,
-        facts: blaze_expand::DeriveFacts,
-        edition: Edition,
-        out: &mut BodyOut<'_>,
-    ) -> Expansion {
-        let e = self.inner.derive(path, path_mark, item, facts, edition, out);
-        self.note("derive", path, e)
-    }
 }
 
-/// Counts the records the driver hands over, and checks each body as stage h of blaze-real's
-/// `stages` does: clean when the lowering left no form unhandled and no diagnostic, and
-/// blaze-typeck's `to_typeck` takes it (written types left to inference).
-struct Records(u64, u32, Bodies, Alloc<'static>);
-
-/// Bodies by where their item came from: `[a file's item, an expansion's item, an item declared
-/// in a body]` (the last of either: a derive's `const _: () = { impl .. }` is one).
+/// Bodies by where their item came from: `[a file's item, an item declared in a body]`.
+/// Generated item bodies are unavailable through the body-only expansion API.
 #[derive(Default)]
 struct Bodies {
-    seen: [u64; 3],
-    clean: [u64; 3],
-    cfg_out: [u64; 3],
+    seen: [u64; 2],
+    clean: [u64; 2],
+    cfg_out: [u64; 2],
     /// The first cause that stopped a body, by cause, with the bodies it stopped.
-    first: BTreeMap<String, [u64; 3]>,
+    first: BTreeMap<String, [u64; 2]>,
 }
 
 static BODIES: Mutex<Option<Bodies>> = Mutex::new(None);
@@ -551,8 +506,8 @@ impl Types for Unresolved {
         Ok(0)
     }
 
-    fn const_arg(&mut self, view: &View<'_>, c: blaze_lower::ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
-        Err(blaze_lower::typeck::no_const_arg(view, c))
+    fn const_arg(&mut self, view: &View<'_>, c: ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        Err(no_const_arg(view, c))
     }
 }
 
@@ -594,45 +549,19 @@ impl Bodies {
     }
 
     fn add(&mut self, other: Bodies) {
-        for i in 0..3 {
+        for i in 0..2 {
             self.seen[i] += other.seen[i];
             self.clean[i] += other.clean[i];
             self.cfg_out[i] += other.cfg_out[i];
         }
         for (cause, n) in other.first {
             let at = self.first.entry(cause).or_default();
-            for i in 0..3 {
+            for i in 0..2 {
                 at[i] += n[i];
             }
         }
     }
 }
-
-impl Sink for Records {
-    fn record(&mut self, item: &ItemRef<'_>, what: What, _: blaze_ids::ContentId, outcome: Outcome<'_, '_>) {
-        self.0 += 1;
-        let from = match item.source {
-            blaze_lower::Source::Expansion { depth } => {
-                self.1 = self.1.max(depth);
-                1
-            }
-            blaze_lower::Source::File => 0,
-            blaze_lower::Source::BodyItem => 2,
-        };
-        if let (What::Body, Outcome::Record { view, .. }) = (what, outcome) {
-            self.2.check(from, &view, self.3);
-        }
-    }
-
-    fn refused(&mut self, item: &ItemRef<'_>, refusal: blaze_lower::Refusal<'_>) {
-        println!("  refused: {} on {}: {}", refusal.path, item.item_text().lines().next().unwrap_or(""), refusal.why);
-    }
-}
-
-/// The deepest item-position expansion chain met, and the most item macro expansions in one
-/// file, with that file.
-static DEEPEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static MOST_IN_A_FILE: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
 fn edition_of(manifest: &str, root: &str) -> Edition {
     let find = |text: &str| text.lines().find_map(|line| line.trim().strip_prefix("edition").map(|it| it.trim().trim_start_matches('=').trim().trim_matches('"').to_owned()));
@@ -645,15 +574,94 @@ fn edition_of(manifest: &str, root: &str) -> Edition {
     }
 }
 
-fn add(into: &mut FileStats, s: FileStats) {
-    into.macro_calls_expanded += s.macro_calls_expanded;
-    into.macro_calls_unsupported += s.macro_calls_unsupported;
-    into.macro_calls_failed += s.macro_calls_failed;
-    into.macro_calls_too_deep += s.macro_calls_too_deep;
-    into.body_calls_expanded += s.body_calls_expanded;
-    into.bodies += s.bodies;
-    into.items += s.items;
-    into.unhandled += s.unhandled;
+#[derive(Clone, Copy, Default)]
+struct Census {
+    items: u64,
+    item_calls: u64,
+    body_calls_expanded: u64,
+    body_calls_unsupported: u64,
+    body_calls_failed: u64,
+    parse_failed: u64,
+}
+
+impl Census {
+    fn add(&mut self, other: Self) {
+        self.items += other.items;
+        self.item_calls += other.item_calls;
+        self.body_calls_expanded += other.body_calls_expanded;
+        self.body_calls_unsupported += other.body_calls_unsupported;
+        self.body_calls_failed += other.body_calls_failed;
+        self.parse_failed += other.parse_failed;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Availability {
+    Enabled,
+    CfgOut,
+    Unknown,
+}
+
+/// Visit the eager ZIR directory once, including items declared inside written bodies.
+/// A parent's cfg applies to its descendants; generated items have no directory here.
+fn census(zir: ZirView<'_>, expand: &mut dyn Expand, bodies: &mut Bodies, alloc: Alloc<'_>) -> Census {
+    let mut stats = Census::default();
+    let mut scopes: Vec<(Availability, bool)> = Vec::new();
+    for (item, &kind) in zir.item_kind.iter().enumerate() {
+        stats.items += 1;
+        let kind = ItemKind::from_byte(kind).expect("ZIR item kind");
+        let parent = zir.item_parent(item as u32).map(|p| p as usize);
+        let (mut availability, in_body) = parent.map_or((Availability::Enabled, false), |p| {
+            let (availability, outer_body) = scopes[p];
+            let parent_kind = ItemKind::from_byte(zir.item_kind[p]).expect("ZIR parent kind");
+            (availability, outer_body || matches!(parent_kind, ItemKind::Fn | ItemKind::Const | ItemKind::Static))
+        });
+        if matches!(availability, Availability::Enabled) && zir.item_flags[item] & blaze_zir::item_flags::CFG_GATED != 0 {
+            availability = match zir.lower_item_signature(item, &mut HostCfg, alloc) {
+                Ok(signature) if signature.view().cfg_out() => Availability::CfgOut,
+                Ok(_) => Availability::Enabled,
+                Err(_) => Availability::Unknown,
+            };
+        }
+        scopes.push((availability, in_body));
+        if kind == ItemKind::MacroCall {
+            if matches!(availability, Availability::Enabled) {
+                stats.item_calls += 1;
+            }
+            continue;
+        }
+        if !matches!(kind, ItemKind::Fn | ItemKind::Const | ItemKind::Static)
+            || (kind == ItemKind::Fn && zir.item_body_range[item].is_empty()) {
+            continue;
+        }
+        let from = usize::from(in_body);
+        match availability {
+            Availability::CfgOut => {
+                bodies.cfg_out[from] += 1;
+                continue;
+            }
+            Availability::Unknown => {
+                bodies.seen[from] += 1;
+                bodies.first.entry("lower: a cfg or value name not known".to_owned()).or_default()[from] += 1;
+                continue;
+            }
+            Availability::Enabled => {}
+        }
+        match zir.lower_item_body_expanding(item, &mut HostCfg, &mut blaze_zir::body::NoModule, expand, alloc) {
+            Ok(body) => {
+                let view = body.view();
+                // Associated constants without an initializer have no body.
+                if kind == ItemKind::Fn || view.body().is_some() || view.cfg_out() || view.unhandled().next().is_some() || view.diags().next().is_some() {
+                    bodies.check(from, &view, alloc);
+                }
+            }
+            Err(_) => {
+                bodies.seen[from] += 1;
+                bodies.first.entry("lower: a cfg or value name not known".to_owned()).or_default()[from] += 1;
+            }
+        }
+    }
+    stats
 }
 
 fn main() -> bstd::entry::Exit {
@@ -754,17 +762,19 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
     let root_manifest = read_text(&checkout.join("Cargo.toml")).unwrap_or_default();
     let files = sources(checkout);
     let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(12));
+    println!("ZIR body census: parsing edition {:?}; package editions retained for imports and proc-macro hosts", blaze_zir::Edition::CURRENT);
+    println!("item calls, attributes and derives are not expanded; attribute census, generated-item bodies and item expansion depth are unavailable");
     for pass in ["first pass", "second pass (records)"] {
         let tally: Mutex<BTreeMap<String, Tally>> = Mutex::new(BTreeMap::new());
         let panics: Mutex<BTreeMap<String, Vec<(String, String)>>> = Mutex::new(BTreeMap::new());
         let failed: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
-        let totals = Mutex::new((FileStats::default(), 0u64, 0usize));
+        let totals = Mutex::new((Census::default(), 0usize));
         let next = AtomicUsize::new(0);
         let started = Instant::now();
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| {
-                    let mut mine = (FileStats::default(), 0u64, 0usize);
+                    let mut mine = (Census::default(), 0usize);
                     loop {
                         let at = next.fetch_add(1, Ordering::Relaxed);
                         let Some(path) = files.get(at) else { break };
@@ -798,58 +808,39 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
                             transparency: None,
                         };
                         let lists = Lists { rules, builtin_at: at, then: Some(&resolve) };
-                        let mut by_name = Noted { inner: ByName::with_names(&lists, counted, heap.alloc()), failed: &failed, attrs: BTreeMap::new() };
-                        let mut sink = Records(0, 0, Bodies::default(), heap.alloc());
-                        let stats = lower_file(&text, edition, &mut HostCfg, &mut blaze_lower::NoModule, &mut by_name, &mut sink, heap.alloc());
-                        // `#[tokio::test` written in the file (doc comments aside) against the calls expanded.
-                        for (name, head) in [("tokio::test", "#[tokio::test"), ("contract", "#[contract")] {
-                            let written = text.lines().filter(|l| l.trim_start().starts_with(head)).count() as u64;
-                            let ran = by_name.attrs.get(name).copied().unwrap_or(0);
-                            if pass.starts_with("first") && written != ran {
-                                println!("  {name} in {}: written {written}, expanded {ran}", path.display());
+                        let mut by_name = Noted {
+                            inner: ByName::with_names(&lists, counted, heap.alloc()), failed: &failed,
+                            expanded: 0, unsupported: 0, failed_calls: 0,
+                        };
+                        let mut bodies = Bodies::default();
+                        let parse_edition = blaze_zir::parser_edition(edition);
+                        let parsed = outline_auto_extensions(&text, parse_edition, ParseBodies::Parsed, heap.alloc());
+                        let mut stats = match parsed {
+                            Ok(file) => {
+                                let stats = census(file.view(), &mut by_name, &mut bodies, heap.alloc());
+                                file.drop_with(heap.alloc());
+                                stats
                             }
-                        }
-                        // test-case takes every `#[test_case]` of its function in one call: the
-                        // functions written are the runs of them (a run starts at one whose
-                        // previous code line ends no attribute).
-                        let mut functions = 0u64;
-                        let mut previous = "";
-                        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("//")) {
-                            if (line.starts_with("#[test_case") || line.starts_with("#[test_matrix")) && !previous.ends_with(']') {
-                                functions += 1;
+                            Err(error) => {
+                                println!("  {}: ZIR parse failed: {error:?}", path.display());
+                                Census { parse_failed: 1, ..Census::default() }
                             }
-                            previous = line;
-                        }
-                        let ran: u64 = by_name
-                            .attrs
-                            .iter()
-                            .filter(|(path, _)| ["test_case", "test_matrix", "test_case::test_case", "test_case::test_matrix", "test_case::case"].contains(&path.as_str()))
-                            .map(|(_, n)| *n)
-                            .sum();
-                        if pass.starts_with("first") && (functions != 0 || ran != 0) {
-                            println!("  test_case in {}: functions written {functions}, expanded {ran}", path.display());
-                        }
-                        DEEPEST.fetch_max(sink.1, Ordering::Relaxed);
-                        BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Bodies::default).add(sink.2);
-                        {
-                            let mut most = MOST_IN_A_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if stats.macro_calls_expanded > most.0 {
-                                *most = (stats.macro_calls_expanded, path.display().to_string());
-                            }
-                        }
-                        add(&mut mine.0, stats);
-                        mine.1 += sink.0;
-                        mine.2 += 1;
+                        };
+                        stats.body_calls_expanded = by_name.expanded;
+                        stats.body_calls_unsupported = by_name.unsupported;
+                        stats.body_calls_failed = by_name.failed_calls;
+                        BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert_with(Bodies::default).add(bodies);
+                        mine.0.add(stats);
+                        mine.1 += 1;
                     }
                     let mut t = totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    add(&mut t.0, mine.0);
+                    t.0.add(mine.0);
                     t.1 += mine.1;
-                    t.2 += mine.2;
                 });
             }
         });
         let elapsed = started.elapsed();
-        let (stats, records_n, files_n) = *totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (stats, files_n) = *totals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let tally = tally.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         let sum = tally.values().fold(Tally::default(), |a, t| Tally {
             calls: a.calls + t.calls,
@@ -861,19 +852,15 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
             failed: a.failed + t.failed,
         });
         let mut stdout = io::stdout().lock();
-        let _ = writeln!(stdout, "== {pass}: {files_n} files of the workspace's packages, {:.2?} on {threads} threads; {records_n} records", elapsed);
+        let _ = writeln!(stdout, "== {pass}: {files_n} files of the workspace's packages, {:.2?} on {threads} threads; {} ZIR items, {} files failed parsing", elapsed, stats.items, stats.parse_failed);
         let _ = writeln!(
             stdout,
-            "  driver: item macro calls expanded {}, unsupported {}, failed {}, too deep {}; body calls expanded {}",
-            stats.macro_calls_expanded, stats.macro_calls_unsupported, stats.macro_calls_failed, stats.macro_calls_too_deep, stats.body_calls_expanded
+            "  ZIR: {} item calls not expanded; body calls expanded {}, unsupported {}, failed {}",
+            stats.item_calls, stats.body_calls_expanded, stats.body_calls_unsupported, stats.body_calls_failed
         );
-        {
-            let most = MOST_IN_A_FILE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = writeln!(stdout, "  deepest item expansion chain {}; most item expansions in one file {} ({})", DEEPEST.load(Ordering::Relaxed), most.0, most.1);
-        }
         if let Some(b) = BODIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
             let pct = |c: u64, s: u64| if s == 0 { 0.0 } else { 100.0 * c as f64 / s as f64 };
-            for (i, from) in ["of a file's items", "of an expansion's items", "of items declared in bodies"].iter().enumerate() {
+            for (i, from) in ["of a file's items", "of items declared in bodies"].iter().enumerate() {
                 let _ = writeln!(
                     stdout,
                     "  bodies {from}: {} bodies: {} clean ({:.1}%), {} turned off by cfg",
@@ -884,11 +871,11 @@ fn run_pipeline(cx: &bstd::cx::Cx, io: bstd::io::Io, heap: &'static blaze_own::H
                 );
             }
             let mut causes: Vec<_> = b.first.iter().collect();
-            causes.sort_by_key(|(_, n)| core::cmp::Reverse(n[0] + n[1] + n[2]));
-            let non_macro: u64 = b.first.iter().filter(|(c, _)| !c.starts_with("lower: a macro call")).map(|(_, n)| n[0] + n[1] + n[2]).sum();
+            causes.sort_by_key(|(_, n)| core::cmp::Reverse(n[0] + n[1]));
+            let non_macro: u64 = b.first.iter().filter(|(c, _)| !c.starts_with("lower: a macro call")).map(|(_, n)| n[0] + n[1]).sum();
             let _ = writeln!(stdout, "  bodies stopped by anything but an unexpanded macro call: {non_macro}");
             for (cause, n) in causes.iter().take(12) {
-                let _ = writeln!(stdout, "    first cause {cause}: {} / {} / {}", n[0], n[1], n[2]);
+                let _ = writeln!(stdout, "    first cause {cause}: {} / {}", n[0], n[1]);
             }
         }
         let _ = writeln!(

@@ -84,8 +84,8 @@ enum DefaultsAt {
 }
 
 /// `fn h() { { a: [1u8, true], .. }; }` (or the `let` forms of [`DefaultsAt`]): a record
-/// literal with `..` and no base, for which the lowering files no schema (blaze-lower
-/// typeck_tests/records.rs). The check's findings as (code, start of range), sorted; the
+/// literal with `..` and no base, for which the ZIR conversion files no schema.
+/// The check's findings as (code, start of range), sorted; the
 /// literal; and the `true` (the written field's own type error).
 fn defaults_case(at: DefaultsAt) -> (Result<std::vec::Vec<(DiagCode, u32)>, CheckError>, ExprId, ExprId) {
     let mut fx = Fx::new();

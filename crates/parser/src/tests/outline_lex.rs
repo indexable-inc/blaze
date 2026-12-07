@@ -11,7 +11,7 @@ use core::fmt::Write;
 use crate::lexed_str::plant::{self, Plant};
 use crate::{Edition, LexedStr, OutlineStrStep, Reparser, SyntaxKind};
 
-/// Every item form, one item a text, as `blaze-lower`'s `lower_signature` is handed them.
+/// Every item form, one item a text, as `blaze-zir`'s `lower_signature` is handed them.
 pub(crate) const CORPUS: &[&str] = &[
     // A fn with where clauses, impl Trait, a const generic and braces in its head.
     "fn f<T: Clone + Into<u8>, const N: usize>(a: &[T; N], b: impl Fn(u8) -> [u8; { 1 + 2 }]) -> impl Iterator<Item = T> where T: Copy, [(); { N }]: Sized { let _ = '}'; a.iter().copied() }",

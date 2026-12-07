@@ -26,10 +26,10 @@
 //! the fn and calls it 19 times: 38 diagnostics = `log` and `block` per call. The Reference,
 //! "Macros By Example", "Hygiene": "macro_rules! macros have mixed-site hygiene. This means
 //! that loop labels, block labels, and local variables are looked up at the macro definition
-//! site". blaze-lower keys a local by its name hashed with the token's local hygiene
+//! site". blaze-zir keys a local by its name hashed with the token's local hygiene
 //! (machine.rs `local_key`, blaze-expand body.rs `local_hygiene`): a template's `log` gets a
 //! nonzero hygiene, the parameter `log` 0, so the def site's locals are never seen. Its fix is
-//! blaze-lower's, not in this wiring.
+//! blaze-zir's, not in this wiring.
 //!
 //! What it prints when it passes: `test e0425_value_paths ... ok`; in the notes, one line per
 //! body: `made::inner: clean`, `outer: clean`, `outer_const: clean`, `tr_value: clean`,
@@ -46,7 +46,7 @@ use blaze_ladder::front2::check::{BuildOrder, CheckFail, Records, check_body};
 use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
@@ -117,7 +117,7 @@ const FREE: [(&[&str], Option<bool>, &str); 8] = [
     (&["tr_value_reexported"], Some(true), "group 4: the same through `pub use` of a nested module's trait"),
     (&["missing"], Some(false), "a name no module declares stays E0425"),
     (&["missing_method"], Some(false), "a trait's fn it does not declare stays E0425"),
-    (&["local_macro_param"], None, "group 3 probe: a body-local macro's template naming the fn's parameters (blaze-lower hygiene)"),
+    (&["local_macro_param"], None, "group 3 probe: a body-local macro's template naming the fn's parameters (blaze-zir hygiene)"),
 ];
 
 #[test]

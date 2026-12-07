@@ -12,7 +12,6 @@ blaze-export	11
 blaze-ladder	142
 blaze-lint	145
 blaze-lir	5
-blaze-lower	4
 blaze-proc-macro	96
 blaze-scope	69
 blaze-solve	40

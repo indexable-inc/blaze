@@ -13,7 +13,7 @@
 //! `-> X<'a>` too; with `dyn FnMut(&T<'_>)` (both lifetimes bound per call), or storing the
 //! per-call `&T<'a>` itself, it is E0521, "borrowed data escapes outside of closure".
 //!
-//! What blaze does: blaze-lower typeck.rs `record_let_fn_ptr_regions` walks the `let`'s written
+//! What blaze does: blaze-typeck zir/mod.rs `record_let_fn_ptr_regions` walks the `let`'s written
 //! type beside its initializer (a `&` the written type does not spell, under an alias, and
 //! `Box::new(..)` as layers, `LetPeel`) and front2 body.rs `written_regions` records the
 //! expected object's input and output regions under `(closure, u32::MAX)` (the fn pointer's
@@ -31,7 +31,7 @@
 //!   data stored), `per_call` (`&mut dyn FnMut(&T<'a>)`, the per-call `&T<'a>` itself stored).
 //!
 //! Which removal flips which assertion:
-//! - blaze-lower typeck.rs `record_let_fn_ptr_regions`, the `Expr::Ref` arm's `_ =>
+//! - blaze-typeck zir/mod.rs `record_let_fn_ptr_regions`, the `Expr::Ref` arm's `_ =>
 //!   peel.then(LetLayer::Ref)` (the `&mut` above an alias): `named` refused
 //!   `Stricter(ClosureObjectSigUnread)`, its "checked" assertion fails.
 //! - the `Expr::Call { .. } if self.is_box_new(callee)?` arm: `boxed` refused likewise.

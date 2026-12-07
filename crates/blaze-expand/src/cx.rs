@@ -42,7 +42,7 @@ pub trait ExpandCx {
 
     /// [`Self::place`] for the call written at byte `call` of the text this host was made for
     /// (item-relative, rule 71): a host made for a whole body, which holds many calls, is told
-    /// which one by its caller (blaze-lower by_name.rs `BodyCx`, the outermost WRITTEN call of
+    /// which one by its caller (blaze-zir body/by_name.rs `BodyCx`, the outermost WRITTEN call of
     /// the eager input: core `line!`, "the first macro invocation leading up to the
     /// expansion"). A host made for one call (blaze-scope's item host) already knows it: the
     /// default is its `place`.

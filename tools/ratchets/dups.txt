@@ -100,7 +100,6 @@ blaze-lex	58
 blaze-lint	1174
 blaze-lint-defs	2239
 blaze-lir	1232
-blaze-lower	250
 blaze-machine	24
 blaze-manifest	178
 blaze-math	10

@@ -30,7 +30,7 @@ use core::ptr::NonNull;
 
 use blaze_hash::cap::Map;
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{Range, RowIdx, ScopeId, View};
+use blaze_zir::body::{Range, RowIdx, ScopeId, ZirBodyView};
 use blaze_mem::Frame;
 use blaze_own::{Alloc, cap::{RawBuf, Vec}};
 use crate::guarded::Covariant;
@@ -328,7 +328,7 @@ pub struct LocalHead<'n> {
     pub names_at: LibKey,
     pub enclosing: ItemKey,
     pub scope: u32,
-    /// Where it is in its enclosing body's text (blaze-lower `View::site`): `text`'s own range
+    /// Where it is in its enclosing body's text (blaze-zir `ZirBodyView::site`): `text`'s own range
     /// when written there, else (`copied`) the outermost macro call whose expansion wrote it.
     pub range: Range,
     /// `text` is a copy of an expansion's words (a macro call in the enclosing body wrote the
@@ -341,7 +341,7 @@ pub struct LocalHead<'n> {
     /// wrote as `crate` names the macro's crate (bstd's `main!` writes `static MANIFEST:
     /// $crate::grant::Manifest` and `fn hosted(cx: &$crate::Cx, ..)` in the user's `main`).
     /// A row a macro call INSIDE the body wrote is a copy: its column is made with it from the
-    /// lowered body's marks of the words it copies (`View::marks_in`,
+    /// lowered body's marks of the words it copies (`ZirBodyView::marks_in`,
     /// `mark_site::column_of_copy`). `None` for a text of a file, and for a copy with no
     /// marked word.
     pub marks: Option<TextMarks<'n>>,
@@ -739,7 +739,7 @@ impl<'n> Locals<'n> {
     /// Keeps the local items of the body `at` lowered to `view`, once per body: their rows in
     /// the frame, their keys filed in `keys`. A body with none keeps nothing. `alloc` holds
     /// the `use` trees' scratch.
-    pub fn keep<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, at: Enclosing<'n>, view: &View<'_>, alloc: Alloc<'_>) -> Result<(), HeadError> {
+    pub fn keep<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, at: Enclosing<'n>, view: &ZirBodyView<'_>, alloc: Alloc<'_>) -> Result<(), HeadError> {
         if self.bodies.contains_key(&at.owner) {
             return Ok(());
         }
@@ -794,11 +794,11 @@ impl<'n> Locals<'n> {
                 // expansion's) a copy into the per-body arena, freed when the body ends.
                 // Its words' marks: the enclosing text's, of which a row written there is a
                 // slice ([`LocalHead::marks`]); a copy's, made with it from the lowered body's
-                // marks of the expansion words it copies (`View::marks_in`), since no column
+                // marks of the expansion words it copies (`ZirBodyView::marks_in`), since no column
                 // reaches from the copy back to a marked text.
                 let copied = view.item_relative(it.range).is_none();
                 let (text, marks): (&'n str, Option<TextMarks<'n>>) = match view.item_relative(it.range) {
-                    Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_lower::TextAt::Malformed(it.range))))?, at.marks),
+                    Some(r) => (at.text.get(r.start as usize..r.end as usize).ok_or_else(|| bad(Why::from(blaze_zir::body::TextAt::Malformed(it.range))))?, at.marks),
                     None => {
                         let copy: &'n str = self.arena.alloc_str(view.text_at(it.range).map_err(|t| bad(Why::from(t)))?);
                         let marked = view.marks_in(it.range, alloc).map_err(|t| bad(Why::from(t)))?;
@@ -806,7 +806,7 @@ impl<'n> Locals<'n> {
                             true => None,
                             false => {
                                 let unwritten = |_| bad(Why::Unsupported("a local item's copied text whose marks' column cannot be written", range));
-                                let bytes = blaze_lower::mark_site::column_of_copy(copy, &marked, alloc).map_err(unwritten)?;
+                                let bytes = blaze_zir::body::mark_site::column_of_copy(copy, &marked, alloc).map_err(unwritten)?;
                                 let bytes: &'n [u8] = self.arena.alloc_slice_copy(&bytes);
                                 let (column, _) = blaze_expand::origin_column::OriginsRef::open(bytes).map_err(unwritten)?;
                                 Some(TextMarks { text: copy, column })
@@ -1238,7 +1238,7 @@ impl<'n> Locals<'n> {
         let found = names.walk(h.names_at, blaze_surface::Namespace::Values, written).ok()?.whole(1)?;
         let it = names.text_of(found.key)?;
         // `blaze_zir::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
-        // slicing `NestedItem::range`, whereas `blaze-lower`'s parser `FN`/`CONST`/`STATIC` node
+        // slicing `NestedItem::range`, whereas `blaze-zir`'s parser `FN`/`CONST`/`STATIC` node
         // includes leading doc comments (e.g. `std::sys::process::unix::<impl Command>::posix_spawn::get_posix_spawn_addchdir`).
         (it.module == h.names_at && strip_leading_trivia(it.text) == strip_leading_trivia(text)).then_some(found.key)
     }

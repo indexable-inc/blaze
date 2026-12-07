@@ -103,7 +103,7 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
 
     /// [`Self::path`], a first segment `$crate` (or the `crate` an item text writes for it)
     /// naming `dollar` (the crate of its token's
-    /// mark: blaze-lower `mark_site::site_of`'s `dollar_crate`); `None`: the crate `module`
+    /// mark: blaze-zir `mark_site::site_of`'s `dollar_crate`); `None`: the crate `module`
     /// is in, the only answer a path of no expansion has.
     pub fn path_with(&self, module: ItemKey, dollar: Option<CrateItemKey>, abs: bool, segments: &[&str], ns: Ns) -> Result<Target, ResolveError> {
         let krate = match dollar {
@@ -114,7 +114,7 @@ impl<'n, S: NamesSource<'n>> Paths<S> {
         // copy per path in the process's heap before, 2026-11-18).
         let (mut kind, skip) = to_path_head(abs, segments, None, krate);
         // token-mark-2: an item text writes `crate` for another crate's `$crate`; its mark's crate
-        // is `dollar` (blaze-lower `site_of` via blaze-scope `crate_roots::root_by_mark`).
+        // is `dollar` (blaze-zir `site_of` via blaze-scope `crate_roots::root_by_mark`).
         if let (Some(k), false, Some(&"crate")) = (dollar, abs, segments.first()) {
             kind = blaze_surface::PathKind::DollarCrate(k);
         }

@@ -6,7 +6,7 @@
 //!
 //! The stages, in order, each the one `blaze run` uses (crates/blaze-ladder/src/front_words.rs):
 //! 1. outline: blaze-zir's outline of the file (a syntax error refuses the file's items);
-//! 2. signature: blaze-lower's `lower_signature` of the item's text, clean (nothing unhandled,
+//! 2. signature: blaze-zir's `lower_signature` of the item's text, clean (nothing unhandled,
 //!    no diagnostic);
 //! 3. body: `lower_body` of a fn's, const's or static's text, clean. Macro calls are not
 //!    expanded here: each is a refusal of the expansion lane's.
@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use blaze_lower::{Cfg, CfgAnswer, Lowered};
+use blaze_zir::body::{Cfg, CfgAnswer, ZirBody};
 use blaze_own::Alloc;
 use blaze_surface::{Edition, ItemDetail};
 
@@ -175,7 +175,7 @@ enum Seen {
 }
 
 /// The causes in one lowering: what it did not lower, and what it diagnosed.
-fn seen(lowered: &Lowered<'_, '_>, item_start: u32) -> Seen {
+fn seen(lowered: &ZirBody<'_, '_>, item_start: u32) -> Seen {
     let view = lowered.view();
     if view.cfg_out() {
         return Seen::CfgOut;
@@ -185,7 +185,7 @@ fn seen(lowered: &Lowered<'_, '_>, item_start: u32) -> Seen {
         let kind = blaze_zir::syntax_kind(u.syntax);
         let name = blaze_ladder::refusal::syntax_name(kind).unwrap_or("an unnamed construct");
         let cause = match u.why {
-            blaze_lower::form::Why::Kind => name.to_string(),
+            blaze_zir::body::form::Why::Kind => name.to_string(),
             why => format!("{name} ({why:?})"),
         };
         let at = view.site(u.range).map_or(0, |r| r.start);
@@ -195,7 +195,7 @@ fn seen(lowered: &Lowered<'_, '_>, item_start: u32) -> Seen {
         match d {
             Ok(d) => {
                 let at = view.site(d.range).map_or(0, |r| r.start);
-                out.push((format!("blaze-lower's diagnostic {:?}", d.kind), item_start + at));
+                out.push((format!("blaze-zir's diagnostic {:?}", d.kind), item_start + at));
             }
             Err(bad) => out.push((format!("a malformed record row in `{}`", bad.column), item_start)),
         }
@@ -244,8 +244,8 @@ fn tally(root: &Path, alloc: Alloc<'_>) -> Tally {
                 let stages: &[Stage] = if has_body { &[Stage::Signature, Stage::Body] } else { &[Stage::Signature] };
                 for &stage in stages {
                     let lowered = match stage {
-                        Stage::Body => blaze_lower::lower_body(item_text, EDITION, &mut HostCfg, &mut blaze_lower::NoModule, alloc),
-                        _ => blaze_lower::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
+                        Stage::Body => blaze_zir::body::lower_body(item_text, EDITION, &mut HostCfg, &mut blaze_zir::body::NoModule, alloc),
+                        _ => blaze_zir::body::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
                     };
                     let lowered = match lowered {
                         Ok(lowered) => lowered,
@@ -423,29 +423,36 @@ struct Found {
     cause: String,
 }
 
-/// The first refusal of one fn item's text, or `None` when it lowers clean.
-fn first_refusal(shown: &str, text: &str, item: &blaze_surface::Item, outline_ok: bool, alloc: Alloc<'_>) -> Option<(&'static str, String, String)> {
+/// The first refusal of an enabled function.
+fn census_fn(shown: &str, text: &str, item: &blaze_surface::Item, outline_ok: bool, alloc: Alloc<'_>) -> Option<Found> {
     let start = item.range.start;
     if !outline_ok {
-        return Some(("outline", "a syntax error in the file".to_string(), place(shown, text, start)));
+        return Some(Found { at: place(shown, text, start), stage: "outline", cause: "a syntax error in the file".into() });
     }
     let item_text = item.range.of(text);
     for stage in [Stage::Signature, Stage::Body] {
         let lowered = match stage {
-            Stage::Body => blaze_lower::lower_body(item_text, EDITION, &mut HostCfg, &mut blaze_lower::NoModule, alloc),
-            _ => blaze_lower::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
+            Stage::Body => blaze_zir::body::lower_body(item_text, EDITION, &mut HostCfg, &mut blaze_zir::body::NoModule, alloc),
+            _ => blaze_zir::body::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
         };
         let Ok(lowered) = lowered else {
-            return Some(("lowering", "a `cfg` this census does not answer".to_string(), place(shown, text, start)));
+            return Some(Found { at: place(shown, text, start), stage: "lowering", cause: "a `cfg` this census does not answer".into() });
         };
-        if let Seen::Refused(mut causes) = seen(&lowered, start) {
-            causes.sort_by_key(|c| c.1);
-            let (cause, at) = causes.swap_remove(0);
-            let stage = if cause.contains("macro call") { "expansion" } else { "lowering" };
-            return Some((stage, cause, place(shown, text, at)));
+        match seen(&lowered, start) {
+            Seen::Clean => {}
+            Seen::CfgOut => return None,
+            Seen::Refused(causes) => {
+                let (cause, at) = causes.into_iter().min_by_key(|c| c.1).expect("a refusal has a cause");
+                let stage = if cause.contains("macro call") { "expansion" } else { "lowering" };
+                return Some(Found { at: place(shown, text, at), stage, cause });
+            }
         }
     }
-    None
+    Some(Found {
+        at: place(shown, text, start),
+        stage: "names",
+        cause: "the runner's names take one crate: no other crate, prelude, glob or `cfg` (blaze_scope::resolve_crates is the step)".into(),
+    })
 }
 
 /// The census of one measured list: per function, the first stage that refuses it and why.
@@ -499,16 +506,10 @@ fn functions(list: &Path, roots: &[String], alloc: Alloc<'_>) {
                 if !matches {
                     continue;
                 }
-                let at = place(shown, text, item.range.start);
-                hit = Some(match first_refusal(shown, text, item, ok, alloc) {
-                    Some((stage, cause, at)) => Found { at, stage, cause },
-                    None => Found {
-                        at,
-                        stage: "names",
-                        cause: "the runner's names take one crate: no other crate, prelude, glob or `cfg` (blaze_scope::resolve_crates is the step)".into(),
-                    },
-                });
-                break;
+                if let Some(result) = census_fn(shown, text, item, ok, alloc) {
+                    hit = Some(result);
+                    break;
+                }
             }
         }
         // A trait fn with no written impl: a derive's, or the edition's entry wrapper.

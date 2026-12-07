@@ -1,5 +1,5 @@
 //! A macro call inside a function body, and what its expansion is to the lowering that reads
-//! it in place (blaze-lower): the fragment its position takes, the expansion's tokens as the
+//! it in place (blaze-zir): the fragment its position takes, the expansion's tokens as the
 //! parser's words, and each token's local hygiene.
 //!
 //! # Local hygiene (`macro_rules!`)

@@ -30,7 +30,7 @@
 use core::fmt;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::head;
+use blaze_zir::body::head;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{AString, AVec, Alloc};
 use blaze_typeck::ItemKey;
@@ -119,9 +119,9 @@ impl fmt::Display for ExportRefused<'_> {
 }
 
 /// The identifier a signature's lowering declares, `r#` dropped (Reference, `[abi.no_mangle]`).
-fn declared_identifier<'b>(v: &blaze_lower::View<'b>) -> Option<&'b str> {
+fn declared_identifier<'b>(v: &blaze_zir::body::ZirBodyView<'b>) -> Option<&'b str> {
     let n = v.head_opt(head::NAME)?;
-    let name = v.name_text(blaze_lower::NameIdx(n)).ok()?;
+    let name = v.name_text(blaze_zir::body::NameIdx(n)).ok()?;
     Some(name.strip_prefix("r#").unwrap_or(name))
 }
 
@@ -146,7 +146,7 @@ fn read_decl_attrs<'n, 'a, S: NamesSource<'n>>(
     let atoms = names.cfg_atoms(krate).ok_or(())?;
     let edition = names.edition_of(krate).ok_or(())?;
     let extensions = names.blaze_extensions(krate);
-    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), alloc)
+    let sig = blaze_zir::body::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), alloc)
         .map_err(|_| ())?;
     let v = sig.view();
     let mut link_name = None;
@@ -275,24 +275,24 @@ fn exports_symbol<'n, 'a, S: NamesSource<'n>>(
     let atoms = names.cfg_atoms(krate).ok_or_else(unread)?;
     let edition = names.edition_of(krate).ok_or_else(unread)?;
     let extensions = names.blaze_extensions(krate);
-    let sig = blaze_lower::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), alloc)
+    let sig = blaze_zir::body::lower_signature_with_extensions(text, edition, extensions, &mut CrateCfg::of(names, krate, atoms), alloc)
         .map_err(|_| attrs_err())?;
     let v = sig.view();
     if v.cfg_out() {
         return Ok(false);
     }
     let flags = v.head.get(head::FLAGS).copied().unwrap_or(0);
-    if flags & blaze_lower::machine::sig::HAS_BODY == 0 {
+    if flags & blaze_zir::body::machine::sig::HAS_BODY == 0 {
         return Ok(false);
     }
     if let Some((want_params, want_variadic)) = sig_shape {
-        let def_variadic = flags & blaze_lower::machine::sig::VARIADIC != 0;
+        let def_variadic = flags & blaze_zir::body::machine::sig::VARIADIC != 0;
         if def_variadic != want_variadic {
             return Ok(false);
         }
         let mut def_params = 0usize;
         for &n in v.rows(v.list(head::PARAMS)).map_err(|_| attrs_err())? {
-            let prm = blaze_lower::Param::decode(n).map_err(|_| attrs_err())?;
+            let prm = blaze_zir::body::Param::decode(n).map_err(|_| attrs_err())?;
             if !prm.variadic {
                 def_params = def_params.saturating_add(1);
             }

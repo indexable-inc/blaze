@@ -44,7 +44,7 @@
 //!   `b.commit();` removed.
 //! - `plain`: a program with no mark, unchanged (no finding, not refused).
 //! - Generic instantiation (rule 4): `unmarked_generic` (refused by the spec) /
-//!   `marked_generic` (accepted): their own test, red until blaze-lower keeps a generic
+//!   `marked_generic` (accepted): their own test, red until blaze-zir keeps a generic
 //!   parameter's attributes (`#[blaze::linear] T`); today a marked value moved into any call is
 //!   taken as consumed.
 //! - `Copy` (its own fixture, `COPY_SOURCE`): `uses_copy_marked` (the `Copy` impl refused at

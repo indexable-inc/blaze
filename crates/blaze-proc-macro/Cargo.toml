@@ -113,11 +113,9 @@ blaze-manifest = { workspace = true, default-features = false }
 # which Cargo allows: the example links the one library both name.
 blaze-world = { workspace = true, features = ["procs-run"] }
 blaze-toolchain.workspace = true
-# `tempo_pipeline`: the real expansion pipeline (`lower_file`, `ByName::with_procs`) over a
-# checkout, the hook behind it. By path, as blaze-real takes it.
-blaze-lower.workspace = true
+# `tempo_pipeline`: package editions and source ranges for the ZIR body expansion pipeline.
 blaze-surface.workspace = true
-# `tempo_pipeline`: each body checked as blaze-real's stage h does (`to_typeck`'s table).
+# `tempo_pipeline`: each ZIR body converted through `blaze_typeck::zir::to_typeck`.
 blaze-typeck.workspace = true
 
 # N7 (D112): a native script's `sw_vers` answered by the fact shim; the test binary is both the

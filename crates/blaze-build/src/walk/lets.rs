@@ -1,5 +1,5 @@
 //! `let` in a condition and `let`-`else`: `if let`, `while let` (the lowering's `loop { if
-//! COND BODY else { break } }`, blaze-lower desugar.rs `while_loop`, so it is an `if let`
+//! COND BODY else { break } }`, blaze-zir body/desugar.rs `while_loop`, so it is an `if let`
 //! here), let chains, and `let P = e else { .. };`. Each `let` is one arm of walk/matches.rs's
 //! match by tests: its pattern's tests on the scrutinee's place (`test_pat`), a failure to the
 //! `else`, then its bindings from the place (`bind_tested`). Rules from the Reference:

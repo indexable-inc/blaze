@@ -411,7 +411,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
 
     /// The template of `e`, checked against its `uses`: per placeholder, in order, a
     /// `FmtTrait::Count` use for each count it reads from an argument (its width's, then its
-    /// precision's: blaze-lower's `format_args`), then its value's use; each spec one this
+    /// precision's: blaze-zir's `format_args`), then its value's use; each spec one this
     /// encodes. Returns whether it has a placeholder.
     fn fmt_template_checked(&self, e: ExprId, uses: &[FmtUse]) -> Result<bool, BuildError> {
         let pieces = self

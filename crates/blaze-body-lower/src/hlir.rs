@@ -1858,7 +1858,7 @@ impl<'a, 'b, 'v, 'c, 'id, A: Allocator, F: BodyFacts> HlirLower<'a, 'b, 'v, 'c, 
         Ok(())
     }
 
-    /// Detects `blaze-lower`'s `while cond { body }` desugaring:
+    /// Detects ZIR's `while cond { body }` desugaring:
     /// `Loop { Block { If { cond, then: body, else_: Some({ break }) } } }`.
     fn match_structured_while(
         &self,

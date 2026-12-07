@@ -1,0 +1,565 @@
+//! Differential checks of the public ZIR-to-typeck entry points.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::{fmt, fmt::Write};
+
+use blaze_expand::{
+    DefAt, DefSite, Edition as MacroEdition, ExpandCx, Export, HostAsk, HostError, HostWhy,
+    IncludeAs, Included, LocalInner, MacroDefinition, Place, PlaceOf, ProcCall, Produced,
+    TokenStream,
+};
+use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
+use blaze_sim::{Broken, Config, Planted, Tape, check, controls, plants};
+use blaze_surface::{ContentId, CrateItemKey};
+use blaze_typeck::{
+    BodyView, Checked, Expr, InferCtx, ItemKey, Mutbl, Name, Needs, Outcome, PNode, PTy, Pat,
+    PortableTys, UintTy, UsingParam, fixture::Fx,
+    zir::{
+        self, Refused, TypeckBody, Types, ZirTypeckError, lower_zir_item_to_typeck,
+        lower_zir_item_to_typeck_expanding, to_typeck,
+    },
+};
+use blaze_zir::{
+    Extensions, ItemIdx, ZirFile, ZirView, lower_file,
+    body::{
+        BodyCall, BodyOut, CallInput, Cfg, CfgAnswer, ConstIdx, DiagKind, Edition, Expand, Expansion,
+        NoModule, TypeId, Why, ZirBodyView, by_name::ByName, lower_body, lower_body_expanding,
+    },
+};
+
+#[derive(Debug)]
+enum Failure {
+    Parse(&'static str),
+    Lower(&'static str),
+    Convert(&'static str, Refused),
+    Expr,
+    Binding,
+    Using,
+    Macro,
+    Span,
+    Structure(&'static str),
+    Check(&'static str),
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(path) => write!(out, "parse or materialize {path}"),
+            Self::Lower(path) => write!(out, "lower {path}"),
+            Self::Convert(path, error) => write!(out, "convert {path}: {error:?}"),
+            Self::Structure(column) => write!(out, "different body column {column}"),
+            Self::Check(path) => write!(out, "check {path}"),
+            other => write!(out, "{other:?}"),
+        }
+    }
+}
+
+plants! {
+    enum Plant breaks Failure {
+        None,
+        DropExpr => Failure::Expr,
+        SwapBinding => Failure::Binding,
+        DropUsing => Failure::Using,
+        BreakMacro => Failure::Macro,
+        MoveSpan => Failure::Span,
+    }
+}
+
+const EXPRESSIONS: &[&str] = &[
+    "let _ = (x + 2 * 3, x.wrapping_add(1), step(x));",
+    "let _ = if x == 0 { 1 } else { match x { 1 => 2, _ => 3 } };",
+    "loop { break; } while x > 0 { x -= 1; } for i in 0..=x { let _ = i; }",
+    "while let Some(v) = Some(x) { let _ = v; break; } if let Some(v) = Some(x) { x = v; }",
+    "let pair = ({ let r = &x; *r }, [1, 2, 3]); x = pair.0 + pair.1[0] as u32;",
+    "let _ = (..x, x.., x..5); let _ = (|| { let v = Some(x)?; Some(v) })();",
+];
+
+const PATTERNS: &[&str] = &[
+    "let (left, _, right) = (x, x, x); let _ = left + right;",
+    "let Pair { value: ref left, .. } = Pair { value: x, spare: x }; let _ = left;",
+    "match Choice::First(x) { Choice::First(value) | Choice::Second(value) => { let _ = value; } }",
+    "let mut values = [x, x, x]; let [ref mut first, rest @ ..] = values; let _ = (first, rest);",
+    "let _ = match x { 0 | 1 => (), _ => () }; let (_, ..) = (x, x, x);",
+];
+
+const CLOSURES: &[&str] = &[
+    "let f = |a| a + x; let _ = f(3u32);",
+    "let f = move |a: u32, b| -> u32 { a + b + x }; let _ = f(1u32, 2u32);",
+];
+
+const MACROS: &str = concat!(
+    "macro_rules! value { () => { 1 + 2 }; (wrong) => { 3u32 }; } ",
+    "macro_rules! stmt { () => { let _ = 7u32; }; } ",
+    "macro_rules! pat { () => { _ }; } ",
+    "macro_rules! ty { () => { u32 }; } ",
+    "stmt!(); let pat!(): ty!() = value!(); let _ = format_args!(\"{}\", 3u32);",
+);
+const SUPPORT: &str = concat!(
+    "// Keep probe's spans distinct from whole-file offsets.\n",
+    "struct Pair { value: u32, spare: u32 } enum Choice { First(u32), Second(u32) } ",
+    "struct Generic<T>(T); trait Bound {} fn helper<T, const N: usize>() {} ",
+    "struct Alloc<'a>(&'a ()); fn step(x: u32) -> u32 { x }\n",
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Domain {
+    Expr,
+    Pattern,
+    Closure,
+    Generics,
+    Macro,
+    Using,
+    Arithmetic,
+}
+
+fn expand_at() -> DefAt {
+    DefAt {
+        site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: None },
+        edition: MacroEdition::E2024,
+        export: Export::Local,
+        local_inner: LocalInner::No,
+        transparency: None,
+    }
+}
+
+struct NoHostReads;
+
+impl ExpandCx for NoHostReads {
+    fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
+        Err(unexpected_read(HostAsk::Env))
+    }
+
+    fn cfg(&self, _: &TokenStream<'_>) -> Result<bool, HostError> {
+        Err(unexpected_read(HostAsk::Cfg))
+    }
+
+    fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
+        Err(unexpected_read(HostAsk::Include))
+    }
+
+    fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> {
+        Err(unexpected_read(HostAsk::Place))
+    }
+
+    fn run_proc_macro<'a>(
+        &self, _: &MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>,
+    ) -> Result<Produced<'a>, HostError> {
+        Err(unexpected_read(HostAsk::ProcMacro))
+    }
+}
+
+fn unexpected_read(ask: HostAsk) -> HostError {
+    HostError { ask, why: HostWhy::Failed }
+}
+
+struct Expander<'a> {
+    inner: ByName<'static, 'a, NoHostReads>,
+    wrong_arm: bool,
+}
+
+impl<'a> Expander<'a> {
+    fn new(wrong_arm: bool, alloc: Alloc<'a>) -> Self {
+        Self { inner: ByName::new(&[], expand_at(), NoHostReads, alloc), wrong_arm }
+    }
+}
+
+impl Expand for Expander<'_> {
+    fn begin_body(&mut self) {
+        self.inner.begin_body();
+    }
+
+    fn expand_body(
+        &mut self, mut call: BodyCall<'_>, cfg: &mut dyn Cfg, out: &mut BodyOut<'_>,
+    ) -> Expansion {
+        if self.wrong_arm && call.path == "value" {
+            call.input = CallInput::Text("(wrong)");
+        }
+        self.inner.expand_body(call, cfg, out)
+    }
+}
+
+struct TestCfg;
+
+impl Cfg for TestCfg {
+    fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+        CfgAnswer::No
+    }
+}
+
+struct WrittenTypes;
+
+impl Types for WrittenTypes {
+    fn ty(&mut self, view: &ZirBodyView<'_>, ty: TypeId, tys: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        let range = view.type_range(ty)?;
+        let node = match view.text_at(range)? {
+            "u32" => PNode::Uint(UintTy::U32),
+            "T" => PNode::Param(0),
+            _ => return Err(Refused::Form { what: "unexpected test type", range: view.site(range)? }),
+        };
+        Ok(tys.intern(node)?)
+    }
+
+    fn repeat_len(&mut self, view: &ZirBodyView<'_>, len: blaze_zir::body::ExprId) -> Result<u64, Refused> {
+        let range = view.expr_range(len)?;
+        view.text_at(range)?.parse().map_err(|_| Refused::Form {
+            what: "expected a test array length",
+            range: view.site(range).unwrap_or_default(),
+        })
+    }
+
+    fn const_arg(&mut self, view: &ZirBodyView<'_>, arg: ConstIdx, _: &mut PortableTys<'_>) -> Result<PTy, Refused> {
+        Err(zir::no_const_arg(view, arg))
+    }
+}
+
+fn guarded<T: DropWith<Alloc<'static>>>(value: T, alloc: Alloc<'static>) -> LinearGuard<T, impl FnOnce(T)> {
+    LinearGuard::new(value, move |value| value.drop_with(alloc))
+}
+
+fn item(view: ZirView<'_>) -> Result<usize, Failure> {
+    (0..view.item_kind.len()).find(|&i| view.item_name_text(i) == "probe")
+        .ok_or(Failure::Parse("probe item"))
+}
+
+fn direct<'a>(
+    source: &str, domain: Domain, owner: ItemKey, tys: &mut PortableTys<'_>, alloc: Alloc<'a>,
+) -> Result<TypeckBody<'a>, Failure> {
+    let body = if domain == Domain::Macro {
+        lower_body_expanding(
+            source, Edition::E2024, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc), alloc,
+        )
+    } else {
+        lower_body(source, Edition::E2024, &mut TestCfg, &mut NoModule, alloc)
+    }.map_err(|_| Failure::Lower("text"))?;
+    to_typeck(&body.view(), owner, tys, &mut WrittenTypes, alloc)
+        .map_err(|error| Failure::Convert("text", error))
+}
+
+fn cursor<'a>(
+    view: ZirView<'_>, index: usize, domain: Domain, owner: ItemKey,
+    wrong_arm: bool, tys: &mut PortableTys<'_>, alloc: Alloc<'a>,
+) -> Result<TypeckBody<'a>, Failure> {
+    let result = if domain == Domain::Macro {
+        lower_zir_item_to_typeck_expanding(
+            view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(wrong_arm, alloc),
+            tys, &mut WrittenTypes, alloc,
+        )
+    } else {
+        lower_zir_item_to_typeck(view, index, owner, &mut TestCfg, &mut NoModule, tys, &mut WrittenTypes, alloc)
+    };
+    match result {
+        Ok(body) => Ok(body),
+        Err(zir::ZirTypeckError::Typeck(error)) => Err(Failure::Convert("cursor", error)),
+        Err(_) => Err(Failure::Lower("cursor")),
+    }
+}
+
+fn compare(expected: BodyView<'_>, actual: BodyView<'_>, domain: Domain, source: &str) -> Result<(), Failure> {
+    if expected.params != actual.params || expected.with_stmts != actual.with_stmts
+        || expected.with_blocks != actual.with_blocks
+    {
+        return Err(Failure::Using);
+    }
+    if expected.exprs != actual.exprs {
+        return Err(if domain == Domain::Macro { Failure::Macro } else { Failure::Expr });
+    }
+    if expected.pats != actual.pats {
+        return Err(Failure::Binding);
+    }
+    if expected.expr_ranges != actual.expr_ranges || expected.pat_ranges != actual.pat_ranges
+        || actual.expr_ranges.len() != actual.exprs.len() || actual.pat_ranges.len() != actual.pats.len()
+        || actual.expr_ranges.iter().chain(actual.pat_ranges).any(|r| {
+            source.get(r.start as usize..r.end as usize).is_none()
+        })
+    {
+        return Err(Failure::Span);
+    }
+    macro_rules! columns {
+        ($($field:ident),* $(,)?) => {$(
+            if expected.$field != actual.$field {
+                return Err(Failure::Structure(stringify!($field)));
+            }
+        )*};
+    }
+    columns!(
+        owner, edition, root, stmts, expr_lists, pat_lists, stmt_lists, arms, field_inits,
+        field_pats, paths, segments, segment_ranges, type_lists, type_list_ranges,
+        method_name_ranges, opt_types, fmt_uses, coroutine, super_lets, asm_pieces, asm_operands,
+        asm_clobbers, asm_text, call_arg_ints, legacy_args, unsafe_blocks, expr_editions,
+        pat_editions, record_expr_schemas, closure_param_regions, loop_marks, for_indices_loops,
+        mut_method_bases, requires, ensures, ensures_ret, region_stmts, pat_regions, expr_regions,
+    );
+    if expected.types.nodes().ne(actual.types.nodes()) || expected.types.lists().ne(actual.types.lists()) {
+        return Err(Failure::Structure("written types"));
+    }
+    Ok(())
+}
+
+fn checked<'a>(view: BodyView<'_>, world: &Fx, alloc: Alloc<'a>) -> Result<Checked<'a>, Failure> {
+    let mut cx = InferCtx::new_in(alloc);
+    match blaze_typeck::check(&view, world, &mut cx, &Needs::new_in(alloc), alloc) {
+        Ok(Outcome::Done(result)) if result.expr_ty.len() == view.exprs.len()
+            && result.pat_ty.len() == view.pats.len() && result.local_ty.len() == view.pats.len() => Ok(result),
+        _ => Err(Failure::Check("body or column lengths")),
+    }
+}
+
+fn world(domain: Domain) -> (Fx, ItemKey) {
+    let mut world = Fx::new();
+    let u32_ty = world.u32();
+    let unit = world.unit();
+    world.func("step", 0, &[u32_ty], u32_ty, Default::default());
+    let owner = match domain {
+        Domain::Using => {
+            let alloc = world.strukt("Alloc", 0, &[("value", u32_ty)]);
+            let cap = world.adt(alloc, &[]);
+            let owner = world.func("probe", 0, &[cap], unit, Default::default());
+            world.set_using_params(owner, &[UsingParam { name: Name::of("alloc"), mutbl: Mutbl::Not, param_index: 0 }]);
+            owner
+        }
+        Domain::Expr | Domain::Pattern | Domain::Closure => world.func("probe", 0, &[u32_ty], unit, Default::default()),
+        Domain::Generics => {
+            let usize_ty = world.usize();
+            let helper = world.func("helper", 2, &[], unit, Default::default());
+            world.const_param(helper, 1, usize_ty);
+            world.func("probe", 1, &[], unit, Default::default())
+        }
+        Domain::Arithmetic => world.func("probe", 0, &[], u32_ty, Default::default()),
+        Domain::Macro => world.func("probe", 0, &[], unit, Default::default()),
+    };
+    world.finish();
+    (world, owner)
+}
+
+fn exercise(source: &str, domain: Domain, plant: Plant) -> Result<(), Failure> {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut file_text = FixedString::<4096>::new();
+    write!(file_text, "{SUPPORT}{source}").unwrap();
+    let eager = with alloc = alloc { ZirFile::parse(&file_text) }.map_err(|_| Failure::Parse("eager file"))?;
+    let eager = guarded(eager, alloc);
+    let lazy = with alloc = alloc { lower_file(file_text.as_bytes(), blaze_zir::Edition::CURRENT, Extensions::NONE) }
+        .map_err(|_| Failure::Parse("outlined file"))?;
+    let lazy = guarded(lazy, alloc);
+    let eager_index = item(eager.view())?;
+    let lazy_index = item(lazy.view())?;
+    if eager.view().item_source_text(eager_index) != Some(source) || lazy.view().item_source_text(lazy_index) != Some(source) {
+        return Err(Failure::Parse("item text"));
+    }
+
+    let (world, owner) = world(domain);
+    let mut direct_types = PortableTys::new_in(alloc);
+    let direct_body = direct(source, domain, owner, &mut direct_types, alloc)?;
+    let expected = direct_body.view(direct_types.view());
+    let mut eager_types = PortableTys::new_in(alloc);
+    let mut converted = cursor(eager.view(), eager_index, domain, owner, plant.has(Plant::BreakMacro), &mut eager_types, alloc)?;
+    if plant.has(Plant::DropExpr) {
+        converted.exprs.pop().ok_or(Failure::Structure("plant expression"))?;
+    }
+    if plant.has(Plant::SwapBinding) && domain == Domain::Pattern {
+        let mut binds = converted.pats.iter_mut().filter_map(|pat| match pat {
+            Pat::Bind { name, .. } => Some(name),
+            _ => None,
+        });
+        let first = binds.next().ok_or(Failure::Structure("first planted binding"))?;
+        let second = binds.find(|name| **name != *first).ok_or(Failure::Structure("distinct planted binding"))?;
+        core::mem::swap(first, second);
+    }
+    if plant.has(Plant::DropUsing) && domain == Domain::Using {
+        converted.params.pop().ok_or(Failure::Structure("plant using parameter"))?;
+    }
+    if plant.has(Plant::MoveSpan) {
+        let root = converted.root.0 as usize;
+        converted.expr_ranges[root].start += 1;
+    }
+
+    let mut lazy_types = PortableTys::new_in(alloc);
+    let lazy_body = cursor(lazy.view(), lazy_index, domain, owner, false, &mut lazy_types, alloc)?;
+    // The independently materialized slab is a block. Restore its signature so the
+    // checker sees the same parameter scope and item-relative coordinates.
+    let slab = with alloc = alloc { lazy.lower_body(ItemIdx(lazy_index as u32)) }
+        .map_err(|_| Failure::Parse("lazy body slab"))?;
+    let slab = guarded(slab, alloc);
+    let eager_view = eager.view();
+    let block_range = eager_view.outline().item(ItemIdx(eager_index as u32))
+        .and_then(|item| item.body()).ok_or(Failure::Parse("eager body range"))?;
+    let slab_view = slab.view();
+    let block = slab_view.outline().source();
+    let body_inst = eager_view.item_body_range[eager_index].start as usize;
+    let tokens = eager_view.inst_tokens[body_inst].as_range();
+    if file_text.get(block_range.as_range()) != Some(block)
+        || eager_view.raw_tokens.get(tokens) != Some(slab_view.raw_tokens)
+    {
+        return Err(Failure::Parse("materialized block"));
+    }
+    let mut materialized_text = FixedString::<4096>::new();
+    let signature = source.strip_suffix(block).ok_or(Failure::Parse("materialized block range"))?;
+    write!(materialized_text, "{signature}{block}").unwrap();
+    let mut materialized_types = PortableTys::new_in(alloc);
+    let materialized = direct(&materialized_text, domain, owner, &mut materialized_types, alloc)?;
+
+    if domain == Domain::Using && (expected.params.len() != 1 || expected.with_blocks.is_empty()) {
+        return Err(Failure::Structure("capability coverage"));
+    }
+    if domain == Domain::Macro && (expected.fmt_uses.is_empty()
+        || !expected.exprs.iter().any(|e| matches!(e, Expr::Binary { .. })))
+    {
+        return Err(Failure::Structure("macro coverage"));
+    }
+    if domain == Domain::Closure && !expected.exprs.iter().any(|e| matches!(e, Expr::Closure { .. })) {
+        return Err(Failure::Structure("closure coverage"));
+    }
+    let expected_check = checked(expected, &world, alloc)?;
+    if matches!(domain, Domain::Arithmetic | Domain::Generics) && !expected_check.diags.is_empty() {
+        return Err(Failure::Check("unexpected diagnostics"));
+    }
+    for (body, types) in [
+        (&converted, eager_types.view()),
+        (&lazy_body, lazy_types.view()),
+        (&materialized, materialized_types.view()),
+    ] {
+        let actual = body.view(types);
+        compare(expected, actual, domain, source)?;
+        if body.path_marks != direct_body.path_marks || body.path_ns != direct_body.path_ns {
+            return Err(Failure::Structure("path resolution context"));
+        }
+        if body.const_gaps != direct_body.const_gaps || body.inline_fors != direct_body.inline_fors {
+            return Err(Failure::Structure("deferred conversion"));
+        }
+        let actual = checked(actual, &world, alloc)?;
+        if actual.expr_ty.as_slice() != expected_check.expr_ty.as_slice()
+            || actual.pat_ty.as_slice() != expected_check.pat_ty.as_slice()
+            || actual.local_ty.as_slice() != expected_check.local_ty.as_slice()
+            || actual.diags.as_slice() != expected_check.diags.as_slice()
+            || actual.types.view().nodes().ne(expected_check.types.view().nodes())
+            || actual.types.view().lists().ne(expected_check.types.view().lists())
+        {
+            return Err(Failure::Check("different checker output"));
+        }
+    }
+    Ok(())
+}
+
+fn with_body(body: &str, value: u64) -> FixedString<2048> {
+    let mut source = FixedString::new();
+    write!(source, "fn probe(mut x: u32) {{ x += {value}u32; {body} }}").unwrap();
+    source
+}
+
+fn special_source(domain: Domain, value: u64) -> FixedString<2048> {
+    let mut source = FixedString::new();
+    match domain {
+        Domain::Generics => write!(source, "fn probe<T>() where T: Bound {{ let _ = helper::<T, {value}>(); }}"),
+        Domain::Macro => write!(source, "fn probe() {{ let _ = {value}u32; {MACROS} }}"),
+        Domain::Using => write!(
+            source,
+            "fn probe() using alloc: Alloc<'_> {{ let a = alloc; with alloc = a {{ let _ = (alloc, {value}u32); }} }}"
+        ),
+        _ => unreachable!(),
+    }.unwrap();
+    source
+}
+
+fn generated(tape: &Tape) -> Result<(), Failure> {
+    let value = tape.below(32, "literal");
+    let domain = *tape.one_of(
+        &[Domain::Expr, Domain::Pattern, Domain::Closure, Domain::Generics, Domain::Macro, Domain::Using],
+        "body domain",
+    );
+    let source = match domain {
+        Domain::Expr => with_body(tape.one_of(EXPRESSIONS, "expression form"), value),
+        Domain::Pattern => with_body(tape.one_of(PATTERNS, "pattern form"), value),
+        Domain::Closure => with_body(tape.one_of(CLOSURES, "closure form"), value),
+        Domain::Generics | Domain::Macro | Domain::Using => special_source(domain, value),
+        Domain::Arithmetic => unreachable!(),
+    };
+    exercise(&source, domain, Plant::None)
+}
+
+#[test]
+fn generated_bodies() {
+    check(Config::cases(96), |tape| generated(tape).map_err(Broken::Oracle));
+}
+
+#[test]
+fn planted_controls() {
+    controls(Config::cases(1), |tape, plant| {
+        let value = tape.below(32, "literal");
+        // Every tape reaches a distinct pair of bindings, a macro with two arms,
+        // and a `using` parameter. The pattern case also supplies an expr and root span.
+        exercise(&with_body(PATTERNS[0], value), Domain::Pattern, plant).map_err(Broken::Oracle)?;
+        for domain in [Domain::Macro, Domain::Using] {
+            exercise(&special_source(domain, value), domain, plant).map_err(Broken::Oracle)?;
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn both_bridges_refuse_recovered_syntax_at_the_item_offset() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let source = "fn probe() -> u32 { let n = 2u32 n }";
+    let mut file_text = FixedString::<4096>::new();
+    write!(file_text, "{SUPPORT}{source}").unwrap();
+    let file = with alloc = alloc { lower_file(file_text.as_bytes(), blaze_zir::Edition::CURRENT, Extensions::NONE) }
+        .expect("outline defers the erroneous block");
+    let file = guarded(file, alloc);
+    let view = file.view();
+    let index = item(view).unwrap();
+    let body = view.lower_item_body(index, &mut TestCfg, &mut NoModule, alloc).unwrap();
+    assert!(body.view().body().is_some(), "recovery produced a body to type-check");
+    let (_, owner) = world(Domain::Arithmetic);
+    let mut types = PortableTys::new_in(alloc);
+    let plain = lower_zir_item_to_typeck(view, index, owner, &mut TestCfg, &mut NoModule, &mut types, &mut WrittenTypes, alloc);
+    let expanded = lower_zir_item_to_typeck_expanding(
+        view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc),
+        &mut types, &mut WrittenTypes, alloc,
+    );
+    let offset = (source.find("2u32").unwrap() + "2u32".len()) as u32;
+    for result in [plain, expanded] {
+        let Err(ZirTypeckError::LoweringDiag { kind: DiagKind::Syntax, range }) = result else {
+            panic!("a recovered parser error must refuse conversion");
+        };
+        assert_eq!(range, blaze_surface::Range::new(offset, offset));
+    }
+}
+
+#[test]
+fn expanding_bridge_preserves_macro_refusals() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let source = "fn probe() -> u32 { missing!(); 1u32 }";
+    let file = with alloc = alloc { lower_file(source.as_bytes(), blaze_zir::Edition::CURRENT, Extensions::NONE) }
+        .expect("outlined macro call");
+    let file = guarded(file, alloc);
+    let view = file.view();
+    let index = item(view).unwrap();
+    let (_, owner) = world(Domain::Arithmetic);
+    let mut types = PortableTys::new_in(alloc);
+    let result = lower_zir_item_to_typeck_expanding(
+        view, index, owner, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc),
+        &mut types, &mut WrittenTypes, alloc,
+    );
+    let Err(ZirTypeckError::Unhandled { syntax: blaze_zir::SyntaxKind::MACRO_CALL, why: Why::NotExpanded, range }) = result else {
+        panic!("a missing macro definition must refuse conversion");
+    };
+    assert_eq!(&source[range.start as usize..range.end as usize], "missing!()");
+}
+
+#[test]
+fn targeted_body_forms() {
+    check(Config::cases(1), |_| {
+        for (domain, bodies) in [(Domain::Expr, EXPRESSIONS), (Domain::Pattern, PATTERNS), (Domain::Closure, CLOSURES)] {
+            for body in bodies {
+                exercise(&with_body(body, 3), domain, Plant::None).map_err(Broken::Oracle)?;
+            }
+        }
+        for domain in [Domain::Generics, Domain::Macro, Domain::Using] {
+            exercise(&special_source(domain, 4), domain, Plant::None).map_err(Broken::Oracle)?;
+        }
+        exercise(
+            "fn probe() -> u32 { let n = 2u32; n * 3u32 + 1u32 }",
+            Domain::Arithmetic, Plant::None,
+        ).map_err(Broken::Oracle)
+    });
+}
