@@ -432,7 +432,7 @@ const BUTTONS: BtnSpec[] = [
 	{ id: 'btn-paper', label: 'PAPER (PDF)', width: 124, height: 32, variant: 'neutral', icon: 'doc' },
 	{ id: 'btn-x', label: '@ANDREWGAZELKA', width: 158, height: 32, variant: 'neutral', icon: 'x' },
 	{ id: 'btn-yc', label: 'BACKED BY Y COMBINATOR', width: 214, height: 32, variant: 'neutral', icon: 'yc' },
-	{ id: 'btn-indexable', label: 'MADE BY INDEXABLE', width: 178, height: 30, variant: 'neutral', icon: 'indexable' },
+	{ id: 'btn-indexable', label: 'BY INDEXABLE', width: 146, height: 32, variant: 'neutral', icon: 'indexable' },
 ];
 
 function iconSvg(icon: BtnSpec['icon'], x: number, y: number, color: string): string {
@@ -495,7 +495,7 @@ function buildButtonSvg(b: BtnSpec, mode: 'light' | 'dark'): string {
 	} else if (b.icon === 'yc') {
 		inner = `${iconSvg('yc', 11, 8, ink)}<text x="118" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.5">${esc(b.label)}</text>`;
 	} else if (b.icon === 'indexable') {
-		inner = `${iconSvg('indexable', 12, 7.5, ink)}<text x="100" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.6">${esc(b.label)}</text>`;
+		inner = `${iconSvg('indexable', 12, 8.5, ink)}<text x="84" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.6">${esc(b.label)}</text>`;
 	} else {
 		inner = `<text x="${b.width / 2}" y="${cy}" text-anchor="middle" class="mono" font-size="${fs}" font-weight="700" fill="${ink}" letter-spacing="0.8">${esc(b.label)}</text>`;
 	}
