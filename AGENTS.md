@@ -97,7 +97,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **72. edit-rust-by-syntax**: Use edit tools, `blaze codemod`, astlog or `ast-grep`; never heredocs, `sed` or ad-hoc scripts.
 - **78. strategy-is-a-type-parameter**: <T> generics for layout/value types/comptime/plants; using/&dyn for runtime capabilities/IO seams.
 - **89. flag-jank-or-monumentous-in-all-caps**: Flag any workaround or multi-day task clearly upfront, explain why, then keep the long-term design.
-- **104. codex-for-big-refactors**: Explore/diagnose/edits: bunx @openai/codex@latest --yolo -m gpt-6.2-sol (0 ops); inherit verify/land
+- **104. codex-for-big-refactors**: bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low (0 ops; inherit lands)
 
 ### Building, lanes and machines (skill `build-and-test`)
 - **2. blaze-builds-blaze**: blaze builds/checks/tests/smokes blaze (no cargo/rustc); JIT+PGO, --compile-all, --aot-experimental.
