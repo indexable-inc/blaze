@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, **🤔 Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure print `🤔`, ask why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and calibrated `%` probability tagging (`🦬` only for directly observed/measured 100% facts; calibrated `%` + explicit metric intervals like `80%`, `95% within X–Y` for estimates, diagnoses, and predictions). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -19,10 +19,10 @@ answer, and then the gap gets a counter or a line in the profile.
 
 ## guard-the-cause (rule 54)
 
-**🤔 Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI,
-or runtime failure, explicitly print **`🤔`** and stop to ask: (1) *why did it fail?* and (2) *what
-cleaner code, type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure
-class by construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
+**Prevent-by-Construction on Failure (never stop at a point-patch):** On **any** build, test, CI, or
+runtime failure, stop and explain in plain prose: (1) *why did it fail?* and (2) *what cleaner code,
+type/invariant, PL/`bstd` feature, or lint would have prevented the entire failure class by
+construction?* (e.g., hiding partial caches behind a `CacheHit`/total query instead of raw
 `Map::contains_key`, or turning implicit call-order/state assumptions into proof, linear, or
 typestate types) — **and implement that structural prevention** instead of stopping at a
 point-patch. Bad, suboptimal, WET, or drifted code — manual boilerplate, or an urge to reshape code
@@ -65,42 +65,40 @@ A statement of fact to a person (why something is slow, what dominates a build, 
 does, that something works, passes, is merged or is running) rests on evidence from this session:
 the rows of a query, a command's output, a test's result, the lines of code read. Quote or name that
 evidence beside the claim (in normal chat keep responses clean and scannable in plain English with
-rounded human numbers like `~10 min` or `~300k` — omit raw run IDs, commit SHAs, worker IDs, PR
-lists, or overly exact big numbers like `594.8s`/`294,676` unless the user asks for exact IDs or
-metrics). What you have not looked at is said as such: "not measured", "I have not checked", or "my
-guess, unverified:", and a guess is followed by the check that would settle it, run before the next
-claim builds on it. **Explicit calibrated probabilities (`%`) & base-rate calibration (truth-seeking
-over optimism):** tag claims and estimates with an explicit calibrated probability — reserve **`🦬`**
-ONLY for directly observed or measured 100% facts from this session, and give calibrated confidence
-plus explicit metric intervals (e.g. `~5–8 min [80%]`, `95% within X–Y`) for any estimate,
-diagnosis, ETA, or prediction so unmeasured estimates are never blurred with verified measurements.
-Condition every forecast, ETA, and confidence level on your actual hit/miss rate in the current task
-— if the last N attempts each uncovered an unexpected failure, say so plainly and widen intervals
-accordingly. Never call an unverified fix "the last bug" or give a tight single-point ETA over
-unverified steps; separate **verified facts (`🦬`)** from **untested gates** and name what could
-still fail. **Adversarial pre-flight falsification:** before committing to a slow build, long run,
-or broad claim, spend seconds actively trying to *disprove* it with the cheapest probe available —
-enumerate *all* failure instances, stubs, or callers (not just the first crash) and verify
-prerequisites hold before paying the full cost. Never turn a prior about how such systems usually
-behave (Rust release builds are LLVM-bound, a daemon restart loses state, this error usually means
-that) or a label on a status line (a task kind named `codegen` is not LLVM) into a sentence in the
-indicative. A number has its source and its tree (`measure-the-exact-tree`); a why has its rows
-(`ask-the-profile-first`); a works has its command and exit status, of the program itself being run:
-that it compiled or passed a check says only that it compiled (`proof-before-merge`). A pass counts
-only with proof that the check ran: the count of tests that ran (not `test result: ok`, which a
-filter that matched nothing prints with `0 passed`), the exit status and the output the measured
-program itself prints, a generator's last line saying what it wrote; the absence of a failure is
-evidence of nothing, and a check, a row or a gate step that can succeed having run nothing is a bug
-to fix where it is found (`blaze test` refuses a run of no test; a harness row goes through
-harness/v2/ran.py). When the evidence is lost or the tool could not run, say that, not the
-conclusion you expected. Read raw output before a filtered copy: save what a command printed to a
-file, filter only with patterns anchored to the lines they drop, and say that something is missing
-(a row, a step, a line) only after reading the raw file; an unanchored `grep -v` once deleted the
-rows it was then reported a tool had not printed. A date is a claim too: say when something will
-work only with the measured run that date rests on, and otherwise name the run that will give the
-number. The same holds for proposed optimizations and roadmap estimates: never eyeball a projected
-speedup, memory drop, or size win without stating the measured total and the target component's
-measured share (Amdahl bound).
+rounded human numbers like `~10 minutes` or `~700 files` — omit raw run IDs, commit SHAs, worker
+IDs, PR lists, or overly exact big numbers like `594.8s`/`294,676` unless the user asks for exact
+IDs or metrics). What you have not looked at is said as such: "not measured", "I have not checked",
+or "my guess, unverified:", and a guess is followed by the check that would settle it, run before
+the next claim builds on it. **Separate verified facts from guesses naturally (truth-seeking over
+optimism):** state clearly what you directly observed or measured in this session versus what is a
+guess, hypothesis, or untested gate — in normal English, without emoji tags or forced percentage
+tags on casual prose. Only give probabilities or ranges when the user actually asks for an estimate
+or forecast, and condition any forecast or ETA on your actual hit/miss rate in the current task (if
+the last few attempts each uncovered an unexpected failure, say so plainly and widen your range).
+Never call an unverified fix "the last bug" or give a tight single-point ETA over unverified steps;
+name what is verified and what could still fail. **Adversarial pre-flight falsification:** before
+committing to a slow build, long run, or broad claim, spend seconds actively trying to *disprove* it
+with the cheapest probe available — enumerate *all* failure instances, stubs, or callers (not just
+the first crash) and verify prerequisites hold before paying the full cost. Never turn a prior about
+how such systems usually behave (Rust release builds are LLVM-bound, a daemon restart loses state,
+this error usually means that) or a label on a status line (a task kind named `codegen` is not LLVM)
+into a sentence in the indicative. A number has its source and its tree (`measure-the-exact-tree`);
+a why has its rows (`ask-the-profile-first`); a works has its command and exit status, of the
+program itself being run: that it compiled or passed a check says only that it compiled
+(`proof-before-merge`). A pass counts only with proof that the check ran: the count of tests that
+ran (not `test result: ok`, which a filter that matched nothing prints with `0 passed`), the exit
+status and the output the measured program itself prints, a generator's last line saying what it
+wrote; the absence of a failure is evidence of nothing, and a check, a row or a gate step that can
+succeed having run nothing is a bug to fix where it is found (`blaze test` refuses a run of no test;
+a harness row goes through harness/v2/ran.py). When the evidence is lost or the tool could not run,
+say that, not the conclusion you expected. Read raw output before a filtered copy: save what a
+command printed to a file, filter only with patterns anchored to the lines they drop, and say that
+something is missing (a row, a step, a line) only after reading the raw file; an unanchored `grep
+-v` once deleted the rows it was then reported a tool had not printed. A date is a claim too: say
+when something will work only with the measured run that date rests on, and otherwise name the run
+that will give the number. The same holds for proposed optimizations and roadmap estimates: never
+eyeball a projected speedup, memory drop, or size win without stating the measured total and the
+target component's measured share (Amdahl bound).
 
 ## sharpen-your-tools (rule 88)
 
@@ -131,13 +129,13 @@ pays for itself on iteration two and compounds across every agent that touches t
 
 ## alarm-on-any-compile-failure (rule 90)
 
-Whenever ANY target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
+Whenever any target repository, workspace, or crate fails to compile, exits non-zero, or leaves even
 a single item unchecked (including partial checks, missing Tier-1 SFI / Tier-2 Sentry macro/script
-or `CrateScope` records, failing build scripts or proc macros, or incomplete typeck/borrowck),
-PLASTER 🚨🚨🚨 PROMINENTLY ACROSS THE TOP AND BODY OF YOUR RESPONSE. Never bury partial compilation
-failures in footnotes, never treat a subset passing as the whole repo working, and never report
-benchmark timings from an incomplete check without 🚨🚨🚨 explicitly naming the repo, exit status,
-unchecked item count, and exact root cause.
+or `CrateScope` records, failing build scripts or proc macros, or incomplete typeck/borrowck), flag
+it prominently at the top of your reply in clear plain English (no siren emojis or ALL CAPS). Never
+bury partial compilation failures in footnotes, never treat a subset passing as the whole repo
+working, and never report benchmark timings from an incomplete check without explicitly naming the
+repo, exit status, unchecked item count, and root cause upfront.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
@@ -191,8 +189,8 @@ the binary is the one you built; the tree is named (`measure-the-exact-tree`); a
 4. **Remove the cause and watch the effect go** (rule `test-the-cause`). Revert the edit, pin the
    input, or drop the untracked read; rerun the same steps on the same tree and quote the same
    lines before and after. If the effect stays, the claim was wrong. Say so and go back to 2.
-5. **🤔 Prevent the failure class by construction** (rule `guard-the-cause`). On any build, test,
-   CI, or runtime failure, explicitly print `🤔`, ask why it failed and what cleaner code,
+5. **Prevent the failure class by construction** (rule `guard-the-cause`). On any build, test,
+   CI, or runtime failure, explain in plain prose why it failed and what cleaner code,
    type/invariant, PL/`bstd` feature, or lint makes the entire failure class unrepresentable (e.g.,
    hiding partial caches behind a `CacheHit`/total query instead of raw `Map::contains_key`), and
    implement that structural prevention instead of stopping at a point-patch.
