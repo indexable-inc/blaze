@@ -1,6 +1,6 @@
 /**
- * Ships one commit of the site: deploys it to https://ix.dev/blaze, checks the live page, rolls back if the check
- * fails, then lands the same tree on main by pull request and admin merge. One command instead of the hand steps
+ * Ships one commit of the site: lands it on main by pull request and admin merge first (no check waits on that),
+ * then deploys it to https://ix.dev/blaze, checks the live page and rolls the deploy back if the check fails. One command instead of the hand steps
  * (copy into the preview checkout, build, check, deploy, smoke, open a PR, merge).
  *
  *   bun scripts/site-ship.ts                      # HEAD of this checkout
@@ -11,7 +11,9 @@
  *   bun scripts/site-ship.ts --pictures-only      # steps 1 and 2 only: bring the commit's pictures up to date, commit them
  *   bun scripts/site-ship.ts --controls-only      # step 3's trample controls only: run or skip them as a ship would
  *
- * It ships a commit, never the working tree, so builders' unfinished edits in the tree cannot go out. Steps:
+ * It ships a commit, never the working tree, so builders' unfinished edits in the tree cannot go out. Step 5 runs
+ * first, then 2 to 4; a pictures commit step 2 makes lands after the live check. refs/site-ship/live names the commit
+ * last deployed and checked live: steps 3 time startup and range the trample controls from it. Steps:
  *   1. `git archive <commit> site` into a scratch folder, mirrored into the preview checkout (SITE_PREVIEW, default
  *      /Volumes/Projects/blaze-site-preview/site), which keeps node_modules and the renderer's wasm (gitignored).
  *   2. The pictures rendered from the scene (scripts/pictures.ts): there, `pictures.ts --json` names the stale ones;
@@ -275,8 +277,7 @@ function shippedFrom(): Promise<string> {
  * preview checkout when the range shipped touches one of their inputs, else skips; says which, and why. Throws when a
  * control passes (a planted bug the quick runs no longer reach).
  */
-async function trampleControls(c: string): Promise<void> {
-  const from = await shippedFrom();
+async function trampleControls(from: string, c: string): Promise<void> {
   const paths = (await git(["diff", "--name-only", from, c, "--", "site"]))
     .split("\n")
     .filter(Boolean)
@@ -386,17 +387,124 @@ async function freshenPictures(c: string): Promise<string> {
   throw new Error(`pictures: ${ref} kept moving; ${shipped.slice(0, 10)} (refs/site-ship/shipped) has the pictures: ship it with --commit`);
 }
 
+/**
+ * Step 5, run first: lands this branch's changes from..to on main, applied three-way: never the tree copied over main,
+ * which would undo what others changed in site/ on main meanwhile (#3119 undid #3116's edits that way). Landing waits
+ * for no check: the deploy that follows is what gates the live page, and a slow or stuck deploy no longer holds work
+ * off main (the night of 2026-12-06 a ship waited hours for a slot and landed nothing).
+ */
+async function landed(from: string, to: string): Promise<void> {
+  if (from === to) return say(`main already took ${to}: nothing to land`);
+  const title = (await run(["git", "log", "-1", "--format=%s", to], REPO)).trim();
+  const branch = `site-ship-${to}`;
+  await run(["git", "fetch", "-q", "origin", "main"], LAND, 120_000);
+  await run(["git", "checkout", "-q", "-B", branch, "origin/main"], LAND);
+  const patch = join(scratch, "land.patch");
+  await run(
+    [
+      "bash",
+      "-c",
+      `git -C '${REPO}' diff --no-ext-diff --no-color --binary ${from} ${to} -- site ':!site/install.sh' ':!site/install.ps1' ':!site/v0.2' > '${patch}'`,
+    ],
+    REPO,
+  );
+  say(`landing the changes ${from}..${to}`);
+  if ((await Bun.file(patch).size) > 0) {
+    try {
+      await run(["git", "apply", "-3", "--index", patch], LAND);
+    } catch (e) {
+      throw new Error(
+        `the changes ${from}..${to} do not apply to main cleanly (someone changed the same lines there); resolve in ${LAND} and land by hand:\n${(e as Error).message}`,
+      );
+    }
+  }
+  const changed = (
+    await run(["git", "status", "--porcelain", "--", "site"], LAND)
+  ).trim();
+  if (!changed) say("main already has this tree: nothing to land");
+  else {
+    await run(["git", "add", "-A", "site"], LAND);
+    await run(
+      [
+        "git",
+        "commit",
+        "-q",
+        "-m",
+        title,
+        "-m",
+        `Shipped by site/scripts/site-ship.ts from ${to}.`,
+      ],
+      LAND,
+    );
+    await run(
+      ["git", "push", "-q", "-f", "-u", "origin", branch],
+      LAND,
+      180_000,
+    );
+    const body = `Site-only. Tree of ${to}, landed before its deploy: site-ship then builds it, runs check, check:wgsl, check:hero, versions-check and preview-check, deploys it to ${LIVE} and checks the live page, rolling the deploy back if that fails.`;
+    const url = (
+      await run(
+        [
+          "gh",
+          "pr",
+          "create",
+          "--base",
+          "main",
+          "--head",
+          branch,
+          "--title",
+          `site: ${title}`.slice(0, 120),
+          "--body",
+          body,
+        ],
+        LAND,
+        120_000,
+      )
+    )
+      .trim()
+      .split("\n")
+      .at(-1)!;
+    await run(
+      ["gh", "pr", "merge", url, "--admin", "--squash"],
+      LAND,
+      180_000,
+    );
+    const state = (
+      await run(
+        ["gh", "pr", "view", url, "--json", "state", "--jq", ".state"],
+        LAND,
+        60_000,
+      )
+    ).trim();
+    say(`landed ${url}: ${state}`);
+  }
+}
+
+/** The commit live now as far as this Mac knows: refs/site-ship/live, set after a deploy's live check passes; else
+ * what main last took (a fresh Mac). The base for the startup timing and the trample controls' range. */
+async function deployedFrom(): Promise<string> {
+  const live = (await git(["rev-parse", "-q", "--verify", "refs/site-ship/live"]).catch(() => "")).trim();
+  return live ? live.slice(0, 10) : shippedFrom();
+}
+
 try {
   let tree = await mirror(commit);
 
   if (has("controls-only")) {
     await run(["bun", "install", "--frozen-lockfile"], PREVIEW, 180_000);
-    await heavy(`site-ship ${commit}: trample controls`, () => trampleControls(commit));
+    await heavy(`site-ship ${commit}: trample controls`, async () => trampleControls(await deployedFrom(), commit));
     process.exit(0);
   }
 
+  // 5 first: land on main, before any check (see landed()).
+  const mainHad = await shippedFrom();
+  if (!has("no-land") && !has("pictures-only")) await landed(mainHad, commit);
+  if (has("land-only")) process.exit(0);
+  const liveWas = await deployedFrom();
+  const landedAs = commit;
+
   // 2. The pictures from the scene, fresh for this commit (they ship as their own commit on it).
-  if (!has("land-only")) {
+  {
     await run(["bun", "install", "--frozen-lockfile"], PREVIEW, 180_000);
     const fresh = await freshenPictures(commit);
     if (fresh !== commit) {
@@ -406,12 +514,11 @@ try {
   }
 
   // 3. Build and check where the build outputs live.
-  let now = "(not deployed by this run)";
   if (has("pictures-only")) say(`pictures-only: ${commit} is the commit to ship`);
-  else if (!has("land-only")) {
+  else {
     await heavy(`site-ship ${commit}: build and checks`, async () => {
-      const base = await builtBase(await shippedFrom());
-      say(`startup timed against the last shipped commit's build (${base})`);
+      const base = await builtBase(liveWas);
+      say(`startup timed against the build of ${liveWas}, the last commit deployed (${base})`);
       for (const script of ["build", "check", "check:wgsl"]) {
         await run(["bun", "run", script], PREVIEW, 600_000);
         say(`${script} passes`);
@@ -427,7 +534,7 @@ try {
         say(`check:hero: ${step.replace(/^bun scripts\//, "")} passes in ${((performance.now() - t1) / 1000).toFixed(0)} s`);
       }
       say(`check:hero passes in ${((performance.now() - t0) / 1000).toFixed(0)} s`);
-      await trampleControls(commit);
+      await trampleControls(liveWas, commit);
       await run(["bun", "scripts/versions-check.ts"], PREVIEW, 60_000);
       await run(["bun", "scripts/preview-check.ts"], PREVIEW, 300_000);
       say("preview-check passes");
@@ -438,7 +545,7 @@ try {
     const out = await run(["bunx", "wrangler", "deploy"], PREVIEW, 300_000, {
       CI: "1",
     });
-    now = /Current Version ID: (\S+)/.exec(out)?.[1] ?? "(unknown)";
+    const now = /Current Version ID: (\S+)/.exec(out)?.[1] ?? "(unknown)";
     say(`deployed ${WORKER} ${now} (was ${before})`);
     await Bun.sleep(5000);
     const bad = await smoke(await installOf(tree));
@@ -464,95 +571,9 @@ try {
       process.exit(1);
     }
     say("live page well");
-  }
-
-  // 5. Land on main.
-  if (!has("no-land") && !has("pictures-only")) {
-    // Lands this branch's changes since the last ship, applied three-way onto main: never the tree copied over main,
-    // which would undo what others changed in site/ on main meanwhile (#3119 undid #3116's edits that way).
-    const branch = `site-ship-${commit}`;
-    await run(["git", "fetch", "-q", "origin", "main"], LAND, 120_000);
-    await run(["git", "checkout", "-q", "-B", branch, "origin/main"], LAND);
-    const from = await shippedFrom();
-    const patch = join(scratch, "land.patch");
-    await run(
-      [
-        "bash",
-        "-c",
-        `git -C '${REPO}' diff --no-ext-diff --no-color --binary ${from} ${commit} -- site ':!site/install.sh' ':!site/install.ps1' ':!site/v0.2' > '${patch}'`,
-      ],
-      REPO,
-    );
-    say(`landing the changes ${from}..${commit}`);
-    if ((await Bun.file(patch).size) > 0) {
-      try {
-        await run(["git", "apply", "-3", "--index", patch], LAND);
-      } catch (e) {
-        throw new Error(
-          `the changes ${from}..${commit} do not apply to main cleanly (someone changed the same lines there); resolve in ${LAND} and land by hand:\n${(e as Error).message}`,
-        );
-      }
-    }
-    const changed = (
-      await run(["git", "status", "--porcelain", "--", "site"], LAND)
-    ).trim();
-    if (!changed) say("main already has this tree: nothing to land");
-    else {
-      await run(["git", "add", "-A", "site"], LAND);
-      await run(
-        [
-          "git",
-          "commit",
-          "-q",
-          "-m",
-          subject,
-          "-m",
-          `Shipped by site/scripts/site-ship.ts from ${commit}; live as ${WORKER} ${now}.`,
-        ],
-        LAND,
-      );
-      await run(
-        ["git", "push", "-q", "-f", "-u", "origin", branch],
-        LAND,
-        180_000,
-      );
-      const body = `Site-only. Tree of ${commit}, deployed as ${WORKER} ${now} and checked live by site/scripts/site-ship.ts: build, check, check:wgsl, check:hero, versions-check, preview-check (link previews), then the live default page in Chrome (no page errors, scene live and moving, with and without reduced motion) and the curl installer byte-identical.`;
-      const url = (
-        await run(
-          [
-            "gh",
-            "pr",
-            "create",
-            "--base",
-            "main",
-            "--head",
-            branch,
-            "--title",
-            `site: ${subject}`.slice(0, 120),
-            "--body",
-            body,
-          ],
-          LAND,
-          120_000,
-        )
-      )
-        .trim()
-        .split("\n")
-        .at(-1)!;
-      await run(
-        ["gh", "pr", "merge", url, "--admin", "--squash"],
-        LAND,
-        180_000,
-      );
-      const state = (
-        await run(
-          ["gh", "pr", "view", url, "--json", "state", "--jq", ".state"],
-          LAND,
-          60_000,
-        )
-      ).trim();
-      say(`landed ${url}: ${state}`);
-    }
+    await git(["update-ref", "refs/site-ship/live", commit]);
+    // The pictures commit step 2 may have made lands too, now that it is live.
+    if (!has("no-land") && commit !== landedAs) await landed(landedAs, commit);
   }
 } finally {
   await rm(scratch, { recursive: true, force: true });

@@ -84,7 +84,7 @@ import { weatherAt } from '../client/lib/hero/sky';
 import { layWorld } from '../client/lib/hero/scene';
 import { BONE, CATWALK, CRATES, FLOOR, SOLIDS, SURFACES, WALK, drawnGroundAt } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
-import { CONTROLS, changedParts, light, readMap, recorder, runPart } from './part-map';
+import { CONTROLS, DEFAULT_JOBS, changedParts, light, readMap, recorder, runPool, servePool } from './part-map';
 import { AT, PARTS, WORKS_ACTS, worksBalls } from '../client/lib/hero/projects';
 import { type Part, foxHeld, robotActParts, robotHeld, sceneParts, spellPart, worksParts } from './hero-rehearsal';
 import { solidDist3 } from '../client/lib/hero/body';
@@ -125,8 +125,9 @@ const PART = arg('part');
 const ONLY = arg('only')?.split(',').map((s) => s.trim());
 const chosen = (name: string) => (CHANGED ? CHANGED.run === null || CHANGED.run.has(name) : !ONLY || ONLY.some((o) => name === o || name.startsWith(`${o} `)));
 if (ONLY && has('shrink')) throw new Error('--only with --shrink: the baseline only shrinks from a whole run');
-/** How many processes run the rehearsal's parts at once. */
-const JOBS = 6;
+/** How many persistent worker processes run the rehearsal's parts at once. */
+const JOBS = Math.max(1, Number(arg('jobs') ?? DEFAULT_JOBS));
+const WORKER = has('worker');
 /** How many legs of the routes a part of the rehearsal walks. */
 const LEGS_A_PART = 6;
 const WHY = has('why');
@@ -475,9 +476,10 @@ const RECORD = RATCHET && !PARTIAL && !PLANT ? recorder(MAP, import.meta.path, R
 /** A partial run of a few parts, and each of its parts' processes, takes no heavy slot (part-map.ts `light`). */
 const LIGHT = light(CHANGED);
 // One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
-if (!LIGHT) await heavyProcess('hero-collide-check');
+if (!LIGHT && !WORKER) await heavyProcess('hero-collide-check');
 /** The rehearsal's part `n` (in the order of `REHEARSAL`): from a fresh start, in fair weather, nobody touching anything. */
 function rehearsed(n: number): { sim: Sim; drive: Drive } {
+	walkingLeg = null;
 	const p = REHEARSAL[n];
 	const sim = new Sim(1, SOLIDS, p.at);
 	if (PLANT === 'tail' || PLANT === 'blind') sim.fault(PLANT);
@@ -656,6 +658,18 @@ function ran(sim: Sim, drive: Drive): Ran {
 	const breaches = [...worst.values()].sort((a, b) => (b.kind === 'shake' ? b.worst / 1000 : b.worst) - (a.kind === 'shake' ? a.worst / 1000 : a.worst));
 	return { label: drive.label, breaches, cost, costMax, near, steps };
 }
+type PoolReq = { kind: 'part'; idx: number } | { kind: 'seed'; seed: number };
+if (WORKER) {
+	await servePool<PoolReq, Ran>((req) => {
+		if (req.kind === 'part') {
+			const { sim, drive } = rehearsed(req.idx);
+			return ran(sim, drive);
+		}
+		walkingLeg = null;
+		const { sim, drive } = seeded(req.seed);
+		return ran(sim, drive);
+	});
+}
 if (PART !== undefined) {
 	// (One of the processes that run the rehearsal: its part's breaches, as JSON, on the last line.)
 	const { sim, drive } = rehearsed(partOf(PART));
@@ -673,23 +687,34 @@ const gather = (runs: Ran[]) => {
 console.log(`hull: ${caps.length} capsules (robot ${caps.filter((c) => c.who === 0).length}, fox ${caps.filter((c) => c.who === 1).length}, birds ${caps.filter((c) => c.who >= 2).length}), ${solids.length} solids in the tree`);
 let failed = false;
 let rehearsal = new Map<string, Breach>();
+const runSeeds = !REHEARSE || (RATCHET && !PARTIAL);
+const poolArgs = [
+	...(PLANT ? ['--plant', PLANT] : []),
+	...(WHY ? ['--why'] : []),
+	...(LIGHT ? ['--light'] : []),
+	...(RATCHET ? ['--ratchet'] : []),
+	...(has('quick') ? ['--quick'] : []),
+	...(arg('minutes') ? ['--minutes', arg('minutes')!] : []),
+	...(arg('scene') ? ['--scene', arg('scene')!] : []),
+];
+let seedRuns: Ran[] = [];
 if (REHEARSE) {
-	// The rehearsal, its parts in `JOBS` processes at once.
+	// Persistent LPT worker pool: overlap rehearsal parts and seeded minutes in one pool (zero cold-process storm, no seed barrier).
 	const t = performance.now();
 	const todo = REHEARSAL.map((p, i) => [p, i] as const).filter(([p]) => chosen(p.name));
 	if (!todo.length) throw new Error(`--only ${ONLY}: no part (${REHEARSAL.map((p) => p.name).join(', ')})`);
-	const runs: Ran[] = [];
-	let next = 0;
-	const worker = async () => {
-		while (next < todo.length) {
-			const [p, i] = todo[next++];
-			const out = await runPart(import.meta.path, ['--part', String(i), ...(PLANT ? ['--plant', PLANT] : []), ...(WHY ? ['--why'] : []), ...(LIGHT ? ['--light'] : [])], RECORD?.probe(p.name));
-			if (out === null) throw new Error(`rehearsal: part "${p.name}" failed`);
-			runs.push(JSON.parse(out.trim().split('\n').at(-1) as string) as Ran);
-		}
-	};
-	await Promise.all(Array.from({ length: JOBS }, worker));
-	runs.sort((a, b) => REHEARSAL.findIndex((p) => p.name === a.label) - REHEARSAL.findIndex((p) => p.name === b.label));
+	const tasks: { label: string; req: PoolReq; probe?: string; weight: number }[] = todo.map(([p, i]) => ({
+		label: p.name,
+		req: { kind: 'part', idx: i },
+		probe: RECORD?.probe(p.name),
+		weight: p.secs,
+	}));
+	if (runSeeds) {
+		for (const seed of SEEDS) tasks.push({ label: `seed ${seed}`, req: { kind: 'seed', seed }, weight: MINUTES * 60 });
+	}
+	const allOut = await runPool<PoolReq, Ran>(import.meta.path, poolArgs, tasks, JOBS, Boolean(RECORD));
+	const runs = allOut.slice(0, todo.length);
+	if (runSeeds) seedRuns = allOut.slice(todo.length);
 	rehearsal = gather(runs);
 	const steps = runs.reduce((a, r) => a + r.steps, 0);
 	const cost = runs.reduce((a, r) => a + r.cost * r.steps, 0) / steps;
@@ -732,18 +757,17 @@ if (REHEARSE) {
 		failed = !m.ok;
 	} else RECORD?.drop();
 }
-if (!REHEARSE || (RATCHET && !PARTIAL)) {
+if (runSeeds) {
 	// The seeded minutes: held absolutely on their own, listed only (what the rehearsal does not have) after a ratchet.
-	const runs: Ran[] = [];
-	for (const seed of SEEDS) {
-		const t = performance.now();
-		const { sim, drive } = seeded(seed);
-		const r = ran(sim, drive);
-		runs.push(r);
-		console.log(`${line(r, RATCHET ? '    ' : r.breaches.length ? 'FAIL' : 'ok  ')} in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+	if (!seedRuns.length) {
+		const tasks = SEEDS.map((seed) => ({ label: `seed ${seed}`, req: { kind: 'seed', seed } as PoolReq, weight: MINUTES * 60 }));
+		seedRuns = await runPool<PoolReq, Ran>(import.meta.path, poolArgs, tasks, JOBS, false);
+	}
+	for (const r of seedRuns) {
+		console.log(line(r, RATCHET ? '    ' : r.breaches.length ? 'FAIL' : 'ok  '));
 		if (!RATCHET) for (const b of r.breaches.slice(0, TOP)) console.log(`       ${show(b)} at ${b.at}; in ${b.acts.join(', ')}`);
 	}
-	const all = gather(runs);
+	const all = gather(seedRuns);
 	if (RATCHET) {
 		const not = [...all].filter(([k]) => !rehearsal.has(k)).map(([, b]) => b);
 		console.log(`seeded: ${all.size} breach(es), ${not.length} the rehearsal does not have (listed, not held):`);
@@ -751,4 +775,4 @@ if (!REHEARSE || (RATCHET && !PARTIAL)) {
 	} else failed = all.size > 0;
 }
 console.log(`${failed ? 'FAIL' : 'PASS'} in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT ? ` (planted ${PLANT}: a FAIL is the right answer)` : ''}`);
-process.exit(failed ? 1 : 0);process.exit(failed ? 1 : 0);
+process.exit(failed ? 1 : 0);

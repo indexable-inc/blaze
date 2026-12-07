@@ -3537,7 +3537,7 @@ export class Robot extends Walker {
 				}
 				// (The hand's middle a grip's depth over the grip's middle: there the kettle hangs as it stood. It comes in
 				// over the kettle and down onto the grip as it closes, not up from beside it through the kettle.)
-				const over = 0.12 * (1 - smooth(0.5, 0.7, at));
+				const over = 0.13 * (1 - smooth(0.5, 0.7, at));
 				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + over + 0.14 * up, KETTLE_GRIP[2]], out);
 				// (Leant well in: it stands a hand's breadth back from the stove, `SPOTS.kettle`.)
 				lean += 0.34 * out - 0.1 * up;
@@ -4058,7 +4058,7 @@ export class Robot extends Walker {
 					const body = robotBody({ ...pose, lean: a[0], sway: a[1] });
 					return [xform(body, [0, 0.22, 0]), xform(body, [0, 0.36, 0])];
 				},
-				(p, _j, slack) => pushOut(p, BARREL_R - 0.005 + slack, walls, null),
+				(p, _j, slack) => pushOut(p, BARREL_R + 0.005 + slack, walls, null),
 				walls.solids.length > 0,
 				shift,
 			);
@@ -4071,7 +4071,7 @@ export class Robot extends Walker {
 		const around: Around = {
 			// (What it builds too, but at a beat of the works, whose hands are on it: turning away after one, a hand
 			// blending out of it is not swept through the post, projects.ts.)
-			solids: near.filter((s) => armGivesTo(s) || (s.name.startsWith('works') && !(this.act in WORKS_ACTS) && !this.sim.works.busy)),
+			solids: near.filter((s) => armGivesTo(s) || (s.name.startsWith('works') && !(this.act in WORKS_ACTS))),
 			// (The fox as it was a step ago: taken a little big, for where it has got to since.)
 			balls: fox ? f.balls.map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(f.tailBalls) : [],
 			posts: [],
@@ -4497,6 +4497,8 @@ const headSupport = (() => {
 })();
 /** How far from the neck's base the head's mesh may reach, its ears' tips the furthest (`Fox.fitTail`'s box of solids). */
 const HEAD_REACH = FX.neck + 0.035 + 0.45;
+/** How near the ground (m, past `HEAD_SKIN`) the head as posed may come before its fit keeps it out of the ground. */
+const HEAD_GROUND_NEAR = 0.05;
 /** How far off a solid or the floor the head's mesh's places are kept (its fit's balls are points on the mesh). */
 const HEAD_SKIN = 0.003;
 /**
@@ -5104,7 +5106,9 @@ export class Fox extends Walker {
 	 */
 	private drawnFloorAt(p: V3): number {
 		const m = this.mover;
-		return m.level || m.flight ? this.floorAt(p) : drawnGroundAt(p[0], p[2]);
+		if (m.level || m.flight) return this.floorAt(p);
+		// Slab-edge safe: a bone's bottom edge between two support vertices can overhang a slab step by ~3 cm.
+		return Math.max(drawnGroundAt(p[0], p[2]), floorUnder(p[0], p[2], 0.035) - 0.035);
 	}
 	/**
 	 * How high the middle of a ball of radius `R` at `p` must be to touch no floor as drawn: on the ground, hull.ts
@@ -5220,7 +5224,7 @@ export class Fox extends Walker {
 	}
 	/** The tail as joints that give way, and where its root and the hips' heading were a step ago. */
 	// (Its tip goes no faster than four metres a second: a brush, not a whip.)
-	readonly tail = new Give([0.002, 0.0006, 0.0006, 0.002, 0.0006, 0.0006], 0.055);
+	readonly tail = new Give([0.002, 0.0006, 0.0006, 0.002, 0.0006, 0.0006], 0.055, true);
 	private tBase: V3 = [0, 0, 0];
 	private tHead = 0;
 	private tailScratch: M4[] = [];
@@ -5251,7 +5255,7 @@ export class Fox extends Walker {
 				const m = this.tailScratch[bone];
 				for (let k = 0; k < sup.length; k += 3) {
 					const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
-					const short = this.drawnFloorAt(p) + 0.002 - p[1];
+					const short = this.drawnFloorAt(p) + 0.003 - p[1];
 					for (const e of ends) want[e] = Math.max(want[e], short);
 				}
 			}
@@ -5262,7 +5266,28 @@ export class Fox extends Walker {
 			if (goal[0] <= cur[0] && goal[1] <= cur[1]) break;
 		}
 		// (Up at once: eased even over a few milliseconds, an eighth of a lift asked stayed in the ground for a step.)
-		for (const e of [0, 1]) this.lift0[e] = goal[e] > cur[e] ? goal[e] : ease(cur[e], goal[e], dt, 0.25);
+		const next: [number, number] = [
+			goal[0] > cur[0] ? goal[0] : ease(cur[0], goal[0], dt, 0.25),
+			goal[1] > cur[1] ? goal[1] : ease(cur[1], goal[1], dt, 0.25),
+		];
+		// When an end eases downward (e.g. near a slab edge), verify the eased height stays clear of the floor.
+		if (next[0] < cur[0] || next[1] < cur[1]) {
+			pose.lift = [next[0], next[1]];
+			foxBones(pose, this.tailScratch);
+			const want: [number, number] = [-Infinity, -Infinity];
+			for (const [bone, ends] of [[ABONE.foxChest, [0]], [ABONE.foxLFu, [0]], [ABONE.foxRFu, [0]], [ABONE.foxBelly, [0, 1]], [ABONE.foxHips, [1]], [ABONE.foxLHu, [1]], [ABONE.foxRHu, [1]]] as const) {
+				const sup = boneSupport(bone);
+				const m = this.tailScratch[bone];
+				for (let k = 0; k < sup.length; k += 3) {
+					const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
+					const short = this.drawnFloorAt(p) + 0.003 - p[1];
+					for (const e of ends) want[e] = Math.max(want[e], short);
+				}
+			}
+			for (const e of [0, 1]) if (want[e] > 0) next[e] += want[e];
+		}
+		this.lift0[0] = next[0];
+		this.lift0[1] = next[1];
 		pose.lift = [this.lift0[0], this.lift0[1]];
 	}
 	/**
@@ -5312,6 +5337,13 @@ export class Fox extends Walker {
 		sim.hull.solidsNear([nb[0] - HEAD_REACH, nb[1] - HEAD_REACH, nb[2] - HEAD_REACH], [nb[0] + HEAD_REACH, nb[1] + HEAD_REACH, nb[2] + HEAD_REACH], hAmong);
 		const hOthers: Around = { solids: [], balls: around.balls, posts: around.posts };
 		const shrink = sim.plant.blind ? 0.6 : 1;
+		// (The ground is in no `hAmong`: it is near when the head as posed comes within `HEAD_GROUND_NEAR` of it, lying,
+		// curled or nose down; up on a raised place its plate is a solid of `hAmong`.)
+		const grounded =
+			hAmong.length === 0 &&
+			!robot &&
+			!sim.hull.levelAt(nb[0], nb[1], nb[2]) &&
+			headMesh(foxHead(nb, base.chestH, base.pitch, pose).head, pose.jaw, pose.earL, pose.earR, shrink).some((p) => p[1] < floorUnder(p[0], p[2], HEAD_SKIN + HEAD_GROUND_NEAR));
 		// (Each bone's places tried in one ball first: those it answers for need no test of their own, `headSure`. A
 		// place the fit asks about is one of the last few calls' points: `Give.fit` tests what it just posed.)
 		const tried: { pts: V3[]; sure: Uint8Array }[] = [];
@@ -5339,7 +5371,7 @@ export class Fox extends Walker {
 				const o = pushOut(pw, R, hOthers, sim.hull.levelAt(pw[0], pw[1], pw[2]) ? null : floorUnder(pw[0], pw[2], R));
 				return w ? (o ? ([w[0] + o[0], w[1] + o[1], w[2] + o[2]] as V3) : w) : o;
 			},
-			hAmong.length > 0 || robot,
+			hAmong.length > 0 || robot || grounded,
 			moved,
 		);
 		if (hd) {
