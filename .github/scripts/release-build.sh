@@ -99,7 +99,7 @@ build_canary() {
 
 build_and_archive_target() {
   local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
-  local launcher=blaze target_args
+  local xz_threads=$2 launcher=blaze target_args
   target_flags "$TARGET"
   bounded 12000 blaze build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
   chmod 755 "$SRC/blaze"
@@ -120,8 +120,17 @@ build_and_archive_target() {
   if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
     bash .github/scripts/release-smoke.sh "$PWD/$NAME/blaze"
   fi
-  bounded 600 bash -o pipefail -c 'tar cf - "$1" | xz -6 -T0 > "dist/$1.tar.xz"' -- "$NAME"
+  bounded 600 bash -o pipefail -c 'tar cf - "$1" | xz -6 -T"$2" > "dist/$1.tar.xz"' -- "$NAME" "$xz_threads"
   (cd dist && sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256")
+}
+
+build_target_pipeline() {
+  local target=$1 xz_threads=$2
+  if [[ "$target" != aarch64-unknown-linux-gnu ]]; then
+    bounded 600 blaze warm-toolchain --target "$target" --stats
+  fi
+  build_canary "$target"
+  build_and_archive_target "$target" "$xz_threads"
 }
 
 case "$1" in
@@ -135,13 +144,50 @@ case "$1" in
       export BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU=/usr/x86_64-linux-gnu
     fi
     mkdir -p dist
-    for target in $RELEASE_TARGETS; do
-      bounded 600 blaze warm-toolchain --target "$target" --stats
-      build_canary "$target"
-    done
-    for target in $RELEASE_TARGETS; do
-      build_and_archive_target "$target"
-    done
+    read -r -a targets_arr <<< "$RELEASE_TARGETS"
+    (( ${#targets_arr[@]} > 0 )) || die "no release targets selected"
+    bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
+    bounded 900 blaze check -p blaze-cli -p blaze-launcher -p blaze-fact-shim "${remote[@]}"
+    if (( ${#targets_arr[@]} == 1 )); then
+      build_target_pipeline "${targets_arr[0]}" 0
+    else
+      total_cores=$(nproc 2>/dev/null || echo 32)
+      per_target_cores=$(( (total_cores + ${#targets_arr[@]} - 1) / ${#targets_arr[@]} ))
+      if (( per_target_cores < 4 )); then per_target_cores=4; fi
+      pids=()
+      for target in "${targets_arr[@]}"; do
+        rc_file="$RUNNER_TEMP/release-${target}.rc"
+        rm -f "$rc_file"
+        (
+          trap 'printf "%s\n" "$?" > "$rc_file"' EXIT
+          export BLAZE_CORES="$per_target_cores"
+          build_target_pipeline "$target" "$per_target_cores"
+        ) >"$RUNNER_TEMP/release-${target}.log" 2>&1 &
+        pids+=("$!")
+      done
+      wait_statuses=()
+      for pid in "${pids[@]}"; do
+        rc=0
+        wait "$pid" || rc=$?
+        wait_statuses+=("$rc")
+      done
+      failed=0
+      for i in "${!targets_arr[@]}"; do
+        target=${targets_arr[i]}
+        log="$RUNNER_TEMP/release-${target}.log"
+        rc_file="$RUNNER_TEMP/release-${target}.rc"
+        rc=${wait_statuses[i]}
+        if [[ -s "$rc_file" ]]; then read -r rc < "$rc_file"; fi
+        echo "::group::build target ${target} [exit=${rc}]"
+        if [[ -f "$log" ]]; then cat "$log"; fi
+        echo "::endgroup::"
+        if (( rc != 0 )); then
+          echo "::error::build target ${target} failed (exit=${rc})" >&2
+          failed=1
+        fi
+      done
+      (( failed == 0 )) || die "release target builds failed"
+    fi
     mv "$library"/library-*.tar.xz dist/
     ;;
   *) die "expected prepare or build" ;;
