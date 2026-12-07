@@ -449,7 +449,7 @@ export function boneBalls(bone: number, m: M4, out: number[], pad = 0): number[]
 	return out;
 }
 
-/** Denser sphere lattice for `boneSupport` (computed once per bone): `< 1.5 mm` sagitta on smooth parts like `foxHips`. */
+/** Denser sphere lattice option for `boneSupport` (e.g. smooth `foxHips`: `< 1.5 mm` sagitta); default stays `K` (96) so `headMesh` stays lean in startup's walk. */
 const SUP_K = 320;
 const SUP_DIRS = (() => {
 	const d = new Float64Array(SUP_K * 3);
@@ -466,24 +466,27 @@ const SUP_DIRS = (() => {
 
 const supportOfBone = new Map<number, Float64Array>();
 /**
- * The places on a bone's mesh furthest out each of `SUP_K` ways (its solid's corners, in the bone's frame, as
- * [x, y, z] runs): however the bone is turned, its lowest place is one of these, to within ~1.5 mm. What a
- * solver sets a trunk on the ground by, exactly as drawn (behave.ts `Fox.fitBody`).
+ * The places on a bone's mesh furthest out each way (its solid's corners, in the bone's frame, as [x, y, z] runs):
+ * however the bone is turned, its lowest place is one of these (`dense = true` uses `SUP_K = 320` directions for
+ * smooth trunk parts like `foxHips` to within ~1.5 mm; default `K = 96` keeps `headMesh` fast).
  */
-export function boneSupport(bone: number): Float64Array {
-	let s = supportOfBone.get(bone);
+export function boneSupport(bone: number, dense = false): Float64Array {
+	const key = dense ? bone + 1024 : bone;
+	let s = supportOfBone.get(key);
 	if (s) return s;
 	if (!pieceOfBone.size) for (const p of hullFit().pieces) pieceOfBone.set(p.bone, p);
 	const pc = pieceOfBone.get(bone);
 	if (!pc) throw new Error(`hull: no piece on bone ${bone}`);
 	const at = pc.at;
 	const keep = new Set<number>();
-	for (let k = 0; k < SUP_K; k++) {
+	const count = dense ? SUP_K : K;
+	const dirs = dense ? SUP_DIRS : DIRS;
+	for (let k = 0; k < count; k++) {
 		let best = -Infinity;
 		let bi = 0;
-		const dx = SUP_DIRS[k * 3];
-		const dy = SUP_DIRS[k * 3 + 1];
-		const dz = SUP_DIRS[k * 3 + 2];
+		const dx = dirs[k * 3];
+		const dy = dirs[k * 3 + 1];
+		const dz = dirs[k * 3 + 2];
 		for (let i = 0; i < at.length; i += 3) {
 			const d = dx * at[i] + dy * at[i + 1] + dz * at[i + 2];
 			if (d > best) {
@@ -494,7 +497,7 @@ export function boneSupport(bone: number): Float64Array {
 		keep.add(bi);
 	}
 	s = Float64Array.from([...keep].flatMap((i) => [at[i], at[i + 1], at[i + 2]]));
-	supportOfBone.set(bone, s);
+	supportOfBone.set(key, s);
 	return s;
 }
 

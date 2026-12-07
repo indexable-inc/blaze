@@ -10,7 +10,7 @@
  *   mounted when the figure is on screen, the browser has WebGPU and motion is allowed; otherwise its still stays
  * - The marquee's drift, the GitHub line's live numbers, analytics, and the film's entry
  */
-import { mountAmbientPiano } from './lib/ambient-piano';
+import type { AmbientPiano, MountOptions } from './lib/ambient-piano';
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
 import { modelOff, phoneOf } from './lib/hero/modelstart';
 import { startTracking, track } from './lib/track';
@@ -255,27 +255,56 @@ window.addEventListener(
 );
 
 // Ambient felt-piano background music (~10 s gentle delayed start, autoplay fallback, persisted mute).
+// Lazy-loaded as its own chunk (`piano.js`) after initial page startup or immediately on button click so
+// `home.js` stays lean on slow mobile networks without changing the ~10 s delayed start or click behavior.
 const pianoButtons = [...document.querySelectorAll<HTMLButtonElement>('button.piano-toggle')];
 const pianoTipTpl = document.querySelector<HTMLTemplateElement>('template[data-tip-key="piano"]');
-const piano = mountAmbientPiano({
-	buttons: pianoButtons,
-	onState: (state) => {
-		const label =
-			state === 'playing'
-				? 'Ambient felt piano · Click to mute'
-				: state === 'muted'
-					? 'Ambient felt piano (muted) · Click to play'
-					: 'Ambient felt piano · Click to play';
-		for (const b of pianoButtons) b.setAttribute('aria-label', label);
-		if (pianoTipTpl) {
-			const div = pianoTipTpl.content.firstElementChild;
-			if (div) div.textContent = label;
+const pianoUrl = new URL('./piano.js', import.meta.url).href;
+let pianoInst: AmbientPiano | null = null;
+let pianoPaused = false;
+let pianoPromise: Promise<AmbientPiano> | null = null;
+const loadPiano = (): Promise<AmbientPiano> =>
+	(pianoPromise ??= (import(pianoUrl) as Promise<{ mountAmbientPiano(opts: MountOptions): AmbientPiano }>).then(({ mountAmbientPiano }) => {
+		const inst = mountAmbientPiano({
+			buttons: pianoButtons,
+			delayMs: Math.max(0, 10_000 - performance.now()),
+			onState: (state) => {
+				const label =
+					state === 'playing'
+						? 'Ambient felt piano · Click to mute'
+						: state === 'muted'
+							? 'Ambient felt piano (muted) · Click to play'
+							: 'Ambient felt piano · Click to play';
+				for (const b of pianoButtons) b.setAttribute('aria-label', label);
+				if (pianoTipTpl) {
+					const div = pianoTipTpl.content.firstElementChild;
+					if (div) div.textContent = label;
+				}
+				if (activeTip && pianoButtons.includes(activeTip as HTMLButtonElement) && pop && !pop.hidden) {
+					showTip(activeTip);
+				}
+			},
+		});
+		pianoInst = inst;
+		if (pianoPaused) inst.setExternalPause(true);
+		return inst;
+	}));
+let pianoClicked = false;
+for (const b of pianoButtons) {
+	b.addEventListener('click', () => {
+		if (!pianoInst && !pianoClicked) {
+			pianoClicked = true;
+			void loadPiano().then((p) => p.toggle());
 		}
-		if (activeTip && pianoButtons.includes(activeTip as HTMLButtonElement) && pop && !pop.hidden) {
-			showTip(activeTip);
-		}
+	});
+}
+setTimeout(() => void loadPiano(), 7_500);
+const piano = {
+	setExternalPause(paused: boolean) {
+		pianoPaused = paused;
+		pianoInst?.setExternalPause(paused);
 	},
-});
+};
 
 // The page's small motions. Without this class nothing waits to be seen: every rule and bar is simply there.
 if (!calm.matches && 'IntersectionObserver' in window) {

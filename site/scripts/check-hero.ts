@@ -30,7 +30,11 @@ const TIMEOUT_MS = Math.max(30, Number(arg('timeout') ?? 600)) * 1000;
 
 type Check = { name: string; cmd: string[] };
 
-const PREFLIGHT: Check = { name: 'pictures.ts', cmd: ['bun', 'scripts/pictures.ts'] };
+const PREFLIGHT: Check[] = [
+	{ name: 'pictures.ts', cmd: ['bun', 'scripts/pictures.ts'] },
+	// Rebuild dist/ so hero-startup-check.ts always serves the freshly rendered first-fire.sim and stills (~0.3 s).
+	{ name: 'build', cmd: ['bun', 'gen/build.ts'] },
+];
 
 // Heaviest first (LPT): collide, reach and palm each spawn internal worker pools, so 1 CPU job runs at a time.
 const CPU_CHECKS: Check[] = [
@@ -103,9 +107,12 @@ const onFail = (r: Result) => {
 	failures.push(r);
 };
 
-// 1. Fast pre-flight (pictures staleness).
-const pre = await runCheck(PREFLIGHT);
-if (!pre.ok) onFail(pre);
+// 1. Fast pre-flight (pictures staleness + fresh dist/ build).
+for (const c of PREFLIGHT) {
+	if (stop()) break;
+	const r = await runCheck(c);
+	if (!r.ok) onFail(r);
+}
 
 // 2. Parallel CPU + GPU pools.
 if (!stop()) {
@@ -126,4 +133,4 @@ if (failures.length > 0) {
 	console.error(`check:hero FAILED (${failures.length} check(s) failed in ${totalS.toFixed(1)} s): ${failures.map((f) => f.name).join(', ')}`);
 	process.exit(1);
 }
-console.log(`check:hero PASS (${1 + CPU_CHECKS.length + GPU_CHECKS.length + 1} checks in ${totalS.toFixed(1)} s, gpu-jobs=${GPU_JOBS})`);
+console.log(`check:hero PASS (${PREFLIGHT.length + CPU_CHECKS.length + GPU_CHECKS.length + 1} checks in ${totalS.toFixed(1)} s, gpu-jobs=${GPU_JOBS})`);

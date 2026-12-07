@@ -5251,7 +5251,7 @@ export class Fox extends Walker {
 			foxBones(pose, this.tailScratch);
 			const want: [number, number] = [-Infinity, -Infinity];
 			for (const [bone, ends] of [[ABONE.foxChest, [0]], [ABONE.foxLFu, [0]], [ABONE.foxRFu, [0]], [ABONE.foxBelly, [0, 1]], [ABONE.foxHips, [1]], [ABONE.foxLHu, [1]], [ABONE.foxRHu, [1]]] as const) {
-				const sup = boneSupport(bone);
+				const sup = boneSupport(bone, bone === ABONE.foxHips);
 				const m = this.tailScratch[bone];
 				for (let k = 0; k < sup.length; k += 3) {
 					const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
@@ -5276,7 +5276,7 @@ export class Fox extends Walker {
 			foxBones(pose, this.tailScratch);
 			const want: [number, number] = [-Infinity, -Infinity];
 			for (const [bone, ends] of [[ABONE.foxChest, [0]], [ABONE.foxLFu, [0]], [ABONE.foxRFu, [0]], [ABONE.foxBelly, [0, 1]], [ABONE.foxHips, [1]], [ABONE.foxLHu, [1]], [ABONE.foxRHu, [1]]] as const) {
-				const sup = boneSupport(bone);
+				const sup = boneSupport(bone, bone === ABONE.foxHips);
 				const m = this.tailScratch[bone];
 				for (let k = 0; k < sup.length; k += 3) {
 					const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
@@ -5338,12 +5338,17 @@ export class Fox extends Walker {
 		const hOthers: Around = { solids: [], balls: around.balls, posts: around.posts };
 		const shrink = sim.plant.blind ? 0.6 : 1;
 		// (The ground is in no `hAmong`: it is near when the head as posed comes within `HEAD_GROUND_NEAR` of it, lying,
-		// curled or nose down; up on a raised place its plate is a solid of `hAmong`.)
+		// curled or nose down; up on a raised place its plate is a solid of `hAmong`. Reject fast by the head's 0.30 m
+		// bounding sphere before allocating `headMesh`.)
 		const grounded =
 			hAmong.length === 0 &&
 			!robot &&
 			!sim.hull.levelAt(nb[0], nb[1], nb[2]) &&
-			headMesh(foxHead(nb, base.chestH, base.pitch, pose).head, pose.jaw, pose.earL, pose.earR, shrink).some((p) => p[1] < floorUnder(p[0], p[2], HEAD_SKIN + HEAD_GROUND_NEAR));
+			(() => {
+				const fh = foxHead(nb, base.chestH, base.pitch, pose).head;
+				if (fh[13] >= floorUnder(fh[12], fh[14], 0.3 + HEAD_SKIN + HEAD_GROUND_NEAR)) return false;
+				return headMesh(fh, pose.jaw, pose.earL, pose.earR, shrink).some((p) => p[1] < floorUnder(p[0], p[2], HEAD_SKIN + HEAD_GROUND_NEAR));
+			})();
 		// (Each bone's places tried in one ball first: those it answers for need no test of their own, `headSure`. A
 		// place the fit asks about is one of the last few calls' points: `Give.fit` tests what it just posed.)
 		const tried: { pts: V3[]; sure: Uint8Array }[] = [];
