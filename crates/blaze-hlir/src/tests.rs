@@ -5,7 +5,6 @@
 //!   `blaze_lir::eval::run_in` proving exact numerical result.
 //! - Direct structured GPU lowering (MSL + WGSL) proving native `for` / `if` emission with
 //!   ZERO Relooper `switch` / state-machine loops.
-//! - `blaze-cir` bridge (`CirGraphSource`) round-tripping through `blaze-hlir` -> `blaze-lir` + MSL/WGSL.
 //! - Uniformity barrier rejection (`NonUniformBarrier`) and linear state-edge rejection (`DuplicateStateUse`).
 //! - Zero-leak `Counting` allocator proofs.
 
@@ -14,10 +13,6 @@ use blaze_lir::op::Op;
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{BrandedAlloc, DropWith, with_brand};
 
-use crate::cir_bridge::{
-    CirBridgeError, CirElemOp, CirGraphSource, CirMonoidOp, CirNodeDesc, CirNumericPolicy,
-    CirOpDesc, CirScalarTy, CirShape, lower_cir_to_hlir,
-};
 use crate::fuse::{
     FuseError, MemLevel, TargetMemHierarchy, TileEdge, TileTrafficPlan, fuse_module,
     fuse_module_for_target, propagate_tile_sizes, score_fusion_traffic, select_best_mem_level,
@@ -38,12 +33,6 @@ use crate::verify::{
     DEFAULT_GPU_LOOP_FUEL, GpuSafetyPolicy, HlirVerifyError, VerifiedHlir, VerifiedSafeGpuHlir,
     verify_module, verify_safe_gpu_hlir,
 };
-
-impl core::fmt::Debug for CirBridgeError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.describe())
-    }
-}
 
 impl core::fmt::Debug for FuseError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -544,91 +533,6 @@ fn direct_gpu_lowering_emits_structured_msl_and_wgsl_without_relooper() {
         wgsl.drop_with(&alloc);
         fused.drop_with(&alloc);
         module.drop_with(&alloc);
-    });
-    assert_eq!(alloc_raw.live(), 0, "zero leaks");
-}
-
-/// Minimal in-crate `CirGraphSource` fixture representing a `blaze-cir` `Input -> Map(Scale) -> Reduce(Add)` graph.
-struct MockCirGraph {
-    nodes: [CirNodeDesc; 3],
-    out: u32,
-}
-
-impl CirGraphSource for MockCirGraph {
-    fn cir_node_count(&self) -> usize {
-        self.nodes.len()
-    }
-    fn cir_node(&self, idx: usize) -> Option<CirNodeDesc> {
-        self.nodes.get(idx).copied()
-    }
-    fn cir_primary_output(&self) -> Option<u32> {
-        Some(self.out)
-    }
-}
-
-#[test]
-fn cir_bridge_roundtrips_through_hlir_fusion_to_lir_msl_and_wgsl() {
-    let policy = CirNumericPolicy {
-        reassociate: false,
-        contract_fma: false,
-        fast_exp_ulp: 0,
-        deterministic: true,
-    };
-    let graph = MockCirGraph {
-        nodes: [
-            CirNodeDesc {
-                op: CirOpDesc::Input { slot: 0 },
-                shape: CirShape { dims: [16, 1, 1, 1], rank: 1 },
-                ty: CirScalarTy::F32,
-                policy,
-                dead: false,
-            },
-            CirNodeDesc {
-                op: CirOpDesc::Map { inputs: [0, 0], arity: 1, op: CirElemOp::Scale(3.0_f32.to_bits()) },
-                shape: CirShape { dims: [16, 1, 1, 1], rank: 1 },
-                ty: CirScalarTy::F32,
-                policy,
-                dead: false,
-            },
-            CirNodeDesc {
-                op: CirOpDesc::Reduce { input: 1, op: CirMonoidOp::Add, axis: 0 },
-                shape: CirShape { dims: [1, 1, 1, 1], rank: 0 },
-                ty: CirScalarTy::F32,
-                policy,
-                dead: false,
-            },
-        ],
-        out: 2,
-    };
-
-    let alloc_raw = Counting::new(TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&alloc_raw, brand);
-        let (hlir, ver) = lower_cir_to_hlir(&graph, "cir_scale_sum", true, &alloc)
-            .expect("CIR->HLIR bridge must succeed");
-        let (fused, fused_ver, stats) = fuse_module(&hlir, &ver, &alloc).expect("fuse CIR HLIR");
-        assert_eq!(stats.fused_stages, 2);
-        assert_eq!(stats.loops_eliminated, 1);
-
-        let lir_func = lower_func_to_lir(&fused, &fused_ver, 0, &alloc, TestHeap)
-            .expect("CIR->HLIR->LIR must verify with 0 errors");
-        assert!(lir_func.view().ops.contains(&(Op::Fmul as u8)));
-        assert!(lir_func.view().ops.contains(&(Op::Fadd as u8)));
-
-        let msl = emit_msl(&fused, &fused_ver, 0, GpuEmitOpts::new(), &alloc).expect("MSL");
-        let wgsl = emit_wgsl(&fused, &fused_ver, 0, GpuEmitOpts::new(), &alloc).expect("WGSL");
-        assert!(msl.as_str().contains("kernel void cir_scale_sum"));
-        assert!(msl.as_str().contains("for ("));
-        assert!(!msl.as_str().contains("switch"));
-        assert!(wgsl.as_str().contains("@compute"));
-        assert!(wgsl.as_str().contains("fn cir_scale_sum"));
-        assert!(wgsl.as_str().contains("for ("));
-        assert!(!wgsl.as_str().contains("switch"));
-
-        msl.drop_with(&alloc);
-        wgsl.drop_with(&alloc);
-        fused.drop_with(&alloc);
-        hlir.drop_with(&alloc);
     });
     assert_eq!(alloc_raw.live(), 0, "zero leaks");
 }

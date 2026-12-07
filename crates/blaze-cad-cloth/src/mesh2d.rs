@@ -29,7 +29,7 @@ pub enum Mesh2DError {
     SeamSegmentMismatch { seam: &'static str, segs_a: u32, segs_b: u32 },
 }
 
-crate::enum_from!(Mesh2DError { Alloc(AllocFailure) });
+blaze_own::enum_from!(Mesh2DError { Alloc(AllocFailure) });
 
 /// Indexing metadata for one discretized panel inside a [`ClothMesh`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

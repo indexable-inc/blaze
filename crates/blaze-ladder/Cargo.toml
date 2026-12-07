@@ -10,33 +10,6 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
-# The producers this crate's code makes values for (decision D105,
-# docs/plan/design/producer-id.md): front2 checks bodies and the run path builds code, both
-# here, so both rows hold the whole crate until it is split.
-[package.metadata.blaze]
-producer = ["body-checker", "code-builder"]
-
-[package.metadata.blaze.producer-exclude]
-# `blaze-ladder` depends on `blaze-export` only for `natives.rs` (`Kind::Native`, keyed by
-# `Row::Native`), never for `CodeRecord` emission (`code_records.rs`, `run/make_one.rs`).
-# Guarded by `code_builder_never_calls_blaze_export`.
-code-builder = ["blaze-export"]
-# `front2` body checking (`BodyCheck`) uses `blaze-build` (layout/ground/consteval), never
-# the codegen/export/launcher/native backend crates. Guarded by `body_checker_ignores_backend_edits`.
-body-checker = [
-    "blaze-emit",
-    "blaze-lir",
-    "blaze-export",
-    "blaze-tier",
-    "blaze-code",
-    "blaze-run",
-    "blaze-launch",
-    "blaze-launch-rt",
-    "blaze-native",
-    "blaze-body-build",
-    "blaze-body-eval",
-]
-
 [lib]
 doctest = false
 
@@ -147,8 +120,6 @@ blaze-sim.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # tests/per_fn_bump_frame_allocs.rs: per-function Global heap allocation budget proof.
 blaze-alloc-count.workspace = true
-# tests/toolchain_store/mod.rs: the `names` producer's digest in the prepared std world's key.
-blaze-producers.workspace = true
 # tests/front2_do_defer_run.rs: effect polymorphism & syscall policy end-to-end tests.
 blaze-ty.workspace = true
 

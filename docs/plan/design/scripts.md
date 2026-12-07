@@ -173,8 +173,7 @@ Nothing is ported one for one that can be deleted instead. Sizes are from 2026-1
 
 1. **Checkers** (13 files, 4,841 lines): tools/docs.py (ported to `scripts/src/bin/docs.rs`), harness/v2's `ledger` (deleted since), `invariants`,
    `guards`, `changed`, `diff_rules`, `lean_gate`, then tools/v2/domains.py (ported to `scripts/src/bin/domains.rs`),
-   `harness/rustcsites.py`, `harness/failures.py`, `harness/imports.py`,
-   `.github/scripts/gate_changes.py`, with `typed_input` itself. Pure functions over files; they
+   `harness/rustcsites.py`, `harness/failures.py`, `harness/imports.py`, with `typed_input` itself. Pure functions over files; they
    need `blaze-script`'s input, JSON, TOML, regex and `git` runs. tools/agents/rules.ts (ported to `scripts/src/bin/rules.rs`) goes
    with them.
 2. **harness/v2's harnesses** (26 files, 19,177 lines): they need the engine handle
@@ -214,15 +213,4 @@ stage 0; "equal" is standard output, standard error and the exit status, byte fo
 the row says otherwise. `state`: `written` (the Rust is in the tree, not yet compared), `agreed`
 (compared, equal), `switched` (the Python is deleted, its callers run the Rust).
 
-No port is in flight. The last two, lean_gate and nostd, were switched on 2026-11-27 with
-their rows still at `written`: the Python was deleted before the two were compared (the rows
-are in git: `git show 761b34dbf4:docs/plan/design/scripts.md`).
-
-Switched (the Python deleted, its callers on the Rust): docs, invariants, changed,
-gate_changes, domains, rustcsites, lean_gate, nostd.
-
-Known differences, on purpose: the words of a JSON syntax error are serde_json's, and a TOML
-syntax error is in blaze-script's words. `nostd` ends with a line where the Python raised on a
-file it could not read, a ban list that is not there, and a manifest or lock file that is not
-TOML; its module pattern's lookahead is tried by hand after each candidate (no candidate can
-start inside a failed one, so the counts agree).
+The remaining Rust ports include docs, invariants, changed, domains, rustcsites, and lean_gate. The ambient ratchets now cover standard library and allocation policy.

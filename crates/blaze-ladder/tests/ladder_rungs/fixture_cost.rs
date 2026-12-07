@@ -1,5 +1,5 @@
-//! The std world is made once per machine and read after (tests/toolchain_store): a test that
-//! finds it parses no toolchain source while its world is built.
+//! The std world is made once per test binary on this machine and read across its processes
+//! (tests/toolchain_store): a test that finds it parses no toolchain source while its world is built.
 //!
 //! - In one process: the second construction reads the world (`Made::Read`) and reads 0
 //!   toolchain files; the records answer (`Option::Some` from the program's root).
@@ -8,6 +8,7 @@
 //! - The control (rule 23: remove the cause, the effect goes): the key over the same inputs is
 //!   one key, and a toolchain crate's cfg with one atom more is another, under which the store
 //!   holds no world; a harness whose key ignored the cfg would find one there.
+//! - Every build id byte and its length affect the key: a rebuilt binary uses another world.
 //! - The counter counts: when the first construction in this process made the world, it read
 //!   toolchain files (more than 0); a counter stuck at 0 fails there.
 //!
@@ -29,7 +30,7 @@ use blaze_ladder::resolve::{Ns, Paths};
 use blaze_scope::resolve::CrateInput;
 use blaze_toolchain::PINNED;
 
-use toolchain_store::{Made, OverRecords, front_over_records, is_made, names_row, shelf_dir, toolchain_only, world_key};
+use toolchain_store::{Made, OverRecords, front_over_records, is_made, shelf_dir, toolchain_only, world_key};
 
 const EDITION: &str = "blaze-2026.11";
 
@@ -163,13 +164,11 @@ fn a_changed_key_makes_the_world_again() {
         Ok(tc) => tc,
         Err(e) => panic!("the toolchain's crates: {e}"),
     };
-    let row = match names_row(alloc) {
-        Ok(row) => row,
-        Err(e) => panic!("the names producer row: {e}"),
-    };
+    let build_id = bstd::host::build_id_self().expect("the test binary's linker build id");
+    let build_id = build_id.as_bytes();
 
-    let key = world_key(PINNED, &row, toolchain);
-    assert_eq!(key, world_key(PINNED, &row, toolchain), "one set of inputs, two keys: the key holds something not of its inputs");
+    let key = world_key(PINNED, build_id, toolchain);
+    assert_eq!(key, world_key(PINNED, build_id, toolchain), "one set of inputs, two keys: the key holds something not of its inputs");
     assert_eq!(key, made.world, "the harness keys the world as `world_key` does");
     let found = match is_made(key, alloc) {
         Ok(found) => found,
@@ -197,7 +196,7 @@ fn a_changed_key_makes_the_world_again() {
         })
         .collect();
     moved[core].cfg = Vec::leak(cfg);
-    let other = world_key(PINNED, &row, &moved);
+    let other = world_key(PINNED, build_id, &moved);
     assert_ne!(key, other, "a toolchain crate's cfg moved and the world's key did not");
     let other_found = match is_made(other, alloc) {
         Ok(found) => found,
@@ -205,9 +204,12 @@ fn a_changed_key_makes_the_world_again() {
     };
     assert!(!other_found, "a world is found under a key no construction made");
 
-    // The producer row is in the key too: another row is another key.
-    let mut row_moved = row;
-    row_moved[0] ^= 1;
-    assert_ne!(key, world_key(PINNED, &row_moved, toolchain), "the names producer moved and the world's key did not");
+    // Every byte of the binary's build id is in the key: a rebuild is another world.
+    for at in 0..build_id.len() {
+        let mut moved_id = build_id.to_vec();
+        moved_id[at] ^= 1;
+        assert_ne!(key, world_key(PINNED, &moved_id, toolchain), "build id byte {at} moved and the world's key did not");
+    }
+    assert_ne!(key, world_key(PINNED, &build_id[..build_id.len() - 1], toolchain), "the build id's length moved and the world's key did not");
     println!("fixture cost: a cfg atom more is another key, not made");
 }

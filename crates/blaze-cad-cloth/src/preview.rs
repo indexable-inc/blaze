@@ -30,7 +30,7 @@ pub enum PreviewError {
     Png,
 }
 
-crate::enum_from!(PreviewError { Alloc(AllocFailure) });
+blaze_own::enum_from!(PreviewError { Alloc(AllocFailure) });
 
 #[inline]
 fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), PreviewError> {

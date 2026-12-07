@@ -557,17 +557,16 @@ pub(crate) fn interrupted_by(error: &CliError) -> Option<bstd::procs::By> {
 
 impl core::error::Error for CliError {}
 
-macro_rules! from {
-    ($($variant:ident($ty:ty)),+) => {
-        $(impl From<$ty> for CliError {
-            fn from(error: $ty) -> CliError {
-                CliError::$variant(error)
-            }
-        })+
-    };
-}
-
-from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError), GrantSpec(grant_spec::GrantSpecError));
+blaze_own::enum_from!(CliError {
+    Missing(Missing),
+    Path(PathError),
+    Fs(FsError),
+    Out(OutError),
+    BuildId(bstd::host::NoBuildId),
+    Lints(lints::StepError),
+    JournalHelper(journal_helper::HelperError),
+    GrantSpec(grant_spec::GrantSpecError),
+});
 
 /// `blaze run` and `test` fail on any finding, lints included (bottom.md 11); `check` reports.
 /// A body whose types were not checked (`body_types::TYPES_NOT_CHECKED`) says what the command

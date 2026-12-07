@@ -232,11 +232,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-body",
  "blaze-flow-lower",
- "blaze-hlir",
- "blaze-lir",
- "blaze-lower",
  "blaze-own",
- "blaze-silicon",
  "blaze-typeck",
 ]
 
@@ -491,19 +487,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-cc"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-c",
- "blaze-hex",
- "blaze-own",
- "blaze-roots",
- "blaze-sim",
- "blaze-std",
-]
-
-[[package]]
 name = "blaze-cert"
 version = "0.0.0"
 dependencies = [
@@ -526,7 +509,6 @@ dependencies = [
 name = "blaze-cir"
 version = "0.0.0"
 dependencies = [
- "blaze-hlir",
  "blaze-hw-probe",
  "blaze-ids",
  "blaze-lir",
@@ -753,19 +735,6 @@ dependencies = [
  "blaze-sim",
  "blaze-spin",
  "blaze-sys",
-]
-
-[[package]]
-name = "blaze-cunit"
-version = "0.0.0"
-dependencies = [
- "blaze-code",
- "blaze-hex",
- "blaze-ids",
- "blaze-native",
- "blaze-own",
- "blaze-sim",
- "blaze-tier",
 ]
 
 [[package]]
@@ -1309,7 +1278,6 @@ dependencies = [
  "blaze-native",
  "blaze-own",
  "blaze-paths",
- "blaze-producers",
  "blaze-run",
  "blaze-scope",
  "blaze-sim",
@@ -1657,16 +1625,6 @@ dependencies = [
  "blaze-unit-graph",
  "blaze-world",
  "edition",
-]
-
-[[package]]
-name = "blaze-producers"
-version = "0.0.0"
-dependencies = [
- "blaze-ids",
- "blaze-own",
- "blaze-std",
- "blaze-toml",
 ]
 
 [[package]]

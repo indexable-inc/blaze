@@ -149,7 +149,7 @@
 //! - **Copies.** Aggregate copies (structs, tuples, arrays, unions, enums, and coroutine states)
 //!   emit one byte-and-provenance-preserving bulk copy (`Op::Memcpy` when statically disjoint,
 //!   `Op::Memmove` otherwise) rather than expanding nested enums into per-variant switch trees.
-//!   LIR `sroa`/`memopt` and the backends lower small constant-length copies to loads and stores.
+//!   LIR `sroa`/`memssa` and the backends lower small constant-length copies to loads and stores.
 //! - **Construction.** A tuple variant's ctor call `V(a, b)`, a unit variant `V` and a struct
 //!   variant literal `V { .. }` write the tag, then each field, in a temporary (layout keeps
 //!   another variant's fields clear of a niche, so the order is free).

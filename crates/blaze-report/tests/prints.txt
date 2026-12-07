@@ -8,7 +8,6 @@ blaze-bstd-convert 31
 blaze-build 15
 blaze-build-script 30
 blaze-cas 55
-blaze-cc 6
 blaze-cert 1
 blaze-cli 140
 blaze-code 11

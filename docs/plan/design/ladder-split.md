@@ -90,7 +90,6 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 - `blaze-lir/src/lto.rs` is the home of the algorithm (SCC order, inlining, summaries; its header says sans-IO). Nothing moves out.
 - Ladder's two files are the export driver. `export_lto_all.rs` calls `lto_optimize_module_par` and `tarjan_sccs` directly (`:31`, `:2071`). Their home is `blaze-export`; the LIR-only passes go to `blaze-lir`.
 - `blaze-emit/src/opt/module.rs` `compile_module_a64` is a second whole-module driver over the same `lto_optimize_module`. Only its own tests and re-exports call it (V). D2: `blaze-emit/src/opt/module.rs` (1,522 lines) is deleted with its re-exports at `opt/mod.rs:50` and `lib.rs:221`; the `MidendPass::LtoOptimizeModule` name at `opt/mod.rs:273` and the mention in `opt/fallback_tests.rs:153` are checked by that lane (Wave 1, lane M).
-- Moving the driver into `blaze-export` conflicts with the manifest's `producer-exclude` note and its `code_builder_never_calls_blaze_export` guard; both must be rewritten in the same change.
 
 ## 3. Seams after the move
 
@@ -160,7 +159,7 @@ C, E and F all touch `make_one.rs` or `export_lto_all.rs`, so run them in sequen
 
 **Edits:** `git mv crates/blaze-cli/tests/ladder crates/blaze-rungs/rungs`, then one textual rule `blaze-cli/tests/ladder` to `blaze-rungs/rungs`. The relative prefixes stay correct because both crates sit at the same depth; only `blaze-rungs`' own three lines become `../rungs/`. The three CLI sites become `join("../blaze-rungs/rungs…")`. `README.md` moves with the directory.
 
-Not checked: `blaze-cc/src/ladder.rs`, `blaze-trace/examples/cost.rs` and `blaze-world/src/toolchain.rs` matched a loose "ladder" search. Better later (I): `kept_body_tests` reads `blaze_rungs::RUNGS` instead of 74 includes.
+Not checked: `blaze-trace/examples/cost.rs` and `blaze-world/src/toolchain.rs` matched a loose "ladder" search. Better later (I): `kept_body_tests` reads `blaze_rungs::RUNGS` instead of 74 includes.
 
 ## 6. What is left
 

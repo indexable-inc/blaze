@@ -2,7 +2,7 @@
 //! gives a C name a record calls or reads its address. One composable seam, `Bind`, with
 //! strategy as a type parameter and typed refusals ([`BindError`]):
 //!
-//! 1. A C name the PROGRAM defines (a C unit's global atom, blaze-cunit; a Rust `#[no_mangle]`
+//! 1. A C name the PROGRAM defines (a C unit's global symbol or a Rust `#[no_mangle]`
 //!    fn or static) is a symbol the parent declared (`Down::Declare`, a function slot) or told
 //!    (`Down::Data`, a static): its symbol is the name's own (`Symbol::of_name`), so a
 //!    record's `Space::Outside` target of it resolves to that slot or static BEFORE any

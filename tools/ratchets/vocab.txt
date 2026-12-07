@@ -7,7 +7,6 @@ bgit	20
 blaze-base-tools	3
 blaze-bstd-convert	3
 blaze-build-script	50
-blaze-cc	4
 blaze-cli	47
 blaze-cli-spec	75
 blaze-core	2

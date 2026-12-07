@@ -9,8 +9,6 @@
 crates/blaze-audit	library product, no in-tree user yet: `blaze audit`'s sans-IO core (sources pinned by digest, RustSec advisories, yanked versions); no command calls it
 crates/blaze-c-front	library product (PR 1): pure-Rust `#![no_std]` zero-stored-allocator C11/C23 lexer, sans-IO preprocessor, source map, and SoA AST, pending `blaze-c` wiring
 crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
-crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
-crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring

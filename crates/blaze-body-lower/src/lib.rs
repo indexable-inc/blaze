@@ -34,7 +34,6 @@ mod control;
 mod coroutine;
 mod expr;
 pub(crate) mod guarded;
-pub mod hlir;
 mod pat;
 mod scope;
 

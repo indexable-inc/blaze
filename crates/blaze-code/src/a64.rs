@@ -158,7 +158,7 @@ pub fn adrp_ldr_target(first: u32, second: u32, pc: u64) -> Option<u64> {
 
 // The words every stub, thunk, terminator scan and fault reader writes or recognises, in one
 // home (`tools/homes.txt`): the private constant blocks in blaze-export, blaze-launch-rt,
-// blaze-cli, blaze-ladder, blaze-native, blaze-tier, blaze-cunit and blaze-inproc port onto
+// blaze-cli, blaze-ladder, blaze-native, blaze-tier and blaze-inproc port onto
 // these. Encodings: the Arm ARM, section C6.2, each form's page named at it. blaze-emit's
 // `enc.rs` keeps the codegen's full instruction set over its own register type; the forms
 // both need (`movz`, `b`, `brk`, `ret`, ...) move here and `enc.rs` calls them.

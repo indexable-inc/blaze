@@ -32,7 +32,6 @@ pub mod jump_thread;
 pub mod licm;
 pub mod loopnest;
 pub mod mach_egraph;
-pub mod memopt;
 pub mod memssa;
 pub mod modulo_sched;
 pub mod prefetch;
@@ -89,7 +88,6 @@ pub use mach_egraph::{
     AppleM5PortModel, CacheDecodeError, CachedRewrite, MachEGraphOpts, MachEGraphOutput, MachEGraphStats,
     SuperoptCache, optimize_mach_egraph,
 };
-pub use memopt::{MemOptOutput, MemOptStats, optimize_memory};
 pub use memssa::{
     AliasAnalysis, MemLoc, MemNodeKind, MemSsaGraph, MemSsaOutput, MemSsaStats, MemVersion,
     SlotEscape, optimize_memssa,

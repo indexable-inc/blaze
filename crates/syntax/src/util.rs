@@ -183,24 +183,3 @@ macro_rules! format_to_acc {
 }
 #[cfg(test)]
 pub(crate) use format_to_acc;
-
-/// Generates `From` impls that wrap values in an enum.
-macro_rules! impl_from {
-    ($($variant:ident $(($($sub_variant:ident),*))?),* for $enum:ident) => {
-        $(
-            impl From<$variant> for $enum {
-                fn from(it: $variant) -> $enum {
-                    $enum::$variant(it)
-                }
-            }
-            $($(
-                impl From<$sub_variant> for $enum {
-                    fn from(it: $sub_variant) -> $enum {
-                        $enum::$variant($variant::$sub_variant(it))
-                    }
-                }
-            )*)?
-        )*
-    };
-}
-pub(crate) use impl_from;

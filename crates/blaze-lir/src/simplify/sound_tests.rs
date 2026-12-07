@@ -37,7 +37,7 @@ use super::{
     hoist_loop_invariants, if_convert, insert_software_prefetch, interchange_and_tile_loops,
     interleave_amac_loops, lower_byte_lut_loops, lower_crc32_table_loops, lower_dotprod_loops,
     lower_simd_idioms, lower_sorting_networks, optimize_gemm_loops, optimize_mach_egraph,
-    optimize_memory, optimize_memssa, partition_cold_blocks, promote_heap_to_stack, propagate,
+    optimize_memssa, partition_cold_blocks, promote_heap_to_stack, propagate,
     propagate_planted, reorder_blocks_rpo, rotate_loops, scalar_replace, schedule_dag, simplify,
     slp_vectorize, speculative_devirt, superopt_a64, swing_modulo_schedule,
     tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
@@ -567,12 +567,7 @@ fn eliminate_partial_redundancies_is_sound() {
 
 #[test]
 fn memory_passes_are_sound() {
-    pass_is_sound("optimize_memory", RUNS, |v, _| optimize_memory(v, TestHeap).map(|out| out.func));
     pass_is_sound("optimize_memssa", RUNS, |v, _| optimize_memssa(v, TestHeap).map(|out| out.func));
-    // Two passes of one name (memopt's and memssa's), both judged until one home is chosen.
-    pass_is_sound("memopt::scalarize_small_memops", RUNS, |v, _| {
-        super::memopt::scalarize_small_memops(v, TestHeap).map(|out| out.unwrap_or_else(|| unchanged(v)))
-    });
     pass_is_sound("memssa::scalarize_small_memops", RUNS, |v, _| {
         super::memssa::scalarize_small_memops(v, TestHeap).map(|out| out.unwrap_or_else(|| unchanged(v)))
     });

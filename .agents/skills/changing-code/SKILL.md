@@ -349,20 +349,20 @@ See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run
 codebase facts, gotchas, and how-tos anchored to file SHA-256 `path_hashes`),
 `agents/kb/dead_ends.jsonl` (tried-and-reverted experiments with measured effect, root cause, and
 failure class so agents never repeat dead ends), and `agents/kb/baselines.jsonl` (measured
-hardware-floor and Amdahl decompositions per machine/workload/commit, also populated by
-`bench_wave.rs`). Before working in an area, query the knowledge base by target paths, crates,
-symbols, or keywords: `blaze run -q -p scripts --bin kb --
-'{"command":"query","paths":[...],"crates":[...]}'` (ranked by exact path > prefix > crate > symbol
-> text). Every returned `facts` entry is checked against current file SHA-256 `path_hashes` on disk;
-if a file changed or disappeared, `kb` flags `[STALE: ...]`. When you verify or update a stale fact
-against the current tree, refresh its hashes with `blaze run -q -p scripts --bin kb --
-'{"command":"refresh","id":"<id>","commit":"<sha>","date":"YYYY-MM-DD"}'`. Record new facts/gotchas,
-reverted dead ends, or measured baselines the moment you discover them via `blaze run -q -p scripts
---bin kb -- '{"command":"add","table":"facts"|"dead_ends"|"baselines","entry":{...}}'` (`kb` hashes
-anchored `paths`, refuses missing paths and duplicate IDs unless `"overwrite":true`, and writes
-canonically sorted JSONL). `kb '{"command":"check"}'` validates all three tables in CI. What must
-always hold belongs in a type, lint, or rule (`type-then-lint-then-rule`, `guard-the-cause`), not a
-KB entry; when several entries share a failure class, fix the class architecturally.
+hardware-floor and Amdahl decompositions per machine/workload/commit). Before working in an area,
+query the knowledge base by target paths, crates, symbols, or keywords: `blaze run -q -p scripts
+--bin kb -- '{"command":"query","paths":[...],"crates":[...]}'` (ranked by exact path > prefix >
+crate > symbol > text). Every returned `facts` entry is checked against current file SHA-256
+`path_hashes` on disk; if a file changed or disappeared, `kb` flags `[STALE: ...]`. When you verify
+or update a stale fact against the current tree, refresh its hashes with `blaze run -q -p scripts
+--bin kb -- '{"command":"refresh","id":"<id>","commit":"<sha>","date":"YYYY-MM-DD"}'`. Record new
+facts/gotchas, reverted dead ends, or measured baselines the moment you discover them via `blaze run
+-q -p scripts --bin kb -- '{"command":"add","table":"facts"|"dead_ends"|"baselines","entry":{...}}'`
+(`kb` hashes anchored `paths`, refuses missing paths and duplicate IDs unless `"overwrite":true`,
+and writes canonically sorted JSONL). `kb '{"command":"check"}'` validates all three tables in CI.
+What must always hold belongs in a type, lint, or rule (`type-then-lint-then-rule`,
+`guard-the-cause`), not a KB entry; when several entries share a failure class, fix the class
+architecturally.
 
 ## end-state-not-hill-climb (rule 66)
 

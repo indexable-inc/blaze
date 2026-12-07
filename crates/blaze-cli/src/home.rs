@@ -157,9 +157,8 @@ pub(crate) fn tools_with_versions(
 /// | Units, UnitGraph, Fetch, FileItems, Surface, Signature, ImplBucket, Test, MacroModule, Owners, Script, Links, Native (`ProducerId<Whole>`), Given, Lint | Whole | work.rs and the drive | nothing: always the binary's id |
 ///
 /// The new engine's tools (engine_store.rs `tools`) are these per kind, so the same holds there.
-/// The rows stay apart, so a producer whose function moves into a crate whose closure is exactly
-/// what it runs can take a source row again (blaze-producers digests such a closure) and keep
-/// its records across a rebuilt binary; until then no row claims less than the binary.
+/// The separate rows are the seam for future per-function code identities. Today each row
+/// derives from the running binary's build ID and build configuration.
 pub fn row_of(kind: Kind) -> Row {
     match kind {
         Kind::Expansion => Row::Expander,

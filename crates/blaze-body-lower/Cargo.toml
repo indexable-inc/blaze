@@ -13,11 +13,6 @@ repository.workspace = true
 [lib]
 doctest = false
 
-[package.metadata.blaze.producer-exclude]
-# `blaze-ladder`'s `front2` body checking (`BodyCheck`) lowers checked bodies to `blaze-body`
-# only; it never invokes the RVSDG/HLIR/LIR lowering module (`hlir.rs` -> `blaze-hlir` -> `blaze-lir`).
-body-checker = ["blaze-hlir"]
-
 # core only beside the crates it names; the allocator is a value the caller passes in.
 [dependencies]
 # `Body`, `BodyBuilder` and every row form: what the lowering writes.
@@ -25,18 +20,13 @@ blaze-body.workspace = true
 # `Facts`, `AdtFacts`, `CalleeFacts`: the input seam blaze-flow-lower already takes, kept so
 # both lowerings are asked the same questions until the switch.
 blaze-flow-lower.workspace = true
-# `HlirModule`, `VerifiedHlir`, `NodeKind`: structured RVSDG lowering target.
-blaze-hlir.workspace = true
 # `Vec`: the lowering's scratch tables, in the allocator it is given.
 blaze-own.workspace = true
 # `BodyView`, `Checked`, `PTy`, `PNode`: the checked body read.
 blaze-typeck.workspace = true
 
 [dev-dependencies]
-blaze-lir = { workspace = true, features = ["eval"] }
-blaze-lower.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
-blaze-silicon.workspace = true
 blaze-typeck = { workspace = true, features = ["testing"] }
 
 [lints]

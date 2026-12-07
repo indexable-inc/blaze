@@ -35,7 +35,6 @@ blaze-cad-picture	12
 blaze-cas	240
 blaze-cast	1
 blaze-cbor	14
-blaze-cc	38
 blaze-cert	46
 blaze-check	190
 blaze-cli	7336
@@ -51,7 +50,6 @@ blaze-cond	93
 blaze-consteval	730
 blaze-core	1269
 blaze-ctx	211
-blaze-cunit	48
 blaze-data	17
 blaze-deflate	52
 blaze-diag-parse	1
@@ -119,7 +117,6 @@ blaze-phf	8
 blaze-pins	58
 blaze-preview	22
 blaze-proc-macro	1981
-blaze-producers	108
 blaze-protocol	5
 blaze-queue	1
 blaze-radix	11
