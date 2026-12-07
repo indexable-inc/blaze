@@ -291,5 +291,6 @@ pub use blaze_core::run_signals::{Asked, Held};
 /// Unified DRY command interrupt & cancellation handle across all `blaze` commands (Rule 30).
 pub use blaze_core::interrupt::{
     CancelToken, ChildPgidGuard, CommandInterrupt, CommandInterruptOpts, EMERGENCY_TTY_RESTORE,
-    ForegroundGuard, InterruptCore, MAX_CHILD_PGIDS, SignalDecision, SignalEvent, SignalMode,
+    FaultReport, ForegroundGuard, InterruptCore, MAX_CHILD_PGIDS, SignalDecision, SignalEvent,
+    SignalMode,
 };

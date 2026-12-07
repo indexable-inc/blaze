@@ -128,6 +128,8 @@ pub fn run_with_heap_at<R: Outcome>(
     level: fn(&crate::args::Args) -> crate::telemetry::Level,
     main: impl FnOnce(&Cx, Io, Heap) -> R,
 ) -> Exit {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _fault_report = blaze_core::interrupt::FaultReport::install();
     let heap = crate::entry::process_heap();
     let world = process_start().and_then(|block| {
         let args = ArgList::process(block);
@@ -273,6 +275,8 @@ pub(crate) fn run_io<R: Outcome>(world: Result<Io, String>, main: impl FnOnce(&C
 /// drain, on every way out of `main` (returned, failed, panicked: the last by the guard's drop).
 /// A report that cannot be gathered or written fails the run, naming why.
 pub(crate) fn run_io_with<R: Outcome>(world: Result<Io, String>, at_exit: Option<AtExit>, main: impl FnOnce(&Cx, Io) -> R) -> Exit {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let _fault_report = blaze_core::interrupt::FaultReport::install();
     // alloc: once per process, what a failure says.
     let mut said = String::new();
     let status = match world {
