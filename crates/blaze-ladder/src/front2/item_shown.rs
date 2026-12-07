@@ -605,7 +605,30 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
     match names.name_of(owner) {
         Some(n) => out.push_str(n),
         // An impl has no name: its header as written, from its first token.
-        None => out.push_str(&impl_shown(names.signature_text_of(owner)?.impl_header?)),
+        None => match names.signature_text_of(owner).and_then(|s| s.impl_header) {
+            Some(header) => out.push_str(&impl_shown(header)),
+            None => {
+                // Module keys (e.g. `PathError::module`) live in `T_MODULES`, not `T_ITEMS`.
+                // Keep anonymous block modules (`__blaze_block_*`) unnamed (`None`), while showing
+                // named modules (including crate roots) by their module path.
+                if last.is_none()
+                    && let Some(p) = names.module_path(owner)
+                    && !p.rsplit("::").next().is_some_and(blaze_scope::blocks::is_block_module)
+                {
+                    let mut mod_out = String::new();
+                    for segment in shown_segments(p) {
+                        if !mod_out.is_empty() {
+                            mod_out.push_str("::");
+                        }
+                        mod_out.push_str(segment);
+                    }
+                    if !mod_out.is_empty() {
+                        return Some(mod_out);
+                    }
+                }
+                return None;
+            }
+        },
     }
     if let Some(l) = last {
         out.push_str("::");
@@ -750,11 +773,11 @@ fn attribute_end(bytes: &[u8], at: usize) -> Option<usize> {
     }
     let mut depth = 0usize;
     while i < bytes.len() {
+        if let Some(next_i) = blaze_scope::task::skip_attr_token_or_comment(bytes, i) {
+            i = next_i;
+            continue;
+        }
         match bytes[i] {
-            b'"' => {
-                i = string_end(bytes, i);
-                continue;
-            }
             b'[' => depth += 1,
             b']' => {
                 depth -= 1;
@@ -1031,6 +1054,137 @@ mod tests {
         assert_eq!(impl_shown(boxed), "<unsafe impl<#[may_dangle] T> Drop for Box<T> where T: Sized,>");
         assert_eq!(impl_shown("# [doc = \"//\"] impl Default for Stat"), "<impl Default for Stat>");
         assert_eq!(impl_shown("impl Default for stat"), "<impl Default for stat>");
+        let raw_doc = "#[cfg_attr(feature = \"arrow\", doc = r##\"let x = \"a]b\";\"##)]\nimpl ParquetMetaDataPushDecoder";
+        assert_eq!(impl_shown(raw_doc), "<impl ParquetMetaDataPushDecoder>");
+    }
+
+    /// Named module keys (like `PathError::module`) live in `T_MODULES`, not `T_ITEMS`.
+    /// `ItemShown::of_lib` must show their module path instead of falling back to `"an unnamed module"`,
+    /// while anonymous block modules (`__blaze_block_*`) remain unnamed (`None`).
+    #[test]
+    fn named_module_key_is_shown_by_module_path() {
+        use super::{ItemShown, LibKey};
+        use super::super::source::NamesSource;
+        use blaze_id::ContentId;
+        use blaze_own::{AVec, Alloc};
+
+        #[derive(Clone, Copy)]
+        struct ModuleOnlySource {
+            root: LibKey,
+            push_decoder: LibKey,
+            block_mod: LibKey,
+            decoder_struct: LibKey,
+        }
+
+        impl<'n> NamesSource<'n> for ModuleOnlySource {
+            fn solved(self) -> Option<&'n blaze_scope::resolve::Names<'n>> { None }
+            fn head_lowerings(self) -> Option<&'n super::super::heads::HeadLowerings> { None }
+            fn gap(self, _question: &'static str, _key: Option<LibKey>) {}
+            fn crate_count(self) -> usize { 1 }
+            fn crate_of(self, _key: LibKey) -> Option<usize> { Some(0) }
+            fn crate_key(self, _krate: usize) -> Option<blaze_id::CrateItemKey> { None }
+            fn root_module(self, _krate: usize) -> Option<LibKey> { Some(self.root) }
+            fn edition_of(self, _krate: usize) -> Option<blaze_surface::Edition> { None }
+            fn cfg_atoms(self, _krate: usize) -> Option<&'n [(&'n str, Option<&'n str>)]> { None }
+            fn proc_macro(self, _krate: usize) -> Option<bool> { Some(false) }
+            fn std_is(self, _krate: usize) -> Option<blaze_unit_graph::StdIs> { None }
+            fn root_attrs(self, _krate: usize) -> Option<blaze_scope::graph::RootAttrs> { None }
+            fn has_feature(self, _krate: usize, _name: &str) -> Option<bool> { None }
+            fn linked<'a>(self, _roots: &[usize], _alloc: Alloc<'a>) -> Option<Result<super::super::linked::Linked<'a>, super::super::linked::RootsError>> { None }
+            fn sysroot_std(self) -> Option<Option<usize>> { None }
+            fn may_write_incoherent(self, _krate: usize) -> Option<bool> { None }
+            fn walk(self, module: LibKey, _ns: blaze_surface::Namespace, _written: blaze_scope::names::Written<'_, &str>) -> Result<blaze_scope::names::Resolved, blaze_scope::names::PathError> {
+                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            }
+            fn written_module(self, module: LibKey, _n: u8) -> Result<LibKey, blaze_scope::names::PathError> {
+                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            }
+            fn traits_in_scope<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<AVec<'b, LibKey>, blaze_scope::names::PathError> {
+                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            }
+            fn traits_exported<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<AVec<'b, LibKey>, blaze_scope::names::PathError> {
+                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            }
+            fn variants(self, _owner: LibKey) -> Option<super::super::source::VariantRows<'n>> { None }
+            fn variant_of(self, _variant: LibKey) -> Option<(LibKey, u32)> { None }
+            fn has_text(self, _key: LibKey) -> bool { false }
+            fn text_of(self, _key: LibKey) -> Option<blaze_scope::task::ItemText<'n>> { None }
+            fn name_of(self, key: LibKey) -> Option<&'n str> {
+                (key == self.decoder_struct).then_some("ParquetMetaDataPushDecoder")
+            }
+            fn home_of(self, key: LibKey) -> Option<LibKey> {
+                (key == self.decoder_struct).then_some(self.push_decoder)
+            }
+            fn place_of(self, _key: LibKey) -> Option<blaze_scope::resolve::Place> { None }
+            fn item_start(self, _key: LibKey) -> Option<(blaze_scope::resolve::At, u32)> { None }
+            fn file_paths(self, _krate: usize, _file: u32) -> Option<super::super::source::FilePaths<'n>> { None }
+            fn file_text(self, _krate: usize, _file: u32) -> Option<&'n str> { None }
+            fn call_origin(self, _krate: usize, call: LibKey) -> Result<super::super::expansion_origin::CallOrigin<'n>, super::super::expansion_origin::Unmapped> {
+                Err(super::super::expansion_origin::Unmapped::NotServed { call })
+            }
+            fn member_beginning(self, _krate: usize, _item: blaze_typeck::ItemKey) -> Result<Option<LibKey>, crate::seam::PositionGap> { Ok(None) }
+            fn enclosing_keys(self, _krate: usize, _visit: impl FnMut(LibKey) -> Result<(), crate::seam::PositionGap>) -> Result<(), crate::seam::PositionGap> { Ok(()) }
+            fn expansion_text(self, _krate: usize, _call: LibKey) -> Option<&'n str> { None }
+            fn text_marks(self, _krate: usize, _call: LibKey) -> Result<Option<blaze_scope::crate_roots::TextMarks<'n>>, super::super::item_site::MarksLost> { Ok(None) }
+            fn extern_abi(self, _key: LibKey) -> Option<Option<&'n str>> { None }
+            fn is_wasm_import(self, _key: LibKey) -> Option<bool> { None }
+            fn attr_value(self, _key: LibKey, _attr: &'static str) -> Option<Option<blaze_scope::attr_values::RowValue<'n>>> { None }
+            fn in_sans_io_scope(self, _key: LibKey, _module: LibKey) -> bool { false }
+            fn kind_of_item(self, _key: LibKey) -> Option<blaze_surface::ItemKind> { None }
+            fn detail_of(self, _key: LibKey) -> Option<blaze_surface::ItemDetail> { None }
+            fn is_ctor(self, _key: LibKey) -> bool { false }
+            fn each_member(self, _owner: LibKey, _each: &mut dyn FnMut(super::super::source::MemberOf<'n>)) -> bool { false }
+            fn member_owner(self, _member: LibKey) -> Option<(LibKey, &'n str)> { None }
+            fn each_impl(self, _krate: usize, _each: &mut dyn FnMut(super::super::index::ImplAt<'n>)) {}
+            fn each_impl_row(self, _krate: usize, _each: &mut dyn FnMut(blaze_scope::items_record::ImplRow<'n>)) -> bool { false }
+            fn impl_with_header(self, _krate: usize, _key: LibKey, _module: LibKey) -> Option<super::super::index::ImplAt<'n>> { None }
+            fn each_lang(self, _krate: usize, _each: &mut dyn FnMut(&'n str, LibKey)) {}
+            fn macro_body_of(self, module: LibKey, _written: blaze_scope::names::Written<'_, &str>) -> Result<Option<blaze_scope::task::MacroBody<'n>>, blaze_scope::names::PathError> {
+                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            }
+            fn macro_at(self, module: LibKey, _written: blaze_scope::names::Written<'_, &str>) -> Result<super::super::source::MacroAt<'n>, blaze_scope::names::PathError> {
+                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            }
+            fn module_path(self, module: LibKey) -> Option<&'n str> {
+                if module == self.root {
+                    Some("parquet")
+                } else if module == self.push_decoder {
+                    Some("parquet::file::metadata::push_decoder")
+                } else if module == self.block_mod {
+                    Some("parquet::file::metadata::push_decoder::__blaze_block_0")
+                } else {
+                    None
+                }
+            }
+            fn failed_call<'b>(self, _call: LibKey, _bump: blaze_own::Bump<'b>) -> Option<blaze_scope::names_record::FailedRow<'b>>
+            where
+                'n: 'b,
+            {
+                None
+            }
+            fn each_item(self, _krate: usize, _each: &mut dyn FnMut(LibKey, LibKey)) -> bool { false }
+            fn each_export_candidate(self, _krate: usize, _alloc: Alloc<'_>, _each: &mut dyn FnMut(LibKey, Option<&'n str>, bool, bool)) -> bool { false }
+            fn block_binding(self, _module: LibKey, _ns: blaze_surface::Namespace, _name: &str) -> Option<Option<blaze_surface::Binding>> { None }
+            fn binds(self, _module: LibKey, _ns: blaze_surface::Namespace, _name: &'n str) -> bool { false }
+            fn key_beginning(self, _first: [u8; 16]) -> Option<LibKey> { None }
+            fn declared_lifetimes(self, _key: LibKey) -> Option<u32> { None }
+            fn assoc_lifetimes(self, _trait_: LibKey, _name: blaze_typeck::Name) -> Option<u32> { None }
+        }
+
+        let key = |b: u8| LibKey(ContentId([b; 32]));
+        let src = ModuleOnlySource {
+            root: key(1),
+            push_decoder: key(2),
+            block_mod: key(3),
+            decoder_struct: key(4),
+        };
+        assert_eq!(ItemShown::of_lib(src, src.root).path(), Some("parquet"));
+        assert_eq!(ItemShown::of_lib(src, src.push_decoder).path(), Some("parquet::file::metadata::push_decoder"));
+        assert_eq!(ItemShown::of_lib(src, src.block_mod).path(), None);
+        assert_eq!(
+            ItemShown::of_lib(src, src.decoder_struct).path(),
+            Some("parquet::file::metadata::push_decoder::ParquetMetaDataPushDecoder")
+        );
     }
 
     /// The module paths of tempo's t1855d refusals: a body's block module and the derive's

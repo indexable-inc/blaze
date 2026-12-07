@@ -213,3 +213,156 @@ pub struct Stripped;
     assert!(names_f_ord.krate(0).tree.notes.is_empty(), "expected no walk notes: {:?}", names_f_ord.krate(0).tree.notes);
     assert!(names_f_ord.item_at(names_f_ord.root(0), Namespace::Types, Written { kind: PathKind::Plain, segments: &["Stripped"] }, g).is_err());
 }
+
+/// Regression test for `parquet 57.3.2` (`src/file/metadata/push_decoder.rs`):
+/// `#[cfg_attr(feature = "arrow", doc = r##" ... "expected DecodeResult::Data, got: {other:?}" ... "##)]`
+/// before `#[derive(Debug)] pub struct ParquetMetaDataPushDecoder` and `impl ParquetMetaDataPushDecoder`.
+/// Previously `SplitTop` treated `r##"` as an ordinary `"`, so the interior `"` closed the string and the
+/// `,` inside `"expected DecodeResult::Data, got: {other:?}"` split `cfg_attr` into a bogus attribute
+/// macro `got`, dropping `ParquetMetaDataPushDecoder` and failing `impl ParquetMetaDataPushDecoder` Head
+/// resolution with `segment 0: not found`.
+#[test]
+fn split_top_args_and_string_value_handle_raw_strings_and_char_literals() {
+    use crate::task::{Attrs, Cfg, SplitTop, args, string_value};
+
+    let g = blaze_own::testing::heap().alloc();
+
+    // 1. `SplitTop` keeps raw strings (`r##"..."##`, `br#"..."#`, `cr##"..."##`), char/byte literals
+    //    (without misreading lifetimes), and `=>`/`<` inside parens intact.
+    let raw_cfg = r###"feature = "arrow", doc = r##"
+let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+// "prefetch"
+other => { panic!("expected DecodeResult::Data, got: {other:?}") }
+"##, allow(dead_code)"###;
+    let mut parts = blaze_own::AVec::new_in(g);
+    parts.extend(SplitTop::new(raw_cfg).map(str::trim));
+    assert_eq!(parts.len(), 3, "raw string doc with quotes+commas must stay one cfg_attr entry: {parts:?}");
+    assert_eq!(parts[0], r#"feature = "arrow""#);
+    assert!(parts[1].starts_with(r###"doc = r##""###), "parts[1]={:?}", parts[1]);
+    assert!(parts[1].ends_with(r###""##"###), "parts[1]={:?}", parts[1]);
+    assert_eq!(parts[2], "allow(dead_code)");
+
+    let byte_c_raw = r####"all(), doc = br#"a "b, c" d"#, doc = cr##"e "f, g" h"##, attr(',', '"', '\'', b',', for<'a> fn(&'a u8)), other(a < b, c => d), allow(unused)"####;
+    let mut bparts = blaze_own::AVec::new_in(g);
+    bparts.extend(SplitTop::new(byte_c_raw).map(str::trim));
+    assert_eq!(bparts.len(), 6, "br#/cr#/char literals/lifetimes/=> must split cleanly: {bparts:?}");
+    assert_eq!(bparts[0], "all()");
+    assert_eq!(bparts[1], r###"doc = br#"a "b, c" d"#"###);
+    assert_eq!(bparts[2], r####"doc = cr##"e "f, g" h"##"####);
+    assert_eq!(bparts[3], r#"attr(',', '"', '\'', b',', for<'a> fn(&'a u8))"#);
+    assert_eq!(bparts[4], "other(a < b, c => d)");
+    assert_eq!(bparts[5], "allow(unused)");
+
+    // 2. `args` and `string_value` respect comments, strings, and raw strings.
+    assert_eq!(args(r###"cfg_attr(feature = "arrow", doc = r##"a)b"##) /* trailing ) */"###), r###"feature = "arrow", doc = r##"a)b"##"###);
+    assert_eq!(args(r#"doc = "a(b)c""#), "");
+    assert_eq!(string_value(r###"path = r#"dir/sub.rs"#"###), Some("dir/sub.rs"));
+    assert_eq!(string_value(r#"path = /* "ignored" */ "real.rs""#), Some("real.rs"));
+
+    // 3. `Cfg::attr` on the exact `ParquetMetaDataPushDecoder` attribute stack must NOT manufacture a
+    //    bogus `got` attribute macro.
+    let cfg = Cfg::from_atoms(&[("feature", Some("arrow"))], g);
+    let mut attrs = Attrs::new_in(g);
+    let mut stack = blaze_own::AVec::new_in(g);
+    let parquet_attr = r###"cfg_attr(
+        feature = "arrow",
+        doc = r##"
+```rust
+let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+// For this example, we "prefetch" all the bytes
+match decoder.try_decode() {
+    Ok(DecodeResult::Data(metadata)) => { return Ok(metadata); }
+    other => { panic!("expected DecodeResult::Data, got: {other:?}") }
+}
+```
+"##
+    )"###;
+    cfg.attr(&mut attrs, parquet_attr, &mut stack);
+    cfg.attr(&mut attrs, "derive(Debug)", &mut stack);
+    assert!(attrs.cfg_ok, "active cfg_attr must keep item");
+    assert_eq!(attrs.attr_macro, None, "raw doc string must not invent an attribute macro");
+    assert!(attrs.others.is_empty(), "raw doc string must not leak unknown attributes: {:?}", attrs.others);
+    assert_eq!(attrs.derives.as_slice(), &["Debug"]);
+}
+
+/// End-to-end name resolution regression test mirroring `parquet::file::metadata::push_decoder`
+/// (`#[cfg_attr(feature = "arrow", doc = r###"..."###)] pub struct ParquetMetaDataPushDecoder` +
+/// `impl ParquetMetaDataPushDecoder`) and `#![blaze::sans_io]` after a raw-string `#![doc = ...]`.
+#[test]
+fn cfg_attr_raw_string_doc_with_quotes_and_commas_keeps_struct_and_impl() {
+    let g = blaze_own::testing::heap().alloc();
+
+    static LIB: &str = "#![no_core]
+pub mod push_decoder;
+pub use push_decoder::ParquetMetaDataPushDecoder;
+";
+    static PUSH_DECODER: &str = r####"
+#[cfg_attr(
+    feature = "arrow",
+    doc = r###"
+```rust
+let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+// For this example, we "prefetch" all the bytes
+match decoder.try_decode() {
+    Ok(DecodeResult::Data(metadata)) => { return Ok(metadata); }
+    other => { panic!("expected DecodeResult::Data, got: {other:?}") }
+}
+```
+"###
+)]
+pub struct ParquetMetaDataPushDecoder {
+    x: u32,
+}
+
+impl ParquetMetaDataPushDecoder {
+    pub fn try_new() -> Self {
+        Self { x: 0 }
+    }
+}
+"####;
+    static FILES: Texts = Texts(&[&[("/parquet/lib.rs", LIB), ("/parquet/push_decoder.rs", PUSH_DECODER)]]);
+    let mut krate = input("parquet", "/parquet/lib.rs", &[]);
+    krate.cfg = &[("feature", Some("arrow"))];
+    let names = crate::resolve::resolve_crates(&[krate], crate::graph::Sysroot::default(), &FILES, &crate::task::Serial, blaze_own::testing::bump())
+        .unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    assert!(names.notes(0).is_empty(), "expected zero resolution notes, got {:?}", names.notes(0));
+    let struct_def = names
+        .item_at(
+            names.root(0),
+            Namespace::Types,
+            Written { kind: PathKind::Plain, segments: &["push_decoder", "ParquetMetaDataPushDecoder"] },
+            g,
+        )
+        .unwrap_or_else(|e| panic!("ParquetMetaDataPushDecoder must be declared in push_decoder: {e}"));
+    let reexport_def = names
+        .item_at(
+            names.root(0),
+            Namespace::Types,
+            Written { kind: PathKind::Plain, segments: &["ParquetMetaDataPushDecoder"] },
+            g,
+        )
+        .unwrap_or_else(|e| panic!("ParquetMetaDataPushDecoder re-export must resolve: {e}"));
+    assert_eq!(struct_def.def.key, reexport_def.def.key);
+
+    // `#![blaze::sans_io]` after `#![doc = r##" ... "a]b" ... "##]` (`scan_attr_bracket`).
+    static SANS_IO_LIB: &str = r###"#![no_core]
+#![doc = r##"
+let x = "a]b";
+"##]
+#![blaze::sans_io]
+pub struct Pure;
+"###;
+    static SANS_IO_FILES: Texts = Texts(&[&[("/pure/lib.rs", SANS_IO_LIB)]]);
+    let sans_names = crate::resolve::resolve_crates(
+        &[input("pure", "/pure/lib.rs", &[])],
+        crate::graph::Sysroot::default(),
+        &SANS_IO_FILES,
+        &crate::task::Serial,
+        blaze_own::testing::bump(),
+    )
+    .unwrap_or_else(|e| panic!("resolve_crates sans_io: {e}"));
+    assert!(
+        crate::items_record::module_in_sans_io_scope(sans_names.krate(0), sans_names.root(0)),
+        "scan_attr_bracket must skip raw string doc containing quotes and `]` before `#![blaze::sans_io]`"
+    );
+}
