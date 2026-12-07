@@ -1957,12 +1957,12 @@ fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
             || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
             || lir_helpers::is_vec_mask_ty(ty).is_some()
     };
-    let has_target_intrinsic = (0..view.len()).any(|inst| view.op(inst) == blaze_lir::Op::TargetIntrinsic);
+    let has_vec_target_intrinsic = (0..view.len()).any(|inst| x86_64::x64_is_vec_target_intrinsic(view, inst));
     view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
         || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))
         || (0..view.len()).any(|inst| {
             x86_64::x64_vec64_unbuilt(view, inst)
-                || (!has_target_intrinsic && !x86_64::x64_vec_op_supported(view, inst, fma, avx2, avx512))
+                || (!has_vec_target_intrinsic && !x86_64::x64_inst_vec_supported(view, inst, fma, avx2, avx512))
         })
 }
 

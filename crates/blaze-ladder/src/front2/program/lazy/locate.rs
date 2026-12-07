@@ -374,6 +374,123 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
     }
 
+    /// Test-only accessor for verifying whether `key` has a filed `Origin` in `self.front.keys`.
+    #[cfg(test)]
+    pub(crate) fn debug_origin(&self, key: ItemKey) -> Option<&crate::front2::keys::Origin> {
+        self.front.keys.origin(key)
+    }
+
+    /// Files `Origin::Member` (and its container's `Origin::Item`) for an unfiled member key
+    /// under `&self` so `LazyProgram::resolve` never calls `resolve_instance` on an unfiled trait
+    /// method key (where `BodyWorld::assoc_parent_once` would return `Ok(None)` and silently
+    /// resolve a trait method with a default body—such as `core::ops::Drop::drop`—to itself
+    /// instead of selecting the ADT's `impl Drop`).
+    pub(super) fn ensure_member_origin(&self, key: ItemKey) {
+        if self.front.keys.origin(key).is_some() || self.front.keys.library_in(self.front.names, key).is_some() {
+            return;
+        }
+        let names = self.front.names;
+        let mut whole = [0u8; 32];
+        if let Some(head) = whole.get_mut(..16) {
+            head.copy_from_slice(&key.0.to_be_bytes());
+        }
+        let Some(krate) = names.crate_of(LibKey(blaze_ids::ContentId(whole))) else {
+            return;
+        };
+        let file_parts = |container_lib: LibKey, kind: MemberKind, name: &str| {
+            if let Ok(container) = self.front.keys.item(container_lib)
+                && self.front.keys.member(container, kind, name).is_ok()
+            {}
+        };
+        if let Some(shared) = self.shared()
+            && let Some(crate_key) = names.crate_key(krate)
+        {
+            if let Some(shared_ix) = shared.get_crate_members(crate_key) {
+                if let Some(Some((container, kind, name))) = shared_ix.get(key) {
+                    file_parts(container, kind, name);
+                }
+                return;
+            }
+            let lang_ix = match shared.get_lang_members(crate_key) {
+                Some(ix) => ix,
+                None => {
+                    let built = build_shared_lang_member_index(names, krate, self.alloc, shared.alloc());
+                    shared.put_lang_members(crate_key, built)
+                }
+            };
+            if let Some(found) = lang_ix.get(key) {
+                if let Some((container, kind, name)) = found {
+                    file_parts(container, kind, name);
+                }
+                return;
+            }
+            if let Some(row) = self.probe_loaded_containers(key) {
+                file_parts(row.container, row.kind, row.name);
+                return;
+            }
+            if let Ok(shared_ix) = shared.get_or_build_crate_members(crate_key, || {
+                build_shared_crate_member_index(names, krate, self.alloc, shared.alloc()).ok_or(())
+            }) && let Some(Some((container, kind, name))) = shared_ix.get(key)
+            {
+                file_parts(container, kind, name);
+            }
+            return;
+        }
+        if let Some(found) = self.member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
+            if let Some(row) = found {
+                file_parts(row.container, row.kind, row.name);
+            }
+            return;
+        }
+        if let Some(found) = self.lang_member_rows.get(&krate).and_then(|ix| ix.rows.get(&key).copied()) {
+            if let Some(row) = found {
+                file_parts(row.container, row.kind, row.name);
+            }
+            return;
+        }
+        if let Some(row) = self.probe_loaded_containers(key) {
+            file_parts(row.container, row.kind, row.name);
+            return;
+        }
+        let mut lang_hit: Option<MemberRow<'n>> = None;
+        names.each_lang(krate, &mut |_name, lib| {
+            if lang_hit.is_some() {
+                return;
+            }
+            match names.kind_of_item(lib) {
+                Some(ItemKind::Trait | ItemKind::Impl) => {
+                    lang_hit = probe_container_member(names, lib, key);
+                }
+                Some(ItemKind::Struct) if names.is_ctor(lib) && member_key_of(checker_of(lib), MemberKind::Ctor, "") == key => {
+                    lang_hit = Some(MemberRow { container: lib, kind: MemberKind::Ctor, name: "" });
+                }
+                _ => {}
+            }
+        });
+        if let Some(row) = lang_hit {
+            file_parts(row.container, row.kind, row.name);
+            return;
+        }
+        let mut crate_hit: Option<MemberRow<'n>> = None;
+        if names.each_item_kind(krate, &mut |lib, kind, is_ctor| {
+            if crate_hit.is_some() {
+                return;
+            }
+            match kind {
+                ItemKind::Trait | ItemKind::Impl => {
+                    crate_hit = probe_container_member(names, lib, key);
+                }
+                ItemKind::Struct if is_ctor && member_key_of(checker_of(lib), MemberKind::Ctor, "") == key => {
+                    crate_hit = Some(MemberRow { container: lib, kind: MemberKind::Ctor, name: "" });
+                }
+                _ => {}
+            }
+        }) && let Some(row) = crate_hit
+        {
+            file_parts(row.container, row.kind, row.name);
+        }
+    }
+
     /// Files `key` in the key map from the records (module docs), or refuses naming what was
     /// searched. `Ok` when the key map already knows it or the names source finds its row.
     pub(super) fn locate(&mut self, key: ItemKey) -> Result<(), LazyRefusal> {

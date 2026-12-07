@@ -910,3 +910,26 @@ pub extern "C" fn main() -> i32 {
     );
     assert_eq!(got, Ok(75), "expected multi-region return & param sig `(Buf in r1, AuxBuf in r2)` => 75: {got:?}");
 }
+
+#[test]
+fn with_expr_inside_body_with_local_items_does_not_fail_scope_table() {
+    let got = run_main(
+        r#"
+fn read_tag(x: u32) -> u32 using alloc: &HeapCtx {
+    x + alloc.tag
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    const BASE: u32 = 7;
+    fn helper(v: u32) -> u32 { v + BASE }
+    let h = HeapCtx::new(35);
+    let out = with alloc = &h {
+        helper(read_tag(0))
+    };
+    out as i32
+}
+"#,
+    );
+    assert!(got == Ok(42), "expected `with` inside body with local const+fn to run cleanly => 42: {got:?}");
+}

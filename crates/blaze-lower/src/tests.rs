@@ -1864,6 +1864,36 @@ fn regions_and_using_lower_cleanly() {
 }
 
 #[test]
+fn with_expr_scope_origin_never_points_at_with_keyword() {
+    let text = "fn gather_os(a: u32) -> u32 { const C: u32 = 1; fn helper(x: u32) -> u32 { x + C } with alloc = a { helper(alloc) } }";
+    let lowered = body(text);
+    let view = lowered.view();
+    assert!(view.unhandled.is_empty(), "unhandled:\n{}", dump_of(&lowered));
+    assert!(view.diags.is_empty(), "diags:\n{}", dump_of(&lowered));
+    let alloc = blaze_own::testing::heap().alloc();
+    let with_exprs = crate::super_let::with_blocks(&view, alloc);
+    assert_eq!(with_exprs.len(), 1, "expected 1 WITH_EXPR block");
+    // Every `ScopeOrigin::Item { open }` must point strictly to a `{` byte so `front2/scope_table`
+    // never refuses `ScopeNotScanned` (`statement.item.scope`), and `WITH_EXPR`'s synthetic scope
+    // must keep `ScopeOrigin::Unwritten` (inheriting its enclosing block's module).
+    for i in 0..view.scopes.len() {
+        let id = ScopeId(u32::try_from(i).expect("scope idx"));
+        if let Ok(crate::scope_origin::ScopeOrigin::Item { open }) = view.scope_origin(id) {
+            assert_eq!(
+                text.as_bytes().get(open as usize),
+                Some(&b'{'),
+                "scope {i} origin {open} must point to `{{`, got {:?}",
+                text.get(open as usize..),
+            );
+        }
+    }
+    let Expr::Block { scope, .. } = view.expr(with_exprs[0]).expect("with expr") else {
+        panic!("expected Expr::Block for WITH_EXPR");
+    };
+    assert_eq!(view.scope_origin(scope).expect("with scope origin"), crate::scope_origin::ScopeOrigin::Unwritten);
+}
+
+#[test]
 fn view_types_lower_on_self_and_ref_types() {
     let alloc = blaze_own::testing::heap().alloc();
 

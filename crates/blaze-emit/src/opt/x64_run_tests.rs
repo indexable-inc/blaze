@@ -1012,13 +1012,17 @@ fn x64_vector_bitcast_keeps_the_bits() {
 
 /// Hardware oracle for x86-64 vector `Shl`, `Lshr`, `Ashr`, `Not`, and `Neg` on both baseline SSE2
 /// and AVX2 (`vpsllvd`/`vpsrlvd`/`vpsravd`/`vpsllvq`/`vpsrlvq`), including modulo shift counts.
+fn host_has_avx2() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
 #[test]
 fn x64_vector_shifts_not_neg_match_oracle() {
     use blaze_lir::Scalar;
     use blaze_lir::builder::MemAttrs;
     let alloc = test_alloc();
     let mut machines = [LINUX_X64, LINUX_X64];
-    let n_machines = if std::arch::is_x86_feature_detected!("avx2") {
+    let n_machines = if host_has_avx2() {
         machines[1].features |= Machine::AVX2;
         2
     } else {
@@ -1429,5 +1433,184 @@ fn x64_naked_asm_and_rdtsc_and_fs_zero_match_hardware() {
         // SAFETY: reading `fs:[0]` on x86-64 Linux returns the current thread's TCB self-pointer.
         unsafe { core::arch::asm!("mov {}, qword ptr fs:[0]", out(reg) want, options(nostack, preserves_flags, readonly)) };
         assert_eq!(got, want, "fs:[0] thread pointer mismatch");
+    }
+}
+
+/// Hardware oracle on x86-64 for saturating integer vectors (`UaddSat`/`SaddSat`/`UsubSat`/`SsubSat`),
+/// `Op::Insert`, vector FP (`Fdiv`/`Sqrt`/`Fneg`/`Fabs`), and min/max vector reductions.
+#[test]
+fn x64_vector_sat_insert_fp_and_reduces_match_oracle() {
+    use blaze_lir::Scalar;
+    use blaze_lir::builder::MemAttrs;
+    let alloc = test_alloc();
+    let avx2_ok = host_has_avx2();
+    let sse2_machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 };
+
+    // 1. `<16 x i8>` saturating add/sub on SSE2 and (when host supports) AVX2.
+    let a8: [u8; 16] = [0, 1, 127, 128, 255, 200, 50, 10, 0x7f, 0x80, 0x81, 0xfe, 42, 99, 1, 250];
+    let b8: [u8; 16] = [0, 255, 1, 128, 1, 100, 60, 20, 0x7f, 0x80, 0x7f, 0x05, 42, 100, 2, 10];
+    let v16i8 = Ty::vector(Scalar::I8, 16).expect("v16i8");
+    for op in [Op::UaddSat, Op::SaddSat, Op::UsubSat, Op::SsubSat] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let pa = b.param(Ty::PTR);
+        let pb = b.param(Ty::PTR);
+        let po = b.param(Ty::PTR);
+        let va = b.load(v16i8, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+        let vb = b.load(v16i8, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+        let r = b.binary(op, Flags::NONE, va, vb);
+        b.store(Flags::NONE, r, po, 0, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        b.ret(&[zero]);
+        let f = b.finish_checked().expect("sat8 verifies");
+        let want: [u8; 16] = core::array::from_fn(|i| match op {
+            Op::UaddSat => a8[i].saturating_add(b8[i]),
+            Op::UsubSat => a8[i].saturating_sub(b8[i]),
+            Op::SaddSat => a8[i].cast_signed().saturating_add(b8[i].cast_signed()).cast_unsigned(),
+            _ => a8[i].cast_signed().saturating_sub(b8[i].cast_signed()).cast_unsigned(),
+        });
+        let machines = [sse2_machine, LINUX_X64];
+        let n_machines = if avx2_ok { 2 } else { 1 };
+        for &mach in &machines[..n_machines] {
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, mach, alloc).expect("emit");
+            let exec = place_x64(&emitted).expect("place");
+            let mut out = [0u8; 16];
+            call(&exec, [addr_u64(a8.as_ptr()), addr_u64(b8.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            assert_eq!(out, want, "{op:?} mismatch on features={:#x}", mach.features);
+        }
+    }
+
+    // 2. AVX2 `<4 x u32>` `UaddSat` / `UsubSat` + `Op::Insert` + `ReduceSmin`/`ReduceUmax`.
+    if avx2_ok {
+        let a32: [u32; 4] = [0, 100, u32::MAX - 5, 0x8000_0000];
+        let b32: [u32; 4] = [1, 200, 10, 0x8000_0000];
+        let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
+        for op in [Op::UaddSat, Op::UsubSat] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let po = b.param(Ty::PTR);
+            let va = b.load(v4i32, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(v4i32, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let r = b.binary(op, Flags::NONE, va, vb);
+            b.store(Flags::NONE, r, po, 0, MemAttrs::aligned(0));
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+            let f = b.finish_checked().expect("sat32 verifies");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let exec = place_x64(&emitted).expect("place");
+            let mut out = [0u32; 4];
+            call(&exec, [addr_u64(a32.as_ptr()), addr_u64(b32.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            let want: [u32; 4] = core::array::from_fn(|i| match op {
+                Op::UaddSat => a32[i].saturating_add(b32[i]),
+                _ => a32[i].saturating_sub(b32[i]),
+            });
+            assert_eq!(out, want, "AVX2 i32 {op:?} mismatch");
+        }
+
+        // `Op::Insert` into `<4 x i32>` lane 2.
+        {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let val = b.param(Ty::I32);
+            let po = b.param(Ty::PTR);
+            let va = b.load(v4i32, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let ins = b.insert(va, val, 2);
+            b.store(Flags::NONE, ins, po, 0, MemAttrs::aligned(0));
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+            let f = b.finish_checked().expect("insert verifies");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let exec = place_x64(&emitted).expect("place");
+            let mut out = [0u32; 4];
+            call(&exec, [addr_u64(a32.as_ptr()), 0x1234_5678, addr_u64(out.as_mut_ptr()), 0]);
+            assert_eq!(out, [a32[0], a32[1], 0x1234_5678, a32[3]]);
+        }
+
+        // Vector FP `Fdiv` -> `Fabs` -> `Sqrt` -> `Fneg` on `<4 x f32>`.
+        {
+            let v4f32 = Ty::vector(Scalar::F32, 4).expect("v4f32");
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let pb = b.param(Ty::PTR);
+            let po = b.param(Ty::PTR);
+            let va = b.load(v4f32, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let vb = b.load(v4f32, Flags::NONE, pb, 0, MemAttrs::aligned(0));
+            let q = b.binary(Op::Fdiv, Flags::NONE, va, vb);
+            let abs = b.unary(Op::Fabs, Flags::NONE, q);
+            let sq = b.unary(Op::Sqrt, Flags::NONE, abs);
+            let neg = b.unary(Op::Fneg, Flags::NONE, sq);
+            b.store(Flags::NONE, neg, po, 0, MemAttrs::aligned(0));
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+            let f = b.finish_checked().expect("vfp verifies");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let exec = place_x64(&emitted).expect("place");
+            let af: [f32; 4] = [-16.0, 81.0, -100.0, 36.0];
+            let bf: [f32; 4] = [4.0, -9.0, -4.0, 9.0];
+            let mut out = [0.0f32; 4];
+            call(&exec, [addr_u64(af.as_ptr()), addr_u64(bf.as_ptr()), addr_u64(out.as_mut_ptr()), 0]);
+            assert_eq!(out, [-2.0, -3.0, -5.0, -2.0]);
+        }
+
+        // `ReduceSmin` / `ReduceSmax` / `ReduceUmin` / `ReduceUmax` on `<4 x i32>`.
+        let s32: [i32; 4] = [-10, 5, i32::MIN, 42];
+        for (op, want) in [
+            (Op::ReduceSmin, i32::MIN.cast_unsigned()),
+            (Op::ReduceSmax, 42u32),
+            (Op::ReduceUmin, 5u32),
+            (Op::ReduceUmax, (-10i32).cast_unsigned()),
+        ] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let pa = b.param(Ty::PTR);
+            let va = b.load(v4i32, Flags::NONE, pa, 0, MemAttrs::aligned(0));
+            let red = b.convert(op, Flags::NONE, Ty::I32, va);
+            let ext = b.convert(Op::Zext, Flags::NONE, Ty::I64, red);
+            b.ret(&[ext]);
+            let f = b.finish_checked().expect("reduce32 verifies");
+            let emitted = Optimizer::standalone().emit(verify(f.view()).expect("verify"), &NoNames, LINUX_X64, alloc).expect("emit");
+            let exec = place_x64(&emitted).expect("place");
+            let got = call(&exec, [addr_u64(s32.as_ptr()), 0, 0, 0]);
+            assert_eq!(got, u64::from(want), "AVX2 {op:?} mismatch");
+        }
     }
 }

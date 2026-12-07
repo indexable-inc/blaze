@@ -401,6 +401,18 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // `assoc_parent_once(item)` returns `Ok(None)` (free fn, closure, ctor, anon) or when
         // `item` is an impl member whose fn row is already loaded (`trait_def_once(impl)` is
         // `Ok(None)`). Returning directly avoids building `ctor_world` / `BodyWorld` / `Reads`.
+        //
+        // When `origin(item)` is `None` and `library_in(item)` is `None`, `item` may be an
+        // unfiled trait/impl member key (e.g. from `lang_trait_fn`, a deserialized `CodeRecord`
+        // read-list, or a cross-worker cached call). Locate and file its `Origin::Member` BEFORE
+        // calling `resolve_instance`, because `BodyWorld::assoc_parent_once` reads `keys.origin`
+        // and would otherwise return `Ok(None)` and silently resolve a defaulted trait method
+        // (such as `core::ops::Drop::drop`) to its default body instead of the ADT's `impl`.
+        if self.front.keys.origin(item).is_none()
+            && self.front.keys.library_in(self.front.names, item).is_none()
+        {
+            self.ensure_member_origin(item);
+        }
         match self.front.keys.origin(item) {
             Some(crate::front2::keys::Origin::Member { container, kind, .. }) => match kind {
                 crate::front2::keys::MemberKind::Ctor | crate::front2::keys::MemberKind::Anon => {
@@ -822,27 +834,24 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
 
     fn lang_item(&self, item: LangItem) -> Result<Option<ItemKey>, crate::seam::LangRefusal> {
         // A lang member (`Future::poll`) by the key its container's head files it under
-        // (keys.rs `asked_key`), so the build's call and the head the program makes are one key.
+        // (keys.rs `file_asked_key`), filing its `Origin::Member` so `resolve_instance` never sees
+        // an unfiled trait method key.
         let names = self.front.names;
         match crate::front2::langs::find(&self.front.index, self.front.resolver, item) {
-            Ok(found) => Ok(found.map(|lib| crate::front2::keys::asked_key(names, lib))),
+            Ok(found) => Ok(found.map(|lib| self.front.keys.file_asked_key(names, lib))),
             Err(why) => Err(crate::seam::LangRefusal { item, why }),
         }
     }
 
     fn lang_named(&self, name: &str) -> Option<ItemKey> {
         let names = self.front.names;
-        self.front.index.lang(name).map(|lib| crate::front2::keys::asked_key(names, lib))
+        self.front.index.lang(name).map(|lib| self.front.keys.file_asked_key(names, lib))
     }
 
     /// The method `name` of lang trait `trait_` by the key its trait's head files it under
-    /// (keys.rs `member_key_of`), from the library's member row when the head is not made yet:
-    /// the lazy program makes a head only when a checked body names the trait, and a closure
-    /// coerced to a fn pointer in a constant (`const C: fn(u8) -> u8 = |x| x + 1;`) is built
-    /// through `Fn::call` though no body of the program names `Fn` (the build of its
-    /// `call_once` entry, blaze-build closure.rs `body_instance`). The key is the one the head
-    /// files later, so the build's call and a later check name one item, as `lang_item` does for
-    /// a `#[lang]` member. `None`: the trait declares no fn `name`.
+    /// (`Keys::member`), filing `Origin::Member` from the library's member row when the head is
+    /// not made yet so `resolve_instance` / `assoc_parent` always recognizes the trait method
+    /// (preventing defaulted trait methods like `Drop::drop` from misresolving to themselves).
     fn lang_trait_fn(&self, trait_: LangItem, name: &str) -> Option<ItemKey> {
         let tr = self.made_lang(trait_)?;
         if let Some(filed) = self.front.keys.filed_member(tr, MemberKind::Fn, name) {
@@ -862,7 +871,11 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             },
             &mut |_| declared = true,
         );
-        declared.then(|| crate::front2::keys::member_key_of(tr, MemberKind::Fn, name))
+        if !declared {
+            return None;
+        }
+        let tr = self.front.keys.item(lib).unwrap_or(tr);
+        Some(self.front.keys.member(tr, MemberKind::Fn, name).unwrap_or_else(|_| crate::front2::keys::member_key_of(tr, MemberKind::Fn, name)))
     }
 
     fn termination_report(&self) -> Option<ItemKey> {
@@ -883,7 +896,11 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             },
             &mut |_| declared = true,
         );
-        declared.then(|| crate::front2::keys::member_key_of(tr, MemberKind::Fn, "report"))
+        if !declared {
+            return None;
+        }
+        let tr = self.front.keys.item(lib).unwrap_or(tr);
+        Some(self.front.keys.member(tr, MemberKind::Fn, "report").unwrap_or_else(|_| crate::front2::keys::member_key_of(tr, MemberKind::Fn, "report")))
     }
 
     fn fmt_argument_adt(&self) -> Option<ItemKey> {
@@ -1305,10 +1322,29 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             if is_program_bound(hit) {
                 return false;
             }
-            // A bodiless trait method must never poison the shared resolve cache with an
-            // identity resolution (`hit == item`) when a worker lacked its member origin.
-            if hit == item && self.store.fns.get(&item).is_some_and(|head| !head.has_body) {
-                return false;
+            if hit == item {
+                // An unfiled key (neither in `keys.origin` nor a top-level library item) must
+                // never poison the shared resolve cache with an identity resolution.
+                if self.front.keys.origin(item).is_none()
+                    && self.front.keys.library_in(self.front.names, item).is_none()
+                {
+                    return false;
+                }
+                // A bodiless trait method must never poison the shared resolve cache with an
+                // identity resolution (`hit == item`).
+                if self.store.fns.get(&item).is_some_and(|head| !head.has_body) {
+                    return false;
+                }
+                // A trait method with a default body (e.g. `core::ops::Drop::drop`) may only
+                // share an identity resolution when the trait definition and method head were
+                // genuinely loaded in this worker (never an unresolved bypass).
+                if let Some(crate::front2::keys::Origin::Member { container, .. }) = self.front.keys.origin(item)
+                    && crate::front2::heads::is_trait_container(self.front.names, &self.front.keys, &self.store, *container)
+                    && (self.store.trait_defs.probe(*container).loaded().is_none()
+                        || !self.store.fns.contains_key(&item))
+                {
+                    return false;
+                }
             }
             if hit != item {
                 let is_trait_assoc = matches!(

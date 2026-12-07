@@ -152,6 +152,35 @@ impl Keys {
         self.origins.contains_key(&k).then_some(k)
     }
 
+    /// Files and returns the checker key library item `lib` is asked by ([`asked_key`]): for a
+    /// library-keyed member of a trait or impl (`Future::poll`, `IntoFuture::into_future`,
+    /// `Coroutine::resume`), files both its container's `Origin::Item` and the member's
+    /// `Origin::Member` so subsequent `resolve_instance` / `assoc_parent` queries never observe
+    /// an unfiled member key and misresolve a trait method to itself.
+    pub fn file_asked_key<'n, S: super::source::NamesSource<'n>>(&self, names: S, lib: LibKey) -> ItemKey {
+        let Some((owner, name)) = names.member_owner(lib) else {
+            return self.item(lib).unwrap_or_else(|_| checker_of(lib));
+        };
+        let mut kind = None;
+        names.each_member(owner, &mut |m| {
+            if m.key == lib {
+                kind = match m.kind {
+                    blaze_surface::ItemKind::Function => Some(MemberKind::Fn),
+                    blaze_surface::ItemKind::Const => Some(MemberKind::Const),
+                    blaze_surface::ItemKind::TypeAlias => Some(MemberKind::Type),
+                    _ => None,
+                };
+            }
+        });
+        match kind {
+            Some(kind) => {
+                let container = self.item(owner).unwrap_or_else(|_| checker_of(owner));
+                self.member(container, kind, name).unwrap_or_else(|_| member_key(container, kind, name))
+            }
+            None => self.item(lib).unwrap_or_else(|_| checker_of(lib)),
+        }
+    }
+
     /// Files the item `key` declared in a body (front2 locals.rs `Locals::keep`; its key is
     /// derived by nested_exports.rs `local_key`) with what kind of item it is, and returns its
     /// checker key. Its origin is [`Origin::Item`] like a module item's; its kind is read by
