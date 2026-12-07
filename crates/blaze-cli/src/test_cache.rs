@@ -460,7 +460,7 @@ pub(crate) fn is_closed_item(item: ItemKey, ids: &RunIds<'_>) -> bool {
     matches!(ids.grain(item), Some(crate::run_ids::Grain::Toolchain | crate::run_ids::Grain::Dependency))
 }
 
-use blaze_ladder::body_ids::is_synthetic_shim_item;
+use blaze_ladder::body_ids::is_synthetic_item_key;
 
 /// Returns `true` iff `(tabled, name, entry)` touches ONLY settled `Toolchain` / `Dependency`
 /// crates (zero `Workspace` items in `tabled`, generic args `name`, read-list questions, declared
@@ -468,7 +468,7 @@ use blaze_ladder::body_ids::is_synthetic_shim_item;
 /// emitted code/data, and resolved source positions remain 100% invariant across workspace edits
 /// whenever `closed_crates_digest` stands (rules 21, 30, 74).
 pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8], ids: &RunIds<'_>) -> bool {
-    if !is_synthetic_shim_item(tabled) && !is_closed_item(tabled, ids) {
+    if !is_synthetic_item_key(tabled) && !is_closed_item(tabled, ids) {
         return false;
     }
     let mut ok = true;
@@ -498,7 +498,7 @@ pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8
         let decl_ok = view
             .each_declared(
                 |d| {
-                    if !is_synthetic_shim_item(d.tabled) && !is_closed_item(d.tabled, ids) {
+                    if !is_synthetic_item_key(d.tabled) && !is_closed_item(d.tabled, ids) {
                         ok = false;
                     }
                     if ok && each_item(d.name, |item| {
@@ -555,7 +555,7 @@ pub(crate) fn is_closed_verified_entry(tabled: ItemKey, name: &[u8], entry: &[u8
     let decl_ok = view
         .each_declared(
             |d| {
-                if !is_synthetic_shim_item(d.tabled) && !is_closed_item(d.tabled, ids) {
+                if !is_synthetic_item_key(d.tabled) && !is_closed_item(d.tabled, ids) {
                     ok = false;
                 }
                 if ok && each_item(d.name, |item| {
@@ -3072,9 +3072,11 @@ fn classify_closed_entry(
             crate::run_ids::Grain::Workspace => None,
         }
     };
-    let Some(head_crate) = check_item(tabled) else { return false };
     let start = crates_out.len();
-    crates_out.push(head_crate);
+    if !is_synthetic_item_key(tabled) {
+        let Some(head_crate) = check_item(tabled) else { return false };
+        crates_out.push(head_crate);
+    }
     let mut all_closed = true;
     let parsed = each_item(name, |item| {
         if all_closed {
@@ -3108,7 +3110,9 @@ fn collect_workspace_crate_facts(
             crates_out.push((prefix, read.fact, read.digest));
         }
     };
-    record(tabled);
+    if !is_synthetic_item_key(tabled) {
+        record(tabled);
+    }
     let _ = each_item(name, record);
 }
 

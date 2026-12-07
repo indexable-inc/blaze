@@ -64,6 +64,7 @@ use blaze_scope::{items_record, names_record};
 use blaze_surface::{Edition, ItemKind, ProcKind};
 use blaze_toolchain::ToolchainId;
 use blaze_typeck::{ItemKey, List, PortableTys};
+use blaze_ladder::body_ids::is_synthetic_item_key;
 use blaze_unit_graph::{
     CfgAtom, Records as SourceRecords, StoreSources, Unit, UnitGraph, UnitId, UnitKind, implicit,
 };
@@ -4477,6 +4478,9 @@ impl BodyIds for NativeToolchainBodyIds<'_> {
     }
 
     fn crate_fact(&self, item: ItemKey) -> Option<BodyRead> {
+        if is_synthetic_item_key(item) {
+            return None;
+        }
         match self.crate_row(item) {
             Some((_, true)) => Some(self.toolchain_read),
             Some((crate_key, false)) => Some(BodyRead {

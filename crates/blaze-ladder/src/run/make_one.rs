@@ -53,6 +53,7 @@ use blaze_build::vtable::{MAX_WITNESS_BOUNDS, PolyWitnessBound};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::cap::{CompactVec, String as CapString, Vec as CapVec};
 use crate::front2::poly_canon::analyze_witness_plan;
+use blaze_build::synthetic_item::{OPAQUE_THIN_FOREIGN_KEY, is_synthetic_item_key};
 use crate::guarded::{Covariant, dedup_sorted, format_into, guard};
 
 #[cfg(any(test, feature = "testing"))]
@@ -75,7 +76,7 @@ pub use crate::symbols::CallContextKey;
 use blaze_core::wait::Clock as _;
 use crate::front2::poly_canon::{
     AdtDefInput, AdtParamUse, AnalysisFacts, ArgInfo, CanonLevel, FnAnalysis, NoFacts,
-    OPAQUE_THIN_FOREIGN_KEY, ParamKind, WitnessFreePlan, analyze_adt_graph, analyze_checked_body,
+    ParamKind, WitnessFreePlan, analyze_adt_graph, analyze_checked_body, analyze_witness_plan,
     analyze_witness_free_plan, canonicalize_instance_key, canonicalize_instance_to_ground,
     propagate_call_graph,
 };
@@ -2366,12 +2367,14 @@ fn held_owners_slice<'a, P: FrontEnd>(
         }
         let node = ground.node(t).map_err(malformed)?;
         if let blaze_typeck::PNode::FnDef(item, _) = node
+            && !is_synthetic_item_key(item)
             && (with alloc = alloc { seen_items.insert(item) })
         {
             with alloc = alloc { items.push(item); }
         }
         if let blaze_typeck::PNode::Dynamic(bounds) = node
             && let Some(principal) = blaze_typeck::object_principal(ground, bounds)
+            && !is_synthetic_item_key(principal)
             && (with alloc = alloc { seen_objects.insert(principal) })
         {
             with alloc = alloc { objects.push(principal); }
@@ -3738,7 +3741,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
         work.reads.ask_poly_body_text(function.key, trampoline.poly_digest);
         let tables = &trampoline.tables[..usize::from(trampoline.table_count)];
         for &table in tables {
-            if table.principal != blaze_build::vtable::WITNESS_LAYOUT_PRINCIPAL {
+            if !is_synthetic_item_key(table.principal) {
                 let _ = adts.object_trait(table.principal);
             }
         }

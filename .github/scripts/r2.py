@@ -18,6 +18,7 @@ every byte against the pinned hash (versions.rs, library.rs, serve/native.rs, ll
     r2.py '{"kind": "release", "tag": "v0.20261105.1", "dir": "out"}'
     r2.py '{"kind": "native", "dir": "llvm"}'          # every *.tar.xz under dir
     r2.py '{"kind": "channels", "dir": "channels"}'    # the files stable and canary in dir
+    r2.py '{"kind": "channels", "dir": "channels", "canary_only": true}'
     r2.py '{..., "run": true}'                         # put via S3 if R2_* env set, else wrangler
     r2.py '{..., "run": true, "s3": true}'             # put via aws s3api using R2_* env vars
 
@@ -74,6 +75,7 @@ class Input:
     tag: str = ""
     run: bool = False
     s3: bool = False
+    canary_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,7 +186,7 @@ def planned(it: Input) -> list[Put]:
         puts = [Put(f"native/{p.name}", p, IMMUTABLE, content_type(p.name)) for p in files]
     else:
         puts = []
-        for channel in CHANNELS:
+        for channel in ("canary",) if it.canary_only else CHANNELS:
             p = root / channel
             if not p.is_file() or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?\n", p.read_text()):
                 sys.exit(f"r2.py: {p} is not the version the {channel} channel names and a newline")

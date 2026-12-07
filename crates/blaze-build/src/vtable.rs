@@ -30,6 +30,10 @@ use blaze_lir::func::Conv;
 use blaze_lir::{BlockKind, Builder, Flags, Full, IntCond, Op, Ty, Value};
 use blaze_own::Alloc;
 use blaze_typeck::{CheckError, ItemKey, List, PNode, PTy, PTys, PortableTys, UintTy};
+pub use crate::synthetic_item::{
+    AUTO_ONLY_PRINCIPAL, VWT_ENUM_TAG_ITEM, WITNESS_LAYOUT_PRINCIPAL,
+    witness_byval_foreign_key, witness_byval_param_index,
+};
 
 use crate::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
 use crate::layout::{Layout, LayoutFacts};
@@ -300,10 +304,6 @@ impl<'a> Shape<'a> {
     }
 }
 
-/// Sentinel principal for a trait object of auto traits alone (e.g. `dyn Send + Sync`), whose
-/// vtable contains only the 3-word `[drop_in_place, size, align]` header.
-pub const AUTO_ONLY_PRINCIPAL: ItemKey = ItemKey(0);
-
 /// A table a built function takes the address of (`RefKind::Vtable`, by place in
 /// `Built::vtables`): the concrete type and the principal trait with its arguments after `Self`,
 /// types of the ground table. Placement makes the record ([`Shape::of`], [`Vtable::build`],
@@ -545,9 +545,6 @@ impl<A: Allocator + Copy> Vtable<A> {
 /// Header word count of a [`PolyWitness`] table.
 pub const WITNESS_HEADER_WORDS: u32 = 6;
 
-/// Principal with no dispatch slots for witnesses used only for value operations.
-pub const WITNESS_LAYOUT_PRINCIPAL: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vwl1"));
-
 /// Byte offset of the `drop_in_place` function pointer inside a [`PolyWitness`] table (word 0).
 pub const WITNESS_DROP_OFFSET: i32 = 0;
 
@@ -584,9 +581,6 @@ impl SinglePayloadTagSpec {
         Ok(Self::Direct { tag_bytes })
     }
 }
-
-/// Synthetic C ABI leaf named solely by the operation and tag layout.
-pub const VWT_ENUM_TAG_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vwe1"));
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VwtEnumTag {
@@ -746,31 +740,6 @@ fn tag_addr<A: Allocator + Copy>(b: &mut Builder<A, Full>, addr: Value, offset: 
 /// Hard cap on hidden `*const PolyWitness` parameters passed to one witness-erased generic body
 /// (Rule 18: guarantees witness pointers fit in registers alongside normal arguments).
 pub const MAX_WITNESS_BOUNDS: usize = 4;
-
-/// Synthetic foreign `ItemKey` prefix for Phase 3 by-value witness-erased generic type parameters.
-///
-/// The low 32 bits encode the erased generic parameter index (`0..MAX_GENERIC_PARAMS`) so distinct
-/// by-value witness parameters (`fn foo<T: A, U: B>(x: T, y: U)`) each bind to their own
-/// `*const PolyWitness` table while preserving `PNode::Foreign` thin-pointer semantics everywhere.
-pub const WITNESS_BYVAL_KEY_PREFIX: u128 = 0xB1A2_E000_5754_4256_0000_0000_0000_0000;
-
-/// Constructs the synthetic [`ItemKey`] representing by-value witness-erased generic parameter
-/// `param_index` inside a 1× compiled [`crate::WITNESS_BODY_ITEM`] body.
-#[inline]
-pub const fn witness_byval_foreign_key(param_index: u32) -> ItemKey {
-    ItemKey(WITNESS_BYVAL_KEY_PREFIX | (param_index as u128))
-}
-
-/// If `key` is a synthetic by-value witness-erased parameter key from
-/// [`witness_byval_foreign_key`], returns its `param_index`.
-#[inline]
-pub const fn witness_byval_param_index(key: ItemKey) -> Option<u32> {
-    if (key.0 & !0xFFFF_FFFFu128) == WITNESS_BYVAL_KEY_PREFIX {
-        Some((key.0 & 0xFFFF_FFFF) as u32)
-    } else {
-        None
-    }
-}
 
 /// One trait bound carried by a hidden `*const PolyWitness` parameter into a 1× witness-erased
 /// generic function body (`fn<T: Tr1 + Tr2>(&T | &mut T | *const T | *mut T | &Box<T>)`).

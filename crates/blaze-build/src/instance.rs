@@ -372,7 +372,7 @@ pub fn closure_method_key_args(instance: Instance, ground: &mut PortableTys<'_>,
 /// The shim has the plain fn pointer ABI (no hidden `&Location` parameter), materializes a
 /// `Location` row for `target`'s own definition site (`Adts::def_site(target)`), and calls
 /// `target` directly with that location passed last.
-pub const REIFY_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build rfy1"));
+pub use crate::synthetic_item::REIFY_SHIM_ITEM;
 
 /// The `ReifyShim` instance of `#[track_caller]` fn `callee`:
 /// `Instance { item: REIFY_SHIM_ITEM, args: [PNode::FnDef(callee.item, callee.args)] }`.
@@ -414,7 +414,7 @@ pub fn reify_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scrat
 /// The shim takes `(data_ptr: *mut Self, args..)` where `data_ptr` points to the concrete
 /// receiver in memory (e.g. a `Box`'s heap allocation), reads/moves the concrete `Self` out by
 /// value according to its Rust ABI, and calls `target` directly.
-pub const VTABLE_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vts1"));
+pub use crate::synthetic_item::VTABLE_SHIM_ITEM;
 
 /// The `VTableShim` instance wrapping concrete by-value callee `callee`:
 /// `Instance { item: VTABLE_SHIM_ITEM, args: [PNode::FnDef(callee.item, callee.args)] }`.
@@ -456,7 +456,7 @@ pub fn vtable_shim_key_args(target: Instance, ground: &mut PortableTys<'_>, scra
 /// The shim has C `main`'s signature `extern "C" fn(argc: i32, argv: *const *const c_char) -> i32`,
 /// ignores its arguments, calls `test()`, passes the returned value to
 /// `<R as Termination>::report`, and returns the resulting `ExitCode` byte zero-extended to `i32`.
-pub const TEST_REPORT_SHIM_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build trs1"));
+pub use crate::synthetic_item::TEST_REPORT_SHIM_ITEM;
 
 /// The test report shim instance wrapping monomorphic test fn `test`:
 /// `Instance { item: TEST_REPORT_SHIM_ITEM, args: [PNode::FnDef(test, List::EMPTY)] }`.
@@ -493,7 +493,7 @@ pub fn test_report_shim_key_args(ground: &mut PortableTys<'_>) -> Result<List, B
 /// Carries ZERO generic substitutions (`owner`'s args are `List::EMPTY`), so every
 /// monomorphization `(owner, [T1])`, `(owner, [T2])`, `(owner, [T3])` calls the EXACT SAME single
 /// monomorphic `Instance` and compiles/caches the shared region body 1× (Rules 21, 25).
-pub const MONO_OUTLINE_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build mol1"));
+pub use crate::synthetic_item::MONO_OUTLINE_ITEM;
 
 /// Decoded identity of a [`MONO_OUTLINE_ITEM`] instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -558,7 +558,7 @@ pub fn mono_outline_key_args(target: MonoOutlineTarget, ground: &mut PortableTys
 /// `held_owners_slice` automatically demand `FrontEnd::object_table(principal)` before lowering
 /// and keeps the instance name 100% self-describing across `symbols.rs` and `body_ids::each_item`
 /// with zero key collision against monomorphic `(owner, concrete_args)` (Rules 21, 25).
-pub const WITNESS_BODY_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build wtb2"));
+pub use crate::synthetic_item::WITNESS_BODY_ITEM;
 
 /// Decoded identity of a [`WITNESS_BODY_ITEM`] instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -79,6 +79,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 pub use blaze_run::parent::Read;
 use blaze_typeck::ItemKey;
+pub use blaze_build::synthetic_item::is_synthetic_item_key;
 
 use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
@@ -1000,7 +1001,7 @@ impl fmt::Display for NameError {
 
 impl core::error::Error for NameError {}
 
-/// Each item an instance name holds, in the name's order, WITHOUT a ground table: the item
+/// Each crate-backed item an instance name holds, in name order, without a ground table: the item
 /// itself, then per DISTINCT node the key its tag carries (symbols.rs' table: 12 ADT, 13 fn
 /// item, 17 a `dyn`'s principal, 18 a `dyn`'s projection's trait, 19 auto trait, 20 closure's
 /// owner, 23 coroutine's owner). A node is written once however often the arguments reach it,
@@ -1008,20 +1009,13 @@ impl core::error::Error for NameError {}
 /// at two arguments is two nodes). The nodes are a flat stream, each a tag, its payload, a
 /// child count and its children's references, so no tree is rebuilt; every reference is
 /// checked to point before its node.
-/// Returns `true` iff `item` is a compiler-synthesized shim head (`REIFY_SHIM_ITEM`,
-/// `VTABLE_SHIM_ITEM`, or `TEST_REPORT_SHIM_ITEM`) that belongs to no user crate; its real
-/// target item(s) live in the instance's `name` bytes.
-pub fn is_synthetic_shim_item(item: ItemKey) -> bool {
-    item == blaze_build::REIFY_SHIM_ITEM
-        || item == blaze_build::VTABLE_SHIM_ITEM
-        || item == blaze_build::TEST_REPORT_SHIM_ITEM
-        || item == blaze_build::MONO_OUTLINE_ITEM
-        || item == blaze_build::WITNESS_BODY_ITEM
-        || item == blaze_build::vtable::VWT_ENUM_TAG_ITEM
-}
-
 pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameError> {
     let name = crate::symbols::instance_without_context(name);
+    let mut crate_item = |item| {
+        if !is_synthetic_item_key(item) {
+            each(item);
+        }
+    };
     let key_at = |at: usize| -> Result<ItemKey, NameError> {
         let bytes = name.get(at..at + 16).ok_or(NameError::Truncated { at })?;
         let mut wide = [0u8; 16];
@@ -1032,10 +1026,7 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
         let bytes = name.get(at..at + 4).ok_or(NameError::Truncated { at })?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     };
-    let head = key_at(0)?;
-    if !is_synthetic_shim_item(head) {
-        each(head);
-    }
+    crate_item(key_at(0)?);
     // The item's key (16) and the count of arguments (4); at no argument, nothing more.
     let args = u32_at(16)? as usize;
     let mut at = 20;
@@ -1059,11 +1050,7 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
             _ => return Err(NameError::Tag { tag, at }),
         };
         if keyed {
-            let item = key_at(at + 1)?;
-            // Synthetic polymorphization markers (`OpaqueThin`, `WitnessByVal`) have no user crate.
-            if !crate::front2::poly_canon::is_synthetic_poly_foreign_key(item) {
-                each(item);
-            }
+            crate_item(key_at(at + 1)?);
         }
         // The tag, the payload, the child count, then each child's reference.
         let kids = u32_at(at + 1 + payload)? as usize;
@@ -2623,7 +2610,7 @@ impl<'a> Walk<'a> {
 fn declared_all_toolchain(declared: &DeclaredList<'_>, ids: &dyn BodyIds) -> bool {
     for i in 0..declared.len() {
         let (callee, callee_name) = declared.row(i);
-        if !is_synthetic_shim_item(callee) && ids.class(callee) != CodeClass::Toolchain {
+        if !is_synthetic_item_key(callee) && ids.class(callee) != CodeClass::Toolchain {
             return false;
         }
         let mut all_toolchain = true;
@@ -3158,22 +3145,69 @@ mod tests {
         let last = name.len() - 4;
         name[last] = 1;
         assert_eq!(each_item(&name, |_| {}), Err(NameError::Ref { at: last }));
+    }
 
-        // Synthetic polymorphization foreign markers (`OpaqueThin`, `WitnessByVal`) have no
-        // defining user crate and MUST be skipped by `each_item` so Rule 21 crate-fact lookup
-        // never turns Phase 2/3 witness instances into unbuilt stubs.
-        for synthetic in [
-            crate::front2::poly_canon::OPAQUE_THIN_FOREIGN_KEY,
-            blaze_build::vtable::witness_byval_foreign_key(0),
-            blaze_build::vtable::witness_byval_foreign_key(4),
-        ] {
-            let synthetic_name = name_of(TWICE, Some(synthetic.0), alloc);
+    #[test]
+    fn synthetic_name_keys_require_no_crate_fact() {
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the test's frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let ids = Ids::new([0, 0]);
+        let builder = builder();
+        let producer = blaze_ids::producer::Producers::for_tests(b"synthetic name keys").get::<CodeBuilder>();
+        let tabled = ItemKey(LEAF);
+        let key = |name: &[u8]| instance_key(crate::symbols::fn_symbol_of_name(name), tabled, name, &ids, &builder, &producer, alloc);
+
+        let mut items = Covariant::new(CapVec::new(), alloc);
+        for synthetic in blaze_build::synthetic_item::FIXED_KEYS.iter().copied().chain([
+            blaze_build::synthetic_item::witness_byval_foreign_key(0),
+            blaze_build::synthetic_item::witness_byval_foreign_key(4),
+            blaze_build::synthetic_item::witness_byval_foreign_key(u32::MAX),
+        ]) {
+            assert!(ids.crate_fact(synthetic).is_none());
+            let tag = match synthetic {
+                blaze_build::synthetic_item::WITNESS_LAYOUT_PRINCIPAL
+                | blaze_build::synthetic_item::AUTO_ONLY_PRINCIPAL => 17,
+                blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY => 24,
+                _ if blaze_build::synthetic_item::witness_byval_param_index(synthetic).is_some() => 24,
+                _ => 13,
+            };
+            let mut synthetic_name = name_of(LEAF, Some(synthetic.0), alloc);
+            synthetic_name[24] = tag;
             items.clear();
             with alloc = alloc {
-                each_item(&synthetic_name, |item| items.push(item)).expect("synthetic poly foreign key name");
+                each_item(&synthetic_name, |item| items.push(item)).expect("synthetic argument name");
             }
-            assert_eq!(items.as_slice(), &[ItemKey(TWICE)], "synthetic marker {synthetic:?} must not emit a crate fact");
+            assert_eq!(items.as_slice(), &[ItemKey(LEAF)], "synthetic marker {synthetic:?} must not emit a crate fact");
+            assert!(key(synthetic_name.as_slice()).is_some(), "could not key argument {synthetic:?}");
+
+            let mut synthetic_head = name_of(synthetic.0, Some(LEAF), alloc);
+            synthetic_head[24] = 13;
+            assert!(key(synthetic_head.as_slice()).is_some(), "could not key head {synthetic:?}");
         }
+
+        let mut real_foreign = name_of(LEAF, Some(0xC0FF), alloc);
+        real_foreign[24] = 24;
+        assert!(key(real_foreign.as_slice()).is_none(), "a real foreign type still requires its crate fact");
+
+        // Encode the same layout-only bound used by witness-erased collections.
+        let mut ground = PortableTys::new_in(alloc);
+        let erased = ground.intern(blaze_typeck::PNode::Foreign(blaze_build::synthetic_item::witness_byval_foreign_key(0))).unwrap();
+        let erased_args = ground.intern_list(&[erased]).unwrap();
+        let bound = blaze_build::vtable::PolyWitnessBound {
+            param_index: 0,
+            principal: blaze_build::synthetic_item::WITNESS_LAYOUT_PRINCIPAL,
+            args: blaze_typeck::List::EMPTY,
+        };
+        let witness = blaze_build::instance::witness_body_instance(tabled, erased_args, &[bound], &mut ground).unwrap();
+        let mut encoded = AVec::new_in(alloc);
+        crate::symbols::encode_instance(witness.item, witness.args, ground.view(), alloc, &mut encoded).unwrap();
+        assert!(key(encoded.as_slice()).is_some(), "could not key a layout-only witness body");
+        let mut walk = Walk::new_in(alloc);
+        let mut store = MemoryStore::new_in(alloc);
+        let mut model = Model { alloc, calls: 0 };
+        walk.run((tabled, encoded.as_slice()), &ids, &mut store, &builder, &producer, &mut model, &Toy, 64)
+            .expect("a layout-only witness body walks without a crate fact for its principal");
     }
 
     /// The polymorphic recursion model: `fn r<T>() { r::<(T,)>() }` (rustc: "reached the

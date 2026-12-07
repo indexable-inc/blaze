@@ -221,6 +221,7 @@ pub mod hot_schema;
 pub mod hot_sig;
 pub mod imports;
 pub mod instance;
+pub mod synthetic_item;
 pub mod intrinsics;
 pub mod layout;
 pub mod coroutine_niche;
