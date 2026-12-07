@@ -11,7 +11,6 @@
 				"fox curl idle",
 				"fox curl sad",
 				"fox curl sigh",
-				"fox lie idle",
 				"fox sit content",
 				"fox sit idle",
 				"fox sit sad",
@@ -179,7 +178,6 @@
 			"worst": 0.043321845263225515,
 			"at": "robot pat, 4.85 s",
 			"acts": [
-				"robot comfort",
 				"robot gaugeLook",
 				"robot gaugeTap",
 				"robot idle",
@@ -228,39 +226,10 @@
 		{
 			"kind": "into",
 			"who": "fox",
-			"part": "foxHead",
-			"into": "the ground",
-			"worst": 0.01845967622768266,
-			"at": "(1.14, 0.08, 1.86), scene comfort, 18.35 s",
-			"acts": [
-				"fox curl idle",
-				"fox curl sad",
-				"fox curl sigh",
-				"fox lie idle",
-				"fox lie press"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
 			"part": "foxJaw",
 			"into": "the ground",
-			"worst": 0.022701031494210794,
-			"at": "(1.20, 0.08, 1.86), scene comfort, 12.63 s",
-			"acts": [
-				"fox curl idle",
-				"fox curl sad",
-				"fox curl sigh",
-				"fox lie idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxLFu",
-			"into": "the ground",
-			"worst": 0.0020871594565314427,
-			"at": "(-0.20, 0.03, 3.31), fox curl at warm, 1.47 s",
+			"worst": 0.003136515521780195,
+			"at": "(0.07, 0.04, 3.53), fox curl at watch, 4.30 s",
 			"acts": [
 				"fox curl idle"
 			]
@@ -273,7 +242,7 @@
 			"worst": 7,
 			"at": "the second to scene greet, 6.55 s",
 			"acts": [
-				"fox stand wiggle"
+				"fox curl idle"
 			]
 		},
 		{
@@ -288,30 +257,60 @@
 			]
 		},
 		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxJaw",
-			"into": "desk-crate",
-			"worst": 0.01022431936126722,
-			"at": "(0.85, 0.51, 1.28), scene greet, 1.63 s",
-			"acts": [
-				"fox stand walking",
-				"fox stand walking nest > beside"
-			]
-		},
-		{
 			"kind": "pop",
 			"who": "fox",
 			"part": "nose",
 			"into": "",
-			"worst": 0.0496,
-			"at": "scene greet, 9.77 s",
+			"worst": 0.04114060470344405,
+			"at": "fox routes 9/26: markOut > hearthDry > markOut > hearth > markOut > watch > markOut, 5.47 s",
 			"acts": [
+				"fox curl idle",
+				"fox curl sad",
 				"fox sit beg",
+				"fox stand idle",
+				"fox stand jump",
+				"fox stand walking",
+				"fox stand walking beside > burrow",
+				"fox stand walking beside > clover",
+				"fox stand walking beside > hearthDry",
 				"fox stand walking beside > spanner",
-				"fox stand walking hearthDry > burrow",
+				"fox stand walking burrow > beside",
+				"fox stand walking burrow > mark",
+				"fox stand walking burrow > markOut",
+				"fox stand walking burrow > nest",
+				"fox stand walking burrow > warm",
+				"fox stand walking burrow > watch",
+				"fox stand walking clover > nest",
+				"fox stand walking clover > pool",
+				"fox stand walking hearth > mark",
+				"fox stand walking hearthDry > beside",
+				"fox stand walking hearthDry > log",
+				"fox stand walking hearthDry > markOut",
+				"fox stand walking hearthDry > pool",
+				"fox stand walking log > beside",
+				"fox stand walking log > clover",
+				"fox stand walking log > pool",
+				"fox stand walking log > warm",
 				"fox stand walking mark > clover",
-				"fox stand wiggle"
+				"fox stand walking mark > hearth",
+				"fox stand walking markOut > burrow",
+				"fox stand walking markOut > clover",
+				"fox stand walking markOut > hearthDry",
+				"fox stand walking markOut > log",
+				"fox stand walking markOut > nest",
+				"fox stand walking markOut > spanner",
+				"fox stand walking nest > burrow",
+				"fox stand walking pool > burrow",
+				"fox stand walking pool > hearthDry",
+				"fox stand walking pool > mark",
+				"fox stand walking pool > watch",
+				"fox stand walking spanner > pool",
+				"fox stand walking spanner > watch",
+				"fox stand walking warm > burrow",
+				"fox stand walking warm > clover",
+				"fox stand walking watch > burrow",
+				"fox stand walking watch > hearthDry",
+				"fox stand walking watch > pool"
 			],
 			"note": "Raised from 29.3 mm (scene greet, 9.77 s) by hand: that was the head fit's last point, the right ear's tip since the ears joined the fit, read as the nose. The nose is now read by name (behave.ts HEAD_FIT_NOSE); on the same tree it pops 49.5 mm at a fox route's start, as it did before, unmeasured. The fox lane's: bring it back to 29.3 mm or under."
 		},
@@ -320,8 +319,8 @@
 			"who": "robot",
 			"part": "robotForeR",
 			"into": "fox foxHead",
-			"worst": 0.007542612763566756,
-			"at": "(0.33, 0.63, 2.01), scene greet, 9.78 s",
+			"worst": 0.006382661941457979,
+			"at": "(0.34, 0.64, 2.04), scene greet, 9.58 s",
 			"acts": [
 				"robot pat; fox stand wiggle"
 			]
@@ -332,7 +331,7 @@
 			"part": "foxHips",
 			"into": "the ground",
 			"worst": 0.003872854346265081,
-			"at": "(0.96, 0.10, 1.86), scene pet, 18.35 s",
+			"at": "(0.96, 0.10, 1.86), scene pet, 18.37 s",
 			"acts": [
 				"fox sit beg",
 				"fox sit content",
@@ -376,40 +375,6 @@
 			"at": "(-1.58, 0.60, 0.73), scene roof, 47.28 s",
 			"acts": [
 				"robot walking; fox stand walking"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxHead",
-			"into": "desk-crate",
-			"worst": 0.01067502074819937,
-			"at": "(0.83, 0.51, 1.36), scene greet, 2.17 s",
-			"acts": [
-				"fox stand walking"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxHead",
-			"into": "the roof's top",
-			"worst": 0.006728315543949037,
-			"at": "(-2.56, 2.99, -2.95), scene roof, 89.87 s",
-			"acts": [
-				"fox curl idle"
-			]
-		},
-		{
-			"kind": "into",
-			"who": "fox",
-			"part": "foxLFu",
-			"into": "the roof's top",
-			"worst": 0.0032147307934189406,
-			"at": "(-2.82, 3.00, -2.79), scene roof, 90.62 s",
-			"acts": [
-				"fox curl idle",
-				"fox lie idle"
 			]
 		}
 	]

@@ -1139,6 +1139,23 @@ export class Hull {
 		return out;
 	}
 	/**
+	 * Whether a ball of radius `r` at `p` is surely clear of each of `among` and of every raised place's plate: its box
+	 * meets none of their boxes (the boxes `solidsNear` picks solids by, with the blocks under the places a solid holds
+	 * up, and each plate's footprint from its top down `TOP_DEPTH`). True means `ballOut` of any ball inside it is null; false only that it may not be: a solver tests
+	 * a bone's few places in one go by it, and each place by `ballOut` only where it is false.
+	 */
+	ballClear(p: V3, r: number, among: readonly Solid[]): boolean {
+		const meets = (lo: V3, hi: V3) => p[0] + r > lo[0] && p[0] - r < hi[0] && p[1] + r > lo[1] && p[1] - r < hi[1] && p[2] + r > lo[2] && p[2] - r < hi[2];
+		for (const s of among) {
+			const b = boxOf(s);
+			if (meets(b.lo, b.hi)) return false;
+			// (Above its lowest place's plate it is a block under each of its places: `solidAt`.)
+			for (const { at, top } of this.holds.get(s) ?? []) if (meets([at.x0, -1e3, at.z0], [at.x1, top, at.z1])) return false;
+		}
+		for (const { at, top } of this.raised) if (meets([at.x0, top - TOP_DEPTH, at.z0], [at.x1, top, at.z1])) return false;
+		return true;
+	}
+	/**
 	 * The way out of the world's solids for a ball of radius `r` at `p`, as the check measures a mesh in them
 	 * (`solidAt`, the same world): each of `among` (`solidsNear`) it is within `r` of pushes it out along that
 	 * solid's distance's gradient, by what it lacks, one after another from where the last left it; then each raised

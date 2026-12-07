@@ -22,6 +22,9 @@
  *                                                        (behave.ts \`Sim.fault('reach')\`): must FAIL
  *   bun scripts/hero-reach-check.ts --ratchet --only 'scene pet'
  *                                                        a quick partial ratchet: only those parts (see ONLY)
+ *   bun scripts/hero-reach-check.ts --ratchet --only changed
+ *                                                        only the parts the change since the map reaches (scripts/part-map.ts:
+ *                                                        a whole ratchet that passes writes scripts/hero-reach-map.json)
  *   bun scripts/hero-reach-check.ts                      every act's hand, worst p95 first
  *   bun scripts/hero-reach-check.ts --at thornPull [--part 'scene thorn'] [--every 0.25] [--seed 2]
  *                                                        that act step by step: each hand asked for and as drawn, its
@@ -37,10 +40,8 @@ import { robotBody, robotHead } from '../client/lib/hero/rig';
 import { layWorld } from '../client/lib/hero/scene';
 import { SOLIDS } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
+import { CONTROLS, changedParts, light, readMap, recorder, runPart } from './part-map';
 import { type Part, robotActParts, sceneParts, spellPart, worksParts } from './hero-rehearsal';
-
-// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
-await heavyProcess('hero-reach-check');
 
 const arg = (name: string): string | undefined => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -114,6 +115,29 @@ function measure(p: Part): Entry[] {
 const cm = (x: number) => `${(x * 100).toFixed(1).padStart(5)} cm`;
 const show = (e: Entry) => `${e.key}: p50 ${cm(e.p50)}, p95 ${cm(e.p95)}, ${e.over.toFixed(2)} s over ${MISS * 100} cm at most (${e.steps} steps; worst ${e.worstAt})`;
 
+/**
+ * `--only <name>[,<name>...]`: those parts of the rehearsal alone (a part's whole name or its first words: `scene pet`,
+ * `works feeder`, `robot`). With `--ratchet` it is a quick partial ratchet for a change to those parts: new and worse
+ * entries are held as ever, gone ones are not told (the other parts did not run), `--shrink` is refused, and (collide)
+ * the seeded minutes are skipped. check:hero always runs the whole. `--only changed`: the parts the change since the map
+ * reaches (`CHANGED`).
+ */
+const ONLY = arg('only')?.split(',').map((s) => s.trim());
+if (ONLY && has('shrink')) throw new Error('--only with --shrink: the baseline only gets tighter from a whole run');
+/** Which parts ran which lines (scripts/part-map.ts): written by a whole ratchet that passes, read by `--only changed`. */
+const MAP = new URL('./hero-reach-map.json', import.meta.url).pathname;
+/** `--only changed`: the parts the change since the map reaches, or every part (`run` null, a whole run) when it cannot tell. */
+const CHANGED = ONLY?.join(',') === 'changed' ? changedParts(readMap(MAP), MAP, import.meta.path, PARTS.map((p) => p.name), `seed ${SEED}`) : undefined;
+if (CHANGED) for (const l of CHANGED.told) console.log(l);
+if (CHANGED?.run?.size === 0) {
+	console.log('PASS: the change reaches no part');
+	process.exit(0);
+}
+/** A partial run of a few parts, and each of its parts' processes, takes no heavy slot (part-map.ts `light`). */
+const LIGHT = light(CHANGED);
+// One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
+if (!LIGHT) await heavyProcess('hero-reach-check');
+
 // One part, as one of the processes that run them: its entries as JSON on the last line.
 const ONE = arg('one');
 if (ONE !== undefined) {
@@ -174,26 +198,22 @@ if (AT !== undefined) {
 	process.exit(0);
 }
 
-/**
- * `--only <name>[,<name>...]`: those parts of the rehearsal alone (a part's whole name or its first words: `scene pet`,
- * `works feeder`, `robot`). With `--ratchet` it is a quick partial ratchet for a change to those parts: new and worse
- * entries are held as ever, gone ones are not told (the other parts did not run), `--shrink` is refused, and (collide)
- * the seeded minutes are skipped. check:hero always runs the whole.
- */
-const ONLY = arg('only')?.split(',').map((s) => s.trim());
-if (ONLY && has('shrink')) throw new Error('--only with --shrink: the baseline only gets tighter from a whole run');
-const todo = PARTS.map((p, i) => [p, i] as const).filter(([p]) => !ONLY || ONLY.some((o) => p.name === o || p.name.startsWith(`${o} `))).map(([, i]) => i);
+/** Only some of the parts run: a partial ratchet. */
+const PARTIAL = ONLY !== undefined && CHANGED?.run !== null;
+const chosen = (name: string) => (CHANGED ? CHANGED.run === null || CHANGED.run.has(name) : !ONLY || ONLY.some((o) => name === o || name.startsWith(`${o} `)));
+const todo = PARTS.map((p, i) => [p, i] as const).filter(([p]) => chosen(p.name)).map(([, i]) => i);
 if (!todo.length) throw new Error(`--only ${ONLY}: no part (${PARTS.map((p) => p.name).join(', ')})`);
 const t0 = performance.now();
 const base: Baseline | null = has('ratchet') ? await Bun.file(BASELINE).json() : null;
+/** A whole ratchet that passes records the map (scripts/part-map.ts): every part run probed. */
+const RECORD = base && !PARTIAL && !PLANT ? recorder(MAP, import.meta.path, PARTS.map((p) => p.name), `seed ${SEED}`) : null;
 const runs: Entry[][] = [];
 let next = 0;
 const worker = async () => {
 	while (next < todo.length) {
 		const i = todo[next++];
-		const child = Bun.spawn(['bun', import.meta.path, '--one', String(i), '--seed', String(SEED), ...(PLANT ? ['--plant', PLANT] : [])], { stdout: 'pipe', stderr: 'inherit' });
-		const out = await new Response(child.stdout).text();
-		if ((await child.exited) !== 0) throw new Error(`hero-reach-check: part "${PARTS[i].name}" failed`);
+		const out = await runPart(import.meta.path, ['--one', String(i), '--seed', String(SEED), ...(PLANT ? ['--plant', PLANT] : []), ...(LIGHT ? ['--light'] : [])], RECORD?.probe((PARTS[i] as Part).name));
+		if (out === null) throw new Error(`hero-reach-check: part "${PARTS[i].name}" failed`);
 		runs[i] = JSON.parse(out.trim().split('\n').at(-1) as string) as Entry[];
 	}
 };
@@ -214,12 +234,12 @@ if (!base) {
 	const fresh = now.filter((e) => !known.has(e.key) && e.p95 > MISS);
 	const worse = now.filter((e) => known.has(e.key) && e.p95 > (known.get(e.key) as Entry).p95 + SLACK);
 	const better = now.filter((e) => known.has(e.key) && e.p95 < (known.get(e.key) as Entry).p95 - SLACK);
-	const gone = ONLY ? [] : base.entries.filter((e) => !byKey.has(e.key));
+	const gone = PARTIAL ? [] : base.entries.filter((e) => !byKey.has(e.key));
 	for (const e of fresh) console.log(`  NEW    ${show(e)}`);
 	for (const e of worse) console.log(`  WORSE  ${show(e)}; the baseline's p95 ${cm((known.get(e.key) as Entry).p95)}`);
 	for (const e of better) console.log(`  BETTER ${show(e)}; the baseline's p95 ${cm((known.get(e.key) as Entry).p95)}`);
 	for (const e of gone) console.log(`  GONE   ${e.key}: no longer played`);
-	console.log(`ratchet: ${now.length} act hands against ${known.size} in the baseline: ${fresh.length} new misses, ${worse.length} worse, ${better.length} better, ${gone.length} gone${better.length + gone.length && !has('shrink') && !ONLY ? ' (run --ratchet --shrink to take them in)' : ''}${ONLY ? ` (partial: --only ${ONLY.join(',')})` : ''}`);
+	console.log(`ratchet: ${now.length} act hands against ${known.size} in the baseline: ${fresh.length} new misses, ${worse.length} worse, ${better.length} better, ${gone.length} gone${better.length + gone.length && !has('shrink') && !PARTIAL ? ' (run --ratchet --shrink to take them in)' : ''}${PARTIAL ? ` (partial: --only ${ONLY?.join(',')})` : ''}`);
 	failed = fresh.length + worse.length > 0;
 	if (has('shrink') && !failed) {
 		// (Each as measured now, but no looser than it was; one new to it taken in as it is.)
@@ -231,5 +251,10 @@ if (!base) {
 		console.log(`baseline: ${kept.length} act hands in ${BASELINE}`);
 	}
 }
+if (RECORD && !failed) {
+	const m = RECORD.write(CONTROLS.reach);
+	for (const l of m.told) console.log(l);
+	failed = !m.ok;
+} else RECORD?.drop();
 console.log(`${failed ? 'FAIL' : 'PASS'} in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT ? ` (planted ${PLANT}: a FAIL is the right answer)` : ''}`);
 process.exit(failed ? 1 : 0);

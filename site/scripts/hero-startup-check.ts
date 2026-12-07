@@ -24,6 +24,7 @@
  *   bun scripts/hero-startup-check.ts --measure --swap      # also the swap's pixel diff (below)
  *   bun scripts/hero-startup-check.ts --plant nopreload|serial|floor|slow   # a planted fault: the check must fail
  *   bun scripts/hero-startup-check.ts --base <site dir>     # the check against a built base tree, timed alternately (below)
+ *   bun scripts/hero-startup-check.ts --rev <commit> --base-rev <commit> --profiles phone --cache cold --runs 5   # two commits, each archived and built, timed alternately
  *
  * Profiles: `desktop` is 1440x900 at 2x, unthrottled; `phone` is 390x844 at 3x, touch, with Lighthouse's mobile
  * throttling (150 ms round trip, 1.6 Mbit/s down, 750 kbit/s up, the main thread 4x slower; the GPU is not slowed).
@@ -62,6 +63,7 @@ import { tmpdir } from 'node:os';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { brotliCompressSync, constants as zlib } from 'node:zlib';
+import { archiveSite } from './archive-site';
 import { type Browser, type BrowserContext, type CDPSession, chromium, type Page } from 'playwright-core';
 
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -540,6 +542,15 @@ async function measure(url: string, profile: Profile, cache: Cache, runs: number
 	return out;
 }
 
+/** `rev`'s site, archived past the shared checkout's half-written files and built: for --rev and --base-rev. */
+async function builtAt(rev: string): Promise<string> {
+	const { site } = await archiveSite(rev);
+	const b = Bun.spawnSync(['bun', 'run', 'build'], { cwd: site, stdout: 'ignore', stderr: 'pipe', timeout: 300_000 });
+	if (b.exitCode !== 0) throw new Error(`hero-startup-check: building ${rev} in ${site}: ${b.stderr.toString().trim().split('\n').slice(-5).join('\n')}`);
+	console.log(`hero-startup-check: ${rev} built in ${site}`);
+	return site;
+}
+
 const COLUMNS = ['ttfb', 'stillImg1', 'fcp', 'still', 'css1', 'homeJs1', 'heroJs0', 'heroJs1', 'adapter0', 'adapter1', 'device1', 'model', 'pipe0', 'pipe1', 'frame', 'live', 'moving'] as const;
 
 async function main() {
@@ -547,7 +558,7 @@ async function main() {
 	const runs = Number(arg('runs') ?? (measureOnly ? 5 : 3));
 	const plant = arg('plant') as Plant | undefined;
 	if (plant && plant !== 'nopreload' && !(plant in PLANTS)) throw new Error(`hero-startup-check: --plant ${plant}: nopreload, ${Object.keys(PLANTS).join(' or ')}`);
-	const dir = resolve(arg('dir') ?? SITE);
+	const dir = resolve(arg('rev') ? await builtAt(arg('rev')!) : (arg('dir') ?? SITE));
 	const label = arg('label') ?? (arg('url') ? 'live' : 'local');
 	const profiles = (arg('profiles') ?? 'desktop,phone').split(',') as Profile[];
 	const caches = (arg('cache') ?? 'cold,warm').split(',') as Cache[];
@@ -555,7 +566,7 @@ async function main() {
 	for (const p of profiles) for (const c of caches) if (measureOnly || has('profiles') || has('cache') || !(p === 'phone' && c === 'warm')) configs.push([p, c]);
 	const served = arg('url') ? null : serve(dir, plant, plant && plant !== 'nopreload' ? await plantedHero(dir, plant) : undefined);
 	const url = arg('url') ?? (await served!.url);
-	const baseDir = measureOnly ? undefined : (arg('base') ?? process.env.STARTUP_BASE);
+	const baseDir = measureOnly ? undefined : arg('base-rev') ? await builtAt(arg('base-rev')!) : (arg('base') ?? process.env.STARTUP_BASE);
 	const baseServed = baseDir ? serve(resolve(baseDir), undefined, undefined) : null;
 	const baseUrl = baseServed ? await baseServed.url : null;
 	const fails: string[] = [];
@@ -597,7 +608,8 @@ async function main() {
 				if (!(r.adapter0 < r.model)) fails.push(`${where}: the GPU adapter was asked for at ${Math.round(r.adapter0)} ms, after the meshes were built at ${Math.round(r.model)} ms (start-up in series)`);
 			}
 			const baseMed = baseGot.length ? { live: Math.round(median(baseGot.map((r) => r.live))), moving: Math.round(median(baseGot.map((r) => r.moving))) } : null;
-			if (baseMed) console.log(`base ${key} (median of ${baseGot.length}, alternating with these): live ${baseMed.live}, moving ${baseMed.moving}`);
+			// Every column of the base, as of this commit: which step a slower start grew in is read off the two lines.
+			if (baseMed) console.log(`base ${key} (median of ${baseGot.length}, alternating with these): ${COLUMNS.map((c) => { const v = Math.round(median(baseGot.map((r) => r[c] ?? Number.NaN))); return `${c} ${Number.isNaN(v) ? '-' : v}`; }).join(', ')}`);
 			for (const m of ['live', 'moving'] as const) {
 				if (med[m] <= b[m]) continue;
 				if (baseMed && med[m] <= baseMed[m] + LOAD_MARGIN[profile]) console.log(`${key}: ${m} at ${med[m]} ms is over its budget ${b[m]}, but within ${LOAD_MARGIN[profile]} ms of the base's ${baseMed[m]} timed alongside: the machine's load, not the change`);

@@ -40,7 +40,7 @@ import { OPENING, SPOTS, Sim, hidesFire } from '../client/lib/hero/behave';
 import { bodySolids } from '../client/lib/hero/body';
 import { FRAMES, type FrameName, cameraAxes, inFrame } from '../client/lib/hero/frames';
 import { frameView } from '../client/lib/hero/mount';
-import { STANDS, worksBalls } from '../client/lib/hero/projects';
+import { ARMS, FOOTING, STANDS, worksBalls } from '../client/lib/hero/projects';
 import { RB } from '../client/lib/hero/rig';
 import { FLOOR, SOLIDS, type Solid, WORKS } from '../client/lib/hero/world';
 
@@ -61,11 +61,12 @@ const solids = bodySolids(SOLIDS);
 const FEEDER = WORKS.feeder;
 
 /**
- * The way the robot plans from a to b (`Walker.plan`): round the solids only, since the robot keeps wide of nothing in
- * the works (`Walker.soft`), so a part lying across it is walked over.
+ * The way the robot plans from a to b (`Walker.plan`) round what it would rather not walk over (`Walker.soft`, projects.ts
+ * `worksSoft`): the standing feeder, and each thing given; straight through when there is no way round.
  */
-function wayFrom(a: [number, number], b: [number, number], _things: readonly Thing[]): [number, number][] | null {
-	return grid.path(a, b, []) as [number, number][] | null;
+function wayFrom(a: [number, number], b: [number, number], things: readonly Thing[]): [number, number][] | null {
+	const soft = [{ x: FEEDER.x, z: FEEDER.z, r: ARMS }, ...things.map((t) => ({ x: t.x, z: t.z, r: t.r + FOOTING }))];
+	return (grid.path(a, b, soft) ?? grid.path(a, b, [])) as [number, number][] | null;
 }
 /** From (x, z) to the side of solid s, flat; and whether s stands up to height y. */
 function sideDist(s: Solid, x: number, z: number): number {

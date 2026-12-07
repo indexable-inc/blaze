@@ -138,6 +138,11 @@ export class Grid {
 	private state: Uint8Array;
 	private heap: number[] = [];
 	private f: Float32Array;
+	/**
+	 * Each end of a path snapped to its own nearest open cell, whichever stretch of open cells that is in (scripts/
+	 * hero-nav-check.ts --plant pocket: its `walk back` rule must FAIL).
+	 */
+	blind = false;
 
 	/** `radius`: the walker's body. `slack`: what a path keeps clear beyond it, so a turn's arc has room. */
 	constructor(
@@ -230,6 +235,11 @@ export class Grid {
 		}
 		this.room = room;
 		return room;
+	}
+	/** Which stretch of joined open cells (x, z)'s cell is in (0: shut). */
+	roomAt(p: P2): number {
+		const [i, j] = this.cell(p[0], p[1]);
+		return i < 0 || j < 0 || i >= this.nx || j >= this.nz ? 0 : this.rooms()[j * this.nx + i];
 	}
 	/**
 	 * The open cell nearest to (x, z), within `within` metres of it, that can be walked to from `from` (and is not
@@ -328,11 +338,19 @@ export class Grid {
 	 * The way from `a` to `b` round everything, as corner points (the first is `a`, the last `b`), or null when there
 	 * is none. `a` and `b` themselves may lie in shut cells close to a thing (a mark at the terminal does): the path
 	 * then starts and ends with a short straight leg to the nearest open cell, which the mover walks under the exact test.
+	 * The two ends' cells are in one stretch of open cells where there is one within reach of both (`reachable`): the
+	 * nearest open cell to a fox standing close against the stack was one of three shut in between the stack's feet,
+	 * the yard's 31 cm off, and it stood there with no way anywhere for good.
 	 */
 	path(a: P2, b: P2, discs: readonly Disc[] = []): P2[] | null {
-		const s = this.snap(a[0], a[1], discs);
-		const e = this.snap(b[0], b[1], discs);
+		let s = this.snap(a[0], a[1], discs);
+		let e = this.snap(b[0], b[1], discs);
 		if (!s || !e) return null;
+		if (!this.blind && this.roomAt(s) !== this.roomAt(e)) {
+			const s2 = this.reachable(b, a[0], a[1], discs);
+			if (s2) s = s2;
+			else e = this.reachable(a, b[0], b[1], discs) ?? e;
+		}
 		const [si, sj] = this.cell(s[0], s[1]);
 		const [ei, ej] = this.cell(e[0], e[1]);
 		const nx = this.nx;

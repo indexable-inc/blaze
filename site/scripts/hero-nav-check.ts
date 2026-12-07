@@ -36,6 +36,9 @@
  *              fire story plays; over the run of seeds (10 minutes each or more), it went up of its own accord at all
  *   meadow     before anything walks, the way to every find from every fox spot keeps `MEADOW_ROOM` beyond the
  *              fox's body: nothing set down up the meadow may narrow it to a squeeze
+ *   walk back  before anything walks, from every place on the ground the fox's body fits, within reach of the yard's
+ *              open cells (nav.ts `Grid.snap`'s 1.2 m), there is a way to the hearth: no pocket of open cells nearer
+ *              than the yard holds it there
  * and it fails (exit 1) if any seed breaks any of them, printing for each kind of breach how many steps broke it and
  * where and when the first was.
  *
@@ -46,6 +49,8 @@
  *                                                          they once were: must FAIL on every seed (the whole-body plan
  *                                                          is what keeps the muzzle and the tail out of things)
  *   bun scripts/hero-nav-check.ts --plant tail             the tail made to ignore solids: must FAIL
+ *   bun scripts/hero-nav-check.ts --plant pocket           a path's ends snapped each to its nearest open cell,
+ *                                                          whatever stretch of cells that is in: `walk back` must FAIL
  *   bun scripts/hero-nav-check.ts --plant self             the robot's arms not kept out of its own body, and its
  *                                                          stretch straight up over its head: the sweep must FAIL
  *   bun scripts/hero-nav-check.ts --scene thorn@200 --minutes 5 --seeds 1
@@ -174,8 +179,10 @@ type Track = { robot: [number, number][]; fox: [number, number][] };
 
 function run(seed: number, track: Track | null, send: Target | null = null): { fails: Fail[]; stats: Record<string, number | string> } {
 	const FAULT = PLANT === 'tail' || PLANT === 'narrow' || PLANT === 'self' ? PLANT : null;
-	const known = PLANT && !FAULT ? SOLIDS.filter((s) => s.name !== PLANT) : SOLIDS;
-	if (PLANT && !FAULT && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
+	// (`pocket` is the walk back rule's, before anything walks.)
+	const footprint = PLANT && !FAULT && PLANT !== 'pocket' ? PLANT : null;
+	const known = footprint ? SOLIDS.filter((s) => s.name !== footprint) : SOLIDS;
+	if (footprint && known.length === SOLIDS.length) throw new Error(`no footprint is named ${PLANT}: ${[...new Set(SOLIDS.map((s) => s.name))].join(', ')}`);
 	const sim = new Sim(seed, known);
 	if (FAULT) sim.fault(FAULT);
 	// (A scene asked for in the seeds' runs; not in a send's, which it would cut across.)
@@ -767,6 +774,24 @@ if (!SEND_ONLY && (!PLANT || PLANT === 'self')) {
 		for (const a of FOXES) if (a !== f && !roomy.path([SPOTS[a as keyof typeof SPOTS].x, SPOTS[a as keyof typeof SPOTS].z], [SPOTS[f].x, SPOTS[f].z])) shut.push(`${a} -> ${f}`);
 	if (shut.length) failed = true;
 	console.log(`${shut.length ? 'FAIL' : 'ok  '} meadow: every find reached from every fox spot with ${MEADOW_ROOM * 100} cm to spare${shut.length ? `; not: ${shut.join(', ')}` : ''}`);
+	// From every place on the ground the fox's body fits (a cell's middle that far from every footprint) and the yard's
+	// open cells are within a snap of, there is a way to the hearth. A fox stood close against the stack, where the
+	// nearest open cells were a pocket of three between its feet, and had no way anywhere for the rest of the run.
+	const back = grids.fox;
+	if (PLANT === 'pocket') back.blind = true;
+	const home: [number, number] = [SPOTS.hearth.x, SPOTS.hearth.z];
+	const yard = back.roomAt(back.snap(home[0], home[1]) ?? home);
+	const held: string[] = [];
+	let places = 0;
+	for (let j = 0; j < back.nz; j++)
+		for (let i = 0; i < back.nx; i++) {
+			const p = back.centre(i, j);
+			if (back.open(p[0], p[1]) || nearest(p[0], p[1]).d < FX.radius || !back.reachable(home, p[0], p[1])) continue;
+			places++;
+			if (!back.path(p, home)) held.push(`(${p[0].toFixed(2)}, ${p[1].toFixed(2)})`);
+		}
+	if (held.length) failed = true;
+	console.log(`${held.length ? 'FAIL' : 'ok  '} walk back: a way to the hearth from all ${places} places by a footprint the fox fits${held.length ? `; not from ${held.length}: ${held.slice(0, 8).join(', ')}${held.length > 8 ? ', ...' : ''}` : ''}${yard ? '' : ' (the hearth on no open cell)'}`);
 }
 const track: Track = { robot: [], fox: [] };
 for (const [i, seed] of (SEND_ONLY ? [] : SEEDS).entries()) {
@@ -799,5 +824,5 @@ if (!PLANT) {
 	}
 }
 if (MAP) await draw(MAP, track);
-console.log(`${failed ? 'FAIL' : 'PASS'}: ${SEEDS.length} seed(s) x ${MINUTES} min in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT === 'tail' ? ' (the tail made to ignore solids: a FAIL is the right answer)' : PLANT === 'narrow' ? ' (routes and facings planned for a circle only: a FAIL is the right answer)' : PLANT ? ` (footprint "${PLANT}" left out of what the walkers know: a FAIL is the right answer)` : ''}`);
+console.log(`${failed ? 'FAIL' : 'PASS'}: ${SEEDS.length} seed(s) x ${MINUTES} min in ${((performance.now() - t0) / 1000).toFixed(1)} s${PLANT === 'tail' ? ' (the tail made to ignore solids: a FAIL is the right answer)' : PLANT === 'narrow' ? ' (routes and facings planned for a circle only: a FAIL is the right answer)' : PLANT === 'pocket' ? " (a path's ends snapped each on its own: a FAIL is the right answer)" : PLANT ? ` (footprint "${PLANT}" left out of what the walkers know: a FAIL is the right answer)` : ''}`);
 process.exit(failed ? 1 : 0);

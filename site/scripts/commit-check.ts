@@ -12,22 +12,16 @@
  *   bun scripts/commit-check.ts --commit 1a2b3c --hero  # that commit, and check:hero
  *   bun scripts/commit-check.ts --hero --run "bun scripts/hero-sound-render.ts --out /tmp/x"
  *   bun scripts/commit-check.ts --hero --all            # every check:hero step, failures listed at the end
+ *   bun scripts/commit-check.ts --bare --run "bun scripts/hero-nav-check.ts --seeds 1"  # just that, on HEAD as committed
  *   bun scripts/commit-check.ts --keep                  # leave the folder (printed) to look in
  *
  * Every step has a timeout (--timeout seconds, default 1500 each). Deploys nothing (scripts/site-ship.ts ships).
  */
-import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, rm, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { archiveSite, REPO } from './archive-site';
 import { heavyProcess } from './heavy';
-
-const SITE = join(import.meta.dir, '..');
-const REPO = join(SITE, '..');
-/** What the build reads from the repo outside site/. */
-const REPO_INPUTS = ['crates/blaze-site/assets'];
-/** Gitignored inputs this checkout has made or fetched, linked in. */
-const LINKED = ['node_modules', 'renderer/target'];
 
 const arg = (name: string) => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -60,16 +54,13 @@ function heroSteps(site: string): [string, string][] {
 const commit = (await Bun.$`git -C ${REPO} rev-parse ${arg('commit') ?? 'HEAD'}`.text()).trim();
 // One of the Mac's heavy slots for the whole run; what it runs reuses it (scripts/heavy.ts).
 await heavyProcess(`commit-check ${commit.slice(0, 10)}`);
-for (const l of LINKED) if (!existsSync(join(SITE, l))) throw new Error(`commit-check: ${join(SITE, l)} is missing in this checkout (run bun install, or fetch the renderer's wasm: README.md)`);
-const dir = await mkdtemp(join(tmpdir(), 'commit-check-'));
+const { dir, site } = await archiveSite(commit);
 try {
-	await Bun.$`git -C ${REPO} archive ${commit} site ${REPO_INPUTS} | tar -x -C ${dir}`;
-	const site = join(dir, 'site');
-	for (const l of LINKED) await symlink(join(SITE, l), join(site, l));
 	console.log(`commit-check: ${commit.slice(0, 10)} in ${site}`);
+	// --bare: only --run's command, no build or check (a check script that reads the sources, not dist/).
+	if (has('bare') && !arg('run')) throw new Error('commit-check: --bare runs only --run\'s command; give --run');
 	const steps: [string, string][] = [
-		['build', 'bun run build'],
-		['check', 'bun run check'],
+		...(has('bare') ? [] : ([['build', 'bun run build'], ['check', 'bun run check']] as [string, string][])),
 		...(has('hero') ? heroSteps(site) : []),
 		...(arg('run') ? [[arg('run')!, arg('run')!] as [string, string]] : []),
 	];

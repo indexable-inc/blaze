@@ -38,7 +38,7 @@ import { BEG, BIRD_CREEP, CHASE, DIG, EXCITED, HAPPY, HOPEFUL, JUMP, LEAN, NUDGE
 import { type BirdMove, MOVES_S, TRUST, birdAbout, birdEvents, birdEye, birdFid, birdLeaving, birdLegs, birdPose, groundBirds, robotVisitClear, robotVisitFlight } from './birds';
 import { Hull, WHO_HULL, boneBalls, boneSupport, floorUnder } from './hull';
 import { SQ_ASKS, type SqAsk, type SqSound, Squirrel, isSqAsk } from './squirrel';
-import { WORKS_ACTS, WORKS_ASK, type Works, type WorksAsk, newWorks, worksArms, worksBeat, worksCarry, worksDue, worksHeld, worksStep, worksUnderWay } from './projects';
+import { WORKS_ACTS, WORKS_ASK, type Works, type WorksAsk, newWorks, worksArms, worksBeat, worksCarry, worksDue, worksHeld, worksSoft, worksStep, worksUnderWay } from './projects';
 import { airSolids } from './flow';
 import { PITCH, inFrame } from './frames';
 import { type Collider, colliderDist } from './ivy';
@@ -940,6 +940,8 @@ const TOUCH_STEP = 0.01;
 const HAND_FROM = 0.17;
 /** The way out a hand's deepest ball has from the fox (`Hull.room`'s `out`), written by `onFur`. */
 const TOUCH_WAY = new Float64Array(4);
+/** How high over the straight way greet's pat brings its hand in and takes it away, at the middle of the blend (metres). */
+const PAT_ARC = 0.12;
 /** How far a laying arm's pieces short of its hand (`armKept`) keep off the fox as drawn (metres). */
 const ARM_KEEP = 0.004;
 /**
@@ -1599,6 +1601,10 @@ export class Robot extends Walker {
 	typing = 0;
 	/** A key went down just now (0..1, fading): the screen answers. */
 	struck = 0;
+	/** Its works: round the parts laid out and wide of the standing feeder (projects.ts `worksSoft`). */
+	protected override soft(): Disc[] {
+		return worksSoft(this.sim);
+	}
 	private sp = {
 		lean: new Spring(0, 2.6, 0.6),
 		squat: new Spring(0, 1.3, 0.85),
@@ -1939,6 +1945,7 @@ export class Robot extends Walker {
 		spots.sort((a, b) => Math.hypot(a.x - o.x, a.z - o.z) - Math.hypot(b.x - o.x, b.z - o.z));
 		const h = PLACES.perches[1]?.at ?? [0, 0, 0];
 		const armBy = sim.bodySolids.filter(armGivesTo);
+		const soft = this.soft();
 		// (Whether the tit is about at each whole second from now, asked once whatever the spot.)
 		const about = new Map<number, boolean>();
 		const aboutAt = (k: number) => {
@@ -1954,6 +1961,8 @@ export class Robot extends Walker {
 		};
 		for (const c of spots) {
 			if (!foxAt.every(([x, z]) => Math.hypot(x - c.x, z - c.z) > foxOff)) continue;
+			// (Nor where it would rather not walk, `soft`: so near the standing feeder an arm swung on the way takes it.)
+			if (soft.some((q) => Math.hypot(q.x - c.x, q.z - c.z) < q.r)) continue;
 			// (First as the crow flies, which is never longer: most spots go no further.)
 			const d = Math.hypot(c.x - m.x, c.z - m.z);
 			if (Math.min(left - walkOf(d), CRUMB.hold[1]) < CRUMB.hold[0] || (d > 0.05 && !this.open(c))) {
@@ -3310,7 +3319,10 @@ export class Robot extends Walker {
 				const lift = 0.09 * (1 - bump(at, 0.95, 0.14) - bump(at, 1.6, 0.14)) + 0.06 * smooth(1.8, 2.2, at);
 				if (fox) {
 					const p = onFox('head', 0, lift);
-					touchTo(onFox('head', 0, 0), lift, k, TOUCH_DROP);
+					// (In and out over the head, not through it: the hand is blended from its side to the crown by `k`, a straight
+					// way through the side of the head; lifted `PAT_ARC` more there, by (1 - k), it goes up and over. (A rehearsal
+					// has no head there to go round.)
+					touchTo(onFox('head', 0, 0), lift + (sim.rehearsing ? 0 : 4 * PAT_ARC * (1 - k)), k, TOUCH_DROP);
 					lookAt(p, smooth(0, 0.3, at));
 					if (foxNear && k > 0.3 && lift < 0.03) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.pat };
 				}
@@ -3329,8 +3341,9 @@ export class Robot extends Walker {
 				const stroke = 0.5 - 0.5 * Math.cos(Math.max(0, at - 2.2) * ((2 * Math.PI) / 2.6));
 				const pressed = sim.scene.phase === 'press' ? 1 : 0;
 				if (fox) {
-					const p = onFox('back', 0.04 - 0.08 * stroke, 0.07 * (1 - smooth(0.9, 1.5, at)) + 0.08 * smooth(D - 1.1, D - 0.6, at));
-					handTo(p, k);
+					// (On the coat as drawn, `touchTo`: lifted off it on the way in and out.)
+					const p = onFox('back', 0.04 - 0.08 * stroke, 0);
+					touchTo(p, 0.07 * (1 - smooth(0.9, 1.5, at)) + 0.08 * smooth(D - 1.1, D - 0.6, at), k, TOUCH_DROP);
 					const head = fox.balls.length ? fox.balls[0].p : p;
 					lookAt(head, smooth(0, 0.5, at));
 					if (foxNear && k > 0.5 && at > 1.3 && at < D - 0.9) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.comfort };
@@ -4086,10 +4099,13 @@ export class Robot extends Walker {
 					const q: V3 = [m.x + rx * Math.cos(a) + rz * Math.sin(a), p[1], m.z - rx * Math.sin(a) + rz * Math.cos(a)];
 					return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035);
 				});
-				// (Not its hands at the fox's held-out paw: they are meant to be there, before the fox's chest. Nor a hand
+				// (Not its hands at the fox's held-out paw: they are meant to be there, before the fox's chest; nor the hand
+				// laying itself on the fox (`layer`): it is meant to go to it, round what is in the way by its act's own way
+				// (greet's pat over the head, `PAT_ARC`), and carried it was held up before the chest off the fox's back all
+				// through comfort, and off the head in the pat's ways in and out. Nor a hand
 				// asked higher than it carries one (`CARRY`): the carry is a lift, and up in a cheer's V as it turns round by
 				// the desk the hand was pulled down to its chest, half a metre off.)
-				const pinch = !this.tending && w.hand[1] < CARRY.hand[1] && (pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35)));
+				const pinch = !this.tending && layer !== i && w.hand[1] < CARRY.hand[1] && (pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35)));
 				this.carry[i] = ease(this.carry[i], pinch ? 1 : 0, dt, pinch ? 0.07 : 0.3);
 				if (this.carry[i] > 0.005) posed = solve(mine(mixArm(want[i], CARRY, smooth(0, 1, this.carry[i]))));
 			}
@@ -4437,25 +4453,88 @@ const SLEEP_BREATH = 0.28;
 const ROOF = { every: 300, near: 3, need: 26, odds: 0.35, cloud: 0.3, sun: 9 } as const;
 /** The ways a tail may lie out from its root: straight behind, or swung round to a side so far. */
 /**
- * The ears as the head's fit has them (behave.ts `fitTail`): each ear's middle and tip (hull.ts's balls for the ear's
- * mesh, rig.ts `FX.ear`), posed on the head as rig.ts `foxBones` poses them, turned and laid back as the pose has
- * them. With the skull, the muzzle and the nose (`HEAD_RS`), what the head is kept out of things by: an ear stands a
- * hand's breadth over the skull, and a head kept clear of an arm by its skull alone leaves its ears in the arm.
+ * The nose's place among the head fit's points (`headMesh`'s: the head's mesh's foremost place, its muzzle's tip,
+ * first): what scripts/hero-collide-check.ts holds to no pop and no shake as the nose.
  */
-const EAR_AT: [V3, V3] = [[-0.01, 0.075, 0.02], [-0.012, 0.14, 0.04]];
-const HEAD_FIT_RS = [...HEAD_RS, 0.055, 0.03, 0.055, 0.03];
+export const HEAD_FIT_NOSE = 0;
+/** The head's mesh's furthest places each way (hull.ts `boneSupport`), its foremost first (`HEAD_FIT_NOSE`). */
+const headSupport = (() => {
+	let s: Float64Array | null = null;
+	return (): Float64Array => {
+		if (s) return s;
+		const at = boneSupport(ABONE.foxHead);
+		let f = 0;
+		for (let i = 3; i < at.length; i += 3) if (at[i] > at[f]) f = i;
+		const o = Array.from(at);
+		const nose = o.splice(f, 3);
+		s = Float64Array.from([...nose, ...o]);
+		return s;
+	};
+})();
+/** How far from the neck's base the head's mesh may reach, its ears' tips the furthest (`Fox.fitTail`'s box of solids). */
+const HEAD_REACH = FX.neck + 0.035 + 0.45;
+/** How far off a solid or the floor the head's mesh's places are kept (its fit's balls are points on the mesh). */
+const HEAD_SKIN = 0.003;
 /**
- * The nose's place among the head fit's points (`Fox.head`'s: the skull, the muzzle, the nose, the lowest places, the
- * ears): what scripts/hero-collide-check.ts holds to no pop and no shake as the nose.
+ * The head as drawn, for its frame (rig.ts `foxHead`'s `head`), its jaw's opening and its ears' angles: the places on
+ * the head's, the jaw's and each ear's mesh furthest out each way (hull.ts `boneSupport`: however a bone is turned,
+ * its furthest out any way is one of them, to a few millimetres), the jaw and the ears posed on the head as rig.ts
+ * `foxBones` poses them. What its solver keeps out of things (`Fox.fitTail`): a face of a solid, the ground or a
+ * place's top meets the mesh at one of them first. `k` (1) scales them about each bone's root (`Sim.plant.blind`).
  */
-export const HEAD_FIT_NOSE = 2;
-function earPoints(head: M4, earL: readonly [number, number], earR: readonly [number, number]): V3[] {
+function headMesh(head: M4, jaw: number, earL: readonly [number, number], earR: readonly [number, number], k: number): V3[] {
 	const out: V3[] = [];
-	for (const [ear, side] of [[earL, -1], [earR, 1]] as const) {
-		const m = chain(head, translate(FX.ear[0], FX.ear[1], side * FX.ear[2]), rotY(-side * ear[0]), rotZ(0.9 * ear[1]), rotX(side * 0.25 * ear[1]));
-		for (const l of EAR_AT) out.push(xform(m, [l[0], l[1], side * l[2]]));
-	}
+	const put = (s: Float64Array, m: M4) => {
+		for (let i = 0; i < s.length; i += 3) {
+			const [x, y, z] = [s[i] * k, s[i + 1] * k, s[i + 2] * k];
+			out.push([m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14]]);
+		}
+	};
+	put(headSupport(), head);
+	put(boneSupport(ABONE.foxJaw), chain(head, translate(FX.jaw[0], FX.jaw[1], FX.jaw[2]), rotZ(-0.75 * jaw)));
+	for (const [ear, side, bone] of [[earL, -1, ABONE.foxEarL], [earR, 1, ABONE.foxEarR]] as const)
+		put(boneSupport(bone), chain(head, translate(FX.ear[0], FX.ear[1], side * FX.ear[2]), rotY(-side * ear[0]), rotZ(0.9 * ear[1]), rotX(side * 0.25 * ear[1])));
 	return out;
+}
+/** Where each bone's places start among `headMesh`'s and where the last ends: the head's, the jaw's, each ear's. */
+const headBones = (() => {
+	let b: number[] | null = null;
+	return (): readonly number[] => {
+		if (b) return b;
+		b = [0];
+		for (const n of [headSupport().length, boneSupport(ABONE.foxJaw).length, boneSupport(ABONE.foxEarL).length, boneSupport(ABONE.foxEarR).length]) b.push(b[b.length - 1] + n / 3);
+		return b;
+	};
+})();
+/** The most a head place's ball may be (its skin and a `Give`'s slack, 0.008 at most) for `headSure` to answer for it. */
+const HEAD_SURE = 0.02;
+/**
+ * Which of `pts` (`headMesh`'s, 1 each) a ball of up to `HEAD_SURE` at surely touches nothing of
+ * the head fit's world: each bone's places in one ball round them, clear of every box of `among` and every plate
+ * (Hull `ballClear`), above the ground under it (`floorUnder` of that ball holds each smaller ball inside it), and
+ * off `others`' balls and posts. So a bone in the open costs a ball, not its dozens of places; a place marked is
+ * one the full test would find clear (what the fit's `out` skips).
+ */
+function headSure(pts: readonly V3[], hull: Hull, among: readonly Solid[], others: Around): Uint8Array {
+	const b = headBones();
+	const sure = new Uint8Array(pts.length);
+	for (let k = 0; k + 1 < b.length; k++) {
+		const n = b[k + 1] - b[k];
+		const c: V3 = [0, 0, 0];
+		for (let i = b[k]; i < b[k + 1]; i++) for (let a = 0; a < 3; a++) c[a] += pts[i][a] / n;
+		let r2 = 0;
+		for (let i = b[k]; i < b[k + 1]; i++) {
+			const [x, y, z] = [pts[i][0] - c[0], pts[i][1] - c[1], pts[i][2] - c[2]];
+			r2 = Math.max(r2, x * x + y * y + z * z);
+		}
+		const r = Math.sqrt(r2) + HEAD_SURE;
+		if (!hull.ballClear(c, r, among) || c[1] < floorUnder(c[0], c[2], r)) continue;
+		const sq = (x: number, y: number, z: number, d: number) => x * x + y * y + z * z < d * d;
+		if (others.balls.some((o) => sq(c[0] - o.p[0], c[1] - o.p[1], c[2] - o.p[2], o.r + r))) continue;
+		if (others.posts.some((o) => c[1] - r < o.top && sq(c[0] - o.x, 0, c[2] - o.z, o.r + r))) continue;
+		sure.fill(1, b[k], b[k + 1]);
+	}
+	return sure;
 }
 const TAIL_WAYS = [0, 1.25, -1.25, 1.8, -1.8];
 /** A lying tail, as places down it from its root and the room each needs. */
@@ -4965,6 +5044,8 @@ export class Fox extends Walker {
 	tailBalls: Ball[] = [];
 	/** `tailHull`'s scratch. */
 	private tailBuf: number[] = [];
+	/** The world's solids within its head's reach, this step (`fitTail`; scratch). */
+	private headNear: Solid[] = [];
 	/** The world's solids within its tail's reach, this step (`fitTail`; scratch). */
 	private tailNear: Solid[] = [];
 	/** The solids that are walls to it where it stands now. */
@@ -5198,16 +5279,43 @@ export class Fox extends Walker {
 			}
 		this.headIn = ease(this.headIn, let_, dt, let_ < this.headIn ? 0.04 : 0.3);
 		pose.headYaw *= this.headIn;
+		// The head as drawn (`headMesh`), kept out of the world as the check measures it (hull.ts `ballOut`: the
+		// solids of every level as they stand there, each raised place's plate) within its reach of the neck's base,
+		// off the robot, and over the ground: one shape and one world with the check, as the tail's.
+		const nb = base.neckBase;
+		const hAmong = this.headNear;
+		hAmong.length = 0;
+		sim.hull.solidsNear([nb[0] - HEAD_REACH, nb[1] - HEAD_REACH, nb[2] - HEAD_REACH], [nb[0] + HEAD_REACH, nb[1] + HEAD_REACH, nb[2] + HEAD_REACH], hAmong);
+		const hOthers: Around = { solids: [], balls: around.balls, posts: around.posts };
+		const shrink = sim.plant.blind ? 0.6 : 1;
+		// (Each bone's places tried in one ball first: those it answers for need no test of their own, `headSure`. A
+		// place the fit asks about is one of the last few calls' points: `Give.fit` tests what it just posed.)
+		const tried: { pts: V3[]; sure: Uint8Array }[] = [];
 		const hd = this.head.fit(
 			[pose.headYaw, pose.headPitch, pose.neck],
 			[-1.6, -1, -1],
 			[1.6, 1, 1],
 			(a) => {
-				const f = foxHead(base.neckBase, base.chestH, base.pitch, { headYaw: a[0], headPitch: a[1], neck: a[2], headRoll: pose.headRoll, bobF: pose.bobF });
-				return [f.hp, [f.hp[0] + (f.nose[0] - f.hp[0]) * 0.6, f.hp[1] + (f.nose[1] - f.hp[1]) * 0.6, f.hp[2] + (f.nose[2] - f.hp[2]) * 0.6], f.nose, ...earPoints(f.head, pose.earL, pose.earR)];
+				const pts = headMesh(foxHead(nb, base.chestH, base.pitch, { headYaw: a[0], headPitch: a[1], neck: a[2], headRoll: pose.headRoll, bobF: pose.bobF }).head, pose.jaw, pose.earL, pose.earR, shrink);
+				tried.push({ pts, sure: headSure(pts, sim.hull, hAmong, hOthers) });
+				if (tried.length > 4) tried.shift();
+				return pts;
 			},
-			(p, j, slack) => pushOut(p, HEAD_FIT_RS[j] + slack, around, this.floorAt(p) + HEAD_FIT_RS[j] * 0.6),
-			near.length > 0 || robot,
+			(p, j, slack) => {
+				const R = HEAD_SKIN + slack;
+				if (R <= HEAD_SURE)
+					for (let q = tried.length - 1; q >= 0; q--)
+						if (tried[q].pts[j] === p) {
+							if (tried[q].sure[j]) return null;
+							break;
+						}
+				const w = sim.hull.ballOut(p, R, hAmong);
+				const pw: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
+				// (Up on a raised place its plate is in `ballOut`; else the ground under it is its floor.)
+				const o = pushOut(pw, R, hOthers, sim.hull.levelAt(pw[0], pw[1], pw[2]) ? null : floorUnder(pw[0], pw[2], R));
+				return w ? (o ? ([w[0] + o[0], w[1] + o[1], w[2] + o[2]] as V3) : w) : o;
+			},
+			hAmong.length > 0 || robot,
 			moved,
 		);
 		if (hd) {
@@ -8763,7 +8871,8 @@ export class Sim {
 	 * the robot's arms are not kept out of its own body (and its stretch is the old one, hands straight up); the
 	 * bodies as drawn (`hull`) put out (scripts/hero-collide-check.ts); its right hand asked for `PLANT_REACH` in
 	 * toward its barrel's middle, a target put in the wrong place (`reach`: scripts/hero-reach-check.ts); the fox's
-	 * tail's solver blind to the outer part of its brush, its balls at 0.6 of the drawn tail's (`blind`).
+	 * tail's solver blind to the outer part of its brush, its balls at 0.6 of the drawn tail's, and its head's to the
+	 * outer part of its head, the places on its meshes drawn in to 0.6 (`blind`).
 	 */
 	plant = { tail: false, narrow: false, self: false, hull: false, reach: false, blind: false };
 	/**

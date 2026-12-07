@@ -77,6 +77,7 @@ bun scripts/commit-hunks.ts -m "msg" <file>[:marker...|@from-to,...|=target]  # 
 bun scripts/tree-lost.ts [--commits n] [file...]  # committed work the shared working files have lost (a stale whole-file write); commit-hunks refuses such a file; restore with git merge-file
 git config merge.collide-baseline.driver "bun site/scripts/collide-baseline-merge.ts %O %A %B"  # once per clone: scripts/hero-collide-baseline.json then merges entry by entry (site/.gitattributes) in rebases, merges and commit-hunks
 bun scripts/pictures.ts          # fails naming each picture from the scene that is stale (site-ship re-renders them)
+bun scripts/commit-check.ts --bare --run "<cmd>"   # one command (a check) on HEAD as committed, past other lanes' half-written files; --commit <rev> for another
 bun scripts/commit-check.ts --commit <rev> --hero  # build, check, check:hero on an archive of one commit, past other lanes' edits (--all: every check:hero step, timed, failures listed at the end)
 bun scripts/hero-palm-check.ts [1-5] [1800]  # the robot's first crumb on each seed, whether the tit takes it, and why none came earlier (Robot.palmNo; about 30 s; in check:hero)
 bun scripts/hero-palm-check.ts --why 5       # one seed's first crumb: the plan (RobotSpell.plan) beside what the tit's check sees each half second it is out
@@ -551,7 +552,9 @@ and a throttled phone, cold and warm), holds budgets, the causes and the swap's 
     a walker never stands in anything whatever the grid thought. The other walker is a disc to plan round; the
     hollows that hold water now (`POOLS`, `fillOf`) are discs the fox prefers to go round. `Grid.reachable` gives the
     nearest open cell to a point that can be walked to (open is not reachable: there are pockets among the crates),
-    `Grid.refuge` the nearest cell that satisfies a test.
+    `Grid.refuge` the nearest cell that satisfies a test. A path's two ends are snapped into one such stretch of open
+    cells (`Grid.roomAt`): a fox stood close against the stack, whose nearest open cells were a pocket between its feet,
+    had no way anywhere.
   - `gait.ts`: feet. A foot is planted at a place in the world and stays there until its turn to step (`Stepper`);
     the step's phase advances with the ground covered, so feet match the ground at any speed. The robot waddles
     (`WADDLE`); the fox walks in four beats and trots in diagonal pairs (`foxGait`). `Spring` gives everything that
@@ -749,9 +752,11 @@ bun scripts/hero-shot.ts --beside HEAD --out cmp.png --times 40,58 --fire --at -
 bun scripts/hero-shot.ts --prints --out p.png --times 270 --weather clearing   # adds the fresh footprints (who, x, z, age) to each JSON line: where to point --at
 bun scripts/hero-shot.ts --burst 50,1,60 --follow robot --zoom 0,0,3 --ink --strip 12 --out w.png   # the ink on a walker: held close-up, inkFlicker (lines on-off-on where nothing moved), w-strip-00.png ...
 bun scripts/hero-shot.ts --out a.png --rehearse "stretch:1.5@edge:2.36;wave:1.4@edge" --times 15,16 --follow robot --zoom 0,0,6 --sheet 2   # the robot's acts, at a spot and facing, from second 0
-bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self] [--trace seed:from:to[:n]]   # the two never walk through anything
+bun scripts/hero-nav-check.ts [--minutes 30] [--seeds 1,2,3,4] [--map nav.png] [--why] [--weather storm] [--fair] [--plant desk|tail|narrow|self|pocket] [--trace seed:from:to[:n]]   # the two never walk through anything
 bun scripts/hero-collide-check.ts [--ratchet [--shrink]] [--rehearsal [--only robot|fox|spell|scene]] [--quick] [--minutes 10] [--seeds 1,2,3,4] [--plant tail] [--why]   # the meshes as drawn: no part of either body into the other, a solid or the ground, no pop or shake from the giving way; check:hero runs --ratchet
 bun scripts/hero-collide-check.ts --ratchet --only 'scene pet,works feeder'   # (and hero-reach-check.ts the same) a quick partial ratchet while iterating on those parts: seconds, not minutes; new and worse held, gone not told, no --shrink; the whole runs in check:hero
+bun scripts/hero-collide-check.ts --ratchet --only changed   # (and hero-reach-check.ts the same) the partial ratchet of just the parts the change since the map reaches, each hunk told with how many parts ran it; every part when it cannot tell (see "Which parts a change reaches")
+bun scripts/part-map.ts collide|reach [--plant fitBody|gaugeTap]   # what --only changed would run now and why, without running it; `probe <file>[:from-to]` shows a file's probes
 bun scripts/hero-reach-check.ts [--ratchet [--shrink]] [--plant reach] [--at thornPull [--part 'scene thorn'] [--every 0.25]] [--seed 2] [--all]   # the robot's hands as drawn against where each act asked for them: p50, p95, the longest run over 5 cm, per act and hand; the ratchet fails on a p95 1 cm worse or a new miss (scripts/hero-reach-baseline.json)
 bun scripts/hero-place-check.ts [--stand x,z,deg [--part name:fwd,right[,r]] ...] [--thing name:x,z[,h,r]] [--json] | --controls   # before moving a stand or a thing on the floor: for each robot stand (deg: its turn left from facing the eye), whether it stands in the fire's pool image, how much of it the terminal or a crate hides from the page's eye and the phone's, its room, whether a bow or its key on a turn hits a solid, and its ways in round the parts; for each part or thing, how much is hidden and its room (with no arguments: projects.ts's stands and parts; `placeCheck` imports for a search; `--controls`: each planted bad place fails as planted)
 bun scripts/hero-ab.ts --base HEAD --patch x.diff [--patch y.diff] [--only 'scene pet,scene thorn'] [--check collide|reach] [--keep]   # a change (git diff output, any site/ file) tried on that commit in a scratch folder, past other lanes' half-written files: both ratchets, only their NEW/WORSE/BETTER and summary lines; no patch runs the commit as it is
@@ -804,7 +809,9 @@ the line with it, and the read-back would not line up.
 at any step a body overlaps a footprint or the other body, leaves `WALK`, moves faster than its top speed, a planted
 foot drifts more than 12 mm, a bone jumps, a fire story is abandoned, either gives up more than one walk in half an
 hour (`--why` lists each with its cause), or either stands in the way of the fire's mirror image while the fire burns
-over standing water. It lays the world first (`scene.ts` `layWorld`), so the shelter under the crowns is the page's. `--plant desk` leaves that footprint out of
+over standing water; and, before anything walks, if from some place on the ground the fox's body fits, within a
+snap of the yard's open cells, there is no way to the hearth (`walk back`; `--plant pocket` snaps a path's ends each on
+its own, and must fail). It lays the world first (`scene.ts` `layWorld`), so the shelter under the crowns is the page's. `--plant desk` leaves that footprint out of
 what the walkers know: the check must then fail (run it once after changing the check). `--map` draws the grid, the
 footprints, the spots and the paths walked from above. Run it after any change to `SOLIDS`, `WALK`, `SPOTS` or the
 behaviour.
@@ -829,6 +836,30 @@ into something it was never into, or on one deeper than its entry by more than a
 happens is good news, reported with "run --ratchet --shrink" (which takes it out and never adds one). Fix an entry where it comes from (the act's pose keys, timing or
 approach), one a commit, and shrink the file in the same commit. `--plant tail` (the tail blind to the solids,
 `Sim.fault('tail')`) must fail it. Without `--ratchet` it fails on any breach at all.
+
+Which parts a change reaches (`--only changed`, hero-collide-check and hero-reach-check alike): `--only <parts>`
+makes a partial ratchet take seconds, but a lane had to guess which parts its change reaches (a one-line
+`Fox.fitBody` change reached every lying fox, and only the 8-minute whole run showed it). So a whole `--ratchet` that
+passes records which statement lines each part ran, in `scripts/hero-collide-map.json` and
+`scripts/hero-reach-map.json` (next to the baselines, not in git), keyed by the contents of every file the parts
+loaded (every `.ts` under client/ and scripts/, all the hero code loads; each a git blob, written to the store). The lines come from probes, not from `bun test --coverage`: inside a
+class method Bun counts every line as run once the method runs, so it could not tell the robot's `gaugeTap` from its
+`read`. Each part's process runs with `scripts/part-map.ts` preloaded, whose Bun plugin puts `__pcovK[line]=1;` at
+the start of every statement line of every source file it loads, on that line, and proves the probes change nothing
+else (the file transpiled with and without them differs only by them; a file that fails that is not probed, and a
+change to it reaches every part). `--only changed` then diffs every one of those files against the map's copy: the
+change since the tree the map was measured on (the working diff when that is HEAD's, and the commits since when not,
+so there is no `--since <rev>`), so the map is never stale. A comment- or type-only hunk reaches no part; a hunk on a statement line reaches the parts
+that ran a line of it; an insertion, or an edit that opens or closes a block, reaches the parts that entered the block
+it is in (its first statement line ran), and a hunk out of every block (the top level, a class body) every part. It
+prints each hunk with what it is in and how many parts ran it, then the parts. It works that out before taking a
+heavy slot: when no part is reached it says so and exits with none, and a run of at most 3 parts (`LIGHT_PARTS`: a
+part is 2 to 10 s of one core, so half a minute of CPU at most) runs without one, its parts' processes too. Every part runs (a whole ratchet, which
+writes a new map) when there is no map, the check or `part-map.ts` changed, or the map's copy of a file is gone from
+the store. A whole run probes every part (about 3% more CPU a part) and writes the map only if no file the parts
+load changed while it ran. Its controls run on every write, each an edit made in memory: one to `Fox.fitBody`
+must select every lying-fox part, and one to the robot's `gaugeTap` act must select its part and no fox route
+(collide), no scene (reach); if one fails, the run fails and the map is not written.
 
 Collision is about the whole body, not a circle at the root, and the bar is 5 mm: no part of either body further
 than that into a solid, the ground or the other one in any step, and no planted foot further than that off the ground

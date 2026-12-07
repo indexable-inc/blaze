@@ -250,7 +250,7 @@ const HUSKS = { terminal: [3.4, 1.2] as const, cabinet: [5.2, -0.6] as const };
  * heap the parts come from, among the stones left of the broken slabs, clear of the crates on the picture.
  */
 export const WORKS = {
-	feeder: { x: -0.84, z: 0.34, len: 0.64, r: 0.022, foot: 0.04, tray: { hx: 0.16, hz: 0.11, t: 0.024 }, tin: { r: 0.042, h: 0.085 } },
+	feeder: { x: -1.14, z: 0.44, len: 0.64, r: 0.022, foot: 0.04, tray: { hx: 0.16, hz: 0.11, t: 0.024 }, tin: { r: 0.042, h: 0.085 } },
 	heap: { x: -5.0, z: 0.3, r: 0.3, h: 0.3 },
 } as const;
 /** A signboard fallen off its post, its face blank. */
