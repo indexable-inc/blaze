@@ -21,8 +21,8 @@
   body,
 ) = {
   set document(
-    title: "Blaze: Content-Addressed, Item-Granular Rust Compilation with Unified Capability Allocation and Lean-Verified Native Confinement",
-    author: authors.map(a => a.name),
+    title: "Blaze: Owning the Full Rust Stack in the LLM Era",
+    author: ("Andrew Gazelka",),
     keywords: (
       "Blaze",
       "Rust",
@@ -38,8 +38,8 @@
 
   set page(
     paper: "us-letter",
-    columns: 2,
-    margin: (top: 0.70in, bottom: 0.70in, left: 0.64in, right: 0.64in),
+    columns: 1,
+    margin: (top: 0.72in, bottom: 0.72in, left: 0.92in, right: 0.92in),
     header-ascent: 0.28in,
     footer-descent: 0.30in,
     header: context {
@@ -48,7 +48,7 @@
         grid(
           columns: (1fr, auto),
           align: (left, right),
-          emph[Blaze: Content-Addressed, Item-Granular Rust Compilation],
+          emph[Blaze: Owning the Full Rust Stack in the LLM Era],
           counter(page).display(),
         )
         v(-3pt)
@@ -67,21 +67,21 @@
 
   set text(
     font: ("STIX Two Text", "Libertinus Serif"),
-    size: 9.0pt,
+    size: 10.2pt,
     fill: ink,
     lang: "en",
     hyphenate: true,
   )
-  show math.equation: set text(font: ("STIX Two Math", "New Computer Modern Math"), size: 8.9pt)
+  show math.equation: set text(font: ("STIX Two Math", "New Computer Modern Math"), size: 10.0pt)
 
   set par(
     justify: true,
-    leading: 0.60em,
-    spacing: 0.66em,
-    first-line-indent: (amount: 1.1em, all: false),
+    leading: 0.62em,
+    spacing: 0.68em,
+    first-line-indent: (amount: 1.2em, all: false),
   )
 
-  show raw.where(block: false): set text(font: ("Berkeley Mono", "Fira Code"), size: 7.4pt, fill: rgb("#2A2A2A"))
+  show raw.where(block: false): set text(font: ("Berkeley Mono", "Fira Code"), size: 8.5pt, fill: rgb("#2A2A2A"))
 
   set heading(numbering: "1.1", outlined: true)
   show outline.entry.where(level: 1): it => {
@@ -106,27 +106,27 @@
     ))
   }
   show heading.where(level: 1): it => {
-    v(1.25em, weak: true)
+    v(1.35em, weak: true)
     block(sticky: true, width: 100%)[
       #set par(justify: false, leading: 0.42em, first-line-indent: 0pt)
       #if it.numbering != none {
-        text(size: 9.2pt, fill: ink-muted, counter(heading).display(it.numbering))
+        text(size: 10.2pt, fill: ink-muted, counter(heading).display(it.numbering))
         h(0.55em)
       }
-      #text(size: 11.2pt, weight: "bold", fill: ink, it.body)
+      #text(size: 13.0pt, weight: "bold", fill: ink, it.body)
     ]
-    v(0.42em, weak: true)
+    v(0.45em, weak: true)
   }
 
   show heading.where(level: 2): it => {
-    v(0.90em, weak: true)
+    v(1.0em, weak: true)
     block(sticky: true)[
       #set par(justify: false, leading: 0.42em, first-line-indent: 0pt)
-      #text(size: 8.4pt, fill: ink-muted, counter(heading).display())
+      #text(size: 9.2pt, fill: ink-muted, counter(heading).display())
       #h(0.45em)
-      #text(size: 9.6pt, weight: "bold", fill: ink, it.body)
+      #text(size: 10.8pt, weight: "bold", fill: ink, it.body)
     ]
-    v(0.28em, weak: true)
+    v(0.30em, weak: true)
   }
 
   show heading.where(level: 3): it => {
@@ -152,7 +152,7 @@
   show cite: set text(fill: ink-soft)
   show link: set text(fill: ink)
 
-  // Centered fine-press monograph title block spanning both columns
+  // Centered monograph title block
   place(
     top + center,
     scope: "parent",
@@ -178,6 +178,14 @@
             #text(size: 9.2pt, fill: ink, a.name)
             #h(0.4em)
             #text(size: 8.4pt, style: "italic", fill: ink-muted)[(#a.affiliation)]
+            #if a.at("email", default: none) != none {
+              v(2pt)
+              text(size: 8.0pt, fill: ink-soft, link("mailto:" + a.email, a.email))
+            }
+            #if a.at("website", default: none) != none {
+              v(2pt)
+              text(size: 8.0pt, fill: ink-soft, link(a.website, a.website))
+            }
           ]),
         )
         #if date != none {
@@ -191,11 +199,11 @@
       #v(0.70em)
 
       #pad(x: 18pt)[
-        #align(center, text(size: 7.6pt, weight: "bold", fill: ink-muted, tracking: 0.14em, smallcaps[Abstract]))
+        #align(center, text(size: 7.8pt, weight: "bold", fill: ink-muted, tracking: 0.14em, smallcaps[Abstract]))
         #v(0.40em)
         #set align(left)
-        #set par(justify: true, leading: 0.56em, spacing: 0.55em, first-line-indent: 0pt)
-        #set text(size: 8.45pt, fill: ink-soft)
+        #set par(justify: true, leading: 0.58em, spacing: 0.55em, first-line-indent: 0pt)
+        #set text(size: 9.5pt, fill: ink-soft)
         #abstract
       ]
 
@@ -223,20 +231,20 @@
 }
 
 // Classical booktabs table with small-caps headers and subtle horizontal rules
-#let booktable(columns: auto, align: auto, header: (), rows: (), text-size: 7.6pt) = {
+#let booktable(columns: auto, align: left, header: (), rows: (), text-size: 8.8pt) = {
   set text(font: ("STIX Two Text", "Libertinus Serif"), size: text-size, fill: ink)
-  show raw.where(block: false): set text(font: ("Berkeley Mono", "Fira Code"), size: text-size - 0.8pt, fill: rgb("#2A2A2A"))
-  set par(justify: false, leading: 0.46em, first-line-indent: 0pt)
+  show raw.where(block: false): set text(font: ("Berkeley Mono", "Fira Code"), size: text-size - 0.9pt, fill: rgb("#2A2A2A"))
+  set par(justify: false, leading: 0.50em, first-line-indent: 0pt)
   table(
     columns: columns,
     align: align,
     stroke: (_, y) => (
       bottom: if y == 0 { 0.65pt + ink } else { 0.3pt + hairline },
     ),
-    inset: (x: 4.5pt, y: 4.0pt),
+    inset: (x: 5.5pt, y: 4.5pt),
     table.hline(stroke: 0.9pt + ink),
     table.header(
-      ..header.map(h => text(weight: "bold", fill: ink-soft, size: text-size - 0.2pt, smallcaps(h))),
+      ..header.map(h => text(weight: "bold", fill: ink-soft, size: text-size - 0.3pt, smallcaps(h))),
     ),
     ..rows.flatten(),
     table.hline(stroke: 0.9pt + ink),
@@ -245,24 +253,24 @@
 
 // Formal statement block (Thesis, Invariant, Typing Rules, Theorem)
 #let formal-block(kind: "Invariant", title: "", body) = {
-  v(0.55em)
+  v(0.60em)
   block(
     width: 100%,
-    stroke: (left: 1.0pt + ink),
-    inset: (left: 9pt, right: 4pt, y: 2.5pt),
+    stroke: (left: 1.2pt + ink),
+    inset: (left: 10pt, right: 6pt, y: 4pt),
     breakable: false,
   )[
-    #set par(justify: true, leading: 0.56em, spacing: 0.50em, first-line-indent: 0pt)
-    #text(size: 8.0pt, weight: "bold", fill: ink, tracking: 0.08em, smallcaps(kind))
+    #set par(justify: true, leading: 0.58em, spacing: 0.50em, first-line-indent: 0pt)
+    #text(size: 8.6pt, weight: "bold", fill: ink, tracking: 0.08em, smallcaps(kind))
     #if title != "" {
-      text(size: 8.5pt, style: "italic", fill: ink-soft)[ — #title.]
+      text(size: 9.2pt, style: "italic", fill: ink-soft)[ — #title.]
     } else {
-      text(size: 8.5pt, weight: "bold", fill: ink)[.]
+      text(size: 9.2pt, weight: "bold", fill: ink)[.]
     }
-    #v(0.25em)
-    #text(size: 8.45pt, fill: ink, body)
+    #v(0.30em)
+    #text(size: 9.4pt, fill: ink, body)
   ]
-  v(0.55em)
+  v(0.60em)
 }
 
 // Philosophical Objection / Reply / Open Direction entry

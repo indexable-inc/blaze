@@ -67,7 +67,7 @@
     arrow-right(len: 6pt),
     node([Type & Flow], [Trait solving, borrow & effect checks], width: 100%),
     arrow-right(len: 6pt),
-    node([Polymorph], [Shape dedup & witness generics], width: 100%, stroke: 0.75pt + ink),
+    node([Generics], [Shape dedup & witness tables], width: 100%, stroke: 0.75pt + ink),
   )
 
   #v(6pt)
@@ -97,8 +97,8 @@
       #grid(
         columns: (1fr, 1fr),
         column-gutter: 6pt,
-        node([Cold Path], [Deforested isel (0 LIR allocs) → fast linear-scan RA], width: 100%, fill: surface, inset: 5pt),
-        node([Hot Path], [Acyclic e-graph, MemorySSA, Kahn+LPT LTO → full RA], width: 100%, fill: surface, inset: 5pt),
+        node([Cold Path], [Deforested isel (0 LIR allocs) → linear-scan RA], width: 100%, fill: surface, inset: 5pt),
+        node([Hot Path], [Acyclic e-graph, MemorySSA, Kahn + LPT LTO → full RA], width: 100%, fill: surface, inset: 5pt),
       )
     ],
     arrow-right(len: 6pt),
@@ -123,7 +123,7 @@
     column-gutter: 3.5pt,
     node([Pre-Work Key $K$], [Domain, token digest & producer (no paths)], width: 100%, inset: 4.5pt),
     arrow-right(len: 6pt),
-    node([Pure Task $f(K)$], [Sealed reader; parks on missing facts], width: 100%, stroke: 0.75pt + ink, inset: 4.5pt),
+    node([Pure Task $f(K)$], [Sealed reads; waits for missing facts], width: 100%, stroke: 0.75pt + ink, inset: 4.5pt),
   )
   #v(4pt)
   #arrow-down(len: 7pt)
@@ -229,8 +229,8 @@
       dir: ttb,
       spacing: 4pt,
       node(
-        [Cold: 1#sym.times Shared Witness Body],
-        [Reference & by-value dynamic stack alloc via deforested fast path],
+        [Cold: One Shared Witness Body],
+        [References & by-value dynamic stack alloc via deforested fast path],
         width: 100%,
         fill: white,
         stroke: 0.5pt + hairline-mid,
@@ -238,7 +238,7 @@
       ),
       align(center, text(size: 6.3pt, style: "italic", fill: ink-muted)[#sym.arrow.b Hot ($>= 64$ calls or PGO)]),
       node(
-        [Hot: Monomorphic Opt],
+        [Hot: Specialized Body],
         [Devirtualized e-graph + full RA; atomic slot promotion],
         width: 100%,
         fill: white,
