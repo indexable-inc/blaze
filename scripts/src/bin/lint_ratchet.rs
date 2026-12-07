@@ -89,7 +89,6 @@ const RECURSION_NEW_LAYER: [&str; 15] = [
 const COMPILER: &[&str] = &[
     "blaze-air",
     "blaze-zir",
-    "blaze-lower",
     "blaze-scope",
     "blaze-expand",
     "blaze-typeck",

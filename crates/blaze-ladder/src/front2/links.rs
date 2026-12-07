@@ -3,7 +3,7 @@
 //! the symbol of every fn and static it exports by `#[no_mangle]` or `#[export_name = ".."]`
 //! (the Rust words C may call).
 //!
-//! Read from each item's signature lowering (blaze-lower's attribute rows, `cfg` and
+//! Read from each item's signature lowering (blaze-zir's attribute rows, `cfg` and
 //! `cfg_attr` already evaluated under the crate's cfg), as [`super::program`]'s `symbols_of`
 //! reads an entry's export: no rule of its own beyond the attribute grammar. Every position is
 //! an item index of its text's outline (rule 71), never a file line. Walked by a work list over
@@ -15,7 +15,7 @@
 use blaze_expand::AttrLiteralError;
 use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_lower::{AttrMeta, Lowered, head};
+use blaze_zir::body::{AttrMeta, ZirBody, head};
 use blaze_native::resolve::VERBATIM;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{AVec, Alloc, Arena, Bump, Erased};
@@ -825,14 +825,14 @@ impl<'a, 'c> Gather<'a, 'c> {
         Ok(self.out)
     }
 
-    /// Runs `blaze_lower::lower_signature` inside the reusable scratch frame and rolls the frame
+    /// Runs `blaze_zir::body::lower_signature` inside the reusable scratch frame and rolls the frame
     /// back on return so per-item AST/lowering bytes never accumulate in `self.bump`.
-    fn with_lower<R>(&self, item_text: &str, at: ItemIndex, f: impl FnOnce(&Lowered<'_, '_>, Alloc<'_>) -> Result<R, LinksError<'a>>) -> Result<R, LinksError<'a>> {
+    fn with_lower<R>(&self, item_text: &str, at: ItemIndex, f: impl FnOnce(&ZirBody<'_, '_>, Alloc<'_>) -> Result<R, LinksError<'a>>) -> Result<R, LinksError<'a>> {
         let mut scratch = self.scratch.borrow_mut();
         scratch.scope(|frame| {
             let erased = Erased::new(frame);
             let alloc = erased.handle();
-            let low = blaze_lower::lower_signature(item_text, self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+            let low = blaze_zir::body::lower_signature(item_text, self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                 .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
             f(&low, alloc)
         })
@@ -966,7 +966,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                             item.try_push_str(attrs).map_err(|_| LinksError::Alloc)?;
                             item.try_push_str("\nmod __blaze_block {}").map_err(|_| LinksError::Alloc)?;
                         };
-                        let low = blaze_lower::lower_signature(item.as_str(), self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+                        let low = blaze_zir::body::lower_signature(item.as_str(), self.edition, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                             .map_err(|_| LinksError::Cfg { krate: self.krate, at: self.at(at) })?;
                         Ok(low.view().cfg_out())
                     })?
@@ -982,7 +982,7 @@ impl<'a, 'c> Gather<'a, 'c> {
 
     /// The attribute rows of a lowered item, their texts cut from `item_text` (so they live as
     /// long as the crate's text, not the lowering).
-    fn written<'s>(&self, low: &Lowered<'_, '_>, item_text: &'a str, at: ItemIndex, alloc: Alloc<'s>) -> Result<Covariant<'s, Vec<Written<'a>>>, LinksError<'a>> {
+    fn written<'s>(&self, low: &ZirBody<'_, '_>, item_text: &'a str, at: ItemIndex, alloc: Alloc<'s>) -> Result<Covariant<'s, Vec<Written<'a>>>, LinksError<'a>> {
         let v = low.view();
         let bad = self.attr_err(at, "an attribute row the signature's lowering does not hold");
         let mut out = Covariant::new(Vec::new(), alloc);
@@ -1079,7 +1079,7 @@ impl<'a, 'c> Gather<'a, 'c> {
         if let Some(predicate) = cfg {
             let tokens = blaze_expand::lex(predicate, self.edition, alloc)
                 .map_err(|_| self.attr_err(at, "a `#[link(cfg(..))]` whose predicate does not lex"))?;
-            let holds = blaze_lower::cfg_outcome(&tokens, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
+            let holds = blaze_zir::body::cfg_outcome(&tokens, &mut CrateCfg::with_version(self.atoms, self.cfg_version), alloc)
                 .map_err(|_| LinksError::Cfg { krate: self.krate, at })?;
             if !holds {
                 return Ok(None);
@@ -1296,7 +1296,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             let (mut no_mangle, mut export_name, mut init_section) = (false, None, None);
             for w in rows.iter() {
                 match w.path {
-                    // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-lower's UNSAFE_META).
+                    // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-zir's UNSAFE_META).
                     "no_mangle" => no_mangle = true,
                     "export_name" => {
                         if !matches!(w.meta, AttrMeta::KeyValue | AttrMeta::Unsafe) {

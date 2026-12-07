@@ -20,7 +20,6 @@ blaze-http	3	0	38
 blaze-ladder	0	0	51
 blaze-launcher	0	0	51
 blaze-lint	0	0	51
-blaze-lower	0	0	51
 blaze-proc-macro	0	0	51
 blaze-project	0	0	51
 blaze-project-ruby	0	0	51

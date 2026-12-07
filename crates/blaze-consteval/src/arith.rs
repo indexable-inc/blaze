@@ -1,5 +1,4 @@
-//! The integer and float rules of a constant context, on bits: one home for both evaluators
-//! (rule 30), the old walk's `Machine` and blaze-body-eval's interpreter over the body (D119).
+//! The integer and float rules of a constant context, on bits.
 //! Each function is a pure function of its arguments; `soft::Format` (binary16 and binary128,
 //! which the host has not) stays private behind them.
 

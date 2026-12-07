@@ -22,7 +22,7 @@
 
 use blaze_expand::seen::SeenRoot;
 use blaze_id::{ContentId, CrateItemKey};
-use blaze_lower::AttrMeta;
+use blaze_zir::body::AttrMeta;
 use blaze_own::Alloc;
 use blaze_scope::crate_env::{CrateEnv, EnvFacts};
 use blaze_scope::graph::Sysroot;

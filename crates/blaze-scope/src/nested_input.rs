@@ -8,7 +8,7 @@
 //! The key: [`blaze_expand::call_key`] hashes the call's input stream with every token's
 //! context and the whole context table (`Call::encode`), so two inputs of equal text and other
 //! contexts are two keys (rule 21). The outer expansion's own marks are sealed first
-//! ([`TokenStream::seal`] with the outer call's key, as the body layer does in blaze-lower
+//! ([`TokenStream::seal`] with the outer call's key, as the body layer does in blaze-zir
 //! `by_name.rs`), so the key names the expansion each mark came from and `Call::check` takes
 //! the stream.
 

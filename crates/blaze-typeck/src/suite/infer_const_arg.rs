@@ -3,9 +3,8 @@
 //! be either an inferred const or a constant expression of type `usize`"). The front end hands
 //! it over as a `PNode::Infer` hole (a repeat's length with no count, a generic argument), and
 //! the checker makes it a const variable, fixed by unification. Left open, it is E0282; it is
-//! never checked as the expression `_` (E0000 `UnderscoreExpr`). The lowering half, and the
-//! case that made this (panic_unwind/src/gcc.rs:67, `[core::ptr::null(); _]`), are in
-//! blaze-lower's typeck_tests/infer_const.rs.
+//! never checked as the expression `_` (E0000 `UnderscoreExpr`). The motivating case was
+//! panic_unwind/src/gcc.rs:67, `[core::ptr::null(); _]`; `crate::zir` converts that hole.
 //!
 //! No test here runs a compiler for its answer: each expectation is the rule above.
 

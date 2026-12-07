@@ -48,8 +48,8 @@
 //! `<usize as SizedTypeProperties>::SIZE` in the pinned core).
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
-use blaze_lower::form as lf;
+use blaze_zir::body::ZirBodyView;
+use blaze_zir::body::form as lf;
 use blaze_scope::crate_roots::TextMarks;
 use blaze_surface::Range;
 use blaze_typeck::{ExprId, ItemKey, Name, PNode, PTy, PTys, PathIdx};
@@ -142,7 +142,7 @@ fn resolve_use_target<'n, S: NamesSource<'n>>(
     locals: &Locals<'_>,
     owner: ItemKey,
     module: LibKey,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     scope: u32,
     path: Option<PathIdx>,
     name: &str,
@@ -200,7 +200,7 @@ pub(super) fn local_const_in_scope<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     owner: ItemKey,
     module: LibKey,
     heads: &H,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     scope: u32,
     path: Option<PathIdx>,
     name: &str,
@@ -285,7 +285,7 @@ pub(super) fn local_const<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     owner: ItemKey,
     module: LibKey,
     heads: &H,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     len: ExprId,
     text: &str,
     range: Range,
@@ -348,7 +348,7 @@ pub(super) fn local_arg<'n, H: Heads + ?Sized, S: NamesSource<'n>>(
     owner: ItemKey,
     module: LibKey,
     heads: &H,
-    view: &View<'_>,
+    view: &ZirBodyView<'_>,
     t: lf::TypeId,
     name: &str,
     range: Range,

@@ -30,7 +30,7 @@ use blaze_expand::seen::SeenRoot;
 use blaze_expand::{ReadAnswer, ReadKind, Reads};
 use blaze_ladder::front2::body_host::{BodySources, Sourced};
 use blaze_ladder::front2::body_left::{BodyPlace, file_body_left_reads};
-use blaze_lower::call_reads::CallReads;
+use blaze_zir::body::call_reads::CallReads;
 use blaze_own::{AString, Alloc};
 use blaze_scope::crate_env::{CrateEnv, EnvFacts};
 use blaze_scope::include_place::LeftPackage;

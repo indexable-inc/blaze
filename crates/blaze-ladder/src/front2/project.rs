@@ -10,7 +10,7 @@
 
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::ContentId;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_hash::cap::{Map, Set};
 use blaze_own::{AString, AVec, Alloc, cap::Vec};
 use crate::guarded::Covariant;
@@ -767,7 +767,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 verdict.diagnostics.sort_by_key(|d| (d.start, d.end, d.code));
                 return verdict;
             }
-            // A body whose lowering found only errors of the program's TEXT (blaze-lower
+            // A body whose lowering found only errors of the program's TEXT (blaze-zir
             // `DiagKind`: a syntax error, `break` outside a loop, ..): the program's errors
             // there, never a refusal ([`lowering_errors`]). A lowering with any other finding
             // (a construct not lowered yet, a macro call not taken, the fn cfg'd out) stays a
@@ -1260,7 +1260,7 @@ pub const SYNTAX_CODE: &str = "syntax";
 /// diagnostic is its own error, with rustc's code where rustc has one and its words. Every
 /// kind is named here (no `_`), so a new kind of the lowering is decided, never swept in.
 fn lowering_errors<'a>(findings: &[super::body::BodyFinding], verdict: &mut BodyVerdict<'a>, alloc: Alloc<'a>) {
-    use blaze_lower::form::DiagKind as K;
+    use blaze_zir::body::form::DiagKind as K;
     use super::body::BodyFinding;
     let diags = || findings.iter().filter_map(|f| match f {
         BodyFinding::Diag { kind, range } => Some((*kind, *range)),

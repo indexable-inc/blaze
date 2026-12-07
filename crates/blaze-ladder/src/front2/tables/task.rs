@@ -113,7 +113,7 @@ pub struct BodyFrame<'n> {
     /// Stretch-scoped declarative macro preparation table shared across bodies in a stretch so
     /// each body allocates 0 bytes in `frame` for `Prepares`. `None`: `ProjectWorld::over`
     /// allocates a fresh one in `frame`.
-    pub prepared: Option<&'n blaze_lower::scoped::Prepares<'n>>,
+    pub prepared: Option<&'n blaze_scope::body_macros::Prepares<'n>>,
     /// Group-scoped lang-item [`Index`] and receiver [`Pointers`] with their exact recorded
     /// reads, shared across stretches and bodies of a member group so each body replays ~10 reads
     /// instead of rebuilding two `Global` hash maps and scanning all lang items from scratch.

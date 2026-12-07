@@ -57,7 +57,7 @@ use super::source::NamesSource;
 use super::types::{Env, Heads, PRIMS, SelfTy};
 use super::world_items::Fill;
 use crate::resolve::{Kind, ResolveError, Target};
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 
 /// The most segments of a leaf's trait or type path (rule 18); a longer one is left in the
 /// text.

@@ -251,7 +251,7 @@ impl<'a> Out<'_, 'a> {
 
     /// Context for an explicit `$crate` token transcribed from `origin` (`token-mark-3`):
     /// 1. When the token in `def.body()`/`def.params()` already carries a non-transparent mark
-    ///    from an enclosing expansion (e.g. `blaze-lower` `LocalForm::RulesExpanded`), keeps that
+    ///    from an enclosing expansion (e.g. `blaze-zir` `LocalForm::RulesExpanded`), keeps that
     ///    context without pushing this inner macro's mark on top.
     /// 2. Otherwise, when `def.dollar_crate()` overrides `def.site().krate` (a generated macro
     ///    lowered from text), stamps `def.dollar_crate_mark(...)` so `$crate` names the foreign

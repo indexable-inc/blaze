@@ -23,7 +23,7 @@ use crate::{ContentId, Hasher};
 pub enum Row {
     /// blaze-expand: what a macro call expands to.
     Expander = 0,
-    /// blaze-lower and the parser under it: a body's, a signature's and an anonymous
+    /// blaze-zir and the parser under it: a body's, a signature's and an anonymous
     /// constant's lowered record.
     Lowering = 1,
     /// The body checker (blaze-typeck, blaze-solve, front2) and the mapping of its verdict to

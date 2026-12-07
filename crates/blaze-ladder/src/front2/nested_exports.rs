@@ -55,7 +55,7 @@ use std::vec::Vec;
 
 use blaze_zir::nested::{NestedEnd, NestedKind, scan};
 use blaze_id::{CrateItemKey, ItemKey as LibKey};
-use blaze_lower::{AttrMeta, head};
+use blaze_zir::body::{AttrMeta, head};
 use blaze_own::{AString, AVec, Alloc, cap::Vec as CapVec};
 use blaze_surface::{Edition, Item, ItemDetail, ItemKind, Range};
 use blaze_typeck::ItemKey;
@@ -416,7 +416,7 @@ impl<'a, 'c> Walker<'a, 'c> {
         if !(sig.contains("no_mangle") || sig.contains("export_name") || sig.contains("cfg")) {
             return Ok(Read::On { symbol: None });
         }
-        let low = blaze_lower::lower_signature(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), self.reading.alloc).map_err(|_| Bad::Cfg)?;
+        let low = blaze_zir::body::lower_signature(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), self.reading.alloc).map_err(|_| Bad::Cfg)?;
         let v = low.view();
         if v.cfg_out() {
             return Ok(Read::Off);
@@ -429,7 +429,7 @@ impl<'a, 'c> Walker<'a, 'c> {
             let Some(path) = v.item_relative(a.path).and_then(|r| cut(item_text, r)) else { return Err(bad) };
             let Some(args) = v.item_relative(a.args).and_then(|r| cut(item_text, r)) else { return Err(bad) };
             match path.trim() {
-                // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-lower's UNSAFE_META).
+                // `#[unsafe(no_mangle)]`'s row has the inner path (blaze-zir's UNSAFE_META).
                 "no_mangle" => no_mangle = true,
                 "export_name" => {
                     if a.meta != AttrMeta::KeyValue {

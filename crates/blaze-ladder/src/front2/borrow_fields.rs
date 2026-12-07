@@ -24,7 +24,7 @@
 //! ADT's frozen head and the reads made while freezing it (rule 21).
 
 use blaze_typeck::borrow_air::FieldRegion;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_own::{AVec, Alloc};
 use blaze_own::cap::Vec;
 use blaze_typeck as tc;
@@ -56,7 +56,7 @@ const MOST_NODES: u32 = 4096;
 
 /// The declaration-order count is independent of whether the richer field lifetime analysis
 /// succeeds. Recursive references use this fact as soon as the ADT's generics have been made.
-pub(crate) fn declared_lifetimes(v: &View<'_>) -> Result<u32, Why> {
+pub(crate) fn declared_lifetimes(v: &ZirBodyView<'_>) -> Result<u32, Why> {
     let mut count = 0;
     for &row in v.rows(v.list(head::GENERICS))? {
         count += u32::from(matches!(lf::GenericParam::decode(row)?, lf::GenericParam::Lifetime { .. }));
@@ -77,7 +77,7 @@ pub(crate) fn freeze_field_regions<'n, 'a, S: NamesSource<'n>>(
     keys: &Keys,
     store: &Store<'n>,
     adt: tc::ItemKey,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     kind: tc::AdtKind,
     fields: &[tc::Field],
     alloc: Alloc<'a>,
@@ -1620,7 +1620,7 @@ pub(super) struct InstDropEval<'a, 'f> {
     read_adts: Covariant<'a, Vec<(u128, u64)>>,
     read_impls: Covariant<'a, Vec<(u128, u64)>>,
     read_queries: Covariant<'a, Vec<(u128, u64, u64)>>,
-    /// Cached `(imp, has_no_default)` results from structural lowering (`blaze_lower::sig::DEFAULT`).
+    /// Cached `(imp, has_no_default)` results from structural lowering (`blaze_zir::body::machine::sig::DEFAULT`).
     impl_no_default: Covariant<'a, Vec<(tc::ItemKey, bool)>>,
     /// The first fact the evaluation could not read (a head not made, a `Copy`/`Drop` answer
     /// not given, a type table's node or list not read, an intern past its limit): the body's
@@ -2805,7 +2805,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         let no_default = self.impl_has_no_default_cached(r, imp);
         let store = &*r.store;
         let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop impl v4");
-        // Hash structural specialization defaultness (`blaze_lower::sig::DEFAULT`) so
+        // Hash structural specialization defaultness (`blaze_zir::body::machine::sig::DEFAULT`) so
         // `type` <-> `default type` invalidates cached conditional-`Copy` selection (Rule 21).
         h.tag(u8::from(no_default));
         if let Some(head) = store.impls.get(&imp) {
@@ -3717,7 +3717,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
 
     /// Structurally checks whether `imp` has neither a `default impl` header nor any active
     /// `default` member (`default fn`, `default type`, `default const`) by inspecting lowered
-    /// signature flags (`blaze_lower::sig::DEFAULT`), ignoring comments, identifiers, and
+    /// signature flags (`blaze_zir::body::machine::sig::DEFAULT`), ignoring comments, identifiers, and
     /// expressions.
     fn compute_impl_has_no_default<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
         let Some(lib) = r.keys.library_in(r.names, imp) else {
@@ -3727,7 +3727,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             return false;
         };
         let header_has_default = match crate::front2::heads::with_lowered(r.names, lib, item.text, |v| {
-            v.head.get(blaze_lower::head::FLAGS).is_some_and(|&f| f & blaze_lower::machine::sig::DEFAULT != 0)
+            v.head.get(blaze_zir::body::head::FLAGS).is_some_and(|&f| f & blaze_zir::body::machine::sig::DEFAULT != 0)
         }) {
             Ok(d) => d,
             Err(_) => return false,
@@ -3748,7 +3748,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 if mv.cfg_out() {
                     return false;
                 }
-                mv.head.get(blaze_lower::head::FLAGS).is_some_and(|&f| f & blaze_lower::machine::sig::DEFAULT != 0)
+                mv.head.get(blaze_zir::body::head::FLAGS).is_some_and(|&f| f & blaze_zir::body::machine::sig::DEFAULT != 0)
             }) {
                 Ok(true) | Err(_) => ok = false,
                 Ok(false) => {}

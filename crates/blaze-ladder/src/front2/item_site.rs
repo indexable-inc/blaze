@@ -1,5 +1,5 @@
 //! A token keeps its mark, in an item's head and its types (piece token-mark-F1; drive.md, "A
-//! token keeps its mark"; the one resolver is blaze-lower `mark_site::site_of`, as
+//! token keeps its mark"; the one resolver is blaze-zir `mark_site::site_of`, as
 //! `BodyWorld::path` asks it for a body's paths).
 //!
 //! An item a macro call writes is a slice of that call's expansion text, and the expansion's
@@ -19,8 +19,8 @@
 use std::format;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::View;
-use blaze_lower::mark_site::{PathSite, SiteRefused, TextMark, site_of};
+use blaze_zir::body::ZirBodyView;
+use blaze_zir::body::mark_site::{PathSite, SiteRefused, TextMark, site_of};
 use blaze_scope::crate_roots::{RootsLost, TextMarks, column_in};
 use blaze_scope::expansion_origins::{OriginsError, offset_in};
 use blaze_scope::resolve::At;
@@ -176,7 +176,7 @@ pub fn resolve_written<'n, S: NamesSource<'n>>(
     resolver: &Paths<S>,
     marks: Option<TextMarks<'_>>,
     module: LibKey,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     p: PathIdx,
     abs: bool,
     texts: &[&str],
@@ -190,7 +190,7 @@ pub fn resolve_written<'n, S: NamesSource<'n>>(
 
 /// The mark of path `p`'s first token in `v`: from `v.mark_of_path(p)` for an expansion
 /// lowered in place, else from `marks` for a non-expansion item slice, else `None`.
-pub fn path_mark(marks: Option<TextMarks<'_>>, v: &View<'_>, p: PathIdx, r: Range) -> Result<Option<TextMark>, Why> {
+pub fn path_mark(marks: Option<TextMarks<'_>>, v: &ZirBodyView<'_>, p: PathIdx, r: Range) -> Result<Option<TextMark>, Why> {
     let range = v.path_range(p)?;
     match (v.mark_of_path(p)?, marks) {
         (Some(m), _) => Ok(Some(m)),
@@ -212,7 +212,7 @@ pub fn written_site<'n, S: NamesSource<'n>>(
     resolver: &Paths<S>,
     marks: Option<TextMarks<'_>>,
     module: LibKey,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     p: PathIdx,
     abs: bool,
     first: &str,

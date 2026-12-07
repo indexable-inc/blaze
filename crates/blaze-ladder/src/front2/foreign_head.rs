@@ -31,7 +31,7 @@
 //! fn by a missing answer.
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::machine::sig;
+use blaze_zir::body::machine::sig;
 use blaze_surface::Range;
 use blaze_typeck as tc;
 

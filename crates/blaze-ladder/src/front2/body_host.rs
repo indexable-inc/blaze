@@ -19,7 +19,7 @@
 //!   and the written path name (core's `include_str!`: "The file is located relative to the
 //!   current file"). Data includes read bytes under the same source root as the item host.
 //! - `cfg!`: the crate's cfg atoms (a fn-like call in a body is answered by the body's own set
-//!   first: blaze-lower's `BodyCx`).
+//!   first: blaze-zir's `BodyCx`).
 //! - `file!()`/`module_path!()` in eager input (`concat!(file!(), ..)`): the file's STABLE name
 //!   (`SourceFile::shown`, past the package's folder: never a machine path) and the module's
 //!   path; each answer is recorded by the expander in the call's read list (`ReadKind::File`,
@@ -226,7 +226,7 @@ impl<'h> Placed<'h> {
     /// `at.lib`'s place in its file (program/lazy seam_rules.rs `body_place`, the rule a
     /// `#[track_caller]` `Location` is placed by), the body's place in it added: the whole text
     /// of the file and `at.lib`'s first byte there (rule 71: turned into a line only here, when
-    /// a call asks), each call at its item-relative start after it (blaze-lower by_name.rs
+    /// a call asks), each call at its item-relative start after it (blaze-zir by_name.rs
     /// `BodyCx`). An item or member a macro call wrote (at module level, a derive, an attribute)
     /// is at the OUTERMOST call's site, and so is every call in it, whatever `at` says (core
     /// `line!`). `None`: no place in crate `krate` (an item of another crate, a call whose
@@ -329,7 +329,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
 
     /// The crate's cfg atoms: a predicate is true exactly when the crate is compiled with it.
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
-        blaze_lower::cfg_outcome(predicate, &mut CrateCfg::with_version(self.atoms, self.cfg_version), self.alloc)
+        blaze_zir::body::cfg_outcome(predicate, &mut CrateCfg::with_version(self.atoms, self.cfg_version), self.alloc)
     }
 
     fn cfg_version_enabled(&self) -> bool {
@@ -524,7 +524,7 @@ mod tests {
 
     /// tempo t1855d: tracing's `event!` writes `concat!(file!(), ":", line!())` in a body;
     /// `line!()` in that eager input was refused (`BodyHost::place`, no call told). Told the
-    /// written call's item-relative start (blaze-lower by_name.rs `BodyCx`), the host counts in
+    /// written call's item-relative start (blaze-zir by_name.rs `BodyCx`), the host counts in
     /// the file at the item's first byte plus it: `tracing::info!` at the body's byte 13 is
     /// line 3, column 5 (core `line!`: "the first macro invocation leading up to the
     /// expansion"; `column!`: 1-based, in characters). Twin: the body's byte 0 is the item's

@@ -42,7 +42,7 @@ blaze-zir.workspace = true
 # `tokenize`: the literal `include_str!`/`include_bytes!` calls a file's outline lists as data
 # parts (data_include.rs).
 blaze-lex.workspace = true
-# A body's parse for its `BodyCheck` task: the entry blaze-lower's `lower_body` parses with.
+# A body's parse for its `BodyCheck` task: the entry blaze-zir's `lower_body` parses with.
 parser.workspace = true
 # `Edition`, `ItemDetail`, `ItemKind`: the outline's value types.
 blaze-surface.workspace = true

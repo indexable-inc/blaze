@@ -5,7 +5,7 @@
 //! finding at the call. Every host that runs a proc macro files through [`file_left_reads`]:
 //! the item host (resolve.rs `Host::run_proc_macro`, right after the run or the kept answer)
 //! and the body host (blaze-ladder front2 `body_left`, from the body expander's per-call read
-//! spans, blaze-lower `call_reads`). So no host can give the read without the finding, and
+//! spans, blaze-zir `body::call_reads`). So no host can give the read without the finding, and
 //! both give it byte for byte the same (the D96 lane found the body host giving none).
 //!
 //! What is filed is a function of the read list alone, never of whether the macro ran: a kept

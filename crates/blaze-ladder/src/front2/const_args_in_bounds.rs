@@ -20,7 +20,7 @@
 //! for the callers that do not know the trait yet (a trait object, `impl Trait`), where a const
 //! argument stays refused under the name it had.
 
-use blaze_lower::{View, form as lf};
+use blaze_zir::body::{ZirBodyView, form as lf};
 use blaze_surface::Range;
 use blaze_typeck::{Name, PTy, PortableTys};
 
@@ -52,7 +52,7 @@ fn const_at(consts: &[(u32, PTy)], index: u32) -> Option<PTy> {
 /// without it (the trait is not known to the caller) a const argument is refused by name.
 pub(super) fn angle_args<'t>(
     tys: &mut PortableTys<'t>,
-    v: &View<'_>,
+    v: &ZirBodyView<'_>,
     seg: &lf::Segment,
     r: Range,
     mut declared: Option<Declared<'_, 't>>,
@@ -126,7 +126,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
     /// [`segment_args`] for the forms with no const argument (`Fn(A) -> B`, no arguments), else
     /// [`angle_args`] with the target's const parameters, each constant made by
     /// [`Builder::const_term`].
-    pub(super) fn bound_segment_args<'t>(&self, tys: &mut PortableTys<'t>, env: &Env<'_>, v: &View<'_>, target: Bounded, seg: &lf::Segment, r: Range) -> Result<SegArgs<'t>, Why> {
+    pub(super) fn bound_segment_args<'t>(&self, tys: &mut PortableTys<'t>, env: &Env<'_>, v: &ZirBodyView<'_>, target: Bounded, seg: &lf::Segment, r: Range) -> Result<SegArgs<'t>, Why> {
         if seg.return_notation || seg.parenthesized || !seg.has_args {
             return segment_args(tys, v, seg, r, &mut |tys, t| self.ty(tys, env, v, t));
         }

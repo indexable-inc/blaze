@@ -32,9 +32,9 @@ use blaze_consteval::{Answer, Codes, Limits, Need, RecordKey, value_of};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
-use blaze_lower::scoped::Prepares;
-use blaze_lower::typeck::TypeckBody;
-use blaze_lower::View;
+use blaze_scope::body_macros::Prepares;
+use blaze_typeck::zir::TypeckBody;
+use blaze_zir::body::ZirBodyView;
 use blaze_own::Alloc;
 use super::source::NamesSource;
 use blaze_typeck as tc;
@@ -91,7 +91,7 @@ pub enum ConstFail {
     /// expression is quoted source. The original failure retains its type.
     RequiredBody {
         constant: ItemKey,
-        expression: blaze_lower::typeck::GapText,
+        expression: blaze_typeck::zir::GapText,
         needed: ItemKey,
         shown: Option<Box<str>>,
         cause: RequiredBodyCause,
@@ -227,7 +227,7 @@ impl ConstFail {
         } else {
             Some(super::check::key_shown(r, needed))
         };
-        Self::RequiredBody { constant, expression: blaze_lower::typeck::GapText::of(head.text), needed, shown, cause }
+        Self::RequiredBody { constant, expression: blaze_typeck::zir::GapText::of(head.text), needed, shown, cause }
     }
 }
 
@@ -387,10 +387,10 @@ struct LitTable {
 }
 
 impl LitTable {
-    /// Every literal of `body`, read where it was written (`View::text_at`), never at its site.
+    /// Every literal of `body`, read where it was written (`ZirBodyView::text_at`), never at its site.
     /// `alloc`: kept with the checked body in [`Consts`] past the body's check, so the store's
     /// own allocator (`store.tys.alloc()`), never the per-body scratch.
-    fn of(view: &View<'_>, body: &TypeckBody<'_>, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
+    fn of(view: &ZirBodyView<'_>, body: &TypeckBody<'_>, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
         let mut t = LitTable { text: String::new(), exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
         let put = |text: &mut String, s: &str| {
             let start = text.len() as u32;

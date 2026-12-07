@@ -13,15 +13,15 @@
 //! of a return type are therefore numbered over its EXPANSION ([`Expanded::impls`]).
 //!
 //! The expansion is a separate lowering with its own view: its type ids and ranges are its own
-//! and are never compared with the item's ([`blaze_lower::View::site`] refuses a range of another
+//! and are never compared with the item's ([`blaze_zir::body::ZirBodyView::site`] refuses a range of another
 //! view; a type id carries no view, so callers keep each view's ids in their own list).
 
 use std::format;
 use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::by_name::ByName;
-use blaze_lower::{Lowered, View, form as lf};
+use blaze_zir::body::by_name::ByName;
+use blaze_zir::body::{ZirBody, ZirBodyView, form as lf};
 use blaze_own::Alloc;
 use blaze_surface::Range;
 
@@ -35,7 +35,7 @@ use super::types::{Why, return_impls};
 
 /// A type's own text lowered with every macro call in it expanded, and the type it is.
 pub(super) struct Expanded<'a, 't> {
-    lowered: Lowered<'a, 't>,
+    lowered: ZirBody<'a, 't>,
     /// The expanded type, in [`Expanded::view`].
     pub root: lf::TypeId,
     /// Origin-mark column built over `lowered.view().expanded` when any expansion token carried a
@@ -46,7 +46,7 @@ pub(super) struct Expanded<'a, 't> {
 impl<'a, 't> Expanded<'a, 't> {
     /// The expansion's own view: [`Expanded::root`] and every type id from it are ids of this
     /// view alone.
-    pub(super) fn view(&self) -> View<'_> {
+    pub(super) fn view(&self) -> ZirBodyView<'_> {
         self.lowered.view()
     }
 
@@ -93,31 +93,31 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
     let scoped = ScopedBy { names, module, prepared: None, blocks: None };
     let mut expand = ByName::with_names(&scoped, NoHost, alloc);
     // Each word of the type keeps the mark the item's text gives it (drive.md, "A token keeps
-    // its mark"; blaze-lower `lower_type_text_expanding_marked`): a macro call's path is read
+    // its mark"; blaze-zir `lower_type_text_expanding_marked`): a macro call's path is read
     // where its first word's mark says (pin-project-lite's `pin_project!` writes
     // `$crate::__pin_project_make_proj_field_mut!(..)` in the calling crate, spelled `crate`
     // there), and so is every path of the expansion made of words the call's input passed on
     // (objc2's `define_class!` writes `$crate::__fallback_if_not_set! { (<NSView as
     // $crate::ClassType>::__SubclassingType) (..) }`: the expansion's `crate::ClassType` is
-    // objc2's). The expansion's view holds those marks (`View::mark_of_path`), which its reader
+    // objc2's). The expansion's view holds those marks (`ZirBodyView::mark_of_path`), which its reader
     // (pattern_ty.rs `macro_ty`, heads.rs `fn_head`) resolves by.
     let marked = match marks {
         // A type written in a file: no word of it carries a mark.
         None => None,
-        Some(marks) => match blaze_lower::mark_site::ItemMarks::of(text, marks) {
+        Some(marks) => match blaze_zir::body::mark_site::ItemMarks::of(text, marks) {
             Ok(item) => Some(item),
             // The type is a copy out of an expansion its view lowered in place (a body's type
             // a call there wrote), not a slice of the item's text: its words' marks are that
-            // view's own column, read by the view's paths (`View::mark_of_path`), and they do
-            // not reach this copy. OWED: carry them (`View::marks_in` + `column_of_copy`, as
+            // view's own column, read by the view's paths (`ZirBodyView::mark_of_path`), and they do
+            // not reach this copy. OWED: carry them (`ZirBodyView::marks_in` + `column_of_copy`, as
             // locals.rs does for a local item's copied text). Until then its words are read
             // unmarked, exactly as before this change.
             Err(blaze_scope::crate_roots::MarkMiss::NotInText { .. }) => None,
         },
     };
     let lowered = match marked {
-        Some(item) => blaze_lower::lower_type_text_expanding_marked(item, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
-        None => blaze_lower::lower_type_text_expanding(text, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
+        Some(item) => blaze_zir::body::lower_type_text_expanding_marked(item, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
+        None => blaze_zir::body::lower_type_text_expanding(text, edition, &mut CrateCfg::of(names, krate, atoms), &mut expand, alloc),
     }
     .map_err(|e| Why::TypeMacro(format!("`{text}`: {e}").into_boxed_str(), r))?;
     let root = lowered.view().type_root().ok_or_else(|| Why::TypeMacro(format!("`{text}` expanded to no type").into_boxed_str(), r))?;
@@ -126,7 +126,7 @@ pub(super) fn expand_type_text<'n, 'a, 't, S: NamesSource<'n>>(
         .expanded_marks(alloc)
         .ok()
         .flatten()
-        .and_then(|(exp_str, marked)| blaze_lower::mark_site::column_of_copy(exp_str, &marked, alloc).ok())
+        .and_then(|(exp_str, marked)| blaze_zir::body::mark_site::column_of_copy(exp_str, &marked, alloc).ok())
         .map(|bytes| with alloc = alloc {
             // The column encoder returns a legacy buffer. Keep the owned column in a capability vector.
             Covariant::new(blaze_own::cap::Vec::from_slice(&bytes), alloc)

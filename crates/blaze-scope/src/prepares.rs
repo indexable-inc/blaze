@@ -1,7 +1,7 @@
 //! Each `macro_rules!` and `macro` definition lexed and compiled (blaze-expand's `prepare`) once
 //! per build, not at each call: [`Prepares`] holds each by the key of the item that defines it,
 //! found before any work. The one home for item-position expansions (resolve.rs) and for the
-//! calls in function bodies (blaze-lower's `scoped`).
+//! calls in function bodies (blaze-ladder's `ScopedBy`).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

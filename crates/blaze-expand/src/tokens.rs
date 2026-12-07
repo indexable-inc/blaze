@@ -1315,7 +1315,7 @@ pub fn lex_inside<'a>(
 /// `TextMarks` or a lowered body's marks) is in a context of that mark
 /// ([`crate::origin_column::TextMark::as_outer_mark`]), and a marked `$` touching `crate` is one
 /// `$crate` identifier, as the expansion made it (the column starts a `$crate` row at its `$`:
-/// blaze-lower `mark_site::column_of_copy`). A token with no mark is as [`lex`] makes it: written
+/// blaze-zir `body::mark_site::column_of_copy`). A token with no mark is as [`lex`] makes it: written
 /// at the call, its `$` and `crate` stay two tokens, as rustc lexes a `$crate` written outside a
 /// macro.
 ///

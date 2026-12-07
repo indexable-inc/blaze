@@ -26,7 +26,7 @@
 //! after it: each written type's inner binders, as the sink numbers them from 0 within that
 //! type, are shifted past every binder before them in the column ([`St::next_binder`]).
 
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_own::{Alloc, Vec};
 use blaze_surface::{Edition, Range};
 use blaze_typeck::region_facts::{ClauseRegions, HeadRegions, Outlives};
@@ -254,12 +254,12 @@ fn read<T, E>(r: Result<T, E>, what: &'static str) -> Result<T, RegionsRefusal> 
     r.map_err(|_| RegionsRefusal::Text { what })
 }
 
-fn name_site(v: &View<'_>, n: lf::NameIdx) -> Result<Range, RegionsRefusal> {
+fn name_site(v: &ZirBodyView<'_>, n: lf::NameIdx) -> Result<Range, RegionsRefusal> {
     let r = read(v.name_range(n), "a lifetime's range")?;
     read(v.site(r), "a lifetime's range")
 }
 
-fn type_site(v: &View<'_>, t: lf::TypeId) -> Result<Range, RegionsRefusal> {
+fn type_site(v: &ZirBodyView<'_>, t: lf::TypeId) -> Result<Range, RegionsRefusal> {
     let r = read(v.type_range(t), "a type's range")?;
     read(v.site(r), "a type's range")
 }
@@ -279,7 +279,7 @@ fn index(i: usize) -> Result<u32, RegionsRefusal> {
 /// declaration order (`regions::Numbering`'s first two groups), each its `Param`.
 #[derive(Clone, Debug)]
 pub struct Scope {
-    /// (the name's hash, as `View::name` gives it, its region, where it is declared),
+    /// (the name's hash, as `ZirBodyView::name` gives it, its region, where it is declared),
     /// innermost last.
     names: Vec<(u64, Region, DeclaredAt), Mem>,
     /// The `Param`s numbered so far: the container's and the item's own.
@@ -315,7 +315,7 @@ impl Scope {
     /// `HeadRegions::params.count()`), a trait's own. An own lifetime named as one of the
     /// container's is E0496 ([`RegionsRefusal::Shadowed`]): `impl<'a> L<'a> { fn f<'a>() }`
     /// was read as the impl's `'a` before.
-    pub fn item(v: &View<'_>, container: Option<&Scope>, base: u32, alloc: Mem) -> Result<Scope, RegionsRefusal> {
+    pub fn item(v: &ZirBodyView<'_>, container: Option<&Scope>, base: u32, alloc: Mem) -> Result<Scope, RegionsRefusal> {
         let mut s = match container {
             Some(c) => c.inside(alloc),
             None => Scope::new_in(alloc),
@@ -338,7 +338,7 @@ impl Scope {
     /// mapped to `Region::Late { binder: u32::MAX, var: j }` so `impl_assoc` can lay GAT values
     /// without altering the impl's own `Param` count. A GAT lifetime named as one of the
     /// container's is E0496 (`impl<'a> Tr for S<'a> { type X<'a> = .. }`).
-    pub fn with_gat_lifetimes(&self, v: &View<'_>, alloc: Mem) -> Result<Scope, RegionsRefusal> {
+    pub fn with_gat_lifetimes(&self, v: &ZirBodyView<'_>, alloc: Mem) -> Result<Scope, RegionsRefusal> {
         let mut s = self.inside(alloc);
         let outer = s.names.len();
         let mut gat = 0u32;
@@ -431,7 +431,7 @@ impl ClauseBinder {
     /// The binder of a clause written under `b`, inside `scope`. A `for<'a>` naming a lifetime
     /// of `scope`, or the bound's `for<'a>` naming one of its where predicate's, is E0496
     /// (`fn f<'a>() where for<'a> &'a u8: Tr` was read as the binder's `'a` before, silently).
-    fn of(v: &View<'_>, scope: &Scope, b: Binders, alloc: Mem) -> Result<ClauseBinder, RegionsRefusal> {
+    fn of(v: &ZirBodyView<'_>, scope: &Scope, b: Binders, alloc: Mem) -> Result<ClauseBinder, RegionsRefusal> {
         let mut names = Vec::new_in(alloc);
         let mut outer_at: Vec<Range, Mem> = Vec::new_in(alloc);
         for (k, list) in [b.outer, b.inner].into_iter().enumerate() {
@@ -481,7 +481,7 @@ enum Named {
     Underscore(Range),
 }
 
-fn named(v: &View<'_>, scope: &Scope, b: &ClauseBinder, n: lf::NameIdx) -> Result<Named, RegionsRefusal> {
+fn named(v: &ZirBodyView<'_>, scope: &Scope, b: &ClauseBinder, n: lf::NameIdx) -> Result<Named, RegionsRefusal> {
     let text = read(v.name_text(n), "a lifetime's text")?;
     if text == "'static" {
         return Ok(Named::Is(Region::Static));
@@ -503,7 +503,7 @@ fn named(v: &View<'_>, scope: &Scope, b: &ClauseBinder, n: lf::NameIdx) -> Resul
 /// The region a lifetime written in a clause names (`T: 'a`, `'a: 'b`, under `binders`): a
 /// variable of the clause's binder, a parameter of `scope`, or `'static`. `'_` is E0637 there.
 /// What preds.rs puts in `PClause::TypeOutlives` and `RegionOutlives`.
-pub fn lifetime(v: &View<'_>, scope: &Scope, binders: Binders, n: lf::NameIdx) -> Result<Region, RegionsRefusal> {
+pub fn lifetime(v: &ZirBodyView<'_>, scope: &Scope, binders: Binders, n: lf::NameIdx) -> Result<Region, RegionsRefusal> {
     let b = ClauseBinder::of(v, scope, binders, scope.alloc())?;
     match named(v, scope, &b, n)? {
         Named::Is(r) => Ok(r),
@@ -515,7 +515,7 @@ pub fn lifetime(v: &View<'_>, scope: &Scope, binders: Binders, n: lf::NameIdx) -
 /// segment `seg` writes, in the order preds.rs `segment_args` gives its bindings: `Fn(..) ->
 /// T`'s output only, or each `Name = T` whose arguments are lifetimes only (a binding with type
 /// arguments is gat.rs's, made as a [`Src::Derived`] clause).
-pub fn binding_terms(v: &View<'_>, seg: &lf::Segment, alloc: Mem) -> Result<Vec<(Option<lf::TypeId>, lf::List), Mem>, RegionsRefusal> {
+pub fn binding_terms(v: &ZirBodyView<'_>, seg: &lf::Segment, alloc: Mem) -> Result<Vec<(Option<lf::TypeId>, lf::List), Mem>, RegionsRefusal> {
     let mut out = Vec::new_in(alloc);
     if seg.parenthesized {
         out.push((seg.ty, List::EMPTY));
@@ -536,7 +536,7 @@ pub fn binding_terms(v: &View<'_>, seg: &lf::Segment, alloc: Mem) -> Result<Vec<
 
 /// The lifetime arguments written on the name of each `Name: Bounds` the segment writes, in
 /// the order preds.rs `segment_args` gives them (those whose arguments are lifetimes only).
-pub fn nested_gats(v: &View<'_>, seg: &lf::Segment, alloc: Mem) -> Result<Vec<lf::List, Mem>, RegionsRefusal> {
+pub fn nested_gats(v: &ZirBodyView<'_>, seg: &lf::Segment, alloc: Mem) -> Result<Vec<lf::List, Mem>, RegionsRefusal> {
     let mut out = Vec::new_in(alloc);
     if seg.parenthesized || !seg.has_args {
         return Ok(out);
@@ -551,7 +551,7 @@ pub fn nested_gats(v: &View<'_>, seg: &lf::Segment, alloc: Mem) -> Result<Vec<lf
     Ok(out)
 }
 
-fn lifetimes_only(v: &View<'_>, args: lf::List) -> Result<bool, RegionsRefusal> {
+fn lifetimes_only(v: &ZirBodyView<'_>, args: lf::List) -> Result<bool, RegionsRefusal> {
     for &n in read(v.rows(args), "generic arguments")? {
         if !matches!(read(lf::GenericArg::decode(n), "a generic argument")?, lf::GenericArg::Lifetime(_)) {
             return Ok(false);
@@ -560,7 +560,7 @@ fn lifetimes_only(v: &View<'_>, args: lf::List) -> Result<bool, RegionsRefusal> 
     Ok(true)
 }
 
-fn last_segment(v: &View<'_>, path: lf::TypeId) -> Result<lf::Segment, RegionsRefusal> {
+fn last_segment(v: &ZirBodyView<'_>, path: lf::TypeId) -> Result<lf::Segment, RegionsRefusal> {
     let lf::TypeRef::Path(p) = read(v.ty(path), "a bound's type")? else {
         return Err(RegionsRefusal::Unsupported { what: "a bound that is no path", at: type_site(v, path)? });
     };
@@ -579,7 +579,7 @@ fn last_segment(v: &View<'_>, path: lf::TypeId) -> Result<lf::Segment, RegionsRe
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     /// A lifetime written by a name other than `'static` and `'_`, `name` its hash
-    /// (`View::name`, blaze-typeck's `Name.0`; L1a's `SlotKind::Named`): what it names is this
+    /// (`ZirBodyView::name`, blaze-typeck's `Name.0`; L1a's `SlotKind::Named`): what it names is this
     /// file's.
     Named { name: u64, at: Range },
     /// A slot no lifetime is written at, or `'_` (`&T`, `&'_ T`, `Foo` of `struct Foo<'a>`),
@@ -602,7 +602,7 @@ pub trait Written {
     /// The slots of the type written at `t` in `v`, which the lowering made into `made`: exactly
     /// one per region slot of `made`, in `regions::each_slot_node` order (an alias expanded, a
     /// default filled in, as the type was made).
-    fn slots(&self, v: &View<'_>, t: lf::TypeId, made: PTy, out: &mut Vec<Slot, Mem>) -> Result<(), RegionsRefusal>;
+    fn slots(&self, v: &ZirBodyView<'_>, t: lf::TypeId, made: PTy, out: &mut Vec<Slot, Mem>) -> Result<(), RegionsRefusal>;
 }
 
 /// The [`Written`] of one head over L1a's walk: each written type a producer here reads,
@@ -713,7 +713,7 @@ impl Laid {
 }
 
 impl Written for Laid {
-    fn slots(&self, _v: &View<'_>, t: lf::TypeId, made: PTy, out: &mut Vec<Slot, Mem>) -> Result<(), RegionsRefusal> {
+    fn slots(&self, _v: &ZirBodyView<'_>, t: lf::TypeId, made: PTy, out: &mut Vec<Slot, Mem>) -> Result<(), RegionsRefusal> {
         let not_laid = RegionsRefusal::Walk(RegionRefusal::not_laid(NotLaidWhy::Unlisted, Range::new(0, 0)));
         // A type not listed is refused with why the listing stopped, when it did.
         let (_, was, got) = *self.rows.iter().find(|r| r.0 == t).ok_or(self.unlisted.unwrap_or(not_laid))?;
@@ -732,7 +732,7 @@ impl Written for Laid {
 /// [`Written`]: each trait bound's `Self` when written and its last segment's type arguments
 /// (`Fn(..)` sugar's inputs too), each binding's term, each `T: 'a`'s `T` when written. Into
 /// `out`, each once.
-pub fn written_types(v: &View<'_>, preds: &Preds, out: &mut Vec<lf::TypeId, Mem>) -> Result<(), RegionsRefusal> {
+pub fn written_types(v: &ZirBodyView<'_>, preds: &Preds, out: &mut Vec<lf::TypeId, Mem>) -> Result<(), RegionsRefusal> {
     let add = |t: lf::TypeId, out: &mut Vec<lf::TypeId, Mem>| {
         if !out.contains(&t) {
             out.push(t);
@@ -764,7 +764,7 @@ pub fn written_types(v: &View<'_>, preds: &Preds, out: &mut Vec<lf::TypeId, Mem>
 /// Written types of non-higher-ranked `Param(p): Trait<...>` clauses of `preds`, collected for
 /// pre-laying local parameter bounds before laying the item's other types (e.g. `M::Visitor`
 /// under `where M: MakeOutput<Writer<'writer>, Out>`).
-pub fn param_bound_types(v: &View<'_>, tys: PTys<'_>, preds: &Preds, out: &mut Vec<lf::TypeId, Mem>) -> Result<(), RegionsRefusal> {
+pub fn param_bound_types(v: &ZirBodyView<'_>, tys: PTys<'_>, preds: &Preds, out: &mut Vec<lf::TypeId, Mem>) -> Result<(), RegionsRefusal> {
     let add = |t: lf::TypeId, out: &mut Vec<lf::TypeId, Mem>| {
         if out.scan_for(&t).is_none() {
             out.push(t);
@@ -797,7 +797,7 @@ pub fn param_bound_types(v: &View<'_>, tys: PTys<'_>, preds: &Preds, out: &mut V
 
 /// The written types of an impl header that [`impl_header_regions`] reads: the self type, then the
 /// trait reference's type arguments.
-pub fn header_types(v: &View<'_>, self_written: lf::TypeId, trait_path: Option<lf::TypeId>, out: &mut Vec<lf::TypeId, Mem>) -> Result<(), RegionsRefusal> {
+pub fn header_types(v: &ZirBodyView<'_>, self_written: lf::TypeId, trait_path: Option<lf::TypeId>, out: &mut Vec<lf::TypeId, Mem>) -> Result<(), RegionsRefusal> {
     out.push(self_written);
     if let Some(p) = trait_path {
         let seg = last_segment(v, p)?;
@@ -814,7 +814,7 @@ pub fn header_types(v: &View<'_>, self_written: lf::TypeId, trait_path: Option<l
 
 /// What a producer here reads.
 pub struct Cx<'c, 'n> {
-    pub v: &'c View<'n>,
+    pub v: &'c ZirBodyView<'n>,
     pub facts: &'c dyn Arity,
     pub written: &'c dyn Written,
     /// The item's lifetimes by name.
@@ -1524,7 +1524,7 @@ impl Capture {
 /// allocator, so a fn's head asks it before the signature's column is laid (heads.rs
 /// `fn_head`, the opaques' captures) as well as after (`opaque_filed`).
 #[expect(clippy::too_many_arguments, reason = "the opaque's text and names, its rule, and the out list")]
-pub fn captures(v: &View<'_>, scope: &Scope, alloc: Mem, bounds: Option<lf::TypeId>, rule: Capture, count: u32, output_elided: Option<Region>, out: &mut Vec<Region, Mem>) -> Result<(), RegionsRefusal> {
+pub fn captures(v: &ZirBodyView<'_>, scope: &Scope, alloc: Mem, bounds: Option<lf::TypeId>, rule: Capture, count: u32, output_elided: Option<Region>, out: &mut Vec<Region, Mem>) -> Result<(), RegionsRefusal> {
     let start = out.len();
     let list = match bounds {
         Some(t) => match read(v.ty(t), "an opaque type")? {
@@ -1593,7 +1593,7 @@ pub fn captures(v: &View<'_>, scope: &Scope, alloc: Mem, bounds: Option<lf::Type
 /// What the bounds of an `impl ..` name, pre-2024: each lifetime written in them that the
 /// scope declares (not one their own `for<..>` binds), and the elided output lifetime for a
 /// `'_` or a `&` with none outside a fn pointer.
-fn named_in_bounds((v, scope, alloc): (&View<'_>, &Scope, Mem), bounds: lf::List, output_elided: Option<Region>, out: &mut Vec<Region, Mem>) -> Result<(), RegionsRefusal> {
+fn named_in_bounds((v, scope, alloc): (&ZirBodyView<'_>, &Scope, Mem), bounds: lf::List, output_elided: Option<Region>, out: &mut Vec<Region, Mem>) -> Result<(), RegionsRefusal> {
     let none = ClauseBinder::none(alloc);
     // The names `for<..>` binds anywhere in the bounds (a lifetime name may not shadow one in
     // scope: E0496), so those are not captured.
@@ -1741,7 +1741,7 @@ pub fn opaque_regions(cx: &Cx<'_, '_>, tys: &mut PortableTys<'_>, preds: &Preds,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blaze_lower::{Cfg, CfgAnswer, Lowered, lower_signature};
+    use blaze_zir::body::{Cfg, CfgAnswer, ZirBody, lower_signature};
     use blaze_typeck::regions::Count;
     use blaze_typeck::{Mutbl, Name, UintTy};
 
@@ -1757,7 +1757,7 @@ mod tests {
         Alloc::global()
     }
 
-    fn lower(text: &'static str) -> Lowered<'static, 'static> {
+    fn lower(text: &'static str) -> ZirBody<'static, 'static> {
         match lower_signature(text, Edition::E2021, &mut NoCfg, a()) {
             Ok(l) => l,
             Err(_) => panic!("`{text}` did not lower"),
@@ -1791,7 +1791,7 @@ mod tests {
 
     /// A written lifetime as L1a's sink gives it: `'static` and `'_` by their meaning, any other
     /// by its name.
-    fn named_slot(v: &View<'_>, n: lf::NameIdx) -> Slot {
+    fn named_slot(v: &ZirBodyView<'_>, n: lf::NameIdx) -> Slot {
         let at = name_site(v, n).unwrap();
         match v.name_text(n).unwrap() {
             "'static" => Slot::Static,
@@ -1801,7 +1801,7 @@ mod tests {
     }
 
     impl Written for Syntax {
-        fn slots(&self, v: &View<'_>, t: lf::TypeId, _made: PTy, out: &mut Vec<Slot, Mem>) -> Result<(), RegionsRefusal> {
+        fn slots(&self, v: &ZirBodyView<'_>, t: lf::TypeId, _made: PTy, out: &mut Vec<Slot, Mem>) -> Result<(), RegionsRefusal> {
             let mut todo: Vec<lf::TypeId, Mem> = Vec::new_in(a());
             todo.push(t);
             while let Some(t) = todo.pop() {
@@ -1834,11 +1834,11 @@ mod tests {
         }
     }
 
-    fn cx<'c, 'n>(v: &'c View<'n>, facts: &'c Facts, scope: &'c Scope) -> Cx<'c, 'n> {
+    fn cx<'c, 'n>(v: &'c ZirBodyView<'n>, facts: &'c Facts, scope: &'c Scope) -> Cx<'c, 'n> {
         Cx { v, facts, written: &Syntax, scope, made: &[], alloc: a() }
     }
 
-    fn generic_rows<'v>(v: &View<'v>) -> std::vec::Vec<lf::GenericParam> {
+    fn generic_rows<'v>(v: &ZirBodyView<'v>) -> std::vec::Vec<lf::GenericParam> {
         v.rows(v.list(head::GENERICS)).unwrap().iter().map(|&n| lf::GenericParam::decode(n).unwrap()).collect()
     }
 
@@ -1914,7 +1914,7 @@ mod tests {
         let s = tys.intern(PNode::Adt(S, List::EMPTY)).unwrap();
         let self_ty = tys.intern(PNode::Ref(Mutbl::Not, s)).unwrap();
         let args = tys.intern_list(&[self_ty]).unwrap();
-        let header = |v: &View<'_>| ImplAt {
+        let header = |v: &ZirBodyView<'_>| ImplAt {
             self_written: lf::TypeId(v.head[head::SELF_TY]),
             self_ty,
             trait_ref: Some(TraitRef { path: lf::TypeId(v.head_opt(head::TRAIT).unwrap()), trait_: TR, args }),
@@ -2103,7 +2103,7 @@ mod tests {
     }
 
     /// The first where predicate's binders (its `for<..>`, then its first bound's).
-    fn first_binders(v: &View<'_>) -> Binders {
+    fn first_binders(v: &ZirBodyView<'_>) -> Binders {
         let lf::WherePred::Type { binder, bounds, .. } = lf::WherePred::decode(v.rows(v.list(head::WHERE)).unwrap()[0]).unwrap() else { panic!("a where predicate") };
         let lf::Bound::Trait { binder: inner, .. } = lf::Bound::decode(v.rows(bounds).unwrap()[0]).unwrap() else { panic!("a trait bound") };
         Binders::outer(binder).with(inner).unwrap()

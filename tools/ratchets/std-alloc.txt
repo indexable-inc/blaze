@@ -53,7 +53,6 @@ blaze-lex	8	0	0	16
 blaze-lint	0	0	0	1
 blaze-lint-defs	0	0	2	5
 blaze-lir	0	0	18	166
-blaze-lower	17	0	0	15
 blaze-math	0	0	0	1
 blaze-mem	20	1	0	7
 blaze-memchr	1	0	0	0

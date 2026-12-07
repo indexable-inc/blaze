@@ -1,5 +1,5 @@
 //! The BODY of an item a macro wrote resolves its paths by its words' marks (drive.md, "A token
-//! keeps its mark"; blaze-lower `lower_body_expanding_marked`), over the solved names and over the
+//! keeps its mark"; blaze-zir `lower_body_expanding_marked`), over the solved names and over the
 //! records alike.
 //!
 //! The Reference, "Macros By Example", Hygiene: `$crate` names "the crate where the macro was
@@ -56,7 +56,7 @@ use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::front2::types::Why;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::resolve::{Ns, Paths};
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::expansion_origins::OriginsError;
 use blaze_scope::graph::Sysroot;
@@ -556,13 +556,13 @@ impl<'t> SourceTexts<'t> for LocalFiles {
 /// resolve.rs `make_blocks`, whose text keeps the body's marks moved by `module_text`'s copies),
 /// and the statement call `$crate::tail!()`, whose `static N: $crate::T` is a row a call INSIDE
 /// the body wrote: its text a copy into the frame, its marks made with it (front2 locals.rs
-/// `Locals::keep`, `View::marks_in`, `mark_site::column_of_copy`). The program defines no `T`,
+/// `Locals::keep`, `ZirBodyView::marks_in`, `mark_site::column_of_copy`). The program defines no `T`,
 /// `tail`, `noop` or `inner`: a `crate` read as the program's names nothing.
 ///
 /// Without `make_blocks`' moved column, the block module's `crate::T` (L's field) and
 /// `crate::noop!()` (in `tail!`'s statements) are not found in `locals` and the names line is
 /// not `main: clean`. Without the copy's column, `N`'s head reads `crate::T` in `locals` and
-/// `main` does not lower. The `Expand` trait's `path_mark` (blaze-lower driver.rs) is reached
+/// `main` does not lower. The `Expand` trait's `path_mark` (blaze-zir driver.rs) is reached
 /// only by `lower_file`, not by front2, so this test does not cover it.
 ///
 /// Prints `front2_token_mark_bodies names: main: clean`, the same line for `records`, and
@@ -878,7 +878,7 @@ pub fn local_semi_err() -> u8 {
     assert!(failed.is_empty(), "cfg_aliases bodies that did not check clean: {failed:?}");
 }
 
-/// End-to-end `CallSite.ctx` hygiene across `blaze-scope` -> `blaze-lower` -> `blaze-ladder`
+/// End-to-end `CallSite.ctx` hygiene across `blaze-scope` -> `blaze-zir` -> `blaze-ladder`
 /// (exact `Snafu` pattern + nested `macro_rules!` -> `#[derive]`, `#[attr]`, item fn-like proc
 /// macro, body-level proc macro, plus `def_site`/`mixed_site` negative controls) over BOTH solved
 /// `Names` and `Records`.

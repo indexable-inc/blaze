@@ -19,7 +19,7 @@ use blaze_ladder::front2::tables::recorder::{Recorder, RecorderOpts, TableRead};
 use blaze_ladder::front2::tables::view::{Tables, TablesOpts};
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::resolve::{Ns, Paths};
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_mem::{Frame, tag::Tag};
 use blaze_own::Alloc;
 use blaze_scope::expansion_origins::{OriginsError, split};

@@ -144,7 +144,7 @@ pub(crate) fn tools_with_versions(
 /// crate's whole dependency graph: the binary. Since 2026-11-17 every row is the binary's linker
 /// id (producers.rs), so every kind's identity covers its producer. Before, the five source rows
 /// were digests of named crates' closures (`[package.metadata.blaze] producer`: blaze-expand and
-/// blaze-proc-macro `expander`, blaze-lower `lowering`, blaze-ladder `body-checker` and
+/// blaze-proc-macro `expander`, blaze-zir `lowering`, blaze-ladder `body-checker` and
 /// `code-builder`, blaze-scope and blaze-world `names`, blaze-drive all five) plus this crate's
 /// own files alone (`producer-own`), and none covered what its kind's maker ran:
 ///

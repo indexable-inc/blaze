@@ -66,6 +66,8 @@ mod stalled;
 mod selected;
 mod ty;
 mod world;
+/// ZIR body conversion and the caller's written-type adapter.
+pub mod zir;
 
 #[cfg(test)]
 mod tests;

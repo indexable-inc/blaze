@@ -50,9 +50,9 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::scope_table::{Planted, ScopeAt};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::ScopeId;
-use blaze_lower::scope_origin::ScopeOrigin;
-use blaze_lower::scoped::Prepares;
+use blaze_zir::body::ScopeId;
+use blaze_zir::body::scope_origin::ScopeOrigin;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 

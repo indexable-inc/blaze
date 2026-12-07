@@ -13,14 +13,13 @@ repository.workspace = true
 [lib]
 doctest = false
 
-# Below every reader (blaze-zir, blaze-lower, blaze-scope, blaze-ladder) and the one writer
+# Below every reader (blaze-zir, blaze-scope, blaze-ladder) and the one writer
 # (blaze-expand): it names only the crates that define what a token record holds.
 [dependencies]
 # `word`, `word_kind`, `token_word`, `JOINT`, `FRAGMENT`, `SyntaxKind`, `Tokens`, `Input`: a token's
 # kind is the parser's word, handed to it as it is.
 parser.workspace = true
-# `record!`, `Writer`, `Own`, `Placed`, `Slice`, `open_as`: the record, on `core` alone. By path,
-# as blaze-lower and blaze-body name it.
+# `record!`, `Writer`, `Own`, `Placed`, `Slice`, `open_as`: the record, on `core` alone.
 blaze-format-core.workspace = true
 # `ContentId`, `Hasher`: the token digest, in its own domain. By path: the workspace entry turns
 # on its serde adapter.

@@ -48,7 +48,7 @@
 use blaze_build::layout::{IntRepr, ReprAttrs};
 use blaze_hash::cap::Map;
 use blaze_id::{ContentId, ItemKey as LibKey};
-use blaze_lower::form as lf;
+use blaze_zir::body::form as lf;
 use blaze_own::{Alloc, Vec, cap::{Box as CapBox, Vec as CapVec}};
 use blaze_surface::RecordBytes;
 use blaze_typeck as tc;

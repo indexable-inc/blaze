@@ -20,7 +20,7 @@
 //! Recursively defining constants is not allowed."
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_surface::{ItemDetail, Range};
 use blaze_typeck::{ItemKey, Name, PClause, PTy};
 
@@ -55,7 +55,7 @@ pub struct MemberFrame {
 /// Whether the fn whose lowered text is `v` takes `self` (its first parameter is `self`,
 /// `&self`, `&mut self` or `self: T`): read from the syntax alone, so answering a name needs
 /// no signature. The same test as `Store::fn_head`'s `self_param`.
-pub(super) fn takes_self(v: &View<'_>) -> Result<bool, Why> {
+pub(super) fn takes_self(v: &ZirBodyView<'_>) -> Result<bool, Why> {
     let Some(&first) = v.rows(v.list(head::PARAMS))?.first() else { return Ok(false) };
     Ok(lf::Param::decode(first)?.self_kind != lf::SelfKind::No)
 }

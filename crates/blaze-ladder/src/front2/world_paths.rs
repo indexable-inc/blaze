@@ -110,18 +110,18 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
         // The module the path is resolved at: the body's, or the block's module of the local
         // struct, enum, union or alias its first segment names.
         // Where the module's names are read, by the path's first word's mark (drive.md, "A
-        // token keeps its mark"; the one rule, blaze-lower `mark_site::site_of`): a `macro`
+        // token keeps its mark"; the one rule, blaze-zir `mark_site::site_of`): a `macro`
         // item's name at its definition's module, `$crate` as its mark's crate, every other
         // path (a `macro_rules!` item name too) at the call, the body's module.
         let Some(&mark) = self.path_marks.get(p.0 as usize) else { return self.gap(Gap::Site { path: p.0, why: None }) };
-        // The namespace the path's site resolves it in, parallel to its mark (blaze-lower
+        // The namespace the path's site resolves it in, parallel to its mark (blaze-zir
         // `TypeckBody::path_ns`): a struct expression's or pattern's path is a type's
         // (rustc `PathSource::Struct`), so `libc::flock { .. }` is `struct flock` beside
         // `fn flock`.
         let Some(&ns) = self.path_ns.get(p.0 as usize) else { return self.gap(Gap::Site { path: p.0, why: None }) };
         let ns = match ns {
-            blaze_lower::typeck::PathNs::Type => Ns::Type,
-            blaze_lower::typeck::PathNs::Value => Ns::Value,
+            blaze_typeck::zir::PathNs::Type => Ns::Type,
+            blaze_typeck::zir::PathNs::Value => Ns::Value,
         };
         let site = match super::item_site::site_in(self.names, mark, first, first == "{{root}}", self.module) {
             Ok(site) => site,
@@ -236,7 +236,7 @@ impl<'n, S: super::source::NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 local_type = expanded.local_type;
             }
         }
-        // `::x`: blaze-lower writes the global root as a first segment `{{root}}`.
+        // `::x`: blaze-zir writes the global root as a first segment `{{root}}`.
         let (abs, rest) = match written.split_first() {
             Some((&"{{root}}", rest)) => (true, rest),
             _ => (false, &written[..]),
@@ -587,7 +587,7 @@ pub(super) fn resolve_body_path<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
     abs: bool,
     texts: &[&'a str],
     ns: Ns,
-    mark: Option<blaze_lower::mark_site::TextMark>,
+    mark: Option<blaze_zir::body::mark_site::TextMark>,
     alloc: Alloc<'a>,
 ) -> Result<Option<ResolvedBodyPath>, LocalGap>
 where
@@ -617,7 +617,7 @@ fn resolve_body_path_at<'n, 'l, 'a, S: super::source::NamesSource<'n>>(
     abs: bool,
     texts: &[&'a str],
     ns: Ns,
-    site: blaze_lower::mark_site::PathSite,
+    site: blaze_zir::body::mark_site::PathSite,
     prefix: Option<(Option<super::locals::Row<'l>>, Option<super::glob_uses::Hit<'a>>)>,
     alloc: Alloc<'a>,
 ) -> Option<ResolvedBodyPath>
@@ -703,7 +703,7 @@ where
 }
 
 /// The body's conversion's side of a path through a type alias ([`fixed_alias`]): what
-/// `blaze_lower::typeck::Types::alias_args` answers for front2.
+/// `blaze_typeck::zir::Types::alias_args` answers for front2.
 pub(super) struct AliasPaths<'a, 'b, 'l, H: super::types::Heads, S> {
     pub builder: &'a super::types::Builder<'b, H, S>,
     pub env: &'a super::types::Env<'b>,
@@ -726,9 +726,9 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
     /// `None` for any other path, which is converted as written.
     pub(super) fn expand(
         &self,
-        view: &blaze_lower::View<'_>,
+        view: &blaze_zir::body::ZirBodyView<'_>,
         p: blaze_typeck::PathIdx,
-        path_ns: blaze_lower::typeck::PathNs,
+        path_ns: blaze_typeck::zir::PathNs,
         written: &[&[PTy]],
         tys: &mut blaze_typeck::PortableTys<'_>,
         out: &mut dyn FnMut(PTy),
@@ -742,8 +742,8 @@ impl<'n, H: super::types::Heads, S: super::source::NamesSource<'n>> AliasPaths<'
             Err(why) => return Err(why),
         };
         let ns = match path_ns {
-            blaze_lower::typeck::PathNs::Type => Ns::Type,
-            blaze_lower::typeck::PathNs::Value => Ns::Value,
+            blaze_typeck::zir::PathNs::Type => Ns::Type,
+            blaze_typeck::zir::PathNs::Value => Ns::Value,
         };
         let mark = super::item_site::path_mark(self.builder.marks, view, p, r)?;
         // A first segment the body's own items name (a row, a glob's) is resolved through them.

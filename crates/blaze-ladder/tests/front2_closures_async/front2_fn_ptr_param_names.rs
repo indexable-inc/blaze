@@ -12,7 +12,7 @@
 //! `varint_len_matches_write_varint`, ..), each "check stopped: .. UnknownInCleanBody { at:
 //! PatTy(PatId(0)) }".
 //!
-//! The cause, read in blaze-lower src/machine.rs:
+//! The cause, read in blaze-zir body/machine/mod.rs:
 //! - `FN_PTR_TYPE` takes its parameters as `L::Params`, the list a fn's parameters use.
 //! - Each `PARAM`'s pattern child is lowered like any pattern: `WILDCARD_PAT` gives
 //!   `put_pat(Pat::Wild)`, and `IDENT_PAT` gives a binding that is put in scope.
@@ -21,7 +21,7 @@
 //! The nested `fn p` is skipped by `should_skip` (an item in a `STMT_LIST`), so the outer
 //! body's only pattern, PatId(0), is the cast type's `_`.
 //!
-//! The fix is a clause in blaze-lower's `should_skip` (machine.rs) that skips a fn pointer
+//! The fix is a clause in blaze-zir's `should_skip` (machine.rs) that skips a fn pointer
 //! PARAM's pattern child. CONTROL: with that clause taken out, `wild` is "not checked: ..
 //! UnknownInCleanBody" again.
 //!
@@ -44,7 +44,7 @@ use blaze_ladder::front2::heads::Store;
 use blaze_ladder::front2::lower_made::{LowerTarget, lower_made};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};

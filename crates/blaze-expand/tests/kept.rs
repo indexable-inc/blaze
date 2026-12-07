@@ -493,7 +493,7 @@ fn same_maps() -> OriginMaps<'static> {
 /// One call, one key, one expansion. The names library keys a statement call from its source
 /// text, lexed alone at the root context (blaze-scope resolve.rs `expand_decls`); the lowering
 /// keys the same call from the tokens of the body it lowers, copied out of the body's stream
-/// (blaze-lower by_name.rs `ByName::call`). Both key by `call_key`, so the call asked by the
+/// (blaze-zir body/by_name.rs `ByName::call`). Both key by `call_key`, so the call asked by the
 /// names library and then by the lowering is expanded ONCE (the counter of expander runs) and
 /// both see byte-equal output. The planted form (a key that also holds where the call is, as
 /// two layers' keys of one call differed before) runs it twice. Prints

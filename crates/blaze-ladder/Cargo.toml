@@ -1,6 +1,6 @@
 [package]
 name = "blaze-ladder"
-description = "The `blaze run` walking skeleton (crates/blaze-cli/tests/ladder/README.md): a program's source files to running code in this process, through the new layer's pieces in a straight line; its own lowering and world stand in for blaze-lower and the item layer until they answer, each named in the README's shortcut list"
+description = "The `blaze run` walking skeleton (crates/blaze-cli/tests/ladder/README.md): a program's source files to running code in this process, through ZIR lowering, scoped names and type checking; the README lists its remaining shortcuts"
 publish = false
 
 version.workspace = true
@@ -42,8 +42,6 @@ blaze-typeck = { workspace = true }
 # (tests/front2_solver_cost.rs names its question kinds too).
 blaze-solve = { workspace = true }
 blaze-own = { workspace = true, features = ["std"] }
-# Signatures and bodies lowered from text, and bodies converted to the checker's form.
-blaze-lower.workspace = true
 blaze-hash.workspace = true
 # Keys, symbols and record ids as hex (a native record's identifier, error lines).
 blaze-hex.workspace = true
@@ -91,8 +89,8 @@ blaze-unit-graph.workspace = true
 edition.workspace = true
 blaze-scope.workspace = true
 blaze-id.workspace = true
-# A body's macro calls expanded through the names library (front2/body.rs: blaze-lower's
-# `Scoped` and `ByName`, whose host is an `ExpandCx`).
+# A body's macro calls are resolved through the names library and expanded by
+# `blaze_zir::body::by_name::ByName` with an `ExpandCx` host.
 blaze-expand.workspace = true
 # crates.rs `DirShelf`: the toolchain's packs mapped read-only (`blaze_core::Mapping`), never
 # copied to the heap.

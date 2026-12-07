@@ -38,7 +38,6 @@ blaze-launch-rt 30
 blaze-launcher 8
 blaze-lint-defs 9
 blaze-lir 11
-blaze-lower 20
 blaze-manifest 267
 blaze-memo 1
 blaze-memo-macros 6
@@ -73,6 +72,7 @@ blaze-toolchain 6
 blaze-typeck 66
 blaze-unit-graph 20
 blaze-world 51
+blaze-zir 4
 edition 2
 gpu 1
 gpu-macros 5

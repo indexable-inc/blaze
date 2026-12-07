@@ -17,7 +17,7 @@
 //! is [`Tokens::shown`].
 //!
 //! Its own crate, below the writer (blaze-expand) and every reader (blaze-zir,
-//! blaze-lower, blaze-scope, blaze-ladder), so no reader depends on the expander.
+//! blaze-scope, blaze-ladder), so no reader depends on the expander.
 
 #![no_std]
 #![feature(allocator_api, register_tool)]

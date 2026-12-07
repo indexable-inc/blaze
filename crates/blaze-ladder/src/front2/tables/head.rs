@@ -70,7 +70,7 @@ use crate::guarded::Covariant;
 use blaze_surface::{ItemKind, RecordBytes};
 use blaze_typeck::{ItemKey, PortableTys};
 
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 
 use crate::front2::by_origin;
 use crate::front2::check::{BuildOrder, Records, eval_len};

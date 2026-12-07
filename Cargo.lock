@@ -625,7 +625,6 @@ dependencies = [
  "blaze-hash",
  "blaze-id",
  "blaze-ids",
- "blaze-lower",
  "blaze-mem",
  "blaze-own",
  "blaze-sim",
@@ -1154,7 +1153,6 @@ dependencies = [
  "blaze-launch",
  "blaze-launch-rt",
  "blaze-lir",
- "blaze-lower",
  "blaze-manifest",
  "blaze-mem",
  "blaze-native",
@@ -1296,27 +1294,6 @@ dependencies = [
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-lower"
-version = "0.0.0"
-dependencies = [
- "blaze-build-script",
- "blaze-expand",
- "blaze-format-core",
- "blaze-hash",
- "blaze-id",
- "blaze-ids",
- "blaze-own",
- "blaze-scope",
- "blaze-sim",
- "blaze-surface",
- "blaze-typeck",
- "blaze-unit-graph",
- "blaze-zir",
- "edition",
- "parser",
 ]
 
 [[package]]
@@ -1489,7 +1466,6 @@ dependencies = [
  "blaze-id",
  "blaze-ids",
  "blaze-lex",
- "blaze-lower",
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
@@ -2052,6 +2028,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-air",
  "blaze-code-db",
+ "blaze-expand",
  "blaze-formal",
  "blaze-format-core",
  "blaze-hash",
@@ -2063,8 +2040,10 @@ dependencies = [
  "blaze-phf",
  "blaze-sim",
  "blaze-solve",
+ "blaze-surface",
  "blaze-ty",
  "blaze-typeck",
+ "blaze-zir",
  "edition",
 ]
 

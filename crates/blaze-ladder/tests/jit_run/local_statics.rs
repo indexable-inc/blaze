@@ -9,7 +9,7 @@
 //! $crate::..::EagerStorage::new(__RUST_STD_INTERNAL_INIT);` in a closure of a `const { }` block
 //! of `OUTPUT_CAPTURE`'s initializer. The body's lowering copies that item out of the
 //! expansion's words, which SPELL `$crate`; lexed again, `$` stopped the type, the `=` fell in an
-//! error node, and the static had "no body" (heads.rs `LOCAL_NO_BODY`). blaze-lower now lowers a
+//! error node, and the static had "no body" (heads.rs `LOCAL_NO_BODY`). blaze-zir now lowers a
 //! text that spells `$crate` from its words (lib.rs `spelled_words`):
 //! [`a_static_a_body_macro_writes_with_dollar_crate`] and
 //! [`the_thread_local_shape_with_dollar_crate`] are that case.
@@ -458,7 +458,7 @@ fn a_thread_local_static_in_a_closure_of_a_const_block_is_read() {
 
 /// THE CAUSE: a static a macro call in a body writes, whose type and initializer spell
 /// `$crate` (the expansion's words do; the body's lowering copies the item's text out of them).
-/// Before blaze-lower's `spelled_words`, its `=` was lost and it was "declared in a body with
+/// Before blaze-zir's `spelled_words`, its `=` was lost and it was "declared in a body with
 /// no body". Prints "local static dollar crate in a body: {counts}; run status 3".
 #[test]
 fn a_static_a_body_macro_writes_with_dollar_crate() {

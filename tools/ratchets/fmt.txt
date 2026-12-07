@@ -105,7 +105,6 @@ blaze-lex	2	0	21	9	6
 blaze-lint	1	0	76	18	6
 blaze-lint-defs	6	1	19	15	28
 blaze-lir	26	1	406	237	130
-blaze-lower	8	1	147	114	49
 blaze-machine	7	0	84	99	45
 blaze-manifest	11	3	26	45	55
 blaze-math	0	0	12	6	0

@@ -3,8 +3,9 @@
 use blaze_own::{AVec, Alloc, DropWith, cap::Vec};
 use parser::{LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
+use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
 use crate::{
-    ByTokens, Compress, Edition, Extensions, Feed, ItemKind, ItemMetadata, ItemSpan, MacroCallExtra, MacroPlace, NONE,
+    ByTokens, Compress, Edition, Extensions, Feed, ItemKind, ItemMetadata, ItemSpan, MacroPlace, NONE,
     ParseError, RangeU32, ReprMetadata, SideBySide, ZirFile, ZirTag, blaze_flags, repr_flags,
     inst_flags as flags, item_flags as item_flags,
 };
@@ -25,6 +26,7 @@ struct Frame {
 pub struct OutlineScratch<'a> {
     stack: AVec<'a, Frame>,
     spans: AVec<'a, ItemSpan>,
+    opaque_events: AVec<'a, u32>,
     pub(crate) surface: crate::file_items::OutlineScratch<'a>,
 }
 
@@ -33,6 +35,7 @@ impl<'a> OutlineScratch<'a> {
         Self {
             stack: AVec::new_in(alloc),
             spans: AVec::new_in(alloc),
+            opaque_events: AVec::new_in(alloc),
             surface: crate::file_items::OutlineScratch::new_in(alloc),
         }
     }
@@ -48,10 +51,10 @@ impl<'a> OutlineScratch<'a> {
     }
 }
 
-pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, outline: bool, body: bool)
+pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, outline: bool)
     -> Result<ZirFile, ParseError> using alloc: Alloc<'_>
 {
-    parse_entry_in::<SideBySide, ByTokens>(text, edition, ext, if body { TopEntryPoint::Expr } else { TopEntryPoint::SourceFile },
+    parse_entry_in::<SideBySide, ByTokens>(text, edition, ext, TopEntryPoint::SourceFile,
         outline, outline, &mut OutlineScratch::new_in(alloc))
 }
 
@@ -108,26 +111,46 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         let (output, surface) = crate::file_items::project::<C, F>(&file, entry, bodies, lexed, &mut scratch.surface);
         (output, Some(surface))
     } else {
-        let tokens = Tokens::new(&file.raw_tokens, false).with_extensions(file.extensions);
+        // A direct expansion is one parser stream. A block sliced out of a source
+        // or rendered item keeps the fragment boundaries of its enclosing parse.
+        let fragments = file.rendered_expansion || file.token_contexts.is_empty();
+        let tokens = Tokens::new(&file.raw_tokens, fragments).with_extensions(file.extensions);
         let output = if outline { entry.parse_outline(tokens) } else { entry.parse(tokens) };
         (output, None)
     };
     file.raw_tokens.truncate(token_count);
     let stack = &mut scratch.stack;
     let spans = &mut scratch.spans;
+    let opaque_events = &mut scratch.opaque_events;
     stack.clear();
     spans.clear();
+    opaque_events.clear();
     let mut at = 0u32;
     let mut current_item = NONE;
+    let mut record_opaque = false;
     // BPT1 encodes a forest. Node zero is the first actual item, if any.
     let mut topology = crate::BpTreeBuilder::new_in(alloc);
     let result = (|| -> Result<(), ParseError> {
         for step in output.steps() {
+            // Opaque macro/attribute roots stay one instruction. Remember their exact
+            // inner parser events for body lowering, including composite tokens.
+            if record_opaque
+                && let OutlineStep::Step(event) = &step
+                && stack.last().is_some_and(|frame| frame.opaque)
+                && !(matches!(event, Step::Exit) && stack.last().is_some_and(|frame| frame.inst != NONE))
+            {
+                OpaqueEvent::push(opaque_events, event, file.raw_tokens.get(at as usize).copied());
+            }
             match step {
                 OutlineStep::Step(Step::Error { msg }) => {
                     if !recover {
                         return Err(ParseError::Syntax { byte: token_start(&file, at),
                             message: parser::Message::Owned(msg.into()) });
+                    }
+                    if !stack.last().is_some_and(|frame| frame.opaque) {
+                        push_inst(&mut file, spans, ZirTag::Syntax, 0,
+                            K::ERROR as u64 | (1 << 32) | PARSE_ERROR,
+                            RangeU32 { start: at, end: at }, current_item);
                     }
                 }
                 OutlineStep::Step(Step::Enter { kind }) => {
@@ -159,6 +182,10 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                             file.item_flags[current_item as usize] |= attr.1;
                         }
                     }
+                    if opaque && !suppressed {
+                        opaque_events.clear();
+                        record_opaque = tag == ZirTag::MacroCall;
+                    }
                     let inst = if suppressed { NONE } else {
                         push_inst(&mut file, spans, tag, 0, kind as u64,
                             RangeU32 { start: at, end: at }, current_item)
@@ -181,7 +208,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                         parent.macro_input = Some(RangeU32 { start: frame.token, end: at });
                     }
                     if frame.inst != NONE {
-                        finish_node(&mut file, spans, &frame, stack, at);
+                        finish_node(&mut file, spans, &frame, stack, at, opaque_events);
                     }
                     if frame.own_item {
                         topology.close().map_err(|_| ParseError::BadExpansion("unbalanced item events"))?;
@@ -221,7 +248,25 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     at = end;
                 }
                 OutlineStep::Lazy { kind, n_input_tokens } => {
+                    if n_input_tokens < 2 {
+                        return Err(ParseError::BadExpansion("a deferred body needs its raw parser words"));
+                    }
                     let end = at + n_input_tokens;
+                    if stack.last().is_some_and(|frame| frame.opaque) {
+                        // Only an attribute value can have parsed Rust syntax inside
+                        // an opaque root. The machine skips that value as a unit.
+                        if record_opaque {
+                            OpaqueEvent::push(opaque_events, &Step::Enter { kind }, None);
+                            for t in at..end {
+                                let raw = file.raw_tokens[t as usize];
+                                let token = Step::Token { kind: parser::word_kind(raw), n_input_tokens: 1 };
+                                OpaqueEvent::push(opaque_events, &token, Some(raw));
+                            }
+                            OpaqueEvent::push(opaque_events, &Step::Exit, None);
+                        }
+                        at = end;
+                        continue;
+                    }
                     let start = file.tags.len() as u32;
                     set_body(&mut file, current_item, start, at);
                     if current_item != NONE {
@@ -260,19 +305,18 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
                     // once; FIELD_EXPR rows retain its structural interpretation.
                     if !stack.last().is_some_and(|f| f.opaque) {
                         push_inst(&mut file, spans, ZirTag::Token, flags::TOKEN,
-                            K::FLOAT_NUMBER as u64, RangeU32 { start: at, end: at + 1 }, current_item);
+                            K::FLOAT_NUMBER as u64 | FLOAT_SPLIT | if ends_in_dot { ENDS_IN_DOT } else { 0 },
+                            RangeU32 { start: at, end: at + 1 }, current_item);
                     }
                     at += 1;
                     // FloatSplit implicitly closes one or two nodes, as Output's contract
                     // specifies. Their end is the split token's end, not the next token.
                     for _ in 0..if ends_in_dot { 1 } else { 2 } {
-                        if let Some(frame) = stack.pop() {
-                            if frame.inst != NONE { finish_node(&mut file, spans, &frame, stack, at); }
-                            if frame.own_item {
-                                topology.close().map_err(|_| ParseError::BadExpansion("unbalanced item events"))?;
-                                finish_item(&mut file, frame.item, at);
-                                current_item = frame.previous_item;
-                            }
+                        let Some(frame) = stack.pop().filter(|frame| frame.kind == K::FIELD_EXPR) else {
+                            return Err(ParseError::BadExpansion("a float split must close its field nodes"));
+                        };
+                        if frame.inst != NONE {
+                            finish_node(&mut file, spans, &frame, stack, at, opaque_events);
                         }
                     }
                 }
@@ -382,7 +426,7 @@ fn finish_item(file: &mut ZirFile, item: u32, token: u32) {
 }
 
 fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
-    parents: &[Frame], at: u32) using alloc: Alloc<'_> {
+    parents: &[Frame], at: u32, opaque_events: &[u32]) using alloc: Alloc<'_> {
     let i = frame.inst as usize;
     file.inst_tokens[i].end = at;
     spans[i].hi = token_end(file, at).max(spans[i].lo);
@@ -431,7 +475,8 @@ fn finish_node(file: &mut ZirFile, spans: &mut [ItemSpan], frame: &Frame,
             .unwrap_or(NONE);
         file.extra.extend_from_slice(&[frame.inst, place as u32, delim as u32,
             input.start, input.len(), ctx]);
-        file.data[i] = extra as u64;
+        file.extra.extend_from_slice(opaque_events);
+        file.data[i] = u64::from(extra) | ((opaque_events.len() as u64) << 32);
     } else {
         // A structural row packs exact syntax kind and its subtree's instruction count.
         // Token rows pack the exact parser token kind; variable operands live in extra.
@@ -529,7 +574,7 @@ fn sibling_key(file: &ZirFile, i: usize) -> (u32, u8, &str, [u8; 32]) {
         if name.is_empty() { file.item_sig_hash[i] } else { [0; 32] })
 }
 
-fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
+pub(crate) fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
     Some(match kind {
         K::FN => ItemKind::Fn, K::STRUCT => ItemKind::Struct, K::ENUM => ItemKind::Enum,
         K::UNION => ItemKind::Union, K::TRAIT => ItemKind::Trait, K::IMPL => ItemKind::Impl,
@@ -538,6 +583,7 @@ fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
         K::MACRO_DEF => ItemKind::MacroDef, K::MACRO_RULES => ItemKind::MacroRules,
         K::MACRO_CALL if matches!(parent, Some(K::SOURCE_FILE | K::ITEM_LIST | K::ASSOC_ITEM_LIST | K::EXTERN_ITEM_LIST | K::MACRO_ITEMS)) => ItemKind::MacroCall,
         K::EXTERN_BLOCK => ItemKind::ExternBlock, K::EXTERN_CRATE => ItemKind::ExternCrate,
+        K::MACHINE_DEF => ItemKind::Machine,
         K::VARIANT => ItemKind::Variant, K::RECORD_FIELD | K::TUPLE_FIELD => ItemKind::Field,
         _ => return None,
     })

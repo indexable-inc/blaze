@@ -29,7 +29,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::front2::keys::{MemberKind, checker_of};
 use blaze_ladder::front2::spell::Spelling;
 use blaze_ladder::refusal::SourceFile;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_own::Alloc;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
@@ -250,10 +250,10 @@ const CASES: [(&str, &str, Result<bool, ()>); 11] = [
 /// patterns"; "Path patterns": a path to a unit struct is a pattern, and it matches through a
 /// reference by default binding mode ("Binding modes"). So `MCall` in `match self { MCall =>
 /// MCall }` binds nothing, and the arm's `MCall` is the unit struct's value: each body is clean.
-/// Today the lowering takes the pattern's `MCall` for a binding (blaze-lower's machine.rs makes
+/// Today the lowering takes the pattern's `MCall` for a binding (blaze-zir's machine.rs makes
 /// it `Pat::Bind { candidate: true }`, and no step reads `candidate`), and the arm's `MCall`
 /// resolves to that binding: "found Some(\"&MCall\"), expected Some(\"MCall\")" for `by_hand`
-/// and both derived `clone`s. Owner: blaze-lower's scoped resolution ("Items inside bodies").
+/// and both derived `clone`s. Owner: blaze-scope's body macro resolution ("Items inside bodies").
 #[test]
 fn unit_struct_patterns_through_front2() {
     let home = std::env::var("HOME").expect("HOME is set");
@@ -286,7 +286,7 @@ fn unit_struct_patterns_through_front2() {
             Ok(body) => {
                 let view = body.lowered.view();
                 let binds = (0..view.pats.len()).any(|i| {
-                    matches!(view.pat(blaze_lower::PatId(i as u32)), Ok(blaze_lower::Pat::Bind { name, .. }) if view.name_text(name) == Ok(bound))
+                    matches!(view.pat(blaze_zir::body::PatId(i as u32)), Ok(blaze_zir::body::Pat::Bind { name, .. }) if view.name_text(name) == Ok(bound))
                 });
                 let spell = Spelling::of(&view).expect("spelling");
                 let scope = body.scope(&spell);

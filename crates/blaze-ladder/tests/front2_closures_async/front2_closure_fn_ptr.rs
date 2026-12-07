@@ -30,7 +30,7 @@ use blaze_ladder::front2::heads::{Store, Want};
 use blaze_ladder::program_texts::ProgramTexts;
 use blaze_ladder::refusal::SourceFile;
 use blaze_ladder::run::NewFront;
-use blaze_lower::scoped::Prepares;
+use blaze_scope::body_macros::Prepares;
 use blaze_scope::names::{self, Written};
 use blaze_surface::{Namespace, PathKind};
 
@@ -113,7 +113,7 @@ fn a_closure_in_a_constant_is_a_pointer_to_its_call_once() {
     let block = {
         let view = body.lowered.view();
         let at = (0..view.exprs.len() as u32)
-            .find(|&i| matches!(view.expr(blaze_typeck::ExprId(i)), Ok(blaze_lower::Expr::Block { kind: blaze_lower::BlockKind::Const, .. })))
+            .find(|&i| matches!(view.expr(blaze_typeck::ExprId(i)), Ok(blaze_zir::body::Expr::Block { kind: blaze_zir::body::BlockKind::Const, .. })))
             .expect("`pick`'s const block");
         blaze_typeck::ExprId(at)
     };

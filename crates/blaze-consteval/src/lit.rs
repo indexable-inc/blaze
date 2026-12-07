@@ -1,8 +1,6 @@
 //! A literal's value from its token's text (the Reference, "Tokens": "Literals"). The body form
-//! keeps only a literal's kind and suffix (blaze-lower's lit.rs: "the value itself stays the
-//! token's text, read by whoever needs it"); the text is read here at the expression's
-//! item-relative range. Owed: this module moves to blaze-lower's lit.rs, the one home of
-//! literal syntax, when that crate's owner takes it.
+//! keeps the literal's kind and suffix. The evaluator reads its value from the token text
+//! at the expression's item-relative range.
 
 use blaze_own::{Alloc, Vec};
 

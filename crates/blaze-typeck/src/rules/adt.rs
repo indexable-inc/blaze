@@ -865,7 +865,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Flow::Wait);
         }
         // The lowering files each record literal's canonical schema (`BodyView::
-        // record_expr_schemas`, blaze-lower typeck.rs); a literal without one, a schema whose
+        // record_expr_schemas`, zir.rs); a literal without one, a schema whose
         // names are not registered, or a field outside it is the lowering's bug, refused by
         // the expression, never a schema guessed from the field names.
         let schema = self.body.record_expr_schema(e).ok_or(CheckError::Malformed(Malformed::NoRecordSchema(e)))?;

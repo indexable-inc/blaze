@@ -1,4 +1,4 @@
-//! `format_args!` and `.await` as blaze-lower gives them (`Expr::FormatArgs`, `Expr::Await`,
+//! `format_args!` and `.await` as the ZIR conversion gives them (`Expr::FormatArgs`, `Expr::Await`,
 //! `BodyView::coroutine`), with their controls.
 //!
 //! ```text

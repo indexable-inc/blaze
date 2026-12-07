@@ -16,15 +16,10 @@ torn down via `DropWith<C>` **exact-once** along every terminating execution pat
 (0 leaks, 0 double-drops!).
 
 ## Rust Source Correspondence
-- `crates/blaze-flow-lower/src/linear.rs`:
-  - `LinearKind` (`Dropped`, `Overwritten`, `Forgotten`, `DropWithMissing`, ...): lines 222–259
-  - `LinearFacts::resolve_drop_with`: lines 210–217
-- `crates/blaze-body-drops/src/facts.rs`:
-  - `DropWithPlan` (`Normal`, `Elaborate`, `Elide`, `Structural`, `MissingContext`, `AmbiguousContext`):
-    lines 191–212
-- `crates/blaze-body-drops/src/elaborate.rs`:
-  - `plan_drop` (`DropWithPlan::Elide` → `Plan::Remove`, `DropWithPlan::Elaborate` → `Plan::DropWith`):
-    lines 551–610
+- `crates/blaze-borrow/src/lower/linear.rs` (`check_linear`, `LinearKind`,
+  `LinearFacts::resolve_drop_with`)
+- `crates/blaze-build/src/air_drop.rs` (move analysis for drop state)
+- `crates/blaze-air/src/lower_stage_b.rs` (`DropState`, `drop_place`)
 
 Core Lean 4 only (no Mathlib, zero `sorry`, zero custom axioms).
 -/
@@ -201,7 +196,7 @@ def evalLinBody (body : LinStmt) (oracle : List Bool) : LinOutcome :=
   | .exited why st => .exited why st
   | .faultConsumeEmpty => .faultConsumeEmpty
 
-/-- Static linear liveness tracker (matches `blaze-flow-lower::linear.rs` forward analysis).
+/-- Static linear liveness tracker for the forward analysis modeled here.
     `false` = empty / consumed; `true` = definitely live (`consume` is legal).
     Note: `makeOrOverwrite` and `exitWith` are elaborated with drop-flag / `DropWith<C>` so
     they are sound from both live and empty states; `consume` requires definitely live (`true`). -/

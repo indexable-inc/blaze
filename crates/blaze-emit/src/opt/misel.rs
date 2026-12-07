@@ -16685,7 +16685,7 @@ fn select_mfunc_ssa<'a>(
     // Compute CFG reachability from entry block `0` (including both normal and unwind edges of
     // `Op::Invoke`/`Op::InvokeIndirect`) BEFORE `plan_osr_loops` and `match_patterns` so:
     // 1. Dead/unreachable blocks left in unoptimized LIR (e.g. orphaned `Cleanup` blocks under
-    //    `EmitProfile::Fast` after `blaze-body-drops`) are never lowered into `MFunc` with
+    //    `EmitProfile::Fast` after drop elaboration) are never lowered into `MFunc` with
     //    0-predecessor `Op::Param` `VReg`s (`UndefinedVReg`).
     // 2. `plan_osr_loops` runs BEFORE `match_patterns` and accounts for every non-constant OSR
     //    cell store as a real consumer in `use_count`, preventing `match_patterns` from marking
@@ -25240,7 +25240,7 @@ mod tests {
     }
 
     /// Regression: an unreachable LIR block carrying `Op::Param`s (such as an orphaned `Cleanup`
-    /// block left by `blaze-body-drops` under `EmitProfile::Fast`) must be skipped cleanly rather
+    /// block left by drop elaboration under `EmitProfile::Fast`) must be skipped cleanly rather
     /// than failing `mra` with `UndefinedVReg`.
     #[test]
     fn unreachable_block_with_params_does_not_fail_mra() {

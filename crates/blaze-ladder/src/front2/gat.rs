@@ -40,7 +40,7 @@
 //!   well-formedness there either, so nothing yet rests on an impl's own clauses.
 
 use blaze_id::ItemKey as LibKey;
-use blaze_lower::{View, form as lf, head};
+use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_surface::Range;
 use blaze_typeck::{List, Name, PClause, PortableTys};
 
@@ -70,7 +70,7 @@ pub enum Outlived {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Outlives {
     pub subject: Outlived,
-    /// The lifetime's name as the lowering interned it (`View::name`).
+    /// The lifetime's name as the lowering interned it (`ZirBodyView::name`).
     pub lifetime: Name,
 }
 
@@ -123,7 +123,7 @@ impl AssocWhere {
 /// kept ([`OUTLIVES_NOT_CHECKED`]); a trait bound passed over HERE because it is the
 /// associated item's own clause, filed and proved by preds.rs `Builder::assoc_own_clauses`
 /// (D89 (b)); a `use<..>` bound or a `where const` condition refused by name.
-pub(super) fn member_where(v: &View<'_>, name: &str) -> Result<AssocWhere, Why> {
+pub(super) fn member_where(v: &ZirBodyView<'_>, name: &str) -> Result<AssocWhere, Why> {
     let _ = name;
     let mut kept = AssocWhere::default();
     let list = v.list(head::WHERE);
@@ -168,7 +168,7 @@ impl<'b, 's, H: Heads, S: super::source::NamesSource<'s>> Builder<'b, H, S> {
     /// A binding whose arguments are lifetimes only (or none) is not made here:
     /// `const_args_in_bounds::angle_args` hands it back as a plain `Name = T`.
     #[expect(clippy::too_many_arguments, reason = "the bound's trait reference, where it is written, and the out list")]
-    pub(super) fn gat_bindings(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &View<'_>, seg: &lf::Segment, key: LibKey, args: List, r: Range, shown: &str, out: &mut dyn FnMut(PClause)) -> Result<(), Why> {
+    pub(super) fn gat_bindings(&self, tys: &mut PortableTys<'_>, env: &Env<'_>, v: &ZirBodyView<'_>, seg: &lf::Segment, key: LibKey, args: List, r: Range, shown: &str, out: &mut dyn FnMut(PClause)) -> Result<(), Why> {
         if seg.return_notation || seg.parenthesized || !seg.has_args {
             return Ok(());
         }

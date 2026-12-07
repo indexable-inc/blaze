@@ -15,7 +15,7 @@
 //! of the body's `type_lists` and `OwnTys` overlay with the resulting `ConstValue`, and lets
 //! `check_body` re-check the body with the real constant value.
 
-use blaze_lower::typeck::{ConstGapWhy, ConstSite};
+use blaze_typeck::zir::{ConstGapWhy, ConstSite};
 use blaze_own::{AVec, Alloc};
 use blaze_typeck as tc;
 use blaze_typeck::{List, PNode, PTy, PTys};
@@ -258,7 +258,7 @@ fn find_param_ty<'n, S: NamesSource<'n>>(
     None
 }
 
-fn find_body_range(view: &blaze_lower::View<'_>, want: blaze_surface::Range) -> Option<blaze_lower::BodyRange> {
+fn find_body_range(view: &blaze_zir::body::ZirBodyView<'_>, want: blaze_surface::Range) -> Option<blaze_zir::body::BodyRange> {
     for at in view.consts() {
         if view.site(at).ok() == Some(want) {
             return Some(at);
@@ -266,7 +266,7 @@ fn find_body_range(view: &blaze_lower::View<'_>, want: blaze_surface::Range) -> 
     }
     for i in 0..view.types.len() {
         let Ok(idx) = u32::try_from(i) else { break };
-        let t = blaze_lower::form::TypeId(idx);
+        let t = blaze_zir::body::form::TypeId(idx);
         if let Ok(at) = view.type_range(t)
             && view.site(at).ok() == Some(want)
         {

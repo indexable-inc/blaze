@@ -52,7 +52,7 @@
 //! declaration's is what each call is checked against); a foreign STATIC of a block in a body
 //! is not placed by the statics' image yet (statics.rs).
 
-use blaze_lower::head;
+use blaze_zir::body::head;
 use blaze_own::Alloc;
 use super::source::NamesSource;
 use blaze_typeck::ItemKey;
@@ -145,7 +145,7 @@ pub fn declares<'n, S: NamesSource<'n>>(names: S, store: &Store<'_>, key: ItemKe
     // Over records an unanswered fact is in the source's log; the crate is refused here.
     let atoms = names.cfg_atoms(krate).ok_or(Refused::NoCrate)?;
     let edition = names.edition_of(krate).ok_or(Refused::NoCrate)?;
-    let sig = blaze_lower::lower_signature(local.text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| Refused::Attrs)?;
+    let sig = blaze_zir::body::lower_signature(local.text, edition, &mut CrateCfg::of(names, krate, atoms), alloc).map_err(|_| Refused::Attrs)?;
     let v = sig.view();
     for &n in v.rows(v.list(head::ATTRS)).map_err(|_| Refused::Attrs)? {
         let a = v.attr(n).map_err(|_| Refused::Attrs)?;

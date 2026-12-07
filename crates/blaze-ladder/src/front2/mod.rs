@@ -287,7 +287,7 @@ impl<'n> Front2<'n, &'n source::Records<'n>> {
 mod do_defer_run_tests {
     //! End-to-end real-Rust-source tests for lexical `defer { ... }` blocks and one-shot
     //! postfix `.do` zero-`Pin` sans-IO machines through the full `blaze-ladder` pipeline
-    //! (`parser` -> `blaze-scope` -> `blaze-lower` -> `blaze-typeck` -> `blaze-build` ->
+    //! (`parser` -> `blaze-scope` -> `blaze-zir` -> `blaze-typeck` -> `blaze-build` ->
     //! `blaze-lir::coroutine_machine` / in-process execution).
 
     use blaze_build::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};

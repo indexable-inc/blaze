@@ -1590,7 +1590,7 @@ pub struct DropWalk<'a, 'c, F: Facts, A: Allocator + Copy> {
 /// Whether dropping a value of `root` may run code, memoized in `walk.drop_memo`
 /// (`0` = unknown, `1` = false, `2` = true). A drop fact not answered
 /// ([`Facts::drop_args`], [`Facts::inst_needs_drop`]) is taken as "drops", unnoted: this is
-/// drop elaboration's question (blaze-body-lower), where a drop of a value that needs none runs
+/// drop elaboration's question, where a drop of a value that needs none runs
 /// empty glue and changes no program's behaviour. The borrow lowering, where "drops" reads
 /// regions, asks [`pty_needs_drop_noting`].
 pub fn pty_needs_drop<'a, 'c, F: Facts, A: Allocator + Copy, E>(

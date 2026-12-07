@@ -3,7 +3,7 @@
 //!
 //! # Two-Tier Design
 //! 1. **Compiler-native finite value-set pattern types (`#![blaze::pattern_types]`)**: backed by
-//!    `blaze_ty::pat_ty::ConstSetPatTy` and `blaze_lower::form::TyPat::In`, supporting
+//!    `blaze_ty::pat_ty::ConstSetPatTy` and `blaze_zir::body::form::TyPat::In`, supporting
 //!    `SemVer is in VERSIONS` and `&str is in ["1.1.1", "1.2.2"]` with zero wrapper types, free
 //!    subset subtyping (`OLD <: ALL <: T`), exhaustive `match` narrowing, and `&uniq` write guards.
 //! 2. **Portable zero-cost Rust surface (this module)**: works today under both Blaze and `rustc`

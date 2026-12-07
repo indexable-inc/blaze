@@ -14,7 +14,7 @@
 //! "later used" ranges are both a whole tracing macro call (c2300wave72 borrow-notes.txt): the
 //! old rule not applied to tracing's blocks. This test pins the rule in ONE crate, so in each
 //! edition (the cross-crate case, a 2018 macro's block in a 2024 body, needs the front end's
-//! per-expression edition, blaze-lower typeck.rs `expr_editions`). Each body comes with and
+//! per-expression edition, blaze-typeck zir/mod.rs `expr_editions`). Each body comes with and
 //! without the closure call, to tell the closure's signature from the temporary scope.
 //! NOT YET RUN: written by a write-only lane (2026-11-20). Every verdict printed first.
 
