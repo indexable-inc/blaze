@@ -63,7 +63,7 @@ pub use datalog::{
 };
 pub use diff_overlay::{
     BaseTree, DeltaKind, DiffOverlay, FileContribution, FileDelta, ItemDelta, ItemDigest, LtHash,
-    RustFile,
+    OverlayStats, RustFile, WorkspaceOverlay, file_contribution,
 };
 pub use format::{
     ATTESTATION_HEADER_SIZE, ATTESTATION_MAGIC, ATTESTATION_NAMESPACE, ATTESTATION_VERSION,

@@ -20,7 +20,8 @@ impl<'id> DiffOverlay<'_, 'id> {
         if tx.base_snapshot() != parent || !tx.is_empty() {
             return Err(CodeDbError::Overlay { what: "flush requires an empty transaction over the overlay base" });
         }
-        if self.dirty.is_empty() {
+        let dirty = &self.state.dirty;
+        if dirty.is_empty() {
             return Ok(parent);
         }
 
@@ -45,17 +46,17 @@ impl<'id> DiffOverlay<'_, 'id> {
         with alloc = cap {
             if let Some(base) = base {
                 for row in base.modules() {
-                    if !self.dirty.contains_key(&path_key(row.rel_path)) {
+                    if !dirty.contains_key(&path_key(row.rel_path)) {
                         modules.try_push(row).map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
                 for row in base.assets() {
-                    if !self.dirty.contains_key(&path_key(row.rel_path)) {
+                    if !dirty.contains_key(&path_key(row.rel_path)) {
                         assets.try_push(row).map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
                 for row in base.origin_map() {
-                    if !self.dirty.contains_key(&path_key(row.rel_path)) {
+                    if !dirty.contains_key(&path_key(row.rel_path)) {
                         origins.try_push(row).map_err(|_| CodeDbError::AllocFailure)?;
                     }
                 }
@@ -63,7 +64,7 @@ impl<'id> DiffOverlay<'_, 'id> {
                     crates.try_push(row).map_err(|_| CodeDbError::AllocFailure)?;
                 }
             }
-            for dirty in self.dirty.values() {
+            for dirty in dirty.values() {
                 let path = dirty.path.as_str();
                 let Some(file) = dirty.file.as_ref() else { continue };
                 let bytes = file.bytes.as_slice();
@@ -106,7 +107,7 @@ impl<'id> DiffOverlay<'_, 'id> {
         let manifest_digest = assets.as_slice().iter()
             .find(|row| row.rel_path == "Cargo.toml")
             .map_or_else(
-                || if self.dirty.contains_key(&path_key("Cargo.toml")) {
+                || if dirty.contains_key(&path_key("Cargo.toml")) {
                     ContentId([0; 32])
                 } else {
                     base.map_or(ContentId([0; 32]), |base| base.manifest_digest())

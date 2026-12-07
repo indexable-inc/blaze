@@ -2,21 +2,26 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
+use core::marker::PhantomData;
 
 use blaze_id::ItemKey;
 use blaze_item_merkle::{TreeEntry, VerifiedModuleTree};
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::planted::Planted;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, LinearGuard};
+use blaze_own::{Alloc, Brand, BrandedAlloc, DropWith, Erased, LinearGuard, with_brand};
 use blaze_surface::Edition;
 use blaze_world::Tree;
 use bstd::block::BlockIoExt;
 use bstd::cap::Map;
 
-use crate::format::{CodeDbError, RecordKind, SnapshotDigest, VerifiedSnapshot, validate_rel_path};
+use crate::format::{
+    CodeDbError, RecordKind, SnapshotDigest, VerifiedModuleRecord, VerifiedSnapshot,
+    validate_rel_path,
+};
 use crate::fst::MAX_KEY_LEN;
-use crate::ingest::import_rust_file;
-use crate::{CodeDb, CodeDbPlant, CodeDbTree, CodeDbTx};
+use crate::ingest::{edition_from_u8, import_rust_file};
+use crate::world_tree::SnapshotTree;
+use crate::{CodeDb, CodeDbPlant, CodeDbTx};
 
 mod snapshot;
 
@@ -27,8 +32,32 @@ type Key = [u8; 32];
 pub struct LtHash([u16; 1024]);
 
 impl LtHash {
-    const fn zero() -> Self {
+    pub const fn zero() -> Self {
         Self([0; 1024])
+    }
+
+    pub fn from_bytes(bytes: &[u8; 2048]) -> Self {
+        let mut hash = Self::zero();
+        for (lane, pair) in hash.0.iter_mut().zip(bytes.chunks_exact(2)) {
+            *lane = u16::from_le_bytes([pair[0], pair[1]]);
+        }
+        hash
+    }
+
+    pub fn combine(&self, other: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i].wrapping_add(other.0[i])))
+    }
+
+    pub fn subtract(&self, other: &Self) -> Self {
+        Self(core::array::from_fn(|i| self.0[i].wrapping_sub(other.0[i])))
+    }
+
+    pub fn add_contribution(&mut self, key: &[u8; 32]) {
+        self.update(key, 1);
+    }
+
+    pub fn remove_contribution(&mut self, key: &[u8; 32]) {
+        self.update(key, -1);
     }
 
     fn update(&mut self, key: &Key, multiplicity: i16) {
@@ -56,7 +85,7 @@ impl LtHash {
 }
 
 /// Rust ingest context for an edited module. Assets use no Rust context.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RustFile<'a> {
     pub crate_name: &'a str,
     pub edition: Edition,
@@ -148,14 +177,22 @@ impl From<TreeEntry> for Item {
 struct State<'a> {
     contribution: Option<Key>,
     items: &'a [Item],
+    edition: Option<Edition>,
+    empty_module_crate: Option<Key>,
 }
 
 impl State<'_> {
-    const ABSENT: Self = Self { contribution: None, items: &[] };
+    const ABSENT: Self = Self {
+        contribution: None,
+        items: &[],
+        edition: None,
+        empty_module_crate: None,
+    };
 }
 
 struct BaseFile {
     contribution: Key,
+    edition: Option<Edition>,
     start: usize,
     end: usize,
 }
@@ -163,23 +200,81 @@ struct BaseFile {
 /// A reusable, immutable source projection of one committed snapshot.
 #[blaze::linear]
 pub struct BaseTree<'id> {
-    tree: CodeDbTree<'id>,
+    core: BaseTreeCore,
+    _brand: PhantomData<Brand<'id>>,
+}
+
+#[blaze::linear]
+pub(crate) struct BaseTreeCore {
+    tree: Option<SnapshotTree>,
     root: LtHash,
     files: CompactVec<BaseFile>,
     items: CompactVec<Item>,
+    sole_crate: Option<Key>,
 }
 
 impl<'id> BaseTree<'id> {
+    pub fn empty() -> Self {
+        Self { core: BaseTreeCore::empty(), _brand: PhantomData }
+    }
+
     pub fn over_snapshot<B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
         db: &mut CodeDb<'id, B, P>,
         snapshot: SnapshotDigest,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<Self, CodeDbError> {
+        let core = BaseTreeCore::over_snapshot(db, snapshot, alloc)?;
+        Ok(Self { core, _brand: PhantomData })
+    }
+
+    pub const fn root(&self) -> &LtHash { &self.core.root }
+    pub const fn snapshot_digest(&self) -> SnapshotDigest { self.core.snapshot_digest() }
+    pub fn file_count(&self) -> usize { self.core.files.len() }
+    pub fn lookup(&self, path: &str) -> Option<&[u8]> { self.core.tree.as_ref()?.lookup(path) }
+    pub fn entry(&self, idx: usize) -> Option<(&str, &[u8])> { self.core.tree.as_ref()?.entry(idx) }
+
+    pub fn overlay(&self) -> DiffOverlay<'_, 'id> {
+        DiffOverlay { base: self, state: OverlayState::new(self.root()) }
+    }
+
+    #[blaze::consumes]
+    pub fn into_workspace_overlay(self) -> WorkspaceOverlay {
+        let Self { core, .. } = self;
+        WorkspaceOverlay::from_core(core)
+    }
+
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let Self { core, .. } = self;
+        let erased = Erased::new(alloc.alloc());
+        core.free_with(erased.handle());
+    }
+}
+
+impl BaseTreeCore {
+    fn empty() -> Self {
+        Self {
+            tree: None,
+            root: LtHash::zero(),
+            files: CompactVec::new(),
+            items: CompactVec::new(),
+            sole_crate: None,
+        }
+    }
+
+    fn over_snapshot<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
+        db: &mut CodeDb<'id, B, P>,
+        snapshot: SnapshotDigest,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CodeDbError> {
+        if snapshot.is_empty() {
+            return Ok(Self::empty());
+        }
         let erased = Erased::new(alloc.alloc());
         let cap = erased.handle();
         let tree = LinearGuard::new(
-            CodeDbTree::over_snapshot_sources(db, snapshot, alloc)?,
-            |tree: CodeDbTree<'id>| tree.free(alloc),
+            SnapshotTree::over_snapshot_sources(db, snapshot, alloc)?,
+            |tree: SnapshotTree| tree.free_with(cap),
         );
         let mut files = LinearGuard::new(
             with alloc = cap { CompactVec::try_with_capacity(tree.file_count()) }
@@ -188,73 +283,100 @@ impl<'id> BaseTree<'id> {
         );
         let mut items = LinearGuard::new(CompactVec::new(), |v: CompactVec<Item>| v.drop_with(cap));
         let mut root = LtHash::zero();
-        if !snapshot.is_empty() {
-            let record = LinearGuard::new(
-                db.read_record(RecordKind::Snapshot, snapshot.as_bytes(), alloc)?,
-                |bytes| bytes.free(alloc),
-            );
-            let view = VerifiedSnapshot::open(record.as_slice())?;
-            for idx in 0..tree.file_count() {
-                let (path, bytes) = tree.entry(idx).ok_or(CodeDbError::Truncated)?;
-                let start = items.len();
-                let module = view.module_at_path(path);
-                if module.is_some() && view.asset_at_path(path).is_some() {
-                    return Err(CodeDbError::Overlay { what: "path is both a module and an asset" });
-                }
-                if let Some(module) = module {
-                    let record = LinearGuard::new(
-                        db.read_record(RecordKind::ModuleTree, module.tree_digest.as_bytes(), alloc)?,
-                        |bytes| bytes.free(alloc),
-                    );
-                    let module = VerifiedModuleTree::open(record.as_slice())?;
-                    for entry in module.iter() {
-                        with alloc = cap { items.try_push(Item::from(entry)) }
-                            .map_err(|_| CodeDbError::AllocFailure)?;
-                    }
-                }
-                let contribution = contribution(path, bytes, module.is_some());
-                root.update(&contribution, 1);
-                with alloc = cap { files.try_push(BaseFile { contribution, start, end: items.len() }) }
-                    .map_err(|_| CodeDbError::AllocFailure)?;
+        let record = LinearGuard::new(
+            db.read_record(RecordKind::Snapshot, snapshot.as_bytes(), alloc)?,
+            |bytes| bytes.free(alloc),
+        );
+        let view = VerifiedSnapshot::open(record.as_slice())?;
+        // Item keys identify the crate when a module contains items. For an empty
+        // module only a single-crate snapshot identifies the owner unambiguously.
+        let sole_crate = if view.crate_count() == 1 {
+            view.crates().next().map(|row| blaze_blake3::hash(row.crate_name.as_bytes()))
+        } else {
+            None
+        };
+        for idx in 0..tree.file_count() {
+            let (path, bytes) = tree.entry(idx).ok_or(CodeDbError::Truncated)?;
+            let start = items.len();
+            let module = view.module_at_path(path);
+            if module.is_some() && view.asset_at_path(path).is_some() {
+                return Err(CodeDbError::Overlay { what: "path is both a module and an asset" });
             }
+            let edition = if let Some(module) = module {
+                let module_record = LinearGuard::new(
+                    db.read_record(RecordKind::Module, module.module_digest.as_bytes(), alloc)?,
+                    |bytes| bytes.free(alloc),
+                );
+                let edition = edition_from_u8(
+                    VerifiedModuleRecord::open(module_record.as_slice())?.edition(),
+                );
+                let record = LinearGuard::new(
+                    db.read_record(RecordKind::ModuleTree, module.tree_digest.as_bytes(), alloc)?,
+                    |bytes| bytes.free(alloc),
+                );
+                let module = VerifiedModuleTree::open(record.as_slice())?;
+                for entry in module.iter() {
+                    with alloc = cap { items.try_push(Item::from(entry)) }
+                        .map_err(|_| CodeDbError::AllocFailure)?;
+                }
+                Some(edition)
+            } else {
+                None
+            };
+            let contribution = file_contribution(path, bytes, edition.is_some());
+            let end = items.len();
+            root.add_contribution(&contribution);
+            with alloc = cap {
+                files.try_push(BaseFile { contribution, edition, start, end })
+            }
+            .map_err(|_| CodeDbError::AllocFailure)?;
         }
         Ok(Self {
-            tree: LinearGuard::dismiss(tree),
+            tree: Some(LinearGuard::dismiss(tree)),
             root,
             files: LinearGuard::dismiss(files),
             items: LinearGuard::dismiss(items),
+            sole_crate,
         })
     }
 
-    pub const fn root(&self) -> &LtHash { &self.root }
-    pub const fn snapshot_digest(&self) -> SnapshotDigest { self.tree.snapshot_digest() }
-    pub fn file_count(&self) -> usize { self.files.len() }
-    pub fn lookup(&self, path: &str) -> Option<&[u8]> { self.tree.lookup(path) }
-
-    pub fn overlay(&self) -> DiffOverlay<'_, 'id> {
-        DiffOverlay {
-            base: self,
-            root: self.root.clone(),
-            dirty: Changes::new(),
-            pending: Changes::new(),
-            #[cfg(test)]
-            work: OverlayWork::default(),
+    const fn snapshot_digest(&self) -> SnapshotDigest {
+        match &self.tree {
+            Some(tree) => tree.snapshot_digest(),
+            None => SnapshotDigest::EMPTY,
         }
     }
 
+    fn path_slot(&self, path: &str) -> Option<usize> {
+        self.tree.as_ref()?.path_slot(path)
+    }
+
     fn state(&self, path: &str) -> State<'_> {
-        let Some(file) = self.tree.path_slot(path).and_then(|i| self.files.as_slice().get(i)) else {
+        self.state_at(self.path_slot(path))
+    }
+
+    fn state_at(&self, slot: Option<usize>) -> State<'_> {
+        let Some(file) = slot.and_then(|i| self.files.as_slice().get(i)) else {
             return State::ABSENT;
         };
-        State { contribution: Some(file.contribution), items: &self.items.as_slice()[file.start..file.end] }
+        State {
+            contribution: Some(file.contribution),
+            items: &self.items.as_slice()[file.start..file.end],
+            edition: file.edition,
+            empty_module_crate: if file.edition.is_some() && file.start == file.end {
+                self.sole_crate
+            } else {
+                None
+            },
+        }
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    fn free_with(self, cap: Alloc<'_>) {
         let Self { tree, files, items, .. } = self;
-        let erased = Erased::new(alloc.alloc());
-        let cap = erased.handle();
-        tree.free(alloc);
+        if let Some(tree) = tree {
+            tree.free_with(cap);
+        }
         files.drop_with(cap);
         items.drop_with(cap);
     }
@@ -271,7 +393,8 @@ impl<'id, B: BlockIoExt, P: Planted<CodeDbPlant>> CodeDb<'id, B, P> {
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<BaseTree<'id>, CodeDbError> {
-        BaseTree::over_snapshot(self, self.head_snapshot(), alloc)
+        let snapshot = self.head_snapshot();
+        BaseTree::over_snapshot(self, snapshot, alloc)
     }
 }
 
@@ -285,7 +408,27 @@ struct File {
 
 impl File {
     fn state(&self) -> State<'_> {
-        State { contribution: Some(self.contribution), items: self.items.as_slice() }
+        State {
+            contribution: Some(self.contribution),
+            items: self.items.as_slice(),
+            edition: self.rust.as_ref().map(|(_, edition)| *edition),
+            empty_module_crate: if self.items.is_empty() {
+                self.rust_context().map(|rust| blaze_blake3::hash(rust.crate_name.as_bytes()))
+            } else {
+                None
+            },
+        }
+    }
+
+    fn rust_matches(&self, rust: Option<RustFile<'_>>) -> bool {
+        self.rust_context() == rust
+    }
+
+    fn rust_context(&self) -> Option<RustFile<'_>> {
+        self.rust.as_ref().map(|(name, edition)| RustFile {
+            crate_name: name.as_str(),
+            edition: *edition,
+        })
     }
 
     #[blaze::consumes]
@@ -305,9 +448,9 @@ struct Dirty {
     file: Option<File>,
 }
 
-impl Dirty {
+impl<'a> DropWith<Alloc<'a>> for Dirty {
     #[blaze::consumes]
-    fn free(self, cap: Alloc<'_>) {
+    fn drop_with(self, cap: Alloc<'a>) {
         let Self { path, file } = self;
         path.drop_with(cap);
         if let Some(file) = file {
@@ -321,6 +464,8 @@ struct Notice {
     path: CompactString,
     before: Option<Key>,
     before_items: CompactVec<Item>,
+    before_edition: Option<Edition>,
+    before_empty_module_crate: Option<Key>,
     after: Option<Key>,
     changes: CompactVec<ItemDelta>,
 }
@@ -366,7 +511,7 @@ impl<#[blaze::linear] T> Changes<T> {
         Ok(())
     }
 
-    fn insert_reserved(&mut self, key: Key, value: T) -> Option<T> using alloc: Alloc<'_> {
+    fn insert_reserved(&mut self, key: Key, #[blaze::consumes] value: T) -> Option<T> using alloc: Alloc<'_> {
         let last = self.rows.len();
         let old = self.slots.insert(key, last).map(|index| {
             let (_, old) = self.rows.remove_swap(index);
@@ -398,19 +543,22 @@ impl<#[blaze::linear] T> Changes<T> {
     }
 
     #[blaze::consumes]
-    fn free(self, cap: Alloc<'_>, mut release: impl FnMut(T)) {
+    fn free<'a>(self, cap: Alloc<'a>)
+    where
+        T: DropWith<Alloc<'a>>,
+    {
         let Self { slots, mut rows } = self;
         while let Some((_, value)) = rows.pop() {
-            release(value);
+            value.drop_with(cap);
         }
         rows.drop_with(cap);
         slots.drop_with(cap);
     }
 }
 
-impl Notice {
+impl<'a> DropWith<Alloc<'a>> for Notice {
     #[blaze::consumes]
-    fn free(self, cap: Alloc<'_>) {
+    fn drop_with(self, cap: Alloc<'a>) {
         let Self { path, before_items, changes, .. } = self;
         path.drop_with(cap);
         before_items.drop_with(cap);
@@ -418,12 +566,17 @@ impl Notice {
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct OverlayWork {
-    pub base_lookups: usize,
-    pub hash_updates: usize,
-    pub drained_rows: usize,
+/// Cumulative work performed by the differential edit loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayStats {
+    pub base_lookups: u64,
+    pub hash_updates: u64,
+    pub put_calls: u64,
+    pub delete_calls: u64,
+    pub noop_edits: u64,
+    pub drained_files: u64,
+    pub drained_items: u64,
+    pub overlay_delta_hits: u64,
 }
 
 /// A live, RAM-only source tree. Edits do one path lookup in the base and
@@ -431,48 +584,24 @@ pub(crate) struct OverlayWork {
 #[blaze::linear]
 pub struct DiffOverlay<'a, 'id> {
     base: &'a BaseTree<'id>,
-    root: LtHash,
-    dirty: Changes<Dirty>,
-    pending: Changes<Notice>,
-    #[cfg(test)]
-    work: OverlayWork,
+    state: OverlayState,
 }
 
 impl<'id> DiffOverlay<'_, 'id> {
-    pub const fn root(&self) -> &LtHash { &self.root }
-    pub fn dirty_len(&self) -> usize { self.dirty.len() }
-
-    #[cfg(test)]
-    pub(crate) fn work(&self) -> &OverlayWork {
-        &self.work
-    }
+    pub const fn root(&self) -> &LtHash { &self.state.root }
+    pub fn dirty_len(&self) -> usize { self.state.dirty.len() }
+    pub const fn stats(&self) -> OverlayStats { self.state.stats }
 
     pub fn lookup(&self, path: &str) -> Option<&[u8]> {
-        let path = path.strip_prefix("./").unwrap_or(path);
-        match self.dirty.get(&path_key(path)) {
-            Some(dirty) => dirty.file.as_ref().map(|file| file.bytes.as_slice()),
-            None => self.base.lookup(path),
-        }
+        self.state.lookup(&self.base.core, path)
     }
 
-    /// Returns the current path-bound contribution to the workspace hash.
     pub fn file_digest(&self, path: &str) -> Option<Key> {
-        let path = path.strip_prefix("./").unwrap_or(path);
-        self.state(path, &path_key(path)).contribution
+        self.state.file_digest(&self.base.core, path)
     }
 
     pub fn item_digest(&self, path: &str, key: ItemKey) -> Option<ItemDigest> {
-        let path = path.strip_prefix("./").unwrap_or(path);
-        let state = self.state(path, &path_key(path));
-        let at = state.items.binary_search_by_key(&key, |item| item.key).ok()?;
-        Some(state.items[at].digest)
-    }
-
-    fn state(&self, path: &str, key: &Key) -> State<'_> {
-        match self.dirty.get(key) {
-            Some(dirty) => dirty.file.as_ref().map_or(State::ABSENT, File::state),
-            None => self.base.state(path),
-        }
+        self.state.item_digest(&self.base.core, path, key)
     }
 
     pub fn put<A: Allocator>(
@@ -482,23 +611,234 @@ impl<'id> DiffOverlay<'_, 'id> {
         rust: Option<RustFile<'_>>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), CodeDbError> {
-        validate_path(path)?;
         let erased = Erased::new(alloc.alloc());
-        let cap = erased.handle();
-        let mut items = LinearGuard::new(CompactVec::new(), |v: CompactVec<Item>| v.drop_with(cap));
-        if let Some(rust) = rust {
-            let source = core::str::from_utf8(bytes).map_err(|_| CodeDbError::InvalidUtf8)?;
-            let mut tx = LinearGuard::new(CodeDbTx::begin(self.base.snapshot_digest()), |t| t.abort(alloc));
-            let module = import_rust_file(&mut tx, rust.crate_name, path, source, rust.edition, alloc)?;
-            let record = tx.get_staged_record(RecordKind::ModuleTree, module.tree_digest.as_bytes())
-                .ok_or(CodeDbError::MissingRecord { kind: RecordKind::ModuleTree, digest: module.tree_digest.0 })?;
-            for entry in VerifiedModuleTree::open(record)?.iter() {
-                with alloc = cap { items.try_push(Item::from(entry)) }
-                    .map_err(|_| CodeDbError::AllocFailure)?;
-            }
+        self.state.put(&self.base.core, path, bytes, rust, erased.handle())
+    }
+
+    pub fn delete<A: Allocator>(
+        &mut self,
+        path: &str,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), CodeDbError> {
+        let erased = Erased::new(alloc.alloc());
+        self.state.delete(&self.base.core, path, erased.handle())
+    }
+
+    /// Emits coalesced deltas since the previous drain.
+    pub fn drain_delta<A: Allocator>(
+        &mut self,
+        emit: impl FnMut(FileDelta<'_>),
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> usize {
+        let erased = Erased::new(alloc.alloc());
+        self.state.drain_delta(emit, erased.handle())
+    }
+
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let Self { state, .. } = self;
+        let erased = Erased::new(alloc.alloc());
+        state.free(erased.handle());
+    }
+}
+
+/// An owned live workspace source tree, independent of the database brand.
+///
+/// Like the allocator-free collections it owns, this tree requires the same backing
+/// allocator at construction, mutation, and teardown. That allocator must outlive the tree.
+#[blaze::linear]
+pub struct WorkspaceOverlay {
+    base: BaseTreeCore,
+    state: OverlayState,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<WorkspaceOverlay>();
+};
+
+impl WorkspaceOverlay {
+    pub fn empty() -> Self {
+        Self::from_core(BaseTreeCore::empty())
+    }
+
+    pub fn over_snapshot<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
+        db: &mut CodeDb<'id, B, P>,
+        snapshot: SnapshotDigest,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CodeDbError> {
+        let base = BaseTreeCore::over_snapshot(db, snapshot, alloc)?;
+        Ok(Self::from_core(base))
+    }
+
+    pub fn from_base_tree<'id>(#[blaze::consumes] base: BaseTree<'id>) -> Self {
+        base.into_workspace_overlay()
+    }
+
+    fn from_core(#[blaze::consumes] base: BaseTreeCore) -> Self {
+        let state = OverlayState::new(&base.root);
+        Self { base, state }
+    }
+
+    pub const fn root(&self) -> &LtHash { &self.state.root }
+    pub fn root_checksum(&self) -> [u8; 32] { self.root().checksum() }
+    pub const fn base_root(&self) -> &LtHash { &self.base.root }
+    pub const fn snapshot_digest(&self) -> SnapshotDigest { self.base.snapshot_digest() }
+    pub fn base_file_count(&self) -> usize { self.base.files.len() }
+    pub fn base_entry(&self, idx: usize) -> Option<(&str, &[u8])> { self.base.tree.as_ref()?.entry(idx) }
+    pub fn dirty_len(&self) -> usize { self.state.dirty.len() }
+    pub fn pending_len(&self) -> usize { self.state.pending.len() }
+    pub const fn stats(&self) -> OverlayStats { self.state.stats }
+
+    pub fn lookup(&self, path: &str) -> Option<&[u8]> {
+        self.state.lookup(&self.base, path)
+    }
+
+    pub fn file_digest(&self, path: &str) -> Option<Key> {
+        self.state.file_digest(&self.base, path)
+    }
+
+    pub fn item_digest(&self, path: &str, key: ItemKey) -> Option<ItemDigest> {
+        self.state.item_digest(&self.base, path, key)
+    }
+
+    /// Modified paths, with no bytes for paths deleted from the base.
+    pub fn dirty_entries(&self) -> impl Iterator<Item = (&str, Option<&[u8]>)> {
+        self.state.dirty.values().map(|dirty| {
+            (dirty.path.as_str(), dirty.file.as_ref().map(|file| file.bytes.as_slice()))
+        })
+    }
+
+    pub fn put(
+        &mut self,
+        path: &str,
+        bytes: &[u8],
+        rust: Option<RustFile<'_>>,
+        alloc: Alloc<'_>,
+    ) -> Result<(), CodeDbError> {
+        self.state.put(&self.base, path, bytes, rust, alloc)
+    }
+
+    pub fn delete(&mut self, path: &str, alloc: Alloc<'_>) -> Result<(), CodeDbError> {
+        self.state.delete(&self.base, path, alloc)
+    }
+
+    pub fn drain_delta(&mut self, emit: impl FnMut(FileDelta<'_>), alloc: Alloc<'_>) -> usize {
+        self.state.drain_delta(emit, alloc)
+    }
+
+    #[blaze::consumes]
+    pub fn free(self, alloc: Alloc<'_>) {
+        let Self { base, state } = self;
+        state.free(alloc);
+        base.free_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for WorkspaceOverlay {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.free(alloc);
+    }
+}
+
+impl Tree for WorkspaceOverlay {
+    fn file(&self, path: &str) -> Option<&[u8]> {
+        self.lookup(path)
+    }
+}
+
+#[blaze::linear]
+struct OverlayState {
+    root: LtHash,
+    dirty: Changes<Dirty>,
+    pending: Changes<Notice>,
+    stats: OverlayStats,
+}
+
+impl OverlayState {
+    fn new(root: &LtHash) -> Self {
+        Self {
+            root: root.clone(),
+            dirty: Changes::new(),
+            pending: Changes::new(),
+            stats: OverlayStats::default(),
         }
+    }
+
+    fn lookup<'a>(&'a self, base: &'a BaseTreeCore, path: &str) -> Option<&'a [u8]> {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        match self.dirty.get(&path_key(path)) {
+            Some(dirty) => dirty.file.as_ref().map(|file| file.bytes.as_slice()),
+            None => base.tree.as_ref()?.lookup(path),
+        }
+    }
+
+    /// Returns the current path-bound contribution to the workspace hash.
+    fn file_digest(&self, base: &BaseTreeCore, path: &str) -> Option<Key> {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        self.state(base, path, &path_key(path)).contribution
+    }
+
+    fn item_digest(&self, base: &BaseTreeCore, path: &str, key: ItemKey) -> Option<ItemDigest> {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let state = self.state(base, path, &path_key(path));
+        let at = state.items.binary_search_by_key(&key, |item| item.key).ok()?;
+        Some(state.items[at].digest)
+    }
+
+    fn state<'a>(&'a self, base: &'a BaseTreeCore, path: &str, key: &Key) -> State<'a> {
+        match self.dirty.get(key) {
+            Some(dirty) => dirty.file.as_ref().map_or(State::ABSENT, File::state),
+            None => base.state(path),
+        }
+    }
+
+    fn put(
+        &mut self,
+        base: &BaseTreeCore,
+        path: &str,
+        bytes: &[u8],
+        rust: Option<RustFile<'_>>,
+        cap: Alloc<'_>,
+    ) -> Result<(), CodeDbError> {
+        self.stats.put_calls += 1;
+        validate_path(path)?;
         let key = path_key(path);
+        let dirty = self.dirty.get(&key);
+        if dirty
+            .and_then(|dirty| dirty.file.as_ref())
+            .is_some_and(|file| file.rust_matches(rust) && file.bytes.as_slice() == bytes)
+        {
+            self.stats.noop_edits += 1;
+            return Ok(());
+        }
+
+        self.stats.base_lookups += 1;
+        let slot = base.path_slot(path);
+        let base_state = base.state_at(slot);
+        // Base modules do not carry the original edit context. Parse them before
+        // comparing item digests, including when their bytes are unchanged.
+        if rust.is_none()
+            && dirty.is_none()
+            && slot.is_some_and(|i| {
+                base.files.as_slice()[i].edition.is_none()
+                    && base.tree.as_ref().and_then(|tree| tree.entry(i))
+                        .is_some_and(|(_, original)| original == bytes)
+            })
+        {
+            self.stats.noop_edits += 1;
+            return Ok(());
+        }
+
         let contribution = contribution_for_key(&key, bytes, rust.is_some());
+        let items = LinearGuard::new(
+            match rust {
+                Some(rust) => parse_items(base.snapshot_digest(), path, bytes, rust, cap)?,
+                None => CompactVec::new(),
+            },
+            |v: CompactVec<Item>| v.drop_with(cap),
+        );
         let owned_bytes = LinearGuard::new(
             with alloc = cap { CompactVec::try_from_slice(bytes) }.map_err(|_| CodeDbError::AllocFailure)?,
             |v: CompactVec<u8>| v.drop_with(cap),
@@ -512,7 +852,7 @@ impl<'id> DiffOverlay<'_, 'id> {
             None => None,
         };
         with alloc = cap {
-            self.replace(path, key, Some(File {
+            self.replace(base_state, path, key, Some(File {
                 bytes: LinearGuard::dismiss(owned_bytes),
                 contribution,
                 items: LinearGuard::dismiss(items),
@@ -521,37 +861,46 @@ impl<'id> DiffOverlay<'_, 'id> {
         }
     }
 
-    pub fn delete<A: Allocator>(
+    fn delete(
         &mut self,
+        base: &BaseTreeCore,
         path: &str,
-        alloc: &BrandedAlloc<'id, A>,
+        cap: Alloc<'_>,
     ) -> Result<(), CodeDbError> {
+        self.stats.delete_calls += 1;
         validate_path(path)?;
-        let erased = Erased::new(alloc.alloc());
-        with alloc = erased.handle() { self.replace(path, path_key(path), None) }
+        self.stats.base_lookups += 1;
+        with alloc = cap { self.replace(base.state(path), path, path_key(path), None) }
     }
 
-    fn replace(&mut self, path: &str, key: Key, file: Option<File>) -> Result<(), CodeDbError>
+    fn replace(
+        &mut self,
+        base: State<'_>,
+        path: &str,
+        key: Key,
+        #[blaze::consumes] file: Option<File>,
+    ) -> Result<(), CodeDbError>
     using alloc: Alloc<'_>
     {
         let cap = alloc;
         let file = LinearGuard::new(file, |file: Option<File>| {
             if let Some(file) = file { file.free(cap); }
         });
-        #[cfg(test)]
-        { self.work.base_lookups += 1; }
-        let base = self.base.state(path);
-        let old = match self.dirty.get(&key) {
+        let dirty = self.dirty.get(&key);
+        let old = match dirty {
             Some(dirty) => dirty.file.as_ref().map_or(State::ABSENT, File::state),
             None => base,
         };
         let new = file.as_ref().map_or(State::ABSENT, File::state);
         if equal(old, new) {
+            self.stats.noop_edits += 1;
             return Ok(());
         }
         let before = self.pending.get(&key).map_or(old, |notice| State {
             contribution: notice.before,
             items: notice.before_items.as_slice(),
+            edition: notice.before_edition,
+            empty_module_crate: notice.before_empty_module_crate,
         });
         let old_contribution = old.contribution;
         let new_contribution = new.contribution;
@@ -570,7 +919,7 @@ impl<'id> DiffOverlay<'_, 'id> {
             Some(prepare_notice(path, before, new)?)
         };
         let notice = LinearGuard::new(notice, |notice: Option<Notice>| {
-            if let Some(notice) = notice { notice.free(cap); }
+            if let Some(notice) = notice { notice.drop_with(cap); }
         });
 
         if dirty_path.is_some() {
@@ -584,41 +933,36 @@ impl<'id> DiffOverlay<'_, 'id> {
             Some(path) => self.dirty.insert_reserved(key, Dirty { path, file: LinearGuard::dismiss(file) }),
             None => self.dirty.remove(&key),
         };
-        if let Some(dirty) = old_dirty { dirty.free(cap); }
+        if let Some(dirty) = old_dirty { dirty.drop_with(cap); }
 
         let old_notice = match LinearGuard::dismiss(notice) {
             Some(notice) => self.pending.insert_reserved(key, notice),
             None => self.pending.remove(&key),
         };
-        if let Some(notice) = old_notice { notice.free(cap); }
+        if let Some(notice) = old_notice { notice.drop_with(cap); }
 
         for change in contributions(old_contribution, new_contribution) {
-            #[cfg(test)]
-            { self.work.hash_updates += 1; }
+            self.stats.hash_updates += 1;
             self.root.update(&change.digest(), change.multiplicity());
         }
         Ok(())
     }
 
-    /// Emits coalesced deltas since the previous drain. Dirty files remain
-    /// available for lookup and flush. Drain visits only live pending rows.
-    pub fn drain_delta<A: Allocator>(
+    fn drain_delta(
         &mut self,
         mut emit: impl FnMut(FileDelta<'_>),
-        alloc: &BrandedAlloc<'id, A>,
+        cap: Alloc<'_>,
     ) -> usize {
-        let erased = Erased::new(alloc.alloc());
-        let cap = erased.handle();
         let count = self.pending.len();
         while let Some(notice) = self.pending.pop() {
-            #[cfg(test)]
-            { self.work.drained_rows += 1; }
-            let notice = LinearGuard::new(notice, |notice: Notice| notice.free(cap));
+            let notice = LinearGuard::new(notice, |notice: Notice| notice.drop_with(cap));
             let kind = match (notice.before, notice.after) {
                 (None, _) => DeltaKind::Insert,
                 (_, None) => DeltaKind::Delete,
                 _ => DeltaKind::Modify,
             };
+            self.stats.drained_files += 1;
+            self.stats.drained_items += notice.changes.len() as u64;
             emit(FileDelta {
                 path: notice.path.as_str(),
                 kind,
@@ -627,16 +971,15 @@ impl<'id> DiffOverlay<'_, 'id> {
                 items: notice.changes.as_slice(),
             });
         }
+        self.stats.overlay_delta_hits += count as u64;
         count
     }
 
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+    fn free(self, cap: Alloc<'_>) {
         let Self { dirty, pending, .. } = self;
-        let erased = Erased::new(alloc.alloc());
-        let cap = erased.handle();
-        dirty.free(cap, |value| value.free(cap));
-        pending.free(cap, |value| value.free(cap));
+        dirty.free(cap);
+        pending.free(cap);
     }
 }
 
@@ -656,8 +999,33 @@ fn path_key(path: &str) -> Key {
     blaze_blake3::hash(path.as_bytes())
 }
 
-fn contribution(path: &str, bytes: &[u8], rust: bool) -> Key {
+/// Computes the path-bound key for one file in a workspace LtHash.
+pub fn file_contribution(path: &str, bytes: &[u8], rust: bool) -> [u8; 32] {
     contribution_for_key(&path_key(path), bytes, rust)
+}
+
+fn parse_items(
+    snapshot: SnapshotDigest,
+    path: &str,
+    bytes: &[u8],
+    rust: RustFile<'_>,
+    cap: Alloc<'_>,
+) -> Result<CompactVec<Item>, CodeDbError> {
+    let source = core::str::from_utf8(bytes).map_err(|_| CodeDbError::InvalidUtf8)?;
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(cap, brand);
+        let mut tx = LinearGuard::new(CodeDbTx::begin(snapshot), |tx| tx.abort(&alloc));
+        let module = import_rust_file(&mut tx, rust.crate_name, path, source, rust.edition, &alloc)?;
+        let digest = module.tree_digest.0;
+        let record = tx.get_staged_record(RecordKind::ModuleTree, &digest)
+            .ok_or(CodeDbError::MissingRecord { kind: RecordKind::ModuleTree, digest })?;
+        let mut items = LinearGuard::new(CompactVec::new(), |v: CompactVec<Item>| v.drop_with(cap));
+        for entry in VerifiedModuleTree::open(record)?.iter() {
+            with alloc = cap { items.try_push(Item::from(entry)) }
+                .map_err(|_| CodeDbError::AllocFailure)?;
+        }
+        Ok(LinearGuard::dismiss(items))
+    })
 }
 
 fn contribution_for_key(key: &Key, bytes: &[u8], rust: bool) -> Key {
@@ -669,7 +1037,10 @@ fn contribution_for_key(key: &Key, bytes: &[u8], rust: bool) -> Key {
 }
 
 fn equal(left: State<'_>, right: State<'_>) -> bool {
-    left.contribution == right.contribution && left.items == right.items
+    left.contribution == right.contribution
+        && left.edition == right.edition
+        && left.empty_module_crate == right.empty_module_crate
+        && left.items == right.items
 }
 
 fn prepare_notice(path: &str, before: State<'_>, after: State<'_>) -> Result<Notice, CodeDbError>
@@ -702,6 +1073,8 @@ using alloc: Alloc<'_>
         path,
         before: before.contribution,
         before_items: LinearGuard::dismiss(before_items),
+        before_edition: before.edition,
+        before_empty_module_crate: before.empty_module_crate,
         after: after.contribution,
         changes: LinearGuard::dismiss(changes),
     })

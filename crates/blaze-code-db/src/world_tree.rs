@@ -49,20 +49,26 @@ impl VirtualFileEntry {
 /// Stores no allocator and answers [`Tree::file`] through a compact relative-path FST.
 #[blaze::linear]
 pub struct CodeDbTree<'id> {
+    inner: SnapshotTree,
+    _brand: PhantomData<Brand<'id>>,
+}
+
+/// Owned source projection with allocator-independent teardown.
+#[blaze::linear]
+pub(crate) struct SnapshotTree {
     snapshot: SnapshotDigest,
     entries: CompactVec<VirtualFileEntry>,
     arena: CompactVec<u8>,
     path_index: CompactVec<u8>,
     path_layout: FstLayout,
-    _brand: PhantomData<Brand<'id>>,
 }
 
 impl fmt::Debug for CodeDbTree<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodeDbTree")
-            .field("snapshot", &self.snapshot)
-            .field("entries", &self.entries.as_slice())
-            .field("arena", &self.arena.as_slice())
+            .field("snapshot", &self.inner.snapshot)
+            .field("entries", &self.inner.entries.as_slice())
+            .field("arena", &self.inner.arena.as_slice())
             .finish()
     }
 }
@@ -74,15 +80,8 @@ impl<'id> CodeDbTree<'id> {
         snapshot: SnapshotDigest,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CodeDbTree<'id>, CodeDbError> {
-        Self::build(db, None, snapshot, false, alloc)
-    }
-
-    pub(crate) fn over_snapshot_sources<B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
-        db: &mut CodeDb<'id, B, P>,
-        snapshot: SnapshotDigest,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<Self, CodeDbError> {
-        Self::build(db, None, snapshot, true, alloc)
+        let inner = SnapshotTree::build(db, None, snapshot, false, alloc)?;
+        Ok(Self { inner, _brand: PhantomData })
     }
 
     /// Builds a read-only [`CodeDbTree`] over an uncommitted in-memory `tx` overlay (zero disk
@@ -93,28 +92,69 @@ impl<'id> CodeDbTree<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<CodeDbTree<'id>, CodeDbError> {
         let snap = db.materialize_tx_snapshot(tx, alloc)?;
-        Self::build(db, Some(tx), snap, false, alloc)
+        let inner = SnapshotTree::build(db, Some(tx), snap, false, alloc)?;
+        Ok(Self { inner, _brand: PhantomData })
     }
 
-    fn build<B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
+    /// Snapshot digest projected by this tree.
+    #[inline]
+    pub const fn snapshot_digest(&self) -> SnapshotDigest {
+        self.inner.snapshot_digest()
+    }
+
+    /// Number of virtual files exposed by this tree.
+    #[inline]
+    pub fn file_count(&self) -> usize {
+        self.inner.file_count()
+    }
+
+    /// Returns the `idx`-th `(path, bytes)` pair in sorted relative-path order.
+    pub fn entry(&self, idx: usize) -> Option<(&str, &[u8])> {
+        self.inner.entry(idx)
+    }
+
+    /// Looks up a normalized relative path without allocating.
+    pub fn lookup(&self, path: &str) -> Option<&[u8]> {
+        self.inner.lookup(path)
+    }
+
+    /// Frees all owned buffers in `alloc`.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let Self { inner, .. } = self;
+        let erased = Erased::new(alloc.alloc());
+        inner.free_with(erased.handle());
+    }
+}
+
+impl SnapshotTree {
+    pub(crate) fn over_snapshot_sources<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
+        db: &mut CodeDb<'id, B, P>,
+        snapshot: SnapshotDigest,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<Self, CodeDbError> {
+        Self::build(db, None, snapshot, true, alloc)
+    }
+
+    fn build<'id, B: BlockIoExt, P: Planted<CodeDbPlant>, A: Allocator>(
         db: &mut CodeDb<'id, B, P>,
         tx: Option<&CodeDbTx<'id>>,
         snapshot: SnapshotDigest,
         use_origins: bool,
         alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<CodeDbTree<'id>, CodeDbError> {
+    ) -> Result<Self, CodeDbError> {
         if snapshot.is_empty() {
             let erased = Erased::new(alloc.alloc());
             let (path_index, path_layout) = with alloc = erased.handle() {
                 build_path_index(core::iter::empty())
             }?;
-            return Ok(CodeDbTree {
+            return Ok(Self {
                 snapshot,
                 entries: CompactVec::new(),
                 arena: CompactVec::new(),
                 path_index,
                 path_layout,
-                _brand: PhantomData,
             });
         }
 
@@ -183,30 +223,29 @@ impl<'id> CodeDbTree<'id> {
         });
         let (path_index, path_layout) = with alloc = alloc_cap { build_path_index(paths) }?;
 
-        Ok(CodeDbTree {
+        Ok(Self {
             snapshot,
             entries: LinearGuard::dismiss(entries),
             arena: LinearGuard::dismiss(arena),
             path_index,
             path_layout,
-            _brand: PhantomData,
         })
     }
 
     /// Snapshot digest projected by this tree.
     #[inline]
-    pub const fn snapshot_digest(&self) -> SnapshotDigest {
+    pub(crate) const fn snapshot_digest(&self) -> SnapshotDigest {
         self.snapshot
     }
 
     /// Number of virtual files exposed by this tree.
     #[inline]
-    pub fn file_count(&self) -> usize {
+    pub(crate) fn file_count(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns the `idx`-th `(path, bytes)` pair in sorted relative-path order.
-    pub fn entry(&self, idx: usize) -> Option<(&str, &[u8])> {
+    pub(crate) fn entry(&self, idx: usize) -> Option<(&str, &[u8])> {
         let e = self.entries.as_slice().get(idx)?;
         let arena = self.arena.as_slice();
         let path = core::str::from_utf8(e.path(arena)).ok()?;
@@ -214,7 +253,7 @@ impl<'id> CodeDbTree<'id> {
     }
 
     /// Looks up a normalized relative path without allocating.
-    pub fn lookup(&self, path: &str) -> Option<&[u8]> {
+    pub(crate) fn lookup(&self, path: &str) -> Option<&[u8]> {
         self.entries.as_slice().get(self.path_slot(path)?)?.bytes(self.arena.as_slice())
     }
 
@@ -224,16 +263,13 @@ impl<'id> CodeDbTree<'id> {
         usize::try_from(index.get(normalized.as_bytes())?).ok()
     }
 
-    /// Frees all owned buffers in `alloc`.
     #[inline]
     #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let CodeDbTree { entries, arena, path_index, .. } = self;
-        let erased = Erased::new(alloc.alloc());
-        let alloc_cap = erased.handle();
-        arena.drop_with(alloc_cap);
-        path_index.drop_with(alloc_cap);
-        entries.drop_with(alloc_cap);
+    pub(crate) fn free_with(self, cap: Alloc<'_>) {
+        let Self { entries, arena, path_index, .. } = self;
+        arena.drop_with(cap);
+        path_index.drop_with(cap);
+        entries.drop_with(cap);
     }
 }
 
