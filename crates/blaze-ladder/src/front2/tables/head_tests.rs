@@ -1418,10 +1418,11 @@ impl Show for Num {
     let (names, sized, frame) = world_of(APP);
     let mut trait_lib = None;
     let mut impl_lib = None;
-    NamesSource::each_item(names, APP_AT, &mut |key, kind| {
-        if kind == ItemKind::Trait && NamesSource::name_of(names, key) == Some("Show") {
+    NamesSource::each_item(names, APP_AT, &mut |key, _| {
+        let kind = NamesSource::kind_of_item(names, key);
+        if kind == Some(ItemKind::Trait) && NamesSource::name_of(names, key) == Some("Show") {
             trait_lib = Some(key);
-        } else if kind == ItemKind::Impl {
+        } else if kind == Some(ItemKind::Impl) {
             impl_lib = Some(key);
         }
     });

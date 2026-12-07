@@ -3281,10 +3281,10 @@ fn speculative_prefetch_does_not_snowball_start_list_or_bpg1_across_five_runs() 
 
         let mut needs = Needs::new(alloc);
         let mut out = wire_out(alloc);
-        let mut kept = with alloc = alloc { CapScratch::new() };
 
         // Replay prior start_list if present (proving static S precedes A with zero StaticUnsent!).
         if let Some(ref sl_bytes) = saved_start_list {
+            let mut kept = with alloc = alloc { CapScratch::new() };
             let today = today_rows(sl_bytes.as_slice(), alloc);
             let _head = match ahead_of(Some(today), &mut lazy, &mut needs, &mut kept, &mut out) {
                 Ok(h) => h,

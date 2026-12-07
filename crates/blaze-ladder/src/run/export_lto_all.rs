@@ -14331,10 +14331,10 @@ mod tests {
             let scc_v2_driver = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_driver), &opts, None, None, alloc);
             let scc_v2_version = compute_scc_lto_keys(&same_lir_nodes, &[0, 0], &[], &sccs, Some(prod_v2_version), &opts, None, None, alloc);
 
-            let k1 = scc_v1[0].expect("v1 BLZOLT01 key");
-            let k2_b = scc_v2_builder[0].expect("v2 builder BLZOLT01 key");
-            let k2_d = scc_v2_driver[0].expect("v2 driver BLZOLT01 key");
-            let k2_v = scc_v2_version[0].expect("v2 version BLZOLT01 key");
+            let k1 = scc_v1.0[0].expect("v1 BLZOLT01 key");
+            let k2_b = scc_v2_builder.0[0].expect("v2 builder BLZOLT01 key");
+            let k2_d = scc_v2_driver.0[0].expect("v2 driver BLZOLT01 key");
+            let k2_v = scc_v2_version.0[0].expect("v2 version BLZOLT01 key");
             assert_ne!(k1, k2_b, "BLZOLT01 key must differ across CodeBuilder producers");
             assert_ne!(k1, k2_d, "BLZOLT01 key must differ across LTO driver builds");
             assert_ne!(k1, k2_v, "BLZOLT01 key must differ across compiler versions");

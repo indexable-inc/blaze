@@ -4493,7 +4493,7 @@ mod tests {
         let _ = b1.ret(span);
         let flow_none = b1.finish().expect("flow_none valid");
         assert!(
-            !brand_compatible_in_flow(&flow_none, fl::Local(1), fl::Local(2), alloc),
+            !with alloc = alloc { brand_compatible_in_flow(&flow_none, fl::Local(1), fl::Local(2)) },
             "distinct placeholder brands with no equality bound must be incompatible"
         );
 
@@ -4509,7 +4509,7 @@ mod tests {
         let _ = b2.ret(span);
         let flow_one_way = b2.finish().expect("flow_one_way valid");
         assert!(
-            !brand_compatible_in_flow(&flow_one_way, fl::Local(1), fl::Local(2), alloc),
+            !with alloc = alloc { brand_compatible_in_flow(&flow_one_way, fl::Local(1), fl::Local(2)) },
             "one-way outlives bound must NOT equate distinct invariant brands"
         );
 
@@ -4529,11 +4529,11 @@ mod tests {
         let _ = b3.ret(span);
         let flow_eq = b3.finish().expect("flow_eq valid");
         assert!(
-            brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(2), alloc),
+            with alloc = alloc { brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(2)) },
             "mutually equated placeholder brands must be compatible"
         );
         assert!(
-            !brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(3), alloc),
+            !with alloc = alloc { brand_compatible_in_flow(&flow_eq, fl::Local(1), fl::Local(3)) },
             "unrelated third brand must remain incompatible"
         );
     }
