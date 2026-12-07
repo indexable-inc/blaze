@@ -147,7 +147,7 @@ case "$1" in
     read -r -a targets_arr <<< "$RELEASE_TARGETS"
     (( ${#targets_arr[@]} > 0 )) || die "no release targets selected"
     bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
-    bounded 900 blaze check -p blaze-cli -p blaze-launcher -p blaze-fact-shim "${remote[@]}"
+    bounded 1800 blaze check -p blaze-cli -p blaze-launcher -p blaze-fact-shim "${remote[@]}"
     if (( ${#targets_arr[@]} == 1 )); then
       build_target_pipeline "${targets_arr[0]}" 0
     else
