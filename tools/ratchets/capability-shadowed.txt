@@ -5,7 +5,6 @@
 # crate	sites
 blaze-algebra	9
 blaze-arrow-ipc	2
-blaze-body-flow	2
 blaze-borrow	1
 blaze-build	9
 blaze-build-script	2
@@ -24,7 +23,6 @@ blaze-engine	7
 blaze-expand	7
 blaze-fetch	1
 blaze-flow	2
-blaze-flow-lower	3
 blaze-glob	1
 blaze-hash	2
 blaze-ladder	31

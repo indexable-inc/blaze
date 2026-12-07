@@ -1,6 +1,6 @@
 //! Each async block's STATE RECIPE, made WITH its owner body's check (ASYNC.md P8, option (b),
 //! main's rulings of 2026-11-16): a fact the body makes (drive.md: what leaks of a hidden type, for code its layout), read by whoever lays the state
-//! out (run/lay_states.rs). One home: the recipe is blaze-flow-lower `state_recipe` of the
+//! out (run/lay_states.rs). One home: the recipe is blaze-borrow `state_recipe` of the
 //! block's own flow (`lower_async`), the flow the borrow check lowers too.
 //!
 //! A block whose flow is refused keeps its row WITH the refusal: a run that needs that state
@@ -10,8 +10,8 @@
 use std::alloc::Global;
 use std::vec::Vec;
 
-use blaze_flow_lower::state_recipe::StateRecipe;
-use blaze_flow_lower::{Refusal, lower_async_witness};
+use blaze_borrow::lower::state_recipe::StateRecipe;
+use blaze_borrow::lower::{Refusal, lower_async_witness};
 use blaze_own::Alloc;
 use blaze_typeck as tc;
 

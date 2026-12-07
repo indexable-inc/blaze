@@ -1,5 +1,5 @@
 //! The move and borrow check over closures and async bodies (front2 borrows_nested.rs, wired
-//! into `ProjectWorld::check_borrows`; blaze-flow-lower closure.rs `lower_closure`,
+//! into `ProjectWorld::check_borrows`; blaze-borrow closure.rs `lower_closure`,
 //! `lower_async_fn`, coroutine.rs `lower_async`): each closure's and async block's body is
 //! checked as a flow of its own, and an `async fn`'s body with its suspensions, instead of the
 //! whole body being refused (`Form::Closure`, `Form::AsyncBlock`, `Form::Coroutine`).

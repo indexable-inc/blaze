@@ -1,6 +1,6 @@
 //! Each callee's declared type-outlives bounds (`T: 'a`, `T: 'static`, `where I::Item: 'a`):
-//! with BR4's generic shape (blaze-flow-lower `read_shape`, filed by borrows.rs as `shapes`),
-//! what blaze-flow-lower's `call_by_generic_signature` needs to relate a call whose generic
+//! with BR4's generic shape (blaze-borrow `read_shape`, filed by borrows.rs as `shapes`),
+//! what blaze-borrow's `call_by_generic_signature` needs to relate a call whose generic
 //! arguments carry lifetimes or whose callee's signature WRITES one (BR3 and BR4; flow.md
 //! "Census 3"). Without a row here no call takes that path.
 //!
@@ -21,7 +21,7 @@
 //!   calls stay refused: an unknown is never an empty list (an outlives bound dropped accepts
 //!   a dangling borrow);
 //! - which parameters carry a trait bound (the head's `bounds`): the body's own row says
-//!   which of its type parameters' outlives are not fully read (blaze-flow-lower
+//!   which of its type parameters' outlives are not fully read (blaze-borrow
 //!   param_outlives.rs: a failure there is a refusal, not E0310). The body's own row is
 //!   asked too: `Facts::call_bounds(body.owner)` gives a caller's declared `U: 'r`.
 //!
@@ -34,10 +34,10 @@
 //! ([`call_bounds_read`]: `FactKind::BorrowHead` with `detail` [`DETAIL`]): the digest of the
 //! resolved bounds, `unread_below` and the trait-bounded parameters, or why none was filed.
 
-use blaze_flow_lower::{CallBounds, OutlivesType};
 use blaze_own::{Alloc, cap::Vec};
 use blaze_typeck as tc;
 use blaze_typeck::StableHasher;
+use blaze_typeck::borrow_air::{CallBounds, OutlivesType};
 use blaze_typeck::region_facts::{Outlives, RegionFacts, UnreadWhy};
 use blaze_typeck::regions::Region;
 

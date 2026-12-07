@@ -8,7 +8,6 @@
 
 use blaze_body_lower::BodyFacts;
 use blaze_body_lower::hlir::{HlirLowerError, lower_to_hlir};
-use blaze_flow_lower::{AdtFacts, CalleeFacts, Facts};
 use blaze_hlir::{
     GpuEmitOpts, GpuSafetyPolicy, HlirVerifyError, NodeKind, PtxEmitOpts, PtxTarget, emit_msl,
     emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_func_to_lir, validate_spirv,
@@ -26,6 +25,10 @@ use blaze_lower::{Cfg, CfgAnswer, Edition, NoModule, lower_body};
 use blaze_own::testing::{Counting, TestHeap};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, with_brand};
 use blaze_silicon::metal::MetalDevice;
+use blaze_typeck::borrow_air::{
+    AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, Region,
+    RegionFacts, Requirement, Shape, Ties, Variance,
+};
 use blaze_typeck::fixture::Fx;
 use blaze_typeck::{
     Checked, ExprId, FloatTy, InferCtx, IntTy, ItemKey, Mutbl, Name, Needs, Outcome, PNode, PTy,
@@ -137,20 +140,20 @@ struct SourceFacts<'a> {
 }
 
 impl Facts for SourceFacts<'_> {
-    fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
-        &blaze_flow_lower::NoRegions
+    fn regions(&self) -> &dyn RegionFacts {
+        &NoRegions
     }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
         None
     }
-    fn adt_variances(&self, _: ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, _: ItemKey) -> Option<&[Variance]> {
         None
     }
     fn implied_bounds(
         &self,
     ) -> Option<(
-        &[(u32, blaze_flow_lower::Region)],
-        &[(blaze_flow_lower::Region, blaze_flow_lower::Region)],
+        &[(u32, Region)],
+        &[(Region, Region)],
     )> {
         None
     }
@@ -163,7 +166,7 @@ impl Facts for SourceFacts<'_> {
     fn closure_bodies_checked(&self) -> bool {
         false
     }
-    fn closure_requirements(&self, _: ExprId) -> &[blaze_flow_lower::Requirement] {
+    fn closure_requirements(&self, _: ExprId) -> &[Requirement] {
         &[]
     }
     fn async_bodies_checked(&self) -> bool {
@@ -172,13 +175,13 @@ impl Facts for SourceFacts<'_> {
     fn is_future(&self, _: PTy) -> Option<bool> {
         None
     }
-    fn shape(&self, _: ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+    fn shape(&self, _: ItemKey) -> Option<Shape<'_>> {
         None
     }
     fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> {
         None
     }
-    fn call_bounds(&self, _: ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+    fn call_bounds(&self, _: ItemKey) -> Option<CallBounds<'_>> {
         None
     }
     fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> {
@@ -187,16 +190,16 @@ impl Facts for SourceFacts<'_> {
     fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> {
         None
     }
-    fn ties(&self, _: ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, _: ItemKey) -> Option<Ties<'_>> {
         None
     }
     fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> {
         None
     }
-    fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
+    fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<FieldLead> {
         None
     }
-    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[FieldRegion]> {
         None
     }
     fn copy_args(&self, _: ItemKey) -> Option<&[bool]> {

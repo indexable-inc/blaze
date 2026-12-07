@@ -1,4 +1,4 @@
-//! Where an `if` condition's temporaries die (blaze-flow-lower lib.rs, the `Expr::If` arm), by
+//! Where an `if` condition's temporaries die (blaze-borrow lower/mod.rs, the `Expr::If` arm), by
 //! the Reference, "Destructors", "Temporary scopes", and rustc region.rs `resolve_expr`
 //! (`ScopeData::IfThenRescope` from 2024, `IfThen` before; the condition's `DropTemps`):
 //!

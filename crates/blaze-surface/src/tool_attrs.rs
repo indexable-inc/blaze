@@ -107,7 +107,7 @@ pub const KNOWN: [KnownAttr; 74] = {
         KnownAttr { name: "coarse_key", state: State::Checked(Ownership), planned: Ownership },
         // `linear`, `consumes`, `holds` and `must_handle` (linear.md, errors-must-be-handled.md
         // phase 2): checked by the borrow check's linearity pass (front2 borrow_linear.rs over
-        // blaze-flow-lower linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
+        // borrow lowering linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
         // Not checked yet, by name in linear.md "Status": rule 4's generic instantiation (a
         // marked value moved into a call is consumed, whatever the callee does), rule 6's
         // abandonment, rule 7's impl exemption, closure and `async` bodies (refused).

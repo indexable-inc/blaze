@@ -4,7 +4,6 @@
 # (`{"command": "write", "suite": "spelling"}`), checked in CI.
 # crate	sites
 blaze-body	3
-blaze-body-flow	1
 blaze-build	2
 blaze-emit	13
 blaze-expand	18

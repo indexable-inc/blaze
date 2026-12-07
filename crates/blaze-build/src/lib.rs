@@ -1149,9 +1149,9 @@ pub enum BuildError {
     /// suspend, a cancel path that suspends...).
     Coroutine(blaze_lir::coroutine::CoroutineError),
     /// The flow lowering refused an `async` block's body when building its state recipe
-    /// (`blaze-flow-lower::lower_async_witness` / `state_recipe`), naming the exact `Refusal`
+    /// (`blaze_borrow::lower::lower_async_witness` / `state_recipe`), naming the exact `Refusal`
     /// form and item-relative byte range (rule 19).
-    CoroutineRecipe { owner: ItemKey, ordinal: u32, refusal: blaze_flow_lower::Refusal },
+    CoroutineRecipe { owner: ItemKey, ordinal: u32, refusal: blaze_borrow::lower::Refusal },
     /// An unsizing coercion at `expr` the build refuses by the rule `rule` (walk/unsize_nested.rs):
     /// through ADT `adt` (none: at the pointer itself), `why`: a struct where no field or more
     /// than one field holding bytes differs, a union, an enum, a nesting past `UNSIZE_DEPTH`.

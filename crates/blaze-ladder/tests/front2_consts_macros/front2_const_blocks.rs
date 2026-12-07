@@ -1,4 +1,4 @@
-//! An inline `const { .. }` block is borrow-checked as a body of its own (blaze-flow-lower
+//! An inline `const { .. }` block is borrow-checked as a body of its own (blaze-borrow
 //! const_block.rs `lower_const_block`, front2 borrows_nested.rs `FlowOf::ConstBlock`), its value
 //! a constant of the owner's flow. Before, a block was taken only when an allow-list found
 //! nothing in it that could make a finding, and refused `ConstBlockUnchecked` otherwise: nine

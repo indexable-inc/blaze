@@ -15,15 +15,17 @@ doctest = false
 
 # core only beside the crates it names; the allocator is a value the caller passes in.
 [dependencies]
+blaze-air.workspace = true
 # The body read (`Verified`) and the body written (`BodyBuilder`); its `body` module re-exports the
 # checked record's type handles (`PTy`, `Mutbl`), so blaze-typeck is not named here.
 blaze-body.workspace = true
+blaze-flow.workspace = true
 # `Vec`: the pass's side tables, in the allocator it is given.
 blaze-own.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing`: `heap()`, the test allocator (never `Global`).
-blaze-own = { workspace = true, features = ["std", "testing"] }
+blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

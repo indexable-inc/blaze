@@ -22,14 +22,11 @@ body-checker = ["blaze-hlir"]
 [dependencies]
 # `Body`, `BodyBuilder` and every row form: what the lowering writes.
 blaze-body.workspace = true
-# `Facts`, `AdtFacts`, `CalleeFacts`: the input seam blaze-flow-lower already takes, kept so
-# both lowerings are asked the same questions until the switch.
-blaze-flow-lower.workspace = true
 # `HlirModule`, `VerifiedHlir`, `NodeKind`: structured RVSDG lowering target.
 blaze-hlir.workspace = true
 # `Vec`: the lowering's scratch tables, in the allocator it is given.
 blaze-own.workspace = true
-# `BodyView`, `Checked`, `PTy`, `PNode`: the checked body read.
+# `BodyView`, `Checked`, `PTy`, `PNode`: the checked body read. `borrow_air::Facts` supplies the lowering facts.
 blaze-typeck.workspace = true
 
 [dev-dependencies]

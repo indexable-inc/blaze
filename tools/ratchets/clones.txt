@@ -34,7 +34,6 @@ blaze-expand	29
 blaze-fetch	14
 blaze-file-items	6
 blaze-flow	11
-blaze-flow-lower	3
 blaze-fmt	85
 blaze-git-fetch	13
 blaze-glob	19

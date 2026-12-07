@@ -1,6 +1,6 @@
 //! Auto-trait goals of an async block's future decided on its exact interior (src/stalled.rs;
 //! async plan P13). The world and bodies are the parent module's (`spawn<F: Send>`, `Rc` not
-//! `Send`, `Ready` a future). The exact interiors here are written by hand, as blaze-flow-lower's
+//! `Send`, `Ready` a future). The exact interiors here are written by hand, as the borrow lowering's
 //! `interior` gives them (its tests prove those: coroutine_tests.rs and coroutine_tests/send.rs,
 //! which runs the whole path).
 //!
@@ -52,7 +52,7 @@ fn case(inner: fn(&mut Bb) -> ExprId) -> Case {
 }
 
 /// The exact interior `(T0, T1, ..)` of `k`'s block in a fork of the record's table: `rc` adds
-/// `Rc`, and the awaited `Ready` is always held (blaze-flow-lower coroutine_tests.rs
+/// `Rc`, and the awaited `Ready` is always held (borrow lowering coroutine_tests.rs
 /// `a_local_live_across_the_await_is_in_the_interior`: "the live Rc<i32> and the awaited Ready").
 fn exact(k: &Case, rc: bool) -> (PortableTys<'static>, PTy) {
     let alloc = blaze_own::testing::heap().alloc();

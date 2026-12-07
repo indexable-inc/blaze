@@ -1,5 +1,5 @@
 //! BR3: a call is related by its callee's own signature when its generic arguments carry
-//! lifetimes (front2 call_generics.rs, blaze-flow-lower generic_call.rs). Before, every such
+//! lifetimes (front2 call_generics.rs, blaze-borrow generic_call.rs). Before, every such
 //! call of a callee whose signature writes a lifetime was refused `CallWritesLifetimes`.
 //!
 //! The callee `pick<'a, T>(x: &'a T, y: &u8) -> &'a T` returns what `x` borrows; its `y` is an

@@ -1,5 +1,5 @@
 //! A closure's signature taken from a higher-ranked `Fn` bound when the bound's input is a trait
-//! object (blaze-flow-lower closure.rs `lay_sig_typed`, the `(Dynamic, Dynamic)` arm), and a
+//! object (blaze-borrow closure.rs `lay_sig_typed`, the `(Dynamic, Dynamic)` arm), and a
 //! body's own signature whose parameter is a projection the body has normalized (lib.rs
 //! `Lower::lay_over`). Both come from tempo's refusal groups (c2135wave69 refused-by-cause.txt:
 //! 192 `ClosureSigUnaligned`, 239 `SigPositionsUnaligned`).
@@ -146,6 +146,6 @@ fn closure_and_projection_signatures_are_laid_and_checked() {
     assert!(*types && *checked, "`get` not checked: {line}");
     assert_eq!(
         *found, 0,
-        "KNOWN GAP if this fails: `get` relies on `<Wrap<'a> as Tr>::A` being `Inner<'a>`; the normalized position is a hidden placeholder (blaze-flow-lower lib.rs `lay_over`), not `'a`: {line}"
+        "KNOWN GAP if this fails: `get` relies on `<Wrap<'a> as Tr>::A` being `Inner<'a>`; the normalized position is a hidden placeholder (blaze-borrow lower/mod.rs `lay_over`), not `'a`: {line}"
     );
 }

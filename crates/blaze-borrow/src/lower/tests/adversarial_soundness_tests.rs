@@ -1,0 +1,742 @@
+//! Adversarial safe-Rust soundness regression suite for `blaze-borrow's lowering` + `blaze-flow`:
+//!
+//! 1. **Variance & Interior Mutability:**
+//!    - Covariant `&mut T` misuse (`&mut &'b T` -> `&mut &'a T` with `'b: 'a` rejected!).
+//!    - Covariant `UnsafeCell<T>` / `Cell<T>` misuse (`&Cell<&'b T>` -> `&Cell<&'a T>` rejected!).
+//!    - Contravariant `fn(&'a T)` misuse (`fn(&'b T)` -> `fn(&'a T)` rejected; `fn(&'a T)` -> `fn(&'b T)` accepted!).
+//!    - `&out &'a T` variance & slot count (`PNode::OutRef` counts both outer & inner slots, rejects covariant inner lifetime!).
+//! 2. **Borrowck / Polonius corner cases & uninitialized local across branch merge:**
+//!    - Two-phase borrow aliasing conflict (mutating receiver while two-phase borrow is reserved).
+//!    - Reborrow outliving parent borrow (`&'a mut &'b mut S` reborrowed as `&'a mut S`).
+//!    - Partial move + use-after-move of whole struct.
+//!    - Mutable borrow through `DerefMut` while shared ref active.
+//!    - Closure capturing `&mut` while outer uses field.
+//!    - Reading uninitialized local across branch merge (`let x: S; if cond { x = make(); } use(x)`).
+//! 3. **`#[blaze::linear]` soundness:**
+//!    - Dropping `#[blaze::linear]` on early `break` -> `LinearKind::Dropped`.
+//!    - Overwriting live `#[blaze::linear]` local without `DropWith` -> `LinearKind::Overwritten`.
+//!    - Passing `#[blaze::linear]` to unmarked generic sink `fn sink<T>(x: T)` -> `LinearKind::GenericSink`.
+//!    - Passing `#[blaze::linear]` to `mem::forget` -> `LinearKind::Forgotten`.
+//!    - Capturing `#[blaze::linear]` by value in an `Fn` / `FnMut` closure -> `LinearKind::HeldByFnClosure`.
+
+use std::string::String;
+use std::vec;
+
+use blaze_typeck::fixture::{Bb, Fx};
+use blaze_typeck::{ExprId, FnPtrHeader, IntSuffix, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, UintTy};
+
+use crate::lower::linear::{
+    Callee as LinCallee, Holds, LinearAdt, LinearFacts, LinearKind, LinearOutcome, Mark, check_linear,
+};
+use crate::lower::{AdtFacts, CalleeFacts, Facts, Plant, Region, Variance};
+use super::region_fixture::{Decls, FnHead, P0, P1, WithRegions, checked, findings};
+
+#[derive(Default)]
+struct AdvFacts {
+    copy_adts: vec::Vec<ItemKey>,
+    cell_adt: Option<ItemKey>,
+    s_adt: Option<ItemKey>,
+    pair_adt: Option<ItemKey>,
+    deref_mut_adt: Option<ItemKey>,
+}
+
+impl Facts for AdvFacts {
+    fn regions(&self) -> &dyn crate::lower::RegionFacts {
+        &crate::lower::NoRegions
+    }
+    fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
+        None
+    }
+    fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> {
+        None
+    }
+    fn constant_initializer(&self) -> bool {
+        false
+    }
+    fn fn_binders(&self) -> bool {
+        true
+    }
+    fn closure_bodies_checked(&self) -> bool {
+        true
+    }
+    fn closure_requirements(&self, _: ExprId) -> &[crate::lower::Requirement] {
+        &[]
+    }
+    fn async_bodies_checked(&self) -> bool {
+        false
+    }
+    fn is_future(&self, _: PTy) -> Option<bool> {
+        None
+    }
+    fn shape(&self, _: ItemKey) -> Option<crate::lower::Shape<'_>> {
+        None
+    }
+    fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> {
+        Some(false)
+    }
+    fn call_bounds(&self, _: ItemKey) -> Option<crate::lower::CallBounds<'_>> {
+        None
+    }
+    fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> {
+        Some(0)
+    }
+    fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> {
+        Some(0)
+    }
+    fn ties(&self, _: ItemKey) -> Option<crate::lower::Ties<'_>> {
+        None
+    }
+    fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> {
+        None
+    }
+    fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<crate::lower::FieldLead> {
+        None
+    }
+    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[crate::lower::FieldRegion]> {
+        None
+    }
+    fn copy_args(&self, _: ItemKey) -> Option<&[bool]> {
+        None
+    }
+    fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
+        let is_copy = self.copy_adts.contains(&k);
+        Some(AdtFacts {
+            copy: is_copy,
+            drop_impl: false,
+            needs_drop: false,
+            lifetimes: 0,
+            union: false,
+            is_enum: false,
+            is_box: false,
+        })
+    }
+    fn drop_args(&self, k: ItemKey) -> Option<&[bool]> {
+        if self.cell_adt == Some(k) {
+            Some(&[false])
+        } else {
+            Some(&[])
+        }
+    }
+    fn inst_needs_drop(&self, _: PTy) -> Option<bool> {
+        Some(false)
+    }
+    fn drop_strict(&self, k: ItemKey) -> Option<&[bool]> {
+        if self.cell_adt == Some(k) {
+            Some(&[false])
+        } else {
+            Some(&[])
+        }
+    }
+    fn drop_lifetimes(&self, _: ItemKey) -> Option<&[bool]> {
+        Some(&[])
+    }
+    fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+    }
+    fn adt_variances(&self, k: ItemKey) -> Option<&[Variance]> {
+        if self.cell_adt == Some(k) {
+            Some(&[Variance::In])
+        } else {
+            Some(&[])
+        }
+    }
+    fn field(&self, k: ItemKey, _v: u32, name: Name) -> Option<u32> {
+        if self.pair_adt == Some(k) || self.s_adt == Some(k) {
+            if name == Name::of("a") {
+                return Some(0);
+            }
+            if name == Name::of("b") {
+                return Some(1);
+            }
+        }
+        let _ = self.deref_mut_adt;
+        None
+    }
+    fn field_count(&self, k: ItemKey, _v: u32) -> Option<u32> {
+        if self.pair_adt == Some(k) || self.s_adt == Some(k) {
+            Some(2)
+        } else {
+            Some(0)
+        }
+    }
+    fn param_copy(&self, _: u32) -> bool {
+        false
+    }
+}
+
+fn has_unproven_outlives(lines: &[String]) -> bool {
+    lines.iter().any(|l| l.contains("UnprovenOutlives"))
+}
+
+// =================================================================================================
+// 1. Variance & Interior Mutability (`&mut T`, `UnsafeCell`/`Cell`, `fn(&'a T)`, `&out &'a T`)
+// =================================================================================================
+
+#[test]
+fn adversarial_variance_mut_ref_cell_fn_ptr_and_out_ref() {
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let s_k = fx.strukt("S", 0, &[]);
+    let s_ty = fx.adt(s_k, &[]);
+    let p0 = fx.param(0);
+    // `struct Cell<T> { value: T }` (invariant in T, modeling `UnsafeCell<T>`).
+    let cell_k = fx.strukt("Cell", 1, &[("value", p0)]);
+
+    let ref_s = fx.r(Mutbl::Not, s_ty);
+    let mut_ref_s = fx.r(Mutbl::Mut, ref_s);
+    let cell_ref_s = fx.adt(cell_k, &[ref_s]);
+    let ref_cell_ref_s = fx.r(Mutbl::Not, cell_ref_s);
+    let fp_list = fx.list(&[ref_s, unit]);
+    let fn_ptr_ref_s = fx.ty(PNode::FnPtr(fp_list, FnPtrHeader::RUST));
+    let out_ref_s = fx.ty(PNode::OutRef(ref_s));
+
+    let f_mut_cov = fx.func("mut_cov", 0, &[mut_ref_s], mut_ref_s, vec::Vec::new());
+    let f_cell_cov = fx.func("cell_cov", 0, &[ref_cell_ref_s], ref_cell_ref_s, vec::Vec::new());
+    let f_fn_cov = fx.func("fn_cov", 0, &[fn_ptr_ref_s], fn_ptr_ref_s, vec::Vec::new());
+    let f_fn_contra = fx.func("fn_contra", 0, &[fn_ptr_ref_s], fn_ptr_ref_s, vec::Vec::new());
+    let f_out_cov = fx.func("out_cov", 0, &[out_ref_s, ref_s], out_ref_s, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(s_k, 0);
+    decls.adt(cell_k, 0);
+
+    // 1. `&'a mut &'b S -> &'a mut &'a S` (with `'b: 'a`): MUST BE REJECTED!
+    decls.func(
+        f_mut_cov,
+        FnHead {
+            lifetimes: 2,
+            late: &[],
+            outlives: &[(P1, P0)],
+            inputs: &[mut_ref_s],
+            output: mut_ref_s,
+            slots: &[P0, P1, P0, P0],
+        },
+    );
+    // 2. `&'a Cell<&'b S> -> &'a Cell<&'a S>` (with `'b: 'a`): MUST BE REJECTED!
+    decls.func(
+        f_cell_cov,
+        FnHead {
+            lifetimes: 2,
+            late: &[],
+            outlives: &[(P1, P0)],
+            inputs: &[ref_cell_ref_s],
+            output: ref_cell_ref_s,
+            slots: &[P0, P1, P0, P0],
+        },
+    );
+    // 3. `fn(&'b S) -> fn(&'a S)` (with `'b: 'a`): MUST BE REJECTED (contravariance prevents lifetime laundering)!
+    decls.func(
+        f_fn_cov,
+        FnHead {
+            lifetimes: 2,
+            late: &[],
+            outlives: &[(P1, P0)],
+            inputs: &[fn_ptr_ref_s],
+            output: fn_ptr_ref_s,
+            slots: &[P1, P0],
+        },
+    );
+    // 4. Control: `fn(&'a S) -> fn(&'b S)` (with `'b: 'a`): ACCEPTED!
+    decls.func(
+        f_fn_contra,
+        FnHead {
+            lifetimes: 2,
+            late: &[],
+            outlives: &[(P1, P0)],
+            inputs: &[fn_ptr_ref_s],
+            output: fn_ptr_ref_s,
+            slots: &[P0, P1],
+        },
+    );
+    // 5. `fn out_cov<'a, 'b: 'a>(x: &'a out &'b S, s: &'b S) -> &'a out &'a S { *x = s; x }`:
+    //    MUST BE REJECTED (`&out T` is invariant in `T`, without Form::Malformed)!
+    decls.func(
+        f_out_cov,
+        FnHead {
+            lifetimes: 2,
+            late: &[],
+            outlives: &[(P1, P0)],
+            inputs: &[out_ref_s, ref_s],
+            output: out_ref_s,
+            slots: &[P0, P1, P1, P0, P0],
+        },
+    );
+
+    let facts = AdvFacts { cell_adt: Some(cell_k), s_adt: Some(s_k), ..Default::default() };
+
+    let run_id = |f: ItemKey| {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let xe = b.local(x);
+        let root = b.block(&[], Some(xe));
+        findings(&fx, &b, f, root, &facts, &decls, Plant::None)
+    };
+
+    let mut_res = run_id(f_mut_cov).expect("mut_cov lowered");
+    assert!(
+        has_unproven_outlives(&mut_res),
+        "covariant &mut T misuse MUST be rejected with UnprovenOutlives, got {mut_res:?}"
+    );
+
+    let cell_res = run_id(f_cell_cov).expect("cell_cov lowered");
+    assert!(
+        has_unproven_outlives(&cell_res),
+        "covariant Cell<T>/UnsafeCell<T> misuse MUST be rejected with UnprovenOutlives, got {cell_res:?}"
+    );
+
+    let fn_bad = run_id(f_fn_cov).expect("fn_cov lowered");
+    assert!(
+        has_unproven_outlives(&fn_bad),
+        "covariant fn(&'b S) -> fn(&'a S) lifetime laundering MUST be rejected, got {fn_bad:?}"
+    );
+
+    let fn_ok = run_id(f_fn_contra).expect("fn_contra lowered");
+    assert!(fn_ok.is_empty(), "contravariant fn(&'a S) -> fn(&'b S) must be accepted, got {fn_ok:?}");
+
+    let out_bad = {
+        let mut b = Bb::new();
+        let x = b.param("x");
+        let s = b.param("s");
+        let lx1 = b.local(x);
+        let dx = b.deref_expr(lx1);
+        let ls = b.local(s);
+        let asgn = b.assign_expr(dx, ls);
+        let st = b.semi(asgn);
+        let lx2 = b.local(x);
+        let root = b.block(&[st], Some(lx2));
+        findings(&fx, &b, f_out_cov, root, &facts, &decls, Plant::None)
+    }
+    .expect("out_cov lowered without Form::Malformed");
+    assert!(
+        has_unproven_outlives(&out_bad),
+        "covariant &out &'b S -> &out &'a S MUST be rejected with UnprovenOutlives, got {out_bad:?}"
+    );
+}
+
+// =================================================================================================
+// 2. Borrowck / Polonius Corner Cases & Uninitialized Local Across Branch Merge
+// =================================================================================================
+
+#[test]
+fn adversarial_borrowck_two_phase_reborrow_partial_move_deref_mut_closure_and_uninit() {
+    let mut fx = Fx::new();
+    let copy_tr = fx.tr("Copy", 1, vec::Vec::new(), &[]);
+    fx.lang(LangItem::Copy, copy_tr);
+    let deref_tr = fx.tr("Deref", 1, vec::Vec::new(), &["Target"]);
+    fx.lang(LangItem::Deref, deref_tr);
+    let deref_mut_tr = fx.tr("DerefMut", 1, vec::Vec::new(), &[]);
+    fx.lang(LangItem::DerefMut, deref_mut_tr);
+
+    let u32_t = fx.u32();
+    let bool_t = fx.ty(PNode::Bool);
+    let unit = fx.unit();
+    fx.imp("impl Copy for u32", 0, u32_t, Some((copy_tr, &[])), &[], vec::Vec::new());
+    fx.imp("impl Copy for bool", 0, bool_t, Some((copy_tr, &[])), &[], vec::Vec::new());
+
+    let s_k = fx.strukt("S", 0, &[("a", u32_t), ("b", u32_t)]);
+    let s_ty = fx.adt(s_k, &[]);
+    let ref_s = fx.r(Mutbl::Not, s_ty);
+    let mut_s = fx.r(Mutbl::Mut, s_ty);
+    let mut_mut_s = fx.r(Mutbl::Mut, mut_s);
+
+    let pair_k = fx.strukt("Pair", 0, &[("a", s_ty), ("b", s_ty)]);
+    let pair_ty = fx.adt(pair_k, &[]);
+
+    let box_k = fx.strukt("MyBox", 0, &[]);
+    let box_ty = fx.adt(box_k, &[]);
+    let ref_box = fx.r(Mutbl::Not, box_ty);
+    let mut_box = fx.r(Mutbl::Mut, box_ty);
+    let imp_deref = fx.imp("impl Deref for MyBox", 0, box_ty, Some((deref_tr, &[])), &[("Target", s_ty)], vec::Vec::new());
+    let deref_fn = fx.impl_fn(imp_deref, "deref", true, &[ref_box], ref_s);
+    let imp_deref_mut = fx.imp("impl DerefMut for MyBox", 0, box_ty, Some((deref_mut_tr, &[])), &[], vec::Vec::new());
+    let deref_mut_fn = fx.impl_fn(imp_deref_mut, "deref_mut", true, &[mut_box], mut_s);
+
+    let imp_s = fx.imp("impl S", 0, s_ty, None, &[], vec::Vec::new());
+    let s_push = fx.impl_fn(imp_s, "push", true, &[mut_s, u32_t], unit);
+
+    let take_mut_s = fx.func("take_mut_s", 0, &[mut_s], u32_t, vec::Vec::new());
+    let use_ref_s = fx.func("use_ref_s", 0, &[ref_s], unit, vec::Vec::new());
+    let use_mut_s = fx.func("use_mut_s", 0, &[mut_s], unit, vec::Vec::new());
+    let use_s = fx.func("use_s", 0, &[s_ty], unit, vec::Vec::new());
+    let use_pair = fx.func("use_pair", 0, &[pair_ty], unit, vec::Vec::new());
+    let ref_u32 = fx.r(Mutbl::Not, u32_t);
+    let use_ref_u32 = fx.func("use_ref_u32", 0, &[ref_u32], unit, vec::Vec::new());
+    let make_s = fx.func("make_s", 0, &[], s_ty, vec::Vec::new());
+
+    let f_two_phase = fx.func("bad_two_phase", 0, &[s_ty], unit, vec::Vec::new());
+    let f_reborrow = fx.func("bad_reborrow", 0, &[mut_mut_s], mut_s, vec::Vec::new());
+    let f_partial = fx.func("bad_partial_move", 0, &[pair_ty], unit, vec::Vec::new());
+    let f_deref_mut = fx.func("bad_deref_mut", 0, &[box_ty], unit, vec::Vec::new());
+    let f_closure = fx.func("bad_closure_mut", 0, &[s_ty], unit, vec::Vec::new());
+    let f_uninit = fx.func("bad_uninit_merge", 0, &[bool_t], unit, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(s_k, 0);
+    decls.adt(pair_k, 0);
+    decls.adt(box_k, 0);
+    decls.func(deref_fn, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_box], output: ref_s, slots: &[P0, P0] });
+    decls.func(deref_mut_fn, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_box], output: mut_s, slots: &[P0, P0] });
+    decls.func(s_push, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_s, u32_t], output: unit, slots: &[P0] });
+    decls.func(take_mut_s, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_s], output: u32_t, slots: &[P0] });
+    decls.func(use_ref_s, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_s], output: unit, slots: &[P0] });
+    decls.func(use_mut_s, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[mut_s], output: unit, slots: &[P0] });
+    decls.func(use_s, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[s_ty], output: unit, slots: &[] });
+    decls.func(use_pair, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[pair_ty], output: unit, slots: &[] });
+    decls.func(use_ref_u32, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_u32], output: unit, slots: &[P0] });
+    decls.func(make_s, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: s_ty, slots: &[] });
+
+    decls.func(f_two_phase, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[s_ty], output: unit, slots: &[] });
+    decls.func(f_reborrow, FnHead { lifetimes: 2, late: &[], outlives: &[], inputs: &[mut_mut_s], output: mut_s, slots: &[P0, P1, P1] });
+    decls.func(f_partial, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[pair_ty], output: unit, slots: &[] });
+    decls.func(f_deref_mut, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[box_ty], output: unit, slots: &[] });
+    decls.func(f_closure, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[s_ty], output: unit, slots: &[] });
+    decls.func(f_uninit, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[bool_t], output: unit, slots: &[] });
+
+    let facts = AdvFacts {
+        s_adt: Some(s_k),
+        pair_adt: Some(pair_k),
+        deref_mut_adt: Some(box_k),
+        ..Default::default()
+    };
+
+    // 1. Two-phase borrow aliasing conflict: `v.push(take_mut_s(&mut v))` -> rejected!
+    {
+        let mut b = Bb::new();
+        let v = b.param_mut("v");
+        let v1 = b.local(v);
+        let v2 = b.local(v);
+        let mv2 = b.borrow(Mutbl::Mut, v2);
+        let fn_t = b.path(&["take_mut_s"]);
+        let arg = b.call(fn_t, &[mv2]);
+        let call = b.method(v1, "push", &[arg]);
+        let fs = findings(&fx, &b, f_two_phase, call, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            !fs.is_empty(),
+            "two-phase borrow aliasing `v.push(take_mut_s(&mut v))` MUST be rejected, got {fs:?}"
+        );
+    }
+
+    // 2. Reborrow outliving parent borrow: `fn bad<'a, 'b>(r: &'a mut &'b mut S) -> &'a mut S { &mut **r }` -> UnprovenOutlives!
+    {
+        let mut b = Bb::new();
+        let r = b.param("r");
+        let lr = b.local(r);
+        let d1 = b.deref_expr(lr);
+        let d2 = b.deref_expr(d1);
+        let rb = b.borrow(Mutbl::Mut, d2);
+        let fs = findings(&fx, &b, f_reborrow, rb, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            has_unproven_outlives(&fs),
+            "reborrow `&mut **r` outliving parent `'b` MUST fail with UnprovenOutlives, got {fs:?}"
+        );
+    }
+
+    // 3. Partial move + use-after-move of whole struct: `use_s(p.a); use_pair(p);` -> UseOfMoved!
+    {
+        let mut b = Bb::new();
+        let p = b.param("p");
+        let p1 = b.local(p);
+        let pa = b.field_expr(p1, "a");
+        let f1 = b.path(&["use_s"]);
+        let c1 = b.call(f1, &[pa]);
+        let s1 = b.semi(c1);
+        let p2 = b.local(p);
+        let f2 = b.path(&["use_pair"]);
+        let c2 = b.call(f2, &[p2]);
+        let s2 = b.semi(c2);
+        let root = b.block(&[s1, s2], None);
+        let fs = findings(&fx, &b, f_partial, root, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            !fs.is_empty(),
+            "partial move `use_s(p.a); use_pair(p);` MUST be rejected, got {fs:?}"
+        );
+    }
+
+    // 4. Mutable borrow through `DerefMut` while shared ref active -> rejected!
+    {
+        let mut b = Bb::new();
+        let bx = b.param_mut("bx");
+        let bx1 = b.local(bx);
+        let d1 = b.deref_expr(bx1);
+        let r_init = b.borrow(Mutbl::Not, d1);
+        let r = b.bind("r");
+        let s1 = b.let_(r, None, r_init);
+        let bx2 = b.local(bx);
+        let d2 = b.deref_expr(bx2);
+        let m_bx = b.borrow(Mutbl::Mut, d2);
+        let f_mut = b.path(&["use_mut_s"]);
+        let c_mut = b.call(f_mut, &[m_bx]);
+        let s2 = b.semi(c_mut);
+        let lr = b.local(r);
+        let f_ref = b.path(&["use_ref_s"]);
+        let c_ref = b.call(f_ref, &[lr]);
+        let s3 = b.semi(c_ref);
+        let root = b.block(&[s1, s2, s3], None);
+        let fs = findings(&fx, &b, f_deref_mut, root, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            !fs.is_empty(),
+            "DerefMut while shared ref `&*bx` is live MUST be rejected, got {fs:?}"
+        );
+    }
+
+    // 5. Closure capturing `&mut s.a` while outer reads `&s.a` -> rejected!
+    {
+        let mut b = Bb::new();
+        let s = b.param_mut("s");
+        let s_in = b.local(s);
+        let sa_in = b.field_expr(s_in, "a");
+        let one = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let asgn = b.assign_expr(sa_in, one);
+        let cl = b.closure(&[], asgn);
+        let c_pat = b.bind_mut("c");
+        let s1 = b.let_(c_pat, None, cl);
+
+        let s_out = b.local(s);
+        let sa_out = b.field_expr(s_out, "a");
+        let r_sa = b.borrow(Mutbl::Not, sa_out);
+        let f_u = b.path(&["use_ref_u32"]);
+        let c_u = b.call(f_u, &[r_sa]);
+        let s2 = b.semi(c_u);
+
+        let lc = b.local(c_pat);
+        let c_call = b.call(lc, &[]);
+        let s3 = b.semi(c_call);
+        let root = b.block(&[s1, s2, s3], None);
+        let fs = findings(&fx, &b, f_closure, root, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            !fs.is_empty(),
+            "closure holding `&mut s.a` while outer uses `&s.a` MUST be rejected, got {fs:?}"
+        );
+    }
+
+    // 6. Reading uninitialized local across branch merge -> rejected!
+    {
+        let mut b = Bb::new();
+        let cond = b.param("cond");
+        let s_ty_b = b.ty(PNode::Adt(s_k, List::EMPTY));
+        let x = b.bind_mut("x");
+        let s1 = b.let_uninit(x, Some(s_ty_b));
+        let ce = b.local(cond);
+        let lx1 = b.local(x);
+        let ms = b.path(&["make_s"]);
+        let call_m = b.call(ms, &[]);
+        let asgn = b.assign_expr(lx1, call_m);
+        let st_a = b.semi(asgn);
+        let then_b = b.block(&[st_a], None);
+        let if_e = b.if_(ce, then_b, None);
+        let s2 = b.semi(if_e);
+        let lx2 = b.local(x);
+        let us = b.path(&["use_s"]);
+        let call_u = b.call(us, &[lx2]);
+        let s3 = b.semi(call_u);
+        let root = b.block(&[s1, s2, s3], None);
+        let fs = findings(&fx, &b, f_uninit, root, &facts, &decls, Plant::None).expect("lowered");
+        assert!(
+            !fs.is_empty(),
+            "reading possibly-uninitialized local `x` after branch merge MUST be rejected, got {fs:?}"
+        );
+    }
+}
+
+// =================================================================================================
+// 3. `#[blaze::linear]` Soundness (break, overwrite, generic sink, forget, Fn closure)
+// =================================================================================================
+
+#[test]
+fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_rejected() {
+    let mut fx = Fx::new();
+    let copy_tr = fx.tr("Copy", 1, vec::Vec::new(), &[]);
+    fx.lang(LangItem::Copy, copy_tr);
+    let bool_t = fx.ty(PNode::Bool);
+    let unit = fx.unit();
+    fx.imp("impl Copy for bool", 0, bool_t, Some((copy_tr, &[])), &[], vec::Vec::new());
+
+    let tok_k = fx.strukt("LinTok", 0, &[]);
+    let tok_t = fx.adt(tok_k, &[]);
+    let p0 = fx.param(0);
+
+    let f_make = fx.func("make_tok", 0, &[], tok_t, vec::Vec::new());
+    let f_consume = fx.func("consume_tok", 0, &[tok_t], unit, vec::Vec::new());
+    let f_forget = fx.func("forget_tok", 0, &[tok_t], unit, vec::Vec::new());
+    let f_sink = fx.func("generic_sink", 1, &[p0], unit, vec::Vec::new());
+
+    let f_break = fx.func("lin_break", 0, &[bool_t], unit, vec::Vec::new());
+    let f_overwrite = fx.func("lin_overwrite", 0, &[], unit, vec::Vec::new());
+    let f_call_sink = fx.func("lin_generic_sink", 0, &[tok_t], unit, vec::Vec::new());
+    let f_call_forget = fx.func("lin_forget", 0, &[tok_t], unit, vec::Vec::new());
+    let f_fn_closure = fx.func("lin_fn_closure", 0, &[tok_t], unit, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(tok_k, 0);
+    decls.func(f_make, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: tok_t, slots: &[] });
+    decls.func(f_consume, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
+    decls.func(f_forget, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
+    decls.func(f_sink, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+    decls.func(f_break, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[bool_t], output: unit, slots: &[] });
+    decls.func(f_overwrite, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: unit, slots: &[] });
+    decls.func(f_call_sink, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
+    decls.func(f_call_forget, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
+    decls.func(f_fn_closure, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[tok_t], output: unit, slots: &[] });
+
+    let facts = AdvFacts::default();
+
+    struct LinF {
+        tok_k: ItemKey,
+        f_forget: ItemKey,
+        f_sink: ItemKey,
+    }
+    impl LinearFacts for LinF {
+        fn adt(&self, adt: ItemKey) -> Option<LinearAdt> {
+            if adt == self.tok_k {
+                Some(LinearAdt {
+                    mark: Mark::Linear,
+                    holds: Holds::default(),
+                    is_enum: false,
+                    variants: 1,
+                    boxed: false,
+                    holder: false,
+                })
+            } else {
+                None
+            }
+        }
+        fn field(&self, _: ItemKey, _: u32, _: u32) -> Option<Holds> {
+            None
+        }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn callee(&self, callee: ItemKey) -> LinCallee {
+            if callee == self.f_forget {
+                LinCallee::Forgets
+            } else if callee == self.f_sink {
+                LinCallee::Generic { unmarked_input_params: 1 }
+            } else {
+                LinCallee::Plain
+            }
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+    }
+    let lin = LinF { tok_k, f_forget, f_sink };
+
+    let run_lin = |owner: ItemKey, b: &Bb, root: ExprId| -> vec::Vec<LinearKind> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let view = b.view(owner, root);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+            LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
+            LinearOutcome::NoLinear => panic!("expected linear check to run"),
+        }
+    };
+
+    // 1. Dropping `#[blaze::linear]` on `break` out of a loop -> LinearKind::Dropped!
+    {
+        let mut b = Bb::new();
+        let cond = b.param("cond");
+        let tok = b.bind("tok");
+        let mk = b.path(&["make_tok"]);
+        let call_m = b.call(mk, &[]);
+        let s_tok = b.let_(tok, None, call_m);
+
+        let ce = b.local(cond);
+        let brk = b.break_(ExprId(0));
+        let s_brk = b.semi(brk);
+        let then_b = b.block(&[s_brk], None);
+        let if_e = b.if_(ce, then_b, None);
+        let s_if = b.semi(if_e);
+
+        let lt = b.local(tok);
+        let cons = b.path(&["consume_tok"]);
+        let c_cons = b.call(cons, &[lt]);
+        let s_cons = b.semi(c_cons);
+        let brk2 = b.break_(ExprId(0));
+        let s_brk2 = b.semi(brk2);
+        let lbody = b.block(&[s_tok, s_if, s_cons, s_brk2], None);
+        let lp = b.loop_(lbody);
+        b.patch_break_target(brk, lp);
+        b.patch_break_target(brk2, lp);
+
+        let ks = run_lin(f_break, &b, lp);
+        assert!(
+            ks.contains(&LinearKind::Dropped),
+            "dropping linear value on `break` MUST report LinearKind::Dropped, got {ks:?}"
+        );
+    }
+
+    // 2. Overwriting a live `#[blaze::linear]` local without `DropWith` -> LinearKind::Overwritten!
+    {
+        let mut b = Bb::new();
+        let tok = b.bind_mut("tok");
+        let mk1 = b.path(&["make_tok"]);
+        let c1 = b.call(mk1, &[]);
+        let s1 = b.let_(tok, None, c1);
+        let lt1 = b.local(tok);
+        let mk2 = b.path(&["make_tok"]);
+        let c2 = b.call(mk2, &[]);
+        let asgn = b.assign_expr(lt1, c2);
+        let s2 = b.semi(asgn);
+        let lt2 = b.local(tok);
+        let cons = b.path(&["consume_tok"]);
+        let c3 = b.call(cons, &[lt2]);
+        let s3 = b.semi(c3);
+        let root = b.block(&[s1, s2, s3], None);
+        let ks = run_lin(f_overwrite, &b, root);
+        assert!(
+            ks.contains(&LinearKind::Overwritten),
+            "overwriting live linear local MUST report LinearKind::Overwritten, got {ks:?}"
+        );
+    }
+
+    // 3. Passing `#[blaze::linear]` to unmarked generic sink `generic_sink<T>(x: T)` -> LinearKind::GenericSink!
+    {
+        let mut b = Bb::new();
+        let tok = b.param("tok");
+        let lt = b.local(tok);
+        let sink = b.path(&["generic_sink"]);
+        let call = b.call(sink, &[lt]);
+        let ks = run_lin(f_call_sink, &b, call);
+        assert!(
+            ks.contains(&LinearKind::GenericSink),
+            "passing linear value to generic sink MUST report LinearKind::GenericSink, got {ks:?}"
+        );
+    }
+
+    // 4. Passing `#[blaze::linear]` to `mem::forget` -> LinearKind::Forgotten!
+    {
+        let mut b = Bb::new();
+        let tok = b.param("tok");
+        let lt = b.local(tok);
+        let fgt = b.path(&["forget_tok"]);
+        let call = b.call(fgt, &[lt]);
+        let ks = run_lin(f_call_forget, &b, call);
+        assert!(
+            ks.contains(&LinearKind::Forgotten),
+            "forgetting linear value MUST report LinearKind::Forgotten, got {ks:?}"
+        );
+    }
+
+    // 5. Capturing `#[blaze::linear]` by value into an `Fn` closure -> HeldByFnClosure / Dropped!
+    {
+        let mut b = Bb::new();
+        let tok = b.param("tok");
+        let lt = b.local(tok);
+        let r_tok = b.borrow(Mutbl::Not, lt);
+        let s_r = b.semi(r_tok);
+        let body = b.block(&[s_r], None);
+        let cl = b.move_closure(&[], body);
+        let s_cl = b.semi(cl);
+        let root = b.block(&[s_cl], None);
+        let ks = run_lin(f_fn_closure, &b, root);
+        assert!(
+            ks.contains(&LinearKind::HeldByFnClosure) || ks.contains(&LinearKind::Dropped),
+            "capturing linear value by value into Fn closure MUST be rejected, got {ks:?}"
+        );
+    }
+}

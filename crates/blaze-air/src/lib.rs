@@ -11,6 +11,7 @@ use core::marker::PhantomData;
 
 #[path = "compile/mod.rs"]
 mod compiler;
+pub mod borrow;
 pub mod native;
 mod record;
 mod sink;

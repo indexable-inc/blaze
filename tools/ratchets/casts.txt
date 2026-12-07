@@ -17,7 +17,6 @@ blaze-body	195
 blaze-body-build	19
 blaze-body-drops	31
 blaze-body-eval	6
-blaze-body-flow	24
 blaze-body-lower	22
 blaze-borrow	43
 blaze-bstd-convert	9
@@ -61,7 +60,6 @@ blaze-export	230
 blaze-fetch	190
 blaze-file-items	111
 blaze-flow	336
-blaze-flow-lower	434
 blaze-fmt	73
 blaze-format	18
 blaze-format-core	93

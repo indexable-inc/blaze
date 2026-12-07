@@ -585,7 +585,7 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
     /// both normal and unwind edges. Used to prove dead/unreachable `StmtKind::Drop` rows (such as
     /// cleanup-block drops after a fallible constructor or after moving a `DropWith<C>` value into
     /// a consuming call, where `InitsDropFacts` conservatively reports `DropState::Maybe` because
-    /// cleanup blocks are omitted from `blaze-body-flow`) are provably `DropState::Uninit`.
+    /// the borrow AIR projection omits cleanup blocks) are provably `DropState::Uninit`.
     fn compute_cfg_dead_drops(&mut self) {
         let v = self.v;
         let Ok(n_stmts) = usize::try_from(v.stmts()) else { return };
@@ -899,7 +899,7 @@ impl<'f, F: DropFacts, A: Allocator + Copy> Elab<'_, 'f, F, A> {
     }
 
     /// Effective drop state at `stmt`, refining unreachable drops and conservative `DropState::Maybe`
-    /// answers (such as cleanup blocks omitted from `blaze-body-flow`) to `DropState::Uninit` when
+    /// answers (such as for cleanup blocks omitted by the projection) to `DropState::Uninit` when
     /// exact CFG reachability / may-init analysis proves the dropped local cannot be initialized.
     fn effective_at(&self, stmt: Stmt) -> DropState<'f> {
         let Ok(ix) = usize::try_from(stmt.0) else {

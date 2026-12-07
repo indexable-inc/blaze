@@ -1,6 +1,6 @@
 //! The move and borrow check of one of the program's own bodies, for `blaze check`'s BORROWS
 //! stage (docs/plan/design/flow.md): the body type checked by [`ProjectWorld::check`]'s
-//! path, its `Checked` record lowered to the flow form (crates/blaze-flow-lower), then the
+//! path, its `Checked` record lowered to the flow form (crates/blaze-borrow/src/lower), then the
 //! move check and the two loans tiers (crates/blaze-flow `check`: tier two only for a body
 //! tier one cannot accept). One [`BorrowVerdict`] per body: its findings, each with a code and
 //! an item-relative range (rule 71: relative to the start of the text the body was lowered
@@ -15,15 +15,16 @@
 //! errors (`blaze-cli body_types.rs` `BORROWS_ARE_ERRORS = true`); any body whose borrows cannot
 //! be lowered whole files a refusal (`BORROWS_NOT_CHECKED`) so `check` reports it honestly.
 
+use blaze_borrow::lower::{CallLacks, Refusal};
 use blaze_flow::loans::{Access, conflicts, for_each_access};
 use blaze_flow::{BorrowFinding, BorrowKind, Flow, Loan, MoveFindingKind, MoveOut, Point, StmtKind, Value};
-use blaze_flow_lower::{
-    AdtFacts, CallLacks, CalleeFacts, FieldRegion, Facts, FieldLead, NoRegions, Refusal, RegionFacts, Requirement, ShapeRefusal, SigLife,
-};
 use blaze_hash::cap::{Map, Set};
 use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Arc};
 use blaze_typeck as tc;
+use blaze_typeck::borrow_air::{
+    AdtFacts, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, RegionFacts, Requirement, ShapeRefusal, SigLife,
+};
 use core::alloc::Allocator;
 
 use crate::guarded::{Covariant, dedup_sorted};
@@ -186,7 +187,7 @@ pub enum BorrowRefused {
     /// The lowering refused a form, by name, at an item-relative range.
     Lower(Refusal),
     /// A finding that reads regions, in a body one of whose flows the lowering related at some
-    /// step by a relation stricter than Rust's (blaze-flow-lower `Lowered::coarse`: the first
+    /// step by a relation stricter than Rust's (blaze-borrow `Lowered::coarse`: the first
     /// such step's form and item-relative range, `CallGenericUnaligned`, `AwaitValueUnrelated`
     /// or `ProjectionUnbound`): the finding may be the relation's artifact, so the body's
     /// borrows are not checked, by that step's name. A body clean under it stands checked;
@@ -200,19 +201,19 @@ pub enum BorrowRefused {
     /// borrows_nested.rs `Requirements`, closures and async blocks alike; one that names a
     /// closure's parameter or result, an async block's output or a closure's environment
     /// reference is this): at the item-relative range of the first.
-    NestedOutlives { from: Option<blaze_flow_lower::External>, into: Option<blaze_flow_lower::External>, start: u32, end: u32 },
+    NestedOutlives { from: Option<blaze_typeck::borrow_air::External>, into: Option<blaze_typeck::borrow_air::External>, start: u32, end: u32 },
     /// The lowering refused an ADT it has no facts for (`Form::UnknownAdt`, at the
     /// item-relative `start..end`) because the store could not make the ADT's row: the first
     /// such ADT of the body by checker key, why its row was not made, and how many others of
     /// the body were not made either (borrows_unmade.rs).
     AdtNotMade { adt: tc::ItemKey, why: AdtUnmade, others: u32, start: u32, end: u32 },
-    /// The linearity check (blaze-flow-lower linear.rs) asked about ADT `adt` where it met it
+    /// The linearity check (blaze-borrow linear.rs) asked about ADT `adt` where it met it
     /// (`at`: an expression's, pattern's or statement's range, or a local's place rows), and
     /// the summaries borrow_linear.rs gathered for the body hold no answer for it: a bug of
     /// the asking or the gathering (each gathered ADT is made or the body is refused before
     /// the check runs), named by the ADT's path (`path`, rule 19: the key alone names nothing
     /// to a reader and is elided from notes) and where. Never taken as unmarked.
-    LinearUngathered { adt: tc::ItemKey, path: Words, at: blaze_flow_lower::linear::MetAt },
+    LinearUngathered { adt: tc::ItemKey, path: Words, at: blaze_borrow::lower::linear::MetAt },
     /// The lowering refused a call of `callee` (or the body of `callee` itself), with an
     /// argument or the result carrying a lifetime, at the item-relative `start..end`, because
     /// its head regions were not read from its head record (`Form::RegionsUnread`, D148): the
@@ -283,7 +284,7 @@ impl BorrowRefused {
             BorrowRefused::Lower(r) | BorrowRefused::Stricter(r) => Some((r.range.start, r.range.end)),
             BorrowRefused::NestedOutlives { start, end, .. } => Some((*start, *end)),
             BorrowRefused::AdtNotMade { start, end, .. } => Some((*start, *end)),
-            BorrowRefused::LinearUngathered { at: blaze_flow_lower::linear::MetAt::Range { lo, hi }, .. } => Some((*lo, *hi)),
+            BorrowRefused::LinearUngathered { at: blaze_borrow::lower::linear::MetAt::Range { lo, hi }, .. } => Some((*lo, *hi)),
             BorrowRefused::RegionsUnread { start, end, .. } => Some((*start, *end)),
             BorrowRefused::CallUnrelated { start, end, .. } => Some((*start, *end)),
             _ => None,
@@ -322,7 +323,7 @@ impl core::fmt::Display for BorrowRefused {
             Self::FactUnread(u) => write!(f, "[{}] ", u.class())?,
             // The class first, then the ADT by path and where it was met (rule 19).
             Self::LinearUngathered { path, at, .. } => {
-                use blaze_flow_lower::linear::MetAt;
+                use blaze_borrow::lower::linear::MetAt;
                 write!(f, "[LinearUngathered] `{}` ", path.as_str())?;
                 match at {
                     MetAt::Range { lo, hi } => write!(f, "met at {lo}..{hi}; ")?,
@@ -336,7 +337,7 @@ impl core::fmt::Display for BorrowRefused {
                 }
             }
             Self::NestedOutlives { from, into, .. } => {
-                use blaze_flow_lower::External;
+                use blaze_typeck::borrow_air::External;
                 let endpoint = |end| match end {
                     Some(External::Sig) => "External::Sig",
                     Some(External::SigOwner(_)) => "External::SigOwner",
@@ -354,7 +355,7 @@ impl core::fmt::Display for BorrowRefused {
             // A closure's refusal by its condition, first: the class the refusals are counted
             // by (each condition a different fix).
             Self::Lower(r) => {
-                if let blaze_flow_lower::Form::Closure { why } = r.form {
+                if let blaze_borrow::lower::Form::Closure { why } = r.form {
                     write!(f, "[Closure/{why:?}] ")?;
                 }
             }
@@ -365,7 +366,7 @@ impl core::fmt::Display for BorrowRefused {
 }
 
 fn call_relation_reason(lacks: CallLacks, shape: Option<ShapeRefusal>) -> &'static str {
-    use blaze_flow_lower::Misfit;
+    use blaze_typeck::borrow_air::Misfit;
     match lacks {
         CallLacks::Bounds => "Bounds",
         CallLacks::JoinedSuperset => "JoinedSuperset",
@@ -395,8 +396,8 @@ fn call_relation_reason(lacks: CallLacks, shape: Option<ShapeRefusal>) -> &'stat
 /// it carries (`lacks`, `why`) by variant name: what the "refused by cause" line counts by
 /// (blaze-cli engine_bodies.rs `first_refusal_class` keeps the bracket). The callee, trait and
 /// range are in the rest of the note, not the class.
-fn stricter_reason(form: blaze_flow_lower::Form) -> Option<(&'static str, &'static str)> {
-    use blaze_flow_lower::{AwaitUnrelated as A, Form, ProjectionUnbound as P};
+fn stricter_reason(form: blaze_borrow::lower::Form) -> Option<(&'static str, &'static str)> {
+    use blaze_borrow::lower::{AwaitUnrelated as A, Form, ProjectionUnbound as P};
     Some(match form {
         Form::CallGenericUnaligned { lacks, .. } => ("CallGenericUnaligned", call_relation_reason(lacks, None)),
         Form::AwaitValueUnrelated { why, .. } => (
@@ -436,29 +437,29 @@ fn stricter_reason(form: blaze_flow_lower::Form) -> Option<(&'static str, &'stat
                 P::ValueUnaligned => "ValueUnaligned",
             },
         ),
-        // A statement-level stricter relation (blaze-flow-lower `Unified`): each by its own
+        // A statement-level stricter relation (blaze-borrow `Unified`): each by its own
         // name, so the refusals split by it.
         Form::Unified { why } => (
             "Unified",
             match why {
-                blaze_flow_lower::Unified::ValueInexact => "ValueInexact",
-                blaze_flow_lower::Unified::BorrowInexact => "BorrowInexact",
-                blaze_flow_lower::Unified::SlotInexact => "SlotInexact",
-                blaze_flow_lower::Unified::BinaryOperator => "BinaryOperator",
-                blaze_flow_lower::Unified::DerefTarget => "DerefTarget",
-                blaze_flow_lower::Unified::AsyncBlockOutput => "AsyncBlockOutput",
-                blaze_flow_lower::Unified::ClosureValueCall => "ClosureValueCall",
-                blaze_flow_lower::Unified::ClosureCallSig => "ClosureCallSig",
-                blaze_flow_lower::Unified::ClosureSigTies => "ClosureSigTies",
-                blaze_flow_lower::Unified::VarianceUnknown { .. } => "VarianceUnknown",
-                blaze_flow_lower::Unified::VarianceInexact => "VarianceInexact",
-                blaze_flow_lower::Unified::AggregateHub => "AggregateHub",
+                blaze_borrow::lower::Unified::ValueInexact => "ValueInexact",
+                blaze_borrow::lower::Unified::BorrowInexact => "BorrowInexact",
+                blaze_borrow::lower::Unified::SlotInexact => "SlotInexact",
+                blaze_borrow::lower::Unified::BinaryOperator => "BinaryOperator",
+                blaze_borrow::lower::Unified::DerefTarget => "DerefTarget",
+                blaze_borrow::lower::Unified::AsyncBlockOutput => "AsyncBlockOutput",
+                blaze_borrow::lower::Unified::ClosureValueCall => "ClosureValueCall",
+                blaze_borrow::lower::Unified::ClosureCallSig => "ClosureCallSig",
+                blaze_borrow::lower::Unified::ClosureSigTies => "ClosureSigTies",
+                blaze_borrow::lower::Unified::VarianceUnknown { .. } => "VarianceUnknown",
+                blaze_borrow::lower::Unified::VarianceInexact => "VarianceInexact",
+                blaze_borrow::lower::Unified::AggregateHub => "AggregateHub",
             },
         ),
         // A closure's inputs laid per call since its expecting trait object was not read
         // (closure.rs `object_sig_unread`: a `let`'s written type).
         Form::ClosureObjectSigUnread => ("ClosureObjectSigUnread", "ObjectUnread"),
-        // blaze-flow-lower records no other form as `coarse` (lib.rs `Lowered::coarse`): no
+        // blaze-borrow records no other form as `coarse` (lib.rs `Lowered::coarse`): no
         // bracket, the note's rest names the form by its `Debug`.
         _ => return None,
     })
@@ -558,7 +559,7 @@ enum InstCopyEntry {
     Unknown,
 }
 
-/// The facts of one body, gathered before it is lowered (blaze-flow-lower's [`Facts`]): every
+/// The facts of one body, gathered before it is lowered (blaze-borrow's [`Facts`]): every
 /// table sorted by checker key, looked up by binary search.
 pub struct BorrowFacts<'a> {
     adts: Covariant<'a, Vec<(u128, AdtFacts)>>,
@@ -566,10 +567,10 @@ pub struct BorrowFacts<'a> {
     variants: Covariant<'a, Vec<(u128, u32, u32, u32)>>,
     fields: Covariant<'a, Vec<tc::Name>>,
     /// Beside `fields`: the type parameter each field is declared as, when its declared type
-    /// is a bare one (blaze-flow-lower `Facts::field_param`).
+    /// is a bare one (blaze-borrow `Facts::field_param`).
     field_params: Covariant<'a, Vec<Option<u32>>>,
     /// Beside `fields`: how each field's declared type begins ([`field_lead`]), what a pattern
-    /// that peels references under the field peels (blaze-flow-lower `Facts::field_lead`).
+    /// that peels references under the field peels (blaze-borrow `Facts::field_lead`).
     field_leads: Covariant<'a, Vec<FieldLead>>,
     /// Frozen field region columns by ADT, addressed by variant and field in constant time.
     field_regions: Covariant<'a, Map<tc::ItemKey, RegionFields>>,
@@ -584,7 +585,7 @@ pub struct BorrowFacts<'a> {
     /// impls with associated-type projection bounds or extra outlives obligations), for
     /// `Facts::inst_is_copy`.
     inst_copy: Covariant<'a, Vec<(u32, InstCopyEntry)>>,
-    inst_copy_outlives: Covariant<'a, Vec<blaze_flow_lower::CopyOutlives>>,
+    inst_copy_outlives: Covariant<'a, Vec<blaze_typeck::borrow_air::CopyOutlives>>,
     /// Per ADT whose structural drop summary was read, sorted by checker key: where its
     /// arguments' drop flags are in `drop_need` (borrow_fields.rs `drop_facts_of`; `Facts::drop_args`).
     drop_args: Covariant<'a, Vec<(u128, u32, u32)>>,
@@ -611,14 +612,14 @@ pub struct BorrowFacts<'a> {
     callees: Covariant<'a, Vec<(u128, CalleeFacts)>>,
     /// Each head's declared type-outlives bounds and their read rows (front2 call_generics.rs):
     /// a call of a head that writes lifetimes, with lifetime-carrying generic arguments, is
-    /// related through them (blaze-flow-lower generic_call.rs, pieces BR3 and BR4).
+    /// related through them (blaze-borrow generic_call.rs, pieces BR3 and BR4).
     calls: super::call_generics::CallBoundsTable<'a>,
     /// Each head's trait bounds with lifetime arguments and their read rows (borrows_ties.rs):
-    /// a callee's trait lifetimes are the caller's at a call (blaze-flow-lower trait_ties.rs).
+    /// a callee's trait lifetimes are the caller's at a call.
     ties: ties::TiesTable<'a>,
-    /// The generic shape of each callee head whose signature was read (blaze-flow-lower
+    /// The generic shape of each callee head whose signature was read (blaze-borrow
     /// `read_shape`): a call whose type arguments carry origins is related through it.
-    shapes: Covariant<'a, Vec<(u128, blaze_flow_lower::ShapeBuf<Alloc<'a>>)>>,
+    shapes: Covariant<'a, Vec<(u128, blaze_typeck::borrow_air::ShapeBuf<Alloc<'a>>)>>,
     /// Each head whose lifetime part was read but whose generic shape was not, and why, sorted
     /// by checker key: what a `CallWritesLifetimes { lacks: Shape }` refusal is worded with.
     shape_refused: Covariant<'a, Vec<(u128, ShapeRefusal)>>,
@@ -628,12 +629,12 @@ pub struct BorrowFacts<'a> {
     object_traits: Covariant<'a, Vec<(u128, Option<bool>)>>,
     /// Each trait an `ExTrait` node of the body's types or of the heads' columns names, sorted,
     /// and how many lifetime parameters it declares, from the one region counter (types.rs
-    /// `HeadsArity`, `Arity::trait_lifetimes`; `None`: not known), for blaze-flow-lower
+    /// `HeadsArity`, `Arity::trait_lifetimes`; `None`: not known), for blaze-borrow
     /// `Facts::trait_lifetimes` (the one call rule). The read: the names source files the
     /// trait's `Item` cell as it answers (tables/view.rs `declared_lifetimes`, D155).
     trait_counts: Covariant<'a, Vec<(u128, Option<u32>)>>,
     /// Sorted checker keys of gathered traits marked `auto trait` (`TraitFlags::AUTO`), for
-    /// `blaze_flow_lower::Facts::is_auto_trait`.
+    /// `blaze_typeck::borrow_air::Facts::is_auto_trait`.
     auto_traits: Covariant<'a, Vec<u128>>,
     /// Each `<_ as trait_>::name` of those types, sorted, and its lifetime count (the trait's
     /// plus the associated type's own, `Arity::alias_lifetimes`), for `Facts::alias_lifetimes`;
@@ -643,12 +644,12 @@ pub struct BorrowFacts<'a> {
     /// `false` only under the control `FactsPlant::FnBindersFree`.
     fn_binders: bool,
     /// The variance of each ADT's lifetime, type and const parameters, lifetimes first, from
-    /// the ADT facts (adt_facts.rs, [`adt_variances_in`]), for blaze-flow-lower
+    /// the ADT facts (adt_facts.rs, [`adt_variances_in`]), for blaze-borrow
     /// `Facts::adt_variances`: per ADT where its run is in `variance_list`. An ADT with no row
     /// (its facts refused) is taken invariant by the lowering, which records that stricter
     /// step (`Unified::VarianceUnknown`).
     variance_at: Covariant<'a, Vec<(u128, u32, u32)>>,
-    variance_list: Covariant<'a, Vec<blaze_flow_lower::Variance>>,
+    variance_list: Covariant<'a, Vec<blaze_typeck::borrow_air::Variance>>,
     /// The body's owner and its callees, sorted: the fns whose heads were asked.
     items: Covariant<'a, Vec<u128>>,
     /// Each ADT whose `Copy` or `Drop` answer was not known (the census takes it as `false`;
@@ -673,7 +674,7 @@ pub struct BorrowFacts<'a> {
     /// `Some(Err(why))` where it was refused (then nothing is implied beyond what is declared).
     implied_state: Option<Result<(), super::adt_facts::ImpliedRefusal>>,
     /// Whether the owner is a `const` or `static` item (an associated const too): its body is
-    /// a constant initializer (blaze-flow-lower `Facts::constant_initializer`). The owner's
+    /// a constant initializer (blaze-borrow `Facts::constant_initializer`). The owner's
     /// kind is its own text's, so the body's key covers it.
     constant_initializer: bool,
     /// [`BorrowLangs::relates_nothing`], copied by the gather: the core lang items, read from
@@ -690,11 +691,11 @@ pub struct BorrowFacts<'a> {
     /// `(trait_key, assoc_name, assoc_item)` sorted by `(trait_key, assoc_name)` (`Facts::assoc_item`).
     assoc_items: Covariant<'a, Vec<(u128, tc::Name, tc::ItemKey)>>,
     /// RPITIT opaques sorted by opaque key (`Facts::rpitit_opaque`).
-    rpitit_opaques: Covariant<'a, Vec<(u128, blaze_flow_lower::RpititOpaque)>>,
+    rpitit_opaques: Covariant<'a, Vec<(u128, blaze_typeck::borrow_air::RpititOpaque)>>,
     /// Trait-impl methods overriding RPITIT fns, sorted by `(imp, fn_name)` (`Facts::impl_fn`).
     impl_fns: Covariant<'a, Vec<(u128, tc::Name, tc::ItemKey)>>,
     /// Enclosing trait impl of `owner` and its `Self`-supertrait impls (when unique for `SelfTy`).
-    owner_trait_impls: Covariant<'a, Vec<blaze_flow_lower::OwnerTraitImpl>>,
+    owner_trait_impls: Covariant<'a, Vec<blaze_typeck::borrow_air::OwnerTraitImpl>>,
     /// Declared or auto-inferred partial-borrow `FieldView`s per `(callee_key, param_idx)`, sorted.
     callee_param_views: AVec<'a, (u128, u16, tc::FieldView)>,
 }
@@ -845,10 +846,10 @@ impl Facts for ReadBy<'_, '_> {
     fn fn_binders(&self) -> bool {
         self.facts.fn_binders
     }
-    fn call_bounds(&self, item: tc::ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+    fn call_bounds(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> {
         self.facts.calls.get(item)
     }
-    fn ties(&self, item: tc::ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
         self.facts.ties.get(item)
     }
     fn adt(&self, adt: tc::ItemKey) -> Option<AdtFacts> {
@@ -918,17 +919,17 @@ impl Facts for ReadBy<'_, '_> {
         let end = start.checked_add(usize::try_from(len).ok()?)?;
         self.facts.copy_need.get(start..end)
     }
-    fn inst_is_copy(&self, ty: tc::PTy) -> Option<blaze_flow_lower::InstCopy<'_>> {
+    fn inst_is_copy(&self, ty: tc::PTy) -> Option<blaze_typeck::borrow_air::InstCopy<'_>> {
         let at = self.facts.inst_copy.binary_search_by_key(&ty.0, |&(k, _)| k).ok()?;
         match self.facts.inst_copy.as_slice().get(at)?.1 {
-            InstCopyEntry::Yes => Some(blaze_flow_lower::InstCopy::Yes),
-            InstCopyEntry::No => Some(blaze_flow_lower::InstCopy::No),
+            InstCopyEntry::Yes => Some(blaze_typeck::borrow_air::InstCopy::Yes),
+            InstCopyEntry::No => Some(blaze_typeck::borrow_air::InstCopy::No),
             InstCopyEntry::IfOutlives(start, len) => {
                 let s = usize::try_from(start).ok()?;
                 let e = s.checked_add(usize::try_from(len).ok()?)?;
-                Some(blaze_flow_lower::InstCopy::IfOutlives(self.facts.inst_copy_outlives.as_slice().get(s..e)?))
+                Some(blaze_typeck::borrow_air::InstCopy::IfOutlives(self.facts.inst_copy_outlives.as_slice().get(s..e)?))
             }
-            InstCopyEntry::Unknown => Some(blaze_flow_lower::InstCopy::Unknown),
+            InstCopyEntry::Unknown => Some(blaze_typeck::borrow_air::InstCopy::Unknown),
         }
     }
     fn drop_args(&self, adt: tc::ItemKey) -> Option<&[bool]> {
@@ -962,7 +963,7 @@ impl Facts for ReadBy<'_, '_> {
     fn alias_copy(&self, alias: tc::PTy) -> bool {
         self.facts.alias_copy.binary_search(&alias.0).is_ok()
     }
-    fn shape(&self, item: tc::ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+    fn shape(&self, item: tc::ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> {
         let at = self.facts.shapes.binary_search_by_key(&item.0, |(k, _)| *k).ok()?;
         self.facts.shapes.as_slice().get(at).map(|(_, s)| s.shape())
     }
@@ -1002,7 +1003,7 @@ impl Facts for ReadBy<'_, '_> {
         let at = self.facts.assoc_items.binary_search_by_key(&(trait_.0, name), |&(k, n, _)| (k, n)).ok()?;
         Some(self.facts.assoc_items[at].2)
     }
-    fn owner_trait_impl(&self, trait_: tc::ItemKey) -> Option<blaze_flow_lower::OwnerTraitImpl> {
+    fn owner_trait_impl(&self, trait_: tc::ItemKey) -> Option<blaze_typeck::borrow_air::OwnerTraitImpl> {
         self.facts.owner_trait_impls.iter().copied().find(|oti| oti.trait_ == trait_)
     }
     fn deref_impl(&self, adt: tc::ItemKey) -> Option<tc::ItemKey> {
@@ -1013,7 +1014,7 @@ impl Facts for ReadBy<'_, '_> {
         (Some(trait_) == self.facts.discriminant_kind && name == tc::Name::of("Discriminant"))
             || (Some(trait_) == self.facts.pointee && name == tc::Name::of("Metadata"))
     }
-    fn rpitit_opaque(&self, opaque: tc::ItemKey) -> Option<blaze_flow_lower::RpititOpaque> {
+    fn rpitit_opaque(&self, opaque: tc::ItemKey) -> Option<blaze_typeck::borrow_air::RpititOpaque> {
         let at = self.facts.rpitit_opaques.binary_search_by_key(&opaque.0, |&(k, _)| k).ok()?;
         self.facts.rpitit_opaques.as_slice().get(at).map(|&(_, v)| v)
     }
@@ -1021,7 +1022,7 @@ impl Facts for ReadBy<'_, '_> {
         let at = self.facts.impl_fns.binary_search_by_key(&(imp.0, fn_name), |&(k, n, _)| (k, n)).ok()?;
         self.facts.impl_fns.as_slice().get(at).map(|&(_, _, v)| v)
     }
-    fn adt_variances(&self, adt: tc::ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, adt: tc::ItemKey) -> Option<&[blaze_typeck::borrow_air::Variance]> {
         let at = self.facts.variance_at.binary_search_by_key(&adt.0, |&(k, _, _)| k).ok()?;
         let &(_, lo, hi) = self.facts.variance_at.as_slice().get(at)?;
         self.facts.variance_list.as_slice().get(lo as usize..hi as usize)
@@ -1040,7 +1041,7 @@ impl Facts for ReadBy<'_, '_> {
     fn closure_bodies_checked(&self) -> bool {
         false
     }
-    fn closure_requirements(&self, _: tc::ExprId) -> &[blaze_flow_lower::Requirement] {
+    fn closure_requirements(&self, _: tc::ExprId) -> &[blaze_typeck::borrow_air::Requirement] {
         &[]
     }
     fn async_bodies_checked(&self) -> bool {
@@ -1067,7 +1068,7 @@ fn dedup_sorted_by_key<T: Copy, K: PartialEq>(values: &mut Vec<T>, key: impl Fn(
 }
 
 /// How a field's declared type `t` (a type of the store's table) begins, for a pattern that peels
-/// references under the field (blaze-flow-lower `FieldLead`): a bare type parameter, one
+/// references under the field (blaze-borrow `FieldLead`): a bare type parameter, one
 /// reference to a type parameter or to a type with no reference at its head, a type with no
 /// reference at its head, or not read (a projection, an opaque type or a trait object, which may
 /// stand for a reference; two references deep).
@@ -1709,7 +1710,7 @@ pub enum FactsPlant {
     NoFieldRegions,
     /// No `Copy` impl read (`Facts::copy_args` answers nothing).
     NoCopyArgs,
-    /// The lowering given no head records' regions (blaze-flow-lower `NoRegions`): every call
+    /// The lowering given no head records' regions (blaze-borrow `NoRegions`): every call
     /// and body that carries a lifetime refused `RegionsUnread`. Its name is the old control's
     /// (heads read with no alias world): the producer now expands an alias where it lays a
     /// head's column (D148, piece L1a), so removing the column is what removes that cause.
@@ -2204,16 +2205,16 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
     {
         let tys = r.store.tys.view();
         let (self_shape, tc_shape) = match tys.node(ih.self_ty) {
-            Ok(tc::PNode::Adt(k, _)) => (Some(blaze_flow_lower::SelfShape::Adt(k)), Some(tc::Shape::Adt(k))),
-            Ok(tc::PNode::Ref(m, _)) => (Some(blaze_flow_lower::SelfShape::Ref(m)), Some(tc::Shape::Ref(m))),
+            Ok(tc::PNode::Adt(k, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Adt(k)), Some(tc::Shape::Adt(k))),
+            Ok(tc::PNode::Ref(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ref(m)), Some(tc::Shape::Ref(m))),
             Ok(tc::PNode::Tuple(l)) => {
                 let n = tys.list(l).ok().and_then(|ks| u32::try_from(ks.len()).ok());
-                (n.map(blaze_flow_lower::SelfShape::Tuple), n.map(tc::Shape::Tuple))
+                (n.map(blaze_typeck::borrow_air::SelfShape::Tuple), n.map(tc::Shape::Tuple))
             }
             _ => (None, None),
         };
         if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {
-            g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl {
+            g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
                 imp: container,
                 trait_: tr,
                 generics: ih.generics,
@@ -2263,7 +2264,7 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
                         && noted(&mut g.unread, container_head(r, imp, lib, false)).is_some()
                         && let Some(sup_ih) = r.store.impls.get(&imp)
                     {
-                        g.owner_trait_impls.push(blaze_flow_lower::OwnerTraitImpl {
+                        g.owner_trait_impls.push(blaze_typeck::borrow_air::OwnerTraitImpl {
                             imp,
                             trait_: sup,
                             generics: sup_ih.generics,
@@ -2666,7 +2667,7 @@ fn gather_rpitit_metadata<'n, 'a, S: NamesSource<'n>>(
                 });
                 g.rpitit_opaques.push((
                     s.opaque.0,
-                    blaze_flow_lower::RpititOpaque {
+                    blaze_typeck::borrow_air::RpititOpaque {
                         trait_: tk,
                         name: s.name,
                         fn_name: s.fn_name,
@@ -3021,7 +3022,7 @@ fn gather_one_adt<'n, 'a, S: NamesSource<'n>>(
         if let Some((start, len)) = copy_need {
             g.copy_args.push((k, start, len));
         }
-        // The variance of each lifetime parameter (blaze-flow-lower `Facts::adt_variances`);
+        // The variance of each lifetime parameter (blaze-borrow `Facts::adt_variances`);
         // ADTs are taken in key order, so `variance_at` stays sorted. What was taken is this
         // ADT's row too (rule 21).
         let variances = match adt_facts {
@@ -3357,7 +3358,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
             g.reads.push(clauses_read(a_item.0, regions, stys, alloc));
         }
         // The generic shape of each head whose signature regions are filed: where its type
-        // parameters stand among its positions (blaze-flow-lower generic_call.rs), counted by
+        // parameters stand among its positions (blaze-borrow generic_call.rs), counted by
         // the one region counter. A head whose shape cannot be lined up has none, kept with why
         // (rule 3): the note of a call refused for it says why.
         for &k in items.iter() {
@@ -3367,7 +3368,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
             }
             let Some(f) = r.store.fns.get(&key) else {
                 // Kept with why (rule 19): a call refused for it names it.
-                g.shape_refused.push((k, blaze_flow_lower::ShapeRefusal::NoHead));
+                g.shape_refused.push((k, blaze_typeck::borrow_air::ShapeRefusal::NoHead));
                 continue;
             };
             // The one region counter's facts (D148) for its generic shape: each declared count
@@ -3375,9 +3376,9 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
             // the head record filed them (the signature column's own count, head_record.rs
             // `RegionReader::opaque_captures`), never the in-process maps ([`ShapeArity`]).
             let arity = ShapeArity { declared: super::types::HeadsArity { heads: &r.store.maps, opaques: &[], names: r.names }, regions };
-            let mut shape = blaze_flow_lower::ShapeBuf::new_in(alloc);
+            let mut shape = blaze_typeck::borrow_air::ShapeBuf::new_in(alloc);
             let out = r.store.fn_output(key).unwrap_or(f.output);
-            match blaze_flow_lower::read_shape(r.store.tys.view(), &f.inputs[..], out, &arity, &mut shape, alloc) {
+            match blaze_typeck::borrow_air::read_shape(r.store.tys.view(), &f.inputs[..], out, &arity, &mut shape, alloc) {
                 Ok(()) => g.shapes.push((k, shape)),
                 Err(why) => g.shape_refused.push((k, why)),
             }
@@ -3395,7 +3396,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
             g.ties.gather(k, head, clauses, r.store.tys.view(), regions);
         }
         // Each trait object's principal: whether it declares a lifetime decides how an unsized
-        // coercion to it is related (blaze-flow-lower `Lower::unsize_to_object`). Its count is
+        // coercion to it is related (blaze-borrow `Lower::unsize_to_object`). Its count is
         // the trait's head record's (`RegionFacts::lifetime_params`), its row the ties' one
         // trait row (borrows_ties.rs `trait_count`, rule 21); unread is `None`, never a guess.
         for n in c.types.view().nodes() {
@@ -3411,7 +3412,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
 }
 
 // Each trait reference and alias of the body's types and the heads' columns, counted
-// by the one region counter (D148, D155) for the one call rule (blaze-flow-lower
+// by the one region counter (D148, D155) for the one call rule (blaze-borrow
 // one_call.rs): unknown is `None`, which that rule refuses by `Count`, never 0.
 // An alias's trait is asked too (one_call.rs `impl_at` reads `trait_lifetimes` beside
 // `alias_lifetimes`), and so is every row the type check selected: a trait need not
@@ -3423,7 +3424,7 @@ fn gather_head_reads_and_shapes<'n, 'a, S: NamesSource<'n>>(
 // `region_arity`: `alias_lifetimes(trait_, name)`), so it is filed as one; and every
 // projection and trait clause of the owner's and each gathered head's where-clauses
 // (`Preds::clauses`: the contract the one rule lays as `ExTrait`/`ExProj` nodes,
-// blaze-flow-lower one_call.rs `clause_of`), whether or not such a node was interned
+// blaze-borrow one_call.rs `clause_of`), whether or not such a node was interned
 // yet. The census (wave-1119): 54,907 `Count` refusals named an alias's lifetimes "not
 // filed". The count itself is the one read below (rule 21).
 fn gather_trait_and_alias_counts<'n, 'a, S: NamesSource<'n>>(
@@ -3911,8 +3912,8 @@ const MOST_RPITIT_STEPS: u32 = 256;
 /// fixed point over its group, std's ADTs from their definitions), pushed onto `list`.
 /// `None`: its facts were refused (its head unmade, a field's column unread, an ADT it names
 /// refused): the ADT gets no row, and the lowering records each relation through it as
-/// `Unified::VarianceUnknown` (blaze-flow-lower variance.rs), never a silent `In`.
-fn adt_variances_in(table: &super::adt_facts::AdtFactsTable<'_>, key: u128, list: &mut Vec<blaze_flow_lower::Variance>) -> Option<(u32, u32)> using alloc: Alloc<'_> {
+/// `Unified::VarianceUnknown` (blaze-borrow variance.rs), never a silent `In`.
+fn adt_variances_in(table: &super::adt_facts::AdtFactsTable<'_>, key: u128, list: &mut Vec<blaze_typeck::borrow_air::Variance>) -> Option<(u32, u32)> using alloc: Alloc<'_> {
     let given = table.variances(key)?;
     let lo = list.len() as u32;
     for v in given.iter() {
@@ -4143,7 +4144,7 @@ fn move_words(kind: MoveFindingKind) -> (&'static str, &'static str) {
 
 /// Whether finding `d` was decided by regions (a loan's liveness, an outlives result): every
 /// finding but a move's ([`move_words`]' codes), which reads only which places were moved.
-/// What a stricter relation can make falsely (`check_borrows`, blaze-flow-lower
+/// What a stricter relation can make falsely (`check_borrows`, blaze-borrow
 /// `Lowered::coarse`).
 pub(super) fn reads_regions(d: &BorrowDiagnostic) -> bool {
     !matches!(d.code, "E0382" | "E0507" | "E0508" | "E0509" | "linear" | "must_handle")
@@ -4200,12 +4201,12 @@ fn invalidated_words<A: Allocator>(flow: &Flow<A>, at: Point, loan: Loan, return
 fn call_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFacts<'_>, refusal: Refusal) -> Option<BorrowRefused> {
     let (start, end) = (refusal.range.start, refusal.range.end);
     match refusal.form {
-        blaze_flow_lower::Form::RegionsUnread { item: callee, why } => {
+        blaze_borrow::lower::Form::RegionsUnread { item: callee, why } => {
             let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
             let unlaid = r.store.regions.unlaid_of(callee);
             Some(BorrowRefused::RegionsUnread { callee, item, head, why, unlaid, gap: gap_words(r, callee), start, end })
         }
-        blaze_flow_lower::Form::CallWritesLifetimes { callee, lacks } => {
+        blaze_borrow::lower::Form::CallWritesLifetimes { callee, lacks } => {
             let (head, item) = (head_words(r, callee), r.keys.library_in(r.names, callee));
             let shape_why = match lacks {
                 CallLacks::Shape => facts.shape_refused.binary_search_by_key(&callee.0, |&(k, _)| k).ok().map(|i| facts.shape_refused[i].1),
@@ -4280,7 +4281,7 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
 }
 
 /// Control wrapper for [`FactsPlant::NoFieldRegions`]: delegates every head region query except
-/// [`RegionFacts::field`], so `blaze-flow-lower`'s `field_slot_via_borrow` fallback also receives
+/// [`RegionFacts::field`], so `blaze-borrow`'s `field_slot_via_borrow` fallback also receives
 /// no field regions when the control turns field regions off.
 struct NoFieldRegionFacts<'r>(&'r dyn RegionFacts);
 
@@ -4402,14 +4403,14 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
     // Each closure's and nested async block's body first, innermost first (borrows_nested.rs
     // `nested_inner_first`): an outlives result of one between two positions of its value (or
     // `'static`) is a requirement its maker proves at the expression (borrows_nested.rs
-    // `Requirements`, blaze-flow-lower `requirement`: one mechanism for both, lane B14); then
+    // `Requirements`, blaze-borrow `requirement`: one mechanism for both, lane B14); then
     // the body's own flow (and an `async fn`'s root block), asked with those requirements. The
     // verdict is all of them, and a refusal of any is the body's (findings already made are
     // kept; never a pass).
     let mut requirements = Requirements::new_in(alloc);
     let mut needs = Covariant::new(Vec::new(), alloc);
     // The first stricter relation any of the body's flows used, and which flow
-    // (blaze-flow-lower `Lowered::coarse`; applied after the last flow, below).
+    // (blaze-borrow `Lowered::coarse`; applied after the last flow, below).
     let mut coarse: Option<(Refusal, FlowOf)> = None;
     // Each async block's exact interior, when a goal stalled, from its witness lowering, before
     // and apart from the borrow lowerings below (stalled_goals.rs `witness_all`).
@@ -4434,7 +4435,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
                     cf.map(|cf| (cf.lowered.flow, cf.lowered.params, cf.externals, cf.lowered.coarse))
                 }
                 FlowOf::AsyncBlock(block) => {
-                    blaze_flow_lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, la.params, la.externals, la.coarse))
+                    blaze_borrow::lower::lower_async(&view, done, block, &nested, alloc).map(|la| (la.flow, la.params, la.externals, la.coarse))
                 }
                 // Not listed by `nested_inner_first`: checked below, with the owner's.
                 FlowOf::Owner | FlowOf::ConstBlock(_) => continue,
@@ -4506,7 +4507,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
         }
         next = next_nested(&view, of);
     }
-    // STRICT RELATIONS REFUSE ONLY ON A FINDING (blaze-flow-lower `Lowered::coarse`): a flow
+    // STRICT RELATIONS REFUSE ONLY ON A FINDING (blaze-borrow `Lowered::coarse`): a flow
     // related by a stricter relation than Rust's (it only adds constraints) is clean under
     // Rust's rules when clean under it, so the body stands checked; a finding of one that reads
     // regions may be the relation's artifact, so the body is refused by the stricter step's
@@ -4532,7 +4533,7 @@ fn borrows_of<'n, 'a, S: NamesSource<'n>>(
 /// call refused for its head's lifetimes says why ([`call_refused`]).
 fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowFacts<'_>, refusal: Refusal) -> BorrowRefused {
     match facts.unmade().first() {
-        Some(&(adt, why)) if refusal.form == blaze_flow_lower::Form::UnknownAdt => BorrowRefused::AdtNotMade {
+        Some(&(adt, why)) if refusal.form == blaze_borrow::lower::Form::UnknownAdt => BorrowRefused::AdtNotMade {
             adt: tc::ItemKey(adt),
             why,
             others: facts.unmade().len() as u32 - 1,
@@ -4545,15 +4546,15 @@ fn lower_refused<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, facts: &BorrowF
 
 /// Checks one lowered flow `of` and files what it found into `verdict`: its findings, a
 /// nested flow's outlives result as a closure requirement pushed onto `needs` (when `externals`
-/// is a closure's and blaze-flow-lower `requirement` maps it) or else a `NestedOutlives`
+/// is a closure's and blaze-borrow `requirement` maps it) or else a `NestedOutlives`
 /// refusal. `true`: the body's check stops here (`verdict.refused` is set, `within` with it).
 #[expect(clippy::too_many_arguments, reason = "the flow, its parameters, which flow, the body's view, the closure's externals and env-escape list, the two outputs and the allocator")]
 pub(super) fn file_flow<'a>(
     flow: &Flow<Alloc<'a>>,
-    params: &[blaze_flow_lower::ParamOrigin],
+    params: &[blaze_typeck::borrow_air::ParamOrigin],
     of: FlowOf,
     view: &tc::BodyView<'_>,
-    externals: Option<&[(blaze_flow::Origin, blaze_flow_lower::External)]>,
+    externals: Option<&[(blaze_flow::Origin, blaze_typeck::borrow_air::External)]>,
     forbid_env_escape: &[blaze_flow::Origin],
     needs: &mut AVec<'a, Requirement>,
     verdict: &mut BorrowVerdict<'a>,
@@ -4565,10 +4566,10 @@ pub(super) fn file_flow<'a>(
 #[expect(clippy::too_many_arguments, reason = "the flow, its parameters, which flow, the body's view, the closure's externals and env-escape list, the two outputs and the allocator")]
 fn file_flow_into<'a>(
     flow: &Flow<Alloc<'a>>,
-    params: &[blaze_flow_lower::ParamOrigin],
+    params: &[blaze_typeck::borrow_air::ParamOrigin],
     of: FlowOf,
     view: &tc::BodyView<'_>,
-    externals: Option<&[(blaze_flow::Origin, blaze_flow_lower::External)]>,
+    externals: Option<&[(blaze_flow::Origin, blaze_typeck::borrow_air::External)]>,
     forbid_env_escape: &[blaze_flow::Origin],
     mut need: impl FnMut(Requirement),
     verdict: &mut BorrowVerdict<'a>,
@@ -4609,8 +4610,8 @@ fn file_flow_into<'a>(
                     // A region the expecting clause's `for<..>` binds, known to outlive no region
                     // the owner names, that must outlive one the owner names: rustc's E0521 in
                     // the closure (region_infer `try_propagate_universal_region_error`), never a
-                    // requirement on the owner (blaze-flow-lower closure.rs `escapes_closure`).
-                    if externals.is_some_and(|ext| blaze_flow_lower::escapes_closure(ext, &flow.known, from, into, alloc)) {
+                    // requirement on the owner (blaze-borrow closure.rs `escapes_closure`).
+                    if externals.is_some_and(|ext| blaze_borrow::lower::escapes_closure(ext, &flow.known, from, into, alloc)) {
                         (span, ("E0521", "borrowed data escapes outside of closure: a region each call chooses must outlive one the closure keeps"))
                     } else if externals.is_some_and(|ext| env_escapes_closure(ext, &flow.known, forbid_env_escape, from, into, alloc)) {
                         (span, ("E0521", "captured variable cannot escape closure body: a per-call environment reference must outlive a region the closure's owner names"))
@@ -4622,7 +4623,7 @@ fn file_flow_into<'a>(
                         continue;
                     }
                 }
-                // From a placeholder of the body's type parameter (blaze-flow-lower
+                // From a placeholder of the body's type parameter (blaze-borrow
                 // param_outlives.rs): E0310 when every bound on it was read; else not checked,
                 // by name (as the nested arm above: findings already made are kept).
                 BorrowFinding::UnprovenOutlives { span, from, .. } => match params.iter().find(|p| p.origin == from) {
@@ -4632,7 +4633,7 @@ fn file_flow_into<'a>(
                     Some(p) => {
                         if verdict.refused.is_none() {
                             verdict.refused = Some(BorrowRefused::Lower(Refusal {
-                                form: blaze_flow_lower::Form::ParamOutlivesUnread { param: p.param },
+                                form: blaze_borrow::lower::Form::ParamOutlivesUnread { param: p.param },
                                 range: tc::Range { start: span.lo, end: span.hi },
                             }));
                         }
@@ -5189,7 +5190,7 @@ fn main() {}
         // `let _ = *result;` uses `result` only by MENTIONING `*result` (blaze-flow
         // `StmtKind::Mention`): evaluating the place dereferences `result`, so `result` is live
         // there and `a`'s loan with it: E0597. Lowered as nothing (before the statement) it
-        // was accepted with a dangling borrow; that control is blaze-flow-lower's
+        // was accepted with a dangling borrow; that control is blaze-borrow's
         // `a_mention_through_a_dangling_reference_is_e0597` (`Plant::MentionNothing`).
         // `_ = *r;` is the same mention, `*r;` a read (the Reference, "Expression statements").
         for name in ["mention_control", "assign_mention_control", "statement_read_control"] {
@@ -5920,8 +5921,8 @@ fn main() {}
                 matches!(
                     bad.refused,
                     Some(super::BorrowRefused::NestedOutlives {
-                        from: Some(blaze_flow_lower::External::Late),
-                        into: Some(blaze_flow_lower::External::Late),
+                        from: Some(blaze_typeck::borrow_air::External::Late),
+                        into: Some(blaze_typeck::borrow_air::External::Late),
                         ..
                     })
                 ),
@@ -7484,7 +7485,7 @@ fn main() {}
     }
 }
 
-/// End-to-end `front2` + `blaze-flow-lower` + `blaze-flow::check` regression & soundness tests
+/// End-to-end `front2` + `blaze-borrow` + `blaze-flow::check` regression & soundness tests
 /// for the workspace `CalleeValueUnknown` shapes:
 /// 1. `scripts/src/bin/ambient/{heap,reach}.rs`: `|pick: fn(&(Vec<u32>, Vec<u32>)) -> &Vec<u32>|`
 ///    (shared `WrittenRegion::Late(0)` on input 0 & output), with a borrow-conflict negative.
@@ -7983,7 +7984,7 @@ fn main() {}
 }
 
 /// A body whose output is an opaque type relates its returned value's FREE regions into the
-/// opaque's (blaze-flow-lower lib.rs `signature`, `outlives_slots`), never a `dyn`'s predicate
+/// opaque's (blaze-borrow lower/mod.rs `signature`, `outlives_slots`), never a `dyn`'s predicate
 /// slots, which hold the object's own `for<..>` regions. The real case is blaze-manifest
 /// native.rs `NativeInputs::granted` (blaze's self-check: "a lifetime must outlive another and
 /// the signature does not say so" at the body, with or without `where 'a: 's`).

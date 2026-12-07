@@ -9,6 +9,9 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[package.metadata.blaze.producer-exclude]
+body-checker = ["blaze-code", "blaze-emit", "blaze-launch-rt", "blaze-lir", "blaze-tier"]
+
 [lib]
 doctest = false
 
@@ -27,6 +30,7 @@ blaze-tier.workspace = true
 blaze-zir.workspace = true
 
 [dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
 blaze-sim.workspace = true
 
 [lints]

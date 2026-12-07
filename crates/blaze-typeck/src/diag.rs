@@ -607,7 +607,7 @@ pub enum WhyReached {
     /// Slot `slot` of the interior of the async block's future `coroutine`: its captures, then
     /// what it holds across an `.await`, in the interior's order. The check's interior is a
     /// superset (rules/coroutine.rs `analyze_futures`) and keeps no value or `.await` per slot;
-    /// the exact one's are the flow's (blaze-flow-lower `interior`).
+    /// the exact one's are the flow's (borrow lowering `interior`).
     CoroutineSlot { coroutine: WhyDef, slot: u32 },
     /// The captures of `closure` as one tuple (the next step names the capture).
     Captures { closure: WhyDef },

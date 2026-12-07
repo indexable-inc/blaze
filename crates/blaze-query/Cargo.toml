@@ -14,7 +14,7 @@ repository.workspace = true
 doctest = false
 
 # None: the answer is below every crate that asks or answers (blaze-typeck, blaze-scope,
-# blaze-borrow, blaze-flow-lower, blaze-build, blaze-ladder, blaze-ask, blaze-facts).
+# blaze-borrow, blaze-build, blaze-ladder, blaze-ask, blaze-facts).
 [dependencies]
 
 [lints]

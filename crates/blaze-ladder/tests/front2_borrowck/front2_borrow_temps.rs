@@ -4,7 +4,7 @@
 //! 1. A constant initializer's extending borrows make `'static` temporaries (rustc region.rs
 //!    `resolve_body`: "temporaries ... in constant initializers may be extended to have
 //!    'static lifetimes, using the same syntactical rules used for `let` initializers").
-//!    blaze-flow-lower dropped them at the body's end under the returned borrow: a false
+//!    blaze-borrow dropped them at the body's end under the returned borrow: a false
 //!    "a reference to a local or temporary value is returned" (tempo evm handler/config.rs:60
 //!    and eight more).
 //!    - `C_EXT`: `const C_EXT: &S = &mk();`: clean.

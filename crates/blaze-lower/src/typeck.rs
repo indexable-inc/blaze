@@ -188,7 +188,7 @@ pub trait Types {
     /// Records the regions of the signature a `let`'s written type expects closure `closure` to
     /// have, under `(closure, u32::MAX)`: each input `i` at `push_step(ROOT, i)` and the output
     /// at `push_step(ROOT, inputs)`, in the structural `(path, own)` order the closure's lowering
-    /// reads (blaze-flow-lower closure.rs `lay_let_sig_part`). One recorder for both shapes of
+    /// reads (borrow lowering closure.rs `lay_let_sig_part`). One recorder for both shapes of
     /// expectation, as the Reference has one rule for both ("Closure expressions": a closure's
     /// signature is deduced from the expected type): a fn pointer (`let f: fn(&u8) -> &u8 = |x|
     /// x;`) and a `dyn Fn*` object (`let f: &mut dyn FnMut(&T<'a>) = &mut |t| ..;`, its `Fn`
@@ -226,7 +226,7 @@ pub enum LetLayer {
     Ref,
     /// A call of the path `Box::new` (or `std::boxed::Box::new`, `alloc::boxed::Box::new`) with
     /// one argument: the made type's layer is an ADT whose first type argument is the boxed
-    /// type. Which ADT is checked where types are known (blaze-flow-lower closure.rs
+    /// type. Which ADT is checked where types are known (borrow lowering closure.rs
     /// `let_layers_typed`: the call's type is the owned box).
     Box,
 }
@@ -2018,7 +2018,7 @@ impl Conv<'_, '_, '_, '_, '_> {
     /// Whether `callee` is written as the path `Box::new`, `std::boxed::Box::new` or
     /// `alloc::boxed::Box::new` (generic arguments on `Box` allowed, none on `new`): a
     /// [`LetLayer::Box`]. The spelling only; what `Box` names is checked where types are known
-    /// (blaze-flow-lower closure.rs `let_layers_typed`), so a shadowing `Box` records a layer
+    /// (borrow lowering closure.rs `let_layers_typed`), so a shadowing `Box` records a layer
     /// that is then not read.
     fn is_box_new(&self, callee: ExprId) -> Result<bool, Refused> {
         let mut callee = callee;

@@ -1484,7 +1484,7 @@ fn adts_behind_references_are_not_asked() {
 #[test]
 fn an_ungathered_adt_is_named_by_path() {
     use core::fmt::Write;
-    use blaze_flow_lower::linear::MetAt;
+    use blaze_borrow::lower::linear::MetAt;
     use blaze_ladder::front2::borrows::Words;
     let mut path = Words::EMPTY;
     write!(path, "linear::Store (key 0102030405)").expect("fits");
@@ -1611,14 +1611,14 @@ fn a_kept_first_fault_behind_a_reference_is_no_overwrite() {
 }
 
 /// Round 5: an inline const block is its own flow for the linearity check too (linear.rs
-/// `Of::ConstBlock`, blaze-flow-lower const_block.rs `lower_const_block_linear`), and its value
+/// `Of::ConstBlock`, blaze-borrow const_block.rs `lower_const_block_linear`), and its value
 /// in the owner is a constant (`FromConst`, as a `const` item's read). Accepted:
 /// `const_block_consumes` (a linear local destructured inside the block) and
 /// `const_block_plain_beside` (a plain const block in a body with a linear value). CONTROLS:
 /// `const_block_drops` (a linear local dropped at the block's end: `linear`, found in the
 /// block's flow, before this not looked at) and `const_block_value_marked` (the block's value is
 /// linear: `FromConst`, whatever the owner does with it). `const_block_super_let`: a `super let`
-/// in the block's own statements (blaze-flow-lower super_let.rs `block_of_stmt` now finds a
+/// in the block's own statements (blaze-borrow super_let.rs `block_of_stmt` now finds a
 /// const block; its binding `'static`, in no scope), borrowed by the `'static` result: clean,
 /// not refused `Malformed`.
 #[test]

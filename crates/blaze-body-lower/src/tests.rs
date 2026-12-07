@@ -6,8 +6,11 @@
 use std::string::String;
 use std::vec::Vec;
 
-use blaze_flow_lower::{AdtFacts, CalleeFacts, Facts};
 use blaze_own::Alloc;
+use blaze_typeck::borrow_air::{
+    AdtFacts, CallBounds, CalleeFacts, Facts, FieldLead, FieldRegion, NoRegions, Region,
+    RegionFacts, Requirement, Shape, Ties, Variance,
+};
 use blaze_typeck::fixture::{Bb, Fx};
 use blaze_typeck::{Checked, Expr, ExprId, InferCtx, ItemKey, Mutbl, Name, Needs, Outcome};
 
@@ -24,16 +27,16 @@ struct Plain;
 
 impl Facts for Plain {
     // Every other fact not known here, written out: `Facts` has no default answer.
-    fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
-        &blaze_flow_lower::NoRegions
+    fn regions(&self) -> &dyn RegionFacts {
+        &NoRegions
     }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
         None
     }
-    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[Variance]> {
         None
     }
-    fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> {
+    fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> {
         None
     }
     fn constant_initializer(&self) -> bool {
@@ -45,7 +48,7 @@ impl Facts for Plain {
     fn closure_bodies_checked(&self) -> bool {
         false
     }
-    fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[blaze_flow_lower::Requirement] {
+    fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[Requirement] {
         &[]
     }
     fn async_bodies_checked(&self) -> bool {
@@ -54,13 +57,13 @@ impl Facts for Plain {
     fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> {
         None
     }
-    fn shape(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+    fn shape(&self, _: blaze_typeck::ItemKey) -> Option<Shape<'_>> {
         None
     }
     fn object_trait_lifetimes(&self, _: blaze_typeck::ItemKey) -> Option<bool> {
         None
     }
-    fn call_bounds(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+    fn call_bounds(&self, _: blaze_typeck::ItemKey) -> Option<CallBounds<'_>> {
         None
     }
     fn trait_lifetimes(&self, _: blaze_typeck::ItemKey) -> Option<u32> {
@@ -69,16 +72,16 @@ impl Facts for Plain {
     fn alias_lifetimes(&self, _: blaze_typeck::ItemKey, _: blaze_typeck::Name) -> Option<u32> {
         None
     }
-    fn ties(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, _: blaze_typeck::ItemKey) -> Option<Ties<'_>> {
         None
     }
     fn field_param(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<u32> {
         None
     }
-    fn field_lead(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
+    fn field_lead(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<FieldLead> {
         None
     }
-    fn field_regions(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+    fn field_regions(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<&[FieldRegion]> {
         None
     }
     fn copy_args(&self, _: blaze_typeck::ItemKey) -> Option<&[bool]> {
@@ -738,16 +741,16 @@ struct RichFacts<'a> {
 }
 
 impl Facts for RichFacts<'_> {
-    fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
-        &blaze_flow_lower::NoRegions
+    fn regions(&self) -> &dyn RegionFacts {
+        &NoRegions
     }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
         None
     }
-    fn adt_variances(&self, _: ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, _: ItemKey) -> Option<&[Variance]> {
         None
     }
-    fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> {
+    fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> {
         None
     }
     fn constant_initializer(&self) -> bool {
@@ -759,7 +762,7 @@ impl Facts for RichFacts<'_> {
     fn closure_bodies_checked(&self) -> bool {
         false
     }
-    fn closure_requirements(&self, _: ExprId) -> &[blaze_flow_lower::Requirement] {
+    fn closure_requirements(&self, _: ExprId) -> &[Requirement] {
         &[]
     }
     fn async_bodies_checked(&self) -> bool {
@@ -768,13 +771,13 @@ impl Facts for RichFacts<'_> {
     fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> {
         None
     }
-    fn shape(&self, _: ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+    fn shape(&self, _: ItemKey) -> Option<Shape<'_>> {
         None
     }
     fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> {
         None
     }
-    fn call_bounds(&self, _: ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+    fn call_bounds(&self, _: ItemKey) -> Option<CallBounds<'_>> {
         None
     }
     fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> {
@@ -783,16 +786,16 @@ impl Facts for RichFacts<'_> {
     fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> {
         None
     }
-    fn ties(&self, _: ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, _: ItemKey) -> Option<Ties<'_>> {
         None
     }
     fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> {
         None
     }
-    fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
+    fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<FieldLead> {
         None
     }
-    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+    fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[FieldRegion]> {
         None
     }
     fn copy_args(&self, _: ItemKey) -> Option<&[bool]> {
@@ -1069,25 +1072,25 @@ fn wave2_let_chain_binding_or_value_pat_super_let_deref_index_fn_trait_lower_and
         fn_call_k: Option<ItemKey>,
     }
     impl Facts for Wave2Facts {
-        fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts { &blaze_flow_lower::NoRegions }
+        fn regions(&self) -> &dyn RegionFacts { &NoRegions }
         fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
-        fn adt_variances(&self, _: ItemKey) -> Option<&[blaze_flow_lower::Variance]> { None }
-        fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[Variance]> { None }
+        fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> { None }
         fn constant_initializer(&self) -> bool { false }
         fn fn_binders(&self) -> bool { true }
         fn closure_bodies_checked(&self) -> bool { false }
-        fn closure_requirements(&self, _: ExprId) -> &[blaze_flow_lower::Requirement] { &[] }
+        fn closure_requirements(&self, _: ExprId) -> &[Requirement] { &[] }
         fn async_bodies_checked(&self) -> bool { false }
         fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> { None }
-        fn shape(&self, _: ItemKey) -> Option<blaze_flow_lower::Shape<'_>> { None }
+        fn shape(&self, _: ItemKey) -> Option<Shape<'_>> { None }
         fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
-        fn call_bounds(&self, _: ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> { None }
+        fn call_bounds(&self, _: ItemKey) -> Option<CallBounds<'_>> { None }
         fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { None }
         fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> { None }
-        fn ties(&self, _: ItemKey) -> Option<blaze_flow_lower::Ties<'_>> { None }
+        fn ties(&self, _: ItemKey) -> Option<Ties<'_>> { None }
         fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
-        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> { None }
-        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[FieldRegion]> { None }
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
         fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
             Some(AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: k == self.ek, is_box: false })
@@ -1412,32 +1415,32 @@ fn async_fn_async_block_and_await_lower_and_verify() {
     const NEVER_FUT_ADT: ItemKey = ItemKey(0xa016);
 
     struct AsyncFacts;
-    impl blaze_flow_lower::Facts for AsyncFacts {
-        fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts { &blaze_flow_lower::NoRegions }
+    impl Facts for AsyncFacts {
+        fn regions(&self) -> &dyn RegionFacts { &NoRegions }
         fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> { None }
-        fn adt_variances(&self, _: ItemKey) -> Option<&[blaze_flow_lower::Variance]> { None }
-        fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> { None }
+        fn adt_variances(&self, _: ItemKey) -> Option<&[Variance]> { None }
+        fn implied_bounds(&self) -> Option<(&[(u32, Region)], &[(Region, Region)])> { None }
         fn constant_initializer(&self) -> bool { false }
         fn fn_binders(&self) -> bool { true }
         fn closure_bodies_checked(&self) -> bool { false }
-        fn closure_requirements(&self, _: ExprId) -> &[blaze_flow_lower::Requirement] { &[] }
+        fn closure_requirements(&self, _: ExprId) -> &[Requirement] { &[] }
         fn async_bodies_checked(&self) -> bool { false }
         fn is_future(&self, _: PTy) -> Option<bool> { None }
-        fn shape(&self, _: ItemKey) -> Option<blaze_flow_lower::Shape<'_>> { None }
+        fn shape(&self, _: ItemKey) -> Option<Shape<'_>> { None }
         fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> { None }
-        fn call_bounds(&self, _: ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> { None }
+        fn call_bounds(&self, _: ItemKey) -> Option<CallBounds<'_>> { None }
         fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> { None }
-        fn ties(&self, _: ItemKey) -> Option<blaze_flow_lower::Ties<'_>> { None }
+        fn ties(&self, _: ItemKey) -> Option<Ties<'_>> { None }
         fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> { None }
-        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> { None }
-        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> { None }
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<FieldLead> { None }
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[FieldRegion]> { None }
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> { None }
-        fn adt(&self, k: ItemKey) -> Option<blaze_flow_lower::AdtFacts> {
+        fn adt(&self, k: ItemKey) -> Option<AdtFacts> {
             match k {
-                GUARD_ADT => Some(blaze_flow_lower::AdtFacts { copy: false, drop_impl: true, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false }),
-                POLL_ADT => Some(blaze_flow_lower::AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }),
-                PIN_ADT => Some(blaze_flow_lower::AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }),
-                SUB_FUT_ADT | NEVER_FUT_ADT => Some(blaze_flow_lower::AdtFacts { copy: false, drop_impl: true, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false }),
+                GUARD_ADT => Some(AdtFacts { copy: false, drop_impl: true, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false }),
+                POLL_ADT => Some(AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: true, is_box: false }),
+                PIN_ADT => Some(AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }),
+                SUB_FUT_ADT | NEVER_FUT_ADT => Some(AdtFacts { copy: false, drop_impl: true, needs_drop: true, lifetimes: 0, union: false, is_enum: false, is_box: false }),
                 _ => None,
             }
         }

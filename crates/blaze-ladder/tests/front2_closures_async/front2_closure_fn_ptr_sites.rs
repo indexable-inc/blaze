@@ -1,5 +1,5 @@
 //! A closure expected as a fn pointer through a block's tail, an inline const, an `if`'s
-//! branches or a `match`'s arms takes its signature from that fn pointer (blaze-flow-lower
+//! branches or a `match`'s arms takes its signature from that fn pointer (blaze-borrow
 //! closure.rs `fn_ptr_expectation`'s `reaches`), and a closure laid from the fn pointer it is
 //! coerced to is tied to it slot by slot (lib.rs, the `ClosureFnPointer` arm,
 //! `sig_laid_from_fn_ptr`).

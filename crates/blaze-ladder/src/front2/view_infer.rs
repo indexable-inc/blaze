@@ -3,7 +3,7 @@
 //!
 //! For every callee in a body:
 //! - If its `FnHead::param_views` is non-empty, those declared views are supplied directly to
-//!   `blaze-flow-lower` (`Facts::callee_param_view`).
+//!   `blaze-borrow` (`Facts::callee_param_view`).
 //! - If it is a private inherent method on a struct in the same crate taking `&self` / `&mut self`
 //!   with no explicit view annotation, we lower & type-check its body (and any transitive private
 //!   inherent callees on the same struct, bounded by `MAX_INFER_METHODS`), call

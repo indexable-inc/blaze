@@ -1,4 +1,4 @@
-use blaze_flow_lower::FieldRegion::{Arg, Bound, Lifetime, Static};
+use blaze_typeck::borrow_air::FieldRegion::{Arg, Bound, Lifetime, Static};
 use blaze_id::ContentId;
 
 use super::super::head_tests::{a, world_of};

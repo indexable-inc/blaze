@@ -7,7 +7,7 @@ fn is_ref(ty: Ty) -> bool {
     ty.capability()
 }
 
-fn produces(op: Op) -> bool {
+pub(super) fn produces(op: Op) -> bool {
     op.binary()
         || matches!(
             op,
@@ -42,7 +42,7 @@ fn produces(op: Op) -> bool {
         )
 }
 
-fn uses(op: Op, args: &[u32]) -> &[u32] {
+pub(super) fn uses(op: Op, args: &[u32]) -> &[u32] {
     if op.binary() {
         return args;
     }

@@ -12,7 +12,7 @@
 //! extending if expression's consequent, else if, and else blocks" (Rust 1.79). A call's
 //! argument is not extending.
 //!
-//! blaze-flow-lower lib.rs `close_arm_temps` (the arm's scope), `mark_extended` (through the
+//! blaze-borrow lower/mod.rs `close_arm_temps` (the arm's scope), `mark_extended` (through the
 //! arms), `extend_temp` (to the `let`'s block, not the innermost open one). Before, an arm's
 //! temporaries lived to the statement's end: `match_arm` and `if_arm` were accepted, a
 //! dangling borrow unreported.

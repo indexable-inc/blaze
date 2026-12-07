@@ -8,7 +8,7 @@
 //! reachability: a call is rejected when a local origin (a borrow of a local) reaches a
 //! universal or `'static`, or a universal reaches another universal or `'static`.
 
-use blaze_flow::Origin;
+use blaze_air::borrow::{BorrowAirBuilder, Operand, Origin, Place, Span};
 use blaze_own::{Alloc, CollectIn as _};
 use blaze_typeck::region_facts::{Outlives, ParamsView};
 use blaze_typeck::regions::{self, Arity, Count, LifetimeParams, Region};
@@ -17,7 +17,32 @@ use blaze_typeck::{FnPtrHeader, ItemKey, List, Mutbl, Name, PNode, PTy, Portable
 use crate::inst::{Arg, Ask, Callee, ClauseIn, GenericArgs, ImplHead, ImplValue, ImplWhere, NotSelected, Selected, Selection, Sig, Typed, ValueKind};
 use crate::relate::{Constraints, Cx, Kind, Owner};
 use crate::types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
-use crate::{Bad, Refused, Variance, call};
+use crate::{AirConstraints, Bad, Refused, Variance, call};
+
+#[test]
+fn air_constraints_attach_to_latest_or_named_statement() {
+    let mut builder = BorrowAirBuilder::new_in(1, 0, alloc());
+    let static_ = builder.origin(true);
+    let a = AirConstraints::new(&mut builder, static_).fresh(Kind::Placeholder);
+    let b = AirConstraints::new(&mut builder, static_).fresh(Kind::Existential);
+    assert!(builder.is_placeholder(a));
+    assert!(!builder.is_placeholder(b));
+
+    let entry = builder.block();
+    builder.start(entry);
+    let assign = builder.assign(Place(0), Operand::Const, Span::default());
+    let ret = builder.ret(Span::default());
+
+    let mut latest = AirConstraints::new(&mut builder, static_);
+    latest.subset(a, b);
+    latest.outlives_static(b);
+    let mut explicit = AirConstraints::at(&mut builder, assign, static_);
+    explicit.subset(b, a);
+    explicit.outlives_static(a);
+
+    let air = builder.finish().unwrap();
+    assert_eq!(&air.subsets[..], &[(assign, b, a), (assign, a, static_), (ret, a, b), (ret, b, static_)]);
+}
 
 /// A test table's answer to the clause facts it does not model: the world says there are none
 /// (`Answer::absent`), written out per table since `Selected` has no default for them

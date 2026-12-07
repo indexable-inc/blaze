@@ -3,8 +3,8 @@
 //!
 //! The program is the parent's `two` (`async fn two() -> u64 { let a: u64 = 40; let r: u64 =
 //! twice().await; a + r }`), built into a state laid from TYPES by `lay_state` over the flow's
-//! saved locals, keyed by identity as the flow layer emits them (blaze-flow-lower
-//! identity.rs): `a` (`Binding(a)`, a `u64`), and the `.await`'s future (`Temp(await,
+//! saved locals, keyed by identity as the flow layer emits them (`blaze_typeck::borrow_air::identity`):
+//! `a` (`Binding(a)`, a `u64`), and the `.await`'s future (`Temp(await,
 //! Awaitee)`, a `Twice`, 16 bytes). (Which locals the flow saves for such a body is the
 //! flow-lower test `the_awaitee_is_saved_and_the_pin_is_not`; here the table is written out.)
 //!
@@ -19,8 +19,8 @@
 use std::alloc::Global;
 use std::vec::Vec as StdVec;
 
-use blaze_flow_lower::identity::{Identity, Role};
 use blaze_own::Alloc;
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{BinOp, Capture, ExprId, PatId};
 
 use super::{Prog, Ran, Script, async_body, async_fn, bin, call_await, let_u64, lit, open_world, run, run_laid};
@@ -711,7 +711,7 @@ fn moved_partial_local_before_await_ends_slot_and_rest_word() {
 }
 
 /// A reference local (`r: &u64`) evaluated as an operand waiting across `.await` (`(r, twice().await)`)
-/// has no separate `Identity::Temp` in `blaze-flow-lower` (`settle_operand` skips `npos_d > 0`)
+/// has no separate `Identity::Temp` in `blaze_borrow::lower` (`settle_operand` skips `npos_d > 0`)
 /// and must reload cleanly from `r`'s named state slot on the Ready edge.
 #[test]
 fn waiting_ref_local_across_await_reloads_from_named_slot() {

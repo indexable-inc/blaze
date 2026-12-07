@@ -2479,7 +2479,7 @@ fn said_of<'n, 'a>(verdict: &BodyVerdict<'_>, borrows: &BorrowVerdict<'_>, names
             // Rule 19: an unknown variance names its ADT by path; the `[Unified/VarianceUnknown]`
             // class prefix stays first, so refusals still split by it.
             BorrowRefused::Stricter(step) => match step.form {
-                blaze_flow_lower::Form::Unified { why: blaze_flow_lower::Unified::VarianceUnknown { adt } } =>
+                blaze_borrow::lower::Form::Unified { why: blaze_borrow::lower::Unified::VarianceUnknown { adt } } =>
                     write!(words, "{refused} (variance of `{}` unknown)", ItemShown::of(names, keys, adt)),
                 _ => write!(words, "{refused}"),
             },
@@ -2826,11 +2826,11 @@ pub struct KeepFacts<'f, F> {
     pub values: KeepValues<'f>,
 }
 
-impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
-    fn adt(&self, adt: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::AdtFacts> {
+impl<F: blaze_typeck::borrow_air::Facts> blaze_typeck::borrow_air::Facts for KeepFacts<'_, F> {
+    fn adt(&self, adt: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::AdtFacts> {
         self.flow.adt(adt)
     }
-    fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CalleeFacts> {
+    fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::CalleeFacts> {
         self.flow.callee(item)
     }
     fn callee_param_view(&self, callee: blaze_typeck::ItemKey, param: u16) -> Option<blaze_typeck::FieldView> {
@@ -2854,16 +2854,16 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     // Every other fact: the answer the trait's removed default gave, spelled out (`Facts` has
     // no default, so a fact left out here does not compile). These are NOT forwarded yet: a
     // forward changes what blaze-body-lower sees, and it lands as its own save, measured alone.
-    fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
-        &blaze_flow_lower::NoRegions
+    fn regions(&self) -> &dyn blaze_typeck::borrow_air::RegionFacts {
+        &blaze_typeck::borrow_air::NoRegions
     }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
         None
     }
-    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[blaze_typeck::borrow_air::Variance]> {
         None
     }
-    fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> {
+    fn implied_bounds(&self) -> Option<(&[(u32, blaze_typeck::borrow_air::Region)], &[(blaze_typeck::borrow_air::Region, blaze_typeck::borrow_air::Region)])> {
         None
     }
     fn constant_initializer(&self) -> bool {
@@ -2875,7 +2875,7 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     fn closure_bodies_checked(&self) -> bool {
         false
     }
-    fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[blaze_flow_lower::Requirement] {
+    fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[blaze_typeck::borrow_air::Requirement] {
         &[]
     }
     fn async_bodies_checked(&self) -> bool {
@@ -2884,31 +2884,31 @@ impl<F: blaze_flow_lower::Facts> blaze_flow_lower::Facts for KeepFacts<'_, F> {
     fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> {
         None
     }
-    fn shape(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+    fn shape(&self, _: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> {
         None
     }
     fn object_trait_lifetimes(&self, _: blaze_typeck::ItemKey) -> Option<bool> {
         None
     }
-    fn call_bounds(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+    fn call_bounds(&self, _: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> {
         None
     }
-    fn ties(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, _: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
         None
     }
     fn field_param(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<u32> {
         None
     }
-    fn field_lead(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
+    fn field_lead(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<blaze_typeck::borrow_air::FieldLead> {
         None
     }
-    fn field_regions(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+    fn field_regions(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<&[blaze_typeck::borrow_air::FieldRegion]> {
         None
     }
     fn copy_args(&self, adt: blaze_typeck::ItemKey) -> Option<&[bool]> {
         self.flow.copy_args(adt)
     }
-    fn inst_is_copy(&self, ty: blaze_typeck::PTy) -> Option<blaze_flow_lower::InstCopy<'_>> {
+    fn inst_is_copy(&self, ty: blaze_typeck::PTy) -> Option<blaze_typeck::borrow_air::InstCopy<'_>> {
         self.flow.inst_is_copy(ty)
     }
 }
@@ -2918,7 +2918,7 @@ fn sorted_get<K: Ord + Copy, V: Copy>(table: &[(K, V)], key: K) -> Option<V> {
     table.binary_search_by(|(k, _)| k.cmp(&key)).ok().map(|at| table[at].1)
 }
 
-impl<F: blaze_flow_lower::Facts> blaze_body_lower::BodyFacts for KeepFacts<'_, F> {
+impl<F: blaze_typeck::borrow_air::Facts> blaze_body_lower::BodyFacts for KeepFacts<'_, F> {
     fn int_lit(&self, e: blaze_typeck::ExprId) -> Option<u128> {
         sorted_get(self.values.ints, e)
     }
@@ -2979,7 +2979,7 @@ impl<F: blaze_flow_lower::Facts> blaze_body_lower::BodyFacts for KeepFacts<'_, F
 /// `borrows_of`, after `gather_facts_planted` and `body.typeck.view(tys)`): nothing is checked,
 /// gathered or lowered for it again. A refusal is the run's to tell, naming the body: the kept
 /// record is the run's input, and a body without one is never run from another form (rule 3).
-pub fn keep_checked<'a, F: blaze_flow_lower::Facts>(
+pub fn keep_checked<'a, F: blaze_typeck::borrow_air::Facts>(
     view: &blaze_typeck::BodyView<'_>,
     done: &blaze_typeck::Checked<'_>,
     facts: &KeepFacts<'_, F>,
@@ -2988,7 +2988,7 @@ pub fn keep_checked<'a, F: blaze_flow_lower::Facts>(
     blaze_body_lower::keep(view, done, facts, alloc)
 }
 
-/// D119 Wave 4: `blaze_flow_lower::Facts` + `blaze_body_lower::BodyFacts` answered directly
+/// D119 Wave 4: `blaze_typeck::borrow_air::Facts` + `blaze_body_lower::BodyFacts` answered directly
 /// over any [`crate::seam::FrontEnd`] (`Front2Program` or `LazyProgram`) for fn row `fn_index` and
 /// its clean [`blaze_typeck::Checked`] record.
 pub struct FrontEndKeepFacts<'a, P> {
@@ -3030,8 +3030,8 @@ impl<P: crate::seam::FrontEnd> FrontEndKeepFacts<'_, P> {
     }
 }
 
-impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_, P> {
-    fn adt(&self, adt_key: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::AdtFacts> {
+impl<P: crate::seam::FrontEnd> blaze_typeck::borrow_air::Facts for FrontEndKeepFacts<'_, P> {
+    fn adt(&self, adt_key: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::AdtFacts> {
         let info = self.program.adt(adt_key)?;
         let is_enum = matches!(info.kind, blaze_typeck::AdtKind::Enum);
         let union = matches!(info.kind, blaze_typeck::AdtKind::Union);
@@ -3049,11 +3049,11 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
         } else {
             !copy && !union
         };
-        Some(blaze_flow_lower::AdtFacts { copy, drop_impl, needs_drop, lifetimes: 0, union, is_enum, is_box })
+        Some(blaze_typeck::borrow_air::AdtFacts { copy, drop_impl, needs_drop, lifetimes: 0, union, is_enum, is_box })
     }
 
-    fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CalleeFacts> {
-        Some(blaze_flow_lower::CalleeFacts {
+    fn callee(&self, item: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::CalleeFacts> {
+        Some(blaze_typeck::borrow_air::CalleeFacts {
             writes_lifetimes: false,
             self_ref: false,
             c_variadic: self.program.c_variadic(item).is_some(),
@@ -3084,16 +3084,16 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
         self.program.holds(self.fn_index, copy_trait, p, &mut g).unwrap_or(false)
     }
 
-    fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
-        &blaze_flow_lower::NoRegions
+    fn regions(&self) -> &dyn blaze_typeck::borrow_air::RegionFacts {
+        &blaze_typeck::borrow_air::NoRegions
     }
     fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
         None
     }
-    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+    fn adt_variances(&self, _: blaze_typeck::ItemKey) -> Option<&[blaze_typeck::borrow_air::Variance]> {
         None
     }
-    fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> {
+    fn implied_bounds(&self) -> Option<(&[(u32, blaze_typeck::borrow_air::Region)], &[(blaze_typeck::borrow_air::Region, blaze_typeck::borrow_air::Region)])> {
         None
     }
     fn constant_initializer(&self) -> bool {
@@ -3105,7 +3105,7 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
     fn closure_bodies_checked(&self) -> bool {
         false
     }
-    fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[blaze_flow_lower::Requirement] {
+    fn closure_requirements(&self, _: blaze_typeck::ExprId) -> &[blaze_typeck::borrow_air::Requirement] {
         &[]
     }
     fn async_bodies_checked(&self) -> bool {
@@ -3114,13 +3114,13 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
     fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> {
         None
     }
-    fn shape(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+    fn shape(&self, _: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> {
         None
     }
     fn object_trait_lifetimes(&self, _: blaze_typeck::ItemKey) -> Option<bool> {
         None
     }
-    fn call_bounds(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+    fn call_bounds(&self, _: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> {
         None
     }
     fn trait_lifetimes(&self, _: blaze_typeck::ItemKey) -> Option<u32> {
@@ -3129,16 +3129,16 @@ impl<P: crate::seam::FrontEnd> blaze_flow_lower::Facts for FrontEndKeepFacts<'_,
     fn alias_lifetimes(&self, _: blaze_typeck::ItemKey, _: blaze_typeck::Name) -> Option<u32> {
         None
     }
-    fn ties(&self, _: blaze_typeck::ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+    fn ties(&self, _: blaze_typeck::ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
         None
     }
     fn field_param(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<u32> {
         None
     }
-    fn field_lead(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
+    fn field_lead(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<blaze_typeck::borrow_air::FieldLead> {
         None
     }
-    fn field_regions(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+    fn field_regions(&self, _: blaze_typeck::ItemKey, _: u32, _: u32) -> Option<&[blaze_typeck::borrow_air::FieldRegion]> {
         None
     }
     fn copy_args(&self, _: blaze_typeck::ItemKey) -> Option<&[bool]> {
@@ -3323,7 +3323,7 @@ pub fn keep_frontend_closure_body<'a, P: crate::seam::FrontEnd>(
 mod kept_body_tests {
     use super::{KeepFacts, KeepValues, sorted_get};
     use blaze_body_lower::BodyFacts as _;
-    use blaze_flow_lower::{AdtFacts, CalleeFacts, Facts};
+    use blaze_typeck::borrow_air::{AdtFacts, CalleeFacts, Facts};
     use blaze_typeck::{ExprId, ItemKey, Name, PatId};
 
     /// No ADT and no callee is known: the values alone are under test.
@@ -3331,16 +3331,16 @@ mod kept_body_tests {
 
     impl Facts for NoFlow {
         // Every other fact not known here, written out: `Facts` has no default answer.
-        fn regions(&self) -> &dyn blaze_flow_lower::RegionFacts {
-            &blaze_flow_lower::NoRegions
+        fn regions(&self) -> &dyn blaze_typeck::borrow_air::RegionFacts {
+            &blaze_typeck::borrow_air::NoRegions
         }
         fn region_tys(&self) -> Option<blaze_typeck::PTys<'_>> {
             None
         }
-        fn adt_variances(&self, _: ItemKey) -> Option<&[blaze_flow_lower::Variance]> {
+        fn adt_variances(&self, _: ItemKey) -> Option<&[blaze_typeck::borrow_air::Variance]> {
             None
         }
-        fn implied_bounds(&self) -> Option<(&[(u32, blaze_flow_lower::Region)], &[(blaze_flow_lower::Region, blaze_flow_lower::Region)])> {
+        fn implied_bounds(&self) -> Option<(&[(u32, blaze_typeck::borrow_air::Region)], &[(blaze_typeck::borrow_air::Region, blaze_typeck::borrow_air::Region)])> {
             None
         }
         fn constant_initializer(&self) -> bool {
@@ -3352,7 +3352,7 @@ mod kept_body_tests {
         fn closure_bodies_checked(&self) -> bool {
             false
         }
-        fn closure_requirements(&self, _: ExprId) -> &[blaze_flow_lower::Requirement] {
+        fn closure_requirements(&self, _: ExprId) -> &[blaze_typeck::borrow_air::Requirement] {
             &[]
         }
         fn async_bodies_checked(&self) -> bool {
@@ -3361,13 +3361,13 @@ mod kept_body_tests {
         fn is_future(&self, _: blaze_typeck::PTy) -> Option<bool> {
             None
         }
-        fn shape(&self, _: ItemKey) -> Option<blaze_flow_lower::Shape<'_>> {
+        fn shape(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::Shape<'_>> {
             None
         }
         fn object_trait_lifetimes(&self, _: ItemKey) -> Option<bool> {
             None
         }
-        fn call_bounds(&self, _: ItemKey) -> Option<blaze_flow_lower::CallBounds<'_>> {
+        fn call_bounds(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::CallBounds<'_>> {
             None
         }
         fn trait_lifetimes(&self, _: ItemKey) -> Option<u32> {
@@ -3376,16 +3376,16 @@ mod kept_body_tests {
         fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Option<u32> {
             None
         }
-        fn ties(&self, _: ItemKey) -> Option<blaze_flow_lower::Ties<'_>> {
+        fn ties(&self, _: ItemKey) -> Option<blaze_typeck::borrow_air::Ties<'_>> {
             None
         }
         fn field_param(&self, _: ItemKey, _: u32, _: u32) -> Option<u32> {
             None
         }
-        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_flow_lower::FieldLead> {
+        fn field_lead(&self, _: ItemKey, _: u32, _: u32) -> Option<blaze_typeck::borrow_air::FieldLead> {
             None
         }
-        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_flow_lower::FieldRegion]> {
+        fn field_regions(&self, _: ItemKey, _: u32, _: u32) -> Option<&[blaze_typeck::borrow_air::FieldRegion]> {
             None
         }
         fn copy_args(&self, _: ItemKey) -> Option<&[bool]> {
@@ -3456,7 +3456,7 @@ mod kept_body_tests {
     trait RecipeAlloc {
         type A: core::alloc::Allocator;
     }
-    impl<A: core::alloc::Allocator> RecipeAlloc for blaze_flow_lower::state_recipe::StateRecipe<A> {
+    impl<A: core::alloc::Allocator> RecipeAlloc for blaze_borrow::lower::state_recipe::StateRecipe<A> {
         type A = A;
     }
     type BuildRecAlloc = <crate::seam::SeamRecipe as RecipeAlloc>::A;
@@ -3771,7 +3771,7 @@ mod kept_body_tests {
         }
     }
 
-    /// DropFacts over `blaze_body_flow::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
+    /// DropFacts over `blaze_body_drops::Projected` + `blaze_flow::moves::inits` + `FrontEnd`,
     /// supporting full structural (struct/tuple), enum-variant partial drops, and `DropWith<C>`.
     struct FlowDropFacts<'a, P> {
         program: &'a P,
@@ -3789,7 +3789,7 @@ mod kept_body_tests {
             fn_index: usize,
             body: blaze_body::Verified<'a>,
             tys: blaze_typeck::PTys<'a>,
-            proj: &blaze_body_flow::Projected<Alloc<'a>>,
+            proj: &blaze_body_drops::Projected<Alloc<'a>>,
             body_params: &[blaze_typeck::PatId],
             local_region_owners: &[(blaze_typeck::PatId, blaze_typeck::PatId)],
             alloc: Alloc<'a>,
@@ -4585,7 +4585,7 @@ mod kept_body_tests {
                                         let _ = write!(s, "open closure `{}`#{}: {e:?}", function.path, of.ordinal);
                                         (false, s)
                                     })?;
-                                    let proj = blaze_body_flow::project(kept.verified(), out_alloc).map_err(|e| {
+                                    let proj = blaze_body_drops::project(kept.verified(), out_alloc).map_err(|e| {
                                         let mut s = AString::new_in(out_alloc);
                                         let _ = write!(s, "project closure `{}`#{}: {e}", function.path, of.ordinal);
                                         (false, s)
@@ -4719,7 +4719,7 @@ mod kept_body_tests {
                                     let _ = write!(s, "open `{}`: {e:?}", function.path);
                                     (false, s)
                                 })?;
-                                let proj = blaze_body_flow::project(kept.verified(), out_alloc).map_err(|e| {
+                                let proj = blaze_body_drops::project(kept.verified(), out_alloc).map_err(|e| {
                                     let mut s = AString::new_in(out_alloc);
                                     let _ = write!(s, "project `{}`: {e}", function.path);
                                     (false, s)
@@ -4951,7 +4951,7 @@ mod kept_body_tests {
 
     /// Oracle 1 & 2: lowers EVERY body of ALL 32 `#![no_core]` ladder rungs through
     /// `keep_frontend_body` -> `blaze_body::kept::open` (deterministic round-trip) ->
-    /// `blaze_body_flow::project` -> `blaze_flow::moves::inits` -> `blaze_body_drops::elaborate` ->
+    /// `blaze_body_drops::project` -> `blaze_flow::moves::inits` -> `blaze_body_drops::elaborate` ->
     /// `blaze_body::verify`.
     #[test]
     fn d119_ladder_kept_body_flow_and_drops_oracle() {
@@ -4994,7 +4994,7 @@ mod kept_body_tests {
                     r_kept += 1;
                     kept_ok += 1;
 
-                    let proj = match blaze_body_flow::project(kept.verified(), alloc) {
+                    let proj = match blaze_body_drops::project(kept.verified(), alloc) {
                         Ok(p) => p,
                         Err(e) => {
                             let _ = writeln!(report, "  PROJ_ERR {}::{}: {}", rung.name, function.path, e);

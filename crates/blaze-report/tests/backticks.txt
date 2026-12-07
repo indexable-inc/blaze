@@ -23,8 +23,6 @@ blaze-engine 1
 blaze-expand 9
 blaze-export 6
 blaze-fetch 8
-blaze-flow 1
-blaze-flow-lower 1
 blaze-fmt 42
 blaze-glob 1
 blaze-graph 8
@@ -35,13 +33,13 @@ blaze-impls 1
 blaze-json 1
 blaze-keyed 2
 blaze-kit 11
-blaze-ladder 399
+blaze-ladder 475
 blaze-launch 21
 blaze-launch-rt 30
 blaze-launcher 8
 blaze-lint-defs 9
 blaze-lir 11
-blaze-lower 18
+blaze-lower 20
 blaze-manifest 267
 blaze-memo 1
 blaze-memo-macros 6
@@ -56,7 +54,7 @@ blaze-producers 7
 blaze-report 29
 blaze-resolve 125
 blaze-run 2
-blaze-scope 87
+blaze-scope 94
 blaze-script 21
 blaze-serde-derive 12
 blaze-sh 5
@@ -74,7 +72,7 @@ blaze-term-api 17
 blaze-text 1
 blaze-tier 2
 blaze-toolchain 6
-blaze-typeck 42
+blaze-typeck 66
 blaze-unit-graph 20
 blaze-world 51
 edition 2

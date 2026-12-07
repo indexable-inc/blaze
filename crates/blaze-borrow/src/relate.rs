@@ -29,7 +29,7 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 
-use blaze_flow::Origin;
+use blaze_air::borrow::Origin;
 use blaze_own::Vec;
 use blaze_typeck::region_facts::Outlives;
 use blaze_typeck::regions::Region;
@@ -5289,12 +5289,12 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
 }
 
 /// Two nodes of one head: one variant and the same non-type payload. Children are walked.
-/// The ONE home of the rule (rule 30): the flow's own signature laying (blaze-flow-lower
+/// The ONE home of the rule (rule 30): the flow's own signature laying (borrow lowering
 /// grain.rs `lay_slots`) walks a declared type beside the body's by it too.
 ///
 /// A body type (a closure, an async block's future, another body's coroutine) is one head per
 /// expression: the same closure of the same owner, the same future expression. Its slots are
-/// all its own (no children: blaze-flow-lower grain.rs `BodyTypes`), related invariantly by
+/// all its own (no children: borrow lowering grain.rs `BodyTypes`), related invariantly by
 /// [`crate::types::rule_variance`] (rustc's `relate_args_invariantly` for closures and
 /// coroutines).
 pub fn head_eq(a: PNode, b: PNode) -> bool {

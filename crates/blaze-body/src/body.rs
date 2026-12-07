@@ -138,7 +138,7 @@ pub enum LocalKind {
     DropFlag(Local),
 }
 
-/// What a temporary holds of its expression: the roles blaze-flow-lower's identities name.
+/// What a temporary holds of its expression: the roles the borrow lowering's identities name.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Role {
     /// The expression's value.

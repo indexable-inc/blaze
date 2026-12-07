@@ -3303,7 +3303,7 @@ pub fn make_from() {
     /// (`written_regions` with a peel, keyed `(closure, u32::MAX)`): input `i` at `step(ROOT,
     /// i)`, the output at `step(ROOT, n_inputs)`, every region recorded (a whole record): one
     /// the object's `for<..>` binds (elided in `Fn` sugar, or written) `Late`, the enclosing
-    /// fn's `'a` `Named`. blaze-flow-lower closure.rs `lay_let_sig_part` reads these.
+    /// fn's `'a` `Named`. blaze-borrow closure.rs `lay_let_sig_part` reads these.
     ///
     /// CONTROLS (the coordinator runs them): make `written_regions`' `PNode::Dynamic(preds)`
     /// root arm `return false`: the three object rows are empty (`fn_ptr` stays); delete its
@@ -3380,7 +3380,7 @@ pub fn hrtb_output<'a>() {
 
     /// `|k: &str, v: Value<_>|` (`crates/blaze-std/src/pointer.rs:1434` shape): a `_` type hole
     /// inside a written closure parameter annotation records `WrittenRegion::Inferred` at the
-    /// hole's structural path so `blaze-flow-lower` lays its inferred lifetimes as owner regions.
+    /// hole's structural path so `blaze-borrow` lays its inferred lifetimes as owner regions.
     #[test]
     fn front2_closure_param_regions_records_inferred_hole() {
         let src = r#"

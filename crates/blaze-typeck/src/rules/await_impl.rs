@@ -8,7 +8,7 @@
 //! type's own impl, as alloy's request builders write: `impl IntoFuture for EthCall<..> { type
 //! IntoFuture = EthCallFut<..>; .. }`). It recorded the callee as the TRAIT's `into_future`
 //! at `[T]`, so the flow lowering, holding no impl, related a non-blanket `into_future` as a
-//! call whose signature is not known (blaze-flow-lower coroutine.rs `await_done`, wiring
+//! call whose signature is not known (borrow lowering coroutine.rs `await_done`, wiring
 //! await-operand-1 F2). Here, at the end sequence (after `select`, before `select_all`), the
 //! callee becomes the selected impl's `into_future` at the impl's arguments, the same answer
 //! `resolve_instance` gives a ground instance (instance.rs), so the lowering relates that call

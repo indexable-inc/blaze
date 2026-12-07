@@ -2119,7 +2119,7 @@ fn lower_effect_ir<'n, 'a, S: NamesSource<'n>>(
     ];
     let langs = super::borrows::BorrowLangs::of(r.index);
     let facts = super::borrows::gather_facts(r, body.owner, done, langs, alloc);
-    let read_by = facts.read_by(&blaze_flow_lower::NoRegions, r.store.tys.view());
+    let read_by = facts.read_by(&blaze_typeck::borrow_air::NoRegions, r.store.tys.view());
 
     let lview = body.lowered.view();
     let t = &body.typeck;

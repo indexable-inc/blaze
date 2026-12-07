@@ -419,7 +419,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         r
     }
 
-    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&SeamRecipe, blaze_flow_lower::Refusal>> {
+    fn coroutine_recipe(&self, owner: ItemKey, ordinal: u32) -> Option<Result<&SeamRecipe, blaze_borrow::lower::Refusal>> {
         let r = self.inner.coroutine_recipe(owner, ordinal);
         self.note(format_args!("coroutine_recipe {owner:?} #{ordinal}"), |o| match &r {
             Some(Ok(_)) => o.write_str("a recipe"),

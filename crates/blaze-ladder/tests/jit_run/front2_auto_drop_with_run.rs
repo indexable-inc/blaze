@@ -1,6 +1,6 @@
 //! Automatic `DropWith<C>` elaboration BUILD AND RUN tests.
 //!
-//! Proves end-to-end live native execution (`blaze-body-lower` -> `blaze-body-flow` ->
+//! Proves end-to-end live native execution (`blaze-body-lower` ->
 //! `blaze-body-drops` -> `blaze-body-build` -> LIR -> machine code -> run) of `#[blaze::linear]`
 //! values implementing `#[blaze::drop_with] trait DropWith<C>` across:
 //! - normal scope exit & reverse drop order

@@ -16,6 +16,7 @@ doctest = false
 # Zero third-party crates. The traits it needs from `crates/blaze-ty` are defined in `src/ty.rs`
 # until that crate exists.
 [dependencies]
+blaze-air.workspace = true
 # `Vec`: every column, queue and the work stack, in the allocator the caller gives; no `alloc`.
 blaze-own.workspace = true
 # `HashMap` and `ByHash`: the one hash table (rule 30). By path, not the workspace entry, which

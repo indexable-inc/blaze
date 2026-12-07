@@ -1,5 +1,5 @@
 //! A normalized projection in a call's output tied both ways to two or more joined positions is a
-//! relation STRICTER than Rust's, and it is recorded as such (blaze-flow-lower generic_call.rs
+//! relation STRICTER than Rust's, and it is recorded as such (blaze-borrow generic_call.rs
 //! `Slot::Joined`, `CallLacks::JoinedSuperset`, the coarse-relations rule: `Lowered::coarse`).
 //!
 //! The rule: `<Iter<'a, W<'b>> as Iterator>::Item` is `&'a W<'b>` (the impl's associated type);
@@ -68,7 +68,7 @@ fn is_joined_step(r: &BorrowRefused) -> bool {
     matches!(
         r,
         BorrowRefused::Stricter(step)
-            if matches!(step.form, blaze_flow_lower::Form::CallGenericUnaligned { lacks: blaze_flow_lower::CallLacks::JoinedSuperset, .. })
+            if matches!(step.form, blaze_borrow::lower::Form::CallGenericUnaligned { lacks: blaze_borrow::lower::CallLacks::JoinedSuperset, .. })
     )
 }
 

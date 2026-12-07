@@ -1820,7 +1820,7 @@ fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, e
         Ok(h) => h,
         // Not a quiet default: the row is marked unread (`HEADER_UNREAD`, unfiled as
         // `NotFiled::HeaderUnread`), and every reader refuses to file it from the row by that
-        // mark (blaze-ladder front2/buckets.rs `file_row`: `RowMiss::HeaderUnread`; blaze-flow-lower
+        // mark (blaze-ladder front2/buckets.rs `file_row`: `RowMiss::HeaderUnread`; borrow lowering
         // `ProjectionUnbound::ImplHeaderUnread`), reading the header text again where the parse
         // error is named. The record keeps no error text: the header's text is its input.
         Err(_) => {

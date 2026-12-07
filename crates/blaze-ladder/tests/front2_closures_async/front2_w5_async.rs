@@ -79,7 +79,7 @@ fn awaits_in_callback_futures_belong_to_the_future() {
         assert!(types.is_clean() && types.undecided.is_empty() && types.reads.is_some(), "{name}: {types:?}");
         if name == "lending" {
             let Some(BorrowRefused::Lower(why)) = borrows.refused else { panic!("{name}: {borrows:?}") };
-            assert_eq!(why.form, blaze_flow_lower::Form::AsyncClosure);
+            assert_eq!(why.form, blaze_borrow::lower::Form::AsyncClosure);
             assert!(item[why.range.start as usize..why.range.end as usize].starts_with("async ||"));
             assert!(borrows.findings.is_empty(), "{borrows:?}");
             println!("lending: refused AsyncClosure");

@@ -15,6 +15,7 @@ doctest = false
 
 # core and blaze-own only beside the crates it joins; the allocator is a value the caller passes.
 [dependencies]
+blaze-air.workspace = true
 blaze-flow.workspace = true
 blaze-typeck.workspace = true
 blaze-own.workspace = true
@@ -23,6 +24,7 @@ blaze-query.workspace = true
 [dev-dependencies]
 # `testing::heap()`: the tests' root allocator (D102); the tables' lists and sets are blaze-own's
 # in it.
+blaze-typeck = { workspace = true, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]

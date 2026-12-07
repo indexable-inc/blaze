@@ -23,7 +23,7 @@ use crate::ids::{ItemKey, Name};
 use crate::portable::{PNode, PTy, PTys};
 
 /// The most nodes one walk of [`slots`] or [`RegionCol::lay`] visits: the bound the flow
-/// lowering's position walks keep (blaze-flow-lower `MOST_POSITIONS`, the same value; rule 18).
+/// lowering's position walks keep (borrow lowering `MOST_POSITIONS`, the same value; rule 18).
 pub const MOST_REGION_STEPS: u32 = 4096;
 
 /// One region of a declared type's column.

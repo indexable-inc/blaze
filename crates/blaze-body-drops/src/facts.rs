@@ -259,7 +259,7 @@ pub trait DropFacts {
 }
 
 /// Summary of `blaze_flow::moves::inits` (`drop_kind`) for one `StmtKind::Drop` row when driving
-/// [`crate::elaborate`] directly from `blaze-body-flow::Projected::drop_kinds`.
+/// [`crate::elaborate`] directly from [`crate::Projected::drop_kinds`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MoveInitState {
     /// Definitely initialized on every reaching path (`DropKind::Static`).
@@ -271,7 +271,7 @@ pub enum MoveInitState {
 }
 
 /// Ready-made [`DropFacts`] adapter backed by sorted `(Stmt, MoveInitState)` answers from
-/// `blaze_flow::moves::inits` (`blaze-body-flow::Projected::drop_kinds`), removing manual
+/// `blaze_flow::moves::inits` ([`crate::Projected::drop_kinds`]), removing manual
 /// boilerplate for wiring `blaze-flow::moves::inits` directly into [`crate::elaborate`].
 pub struct InitsDropFacts<'a, N, P, D = fn(Stmt) -> DropWithPlan> {
     /// Sorted by `Stmt` (ascending, matching `Projected::drop_kinds` row order).

@@ -8097,7 +8097,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
     /// `out_alloc`.
     ///
     /// Runs `FrontEndKeepFacts` -> `blaze_body_lower::lower_bundle` -> `blaze_body::verify_ref` ->
-    /// `blaze_body_flow::project` -> `blaze_flow::moves::inits` -> `blaze_body_drops::elaborate_with_inits`
+    /// `blaze_body_drops::project` -> `blaze_flow::moves::inits` -> `blaze_body_drops::elaborate_with_inits`
     /// -> `UnifiedBundle::encode_bzir01`, keeping all transient scratch inside `MakerState::fn_frame`
     /// (reset in O(1) on exit, zero `std::alloc::Global` allocations). Returns `None` for non-bodied
     /// items, partial-move drops (`DropKind::Open`), or constructs unsupported by `BZIR01`.
@@ -8146,7 +8146,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
             return None;
         }
         let verified = blaze_body::verify_ref(bundle.root.view()).ok()?;
-        let proj = blaze_body_flow::project(verified, fn_alloc).ok()?;
+        let proj = blaze_body_drops::project(verified, fn_alloc).ok()?;
         let raw_drops = proj.drop_kinds(fn_alloc).ok()?;
         let mut drop_states = with alloc = fn_alloc { guard(CapVec::with_capacity(raw_drops.len()), fn_alloc) };
         for &(stmt, kind) in raw_drops.iter() {

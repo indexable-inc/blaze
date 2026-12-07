@@ -1,6 +1,6 @@
 //! static-param-gap-1: a caller's own type parameter passed where the callee requires
 //! `T: 'static` (or `T: 'a` for an `'a` the caller's lifetimes reach) must be bounded by the
-//! caller (blaze-flow-lower param_outlives.rs). Before, it was accepted: the parameter has no
+//! caller (blaze-borrow param_outlives.rs). Before, it was accepted: the parameter has no
 //! origin position, so the call took `call_by_signature`, which reads no bounds.
 //!
 //! The Reference, "Trait and lifetime bounds": "`T: 'a` means that all lifetime parameters of

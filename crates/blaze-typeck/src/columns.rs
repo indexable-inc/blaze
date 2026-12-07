@@ -261,13 +261,13 @@ pub struct Checked<'a> {
     /// operand, evaluated to the future `tmp` that is polled), as the check decided it
     /// (rules/async_fmt.rs `expr_await`), sorted by expression; read with
     /// [`Checked::awaited_of`]. The flow lowering's `.await` takes it as the type of its
-    /// `tmp` (blaze-flow-lower coroutine.rs), so an async block's exact interior holds it. An
+    /// `tmp` (borrow lowering coroutine.rs), so an async block's exact interior holds it. An
     /// `.await` whose future is not wholly known has no row.
     pub awaited: Vec<(ExprId, PTy), Alloc<'a>>,
     /// Each projection a callee's signature names at each call, and the impl the check chose
     /// for it (src/selected.rs), sorted by expression, each call's rows in the order its
     /// signature was lowered; read with [`Checked::selected_at`]. The borrow check reads a
-    /// hidden input (`x: T::Out`) through the chosen impl's `type` text (blaze-flow-lower
+    /// hidden input (`x: T::Out`) through the chosen impl's `type` text (borrow lowering
     /// impl_call.rs).
     pub selected: Vec<crate::selected::Projected, Alloc<'a>>,
     /// The fields each struct update takes from its base (rules/adt.rs `record_fru_fields`):
