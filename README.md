@@ -1,15 +1,12 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/fire/header-dark.webp">
-  <img alt="blaze" src="docs/brand/fire/header-light.webp" width="344" height="184">
-</picture>
-
-<h1>The Rust compiler built for AI agents.</h1>
-
 <p>
-  <strong>blaze</strong> rebuilds your edits in milliseconds, so you and your agents can check every change.<br>
-  A drop-in for existing Cargo workspaces — zero <code>rustc</code>, zero <code>cargo</code>, already self-hosting.
+  <a href="https://ix.dev/blaze/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-hero-dark.svg">
+      <img alt="blaze — The Rust compiler built for AI agents" src="docs/assets/blaze-hero-light.svg" width="100%">
+    </picture>
+  </a>
 </p>
 
 <p>
@@ -53,31 +50,39 @@ blaze run     # execute immediately with lazy JIT + PGO
 blaze build   # build cached native code (--release to optimize)
 ```
 
-<sub>
-  <strong>Canary channel:</strong> <code>curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary</code>
-  &nbsp;·&nbsp;
-  <strong>Windows (Experimental):</strong> <code>irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 | iex</code> (<a href="site/install.ps1"><code>site/install.ps1</code></a>)
-</sub>
+<details>
+<summary>Canary channel &amp; Windows (Experimental)</summary>
 
-> [!TIP]
-> Explore live interactive rebuild replays, the full manual, and the governance charter at **[ix.dev/blaze](https://ix.dev/blaze/)**, or read the complete **[Blaze Technical Architecture Paper (`docs/paper/blaze.pdf`)](docs/paper/blaze.pdf)**.
+<br>
+
+```sh
+# Canary channel (macOS Apple Silicon & Linux)
+curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
+```
+
+```powershell
+# Windows x86-64 / ARM64 (Experimental — site/install.ps1)
+irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 | iex
+```
+
+</details>
+
+<br>
+
+Explore live interactive rebuild replays and the full manual at **[ix.dev/blaze](https://ix.dev/blaze/)**, or read the complete **[Blaze Technical Architecture Paper (`docs/paper/blaze.pdf`)](docs/paper/blaze.pdf)**.
 
 ---
 
 ## 19× to 83× Faster Rebuilds Than Cargo
 
-The same one-function edit across six real open-source Rust codebases:
-
-| Project | Domain | Cargo | Blaze | Speedup | Relative Gain |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **`helix`** | Code editor | 6.84 s | **82 ms** | **83×** | `████████████████████` |
-| **`just`** | Task runner | 1.51 s | **43 ms** | **35×** | `████████▍` |
-| **`bevy`** | 3D game engine | 22.8 s | **884 ms** | **26×** | `██████▎` |
-| **`nushell`** | Shell | 7.20 s | **323 ms** | **22×** | `█████▎` |
-| **`bun`** | JS runtime | 10.6 s | **486 ms** | **22×** | `█████▎` |
-| **`ripgrep`** | Text search | 1.18 s | **62 ms** | **19×** | `████▌` |
-
-<sub>Measured on pinned commits · Linux ARM64, 16 cores, both warm, same linker, median of 5 edits (<code>blaze</code> v1, Oct 2026). Replay each build at measured durations on <a href="https://ix.dev/blaze/#instant">ix.dev/blaze</a>.</sub>
+<p>
+  <a href="https://ix.dev/blaze/#instant">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-bench-dark.svg">
+      <img alt="Blaze vs Cargo rebuild times after a one-function edit" src="docs/assets/blaze-bench-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
 
 ---
 
@@ -99,14 +104,12 @@ Rust runs at native speed and rejects whole classes of bugs before code ever exe
 
 Blaze owns every layer from source text to machine code around one rule: **every artifact is a pure, content-addressed record keyed by normalized item tokens and read in place from the OS page cache.**
 
-```mermaid
-flowchart LR
-  Edit["Edited Function<br/>(or Parallel Agent Worktrees)"] --> Front["Item-Granular Front End<br/>Token Keys · Sealed Read Lists"]
-  Front --> CAS[("Shared Content-Addressed Store<br/>~/.blaze/store · Page-Cache Only<br/>Self-Cleaning · Deduplicated")]
-  CAS --> Check["Selective Check & Test<br/>O(edited_items) in ms"]
-  CAS --> Backend["Non-LLVM Backend<br/>Lazy JIT + PGO · Parallel AOT<br/>CPU / GPU / ANE Lowering"]
-  CAS --> Sandbox["3-Tier Confinement & Proofs<br/>Tier-0 Reflect · Tier-1 Lean-4 SFI (x27 Fuel)<br/>Tier-2 hvbox · In-Process CIC Kernel"]
-```
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/blaze-arch-dark.svg">
+    <img alt="Blaze item-granular architecture and shared content-addressed store" src="docs/assets/blaze-arch-light.svg" width="100%">
+  </picture>
+</p>
 
 ---
 
@@ -169,12 +172,12 @@ flowchart LR
 
 | Platform | Target Triple | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| **macOS (Apple Silicon)** | `aarch64-apple-darwin` | ![Tier 1](https://img.shields.io/badge/Tier_1-Supported-22c55e?style=flat&labelColor=0d1117) | Primary dev host · native Mach-O, lazy JIT + PGO, Metal/ANE path |
-| **Linux ARM64** | `aarch64-unknown-linux-gnu` | ![Tier 1](https://img.shields.io/badge/Tier_1-Supported-22c55e?style=flat&labelColor=0d1117) | Primary CI & self-hosting target · glibc ≥ 2.34, native ELF |
-| **Linux x86-64** | `x86_64-unknown-linux-gnu` | ![Supported](https://img.shields.io/badge/Supported-CI_Verified-3b82f6?style=flat&labelColor=0d1117) | Release builds + dedicated hardware CI (`x86_64-linux.yaml`) |
-| **Windows x86-64** | `x86_64-pc-windows-msvc` | ![Experimental](https://img.shields.io/badge/Experimental-In_Progress-f59e0b?style=flat&labelColor=0d1117) | Experimental CI (`windows-experimental.yaml`) · [tracking #1389](https://github.com/indexable-inc/blaze/issues/1389) |
+| **macOS (Apple Silicon)** | `aarch64-apple-darwin` | ![Tier 1](https://img.shields.io/badge/Tier_1-Supported-22c55e?style=flat&labelColor=0d1117) | Primary dev host · Mach-O, lazy JIT + PGO, Metal/ANE |
+| **Linux ARM64** | `aarch64-unknown-linux-gnu` | ![Tier 1](https://img.shields.io/badge/Tier_1-Supported-22c55e?style=flat&labelColor=0d1117) | Primary CI & self-hosting · glibc ≥ 2.34, native ELF |
+| **Linux x86-64** | `x86_64-unknown-linux-gnu` | ![Supported](https://img.shields.io/badge/Supported-CI_Verified-3b82f6?style=flat&labelColor=0d1117) | Release builds + hardware CI (`x86_64-linux.yaml`) |
+| **Windows x86-64** | `x86_64-pc-windows-msvc` | ![Experimental](https://img.shields.io/badge/Experimental-In_Progress-f59e0b?style=flat&labelColor=0d1117) | Experimental CI (`windows-experimental.yaml`) · [#1389](https://github.com/indexable-inc/blaze/issues/1389) |
 
-<sub>Blaze ships its own pinned Rust standard library shelf automatically — you do not need <code>rustup</code> or <code>cargo</code> installed.</sub>
+*Blaze ships its own pinned Rust standard library shelf automatically — you do not need `rustup` or `cargo` installed.*
 
 ---
 
@@ -219,8 +222,8 @@ Blaze answers Cargo's core loop and adds structured, token-efficient tools desig
 
 ---
 
-## Community & Governance
+## Community & License
 
 Join the **[Blaze Discord](https://discord.gg/KWnzdyJpZ3)**, follow **[@andrewgazelka](https://x.com/andrewgazelka)** on X, or email **[andrew@ix.dev](mailto:andrew@ix.dev)** (include `blaze --version` when reporting a bug; teams waiting on Rust CI are welcome to reach out directly).
 
-Open source under **[Apache-2.0](LICENSE-APACHE)**, governed by the public **[Blaze Charter](https://ix.dev/blaze/charter)** with a machine-checked Lean 4 specification. Made at **[ix](https://ix.dev)**.
+Open source under **[Apache-2.0](LICENSE-APACHE)**, guided by the public **[Blaze Charter](https://ix.dev/blaze/charter)** (with a machine-checked Lean 4 specification). Made at **[ix](https://ix.dev)**.
