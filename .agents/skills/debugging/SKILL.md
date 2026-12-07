@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix store bugs immediately as P0), defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -166,6 +166,21 @@ verification & landing:** our own subagents/workers (using the default `inherit`
 and orchestrate lanes, inspect the diagnosis or worktree diff, run `blaze check` / `blaze test` (and
 exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
 
+## no-scratch-store-bypass (rule 105)
+
+**Never silently bypass a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME`:** Do
+NOT work around a failing, corrupt, incompatible, or wedged shared local `~/.blaze/store` by
+pointing `BLAZE_HOME` (or `HOME`) at a scratch `/tmp/...` directory during builds, checks, tests,
+scripts, or smokes. Routing around a broken shared store is a silent fallback (`no-fallback`,
+`guard-the-cause`) with two severe costs: (1) it hides real `blaze-store` corruption, rollover,
+lock, GC, or upgrade bugs instead of fixing them before users hit them, and (2) it destroys shared
+warm-cache speed across lanes and builds by forcing repeated cold recompiles. **When the shared
+local store fails, STOP immediately:** preserve the failing store state and exact error/repro,
+escalate, and fix the store bug as **P0** (paired with a deterministic simulation test under
+`dst-not-review` covering the failure class). **Narrow allowed exceptions:** isolated unit or DST
+tests that explicitly exercise fresh/empty/corrupt stores, or a deliberate cold-build measurement
+where an empty store is the explicit experiment (never a workaround for a broken shared store).
+
 <!-- End of the generated rules. Hand-written notes follow. -->
 
 A run keeps no history and has no query language over what it did: each command writes text
@@ -210,8 +225,9 @@ the binary is the one you built; the tree is named (`measure-the-exact-tree`); a
    Write down the tree it ran on (commit and dirty diff) so the claim names an exact tree.
 2. **Capture.** Run the cold run, then the edit, then the warm run, each with `--stats` and its
    exit status. Copy `.blaze/profile.txt` aside after each: the next check rewrites it. The
-   store is the home's (`$HOME/.blaze/store`): a fresh `HOME`, or `blaze clean --store`, for
-   a cold run.
+   store is the home's (`$HOME/.blaze/store`): use a fresh `HOME` or `blaze clean --store` only for
+   a deliberate cold-run measurement (never to bypass a broken `~/.blaze/store`, see
+   `no-scratch-store-bypass`).
 3. **Claim.** State one cause and one effect in numbers taken from those lines: "the warm check
    entered 4 120 tasks, 3 900 of them because the cell of `src/lib.rs` moved", with `blaze why`
    on one of them.
