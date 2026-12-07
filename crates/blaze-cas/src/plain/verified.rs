@@ -29,6 +29,7 @@
 #![deny(blaze::sans_io_core)]
 
 use core::alloc::Allocator;
+use std::sync::OnceLock;
 
 use blaze_core::{FileName, Mapping};
 use blaze_own::Share;
@@ -38,6 +39,8 @@ use super::bloom::BLOOM_ALLOC;
 use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
 use crate::{Corrupt, CorruptWhy, Key};
+use crate::ptrhash::PtrHash;
+use crate::ribbon::{RibbonFilter, Width};
 
 /// What a read returns as its segment's proof ([`blaze_keyed::store::SegmentProof`]): the
 /// segment and the generation the reading process mapped, made only from a [`Verified`]
@@ -121,6 +124,43 @@ pub(crate) struct Verified {
     file: FileName,
     map: Mapping,
     boot: Boot,
+    index: OnceLock<Option<SealedIndex>>,
+}
+
+struct SealedIndex {
+    filter: RibbonFilter<blaze_mem::Kept>,
+    hash: PtrHash<blaze_mem::Kept>,
+    rows: Vec<u32, blaze_mem::Kept>,
+}
+
+pub(crate) enum IndexProbe {
+    Sorted(Option<usize>),
+    RibbonRejected,
+    Perfect(Option<usize>),
+}
+
+impl SealedIndex {
+    // Interpolation search is cheap for short runs, and building a hash for
+    // every short-lived compaction run costs much more than probing it.
+    const MIN_ENTRIES: usize = 256;
+
+    fn build(run: &[u8]) -> Option<Self> {
+        let count = run.len() / ENTRY;
+        let mut keys = Vec::try_with_capacity_in(count, BLOOM_ALLOC).ok()?;
+        keys.extend((0..count).map(|i| format::key_at(run, i).0));
+        if !keys.windows(2).all(|pair| pair[0] < pair[1]) {
+            return None;
+        }
+        let hash = PtrHash::build(&keys, BLOOM_ALLOC)?;
+        let filter = RibbonFilter::build(&keys, Width::Ten, BLOOM_ALLOC)?;
+        let view = hash.as_ref();
+        let mut rows = Vec::try_with_capacity_in(count, BLOOM_ALLOC).ok()?;
+        rows.resize(count, 0);
+        for (row, key) in keys.iter().enumerate() {
+            rows[view.index(key)] = u32::try_from(row).expect("segment entry index fits u32");
+        }
+        Some(Self { filter, hash, rows })
+    }
 }
 
 /// How many full checks one process made: one per segment of an earlier boot at most.
@@ -136,6 +176,10 @@ pub struct Checks {
 }
 
 impl Verified {
+    fn from_proof(it: Unverified, boot: Boot) -> Self {
+        Self { seg: it.seg, file: it.file, map: it.map, boot, index: OnceLock::new() }
+    }
+
     /// The manifest row says `boot` holds it whole (see the module's docs); its length is
     /// still compared with the row, a number already in hand. `Err` hands it back, to be
     /// [`Verified::check`]ed or dropped.
@@ -143,7 +187,7 @@ impl Verified {
         if it.seg.boot != boot.0 || it.len() != it.seg.file_len() {
             return Err(it);
         }
-        Ok(Verified { seg: it.seg, file: it.file, map: it.map, boot })
+        Ok(Self::from_proof(it, boot))
     }
 
     /// A segment of an earlier boot whose row says it is sealed ([`Segment::sealed`]): a
@@ -155,7 +199,7 @@ impl Verified {
         if !it.seg.sealed || !it.seg.local || it.len() != it.seg.file_len() {
             return Err(it);
         }
-        Ok(Verified { seg: it.seg, file: it.file, map: it.map, boot })
+        Ok(Self::from_proof(it, boot))
     }
 
     /// The one full check of a segment of an earlier boot: its length, layout and the digest of
@@ -187,7 +231,7 @@ impl Verified {
                 .ok_or(StoreError::Layout { segment, what: "it is a whole segment, but not the one its generation names", at: 0 })
         });
         match checked {
-            Ok(()) => Ok(Verified { seg: it.seg, file: it.file, map: it.map, boot }),
+            Ok(()) => Ok(Self::from_proof(it, boot)),
             Err(why) => Err((it.seg, it.file, why)),
         }
     }
@@ -208,18 +252,23 @@ impl Verified {
     /// taken as proved without its check. Only tests can make one this way.
     #[cfg(test)]
     pub(crate) fn unchecked_for_a_plant(it: Unverified, boot: Boot) -> Verified {
-        Verified { seg: it.seg, file: it.file, map: it.map, boot }
+        Self::from_proof(it, boot)
     }
 
     pub(crate) fn seg(&self) -> &Segment {
         &self.seg
     }
 
+    pub(crate) fn update_seal(&mut self, segment: &Segment) {
+        if self.seg.digest == segment.digest {
+            self.seg.sealed = segment.sealed;
+        }
+    }
+
     pub(crate) fn file(&self) -> &FileName {
         &self.file
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn boot(&self) -> Boot {
         self.boot
     }
@@ -232,6 +281,20 @@ impl Verified {
     /// The sorted index, proved.
     pub(crate) fn run(&self) -> &[u8] {
         self.seg.run(self.map.bytes())
+    }
+
+    pub(crate) fn find(&self, key: &Key) -> IndexProbe {
+        let run = self.run();
+        if self.seg.sealed && run.len() / ENTRY >= SealedIndex::MIN_ENTRIES
+            && let Some(index) = self.index.get_or_init(|| SealedIndex::build(run))
+        {
+            if !index.filter.as_ref().may_contain(&key.0.0) {
+                return IndexProbe::RibbonRejected;
+            }
+            let row = index.rows[index.hash.as_ref().index(&key.0.0)] as usize;
+            return IndexProbe::Perfect((format::key_at(run, row) == key.0).then_some(row));
+        }
+        IndexProbe::Sorted(format::find(run, &key.0))
     }
 
     /// The payload `entry` (of this segment's index) places: no check, the segment is proved.

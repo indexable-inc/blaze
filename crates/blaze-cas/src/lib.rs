@@ -17,8 +17,14 @@
 #![deny(blaze::discarded_error)]
 
 pub mod iblt;
+pub mod lthash;
 pub mod machine;
 pub mod plain;
+pub mod ptrhash;
+pub mod ribbon;
+
+#[cfg(test)]
+mod frontier_tests;
 
 use core::fmt;
 

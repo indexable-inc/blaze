@@ -1611,6 +1611,7 @@ fn a_loss_is_reported_until_a_flip_after_its_report_clears_it() {
     rot_segment(&mut sim, segment);
     let file = FileName::new(&format!("plain/seg-{segment:016x}")).unwrap();
     let first = reader_with(&mut sim, 1, 2, Plant::None, &root);
+    assert_eq!(first.store.segment_set_checksum(), crate::lthash::LtHash::zero().checksum());
     let named = |it: &Actor<'_>| it.store.report().lost.iter().map(|it| (it.file.clone(), it.segment, it.records)).collect::<Vec<_>>();
     assert_eq!(named(&first), vec![(file.clone(), Some(segment), Some(6))]);
     drop(first);
@@ -1852,22 +1853,20 @@ fn a_previous_layout_is_refused_by_name() {
     }
     // This format's retired rows, marked and not, and lease rows (with boot + pid) decode to what
     // was encoded; non-zero reserved bits in a lease row are refused.
-    let marked = format::Manifest {
-        generation: 4,
-        segments: Vec::new_in(Global),
-        roots: vec![
-            format::Root { name: "kept".to_owned(), key: key(1).0, generation: 3, expires_ns: format::NEVER },
-            format::Root { name: "a checkout's answer".to_owned(), key: key(2).0, generation: 4, expires_ns: 99 },
-        ],
-        leases: vec![format::Lease { holder: 7, since: 4, opened_ns: 5, expires_ns: 6, boot: 11, pid: 4242 }],
-        retired: vec![
+    let mut marked = format::Manifest::default();
+    marked.generation = 4;
+    marked.roots = vec![
+        format::Root { name: "kept".to_owned(), key: key(1).0, generation: 3, expires_ns: format::NEVER },
+        format::Root { name: "a checkout's answer".to_owned(), key: key(2).0, generation: 4, expires_ns: 99 },
+    ];
+    marked.leases = vec![format::Lease { holder: 7, since: 4, opened_ns: 5, expires_ns: 6, boot: 11, pid: 4242 }];
+    marked.retired = vec![
             format::Retired { id: 1, log: false, since_ns: 10, lost: None },
             format::Retired { id: 2, log: true, since_ns: 11, lost: None },
             format::Retired { id: 3, log: false, since_ns: 12, lost: Some(format::LostMark { kind: format::LostKind::NotWhole, records: Some(9) }) },
             format::Retired { id: 4, log: false, since_ns: 13, lost: Some(format::LostMark { kind: format::LostKind::Orphan, records: None }) },
             format::Retired { id: 5, log: false, since_ns: 14, lost: Some(format::LostMark { kind: format::LostKind::Gone, records: Some(0) }) },
-        ],
-    };
+    ];
     let encoded_marked = marked.encode(SEGMENT_MOST).expect("rows of no segment encode");
     assert_eq!(format::Manifest::decode(&encoded_marked, SEGMENT_MOST), Ok(marked));
     let mut bad_lease_reserved = encoded_marked;
@@ -2900,7 +2899,9 @@ fn a_row_no_commit_writes_is_refused_by_name() {
     // The manifest of generation 403 naming the 22 GiB copy first: refused at encode, so never
     // written; and the bytes the old encode wrote are refused at decode, naming the segment.
     let copy = format::Row::new(format::RowFields { len: 64 << 10, index_at: (64 << 10) - ENTRY as u64 - FOOTER as u64, generation: 1, touched: 1, ..good }, 403, 64 << 10).expect("a row under a 64 KiB cap").segment();
-    let manifest = format::Manifest { generation: 403, segments: { let mut it = Vec::new_in(Global); it.push(copy); it }, ..format::Manifest::default() };
+    let mut manifest = format::Manifest::default();
+    manifest.generation = 403;
+    manifest.push_segment(copy);
     let bytes = manifest.encode(64 << 10).expect("under its cap");
     let segment = copy.id;
     assert_eq!(manifest.encode(32 << 10), Err(StoreError::Row { generation: 403, segment, at: 32, why: RowRefused::TooLong { len: 64 << 10, most: 32 << 10 } }));
@@ -3310,6 +3311,9 @@ fn a_fetched_segment_is_verified_before_it_is_used() {
     assert_eq!(read(&mut me, &key(0)).map(|it| it.0.len()), None);
     let pulled = me.fetch_missing(&mut source, &builder, Namespace::PUBLIC, &keys).unwrap();
     assert_eq!(pulled.len(), 1);
+    let mut expected = crate::lthash::LtHash::zero();
+    expected.add(&digest.0);
+    assert_eq!(me.core().segment_set_checksum(), expected.checksum());
     for n in 0..8 {
         assert_eq!(read(&mut me, &key(n)), Some((value(n), Namespace::PUBLIC)), "pulled record {n}");
         assert_eq!(me.core().get_in(&[Namespace::LOCAL, org()], &key(n)).map(|it| it.bytes.len()), None, "pulled record {n} answers for another namespace");
