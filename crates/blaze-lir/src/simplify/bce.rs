@@ -97,7 +97,7 @@ fn set_at<T>(slice: &mut [T], i: usize, val: T) {
 }
 
 #[inline]
-fn invert_cond(c: IntCond) -> IntCond {
+pub(super) const fn invert_cond(c: IntCond) -> IntCond {
     match c {
         IntCond::Eq => IntCond::Ne,
         IntCond::Ne => IntCond::Eq,
@@ -113,7 +113,7 @@ fn invert_cond(c: IntCond) -> IntCond {
 }
 
 #[inline]
-fn swap_cond(c: IntCond) -> IntCond {
+pub(super) const fn swap_cond(c: IntCond) -> IntCond {
     match c {
         IntCond::Eq => IntCond::Eq,
         IntCond::Ne => IntCond::Ne,
@@ -130,7 +130,7 @@ fn swap_cond(c: IntCond) -> IntCond {
 
 /// Returns `Some(true)` if `known` logically implies `query`, `Some(false)` if `known` contradicts `query`.
 #[inline]
-fn implies(known: IntCond, query: IntCond) -> Option<bool> {
+pub(super) fn implies(known: IntCond, query: IntCond) -> Option<bool> {
     if known == query {
         return Some(true);
     }
@@ -179,9 +179,27 @@ fn const_int(view: &View<'_>, inst: usize) -> Option<(u128, u32)> {
 
 /// Evaluates whether a known relation `f` (`a f.cond b`) with a constant RHS implies `q_a q_cond q_c`.
 #[inline]
-fn eval_const_range(f_cond: IntCond, f_c: u128, q_cond: IntCond, q_c: u128, width: u32) -> Option<bool> {
+pub(super) fn eval_const_range(f_cond: IntCond, f_c: u128, q_cond: IntCond, q_c: u128, width: u32) -> Option<bool> {
     if f_cond == IntCond::Eq {
         return Some(compare(q_cond, f_c, q_c, width));
+    }
+    let unsigned_order = |cond| match cond {
+        IntCond::Slt => Some(IntCond::Ult),
+        IntCond::Sle => Some(IntCond::Ule),
+        IntCond::Sgt => Some(IntCond::Ugt),
+        IntCond::Sge => Some(IntCond::Uge),
+        _ => None,
+    };
+    if (1..=128).contains(&width)
+        && let Some(f_order) = unsigned_order(f_cond)
+        && let Some(q_order) = match q_cond {
+            IntCond::Eq | IntCond::Ne => Some(q_cond),
+            _ => unsigned_order(q_cond),
+        }
+    {
+        // Bias two's-complement values so unsigned order matches signed order.
+        let sign = 1u128 << (width - 1);
+        return eval_const_range(f_order, f_c ^ sign, q_order, q_c ^ sign, width);
     }
     let mut f_cond = f_cond;
     let mut f_c = f_c;

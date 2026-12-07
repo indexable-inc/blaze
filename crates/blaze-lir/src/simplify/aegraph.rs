@@ -10,8 +10,8 @@
 //!      reduction (`x * 2^k -> x << k`, `udiv`/`urem` by `2^k`, `x * -1 -> neg(x)`,
 //!      Granlund–Montgomery magic `udiv`/`urem`), associative reassociation (`(x + c1) + c2`,
 //!      `(x * c1) * c2`, bitwise & shift chains), cmp/select simplifications, FMA contraction,
-//!      POPL '25 Dis/Equality Graphs (`DiseqTable`) + dominator-scoped contextual `Op::Assume` &
-//!      `Op::Br` edge equalities/disequalities (`ScopedCtxEq`), sound dominator-scoped
+//!      dominator-scoped contextual `Op::Assume` and `Op::Br` edge equality/order overlays
+//!      (`ScopedCtxEq`), sound dominator-scoped
 //!      store-to-load forwarding, and `Flags::PURE` call GVN all fire **inline on insertion**
 //!      (zero fixpoint iteration!).
 //! 2. **Single-pass bottom-up cost-based extraction:**
@@ -25,7 +25,10 @@
 
 use blaze_own::{Alloc, Vec};
 
-use super::SimplifyError;
+use super::{
+    SimplifyError,
+    bce::{eval_const_range, implies, invert_cond as invert_int_cond, swap_cond},
+};
 use crate::{
     Block, Flags, FloatCond, Func, IntCond, Op, Scalar, Ty, View,
     cfg::CfgAnalysis,
@@ -137,6 +140,16 @@ pub struct AegraphStats {
     pub dead_elided: u32,
     /// Constant or redundant-target `Br`/`Switch` terminators folded into `Op::Jump`.
     pub branches_folded: u32,
+    /// Reachable branch/switch sites folded using a dominating predicate.
+    pub contextual_branches_folded: u32,
+    /// Reachable branches redirected away from a trap or unreachable successor.
+    pub contextual_checks_eliminated: u32,
+    /// Comparison and constant-expression rewrites enabled by scoped facts.
+    pub contextual_equalities_rewritten: u32,
+    /// Number of eligible branch-edge colors entered.
+    pub colors_entered: u32,
+    /// Maximum number of simultaneously active branch-edge colors.
+    pub max_color_depth: u32,
     /// Natural loop headers detected from the single `CfgAnalysis` pass.
     pub natural_loops: u32,
     /// Total e-classes allocated.
@@ -211,22 +224,6 @@ fn low_u64(v: u128) -> u64 {
 #[inline]
 fn hash_to_usize(h: u64) -> usize {
     usize::try_from(h).unwrap_or_else(|_| u32_ix(low_u32(u128::from(h))))
-}
-
-#[inline]
-const fn invert_int_cond(c: IntCond) -> IntCond {
-    match c {
-        IntCond::Eq => IntCond::Ne,
-        IntCond::Ne => IntCond::Eq,
-        IntCond::Ult => IntCond::Uge,
-        IntCond::Ule => IntCond::Ugt,
-        IntCond::Ugt => IntCond::Ule,
-        IntCond::Uge => IntCond::Ult,
-        IntCond::Slt => IntCond::Sge,
-        IntCond::Sle => IntCond::Sgt,
-        IntCond::Sgt => IntCond::Sle,
-        IntCond::Sge => IntCond::Slt,
-    }
 }
 
 #[inline]
@@ -666,6 +663,11 @@ struct GvnKey {
 impl GvnKey {
     const EMPTY: Self = Self { op: 0xFF, cond: 0xFF, ty: 0xFFFF, a: NONE, b: NONE, c: NONE };
 
+    fn binary(op: Op, ty: Ty, a: EClassId, b: EClassId) -> Self {
+        let (a, b) = if is_commutative(op) && a.0 > b.0 { (b, a) } else { (a, b) };
+        Self { op: op.to_byte(), cond: 0, ty: ty.0, a: a.0, b: b.0, c: 0 }
+    }
+
     #[inline]
     fn hash(self) -> usize {
         let mut h = u64::from(self.op)
@@ -738,6 +740,40 @@ impl<'a> ScopedGvn<'a> {
         None
     }
 
+    fn lookup_color_unary(
+        &self,
+        key: GvnKey,
+        ctx: &ScopedCtxEq<'_>,
+        eg: &AeGraph<'_>,
+    ) -> Option<EClassId> {
+        ctx.aliases(EClassId(key.a), eg)
+            .skip(1)
+            .find_map(|alias| self.lookup(GvnKey { a: alias.0, ..key }))
+    }
+
+    /// An ancestor may have interned the expression before the active color equated its
+    /// operands. Probe keys using the active aliases in the table of dominating definitions.
+    fn lookup_color_binary(
+        &self,
+        op: Op,
+        ty: Ty,
+        a: EClassId,
+        b: EClassId,
+        ctx: &ScopedCtxEq<'_>,
+        eg: &AeGraph<'_>,
+    ) -> Option<EClassId> {
+        for lhs in ctx.aliases(a, eg) {
+            for rhs in ctx.aliases(b, eg) {
+                if (lhs != a || rhs != b)
+                    && let Some(found) = self.lookup(GvnKey::binary(op, ty, lhs, rhs))
+                {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
     /// Inserts `key -> val` if absent.
     #[inline]
     fn insert(&mut self, key: GvnKey, val: EClassId) {
@@ -768,54 +804,6 @@ impl<'a> ScopedGvn<'a> {
             slot = (slot + 1) & self.mask;
         }
     }
-}
-
-/// Canonical unordered e-class pair (`lo < hi`) representing a proven disequality `lo != hi`
-/// inside the acyclic e-graph (POPL '25 Dis/Equality Graphs).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct DiseqPair {
-    lo: u32,
-    hi: u32,
-}
-
-impl DiseqPair {
-    #[inline]
-    const fn new(a: EClassId, b: EClassId) -> Self {
-        if a.0 < b.0 { Self { lo: a.0, hi: b.0 } } else { Self { lo: b.0, hi: a.0 } }
-    }
-
-    #[inline]
-    fn hash(self) -> usize {
-        let mut h = 0x517C_C1B7_2722_0A95u64;
-        h = (h ^ u64::from(self.lo)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h = (h ^ u64::from(self.hi)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        hash_to_usize(h ^ (h >> 32))
-    }
-}
-
-/// Canonical `(cls, cval)` key representing a proven disequality `cls != cval`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct DiseqConstKey {
-    cls: u32,
-    cval: u128,
-}
-
-impl DiseqConstKey {
-    #[inline]
-    fn hash(self) -> usize {
-        let mut h = 0x9E37_79B9_7F4A_7C15u64;
-        h = (h ^ u64::from(self.cls)).wrapping_mul(0x517C_C1B7_2722_0A95);
-        h = (h ^ low_u64(self.cval)).wrapping_mul(0x517C_C1B7_2722_0A95);
-        h = (h ^ low_u64(self.cval >> 64)).wrapping_mul(0x517C_C1B7_2722_0A95);
-        hash_to_usize(h ^ (h >> 32))
-    }
-}
-
-/// Rollback watermark for [`DiseqTable`] on dominator-scope entry/exit.
-#[derive(Clone, Copy, Debug)]
-struct DiseqMark {
-    pair_len: usize,
-    const_len: usize,
 }
 
 /// Returns `true` when `a` and `b` are provably distinct non-null stack allocations or a
@@ -853,447 +841,270 @@ fn is_distinct_slot_or_null(view: &View<'_>, eg: &AeGraph<'_>, a: EClassId, b: E
     }
 }
 
-/// Dominator-scoped native disequality graph (`neq` edges) for POPL '25 Dis/Equality Graphs.
-///
-/// Tracks proven e-class pair inequalities (`a != b`) and e-class-vs-constant inequalities
-/// (`x != k`) in open-addressed hash tables with O(1) lookup, O(1) insertion, O(1) distinct
-/// non-null stack slot checks, equivalence-merge propagation, and exact undo-log rollback on
-/// dominator-scope pop.
-struct DiseqTable<'a> {
-    pair_keys: Vec<Option<DiseqPair>, Alloc<'a>>,
-    pair_undo: Vec<usize, Alloc<'a>>,
-    pair_mask: usize,
-    const_keys: Vec<Option<DiseqConstKey>, Alloc<'a>>,
-    const_undo: Vec<usize, Alloc<'a>>,
-    const_mask: usize,
+/// An active dominator scope. The root holds unconditional facts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColorId(usize);
+
+impl ColorId {
+    const ROOT: Self = Self(0);
 }
 
-impl<'a> DiseqTable<'a> {
-    fn new(hint_insts: usize, alloc: Alloc<'a>) -> Self {
-        let cap = hint_insts.saturating_mul(2).max(32).next_power_of_two();
-        Self {
-            pair_keys: Vec::from_elem_in(None, cap, alloc),
-            pair_undo: Vec::new_in(alloc),
-            pair_mask: cap - 1,
-            const_keys: Vec::from_elem_in(None, cap, alloc),
-            const_undo: Vec::new_in(alloc),
-            const_mask: cap - 1,
-        }
-    }
-
-    #[inline]
-    fn mark(&self) -> DiseqMark {
-        DiseqMark { pair_len: self.pair_undo.len(), const_len: self.const_undo.len() }
-    }
-
-    #[inline]
-    fn rollback(&mut self, mark: DiseqMark) {
-        while self.pair_undo.len() > mark.pair_len {
-            if let Some(slot) = self.pair_undo.pop()
-                && let Some(k) = self.pair_keys.get_mut(slot)
-            {
-                *k = None;
-            }
-        }
-        while self.const_undo.len() > mark.const_len {
-            if let Some(slot) = self.const_undo.pop()
-                && let Some(k) = self.const_keys.get_mut(slot)
-            {
-                *k = None;
-            }
-        }
-    }
-
-    #[inline]
-    fn insert_pair(&mut self, a: EClassId, b: EClassId) -> bool {
-        if a == b || self.pair_undo.len().saturating_mul(2) >= self.pair_mask {
-            return false;
-        }
-        let key = DiseqPair::new(a, b);
-        let mut idx = key.hash() & self.pair_mask;
-        for _ in 0..=self.pair_mask {
-            match self.pair_keys.get(idx).copied().flatten() {
-                Some(existing) if existing == key => return false,
-                Some(_) => idx = (idx + 1) & self.pair_mask,
-                None => {
-                    if let Some(slot) = self.pair_keys.get_mut(idx) {
-                        *slot = Some(key);
-                    }
-                    self.pair_undo.push(idx);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn insert_const_neq(&mut self, cls: EClassId, cval: u128) -> bool {
-        if self.const_undo.len().saturating_mul(2) >= self.const_mask {
-            return false;
-        }
-        let key = DiseqConstKey { cls: cls.0, cval };
-        let mut idx = key.hash() & self.const_mask;
-        for _ in 0..=self.const_mask {
-            match self.const_keys.get(idx).copied().flatten() {
-                Some(existing) if existing == key => return false,
-                Some(_) => idx = (idx + 1) & self.const_mask,
-                None => {
-                    if let Some(slot) = self.const_keys.get_mut(idx) {
-                        *slot = Some(key);
-                    }
-                    self.const_undo.push(idx);
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Records `a != b` (and any implied constant disequalities `a != kb` / `b != ka`).
-    #[inline]
-    fn insert_neq(&mut self, a: EClassId, b: EClassId, ca: Option<u128>, cb: Option<u128>) {
-        if a == b {
-            return;
-        }
-        let _ = self.insert_pair(a, b);
-        if let Some(kb) = cb {
-            let _ = self.insert_const_neq(a, kb);
-        }
-        if let Some(ka) = ca {
-            let _ = self.insert_const_neq(b, ka);
-        }
-    }
-
-    #[inline]
-    fn contains_pair(&self, a: EClassId, b: EClassId) -> bool {
-        if a == b {
-            return false;
-        }
-        let key = DiseqPair::new(a, b);
-        let mut idx = key.hash() & self.pair_mask;
-        for _ in 0..=self.pair_mask {
-            match self.pair_keys.get(idx).copied().flatten() {
-                Some(existing) if existing == key => return true,
-                Some(_) => idx = (idx + 1) & self.pair_mask,
-                None => return false,
-            }
-        }
-        false
-    }
-
-    #[inline]
-    fn contains_const_neq(&self, cls: EClassId, cval: u128) -> bool {
-        let key = DiseqConstKey { cls: cls.0, cval };
-        let mut idx = key.hash() & self.const_mask;
-        for _ in 0..=self.const_mask {
-            match self.const_keys.get(idx).copied().flatten() {
-                Some(existing) if existing == key => return true,
-                Some(_) => idx = (idx + 1) & self.const_mask,
-                None => return false,
-            }
-        }
-        false
-    }
-
-    /// O(1) disequality check: returns `true` when `a != b` is proven via explicit `neq` edges,
-    /// value-vs-constant disequalities, distinct known constants, or distinct non-null stack slots.
-    #[inline]
-    fn is_neq(
-        &self,
-        view: &View<'_>,
-        eg: &AeGraph<'_>,
-        a: EClassId,
-        b: EClassId,
-        ca: Option<u128>,
-        cb: Option<u128>,
-    ) -> bool {
-        if a == b {
-            return false;
-        }
-        if let (Some(va), Some(vb)) = (ca, cb)
-            && va != vb
-        {
-            return true;
-        }
-        if self.contains_pair(a, b) {
-            return true;
-        }
-        if cb.is_some_and(|kb| self.contains_const_neq(a, kb))
-            || ca.is_some_and(|ka| self.contains_const_neq(b, ka))
-        {
-            return true;
-        }
-        is_distinct_slot_or_null(view, eg, a, b)
-    }
-
-    /// Migrates active disequalities touching `old_rep` onto `new_rep` when contextual equality
-    /// merges `old_rep == new_rep` (`a == b && a != c => b != c`). All migrated edges are appended
-    /// to the active undo log and automatically rolled back on dominator-scope exit.
-    fn propagate_eq(&mut self, old_rep: EClassId, new_rep: EClassId, new_const: Option<u128>) {
-        if old_rep == new_rep {
-            return;
-        }
-        let pair_n = self.pair_undo.len().min(256);
-        for i in 0..pair_n {
-            let Some(&slot) = self.pair_undo.get(i) else { break };
-            if let Some(p) = self.pair_keys.get(slot).copied().flatten() {
-                let other = if p.lo == old_rep.0 {
-                    Some(EClassId(p.hi))
-                } else if p.hi == old_rep.0 {
-                    Some(EClassId(p.lo))
-                } else {
-                    None
-                };
-                if let Some(other) = other
-                    && other != new_rep
-                {
-                    let _ = self.insert_pair(new_rep, other);
-                    if let Some(k) = new_const {
-                        let _ = self.insert_const_neq(other, k);
-                    }
-                }
-            }
-        }
-        let const_n = self.const_undo.len().min(256);
-        for i in 0..const_n {
-            let Some(&slot) = self.const_undo.get(i) else { break };
-            if let Some(ck) = self.const_keys.get(slot).copied().flatten()
-                && ck.cls == old_rep.0
-            {
-                let _ = self.insert_const_neq(new_rep, ck.cval);
-            }
-        }
-    }
-}
-
-/// Undo entry for [`ScopedCtxEq`] dominator-scope rollback.
 #[derive(Clone, Copy)]
-enum CtxEqUndo {
-    Union {
-        child: u32,
-        parent: u32,
-        old_parent_rank: u8,
-        old_parent_rep: u32,
-        old_parent_const: Option<u128>,
-    },
-    SetConst {
-        root: u32,
-        old_const: Option<u128>,
-    },
+struct ColorFrame {
+    id: ColorId,
+    parent: ColorId,
+    fact_mark: usize,
+    link_mark: usize,
+    edge_depth: u32,
 }
 
-/// Rollbackable dominator-scoped contextual equivalence & constant overlay over [`EClassId`].
+#[derive(Clone, Copy)]
+struct ColorClass {
+    parent: EClassId,
+    rank: u8,
+    rep: EClassId,
+    constant: Option<u128>,
+}
+
+#[derive(Clone, Copy)]
+struct ColorVersion {
+    frame: ColorId,
+    depth: usize,
+    previous: usize,
+    class: ColorClass,
+}
+
+#[derive(Clone, Copy)]
+struct ColorRelation {
+    cond: IntCond,
+    a: EClassId,
+    b: EClassId,
+}
+
+/// Sparse union-by-rank and predicate overlays on the shared base e-graph.
 ///
-/// Uses union-by-rank without path compression so every contextual equality (`a == b` from
-/// dominating `Op::Br` or `Op::Assume`) or contextual constant (`c == true/false`) mutates O(1)
-/// slots and rolls back cleanly on dominator-tree exit with zero scope leakage past merges.
+/// Class updates are versioned by dominator scope. A stale per-class version is skipped
+/// by checking its color against the active frame at that depth. This makes exit a
+/// constant-time frame pop, even when assumptions in the block made many updates.
 struct ScopedCtxEq<'a> {
-    parent: Vec<u32, Alloc<'a>>,
-    rank: Vec<u8, Alloc<'a>>,
-    rep: Vec<u32, Alloc<'a>>,
-    ctx_const: Vec<Option<u128>, Alloc<'a>>,
-    undo: Vec<CtxEqUndo, Alloc<'a>>,
+    active: ColorId,
+    frames: Vec<ColorFrame, Alloc<'a>>,
+    heads: Vec<core::cell::Cell<usize>, Alloc<'a>>,
+    versions: Vec<ColorVersion, Alloc<'a>>,
+    relations: Vec<ColorRelation, Alloc<'a>>,
+    links: Vec<(EClassId, EClassId), Alloc<'a>>,
 }
 
 impl<'a> ScopedCtxEq<'a> {
-    fn new(hint_insts: usize, alloc: Alloc<'a>) -> Self {
-        let cap = hint_insts.saturating_mul(2).max(32);
+    fn new(alloc: Alloc<'a>) -> Self {
         Self {
-            parent: Vec::with_capacity_in(cap, alloc),
-            rank: Vec::with_capacity_in(cap, alloc),
-            rep: Vec::with_capacity_in(cap, alloc),
-            ctx_const: Vec::with_capacity_in(cap, alloc),
-            undo: Vec::new_in(alloc),
+            active: ColorId::ROOT,
+            frames: Vec::new_in(alloc),
+            heads: Vec::new_in(alloc),
+            versions: Vec::new_in(alloc),
+            relations: Vec::new_in(alloc),
+            links: Vec::new_in(alloc),
         }
     }
 
-    #[inline]
-    fn ensure_id(&mut self, id: EClassId) {
-        let target = id.idx().saturating_add(1);
-        while self.parent.len() < target {
-            let next = usize_u32(self.parent.len());
-            self.parent.push(next);
-            self.rank.push(0);
-            self.rep.push(next);
-            self.ctx_const.push(None);
+    fn enter(&mut self, block: u32, edge: bool) -> u32 {
+        let id = ColorId(u32_ix(block));
+        let edge_depth = self.frames.last().map_or(0, |f| f.edge_depth) + u32::from(edge);
+        self.frames.push(ColorFrame {
+            id,
+            parent: self.active,
+            fact_mark: self.relations.len(),
+            link_mark: self.links.len(),
+            edge_depth,
+        });
+        self.active = id;
+        edge_depth
+    }
+
+    fn exit(&mut self) {
+        if let Some(frame) = self.frames.pop() {
+            self.active = frame.parent;
+            self.relations.truncate(frame.fact_mark);
+            self.links.truncate(frame.link_mark);
         }
     }
 
-    #[inline]
-    fn mark(&self) -> usize {
-        self.undo.len()
-    }
-
-    #[inline]
-    fn rollback(&mut self, mark: usize) {
-        while self.undo.len() > mark {
-            if let Some(entry) = self.undo.pop() {
-                match entry {
-                    CtxEqUndo::Union {
-                        child,
-                        parent,
-                        old_parent_rank,
-                        old_parent_rep,
-                        old_parent_const,
-                    } => {
-                        if let Some(slot) = self.parent.get_mut(u32_ix(child)) {
-                            *slot = child;
-                        }
-                        if let Some(slot) = self.rank.get_mut(u32_ix(parent)) {
-                            *slot = old_parent_rank;
-                        }
-                        if let Some(slot) = self.rep.get_mut(u32_ix(parent)) {
-                            *slot = old_parent_rep;
-                        }
-                        if let Some(slot) = self.ctx_const.get_mut(u32_ix(parent)) {
-                            *slot = old_parent_const;
-                        }
-                    }
-                    CtxEqUndo::SetConst { root, old_const } => {
-                        if let Some(slot) = self.ctx_const.get_mut(u32_ix(root)) {
-                            *slot = old_const;
-                        }
-                    }
-                }
+    fn version(&self, class: EClassId) -> usize {
+        let Some(head) = self.heads.get(class.idx()) else { return usize::MAX };
+        let mut index = head.get();
+        while let Some(version) = self.versions.get(index) {
+            if self.frames.get(version.depth).is_some_and(|f| f.id == version.frame) {
+                break;
             }
+            index = version.previous;
         }
+        // A popped scope can never become active again in the dominator DFS.
+        head.set(index);
+        index
     }
 
-    #[inline]
-    fn find_root(&self, x: EClassId) -> EClassId {
-        let mut cur = x.0;
-        while let Some(&p) = self.parent.get(u32_ix(cur)) {
-            if p == cur {
-                return EClassId(cur);
-            }
-            cur = p;
+    fn class(&self, id: EClassId) -> ColorClass {
+        self.versions.get(self.version(id)).map_or(
+            ColorClass { parent: id, rank: 0, rep: id, constant: None },
+            |v| v.class,
+        )
+    }
+
+    fn update(&mut self, id: EClassId, class: ColorClass) {
+        while self.heads.len() <= id.idx() {
+            self.heads.push(core::cell::Cell::new(usize::MAX));
         }
-        EClassId(cur)
+        let previous = self.version(id);
+        if let Some(version) = self.versions.get_mut(previous)
+            && version.frame == self.active
+        {
+            version.class = class;
+            return;
+        }
+        let index = self.versions.len();
+        self.versions.push(ColorVersion {
+            frame: self.active,
+            depth: self.frames.len() - 1,
+            previous,
+            class,
+        });
+        self.heads[id.idx()].set(index);
+    }
+
+    fn root(&self, eg: &AeGraph<'_>, x: EClassId) -> (EClassId, ColorClass) {
+        let mut cur = eg.find_const(x);
+        loop {
+            let class = self.class(cur);
+            if class.parent == cur {
+                return (cur, class);
+            }
+            cur = class.parent;
+        }
     }
 
     #[inline]
     fn rep_of(&self, x: EClassId, eg: &AeGraph<'_>) -> EClassId {
-        let xr = eg.find_const(x);
-        let r = self.find_root(xr);
-        let rep = EClassId(self.rep.get(r.idx()).copied().unwrap_or(r.0));
-        eg.find_const(rep)
+        eg.find_const(self.root(eg, x).1.rep)
     }
 
     #[inline]
     fn const_of(&self, x: EClassId, eg: &AeGraph<'_>) -> Option<u128> {
-        let xr = eg.find_const(x);
-        let r = self.find_root(xr);
-        let rep = EClassId(self.rep.get(r.idx()).copied().unwrap_or(r.0));
-        self.ctx_const
-            .get(r.idx())
-            .copied()
-            .flatten()
-            .or_else(|| eg.const_of(rep))
-            .or_else(|| eg.const_of(xr))
+        let class = self.root(eg, x).1;
+        class.constant.or_else(|| eg.const_of(class.rep))
     }
 
-    #[inline]
     fn set_const(&mut self, x: EClassId, val: u128, eg: &AeGraph<'_>) {
-        let xr = eg.find_const(x);
-        if eg.const_of(xr).is_some() {
-            return;
-        }
-        self.ensure_id(xr);
-        let r = self.find_root(xr);
-        let ri = r.idx();
-        let Some(&old_const) = self.ctx_const.get(ri) else { return };
-        if old_const == Some(val) {
-            return;
-        }
-        self.undo.push(CtxEqUndo::SetConst { root: r.0, old_const });
-        if let Some(slot) = self.ctx_const.get_mut(ri) {
-            *slot = Some(val);
+        let (root, mut class) = self.root(eg, x);
+        if class.constant.is_none() && eg.const_of(class.rep).is_none() {
+            class.constant = Some(val);
+            self.update(root, class);
         }
     }
 
-    /// Merges the contextual equivalence classes of `a` and `b`.
-    /// Returns `Some((displaced_rep, chosen_rep, merged_const))` when two distinct classes merged.
-    fn union(
-        &mut self,
+    fn union(&mut self, a: EClassId, b: EClassId, eg: &AeGraph<'_>) {
+        let (ra, ca) = self.root(eg, a);
+        let (rb, cb) = self.root(eg, b);
+        if ra == rb {
+            return;
+        }
+        let const_a = ca.constant.or_else(|| eg.const_of(ca.rep));
+        let const_b = cb.constant.or_else(|| eg.const_of(cb.rep));
+        if let (Some(a), Some(b)) = (const_a, const_b)
+            && a != b
+        {
+            return;
+        }
+        let (parent, mut parent_class, child, mut child_class) = if ca.rank >= cb.rank {
+            (ra, ca, rb, cb)
+        } else {
+            (rb, cb, ra, ca)
+        };
+        child_class.parent = parent;
+        if ca.rank == cb.rank {
+            parent_class.rank = parent_class.rank.saturating_add(1);
+        }
+        // The earlier representative dominates both equality operands at the assertion site.
+        let rep_a = eg.find_const(ca.rep);
+        let rep_b = eg.find_const(cb.rep);
+        parent_class.rep = match (eg.const_of(rep_a), eg.const_of(rep_b)) {
+            (Some(_), None) => rep_a,
+            (None, Some(_)) => rep_b,
+            _ if rep_a.0 <= rep_b.0 => rep_a,
+            _ => rep_b,
+        };
+        parent_class.constant = const_a.or(const_b);
+        self.links.push((ca.rep, cb.rep));
+        self.update(child, child_class);
+        self.update(parent, parent_class);
+    }
+
+    fn record_relation(&mut self, cond: IntCond, a: EClassId, b: EClassId) {
+        self.relations.push(ColorRelation { cond, a, b });
+    }
+
+    fn aliases<'b>(
+        &'b self,
+        rep: EClassId,
+        eg: &'b AeGraph<'_>,
+    ) -> impl Iterator<Item = EClassId> + 'b {
+        core::iter::once(rep).chain(
+            self.links.iter().copied()
+                .flat_map(|(a, b)| [a, b])
+                .filter(move |&alias| alias != rep && self.rep_of(alias, eg) == rep),
+        )
+    }
+
+    fn proves_comparison(
+        &self,
+        eg: &AeGraph<'_>,
+        cond: IntCond,
         a: EClassId,
         b: EClassId,
-        eg: &AeGraph<'_>,
-    ) -> Option<(EClassId, EClassId, Option<u128>)> {
-        let ar = eg.find_const(a);
-        let br = eg.find_const(b);
-        self.ensure_id(ar);
-        self.ensure_id(br);
-        let ra = self.find_root(ar);
-        let rb = self.find_root(br);
-        if ra == rb {
-            return None;
-        }
-        let rai = ra.idx();
-        let rbi = rb.idx();
-        let (Some(&rank_a), Some(&rank_b)) = (self.rank.get(rai), self.rank.get(rbi)) else {
-            return None;
+        width: Option<u32>,
+    ) -> Option<bool> {
+        let a = self.rep_of(a, eg);
+        let b = self.rep_of(b, eg);
+        let ca = self.const_of(a, eg);
+        let cb = self.const_of(b, eg);
+        let (cond, a, ca, b, cb) = if ca.is_some() && cb.is_none() {
+            (swap_cond(cond), b, cb, a, ca)
+        } else {
+            (cond, a, ca, b, cb)
         };
-        let (Some(&rep_a_raw), Some(&rep_b_raw)) = (self.rep.get(rai), self.rep.get(rbi)) else {
-            return None;
+        let same = |x, cx: Option<u128>, y, cy| {
+            x == y || (cx.is_some() && cx == cy && eg.ty_of(x) == eg.ty_of(y))
         };
-        let rep_a = eg.find_const(EClassId(rep_a_raw));
-        let rep_b = eg.find_const(EClassId(rep_b_raw));
-        let ca = self.ctx_const.get(rai).copied().flatten().or_else(|| eg.const_of(rep_a));
-        let cb = self.ctx_const.get(rbi).copied().flatten().or_else(|| eg.const_of(rep_b));
-        if let (Some(va), Some(vb)) = (ca, cb)
-            && va != vb
-        {
-            return None;
+        for fact in self.relations.iter().rev() {
+            let left = self.rep_of(fact.a, eg);
+            let right = self.rep_of(fact.b, eg);
+            let lc = self.const_of(left, eg);
+            let rc = self.const_of(right, eg);
+            let (fact_cond, other, other_const) = if same(a, ca, left, lc) {
+                (fact.cond, right, rc)
+            } else if same(a, ca, right, rc) {
+                (swap_cond(fact.cond), left, lc)
+            } else {
+                continue;
+            };
+            if same(b, cb, other, other_const)
+                && let Some(result) = implies(fact_cond, cond)
+            {
+                return Some(result);
+            }
+            if let (Some(width), Some(fact_constant), Some(query_constant)) =
+                (width, other_const, cb)
+                && let Some(result) =
+                    eval_const_range(fact_cond, fact_constant, cond, query_constant, width)
+            {
+                return Some(result);
+            }
         }
-
-        let (parent, child) = if rank_a >= rank_b { (ra, rb) } else { (rb, ra) };
-        let pi = parent.idx();
-        let ci = child.idx();
-        let old_parent_rank = self.rank.get(pi).copied().unwrap_or(0);
-        let old_parent_rep = self.rep.get(pi).copied().unwrap_or(parent.0);
-        let old_parent_const = self.ctx_const.get(pi).copied().flatten();
-
-        self.undo.push(CtxEqUndo::Union {
-            child: child.0,
-            parent: parent.0,
-            old_parent_rank,
-            old_parent_rep,
-            old_parent_const,
-        });
-
-        if let Some(slot) = self.parent.get_mut(ci) {
-            *slot = parent.0;
-        }
-        if rank_a == rank_b
-            && let Some(slot) = self.rank.get_mut(pi)
-        {
-            *slot = old_parent_rank.saturating_add(1);
-        }
-        // Prefer a globally constant representative, else the smaller (earlier dominating) e-class id.
-        let (chosen_rep, displaced_rep) = match (
-            eg.const_of(rep_a).is_some(),
-            eg.const_of(rep_b).is_some(),
-        ) {
-            (true, false) => (rep_a, rep_b),
-            (false, true) => (rep_b, rep_a),
-            _ if rep_a.0 <= rep_b.0 => (rep_a, rep_b),
-            _ => (rep_b, rep_a),
-        };
-        let merged_const = ca.or(cb);
-        if let Some(slot) = self.rep.get_mut(pi) {
-            *slot = chosen_rep.0;
-        }
-        if let Some(slot) = self.ctx_const.get_mut(pi) {
-            *slot = merged_const;
-        }
-        Some((displaced_rep, chosen_rep, merged_const))
+        None
     }
 }
 
-/// If `idom_b` ends in `Op::Br(cond, then_blk, else_blk)` with distinct targets and EVERY path
-/// entering `b` must first traverse the single branch edge `idom_b -> b` (all reachable preds of
-/// `b` are either `idom_b` or back-edges dominated by `b`), returns `Some((cond, branch_truth))`.
+/// If `idom_b` ends in `Op::Br(cond, then_blk, else_blk)` with distinct targets and `b` has
+/// exactly one predecessor, returns `Some((cond, branch_truth))`.
 fn dominating_br_edge_fact(
     view: &View<'_>,
     dom: &CfgAnalysis<Alloc<'_>>,
@@ -1320,19 +1131,14 @@ fn dominating_br_edge_fact(
     } else {
         return None;
     };
-    let preds = dom.preds(b);
-    if preds.is_empty() || !preds.iter().all(|&p| p == idom_b || dom.dominates(b, p)) {
+    if dom.preds(b) != [idom_b] {
         return None;
     }
     Some((cond_raw, branch_truth))
 }
 
 /// Enters a dominator-scoped contextual fact (`cond_cls == truth`) from an `Op::Assume` or a
-/// dominating `Op::Br` edge into both [`ScopedCtxEq`] and [`DiseqTable`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "contextual fact propagator takes disjoint read-only IR/e-graph slices alongside mutable ScopedCtxEq and DiseqTable"
-)]
+/// dominating `Op::Br` edge into the active color.
 fn assert_contextual_fact<'a>(
     view: &View<'_>,
     eg: &AeGraph<'a>,
@@ -1340,14 +1146,13 @@ fn assert_contextual_fact<'a>(
     cond_cls: EClassId,
     truth: bool,
     ctx_eq: &mut ScopedCtxEq<'a>,
-    diseq: &mut DiseqTable<'a>,
     depth: u8,
 ) {
     if depth >= 4 {
         return;
     }
     let cond_root = eg.find_const(cond_cls);
-    if eg.ty_of(cond_root) != Ty::I1.0 || eg.const_of(cond_root).is_some() {
+    if eg.ty_of(cond_root) != Ty::I1.0 || ctx_eq.const_of(cond_root, eg).is_some() {
         return;
     }
     let cond_rep = ctx_eq.rep_of(cond_root, eg);
@@ -1362,7 +1167,6 @@ fn assert_contextual_fact<'a>(
             inner,
             !truth,
             ctx_eq,
-            diseq,
             depth.saturating_add(1),
         );
         return;
@@ -1393,7 +1197,7 @@ fn assert_contextual_fact<'a>(
                 return;
             };
             let op_ty = Ty(eg.ty_of(a0));
-            if !op_ty.is_scalar() || eg.ty_of(b0) != op_ty.0 {
+            if !op_ty.is_scalar() || !(op_ty.is_int() || op_ty.is_ptr()) || eg.ty_of(b0) != op_ty.0 {
                 return;
             }
             let a = ctx_eq.rep_of(a0, eg);
@@ -1428,7 +1232,6 @@ fn assert_contextual_fact<'a>(
                             inner,
                             kb == 1,
                             ctx_eq,
-                            diseq,
                             depth.saturating_add(1),
                         );
                     } else if let Some(ka) = ca
@@ -1442,15 +1245,10 @@ fn assert_contextual_fact<'a>(
                             inner,
                             ka == 1,
                             ctx_eq,
-                            diseq,
                             depth.saturating_add(1),
                         );
                     }
-                    if let Some((displaced_rep, chosen_rep, merged_const)) =
-                        ctx_eq.union(a, b, eg)
-                    {
-                        diseq.propagate_eq(displaced_rep, chosen_rep, merged_const);
-                    }
+                    ctx_eq.union(a, b, eg);
                 }
                 IntCond::Ne => {
                     if let Some(kb) = cb
@@ -1464,7 +1262,6 @@ fn assert_contextual_fact<'a>(
                             inner,
                             kb == 0,
                             ctx_eq,
-                            diseq,
                             depth.saturating_add(1),
                         );
                     } else if let Some(ka) = ca
@@ -1478,17 +1275,13 @@ fn assert_contextual_fact<'a>(
                             inner,
                             ka == 0,
                             ctx_eq,
-                            diseq,
                             depth.saturating_add(1),
                         );
                     }
-                    diseq.insert_neq(a, b, ca, cb);
+                    ctx_eq.record_relation(eff, a, b);
                 }
-                // Every strict ordering `a < b` or `a > b` also implies `a != b`.
-                IntCond::Ult | IntCond::Ugt | IntCond::Slt | IntCond::Sgt => {
-                    diseq.insert_neq(a, b, ca, cb);
-                }
-                IntCond::Ule | IntCond::Uge | IntCond::Sle | IntCond::Sge => {}
+                _ if op_ty.is_int() => ctx_eq.record_relation(eff, a, b),
+                _ => {}
             }
         }
         Op::Not => {
@@ -1502,7 +1295,6 @@ fn assert_contextual_fact<'a>(
                     inner,
                     !truth,
                     ctx_eq,
-                    diseq,
                     depth.saturating_add(1),
                 );
             }
@@ -1522,7 +1314,6 @@ fn assert_contextual_fact<'a>(
                         a0,
                         !truth,
                         ctx_eq,
-                        diseq,
                         depth.saturating_add(1),
                     );
                 } else if ca == Some(1) {
@@ -1533,7 +1324,6 @@ fn assert_contextual_fact<'a>(
                         b0,
                         !truth,
                         ctx_eq,
-                        diseq,
                         depth.saturating_add(1),
                     );
                 }
@@ -1551,7 +1341,6 @@ fn assert_contextual_fact<'a>(
                         a0,
                         true,
                         ctx_eq,
-                        diseq,
                         depth.saturating_add(1),
                     );
                 }
@@ -1563,7 +1352,6 @@ fn assert_contextual_fact<'a>(
                         b0,
                         true,
                         ctx_eq,
-                        diseq,
                         depth.saturating_add(1),
                     );
                 }
@@ -1581,7 +1369,6 @@ fn assert_contextual_fact<'a>(
                         a0,
                         false,
                         ctx_eq,
-                        diseq,
                         depth.saturating_add(1),
                     );
                 }
@@ -1593,7 +1380,6 @@ fn assert_contextual_fact<'a>(
                         b0,
                         false,
                         ctx_eq,
-                        diseq,
                         depth.saturating_add(1),
                     );
                 }
@@ -2258,12 +2044,11 @@ pub fn aegraph_optimize<'a>(
 
     let mut eg = AeGraph::new(len, alloc);
     let mut gvn = ScopedGvn::new(len, alloc);
-    // Dominator-scoped contextual equivalence/constant overlay (`ScopedCtxEq`) and POPL '25 native
-    // disequality graph (`DiseqTable`), rolled back cleanly on dominator-tree scope exit.
-    let mut ctx_eq = ScopedCtxEq::new(len, alloc);
-    let mut diseq = DiseqTable::new(len, alloc);
+    let mut ctx_eq = ScopedCtxEq::new(alloc);
     // Contextually-known constant condition/scrutinee recorded at `Op::Br`/`Op::Switch` sites.
     let mut term_const: Vec<Option<u128>, Alloc<'a>> = Vec::from_elem_in(None, len, alloc);
+    let mut contextual_value = Vec::from_elem_in(false, len, alloc);
+    let mut contextual_term = Vec::from_elem_in(false, len, alloc);
     // Maps each original LIR instruction index -> its canonical e-class id (or `NONE` if unreachable).
     let mut inst_class: Vec<u32, Alloc<'a>> = Vec::from_elem_in(NONE, len, alloc);
     // Intersected flags for deduplicated original instructions.
@@ -2288,8 +2073,6 @@ pub fn aegraph_optimize<'a>(
             gvn_mark: usize,
             mem_mark: usize,
             pure_mark: usize,
-            eq_mark: usize,
-            diseq_mark: DiseqMark,
         },
     }
     let mut dfs: Vec<Frame, Alloc<'a>> = Vec::with_capacity_in(blocks.saturating_mul(2), alloc);
@@ -2299,11 +2082,10 @@ pub fn aegraph_optimize<'a>(
 
     while let Some(frame) = dfs.pop() {
         match frame {
-            Frame::Exit { gvn_mark, mem_mark, pure_mark, eq_mark, diseq_mark } => {
+            Frame::Exit { gvn_mark, mem_mark, pure_mark } => {
                 gvn.rollback(gvn_mark);
                 pure_calls.truncate(pure_mark);
-                ctx_eq.rollback(eq_mark);
-                diseq.rollback(diseq_mark);
+                ctx_eq.exit();
                 mem_known.clear();
                 if let Some(saved) = mem_saved.get(mem_mark..) {
                     mem_known.extend_from_slice(saved);
@@ -2314,34 +2096,25 @@ pub fn aegraph_optimize<'a>(
                 let gvn_mark = gvn.mark();
                 let mem_mark = mem_saved.len();
                 let pure_mark = pure_calls.len();
-                let eq_mark = ctx_eq.mark();
-                let diseq_mark = diseq.mark();
                 mem_saved.extend_from_slice(&mem_known);
-                dfs.push(Frame::Exit { gvn_mark, mem_mark, pure_mark, eq_mark, diseq_mark });
+                dfs.push(Frame::Exit { gvn_mark, mem_mark, pure_mark });
                 for &child in dom.dom_children(b).iter().rev() {
                     dfs.push(Frame::Enter(child));
                 }
 
-                // Enter dominating `Op::Br` edge predicate (`a == b` on true edge, `a != b` on
-                // false edge) into `ScopedCtxEq` + `DiseqTable` for `b`'s dominator subtree.
-                if b != 0 {
-                    let idom_b = dom.idom(b);
-                    if idom_b != NONE
-                        && idom_b != b
-                        && let Some((br_cond, branch_truth)) =
-                            dominating_br_edge_fact(&view, &dom, idom_b, b)
-                        && let Some(cond_cid) = inst_class.get(u32_ix(br_cond)).copied()
+                let idom_b = dom.idom(b);
+                let edge = (b != 0 && idom_b != NONE && idom_b != b)
+                    .then(|| dominating_br_edge_fact(&view, &dom, idom_b, b))
+                    .flatten();
+                let color_depth = ctx_eq.enter(b, edge.is_some());
+                if let Some((br_cond, branch_truth)) = edge {
+                    stats.colors_entered = stats.colors_entered.saturating_add(1);
+                    stats.max_color_depth = stats.max_color_depth.max(color_depth);
+                    if let Some(&cond_cid) = inst_class.get(u32_ix(br_cond))
                         && cond_cid != NONE
                     {
                         assert_contextual_fact(
-                            &view,
-                            &eg,
-                            &inst_class,
-                            EClassId(cond_cid),
-                            branch_truth,
-                            &mut ctx_eq,
-                            &mut diseq,
-                            0,
+                            &view, &eg, &inst_class, EClassId(cond_cid), branch_truth, &mut ctx_eq, 0,
                         );
                     }
                 }
@@ -2484,7 +2257,7 @@ pub fn aegraph_optimize<'a>(
                     }
 
                     // Record dominator-scoped contextual assumptions (`Op::Assume`) immediately
-                    // into `ScopedCtxEq` + `DiseqTable` for subsequent ops in `b` and `b`'s subtree.
+                    // for subsequent ops in `b` and `b`'s subtree.
                     if op == Op::Assume {
                         let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                         if let Some(slot) = inst_class.get_mut(inst) {
@@ -2500,7 +2273,6 @@ pub fn aegraph_optimize<'a>(
                                 cond_cls,
                                 true,
                                 &mut ctx_eq,
-                                &mut diseq,
                                 0,
                             );
                         }
@@ -2521,6 +2293,8 @@ pub fn aegraph_optimize<'a>(
                             && let Some(slot) = term_const.get_mut(inst)
                         {
                             *slot = Some(cv);
+                            contextual_term[inst] = eg.const_of(cond_cls).is_none()
+                                || contextual_value[u32_ix(cond_raw)];
                         }
                         continue;
                     }
@@ -2536,11 +2310,13 @@ pub fn aegraph_optimize<'a>(
                             && let Some(slot) = term_const.get_mut(inst)
                         {
                             *slot = Some(sv);
+                            contextual_term[inst] = eg.const_of(scrut_cls).is_none()
+                                || contextual_value[u32_ix(scrut_raw)];
                         }
                         continue;
                     }
-                    // Deduplicate `Op::Null` and `Op::SlotAddr` so pointer `Icmp` / `DiseqTable`
-                    // sees canonical allocation e-classes in O(1).
+                    // Deduplicate `Op::Null` and `Op::SlotAddr` so pointer comparisons see
+                    // canonical allocation e-classes.
                     if op == Op::Null && ty == Ty::PTR {
                         let key = GvnKey {
                             op: Op::Null.to_byte(),
@@ -2816,7 +2592,11 @@ pub fn aegraph_optimize<'a>(
 
                             // 3. Scoped GVN lookup/insert.
                             let key = GvnKey { op: op.to_byte(), cond: 0, ty: ty.0, a: a.0, b: 0, c: 0 };
-                            if let Some(prev) = gvn.lookup(key) {
+                            let base_hit = gvn.lookup(GvnKey { a: a_raw.0, ..key });
+                            if let Some(prev) = base_hit.or_else(|| {
+                                (a != a_raw).then(|| gvn.lookup(key)).flatten()
+                                    .or_else(|| gvn.lookup_color_unary(key, &ctx_eq, &eg))
+                            }) {
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
@@ -2825,7 +2605,10 @@ pub fn aegraph_optimize<'a>(
                                     }
                                     continue;
                                 }
-                                intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
+                                if base_hit.is_some() {
+                                    intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
+                                }
+                                note_contextual_rewrite(base_hit.is_none(), &mut contextual_value[inst], &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = prev_root.0;
                                 }
@@ -2901,6 +2684,12 @@ pub fn aegraph_optimize<'a>(
                             let b = ctx_eq.rep_of(b_raw, &eg);
                             let ca = ctx_eq.const_of(a, &eg);
                             let cb = ctx_eq.const_of(b, &eg);
+                            let contextual_operands = a != a_raw
+                                || b != b_raw
+                                || ca != eg.const_of(a_raw)
+                                || cb != eg.const_of(b_raw)
+                                || contextual_value[u32_ix(ra)]
+                                || contextual_value[u32_ix(rb)];
                             let safe_div = is_trap_free_div_rem(op, cb, mask);
                             if safe_div && matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) {
                                 if let Some(slot) = trap_free.get_mut(inst) {
@@ -2913,6 +2702,7 @@ pub fn aegraph_optimize<'a>(
                                 && safe_div
                                 && let Some(res) = eval_int_binary(op, va, vb, bits)
                             {
+                                note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -3031,6 +2821,7 @@ pub fn aegraph_optimize<'a>(
                             }
 
                             if let Some(target) = folded_cls {
+                                note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                 if let Some(cv) = ctx_eq.const_of(target, &eg) {
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -3048,6 +2839,7 @@ pub fn aegraph_optimize<'a>(
                                 continue;
                             }
                             if let Some(cval) = folded_const {
+                                note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cval, &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = c.0;
@@ -3095,9 +2887,19 @@ pub fn aegraph_optimize<'a>(
                             }
 
                             // 4. Scoped hash-consing GVN lookup (commutative ops canonicalized by e-class id).
-                            let (ka, kb) = if is_commutative(op) && a.0 > b.0 { (b, a) } else { (a, b) };
-                            let key = GvnKey { op: op.to_byte(), cond: 0, ty: ty.0, a: ka.0, b: kb.0, c: 0 };
-                            if let Some(prev) = gvn.lookup(key) {
+                            let key = GvnKey::binary(op, ty, a, b);
+                            let base_key = GvnKey::binary(op, ty, a_raw, b_raw);
+                            let base_hit = gvn.lookup(base_key);
+                            if let Some(prev) = base_hit.or_else(|| {
+                                (key != base_key)
+                                    .then(|| gvn.lookup(key))
+                                    .flatten()
+                                    .or_else(|| gvn.lookup_color_binary(op, ty, a, b, &ctx_eq, &eg))
+                            }) {
+                                if base_hit.is_none() {
+                                    stats.contextual_equalities_rewritten =
+                                        stats.contextual_equalities_rewritten.saturating_add(1);
+                                }
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
@@ -3112,7 +2914,9 @@ pub fn aegraph_optimize<'a>(
                                     }
                                     continue;
                                 }
-                                intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
+                                if base_hit.is_some() {
+                                    intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
+                                }
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = prev_root.0;
                                 }
@@ -3376,7 +3180,11 @@ pub fn aegraph_optimize<'a>(
                                 continue;
                             }
                             let key = GvnKey { op: op.to_byte(), cond: 0, ty: ty.0, a: a.0, b: 0, c: 0 };
-                            if let Some(prev) = gvn.lookup(key) {
+                            let base_hit = gvn.lookup(GvnKey { a: a_raw.0, ..key });
+                            if let Some(prev) = base_hit.or_else(|| {
+                                (a != a_raw).then(|| gvn.lookup(key)).flatten()
+                                    .or_else(|| gvn.lookup_color_unary(key, &ctx_eq, &eg))
+                            }) {
                                 let prev_root = eg.find(prev);
                                 if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv & mask, &mut stats);
@@ -3385,7 +3193,10 @@ pub fn aegraph_optimize<'a>(
                                     }
                                     continue;
                                 }
-                                intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
+                                if base_hit.is_some() {
+                                    intersect_owner_flags(&eg, prev_root, flags.0, &mut flags_and);
+                                }
+                                note_contextual_rewrite(base_hit.is_none(), &mut contextual_value[inst], &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
                                     *slot = prev_root.0;
                                 }
@@ -3526,11 +3337,17 @@ pub fn aegraph_optimize<'a>(
                                 let b = ctx_eq.rep_of(b_raw, &eg);
                                 let ca = ctx_eq.const_of(a, &eg);
                                 let cb = ctx_eq.const_of(b, &eg);
+                                let width = scalar_int_bits(op_ty, ptr_bits).map(|(bits, _)| bits);
+                                let contextual_operands = ca != eg.const_of(a_raw)
+                                    || cb != eg.const_of(b_raw)
+                                    || contextual_value[u32_ix(ra)]
+                                    || contextual_value[u32_ix(rb)];
                                 if ty == Ty::I1 {
                                     // 1. Exact constant comparison fold (including contextually known constants).
                                     if let (Some(va), Some(vb)) = (ca, cb)
-                                        && let Some((op_bits, _)) = scalar_int_bits(op_ty, ptr_bits)
+                                        && let Some(op_bits) = width
                                     {
+                                        note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                         let truth = u128::from(eval_int_cmp(cond, va, vb, op_bits));
                                         let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
                                         if let Some(slot) = inst_class.get_mut(inst) {
@@ -3546,6 +3363,7 @@ pub fn aegraph_optimize<'a>(
                                             || a_raw == b_raw
                                             || matches!(cond, IntCond::Eq | IntCond::Ne))
                                     {
+                                        note_contextual_rewrite(a_raw != b_raw, &mut contextual_value[inst], &mut stats);
                                         let truth = match cond {
                                             IntCond::Eq
                                             | IntCond::Ule
@@ -3565,14 +3383,23 @@ pub fn aegraph_optimize<'a>(
                                         stats.rewrites = stats.rewrites.saturating_add(1);
                                         continue;
                                     }
-                                    // 3. POPL '25 native disequality graph (`DiseqTable`): fold
-                                    //    `icmp eq(a, b) -> 0` and `icmp ne(a, b) -> 1` in O(1) for
-                                    //    proven `a != b`, `x != k`, and distinct non-ZST stack slots / null.
-                                    if op_ty.is_scalar()
-                                        && matches!(cond, IntCond::Eq | IntCond::Ne)
-                                        && diseq.is_neq(&view, &eg, a, b, ca, cb)
+                                    // 3. Match exact, swapped or implied comparisons against edge facts.
+                                    let contextual_truth = if width.is_some()
+                                        || (op_ty == Ty::PTR && matches!(cond, IntCond::Eq | IntCond::Ne))
                                     {
-                                        let truth = u128::from(cond == IntCond::Ne);
+                                        ctx_eq.proves_comparison(&eg, cond, a, b, width)
+                                    } else {
+                                        None
+                                    };
+                                    let distinct_allocations = matches!(cond, IntCond::Eq | IntCond::Ne)
+                                        && is_distinct_slot_or_null(&view, &eg, a, b);
+                                    if let Some(truth) = contextual_truth
+                                        .or_else(|| distinct_allocations.then_some(cond == IntCond::Ne))
+                                    {
+                                        let context_used = contextual_truth.is_some()
+                                            || !is_distinct_slot_or_null(&view, &eg, a_raw, b_raw);
+                                        note_contextual_rewrite(context_used, &mut contextual_value[inst], &mut stats);
+                                        let truth = u128::from(truth);
                                         let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
                                         if let Some(slot) = inst_class.get_mut(inst) {
                                             *slot = c.0;
@@ -3610,6 +3437,8 @@ pub fn aegraph_optimize<'a>(
                                     if let Some(inner) = bool_folded {
                                         let inner_rep = ctx_eq.rep_of(inner, &eg);
                                         if let Some(cv) = ctx_eq.const_of(inner_rep, &eg) {
+                                            let context_used = contextual_operands || eg.const_of(inner) != Some(cv);
+                                            note_contextual_rewrite(context_used, &mut contextual_value[inst], &mut stats);
                                             let c = register_folded_int(
                                                 &mut eg,
                                                 &mut gvn,
@@ -3647,6 +3476,10 @@ pub fn aegraph_optimize<'a>(
                                     if let Some(prev) = gvn.lookup(key) {
                                         let prev_root = eg.find(prev);
                                         if let Some(cv) = ctx_eq.const_of(prev_root, &eg) {
+                                            let context_used = contextual_operands
+                                                || a != a_raw || b != b_raw
+                                                || eg.const_of(prev_root) != Some(cv);
+                                            note_contextual_rewrite(context_used, &mut contextual_value[inst], &mut stats);
                                             let c = register_folded_int(
                                                 &mut eg,
                                                 &mut gvn,
@@ -4036,6 +3869,7 @@ pub fn aegraph_optimize<'a>(
         &eg,
         &inst_class,
         &term_const,
+        &contextual_term,
         &flags_and,
         &inst_kept,
         &trap_free,
@@ -4053,6 +3887,14 @@ fn intersect_owner_flags(eg: &AeGraph<'_>, root: EClassId, flags: u8, flags_and:
         && let Some(slot) = flags_and.get_mut(u32_ix(owner))
     {
         *slot &= flags;
+    }
+}
+
+fn note_contextual_rewrite(used_color: bool, value: &mut bool, stats: &mut AegraphStats) {
+    if used_color {
+        *value = true;
+        stats.contextual_equalities_rewritten =
+            stats.contextual_equalities_rewritten.saturating_add(1);
     }
 }
 
@@ -4498,6 +4340,7 @@ fn elaborate<'a>(
     eg: &AeGraph<'a>,
     inst_class: &[u32],
     term_const: &[Option<u128>],
+    contextual_term: &[bool],
     flags_and: &[u8],
     inst_kept: &[bool],
     trap_free: &[bool],
@@ -4656,6 +4499,27 @@ fn elaborate<'a>(
                     blk_work.push(succ);
                 }
             });
+        }
+    }
+    for (b, &reachable) in reached.iter().enumerate() {
+        let term = view.terminator(Block(usize_u32(b)));
+        if !reachable || !contextual_term[term] {
+            continue;
+        }
+        let Some((taken, _, _)) = jump_choice[term] else { continue };
+        stats.contextual_branches_folded = stats.contextual_branches_folded.saturating_add(1);
+        if view.op(term) == Op::Br {
+            let is_trap = |block| {
+                matches!(view.op(view.terminator(Block(block))), Op::Trap | Op::Unreachable)
+            };
+            if !is_trap(taken) {
+                crate::cfg::for_each_succ(view, usize_u32(b), |succ| {
+                    if succ != taken && is_trap(succ) {
+                        stats.contextual_checks_eliminated =
+                            stats.contextual_checks_eliminated.saturating_add(1);
+                    }
+                });
+            }
         }
     }
     let mut block_map = Vec::from_elem_in(NONE, blocks, alloc);
@@ -5334,6 +5198,9 @@ fn emit_orig_inst(
     let _ = RefKind::Func;
     push_raw_inst(func, op, flags, ty, data, attr, loc)
 }
+
+#[cfg(test)]
+mod context_tests;
 
 #[cfg(test)]
 mod tests {
