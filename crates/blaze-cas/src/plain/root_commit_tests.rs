@@ -47,7 +47,7 @@ fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
         // path's cache setting) a power cut may tear a segment the manifest names, which the
         // read path reports as `Changed`; that is the cache's promise, not this one's.
         durable: true,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: super::Liveness::Everything,

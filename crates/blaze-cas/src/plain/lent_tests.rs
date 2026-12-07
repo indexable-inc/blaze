@@ -34,7 +34,7 @@ fn cfg(n: u64, root: &blaze_mem::Frame) -> PlainConfig<&blaze_mem::Frame> {
         boot: 1,
         nonce: 700 + n,
         durable: false,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: super::super::Liveness::Everything,

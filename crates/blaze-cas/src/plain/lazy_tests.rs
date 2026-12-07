@@ -42,7 +42,7 @@ pub(super) fn cfg(n: u64, boot: u64, root: &Frame) -> PlainConfig<&Frame> {
         boot,
         nonce: 500 + n,
         durable: false,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: super::Liveness::Everything,

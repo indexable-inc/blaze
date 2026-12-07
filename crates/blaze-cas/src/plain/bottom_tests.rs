@@ -116,10 +116,8 @@ fn value(n: u32) -> Vec<u8> {
 }
 
 fn cfg(opens: u64) -> PlainConfig<System> {
-    let mut path = Vec::new_in(System);
-    path.extend_from_slice(b"/sim");
-    let mut machine = Vec::new_in(System);
-    machine.push(path);
+    let mut machine = PlainConfig::empty_machine(System);
+    machine.insert(b"/sim");
     let mut writes = Vec::new_in(System);
     writes.push(Namespace::LOCAL);
     let mut reads = Vec::new_in(System);

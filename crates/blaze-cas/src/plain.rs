@@ -33,12 +33,12 @@
 //!   for the row layout. A segment's id is the first 8 bytes of its digest.
 //! - `seg-<id:016x>`, written once, never changed, and the wire format of the shared cache as
 //!   it lies (nothing of the machine in it): a 128-byte header (`BLPS`, format u32, namespace
-//!   u64, count u32, zero u32, index offset u64, lowest key, highest key, 32 zero); payloads
+//!   u64, 112 zero bytes); payloads
 //!   from 128 at 16-aligned offsets; `count` sorted 48-byte entries (32 key; 8 place:
 //!   offset/16 in bits 0..40, blaze-keyed's `Tag` (u16) in 40..56, zero in 56..64; 4 length;
-//!   4 CRC-32C of key, tag and payload); a 48-byte footer (`BLPE`, count u32, index offset
-//!   u64, the BLAKE3 digest of every byte before the digest). Format 1 (a kind's byte in bits
-//!   56..64) is refused by name, every file of it, never read as empty. Zero records is a valid
+//!   4 CRC-32C of key, tag and payload); a 48-byte EOF footer (`BLE0` for Cold, `BLE1` for Warm,
+//!   `BLE2` for Hot, then count u32, index offset u64, and the BLAKE3 digest of every byte before
+//!   the digest). Zero records is a valid
 //!   segment (176 bytes). The geometry is blaze-keyed's (`store::{HEADER, FOOTER, ENTRY,
 //!   ALIGN}`); [`seal_segment`] and the commit write it through one function, [`check_segment`]
 //!   reads it. A segment never mixes namespaces; one no manifest names
@@ -304,7 +304,7 @@ pub use self::arena::Visibility;
 pub use self::lent::{Aligned16, CommittedLend, Lend, Lent, LentCounts, LentError, Misaligned, NotInPlace, PutTally, first_difference};
 pub use self::snapshot::{Proved, SNAPSHOT_SEGMENTS_MOST, Snapshot, SnapshotError};
 pub use self::driven::{Driven, ExclusiveLock, HeadIdentity, LocalDir, OsPidCheck, lower_this_thread};
-pub use self::format::{Described, Entry, FORMAT, FORMS, PlaceName, SEGMENT_DIGEST, SEGMENT_FORMAT, Segment, check_segment, check_segment_par, describe, find_many, record_crc, seal_segment};
+pub use self::format::{Described, Entry, FORMAT, FORMS, PlaceName, SEGMENT_DIGEST, SEGMENT_FORMAT, Segment, Temperature, check_segment, check_segment_par, describe, find_many, footer, footer_head, footer_temperature, header, record_crc, seal_segment};
 pub use self::par::{Par, Serial};
 pub use self::handle::{LANES_MOST, LaneId, PlainStore};
 pub use self::image::{ImageError, Placement, StartupImage};

@@ -235,7 +235,8 @@ impl Verified {
         }
         checks.full += 1;
         let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
-            (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count)
+            (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count
+                && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == it.seg.temperature)
                 .then_some(())
                 .ok_or(StoreError::Layout { segment, what: "it is a whole segment, but not the one its generation names", at: 0 })
         });
