@@ -37,8 +37,14 @@ dependencies = [
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
+ "blaze-code",
+ "blaze-emit",
  "blaze-format",
+ "blaze-launch-rt",
+ "blaze-lir",
+ "blaze-own",
  "blaze-sim",
+ "blaze-tier",
  "blaze-zir",
 ]
 
@@ -2305,6 +2311,7 @@ name = "blaze-zir"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
+ "blaze-file-items",
  "blaze-format",
  "blaze-own",
  "parser",

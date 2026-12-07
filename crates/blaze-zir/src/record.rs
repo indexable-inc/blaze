@@ -1,16 +1,39 @@
 //! The BZZIR01 root in blaze-format's ordinary aligned, schema-checked envelope.
 //! `open` verifies the envelope once; cross-column validation seals the immutable view.
 use core::mem::offset_of;
+use blaze_file_items::BpTreeView;
 use blaze_format::{FormatError, Persist, Record, SchemaHash, Slice, Writer, WriterIn, field};
 use crate::{CtxNode, Edition, Extensions, Hole, ItemKind, ItemMetadata, ItemSpan, MacroCallExtra, NONE,
-    Origin, RangeU32, ZirFile, ZirTag, blaze_flags, inst_flags, repr_flags};
+    Origin, RangeU32, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags, repr_flags};
 
 pub const MAGIC: [u8; 8] = *b"BZZIR01\0";
+
+#[derive(Clone, Copy)]
+struct ItemTopology<'a> {
+    bytes: &'a [u8],
+    parsed: Option<BpTreeView<'a>>,
+}
+
+impl PartialEq for ItemTopology<'_> {
+    fn eq(&self, other: &Self) -> bool { self.bytes == other.bytes }
+}
+
+impl Eq for ItemTopology<'_> {}
+
+impl<'a> ItemTopology<'a> {
+    fn parse(self) -> Result<BpTreeView<'a>, ZirRecordError> {
+        match self.parsed {
+            Some(tree) => Ok(tree),
+            None => BpTreeView::from_bytes(self.bytes)
+                .map_err(|_| ZirRecordError::Invalid("BPT1 encoding")),
+        }
+    }
+}
 
 blaze_format::record! {
     /// One root shared by source files, body slabs and macro expansion slabs.
     #[derive(Clone, Copy)]
-    pub struct ZirRecord: 2 {
+    pub struct ZirRecord: 3 {
         pub magic: [u8; 8],
         pub settings: u32,
         pub source_len: u32,
@@ -22,6 +45,7 @@ blaze_format::record! {
         pub item_flags: Slice<u16>,
         pub item_metadata: Slice<ItemMetadata>,
         pub item_parent: Slice<u32>,
+        pub item_bp_bytes: Slice<u8>,
         pub item_name: Slice<u32>,
         pub item_disambig: Slice<u32>,
         pub item_sig_range: Slice<RangeU32>,
@@ -57,6 +81,7 @@ pub struct ZirView<'a> {
     pub item_flags: &'a [u16],
     pub item_metadata: &'a [ItemMetadata],
     pub item_parent: &'a [u32],
+    item_topology: ItemTopology<'a>,
     pub item_name: &'a [u32],
     pub item_disambig: &'a [u32],
     pub item_sig_range: &'a [RangeU32],
@@ -90,11 +115,23 @@ impl From<FormatError> for ZirRecordError {
 }
 
 impl ZirFile {
+    /// BPT1 preorder node IDs are item IDs. Top-level items are sibling roots,
+    /// and an empty file has zero nodes. A deferred body has its own forest.
+    pub fn item_bp_tree(&self) -> BpTreeView<'_> { self.view().item_bp_tree() }
+
+    pub fn item_parent(&self, item: u32) -> Option<u32> { self.item_bp_tree().parent(item) }
+    pub fn item_first_child(&self, item: u32) -> Option<u32> { self.item_bp_tree().first_child(item) }
+    pub fn item_next_sibling(&self, item: u32) -> Option<u32> { self.item_bp_tree().next_sibling(item) }
+    pub fn item_subtree_size(&self, item: u32) -> u32 { self.item_bp_tree().subtree_size(item) }
+    pub fn item_depth(&self, item: u32) -> u32 { self.item_bp_tree().depth(item) }
+    pub fn item_lca(&self, left: u32, right: u32) -> Option<u32> { self.item_bp_tree().lca(left, right) }
+
     pub fn view(&self) -> ZirView<'_> {
         ZirView {
             tags: &self.tags, flags: &self.flags, data: &self.data, extra: &self.extra,
             item_kind: &self.item_kind, item_flags: &self.item_flags,
             item_metadata: &self.item_metadata,
+            item_topology: ItemTopology { bytes: &self.item_bp_bytes, parsed: None },
             item_parent: &self.item_parent, item_name: &self.item_name,
             item_disambig: &self.item_disambig, item_sig_range: &self.item_sig_range,
             item_body_range: &self.item_body_range, item_sig_hash: &self.item_sig_hash,
@@ -111,6 +148,19 @@ impl ZirFile {
 }
 
 impl<'a> ZirView<'a> {
+    /// BPT1 preorder IDs index the item directory directly. Roots have no parent
+    /// and the LCA of nodes in different roots is absent.
+    pub fn item_bp_tree(&self) -> BpTreeView<'a> {
+        self.item_topology.parse().expect("ZIR topology checked at publication")
+    }
+
+    pub fn item_parent(&self, item: u32) -> Option<u32> { self.item_bp_tree().parent(item) }
+    pub fn item_first_child(&self, item: u32) -> Option<u32> { self.item_bp_tree().first_child(item) }
+    pub fn item_next_sibling(&self, item: u32) -> Option<u32> { self.item_bp_tree().next_sibling(item) }
+    pub fn item_subtree_size(&self, item: u32) -> u32 { self.item_bp_tree().subtree_size(item) }
+    pub fn item_depth(&self, item: u32) -> u32 { self.item_bp_tree().depth(item) }
+    pub fn item_lca(&self, left: u32, right: u32) -> Option<u32> { self.item_bp_tree().lca(left, right) }
+
     pub fn read(bytes: &'a [u8]) -> Result<Self, ZirRecordError> {
         let root = blaze_format::open::<ZirRecord>(bytes)?;
         if root.magic != MAGIC { return Err(ZirRecordError::Invalid("BZZIR01 magic")); }
@@ -118,6 +168,8 @@ impl<'a> ZirView<'a> {
         let edition = Edition::from_u32(root.settings & 3);
         let extensions = Extensions::from_bits((root.settings >> 8) as u8)
             .ok_or(ZirRecordError::Invalid("unknown syntax extension"))?;
+        let item_bp_bytes = field!(root, ZirRecord, item_bp_bytes).items().as_slice();
+        let tree = BpTreeView::from_bytes(item_bp_bytes).map_err(|_| ZirRecordError::Invalid("BPT1 encoding"))?;
         let view = Self {
             tags: field!(root, ZirRecord, tags).items().as_slice(),
             flags: field!(root, ZirRecord, flags).items().as_slice(),
@@ -126,6 +178,7 @@ impl<'a> ZirView<'a> {
             item_kind: field!(root, ZirRecord, item_kind).items().as_slice(),
             item_flags: field!(root, ZirRecord, item_flags).items().as_slice(),
             item_metadata: field!(root, ZirRecord, item_metadata).items().as_slice(),
+            item_topology: ItemTopology { bytes: item_bp_bytes, parsed: Some(tree) },
             item_parent: field!(root, ZirRecord, item_parent).items().as_slice(),
             item_name: field!(root, ZirRecord, item_name).items().as_slice(),
             item_disambig: field!(root, ZirRecord, item_disambig).items().as_slice(),
@@ -211,13 +264,15 @@ impl<'a> ZirView<'a> {
             return Err(bad("unequal instruction columns"));
         }
         let m = self.item_kind.len();
+        let topology = self.item_topology.parse()?;
+        if topology.len() as usize != m { return Err(bad("BPT1 item count")); }
         if [self.item_flags.len(), self.item_metadata.len(), self.item_parent.len(), self.item_name.len(), self.item_disambig.len(),
             self.item_sig_range.len(), self.item_body_range.len(), self.item_sig_hash.len(), self.item_body_hash.len(),
             self.item_file_starts.len(), self.item_tokens.len(), self.item_sig_tokens.len()].iter().any(|&v| v != m) {
             return Err(bad("unequal item columns"));
         }
         let text = core::str::from_utf8(self.strings).map_err(|_| bad("string pool UTF-8"))?;
-        if self.source_len as usize > text.len() { return Err(bad("source length")); }
+        if !text.is_char_boundary(self.source_len as usize) { return Err(bad("source length")); }
         let valid_range = |r: RangeU32, limit: usize| r.start <= r.end && r.end as usize <= limit;
         let valid_text = |r: RangeU32| valid_range(r, text.len()) && text.is_char_boundary(r.start as usize) && text.is_char_boundary(r.end as usize);
         if self.raw_tokens.len() != self.token_ranges.len() { return Err(bad("unequal token columns")); }
@@ -252,7 +307,9 @@ impl<'a> ZirView<'a> {
                 return Err(bad("item repr packing"));
             }
             let parent = self.item_parent[i];
-            if parent != NONE && parent as usize >= i { return Err(bad("item parent must precede child")); }
+            if topology.parent(i as u32).unwrap_or(NONE) != parent {
+                return Err(bad("BPT1 parent disagrees with item directory"));
+            }
             if self.item_file_starts[i] > self.source_len { return Err(bad("item file start")); }
             let a = self.item_sig_range[i]; let b = self.item_body_range[i];
             if !valid_range(a, n) || !valid_range(b, n) || a.end != b.start { return Err(bad("item instruction ranges")); }
@@ -289,7 +346,7 @@ impl<'a> ZirView<'a> {
                 return Err(bad("item relative span"));
             }
             if tag == ZirTag::MacroCall {
-                let call = self.macro_call(crate::ZirInst(i as u32)).ok_or(bad("macro payload"))?;
+                let call = self.macro_call(ZirInst(i as u32)).ok_or(bad("macro payload"))?;
                 if call.path_inst.0 as usize >= n || call.delim > 3 || call.tok_start.checked_add(call.tok_len).is_none_or(|end| end as usize > self.raw_tokens.len())
                     || (call.hygiene_ctx != NONE && call.hygiene_ctx as usize >= self.hygiene.len()) {
                     return Err(bad("macro payload references"));
@@ -315,8 +372,6 @@ impl<'a> ZirView<'a> {
     }
 }
 
-use crate::ZirInst;
-
 impl Persist for ZirFile {
     const SCHEMA: SchemaHash = ZirRecord::SCHEMA;
     type Ref<'a> = ZirView<'a>;
@@ -330,6 +385,7 @@ impl Persist for ZirFile {
         out.pad(8); let item_flags = out.push_slice(&self.item_flags);
         out.pad(8); let item_metadata = out.push_slice(&self.item_metadata);
         out.pad(8); let item_parent = out.push_slice(&self.item_parent);
+        out.pad(8); let item_bp_bytes = out.push_slice(&self.item_bp_bytes);
         out.pad(8); let item_name = out.push_slice(&self.item_name);
         out.pad(8); let item_disambig = out.push_slice(&self.item_disambig);
         out.pad(8); let item_sig_range = out.push_slice(&self.item_sig_range);
@@ -363,6 +419,7 @@ impl Persist for ZirFile {
             item_flags: Slice::between(at + offset_of!(ZirRecord, item_flags) as u64, item_flags, self.item_flags.len()),
             item_metadata: Slice::between(at + offset_of!(ZirRecord, item_metadata) as u64, item_metadata, self.item_metadata.len()),
             item_parent: Slice::between(at + offset_of!(ZirRecord, item_parent) as u64, item_parent, self.item_parent.len()),
+            item_bp_bytes: Slice::between(at + offset_of!(ZirRecord, item_bp_bytes) as u64, item_bp_bytes, self.item_bp_bytes.len()),
             item_name: Slice::between(at + offset_of!(ZirRecord, item_name) as u64, item_name, self.item_name.len()),
             item_disambig: Slice::between(at + offset_of!(ZirRecord, item_disambig) as u64, item_disambig, self.item_disambig.len()),
             item_sig_range: Slice::between(at + offset_of!(ZirRecord, item_sig_range) as u64, item_sig_range, self.item_sig_range.len()),
