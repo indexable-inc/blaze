@@ -149,7 +149,7 @@ fn all_lints_share_the_walk() {
     let holes = [Span::new(0, "fn Child() {}".len() as u32)];
     let unit = Unit { text, holes: &holes, scope: FILE };
     let variants = Variants::new_in(alloc);
-    let mut stream = Stream::new(ActiveLintMask::ALL, &mut syntax);
+    let mut stream = Stream::new(ActiveLintMask::ALL, true, &mut syntax);
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
     ).unwrap();
@@ -170,7 +170,7 @@ fn empty_mask_runs_no_handlers() {
     let mut syntax = AVec::new_in(alloc);
     let unit = Unit { text: "fn F() { while true { todo!(); } }", holes: &[], scope: FILE };
     let variants = Variants::new_in(alloc);
-    let mut stream = Stream::new(ActiveLintMask::EMPTY, &mut syntax);
+    let mut stream = Stream::new(ActiveLintMask::EMPTY, true, &mut syntax);
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
     ).unwrap();
@@ -185,9 +185,9 @@ fn empty_mask_runs_no_handlers() {
 fn activation_uses_registry_levels() {
     let supported = ActiveLintMask::LINTS;
     assert_eq!(CASE_LINTS.len(), 38);
-    assert_eq!(LintSet::of(CASE_LINTS), supported);
-    assert_eq!(supported.iter().filter(|id| id.lint().name.starts_with("clippy::")).count(), 30);
-    assert_eq!(supported.iter().count(), 38);
+    assert!(CASE_LINTS.iter().all(|&id| supported.contains(id)));
+    assert_eq!(CASE_LINTS.iter().filter(|id| id.lint().name.starts_with("clippy::")).count(), 30);
+    assert_eq!(supported.iter().count(), CASE_LINTS.len() + crate::wave2::IDS.len());
     assert_eq!(ActiveLintMask::from_set(&supported), ActiveLintMask::ALL);
     let mut enabled = LintSet::EMPTY;
     for (name, level) in [
@@ -209,9 +209,10 @@ fn activation_uses_registry_levels() {
         }
     }
     for id in supported.iter() {
-        assert_eq!(id.lint().edition_level, None);
-        if !id.lint().name.starts_with("clippy::") {
+        if CASE_LINTS.contains(&id) && !id.lint().name.starts_with("clippy::") {
             assert_eq!(id.lint().default_level, Level::Warn);
+        }
+        if !id.lint().name.starts_with("clippy::") && id.lint().default_level != Level::Allow {
             enabled.insert(id);
         }
     }

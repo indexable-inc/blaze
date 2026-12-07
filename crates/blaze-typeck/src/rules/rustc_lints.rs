@@ -9,8 +9,42 @@ use crate::world::World;
 use super::dispatch::{Pass, Rule, enabled};
 
 impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
-    pub(super) fn dispatch_stmt(&mut self, stmt: Stmt) -> Result<(), Stop> {
-        if let Stmt::Expr { expr, semi: true } = stmt
+    pub(super) fn lint_pointer_comparison(
+        &mut self,
+        expr: ExprId,
+        op: crate::body::BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        mask: u128,
+    ) {
+        use crate::body::BinOp;
+        if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return;
+        }
+        let lhs = self.view(lhs);
+        let rhs = self.view(rhs);
+        if enabled(mask, Rule::AmbiguousWidePointerComparisons)
+            && let (TyView::Ptr(_, pointee), TyView::Ptr(..)) = (lhs, rhs)
+            && matches!(self.machine.view(pointee), TyView::Str | TyView::Slice(_) | TyView::Dynamic(_))
+        {
+            self.report_expr(Rule::AmbiguousWidePointerComparisons, expr);
+        }
+        if enabled(mask, Rule::UnpredictableFunctionPointerComparisons)
+            && matches!((lhs, rhs), (TyView::FnPtr(..), TyView::FnPtr(..)))
+        {
+            self.report_expr(Rule::UnpredictableFunctionPointerComparisons, expr);
+        }
+    }
+}
+
+impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
+    pub(super) fn dispatch_stmt(&mut self, stmt: Stmt, mask: u128) -> Result<(), Stop> {
+        let wave2 = mask & super::dispatch::WAVE2_BODY_RULES;
+        if wave2 != 0 {
+            self.wave2_stmt(stmt, wave2)?;
+        }
+        if enabled(mask, Rule::PathStatements)
+            && let Stmt::Expr { expr, semi: true } = stmt
             && matches!(self.machine.body.expr(expr)?, Expr::Local(_) | Expr::Path(_))
             && !matches!(self.view(expr), TyView::Error | TyView::Never)
         {

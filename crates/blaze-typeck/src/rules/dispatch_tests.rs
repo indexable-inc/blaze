@@ -8,6 +8,48 @@ use crate::{ActiveLintMask, InferCtx, Needs, Outcome, TypedLintFinding, check_wi
 
 use super::dispatch::{METHOD_NAMES, Node, method_tag, visit};
 
+fn pointer_comparison_case(lint: &'static str, make: impl Fn(&mut Fx, bool) -> PTy) {
+    for positive in [false, true] {
+        let mut fx = Fx::new();
+        let pointer = make(&mut fx, positive);
+        let output = fx.ty(PNode::Bool);
+        let owner = fx.func("compare", 0, &[pointer, pointer], output, std::vec![]);
+        fx.finish();
+        let mut body = Bb::new();
+        let left = body.param("left");
+        let right = body.param("right");
+        let left = body.local(left);
+        let right = body.local(right);
+        let comparison = body.bin(BinOp::Eq, left, right);
+        assert_finding(&fx, body.view(owner, comparison), comparison, lint, positive, None);
+    }
+}
+
+#[test]
+fn ambiguous_wide_pointer_comparisons() {
+    pointer_comparison_case("ambiguous_wide_pointer_comparisons", |fx, wide| {
+        let item = fx.u32();
+        let pointee = if wide { fx.ty(PNode::Slice(item)) } else { item };
+        fx.ty(PNode::Ptr(Mutbl::Not, pointee))
+    });
+}
+
+#[test]
+fn unpredictable_function_pointer_comparisons() {
+    pointer_comparison_case("unpredictable_function_pointer_comparisons", |fx, function| {
+        let output = fx.u32();
+        if function {
+            let signature = fx.list(&[output]);
+            fx.ty(PNode::FnPtr(signature, crate::ids::FnPtrHeader::RUST))
+        } else {
+            fx.ty(PNode::Ptr(Mutbl::Not, output))
+        }
+    });
+}
+
+#[path = "dispatch_wave2_tests.rs"]
+mod wave2;
+
 fn check(fx: &Fx, view: BodyView<'_>, active: ActiveLintMask, source: Option<&str>) -> blaze_own::Vec<TypedLintFinding, blaze_own::Alloc<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut tys = InferCtx::new_in(alloc);
@@ -35,10 +77,22 @@ fn assert_finding(fx: &Fx, view: BodyView<'_>, target: ExprId, lint: &'static st
         Some(if candidate == id { Level::Warn } else { Level::Allow })
     });
     let findings = check(fx, view, active, source);
+    let disabled = ActiveLintMask::for_body(view.edition, |_| Some(Level::Allow));
+    assert!(check(fx, view, disabled, source).is_empty(), "disabled {lint}");
     if positive {
         assert_eq!(findings.len(), 1, "{lint}: {findings:?}");
         assert_eq!(findings[0].lint, id);
         assert_eq!(findings[0].at, view.expr_range(target));
+        let unrelated = LintId::named(if lint == "path_statements" {
+            "noop_method_call"
+        } else {
+            "path_statements"
+        });
+        let disabled = ActiveLintMask::for_body(view.edition, |candidate| {
+            Some(if candidate == unrelated { Level::Warn } else { Level::Allow })
+        });
+        let findings = check(fx, view, disabled, source);
+        assert!(findings.iter().all(|finding| finding.lint != id), "{lint}: {findings:?}");
     } else {
         assert!(findings.is_empty(), "{lint}: {findings:?}");
     }

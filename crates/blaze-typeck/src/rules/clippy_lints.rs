@@ -11,6 +11,10 @@ use super::dispatch::{MethodTag, Pass, Rule, enabled, method_tag};
 
 impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     pub(super) fn dispatch_expr(&mut self, e: ExprId, expr: Expr, mask: u128) -> Result<(), Stop> {
+        let wave2 = mask & super::dispatch::WAVE2_BODY_RULES;
+        if wave2 != 0 {
+            self.wave2_expr(e, expr, wave2)?;
+        }
         let body = self.machine.body;
         match expr {
             Expr::Binary { op, lhs, rhs } => self.lint_binary(e, op, lhs, rhs, mask)?,
@@ -89,7 +93,8 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
             }
             Expr::Match { scrutinee, arms } => self.lint_match(e, scrutinee, arms, mask)?,
             Expr::Struct { path, fields, base: StructBase::None } => {
-                if body.path(path)?.lang == Some(LangItem::Range)
+                if enabled(mask, Rule::AlmostCompleteRange)
+                    && body.path(path)?.lang == Some(LangItem::Range)
                     && let [start, end] = body.field_init_list(fields)?
                     && start.name == Name::of("start") && end.name == Name::of("end")
                     && matches!(self.view(start.expr), TyView::Char)
@@ -244,6 +249,10 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     pub(super) fn dispatch_method(
         &mut self, e: ExprId, receiver: ExprId, callee: ItemKey, tag: MethodTag, mask: u128,
     ) -> Result<(), Stop> {
+        let wave2 = mask & super::dispatch::WAVE2_BODY_RULES;
+        if wave2 != 0 {
+            self.wave2_method(e, receiver, callee, tag, wave2)?;
+        }
         let body = self.machine.body;
         if enabled(mask, Rule::SingleCharPattern)
             && let Expr::MethodCall { name, args, .. } = body.expr(e)?
@@ -403,7 +412,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         matches!(self.peel_refs(e), TyView::Str)
     }
 
-    fn peel_refs(&mut self, e: ExprId) -> TyView {
+    pub(super) fn peel_refs(&mut self, e: ExprId) -> TyView {
         let mut ty = self.view(e);
         while let TyView::Ref(_, inner) = ty {
             ty = self.machine.view(inner);
@@ -533,7 +542,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         Ok(None)
     }
 
-    fn is_lang_call(&self, e: ExprId, lang: LangItem) -> Result<Option<List>, Stop> {
+    pub(super) fn is_lang_call(&self, e: ExprId, lang: LangItem) -> Result<Option<List>, Stop> {
         let body = self.machine.body;
         if let Expr::Call { callee, args } = body.expr(e)?
             && let Expr::Path(path) = body.expr(callee)?
@@ -621,7 +630,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         Ok(None)
     }
 
-    fn primitive_method(
+    pub(super) fn primitive_method(
         &mut self, receiver: ExprId, name: Name, callee: ItemKey, str_only: bool,
     ) -> Result<bool, Stop> {
         let shape = match self.peel_refs(receiver) {
@@ -632,7 +641,7 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
         self.inherent_method(shape, name, callee)
     }
 
-    fn inherent_method(&mut self, shape: Shape, name: Name, callee: ItemKey) -> Result<bool, Stop> {
+    pub(super) fn inherent_method(&mut self, shape: Shape, name: Name, callee: ItemKey) -> Result<bool, Stop> {
         Ok(self.machine.reads.inherent(shape, name)?.iter().any(|item| item.item == callee))
     }
 }

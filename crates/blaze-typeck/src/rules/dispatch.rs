@@ -66,6 +66,47 @@ lint_bits! {
     RedundantClone => "clippy::redundant_clone",
     SignificantDropInScrutinee => "clippy::significant_drop_in_scrutinee",
     CollectionIsNeverRead => "clippy::collection_is_never_read",
+    CastSliceDifferentSizes => "clippy::cast_slice_different_sizes",
+    ImpossibleComparisons => "clippy::impossible_comparisons",
+    RedundantComparisons => "clippy::redundant_comparisons",
+    InvertedSaturatingSub => "clippy::inverted_saturating_sub",
+    PanickingUnwrap => "clippy::panicking_unwrap",
+    ZstOffset => "clippy::zst_offset",
+    ConstIsEmpty => "clippy::const_is_empty",
+    OptionZipNone => "clippy::option_zip_none",
+    RedundantLocals => "clippy::redundant_locals",
+    SingleRangeInVecInit => "clippy::single_range_in_vec_init",
+    ZeroRepeatSideEffects => "clippy::zero_repeat_side_effects",
+    ManualContains => "clippy::manual_contains",
+    AsPtrCastMut => "clippy::as_ptr_cast_mut",
+    IterOnEmptyCollections => "clippy::iter_on_empty_collections",
+    IterOnSingleItems => "clippy::iter_on_single_items",
+    SearchIsSome => "clippy::search_is_some",
+    UnnecessaryStructInitialization => "clippy::unnecessary_struct_initialization",
+    UnusedResults => "unused_results",
+    TrivialNumericCasts => "trivial_numeric_casts",
+    TrivialCasts => "trivial_casts",
+    UnconditionalPanic => "unconditional_panic",
+    AmbiguousWidePointerComparisons => "ambiguous_wide_pointer_comparisons",
+    UnpredictableFunctionPointerComparisons => "unpredictable_function_pointer_comparisons",
+    IterNextLoop => "clippy::iter_next_loop",
+    CharIndicesAsByteIndices => "clippy::char_indices_as_byte_indices",
+    InfiniteIter => "clippy::infinite_iter",
+    LetUnderscoreLock => "clippy::let_underscore_lock",
+    NotUnsafePtrArgDeref => "clippy::not_unsafe_ptr_arg_deref",
+    ReadLineWithoutTrim => "clippy::read_line_without_trim",
+    SizeOfInElementCount => "clippy::size_of_in_element_count",
+    UninitVec => "clippy::uninit_vec",
+    UnitReturnExpectingOrd => "clippy::unit_return_expecting_ord",
+    UnsoundCollectionTransmute => "clippy::unsound_collection_transmute",
+    UnusedIoAmount => "clippy::unused_io_amount",
+    IfLetMutex => "clippy::if_let_mutex",
+    FunctionItemReferences => "function_item_references",
+    ForgettingReferences => "forgetting_references",
+    DroppingReferences => "dropping_references",
+    ForgettingCopyTypes => "forgetting_copy_types",
+    DroppingCopyTypes => "dropping_copy_types",
+    WhileImmutableCondition => "clippy::while_immutable_condition",
 }
 
 /// One bit per lint implemented by the late body pass.
@@ -134,30 +175,48 @@ use Rule::*;
 const CLONE_RULES: u128 = NoopMethodCall.bit() | CloneOnCopy.bit();
 const STRING_PATTERNS: u128 = SingleCharPattern.bit();
 const METHOD_RULES: u128 = CLONE_RULES | STRING_PATTERNS | OrThenUnwrap.bit()
-    | IterNth.bit() | IterCount.bit() | OrFunCall.bit() | ExpectFunCall.bit();
+    | IterNth.bit() | IterCount.bit() | OrFunCall.bit() | ExpectFunCall.bit()
+    | PanickingUnwrap.bit() | ZstOffset.bit() | ConstIsEmpty.bit() | OptionZipNone.bit()
+    | ManualContains.bit() | IterOnEmptyCollections.bit() | IterOnSingleItems.bit() | SearchIsSome.bit()
+    | InfiniteIter.bit() | UninitVec.bit() | UnitReturnExpectingOrd.bit();
 const FLOW_RULES: u128 = UnreachableCode.bit() | UnusedAssignments.bit();
 const LOCAL_BLOCK_RULES: u128 = RedundantClone.bit() | CollectionIsNeverRead.bit();
-const BLOCK_RULES: u128 = FLOW_RULES | LOCAL_BLOCK_RULES;
+const BLOCK_RULES: u128 = FLOW_RULES | LOCAL_BLOCK_RULES | ReadLineWithoutTrim.bit();
 const LOCAL_RULES: u128 = UnusedVariables.bit() | LOCAL_BLOCK_RULES;
 const BINARY_RULES: u128 = EqOp.bit() | ErasingOp.bit() | AbsurdExtremeComparisons.bit()
-    | IneffectiveBitMask.bit() | BoolComparison.bit() | LenZero.bit() | CmpOwned.bit();
+    | IneffectiveBitMask.bit() | BoolComparison.bit() | LenZero.bit() | CmpOwned.bit()
+    | ImpossibleComparisons.bit() | RedundantComparisons.bit() | UnconditionalPanic.bit();
+
+const POINTER_COMPARISONS: u128 =
+    AmbiguousWidePointerComparisons.bit() | UnpredictableFunctionPointerComparisons.bit();
+pub(super) const WAVE2_BODY_RULES: u128 =
+    ((UnconditionalPanic.bit() | (UnconditionalPanic.bit() - 1)) & !(CastSliceDifferentSizes.bit() - 1))
+    | ((DroppingCopyTypes.bit() | (DroppingCopyTypes.bit() - 1)) & !(IterNextLoop.bit() - 1));
+
+const WAVE2_CALL_RULES: u128 = SizeOfInElementCount.bit() | UnsoundCollectionTransmute.bit()
+    | ForgettingReferences.bit() | ForgettingCopyTypes.bit() | DroppingReferences.bit() | DroppingCopyTypes.bit();
+const WAVE2_NEIGHBOR_RULES: u128 = ReadLineWithoutTrim.bit() | CharIndicesAsByteIndices.bit() | IfLetMutex.bit();
 
 tags!(Expr, ExprTag, EXPR_TAG_COUNT, EXPR_DISPATCH_MASK;
     Missing [] => 0, Lit [(..)] => 0, Local [(..)] => LOCAL_RULES,
     Path [(..)] => 0, Paren [(..)] => 0,
     Block [{ .. }] => BLOCK_RULES,
-    If [{ .. }] => RedundantPatternMatching.bit() | EquatableIfLet.bit() | OptionIfLetElse.bit() | ManualStrip.bit(),
+    If [{ .. }] => RedundantPatternMatching.bit() | EquatableIfLet.bit() | OptionIfLetElse.bit() | ManualStrip.bit()
+        | InvertedSaturatingSub.bit() | IfLetMutex.bit(),
     Let [{ .. }] => 0,
-    Match [{ .. }] => MatchBool.bit() | SingleMatch.bit() | ManualMemcpy.bit() | SignificantDropInScrutinee.bit(),
-    Loop [{ .. }] => NeverLoop.bit(),
+    Match [{ .. }] => MatchBool.bit() | SingleMatch.bit() | ManualMemcpy.bit()
+        | SignificantDropInScrutinee.bit() | IterNextLoop.bit() | CharIndicesAsByteIndices.bit(),
+    Loop [{ .. }] => NeverLoop.bit() | WhileImmutableCondition.bit(),
     Break [{ .. }] => 0, Continue [{ .. }] => 0, Return [{ .. }] => 0, Become [{ .. }] => 0,
-    Call [{ .. }] => UselessVec.bit(), MethodCall [{ .. }] => METHOD_RULES,
-    Field [{ .. }] => 0, TupleField [{ .. }] => 0, Unary [{ .. }] => 0,
-    Binary [{ .. }] => BINARY_RULES,
+    Call [{ .. }] => UselessVec.bit() | WAVE2_CALL_RULES, MethodCall [{ .. }] => METHOD_RULES,
+    Field [{ .. }] => 0, TupleField [{ .. }] => 0, Unary [{ .. }] => NotUnsafePtrArgDeref.bit(),
+    Binary [{ .. }] => BINARY_RULES | POINTER_COMPARISONS,
     Assign [{ .. }] => SelfAssignment.bit(),
     AssignOp [{ .. }] => MisrefactoredAssignOp.bit(),
-    Ref [{ .. }] => UselessVec.bit(), Cast [{ .. }] => UnnecessaryCast.bit() | CastAbsToUnsigned.bit(), Tuple [{ .. }] => 0,
-    Array [{ .. }] => 0, Repeat [{ .. }] => 0, Struct [{ .. }] => AlmostCompleteRange.bit(), Record [{ .. }] => 0,
+    Ref [{ .. }] => UselessVec.bit() | FunctionItemReferences.bit(), Cast [{ .. }] => UnnecessaryCast.bit() | CastAbsToUnsigned.bit()
+        | CastSliceDifferentSizes.bit() | AsPtrCastMut.bit() | TrivialNumericCasts.bit() | TrivialCasts.bit(), Tuple [{ .. }] => 0,
+    Array [{ .. }] => SingleRangeInVecInit.bit(), Repeat [{ .. }] => ZeroRepeatSideEffects.bit(),
+    Struct [{ .. }] => AlmostCompleteRange.bit() | UnnecessaryStructInitialization.bit(), Record [{ .. }] => 0,
     Index [{ .. }] => OutOfBoundsIndexing.bit(),
     Closure [{ .. }] => 0, FormatArgs [{ .. }] => 0, Await [(..)] => 0, Do [(..)] => 0,
     Defer [(..)] => 0, AsyncBlock [{ .. }] => 0, Underscore [] => 0, OffsetOf [{ .. }] => 0,
@@ -172,7 +231,9 @@ tags!(Pat, PatTag, PAT_TAG_COUNT, PAT_DISPATCH_MASK;
 );
 
 tags!(Stmt, StmtTag, STMT_TAG_COUNT, STMT_DISPATCH_MASK;
-    Let [{ .. }] => 0, Expr [{ .. }] => PathStatements.bit(), Item [] => 0,
+    Let [{ .. }] => RedundantLocals.bit() | LetUnderscoreLock.bit(),
+    Expr [{ .. }] => PathStatements.bit() | UnusedResults.bit() | UnusedIoAmount.bit(),
+    Item [] => 0,
 );
 
 // `Def` is the item-head vocabulary visible to this crate. Body lints have no head handlers.
@@ -203,17 +264,26 @@ macro_rules! methods {
 
 methods! {
     Clone: "clone" => CLONE_RULES, Nth: "nth" => IterNth.bit(), Len: "len" => 0,
-    IsEmpty: "is_empty" => 0, Push: "push" => 0, Insert: "insert" => 0,
-    Remove: "remove" => 0, Unwrap: "unwrap" => OrThenUnwrap.bit(), Expect: "expect" => ExpectFunCall.bit(),
+    IsEmpty: "is_empty" => ConstIsEmpty.bit(), Push: "push" => 0, Insert: "insert" => 0,
+    Remove: "remove" => 0, Unwrap: "unwrap" => OrThenUnwrap.bit() | PanickingUnwrap.bit(),
+    Expect: "expect" => ExpectFunCall.bit() | PanickingUnwrap.bit(),
     UnwrapOr: "unwrap_or" => OrFunCall.bit(), OkOr: "ok_or" => OrFunCall.bit(), MapOr: "map_or" => 0,
     MapOrElse: "map_or_else" => 0, Contains: "contains" => STRING_PATTERNS, StartsWith: "starts_with" => STRING_PATTERNS,
     EndsWith: "ends_with" => STRING_PATTERNS, Find: "find" => STRING_PATTERNS, Rfind: "rfind" => STRING_PATTERNS,
     Split: "split" => STRING_PATTERNS, Rsplit: "rsplit" => STRING_PATTERNS,
     TrimStartMatches: "trim_start_matches" => STRING_PATTERNS, TrimEndMatches: "trim_end_matches" => STRING_PATTERNS,
-    Count: "count" => IterCount.bit(), Iter: "iter" => 0,
+    Count: "count" => IterCount.bit() | InfiniteIter.bit(), Iter: "iter" => IterOnEmptyCollections.bit() | IterOnSingleItems.bit(),
     IntoIter: "into_iter" => 0, ToString: "to_string" => 0, ToOwned: "to_owned" => 0,
     Deref: "deref" => 0, Borrow: "borrow" => 0, Abs: "abs" => 0, Lock: "lock" => 0,
     Read: "read" => 0, Write: "write" => 0, Or: "or" => 0,
+    Zip: "zip" => OptionZipNone.bit(), Any: "any" => ManualContains.bit(),
+    IsSome: "is_some" => SearchIsSome.bit(), IsNone: "is_none" => SearchIsSome.bit(),
+    AsPtr: "as_ptr" => 0,
+    Offset: "offset" => ZstOffset.bit(), WrappingOffset: "wrapping_offset" => ZstOffset.bit(),
+    Add: "add" => ZstOffset.bit(), Sub: "sub" => ZstOffset.bit(),
+    WrappingAdd: "wrapping_add" => ZstOffset.bit(), WrappingSub: "wrapping_sub" => ZstOffset.bit(),
+    Last: "last" => InfiniteIter.bit(),
+    SetLen: "set_len" => UninitVec.bit(), SortByKey: "sort_by_key" => UnitReturnExpectingOrd.bit(),
 }
 
 // Lowering preserves the identifier hash. Build a pointer-free perfect hash over those
@@ -225,7 +295,7 @@ const fn method_slot(id: u64, multiplier: u64) -> usize {
 const METHOD_NAME_PHF: (u64, [u8; 256]) = {
     let mut attempt = 1u64;
     loop {
-        assert!(attempt < 4096, "method names must admit a collision-free hash");
+        assert!(attempt < 65536, "method names must admit a collision-free hash");
         let multiplier = attempt.wrapping_mul(0x9e3779b97f4a7c15) | 1;
         let mut slots = [0; 256];
         let mut i = 0;
@@ -319,7 +389,17 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
         callees: Vec::new_in(alloc),
         ints: Vec::new_in(alloc),
         pending_blocks: Vec::new_in(alloc),
+        raw_ptr_params: Vec::new_in(alloc),
+        const_paths: Vec::new_in(alloc),
     };
+    if enabled(lints.active.0, WhileImmutableCondition) && !pass.machine.defs.is_empty() {
+        pass.const_paths.resize(body.exprs.len(), false);
+        for &(at, def) in pass.machine.defs.iter() {
+            if let crate::diag::At::Expr(e) = at {
+                pass.const_paths[e.ix()] = matches!(def, Def::Const(..));
+            }
+        }
+    }
     if lints.active.0 & LOCAL_BLOCK_RULES != 0
         || (lints.source.is_some() && enabled(lints.active.0, UnusedVariables))
     {
@@ -327,7 +407,9 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
     }
     if lints.active.0 & (METHOD_RULES | LenZero.bit() | CastAbsToUnsigned.bit() | CmpOwned.bit()
         | ManualStrip.bit() | RedundantClone.bit() | SignificantDropInScrutinee.bit()
-        | CollectionIsNeverRead.bit() | UselessVec.bit()) != 0
+        | CollectionIsNeverRead.bit() | UselessVec.bit() | AsPtrCastMut.bit() | ZeroRepeatSideEffects.bit()
+        | IterNextLoop.bit() | LetUnderscoreLock.bit() | UnusedIoAmount.bit()
+        | WAVE2_NEIGHBOR_RULES) != 0
         && !pass.machine.callees.is_empty()
     {
         pass.callees.resize(body.exprs.len(), None);
@@ -335,7 +417,8 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
             pass.callees[expr.ix()] = Some(callee);
         }
     }
-    if lints.active.0 & (BINARY_RULES | OutOfBoundsIndexing.bit() | ManualMemcpy.bit()) != 0
+    if lints.active.0 & (BINARY_RULES | OutOfBoundsIndexing.bit() | ManualMemcpy.bit()
+        | InvertedSaturatingSub.bit() | UninitVec.bit()) != 0
         && !body.call_arg_ints.is_empty()
     {
         pass.ints.resize(body.exprs.len(), None);
@@ -344,6 +427,9 @@ pub(crate) fn run<'a, W: World, C: TypeCtx>(
                 *slot = Some(value);
             }
         }
+    }
+    if enabled(lints.active.0, NotUnsafePtrArgDeref) {
+        pass.prepare_raw_ptr_params()?;
     }
     visit(body, lints.active, |_| {}, |node, mask| pass.dispatch(node, mask))?;
     // Blocks can precede their children in the columns. Their whole-body use counts are
@@ -370,12 +456,17 @@ pub(super) struct Pass<'s, 'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     callees: Vec<Option<ItemKey>, Alloc<'a>>,
     ints: Vec<Option<u128>, Alloc<'a>>,
     pending_blocks: Vec<(crate::ids::List, Option<ExprId>, u128), Alloc<'a>>,
+    pub(super) raw_ptr_params: Vec<bool, Alloc<'a>>,
+    pub(super) const_paths: Vec<bool, Alloc<'a>>,
 }
 
 impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
     fn dispatch(&mut self, node: Node, mask: u128) -> Result<(), Stop> {
         match node {
             Node::Expr(_, Expr::Block { stmts, tail, .. } | Expr::ConstBlock { stmts, tail, .. }) => {
+                if enabled(mask, ReadLineWithoutTrim) {
+                    self.lint_read_line(stmts, tail)?;
+                }
                 if mask & FLOW_RULES != 0 {
                     self.lint_block(stmts, tail, mask)?;
                 }
@@ -397,10 +488,22 @@ impl<W: World, C: TypeCtx> Pass<'_, '_, '_, '_, '_, W, C> {
                     }
                 }
             }
-            Node::Expr(e, x) => self.dispatch_expr(e, x, mask)?,
+            Node::Expr(e, x) => {
+                if enabled(mask, WhileImmutableCondition) && let Expr::Loop { body } = x {
+                    self.lint_while_immutable_condition(e, body)?;
+                }
+                if mask & POINTER_COMPARISONS != 0
+                    && let Expr::Binary { op, lhs, rhs } = x
+                {
+                    self.lint_pointer_comparison(e, op, lhs, rhs, mask);
+                }
+                if mask & !(POINTER_COMPARISONS | WhileImmutableCondition.bit()) != 0 {
+                    self.dispatch_expr(e, x, mask)?;
+                }
+            }
             Node::Pat(_, Pat::Or { .. }) => self.alt_patterns = true,
             Node::Pat(p, pat) => self.dispatch_pat(p, pat),
-            Node::Stmt(_, stmt) => self.dispatch_stmt(stmt)?,
+            Node::Stmt(_, stmt) => self.dispatch_stmt(stmt, mask)?,
         }
         Ok(())
     }

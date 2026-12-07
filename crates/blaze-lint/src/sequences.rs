@@ -126,6 +126,9 @@ pub(crate) const WORDS: &[&str] = &[
     // New FP & perf lints (`zip_truncating`, `compile_in_loop`, `collect_then_iter`, `shared_lock`)
     "zip", "collect", "Pattern", "Regex", "RegexSet", "Glob", "Finder", "AhoCorasick",
     "try_lock", "read", "try_read", "try_write",
+    // Wave 2 syntax lints
+    "option_env", "MaybeUninit", "replace", "from_mode", "splitn", "step_by", "skip",
+    "resize", "OpenOptions",
 ];
 
 const _: () = {

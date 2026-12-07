@@ -532,10 +532,11 @@ pub(crate) fn run_with_wave1<'a>(
         battery_bound: unit.scope.battery_bound,
     };
     pass.lex(unit.holes)?;
-    if wave1.active.is_empty() {
-        pass.walk::<false>(false, wave1);
-    } else {
-        pass.walk::<true>(false, wave1);
+    match wave1.active.waves() {
+        (false, false) => pass.walk::<false, false>(false, wave1),
+        (true, false) => pass.walk::<true, false>(false, wave1),
+        (false, true) => pass.walk::<false, true>(false, wave1),
+        (true, true) => pass.walk::<true, true>(false, wave1),
     }
     crate::rules::record_cost(rules, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
@@ -613,7 +614,7 @@ pub(crate) fn run_file_imports<'a>(
         battery_bound: scope.battery_bound,
     };
     pass.lex(&[])?;
-    pass.walk::<false>(true, &mut crate::wave1::Stream::disabled());
+    pass.walk::<false, false>(true, &mut crate::wave1::Stream::disabled());
     let from = count(out.list.len())?;
     pass.emit(out)?;
     let to = count(out.list.len())?;
@@ -1349,7 +1350,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     // ---- the walk -----------------------------------------------------------------------
 
-    fn walk<const WAVE1: bool>(
+    fn walk<const WAVE1: bool, const WAVE2: bool>(
         &mut self,
         top_level_imports: bool,
         wave1: &mut crate::wave1::Stream<'_, '_>,
@@ -1394,7 +1395,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 self.walk_visits += 1;
             }
             let t = self.toks[i];
-            if WAVE1 {
+            if WAVE1 || WAVE2 {
                 let function_end = self.frames.last().and_then(|frame| {
                     if frame.block == Block::Fn {
                         self.match_pos.get(frame.open_tok as usize).map(|&end| end as usize)
@@ -1402,7 +1403,10 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         None
                     }
                 });
-                wave1.token(self.text, self.toks, self.match_pos, i, self.in_use, function_end);
+                wave1.token::<WAVE1, WAVE2>(
+                    self.text, self.toks, self.match_pos, i, self.in_use, function_end,
+                    self.frames.last().map_or(usize::MAX, |frame| frame.open_tok as usize),
+                );
             }
             let before = self.cands.len();
             if run_imports {

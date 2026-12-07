@@ -44,6 +44,7 @@ pub(crate) mod dispatch;
 #[cfg(test)]
 mod dispatch_tests;
 mod clippy_lints;
+mod wave2_lints;
 mod rustc_lints;
 pub mod drop_with;
 pub(crate) mod expect_inputs;
