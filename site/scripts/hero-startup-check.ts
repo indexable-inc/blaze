@@ -542,11 +542,31 @@ async function measure(url: string, profile: Profile, cache: Cache, runs: number
 	return out;
 }
 
-/** `rev`'s site, archived past the shared checkout's half-written files and built: for --rev and --base-rev. */
+/** What the start reads that pictures.ts makes: the still under the canvas and the state record the story resumes from. */
+const START_PICTURES = ['first-fire', 'first-fire-phone', 'first-fire-state'];
+/**
+ * `rev`'s site, archived past the shared checkout's half-written files and built: for --rev and --base-rev. The start's
+ * pictures are re-rendered first when the commit's are stale (a later layout change refuses its state record, and the
+ * page then walks the story from its start: a measure of the stale record, not the commit), as site-ship does.
+ */
 async function builtAt(rev: string): Promise<string> {
 	const { site } = await archiveSite(rev);
-	const b = Bun.spawnSync(['bun', 'run', 'build'], { cwd: site, stdout: 'ignore', stderr: 'pipe', timeout: 300_000 });
-	if (b.exitCode !== 0) throw new Error(`hero-startup-check: building ${rev} in ${site}: ${b.stderr.toString().trim().split('\n').slice(-5).join('\n')}`);
+	const sh = (what: string, cmd: string[], ms: number, mayFail = false) => {
+		const r = Bun.spawnSync(cmd, { cwd: site, stdout: 'pipe', stderr: 'pipe', timeout: ms });
+		if (r.exitCode !== 0 && !mayFail) throw new Error(`hero-startup-check: ${what} (${rev}, in ${site}) exited ${r.exitCode}:\n${`${r.stdout}${r.stderr}`.trim().split('\n').slice(-8).join('\n')}`);
+		return r.stdout.toString();
+	};
+	sh('build', ['bun', 'run', 'build'], 300_000);
+	const startStale = () => sh('pictures.ts --json', ['bun', 'scripts/pictures.ts', '--json'], 120_000).trim().split('\n').filter(Boolean).map((l) => (JSON.parse(l) as { name: string }).name).filter((n) => START_PICTURES.includes(n));
+	const names = startStale();
+	if (names.length) {
+		console.log(`hero-startup-check: ${rev}'s ${names.join(', ')} stale: re-rendering them`);
+		// (It exits 1 while pictures it was not asked for stay stale: whether the start's are made is asked of it again.)
+		sh('pictures.ts --render', ['bun', 'scripts/pictures.ts', '--render', '--only', names.join(',')], 900_000, true);
+		const left = startStale();
+		if (left.length) throw new Error(`hero-startup-check: ${rev}'s ${left.join(', ')} still stale after re-rendering, in ${site}`);
+		sh('build', ['bun', 'run', 'build'], 300_000);
+	}
 	console.log(`hero-startup-check: ${rev} built in ${site}`);
 	return site;
 }

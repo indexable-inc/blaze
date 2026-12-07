@@ -23,7 +23,8 @@
  * A target is made on some HEAD, and HEAD moves while one checks it: `--on <rev>` (required with `path=target`) names
  * the commit the target was made on. Where HEAD has since changed that file, the target is merged onto HEAD's
  * (`git merge-file <HEAD's> <rev's> <target>`) and committed so, refused on a conflict: committing it as it is would
- * revert what landed in between. A binary file has no hunks: name it as its own target (`static/x.wav=/abs/copy.wav`,
+ * revert what landed in between. A target's path must be in HEAD or the working tree (a misnamed one is refused, not
+ * added as a new file). A binary file has no hunks: name it as its own target (`static/x.wav=/abs/copy.wav`,
  * with `--on`); its bytes go in as they are (`git hash-object`), a new file too.
  */
 import { $ } from 'bun';
@@ -84,6 +85,11 @@ for (const spec of specs.map(parse)) {
 	if (spec.as) {
 		if (!(await Bun.file(spec.as).exists())) throw new Error(`commit-hunks: no target file ${spec.as}`);
 		if (!on) throw new Error(`commit-hunks: ${spec.file}=${spec.as} needs --on <rev>, the commit the target was made on`);
+		// A path in neither HEAD nor the working tree is a misnamed one (a repo-relative `site/...` once added whole
+		// copies at site/site/), not a new file: a new file is in the working tree, marked with `git add -N`.
+		const known = (await $`git -C ${repo} cat-file -e HEAD:${rel}`.nothrow().quiet()).exitCode === 0;
+		if (!known && !(await Bun.file(path.join(repo, rel)).exists()))
+			throw new Error(`commit-hunks: ${spec.file} is in neither HEAD nor the working tree (paths are relative to site/${spec.file.startsWith(`${prefix}/`) ? `: drop the leading ${prefix}/` : ''}); a new file goes in the working tree first, marked with git add -N`);
 		let text = await Bun.file(spec.as).text();
 		if (/^(<<<<<<<|>>>>>>>) /m.test(text)) throw new Error(`commit-hunks: ${spec.as} still has conflict markers`);
 		const head = await $`git -C ${repo} show HEAD:${rel}`.nothrow().text();
@@ -115,6 +121,10 @@ for (const spec of specs.map(parse)) {
 			console.log(`commit-hunks: ${spec.file}: changed on HEAD since ${on}; the target merged onto HEAD's`);
 		}
 		if (head === text) throw new Error(`commit-hunks: ${spec.as} is HEAD's ${spec.file} unchanged`);
+		// A target made on an older tree than --on names keeps that tree's lines where HEAD has newer ones, and the merge
+		// above cannot tell: the same lost-work test as a working file's (1163bdb3a4 reverted 3145c5e121's headSure so).
+		const gone = await lost(repo, [rel], 40, drop, new Map([[rel, text]]));
+		if (gone.length) throw new Error(`commit-hunks: ${spec.as} lacks committed work HEAD has, so committing it would revert it; remake the target on HEAD, or name a deliberate removal with --drop <rev>:\n${describe(gone)}`);
 		const n = (await $`git --no-pager diff --no-index --no-ext-diff --no-color --numstat ${'/dev/null'} ${spec.as}`.nothrow().text()).trim();
 		console.log(`commit-hunks: ${spec.file}: as ${spec.as} (${n.split(/\s+/)[0]} lines)`);
 		whole.push({ rel, target: spec.as, head });

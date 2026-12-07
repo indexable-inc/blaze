@@ -1425,6 +1425,13 @@ const ARM_OVER = reach(0.3, 0.76, 0.56);
 const ARM_GLASS = reach(0.21, 0.83, 0.6);
 /** A hand under the face plate's front edge: thinking. */
 const ARM_CHIN = reach(0.33, 0.6, 0.15, [0.2, -1, 0.8]);
+/**
+ * A hand at the side of its head, the elbow out: thinking with its back to the eye, where a hand under the face plate
+ * is hidden by the head whichever hand it is (`think`, by `BACK_TO_EYE`).
+ */
+const ARM_TEMPLE = reach(0.2, 0.74, 0.46, [0, -0.6, 1]);
+/** How far round from the eye (radians) the robot faces where an act before its face goes to its head's side instead: from turned away to its back squarely to the eye. */
+const BACK_TO_EYE = [2, 2.7] as const;
 /** A hand flat at the brow's side, as high as it goes: shading its eyes. */
 const ARM_BROW = reach(0.28, 0.8, 0.5, [0, -0.6, 1]);
 /** A hand out before it, palm up: is it raining? */
@@ -1670,6 +1677,13 @@ export class Robot extends Walker {
 	private palmTried = Number.NEGATIVE_INFINITY;
 	/** The hand a scene's touch is made with: its right if the fox is on its right (`foxRight`), chosen as it turns to it. */
 	private leadFox: boolean | null = null;
+	/**
+	 * The hand `turnFor` is turning it to lay on the fox (1 its right; -1, none): not carried up before its chest
+	 * (`CARRY`) while it turns, so that the carry has eased off by the act's first frame and the hand starts where the
+	 * act asks it, not up at its chest (comfort's hand started 40 cm off the fox's back, eased down over its first
+	 * half second).
+	 */
+	private laysNext = -1;
 	/** Which of `THORN_LEG` its holding hand has the sore leg at (`thornHold`): kept while it does. */
 	private thornAt = 0;
 	private thornOff = 0;
@@ -2414,6 +2428,14 @@ export class Robot extends Walker {
 	 * places: a pat's are others).
 	 */
 	private *turnFor(x: number, z: number, right: boolean, off: number, pet = false): Run {
+		this.laysNext = right ? 1 : 0;
+		try {
+			yield* this.turnForIn(x, z, right, off, pet);
+		} finally {
+			this.laysNext = -1;
+		}
+	}
+	private *turnForIn(x: number, z: number, right: boolean, off: number, pet: boolean): Run {
 		const m = this.mover;
 		const h = headingOf(x - m.x, z - m.z) + (right ? off : -off);
 		// (For a pet its arms come down from a tuck into the stroke: its hand rises from them, to wait over the head.)
@@ -3594,10 +3616,11 @@ export class Robot extends Walker {
 				break;
 			}
 			case 'think': {
-				// A hand to its chin, head on one side, the aerial nodding.
+				// A hand to its chin, head on one side, the aerial nodding. (Its back to the eye, to its head's side.)
 				const k = span(at, 0, this.actDur, 0.35);
 				keys(1 - k, 0, 0);
-				lead(ARM_CHIN, k);
+				const back = smooth(BACK_TO_EYE[0], BACK_TO_EYE[1], Math.abs(turnTo(m.h, -Math.PI / 4)));
+				lead(mixArm(ARM_CHIN, ARM_TEMPLE, back), k);
 				show(k);
 				hr += 0.24 * k * ls;
 				hy += (0.8 * cam + 0.2 * Math.sin(at * 2.2)) * k;
@@ -4102,10 +4125,11 @@ export class Robot extends Walker {
 				// (Not its hands at the fox's held-out paw: they are meant to be there, before the fox's chest; nor the hand
 				// laying itself on the fox (`layer`): it is meant to go to it, round what is in the way by its act's own way
 				// (greet's pat over the head, `PAT_ARC`), and carried it was held up before the chest off the fox's back all
-				// through comfort, and off the head in the pat's ways in and out. Nor a hand
+				// through comfort, and off the head in the pat's ways in and out; nor that hand while it turns to it,
+				// `laysNext`. Nor a hand
 				// asked higher than it carries one (`CARRY`): the carry is a lift, and up in a cheer's V as it turns round by
 				// the desk the hand was pulled down to its chest, half a metre off.)
-				const pinch = !this.tending && layer !== i && w.hand[1] < CARRY.hand[1] && (pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35)));
+				const pinch = !this.tending && layer !== i && this.laysNext !== i && w.hand[1] < CARRY.hand[1] && (pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35)));
 				this.carry[i] = ease(this.carry[i], pinch ? 1 : 0, dt, pinch ? 0.07 : 0.3);
 				if (this.carry[i] > 0.005) posed = solve(mine(mixArm(want[i], CARRY, smooth(0, 1, this.carry[i]))));
 			}

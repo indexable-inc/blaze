@@ -18,8 +18,11 @@ const LOST_SHARE = 0.75;
 
 export type Lost = { commit: string; subject: string; file: string; lines: string[] };
 
-/** Commits among the last `n` touching `files` (repo-relative) whose added lines HEAD keeps but the working files lack. */
-export async function lost(repo: string, files: string[], n = 40, drop: string[] = []): Promise<Lost[]> {
+/**
+ * Commits among the last `n` touching `files` (repo-relative) whose added lines HEAD keeps but the working files lack;
+ * `texts` (repo-relative path to text) stands in for a file's working copy (commit-hunks' prepared targets).
+ */
+export async function lost(repo: string, files: string[], n = 40, drop: string[] = [], texts = new Map<string, string>()): Promise<Lost[]> {
 	const out: Lost[] = [];
 	const log = (await $`git -C ${repo} log --format=%h -n ${n} -- ${files}`.text()).split('\n').filter(Boolean);
 	const head = new Map<string, Set<string>>();
@@ -28,7 +31,8 @@ export async function lost(repo: string, files: string[], n = 40, drop: string[]
 	for (const f of files) {
 		head.set(f, lines(await $`git -C ${repo} show HEAD:${f}`.nothrow().quiet().text()));
 		const w = Bun.file(path.join(repo, f));
-		work.set(f, (await w.exists()) ? lines(await w.text()) : new Set());
+		const given = texts.get(f);
+		work.set(f, given !== undefined ? lines(given) : (await w.exists()) ? lines(await w.text()) : new Set());
 	}
 	const dropped = new Set(await Promise.all(drop.map(async (d) => (await $`git -C ${repo} rev-parse --short ${d}`.text()).trim())));
 	for (const c of log) {
