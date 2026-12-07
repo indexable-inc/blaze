@@ -322,7 +322,7 @@ fn pin_refresh_range(root: &Path) -> Option<String> {
     if log.status != 0 {
         return None;
     }
-    let pin_commit = log.out().trim();
+    let pin_commit = log.out().trim().to_owned();
     if pin_commit.is_empty() {
         return None;
     }
