@@ -3,7 +3,6 @@
 # refuses any entry here that now declares `phase:`, is no longer a plan, or no longer exists.
 # `... --bin docs -- write` takes out resolved entries and never adds one.
 docs/future/autodiff.md
-docs/future/const-macros.md
 docs/future/gpu/README.md
 docs/future/gpu/plan.md
 docs/future/gpu/raytracing.md
@@ -101,6 +100,4 @@ docs/plan/design/unsafe.md
 docs/plan/design/vecreport.md
 docs/plan/design/vt-inventory.md
 docs/plan/design/vt.md
-docs/plan/design/watch.md
-docs/plan/design/world.md
 docs/plan/third-party.md
