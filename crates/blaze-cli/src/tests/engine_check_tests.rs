@@ -2185,6 +2185,19 @@ fn engine_check_counts_the_records_it_holds() {
     assert_eq!(names.results_held, 0, "nothing of a names record is held in the stage's results after its merge: {names}");
 }
 
+#[test]
+fn workspace_units_stage_publishes_one_record_for_all_manifests() {
+    let io = Io::simulated(SimWorld::new(11, Limits::USUAL));
+    three_crates(&io);
+    let (_, checked) = engine(&io, 2);
+    let stage = blaze_engine::Stage::Units;
+    let units = checked.records.lines[stage.index()];
+    // The fixture only has workspace dependencies. The phase puts its one graph record and
+    // one Units record while settling the root and all three manifests independently.
+    assert_eq!(checked.units.fetches_run, 0);
+    assert_eq!(units.puts, 2, "packed workspace units and the graph: {units}");
+}
+
 /// The digest of the answers of [`engine_check_reads_records_in_place`]: the bodies' notes,
 /// their clean count and every record put. TODO-digest: the coordinator fills it from the first
 /// run on the tree BEFORE the in-place reader (so the constant shows the answers did not move),

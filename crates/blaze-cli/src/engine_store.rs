@@ -29,7 +29,10 @@ const ENGINE_FORM: &str = "blaze-cli engine record form 3";
 
 /// The engine's tool of each kind, from the kinds' tools (home.rs `tools`).
 pub(crate) fn tools(kinds: &[Tool; blaze_drive::key::KINDS]) -> Tools {
-    Tools(kinds.map(|tool| Tool(ContentId::of(ENGINE_FORM, &tool.0.0))))
+    let mut tools = kinds.map(|tool| Tool(ContentId::of(ENGINE_FORM, &tool.0.0)));
+    let units = &mut tools[blaze_drive::Kind::Units.index()];
+    *units = Tool(ContentId::of("blaze-cli packed workspace units 1", &units.0.0));
+    Tools(tools)
 }
 
 const RECORD_FORM: &str = "blaze-cli engine record key 2";
@@ -147,7 +150,23 @@ impl<'r> Listing<'r> {
 pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], stage: Stage, ledger: &mut Ledger, alloc: blaze_own::Alloc<'_>) -> Result<u32, CliError> {
     let cx = cx.span("engine: a phase's records put");
     puts.sort_unstable_by_key(|put| put.key);
+    let mut workspace = if stage == Stage::Units {
+        puts.iter().find(|put| put.name == Name::units()).map(|put| put.key)
+    } else {
+        None
+    };
+    let mut count = 0u32;
     for put in puts.iter() {
+        if put.name.kind == blaze_drive::Kind::Units && put.name != Name::units() {
+            // The root publishes every member slice, even when only some member rows enter.
+            if workspace != Some(put.key) {
+                if !store.contains(&cx, put.key)? {
+                    return Err(CliError::Text { what: "a member's Units task names a missing packed workspace record" });
+                }
+                workspace = Some(put.key);
+            }
+            continue;
+        }
         // The head (its name, reads, listing and the payload's length) and the payload as two
         // slices: the payload goes to the store from the buffer its task made it in, never joined.
         let built;
@@ -213,8 +232,9 @@ pub(crate) fn put_all(cx: &Cx, store: &mut dyn Store<'_>, puts: &mut [Put<'_>], 
             beside.dedup();
             store.index_beside(&cx, put.key, &beside)?;
         }
+        count = count.saturating_add(1);
     }
-    Ok(u32::try_from(puts.len()).unwrap_or(u32::MAX))
+    Ok(count)
 }
 
 /// Why a stored outline could not be read back: the request stops, naming it (rule 3; a row

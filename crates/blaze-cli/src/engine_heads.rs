@@ -226,6 +226,7 @@ impl<'r> Job<'r, '_> {
 /// verified present in the committed snapshot and deferred to [`HeadsScopeRecords`] on workers.
 struct HeadsScope<'r, 'p> {
     own: Crate<'r>,
+    own_key: Key,
     rest: SVec<'p, crate::front_load::Unopened>,
     lang: SVec<'p, usize>,
     scope: SVec<'p, Name>,
@@ -329,7 +330,7 @@ fn scope_by_need_heads<'r, 'p>(
     heap: &'static blaze_own::Heap,
 ) -> Result<Result<(HeadsScope<'r, 'p>, bool), crate::engine_bodies::ScopeRefusal>, CliError> {
     let g = heap.alloc();
-    let (_, own_records) = match cache.records_of(read, cx, store, names, list, at, g) {
+    let (own_input, own_records) = match cache.records_of(read, cx, store, names, list, at, g) {
         Ok(found) => found,
         Err(err) => return Ok(Err(err)),
     };
@@ -384,7 +385,7 @@ fn scope_by_need_heads<'r, 'p>(
         }
     }
     scope.sort_unstable();
-    Ok(Ok((HeadsScope { own, rest, lang, scope, cut }, whole)))
+    Ok(Ok((HeadsScope { own, own_key: own_input.at, rest, lang, scope, cut }, whole)))
 }
 
 /// Builds lightweight crate labels (name, package, world index, and crate key) in `frame` for
@@ -413,9 +414,9 @@ fn scope_crates_labels<'n>(crates: crate::run_names::ScopeCrates<'_, 'n>, frame:
 /// lookup, preserving every outline slot when a single physical file (such as a shared `mod.rs`)
 /// is planned under multiple slots (`mod rungs;` -> `tests/rungs.rs`, `#[path = "../tests/rungs/mod.rs"]`
 /// -> `tests/rungs/mod.rs`; D191, matching [`crate::engine_body_plan::outline_at_path`]).
-struct OutlinedByPath<'o, 'p> {
+struct OutlinedByPath<'p> {
     /// Physical path -> `(head, tail)` indices into `outlined` / `next` (preserving `outlined` order).
-    map: blaze_hash::Map<&'o [u8], (u32, u32), blaze_hash::FixedState, SharedAlloc<'p>>,
+    map: blaze_hash::Map<SVec<'p, u8>, (u32, u32), blaze_hash::FixedState, SharedAlloc<'p>>,
     /// Intrusive next-index chain for paths with >1 non-data outline (`u32::MAX` = end).
     next: SVec<'p, u32>,
     /// Sorted `(alias_slot, canonical_slot)` for non-first outlines sharing a physical path with
@@ -423,9 +424,9 @@ struct OutlinedByPath<'o, 'p> {
     aliases: SVec<'p, (Name, Name)>,
 }
 
-impl<'o, 'p> OutlinedByPath<'o, 'p> {
-    fn build(outlined: &'o [Outlined<'_>], at_phase: SharedAlloc<'p>) -> Self {
-        let mut map: blaze_hash::Map<&'o [u8], (u32, u32), blaze_hash::FixedState, SharedAlloc<'p>> =
+impl<'p> OutlinedByPath<'p> {
+    fn build(outlined: &[Outlined<'_>], at_phase: SharedAlloc<'p>) -> Self {
+        let mut map: blaze_hash::Map<SVec<'p, u8>, (u32, u32), blaze_hash::FixedState, SharedAlloc<'p>> =
             blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: at_phase, capacity: Some(outlined.len()) });
         let mut next: SVec<'p, u32> = SVec::with_capacity_in(outlined.len(), at_phase);
         next.resize(outlined.len(), u32::MAX);
@@ -435,7 +436,7 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
                 continue;
             }
             let Ok(at_u32) = u32::try_from(at) else { continue };
-            match map.get_mut(&one.path.as_slice()) {
+            match map.get_mut(one.path.as_slice()) {
                 Some((head, tail)) => {
                     next[*tail as usize] = at_u32;
                     *tail = at_u32;
@@ -444,7 +445,7 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
                     }
                 }
                 None => {
-                    map.insert(one.path.as_slice(), (at_u32, at_u32));
+                    map.insert(SVec::from_slice_in(one.path.as_slice(), at_phase), (at_u32, at_u32));
                 }
             }
         }
@@ -475,7 +476,7 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
             f(slot);
             return;
         };
-        let Some(&(head, tail)) = self.map.get(&one.path.as_slice()) else {
+        let Some(&(head, tail)) = self.map.get(one.path.as_slice()) else {
             f(slot);
             return;
         };
@@ -494,8 +495,12 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
     }
 
     /// Whether any non-data outline at `path` satisfies `pred`.
-    fn any_at(&self, path: &[u8], mut pred: impl FnMut(usize) -> bool) -> bool {
-        let Some(&(head, _)) = self.map.get(&path) else { return false };
+    #[cfg(test)]
+    fn any_at(&self, path: &[u8], pred: impl FnMut(usize) -> bool) -> bool {
+        self.map.get(path).is_some_and(|&(head, _)| self.any_in_chain(head, pred))
+    }
+
+    fn any_in_chain(&self, head: u32, mut pred: impl FnMut(usize) -> bool) -> bool {
         let mut cur = head;
         while cur != u32::MAX {
             let idx = cur as usize;
@@ -512,11 +517,15 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
     /// inspecting `reach`. If `reach` names none of the outlines at `path`, tries `preferred`
     /// (sorted, e.g. entered `task_files` for a macro-expanded `mod`), then falls back to the
     /// first non-data outline at `path`.
+    #[cfg(test)]
     fn find_for_reach(&self, outlined: &[Outlined<'_>], path: &[u8], reach: &[Name], preferred: &[Name]) -> Option<usize> {
-        let &(head, tail) = self.map.get(&path)?;
+        self.map.get(path).map(|&chain| self.find_in_chain(outlined, chain, reach, preferred))
+    }
+
+    fn find_in_chain(&self, outlined: &[Outlined<'_>], (head, tail): (u32, u32), reach: &[Name], preferred: &[Name]) -> usize {
         let first = head as usize;
         if head == tail {
-            return Some(first);
+            return first;
         }
         let mut cur = head;
         while cur != u32::MAX {
@@ -524,7 +533,7 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
             if let Some(one) = outlined.get(idx)
                 && reach.binary_search(&one.name).is_ok()
             {
-                return Some(idx);
+                return idx;
             }
             cur = self.next.get(idx).copied().unwrap_or(u32::MAX);
         }
@@ -535,32 +544,125 @@ impl<'o, 'p> OutlinedByPath<'o, 'p> {
                 if let Some(one) = outlined.get(idx)
                     && preferred.binary_search(&one.name).is_ok()
                 {
-                    return Some(idx);
+                    return idx;
                 }
                 cur = self.next.get(idx).copied().unwrap_or(u32::MAX);
             }
         }
-        Some(first)
+        first
     }
 
-    /// Like [`Self::find_for_reach`], computing `member_root`'s static `reached` set lazily via
+    /// Like [`Self::find_in_chain`], computing `member_root`'s static `reached` set lazily via
     /// [`crate::engine_body_plan::reached`] only when `path` has multiple non-data outlines.
     fn find_for_member(
         &self,
         outlined: &[Outlined<'_>],
-        path: &[u8],
+        chain: (u32, u32),
         member_root: Name,
         cached_reach: &mut Option<Vec<Name, Alloc<'static>>>,
         preferred: &[Name],
         g: Alloc<'static>,
-    ) -> Option<usize> {
-        let &(head, tail) = self.map.get(&path)?;
+    ) -> usize {
+        let (head, tail) = chain;
         if head == tail {
-            return Some(head as usize);
+            return head as usize;
         }
         let reach = cached_reach
             .get_or_insert_with(|| crate::engine_body_plan::reached(outlined, member_root, g).unwrap_or_else(|_| Vec::new_in(g)));
-        self.find_for_reach(outlined, path, reach.as_slice(), preferred)
+        self.find_in_chain(outlined, chain, reach.as_slice(), preferred)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MemberOutline {
+    file: u32,
+    chain: (u32, u32),
+}
+
+/// One path match per member file, shared by scope checks and subject selection.
+/// The chain retains all alias slots so callers can still select with their own reach.
+struct MemberOutlines<'p> {
+    spans: SVec<'p, Option<(Key, core::ops::Range<usize>)>>,
+    rows: SVec<'p, MemberOutline>,
+}
+
+impl<'p> MemberOutlines<'p> {
+    fn new(alloc: SharedAlloc<'p>) -> Self {
+        Self { spans: SVec::new_in(alloc), rows: SVec::new_in(alloc) }
+    }
+
+    fn rows_of(&mut self, member: usize, record: Key, load: impl FnOnce(&mut SVec<'p, MemberOutline>)) -> &[MemberOutline] {
+        if self.spans.len() <= member {
+            self.spans.resize(member + 1, None);
+        }
+        let slot = &mut self.spans[member];
+        if slot.as_ref().is_none_or(|(key, _)| *key != record) {
+            let start = self.rows.len();
+            load(&mut self.rows);
+            *slot = Some((record, start..self.rows.len()));
+        }
+        let (_, span) = slot.as_ref().expect("member outline rows installed");
+        &self.rows[span.clone()]
+    }
+
+    fn for_items(
+        &mut self,
+        member: usize,
+        record: Key,
+        items: &ItemsRecord<'_>,
+        shown_from: &str,
+        by_path: &OutlinedByPath<'_>,
+        fa: Alloc<'_>,
+    ) -> &[MemberOutline] {
+        self.rows_of(member, record, |rows| {
+            for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
+                let Ok(Some(row)) = items.file_surface(file) else { continue };
+                let Some(path) = row.path.in_package(shown_from, fa) else { continue };
+                let Some(path) = path.strip_prefix("/0/") else { continue };
+                if let Some(&chain) = by_path.map.get(path.as_bytes()) {
+                    rows.push(MemberOutline { file, chain });
+                }
+            }
+        })
+    }
+}
+
+/// Path chains depend on the exact ordered outline slots. A member row additionally depends
+/// on the particular immutable CrateScope record that supplied its file indices.
+pub(crate) struct WorkspaceOutlines {
+    graph: ContentId,
+    outline_paths: ContentId,
+    by_path: OutlinedByPath<'static>,
+    members: MemberOutlines<'static>,
+}
+
+impl WorkspaceOutlines {
+    fn path_key(outlined: &[Outlined<'_>]) -> ContentId {
+        let mut h = blaze_ids::Hasher::new("blaze heads workspace outline paths v1");
+        for one in outlined {
+            name_part(&mut h, one.name);
+            h.update(&[one.edition]).part(&one.path);
+        }
+        h.finish()
+    }
+
+    fn get<'a>(
+        slot: &'a mut Option<Self>,
+        graph: ContentId,
+        outline_paths: ContentId,
+        outlined: &[Outlined<'_>],
+        heap: &'static blaze_own::Heap,
+    ) -> &'a mut Self {
+        if slot.as_ref().is_none_or(|w| w.graph != graph || w.outline_paths != outline_paths) {
+            let alloc = heap.shared();
+            *slot = Some(Self {
+                graph,
+                outline_paths,
+                by_path: OutlinedByPath::build(outlined, alloc),
+                members: MemberOutlines::new(alloc),
+            });
+        }
+        slot.as_mut().expect("workspace outline index installed")
     }
 }
 
@@ -1027,12 +1129,12 @@ impl HeadsStage {
                 }
             }
         }
-        let mut by_path: Option<OutlinedByPath<'_, 'p>> = None;
+        let outline_paths = WorkspaceOutlines::path_key(handles.outlined);
         let mut subject_entries = SubjectEntries::new(at_phase);
         let mut phase_subjects: SVec<'p, Subject> = SVec::new_in(at_phase);
         let mut loaded_prefixes: SVec<'p, [u8; 8]> = SVec::new_in(at_phase);
         let done_before_items = buffer.done.len();
-        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
+        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, outline_paths, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
         let done_after_items = buffer.done.len();
         if tasks.is_empty() {
             if !prev_deltas.is_empty() {
@@ -1153,7 +1255,8 @@ impl HeadsStage {
         // appearing in the active jobs' scopes can ever be queried by `Owners::place`. Reuse any
         // member subjects and path index already built in `run_items` for this phase.
         let subjects: &Subjects = if !jobs.is_empty() {
-            member_subjects(cache, read, &cx, store, names, &list, handles.outlined, &jobs, &mut by_path, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes, handles.workers, at_phase, frame, heap)?;
+            let workspace = WorkspaceOutlines::get(&mut kept.head_outlines, graph.out, outline_paths, handles.outlined, heap);
+            member_subjects(cache, read, &cx, store, names, &list, handles.outlined, &jobs, workspace, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes, handles.workers, at_phase, frame, heap)?;
             &phase_subjects[..]
         } else {
             &[]
@@ -4213,7 +4316,7 @@ fn member_subjects<'r, 'p, 'h>(
     list: &blaze_world::crate_list::CrateList<'static>,
     outlined: &'h [Outlined<'_>],
     jobs: &[Job<'r, 'p>],
-    by_path_slot: &mut Option<OutlinedByPath<'h, 'p>>,
+    workspace: &mut WorkspaceOutlines,
     subject_entries: &mut SubjectEntries<'p>,
     subjects: &mut SVec<'p, Subject>,
     loaded_prefixes: &mut SVec<'p, [u8; 8]>,
@@ -4240,7 +4343,7 @@ fn member_subjects<'r, 'p, 'h>(
     if members.is_empty() {
         return Ok(());
     }
-    let by_path = &*by_path_slot.get_or_insert_with(|| OutlinedByPath::build(outlined, at_phase));
+    let WorkspaceOutlines { by_path, members: member_outlines, .. } = workspace;
     let mut pending: Vec<([u8; 8], u32, usize), &Frame> = Vec::new_in(frame);
     let erased = blaze_own::Erased::new(frame);
     let fa = erased.handle();
@@ -4248,8 +4351,8 @@ fn member_subjects<'r, 'p, 'h>(
         // A member whose own records cannot be read lists no file here (its heads placed as a
         // dependency's, coarser, never missed); its typed cause is printed by the refusal of
         // that member's own head tasks and bodies.
-        let own_records = match cache.records_of(read, cx, store, names, list, member, g) {
-            Ok((_, own_records)) => own_records,
+        let (input, own_records) = match cache.records_of(read, cx, store, names, list, member, g) {
+            Ok(found) => found,
             Err(why) => {
                 bstd::error::ignored(why, Ignore::SaidByItsOwnTasks);
                 continue;
@@ -4261,13 +4364,9 @@ fn member_subjects<'r, 'p, 'h>(
         let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
         let mut cached_reach: Option<Vec<Name, Alloc<'static>>> = None;
         loaded_prefixes.push(prefix);
-        for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
-            let Ok(Some(row)) = items.file_surface(file) else { continue };
-            let Some(path) = row.path.in_package(list.shown_from(member), fa) else { continue };
-            let Some(path) = path.strip_prefix("/0/") else { continue };
-            if let Some(idx) = by_path.find_for_member(outlined, path.as_bytes(), root_name, &mut cached_reach, &[], g) {
-                pending.push((prefix, file, idx));
-            }
+        for &MemberOutline { file, chain } in member_outlines.for_items(member, input.at, &items, list.shown_from(member), by_path, fa) {
+            let idx = by_path.find_for_member(outlined, chain, root_name, &mut cached_reach, &[], g);
+            pending.push((prefix, file, idx));
         }
     }
     loaded_prefixes.sort_unstable();
@@ -4555,7 +4654,7 @@ impl HeadsStage {
         lazy_snap: &'l crate::store::StoreSnapshot,
         heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
         once: &crate::engine_heads_once::HeadsOnce,
-        by_path_slot: &mut Option<OutlinedByPath<'h, 'p>>,
+        outline_paths: ContentId,
         subject_entries: &mut SubjectEntries<'p>,
         subjects: &mut SVec<'p, Subject>,
         loaded_subjects: &mut SVec<'p, [u8; 8]>,
@@ -4622,7 +4721,8 @@ impl HeadsStage {
         // built up front (with non-member dependencies deferred to [`HeadsScopeRecords`]); other
         // members are touched only if an entered task's file was not held by any reaching member,
         // or if they appear as a member dependency inside an active job's scope.
-        let by_path = &*by_path_slot.get_or_insert_with(|| OutlinedByPath::build(handles.outlined, at_phase));
+        let workspace = WorkspaceOutlines::get(&mut kept.head_outlines, graph.out, outline_paths, handles.outlined, heap);
+        let WorkspaceOutlines { by_path, members: member_outlines, .. } = workspace;
         let mut task_files: Vec<Name, &Frame> = Vec::with_capacity_in(tasks.len(), frame);
         // A `Signature` task is named by physical file (`SignatureFile`), so if one physical file
         // is planned under multiple module slots (`tests/rungs.rs` and `tests/rungs/mod.rs`),
@@ -4817,15 +4917,11 @@ impl HeadsStage {
             let cut_words = scope.cut_cause(&list).map(|cause| crate::engine_head_notes::leak(g, format_args!("its crate's {cause}")));
             let items = ItemsRecord::from_verified(scope.own.records.items_proof, fa);
             let reach = reached_roots.get(reach_idx).map_or(&[][..], |(r, _)| r.as_slice());
-            for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
-                let Ok(Some(row)) = items.file_surface(file) else { continue };
-                let Some(path) = row.path.in_package(list.shown_from(member), fa) else { continue };
-                let Some(path) = path.strip_prefix("/0/") else { continue };
-                if let Some(idx) = by_path.find_for_reach(handles.outlined, path.as_bytes(), reach, &[]) {
-                    pending_subjects.push((prefix, file, idx));
-                    if let Some(one) = handles.outlined.get(idx) {
-                        held_files.push(one.name);
-                    }
+            for &MemberOutline { file, chain } in member_outlines.for_items(member, scope.own_key, &items, list.shown_from(member), by_path, fa) {
+                let idx = by_path.find_in_chain(handles.outlined, chain, reach, &[]);
+                pending_subjects.push((prefix, file, idx));
+                if let Some(one) = handles.outlined.get(idx) {
+                    held_files.push(one.name);
                 }
             }
             loaded_subjects.push(prefix);
@@ -4863,8 +4959,8 @@ impl HeadsStage {
         if task_files.iter().any(|file| held_files.binary_search(file).is_err()) {
             for member in unvisited_members.iter().copied() {
                 let prefix = list.key(member).prefix();
-                let own_records = match cache.records_of(read, cx, store, names, &list, member, g) {
-                    Ok((_, own)) => own,
+                let (input, own_records) = match cache.records_of(read, cx, store, names, &list, member, g) {
+                    Ok(found) => found,
                     Err(cause) => {
                         every_member_read = false;
                         unread_count = unread_count.saturating_add(1);
@@ -4876,18 +4972,12 @@ impl HeadsStage {
                     }
                 };
                 let items = ItemsRecord::from_verified(own_records.items_proof, fa);
-                let mut holds_task_file = false;
-                for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
-                    let Ok(Some(row)) = items.file_surface(file) else { continue };
-                    let Some(path) = row.path.in_package(list.shown_from(member), fa) else { continue };
-                    let Some(path) = path.strip_prefix("/0/") else { continue };
-                    if by_path.any_at(path.as_bytes(), |idx| {
+                let member_rows = member_outlines.for_items(member, input.at, &items, list.shown_from(member), by_path, fa);
+                let holds_task_file = member_rows.iter().any(|row| {
+                    by_path.any_in_chain(row.chain.0, |idx| {
                         handles.outlined.get(idx).is_some_and(|one| task_files.binary_search(&one.name).is_ok())
-                    }) {
-                        holds_task_file = true;
-                        break;
-                    }
-                }
+                    })
+                });
                 if !holds_task_file {
                     continue;
                 }
@@ -4908,13 +4998,9 @@ impl HeadsStage {
                 let root = list.root(member);
                 let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
                 let mut cached_reach: Option<Vec<Name, Alloc<'static>>> = None;
-                for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
-                    let Ok(Some(row)) = items.file_surface(file) else { continue };
-                    let Some(path) = row.path.in_package(list.shown_from(member), fa) else { continue };
-                    let Some(path) = path.strip_prefix("/0/") else { continue };
-                    if let Some(idx) = by_path.find_for_member(handles.outlined, path.as_bytes(), root_name, &mut cached_reach, task_files.as_slice(), g) {
-                        pending_subjects.push((prefix, file, idx));
-                    }
+                for &MemberOutline { file, chain } in member_rows {
+                    let idx = by_path.find_for_member(handles.outlined, chain, root_name, &mut cached_reach, task_files.as_slice(), g);
+                    pending_subjects.push((prefix, file, idx));
                 }
                 loaded_subjects.push(prefix);
                 jobs.push(make_job(prefix, scope, whole, cut_words, cells));
@@ -5112,8 +5198,8 @@ impl HeadsStage {
                 for member in dep_members.iter().copied() {
                     // As in `member_subjects`: a member whose own records cannot be read lists no
                     // file here; its own head tasks and bodies are refused with the cause by name.
-                    let own_records = match cache.records_of(read, cx, store, names, &list, member, g) {
-                        Ok((_, own_records)) => own_records,
+                    let (input, own_records) = match cache.records_of(read, cx, store, names, &list, member, g) {
+                        Ok(found) => found,
                         Err(why) => {
                             bstd::error::ignored(why, Ignore::SaidByItsOwnTasks);
                             continue;
@@ -5124,13 +5210,9 @@ impl HeadsStage {
                     let root = list.root(member);
                     let root_name = Name::file(root.strip_prefix("/0/").unwrap_or(root).as_bytes());
                     let mut cached_reach: Option<Vec<Name, Alloc<'static>>> = None;
-                    for file in 0..u32::try_from(items.files()).unwrap_or(u32::MAX) {
-                        let Ok(Some(row)) = items.file_surface(file) else { continue };
-                        let Some(path) = row.path.in_package(list.shown_from(member), fa) else { continue };
-                        let Some(path) = path.strip_prefix("/0/") else { continue };
-                        if let Some(idx) = by_path.find_for_member(handles.outlined, path.as_bytes(), root_name, &mut cached_reach, &[], g) {
-                            pending_deps.push((prefix, file, idx));
-                        }
+                    for &MemberOutline { file, chain } in member_outlines.for_items(member, input.at, &items, list.shown_from(member), by_path, fa) {
+                        let idx = by_path.find_for_member(handles.outlined, chain, root_name, &mut cached_reach, &[], g);
+                        pending_deps.push((prefix, file, idx));
                     }
                     loaded_subjects.push(prefix);
                 }
@@ -6874,6 +6956,30 @@ mod nested {
         let mut siblings = blaze_own::Vec::new_in(alloc);
         by_path.for_each_sibling(&outlined, second_slot, |slot| siblings.push(slot));
         assert_eq!(siblings.as_slice(), [first_slot, second_slot]);
+
+        let mut workspace = None;
+        let graph = ContentId([1; 32]);
+        let outline_paths = WorkspaceOutlines::path_key(&outlined);
+        let member_record = blaze_drive::key::content_key(b"member record");
+        {
+            let WorkspaceOutlines { by_path, members, .. } = WorkspaceOutlines::get(&mut workspace, graph, outline_paths, &outlined, heap);
+            for member in [2, 0] {
+                members.rows_of(member, member_record, |rows| {
+                    rows.push(MemberOutline { file: 7, chain: by_path.map[path.as_slice()] });
+                });
+            }
+        }
+        let WorkspaceOutlines { by_path, members, .. } = WorkspaceOutlines::get(&mut workspace, graph, outline_paths, &outlined, heap);
+        for (member, reach) in [(0, [first_slot]), (2, [second_slot]), (0, [second_slot])] {
+            let rows = members.rows_of(member, member_record, |_| panic!("member files already scanned"));
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].file, 7);
+            assert_eq!(
+                Some(by_path.find_in_chain(&outlined, rows[0].chain, &reach, &[])),
+                crate::engine_body_plan::outline_at_path(&outlined, path, &reach),
+            );
+        }
+        assert_eq!(members.rows.len(), 2);
     }
 
     #[test]

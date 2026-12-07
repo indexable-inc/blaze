@@ -208,7 +208,10 @@ impl Tools {
 
     /// The key of the task `name` over `source`.
     pub fn key(&self, name: Name, source: &ContentId) -> Key {
-        key::task_key(self.of(name), name, source)
+        // All Units rows consume the same layout source and name slices of its one record.
+        // Row identity and output remain per member through Name and the member's own out.
+        let record = if name.kind == key::Kind::Units { Name::new(name.kind, ContentId([0; 32])) } else { name };
+        key::task_key(self.of(name), record, source)
     }
 }
 
