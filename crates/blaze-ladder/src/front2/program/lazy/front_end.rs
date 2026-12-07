@@ -16,6 +16,7 @@ use super::*;
 use crate::seam::FrontEnd;
 use crate::front2::tables::recorder::TableRead;
 use crate::front2::export_shim::{self, ExportRefused};
+use crate::front2::inline_for::{InlineForSpellings, with_adt_spellings};
 
 /// Normalizes a domain-separated `block_key` / `promoted_key` for `SharedLazyFront::pure_consts`.
 ///
@@ -31,12 +32,15 @@ fn shared_in_body_const_key(key: ItemKey) -> ItemKey {
     ItemKey(u128::from_be_bytes(bytes))
 }
 
-/// All internal declarations in this program search the same graph. Keep its covering
-/// reads once, and remember each caller that read them, even on a cached binding or refusal.
+/// Program-local function bindings. Internal declarations share the same search graph and
+/// covering reads, which we remember for each caller even on a cached binding or refusal.
 pub(super) struct InternalBindings<'n> {
     definitions: Covariant<'n, CapMap<ItemKey, ItemKey>>,
     callers: Covariant<'n, CapSet<ItemKey>>,
     reads: Covariant<'n, CapVec<TableRead>>,
+    // Specialization rows outlive their bodies.
+    inline_for_rows: InlineForRows<'n>,
+    inline_for_spellings: InlineForSpellings,
     /// A declaration first met at a ground instance. The seam carries Missing to make_asked,
     /// which can return the original reach refusal with its full payload.
     refused: Option<Front2Refusal>,
@@ -44,7 +48,7 @@ pub(super) struct InternalBindings<'n> {
 
 impl<'n> InternalBindings<'n> {
     pub(super) fn new_in(alloc: Alloc<'n>) -> Self {
-        Self { definitions: Covariant::new(CapMap::new(), alloc), callers: Covariant::new(CapSet::new(), alloc), reads: Covariant::new(CapVec::new(), alloc), refused: None }
+        Self { definitions: Covariant::new(CapMap::new(), alloc), callers: Covariant::new(CapSet::new(), alloc), reads: Covariant::new(CapVec::new(), alloc), inline_for_rows: InlineForRows::new_in(alloc), inline_for_spellings: InlineForSpellings::new(), refused: None }
     }
 
     fn read<S: NamesSource<'n>>(&mut self, owner: ItemKey, names: S) -> Result<(), Front2Refusal> {
@@ -62,6 +66,120 @@ impl<'n> InternalBindings<'n> {
         with alloc = self.callers.get().1 { self.callers.insert(owner); }
         Ok(())
     }
+}
+
+type ArgsToRow<'n> = Map<AVec<'n, tc::PNode>, usize, Alloc<'n>>;
+
+struct InlineForRows<'n> {
+    by_item: Map<ItemKey, ArgsToRow<'n>, Alloc<'n>>,
+    #[cfg(test)]
+    comparisons: core::cell::Cell<usize>,
+}
+
+impl<'n> InlineForRows<'n> {
+    fn new_in(alloc: Alloc<'n>) -> Self {
+        Self {
+            by_item: Map::new_in(alloc),
+            #[cfg(test)]
+            comparisons: core::cell::Cell::new(0),
+        }
+    }
+
+    fn get(&self, item: ItemKey, args: &[PTy], tys: PTys<'_>, scratch: Alloc<'_>) -> Option<usize> {
+        let rows = self.by_item.get(&item)?;
+        let key = inline_for_arg_key(tys, args, scratch)?;
+        #[cfg(not(test))]
+        let query = key.as_slice();
+        #[cfg(test)]
+        let query = &CountedArgs { nodes: key.as_slice(), comparisons: &self.comparisons };
+        rows.get(query).copied()
+    }
+
+    fn insert(&mut self, item: ItemKey, args: &[PTy], tys: PTys<'_>, row: usize, scratch: Alloc<'_>) {
+        let Some(key) = inline_for_arg_key(tys, args, scratch) else {
+            return;
+        };
+        let alloc = *self.by_item.allocator();
+        let rows = self.by_item.entry(item).or_insert_with(|| Map::new_in(alloc));
+        rows.entry(AVec::from_slice_in(&key, alloc)).or_insert(row);
+    }
+}
+
+/// Prefix encoding of the argument trees. Node shapes preserve list lengths and every scalar
+/// compared by `args_equal`, while child positions and record default tags are table-local.
+fn inline_for_arg_key<'a>(tys: PTys<'_>, args: &[PTy], alloc: Alloc<'a>) -> Option<AVec<'a, tc::PNode>> {
+    use crate::front2::inline_for::MAX_TY_WALK;
+    if args.len() > MAX_TY_WALK {
+        return None;
+    }
+    let mut key = AVec::with_capacity_in(args.len(), alloc);
+    let mut pending = AVec::from_slice_in(args, alloc);
+    pending.reverse();
+    while let Some(ty) = pending.pop() {
+        let node = tys.node(ty).ok()?;
+        // The specialization comparator rejects these shapes.
+        if matches!(node, tc::PNode::OutRef(_) | tc::PNode::Future(..)) {
+            return None;
+        }
+        key.push(tc::node_shape(node));
+        let start = pending.len();
+        tys.children_of(node, &mut pending).ok()?;
+        if key.len() + pending.len() > MAX_TY_WALK {
+            return None;
+        }
+        pending[start..].reverse();
+    }
+    Some(key)
+}
+
+#[cfg(test)]
+struct CountedArgs<'a> {
+    nodes: &'a [tc::PNode],
+    comparisons: &'a core::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+impl core::hash::Hash for CountedArgs<'_> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        core::hash::Hash::hash(self.nodes, state);
+    }
+}
+
+#[cfg(test)]
+impl blaze_hash::Equivalent<AVec<'_, tc::PNode>> for CountedArgs<'_> {
+    fn equivalent(&self, key: &AVec<'_, tc::PNode>) -> bool {
+        self.comparisons.set(self.comparisons.get() + 1);
+        self.nodes == key.as_slice()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn inline_for_specialized_row_index_compares_only_hash_candidates() {
+    use tc::{List, PNode, UintTy};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let item = ItemKey(1);
+    let mut rows = InlineForRows::new_in(alloc);
+    for row in 0..1024 {
+        let nodes = [PNode::Uint(UintTy::Usize), PNode::ConstValue { ty: PTy(0), bits: row as u128 }];
+        rows.insert(item, &[PTy(1)], PTys::flat(&nodes, &[]), row, alloc);
+    }
+
+    let stored = [PNode::Bool, PNode::Uint(UintTy::U32), PNode::Tuple(List { start: 0, len: 2 })];
+    let queried = [PNode::Str, PNode::Uint(UintTy::U32), PNode::Bool, PNode::Tuple(List { start: 1, len: 2 })];
+    let stored_tys = PTys::flat(&stored, &[PTy(0), PTy(1)]);
+    let query_tys = PTys::flat(&queried, &[PTy(0), PTy(2), PTy(1)]);
+    rows.insert(item, &[PTy(2)], stored_tys, 1024, alloc);
+    rows.insert(ItemKey(2), &[PTy(2)], stored_tys, 1025, alloc);
+    assert!(crate::front2::inline_for::args_equal(stored_tys, &[PTy(2)], query_tys, &[PTy(3)], alloc));
+
+    assert_eq!(rows.get(item, &[PTy(3)], query_tys, alloc), Some(1024));
+    let comparisons = rows.comparisons.get();
+    assert!(comparisons > 0 && comparisons < 32, "{comparisons} key comparisons for one lookup");
+    assert_eq!(rows.get(ItemKey(2), &[PTy(3)], query_tys, alloc), Some(1025));
+    assert_eq!(rows.get(item, &[PTy(1), PTy(2)], query_tys, alloc), None);
+    assert_eq!(rows.get(ItemKey(3), &[PTy(3)], query_tys, alloc), None);
 }
 
 /// All foreign-block declarations in this program search the same linked crate closure for a
@@ -112,6 +230,16 @@ impl<'n> ExportBindings<'n> {
 }
 
 impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
+    fn with_inline_for_spellings<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let mut spellings = core::mem::replace(
+            &mut self.internal_bindings.get_mut().inline_for_spellings,
+            InlineForSpellings::new(),
+        );
+        let result = with_adt_spellings(&mut spellings, || f(self));
+        self.internal_bindings.get_mut().inline_for_spellings = spellings;
+        result
+    }
+
     /// ADT `key`'s head is not made: a NEED, noted for the build's `make_asked` (as a world's
     /// question notes what it found unmade); the build's `NoAdt` makes it and asks again (run.rs
     /// `asks_again`). Only a key of a struct, an enum or a union is noted (by `kind_of_key`, the
@@ -306,7 +434,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// names bound (the reach walk also visits fns used as values, fn pointers included).
     fn check_one_by(&mut self, key: ItemKey, typer: super::fill::Typer<'_>) -> Result<Option<(usize, Checked<'static>)>, crate::run::RunError> {
         use crate::run::RunError;
-        let body = self.check_one_key_by(key, typer).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
+        let body = self.with_inline_for_spellings(|program| program.check_one_key_by(key, typer))
+            .map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
         if let Some((_, checked)) = &body {
             let values = checked.expr_defs.column::<1>().iter().filter_map(|d| match *d {
                 tc::Def::Fn(k) => Some(k),
@@ -626,17 +755,8 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     fn specialized_row(&self, i: usize, args: &[PTy], ground: PTys<'_>) -> Option<usize> {
-        if self.inline_for_specs.is_empty() {
-            return None;
-        }
         let orig = *self.rows.cols.keys().get(i)?;
-        let alloc = self.store.tys.alloc();
-        for s in self.inline_for_specs.iter() {
-            if s.orig == orig && crate::front2::inline_for::args_equal(ground, args, self.store.tys.view(), &s.args, alloc) {
-                return Some(s.row);
-            }
-        }
-        None
+        self.internal_bindings.borrow().inline_for_rows.get(orig, args, ground, self.store.work_alloc())
     }
 
     fn specialize_inline_for(&mut self, i: usize, args: &[PTy], ground: PTys<'_>) -> Result<Option<(usize, Option<Checked<'static>>)>, crate::run::RunError> {
@@ -644,11 +764,15 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
             return Ok(Some((existing, None)));
         }
         let Some((spec_row, orig_key, checked)) = self
-            .specialize_inline_for_row(i, args, ground)
+            .with_inline_for_spellings(|program| program.specialize_inline_for_row(i, args, ground))
             .map_err(|e| crate::run::RunError::Front2(Front2Refusal::Lazy(e)))?
         else {
             return Ok(None);
         };
+        let spec = self.inline_for_specs.last().expect("specialize_inline_for_row appends its specialization");
+        self.internal_bindings.get_mut().inline_for_rows.insert(
+            orig_key, &spec.args, self.store.tys.view(), spec_row, self.store.work_alloc(),
+        );
         let values = checked.expr_defs.column::<1>().iter().filter_map(|d| match *d {
             tc::Def::Fn(k) => Some(k),
             _ => None,
