@@ -1154,8 +1154,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     digest.id(&context.type_arg_shape_digest);
                 }
                 let digest = digest.finish();
-                use blaze_ids::producer::{Producers, Row};
-                builder.producer = Producers::of_code(&[], &[(Row::CodeBuilder, digest.0)]).get();
+                builder.producer = blaze_ids::producer::Producers::of_code(
+                    &[],
+                    &[(blaze_ids::producer::Row::CodeBuilder, digest.0)],
+                ).get();
                 let mut start = blaze_ids::Hasher::new("blaze witness specialization start list 1");
                 start.id(&today.name.id());
                 start.id(&digest);
@@ -2608,7 +2610,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     }
     if fleet_stats.pgo_hits != 0 {
         fleet_stats.count_used(&fleet_warmed, &pre_opt_cas_keys, &opt_cas_keys);
-        err.line(cx, format_args!("blaze run fleet PGO: {fleet_stats}")).map_err(OwnError::Out)?;
+        keep_unsaid(&mut unsaid, err.line(cx, format_args!("blaze run fleet PGO: {fleet_stats}")));
     }
     for &key in blzlir_cas_keys.iter() {
         walked.push(key);
