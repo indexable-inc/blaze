@@ -3822,17 +3822,25 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         }
     };
     let mut boot_image_buf = [0u8; PATH_MOST];
-    let boot_image_len: Option<usize> = if matches!(handed, Handed::Comptime(_)) {
-        None
+    let mut boot_image_digest_buf = [0u8; 128];
+    let (boot_image_len, boot_image_digest_len): (Option<usize>, Option<usize>) = if matches!(handed, Handed::Comptime(_)) {
+        // SAFETY: called on the single initial thread before spawning any launcher thread or
+        // running any guest code; removes internal launcher variables so comptime guest code
+        // never observes them.
+        unsafe {
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr());
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr());
+        }
+        (None, None)
     } else {
         // SAFETY: `"BLAZE_LAUNCH_IMAGE"` is a static NUL-terminated C string; called on the
         // single initial thread before spawning any launcher thread or running any guest code.
-        let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
-        if ptr.is_null() {
+        let path_ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+        let path_len = if path_ptr.is_null() {
             None
         } else {
-            // SAFETY: `ptr` is a non-null NUL-terminated C string returned by `getenv`.
-            let raw_bytes = unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes();
+            // SAFETY: `path_ptr` is a non-null NUL-terminated C string returned by `getenv`.
+            let raw_bytes = unsafe { core::ffi::CStr::from_ptr(path_ptr) }.to_bytes();
             let copied = if raw_bytes.len() < PATH_MOST {
                 if let Some(dst) = boot_image_buf.get_mut(..raw_bytes.len()) {
                     dst.copy_from_slice(raw_bytes);
@@ -3841,14 +3849,39 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             } else {
                 0
             };
-            // SAFETY: called on the single initial thread before spawning any launcher thread or
-            // running any guest code; removes the internal launcher variable so guest code never
-            // observes it.
-            unsafe { blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
             Some(copied)
+        };
+        // SAFETY: `"BLAZE_LAUNCH_IMAGE_DIGEST"` is a static NUL-terminated C string; called on the
+        // single initial thread before spawning any launcher thread or running any guest code.
+        let digest_ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr()) };
+        let digest_len = if digest_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `digest_ptr` is a non-null NUL-terminated C string returned by `getenv`.
+            let raw_bytes = unsafe { core::ffi::CStr::from_ptr(digest_ptr) }.to_bytes();
+            let copied = if raw_bytes.len() <= boot_image_digest_buf.len() {
+                if let Some(dst) = boot_image_digest_buf.get_mut(..raw_bytes.len()) {
+                    dst.copy_from_slice(raw_bytes);
+                }
+                raw_bytes.len()
+            } else {
+                0
+            };
+            Some(copied)
+        };
+        // SAFETY: called on the single initial thread before spawning any launcher thread or
+        // running any guest code; removes internal launcher variables so guest code never
+        // observes them.
+        unsafe {
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr());
+            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr());
         }
+        (path_len, digest_len)
     };
-    let boot_image_path: Option<&[u8]> = boot_image_len.and_then(|len| boot_image_buf.get(..len));
+    let boot_image_digest: Option<&[u8]> = boot_image_digest_len.and_then(|len| boot_image_digest_buf.get(..len));
+    let boot_image: Option<(&[u8], Option<&[u8]>)> = boot_image_len
+        .and_then(|len| boot_image_buf.get(..len))
+        .map(|path| (path, boot_image_digest));
     // Register the Linux `atexit` teardown barrier BEFORE any guest `dlopen`, initializers, or
     // `main` run so glibc's LIFO `__exit_funcs` stack executes all guest `atexit` handlers first
     // (with `blaze-run-control` still alive to resolve lazy stubs) and quiesces `blaze-run-control`
@@ -3862,7 +3895,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     std::thread::scope(|scope| {
         let control = std::thread::Builder::new()
             .name("blaze-run-control".to_owned())
-            .spawn_scoped(scope, || control(raw, source, entry, native, boot_image_path, bind, alloc, open_bridge, &ready));
+            .spawn_scoped(scope, || control(raw, source, entry, native, boot_image, bind, alloc, open_bridge, &ready));
         let Ok(control) = control else {
             return Err(RunModeError::Thread { what: "control" });
         };
@@ -4215,7 +4248,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
     source: &S,
     entry: CodeSymbol,
     native: Option<NativeStart>,
-    boot_image: Option<&[u8]>,
+    boot_image: Option<(&[u8], Option<&[u8]>)>,
     bind: B,
     alloc: blaze_own::SharedAlloc<'static>,
     open_bridge: Option<(&crate::sys::Handoff<Option<RecordId>>, &crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>>)>,
@@ -4263,7 +4296,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         Ok(entry) => entry,
         Err(why) => return ready.put(Err(why)),
     };
-    if let Some(image_path) = boot_image {
+    if let Some((image_path, image_digest)) = boot_image {
         // When both a `BZBI01` boot image and a native library are present, open the native dylib
         // FIRST and install its opened `DlNatives` handle in `memory.natives` so `memory.outside(...)`
         // resolves all native-dylib and framework symbols during `boot_image_rt::load_boot_image`.
@@ -4277,7 +4310,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         // Fast path: mmap content-addressed `BZBI01` image, 1 memcpy per slab, 1 linear rebase
         // pass, batched `flush_range` (<=3 icache flushes total), and bulk monotonic unwind registration.
         acts.clear();
-        if let Err(why) = boot_image_rt::load_boot_image(image_path, entry_symbol, &mut mode, &mut memory) {
+        if let Err(why) = boot_image_rt::load_boot_image(image_path, image_digest, entry_symbol, &mut mode, &mut memory) {
             return ready.put(Err(why));
         }
     } else {
@@ -5527,31 +5560,33 @@ mod boot_image_rt {
         })
     }
 
-    // Keep this domain in sync with blaze-cli's boot_image::REC_DOMAIN. The CAS record
-    // digest covers the entire image, including its embedded BZBI01 checksum.
-    pub(super) const RECORD_DOMAIN: &str = "blaze-cli warm boot image rec 1";
+    /// Single source of truth in `blaze-launch` (Rule 30): the CAS record digest covers the
+    /// entire image, including its embedded BZBI01 checksum.
+    pub(super) const RECORD_DOMAIN: &str = blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN;
 
-    /// Maps the image and verifies the digest named in `path`. Copies executable/read-only/writable
+    /// Maps the image at `path` and verifies it against the explicit parent-supplied
+    /// `BLAZE_LAUNCH_IMAGE_DIGEST` (`expected_digest_hex`). Copies executable/read-only/writable
     /// slabs in 1 memcpy each, binds deduplicated external C symbols, applies rebase fixes in 1 pass,
     /// populates runtime tables in O(N), issues <=3 batched `flush_range` calls, and registers
     /// pre-sorted unwind spans in O(N).
     pub(super) fn load_boot_image<B: Bind>(
         path: &[u8],
+        expected_digest_hex: Option<&[u8]>,
         expected_entry: CodeSymbol,
         mode: &mut RunMode<'_>,
         memory: &mut NativeMemory<'_, B>,
     ) -> Result<(), RunModeError> {
-        let file_name = path.rsplit(|&byte| byte == b'/').next().unwrap_or_default();
-        let expected_digest = file_name
-            .strip_suffix(b".bzbi")
-            .and_then(|hex| blaze_hex::decode_array::<32>(hex).ok())
-            .ok_or_else(|| err("BLAZE_LAUNCH_IMAGE filename must be <64-hex CAS digest>.bzbi"))?;
+        let digest_hex = expected_digest_hex.ok_or_else(|| {
+            err("BLAZE_LAUNCH_IMAGE requires BLAZE_LAUNCH_IMAGE_DIGEST (parent/launcher version mismatch: rebuild matching blaze and blaze-launcher)")
+        })?;
+        let expected_digest = blaze_hex::decode_array::<32>(digest_hex)
+            .map_err(|_| err("BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars"))?;
         let guard = map_file(path)?;
         // SAFETY: `guard.ptr..guard.ptr + guard.len` is a valid read-only private mapping alive
         // until `guard` drops at the end of this function.
         let raw = unsafe { core::slice::from_raw_parts(guard.ptr.as_ptr(), guard.len) };
         if blaze_blake3::derive_key(RECORD_DOMAIN, raw) != expected_digest {
-            return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE's CAS digest"));
+            return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"));
         }
         load_image_bytes(raw, expected_entry, mode, memory, false)
     }
@@ -6603,6 +6638,7 @@ mod boot_image_native_tests {
         let image = build_bzbi(ENTRY_SYM.0, page, &layout);
         let other = build_bzbi([0x77; 32], page, &layout);
         let expected = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &other);
+        let expected_hex: [u8; 64] = blaze_hex::encode_array(&expected);
         let folder = std::env::temp_dir().join(format!("blaze-bzbi-mismatch-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
         let path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&expected)));
@@ -6615,6 +6651,7 @@ mod boot_image_native_tests {
         mode.start(ENTRY_SYM, &mut acts).expect("start");
         let result = boot_image_rt::load_boot_image(
             path.as_os_str().as_encoded_bytes(),
+            Some(&expected_hex),
             ENTRY_SYM,
             &mut mode,
             &mut memory,
@@ -6623,12 +6660,70 @@ mod boot_image_native_tests {
         std::fs::remove_dir(&folder).expect("remove test directory");
         assert!(matches!(
             result,
-            Err(RunModeError::BootImage { why: "mapped bytes do not match BLAZE_LAUNCH_IMAGE's CAS digest" })
+            Err(RunModeError::BootImage { why: "mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST" })
         ), "{result:?}");
         assert_eq!(memory.next, next);
         assert_eq!(memory.data_next, data_next);
         assert!(mode.slots.to_local.get().0.is_empty());
         assert!(mode.slots.declared(ENTRY_SYM).is_none());
+    }
+
+    #[test]
+    fn boot_image_requires_explicit_digest_and_ignores_filename() {
+        let heap = blaze_own::testing::heap();
+        let page = crate::sys::page().expect("page size");
+        let layout = Layout::of(page).expect("layout");
+        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
+        let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
+        let folder = std::env::temp_dir().join(format!("blaze-bzbi-explicit-digest-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("create test directory");
+        let path = folder.join("arbitrary-non-digest-name.bzbi");
+        std::fs::write(&path, &image).expect("write image");
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+
+        // Missing BLAZE_LAUNCH_IMAGE_DIGEST -> clear version-mismatch error.
+        {
+            let mut memory = make_memory(heap.shared());
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(path_bytes, None, ENTRY_SYM, &mut mode, &mut memory);
+            assert!(
+                matches!(err, Err(RunModeError::BootImage { why }) if why.contains("BLAZE_LAUNCH_IMAGE_DIGEST")),
+                "missing digest must report clear version mismatch: {err:?}"
+            );
+        }
+
+        // Malformed BLAZE_LAUNCH_IMAGE_DIGEST -> rejected before mapping.
+        {
+            let mut memory = make_memory(heap.shared());
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(path_bytes, Some(b"not-hex"), ENTRY_SYM, &mut mode, &mut memory);
+            assert!(
+                matches!(err, Err(RunModeError::BootImage { why: "BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars" })),
+                "malformed digest must be rejected: {err:?}"
+            );
+        }
+
+        // Valid explicit BLAZE_LAUNCH_IMAGE_DIGEST succeeds even when filename is NOT a digest.
+        // (Reaches `Outside(c_seven)` after passing digest verification and full BZBI01 parsing.)
+        {
+            let mut memory = make_memory(heap.shared());
+            let mut mode = RunMode::new(heap.alloc());
+            let mut acts = Vec::new_in(heap.alloc());
+            mode.start(ENTRY_SYM, &mut acts).expect("start");
+            let err = boot_image_rt::load_boot_image(path_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
+            let expected_sym = CodeSymbol::of_name("c_seven");
+            assert!(
+                matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
+                "explicit digest must pass even with non-digest filename: {err:?}"
+            );
+        }
+
+        drop(std::fs::remove_dir_all(&folder));
     }
 
     #[test]
@@ -6644,6 +6739,7 @@ mod boot_image_native_tests {
         std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir {}: {e}", folder.display()));
         let image = build_bzbi(ENTRY_SYM.0, page, &layout);
         let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
         let bzbi_path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&digest)));
         std::fs::write(&bzbi_path, &image)
             .unwrap_or_else(|e| panic!("write {}: {e}", bzbi_path.display()));
@@ -6656,7 +6752,7 @@ mod boot_image_native_tests {
             let mut mode = RunMode::new(alloc);
             let mut acts = Vec::new_in(alloc);
             mode.start(ENTRY_SYM, &mut acts).expect("start");
-            let err = boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory);
+            let err = boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
             let expected_sym = CodeSymbol::of_name("c_seven");
             assert!(
                 matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
@@ -6685,7 +6781,7 @@ mod boot_image_native_tests {
 
                     open_native_for_boot_image(NativeStart::Eager(lib_id), &source, &mut open_gate, &mut memory)
                         .expect("eager pre-open before BZBI01");
-                    boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory)
+                    boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
                         .expect("BZBI01 loads with pre-opened eager native library");
 
                     send_down_native(&mut mode, lib_id, with_words, &mut acts);
@@ -6723,7 +6819,7 @@ mod boot_image_native_tests {
 
             open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
                 .expect("lazy pre-open before BZBI01");
-            boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory)
+            boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
                 .expect("BZBI01 loads with pre-opened lazy native library");
 
             send_down_native(&mut mode, lib_id, with_words, &mut acts);
@@ -6755,7 +6851,7 @@ mod boot_image_native_tests {
             open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
                 .expect("pre-open native before BZBI01");
             let preopened_base = memory.natives.as_ref().and_then(DlNatives::base).expect("pre-opened base");
-            boot_image_rt::load_boot_image(bzbi_bytes, ENTRY_SYM, &mut mode, &mut memory)
+            boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
                 .expect("BZBI01 loads with pre-opened native");
             let dso_sym = CodeSymbol::of_name("__dso_handle");
             let bound = memory.outside(lib_id, dso_sym, "__dso_handle", false)

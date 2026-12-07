@@ -136,6 +136,7 @@ mod tests;
 
 const TOOLCHAIN_FACT_DOMAIN: &str = "blaze-cli run ids toolchain fact 1";
 const TOOLCHAIN_BODY_DOMAIN: &str = "blaze-cli run ids toolchain body 1";
+const SYNTHETIC_BODY_DOMAIN: &str = "blaze-cli run ids synthetic body 1";
 const LOCKED_FACT_DOMAIN: &str = "blaze-cli run ids locked crate fact 1";
 const LOCKED_DIGEST_DOMAIN: &str = "blaze-cli run ids locked crate digest 1";
 pub(crate) const CHECKOUT_DEP_DIGEST_DOMAIN: &str = "blaze-cli run ids checkout dep digest 1";
@@ -2250,6 +2251,7 @@ enum Basis {
     Clean,
     Typed { rule: u16 },
     Toolchain,
+    Synthetic,
     Locked,
     Listed,
 }
@@ -2261,6 +2263,14 @@ impl Runnable {
     /// made for its bodies, and D151's verdict is a workspace check's, not a toolchain's.
     fn toolchain(body: ItemKey) -> Runnable {
         Runnable { body: RunsFor::Fn(body), basis: Basis::Toolchain }
+    }
+
+    /// A compiler-synthesized crate-less item (`blaze_build::synthetic_item::is_synthetic_item_key`,
+    /// such as `VWT_ENUM_TAG_ITEM` / shims). It has no defining crate or `BodyCheck` row of its
+    /// own; every crate-backed type argument in its instance name is still hashed into the code
+    /// record key by `body_ids::each_item`.
+    fn synthetic(body: ItemKey) -> Runnable {
+        Runnable { body: RunsFor::Fn(body), basis: Basis::Synthetic }
     }
 
     /// A body of a locked dependency (a fetched package or non-member checkout dep). It needs no
@@ -5295,6 +5305,9 @@ impl<'a> RunIds<'a> {
     /// THE GATE, asked at the call (states.md item 13): the proof that the fn `item` may run,
     /// by its grain.
     pub(crate) fn runnable(&self, item: ItemKey) -> Result<Runnable, NotRunnable> {
+        if is_synthetic_item_key(item) {
+            return Ok(Runnable::synthetic(item));
+        }
         let Some(row) = self.crate_of(item) else { return Err(NotRunnable::NoGrain { function: item }) };
         match row.grain {
             CrateGrain::Toolchain => Ok(Runnable::toolchain(item)),
@@ -5649,6 +5662,11 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
 
 impl BodyIds for RunIds<'_> {
     fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
+        if is_synthetic_item_key(item) {
+            let mut h = Hasher::new(SYNTHETIC_BODY_DOMAIN);
+            h.id(&self.producers).update(&self.toolchain.0).update(&item.0.to_be_bytes());
+            return Some(BodyId { key: h.finish(), reads: core::slice::from_ref(&self.toolchain_read) });
+        }
         let row = self.crate_of(item)?;
         match row.grain {
             CrateGrain::Toolchain => {

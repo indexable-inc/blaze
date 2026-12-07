@@ -1765,10 +1765,12 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 imgs.last().map(|img| {
                     let p = crate::work::held_str(img.path.as_str(), frame);
                     let h = crate::work::held_str(img.path_hex.as_str(), frame);
-                    (p, h, img.generation)
+                    let d = bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&img.rec_key.0.0));
+                    let d = crate::work::held_str(d.as_str(), frame);
+                    (p, h, d, img.generation)
                 })
             };
-            if let Some((img_path, _, _)) = active_boot
+            if let Some((img_path, _, _, _)) = active_boot
                 && !boot_images.contains(&img_path)
             {
                 boot_images.push(img_path);
@@ -1784,7 +1786,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 suite,
                 row,
                 base_config.as_bytes(),
-                active_boot.map(|(_, hex, generation)| (hex, generation)),
+                active_boot.map(|(_, hex, digest, generation)| (hex, digest, generation)),
                 &mut cached_launcher,
                 &mut shared_stubs,
                 &mut guard,
@@ -2707,7 +2709,7 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     suite: u32,
     row: u32,
     base_config: &[u8],
-    boot_image: Option<(&str, u32)>,
+    boot_image: Option<(&str, &str, u32)>,
     cached_launcher: &mut Option<LauncherTemplate<'a>>,
     shared_stubs: &mut SharedStubsPool<'a>,
     guard: &mut PrivateBinsDir,
@@ -2784,8 +2786,9 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     guard.files.push(owned_text(sidecar_path.as_str(), tables));
     let mut sidecar = String::new_in(alloc);
     let _ = writeln!(sidecar, "owner={suite}:{row}");
-    if let Some((image_hex, image_gen)) = boot_image {
+    if let Some((image_hex, image_digest, image_gen)) = boot_image {
         let _ = writeln!(sidecar, "image_hex={image_hex}");
+        let _ = writeln!(sidecar, "image_digest={image_digest}");
         let _ = writeln!(sidecar, "image_gen={image_gen}");
     }
     write_small_file_posix(sidecar_path.as_str(), sidecar.as_bytes(), 0o600, tables)?;
@@ -4244,6 +4247,7 @@ mod dst_tests {
         let boot_path = "/tmp/fake-store/0123456789abcdef.bzbi";
         let mut boot_hex = String::new_in(alloc);
         blaze_hex::encode_append(boot_path.as_bytes(), &mut boot_hex);
+        let boot_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
         let mut cached_launcher: Option<LauncherTemplate<'static>> = None;
         let mut shared_stubs = SharedStubsPool::new(1, alloc);
@@ -4254,7 +4258,7 @@ mod dst_tests {
             let suite = row / 8;
             let rel_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-r{suite}-{row}");
             let mut row_guard = ok_stub(create_private_bins_dir(rel_name.as_str(), alloc), "row dir");
-            let boot_arg = (row >= 4).then_some((boot_hex.as_str(), 1u32));
+            let boot_arg = (row >= 4).then_some((boot_hex.as_str(), boot_digest, 1u32));
             let host_path = ok_stub(
                 prepare_shared_row_stub_files(
                     &cx,
@@ -4304,15 +4308,19 @@ mod dst_tests {
                 expected_owner.as_str()
             );
             if row >= 4 {
-                let expected_img = bstd::mem::format_in!(&frame, "image_hex={}\nimage_gen=1\n", boot_hex.as_str());
+                let expected_img = bstd::mem::format_in!(
+                    &frame,
+                    "image_hex={}\nimage_digest={boot_digest}\nimage_gen=1\n",
+                    boot_hex.as_str()
+                );
                 assert!(
                     sidecar_text.contains(expected_img.as_str()),
                     "warm row {row} sidecar missing BZBI01 coordinates: `{sidecar_text}`"
                 );
             } else {
                 assert!(
-                    !sidecar_text.contains("image_hex="),
-                    "cold row {row} must not carry image_hex: `{sidecar_text}`"
+                    !sidecar_text.contains("image_hex=") && !sidecar_text.contains("image_digest="),
+                    "cold row {row} must not carry image_hex/image_digest: `{sidecar_text}`"
                 );
             }
 
