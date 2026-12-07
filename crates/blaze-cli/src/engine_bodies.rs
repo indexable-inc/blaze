@@ -749,31 +749,33 @@ fn ns_between(from: bstd::clock::Instant, to: bstd::clock::Instant) -> u64 {
     to.since(from).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// One clean body's typed record in the phase's arena, hashed on its Bodies worker
-/// (`engine_body_record::typed_key(bytes)`) and put by [`BodiesStage::run_phase`], its key named
-/// by `check`'s run facts.
+/// One clean body's typed record in the phase's arena, hashed and CRC-32C'd on its Bodies worker
+/// (`engine_body_record::typed_key(bytes)`) and batch-put by [`BodiesStage::join_runs`], its key
+/// named by `check`'s run facts.
 struct TypedPut<'a> {
     check: Name,
     key: Key,
+    crc: u32,
     bytes: SVec<'a, u8>,
 }
 
-/// One clean body's drop-elaborated `BZIR01` unified body record in the phase's arena, keyed on
-/// its Bodies worker via `engine_body_record::body_ir_key(bytes)` and persisted via
-/// `engine_body_record::put_body_ir` in [`BodiesStage::join_runs`], its CAS key written into
-/// `BodyFacts::body_ir` via `engine_body_facts::write_with_body_ir`.
+/// One clean body's drop-elaborated `BZIR01` unified body record in the phase's arena, keyed,
+/// verified, and CRC-32C'd on its Bodies worker via `engine_body_record::body_ir_key(bytes)` and
+/// batch-put in [`BodiesStage::join_runs`], its CAS key written into `BodyFacts::body_ir`.
 struct BodyIrPut<'a> {
     check: Name,
     owner: Key,
     key: blaze_cas::Key,
+    crc: u32,
     bytes: SVec<'a, u8>,
 }
 
-/// One checked body task's content-addressed `BSD1` semantic dependency-prefix record, keyed by
-/// `unused_deps::semantic_deps_key(&bytes)` and persisted in [`BodiesStage::join_runs`].
+/// One checked body task's content-addressed `BSD1` semantic dependency-prefix record, keyed and
+/// CRC-32C'd on its Bodies worker and batch-put in [`BodiesStage::join_runs`].
 struct SemanticDepsPut<'a> {
     check: Name,
     key: Key,
+    crc: u32,
     bytes: SVec<'a, u8>,
 }
 
@@ -821,6 +823,9 @@ pub(crate) struct RunOut<'a> {
     d189_held_bodies: u64,
     /// The run's stretches' setup ([`StretchSetup`]).
     setup: StretchSetup,
+    /// Per-part internal body-check time breakdown (`cost::Part`: setup, lower, heads, rounds,
+    /// impls, borrows, reads) accumulated across this run's bodies.
+    cost: blaze_ladder::front2::tables::cost::Spent,
     /// Each checkout file a body of the run read as data through its `Given` cell ([`data_read`],
     /// `DataCell::Followed`), its path and the answer the body saw: the leaf rows the request
     /// saves so the sweep follows them ([`BodiesStage::data_files`]).
@@ -855,6 +860,7 @@ impl<'a> RunOut<'a> {
             untyped_clean: 0,
             d189_held_bodies: 0,
             setup: StretchSetup::default(),
+            cost: blaze_ladder::front2::tables::cost::Spent::default(),
             data_files: SVec::new_in(alloc),
             facts_bytes: SVec::new_in(alloc),
             facts_index: SVec::new_in(alloc),
@@ -3461,6 +3467,7 @@ fn build_member_group<'f, 'r>(
         front: bstd::sync::Once::new("bodies group front"),
         bodies: 0,
         goals: bstd::sync::Once::new("bodies group goals"),
+        shared_any: bstd::sync::Once::new("bodies group shared any-filter"),
         own_module_cache: bstd::sync::PublishOnce::new(),
         d189_parts,
     });
@@ -4312,6 +4319,9 @@ struct Group<'f, 'r> {
     /// Group-scoped shared trait goals table allocated lazily in `shared.heap.shared()` when
     /// `bodies >= 2` and dropped when `Bodies` ends (rule 70): never shared across member groups.
     goals: bstd::sync::Once<blaze_ladder::front2::tables::goals::GoalTable<SharedAlloc<'static>>>,
+    /// Group-scoped immutable inverted `NoImplsOf` filter shared across all workers and stretches
+    /// of this member group (eliminates 32× per-worker `AnyFilterCache` rebuilds).
+    shared_any: bstd::sync::Once<Option<blaze_ladder::front2::buckets::SharedAnyFilter>>,
     /// Group-scoped lock-free per-module verification bitmap for the member's own lazy
     /// `CrateRecords::names_proof`, initialized once per group across all stretches and workers.
     own_module_cache: bstd::sync::PublishOnce<blaze_scope::names_record::VerifiedModules<'r, SharedAlloc<'static>>>,
@@ -5012,6 +5022,9 @@ pub(crate) struct BodiesStage<'f> {
     d189_held_bodies: u64,
     /// Every stretch's setup before its first body ([`StretchSetup`]), summed over the phases.
     setup: StretchSetup,
+    /// Summed internal body-check `cost::Part` breakdown (`setup`, `lower`, `heads`, `rounds`,
+    /// `impls`, `borrows`, `reads`) reported in `.blaze/profile.txt`.
+    cost: blaze_ladder::front2::tables::cost::Spent,
     /// Each slice's task as the profile names it ([`Part`], [`BodiesStage::task_label`]): its
     /// time's name (its first body's), its entry's label, and its bodies' place in the entry.
     /// `None`: no entry was sliced.
@@ -7157,6 +7170,7 @@ impl<'f> BodiesStage<'f> {
             reader_blooms: None,
             d189_held_bodies: 0,
             setup: StretchSetup::default(),
+            cost: blaze_ladder::front2::tables::cost::Spent::default(),
             slices: None,
             cost_fit: CostFit::default(),
             grains_last: None,
@@ -8370,6 +8384,36 @@ impl<'f> BodiesStage<'f> {
         let mut typed_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
         let mut body_ir_keys: SVec<'p, (Name, blaze_cas::Key)> = SVec::new_in(at_phase);
         let mut semantic_deps_keys: SVec<'p, (Name, Key)> = SVec::new_in(at_phase);
+        // Collect all pre-CRC'd typed, BZIR01, and BSD1 records across all runs into ONE flat
+        // batch so CAS segment probing and commits execute in parallel via `CxPar` instead of
+        // serial per-body `store.put` calls on the coordinator thread.
+        let total_puts: usize = buffers
+            .iter()
+            .map(|(_, _, run_out)| {
+                run_out
+                    .typed
+                    .len()
+                    .saturating_add(run_out.body_ir.len())
+                    .saturating_add(run_out.semantic_deps.len())
+            })
+            .sum();
+        if total_puts > 0 {
+            let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
+            let mut put_batch: SVec<'_, (Key, blaze_keyed::kind::Tag, &[u8], u32)> =
+                SVec::with_capacity_in(total_puts, at_phase);
+            for (_, _, run_out) in buffers.iter() {
+                for one in run_out.typed.iter() {
+                    put_batch.push((one.key, drive_tag, one.bytes.as_slice(), one.crc));
+                }
+                for one in run_out.body_ir.iter() {
+                    put_batch.push((Key(one.key.0), drive_tag, one.bytes.as_slice(), one.crc));
+                }
+                for one in run_out.semantic_deps.iter() {
+                    put_batch.push((one.key, drive_tag, one.bytes.as_slice(), one.crc));
+                }
+            }
+            store.put_local_batch_with_crc(cx, put_batch.as_slice())?;
+        }
         for (run_at, (mut out, mut ran, run_out)) in buffers.into_iter().enumerate() {
             buffer.done.append(&mut out.done);
             buffer.made.append(&mut out.made);
@@ -8399,6 +8443,7 @@ impl<'f> BodiesStage<'f> {
             self.untyped_clean = self.untyped_clean.saturating_add(run_out.untyped_clean);
             self.d189_held_bodies = self.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
             self.setup.add(run_out.setup);
+            self.cost.add(&run_out.cost);
             if !run_out.mod_blooms.is_empty() {
                 let blooms = self.reader_blooms.get_or_insert_with(|| Vec::new_in(heap.alloc()));
                 blooms.extend_from_slice(&run_out.mod_blooms);
@@ -8410,7 +8455,6 @@ impl<'f> BodiesStage<'f> {
             typed_keys.clear();
             for one in run_out.typed.iter() {
                 let key = one.key;
-                store.put(cx, key, &one.bytes)?;
                 self.typed_bytes = self.typed_bytes.saturating_add(one.bytes.len() as u64);
                 self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(key);
                 if !preencoded {
@@ -8419,23 +8463,18 @@ impl<'f> BodiesStage<'f> {
             }
             body_ir_keys.clear();
             for one in run_out.body_ir.iter() {
-                let cas_key = crate::engine_body_record::put_body_ir(cx, store, one.check, one.owner, &one.bytes)
-                    .map_err(|err| {
-                        let what = crate::engine_head_notes::leak(heap.alloc(), format_args!("{err}"));
-                        bstd::error::ignored(err, Ignore::SaidInRefusal);
-                        CliError::Text { what }
-                    })?;
-                debug_assert_eq!(cas_key, one.key, "BZIR01 CAS key must match worker precomputed key");
+                let cas_key = one.key;
+                let drive_key = Key(cas_key.0);
+                store.index_beside(cx, one.owner, &[drive_key])?;
                 self.body_ir_count = self.body_ir_count.saturating_add(1);
                 self.body_ir_bytes = self.body_ir_bytes.saturating_add(u64::try_from(one.bytes.len()).unwrap_or(u64::MAX));
-                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(Key(cas_key.0));
+                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(drive_key);
                 if !preencoded {
                     body_ir_keys.push((one.check, cas_key));
                 }
             }
             semantic_deps_keys.clear();
             for one in run_out.semantic_deps.iter() {
-                store.put(cx, one.key, &one.bytes)?;
                 self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(one.key);
                 if !preencoded {
                     semantic_deps_keys.push((one.check, one.key));
@@ -9429,6 +9468,22 @@ impl<'f> BodiesStage<'f> {
         let tasks = self.item_tasks;
         let _ = writeln!(into, "bodies: {items} item bodies checked in {tasks} task(s); {} body(ies) a macro wrote that no entry covers", self.uncovered);
         let _ = writeln!(into, "bodies: us a body: sum {}, median {}; {} bodies a CPU second; phase wall {} us against {} us of body CPU ({parallel:.1}x)", sum / 1000, median / 1000, per_cpu_s, self.wall_ns / 1000, sum / 1000);
+        if self.cost.rounds > 0 || self.cost.ns.iter().any(|&ns| ns > 0) {
+            let parts_ns: u64 = self.cost.ns.iter().copied().sum();
+            let _ = write!(into, "bodies: cost parts (us / entries): total {} us;", parts_ns / 1000);
+            for part in blaze_ladder::front2::tables::cost::PARTS {
+                let i = part as usize;
+                let _ = write!(into, " {} {} us ({});", part.name(), self.cost.ns[i] / 1000, self.cost.entries[i]);
+            }
+            let _ = writeln!(
+                into,
+                " rounds {}, steps {}, stopped {} ({} us)",
+                self.cost.rounds,
+                self.cost.steps,
+                self.cost.stopped,
+                self.cost.stopped_ns / 1000,
+            );
+        }
         // What the bodies' recorders were offered and kept (front2 tables/recorder.rs
         // `ReadTally`): a repeat is never pushed, so only `kept` reads are sorted.
         let reads = self.seeds.reads;
@@ -9596,9 +9651,11 @@ impl<R: ?Sized + CellDigests> Shared<'_, '_, '_, '_, R> {
     }
 }
 
-/// A gauge that reads nothing: a body's [`Cost`] counts its rounds alone here (the profile's
-/// spans time the bodies).
-struct NoGauge;
+/// Clock-backed internal [`Gauge`] for `Cost`: reports the 7 `cost::Part` exclusive timing
+/// buckets (`setup`, `lower`, `heads`, `rounds`, `impls`, `borrows`, `reads`) into `.blaze/profile.txt`.
+struct BodyGauge<'c> {
+    clock: &'c Clock,
+}
 
 const fn kind_to_u8(kind: Kind) -> u8 {
     match kind {
@@ -9840,6 +9897,77 @@ impl<'w> ImplBucketWidener<'w> {
     #[inline]
     fn collapsed(&self) -> u64 {
         self.collapsed
+    }
+
+    #[inline]
+    fn entry_count(&self) -> u64 {
+        let own = if self.own_widened { 1 } else { self.own_buckets.len() as u64 };
+        let mut foreign = 0u64;
+        for &state in self.foreign.0.values() {
+            foreign = foreign.saturating_add(match state {
+                ForeignImplState::Widened => 1,
+                ForeignImplState::Fine { len, .. } => u64::from(len),
+            });
+        }
+        own.saturating_add(foreign)
+    }
+
+    /// Idempotent observation of an already-placed `ImplBucket` cell (used on the post-check
+    /// read list so `ImplBucket` cells are never double-placed or pushed into `reads`).
+    fn observe_placed(&mut self, of: Name, bucket: [u8; 16]) {
+        if bucket == WHOLE.0 {
+            self.mark_widened(of);
+            return;
+        }
+        if Some(of) == self.own_tables {
+            if self.own_widened || self.own_buckets.as_slice().contains(&bucket) {
+                return;
+            }
+            let limit = OWN_IMPL_WIDEN_THRESHOLD as usize;
+            if self.own_buckets.len() < limit {
+                let alloc = self.foreign.1;
+                with alloc = alloc {
+                    if self.own_buckets.capacity() == 0 {
+                        self.own_buckets.reserve_exact(limit);
+                    }
+                    self.own_buckets.push(bucket);
+                }
+            } else {
+                self.own_widened = true;
+                self.own_buckets.clear();
+            }
+            return;
+        }
+        if self.last_widened == Some(of) {
+            return;
+        }
+        let alloc = self.foreign.1;
+        match self.foreign.0.get_mut(&of) {
+            Some(ForeignImplState::Widened) => {
+                self.last_widened = Some(of);
+            }
+            Some(state @ ForeignImplState::Fine { .. }) => {
+                let ForeignImplState::Fine { buckets, len } = state else {
+                    return;
+                };
+                let count = usize::from(*len);
+                if buckets.get(..count).is_some_and(|seen| seen.contains(&bucket)) {
+                    return;
+                }
+                if let Some(slot) = buckets.get_mut(count) {
+                    *slot = bucket;
+                    *len = len.saturating_add(1);
+                } else {
+                    *state = ForeignImplState::Widened;
+                    self.last_widened = Some(of);
+                }
+            }
+            None => {
+                let mut buckets = [[0u8; 16]; FOREIGN_IMPL_WIDEN_THRESHOLD as usize];
+                buckets[0] = bucket;
+                with alloc = alloc { self.foreign.0.insert(of, ForeignImplState::Fine { buckets, len: 1 }); }
+            }
+        }
     }
 
     #[inline]
@@ -10113,17 +10241,17 @@ impl ReadKeyer for BodyReadKeyer<'_, '_, '_, '_, '_, '_, '_> {
     }
 }
 
-impl Gauge for NoGauge {
+impl Gauge for BodyGauge<'_> {
+    #[inline]
     fn now_ns(&self) -> u64 {
-        0
+        crate::engine_times::ns(self.clock.now().since_start())
     }
 
+    #[inline]
     fn bytes(&self) -> u64 {
         0
     }
 }
-
-static NO_GAUGE: NoGauge = NoGauge;
 
 /// What a seed's freeze error says of the head a body needed ([`unmade_head`]).
 enum Unmade {
@@ -10614,6 +10742,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         }
     };
     let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
+    let binding_keys = blaze_ladder::front2::tables::recorder::SharedBindingKeys::new(shared.heap.alloc());
     let mut preferred = (worker_id < queues.len()).then_some(worker_id);
     let mut current_group: Option<usize> = None;
     let mut pending: Option<Pending<'a, 'b, 'f>> = None;
@@ -10677,7 +10806,7 @@ fn run_worker_stealing<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         };
         let _ = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
             let stretch: &Frame = &stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, stretch, &mut scratch, &binding_keys, freeze_alloc, freeze_reset, clock, &mut worker.tally, &mut body_mem.local, alloc, at_phase)
         });
         worker.frames.stretch_committed_most = worker.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
         if let StretchDriver::Stealing { pending: carry, .. } = driver {
@@ -10738,6 +10867,7 @@ fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
     #[cfg(test)]
     crate::engine_check::stack_probe::at("run_bodies");
     let mut body_mem = MergeBodyMem::new(&shared.board.bodies_mem);
+    let binding_keys = blaze_ladder::front2::tables::recorder::SharedBindingKeys::new(shared.heap.alloc());
     // Filing a refusal must work even when the allocation for the successful row failed.
     // Each body consumes at most one slot in each of these four lists.
     out.done.reserve_exact(run.len());
@@ -10763,7 +10893,7 @@ fn run_bodies_with_frames<'s, 'a, 'b, 'f, R: ?Sized + CellDigests>(
         let mut driver = StretchDriver::Fixed { run: rest, at: 0, out, ran, run_out };
         let took = freeze_scratch.with_resettable_alloc(|freeze_alloc, freeze_reset| {
             let stretch: &Frame = &*stretch;
-            run_stretch_with(cx, shared, &mut driver, stretch, scratch, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
+            run_stretch_with(cx, shared, &mut driver, stretch, scratch, &binding_keys, freeze_alloc, freeze_reset, clock, tally, &mut body_mem.local, alloc, at_phase)
         });
         run_out.frames.stretch_committed_most = run_out.frames.stretch_committed_most.max(u64::try_from(stretch.committed()).unwrap_or(u64::MAX));
         at += took.max(1);
@@ -10909,6 +11039,7 @@ fn join_slices<'a, 'b, 'f>(
             joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
             joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
             joined.setup.add(run_out.setup);
+            joined.cost.add(&run_out.cost);
             // Its data files followed as its reads are joined: each slice's up to a stopped one.
             joined.data_files.append(&mut run_out.data_files);
             buffer.made.append(&mut out.made);
@@ -10927,6 +11058,7 @@ fn join_slices<'a, 'b, 'f>(
                 joined.untyped_clean = joined.untyped_clean.saturating_add(run_out.untyped_clean);
                 joined.d189_held_bodies = joined.d189_held_bodies.saturating_add(run_out.d189_held_bodies);
                 joined.setup.add(run_out.setup);
+                joined.cost.add(&run_out.cost);
             }
         }
         raw_reads.sort_unstable_by_key(|read| read.0);
@@ -11024,9 +11156,11 @@ fn join_slices<'a, 'b, 'f>(
         merged_semantic_deps.dedup();
         let bsd1_bytes = crate::unused_deps::encode_semantic_deps(&merged_semantic_deps, at_phase);
         let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
+        let bsd1_crc = blaze_cas::plain::record_crc(&bsd1_key.0, blaze_keyed::kind::ReservedTag::Drive.tag(), &bsd1_bytes);
         joined.semantic_deps.push(SemanticDepsPut {
             check: name,
             key: bsd1_key,
+            crc: bsd1_crc,
             bytes: bsd1_bytes,
         });
         found.sort_unstable();
@@ -11289,20 +11423,26 @@ impl<'n> HeadSeed<'n> for LazyBodySeed<'_, '_, '_, '_, '_, 'n, '_> {
 /// `driver` checked over one view until `driver` stops (group change, [`STRETCH_FULL`], stop
 /// signal, or unwind). Returns how many bodies it checked (or refused for a fixed slice).
 #[expect(clippy::too_many_arguments, reason = "a stretch's edge: each argument one handle of it")]
-fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
-    cx: &Cx,
-    shared: &Shared<'s, 'a, 'f, '_, R>,
+fn run_stretch_with<'n, 'd, 's, 'a, 'b, 'f, 'r, 'fr, 'm, R: ?Sized + CellDigests>(
+    cx: &'n Cx,
+    shared: &'n Shared<'s, 'a, 'f, 'r, R>,
     driver: &mut StretchDriver<'d, 'a, 'b, 'f>,
-    frame: &Frame,
+    frame: &'n Frame,
     scratch: &mut Frame,
+    binding_keys: &blaze_ladder::front2::tables::recorder::SharedBindingKeys,
     freeze_alloc: blaze_own::Alloc<'static>,
-    freeze_reset: &'r blaze_ladder::front2::tables::head::FreezeReset<'r, 'm>,
-    clock: &Clock,
+    freeze_reset: &'fr blaze_ladder::front2::tables::head::FreezeReset<'fr, 'm>,
+    clock: &'n Clock,
     tally: &mut crate::engine_seeds::SeedTally,
     local_mem: &mut LocalBodyMem<'s, 'f>,
     alloc: SharedAlloc<'a>,
     at_phase: SharedAlloc<'b>,
-) -> usize {
+) -> usize
+where
+    'r: 'n,
+    's: 'n,
+    'f: 'n,
+{
     #[cfg(test)]
     crate::engine_check::stack_probe::at("run_stretch");
     let Some(group_id) = driver.group_id() else { return 0 };
@@ -11319,16 +11459,6 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     // stage's growth on a 700-crate workspace (engine_bodies.rs memory table, lane BD1).
     let fb = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let fa = fb.alloc();
-    // The impls from the request's shelf: each impl question reads its crate's bucket cell
-    // (front2 tables/task.rs `cell_id`), which the Heads stage defined. Held in the stretch's
-    // frame, so it lives as long as the records it is read beside (`Tables` takes both for one
-    // lifetime); its notes in the frame too (`fa`).
-    // On the `Ready` driver a crate the shelf lacks is read from the stored rows on its first
-    // probe (engine_shelf_pages.rs), the same tables the phase path's shelf holds (rule 78).
-    let impls: &TableSet<'_> = frame.alloc(match shared.source {
-        Some(source) => TableSet::paged(shared.shelf, source, fa),
-        None => TableSet::lent(shared.shelf, fa),
-    });
     let scope = Some((shared, group));
     let env = match env_in(group.env, frame) {
         Ok(env) => env,
@@ -11357,6 +11487,54 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         g,
     );
     let set_records = clock.now();
+    // Build or borrow the group's immutable `SharedAnyFilter` inverted `NoImplsOf` index ONCE per
+    // member group across all workers & stretches, eliminating 32× private `AnyFilterCache` rebuilds.
+    let shared_any: Option<&'n blaze_ladder::front2::buckets::SharedAnyFilter> = if group.bodies >= 2 {
+        group
+            .shared_any
+            .get_or_make(cx, |_| {
+                let n = opened.records.crate_count();
+                let mut linked = blaze_own::Vec::with_capacity_in(n, fa);
+                for krate in 0..n {
+                    if !blaze_ladder::front2::linked::links_unit(
+                        krate == 0,
+                        NamesSource::proc_macro(opened.records, krate) == Some(true),
+                    ) {
+                        continue;
+                    }
+                    if let Some(key) = NamesSource::crate_key(opened.records, krate) {
+                        linked.push((key, krate));
+                    }
+                }
+                Ok::<_, core::convert::Infallible>(
+                    blaze_ladder::front2::buckets::SharedAnyFilter::build(
+                        shared.shelf,
+                        shared.source,
+                        linked.as_slice(),
+                        shared.heap.shared(),
+                    )
+                    .ok(),
+                )
+            })
+            .ok()
+            .and_then(|opt| opt.as_ref())
+    } else {
+        None
+    };
+    // The impls from the request's shelf: each impl question reads its crate's bucket cell
+    // (front2 tables/task.rs `cell_id`), which the Heads stage defined. Held in the stretch's
+    // frame, so it lives as long as the records it is read beside (`Tables` takes both for one
+    // lifetime); its notes in the frame too (`fa`).
+    // On the `Ready` driver a crate the shelf lacks is read from the stored rows on its first
+    // probe (engine_shelf_pages.rs), the same tables the phase path's shelf holds (rule 78).
+    let impls_val = match shared.source {
+        Some(source) => TableSet::paged(shared.shelf, source, fa),
+        None => TableSet::lent(shared.shelf, fa),
+    };
+    let impls: &'n TableSet<'n> = frame.alloc(match shared_any {
+        Some(any) => impls_val.with_shared_any(any),
+        None => impls_val,
+    });
     // D189 (`BZHB` v1): open the member's verified `HeldBodiesRecord` + `TreeRecord` once per
     // stretch in O(1) header-check time when the member's `CrateScope` record carries them.
     let d189_held = group.d189_parts.and_then(|parts| match crate::engine_body_plan::OpenedHeldBodies::open_from_parts(parts, shared.snapshot, fb) {
@@ -11477,7 +11655,6 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     // Held on the stretch's stack in `g` so it leaves 0 bytes in `frame` and drops cleanly with
     // the stretch; shares verified fn-text proofs across stretches via `shared.verified_texts`.
     let import_cache = blaze_ladder::front2::tables::head::FrozenImportCache::with_shared_verified(g, shared.verified_texts);
-    let binding_keys = blaze_ladder::front2::tables::recorder::SharedBindingKeys::new(g);
     let freeze_exhausted: core::cell::Cell<Option<(usize, usize)>> = core::cell::Cell::new(None);
     let seed_owner: Option<LazyBodySeed<'_, '_, '_, '_, '_, '_, '_>> = stretch_heads.as_ref().map(|table| LazyBodySeed {
         names: opened.records,
@@ -11506,13 +11683,31 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         })),
     });
     let seed: Option<&LazyBodySeed<'_, '_, '_, '_, '_, '_, '_>> = seed_owner.as_ref();
-    // Each body's rounds (front2 tables/cost.rs `Spent::rounds`): one when its heads are all
-    // seeded (runtime.md point 3).
-    let cost: &Cost<'_> = frame.alloc(Cost::new(&NO_GAUGE));
+    // Clock-backed `Cost` meter reporting the 7 internal `cost::Part` buckets (`setup`, `lower`,
+    // `heads`, `rounds`, `impls`, `borrows`, `reads`) and rounds into `.blaze/profile.txt`.
+    let gauge: &'n BodyGauge<'n> = frame.alloc(BodyGauge { clock });
+    let cost: &'n Cost<'n> = frame.alloc(Cost::new(gauge));
     // One stretch-scoped macro preparation table shared across every body in the stretch so
     // `ProjectWorld::over_prepared` allocates 0 bytes in `frame` per body and macros are prepared
     // once per stretch rather than leaked per body.
     let prepared: &blaze_scope::prepares::Prepares<'_> = blaze_scope::prepares::Prepares::new_in(fb);
+    // D189 record-backed `BodyScopes`: lazily initializes `RecordBodyScopes` only when a body in
+    // this stretch actually has held block scopes in `BZHB`, skipping per-body re-parsing.
+    let body_scopes_ref: Option<&'n (dyn blaze_ladder::front2::locals::BodyScopes + 'n)> =
+        d189_held.as_ref().map(|held| {
+            let lazy: &'n LazyRecordBodyScopes<'n, 'f, 'r> = frame.alloc(LazyRecordBodyScopes {
+                held: crate::engine_body_plan::OpenedHeldBodies::clone_view(held),
+                group,
+                records: opened.records,
+                sources: &opened.sources.0,
+                by_need: shared.by_need,
+                prepares: prepared,
+                g,
+                fb,
+                inner: core::cell::OnceCell::new(),
+            });
+            lazy as &'n (dyn blaze_ladder::front2::locals::BodyScopes + 'n)
+        });
     // Per-group shared trait goals table (rule 70: dropped when `Bodies` ends; never shared
     // across member groups; uses `ReplayMode::SameScope` so verified reads memoize per body;
     // skipped when this group has < 2 scheduled bodies so 1-body edits pay 0).
@@ -11530,7 +11725,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
     } else {
         None
     };
-    let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: seed.map(|s| s as &dyn HeadSeed<'_>), sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared), front: front_ref };
+    let body_frame = BodyFrame { frame, alloc: g, plant_drop: None, cost: Some(cost), needs: NeedsMet::First, heads: seed.map(|s| s as &dyn HeadSeed<'_>), sources: Some(opened.sources), goals: goals_ref, prepared: Some(prepared), front: front_ref, body_scopes: body_scopes_ref };
     // Each crate's listing from the request's table (engine_heads.rs `Listings`): made once a
     // request, not once a stretch that places a read in it.
     let set_lang = clock.now();
@@ -11669,6 +11864,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             // the task's one result: its reads the union, its verdict the digest of theirs.
             let mut whole = Hasher::new(ENTRY_DOMAIN);
             let mut reads = blaze_own::AVec::new_in(w);
+            let emitted_frozen = crate::engine_scope_reads::FrozenCrateBitset::new(frozen_scope.len_u32(), w);
             let mut structural_modules: blaze_own::AVec<'_, ItemKey> = blaze_own::AVec::new_in(w);
             let mut entry_consts = (one.items.len() > 1).then(|| DistinctIds::new_in(w));
             let mut encoding = blaze_own::AString::new_in(w);
@@ -11797,6 +11993,10 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                             run_out.outs.push(body.out);
                         }
                         mem.allocating = "the recorded cell ID list";
+                        #[cfg(test)]
+                        let direct_impl_widen = !shared.plants.fine_buckets && !shared.plants.all_dependencies_settled;
+                        #[cfg(not(test))]
+                        let direct_impl_widen = !shared.plants.fine_buckets;
                         reads.reserve(body.reads.len());
                         for &key in &body.reads {
                             if interface_own.is_some()
@@ -11807,17 +12007,21 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                             {
                                 structural_modules.push(module);
                             }
+                            // O(1) bitset dedup for settled frozen crates (~1 ns/probe, skips
+                            // EvalReadError::place + ReadIds lookup and avoids duplicate pushes).
+                            if let Some(entry) = frozen_scope.entry_for_read(key, shared.plants.fine_buckets) {
+                                if !emitted_frozen.test_and_set(entry.slot) {
+                                    reads.push(entry.cell);
+                                }
+                                continue;
+                            }
                             match EvalReadError::place(key, &mut ids, opened.records, shared.heads, &frozen_scope, shared.plants.fine_buckets, interface_own) {
-                                Ok(Some(mut id)) => {
-                                    if !shared.plants.fine_buckets && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT {
-                                        let mut widener = impl_widener.borrow_mut();
-                                        if id.cell == WHOLE {
-                                            widener.mark_widened(id.of);
-                                        } else if widener.is_widened(id.of) {
-                                            id.cell = WHOLE;
-                                        }
+                                Ok(Some(id)) => {
+                                    if direct_impl_widen && id.of.kind == Kind::ImplBucket && id.of.subject != ABSENT {
+                                        impl_widener.borrow_mut().observe_placed(id.of, id.cell.0);
+                                    } else {
+                                        reads.push(id);
                                     }
-                                    reads.push(id);
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
@@ -12198,9 +12402,11 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 scope_required = true;
                 said.get_or_insert(Said::Refused(words));
             }
+            let body_cost = cost.spent().since(&before);
+            run_out.cost.add(&body_cost);
             if shared.seeds.is_some() && said.is_none() {
                 body_tally.seeded = body_tally.seeded.saturating_add(1);
-                body_tally.rounds = body_tally.rounds.saturating_add(cost.spent().since(&before).rounds);
+                body_tally.rounds = body_tally.rounds.saturating_add(body_cost.rounds);
             }
             if let Some(said) = said {
                 let (done, stands) = if matches!(said, Said::Panicked) {
@@ -12211,11 +12417,14 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                     (done, Stands::ByReads)
                 } else {
                     reads.extend_from_slice(&eval.ids);
+                    let mut widener_ref = impl_widener.borrow_mut();
                     mem.before = u64::try_from(reads.len())
                         .unwrap_or(u64::MAX)
+                        .saturating_add(widener_ref.entry_count())
                         .saturating_add(frozen_collapsed)
-                        .saturating_add(impl_widener.borrow().collapsed());
-                    let (wide, _) = widen_as(shared, &reads, group, &mut owners, opened.records, w, &mut mem);
+                        .saturating_add(widener_ref.collapsed());
+                    let impl_buckets = (!shared.plants.fine_buckets).then_some(&mut *widener_ref);
+                    let (wide, _) = widen_as(shared, &reads, group, &mut owners, opened.records, impl_buckets, w, &mut mem);
                     let row = row_of(wide, one.held, &data_reads, shared, &mut mem, sc, alloc);
                     Outcome::failed(&one.task, row, alloc)
                 };
@@ -12253,12 +12462,15 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 reads.push(CellId { of: group.own, cell: WHOLE });
             }
             reads.extend_from_slice(&eval.ids);
+            let mut widener_ref = impl_widener.borrow_mut();
             mem.before = u64::try_from(reads.len())
                 .unwrap_or(u64::MAX)
+                .saturating_add(widener_ref.entry_count())
                 .saturating_add(frozen_collapsed)
-                .saturating_add(impl_widener.borrow().collapsed());
+                .saturating_add(widener_ref.collapsed());
             mem.work.cells = (reads.capacity() * core::mem::size_of::<CellId>()) as u64;
-            let (wide, unfrozen) = widen_as(shared, &reads, group, &mut owners, opened.records, w, &mut mem);
+            let impl_buckets = (!shared.plants.fine_buckets).then_some(&mut *widener_ref);
+            let (wide, unfrozen) = widen_as(shared, &reads, group, &mut owners, opened.records, impl_buckets, w, &mut mem);
             // The row, made now from what it keeps: its reads copied out of the scratch at their
             // length, its one define (rule 11; lane BD3).
             let mut defines: SVec<'a, (Cell, ContentId)> = SVec::with_capacity_in(usize::from(defines_verdict), alloc);
@@ -12437,6 +12649,7 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
         if result.checked {
             run_out.untyped_clean = run_out.untyped_clean.saturating_add(result.untyped_clean);
             run_out.typed.reserve(result.typed.len());
+            let drive_tag = blaze_keyed::kind::ReservedTag::Drive.tag();
             for &(check, bytes) in result.typed.iter() {
                 let (key, kept) = match crate::engine_body_record::prepare_typed_in(bytes, at_phase) {
                     Ok((key, crate::store::record_codec::Encoded::Compressed(kept))) => (key, kept),
@@ -12455,18 +12668,23 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
                 if check == name {
                     entry_typed = Some(key);
                 }
-                run_out.typed.push(TypedPut { check, key, bytes: kept });
+                let crc = blaze_cas::plain::record_crc(&key.0, drive_tag, kept.as_slice());
+                run_out.typed.push(TypedPut { check, key, crc, bytes: kept });
             }
             if !result.body_ir.is_empty() {
                 run_out.body_ir.reserve(result.body_ir.len());
                 for &(check, bytes) in result.body_ir.iter() {
+                    if blaze_body::unified::open(bytes).is_err() {
+                        continue;
+                    }
                     let cas_key = crate::engine_body_record::body_ir_key(bytes);
                     if check == name {
                         entry_body_ir = Some(cas_key);
                     }
                     let mut kept = SVec::with_capacity_in(bytes.len(), at_phase);
                     kept.extend_from_slice(bytes);
-                    run_out.body_ir.push(BodyIrPut { check, owner: one.task.key, key: cas_key, bytes: kept });
+                    let crc = blaze_cas::plain::record_crc(&cas_key.0, drive_tag, kept.as_slice());
+                    run_out.body_ir.push(BodyIrPut { check, owner: one.task.key, key: cas_key, crc, bytes: kept });
                 }
             }
             if !result.mod_blooms.is_empty() {
@@ -12478,10 +12696,12 @@ fn run_stretch_with<'d, 's, 'a, 'b, 'f, 'r, 'm, R: ?Sized + CellDigests>(
             if one.part.is_none() {
                 let bsd1_bytes = crate::unused_deps::encode_semantic_deps(&result.semantic_deps, at_phase);
                 let bsd1_key = crate::unused_deps::semantic_deps_key(&bsd1_bytes);
+                let bsd1_crc = blaze_cas::plain::record_crc(&bsd1_key.0, drive_tag, bsd1_bytes.as_slice());
                 entry_semantic_deps = Some(bsd1_key);
                 run_out.semantic_deps.push(SemanticDepsPut {
                     check: name,
                     key: bsd1_key,
+                    crc: bsd1_crc,
                     bytes: bsd1_bytes,
                 });
             } else {
@@ -12859,6 +13079,7 @@ fn widen_as<'w, 'n, 's: 'n, R: ?Sized + CellDigests>(
     group: &Group<'_, '_>,
     owners: &mut crate::engine_heads::Owners<'s>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
+    impl_buckets: Option<&mut ImplBucketWidener<'w>>,
     work: blaze_own::Alloc<'w>,
     mem: &mut BodyMem,
 ) -> (DistinctIds<'w>, Option<(Name, Cell)>) {
@@ -12869,28 +13090,31 @@ fn widen_as<'w, 'n, 's: 'n, R: ?Sized + CellDigests>(
         panic!("planted panic in body read widening");
     }
     match shared.scope_reads {
-        ScopeReadsAs::Interface => widen::<Interface, R>(shared, reads, group, owners, records, work, mem),
-        ScopeReadsAs::Whole => widen::<Whole, R>(shared, reads, group, owners, records, work, mem),
-        ScopeReadsAs::Cells => widen::<Cells, R>(shared, reads, group, owners, records, work, mem),
+        ScopeReadsAs::Interface => widen::<Interface, R>(shared, reads, group, owners, records, impl_buckets, work, mem),
+        ScopeReadsAs::Whole => widen::<Whole, R>(shared, reads, group, owners, records, impl_buckets, work, mem),
+        ScopeReadsAs::Cells => widen::<Cells, R>(shared, reads, group, owners, records, impl_buckets, work, mem),
         #[cfg(test)]
-        ScopeReadsAs::PlantedCells => widen::<crate::engine_scope_reads::PlantedCells, R>(shared, reads, group, owners, records, work, mem),
+        ScopeReadsAs::PlantedCells => widen::<crate::engine_scope_reads::PlantedCells, R>(shared, reads, group, owners, records, impl_buckets, work, mem),
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "body read widening inputs, each named")]
 fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + CellDigests>(
     shared: &Shared<'_, '_, '_, '_, R>,
     reads: &[CellId],
     group: &Group<'_, '_>,
     owners: &mut crate::engine_heads::Owners<'s>,
     records: &'n blaze_ladder::front2::source::Records<'n>,
+    mut impl_buckets: Option<&mut ImplBucketWidener<'w>>,
     work: blaze_own::Alloc<'w>,
     mem: &mut BodyMem,
 ) -> (DistinctIds<'w>, Option<(Name, Cell)>) {
     let mut unfrozen = None;
     let mut wide = DistinctIds::new_in(work);
+    #[cfg(test)]
     let own_key = group.crates.own().map(|own| own.records.key);
+    #[cfg(test)]
     let own_tables = own_key.map(blaze_ladder::front2::buckets::impl_tables_name);
-    let mut impl_buckets = (!shared.plants.fine_buckets).then(|| ImplBucketWidener::new(own_tables, work));
     for &id in reads {
         #[cfg(test)]
         if shared.plants.all_dependencies_settled && match id.of.kind {
@@ -12924,16 +13148,16 @@ fn widen<'w, 'n, 's: 'n, S: crate::engine_scope_reads::ScopeReads, R: ?Sized + C
             _ => id,
         };
         let final_id = shared.grains.place(placed, shared.plants.fine_buckets);
-        if let Some(buckets) = impl_buckets.as_mut()
+        if let Some(buckets) = impl_buckets.as_deref_mut()
             && final_id.of.kind == Kind::ImplBucket
             && final_id.of.subject != ABSENT
         {
-            let _ = buckets.observe(final_id.of, final_id.cell.0);
+            buckets.observe_placed(final_id.of, final_id.cell.0);
         } else {
             mem.place(&mut wide, final_id);
         }
     }
-    if let Some(buckets) = impl_buckets.as_ref() {
+    if let Some(buckets) = impl_buckets.as_deref() {
         buckets.emit_into(&mut wide, mem);
     }
     if let Some(of) = group.script {
@@ -13124,11 +13348,10 @@ fn collect_mod_blooms<'n, 's, S: NamesSource<'n>>(
 }
 
 /// Record-backed [`blaze_ladder::front2::locals::BodyScopes`] supplier over a crate's persisted
-/// D189 `HeldBodiesRecord` (`BZHB` v1) and `TreeRecord` (`BZMT` v5) sidecars (via
+/// D189 `HeldBodiesRecord` (`BZHB` v1) and `TreeRecord` (`BZMT` v6) sidecars (via
 /// [`crate::engine_body_plan::OpenedHeldBodies::solve_body_scope`] ->
 /// `blaze_scope::body_scope::body_scope_from_records`), memoizing decoded `BodyScopeView`s in
 /// `bump` without retaining in-memory `CrateNames`.
-#[allow(dead_code, reason = "wired to BodyFrame::body_scopes once blaze-ladder enables record-backed BodyScopes")]
 pub(crate) struct RecordBodyScopes<'a, S> {
     held: crate::engine_body_plan::OpenedHeldBodies<'a>,
     host: &'a blaze_scope::resolve::RecordHost<'a>,
@@ -13150,7 +13373,6 @@ pub(crate) struct RecordBodyScopes<'a, S> {
 }
 
 impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> RecordBodyScopes<'a, S> {
-    #[allow(dead_code, reason = "constructor for D189 record-backed BodyScopes supplier")]
     #[expect(clippy::too_many_arguments, reason = "record-backed BodyScope supplier inputs, each named")]
     pub(crate) fn new(
         held: crate::engine_body_plan::OpenedHeldBodies<'a>,
@@ -13229,6 +13451,131 @@ impl<'a, S: blaze_scope::resolve::SourceTexts<'a>> blaze_ladder::front2::locals:
         let made = self.solve(body);
         self.memo.borrow_mut().insert(body, made);
         made
+    }
+}
+
+/// Stretch-scoped lazy wrapper over [`RecordBodyScopes`]: rejects non-held bodies in O(log H)
+/// directly against `BZHB` with 0 setup cost on stretches that never query a held body's block
+/// scopes, and initializes `RecordHost` + `BodyDeps` once per stretch on the first held-body ask.
+struct LazyRecordBodyScopes<'n, 'f, 'r> {
+    held: crate::engine_body_plan::OpenedHeldBodies<'n>,
+    group: &'n Group<'f, 'r>,
+    records: &'n blaze_ladder::front2::source::Records<'n>,
+    sources: &'n crate::job_texts::JobTexts<'n>,
+    by_need: &'n (dyn crate::front_load::OpenByNeed + 'n),
+    prepares: &'n blaze_scope::prepares::Prepares<'n>,
+    g: blaze_own::Alloc<'static>,
+    fb: blaze_own::Bump<'n>,
+    inner: core::cell::OnceCell<Option<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>>>,
+}
+
+impl<'n, 'f, 'r> LazyRecordBodyScopes<'n, 'f, 'r>
+where
+    'r: 'n,
+    'f: 'n,
+{
+    fn init(&self) -> Option<RecordBodyScopes<'n, crate::job_texts::JobTexts<'n>>> {
+        let own = self.group.crates.own()?;
+        let names = self.records.names_record(0)?;
+        let items = self.records.items_record(0)?;
+        let world_at = own.world_at;
+        let shown_from = self.group.list.shown_from(world_at);
+        let root = self.group.list.root(world_at);
+        let edition = own.records.edition;
+        let alloc = self.fb.alloc();
+
+        // Build `files` slice matching `ItemsRecord` file indices for crate 0.
+        let file_count = items.files();
+        let mut files: blaze_own::AVec<'n, &'n blaze_scope::resolve::SourceFile<'n>> =
+            blaze_own::AVec::with_capacity_in(file_count, alloc);
+        for i in 0..file_count {
+            let idx = u32::try_from(i).ok()?;
+            let row = items.file(idx).ok()??;
+            let text = self.records.file_now(0, idx)?;
+            let path = match row.path.in_package(shown_from, alloc) {
+                Some(joined) => self.fb.alloc_str(joined.as_str()),
+                None => row.path.as_str(),
+            };
+            files.push(blaze_scope::resolve::source_file_from_text(path, text, edition, shown_from, self.fb));
+        }
+        let files_slice: &'n [&'n blaze_scope::resolve::SourceFile<'n>] =
+            self.fb.alloc_slice_copy(files.as_slice());
+
+        let exp_ref = self.fb.alloc_val(blaze_hash::HashMap::new_in(alloc));
+        let host = self.fb.alloc_val(
+            blaze_scope::resolve::RecordHost::new(
+                names,
+                items,
+                self.held.tree_bytes(),
+                exp_ref,
+                files_slice,
+                self.fb,
+            )
+            .ok()?,
+        );
+
+        // Build zero-copy `BodyDeps` from the group's opened dependency `BZCS` proofs (skipping own=0).
+        let opened_crates = self.group.crates.opened(self.by_need, self.g);
+        let mut dep_records: blaze_own::AVec<'n, (usize, blaze_scope::scope_record::DepRecord<'n>)> =
+            blaze_own::AVec::with_capacity_in(opened_crates.len().saturating_sub(1), alloc);
+        for (idx, c) in opened_crates.iter().enumerate().skip(1) {
+            dep_records.push((idx, blaze_scope::scope_record::DepRecord::open(c.records.exports_proof)));
+        }
+        let deps = self.fb.alloc_val(blaze_scope::resolve::BodyDeps::of_dep_records(
+            dep_records.as_slice(),
+            opened_crates.len(),
+            self.fb,
+        ));
+
+        let input = self.fb.alloc_val(blaze_scope::resolve::CrateInput {
+            name: own.name,
+            key: own.records.key,
+            edition,
+            implicit: blaze_unit_graph::Implicit {
+                std: blaze_unit_graph::StdIs::Rust,
+                prelude: blaze_unit_graph::Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: CrateGraph::proc_macro(&self.group.list, world_at),
+                entry: false,
+            },
+            root,
+            shown_from,
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        });
+
+        Some(RecordBodyScopes::new(
+            crate::engine_body_plan::OpenedHeldBodies::clone_view(&self.held),
+            host,
+            deps,
+            input,
+            0,
+            self.sources,
+            self.prepares,
+            &blaze_scope::task::Scratch::kept,
+            self.fb,
+        ))
+    }
+}
+
+impl<'n, 'f, 'r> blaze_ladder::front2::locals::BodyScopes for LazyRecordBodyScopes<'n, 'f, 'r>
+where
+    'r: 'n,
+    'f: 'n,
+{
+    fn of(
+        &self,
+        body: ItemKey,
+    ) -> Result<&blaze_scope::body_scope::BodyScopeView<'_>, blaze_ladder::front2::locals::NoBodyScope> {
+        use blaze_ladder::front2::locals::NoBodyScope;
+        if self.held.held_body(body).is_none() {
+            return Err(NoBodyScope::NotHeld);
+        }
+        match self.inner.get_or_init(|| self.init()) {
+            Some(scopes) => scopes.of(body),
+            None => Err(NoBodyScope::NotHeld),
+        }
     }
 }
 

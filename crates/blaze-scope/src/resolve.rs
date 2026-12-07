@@ -1539,6 +1539,19 @@ fn file_of<'a>(path: &'a str, text: &'a str, outlined: Outline<'a>, from: &str, 
     alloc.alloc_val(SourceFile { path, package, shown: shown(path, from), contents, outline: outlined })
 }
 
+/// Builds a [`SourceFile`] in `alloc` from a path and text (outlining lazily on demand),
+/// for record-backed `RecordHost` held-body solves (`D189`).
+pub fn source_file_from_text<'a>(
+    path: &'a str,
+    text: &'a str,
+    edition: Edition,
+    from: &str,
+    alloc: Bump<'a>,
+) -> &'a SourceFile<'a> {
+    let outlined = outline(text, edition, alloc.alloc());
+    file_of(path, text, outlined, from, alloc)
+}
+
 /// A record's bytes copied to blocks aligned as blaze-format reads them in place.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -1570,6 +1583,18 @@ impl<'a> AlignedBuf<'a> {
 
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.bytes.0.as_slice().get(self.pad..).unwrap_or(&[])
+    }
+}
+
+/// Zero-copy 16-byte alignment helper: returns `bytes` directly without copying when already
+/// 16-byte aligned (the common case for CAS `mmap` records and 16B-padded `CrateScope` sections),
+/// copying into `alloc` only when unaligned.
+#[inline]
+pub fn aligned_ref<'a>(bytes: &'a [u8], alloc: Bump<'a>) -> &'a [u8] {
+    if bytes.is_empty() || (bytes.as_ptr() as usize).is_multiple_of(16) {
+        bytes
+    } else {
+        aligned(bytes, alloc)
     }
 }
 
@@ -2112,6 +2137,27 @@ impl<'r, 'a> BodyDeps<'r, 'a> {
     /// The dependencies a per-crate solve read (its own slot is already `None`).
     pub(crate) fn of_built(built: &Built<'r, 'a>, alloc: Alloc<'a>) -> BodyDeps<'r, 'a> {
         BodyDeps { slots: AVec::from_slice_in(built.crates, alloc), by_prefix: built.by_prefix }
+    }
+
+    /// Builds [`BodyDeps`] directly from opened in-place [`crate::scope_record::DepRecord`]s
+    /// (D189 record-backed `BodyScope` solves without retaining in-memory `Names`).
+    pub fn of_dep_records(
+        records: &[(usize, crate::scope_record::DepRecord<'a>)],
+        count: usize,
+        bump: Bump<'a>,
+    ) -> BodyDeps<'a, 'a> {
+        let alloc = bump.alloc();
+        let mut slots: AVec<'a, Option<Dep<'a>>> = AVec::with_capacity_in(count, alloc);
+        slots.resize(count, None);
+        let mut by_prefix: HashMap<[u8; 8], usize, Alloc<'a>> = HashMap::with_capacity_in(records.len(), alloc);
+        for &(idx, dep_rec) in records {
+            if idx < count {
+                by_prefix.insert(dep_rec.key().prefix(), idx);
+                slots[idx] = Some(Dep::InPlace(bump.alloc_val(dep_rec)));
+            }
+        }
+        let by_prefix: &'a HashMap<[u8; 8], usize, Alloc<'a>> = bump.alloc_val(by_prefix);
+        BodyDeps { slots, by_prefix }
     }
 }
 
@@ -3035,7 +3081,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
         });
     }
     let root_member = at.first() == Some(&0);
-    let stored = aligned(record.crate_root, bump);
+    let stored = aligned_ref(record.crate_root, bump);
     let stored_view = CrateRootView::read(stored).map_err(|_| refuse(crate::cells::MemberRefusal::TreeCrateRoot))?;
     let stored_cfg_version = stored_view.has_feature("cfg_version");
     let cfg_version = if root_member {

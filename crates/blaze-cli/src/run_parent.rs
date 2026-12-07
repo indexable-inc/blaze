@@ -1429,155 +1429,22 @@ pub(crate) fn try_lower_unified_built_lir<'m>(
     })
 }
 
-/// `BLZLIR02` cached pre-LTO LIR magic (imported from `blaze_ladder::run::make_one::export_lto`).
-use blaze_ladder::run::make_one::export_lto::BUILT_LIR_CACHE_MAGIC as BLZLIR02_MAGIC;
-
-fn trap_kind_to_byte(kind: blaze_code::record::TrapKind) -> u8 {
-    use blaze_code::record::TrapKind;
-    match kind {
-        TrapKind::MatchNoArm => 0,
-        TrapKind::LetElse => 1,
-        TrapKind::NeverValue => 2,
-        TrapKind::AfterDivergingCall => 3,
-        TrapKind::Intrinsic => 4,
-        TrapKind::Discriminant => 5,
-        TrapKind::SliceLength => 6,
-        TrapKind::NoreturnAsm => 7,
-        TrapKind::BodyEnd => 8,
-        TrapKind::AfterPanic => 9,
-    }
-}
-
 /// Encodes a verified, libm-prepared [`blaze_ladder::run::make_one::BuiltLir`] and its reached
-/// `declared` instances into the canonical `BLZLIR02` wire format (byte-identical to
-/// `blaze_ladder::run::make_one::export_lto::encode_built_lir`), allocating only in `scratch`
-/// and `out` (Rule 11).
+/// `declared` instances into the canonical 16-byte-aligned `BLZLIR03` wire format via the one home
+/// in `blaze_ladder::run::make_one::export_lto` (Rule 11, Rule 30).
 pub(crate) fn encode_built_lir_in<A: core::alloc::Allocator>(
     built: &blaze_ladder::run::make_one::BuiltLir<A>,
     declared: &DeclaredList<'_>,
     scratch: Alloc<'_>,
     out: &mut AVec<'_, u8>,
 ) -> Option<()> {
-    use blaze_ladder::run::make_one::BuiltCallee;
-
-    #[inline]
-    fn push_u32(buf: &mut AVec<'_, u8>, v: u32) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    #[inline]
-    fn push_u64(buf: &mut AVec<'_, u8>, v: u64) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    #[inline]
-    fn push_u128(buf: &mut AVec<'_, u8>, v: u128) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    #[inline]
-    fn push_len(buf: &mut AVec<'_, u8>, len: usize) -> Option<()> {
-        let len_u32 = u32::try_from(len).ok()?;
-        buf.extend_from_slice(&len_u32.to_le_bytes());
-        Some(())
-    }
-
-    out.clear();
-    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
-    let est = 64usize
-        .saturating_add(func_bytes.len())
-        .saturating_add(built.funcs.len().saturating_mul(33))
-        .saturating_add(built.statics.len().saturating_mul(16))
-        .saturating_add(built.c_statics.len().saturating_mul(25))
-        .saturating_add(built.vtables.len().saturating_mul(32))
-        .saturating_add(built.tls.len().saturating_mul(16))
-        .saturating_add(built.traps.len().saturating_mul(112))
-        .saturating_add(built.c_text.len())
-        .saturating_add(declared.len().saturating_mul(48));
-    out.reserve(est);
-    out.extend_from_slice(BLZLIR02_MAGIC);
-    // 8-byte length after 8-byte magic places `func_bytes` at offset 16 (matching `blaze_format::ALIGN`).
-    push_u64(out, u64::try_from(func_bytes.len()).ok()?);
-    out.extend_from_slice(func_bytes.as_slice());
-
-    push_len(out, built.funcs.len())?;
-    for f in built.funcs.iter() {
-        match *f {
-            BuiltCallee::Symbol(sym) => {
-                out.push(0);
-                out.extend_from_slice(&sym.0);
-            }
-            BuiltCallee::C { start, len } => {
-                out.push(1);
-                push_u32(out, start);
-                push_u32(out, len);
-            }
-        }
-    }
-
-    push_len(out, built.statics.len())?;
-    for &item in built.statics.iter() {
-        push_u128(out, item.0);
-    }
-
-    push_len(out, built.c_statics.len())?;
-    for cs in built.c_statics.iter() {
-        push_u128(out, cs.item.0);
-        push_u32(out, cs.start);
-        push_u32(out, cs.len);
-        out.push(u8::from(cs.weak));
-    }
-
-    push_len(out, built.vtables.len())?;
-    for &vsym in built.vtables.iter() {
-        out.extend_from_slice(&vsym.0);
-    }
-
-    push_len(out, built.vtable_data.len())?;
-    for (vsym, bytes) in built.vtable_data.iter() {
-        out.extend_from_slice(&vsym.0);
-        push_len(out, bytes.len())?;
-        out.extend_from_slice(bytes.as_slice());
-    }
-
-    push_len(out, built.tls.len())?;
-    for &item in built.tls.iter() {
-        push_u128(out, item.0);
-    }
-
-    push_len(out, built.traps.len())?;
-    for t in built.traps.iter() {
-        push_u32(out, t.ordinal);
-        out.push(trap_kind_to_byte(t.kind));
-        match t.site {
-            Some((item, at)) => {
-                out.push(1);
-                push_u128(out, item);
-                push_u32(out, at);
-            }
-            None => out.push(0),
-        }
-        match t.subject {
-            Some(subj) => {
-                out.push(1);
-                push_u128(out, subj.item);
-                push_u32(out, subj.count);
-                for &d in subj.discriminants.iter() {
-                    push_u64(out, d);
-                }
-            }
-            None => out.push(0),
-        }
-    }
-
-    push_len(out, built.c_text.len())?;
-    out.extend_from_slice(built.c_text.as_slice());
-
-    push_len(out, declared.len())?;
-    for i in 0..declared.len() {
-        let (item, name) = declared.row(i);
-        push_u128(out, item.0);
-        push_len(out, name.len())?;
-        out.extend_from_slice(name);
-    }
-    Some(())
+    blaze_ladder::run::make_one::export_lto::encode_built_lir_with_declared_into(
+        built,
+        declared.len(),
+        |i| declared.row(i),
+        scratch,
+        out,
+    )
 }
 
 /// Shared lock-free `UnifiedCatalog` / `MonoWorker` (`BZIR01`) lowering core (Rule 30) used by

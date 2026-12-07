@@ -1622,6 +1622,11 @@ impl<'n> Records<'n> {
         self.items_of(krate)
     }
 
+    /// Crate `krate`'s verified `NamesRecord`, opened in O(1) from the loader's proof.
+    pub fn names_record(&'n self, krate: usize) -> Option<NamesRecord<'n>> {
+        self.names_of(krate)
+    }
+
     fn names_of(&'n self, krate: usize) -> Option<NamesRecord<'n>> {
         self.paths.record(krate)
     }

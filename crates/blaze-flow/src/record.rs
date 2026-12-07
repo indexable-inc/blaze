@@ -112,6 +112,21 @@ pub fn check_planted<A: Allocator + Copy>(
     plant: Plant,
     alloc: A,
 ) -> Result<Record<A>, Bound> {
+    // Two-tier linear fast-path borrowck: trivial straight-line / no-loop / single-assignment /
+    // no-reborrow bodies are verified in one O(S) zero-allocation stack pass before allocating
+    // full dataflow/Polonius/witness structures (100% sound per Rule 4; any violation or
+    // non-trivial CFG falls through to full `moves` + `tier_one`/`tier_two` + `certify_flow`).
+    if plant == Plant::None
+        && let Some(tcb_proof) = crate::cert::try_certify_linear_flow(flow)
+    {
+        return Ok(Record {
+            moves: Vec::new_in(alloc),
+            borrows: Vec::new_in(alloc),
+            loan_parts: Vec::new_in(alloc),
+            proof: Some(Checked { tier: 1, tcb_proof: Some(tcb_proof) }),
+            cert_error: None,
+        });
+    }
     // Share the unplanted `Inits` between the move check and `facts` (when `MovesIntersect` is
     // planted, keep it isolated to moves so liveness still sees the unplanted init dataflow).
     let (moves, facts) = if plant == Plant::MovesIntersect {

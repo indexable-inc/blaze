@@ -954,7 +954,7 @@ mod tests {
     /// Minimal valid `CheckedRecord` raw bytes with 2 type nodes (`Bool`, `Uint(U8)`) and
     /// `expr_count` `ExprTy` rows alternating between `PTy(0)` and `PTy(1)`.
     fn sample_checked_bytes(expr_count: u32, alloc: blaze_own::Alloc<'static>) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
-        use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COLS, Col};
+        use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COL_ALIGN, COLS, Col, HEADER_LEN};
         let mut raw = blaze_own::Vec::new_in(alloc);
         raw.extend_from_slice(&CHECKED_RECORD_MAGIC);
         raw.extend_from_slice(&(COLS.len() as u32).to_le_bytes());
@@ -966,6 +966,7 @@ mod tests {
             };
             raw.extend_from_slice(&rows.to_le_bytes());
         }
+        raw.resize(HEADER_LEN, 0);
         // Node 0: PNode::Bool (tag 0), width 40
         let mut n0 = [0u8; 40];
         n0[0] = 0;
@@ -975,10 +976,12 @@ mod tests {
         n1[0] = 3;
         n1[1] = 1;
         raw.extend_from_slice(&n1);
+        raw.resize(raw.len().next_multiple_of(COL_ALIGN), 0);
         // ExprTy rows
         for i in 0..expr_count {
             raw.extend_from_slice(&(i & 1).to_le_bytes());
         }
+        raw.resize(raw.len().next_multiple_of(COL_ALIGN), 0);
         // Validate round-trip through `decode` -> `encode`.
         let checked = blaze_typeck::checked_record::decode(raw.as_slice(), alloc).expect("sample checked decodes");
         let reencoded = blaze_typeck::checked_record::encode(&checked, alloc).expect("sample checked re-encodes");

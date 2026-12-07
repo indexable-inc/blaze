@@ -390,6 +390,7 @@ fn run_body(records: &'static Records<'static>, key: ItemKey) -> BodyOut<'static
         goals: None,
         prepared: None,
         front: None,
+        body_scopes: None,
     };
     let task = Task {
         planned: Planned { name: Name::new(Kind::BodyCheck, key.0), phase: Phase::new(Stage::Bodies, 0), source: ABSENT, file: Name::new(Kind::FileItems, ABSENT) },

@@ -151,6 +151,19 @@ pub trait Store<'m> {
     /// `bytes` at `key`. A key already held with equal bytes is left as it is (rule 25); other
     /// bytes are refused (rule 21).
     fn put(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError>;
+    /// Batched local-namespace put with precomputed CRC-32C checksums (`blaze_cas::plain::record_crc`).
+    /// Workers compute checksums in parallel; the store probes existing segments and commits in
+    /// parallel via `CxPar` when writing to the local namespace.
+    fn put_local_batch_with_crc(
+        &mut self,
+        cx: &Cx,
+        items: &[(Key, blaze_keyed::kind::Tag, &[u8], u32)],
+    ) -> Result<(), CliError> {
+        for &(key, _tag, bytes, _crc) in items {
+            self.put(cx, key, bytes)?;
+        }
+        Ok(())
+    }
     /// [`Store::put`] of the concatenation of `parts` (a record's head and payload), never
     /// joined first: the bytes go to the store from where their writer made them.
     fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError>;
@@ -1841,6 +1854,43 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
 
     fn put(&mut self, cx: &Cx, key: Key, bytes: &[u8]) -> Result<(), CliError> {
         self.put_parts(cx, key, &[bytes])
+    }
+
+    fn put_local_batch_with_crc(
+        &mut self,
+        cx: &Cx,
+        items: &[(Key, blaze_keyed::kind::Tag, &[u8], u32)],
+    ) -> Result<(), CliError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if self.place.is_public_writer() {
+            for &(key, _tag, bytes, _crc) in items {
+                self.put(cx, key, bytes)?;
+            }
+            return Ok(());
+        }
+        let par = CxPar::new(cx);
+        let mut batch: blaze_own::Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), _> =
+            blaze_own::Vec::with_capacity_in(items.len(), *self.place.lent().alloc());
+        for &(key, tag, bytes, crc) in items {
+            batch.push((blaze_cas::Key(key.0), tag, bytes, crc));
+        }
+        match PlainPlace::put_local_batch_with_crc_par(self.place.lent(), batch.as_slice(), &par) {
+            Ok(_) => {
+                for &(key, _tag, bytes, _crc) in items {
+                    self.note_remote_cas_produced(key, &[bytes]);
+                }
+                Ok(())
+            }
+            Err((idx, PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. }))) => {
+                let (key, _tag, bytes, _crc) = items[idx];
+                let held = self.place.get(key)?;
+                let clash = Clash::of(held.map(|held| held.bytes), bytes);
+                Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
+            }
+            Err((_idx, error)) => Err(error.into()),
+        }
     }
 
     fn put_parts(&mut self, cx: &Cx, key: Key, parts: &[&[u8]]) -> Result<(), CliError> {

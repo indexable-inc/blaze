@@ -71,6 +71,9 @@ pub(crate) struct CrateRecords<'n> {
     /// The names section's one form check this process (rule 74): every later read of `names`
     /// opens it from here, in O(1), with no check again.
     pub names_proof: Verified<'n>,
+    /// The exports (`BZCS`) section's verified header proof (rule 74), enabling zero-copy
+    /// `DepRecord::open` for record-backed D189 `BodyDeps` without re-verifying bytes.
+    pub exports_proof: blaze_scope::scope_record::Verified<'n>,
     pub items: &'n [u8],
     /// The items section's one form and UTF-8 check this process (rule 74): every later job or
     /// stretch opens `ItemsRecord` from here in O(1), with no re-check of columns or strings.
@@ -125,14 +128,25 @@ impl core::fmt::Display for LoadError {
     }
 }
 
-/// The sections of a `CrateScope` record's `payload`, read under `name` for crate `key`, with
-/// expansion text records deferred to the keyed demand seam.
+/// The sections of a `CrateScope` record's `payload` copied 16-aligned into `bump` when the
+/// caller's `payload` does not live for `'n`.
 pub(crate) fn crate_records<'n>(name: Name, payload: &[u8], key: CrateItemKey, bump: Bump<'n>) -> Result<CrateRecords<'n>, LoadError> {
     let parts = sections::sections(payload).map_err(|error| LoadError::Sections { name, error })?;
     let exports = blaze_scope::resolve::aligned(parts.exports, bump);
     let names = blaze_scope::resolve::aligned(parts.names, bump);
     let items = blaze_scope::resolve::aligned(parts.items, bump);
     let expansions = blaze_scope::resolve::aligned(parts.expansions, bump);
+    checked_records(name, key, exports, names, items, expansions, bump.alloc())
+}
+
+/// Zero-copy twin of [`crate_records`] when `payload` lives for `'n` (e.g. store `mmap`):
+/// borrows each 16-byte-aligned section directly in place with zero copy.
+pub(crate) fn crate_records_in_place<'n>(name: Name, payload: &'n [u8], key: CrateItemKey, bump: Bump<'n>) -> Result<CrateRecords<'n>, LoadError> {
+    let parts = sections::sections(payload).map_err(|error| LoadError::Sections { name, error })?;
+    let exports = blaze_scope::resolve::aligned_ref(parts.exports, bump);
+    let names = blaze_scope::resolve::aligned_ref(parts.names, bump);
+    let items = blaze_scope::resolve::aligned_ref(parts.items, bump);
+    let expansions = blaze_scope::resolve::aligned_ref(parts.expansions, bump);
     checked_records(name, key, exports, names, items, expansions, bump.alloc())
 }
 
@@ -166,7 +180,7 @@ pub(crate) fn checked_records<'n>(
     if exports_found != key {
         return Err(LoadError::OtherCrate { name, asked: key, found: exports_found, which: "exports" });
     }
-    Ok(CrateRecords { key, file_slots: &[], names, names_proof, items, items_proof, edition, expansions })
+    Ok(CrateRecords { key, file_slots: &[], names, names_proof, exports_proof, items, items_proof, edition, expansions })
 }
 
 /// O(1) lazy-validated variant of [`checked_records`] for in-place local CAS records
@@ -198,13 +212,13 @@ pub(crate) fn checked_records_lazy<'n>(
     if exports_found != key {
         return Err(LoadError::OtherCrate { name, asked: key, found: exports_found, which: "exports" });
     }
-    Ok(CrateRecords { key, file_slots: &[], names, names_proof, items, items_proof, edition, expansions })
+    Ok(CrateRecords { key, file_slots: &[], names, names_proof, exports_proof, items, items_proof, edition, expansions })
 }
 
 /// The crate `key`'s sections from the record `input` names, read from `store` by its key
 /// (`input.at`) in place and copied into `alloc` ([`crate_records`]). Expansion text records are
 /// opened later by `StoreLoad::expansion`.
-pub(crate) fn read_crate<'n>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, key: CrateItemKey, bump: Bump<'n>) -> Result<CrateRecords<'n>, LoadError> {
+pub(crate) fn read_crate<'n>(cx: &Cx, store: &mut dyn Store<'n>, input: &Input, key: CrateItemKey, bump: Bump<'n>) -> Result<CrateRecords<'n>, LoadError> {
     let cx = cx.span("front load: read a crate's records");
     let Some(held) = store.get(&cx, input.at).map_err(LoadError::Store)? else {
         return Err(LoadError::NotInStore { name: input.name, at: input.at });
@@ -216,7 +230,7 @@ pub(crate) fn read_crate<'n>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, 
                 (name.kind == blaze_drive::Kind::Surface && out != blaze_drive::key::ABSENT).then_some(name.subject)
             }));
             slots.sort_unstable();
-            let mut records = crate_records(input.name, view.payload, key, bump)?;
+            let mut records = crate_records_in_place(input.name, view.payload, key, bump)?;
             records.file_slots = slots.into_bump_slice();
             Ok(records)
         }

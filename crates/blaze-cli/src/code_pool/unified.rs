@@ -508,339 +508,31 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// Canonical `BLZLIR02` codec, capture, and Tier-1 opt emission
+// Canonical `BLZLIR03` codec, capture, and Tier-1 opt emission
 // ---------------------------------------------------------------------------
 
-fn trap_kind_to_byte(kind: TrapKind) -> u8 {
-    match kind {
-        TrapKind::MatchNoArm => 0,
-        TrapKind::LetElse => 1,
-        TrapKind::NeverValue => 2,
-        TrapKind::AfterDivergingCall => 3,
-        TrapKind::Intrinsic => 4,
-        TrapKind::Discriminant => 5,
-        TrapKind::SliceLength => 6,
-        TrapKind::NoreturnAsm => 7,
-        TrapKind::BodyEnd => 8,
-        TrapKind::AfterPanic => 9,
-    }
-}
-
-fn trap_kind_from_byte(byte: u8) -> Option<TrapKind> {
-    match byte {
-        0 => Some(TrapKind::MatchNoArm),
-        1 => Some(TrapKind::LetElse),
-        2 => Some(TrapKind::NeverValue),
-        3 => Some(TrapKind::AfterDivergingCall),
-        4 => Some(TrapKind::Intrinsic),
-        5 => Some(TrapKind::Discriminant),
-        6 => Some(TrapKind::SliceLength),
-        7 => Some(TrapKind::NoreturnAsm),
-        8 => Some(TrapKind::BodyEnd),
-        9 => Some(TrapKind::AfterPanic),
-        _ => None,
-    }
-}
-
 /// Encodes a verified, libm-prepared [`BuiltLir`] and its reached `declared` instances into the
-/// canonical `BLZLIR02` wire format (byte-identical to `blaze_ladder::export_lto::encode_built_lir`),
-/// allocating only in `scratch` and `out` (Rule 11).
+/// canonical 16-byte-aligned `BLZLIR03` wire format via the one home in `blaze_ladder::export_lto`
+/// (Rule 11, Rule 30).
 pub(crate) fn encode_built_lir_in<A: Allocator>(
     built: &BuiltLir<A>,
     declared: &DeclaredList<'_>,
     scratch: Alloc<'_>,
     out: &mut AVec<'_, u8>,
 ) -> Option<()> {
-    #[inline]
-    fn push_u32(buf: &mut AVec<'_, u8>, v: u32) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    #[inline]
-    fn push_u64(buf: &mut AVec<'_, u8>, v: u64) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    #[inline]
-    fn push_u128(buf: &mut AVec<'_, u8>, v: u128) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    #[inline]
-    fn push_len(buf: &mut AVec<'_, u8>, len: usize) -> Option<()> {
-        let len_u32 = u32::try_from(len).ok()?;
-        buf.extend_from_slice(&len_u32.to_le_bytes());
-        Some(())
-    }
-
-    out.clear();
-    let func_bytes = blaze_lir::persist::to_bytes_in(&built.func.view(), scratch);
-    let est = 64usize
-        .saturating_add(func_bytes.len())
-        .saturating_add(built.funcs.len().saturating_mul(33))
-        .saturating_add(built.statics.len().saturating_mul(16))
-        .saturating_add(built.c_statics.len().saturating_mul(25))
-        .saturating_add(built.vtables.len().saturating_mul(32))
-        .saturating_add(built.tls.len().saturating_mul(16))
-        .saturating_add(built.traps.len().saturating_mul(112))
-        .saturating_add(built.c_text.len())
-        .saturating_add(declared.len().saturating_mul(48));
-    out.reserve(est);
-    out.extend_from_slice(BLZLIR02_MAGIC);
-    // 8-byte length after 8-byte magic places `func_bytes` at offset 16 (matching `blaze_format::ALIGN`).
-    push_u64(out, u64::try_from(func_bytes.len()).ok()?);
-    out.extend_from_slice(func_bytes.as_slice());
-
-    push_len(out, built.funcs.len())?;
-    for f in built.funcs.iter() {
-        match *f {
-            BuiltCallee::Symbol(sym) => {
-                out.push(0);
-                out.extend_from_slice(&sym.0);
-            }
-            BuiltCallee::C { start, len } => {
-                out.push(1);
-                push_u32(out, start);
-                push_u32(out, len);
-            }
-        }
-    }
-
-    push_len(out, built.statics.len())?;
-    for &item in built.statics.iter() {
-        push_u128(out, item.0);
-    }
-
-    push_len(out, built.c_statics.len())?;
-    for cs in built.c_statics.iter() {
-        push_u128(out, cs.item.0);
-        push_u32(out, cs.start);
-        push_u32(out, cs.len);
-        out.push(u8::from(cs.weak));
-    }
-
-    push_len(out, built.vtables.len())?;
-    for &vsym in built.vtables.iter() {
-        out.extend_from_slice(&vsym.0);
-    }
-
-    push_len(out, built.vtable_data.len())?;
-    for (vsym, bytes) in built.vtable_data.iter() {
-        out.extend_from_slice(&vsym.0);
-        push_len(out, bytes.len())?;
-        out.extend_from_slice(bytes.as_slice());
-    }
-
-    push_len(out, built.tls.len())?;
-    for &item in built.tls.iter() {
-        push_u128(out, item.0);
-    }
-
-    push_len(out, built.traps.len())?;
-    for t in built.traps.iter() {
-        push_u32(out, t.ordinal);
-        out.push(trap_kind_to_byte(t.kind));
-        match t.site {
-            Some((item, at)) => {
-                out.push(1);
-                push_u128(out, item);
-                push_u32(out, at);
-            }
-            None => out.push(0),
-        }
-        match t.subject {
-            Some(subj) => {
-                out.push(1);
-                push_u128(out, subj.item);
-                push_u32(out, subj.count);
-                for &d in subj.discriminants.iter() {
-                    push_u64(out, d);
-                }
-            }
-            None => out.push(0),
-        }
-    }
-
-    push_len(out, built.c_text.len())?;
-    out.extend_from_slice(built.c_text.as_slice());
-
-    push_len(out, declared.len())?;
-    for i in 0..declared.len() {
-        let (item, name) = declared.row(i);
-        push_u128(out, item.0);
-        push_len(out, name.len())?;
-        out.extend_from_slice(name);
-    }
-    Some(())
+    blaze_ladder::run::make_one::export_lto::encode_built_lir_with_declared_into(
+        built,
+        declared.len(),
+        |i| declared.row(i),
+        scratch,
+        out,
+    )
 }
 
-struct LirReader<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> LirReader<'a> {
-    #[inline]
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
-
-    #[inline]
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(n)?;
-        let slice = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(slice)
-    }
-
-    #[inline]
-    fn u8(&mut self) -> Option<u8> {
-        self.take(1)?.first().copied()
-    }
-
-    #[inline]
-    fn u32(&mut self) -> Option<u32> {
-        let raw: [u8; 4] = self.take(4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn u64(&mut self) -> Option<u64> {
-        let raw: [u8; 8] = self.take(8)?.try_into().ok()?;
-        Some(u64::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn u128(&mut self) -> Option<u128> {
-        let raw: [u8; 16] = self.take(16)?.try_into().ok()?;
-        Some(u128::from_le_bytes(raw))
-    }
-
-    #[inline]
-    fn len(&mut self) -> Option<usize> {
-        usize::try_from(self.u32()?).ok()
-    }
-
-    #[inline]
-    fn sym(&mut self) -> Option<CodeSymbol> {
-        let raw: [u8; 32] = self.take(32)?.try_into().ok()?;
-        Some(CodeSymbol(raw))
-    }
-
-    #[inline]
-    fn at_end(&self) -> bool {
-        self.at == self.bytes.len()
-    }
-}
-
-/// Decodes a `BLZLIR02` cached LIR payload directly into a worker's bump `Alloc<'a>` (Rule 11).
+/// Decodes a 16-byte-aligned `BLZLIR03` cached LIR payload directly into a worker's bump
+/// `Alloc<'a>` via the one home in `blaze_ladder::export_lto` (Rule 11, Rule 30).
 pub(crate) fn decode_built_lir_in<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<BuiltLir<Alloc<'a>>> {
-    let mut r = LirReader::new(bytes);
-    if r.take(8)? != BLZLIR02_MAGIC {
-        return None;
-    }
-    let func_len = usize::try_from(r.u64()?).ok()?;
-    let func_bytes = r.take(func_len)?;
-    let func = blaze_lir::persist::read_to_func_in(func_bytes, alloc).ok()?;
-
-    let funcs_len = r.len()?;
-    let mut funcs: AVec<'a, BuiltCallee> = Vec::with_capacity_in(funcs_len, alloc);
-    for _ in 0..funcs_len {
-        match r.u8()? {
-            0 => funcs.push(BuiltCallee::Symbol(r.sym()?)),
-            1 => {
-                let start = r.u32()?;
-                let len = r.u32()?;
-                funcs.push(BuiltCallee::C { start, len });
-            }
-            _ => return None,
-        }
-    }
-
-    let statics_len = r.len()?;
-    let mut statics: AVec<'a, ItemKey> = Vec::with_capacity_in(statics_len, alloc);
-    for _ in 0..statics_len {
-        statics.push(ItemKey(r.u128()?));
-    }
-
-    let c_statics_len = r.len()?;
-    let mut c_statics: AVec<'a, BuiltForeignStatic> = Vec::with_capacity_in(c_statics_len, alloc);
-    for _ in 0..c_statics_len {
-        let item = ItemKey(r.u128()?);
-        let start = r.u32()?;
-        let len = r.u32()?;
-        let weak = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        c_statics.push(BuiltForeignStatic { item, start, len, weak });
-    }
-
-    let vtables_len = r.len()?;
-    let mut vtables: AVec<'a, CodeSymbol> = Vec::with_capacity_in(vtables_len, alloc);
-    for _ in 0..vtables_len {
-        vtables.push(r.sym()?);
-    }
-
-    let vtable_data_len = r.len()?;
-    let mut vtable_data: AVec<'a, (CodeSymbol, AVec<'a, u8>)> =
-        Vec::with_capacity_in(vtable_data_len, alloc);
-    for _ in 0..vtable_data_len {
-        let vsym = r.sym()?;
-        let dlen = r.len()?;
-        let dbytes = r.take(dlen)?;
-        let mut copy: AVec<'a, u8> = Vec::with_capacity_in(dlen, alloc);
-        copy.extend_from_slice(dbytes);
-        vtable_data.push((vsym, copy));
-    }
-
-    let tls_len = r.len()?;
-    let mut tls: AVec<'a, ItemKey> = Vec::with_capacity_in(tls_len, alloc);
-    for _ in 0..tls_len {
-        tls.push(ItemKey(r.u128()?));
-    }
-
-    let traps_len = r.len()?;
-    let mut traps: AVec<'a, TrapSource> = Vec::with_capacity_in(traps_len, alloc);
-    for _ in 0..traps_len {
-        let ordinal = r.u32()?;
-        let kind = trap_kind_from_byte(r.u8()?)?;
-        let site = match r.u8()? {
-            0 => None,
-            1 => Some((r.u128()?, r.u32()?)),
-            _ => return None,
-        };
-        let subject = match r.u8()? {
-            0 => None,
-            1 => {
-                let item = r.u128()?;
-                let count = r.u32()?;
-                let mut discriminants = [0u64; 8];
-                for d in discriminants.iter_mut() {
-                    *d = r.u64()?;
-                }
-                Some(Subject { item, count, discriminants })
-            }
-            _ => return None,
-        };
-        traps.push(TrapSource { ordinal, kind, site, subject });
-    }
-
-    let c_text_len = r.len()?;
-    let c_text_slice = r.take(c_text_len)?;
-    let mut c_text: AVec<'a, u8> = Vec::with_capacity_in(c_text_len, alloc);
-    c_text.extend_from_slice(c_text_slice);
-
-    // Validate trailing declared-instance rows framing (`BLZLIR02`).
-    let declared_len = r.len()?;
-    for _ in 0..declared_len {
-        let _item = r.u128()?;
-        let nlen = r.len()?;
-        let _name = r.take(nlen)?;
-    }
-    if !r.at_end() {
-        return None;
-    }
-
-    Some(BuiltLir { func, funcs, statics, c_statics, vtables, vtable_data, tls, traps, c_text })
+    blaze_ladder::run::make_one::export_lto::decode_built_lir_body_in(bytes, alloc)
 }
 
 /// Lowers `(tabled, name)` through `maker` into a verified, libm-prepared `BLZLIR02` payload
@@ -1059,8 +751,8 @@ const _: fn() = || {
     assert_send_sync::<BlzlirBodyCache>();
 };
 
-/// Fast O(1)-skip scan of a `BLZLIR02` payload's `funcs` table (without decoding `Func`!) to
-/// discover up to `limit` direct `BuiltCallee::Symbol` targets for pre-warming [`BlzlirBodyCache`].
+/// Fast O(1)-skip scan of a 16-byte-aligned `BLZLIR03` payload's `funcs` section (without
+/// decoding `Func` or allocating!) to discover up to `limit` direct `BuiltCallee::Symbol` targets.
 pub(crate) fn scan_blzlir_direct_callees(
     blzlir_bytes: &[u8],
     limit: usize,
@@ -1069,48 +761,10 @@ pub(crate) fn scan_blzlir_direct_callees(
     if limit == 0 {
         return;
     }
-    let mut r = LirReader::new(blzlir_bytes);
-    let Some(magic) = r.take(8) else {
+    let Ok(view) = blaze_ladder::run::make_one::export_lto::BuiltLirView::open(blzlir_bytes) else {
         return;
     };
-    if magic != BLZLIR02_MAGIC {
-        return;
-    }
-    let Some(func_len_u64) = r.u64() else {
-        return;
-    };
-    let Ok(func_len) = usize::try_from(func_len_u64) else {
-        return;
-    };
-    if r.take(func_len).is_none() {
-        return;
-    }
-    let Some(funcs_len) = r.len() else {
-        return;
-    };
-    for _ in 0..funcs_len {
-        let Some(tag) = r.u8() else {
-            return;
-        };
-        match tag {
-            0 => {
-                let Some(sym) = r.sym() else {
-                    return;
-                };
-                if out.len() < limit {
-                    out.push(sym);
-                } else {
-                    return;
-                }
-            }
-            1 => {
-                if r.u32().is_none() || r.u32().is_none() {
-                    return;
-                }
-            }
-            _ => return,
-        }
-    }
+    view.scan_direct_callees(limit, |sym| out.push(sym));
 }
 
 /// Output of Tier-1 opt compilation with cross-function [`BlzlirBodyCache`] inlining.

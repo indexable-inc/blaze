@@ -264,6 +264,13 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         self.store.sources = Some(sources);
     }
 
+    /// Attaches a record-backed [`super::locals::BodyScopes`] supplier (D189 `RecordBodyScopes`)
+    /// so held bodies resolve block scopes once from persisted `BZHB` + `BZMT` records instead of
+    /// re-parsing per body.
+    pub fn set_body_scopes(&mut self, scopes: &'n (dyn super::locals::BodyScopes + 'n)) {
+        self.store.locals.read_body_scopes(scopes);
+    }
+
     /// The world over a front end its caller made: front2 tables/task.rs makes one per BODY
     /// over the read-only view (`Tables`), so its key map, head store, impl index, constants
     /// and prepared macros are the task's own and nothing is kept from one body to the next.
