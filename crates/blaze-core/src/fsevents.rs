@@ -2293,19 +2293,19 @@ mod tests {
         std::fs::create_dir_all(root.join("extra1")).unwrap();
         std::fs::create_dir_all(root.join("extra2")).unwrap();
         std::fs::create_dir_all(root.join("extra3")).unwrap();
-        std::fs::create_dir_all(root.join(".blaze/fsevents/owner")).unwrap();
+        let cookies_in_blaze = root.join(blaze_paths::checkout::FSEVENTS).join("owner");
+        std::fs::create_dir_all(&cookies_in_blaze).unwrap();
         std::fs::write(
             root.join(".gitignore"),
             "# comment\n!keep/\n*.log\nnode_modules/\n.venv/\ndist/\nextra1/\nextra2/\nextra3/\n",
         )
         .unwrap();
 
-        let cookies_in_blaze = root.join(".blaze/fsevents/owner");
         let excl = collect_exclusion_paths(&root, &cookies_in_blaze);
         assert!(excl.len() <= MAX_FSEVENTS_EXCLUSIONS, "must respect macOS 8-path cap: {excl:?}");
         assert!(excl.contains(&root.join("target")), "must exclude target/");
         assert!(excl.contains(&root.join(".git")), "must exclude .git/");
-        assert!(excl.contains(&root.join(".blaze/store")), "must exclude .blaze/store/");
+        assert!(excl.contains(&root.join(blaze_paths::home::STORE)), "must exclude store dir");
         assert!(excl.contains(&root.join("node_modules")), "must exclude .gitignore dir node_modules/");
         for p in &excl {
             assert!(
