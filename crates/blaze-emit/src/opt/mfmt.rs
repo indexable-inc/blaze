@@ -1479,6 +1479,21 @@ fn format_vec_alu<W: fmt::Write>(
         VecAluOp::Fadd => format_vec_bin(func, "fadd", dst, rn, rm, farr, out),
         VecAluOp::Fsub => format_vec_bin(func, "fsub", dst, rn, rm, farr, out),
         VecAluOp::Fmul => format_vec_bin(func, "fmul", dst, rn, rm, farr, out),
+        VecAluOp::Fdiv => format_vec_bin(func, "fdiv", dst, rn, rm, farr, out),
+        VecAluOp::Fmin => format_vec_bin(func, "fmin", dst, rn, rm, farr, out),
+        VecAluOp::Fmax => format_vec_bin(func, "fmax", dst, rn, rm, farr, out),
+        VecAluOp::FminNm => format_vec_bin(func, "fminnm", dst, rn, rm, farr, out),
+        VecAluOp::FmaxNm => format_vec_bin(func, "fmaxnm", dst, rn, rm, farr, out),
+        VecAluOp::Fneg | VecAluOp::Fabs | VecAluOp::Fsqrt => {
+            out.write_str(match vec_op {
+                VecAluOp::Fneg => "fneg ",
+                VecAluOp::Fabs => "fabs ",
+                _ => "fsqrt ",
+            })?;
+            write_vec_reg(func, dst, farr, out)?;
+            out.write_str(", ")?;
+            write_vec_reg(func, rn, farr, out)
+        }
         VecAluOp::Fmla => format_vec_bin(func, "fmla", dst, rn, rm, farr, out),
         VecAluOp::Fmls => format_vec_bin(func, "fmls", dst, rn, rm, farr, out),
         VecAluOp::Cmeq => format_vec_bin(func, "cmeq", dst, rn, rm, arr, out),

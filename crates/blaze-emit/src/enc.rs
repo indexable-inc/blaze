@@ -1564,6 +1564,34 @@ pub(crate) const fn fmul_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x6e20_dc00 | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
 }
 
+/// `fdiv vd.T, vn.T, vm.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fdiv_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
+    0x6e20_fc00 | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `fneg vd.T, vn.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fneg_v(double: bool, rd: Reg, rn: Reg) -> u32 {
+    0x6ea0_f800 | (bit(double) << 22) | (rn << 5) | rd
+}
+
+/// `fabs vd.T, vn.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fabs_v(double: bool, rd: Reg, rn: Reg) -> u32 {
+    0x4ea0_f800 | (bit(double) << 22) | (rn << 5) | rd
+}
+
+/// `fsqrt vd.T, vn.T` (`Q=1`, `double ? 2D : 4S`).
+pub(crate) const fn fsqrt_v(double: bool, rd: Reg, rn: Reg) -> u32 {
+    0x6ea1_f800 | (bit(double) << 22) | (rn << 5) | rd
+}
+
+/// `fmin`/`fmax`, with the numeric NaN preference when `numeric` is set.
+pub(crate) const fn fminmax_v(
+    double: bool, is_min: bool, numeric: bool, rd: Reg, rn: Reg, rm: Reg,
+) -> u32 {
+    let base = if numeric { 0x4e20_c400 } else { 0x4e20_f400 };
+    base | (bit(is_min) << 23) | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
 /// `fmla vd.T, vn.T, vm.T` (`vd += vn * vm`, `Q=1`, `double ? 2D : 4S`).
 pub(crate) const fn fmla_v(double: bool, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x4e20_cc00 | (bit(double) << 22) | (rm << 16) | (rn << 5) | rd

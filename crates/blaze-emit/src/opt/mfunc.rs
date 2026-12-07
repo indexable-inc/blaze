@@ -609,6 +609,14 @@ pub enum VecAluOp {
     Fadd,
     Fsub,
     Fmul,
+    Fdiv,
+    Fneg,
+    Fabs,
+    Fsqrt,
+    Fmin,
+    Fmax,
+    FminNm,
+    FmaxNm,
     /// `fmla vd.T, vn.T, vm.T` (`vd` is also read).
     Fmla,
     /// `fmls vd.T, vn.T, vm.T` (`vd` is also read).
@@ -2467,6 +2475,11 @@ fn verify_vec_alu(
         VecAluOp::Fadd
         | VecAluOp::Fsub
         | VecAluOp::Fmul
+        | VecAluOp::Fdiv
+        | VecAluOp::Fmin
+        | VecAluOp::Fmax
+        | VecAluOp::FminNm
+        | VecAluOp::FmaxNm
         | VecAluOp::Fmla
         | VecAluOp::Fmls
         | VecAluOp::FaddpV => {
@@ -2479,6 +2492,13 @@ fn verify_vec_alu(
                 return Err(MVerifyError::InvalidEncodingOperand { inst });
             };
             verify_reg(func, inst, m, OperandRole::Vec128)?;
+        }
+        VecAluOp::Fneg | VecAluOp::Fabs | VecAluOp::Fsqrt => {
+            if (elem_size != 2 && elem_size != 3) || rm.is_some() {
+                return Err(MVerifyError::InvalidEncodingOperand { inst });
+            }
+            verify_reg(func, inst, dst, OperandRole::Vec128)?;
+            verify_reg(func, inst, rn, OperandRole::Vec128)?;
         }
         VecAluOp::DupGen => {
             if elem_size > 3 {
@@ -3688,6 +3708,24 @@ fn encode_vec_alu(
         VecAluOp::Fmul => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
             Ok(enc::fmul_v(double, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
+        VecAluOp::Fdiv => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::fdiv_v(double, req_vec(inst, dst)?, req_vec(inst, rn)?, m))
+        }
+        VecAluOp::Fneg => Ok(enc::fneg_v(double, req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Fabs => Ok(enc::fabs_v(double, req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Fsqrt => Ok(enc::fsqrt_v(double, req_vec(inst, dst)?, req_vec(inst, rn)?)),
+        VecAluOp::Fmin | VecAluOp::Fmax | VecAluOp::FminNm | VecAluOp::FmaxNm => {
+            let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
+            Ok(enc::fminmax_v(
+                double,
+                matches!(vec_op, VecAluOp::Fmin | VecAluOp::FminNm),
+                matches!(vec_op, VecAluOp::FminNm | VecAluOp::FmaxNm),
+                req_vec(inst, dst)?,
+                req_vec(inst, rn)?,
+                m,
+            ))
         }
         VecAluOp::Fmla => {
             let m = req_vec(inst, rm.ok_or(MEncodeError::InvalidOperand { inst })?)?;
