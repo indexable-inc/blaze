@@ -667,6 +667,8 @@ pub(crate) struct Flags<'a> {
     pub(crate) opt_all: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,
+    /// `--bundle`: build a self-contained JIT executable.
+    pub(crate) bundle: bool,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
     /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
@@ -746,6 +748,7 @@ impl<'a> Flags<'a> {
             aot_experimental: false,
             opt_all: false,
             compile_all: false,
+            bundle: false,
             allow_unsafe: false,
             prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
             pgo_profile: None,
@@ -790,6 +793,7 @@ impl<'a> Flags<'a> {
             || self.aot_experimental
             || self.opt_all
             || self.compile_all
+            || self.bundle
             || self.live
             || !self.program.is_empty();
         if !has_extra {
@@ -861,6 +865,9 @@ impl<'a> Flags<'a> {
         }
         if self.compile_all {
             out.push_str(" --compile-all");
+        }
+        if self.bundle {
+            out.push_str(" --bundle");
         }
         if self.live {
             out.push_str(" --live");
@@ -1093,6 +1100,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("compile-all") {
         flags.compile_all = true;
+    }
+    if parsed.flag("bundle") {
+        flags.bundle = true;
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;

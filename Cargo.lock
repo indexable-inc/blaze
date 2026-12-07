@@ -1367,6 +1367,7 @@ dependencies = [
  "blaze-comptime",
  "blaze-comptime-sys",
  "blaze-core",
+ "blaze-export",
  "blaze-hex",
  "blaze-launch",
  "blaze-launch-rt",

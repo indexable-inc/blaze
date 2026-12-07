@@ -24,6 +24,8 @@ doctest = false
 [target.'cfg(unix)'.dependencies]
 blaze-launch.workspace = true
 blaze-launch-rt.workspace = true
+# The bundle trailer is also read by the CLI that writes it.
+blaze-export.workspace = true
 # A hosted entry's host table: `bstd::hosting::Hosting` over a native `Io`, made only for one.
 blaze-std.workspace = true
 # The sidecar's hex fields (`store_hex`, `program`) and the JIT manifest passed as hex. Already

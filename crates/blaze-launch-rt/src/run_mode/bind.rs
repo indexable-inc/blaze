@@ -127,15 +127,21 @@ pub struct LauncherOwn<B> {
     inner: B,
     remap_bins: bool,
     observe_test_reads: bool,
+    standalone: bool,
 }
 
 impl<B> LauncherOwn<B> {
     pub const fn new(inner: B) -> LauncherOwn<B> {
-        LauncherOwn { inner, remap_bins: false, observe_test_reads: false }
+        LauncherOwn { inner, remap_bins: false, observe_test_reads: false, standalone: false }
     }
 
     pub const fn with_bin_remap(inner: B, remap_bins: bool) -> LauncherOwn<B> {
-        LauncherOwn { inner, remap_bins, observe_test_reads: false }
+        LauncherOwn { inner, remap_bins, observe_test_reads: false, standalone: false }
+    }
+
+    /// Bundle runs have no control thread to receive thread lifecycle messages.
+    pub(crate) const fn for_bundle(inner: B) -> LauncherOwn<B> {
+        LauncherOwn { inner, remap_bins: false, observe_test_reads: false, standalone: true }
     }
 
     /// Enables or disables sandboxed test-read symbol interception
@@ -151,7 +157,7 @@ impl<B: Bind> Bind for LauncherOwn<B> {
     fn intercept(&mut self, name: &str) -> Option<u64> {
         if let Some(addr) = match name {
             "__dso_handle" => u64::try_from((&raw const crate::native_lib::GUEST_DSO_HANDLE).addr()).ok(),
-            "pthread_create" => Some(crate::threads::create as *const () as u64),
+            "pthread_create" if !self.standalone => Some(crate::threads::create as *const () as u64),
             #[cfg(target_arch = "aarch64")]
             "_Unwind_RaiseException" => Some(crate::observe::unwind_raise_exception as *const () as u64),
             #[cfg(target_os = "linux")]

@@ -22,6 +22,8 @@ const LINKER_SIGNED: u32 = 0x2_0000;
 const EXECSEG_MAIN_BINARY: u64 = 0x1;
 const HASH_SHA256: u8 = 2;
 pub const HASH: usize = 32;
+/// File alignment of the signature blob and its offset in `LC_CODE_SIGNATURE`.
+pub(crate) const ALIGNMENT: usize = 16;
 const PAGE_SHIFT: u8 = 12;
 /// The page the directory hashes: 4 KiB whatever the file's segments' pages.
 pub const PAGE: usize = 1 << PAGE_SHIFT;
@@ -49,7 +51,7 @@ pub(crate) fn refresh_page(image: &mut [u8], code_limit: usize, hash_table: usiz
 /// How long the signature of a file of `code_limit` bytes before it is, 16-aligned.
 pub fn len(identifier: &str, code_limit: u64) -> u64 {
     let pages = (code_limit as usize).div_ceil(PAGE);
-    (BLOB_HEADER + DIRECTORY_HEADER + identifier.len() + 1 + pages * HASH).next_multiple_of(16) as u64
+    (BLOB_HEADER + DIRECTORY_HEADER + identifier.len() + 1 + pages * HASH).next_multiple_of(ALIGNMENT) as u64
 }
 
 /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.

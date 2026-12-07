@@ -30,6 +30,7 @@
 extern crate std;
 
 mod bytes;
+pub mod bundle;
 pub mod check;
 mod commands;
 pub mod eh_out;

@@ -467,6 +467,57 @@ fn build_default_jit_refuses_compile_error_without_emitting_binary() {
     cleanup(&base);
 }
 
+mod bundled_jit_runs_with_no_checkout_store_or_launcher_on_path {
+    use super::*;
+
+    #[test]
+    fn kind_process() {
+        build_and_run_bundle();
+    }
+}
+
+fn build_and_run_bundle() {
+    use std::os::unix::process::CommandExt as _;
+
+    let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
+    let base = fresh_home("build_jit_bundle", true);
+    let dir = base.join("checkout");
+    copy_file(&ladder.join("Cargo.toml"), &dir.join("Cargo.toml"));
+    let source = std::fs::read_to_string(ladder.join("src/main.rs")).expect("read hello fixture");
+    let source = source
+        .replace("fn main() -> i32", "fn main(argc: i32, argv: *const *const u8) -> i32")
+        .replace("    0\n", "    unsafe { write(1, *argv, 5); }\n    argc\n");
+    write_file(&dir.join("src/main.rs"), &source);
+
+    let executable = base.join("dist/hello");
+    let mut build = blaze_cmd(&dir, &base.join("home"));
+    build.args(["build", "--bundle", "--stats", "-o"]).arg(&executable);
+    let built = run_with_deadline(build, "blaze build --bundle", secs(120));
+    let stderr = utf8(&built.stderr);
+    assert_eq!(built.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("link phases:"), "{stderr}");
+    assert_eq!(std::fs::read_dir(executable.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(std::fs::metadata(&executable).unwrap().permissions().mode() & 0o777, 0o755);
+    cleanup(&dir);
+
+    let isolated = base.join("empty");
+    std::fs::create_dir(&isolated).unwrap();
+    let standalone = isolated.join("hello");
+    std::fs::copy(&executable, &standalone).expect("copy the standalone bundle");
+    let mut run = Command::new(&standalone);
+    run.current_dir(&isolated)
+        .env_clear()
+        .env("PATH", "")
+        .env("BLAZE_HOME", &isolated)
+        .arg0("guest")
+        .args(["--viewer", "--open-explore"]);
+    let ran = run_with_deadline(run, "standalone bundle", secs(15));
+    assert_eq!(ran.status.code(), Some(3), "{}", utf8(&ran.stderr));
+    assert_eq!(&ran.stdout, b"hello\nguest");
+    assert_eq!(std::fs::read_dir(&isolated).unwrap().count(), 1);
+    cleanup(&base);
+}
+
 #[test]
 fn build_default_jit_compile_all_walks_without_aot_link_and_runs_launcher() {
     let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
