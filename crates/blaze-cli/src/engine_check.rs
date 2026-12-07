@@ -1390,7 +1390,7 @@ fn edge_at<'l, R>(
     let (checkout_at, member): (&str, &str) = (located.at, located.member);
     let root = located.root;
     let active_source_tree = located.source_tree.unwrap_or_else(|| {
-        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(cx, &root, user_home_dir, frame))
+        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(cx, &root, user_home_dir, frame, heap))
     });
     let _source_tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(active_source_tree));
     let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);

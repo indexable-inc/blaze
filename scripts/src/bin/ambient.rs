@@ -34,7 +34,7 @@ const DOC: &str = r#"ambient: what each crate takes from `std` and `alloc`, and 
                       files moved in whole from other crates as they stood at the base, less
                       those moved out, and no moved file holds more than it did (CI)
               write   write the list from the tree as it is
-              findings  print every site as a `blaze_script::finding` document (for `advise`)
+              findings  print every site as a `blaze_script::finding` document
               tests-check, tests-write, tests-report  the tests' count (D72), at the end
     root     the checkout (".")
     base      the commit the change is against, or null: its list (`git show`) holds every
@@ -305,8 +305,7 @@ impl Kind {
         }
     }
 
-    /// The kind as a finding (`blaze_script::finding`), for `advise`, which refines a line's by
-    /// tools/std-map.json's class of what it names.
+    /// The kind as a structured finding.
     const fn finding(self) -> finding::Kind {
         finding::Kind { name: self.name(), label: self.what(), rule: "75 nothing-ambient", instead: self.instead(), mechanical: false }
     }
@@ -447,7 +446,7 @@ fn module_decl(line: &str) -> Option<&str> {
 }
 
 /// Whether the crate root `text` says `#![no_std]` (or `#![cfg_attr(not(test), no_std)]`) at
-/// the start of a line: nostd.rs's pattern, `(?m)^#!\[(?:no_std|cfg_attr\(not\(test\), no_std\))\]`.
+/// the start of a line.
 fn declares_no_std(text: &str) -> bool {
     text.split('\n').any(|line| NO_STD.iter().any(|it| line.starts_with(it)))
 }

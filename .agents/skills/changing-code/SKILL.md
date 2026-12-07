@@ -61,31 +61,35 @@ ban the removed name.
 
 ## whole-ports (rule 24)
 
-**Subtraction-First / Delete-on-Sight & Zero Backward Compatibility (cure *scaffolding inertia*):**
-Everything (language, `bstd`, APIs, CLI, formats, wire protocols, scripts, CI workflows, runners)
-can break or be deleted at any time. **Treat ALL surrounding scaffolding as mutable product surface,
-never fixed scenery:** across every domain — compiler passes, crates, CLI, scripts, CI workflows,
-runners, and wire formats — whenever you touch or observe a slow runner, sidecar script, duplicate
-workflow/job, dead crate, dual pipeline, or wrapper tool, proactively question why it exists, absorb
-what is needed into the core product (`blaze` / `bstd`), and **delete the legacy layer in the same
-wave without waiting to be asked**. **Zero-scaffolding default:** prefer native compiler/core
-capabilities (`blaze lint`, `blaze ci`, `blaze release`, `blaze mcp`, `blaze codemod`) over external
-task runners (`justfile`, `Makefile`), Python/shell glue, or sidecar workspaces; aim for **negative
-net LOC** whenever retiring a mechanism. Never keep or add compat shims, aliases, synonyms,
-backwards-compat flag/API names, legacy modules, `#[deprecated]` wrappers, dual-format decoders, or
-legacy paths across language syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars,
-on-disk formats, wire encodings, types, or methods (`one-concept-one-home`). Strictly one canonical
-name and one cleanest 2040 abstraction per concept. Because LLMs own the codebase and rewrite
-callers trivially across hundreds of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel
-subagents), always delete the old shape completely and ship the cleanest 2040 abstraction in one
-atomic whole-tree port so strictly one canonical name and one best path exist everywhere and the
-tree compiles at every save point. When renaming, replacing, or retiring a language construct,
-`bstd` primitive, flag, command, config key, format, wire tag, API, container, runner, wrapper, or
-slow path (e.g. unified `using alloc` containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates,
-parallel encoder, memo, pooled worker, stored selection, sidecar script, or OS build matrix), delete
-the old shape/API/module/scaffolding completely (zero shims, zero aliases, zero deprecated wrappers)
-and port EVERY sibling command (`check`, `build`, `run`, `test`), script, workflow, doc, and caller
-in the same batch.
+**Subtraction-First / Delete-on-Sight, Single-Cut Migrations & Zero Backward Compatibility (cure
+*scaffolding inertia*):** Everything (language, `bstd`, APIs, CLI, formats, wire protocols, scripts,
+CI workflows, runners) can break or be deleted at any time. **Single-cut migrations (zero
+incremental dual-path drag-outs):** Do migrations and IR/subsystem replacements in **ONE single cut
+and delete the old version immediately** — never drag out incremental dual-path migrations or keep
+old and new IRs/backends/containers side by side (that used to be crazy by hand, but with parallel
+LLMs/Codex you cut over completely in one shot and iterate until it compiles). **Treat ALL
+surrounding scaffolding as mutable product surface, never fixed scenery:** across every domain —
+compiler passes, crates, CLI, scripts, CI workflows, runners, and wire formats — whenever you touch
+or observe a slow runner, sidecar script, duplicate workflow/job, dead crate, dual pipeline, or
+wrapper tool, proactively question why it exists, absorb what is needed into the core product
+(`blaze` / `bstd`), and **delete the legacy layer in the same wave without waiting to be asked**.
+**Zero-scaffolding default:** prefer native compiler/core capabilities (`blaze lint`, `blaze ci`,
+`blaze release`, `blaze mcp`, `blaze codemod`) over external task runners (`justfile`, `Makefile`),
+Python/shell glue, or sidecar workspaces; aim for **negative net LOC** whenever retiring a
+mechanism. Never keep or add compat shims, aliases, synonyms, backwards-compat flag/API names,
+legacy modules, `#[deprecated]` wrappers, dual-format decoders, or legacy paths across language
+syntax, `bstd`, APIs, CLI flags/commands, config keys, env vars, on-disk formats, wire encodings,
+types, or methods (`one-concept-one-home`). Strictly one canonical name and one cleanest 2040
+abstraction per concept. Because LLMs own the codebase and rewrite callers trivially across hundreds
+of files (via `blaze codemod`, `astlog`, `ast-grep`, or parallel subagents), always delete the old
+shape completely and ship the cleanest 2040 abstraction in one atomic whole-tree port so strictly
+one canonical name and one best path exist everywhere and the tree compiles at every save point.
+When renaming, replacing, or retiring a language construct, `bstd` primitive, flag, command, config
+key, format, wire tag, API, container, runner, wrapper, or slow path (e.g. unified `using alloc`
+containers replacing `Unmanaged*`/`Frame*`/`A*` duplicates, parallel encoder, memo, pooled worker,
+stored selection, sidecar script, or OS build matrix), delete the old shape/API/module/scaffolding
+completely (zero shims, zero aliases, zero deprecated wrappers) and port EVERY sibling command
+(`check`, `build`, `run`, `test`), script, workflow, doc, and caller in the same batch.
 
 ## best-long-term-design (rule 28)
 
@@ -349,20 +353,20 @@ See [docs/plan.md#how-the-work-is-run](../../../docs/plan.md#how-the-work-is-run
 codebase facts, gotchas, and how-tos anchored to file SHA-256 `path_hashes`),
 `agents/kb/dead_ends.jsonl` (tried-and-reverted experiments with measured effect, root cause, and
 failure class so agents never repeat dead ends), and `agents/kb/baselines.jsonl` (measured
-hardware-floor and Amdahl decompositions per machine/workload/commit, also populated by
-`bench_wave.rs`). Before working in an area, query the knowledge base by target paths, crates,
-symbols, or keywords: `blaze run -q -p scripts --bin kb --
-'{"command":"query","paths":[...],"crates":[...]}'` (ranked by exact path > prefix > crate > symbol
-> text). Every returned `facts` entry is checked against current file SHA-256 `path_hashes` on disk;
-if a file changed or disappeared, `kb` flags `[STALE: ...]`. When you verify or update a stale fact
-against the current tree, refresh its hashes with `blaze run -q -p scripts --bin kb --
-'{"command":"refresh","id":"<id>","commit":"<sha>","date":"YYYY-MM-DD"}'`. Record new facts/gotchas,
-reverted dead ends, or measured baselines the moment you discover them via `blaze run -q -p scripts
---bin kb -- '{"command":"add","table":"facts"|"dead_ends"|"baselines","entry":{...}}'` (`kb` hashes
-anchored `paths`, refuses missing paths and duplicate IDs unless `"overwrite":true`, and writes
-canonically sorted JSONL). `kb '{"command":"check"}'` validates all three tables in CI. What must
-always hold belongs in a type, lint, or rule (`type-then-lint-then-rule`, `guard-the-cause`), not a
-KB entry; when several entries share a failure class, fix the class architecturally.
+hardware-floor and Amdahl decompositions per machine/workload/commit). Before working in an area,
+query the knowledge base by target paths, crates, symbols, or keywords: `blaze run -q -p scripts
+--bin kb -- '{"command":"query","paths":[...],"crates":[...]}'` (ranked by exact path > prefix >
+crate > symbol > text). Every returned `facts` entry is checked against current file SHA-256
+`path_hashes` on disk; if a file changed or disappeared, `kb` flags `[STALE: ...]`. When you verify
+or update a stale fact against the current tree, refresh its hashes with `blaze run -q -p scripts
+--bin kb -- '{"command":"refresh","id":"<id>","commit":"<sha>","date":"YYYY-MM-DD"}'`. Record new
+facts/gotchas, reverted dead ends, or measured baselines the moment you discover them via `blaze run
+-q -p scripts --bin kb -- '{"command":"add","table":"facts"|"dead_ends"|"baselines","entry":{...}}'`
+(`kb` hashes anchored `paths`, refuses missing paths and duplicate IDs unless `"overwrite":true`,
+and writes canonically sorted JSONL). `kb '{"command":"check"}'` validates all three tables in CI.
+What must always hold belongs in a type, lint, or rule (`type-then-lint-then-rule`,
+`guard-the-cause`), not a KB entry; when several entries share a failure class, fix the class
+architecturally.
 
 ## end-state-not-hill-climb (rule 66)
 

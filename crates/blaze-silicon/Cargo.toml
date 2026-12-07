@@ -14,7 +14,10 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-core.workspace = true
 blaze-hw-probe.workspace = true
+blaze-std.workspace = true
+blaze-text.workspace = true
 
 [lints]
 workspace = true

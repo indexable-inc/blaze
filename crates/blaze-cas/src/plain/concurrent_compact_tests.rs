@@ -93,7 +93,7 @@ fn cfg<'f>(n: u64, boot: u64, durable: bool, root: &'f Frame) -> PlainConfig<&'f
         boot,
         nonce: 12_000 + n,
         durable,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: Liveness::Reached,

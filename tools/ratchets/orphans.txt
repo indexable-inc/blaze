@@ -9,15 +9,12 @@
 crates/blaze-audit	library product, no in-tree user yet: `blaze audit`'s sans-IO core (sources pinned by digest, RustSec advisories, yanked versions); no command calls it
 crates/blaze-c-front	library product (PR 1): pure-Rust `#![no_std]` zero-stored-allocator C11/C23 lexer, sans-IO preprocessor, source map, and SoA AST, pending `blaze-c` wiring
 crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
-crates/blaze-cc	UNKNOWN: D174's C toolchain driver (c.md "The toolchain side"); nothing calls it, and no doc says whether it waits on wiring or was left
-crates/blaze-cunit	UNKNOWN: C units as code records (c.md part 3; D174, D176); nothing calls it
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
 crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
 crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engine (sql.md); no driver over bstd's net is written
 crates/blaze-project-ruby	library product (Code DB PR-2): `#![no_std]` sans-IO Ruby projection and self-contained interactive HTML5 semantic diff viewer over `blaze-project` and `blaze-code-db`, pending CLI wiring
-crates/blaze-sfi-verify	library product: zero-TCB Lean-4-verified AArch64 SFI binary verifier (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`), verified by `blaze-emit` dev-dependency tests pending runtime loader wiring
 crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
 crates/blaze-tts	library product (Batch 14B): `#![no_std]` sans-IO Text-to-Speech engine dogfooding `bstd::gpu` & `blaze-gpu-emit` (text normalizer, Klatt formant synth, verified GPU vocoder, WAV encoder)

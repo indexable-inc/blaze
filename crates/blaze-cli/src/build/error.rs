@@ -133,6 +133,8 @@ pub enum ExportCliError {
     JitManifest { shown: AString<'static> },
     /// Preparing or patching the JIT-on-call launcher executable failed.
     JitLauncher { shown: ErrorText },
+    BundleRecord { symbol: [u8; 32], why: crate::run_parent::ParentError },
+    BundleImage(crate::boot_image::BootImageError),
     /// The launcher beside the running blaze could not be named (own_process.rs `launcher_beside`).
     LauncherBeside(crate::own_process::OwnError),
     /// Reading the cross-run `BPG1` PGO profile failed: the store's refusal or the record's.
@@ -248,6 +250,18 @@ impl fmt::Display for ExportCliError {
             ExportCliError::Export(error) => write!(f, "blaze build: {error}"),
             ExportCliError::JitManifest { shown } => write!(f, "blaze jit-exec: manifest: {} (jit_exec.rs)", shown.as_str()),
             ExportCliError::JitLauncher { shown } => write!(f, "blaze build: jit launcher: {} (engine_export.rs)", shown.as_str()),
+            ExportCliError::BundleRecord { symbol, why } => write!(
+                f, "{}", blaze_text::adapt::Shown(blaze_text::show_with(|out| {
+                    use blaze_text::adapt::PutDisplay as _;
+                    out.str("blaze build: JIT bundle: preparing ").hex_bytes(symbol).str(": ").put_display(why);
+                }))
+            ),
+            ExportCliError::BundleImage(why) => write!(
+                f, "{}", blaze_text::adapt::Shown(blaze_text::show_with(|out| {
+                    use blaze_text::adapt::PutDisplay as _;
+                    out.str("blaze build: JIT bundle: building BZBI01: ").put_display(why);
+                }))
+            ),
             ExportCliError::LauncherBeside(why) => write!(f, "blaze build: jit launcher: {why} (engine_export.rs)"),
             ExportCliError::Pgo(why) => write!(f, "blaze build: {why} (pgo_store.rs)"),
             ExportCliError::KeepRoots { class, why } => write!(f, "blaze build: keeping {class} root failed: {why} (engine_export.rs)"),

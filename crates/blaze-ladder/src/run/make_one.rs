@@ -4804,7 +4804,7 @@ fn name_ref<'p, 'f, P: FrontEnd>(
                 let context = CallContextKey {
                     caller_body_digest,
                     callee_body_digest: crate::code_records::body_digest(target_text, None),
-                    type_arg_shape_digest: ContentId::of("blaze witness type argument shape 1", &reach.scratch[16..]),
+                    type_arg_shape_digest: crate::symbols::witness_type_arg_shape_digest(&reach.scratch[16..]),
                 };
                 let specialized = selected.binary_search(&context).is_ok();
                 if (specialized || shared.profiles_witness_calls())

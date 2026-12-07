@@ -49,8 +49,6 @@ exclude = [
     "crates/intern",
     "crates/syntax",
     "crates/syntax-tree",
-    # Kept on disk, out of the build until the new item layer (docs/plan/design/bottom.md).
-    "demo",
     "harness",
     # The standard library's own workspace (docs/toolchain.md).
     "library",
@@ -126,7 +124,6 @@ std-allow-rust = [
     "blaze-own",
     "blaze-pqc",
     "blaze-proc-macro",
-    "blaze-producers",
     "blaze-queue",
     "blaze-radix",
     "blaze-reclaim",
@@ -390,7 +387,6 @@ blaze-cap = { path = "crates/blaze-cap" }
 blaze-cas = { path = "crates/blaze-cas" }
 blaze-causal = { path = "crates/blaze-causal" }
 blaze-cbor = { path = "crates/blaze-cbor" }
-blaze-cc = { path = "crates/blaze-cc" }
 blaze-cert = { path = "crates/blaze-cert" }
 blaze-check = { path = "crates/blaze-check" }
 blaze-cir = { path = "crates/blaze-cir" }
@@ -406,7 +402,6 @@ blaze-compute-quic = { path = "crates/blaze-compute-quic" }
 blaze-cond = { path = "crates/blaze-cond" }
 blaze-consteval = { path = "crates/blaze-consteval" }
 blaze-core = { path = "crates/blaze-core" }
-blaze-cunit = { path = "crates/blaze-cunit" }
 blaze-data = { path = "crates/blaze-data" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
@@ -475,7 +470,6 @@ blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
-blaze-producers = { path = "crates/blaze-producers" }
 blaze-project = { path = "crates/blaze-project" }
 blaze-project-ruby = { path = "crates/blaze-project-ruby" }
 blaze-query = { path = "crates/blaze-query" }

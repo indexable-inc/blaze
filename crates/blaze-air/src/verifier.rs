@@ -57,14 +57,14 @@ fn uses(op: Op, args: &[u32]) -> &[u32] {
     }
 }
 
-pub(crate) fn successors<S>(f: &AirFunc<S>, inst: usize) -> Vec<usize> {
+fn successors<S>(f: &AirFunc<S>, inst: usize) -> impl Iterator<Item = usize> {
     let a = f.operands(inst);
     match f.ops[inst] {
-        Op::Return => Vec::new(),
-        Op::Jump => vec![a[0] as usize],
-        Op::Branch => vec![a[1] as usize, a[2] as usize],
-        _ => vec![inst + 1],
-    }
+        Op::Return => [None, None],
+        Op::Jump => [Some(a[0] as usize), None],
+        Op::Branch => [Some(a[1] as usize), Some(a[2] as usize)],
+        _ => [Some(inst + 1), None],
+    }.into_iter().flatten()
 }
 
 pub(crate) fn structure<S>(f: &AirFunc<S>, stage_a: bool) -> Result<(), Error> {

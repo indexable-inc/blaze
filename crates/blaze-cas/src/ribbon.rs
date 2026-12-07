@@ -3,7 +3,8 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_ids::ContentId;
-use blaze_own::Vec;
+use blaze_int::{Int, Narrowed};
+use blaze_own::{AllocFailure, Vec};
 use core::alloc::Allocator;
 
 const HEADER: usize = 5;
@@ -42,14 +43,23 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
     /// Dependent equations reduce to zero and require no special case or retry.
     pub fn build(keys: &[[u8; 32]], width: Width, alloc: A) -> Option<Self> {
         let n = keys.len();
-        let starts = u32::try_from(n.checked_add(n.div_ceil(50))?).ok()?;
+        let starts = match n.checked_add(n.div_ceil(50))?.narrow::<u32>() {
+            Ok(starts) => starts,
+            Err(Narrowed { .. }) => return None,
+        };
         let slots = blocks(starts as usize) * 64;
         let len = HEADER + slots / 8 * width as usize;
-        let mut bytes = Vec::try_with_capacity_in(len, alloc.clone()).ok()?;
+        let mut bytes = match Vec::try_with_capacity_in(len, alloc.clone()) {
+            Ok(bytes) => bytes,
+            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+        };
         bytes.extend_from_slice(&starts.to_le_bytes());
         bytes.push(width as u8);
         bytes.resize(len, 0);
-        let mut pivots = Vec::try_with_capacity_in(slots, alloc).ok()?;
+        let mut pivots = match Vec::try_with_capacity_in(slots, alloc) {
+            Ok(pivots) => pivots,
+            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
+        };
         pivots.resize(slots, 0u128);
         for key in keys {
             let (mut slot, mut row) = band(key, starts as usize);
@@ -112,7 +122,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> u3
 
 impl<'a> RibbonFilterRef<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
-        let starts = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let starts = u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize;
         let width = usize::from(*bytes.get(4)?);
         if !matches!(width, 8 | 10) || bytes.len() != HEADER + blocks(starts) * width * 8 {
             return None;

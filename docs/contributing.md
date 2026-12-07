@@ -34,7 +34,6 @@ one level down:
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
                               historical working reports
-    demo/                     small projects the harnesses build, and the live-reload demo
     site/                     the website, and install.sh, the installer `curl | sh` and CI run
     licenses/                 NOTICE and the license texts of code blaze includes
     Cargo.toml, flake.nix     the Rust and Nix workspaces, each with its lock

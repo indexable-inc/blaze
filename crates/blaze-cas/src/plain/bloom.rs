@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use blaze_core::Mapping;
 use blaze_hash::{BuildKeyHasher, Map, MapOpts};
 use blaze_ids::{ContentId, crc32c};
-use blaze_int::Int;
+use blaze_int::{Int, Narrowed};
 use blaze_keyed::store::ENTRY;
 use blaze_mem::{Kept, Tag as MemTag};
 use blaze_own::{Arc, Share, Vec};
@@ -506,7 +506,10 @@ impl MappedSlots {
     fn record<'a>(&self, bytes: &'a [u8], index: u32, blocks: u32) -> Option<(&'a [u8], &AtomicU8)> {
         let index = index.widen_to::<usize>();
         let offset = self.offsets.as_view().select(index)?.checked_mul(RECORD_ALIGN)?;
-        let offset = usize::try_from(offset).ok()?;
+        let offset = match offset.narrow::<usize>() {
+            Ok(offset) => offset,
+            Err(Narrowed { .. }) => return None,
+        };
         let body = blocks.widen_to::<usize>().checked_mul(BLOCK_BYTES)?;
         let end = offset.checked_add(RECORD_HEADER)?.checked_add(body)?;
         Some((bytes.get(offset..end)?, self.states.get(index)?))
@@ -997,7 +1000,7 @@ mod tests {
             let at = bytes.len();
             bytes.extend_from_slice(&record);
             if i % 2 == 0 {
-                roots.push(Root { name: String::new(), key, generation: 1, expires_ns: u64::MAX });
+                roots.push(Root { name: String::new(), key, generation: 1, expires_ns: u64::MAX, fifo: Default::default() });
                 records.push((digest, at..bytes.len()));
             }
         }
@@ -1096,6 +1099,7 @@ mod tests {
             index_at: 0,
             count: 1,
             namespace: crate::plain::Namespace::LOCAL,
+            temperature: crate::plain::Temperature::Warm,
             generation: 1,
             boot: 1,
             local: true,

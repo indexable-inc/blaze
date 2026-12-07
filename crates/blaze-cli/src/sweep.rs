@@ -399,7 +399,7 @@ impl Stamps for FromMeta {
 /// blaze-ids (a gap for its lane, rule 30).
 pub const FILE_DOMAIN: &str = "blaze v2 vfs file 1";
 const LISTING_DOMAIN: &str = "blaze-cli listing 1";
-const BOTH_DOMAIN: &str = "blaze-cli module at both 1";
+pub(crate) const BOTH_DOMAIN: &str = "blaze-cli module at both 1";
 const UNITS_SOURCE_DOMAIN: &str = "blaze-cli units source 2";
 
 /// What a row is of.

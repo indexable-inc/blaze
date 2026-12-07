@@ -37,8 +37,14 @@ dependencies = [
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
+ "blaze-code",
+ "blaze-emit",
  "blaze-format",
+ "blaze-launch-rt",
+ "blaze-lir",
+ "blaze-own",
  "blaze-sim",
+ "blaze-tier",
  "blaze-zir",
 ]
 
@@ -226,11 +232,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-body",
  "blaze-flow-lower",
- "blaze-hlir",
- "blaze-lir",
- "blaze-lower",
  "blaze-own",
- "blaze-silicon",
  "blaze-typeck",
 ]
 
@@ -485,19 +487,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-cc"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-c",
- "blaze-hex",
- "blaze-own",
- "blaze-roots",
- "blaze-sim",
- "blaze-std",
-]
-
-[[package]]
 name = "blaze-cert"
 version = "0.0.0"
 dependencies = [
@@ -520,7 +509,6 @@ dependencies = [
 name = "blaze-cir"
 version = "0.0.0"
 dependencies = [
- "blaze-hlir",
  "blaze-hw-probe",
  "blaze-ids",
  "blaze-lir",
@@ -750,19 +738,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-cunit"
-version = "0.0.0"
-dependencies = [
- "blaze-code",
- "blaze-hex",
- "blaze-ids",
- "blaze-native",
- "blaze-own",
- "blaze-sim",
- "blaze-tier",
-]
-
-[[package]]
 name = "blaze-data"
 version = "0.0.0"
 dependencies = [
@@ -911,6 +886,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sha256",
+ "blaze-text",
  "blaze-tier",
 ]
 
@@ -1303,7 +1279,6 @@ dependencies = [
  "blaze-native",
  "blaze-own",
  "blaze-paths",
- "blaze-producers",
  "blaze-run",
  "blaze-scope",
  "blaze-sim",
@@ -1367,12 +1342,14 @@ dependencies = [
  "blaze-comptime",
  "blaze-comptime-sys",
  "blaze-core",
+ "blaze-export",
  "blaze-hex",
  "blaze-launch",
  "blaze-launch-rt",
  "blaze-own",
  "blaze-std",
  "blaze-sys",
+ "blaze-text",
  "blaze-tier",
 ]
 
@@ -1654,16 +1631,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-producers"
-version = "0.0.0"
-dependencies = [
- "blaze-ids",
- "blaze-own",
- "blaze-std",
- "blaze-toml",
-]
-
-[[package]]
 name = "blaze-project"
 version = "0.0.0"
 dependencies = [
@@ -1912,7 +1879,10 @@ dependencies = [
 name = "blaze-silicon"
 version = "0.0.0"
 dependencies = [
+ "blaze-core",
  "blaze-hw-probe",
+ "blaze-std",
+ "blaze-text",
 ]
 
 [[package]]
@@ -2305,6 +2275,7 @@ name = "blaze-zir"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
+ "blaze-file-items",
  "blaze-format",
  "blaze-own",
  "parser",

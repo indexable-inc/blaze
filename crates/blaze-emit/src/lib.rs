@@ -221,7 +221,6 @@ mod routines;
 /// Non-LLVM optimizing tier (Aegraph + LICM + Strength Reduction + Chordal-SSA
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
-mod tier;
 pub mod tpde_a64;
 #[cfg(test)]
 pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
@@ -236,12 +235,11 @@ pub use opt::{
     emit_opt_record_for_machine_with_abi, emit_opt_record_for_machine_with_profile_and_abi, emit_opt_record_measured,
     emit_opt_record_measured_routed, emit_opt_record_routed, emit_opt_record_with_profile, emit_sota_sfi_a64,
 };
-pub use tier::{FastTier, Reference};
 pub use asm::AsmToken;
 
 pub use record::{Named, Names, Outside, RecordEmitError, emit_record};
 pub use routines::{Called, RoutinePlaces};
-pub use record_check::{AddressWord, emit_record_measured, no_address_word};
+pub use record_check::{AddressWord, no_address_word};
 
 #[cfg(test)]
 mod tests;
@@ -303,7 +301,7 @@ mod num_tests;
 #[cfg(test)]
 mod target_tests;
 
-/// `f128` and `f16` in the Reference tier (pass/float_width.rs).
+/// `f128` and `f16` in the cell emitter (pass/float_width.rs).
 #[cfg(test)]
 mod quad_tests;
 

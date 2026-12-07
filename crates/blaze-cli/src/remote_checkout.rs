@@ -296,7 +296,7 @@ pub(crate) fn prepare_inner<'f>(
                 }
                 // 1. Fast path: already stored in `blaze-code-db` (`refs/commits/<sha>`) — zero
                 //    network I/O and zero unpacked working-tree files on disk!
-                if let Some(tree) = crate::source_tree::SourceTree::try_open_cached_remote_pack(home, sha) {
+                if let Some(tree) = crate::source_tree::SourceTree::try_open_cached_remote_pack(home, sha, heap) {
                     codedb_source_tree = Some(std::sync::Arc::new(tree));
                     RemoteEvent::CasResult { hit: true }
                 } else if has_complete_checkout(cx, &checkouts_dir, sha_hex, alloc)? {
@@ -310,7 +310,7 @@ pub(crate) fn prepare_inner<'f>(
                         spec.repo,
                         sha,
                         home,
-                        alloc,
+                        heap,
                     )?;
                     codedb_source_tree = Some(std::sync::Arc::new(tree));
                     RemoteEvent::CasResult { hit: true }
@@ -389,8 +389,9 @@ fn fetch_github_pack_v2_into_codedb(
     repo: &str,
     commit_oid: blaze_git::Oid,
     home: &str,
-    alloc: Alloc<'static>,
+    heap: &'static blaze_own::Heap,
 ) -> Result<crate::source_tree::SourceTree, RemoteCheckoutError> {
+    let alloc = heap.alloc();
     let upload_url = format_owned(
         format_args!("https://github.com/{owner}/{repo}.git/git-upload-pack"),
         alloc,
@@ -435,6 +436,7 @@ fn fetch_github_pack_v2_into_codedb(
         commit_oid,
         pack_bytes.as_slice(),
         repo,
+        heap,
     )
     .map_err(|why| RemoteCheckoutError::Unpack {
         sha: format_owned(format_args!("{commit_oid}"), alloc),

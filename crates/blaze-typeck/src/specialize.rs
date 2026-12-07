@@ -23,7 +23,7 @@ use blaze_own::{Alloc, Vec};
 
 use crate::error::CheckError;
 use crate::ids::ItemKey;
-use crate::infer::InferCtx;
+use crate::infer::InferCtxIn;
 use crate::instance::{NoClosures, ResolveError, import, import_list, unify_header};
 use crate::portable::PTys;
 use crate::ty::{Cause, Goal, Obligation, Ty, TypeCtx};
@@ -32,7 +32,7 @@ use crate::world::{ImplHeader, PClause, Question, Reads, World};
 /// Where-clause `c` of a record in `types`, imported with `Param(i)` as `subst[i]` (a
 /// parameter past `subst` stays a rigid `TyView::Param(i)`), as a goal; `None` for an outlives
 /// clause, which is the borrow checker's (D148) and taken as true here.
-pub(crate) fn clause_goal(cx: &mut InferCtx<'_>, types: PTys<'_>, c: PClause, subst: &[Ty]) -> Result<Option<Goal>, CheckError> {
+pub(crate) fn clause_goal(cx: &mut InferCtxIn<'_, '_>, types: PTys<'_>, c: PClause, subst: &[Ty]) -> Result<Option<Goal>, CheckError> {
     Ok(Some(match c {
         PClause::Trait { trait_, args } => Goal::Trait { trait_, args: import_list(cx, &mut NoClosures, types, args, subst, 0)? },
         PClause::Projection { trait_, args, name, term } => Goal::Projection {
@@ -56,7 +56,7 @@ pub(crate) fn clause_goal(cx: &mut InferCtx<'_>, types: PTys<'_>, c: PClause, su
 /// where-clauses proved with A's assumed. Everything is done inside one snapshot, always rolled
 /// back: `cx` is as it was on return, whatever the answer.
 pub(crate) fn specializes<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     a: ItemKey,
     b: ItemKey,
@@ -79,7 +79,7 @@ pub(crate) fn specializes<W: World>(
 }
 
 fn specializes_in<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     a: ItemKey,
     ha: &ImplHeader<'_>,
@@ -116,7 +116,7 @@ fn specializes_in<W: World>(
 /// that specializes every other; `Overlap` naming two of them when none does, or when a
 /// second one does too.
 pub(crate) fn most_specific<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     trait_: ItemKey,
     holding: &[ItemKey],

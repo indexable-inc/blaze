@@ -664,7 +664,7 @@ impl ast::AstNode for NameLike {
 
 const _: () = {
     use ast::{Lifetime, Name, NameRef};
-    crate::util::impl_from!(NameRef, Name, Lifetime for NameLike);
+    blaze_own::enum_from!(NameLike { NameRef(NameRef), Name(Name), Lifetime(Lifetime) });
 };
 
 #[derive(Debug, Clone, PartialEq)]

@@ -27,7 +27,7 @@
 //! - [`toml`]: TOML read by blaze-toml and lowered to blaze-data's `Value`.
 //! - [`ratchet`]: what a per-crate ratchet of scripts/ shares: Rust read as text, test code,
 //!   the walk of crates/, the list and the base.
-//! - [`finding`]: the record a ratchet's `findings` command prints and `advise` ranks.
+//! - [`finding`]: the record a ratchet's `findings` command prints.
 //!
 //! When a release carries bstd and reflection, a script's `Input::parse` is derived
 //! (`bstd::data`) and these become bstd's (`blaze::std_use` moves the callers).

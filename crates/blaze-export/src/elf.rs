@@ -1250,7 +1250,7 @@ fn refresh_build_id<R: ExportRunner>(image: &mut [u8], at: usize, seed: &[u8; 32
     id
 }
 
-#[cfg(unix)]
+#[allow(dead_code)]
 pub(crate) fn refresh_incremental_build_id(image: &mut [u8], seed: &[u8; 32], alloc: Alloc<'_>) {
     with alloc = alloc {
         refresh_build_id(image, NOTE_AT as usize + 16, seed, &crate::par::SequentialExportRunner);

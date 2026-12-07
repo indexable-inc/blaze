@@ -26,10 +26,8 @@
 #![deny(blaze::sans_io_core)]
 #![deny(unsafe_code)]
 
-#[cfg(all(unix, not(test)))]
-extern crate std;
-
 mod bytes;
+pub mod bundle;
 pub mod check;
 mod commands;
 pub mod eh_out;
@@ -37,7 +35,7 @@ pub mod elf;
 pub mod error;
 pub mod export;
 pub mod input;
-#[cfg(unix)]
+#[path = "incremental_host.rs"]
 pub mod incremental;
 pub mod layout;
 pub mod macho;
@@ -57,11 +55,8 @@ pub use blaze_tier::record::{
     read as read_record, seal as seal_record, seal_x86_64 as seal_x86_64_record,
 };
 pub use error::ExportError;
-#[cfg(unix)]
-pub use incremental::{
-    IncrementalLinkError, IncrementalLinkReason, IncrementalLinkStats, IncrementalSlot,
-    export_to_path_incremental,
-};
+#[allow(unused_imports, reason = "The incremental path API is empty on hosts without the Unix writer.")]
+pub use incremental::api::*;
 pub use export::{
     DeltaRefusal, DeltaResult, Exported, MaterializeRecordError, MaterializedRecord, Panics,
     export_records, export_records_dylib, export_records_dylib_par,

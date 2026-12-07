@@ -52,7 +52,6 @@ blaze-own 7
 blaze-parquet 5
 blaze-pg 4
 blaze-proc-macro 116
-blaze-producers 7
 blaze-report 29
 blaze-resolve 125
 blaze-run 2

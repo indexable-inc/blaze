@@ -3302,7 +3302,7 @@ mod copy_tests {
     #[test]
     fn promotes_native_vec128_slots_through_64b_memmove_and_zeroset() {
         use crate::Scalar;
-        use crate::simplify::memopt::scalarize_small_memops;
+        use crate::simplify::memssa::scalarize_small_memops;
 
         let alloc = blaze_own::testing::heap().alloc();
         let v4i32 = Ty::vector(Scalar::I32, 4).expect("v4i32");
@@ -3449,7 +3449,7 @@ mod copy_tests {
     #[test]
     fn elides_interleaved_temp_memcpys_and_dead_rodata_copy() {
         use crate::Scalar;
-        use crate::simplify::memopt::scalarize_small_memops;
+        use crate::simplify::memssa::scalarize_small_memops;
 
         let alloc = blaze_own::testing::heap().alloc();
         let v16 = Ty::vector(Scalar::I8, 16).expect("v16i8");

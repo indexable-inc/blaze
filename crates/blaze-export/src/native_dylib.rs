@@ -376,7 +376,7 @@ pub fn write<'a, 'b>(image: &Image<'a>, identifier: &str, out: &mut AVec<'_, u8>
         }
         bytes::pad(&mut link, 8);
         let strtab_len = link.len() as u64 - strtab_at;
-        bytes::pad(&mut link, 16);
+        bytes::pad(&mut link, sign::ALIGNMENT);
         let code_limit = file_end + link.len() as u64;
         let sig_len = sign::len(identifier, code_limit);
         if code_limit + sig_len > u64::from(u32::MAX) {

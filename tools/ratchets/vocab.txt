@@ -7,8 +7,7 @@ bgit	20
 blaze-base-tools	3
 blaze-bstd-convert	3
 blaze-build-script	50
-blaze-cc	4
-blaze-cli	47
+blaze-cli	49
 blaze-cli-spec	75
 blaze-core	2
 blaze-ctx	3
@@ -22,7 +21,8 @@ blaze-manifest	10
 blaze-mcp	1
 blaze-new	3
 blaze-paths	3
-blaze-proc-macro	15
+blaze-proc-macro	14
+blaze-remote	1
 blaze-run	1
 blaze-scope	18
 blaze-screen	1

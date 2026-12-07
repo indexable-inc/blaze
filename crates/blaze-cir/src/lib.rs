@@ -19,7 +19,6 @@ pub mod diff;
 pub mod egraph;
 pub mod eval;
 pub mod frontend;
-pub mod hlir_bridge;
 pub mod ir;
 pub mod lower_ane;
 pub mod lower_gpu;
@@ -40,10 +39,6 @@ pub use eval::{EvalError, EvalOutputs, eval_f32, eval_f32_verified, exp_f32};
 pub use frontend::{
     CompiledCompute, FrontendError, compile_end_to_end, cost_model_from_profile,
     parse_and_lower_compute, problem_spec_for_graph, synthesize_graph_schedule,
-};
-pub use hlir_bridge::{
-    CirHlirError, emit_cir_msl_via_hlir, emit_cir_wgsl_via_hlir, lower_graph_to_hlir,
-    lower_graph_via_hlir_to_lir,
 };
 pub use ir::{
     BoundaryMode, CirError, ComputeGraph, ComputeNode, ComputeOp, DeviceCap, ElemOp, IndexSpace,

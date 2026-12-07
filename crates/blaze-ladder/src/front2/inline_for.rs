@@ -9,12 +9,12 @@
 //!   (`specialize_generic_inline_fors`), creating a specialized `FnHead` + unrolled `Body` +
 //!   `Checked` and reaching every newly discovered callee.
 
-use blaze_hash::cap::Set;
+use blaze_hash::cap::{Map, Set};
 use blaze_ids::Hasher;
 use blaze_lower::scoped::Prepares;
 use blaze_lower::typeck::{InlineForKind, InlineForSite, TypeckBody};
 use blaze_own::cap::{String, Vec};
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, Rc, Vec as OwnVec};
 use blaze_typeck::{
     self as tc, Checked, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys,
 };
@@ -38,7 +38,7 @@ pub const MAX_UNROLL_ROUNDS: usize = 8;
 pub const MAX_SPEC_ROUNDS: usize = 32;
 
 /// Maximum nodes compared/walked in one type traversal (bounds iterative worklists).
-const MAX_TY_WALK: usize = 4096;
+pub(super) const MAX_TY_WALK: usize = 4096;
 
 /// One tabled specialization of a generic `inline for` function on `Front2Program`.
 pub struct SpecRow {
@@ -436,6 +436,61 @@ struct FieldSpec<'a> {
     type_tag: &'static str,
 }
 
+#[derive(Clone, Copy, Default)]
+struct NeedMeta {
+    ty_name: bool,
+    layout: bool,
+    type_tag: bool,
+    offset: bool,
+}
+
+impl NeedMeta {
+    const ALL: Self = Self { ty_name: true, layout: true, type_tag: true, offset: true };
+
+    fn add(&mut self, kind: TypeFieldKind) {
+        match kind {
+            TypeFieldKind::TyName => self.ty_name = true,
+            TypeFieldKind::Size | TypeFieldKind::Align => self.layout = true,
+            TypeFieldKind::TypeTag => self.type_tag = true,
+            TypeFieldKind::Offset => self.offset = true,
+            TypeFieldKind::Name | TypeFieldKind::Index => {}
+        }
+    }
+
+    fn describe<'n, 'a, 's, S: NamesSource<'n>>(
+        self,
+        r: &Records<'_, 'n, S>,
+        tys: PTys<'_>,
+        ty: Option<PTy>,
+        args: MetaArgsView<'_, 'a>,
+        spelling: Option<&dyn Fn(tc::Name) -> Option<&'s str>>,
+        alloc: Alloc<'a>,
+    ) -> (Covariant<'a, String>, u64, u64, &'static str) {
+        with alloc = alloc {
+            let mut ty_name = Covariant::new(String::new(), alloc);
+            if self.ty_name {
+                if let Some(ty) = ty {
+                    format_pty_name(r, tys, ty, args.names, spelling, &mut ty_name);
+                } else {
+                    ty_name.push('_');
+                }
+            }
+            let (size, align) = ty.filter(|_| self.layout)
+                .map_or((0, 1), |ty| pty_size_align(r, tys, ty, args.layouts));
+            let type_tag = ty.filter(|_| self.type_tag)
+                .map_or("opaque", |ty| pty_type_tag(r, tys, ty, args.tags));
+            (ty_name, size, align, type_tag)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct MetaArgsView<'s, 'a> {
+    names: &'s [Covariant<'a, String>],
+    layouts: &'s [(u64, u64)],
+    tags: &'s [&'static str],
+}
+
 /// Structural or nominal aggregate identity (after peeling one `&` / `&mut`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AggShape {
@@ -452,6 +507,61 @@ struct EnumVariantSpec<'a> {
     tag: Option<Covariant<'a, String>>,
     ctor: tc::CtorKind,
     fields: Covariant<'a, Vec<Covariant<'a, String>>>,
+}
+
+/// Written names and variant attributes from one head. Owned spellings let the
+/// lowered head's scratch go away.
+struct AdtSpelling {
+    names: Covariant<'static, Map<tc::Name, Covariant<'static, String>>>,
+    tags: Covariant<'static, Vec<Option<Covariant<'static, String>>>>,
+}
+
+impl AdtSpelling {
+    fn get(&self, name: tc::Name) -> Option<&str> {
+        self.names.get().0.get(&name).map(|s| s.as_str())
+    }
+}
+
+type SharedSpelling = Rc<AdtSpelling, Alloc<'static>>;
+type SpellingsByHead = Map<ItemKey, Result<SharedSpelling, EnumRenderError>>;
+
+pub(in crate::front2) struct InlineForSpellings {
+    // The first lookup binds the cache to the head store's long-lived allocator.
+    by_head: Option<Covariant<'static, SpellingsByHead>>,
+}
+
+impl InlineForSpellings {
+    pub(in crate::front2) const fn new() -> Self {
+        Self { by_head: None }
+    }
+}
+
+#[thread_local]
+static ACTIVE_SPELLINGS: core::cell::RefCell<Option<InlineForSpellings>> =
+    core::cell::RefCell::new(None);
+
+/// Lends a lazy program's spellings to the expansion calls made during one front-end request.
+/// The request owns its cache and can nest a different front end on the same thread.
+pub(in crate::front2) fn with_adt_spellings<T>(
+    cache: &mut InlineForSpellings,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore<'a> {
+        cache: &'a mut InlineForSpellings,
+        previous: Option<InlineForSpellings>,
+    }
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let active = ACTIVE_SPELLINGS.replace(self.previous.take());
+            *self.cache = active.expect("inline for spelling scope owns the active cache");
+        }
+    }
+
+    let active = core::mem::replace(cache, InlineForSpellings::new());
+    let previous = ACTIVE_SPELLINGS.replace(Some(active));
+    let _restore = Restore { cache, previous };
+    f()
 }
 
 /// How an enum type is prefixed before `::Variant` in expanded `match` arms.
@@ -762,9 +872,99 @@ impl EnumRenderError {
     }
 }
 
+/// Loads spellings once per defining item. Read the defining text even on a hit so
+/// this body's records cover the dependency.
+fn adt_spelling<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    local: &mut InlineForSpellings,
+    adt_key: ItemKey,
+    is_enum: bool,
+) -> Result<SharedSpelling, EnumRenderError> {
+    let lib = r.keys.library_in(r.names, adt_key).ok_or(EnumRenderError::NoLibraryKey)?;
+    let text = r.names.text_of(lib).ok_or(EnumRenderError::NoSourceText)?.text;
+    head_spelling(r, local, adt_key, lib, text, is_enum, r.store.tys.alloc())
+}
+
+fn head_spelling<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>,
+    local: &mut InlineForSpellings,
+    item: ItemKey,
+    lib: blaze_id::ItemKey,
+    text: &'n str,
+    is_enum: bool,
+    alloc: Alloc<'static>,
+) -> Result<SharedSpelling, EnumRenderError> {
+    let mut scoped = ACTIVE_SPELLINGS.borrow_mut();
+    let cache = scoped.as_mut().unwrap_or(local);
+    let by_head = cache.by_head.get_or_insert_with(|| with alloc = alloc {
+        Covariant::new(Map::new(), alloc)
+    });
+    let alloc = by_head.get().1;
+    with alloc = alloc {
+        match by_head.entry(item) {
+            blaze_hash::cap::Entry::Occupied(entry) => {
+                // Replay the crate-wide reads made by signature lowering for this body.
+                if let Some(krate) = r.names.crate_of(lib) {
+                    let _ = r.names.cfg_atoms(krate);
+                    let _ = r.names.has_feature(krate, "cfg_version");
+                    let _ = r.names.edition_of(krate);
+                    let _ = r.names.blaze_extensions(krate);
+                }
+                #[cfg(test)]
+                tests::count(tests::Work::HeadHit);
+                entry.get().clone()
+            }
+            blaze_hash::cap::Entry::Vacant(entry) => {
+                #[cfg(test)]
+                tests::count(tests::Work::Head);
+                let spelling = super::heads::with_lowered(r.names, lib, text, |view| {
+                    let spell = Spelling::of_in(view, r.store.work_alloc())
+                        .map_err(|_| EnumRenderError::SpellVariantNames)?;
+                    let mut names = Covariant::new(Map::with_capacity(view.names.len()), alloc);
+                    for i in 0..view.names.len() {
+                        let Ok(i) = u32::try_from(i) else { break };
+                        let name = tc::Name(view.name(blaze_lower::form::NameIdx(i))
+                            .map_err(|_| EnumRenderError::SpellVariantNames)?);
+                        if let Ok(text) = spell.get(name) {
+                            names.insert(name, Covariant::new(String::from_str(text), alloc));
+                        }
+                    }
+                    let mut tags = Covariant::new(Vec::new(), alloc);
+                    if is_enum {
+                        for &v_node in view.rows(view.list(blaze_lower::head::FIELDS)).unwrap_or(&[]) {
+                            let mut tag = None;
+                            if let Ok(variant) = blaze_lower::Variant::decode(v_node)
+                                && let Ok(attrs) = view.rows(variant.attrs)
+                            {
+                                for &attr_node in attrs {
+                                    if let Ok(attr) = view.attr(attr_node)
+                                        && let Ok(path) = view.text_at(attr.path)
+                                        && matches!(path.trim(), "blaze::tag" | "::blaze::tag")
+                                        && let Ok(args) = view.text_at(attr.args)
+                                        && let Some(parsed) = parse_tag_attr_str(args, alloc)
+                                    {
+                                        tag = Some(parsed);
+                                    }
+                                }
+                            }
+                            tags.push(tag);
+                        }
+                    }
+                    Ok(Rc::new_in(AdtSpelling { names, tags }, alloc))
+                })
+                .map_err(|_| EnumRenderError::HeadLowerFailed)
+                .and_then(|spelling| spelling);
+                entry.insert(spelling.clone());
+                spelling
+            }
+        }
+    }
+}
+
 /// Extracts all variants of an `AdtKind::Enum` in declaration order.
 fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     adt_key: ItemKey,
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, Vec<EnumVariantSpec<'a>>>, EnumRenderError> {
@@ -785,43 +985,16 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
         if adt.variants.is_empty() {
             return Ok(Covariant::new(Vec::new(), alloc));
         }
-        let Some(lib) = r.keys.library_in(r.names, adt_key) else {
-            return Err(EnumRenderError::NoLibraryKey);
-        };
-        let Some(it) = r.names.text_of(lib) else {
-            return Err(EnumRenderError::NoSourceText);
-        };
-        let Ok(low) = super::heads::lower_alloc(r.names, lib, it.text, r.store.work_alloc()) else {
-            return Err(EnumRenderError::HeadLowerFailed);
-        };
-        let head_view = low.view();
-        let Ok(head_spell) = Spelling::of(&head_view) else {
-            return Err(EnumRenderError::SpellVariantNames);
-        };
-        let head_variants = head_view.rows(head_view.list(blaze_lower::head::FIELDS)).unwrap_or(&[]);
+        let head_spell = adt_spelling(r, spellings, adt_key, true)?;
         let mut variants: Covariant<'a, Vec<EnumVariantSpec<'a>>> =
             Covariant::new(Vec::with_capacity(adt.variants.len()), alloc);
         for (vi, v) in adt.variants.iter().enumerate() {
-            let Ok(v_text) = head_spell.get(v.name) else {
+            let Some(v_text) = head_spell.get(v.name) else {
                 return Err(EnumRenderError::UnspelledVariantName);
             };
             let name = Covariant::new(String::from_str(v_text), alloc);
-            let mut tag: Option<Covariant<'a, String>> = None;
-            if let Some(&v_node) = head_variants.get(vi)
-                && let Ok(lv) = blaze_lower::Variant::decode(v_node)
-                && let Ok(attr_rows) = head_view.rows(lv.attrs)
-            {
-                for &attr_node in attr_rows {
-                    if let Ok(attr) = head_view.attr(attr_node)
-                        && let Ok(path) = head_view.text_at(attr.path)
-                        && matches!(path.trim(), "blaze::tag" | "::blaze::tag")
-                        && let Ok(args) = head_view.text_at(attr.args)
-                        && let Some(parsed) = parse_tag_attr_str(args, alloc)
-                    {
-                        tag = Some(parsed);
-                    }
-                }
-            }
+            let tag = head_spell.tags.as_slice().get(vi).and_then(Option::as_ref)
+                .map(|s| Covariant::new(String::from_str(s.as_str()), alloc));
             let Some(adt_fields) = adt.fields.get(v.fields.range()) else {
                 return Err(EnumRenderError::FieldRangeOutOfBounds);
             };
@@ -837,7 +1010,7 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
                 }
                 tc::CtorKind::Braces => {
                     for f in adt_fields {
-                        let Ok(f_text) = head_spell.get(f.name) else {
+                        let Some(f_text) = head_spell.get(f.name) else {
                             return Err(EnumRenderError::UnspelledFieldName);
                         };
                         let f_name = Covariant::new(String::from_str(f_text), alloc);
@@ -855,6 +1028,7 @@ fn extract_enum_variants<'n, 'a, S: NamesSource<'n>>(
 /// for matching variants of `adt_key` inside `body`.
 fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     body: &Body<'n>,
     probe_tys: PTys<'_>,
     inner_ty: PTy,
@@ -914,15 +1088,11 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
                     return Some(EnumPrefix::Anchored(s));
                 }
                 if let Some((lib, text)) = orig_lib_text
-                    && let Ok(low) = super::heads::lower_alloc(r.names, lib, text, r.store.work_alloc())
+                    && let Ok(spell) = head_spelling(r, spellings, *orig_key, lib, text, false, r.store.tys.alloc())
+                    && let Some(p_text) = spell.get(param_name)
                 {
-                    let head_view = low.view();
-                    if let Ok(spell) = Spelling::of(&head_view)
-                        && let Ok(p_text) = spell.get(param_name)
-                    {
-                        let s = Covariant::new(String::from_str(p_text), alloc);
-                        return Some(EnumPrefix::Anchored(s));
-                    }
+                    let s = Covariant::new(String::from_str(p_text), alloc);
+                    return Some(EnumPrefix::Anchored(s));
                 }
             }
         }
@@ -1008,14 +1178,16 @@ fn write_field_accessor(out: &mut String, access: &str) using alloc: Alloc<'_> {
 /// Iteratively formats a [`PTy`] into a human-readable type name string (e.g. `"u32"`, `"&str"`,
 /// `"Point"`, `"(u32, i64)"`, `"{ a: u32, b: bool }"`), substituting `PNode::Param(i)` from
 /// `param_names` when formatting fields of an instantiated generic struct.
-fn format_pty_name<'n, S: NamesSource<'n>>(
+fn format_pty_name<'n, 's, S: NamesSource<'n>>(
     r: &Records<'_, 'n, S>,
     tys: PTys<'_>,
     root: PTy,
     param_names: &[Covariant<'_, String>],
-    body_spell: Option<&Spelling<'_>>,
+    spell: Option<&dyn Fn(tc::Name) -> Option<&'s str>>,
     out: &mut String,
 ) using alloc: Alloc<'_> {
+    #[cfg(test)]
+    tests::count(tests::Work::Name);
     enum FmtOp<'s> {
         Ty(PTy),
         Text(&'s str),
@@ -1125,7 +1297,7 @@ fn format_pty_name<'n, S: NamesSource<'n>>(
                                 .store
                                 .maps
                                 .record_field_name(nm)
-                                .or_else(|| body_spell.and_then(|s| s.get(nm).ok()))
+                                .or_else(|| spell.and_then(|s| s(nm)))
                                 .unwrap_or("_");
                             stack.push(FmtOp::Text(nm_str));
                             if i > 0 {
@@ -1184,6 +1356,8 @@ fn pty_type_tag<'n, S: NamesSource<'n>>(
     mut cur: PTy,
     param_tags: &[&'static str],
 ) -> &'static str {
+    #[cfg(test)]
+    tests::count(tests::Work::Tag);
     for _ in 0..16 {
         match tys.get(cur) {
             Some(PNode::Pat(base, _)) => cur = *base,
@@ -1268,6 +1442,8 @@ fn pty_size_align<'n, S: NamesSource<'n>>(
     root: PTy,
     param_layouts: &[(u64, u64)],
 ) -> (u64, u64) using alloc: Alloc<'_> {
+    #[cfg(test)]
+    tests::count(tests::Work::Layout);
     #[derive(Clone, Copy)]
     enum AggMode {
         C { packed_max: Option<u64>, min_align: u64 },
@@ -1598,6 +1774,7 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
     tys: PTys<'_>,
     ty: PTy,
     body_spell: &Spelling<'_>,
+    need: NeedMeta,
     alloc: Alloc<'a>,
 ) -> FieldStep<'a> {
     with alloc = alloc {
@@ -1639,15 +1816,10 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                     };
                     let name = Covariant::new(String::from_str(text), alloc);
                     let access = Covariant::new(String::from_str(text), alloc);
-                    let mut ty_name = Covariant::new(String::new(), alloc);
-                    let (size, align, type_tag) = if let Some(&elem_ty) = elem_tys.get(idx) {
-                        format_pty_name(r, tys, elem_ty, &[], Some(body_spell), &mut ty_name);
-                        let (sz, al) = pty_size_align(r, tys, elem_ty, &[]);
-                        (sz, al, pty_type_tag(r, tys, elem_ty, &[]))
-                    } else {
-                        ty_name.push('_');
-                        (0, 1, "opaque")
-                    };
+                    let (ty_name, size, align, type_tag) = need.describe(
+                        r, tys, elem_tys.get(idx).copied(), MetaArgsView::default(),
+                        Some(&|name| body_spell.get(name).ok()), alloc,
+                    );
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 FieldStep::Done(IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields })
@@ -1661,30 +1833,32 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                     format_into(&mut name, format_args!("{idx}"));
                     let mut access = Covariant::new(String::new(), alloc);
                     format_into(&mut access, format_args!("{idx}"));
-                    let mut ty_name = Covariant::new(String::new(), alloc);
-                    let (size, align, type_tag) = if let Some(&elem_ty) = elem_tys.get(idx) {
-                        format_pty_name(r, tys, elem_ty, &[], Some(body_spell), &mut ty_name);
-                        let (sz, al) = pty_size_align(r, tys, elem_ty, &[]);
-                        (sz, al, pty_type_tag(r, tys, elem_ty, &[]))
-                    } else {
-                        ty_name.push('_');
-                        (0, 1, "opaque")
-                    };
+                    let (ty_name, size, align, type_tag) = need.describe(
+                        r, tys, elem_tys.get(idx).copied(), MetaArgsView::default(),
+                        Some(&|name| body_spell.get(name).ok()), alloc,
+                    );
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 FieldStep::Done(IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields })
             }
             PNode::Adt(adt_key, adt_args) => {
-                let args = tys.list(adt_args).unwrap_or(&[]);
-                let mut adt_arg_names: Covariant<'a, Vec<Covariant<'a, String>>> = Covariant::new(Vec::with_capacity(args.len()), alloc);
-                let mut adt_arg_layouts: Covariant<'a, Vec<(u64, u64)>> = Covariant::new(Vec::with_capacity(args.len()), alloc);
-                let mut adt_arg_tags: Covariant<'a, Vec<&'static str>> = Covariant::new(Vec::with_capacity(args.len()), alloc);
-                for &arg_ty in args {
-                    let mut s = Covariant::new(String::new(), alloc);
-                    format_pty_name(r, tys, arg_ty, &[], Some(body_spell), &mut s);
-                    adt_arg_names.push(s);
-                    adt_arg_layouts.push(pty_size_align(r, tys, arg_ty, &[]));
-                    adt_arg_tags.push(pty_type_tag(r, tys, arg_ty, &[]));
+                let mut adt_arg_names = Covariant::new(Vec::new(), alloc);
+                let mut adt_arg_layouts = Covariant::new(Vec::new(), alloc);
+                let mut adt_arg_tags = Covariant::new(Vec::new(), alloc);
+                if need.ty_name || need.layout || need.type_tag {
+                    for &arg_ty in tys.list(adt_args).unwrap_or(&[]) {
+                        if need.ty_name {
+                            let mut s = Covariant::new(String::new(), alloc);
+                            format_pty_name(r, tys, arg_ty, &[], Some(&|name| body_spell.get(name).ok()), &mut s);
+                            adt_arg_names.push(s);
+                        }
+                        if need.layout {
+                            adt_arg_layouts.push(pty_size_align(r, tys, arg_ty, &[]));
+                        }
+                        if need.type_tag {
+                            adt_arg_tags.push(pty_type_tag(r, tys, arg_ty, &[]));
+                        }
+                    }
                 }
                 FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags }
             }
@@ -1698,12 +1872,12 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
 /// Finishes [`extract_fields_step`] for an ADT, ensuring its head in `r` if needed.
 fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     ref_mutbl: Option<tc::Mutbl>,
     inner: PTy,
     adt_key: tc::ItemKey,
-    adt_arg_names: &[Covariant<'a, String>],
-    adt_arg_layouts: &[(u64, u64)],
-    adt_arg_tags: &[&'static str],
+    args: MetaArgsView<'_, 'a>,
+    need: NeedMeta,
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
     with alloc = alloc {
@@ -1718,7 +1892,7 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
             return IterKind::NotIterable("struct definition is not available");
         };
         if adt.kind == tc::AdtKind::Enum {
-            return match extract_enum_variants(r, adt_key, alloc) {
+            return match extract_enum_variants(r, spellings, adt_key, alloc) {
                 Ok(variants) => IterKind::Enum { adt: adt_key, inner_ty: inner, variants },
                 Err(why) => IterKind::NotIterable(why.message()),
             };
@@ -1751,40 +1925,37 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                     format_into(&mut name, format_args!("{idx}"));
                     let mut access = Covariant::new(String::new(), alloc);
                     format_into(&mut access, format_args!("{idx}"));
-                    let mut ty_name = Covariant::new(String::new(), alloc);
-                    format_pty_name(r, store_tys, f.ty, adt_arg_names, None, &mut ty_name);
-                    let (size, align) = pty_size_align(r, store_tys, f.ty, adt_arg_layouts);
-                    let type_tag = pty_type_tag(r, store_tys, f.ty, adt_arg_tags);
+                    let (ty_name, size, align, type_tag) =
+                        need.describe(r, store_tys, Some(f.ty), args, None, alloc);
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
             }
             tc::CtorKind::Braces => {
-                let Some(lib) = r.keys.library_in(r.names, adt_key) else {
-                    return IterKind::NotIterable("named struct has no library key for field spellings");
-                };
-                let Some(it) = r.names.text_of(lib) else {
-                    return IterKind::NotIterable("named struct has no source text");
-                };
-                let Ok(low) = super::heads::lower_alloc(r.names, lib, it.text, r.store.work_alloc()) else {
-                    return IterKind::NotIterable("named struct head did not lower");
-                };
-                let head_view = low.view();
-                let Ok(head_spell) = Spelling::of(&head_view) else {
-                    return IterKind::NotIterable("named struct field names could not be spelled");
+                let head_spell = match adt_spelling(r, spellings, adt_key, false) {
+                    Ok(spell) => spell,
+                    Err(EnumRenderError::NoLibraryKey) => {
+                        return IterKind::NotIterable("named struct has no library key for field spellings");
+                    }
+                    Err(EnumRenderError::NoSourceText) => {
+                        return IterKind::NotIterable("named struct has no source text");
+                    }
+                    Err(EnumRenderError::HeadLowerFailed) => {
+                        return IterKind::NotIterable("named struct head did not lower");
+                    }
+                    Err(_) => return IterKind::NotIterable("named struct field names could not be spelled"),
                 };
                 let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> =
                     Covariant::new(Vec::with_capacity(adt_fields.len()), alloc);
                 for f in adt_fields {
-                    let Ok(text) = head_spell.get(f.name) else {
+                    let Some(text) = head_spell.get(f.name) else {
                         return IterKind::NotIterable("named struct field name is unspelled");
                     };
                     let name = Covariant::new(String::from_str(text), alloc);
                     let access = Covariant::new(String::from_str(text), alloc);
-                    let mut ty_name = Covariant::new(String::new(), alloc);
-                    format_pty_name(r, store_tys, f.ty, adt_arg_names, Some(&head_spell), &mut ty_name);
-                    let (size, align) = pty_size_align(r, store_tys, f.ty, adt_arg_layouts);
-                    let type_tag = pty_type_tag(r, store_tys, f.ty, adt_arg_tags);
+                    let (ty_name, size, align, type_tag) = need.describe(
+                        r, store_tys, Some(f.ty), args, Some(&|name| head_spell.get(name)), alloc,
+                    );
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
@@ -1796,15 +1967,18 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
 /// Extracts the concrete field list of `ty` (peeling one `&` / `&mut` if present).
 fn extract_fields<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    spellings: &mut InlineForSpellings,
     tys: PTys<'_>,
     ty: PTy,
     body_spell: &Spelling<'_>,
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
-    match extract_fields_step(r, tys, ty, body_spell, alloc) {
+    let need = NeedMeta::default();
+    match extract_fields_step(r, tys, ty, body_spell, need, alloc) {
         FieldStep::Done(res) => res,
         FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
-            extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, &adt_arg_layouts, &adt_arg_tags, alloc)
+            let args = MetaArgsView { names: &adt_arg_names, layouts: &adt_arg_layouts, tags: &adt_arg_tags };
+            extract_adt_fields(r, spellings, ref_mutbl, inner, adt_key, args, need, alloc)
         }
     }
 }
@@ -2510,6 +2684,21 @@ enum TypeFieldKind {
     TypeTag,
 }
 
+impl TypeFieldKind {
+    fn of(name: &str) -> Option<Self> {
+        Some(match name.strip_prefix("r#").unwrap_or(name) {
+            "name" => Self::Name,
+            "index" => Self::Index,
+            "offset" => Self::Offset,
+            "size" => Self::Size,
+            "align" => Self::Align,
+            "ty_name" => Self::TyName,
+            "type_tag" => Self::TypeTag,
+            _ => return None,
+        })
+    }
+}
+
 /// One parsed binding from a `fields::<T>()` / `fields_of::<T>()` pattern.
 struct TypeFieldBind<'v> {
     kind: TypeFieldKind,
@@ -2524,117 +2713,158 @@ enum FieldsMetaPat<'v, 'a> {
     Fields(Covariant<'a, Vec<TypeFieldBind<'v>>>),
 }
 
+#[derive(Debug)]
+enum FieldsMetaError {
+    ReadPattern(blaze_lower::BadRow),
+    PatternRange(blaze_lower::BadRow),
+    PatternText(blaze_lower::TextAt),
+    RecordRows(blaze_lower::BadRow),
+    DecodeField(blaze_lower::BadRow),
+    FieldName(blaze_lower::TextAt),
+    BindingRange(blaze_lower::BadRow),
+    BindingText(blaze_lower::TextAt),
+    UnknownField,
+    TupleElements(blaze_lower::BadRow),
+    TupleElement(EnumRenderError),
+    BodyRange(blaze_lower::BadRow),
+    BodySite(blaze_lower::TextAt),
+    BodyText(blaze_lower::TextAt),
+}
+
+impl FieldsMetaError {
+    const fn message(&self) -> &'static str {
+        match self {
+            Self::ReadPattern(_) => "could not read `fields_of::<T>()` pattern",
+            Self::PatternRange(_) | Self::PatternText(_) => "could not slice `fields_of::<T>()` pattern",
+            Self::RecordRows(_) => "could not read record pattern in `fields_of::<T>()`",
+            Self::DecodeField(_) => "could not decode field pattern in `fields_of::<T>()`",
+            Self::FieldName(_) => "could not read field pattern name in `fields_of::<T>()`",
+            Self::BindingRange(_) => "could not read field binding range in `fields_of::<T>()`",
+            Self::BindingText(_) => "could not slice field binding in `fields_of::<T>()`",
+            Self::UnknownField => "`fields_of::<T>()` record patterns only support `name`, `index`, `offset`, `size`, `align`, `ty_name`, and `type_tag`",
+            Self::TupleElements(_) => "could not read tuple pattern in `fields_of::<T>()`",
+            Self::TupleElement(_) => "could not slice tuple element in `fields_of::<T>()` pattern",
+            Self::BodyRange(_) => "could not read body range of `for const .. in fields_of::<T>()`",
+            Self::BodySite(_) => "could not resolve body site of `for const .. in fields_of::<T>()`",
+            Self::BodyText(_) => "could not slice body of `for const .. in fields_of::<T>()`",
+        }
+    }
+}
+
 /// Parses the loop pattern of `for const pat in fields_of::<T>() { body }` /
 /// `inline for pat in fields::<T>() { body }`.
 fn parse_fields_meta_pat<'v, 'a>(
     view: &blaze_lower::View<'v>,
     pat: tc::PatId,
     alloc: Alloc<'a>,
-) -> Result<FieldsMetaPat<'v, 'a>, &'static str> {
+) -> Result<FieldsMetaPat<'v, 'a>, FieldsMetaError> {
     with alloc = alloc {
-        match view.pat(pat).map_err(|_| "could not read `fields_of::<T>()` pattern")? {
+        let pattern_text = || {
+            let range = view.pat_range(pat).map_err(FieldsMetaError::PatternRange)?;
+            view.text_at(range).map_err(FieldsMetaError::PatternText)
+        };
+        match view.pat(pat).map_err(FieldsMetaError::ReadPattern)? {
             blaze_lower::Pat::Wild => Ok(FieldsMetaPat::Wild),
             blaze_lower::Pat::Bind { .. } => {
-                let pat_src = view
-                    .pat_range(pat)
-                    .ok()
-                    .and_then(|r| view.text_at(r).ok())
-                    .ok_or("could not slice `fields_of::<T>()` pattern")?;
+                let pat_src = pattern_text()?;
                 Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: Some(pat) })
             }
             blaze_lower::Pat::Record { fields, .. } => {
-                let rows = view.rows(fields).map_err(|_| "could not read record pattern in `fields_of::<T>()`")?;
+                let rows = view.rows(fields).map_err(FieldsMetaError::RecordRows)?;
                 let mut binds: Covariant<'a, Vec<TypeFieldBind<'v>>> = Covariant::new(Vec::with_capacity(rows.len()), alloc);
                 for &row in rows {
                     let fp = blaze_lower::FieldPat::decode(row)
-                        .map_err(|_| "could not decode field pattern in `fields_of::<T>()`")?;
+                        .map_err(FieldsMetaError::DecodeField)?;
                     let field_key = view
                         .name_text(fp.name)
-                        .map_err(|_| "could not read field pattern name in `fields_of::<T>()`")?;
+                        .map_err(FieldsMetaError::FieldName)?;
                     let pat_range = view
                         .pat_range(fp.pat)
-                        .map_err(|_| "could not read field binding range in `fields_of::<T>()`")?;
+                        .map_err(FieldsMetaError::BindingRange)?;
                     let pat_src = view
                         .text_at(pat_range)
-                        .map_err(|_| "could not slice field binding in `fields_of::<T>()`")?;
-                    let kind = match field_key {
-                        "name" => TypeFieldKind::Name,
-                        "index" => TypeFieldKind::Index,
-                        "offset" => TypeFieldKind::Offset,
-                        "size" => TypeFieldKind::Size,
-                        "align" => TypeFieldKind::Align,
-                        "ty_name" => TypeFieldKind::TyName,
-                        "type_tag" => TypeFieldKind::TypeTag,
-                        _ => return Err("`fields_of::<T>()` record patterns only support `name`, `index`, `offset`, `size`, `align`, `ty_name`, and `type_tag`"),
-                    };
-                    binds.push(TypeFieldBind { kind, pat_src });
+                        .map_err(FieldsMetaError::BindingText)?;
+                    let kind = TypeFieldKind::of(field_key).ok_or(FieldsMetaError::UnknownField)?;
+                    if !pat_is_wild(view, fp.pat) {
+                        binds.push(TypeFieldBind { kind, pat_src });
+                    }
                 }
                 Ok(FieldsMetaPat::Fields(binds))
             }
             blaze_lower::Pat::Tuple { elems, rest: None } => {
-                let ids = view.ids(elems).map_err(|_| "could not read tuple pattern in `fields_of::<T>()`")?;
+                let ids = view.ids(elems).map_err(FieldsMetaError::TupleElements)?;
                 let spec: &[TypeFieldKind] = match ids.len() {
                     2 => &[TypeFieldKind::Name, TypeFieldKind::Offset],
                     3 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset],
                     4 => &[TypeFieldKind::Name, TypeFieldKind::Index, TypeFieldKind::Offset, TypeFieldKind::TyName],
                     _ => {
-                        let pat_src = view
-                            .pat_range(pat)
-                            .ok()
-                            .and_then(|r| view.text_at(r).ok())
-                            .ok_or("could not slice `fields_of::<T>()` pattern")?;
+                        let pat_src = pattern_text()?;
                         return Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: None });
                     }
                 };
                 let mut binds: Covariant<'a, Vec<TypeFieldBind<'v>>> = Covariant::new(Vec::with_capacity(ids.len()), alloc);
                 for (&id, &kind) in ids.iter().zip(spec.iter()) {
                     let (_, pat_src) = slice_pat_elem(view, id)
-                        .map_err(|_| "could not slice tuple element in `fields_of::<T>()` pattern")?;
-                    binds.push(TypeFieldBind { kind, pat_src });
+                        .map_err(FieldsMetaError::TupleElement)?;
+                    if !pat_is_wild(view, tc::PatId(id)) {
+                        binds.push(TypeFieldBind { kind, pat_src });
+                    }
                 }
                 Ok(FieldsMetaPat::Fields(binds))
             }
             _ => {
-                let pat_src = view
-                    .pat_range(pat)
-                    .ok()
-                    .and_then(|r| view.text_at(r).ok())
-                    .ok_or("could not slice `fields_of::<T>()` pattern")?;
+                let pat_src = pattern_text()?;
                 Ok(FieldsMetaPat::Descriptor { pat_src, bound_pat: None })
             }
         }
     }
 }
 
-/// Collects relative `(start, end)` byte spans inside `body_sr` for every `.[f]` suffix of an
-/// `Expr::ReflectedField { base, field }` inside `body` whose `field` resolves to `bound_pat`.
-fn collect_reflected_field_spans<'a>(
+fn refers_to_pat(view: &blaze_lower::View<'_>, mut expr: tc::ExprId, expected: tc::PatId) -> bool {
+    loop {
+        match view.expr(expr) {
+            Ok(blaze_lower::Expr::Paren(inner)) => expr = inner,
+            Ok(blaze_lower::Expr::Local { pat, .. }) => return pat == expected,
+            _ => return false,
+        }
+    }
+}
+
+/// A descriptor that escapes a projection or a reflected access can be observed through
+/// another binding, a call, or a destructuring pattern. Keep all its metadata in that case.
+/// For direct uses, also collect the suffix spans that need rewriting to concrete fields.
+fn descriptor_uses<'a>(
     view: &blaze_lower::View<'_>,
     body_sr: blaze_lower::Range,
     bound_pat: tc::PatId,
     alloc: Alloc<'a>,
-) -> Covariant<'a, Vec<(usize, usize)>> {
+) -> (NeedMeta, Covariant<'a, Vec<(usize, usize)>>) {
     with alloc = alloc {
         let mut spans: Covariant<'a, Vec<(usize, usize)>> = Covariant::new(Vec::new(), alloc);
+        let mut need = NeedMeta::default();
+        let mut uses = 0;
+        let mut direct_uses = 0;
         for raw_id in 0..view.exprs.len() {
             let Ok(id_u32) = u32::try_from(raw_id) else { break };
             let expr_id = tc::ExprId(id_u32);
-            let Ok(blaze_lower::Expr::ReflectedField { base, field }) = view.expr(expr_id) else {
-                continue;
-            };
-            let mut cur = field;
-            let mut local_pat = None;
-            for _ in 0..16 {
-                match view.expr(cur) {
-                    Ok(blaze_lower::Expr::Paren(inner)) => cur = inner,
-                    Ok(blaze_lower::Expr::Local { pat, .. }) => {
-                        local_pat = Some(pat);
-                        break;
-                    }
-                    _ => break,
+            let (base, field) = match view.expr(expr_id) {
+                Ok(blaze_lower::Expr::Local { pat, .. }) if pat == bound_pat => {
+                    uses += 1;
+                    continue;
                 }
-            }
-            if local_pat != Some(bound_pat) {
+                Ok(blaze_lower::Expr::Field { base, name }) if refers_to_pat(view, base, bound_pat) => {
+                    if let Ok(text) = view.name_text(name)
+                        && let Some(kind) = TypeFieldKind::of(text)
+                    {
+                        need.add(kind);
+                        direct_uses += 1;
+                    }
+                    continue;
+                }
+                Ok(blaze_lower::Expr::ReflectedField { base, field }) => (base, field),
+                _ => continue,
+            };
+            if !refers_to_pat(view, field, bound_pat) {
                 continue;
             }
             let Ok(expr_sr) = view.expr_range(expr_id).ok().and_then(|r| view.site(r).ok()).ok_or(()) else {
@@ -2648,13 +2878,17 @@ fn collect_reflected_field_spans<'a>(
                 && base_sr.end >= body_sr.start
                 && base_sr.end <= expr_sr.end
             {
+                direct_uses += 1;
                 let rel_start = usize::try_from(base_sr.end - body_sr.start).unwrap_or(0);
                 let rel_end = usize::try_from(expr_sr.end - body_sr.start).unwrap_or(0);
                 spans.push((rel_start, rel_end));
             }
         }
         spans.sort_unstable_by_key(|&(s, _)| s);
-        spans
+        if uses != direct_uses {
+            need = NeedMeta::ALL;
+        }
+        (need, spans)
     }
 }
 
@@ -2727,35 +2961,63 @@ fn push_u64_decimal(out: &mut String, mut n: u64) using alloc: Alloc<'_> {
 /// `{ name, index, offset, ty_name }` (using `builtin # offset_of(T, field)`) and rewriting
 /// `x.[f]` (including `&x.[f]`, `&mut x.[f]`, `x.[f] = ...`, `x.0.[f]`) to direct field access
 /// `x.<field>`.
+struct FieldsMetaSite<'v, 'a> {
+    pat: FieldsMetaPat<'v, 'a>,
+    need: NeedMeta,
+    body_src: &'v str,
+    reflected_spans: Covariant<'a, Vec<(usize, usize)>>,
+}
+
+fn fields_meta_site<'v, 'a>(
+    view: &blaze_lower::View<'v>,
+    site: InlineForSite,
+    alloc: Alloc<'a>,
+) -> Result<FieldsMetaSite<'v, 'a>, FieldsMetaError> {
+    let pat = parse_fields_meta_pat(view, site.pat, alloc)?;
+    let body_br = view.expr_range(site.body)
+        .map_err(FieldsMetaError::BodyRange)?;
+    let body_sr = view.site(body_br)
+        .map_err(FieldsMetaError::BodySite)?;
+    let body_src = view.text_at(body_br)
+        .map_err(FieldsMetaError::BodyText)?;
+    let (need, reflected_spans) = match &pat {
+        FieldsMetaPat::Descriptor { bound_pat: Some(bound_pat), .. } => {
+            let (mut need, spans) = descriptor_uses(view, body_sr, *bound_pat, alloc);
+            if matches!(view.pat(*bound_pat), Ok(blaze_lower::Pat::Bind { sub: Some(_), .. })) {
+                need = NeedMeta::ALL;
+            }
+            (need, spans)
+        }
+        _ => {
+            let mut need = NeedMeta::default();
+            match &pat {
+                FieldsMetaPat::Wild => {}
+                FieldsMetaPat::Descriptor { .. } => need = NeedMeta::ALL,
+                FieldsMetaPat::Fields(binds) => {
+                    for bind in binds.iter() {
+                        need.add(bind.kind);
+                    }
+                }
+            }
+            (need, Covariant::new(Vec::new(), alloc))
+        }
+    };
+    Ok(FieldsMetaSite { pat, need, body_src, reflected_spans })
+}
+
 fn render_fields_unrolled<'a>(
     view: &blaze_lower::View<'_>,
-    site: InlineForSite,
+    meta: &FieldsMetaSite<'_, 'a>,
     ty_arg: blaze_lower::TypeId,
     fields: &[FieldSpec<'a>],
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, String>, &'static str> {
     with alloc = alloc {
-        let pat = parse_fields_meta_pat(view, site.pat, alloc)?;
         let ty_src = view
             .type_range(ty_arg)
             .ok()
             .and_then(|r| view.text_at(r).ok())
             .ok_or("could not slice type argument of `fields_of::<T>()`")?;
-        let body_br = view
-            .expr_range(site.body)
-            .map_err(|_| "could not read body range of `for const .. in fields_of::<T>()`")?;
-        let body_sr = view
-            .site(body_br)
-            .map_err(|_| "could not resolve body site of `for const .. in fields_of::<T>()`")?;
-        let body_src = view
-            .text_at(body_br)
-            .map_err(|_| "could not slice body of `for const .. in fields_of::<T>()`")?;
-        let reflected_spans = match &pat {
-            FieldsMetaPat::Descriptor { bound_pat: Some(bound_pat), .. } => {
-                collect_reflected_field_spans(view, body_sr, *bound_pat, alloc)
-            }
-            _ => Covariant::new(Vec::new(), alloc),
-        };
         let mut out = Covariant::new(String::new(), alloc);
         if fields.is_empty() {
             out.push_str("{}");
@@ -2764,14 +3026,20 @@ fn render_fields_unrolled<'a>(
         out.push('{');
         for (idx, field) in fields.iter().enumerate() {
             out.push_str(" { ");
-            match &pat {
+            match &meta.pat {
                 FieldsMetaPat::Wild => {}
                 FieldsMetaPat::Descriptor { pat_src, .. } => {
                     format_into(&mut out, format_args!("let {pat_src} = {{ name: \""));
                     write_str_lit_escaped(&mut out, field.name.as_str());
-                    format_into(&mut out, format_args!("\", index: {idx}usize, offset: builtin # offset_of({ty_src}, "));
-                    write_field_accessor(&mut out, field.access.as_str());
-                    out.push_str("), size: ");
+                    format_into(&mut out, format_args!("\", index: {idx}usize, offset: "));
+                    if meta.need.offset {
+                        format_into(&mut out, format_args!("builtin # offset_of({ty_src}, "));
+                        write_field_accessor(&mut out, field.access.as_str());
+                        out.push(')');
+                    } else {
+                        out.push_str("0usize");
+                    }
+                    out.push_str(", size: ");
                     push_u64_decimal(&mut out, field.size);
                     out.push_str("usize, align: ");
                     push_u64_decimal(&mut out, field.align);
@@ -2827,7 +3095,7 @@ fn render_fields_unrolled<'a>(
                     }
                 }
             }
-            write_body_with_reflected_fields(&mut out, body_src, &reflected_spans, field.access.as_str());
+            write_body_with_reflected_fields(&mut out, meta.body_src, &meta.reflected_spans, field.access.as_str());
             out.push_str(" }");
         }
         out.push_str(" }");
@@ -2933,9 +3201,39 @@ fn render_zip_unrolled<'a>(
     }
 }
 
-/// Iteratively unrolls all concrete `inline for` loops in `body` in place, without running the
-/// final `check_body`. Generic `inline for` loops whose iterable depends on a type parameter are
-/// left intact for later monomorphic specialization.
+/// Keeps maximal intervals in their original site order.
+fn retain_outermost_sites<T: Copy>(sites: &mut Vec<(T, usize, usize)>) using alloc: Alloc<'_> {
+    let mut order = Covariant::new(Vec::with_capacity(sites.len()), alloc);
+    let mut keep = Covariant::new(Vec::with_capacity(sites.len()), alloc);
+    for (index, &(_, start, end)) in sites.iter().enumerate() {
+        order.push((start, core::cmp::Reverse(end), index));
+        keep.push(true);
+    }
+    order.sort_unstable();
+    // The active stack reduces to its longest-reaching interval: a later start can
+    // never fall before it, and any shorter interval can add no new containment.
+    let mut outer: Option<(usize, usize)> = None;
+    for &(start, core::cmp::Reverse(end), index) in order.iter() {
+        match outer {
+            Some((os, oe)) if end <= oe => {
+                if os < start || end < oe {
+                    keep[index] = false;
+                }
+            }
+            _ => outer = Some((start, end)),
+        }
+    }
+    let mut write = 0;
+    for read in 0..sites.len() {
+        if keep[read] {
+            sites[write] = sites[read];
+            write += 1;
+        }
+    }
+    sites.truncate(write);
+}
+
+/// Iteratively unrolls concrete loops in place. Generic loops remain for specialization.
 pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     prepared: &Prepares<'n>,
@@ -2943,6 +3241,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
 ) -> Result<(), CheckFail> {
     let alloc = r.store.work_alloc();
     with alloc = alloc {
+        let mut spellings = InlineForSpellings::new();
         for round in 0..MAX_UNROLL_ROUNDS {
             if body.typeck.inline_fors.is_empty() {
                 break;
@@ -2958,7 +3257,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                 let scope = body.scope(&spell);
                 check_rounds_probe(r, body, &scope)?
             };
-            let mut raw_sites: Covariant<'_, Vec<(InlineForSite, usize, usize)>> =
+            let mut top_sites: Covariant<'_, Vec<(InlineForSite, usize, usize)>> =
                 Covariant::new(Vec::with_capacity(body.typeck.inline_fors.len()), alloc);
             {
                 let view = body.lowered.view();
@@ -2968,20 +3267,11 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                     let (Ok(start), Ok(end)) = (usize::try_from(sr.start), usize::try_from(sr.end)) else {
                         continue;
                     };
-                    raw_sites.push((site, start, end));
-                }
-            }
-            // Only expand outermost (non-nested) `inline for` sites on this round.
-            let mut top_sites: Covariant<'_, Vec<(InlineForSite, usize, usize)>> =
-                Covariant::new(Vec::with_capacity(raw_sites.len()), alloc);
-            for &(site, start, end) in raw_sites.iter() {
-                let nested = raw_sites.iter().any(|&(_, os, oe)| {
-                    os <= start && end <= oe && (os < start || end < oe)
-                });
-                if !nested {
                     top_sites.push((site, start, end));
                 }
             }
+            // Only expand outermost (non-nested) `inline for` sites on this round.
+            retain_outermost_sites(&mut top_sites);
             let mut rewrites: Covariant<'_, Vec<Rewrite<'static>>> =
                 Covariant::new(Vec::with_capacity(top_sites.len()), alloc);
             let mut any_generic = false;
@@ -3005,7 +3295,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
                                 why: "could not spell names for inline for expansion",
                             })?;
-                            extract_fields(r, probe_tys, iter_ty, &spell, alloc)
+                            extract_fields(r, &mut spellings, probe_tys, iter_ty, &spell, alloc)
                         };
                         match field_res {
                             IterKind::Generic => {
@@ -3017,7 +3307,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             }
                             IterKind::Enum { adt, inner_ty, variants } => {
                                 let Some(prefix) =
-                                    spell_enum_prefix(r, body, probe_tys, inner_ty, adt, alloc)
+                                    spell_enum_prefix(r, &mut spellings, body, probe_tys, inner_ty, adt, alloc)
                                 else {
                                     let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
                                     return Err(CheckFail::InlineFor {
@@ -3086,8 +3376,8 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 why: "could not spell names for zip_fields expansion",
                             })?;
                             (
-                                extract_fields(r, probe_tys, lhs_ty, &spell, alloc),
-                                extract_fields(r, probe_tys, rhs_ty, &spell, alloc),
+                                extract_fields(r, &mut spellings, probe_tys, lhs_ty, &spell, alloc),
+                                extract_fields(r, &mut spellings, probe_tys, rhs_ty, &spell, alloc),
                             )
                         };
                         match (lhs_res, rhs_res) {
@@ -3156,7 +3446,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 any_generic = true;
                             }
                             Some(PNode::Adt(adt_key, _)) => {
-                                let variants = extract_enum_variants(r, adt_key, alloc).map_err(|why| {
+                                let variants = extract_enum_variants(r, &mut spellings, adt_key, alloc).map_err(|why| {
                                     CheckFail::InlineFor {
                                         owner: body.owner,
                                         at: body.typeck.expr_ranges.get(site.iter.ix()).copied().unwrap_or_default(),
@@ -3199,8 +3489,13 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                                 why: "fields::<T>() requires a struct, tuple, or record type (not a reference)",
                             });
                         }
-                        let field_step = {
+                        let (meta, field_step) = {
                             let view = body.lowered.view();
+                            let meta = fields_meta_site(&view, site, alloc).map_err(|why| CheckFail::InlineFor {
+                                owner: body.owner,
+                                at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
+                                why: why.message(),
+                            })?;
                             let spell = Spelling::of(&view).map_err(|_| CheckFail::InlineFor {
                                 owner: body.owner,
                                 at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
@@ -3209,12 +3504,14 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
                                 CheckFail::Check { owner: body.owner, error }
                             })?;
-                            extract_fields_step(r, body_tys, ty, &spell, alloc)
+                            let step = extract_fields_step(r, body_tys, ty, &spell, meta.need, alloc);
+                            (meta, step)
                         };
                         let field_res = match field_step {
                             FieldStep::Done(res) => res,
                             FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
-                                extract_adt_fields(r, ref_mutbl, inner, adt_key, &adt_arg_names, &adt_arg_layouts, &adt_arg_tags, alloc)
+                                let args = MetaArgsView { names: &adt_arg_names, layouts: &adt_arg_layouts, tags: &adt_arg_tags };
+                                extract_adt_fields(r, &mut spellings, ref_mutbl, inner, adt_key, args, meta.need, alloc)
                             }
                         };
                         match field_res {
@@ -3236,7 +3533,7 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             IterKind::Concrete { fields, .. } => {
                                 let view = body.lowered.view();
                                 let replacement =
-                                    render_fields_unrolled(&view, site, ty_arg, &fields, alloc).map_err(|why| {
+                                    render_fields_unrolled(&view, &meta, ty_arg, &fields, alloc).map_err(|why| {
                                         CheckFail::InlineFor {
                                             owner: body.owner,
                                             at: body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default(),
@@ -3695,8 +3992,17 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 shadow_preds.push(tc::PClause::Trait { trait_: sized_key, args: sized_args }, Src::Derived);
             }
         }
-        let prev_fn = r.store.fns.push_override(owner, head);
-        let prev_preds = r.store.preds.push_override(owner, shadow_preds);
+        // The extra field parameters belong only to the definition-time check.
+        // Give that body its own key so it cannot be mistaken for a trait member
+        // with a different signature from the declared one.
+        let digest = Hasher::new("blaze-ladder inline-for field check")
+            .part(&owner.0.to_le_bytes())
+            .finish();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest.0[..16]);
+        let shadow = ItemKey(u128::from_le_bytes(bytes));
+        let prev_fn = r.store.fns.push_override(shadow, head);
+        let prev_preds = r.store.preds.push_override(shadow, shadow_preds);
 
         let shadow_lower = lower_body_with_text(
             r.names,
@@ -3704,7 +4010,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             r.keys,
             r.store,
             lib,
-            owner,
+            shadow,
             check_text,
             None,
             None,
@@ -3731,8 +4037,8 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
             }),
         };
 
-        r.store.fns.restore_override(owner, prev_fn);
-        r.store.preds.restore_override(owner, prev_preds);
+        r.store.fns.restore_override(shadow, prev_fn);
+        r.store.preds.restore_override(shadow, prev_preds);
 
         match res {
             Ok(()) => Ok(()),
@@ -4600,6 +4906,23 @@ mod tests {
         Cfg, CfgAnswer, ConstIdx, Edition, ExprId, NoModule, TypeId, View, lower_body,
     };
 
+    pub(super) enum Work {
+        Head,
+        HeadHit,
+        Name,
+        Layout,
+        Tag,
+    }
+
+    #[thread_local]
+    static WORK: core::cell::Cell<[usize; 5]> = core::cell::Cell::new([0; 5]);
+
+    pub(super) fn count(kind: Work) {
+        let mut work = WORK.get();
+        work[kind as usize] += 1;
+        WORK.set(work);
+    }
+
     struct NoCfg;
 
     impl Cfg for NoCfg {
@@ -4678,6 +5001,94 @@ impl Copy for bool {}
         };
         let files = [SourceFile { path: "src/main.rs", text: src.as_str() }];
         run(&files, "src/main.rs", None, NEW_FRONT, heap.shared())
+    }
+
+    #[test]
+    fn inline_for_reuses_named_fields_and_enum_heads_without_unused_metadata() {
+        WORK.set([0; 5]);
+        let mut spellings = InlineForSpellings::new();
+        let got = with_adt_spellings(&mut spellings, || run_zip(
+            r#"
+struct Point<T> { x: T }
+enum Mode { A, B }
+
+fn count(p: &Point<u32>) -> u32 {
+    let mut total = 0u32;
+    inline for (_, value) in p { total = total + *value; }
+    inline for { index } in variants::<Mode>() { total = total + index as u32; }
+    total
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let p = Point { x: 7 };
+    let mut total = count(&p);
+    inline for (_, value) in &p { total = total + *value; }
+    inline for { index } in variants::<Mode>() { total = total + index as u32; }
+    total as i32
+}
+"#,
+        ));
+        assert!(matches!(got, Ok(16)), "unexpected result: {got:?}");
+        assert_eq!(WORK.get(), [2, 2, 0, 0, 0]);
+    }
+
+    #[test]
+    fn inline_for_computes_only_the_requested_field_metadata() {
+        let cases = [
+            ("f.index", [1, 0, 0, 0, 0]),
+            ("f.ty_name", [1, 0, 2, 0, 0]),
+            ("f.size", [1, 0, 0, 2, 0]),
+            ("f.align", [1, 0, 0, 2, 0]),
+            ("f.type_tag", [1, 0, 0, 0, 2]),
+        ];
+        let alloc = blaze_own::testing::heap().alloc();
+        for (expr, expected) in cases {
+            let src = with alloc = alloc {
+                let mut src = Covariant::new(String::new(), alloc);
+                format_into(&mut src, format_args!(
+                    "struct Point<T> {{ x: T }}
+                    #[unsafe(no_mangle)]
+                    pub extern \"C\" fn main() -> i32 {{
+                        inline for f in fields::<Point<u32>>() {{ let _ = {expr}; }}
+                        0
+                    }}"
+                ));
+                src
+            };
+            WORK.set([0; 5]);
+            let got = run_zip(src.as_str());
+            assert!(matches!(got, Ok(0)), "{expr}: {got:?}");
+            assert_eq!(WORK.get(), expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn inline_for_outermost_preserves_strict_containment_and_site_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let spans = [
+                (0, 8, 11),   // Crosses the end of the interval starting at 2.
+                (1, 3, 5),    // Nested.
+                (2, 2, 10),   // Outermost, despite appearing after its child.
+                (3, 2, 8),    // Same start as its parent.
+                (4, 9, 11),   // Same end as its parent.
+                (5, 2, 10),   // Equal intervals both survive.
+                (6, 11, 12),  // Touches the end of another interval.
+                (7, 14, 14),  // Empty interval outside all others.
+                (8, 15, 17),  // Disjoint.
+            ];
+            let mut sites = Covariant::new(Vec::new(), alloc);
+            sites.extend_from_iter(spans);
+            retain_outermost_sites(&mut sites);
+            let expected = spans.iter().copied().filter(|&(_, start, end)| {
+                !spans.iter().any(|&(_, other_start, other_end)| {
+                    other_start <= start && end <= other_end
+                        && (other_start < start || end < other_end)
+                })
+            });
+            assert!(sites.iter().copied().eq(expected));
+        }
     }
 
     #[test]
@@ -5631,7 +6042,8 @@ pub extern \"C\" fn main() -> i32 {
             assert!(false, "expected InlineForKind::Fields for site 0");
             return;
         };
-        let rendered_named = render_fields_unrolled(&view, site0, ty0, &named_fields, alloc)
+        let meta0 = fields_meta_site(&view, site0, alloc).expect("analyze descriptor");
+        let rendered_named = render_fields_unrolled(&view, &meta0, ty0, &named_fields, alloc)
             .expect("render named fields_of");
         assert!(rendered_named.as_str().contains("ty_name: \"u32\""), "{}", rendered_named.as_str());
         assert!(rendered_named.as_str().contains("ty_name: \"i64\""), "{}", rendered_named.as_str());
@@ -5644,7 +6056,7 @@ pub extern \"C\" fn main() -> i32 {
 
         // 2. Tuple struct fields: `p.0.[f]` -> `p.0 .1` (space prevents float-token merge!).
         let tuple_fields = [mk("0", "0", "u32"), mk("1", "1", "bool")];
-        let rendered_tuple = render_fields_unrolled(&view, site0, ty0, &tuple_fields, alloc)
+        let rendered_tuple = render_fields_unrolled(&view, &meta0, ty0, &tuple_fields, alloc)
             .expect("render tuple fields_of");
         assert!(rendered_tuple.as_str().contains("offset_of(T, 0)"), "{}", rendered_tuple.as_str());
         assert!(rendered_tuple.as_str().contains("offset_of(T, 1)"), "{}", rendered_tuple.as_str());
@@ -5657,7 +6069,8 @@ pub extern \"C\" fn main() -> i32 {
             assert!(false, "expected InlineForKind::Fields for site 1");
             return;
         };
-        let rendered_pat = render_fields_unrolled(&view, site1, ty1, &named_fields, alloc)
+        let meta1 = fields_meta_site(&view, site1, alloc).expect("analyze record pattern");
+        let rendered_pat = render_fields_unrolled(&view, &meta1, ty1, &named_fields, alloc)
             .expect("render destructured fields_of");
         assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"u32\";"), "{}", rendered_pat.as_str());
         assert!(rendered_pat.as_str().contains("let ty_name: &'static str = \"i64\";"), "{}", rendered_pat.as_str());

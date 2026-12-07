@@ -1,35 +1,21 @@
-//! The routine table as the seam's input (D197 root 6, piece (a); `blaze_tier::Names::routines`).
-//! `fn(a: f128, b: f128) -> f128 { a + b }`, whose add becomes a call of compiler_builtins'
-//! `__addtf3` (INTRINSICS.md 3.5), is emitted through `Tier::emit` with names that bind every
-//! routine at reference place `r as u32` (as front2/builtins_shim.rs `Bound::bind` appends them)
-//! and name each by its C name:
-//!
-//! - EQUALITY AT THE SEAM: the Reference tier's record through the seam is byte for byte the
-//!   record of `emit_record` called directly with the same table, carried by `from_v1`; the
-//!   direct call says it calls `__addtf3` and nothing else, and the seam's record names it.
-//! - RUN: the Reference tier's record, placed by the one new placer with `__addtf3` bound to this
-//!   binary's own, returns 1.0 + 2.0 = 3.0 (bits worked out by hand: quad_run_tests.rs's table).
-//!   The Fast tier gets the same table (compose/fast.rs legalizes a function holding an `f128`):
-//!   where it composes the function, it must return 3.0 too; where it refuses, the refusal is
-//!   printed (Fast's worklist) and must not be the unbound-routine one.
-//! - THE CONTROL (rule 23): the same names with no routine bound ([`RoutinePlaces::NONE`]): both
-//!   tiers refuse by the one unbound-routine reason, so the table the seam hands is what each
-//!   tier's call of `__addtf3` comes from.
+//! Both Fast and the cell emitter take a routine table for an `f128` add. Each record
+//! names `__addtf3` and runs with that routine bound. An empty table must produce a
+//! legalization error naming the missing routine.
 
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, PlaceError, Words};
 use blaze_code::record::{Space, Symbol, Target};
 use blaze_launch_rt::exec::Executable;
-use blaze_lir::legalize::SoftFloat;
+use blaze_lir::legalize::{LegalizeError, SoftFloat};
 use blaze_lir::{Flags, Op, Ty};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_tier::record::{encode, place, read, seal};
-use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces, TierError, TierName};
+use blaze_tier::{Emitted, Machine, Named, Names, Outside, RoutinePlaces};
 
-use super::{POLL_PAGE_ROOM, TierFn, carve_poll_page, host_arm64, reference};
+use super::{POLL_PAGE_ROOM, carve_poll_page, host_arm64};
 use crate::POLL_PAGE;
 use crate::tests::one;
-use crate::{Isa, Os, emit_record};
+use crate::{EmitProfile, Isa, Os, RecordEmitError, emit_opt_record_with_profile, emit_record};
 
 unsafe extern "C" {
     fn __addtf3(a: f128, b: f128) -> f128;
@@ -39,10 +25,6 @@ unsafe extern "C" {
 const ONE: u128 = 0x3fff << 112;
 const TWO: u128 = 0x4000 << 112;
 const THREE: u128 = 0x4000_8 << 108;
-
-/// The seam's reason for an `f128` operation whose routine is not bound (tier.rs
-/// `legalize_refused`).
-const NOT_BOUND: &str = "an `f128` operation whose compiler_builtins routine is not bound (INTRINSICS.md P5b)";
 
 /// The caller's names: every routine `routines` binds is the function reference at its place,
 /// named by its C name; nothing else is named (the function under test names nothing itself).
@@ -84,12 +66,12 @@ fn add() -> blaze_lir::Func<impl core::alloc::Allocator + Clone> {
     one(&[Ty::F128, Ty::F128], Ty::F128, |b, v| b.binary(Op::Fadd, Flags::NONE, v[0], v[1]))
 }
 
-/// The cell emitter's target as the Reference tier derives it from `machine` (tier.rs).
+/// The cell emitter's target for the same host as the Fast profile.
 fn isa(machine: Machine) -> Isa {
     let os = match machine.os {
         blaze_tier::Os::MacOs => Os::MacOs,
         blaze_tier::Os::Linux => Os::Linux,
-        blaze_tier::Os::Device => panic!("Reference tier ISA test does not support Os::Device"),
+        blaze_tier::Os::Device => panic!("the routine test requires a macOS or Linux host"),
     };
     Isa { arch: machine.arch, lse: machine.features & Machine::LSE != 0, os }
 }
@@ -135,8 +117,7 @@ impl Words for Bound {
 
 /// `record` read and placed by the one new placer: its code where it runs, then in the data its
 /// relro part 8-aligned and the import word after it.
-fn placed(record: &[u8], tier: TierName) -> Executable {
-    let name = tier.as_str();
+fn placed(record: &[u8], name: &str) -> Executable {
     let view = read(record).unwrap_or_else(|error| panic!("the {name} tier's record does not read back: {error}"));
     let relro_len = view.relro().len();
     let align = 1usize << view.relro_align();
@@ -166,72 +147,35 @@ fn sum_of_one_and_two(exec: &Executable) -> u128 {
     f(f128::from_bits(ONE), f128::from_bits(TWO)).to_bits()
 }
 
-/// Whether `error` is the seam's unbound-routine refusal by `tier`.
-fn unbound(error: &TierError, tier: TierName) -> bool {
-    matches!(error, TierError::Refused { tier: by, inst: None, what } if *by == tier && *what == NOT_BOUND)
-}
-
-/// EQUALITY AT THE SEAM, and the control.
-///
-/// Prints: `the seam's routine table: the Reference record equals emit_record's (N bytes),
-/// calling __addtf3; with no table both tiers refuse by name`.
 #[test]
-fn the_seam_hands_reference_the_routine_table() {
+fn both_emitters_use_the_supplied_routine_table() {
     let machine = host_arm64();
     let func = add();
-    let view = func.view();
+    let verified = blaze_lir::verify(func.view()).expect("the test's function is LIR");
     let names = Quad::all();
-    let seam = reference(view, &names, machine, Alloc::global()).unwrap_or_else(|error| panic!("the Reference tier refused the f128 add with every routine bound: {error}"));
-    let seam = bytes(seam, "through the seam");
-    let verified = blaze_lir::verify(view).expect("the test's function is LIR");
-    let (record, called) = emit_record(verified, &names, &names.routines, isa(machine), Alloc::global())
-        .unwrap_or_else(|error| panic!("emit_record refused the f128 add with every routine bound: {error:?}"));
-    assert!(called.iter().eq([SoftFloat::AddTf3]), "the add calls __addtf3 only: {called:?}");
-    let direct = bytes(record, "emit_record directly");
-    assert!(seam == direct, "the seam's record ({} bytes) differs from emit_record's ({} bytes)", seam.len(), direct.len());
-    let read_back = read(&seam).unwrap_or_else(|error| panic!("the seam's record does not read back: {error}"));
-    let names_addtf3 = (0..read_back.targets()).any(|i| is_c(read_back.target(i), SoftFloat::AddTf3.symbol()));
-    assert!(names_addtf3, "the seam's record names no __addtf3 target");
-
-    // THE CONTROL: no table, no call: each tier refuses by the one reason.
-    let rows: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
-    for (tier, emit) in rows {
-        match emit(view, &Quad::none(), machine, Alloc::global()) {
-            Err(error) if unbound(&error, tier) => {}
-            Err(error) => panic!("the {} tier, no routine bound: the wrong refusal: {error}", tier.as_str()),
-            Ok(_) => panic!("the {} tier emitted an f128 add with no routine bound", tier.as_str()),
-        }
+    let alloc = Alloc::global();
+    let emit_fast = |names: &Quad| {
+        emit_opt_record_with_profile(verified, names, &names.routines, machine, EmitProfile::Fast, &[], alloc)
+            .map(|(record, _, called)| (record, called))
+    };
+    let emit_cell = |names: &Quad| emit_record(verified, names, &names.routines, isa(machine), alloc);
+    for (name, made) in [("Fast", emit_fast(&names)), ("cell emitter", emit_cell(&names))] {
+        let (record, called) = made.unwrap_or_else(|error| panic!("{name} refused the bound f128 add: {error}"));
+        assert!(called.iter().eq([SoftFloat::AddTf3]), "{name} calls __addtf3 only: {called:?}");
+        let encoded = bytes(record, name);
+        let read_back = read(&encoded).unwrap();
+        assert!((0..read_back.targets()).any(|i| is_c(read_back.target(i), SoftFloat::AddTf3.symbol())),
+            "{name} named no __addtf3 target");
+        let got = sum_of_one_and_two(&placed(&encoded, name));
+        assert_eq!(got, THREE, "{name}: 1.0 + 2.0 = {got:#034x}");
     }
-    println!(
-        "the seam's routine table: the Reference record equals emit_record's ({} bytes), calling __addtf3; with no table both tiers refuse by name",
-        seam.len()
-    );
-}
 
-/// RUN: each tier's record of the f128 add, with every routine bound, returns 3.0, or (the Fast
-/// tier only) is refused by a reason other than an unbound routine, printed for the worklist.
-///
-/// Prints: `f128 add through the seam: Reference 3.0` then `Fast 3.0` or `Fast refused: ..`.
-#[test]
-fn an_f128_add_calls_its_routine_through_the_seam() {
-    let machine = host_arm64();
-    let func = add();
-    let view = func.view();
-    let names = Quad::all();
-    let rows: [(TierName, TierFn); 1] = [(TierName::Reference, reference)];
-    for (tier, emit) in rows {
-        let name = tier.as_str();
-        match emit(view, &names, machine, Alloc::global()) {
-            Ok(emitted) => {
-                let record = bytes(emitted, name);
-                let exec = placed(&record, tier);
-                let got = sum_of_one_and_two(&exec);
-                assert_eq!(got, THREE, "the {name} tier's 1.0 + 2.0: {got:#034x}");
-                println!("f128 add through the seam: {name} 3.0");
-            }
-            Err(error) if tier == TierName::Reference => panic!("the Reference tier refused the f128 add with every routine bound: {error}"),
-            Err(error) if unbound(&error, tier) => panic!("the {name} tier was not handed the routine table: {error}"),
-            Err(error) => println!("f128 add through the seam: {name} refused: {error}"),
+    let none = Quad::none();
+    for (name, made) in [("Fast", emit_fast(&none)), ("cell emitter", emit_cell(&none))] {
+        match made {
+            Err(RecordEmitError::Legalize(LegalizeError::NoRoutine(SoftFloat::AddTf3))) => {}
+            Err(error) => panic!("{name}, no routine bound: the wrong refusal: {error}"),
+            Ok(_) => panic!("{name} emitted an f128 add with no routine bound"),
         }
     }
 }

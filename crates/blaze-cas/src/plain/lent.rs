@@ -127,6 +127,22 @@ impl Held<'_> {
         let holder = if self.own { Holder::ThisProcess } else { Holder::Committed };
         LentError::TwoValues { two: two_values(key, holder, self.tag, self.bytes, tag, bytes), namespace, held_namespace: self.namespace }
     }
+
+    /// Zero-allocation twin of [`Self::against`] for scattered `parts`.
+    fn against_parts(&self, key: &Key, namespace: Namespace, tag: Tag, parts: &[&[u8]]) -> LentError {
+        let holder = if self.own { Holder::ThisProcess } else { Holder::Committed };
+        let total: usize = parts.iter().map(|part| part.len()).sum();
+        let two = TwoValues {
+            key: key.0,
+            tag,
+            len: Some(total as u64),
+            held_tag: self.tag,
+            held_len: self.bytes.len() as u64,
+            held: holder,
+            differs_at: first_difference_parts(self.bytes, parts).map(|at| at as u64),
+        };
+        LentError::TwoValues { two, namespace, held_namespace: self.namespace }
+    }
 }
 
 /// The store's two-values refusal of `bytes` (kind `tag`) under `key`, which holds `held_bytes`
@@ -166,14 +182,22 @@ fn parts_equal(bytes: &[u8], parts: &[&[u8]]) -> bool {
     rest.is_empty()
 }
 
-/// The concatenation of `parts`, in the `Lent`'s allocator: only for a refusal, which names the
-/// first byte where a put differs from what its key holds (rule 19).
-fn joined<A: Allocator>(parts: &[&[u8]], alloc: A) -> Vec<u8, A> {
-    let mut all = Vec::new_in(alloc);
+/// The offset of the first byte where `a` and the concatenation of `parts` differ.
+fn first_difference_parts(a: &[u8], parts: &[&[u8]]) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut rest = a;
     for part in parts {
-        all.extend_from_slice(part);
+        let shared = rest.len().min(part.len());
+        if let Some(at) = rest[..shared].iter().zip(&part[..shared]).position(|(x, y)| x != y) {
+            return Some(offset + at);
+        }
+        if rest.len() < part.len() {
+            return Some(offset + rest.len());
+        }
+        offset += part.len();
+        rest = &rest[part.len()..];
     }
-    all
+    if rest.is_empty() { None } else { Some(offset) }
 }
 
 /// A record lent in place for `'l`, a borrow of the [`Lent`].
@@ -655,15 +679,18 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.get_hinted(key, None)
     }
 
-    /// Zero-allocation lookup of manifest root `name` and its root record, using the root's
-    /// creation generation as a segment-locality hint (avoids mapping older/larger segments on
-    /// warm reads).
+    /// Opens root `name` with its manifest generation as a probe hint and counts a hit
+    /// toward S3-FIFO at the next commit.
     pub fn get_root(&self, name: &str) -> Result<Option<Lend<'_>>, LentError> {
         let target = self.inner.borrow().store.core().root_target(name);
         let Some((key, generation)) = target else {
             return Ok(None);
         };
-        self.get_hinted(&key, Some(generation))
+        let found = self.get_hinted(&key, Some(generation))?;
+        if found.is_some() {
+            self.inner.borrow_mut().store.core_mut().note_root_hit(name, key);
+        }
+        Ok(found)
     }
 
     fn get_hinted(&self, key: &Key, hint_gen: Option<u64>) -> Result<Option<Lend<'_>>, LentError> {
@@ -762,7 +789,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 return Ok(Put::Same);
             }
             let held = Held { namespace: at.namespace, tag: at.tag, bytes: kept, own: true };
-            return Err(held.against(key, namespace, tag, &joined(parts, &self.alloc)));
+            return Err(held.against_parts(key, namespace, tag, parts));
         }
         if let Some(found) = inner.store.get(key).map_err(stopped("checking a put against the store"))? {
             let got = inner.store.got(found);
@@ -771,7 +798,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                 return Ok(Put::Same);
             }
             let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
-            return Err(held.against(key, namespace, tag, &joined(parts, &self.alloc)));
+            return Err(held.against_parts(key, namespace, tag, parts));
         }
         let (place, block, len) = self.copy_in(inner, key, tag, parts)?;
         let at = PutAt { place, block, len, tag, namespace, order: inner.order.len() as u32 };
@@ -1284,6 +1311,11 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// request's first pool task is about to start.
     pub fn map_all(&self) -> Result<(), LentError> {
         self.map_all_par(&Serial)
+    }
+
+    /// Sets the lifetime stream for subsequently committed records.
+    pub fn set_temperature(&self, temperature: super::Temperature) {
+        self.inner.borrow_mut().store.set_temperature(temperature);
     }
 
     /// Parallel twin of [`Lent::map_all`]: verifies large earlier-boot segments through `par`.

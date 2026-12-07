@@ -639,14 +639,14 @@ fn verify_production_corpus(name: &'static str, min_files: usize, min_items: usi
     let root = cwd.ancestors()
         .find(|path| path.join("crates/blaze-air/Cargo.toml").is_file())
         .expect("locate corpus workspace");
-    let alloc = Heap::process().alloc();
-    let counts = with alloc = alloc { corpus::verify(root, &[name]) }.expect("verify corpus");
+    let counts = corpus::verify(root, &[name], Heap::process()).expect("verify corpus");
     let [count] = counts.as_slice() else { panic!("expected one corpus crate") };
     assert_eq!(count.name, name, "{count:?}");
     assert_eq!(count.verified_files, count.files, "{count:?}");
     assert!(count.files >= min_files, "expected at least {min_files} files: {count:?}");
     assert!(count.items >= min_items, "expected at least {min_items} items: {count:?}");
     assert_eq!(count.lowered + count.rejected, count.functions, "{count:?}");
+    assert!(count.native_emitted <= count.lowered, "{count:?}");
     assert!(count.lowered > 0, "{count:?}");
 }
 

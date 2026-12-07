@@ -38,12 +38,11 @@ fn param_refusal_names_its_caller() {
     }
 
     // Refused: no argument for `Param(0)`; the refusal names this line.
-    let line = line!() + 1;
-    let got = import(&mut tys, &mut s, p, Ty(0), Inst { args: &[], bound: &[] });
+    let (caller, got) = (core::panic::Location::caller(), import(&mut tys, &mut s, p, Ty(0), Inst { args: &[], bound: &[] }));
     match got {
         Err(SolveError::Malformed(Malformed::Param { index: 0, args: 0, at, goal: None, head: None })) => {
-            assert_eq!(at.file(), file!(), "the refusal names {at}, not this test's call");
-            assert_eq!(at.line(), line, "the refusal names {at}, not this test's call");
+            assert_eq!(at.file(), caller.file(), "the refusal names {at}, not this test's call");
+            assert_eq!(at.line(), caller.line(), "the refusal names {at}, not this test's call");
         }
         other => panic!("`Param(0)` with no arguments gave {other:?}, not `Malformed::Param {{ index: 0, args: 0, .. }}`"),
     }

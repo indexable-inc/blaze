@@ -23,6 +23,7 @@
 //! ```
 
 mod assemble;
+mod bundle;
 mod completeness;
 mod error;
 mod jit;
@@ -201,6 +202,9 @@ pub(crate) fn command(
     let flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = flags.target_triple()?;
+    if flags.bundle && (flags.aot_experimental || !target.is_host() || !cfg!(unix)) {
+        return Err(CliError::Usage("--bundle requires the Unix host launcher and cannot be combined with --aot-experimental"));
+    }
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
@@ -259,7 +263,7 @@ pub(crate) fn command(
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
             match mode {
                 BuildMode::JitOnCall => {
-                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.pgo_profile, phases, watch)?;
+                    let summary = build_jit_program(cx, standing, &picked, fs, host, output_flag, flags.compile_all, flags.bundle, flags.pgo_profile, phases, watch)?;
                     if let Some(bundle_dir) = flags.emit_stream_bundle {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }

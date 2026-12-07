@@ -811,7 +811,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
     let norm = hint.trim().trim_start_matches("crates/").trim_end_matches('/');
     // Exact crate matches first to avoid prefix collisions (e.g. `blaze-c` vs `blaze-core`/`blaze-cbor`).
     match norm {
-        "blaze-c" | "blaze-cc" | "blaze-cunit" | "blaze-build" | "blaze-lir" | "blaze-emit" | "blaze-tier"
+        "blaze-c" | "blaze-build" | "blaze-lir" | "blaze-emit" | "blaze-tier"
         | "blaze-rungs" | "blaze-rung-tiers" | "blaze-ladder" | "blaze-code" | "blaze-native" | "blaze-export"
         | "target-features" => return "backend",
         "blaze-core" | "blaze-run" | "blaze-drive" | "blaze-cli" | "blaze-engine" | "blaze-graph" | "blaze-launch"
@@ -825,7 +825,7 @@ pub fn classify_domain(hint: &str) -> &'static str {
         | "blaze-fetch" | "blaze-cert" | "blaze-store-check" | "blaze-reclaim" | "blaze-roots" | "blaze-facts"
         | "blaze-id" | "blaze-ids" | "blaze-world" | "blaze-unit-graph"
         | "blaze-units" | "blaze-manifest" | "blaze-pins" | "blaze-toolchain" | "blaze-audit"
-        | "blaze-new" | "blaze-producers" | "blaze-build-script" => return "storage-and-cache",
+        | "blaze-new" | "blaze-build-script" => return "storage-and-cache",
         "blaze-std" | "blaze-own" | "blaze-mem" | "blaze-columns" | "blaze-kit" | "blaze-swiss"
         | "blaze-hash" | "blaze-hashcons" | "blaze-radix" | "blaze-sort" | "blaze-memchr" | "blaze-int"
         | "blaze-bitflags" | "blaze-bytes" | "blaze-blake3" | "blaze-sha256" | "blaze-ed25519" | "blaze-rng"

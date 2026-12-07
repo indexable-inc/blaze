@@ -121,6 +121,20 @@ pub enum CheckFail {
 /// (docs/plan/design/bounds-have-parents.md, "Not built").
 const ROUND_SCRATCH: usize = 1 << 30;
 
+pub(super) fn with_round_scratch<R>(
+    slot: &mut Option<blaze_mem::Frame>,
+    f: impl FnOnce(blaze_own::Alloc<'_>) -> R,
+) -> Result<R, blaze_mem::MemError> {
+    let frame = match slot {
+        Some(frame) => frame,
+        None => slot.insert(blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer)?),
+    };
+    Ok(frame.scope(|frame| {
+        let erased = blaze_own::Erased::new(frame);
+        f(erased.handle())
+    }))
+}
+
 impl core::fmt::Display for CheckFail {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -401,34 +415,22 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
     done: &mut tc::Checked<'static>,
     facts: &tc::infer::FactCache<'static>,
     alloc: blaze_own::Alloc<'static>,
+    round_alloc: blaze_own::Alloc<'_>,
 ) -> Result<(), CheckFail> {
     if !facts.has_replayed_reads() {
         return Ok(());
     }
-    let mut replayed: blaze_own::Vec<(Question, u64), blaze_own::Alloc<'static>> = blaze_own::Vec::new_in(alloc);
+    let mut replayed = blaze_own::Vec::new_in(round_alloc);
     facts.for_each_replayed_read(|q, h| replayed.push((q, h)));
-    if replayed.is_empty() {
-        return Ok(());
-    }
-    replayed.sort_unstable_by_key(|&(q, _)| q);
-    replayed.dedup_by_key(|pair| pair.0);
-    let mut seen_cache: Option<Seen> = None;
-    for &(q, _) in replayed.iter() {
-        if done.reads.hash_of(&q).is_some() {
-            continue;
-        }
+    merge_read_rows(&mut done.reads, replayed, alloc, |q, first_bucket_read| {
+        let seen = if first_bucket_read {
+            Some(Seen::of_checked_body(r.names, scope.module)
+                .map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?)
+        } else {
+            None
+        };
         match q {
             Question::ImplsOf(trait_, shape) => {
-                let seen = match seen_cache {
-                    Some(s) => s,
-                    None => match Seen::of_checked_body(r.names, scope.module) {
-                        Ok(s) => {
-                            seen_cache = Some(s);
-                            s
-                        }
-                        Err(why) => return Err(CheckFail::Buckets { owner, error: Unfilled::Sight(why) }),
-                    },
-                };
                 let home = trait_home(r.names, r.keys, r.store, trait_, shape).map_err(|error| CheckFail::Head { owner, error })?;
                 let b = r.buckets.get_or_insert_with(|| Buckets::for_source_in(r.names, r.index, alloc));
                 let ba = b.alloc();
@@ -436,19 +438,11 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                     AdmitError::Tables(error) => CheckFail::Tables { owner, error },
                     AdmitError::Question(error) => CheckFail::ImplQuestion { owner, error },
                 })?;
-                b.sight(r.names, seen, ba).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                if let Some(seen) = seen {
+                    b.sight(r.names, seen, ba).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                }
             }
             Question::Inherent(shape, _) => {
-                let seen = match seen_cache {
-                    Some(s) => s,
-                    None => match Seen::of_checked_body(r.names, scope.module) {
-                        Ok(s) => {
-                            seen_cache = Some(s);
-                            s
-                        }
-                        Err(why) => return Err(CheckFail::Buckets { owner, error: Unfilled::Sight(why) }),
-                    },
-                };
                 let home = inherent_home(r.names, r.keys, r.store, shape).map_err(|error| CheckFail::Head { owner, error })?;
                 let b = r.buckets.get_or_insert_with(|| Buckets::for_source_in(r.names, r.index, alloc));
                 let bucket_alloc = b.alloc();
@@ -456,7 +450,9 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
                     AdmitError::Tables(error) => CheckFail::Tables { owner, error },
                     AdmitError::Question(error) => CheckFail::ImplQuestion { owner, error },
                 })?;
-                b.sight(r.names, seen, bucket_alloc).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                if let Some(seen) = seen {
+                    b.sight(r.names, seen, bucket_alloc).map_err(|why| CheckFail::Buckets { owner, error: Unfilled::Sight(why) })?;
+                }
             }
             Question::Lang(item) => {
                 if let Ok(Some(lib)) = super::langs::find(r.index, crate::resolve::Paths { names: r.names }, item) {
@@ -550,9 +546,40 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
             }
             _ => {}
         }
+        Ok(())
+    })
+}
+
+fn merge_read_rows(
+    reads: &mut tc::ReadList<'static>,
+    mut replayed: blaze_own::Vec<(Question, u64), blaze_own::Alloc<'_>>,
+    alloc: blaze_own::Alloc<'static>,
+    mut replay: impl FnMut(Question, bool) -> Result<(), CheckFail>,
+) -> Result<(), CheckFail> {
+    if replayed.is_empty() {
+        return Ok(());
     }
-    let orig_q = done.reads.rows.column::<0>();
-    let orig_h = done.reads.rows.column::<1>();
+    replayed.sort_unstable_by_key(|&(q, _)| q);
+    replayed.dedup_by_key(|pair| pair.0);
+    let orig_q = reads.rows.column::<0>();
+    let orig_h = reads.rows.column::<1>();
+    let mut direct = 0;
+    replayed.retain(|&(q, _)| {
+        while orig_q.get(direct).is_some_and(|&original| original < q) {
+            direct += 1;
+        }
+        orig_q.get(direct) != Some(&q)
+    });
+    if replayed.is_empty() {
+        return Ok(());
+    }
+    let mut bucket_read_seen = false;
+    for &(q, _) in replayed.iter() {
+        let bucket_read = matches!(q, Question::ImplsOf(..) | Question::Inherent(..));
+        // The first admission's sight failure must precede every later replay side effect.
+        replay(q, bucket_read && !bucket_read_seen)?;
+        bucket_read_seen |= bucket_read;
+    }
     let mut merged: blaze_own::Soa<(Question, u64), blaze_own::Alloc<'static>> =
         blaze_own::Soa::with_capacity_in(orig_q.len() + replayed.len(), alloc);
     let (mut i, mut j) = (0usize, 0usize);
@@ -584,7 +611,7 @@ fn merge_replayed_reads<'n, S: NamesSource<'n>>(
         merged.push((rq, rh));
         j += 1;
     }
-    done.reads.rows = merged;
+    reads.rows = merged;
     Ok(())
 }
 
@@ -717,7 +744,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     match out {
         Outcome::Done(mut done) => {
             if let Some(facts) = round_cx.reused_facts() {
-                if let Err(err) = merge_replayed_reads(r, scope, owner, &mut done, facts, alloc) {
+                if let Err(err) = merge_replayed_reads(r, scope, owner, &mut done, facts, alloc, round_alloc) {
                     round_cx.restore_to(&mut r.store.stretch_facts);
                     return Err(err);
                 }
@@ -829,40 +856,29 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 },
             )?
         } else {
-            let taken = match r.store.round_scratch.take() {
-                Some(frame) => Ok(frame),
-                None => blaze_mem::Frame::with_reserve(ROUND_SCRATCH, blaze_mem::Tag::Infer),
-            };
-            match taken {
-                Ok(mut rf) => {
-                    let res = rf.scope(|frame| {
-                        let erased = blaze_own::Erased::new(frame);
-                        run_one_round(
-                            r,
-                            body,
-                            scope,
-                            owner,
-                            round,
-                            allow_diags,
-                            patched.as_ref(),
-                            &hints,
-                            &mut count,
-                            stalls,
-                            &mut root_keys,
-                            &mut all_gaps,
-                            alloc,
-                            erased.handle(),
-                            None,
-                            |_, _| {},
-                        )
-                    });
-                    r.store.round_scratch = Some(rf);
-                    res?
-                }
-                // Before: the round ran in the caller's allocator instead, so its scratch grew
-                // the caller's frame for the rest of the check (rule 3).
-                Err(error) => return Err(CheckFail::Frame { owner, error }),
-            }
+            let mut slot = r.store.round_scratch.take();
+            let result = with_round_scratch(&mut slot, |scratch| {
+                run_one_round(
+                    r,
+                    body,
+                    scope,
+                    owner,
+                    round,
+                    allow_diags,
+                    patched.as_ref(),
+                    &hints,
+                    &mut count,
+                    stalls,
+                    &mut root_keys,
+                    &mut all_gaps,
+                    alloc,
+                    scratch,
+                    None,
+                    |_, _| {},
+                )
+            });
+            r.store.round_scratch = slot;
+            result.map_err(|error| CheckFail::Frame { owner, error })??
         };
         let (needs, mut fills) = match step {
             RoundStep::CheckErr(error) => {
@@ -2559,6 +2575,31 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     item: ItemKey,
     args: &[tc::PTy],
 ) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>>)>, CheckFail> {
+    let Some(module) = instance_module(r, item)? else {
+        return Ok(None);
+    };
+    let alloc = r.store.work_alloc();
+    let mut slot = r.store.round_scratch.take();
+    let result = with_round_scratch(&mut slot, |scratch| {
+        resolve_instance_in(r, item, module, args, alloc, scratch)
+    });
+    r.store.round_scratch = slot;
+    result.map_err(|error| CheckFail::Frame { owner: item, error })?
+}
+
+pub(super) fn resolve_instance_with_scratch<'n, 's, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    item: ItemKey,
+    args: &[tc::PTy],
+    scratch: blaze_own::Alloc<'s>,
+) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'s>>)>, CheckFail> {
+    let Some(module) = instance_module(r, item)? else {
+        return Ok(None);
+    };
+    resolve_instance_in(r, item, module, args, scratch, scratch)
+}
+
+fn instance_module<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, item: ItemKey) -> Result<Option<LibKey>, CheckFail> {
     let container = match r.keys.origin(item) {
         Some(Origin::Member { container, .. }) if !r.store.impls.contains_key(container) => *container,
         _ => return Ok(None),
@@ -2568,20 +2609,32 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         gaps.push(Gap::NoTraitModule { trait_: container, method: item });
         return Err(CheckFail::Gap { owner: item, gaps });
     };
-    let alloc = r.store.work_alloc();
-    let mut ground = tc::PortableTys::new_in(alloc);
-    let mut g_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
-        blaze_own::Vec::with_capacity_in(args.len(), alloc);
+    Ok(Some(module))
+}
+
+fn resolve_instance_in<'n, 'a, S: NamesSource<'n>>(
+    r: &mut Records<'_, 'n, S>,
+    item: ItemKey,
+    module: LibKey,
+    args: &[tc::PTy],
+    output: blaze_own::Alloc<'a>,
+    scratch: blaze_own::Alloc<'_>,
+) -> Result<Option<(ItemKey, blaze_own::Vec<tc::PTy, blaze_own::Alloc<'a>>)>, CheckFail> {
+    // The existing type copier requires a static-backed destination. Its traversal buffers
+    // and the solver can use lexical scratch while the store keeps its own work allocator.
+    let work = r.store.work_alloc();
+    let mut ground = tc::PortableTys::new_in(work);
+    let mut g_args = blaze_own::Vec::with_capacity_in(args.len(), scratch);
     // `copy_ty_into` refuses a node it cannot copy (an inference hole, an error, a future) or a
     // walk past its bound: a ground call's arguments hold none, so this names the node.
     let uncopied = |node: tc::PTy| CheckFail::Check { owner: item, error: tc::CheckError::Malformed(tc::Malformed::InstanceImportInfer { node }) };
     for &t in args {
-        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, alloc).ok_or_else(|| uncopied(t))?;
+        let copied = super::inline_for::copy_ty_into(r.store.tys.view(), t, &mut ground, None, scratch).ok_or_else(|| uncopied(t))?;
         g_args.push(copied);
     }
     let args_list = ground.intern_list(&g_args).map_err(|error| CheckFail::Check { owner: item, error })?;
     let spell = Spelling::fixed();
-    let blocks = super::block_traits::BlockTraits::module(alloc);
+    let blocks = super::block_traits::BlockTraits::module(work);
     let self_ = SelfTy::None;
     let scope = BodyScope {
         owner: item,
@@ -2598,7 +2651,7 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
     let (mut made, mut hole) = (0u64, None);
     for _ in 0..MOST_ROUNDS {
         let world = BodyWorld { reveal: super::opaque_auto::Reveal::All, ..world_at(r, &scope) };
-        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, alloc);
+        let mut out = tc::resolve_instance(&world, item, args_list, &mut ground, scratch);
         // A trait the LANGUAGE implements at these arguments (a closure's, a fn item's or a fn
         // pointer's `Fn*`, a tuple's `Clone`, an async block's `Future`: the Reference, "Special
         // types and traits"): no impl's text holds it, the solver's builtin rule does, as
@@ -2610,7 +2663,7 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
         if let Err(tc::ResolveError::NoImpl { trait_, .. }) = out {
             let trait_args = r.store.maps.traits.get(&module).map(|t| t.generics as usize).and_then(|n| g_args.get(..n));
             if let Some(trait_args) = trait_args {
-                match tc::holds(&world, trait_, trait_args, &mut ground, alloc) {
+                match tc::holds(&world, trait_, trait_args, &mut ground, scratch) {
                     Ok(true) if world.gaps.borrow().is_empty() => return Ok(None),
                     Ok(_) => {}
                     Err(e) => out = Err(e),
@@ -2629,10 +2682,9 @@ pub(crate) fn resolve_instance_full<'n, S: NamesSource<'n>>(
                     return Ok(None);
                 }
                 let raw_list = ground.view().list(res.args).map_err(|error| CheckFail::Check { owner: item, error })?;
-                let mut resolved_args: blaze_own::Vec<tc::PTy, blaze_own::Alloc<'static>> =
-                    blaze_own::Vec::with_capacity_in(raw_list.len(), alloc);
+                let mut resolved_args = blaze_own::Vec::with_capacity_in(raw_list.len(), output);
                 for &t in raw_list {
-                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, alloc).ok_or_else(|| uncopied(t))?;
+                    let copied = super::inline_for::copy_ty_into(ground.view(), t, &mut r.store.tys, None, scratch).ok_or_else(|| uncopied(t))?;
                     resolved_args.push(copied);
                 }
                 return Ok(Some((res.item, resolved_args)));
@@ -3465,5 +3517,65 @@ mod round_cap_tests {
             }
         }
         assert_eq!(stopped_at, Some(MOST_ROUNDS), "a stuck loop stops right at MOST_ROUNDS");
+    }
+}
+
+#[cfg(test)]
+mod replay_read_tests {
+    use super::{ItemKey, Name, Question, merge_read_rows};
+    use blaze_own::{Soa, Vec, testing::heap};
+    use blaze_typeck::{ReadList, Shape};
+
+    fn reads(rows: &[(Question, u64)]) -> ReadList<'static> {
+        let mut list = Soa::with_capacity_in(rows.len(), heap().alloc());
+        for &row in rows {
+            list.push(row);
+        }
+        ReadList { rows: list }
+    }
+
+    #[test]
+    fn replay_full_overlap_keeps_read_storage() {
+        let q = Question::FnSig(ItemKey(1));
+        let direct_hash = 11;
+        let replayed_hash = 99;
+        let mut actual = reads(&[(q, direct_hash)]);
+        let before = actual.rows.column::<0>().as_ptr();
+        let alloc = heap().alloc();
+        let replayed = Vec::from_slice_in(&[(q, replayed_hash)], alloc);
+        merge_read_rows(&mut actual, replayed, alloc, |_, _| panic!("overlap must not replay side effects"))
+            .expect("overlap merge");
+        assert_eq!(before, actual.rows.column::<0>().as_ptr());
+        assert_eq!(actual.rows.column::<1>(), &[direct_hash]);
+    }
+
+    #[test]
+    fn replay_merges_sorted_rows_and_requests_sight_once() {
+        let first = Question::FnSig(ItemKey(1));
+        let trait_read = Question::ImplsOf(ItemKey(2), Shape::Param);
+        let second_trait = Question::ImplsOf(ItemKey(3), Shape::Param);
+        let inherent = Question::Inherent(Shape::Param, Name(1));
+        let second_inherent = Question::Inherent(Shape::Param, Name(2));
+        let direct_hash = 20;
+        let replayed_hash = 99;
+        let mut actual = reads(&[(trait_read, direct_hash)]);
+        let alloc = heap().alloc();
+        let replayed = Vec::from_slice_in(
+            &[(second_inherent, 50), (inherent, 40), (trait_read, replayed_hash), (second_trait, 30), (first, 10), (inherent, 40)],
+            alloc,
+        );
+        let mut events = Vec::new_in(alloc);
+        merge_read_rows(&mut actual, replayed, alloc, |q, sight| {
+            events.push((q, sight));
+            Ok(())
+        })
+        .expect("partial-overlap merge");
+        assert_eq!(&*events, &[(first, false), (second_trait, true), (inherent, false), (second_inherent, false)]);
+        assert_eq!(actual, reads(&[(first, 10), (trait_read, direct_hash), (second_trait, 30), (inherent, 40), (second_inherent, 50)]));
+
+        let mut disjoint = reads(&[(trait_read, 20)]);
+        let replayed = Vec::from_slice_in(&[(inherent, 40), (first, 10)], alloc);
+        merge_read_rows(&mut disjoint, replayed, alloc, |_, _| Ok(())).expect("disjoint merge");
+        assert_eq!(disjoint, reads(&[(first, 10), (trait_read, 20), (inherent, 40)]));
     }
 }

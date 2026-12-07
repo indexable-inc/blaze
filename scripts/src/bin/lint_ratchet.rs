@@ -619,7 +619,7 @@ fn clones_problems(
     out
 }
 
-// ---- findings (`advise` compatibility) -----------------------------------------------------
+// ---- findings documents -----------------------------------------------------
 
 fn emit_findings(suite: &str, root: &Path, tests: &Tests, alloc: Alloc<'_>) {
     let (source, spec_idx, kinds): (&str, usize, Vec<finding::Kind>) = match suite {

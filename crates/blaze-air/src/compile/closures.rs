@@ -68,9 +68,13 @@ impl<'a> Compiler<'a> {
         let result = if self.cursor.eat("->") { Some(self.cursor.ty(&self.enums)?) } else { None };
         let end = self.cursor.tokens.partition_point(|token| token.index < range.end as usize);
         let body = self.cursor.tokens[self.cursor.at..end].to_vec();
+        let visible = self.bindings.len()
+            + self.current_closure().map_or(0, |closure| closure.captures.len());
+        let mut free = alloc::vec![None; visible];
+        self.free_locals(inst, range.end, &body, &params, &mut free)?;
         let mut captures = Vec::new();
         let mut mutates = false;
-        for (capture_name, place, writes) in self.free_locals(inst, range.end, &body, &params)? {
+        for (capture_name, place, writes) in free.into_iter().flatten() {
             let ty = self.air.places[place as usize].ty;
             let is_mutable = self.air.places[place as usize].mutable;
             let (mode, ty, op) = if owned {
@@ -114,10 +118,11 @@ impl<'a> Compiler<'a> {
         end: u32,
         body: &[Token<'a>],
         params: &[ClosureParam<'a>],
-    ) -> Result<Vec<(&'a str, u32, bool)>, Error> {
+        captures: &mut [Option<(&'a str, u32, bool)>],
+    ) -> Result<(), Error> {
         let mut shadows = Vec::new();
         let mut declarations = Vec::new();
-        let mut captures: Vec<(&str, u32, bool)> = Vec::new();
+        let mut count = 0;
         let children = (inst + 1..self.file.inst_count()).take_while(|&child| {
             self.file.inst_tokens[child].start < end
         });
@@ -168,16 +173,18 @@ impl<'a> Compiler<'a> {
                     }
                     let writes = body.get(at + 1).is_some_and(|t| t.text == "=")
                         || (at >= 2 && body[at - 2].text == "&" && body[at - 1].text == "mut");
-                    if let Some(capture) = captures.iter_mut().find(|c| c.1 == place) {
+                    if let Some(capture) = captures[..count].iter_mut().flatten().find(|c| c.1 == place) {
                         capture.2 |= writes;
                     } else {
-                        captures.push((text, place, writes));
+                        // Each distinct place comes from a visible binding or enclosing capture.
+                        captures[count] = Some((text, place, writes));
+                        count += 1;
                     }
                 }
                 _ => {}
             }
         }
-        Ok(captures)
+        Ok(())
     }
 
     fn current_closure(&self) -> Option<&Closure<'a>> {

@@ -1,9 +1,5 @@
 name: windows-experimental
 
-# Dedicated experimental Windows v0.2 (`x86_64-pc-windows-msvc`) build, compile-check, and
-# release asset workflow. Intentionally isolated from `.github/workflows/release.yaml` with
-# `continue-on-error: true` on release builds so Windows experiments NEVER block macOS or Linux
-# releases.
 on:
   pull_request:
     paths:
@@ -24,15 +20,7 @@ on:
       - 'crates/blaze-cli/**'
       - 'site/install.ps1'
       - '.github/workflows/windows-experimental.yaml'
-  release:
-    types: [published]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Optional existing GitHub release tag to attach the experimental Windows archive to (leave empty for artifact-only build)"
-        required: false
-        default: ""
-        type: string
 
 concurrency:
   group: windows-experimental-${{ github.ref }}
@@ -42,12 +30,42 @@ permissions:
   contents: read
 
 jobs:
-  check-windows:
-    name: check windows crates & live blaze.exe E2E (x86_64-pc-windows-msvc)
+  check-windows-cross:
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - id: blaze-setup
+        uses: ./.github/actions/blaze
+        with:
+          cache-scope: windows-cross
+          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+      - name: Cross-check Windows crates
+        run: |
+          timeout -k 30 900 blaze check --target x86_64-pc-windows-msvc -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder -p blaze-http -p blaze-proc-macro -p blaze-cli -p blaze-fact-shim --remote-cache https://pkg.ix.dev --stats
+      - name: save incremental blaze store
+        if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.blaze/store
+            ~/.blaze/sources
+            ~/.blaze/proc-macro
+            ~/.blaze/build-script
+            ~/.blaze/native-code-v1
+            ~/.blaze/native-sysroot-v1
+            ~/.blaze/warm-toolchain
+            ~/.blaze/c-cache
+            ~/.blaze/sdk-answers
+            ~/.blaze/pgo
+          key: ${{ steps.blaze-setup.outputs.store-cache-key }}
+
+  smoke-windows-native:
     runs-on: windows-latest
-    timeout-minutes: 45
-    env:
-      RUSTFLAGS: "--cfg blaze_stage0_rustc -C link-arg=/STACK:16777216"
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -123,299 +141,3 @@ jobs:
           }
           Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
           Write-Host "site/install.ps1 E2E archive + toolchain shelf + BOM-free config.toml smoke passed."
-      - name: Install pinned nightly toolchain (Stage 0 bootstrap)
-        shell: pwsh
-        timeout-minutes: 10
-        run: |
-          $tc = (Get-Content -Raw pins/toolchain).Trim()
-          Write-Host "Installing pinned nightly toolchain: $tc"
-          rustup toolchain install $tc --profile minimal
-          "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RUSTUP_TOOLCHAIN=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-check
-      - name: Compile-check Windows OS, core, std, http, proc-macro, launcher, and blaze-cli crates
-        shell: pwsh
-        timeout-minutes: 25
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo "+$env:PINNED_TC" check --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-launcher -p blaze-export -p blaze-core -p blaze-cas -p blaze-scope -p blaze-sim -p blaze-std -p blaze-launch-rt -p blaze-ladder -p blaze-http
-          cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features
-          cargo "+$env:PINNED_TC" check --locked -p blaze-proc-macro --no-default-features --features runtime
-          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --no-default-features
-          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze --no-default-features --features sandbox
-          cargo "+$env:PINNED_TC" check --locked -p blaze-cli --bin blaze
-          cargo "+$env:PINNED_TC" check --locked -p blaze-fact-shim --bin blaze-fact-shim
-          cargo "+$env:PINNED_TC" test --locked -p blaze-sys -p blaze-paths -p blaze-world -p blaze-export -p blaze-launch-rt --lib
-          cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib trust::
-          cargo "+$env:PINNED_TC" test --locked -p blaze-core --lib win_linked::
-          cargo "+$env:PINNED_TC" test --locked -p blaze-std --features testing --test windows_procs
-      - name: Build & execute live blaze.exe E2E smoke (dev-fast + install.ps1)
-        shell: pwsh
-        timeout-minutes: 20
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-cli --bin blaze
-          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-fact-shim --bin blaze-fact-shim
-          cargo "+$env:PINNED_TC" build --locked --profile dev-fast -p blaze-launcher --bin blaze-launcher
-
-          $smokeId = [System.Guid]::NewGuid().ToString('N')
-          $smokeRoot = Join-Path $env:RUNNER_TEMP "live-blaze-e2e-$smokeId"
-          $smokeHome = Join-Path $env:USERPROFILE ".blaze-ci-smoke-$smokeId"
-          $blazeHome = Join-Path $smokeHome '.blaze'
-          $stageName = 'blaze-v0.2-dev-x86_64-pc-windows-msvc'
-          $stageDir = Join-Path $smokeRoot $stageName
-          $helloDir = Join-Path $smokeRoot 'hello-nocore'
-          $helloSrc = Join-Path $helloDir 'src'
-          $zipPath = Join-Path $smokeRoot "$stageName.zip"
-          $prevHome = $env:HOME
-          $prevUserProfile = $env:USERPROFILE
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-
-          try {
-            New-Item -ItemType Directory -Path $stageDir, $smokeHome, $helloSrc -Force | Out-Null
-            Copy-Item 'target/dev-fast/blaze.exe' -Destination $stageDir
-            Copy-Item 'target/dev-fast/blaze-launcher.exe' -Destination $stageDir
-            Copy-Item 'target/dev-fast/blaze-fact-shim.exe' -Destination $stageDir
-            tar.exe -a -cf $zipPath -C $smokeRoot $stageName
-
-            # Install real built executables through site/install.ps1 (including live `blaze.exe toolchain` check).
-            $env:BLAZE_ARCHIVE = $zipPath
-            $env:BLAZE_HOME = $blazeHome
-            & pwsh -NoProfile -File ./site/install.ps1 -NoPathUpdate -NoCompletions
-            # Atomic re-install over existing real binaries.
-            & pwsh -NoProfile -File ./site/install.ps1 -NoPathUpdate -NoCompletions
-            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
-            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
-
-            foreach ($bin in @('blaze.exe', 'blaze-launcher.exe', 'blaze-fact-shim.exe')) {
-              $binPath = Join-Path $blazeHome "bin\$bin"
-              if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
-                Write-Error "live install.ps1 smoke missing expected binary: $binPath"
-                exit 1
-              }
-            }
-
-            $installedBlaze = Join-Path $blazeHome 'bin\blaze.exe'
-            $verOut = (& $installedBlaze --version | Out-String).Trim()
-            Write-Host "blaze.exe --version => $verOut"
-            if ($verOut -notmatch '^blaze ' -or -not $verOut.Contains($env:PINNED_TC)) {
-              Write-Error "unexpected blaze.exe --version output: $verOut"
-              exit 1
-            }
-
-            $tcOut = (& $installedBlaze toolchain 2>&1 | Out-String).Trim()
-            Write-Host "blaze.exe toolchain => $tcOut"
-            $wantTc = "Rust $($env:PINNED_TC)"
-            if ($tcOut -ne $wantTc) {
-              Write-Error "unexpected blaze.exe toolchain output: got '$tcOut', want '$wantTc'"
-              exit 1
-            }
-
-            & $installedBlaze explain 0 | Out-Null
-            & $installedBlaze --help | Out-Null
-
-            # Execute live `blaze.exe check --offline --no-verify` on a minimal real `#![no_core]` crate.
-            [System.IO.File]::WriteAllText(
-              (Join-Path $helloDir 'Cargo.toml'),
-              "[package]`nname = `"hello_win`"`nversion = `"0.1.0`"`nedition = `"2024`"`n",
-              $utf8NoBom
-            )
-            [System.IO.File]::WriteAllText(
-              (Join-Path $helloSrc 'main.rs'),
-              "#![no_core]`nfn main() {}`n",
-              $utf8NoBom
-            )
-            $outFile = Join-Path $smokeRoot 'check.stdout.txt'
-            $errFile = Join-Path $smokeRoot 'check.stderr.txt'
-            $env:HOME = $smokeHome
-            $env:USERPROFILE = $smokeHome
-            $proc = Start-Process -FilePath $installedBlaze `
-              -ArgumentList @('check', '--offline', '--no-verify') `
-              -WorkingDirectory $helloDir `
-              -RedirectStandardOutput $outFile `
-              -RedirectStandardError $errFile `
-              -NoNewWindow -Wait -PassThru
-            $checkOut = if (Test-Path -LiteralPath $outFile) { Get-Content -LiteralPath $outFile -Raw } else { '' }
-            $checkErr = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { '' }
-            Write-Host "blaze.exe check --offline --no-verify exit=$($proc.ExitCode)"
-            if ($checkOut) { Write-Host "stdout:`n$checkOut" }
-            if ($checkErr) { Write-Host "stderr:`n$checkErr" }
-
-            if ($proc.ExitCode -notin @(0, 1)) {
-              Write-Error "blaze.exe check crashed with unexpected exit code $($proc.ExitCode)"
-              exit 1
-            }
-            if ($checkErr -match 'panicked at') {
-              Write-Error "blaze.exe check panicked on Windows"
-              exit 1
-            }
-            if ($checkErr -notmatch 'note: Windows support is experimental in v0\.2') {
-              Write-Error "blaze.exe check missing expected Windows experimental banner on stderr"
-              exit 1
-            }
-            if ($proc.ExitCode -eq 1) {
-              $combined = "$checkOut`n$checkErr"
-              if ($combined -notmatch "(no linker build id|env-secret|toolchain's shelf|pinned toolchain)") {
-                Write-Error "blaze.exe check failed with unexpected non-tracked error:`n$combined"
-                exit 1
-              }
-            }
-            Write-Host "Live Windows blaze.exe E2E smoke (--version, toolchain, explain, --help, check, install.ps1) passed."
-          } finally {
-            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
-            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
-            if ($null -eq $prevHome) { Remove-Item Env:HOME -ErrorAction SilentlyContinue } else { $env:HOME = $prevHome }
-            if ($null -eq $prevUserProfile) { Remove-Item Env:USERPROFILE -ErrorAction SilentlyContinue } else { $env:USERPROFILE = $prevUserProfile }
-            Remove-Item -LiteralPath $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $smokeHome -Recurse -Force -ErrorAction SilentlyContinue
-          }
-
-  build-experimental-release:
-    name: build experimental Windows archive (x86_64-pc-windows-msvc)
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
-    timeout-minutes: 90
-    continue-on-error: true
-    permissions:
-      contents: write
-    env:
-      TARGET: x86_64-pc-windows-msvc
-      RUSTFLAGS: "--cfg blaze_stage0_rustc -C link-arg=/STACK:16777216"
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-      - name: Resolve release tag
-        id: meta
-        shell: pwsh
-        timeout-minutes: 2
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          $tag = if ($env:EVENT_NAME -eq 'release') {
-            $env:RELEASE_TAG
-          } elseif ($env:INPUT_TAG) {
-            $env:INPUT_TAG
-          } else {
-            "v0.2-experimental-$($env:GITHUB_SHA.Substring(0, 8))"
-          }
-          $ver = $tag.TrimStart('v')
-          $attach = if ($env:EVENT_NAME -eq 'release' -or $env:INPUT_TAG) { 'true' } else { 'false' }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "attach=$attach" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Resolved tag=$tag version=$ver attach=$attach"
-      - name: Install pinned nightly toolchain (Stage 0 bootstrap)
-        shell: pwsh
-        timeout-minutes: 10
-        run: |
-          $tc = (Get-Content -Raw pins/toolchain).Trim()
-          rustup toolchain install $tc --profile minimal
-          "PINNED_TC=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RUSTUP_TOOLCHAIN=$tc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-release
-      - name: Build experimental blaze.exe and blaze-launcher.exe
-        shell: pwsh
-        timeout-minutes: 60
-        env:
-          BLAZE_GIT_SHA: ${{ github.sha }}
-          BLAZE_RELEASE: ${{ steps.meta.outputs.version }}
-        run: |
-          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllText((Resolve-Path 'crates/blaze-cli/RELEASE').Path, "$($env:BLAZE_RELEASE)`n", $utf8NoBom)
-          cargo "+$env:PINNED_TC" build --locked --release -p blaze-cli --bin blaze
-          cargo "+$env:PINNED_TC" build --locked --release -p blaze-fact-shim --bin blaze-fact-shim
-          cargo "+$env:PINNED_TC" build --locked --release -p blaze-launcher --bin blaze-launcher
-      - name: Package experimental ZIP and SHA-256 checksum
-        shell: pwsh
-        timeout-minutes: 5
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          $name = "blaze-$($env:TAG)-$($env:TARGET)"
-          $dir = Join-Path $env:RUNNER_TEMP $name
-          New-Item -ItemType Directory -Path $dir -Force | Out-Null
-          Copy-Item LICENSE-APACHE, LICENSE-MIT, README.md -Destination $dir
-          Copy-Item target/release/blaze.exe -Destination $dir
-          Copy-Item target/release/blaze-launcher.exe -Destination $dir
-          if (Test-Path -LiteralPath 'target/release/blaze-fact-shim.exe' -PathType Leaf) {
-            Copy-Item target/release/blaze-fact-shim.exe -Destination $dir
-          }
-          $localShelf = Join-Path $env:USERPROFILE '.blaze\toolchain'
-          if (Test-Path -LiteralPath $localShelf -PathType Container) {
-            Copy-Item -LiteralPath $localShelf -Destination (Join-Path $dir 'toolchain') -Recurse -Force
-          }
-          @(
-            "Blaze Experimental Windows Build ($($env:TAG), $($env:TARGET))"
-            ""
-            "Windows support is EXPERIMENTAL in v0.2."
-            "Unsupported subsystems (sandbox, JIT launcher patching, PE AOT export) fail loudly"
-            "rather than silently falling back."
-            ""
-            "Report test results and issues:"
-            "  GitHub:  https://github.com/indexable-inc/blaze/issues/1389"
-            "  Discord: https://discord.gg/KWnzdyJpZ3"
-            "  X:       @andrewgazelka (https://x.com/andrewgazelka)"
-            "  Email:   andrew@ix.dev"
-          ) | Set-Content -Path (Join-Path $dir 'EXPERIMENTAL-WINDOWS.txt') -Encoding utf8
-
-          & (Join-Path $dir 'blaze.exe') --version
-
-          $zipPath = Join-Path $env:RUNNER_TEMP "$name.zip"
-          tar.exe -a -cf $zipPath -C $env:RUNNER_TEMP $name
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $name.zip" | Set-Content -Path "$zipPath.sha256" -Encoding ascii -NoNewline
-          Write-Host "Built $zipPath ($hash)"
-
-          # Verify site/install.ps1 installs the packaged archive cleanly into an isolated BLAZE_HOME.
-          $verifyHome = Join-Path $env:RUNNER_TEMP 'verify-install-home'
-          $env:BLAZE_ARCHIVE = $zipPath
-          $env:BLAZE_HOME = $verifyHome
-          try {
-            & pwsh -NoProfile -File ./site/install.ps1 -NoPathUpdate -NoCompletions
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            foreach ($bin in @('blaze.exe', 'blaze-launcher.exe', 'blaze-fact-shim.exe')) {
-              $binPath = Join-Path $verifyHome "bin\$bin"
-              if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
-                Write-Error "release install.ps1 verify missing expected binary: $binPath"
-                exit 1
-              }
-            }
-            & (Join-Path $verifyHome 'bin\blaze.exe') --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & (Join-Path $verifyHome 'bin\blaze.exe') toolchain
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Remove-Item Env:BLAZE_ARCHIVE -ErrorAction SilentlyContinue
-            Remove-Item Env:BLAZE_HOME -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $verifyHome -Recurse -Force -ErrorAction SilentlyContinue
-          }
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc-experimental
-          path: |
-            ${{ runner.temp }}/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip
-            ${{ runner.temp }}/blaze-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip.sha256
-          if-no-files-found: error
-      - name: Attach experimental Windows asset to GitHub Release
-        if: steps.meta.outputs.attach == 'true'
-        shell: pwsh
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-        run: |
-          $name = "blaze-$($env:TAG)-$($env:TARGET)"
-          $zipPath = Join-Path $env:RUNNER_TEMP "$name.zip"
-          $shaPath = "$zipPath.sha256"
-          gh release upload $env:TAG $zipPath $shaPath --repo $env:GITHUB_REPOSITORY --clobber

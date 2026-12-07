@@ -60,7 +60,7 @@ pub enum CadGearError {
     Alloc(AllocFailure),
 }
 
-crate::enum_from!(CadGearError {
+blaze_own::enum_from!(CadGearError {
     Cad(CadError),
     Compile(CompileError),
     Mesh(MeshError),

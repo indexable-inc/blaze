@@ -4,19 +4,6 @@ use core::fmt;
 
 use blaze_own::AllocFailure;
 
-macro_rules! enum_from {
-    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        $(
-            impl core::convert::From<$ty> for $name {
-                #[inline]
-                fn from(v: $ty) -> Self {
-                    Self::$variant(v)
-                }
-            }
-        )+
-    };
-}
-
 /// An operation on a [`Bdd`](crate::Bdd) that could not finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CondError {
@@ -72,7 +59,7 @@ impl fmt::Display for CondError {
 
 impl core::error::Error for CondError {}
 
-enum_from!(CondError { Alloc(AllocFailure) });
+blaze_own::enum_from!(CondError { Alloc(AllocFailure) });
 
 /// Why a space could not be built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +101,7 @@ impl fmt::Display for SpaceError {
 
 impl core::error::Error for SpaceError {}
 
-enum_from!(SpaceError { Alloc(AllocFailure) });
+blaze_own::enum_from!(SpaceError { Alloc(AllocFailure) });
 
 /// Why a condition's portable form was refused on import. `row` counts from 1, as a row's
 /// references do (0 is the constant).
@@ -169,7 +156,7 @@ impl fmt::Display for ImportError {
 
 impl core::error::Error for ImportError {}
 
-enum_from!(ImportError { Cond(CondError) });
+blaze_own::enum_from!(ImportError { Cond(CondError) });
 
 /// Why a cfg predicate's text could not be parsed: `at` is a byte offset into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,4 +192,4 @@ impl fmt::Display for ParseError {
 
 impl core::error::Error for ParseError {}
 
-enum_from!(ParseError { Alloc(AllocFailure) });
+blaze_own::enum_from!(ParseError { Alloc(AllocFailure) });

@@ -5,6 +5,7 @@
 # checked in CI.
 # crate	sites
 bgit	223
+blaze-air	14
 blaze-algebra	53
 blaze-alloc-count	8
 blaze-answer	4
@@ -19,7 +20,7 @@ blaze-body-flow	24
 blaze-body-lower	26
 blaze-borrow	68
 blaze-bstd-convert	355
-blaze-build	137
+blaze-build	143
 blaze-build-script	97
 blaze-bytes	1
 blaze-bzip2	28
@@ -36,14 +37,13 @@ blaze-cad-print	6
 blaze-cap	121
 blaze-causal	1
 blaze-cbor	3
-blaze-cc	20
 blaze-cert	162
 blaze-check	2
 blaze-cir	8
-blaze-cli	2638
+blaze-cli	2655
 blaze-cli-spec	17
 blaze-code	3
-blaze-code-db	57
+blaze-code-db	68
 blaze-codemod	1
 blaze-columns	25
 blaze-comptime	15
@@ -51,9 +51,8 @@ blaze-comptime-sys	24
 blaze-compute-quic	1
 blaze-cond	3
 blaze-consteval	53
-blaze-core	310
+blaze-core	311
 blaze-ctx	8
-blaze-cunit	1
 blaze-data	21
 blaze-deflate	3
 blaze-diag-parse	1
@@ -62,11 +61,11 @@ blaze-dust	3
 blaze-ecs	459
 blaze-ecs-wasm	8
 blaze-ed25519	3
-blaze-emit	296
+blaze-emit	299
 blaze-engine	267
 blaze-env	7
 blaze-expand	59
-blaze-export	216
+blaze-export	223
 blaze-fact-shim	11
 blaze-fetch	106
 blaze-file-items	32
@@ -90,14 +89,14 @@ blaze-item-merkle	5
 blaze-js	31
 blaze-keyed	13
 blaze-kit	27
-blaze-ladder	1551
+blaze-ladder	1577
 blaze-launch	11
-blaze-launch-rt	203
+blaze-launch-rt	204
 blaze-launcher	26
 blaze-leb128	2
-blaze-lex	3
-blaze-lint	26
-blaze-lir	495
+blaze-lex	4
+blaze-lint	30
+blaze-lir	489
 blaze-lower	59
 blaze-machine	52
 blaze-manifest	9
@@ -111,7 +110,6 @@ blaze-pins	3
 blaze-pqc	78
 blaze-preview	20
 blaze-proc-macro	442
-blaze-producers	2
 blaze-project	3
 blaze-project-ruby	2
 blaze-radix	1
@@ -121,18 +119,18 @@ blaze-repl	3
 blaze-report	26
 blaze-roots	8
 blaze-run	10
-blaze-scope	324
+blaze-scope	327
 blaze-screen	149
 blaze-script	31
 blaze-search	19
-blaze-sfi-verify	2
+blaze-sfi-verify	3
 blaze-sh	111
 blaze-shell	428
 blaze-silicon	5
-blaze-sim	24
+blaze-sim	25
 blaze-site	110
 blaze-sniff	2
-blaze-solve	16
+blaze-solve	17
 blaze-spawn	27
 blaze-sqlite	1
 blaze-ssh	1
@@ -153,7 +151,7 @@ blaze-toolchain	8
 blaze-trace	4
 blaze-tts	27
 blaze-ty	56
-blaze-typeck	363
+blaze-typeck	364
 blaze-ui	154
 blaze-unit-graph	6
 blaze-url	4
@@ -161,6 +159,7 @@ blaze-verify	24
 blaze-vt	39
 blaze-world	16
 blaze-ws-query	2
+blaze-zir	1
 blaze-zstd	13
 gpu	46
 gpu-macros	40

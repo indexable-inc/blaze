@@ -30,7 +30,7 @@ use blaze_keyed::{
 };
 
 use super::{
-    core::{Batch, Held, PutError, machine_in},
+    core::{Batch, Held, MachineNeedles, PutError, machine_in},
     driven::Driven,
     format::{self, Entry, Segment},
     settings::Settings,
@@ -103,7 +103,7 @@ pub struct PlainStore<D: Driver, A: Allocator + Clone> {
     /// What names this machine, as the store was opened with it: a put to a shared namespace
     /// holding one is refused at the put. The commit scans again with the writer's own list,
     /// which [`Driven::machine`] may have grown since.
-    needles: Vec<Vec<u8, A>, A>,
+    needles: MachineNeedles<A>,
     /// The lanes, by index; insert-only, each a lock its worker and the commit take.
     lanes: SharedMap<usize, Lock<Lane>, Global>,
     /// The next lane's index.
@@ -135,8 +135,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         reads.extend_from_slice(driven.core().reads());
         let mut writes = Vec::with_capacity_in(driven.core().writes().len(), Global);
         writes.extend_from_slice(driven.core().writes());
-        let mut needles = Vec::with_capacity_in(driven.core().needles().len(), driven.core().alloc().clone());
-        needles.extend(driven.core().needles().iter().cloned());
+        let needles = driven.core().needles().clone();
         let it = PlainStore {
             writer: Lock::new("store.plain.writer", driven),
             table: SharedMap::new_in("store.plain.table", Global),

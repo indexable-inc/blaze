@@ -3869,7 +3869,6 @@ impl<'id> TextEmitPlan<'id> {
         self.total_text_len
     }
 
-    #[cfg(unix)]
     pub(crate) fn incremental_slots(
         &self,
         members: &[Member<'_>],
@@ -3881,7 +3880,6 @@ impl<'id> TextEmitPlan<'id> {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn incremental_addresses(
         &self,
         laid: &Laid<'_, '_>,

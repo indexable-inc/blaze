@@ -89,7 +89,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **61. claims-from-evidence**: Separate verified facts from guesses in plain English; calibrate forecasts to misses; falsify.
 
 ### Design and changing code (skill `changing-code`)
-- **24. whole-ports**: Subtraction-first (0 backcompat): absorb & delete shims/aliases/wrappers/scaffolding in 1 port.
+- **24. whole-ports**: Subtraction-first (0 backcompat): 1-cut migrations (delete old at once, zero dual paths) in 1 port.
 - **30. one-concept-one-home**: DRY: one home/enum/table per concept/vocab/helper; zero aliases; absorb wrappers/glue into core.
 - **54. guard-the-cause**: On failure, explain why and what code/type/PL/bstd/lint prevents the class; build and sweep it.
 - **62. sota-first**: 2040 HW/SOL floor: rethink arch/infra clean-slate; delete scaffolding; <=10% floor; 2-fix stop.
@@ -99,9 +99,9 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **104. codex-for-big-refactors**: codex gpt-6.2-sol -c model_reasoning_effort=low: explore/edit & pre-build/test diff review (0 ops)
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: blaze builds/checks/tests/smokes blaze (no cargo/rustc); JIT+PGO, --compile-all, --aot-experimental.
+- **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT-first/--bundle+PGO; NEVER --aot-experimental on dev/canary.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
-- **48. agents-are-a-cost**: Root: ONLY subagents; write parallel disjoint lanes, build once on ONE warm builder/merge-train.
+- **48. agents-are-a-cost**: Root delegates. Always one warm merge train for ready lanes. Hold lanes on P0 or upgrades.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.
 - **105. no-scratch-store-bypass**: Never bypass a broken ~/.blaze/store with scratch /tmp BLAZE_HOME; stop and fix store bugs as P0.
 

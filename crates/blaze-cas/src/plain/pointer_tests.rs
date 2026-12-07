@@ -50,7 +50,7 @@ fn cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
         nonce: 700 + n,
         // A power cut is part of the claim, so the commit syncs (as root_commit_tests.rs).
         durable: true,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: super::Liveness::Everything,

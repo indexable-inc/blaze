@@ -43,7 +43,7 @@ const DOC: &str = r#"allocs: what is left of the global heap in each crate only 
                       at the base, less those moved out; no moved file holds more than it did
                       (CI)
               write   write the list from the tree as it is
-              findings  print every site as a `blaze_script::finding` document (for `advise`)
+              findings  print every site as a `blaze_script::finding` document
     root      the checkout (".")
     base      the commit the change is against, or null: its list (`git show`) holds every
               row down, and the lines added since it (`git diff --unified=0`) name a crate's
@@ -220,7 +220,7 @@ impl Kind {
         }
     }
 
-    /// The kind as a finding (`blaze_script::finding`), for `advise`.
+    /// The kind as a finding (`blaze_script::finding`).
     const fn finding(self) -> finding::Kind {
         let instead = match self {
             Kind::Comment => "delete the comment and allocate with `bstd::arena` (`FrameVec`/`FrameString` + `&Arena<'a>`) or `bstd::brand` (`UnmanagedVec`/`UnmanagedString` + `&BrandedAlloc<'id, A>` + `DropWith`)",

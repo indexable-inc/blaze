@@ -27,20 +27,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-macro_rules! enum_from {
-    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        $(
-            impl core::convert::From<$ty> for $name {
-                #[inline]
-                fn from(v: $ty) -> Self {
-                    Self::$variant(v)
-                }
-            }
-        )+
-    };
-}
-pub(crate) use enum_from;
-
 pub mod cad_gear;
 pub mod collider;
 pub mod detail;

@@ -1,9 +1,8 @@
-//! A finding: one place a ratchet counts, as the record `advise` ranks (AGENTS.md
+//! A finding: one place a ratchet counts (AGENTS.md
 //! findings-are-records, rule 81; docs/plan/design/std.md, "What an author that does not tire
 //! can write"). Every ratchet with sites (`ambient`, `allocs`, `casts`, `clones`, `recursion`,
-//! `stops`, `untyped`) answers `{"command": "findings"}` with one [`document`] on standard output;
-//! scripts/src/bin/advise.rs reads them all, refines and ranks them. This module is the one home
-//! of the schema both sides share.
+//! `stops`, `untyped`) answers `{"command": "findings"}` with one [`document`] on standard output.
+//! This module defines the shared schema.
 //!
 //! The document, [`SCHEMA`]:
 //!

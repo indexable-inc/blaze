@@ -40,7 +40,7 @@ use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
 use crate::{Corrupt, CorruptWhy, Key};
 use crate::ptrhash::PtrHash;
-use crate::re_pgm::RePgm;
+use crate::re_pgm::{Error as RePgmError, RePgm};
 use crate::ribbon::{RibbonFilter, Width};
 
 /// What a read returns as its segment's proof ([`blaze_keyed::store::SegmentProof`]): the
@@ -150,7 +150,9 @@ impl SealedIndex {
 
     fn build(run: &[u8]) -> Option<Self> {
         let count = run.len() / ENTRY;
-        let mut keys = Vec::try_with_capacity_in(count, BLOOM_ALLOC).ok()?;
+        let Ok(mut keys) = Vec::try_with_capacity_in(count, BLOOM_ALLOC) else {
+            return None;
+        };
         keys.extend((0..count).map(|i| format::key_at(run, i).0));
         if !keys.windows(2).all(|pair| pair[0] < pair[1]) {
             return None;
@@ -158,7 +160,9 @@ impl SealedIndex {
         let hash = PtrHash::build(&keys, BLOOM_ALLOC)?;
         let filter = RibbonFilter::build(&keys, Width::Ten, BLOOM_ALLOC)?;
         let view = hash.as_ref();
-        let mut rows = Vec::try_with_capacity_in(count, BLOOM_ALLOC).ok()?;
+        let Ok(mut rows) = Vec::try_with_capacity_in(count, BLOOM_ALLOC) else {
+            return None;
+        };
         rows.resize(count, 0);
         for (row, key) in keys.iter().enumerate() {
             rows[view.index(key)] = u32::try_from(row).expect("segment entry index fits u32");
@@ -235,7 +239,8 @@ impl Verified {
         }
         checks.full += 1;
         let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
-            (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count)
+            (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count
+                && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == it.seg.temperature)
                 .then_some(())
                 .ok_or(StoreError::Layout { segment, what: "it is a whole segment, but not the one its generation names", at: 0 })
         });
@@ -309,7 +314,17 @@ impl Verified {
         // Larger runs and runs with equal prefixes stay on the digest-sorted path.
         if self.seg.sealed && (64..=RE_PGM_MAX_ENTRIES).contains(&count)
             && let Some(index) = self.learned.get_or_init(|| {
-                RePgm::build_by(count, |i| digest_prefix(&format::key_at(run, i).0), 8, BLOOM_ALLOC).ok()
+                match RePgm::build_by(count, |i| digest_prefix(&format::key_at(run, i).0), 8, BLOOM_ALLOC) {
+                    Ok(index) => Some(index),
+                    Err(
+                        RePgmError::Unsorted { .. }
+                        | RePgmError::TooLarge
+                        | RePgmError::Allocation
+                        | RePgmError::InvalidHeader
+                        | RePgmError::InvalidChecksum
+                        | RePgmError::InvalidLayout,
+                    ) => None,
+                }
             })
         {
             let window = index.as_view().predict_range(digest_prefix(&key.0.0));

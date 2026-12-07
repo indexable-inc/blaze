@@ -2,6 +2,9 @@
 //! A stale or incomplete pair is replaced by the regular writer with padded function slots.
 
 #![allow(unsafe_code)]
+#![blaze::host_glue]
+
+extern crate std;
 
 use core::ffi::{c_int, c_void};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +32,7 @@ use crate::{ExportError, Platform, RecordFunction, RecordsProgramIn, SectionStat
 
 const MAGIC: &[u8; 8] = b"BLZILINK";
 const VERSION: u32 = 2;
+const SIDECAR_DOMAIN: &str = "blaze incremental sidecar 1";
 const SIDECAR_LIMIT: u64 = 256 << 20;
 const SLOT_BYTES: usize = 32 + 5 * 8 + 2 * 32;
 const ADDRESS_BYTES: usize = 1 + 32 + 8;
@@ -87,8 +91,8 @@ pub struct IncrementalLinkPhases {
     pub full_export_ns: u64,
 }
 
-fn elapsed(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+fn elapsed(clock: &impl Fn() -> Instant, started: Instant) -> u64 {
+    u64::try_from(clock().saturating_duration_since(started).as_nanos()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug)]
@@ -193,7 +197,7 @@ fn digest(domain: &'static str, bytes: &[u8]) -> [u8; 32] {
     h.finish().0
 }
 
-fn u64_bytes(bytes: &mut Vec<u8>, value: u64) {
+fn u64_bytes(bytes: &mut AVec<'_, u8>, value: u64) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -212,8 +216,8 @@ impl Reader<'_> {
 }
 
 impl Baseline {
-    fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+    fn encode<'a>(&self, alloc: Alloc<'a>) -> AVec<'a, u8> {
+        let mut bytes = AVec::new_in(alloc);
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&VERSION.to_le_bytes());
         bytes.extend_from_slice(&[platform_tag(self.platform), u8::from(self.has_veneers)]);
@@ -242,14 +246,14 @@ impl Baseline {
             bytes.extend_from_slice(&symbol.0);
             u64_bytes(&mut bytes, at);
         }
-        let checksum = digest("blaze incremental sidecar 1", &bytes);
+        let checksum = digest(SIDECAR_DOMAIN, &bytes);
         bytes.extend_from_slice(&checksum);
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let (payload, checksum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-        if digest("blaze incremental sidecar 1", payload) != checksum {
+        if digest(SIDECAR_DOMAIN, payload) != checksum {
             return None;
         }
         let mut r = Reader(payload);
@@ -345,8 +349,14 @@ fn read_baseline(output: &Path) -> Result<Baseline, IncrementalLinkError> {
 }
 
 /// Read the slot table for an output path, including any synthesized start records.
-pub fn read_slots(output: &Path) -> Result<Vec<IncrementalSlot>, IncrementalLinkError> {
-    Ok(read_baseline(output)?.rows.into_iter().map(|row| row.slot).collect())
+pub fn read_slots<'a>(
+    output: &Path,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, IncrementalSlot>, IncrementalLinkError> {
+    let rows = read_baseline(output)?.rows;
+    let mut slots = AVec::with_capacity_in(rows.len(), alloc);
+    slots.extend(rows.into_iter().map(|row| row.slot));
+    Ok(slots)
 }
 
 fn hash_target(h: &mut Hasher, record: &RecordView<'_>, index: u32) {
@@ -523,11 +533,11 @@ fn lock_output(output: &Path) -> io::Result<File> {
 struct Staging(PathBuf);
 
 impl Staging {
-    fn new(output: &Path) -> io::Result<Self> {
+    fn new(output: &Path, process_id: u32) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = sibling(output, &std::format!(".blaze-ilink-{}-{id}", std::process::id()));
+            let dir = sibling(output, &std::format!(".blaze-ilink-{process_id}-{id}"));
             match fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -540,15 +550,23 @@ impl Staging {
         self.0.join("image")
     }
 
-    fn publish_sidecar(&self, output: &Path, baseline: &Baseline, durable: bool, phases: &mut IncrementalLinkPhases) -> Result<(), IncrementalLinkError> {
+    fn publish_sidecar(
+        &self,
+        output: &Path,
+        baseline: &Baseline,
+        durable: bool,
+        phases: &mut IncrementalLinkPhases,
+        clock: &impl Fn() -> Instant,
+        alloc: Alloc<'_>,
+    ) -> Result<(), IncrementalLinkError> {
         let path = self.0.join("slots");
-        let started = Instant::now();
-        let bytes = baseline.encode();
-        phases.sidecar_encode_ns += elapsed(started);
+        let started = clock();
+        let bytes = baseline.encode(alloc);
+        phases.sidecar_encode_ns += elapsed(clock, started);
         if bytes.len() as u64 > SIDECAR_LIMIT {
             return Err(IncrementalLinkError::InvalidSidecar);
         }
-        let started = Instant::now();
+        let started = clock();
         let mut file = File::create(&path)?;
         file.write_all(&bytes)?;
         if durable {
@@ -559,7 +577,7 @@ impl Staging {
             let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
             File::open(parent)?.sync_all()?;
         }
-        phases.sidecar_write_ns += elapsed(started);
+        phases.sidecar_write_ns += elapsed(clock, started);
         Ok(())
     }
 }
@@ -598,13 +616,15 @@ struct Patch<'a> {
     relocs_hash: [u8; 32],
 }
 
-fn plan_changes<'a>(
+fn plan_changes<'a, 'mem>(
     baseline: &Baseline,
     functions: &[&'a RecordFunction<'a>],
     phases: &mut IncrementalLinkPhases,
-) -> Result<Vec<Patch<'a>>, IncrementalLinkReason> {
+    clock: &impl Fn() -> Instant,
+    alloc: Alloc<'mem>,
+) -> Result<AVec<'mem, Patch<'a>>, IncrementalLinkReason> {
     let by_symbol: BTreeMap<_, _> = baseline.rows.iter().enumerate().map(|(i, r)| (r.slot.symbol, i)).collect();
-    let mut changes = Vec::new();
+    let mut changes = AVec::new_in(alloc);
     for &function in functions {
         let Some(&row) = by_symbol.get(&function.symbol) else {
             return Err(IncrementalLinkReason::InvalidBaseline);
@@ -615,10 +635,10 @@ fn plan_changes<'a>(
         if need > slot.capacity {
             return Err(IncrementalLinkReason::SlotOverflow { symbol: function.symbol, need, capacity: slot.capacity });
         }
-        let started = Instant::now();
+        let started = clock();
         let code_hash = hash_fn_code(r.code());
         let relocs_hash = relocation_digest(r);
-        phases.input_hash_ns += elapsed(started);
+        phases.input_hash_ns += elapsed(clock, started);
         if code_hash != slot.code_hash || relocs_hash != slot.relocs_hash {
             changes.push(Patch { row, function, code_hash, relocs_hash });
         }
@@ -626,12 +646,16 @@ fn plan_changes<'a>(
     Ok(changes)
 }
 
-struct Replacement {
+struct Replacement<'a> {
     row: usize,
-    bytes: Vec<u8>,
+    bytes: AVec<'a, u8>,
 }
 
-fn relocate_changes(baseline: &Baseline, changes: &[Patch<'_>]) -> Result<Vec<Replacement>, ExportError> {
+fn relocate_changes<'a>(
+    baseline: &Baseline,
+    changes: &[Patch<'_>],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, Replacement<'a>>, ExportError> {
     let targets: BTreeMap<_, _> = baseline.rows.iter().map(|r| (r.slot.symbol, r.slot.file_offset)).collect();
     let address = |tag, symbol| baseline.addresses.get(&(tag, symbol)).copied();
     let sites = RelocationSites {
@@ -645,11 +669,13 @@ fn relocate_changes(baseline: &Baseline, changes: &[Patch<'_>]) -> Result<Vec<Re
         veneers: &[],
         is_x86_64: baseline.platform.is_x86_64(),
     };
-    let mut replacements = Vec::with_capacity(changes.len());
+    let mut replacements = AVec::with_capacity_in(changes.len(), alloc);
     for change in changes {
         let row = &baseline.rows[change.row];
         let record = change.function.record;
-        let mut bytes = std::vec![0; row.slot.capacity as usize];
+        let capacity = row.slot.capacity as usize;
+        let mut bytes = AVec::with_capacity_in(capacity, alloc);
+        bytes.resize(capacity, 0);
         let (code, padding) = bytes.split_at_mut(record.code().len());
         emit_function(row.slot.symbol, record, row.slot.file_offset, row.relro, code, &sites)?;
         fill_traps(padding, sites.is_x86_64);
@@ -661,23 +687,24 @@ fn relocate_changes(baseline: &Baseline, changes: &[Patch<'_>]) -> Result<Vec<Re
 fn apply_changes(
     image: &mut [u8],
     baseline: &Baseline,
-    replacements: &[Replacement],
+    replacements: &[Replacement<'_>],
     seed: &[u8; 32],
     alloc: Alloc<'_>,
     phases: &mut IncrementalLinkPhases,
     rehashed_pages: &mut usize,
+    clock: &impl Fn() -> Instant,
 ) -> Result<bool, ExportError> {
     if baseline.platform.is_linux() {
-        let started = Instant::now();
+        let started = clock();
         for replacement in replacements {
             let start = baseline.rows[replacement.row].slot.file_offset as usize;
             image[start..start + replacement.bytes.len()].copy_from_slice(&replacement.bytes);
         }
-        phases.patch_ns += elapsed(started);
-        let started = Instant::now();
+        phases.patch_ns += elapsed(clock, started);
+        let started = clock();
         // ELF deliberately retains its content-derived build ID, which scans the payload.
         elf::refresh_incremental_build_id(image, seed, alloc);
-        phases.uuid_ns += elapsed(started);
+        phases.uuid_ns += elapsed(clock, started);
         return Ok(true);
     }
     with alloc = alloc {
@@ -696,18 +723,18 @@ fn apply_changes(
             bytes.extend_from_slice(&replacement.bytes);
         }
         let plan = DeltaPlan::from_parts(baseline.text_at, baseline.text_len, patches, bytes);
-        let mut started = Instant::now();
+        let mut started = clock();
         // A path patch retains the baseline LC_UUID. The general public patch API still
         // supports content-derived UUIDs when explicitly given a seed.
         let outcome = macho::try_patch_macho_observed(image, &plan, None, &mut |event| {
             match event {
-                macho::PatchEvent::Validated => phases.image_validation_ns += elapsed(started),
-                macho::PatchEvent::SlotsPatched => phases.patch_ns += elapsed(started),
-                macho::PatchEvent::UuidUpdated => phases.uuid_ns += elapsed(started),
-                macho::PatchEvent::Signed => phases.signing_ns += elapsed(started),
+                macho::PatchEvent::Validated => phases.image_validation_ns += elapsed(clock, started),
+                macho::PatchEvent::SlotsPatched => phases.patch_ns += elapsed(clock, started),
+                macho::PatchEvent::UuidUpdated => phases.uuid_ns += elapsed(clock, started),
+                macho::PatchEvent::Signed => phases.signing_ns += elapsed(clock, started),
                 macho::PatchEvent::Written { .. } => return,
             }
-            started = Instant::now();
+            started = clock();
         }, alloc);
         plan.free();
         match outcome? {
@@ -728,8 +755,10 @@ fn patch_existing(
     alloc: Alloc<'_>,
     phases: &mut IncrementalLinkPhases,
     rehashed_pages: &mut usize,
+    clock: &impl Fn() -> Instant,
+    process_id: u32,
 ) -> Result<Result<usize, IncrementalLinkReason>, IncrementalLinkError> {
-    let started = Instant::now();
+    let started = clock();
     let file = match OpenOptions::new().read(true).write(true).open(output) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Err(IncrementalLinkReason::MissingBaseline)),
@@ -744,26 +773,26 @@ fn patch_existing(
         return Ok(Err(IncrementalLinkReason::InvalidBaseline));
     }
     let clone = cfg!(target_os = "macos") && baseline.platform == Platform::MacosArm64;
-    phases.image_validation_ns += elapsed(started);
-    let started = Instant::now();
-    let changes = match plan_changes(&baseline, functions, phases) {
+    phases.image_validation_ns += elapsed(clock, started);
+    let started = clock();
+    let changes = match plan_changes(&baseline, functions, phases, clock, alloc) {
         Ok(changes) => changes,
         Err(reason) => return Ok(Err(reason)),
     };
-    phases.plan_diff_ns += elapsed(started).saturating_sub(phases.input_hash_ns);
+    phases.plan_diff_ns += elapsed(clock, started).saturating_sub(phases.input_hash_ns);
     if changes.is_empty() {
         return Ok(Ok(0));
     }
     if baseline.has_veneers {
         return Ok(Err(IncrementalLinkReason::RelocationRequiresLayout));
     }
-    let started = Instant::now();
-    let replacements = match relocate_changes(&baseline, &changes) {
+    let started = clock();
+    let replacements = match relocate_changes(&baseline, &changes, alloc) {
         Ok(replacements) => replacements,
         Err(_) => return Ok(Err(IncrementalLinkReason::RelocationRequiresLayout)),
     };
-    phases.relocation_ns += elapsed(started);
-    let staged = Staging::new(output)?;
+    phases.relocation_ns += elapsed(clock, started);
+    let staged = Staging::new(output, process_id)?;
     for change in &changes {
         let slot = &mut baseline.rows[change.row].slot;
         slot.len = change.function.record.code().len() as u64;
@@ -772,7 +801,7 @@ fn patch_existing(
     }
     #[cfg(target_os = "macos")]
     if clone {
-        let started = Instant::now();
+        let started = clock();
         let path = staged.image();
         // Verify both the opened source and published path around path-based clonefile.
         // The output lock holds for this entire operation; external writers must honor it.
@@ -791,35 +820,35 @@ fn patch_existing(
             return Ok(Err(IncrementalLinkReason::InvalidBaseline));
         }
         let mut new_image = MappedImage::open(&new_file, len, true)?;
-        phases.clone_map_ns += elapsed(started);
-        if !apply_changes(new_image.bytes_mut(), &baseline, &replacements, seed, alloc, phases, rehashed_pages)? {
+        phases.clone_map_ns += elapsed(clock, started);
+        if !apply_changes(new_image.bytes_mut(), &baseline, &replacements, seed, alloc, phases, rehashed_pages, clock)? {
             return Ok(Err(IncrementalLinkReason::InvalidBaseline));
         }
-        let started = Instant::now();
+        let started = clock();
         // MAP_SHARED writes are visible through the page cache when the clone is published.
         drop(new_image);
-        phases.sync_ns += elapsed(started);
+        phases.sync_ns += elapsed(clock, started);
         if !baseline.image.matches(output, &file)? {
             return Ok(Err(IncrementalLinkReason::InvalidBaseline));
         }
         fs::rename(path, output)?;
         baseline.image = FileStamp::of(&new_file.metadata()?);
-        staged.publish_sidecar(output, &baseline, false, phases)?;
+        staged.publish_sidecar(output, &baseline, false, phases, clock, alloc)?;
         return Ok(Ok(changes.len()));
     }
-    let started = Instant::now();
+    let started = clock();
     let mut mapped = MappedImage::open(&file, len, true)?;
-    phases.clone_map_ns += elapsed(started);
-    if !apply_changes(mapped.bytes_mut(), &baseline, &replacements, seed, alloc, phases, rehashed_pages)? {
+    phases.clone_map_ns += elapsed(clock, started);
+    if !apply_changes(mapped.bytes_mut(), &baseline, &replacements, seed, alloc, phases, rehashed_pages, clock)? {
         return Ok(Err(IncrementalLinkReason::InvalidBaseline));
     }
-    let started = Instant::now();
+    let started = clock();
     // macOS may finalize mmap write timestamps when the last writable mapping goes away,
     // including for an ELF export hosted on macOS. Seal writes before taking the stamp.
     drop(mapped);
-    phases.sync_ns += elapsed(started);
+    phases.sync_ns += elapsed(clock, started);
     baseline.image = FileStamp::of(&file.metadata()?);
-    staged.publish_sidecar(output, &baseline, false, phases)?;
+    staged.publish_sidecar(output, &baseline, false, phases, clock, alloc)?;
     Ok(Ok(changes.len()))
 }
 
@@ -831,13 +860,15 @@ fn full_link(
     output: &Path,
     alloc: Alloc<'_>,
     phases: &mut IncrementalLinkPhases,
+    clock: &impl Fn() -> Instant,
+    process_id: u32,
 ) -> Result<(), IncrementalLinkError> {
     let mut baseline = Baseline {
         platform, structure, image: FileStamp::default(), text_at: 0, text_len: 0,
         has_veneers: false, rows: Vec::new(), addresses: BTreeMap::new(),
     };
     let mut bytes = AVec::new_in(alloc);
-    let started = Instant::now();
+    let started = clock();
     export_padded(program, sections, platform, &mut bytes, &mut |laid, plan, members| {
         baseline.text_at = laid.text_at;
         baseline.text_len = plan.total_text_len() as u64;
@@ -862,9 +893,9 @@ fn full_link(
             addresses.borrow_mut().insert((STUB_TAG, symbol), at);
         });
     }, alloc)?;
-    phases.full_export_ns += elapsed(started);
-    let started = Instant::now();
-    let staged = Staging::new(output)?;
+    phases.full_export_ns += elapsed(clock, started);
+    let started = clock();
+    let staged = Staging::new(output, process_id)?;
     let path = staged.image();
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o755).open(&path)?;
     file.write_all(&bytes)?;
@@ -872,8 +903,8 @@ fn full_link(
     file.sync_all()?;
     fs::rename(path, output)?;
     baseline.image = FileStamp::of(&file.metadata()?);
-    phases.sync_ns += elapsed(started);
-    staged.publish_sidecar(output, &baseline, true, phases)
+    phases.sync_ns += elapsed(clock, started);
+    staged.publish_sidecar(output, &baseline, true, phases, clock, alloc)
 }
 
 /// Export an executable and its slot table, or update the changed function slots in its image.
@@ -892,8 +923,10 @@ pub fn export_to_path_incremental(
     platform: Platform,
     output: &Path,
     alloc: Alloc<'_>,
+    clock: &impl Fn() -> Instant,
+    process_id: u32,
 ) -> Result<IncrementalLinkStats, IncrementalLinkError> {
-    let started = Instant::now();
+    let started = clock();
     let mut phases = IncrementalLinkPhases::default();
     let mut rehashed_pages = 0;
     let _lock = lock_output(output)?;
@@ -904,16 +937,16 @@ pub fn export_to_path_incremental(
             return Err(ExportError::TwoRecords { symbol: pair[0].symbol }.into());
         }
     }
-    let phase = Instant::now();
+    let phase = clock();
     let structure = structural_digest(program, sections, platform, &functions, alloc);
-    phases.structural_hash_ns = elapsed(phase);
+    phases.structural_hash_ns = elapsed(clock, phase);
     let seed = program.profile.map_or([0; 32], |profile| profile.digest);
-    let phase = Instant::now();
+    let phase = clock();
     let baseline = read_baseline(output);
-    phases.baseline_read_ns = elapsed(phase);
+    phases.baseline_read_ns = elapsed(clock, phase);
     let result = match baseline {
         Ok(baseline) if baseline.structure == structure && baseline.platform == platform => {
-            patch_existing(output, baseline, &functions, &seed, alloc, &mut phases, &mut rehashed_pages)?
+            patch_existing(output, baseline, &functions, &seed, alloc, &mut phases, &mut rehashed_pages, clock, process_id)?
         }
         Ok(_) => Err(IncrementalLinkReason::StructureChanged),
         Err(IncrementalLinkError::InvalidSidecar) => Err(IncrementalLinkReason::InvalidBaseline),
@@ -924,7 +957,7 @@ pub fn export_to_path_incremental(
         Ok(0) => (0, 0, IncrementalLinkReason::Unchanged),
         Ok(count) => (count, 0, IncrementalLinkReason::Patched),
         Err(reason) => {
-            full_link(program, sections, platform, structure, output, alloc, &mut phases)?;
+            full_link(program, sections, platform, structure, output, alloc, &mut phases, clock, process_id)?;
             (0, 1, reason)
         }
     };
@@ -933,7 +966,7 @@ pub fn export_to_path_incremental(
         relayed_out,
         untouched_fns: if relayed_out == 0 { functions.len() - patched_in_place } else { 0 },
         total_fns: functions.len(),
-        elapsed_ns: elapsed(started),
+        elapsed_ns: elapsed(clock, started),
         rehashed_pages,
         phases,
         reason,

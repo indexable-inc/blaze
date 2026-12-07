@@ -175,7 +175,7 @@ fn cfg(process: u64, boot: u64, root: &Frame) -> PlainConfig<&Frame> {
         nonce: 1300 + process,
         // A power cut is part of the history, so a commit that returned is durable.
         durable: true,
-        machine: Vec::new_in(root),
+        machine: PlainConfig::empty_machine(root),
         writes,
         reads,
         liveness: Liveness::Everything,

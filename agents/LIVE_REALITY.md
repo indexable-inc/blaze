@@ -4,22 +4,22 @@
 Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p scripts --bin reality -- '{"command": "check"}'`).
 
 ## Workspace Inventory & Roles
-- **Members (260):** W1 `Cargo.toml` (Stage-0 compiler) 174 · W2 `apps/Cargo.toml` 86
-- **Roles:** `crates/*` 211 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 1 · `scripts` 2
-- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 159 · `std-allow-rust` 100 · `std-vendored-upstream` 1
-- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 21 active switches · `tools/ratchets/orphans.txt` 19 orphans
+- **Members (259):** W1 `Cargo.toml` (Stage-0 compiler) 173 · W2 `apps/Cargo.toml` 86
+- **Roles:** `crates/*` 210 · `crates/harness/*` 40 · `tools/astlog/*` 6 · `site/*` 1 · `scripts` 2
+- **`std` hygiene (`Cargo.toml` + `apps/Cargo.toml`):** `bstd`-clean 158 · `std-allow-rust` 100 · `std-vendored-upstream` 1
+- **Governance ledgers:** `tools/homes.txt` 38 concepts · `tools/switches.txt` 21 active switches · `tools/ratchets/orphans.txt` 16 orphans
 
 ## Codegen Tiers (`TierName` × `impl Tier` × CLI-Wired)
 | Tier | Defined | `impl Tier` | CLI-Wired |
 |---|---|---|---|
-| `Reference` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | no |
-| `Fast` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/tier.rs` | yes (`native_module_compile.rs`, `own_process.rs`, `run_parent.rs`) |
+| `Reference` | `crates/blaze-tier/src/seam.rs` | no | no |
+| `Fast` | `crates/blaze-tier/src/seam.rs` | no | yes (`native_module_compile.rs`, `own_process.rs`, `run_parent.rs`) |
 | `Optimizer` | `crates/blaze-tier/src/seam.rs` | `crates/blaze-emit/src/opt/mod.rs` | yes (`build/lto.rs`, `own_process.rs`, `run_parent.rs`) |
 
 ## CLI Commands & Key Flags (`blaze_cli_spec::blaze_app::BLAZE_APP`)
 - **Subcommands:** 29 visible (`check`, `build`, `run`, `test`, `ci`, `inspect`, `prove`, `why`, `explain`, `clean`, `gc`, `peer`, `toolchain`, `warm-toolchain`, `store`, `completions`, `man`, `prof`, `top`, `query`, `codemod`, `rpc`, `mcp`, `deploy`, `update`, `env`, `home`, `os`, `version`) · 5 hidden internal
 - **`check`:** `--verify`, `--no-verify`, `--each`, `--allow-unsafe`, `-v/--verbose`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--target`, `--color`, `--view`, `--fix`, `--workers`, `--status-every`, `--origin`, `--origin-key`, `--remote-cache`
-- **`build`:** `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--pgo-profile`, `--emit-stream-bundle`, `--remote-cache`, `--workers`, `--status-every`
+- **`build`:** `--bundle`, `--jit`, `--compile-all`, `--aot-experimental`, `--opt-all`, `-r/--release`, `--allow-unsafe`, `--stats`, `--offline`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--target`, `-o/--output`, `--pgo-profile`, `--emit-stream-bundle`, `--remote-cache`, `--workers`, `--status-every`
 - **`run`:** `-q/--quiet`, `--allow-unsafe`, `--from-source`, `--require-attested`, `--allow-all`, `--live`, `--open`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--grants`, `--grant`, `--pgo-profile`, `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`, `--allow-run`, `--remote-cache`, `--peer`, `--workers`
 - **`test`:** `--lib`, `--doc`, `--fail-fast`, `--no-fail-fast`, `--allow-unsafe`, `--stats`, `--offline`, `-v/--verbose`, `--manifest-path`, `-p/--package`, `--bin`, `--test`, `--grants`, `--grant`, `--remote-cache`, `--workers`
 
@@ -32,7 +32,7 @@ Code-generated ground truth (strictly <= 60 lines; verify with `blaze run -q -p 
 | `pins/base-tools.json` | `form 1` | `PENDING` | `digest=PENDING, release=PENDING` |
 
 ## Built vs. Unbuilt Rollup
-- **Unwired tiers:** 1/3 (`Reference`)
+- **Unwired tiers:** 2/3 (`Reference`, `Fast`)
 - **Pending JSON pins:** 3/3 (`pins/cef.json`, `pins/cfront.json`, `pins/base-tools.json`)
 - **Active replacement switches (`tools/switches.txt`):** 21
-- **Docs front matter (`docs/`):** `current` 40 · `plan` 118 (8 with `unbuilt:`) · `record` 4 · `superseded` 0
+- **Docs front matter (`docs/`):** `current` 41 · `plan` 116 (6 with `unbuilt:`) · `record` 4 · `superseded` 0

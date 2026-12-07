@@ -14,7 +14,8 @@ use blaze_own::{Alloc, Box as OwnBox, Erased, Heap, String as OwnString, Vec as 
 use blaze_ws_query::eval::required_packages_in;
 use blaze_ws_query::{
     EvalContext, QueryExpr, SourceFile, WorkspaceGraph, evaluate, format_json_into,
-    format_names_into, format_text_into, parse_query,
+    format_names_into, format_text_into, glob_match, parse_query, parse_workspace_excludes,
+    parse_workspace_members,
 };
 use bstd::Cx;
 use bstd::args::Args;
@@ -26,7 +27,11 @@ use bstd::out::Out;
 use bstd::path::Path;
 
 use crate::CliError;
-use crate::pkg_selector::{detect_changed_files, load_workspace_graph, read_utf8_bounded};
+use crate::pkg_selector::{
+    MAX_MANIFEST_BYTES, MAX_WORKSPACE_MEMBERS, detect_changed_files, load_workspace_graph,
+    read_utf8_bounded,
+};
+use crate::source_tree::{Lookup, SourceTree, active_source_tree};
 
 /// Maximum `.rs` files loaded across a single query (Rule 18).
 const MAX_FILES: usize = 4096;
@@ -35,10 +40,10 @@ const MAX_FILES: usize = 4096;
 const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum bytes read from a single `.rs` file into the reusable frame read buffer.
-const MAX_SINGLE_FILE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_SINGLE_FILE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum directory nesting depth visited during source walks (Rule 18).
-const MAX_WALK_DEPTH: usize = 32;
+pub(crate) const MAX_WALK_DEPTH: usize = 32;
 
 #[derive(Clone, Copy)]
 enum Ignore {
@@ -91,14 +96,10 @@ pub(crate) fn command(
     let as_json = parsed.flag("json");
     let as_names = parsed.flag("names");
     if as_json && as_names {
-        return Err(CliError::Usage(
-            "`blaze query`: pass either `--json` or `--names`, not both",
-        ));
+        return Err(CliError::Usage("`blaze query`: pass either `--json` or `--names`, not both"));
     }
 
-    let limit = parsed
-        .opt_parse::<usize>("limit")
-        .map_err(crate::parse_error_to_cli)?;
+    let limit = parsed.opt_parse::<usize>("limit").map_err(crate::parse_error_to_cli)?;
     let pkg_filters = parsed
         .opt_all("package", frame_alloc)
         .map_err(|_| CliError::Text { what: "cannot allocate -p filter list" })?;
@@ -137,7 +138,14 @@ pub(crate) fn command(
 
     let root = fs.root();
     let mut read_buf = Bytes::new_in(frame, "blaze query read");
-    let graph = load_workspace_graph(cx, &root, &mut read_buf, heap_alloc)?;
+    let active = expr.needs_sources().then(active_source_tree).flatten();
+    let live = active.as_deref().filter(|tree| tree.can_serve_authoritatively());
+    let graph = if let Some(tree) = live {
+        tree.drain_deltas(|_| {});
+        load_live_workspace_graph(tree, &mut read_buf, heap_alloc)?
+    } else {
+        load_workspace_graph(cx, &root, &mut read_buf, heap_alloc)?
+    };
     let changed_owned = if expr.uses_changed() {
         detect_changed_files(cx, &root, frame, heap_alloc)?
     } else {
@@ -168,6 +176,29 @@ pub(crate) fn command(
             }
             if loaded_files.len() >= MAX_FILES || total_bytes >= MAX_TOTAL_BYTES {
                 break;
+            }
+            if let Some(tree) = live {
+                let excluded: OwnVec<&str, Alloc<'static>> = OwnVec::from_iter_in(
+                    graph.packages.as_slice().iter().filter_map(|other| {
+                        (other.name != pkg.name && !other.dir.is_empty())
+                            .then_some(other.dir.as_str())
+                    }),
+                    heap_alloc,
+                );
+                for (path, text) in tree.collect_rs_files_under(
+                    pkg.dir.as_str(),
+                    excluded.as_slice(),
+                    MAX_FILES - loaded_files.len(),
+                    MAX_TOTAL_BYTES - total_bytes,
+                ) {
+                    total_bytes += text.len();
+                    loaded_files.push(LoadedFile {
+                        krate: OwnString::from_str_in(pkg.name.as_str(), heap_alloc),
+                        path: OwnString::from_str_in(&path, heap_alloc),
+                        text: OwnString::from_str_in(&text, heap_alloc),
+                    });
+                }
+                continue;
             }
             walk_package_sources(
                 cx,
@@ -219,11 +250,79 @@ pub(crate) fn command(
     Ok(Status::OK)
 }
 
+fn live_manifest<'a>(tree: &SourceTree, path: &str, buffer: &'a mut Bytes<'_>) -> Option<&'a str> {
+    if !matches!(tree.stat(path), Lookup::Hit(Some(meta)) if !meta.dir && meta.len <= MAX_MANIFEST_BYTES as u64)
+    {
+        return None;
+    }
+    if !matches!(tree.read_file(path, buffer), Lookup::Hit(Some(len)) if len <= MAX_MANIFEST_BYTES)
+    {
+        return None;
+    }
+    core::str::from_utf8(buffer.as_slice()).ok()
+}
+
+fn load_live_workspace_graph(
+    tree: &SourceTree,
+    read_buf: &mut Bytes<'_>,
+    alloc: Alloc<'static>,
+) -> Result<WorkspaceGraph<Alloc<'static>>, CliError> {
+    let Some(root_toml) = live_manifest(tree, "Cargo.toml", read_buf) else {
+        return Err(CliError::Text {
+            what: "workspace query: no readable Cargo.toml found in active source tree",
+        });
+    };
+    let mut graph = WorkspaceGraph::new_in(alloc);
+    let _ = graph.add_cargo_toml("", root_toml, alloc);
+    let members = parse_workspace_members(root_toml, alloc);
+    let excludes = parse_workspace_excludes(root_toml, alloc);
+    let mut dirs: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> = OwnVec::new_in(alloc);
+    let mut add_dir = |dir: &str| {
+        if dirs.len() < MAX_WORKSPACE_MEMBERS && !dirs.as_slice().iter().any(|d| d.as_str() == dir)
+        {
+            dirs.push(OwnString::from_str_in(dir, alloc));
+        }
+    };
+    for member in members.as_slice() {
+        let member = member.as_str().trim_start_matches("./").trim_end_matches('/');
+        if member.is_empty() || member == "." {
+            continue;
+        }
+        let parent = member.strip_suffix("/*").unwrap_or(member);
+        if parent.contains(['*', '?', '[']) {
+            continue;
+        }
+        if parent == member {
+            add_dir(member);
+        } else if let Lookup::Hit(Some(entries)) = tree.list_dir(parent) {
+            for (name, is_dir) in entries {
+                if !is_dir {
+                    continue;
+                }
+                let dir = join_rel(parent, &name, alloc);
+                if !excludes.as_slice().iter().any(|pattern| {
+                    let pattern = pattern.as_str().trim_start_matches("./").trim_end_matches('/');
+                    !pattern.is_empty() && glob_match(pattern, dir.as_str())
+                }) {
+                    add_dir(dir.as_str());
+                }
+            }
+        }
+    }
+    for dir in dirs.as_slice() {
+        let path = join_rel(dir.as_str(), "Cargo.toml", alloc);
+        if let Some(toml) = live_manifest(tree, path.as_str(), read_buf) {
+            let _ = graph.add_cargo_toml(dir.as_str(), toml, alloc);
+        }
+    }
+    Ok(graph)
+}
+
 // ---------------------------------------------------------------------------
 // Bounded iterative `.rs` walker per package (skips `target/` and `.blaze/`)
 // ---------------------------------------------------------------------------
 
-fn should_skip_dir(name: &str) -> bool {
+pub(crate) fn should_skip_dir(name: &str) -> bool {
     matches!(name, "target" | ".blaze" | ".git" | "node_modules")
 }
 
@@ -332,4 +431,108 @@ fn join_rel(dir: &str, leaf: &str, alloc: Alloc<'static>) -> OwnString<Alloc<'st
     out.push('/');
     out.push_str(leaf);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source_tree::ActiveSourceTreeGuard;
+    use blaze_code_db::{LtHash, RustFile, file_contribution};
+    use blaze_surface::Edition;
+    use bstd::args::ArgList;
+    use bstd::io::Io;
+    use std::sync::Arc;
+
+    #[test]
+    fn query_drains_edits_and_reads_overlay_on_empty_disk() {
+        fn run(background_files: usize) -> [(u64, u64); 3] {
+            let io = Io::sim(47);
+            let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+            let fs = io.need_fs().expect("fs");
+            let out = io.need_out().expect("out");
+            let heap = blaze_own::testing::heap();
+            let tree = Arc::new(SourceTree::new_virtual(heap));
+            let _guard = ActiveSourceTreeGuard::enter(Some(Arc::clone(&tree)));
+            let root_manifest = b"[workspace]\nmembers = ['crates/*']\n";
+            let pkg_manifest = b"[package]\nname = 'live'\nversion = '0.1.0'\n";
+            let manifest_path = "crates/live/Cargo.toml";
+            let rust = Some(RustFile { crate_name: "live", edition: Edition::E2024 });
+            let manifests = [
+                ("Cargo.toml", root_manifest.as_slice()),
+                (manifest_path, pkg_manifest.as_slice()),
+            ];
+            for (path, bytes) in manifests {
+                tree.apply_edit(path, bytes, None, None).expect("manifest");
+            }
+            let background: std::vec::Vec<_> = (0..background_files)
+                .map(|index| std::format!("crates/live/src/other_{index}.rs"))
+                .collect();
+            let unrelated = b"fn unrelated() {}";
+            for path in &background {
+                tree.apply_edit(path, unrelated, rust, None).expect("background source");
+            }
+            tree.drain_deltas(|_| {});
+
+            // The first turn inserts a file. The second changes its item and adds another file.
+            // The third removes the added file. Each cold oracle hashes the full current set.
+            let path = "crates/live/src/main.rs";
+            let extra = "crates/live/src/extra.rs";
+            let before = b"pub fn needle() -> u8 { 1 }";
+            let after = b"pub fn needle() -> u16 { 2 }";
+            let added = b"pub fn needle() -> u32 { 3 }";
+            let args = Args::from_list(ArgList::from_slices_in(
+                &["blaze", "query", "item(main.rs::needle) | item(extra.rs::needle)", "--json"],
+                heap.shared(),
+            ));
+            let mut counts = [(0, 0); 3];
+            let mut output_offset = 0;
+            for (turn, counts) in counts.iter_mut().enumerate() {
+                let prior = tree.stats_snapshot();
+                let mut cold = LtHash::zero();
+                for (path, bytes) in manifests {
+                    cold.add_contribution(&file_contribution(path, bytes, false));
+                }
+                for path in &background {
+                    cold.add_contribution(&file_contribution(path, unrelated, true));
+                }
+                match turn {
+                    0 => {
+                        tree.apply_edit(path, before, rust, None).expect("insert");
+                        cold.add_contribution(&file_contribution(path, before, true));
+                    }
+                    1 => {
+                        tree.apply_edit(path, after, rust, None).expect("modify");
+                        tree.apply_edit(extra, added, rust, None).expect("add");
+                        cold.add_contribution(&file_contribution(path, after, true));
+                        cold.add_contribution(&file_contribution(extra, added, true));
+                    }
+                    _ => {
+                        tree.mark_deleted(extra);
+                        cold.add_contribution(&file_contribution(path, after, true));
+                    }
+                }
+                command(&cx, &args, &fs, &out, heap).expect("query with empty disk");
+                io.script(|host| {
+                    let output = &host.out;
+                    let reply = core::str::from_utf8(&output[output_offset..]).expect("query JSON");
+                    assert!(reply.contains(if turn == 0 { "u8" } else { "u16" }), "{reply}");
+                    assert_eq!(reply.contains("extra.rs"), turn == 1, "{reply}");
+                    output_offset = output.len();
+                })
+                .expect("simulated output");
+                let now = tree.stats_snapshot();
+                *counts = (
+                    now.overlay_delta_hits - prior.overlay_delta_hits,
+                    now.delta_items_drained - prior.delta_items_drained,
+                );
+                assert_eq!(*counts, if turn == 1 { (2, 2) } else { (1, 1) });
+                assert_eq!(tree.workspace_lthash().to_bytes(), cold.to_bytes());
+            }
+            assert_eq!(io.with_sim(|sim| sim.bytes_read()), Some(0));
+            assert_eq!(tree.stats_snapshot().disk_fallbacks, 0);
+            counts
+        }
+
+        assert_eq!(run(8), run(128));
+    }
 }

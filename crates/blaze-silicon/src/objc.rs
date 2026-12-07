@@ -109,6 +109,12 @@ unsafe extern "C" {
     pub(crate) fn write(fd: c_int, buf: *const c_void, nbyte: usize) -> isize;
     pub(crate) fn close(fd: c_int) -> c_int;
     pub(crate) fn __error() -> *mut c_int;
+    #[cfg(all(test, target_arch = "aarch64"))]
+    fn mkdtemp(template: *mut c_char) -> *mut c_char;
+    #[cfg(all(test, target_arch = "aarch64"))]
+    fn unlink(path: *const c_char) -> c_int;
+    #[cfg(all(test, target_arch = "aarch64"))]
+    fn rmdir(path: *const c_char) -> c_int;
 }
 
 /// RAII Objective-C autorelease pool guard (`objc_autoreleasePoolPush` / `Pop`).
@@ -490,6 +496,46 @@ fn copy_path_nul(path: &str, buf: &mut [u8; POSIX_PATH_CAP]) -> Result<*const c_
     buf[..path.len()].copy_from_slice(path.as_bytes());
     buf[path.len()] = 0;
     Ok(buf.as_ptr().cast::<c_char>())
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn test_archive_dir() -> Result<ErrorMsg, ErrorMsg> {
+    let template = ErrorMsg::from_fmt(format_args!(
+        "/tmp/silicon-archive-{}-XXXXXX",
+        monotonic_ns()
+    ));
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    copy_path_nul(template.as_str(), &mut buf)?;
+    // SAFETY: The writable NUL-terminated template ends with six Xs for mkdtemp to replace.
+    let created = unsafe { mkdtemp(buf.as_mut_ptr().cast::<c_char>()) };
+    if created.is_null() {
+        return Err(ErrorMsg::from_fmt(format_args!("mkdtemp failed with errno={}", last_errno())));
+    }
+    let path = core::str::from_utf8(&buf[..template.len()])
+        .expect("mkdtemp replaces the ASCII suffix with ASCII characters");
+    Ok(ErrorMsg::from_str_trunc(path))
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) fn remove_test_archive(dir: &str, archive: Option<&str>) -> Result<(), ErrorMsg> {
+    let mut buf = [0u8; POSIX_PATH_CAP];
+    if let Some(path) = archive {
+        let c_path = copy_path_nul(path, &mut buf)?;
+        // SAFETY: c_path points to a NUL-terminated filename in buf.
+        if unsafe { unlink(c_path) } != 0 {
+            const ENOENT: c_int = 2;
+            let errno = last_errno();
+            if errno != ENOENT {
+                return Err(ErrorMsg::from_fmt(format_args!("unlink('{path}') failed with errno={errno}")));
+            }
+        }
+    }
+    let c_dir = copy_path_nul(dir, &mut buf)?;
+    // SAFETY: c_dir points to a NUL-terminated directory name in buf.
+    if unsafe { rmdir(c_dir) } != 0 {
+        return Err(ErrorMsg::from_fmt(format_args!("rmdir('{dir}') failed with errno={}", last_errno())));
+    }
+    Ok(())
 }
 
 /// Checks whether `path` exists on disk via POSIX `access(path, F_OK) == 0`.

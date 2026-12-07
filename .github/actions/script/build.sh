@@ -4,9 +4,7 @@
 # with the pinned v2 `blaze` on PATH (.github/blaze-cli-version; zero cargo, zero rustc) and places
 # them at DIR/<name> with DIR/KEY holding KEY.
 #
-# For `job=scripts` (28 gate scripts in package `scripts`), builds ONE multicall binary
-# `blaze-scripts` and symlinks every script name to `blaze-scripts` (~20x faster cold builds and
-# ~28x smaller cache artifacts).
+# Build `blaze-scripts` once for its dispatch entries, plus any standalone scripts.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 die() { echo "::error::$*" >&2; echo "build.sh: $*" >&2; exit 1; }
@@ -20,23 +18,13 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTDOCFLAGS RUSTC RUSTC_WRAPPER RUSTC_W
   CARGO_BUILD_TARGET CARGO_BUILD_JOBS CARGO_INCREMENTAL BLAZE_BACKEND BLAZE_OPT BLAZE_EMIT
 for name in $(env | sed -nE 's/^(CARGO_PROFILE_[A-Z0-9_]*|CARGO_TARGET_[A-Z0-9_]*)=.*/\1/p'); do unset "$name"; done
 
-run_bounded() {
-  local secs=$1; shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout -k 30 "$secs" "$@"
-  elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout -k 30 "$secs" "$@"
-  else
-    "$@"
-  fi
-}
-
 pkg=$("$here/bins.sh" --package "$job")
+bins=$("$here/bins.sh" "$job")
 bins_arr=()
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   bins_arr+=("$name")
-done <<< "$("$here/bins.sh" "$job")"
+done <<< "$bins"
 
 [ "${#bins_arr[@]}" -gt 0 ] || die "bins.sh $job returned no binaries"
 
@@ -46,6 +34,18 @@ export CARGO_HOME="${CARGO_HOME:-$real_home/.cargo}"
 fresh="$dir.new"
 rm -rf "$fresh"
 mkdir -p "$fresh"
+
+run_bounded() {
+  local seconds=$1
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 30 "$seconds" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout -k 30 "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
 
 build_one() {
   local bin_name=$1
@@ -67,11 +67,18 @@ build_one() {
 total_start=$(date +%s)
 
 if [ "$pkg" = "scripts" ] && [ "${#bins_arr[@]}" -gt 1 ]; then
-  # Single multicall binary + relative symlinks for all requested gate scripts.
   build_one "blaze-scripts" "$fresh/blaze-scripts" || die "blaze build -p scripts --bin blaze-scripts failed"
+  multicall=$(
+    printf '%s\n' blaze_scripts
+    sed -nE 's/^[[:space:]]*\("([a-z0-9_]+)",[[:space:]]+[a-z0-9_]+::run_cli\),$/\1/p' scripts/src/bin/blaze_scripts.rs
+  )
+  newline=$'\n'
   for name in "${bins_arr[@]}"; do
-    ln -sf blaze-scripts "$fresh/$name"
-    [ -x "$fresh/$name" ] || die "symlink $fresh/$name -> blaze-scripts is not executable"
+    if [[ "$newline$multicall$newline" == *"$newline$name$newline"* ]]; then
+      ln -sf blaze-scripts "$fresh/$name"
+    else
+      build_one "$name" "$fresh/$name" || die "blaze build -p $pkg --bin $name failed"
+    fi
   done
 else
   for name in "${bins_arr[@]}"; do

@@ -388,7 +388,7 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
 #[allow(clippy::too_many_arguments)]
 type CaptureLayout<'a> = dyn FnMut(&Laid<'_, '_>, &TextEmitPlan<'_>, &[Member<'_>]) + 'a;
 
-#[cfg(unix)]
+#[allow(dead_code)]
 pub(crate) fn export_padded(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],

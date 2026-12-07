@@ -1,6 +1,6 @@
 [package]
 name = "blaze-hlir"
-description = "Unified RVSDG-based High-Level IR between blaze-body and blaze-lir: structured If/For/While/Switch regions, functional Map/Filter/Reduce/Scan/Zip/Tile/SoaField combinator fusion, uniformity/effect verification, blaze-cir unification, and direct CPU LIR + structured MSL/WGSL lowering without Relooper"
+description = "Unified RVSDG-based High-Level IR between blaze-body and blaze-lir: structured If/For/While/Switch regions, functional Map/Filter/Reduce/Scan/Zip/Tile/SoaField combinator fusion, uniformity/effect verification, and direct CPU LIR + structured MSL/WGSL lowering without Relooper"
 publish = false
 
 version.workspace = true

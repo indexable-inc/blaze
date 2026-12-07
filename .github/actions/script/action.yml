@@ -16,6 +16,9 @@ inputs:
     description: 'Blaze release version or channel override, then BLAZE_VERSION if empty. By default, tracks R2 canary with .github/blaze-cli-version as the floor and fallback.'
     required: false
     default: ""
+  setup-blaze:
+    description: install blaze and restore caches via actions/blaze on script cache miss (set false if caller already ran actions/blaze)
+    default: "true"
   cache-store:
     description: restore incremental ~/.blaze store via actions/cache on hosted runners when scripts miss (set false if caller already restored it)
     required: false
@@ -68,7 +71,7 @@ runs:
     # `scripts/Cargo.toml` pulls `ring`/`libc` build scripts and `blaze warm-toolchain` ensures the
     # clang shelf; setting `need-clang: "true"` reuses the shared `blaze-clang-<pins/clang.json>`
     # cache (~3s on hosted, 0 ms on self-hosted NVMe) instead of downloading uncached.
-    - if: steps.nvme-restore.outputs.cache-hit != 'true'
+    - if: inputs.setup-blaze == 'true' && steps.nvme-restore.outputs.cache-hit != 'true'
       id: blaze-setup
       uses: ./.github/actions/blaze
       with:
@@ -82,7 +85,7 @@ runs:
     - if: steps.nvme-restore.outputs.cache-hit != 'true'
       shell: bash
       env:
-        BLAZE_CLI_VERSION_OVERRIDE: ${{ steps.blaze-setup.outputs.blaze-version }}
+        BLAZE_CLI_VERSION_OVERRIDE: ${{ steps.blaze-setup.outputs.blaze-version || steps.key.outputs.version }}
       run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'
     - name: save blaze-scripts to local NVMe cache
       if: runner.environment == 'self-hosted' && steps.nvme-restore.outputs.cache-hit != 'true'
@@ -118,7 +121,7 @@ runs:
         # Prune stale script cache entries untouched for >14 days to keep NVMe tidy.
         find "$cache_root" -maxdepth 1 -mindepth 1 -name 'scripts-*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
     - name: save incremental blaze store for scripts
-      if: always() && inputs.save-store == 'true' && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+      if: always() && inputs.setup-blaze == 'true' && inputs.save-store == 'true' && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
       uses: actions/cache/save@v6
       with:
         path: |

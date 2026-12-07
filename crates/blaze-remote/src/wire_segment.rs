@@ -1,5 +1,5 @@
 //! `BZS1`: OpenZL-style structured, columnar, tag-partitioned wire transport for plain store
-//! segments (`BLPS` format 3).
+//! segments (`BLPS` format 4).
 //!
 //! Why not monolithic Zstd over raw `BLPS`:
 //! - `BLPS` lays payloads in ascending 32-byte BLAKE3 key order, shuffling unrelated record types
@@ -12,8 +12,8 @@
 //!
 //! `BZS1` is a deterministic, lossless byte-for-byte bijection for canonical `BLPS` segments
 //! (`decode(encode(seg)) == seg`):
-//! 1. 64-byte header (`BZS1`, version 1, namespace, record count, tag stream count, exact raw
-//!    `BLPS` length, and claimed 32-byte `BLPS` digest).
+//! 1. 65-byte header (`BZS1`, version 2, namespace, record count, tag stream count, exact raw
+//!    `BLPS` length, claimed 32-byte `BLPS` digest, and temperature byte).
 //! 2. Raw sorted 32-byte keys (incompressible BLAKE3 hashes stored uncompressed: zero wasted
 //!    compression CPU).
 //! 3. Compressed `tags` (`[u16]`) and `lens` (`[u32]`) columns (each independently `Raw` or
@@ -31,7 +31,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_cas::plain::{ALIGN, Described, ENTRY, Entry, FOOTER, HEADER, Namespace, SEGMENT_FORMAT, SEGMENT_MOST, check_segment, record_crc};
+use blaze_cas::plain::{ALIGN, Described, ENTRY, Entry, FOOTER, HEADER, Namespace, SEGMENT_MOST, Temperature, check_segment, footer, footer_head, footer_temperature, header, record_crc};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::Tag;
 use blaze_keyed::store::StoreError;
@@ -41,13 +41,13 @@ use blaze_zstd::{CompressOpts, Level, ZstdDecoder, ZstdEncoder, ZstdError, ZstdL
 /// Wire segment magic (`BZS1`).
 pub const MAGIC: [u8; 4] = *b"BZS1";
 /// Wire segment format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Fixed header size in bytes.
-pub const WIRE_HEADER: usize = 64;
+pub const WIRE_HEADER: usize = 65;
 /// Per-tag stream directory entry size in bytes.
 pub const STREAM_DIR_ENTRY: usize = 24;
-/// Minimum valid wire segment length (empty segment: 64B header + 5B tags + 5B lens).
-pub const WIRE_MIN_LEN: u64 = 74;
+/// Minimum valid wire segment length (empty segment: 65B header + 5B tags + 5B lens).
+pub const WIRE_MIN_LEN: u64 = 75;
 /// Maximum valid wire segment length bounded above `SEGMENT_MOST` for raw fallback framing.
 pub const WIRE_MOST: u64 = SEGMENT_MOST + (64 << 20);
 /// Maximum Zstd window accepted on decode (8 MiB, matching `ZstdLimits::USUAL`).
@@ -56,7 +56,7 @@ const WINDOW_MOST: usize = 8 << 20;
 const COUNT_MOST: u32 = 1 << 26;
 /// Zero padding bytes for 16-byte `BLPS` payload alignment.
 const ZEROS: [u8; 16] = [0; 16];
-/// Domain tag of `blaze_cas::plain::check_segment`'s segment BLAKE3 digest (format 3).
+/// Domain tag of `blaze_cas::plain::check_segment`'s segment BLAKE3 digest (format 4).
 use blaze_cas::plain::SEGMENT_DIGEST as BLPS_SEGMENT_DIGEST;
 
 /// Per-stream codec selector: `Raw` avoids expansion on incompressible or tiny streams.
@@ -108,20 +108,7 @@ pub enum WireSegmentError {
     Alloc(AllocFailure),
 }
 
-macro_rules! enum_from {
-    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        $(
-            impl core::convert::From<$ty> for $name {
-                #[inline]
-                fn from(v: $ty) -> Self {
-                    Self::$variant(v)
-                }
-            }
-        )+
-    };
-}
-
-enum_from!(WireSegmentError { Segment(StoreError), Alloc(AllocFailure) });
+blaze_own::enum_from!(WireSegmentError { Segment(StoreError), Alloc(AllocFailure) });
 
 impl fmt::Display for WireSegmentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -291,17 +278,16 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         }
     }
 
-    /// Encode a canonical `BLPS` format-3 plain segment into `BZS1` columnar wire bytes.
+    /// Encode a canonical `BLPS` format-4 plain segment into `BZS1` columnar wire bytes.
     ///
     /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
     pub fn encode(&mut self, raw_blps: &[u8], out: &mut Vec<u8, A>) -> Result<(), WireSegmentError> {
         let described = check_segment(raw_blps)?;
-        if raw_blps.get(20..24) != Some(&[0u8; 4]) {
-            return Err(WireSegmentError::NonCanonical { what: "header reserved bytes 20..24 are non-zero", at: 20 });
+        if raw_blps.get(..HEADER) != Some(header(described.namespace).as_slice()) {
+            return Err(WireSegmentError::NonCanonical { what: "header differs from canonical format-4 prefix", at: 0 });
         }
-        if raw_blps.get(96..128) != Some(&[0u8; 32]) {
-            return Err(WireSegmentError::NonCanonical { what: "header reserved bytes 96..128 are non-zero", at: 96 });
-        }
+        let temperature = footer_temperature(&raw_blps[raw_blps.len() - FOOTER..])
+            .ok_or(WireSegmentError::NonCanonical { what: "invalid format-4 footer temperature", at: (raw_blps.len() - FOOTER) as u64 })?;
 
         let count = usize::try_from(described.count).map_err(|_| WireSegmentError::TooLarge {
             what: "record count",
@@ -475,6 +461,7 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
         out.try_extend_from_slice(&stream_count_u32.to_le_bytes())?;
         out.try_extend_from_slice(&raw_len.to_le_bytes())?;
         out.try_extend_from_slice(&described.digest.0)?;
+        out.try_push(temperature as u8).map_err(|r| r.why)?;
 
         out.try_extend_from_slice(self.keys_raw.as_slice())?;
         compress_column_lazy(&mut self.zstd, self.alloc, self.tags_raw.as_slice(), "tags", &mut self.scratch, out)?;
@@ -526,7 +513,7 @@ impl<A: Allocator + Copy> WireSegmentEncoder<A> {
     }
 }
 
-/// Encode a canonical `BLPS` format-3 plain segment into `BZS1` columnar wire bytes.
+/// Encode a canonical `BLPS` format-4 plain segment into `BZS1` columnar wire bytes.
 ///
 /// Deterministic: identical `BLPS` bytes always produce byte-identical `BZS1` output.
 pub fn encode_wire_segment<A: Allocator + Copy>(raw_blps: &[u8], out: &mut Vec<u8, A>, alloc: A) -> Result<(), WireSegmentError> {
@@ -534,7 +521,7 @@ pub fn encode_wire_segment<A: Allocator + Copy>(raw_blps: &[u8], out: &mut Vec<u
     encoder.encode(raw_blps, out)
 }
 
-/// Decode `BZS1` wire bytes back into the exact `BLPS` format-3 segment bytes, enforcing
+/// Decode `BZS1` wire bytes back into the exact `BLPS` format-4 segment bytes, enforcing
 /// `max_raw_len` BEFORE allocating output buffers.
 ///
 /// The caller MUST run `blaze_cas::plain::check_segment(out)` once after decoding and compare
@@ -546,7 +533,7 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<(), WireSegmentError> {
     if wire.len() < WIRE_HEADER {
-        return Err(WireSegmentError::Malformed { what: "wire segment shorter than 64-byte header", at: u64::try_from(wire.len()).unwrap_or(u64::MAX) });
+        return Err(WireSegmentError::Malformed { what: "wire segment shorter than 65-byte header", at: u64::try_from(wire.len()).unwrap_or(u64::MAX) });
     }
     let magic_slice = wire.get(0..4).ok_or(WireSegmentError::Malformed { what: "missing magic", at: 0 })?;
     let found_magic: [u8; 4] = magic_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "magic bytes", at: 0 })?;
@@ -559,6 +546,8 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     }
 
     let namespace = Namespace(read_u64(wire, 8)?);
+    let temperature = Temperature::from_code(u32::from(wire[64]))
+        .ok_or(WireSegmentError::Malformed { what: "unknown segment temperature", at: 64 })?;
     let count_u32 = read_u32(wire, 16)?;
     let stream_count_u32 = read_u32(wire, 20)?;
     let raw_len = read_u64(wire, 24)?;
@@ -784,22 +773,7 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
     out.clear();
     out.try_reserve(raw_len_usize)?;
 
-    let mut blps_header = [0u8; HEADER];
-    blps_header[0..4].copy_from_slice(b"BLPS");
-    blps_header[4..8].copy_from_slice(&SEGMENT_FORMAT.to_le_bytes());
-    blps_header[8..16].copy_from_slice(&namespace.0.to_le_bytes());
-    blps_header[16..20].copy_from_slice(&count_u32.to_le_bytes());
-    blps_header[24..32].copy_from_slice(&index_at.to_le_bytes());
-    if count > 0 {
-        if let Some(first_key) = keys_slice.get(0..32) {
-            blps_header[32..64].copy_from_slice(first_key);
-        }
-        let last_off = count.saturating_sub(1).saturating_mul(32);
-        if let Some(last_key) = keys_slice.get(last_off..last_off.saturating_add(32)) {
-            blps_header[64..96].copy_from_slice(last_key);
-        }
-    }
-    out.try_extend_from_slice(&blps_header)?;
+    out.try_extend_from_slice(&header(namespace))?;
 
     let mut index_buf: Vec<u8, A> = Vec::try_with_capacity_in(count.saturating_mul(ENTRY), alloc)?;
     let mut stream_pos: Vec<usize, A> = Vec::try_with_capacity_in(stream_count, alloc)?;
@@ -857,12 +831,7 @@ pub fn decode_wire_segment<A: Allocator + Copy>(
 
     out.try_extend_from_slice(index_buf.as_slice())?;
 
-    let mut blps_footer = [0u8; FOOTER];
-    blps_footer[0..4].copy_from_slice(b"BLPE");
-    blps_footer[4..8].copy_from_slice(&count_u32.to_le_bytes());
-    blps_footer[8..16].copy_from_slice(&index_at.to_le_bytes());
-    blps_footer[16..48].copy_from_slice(&digest_arr);
-    out.try_extend_from_slice(&blps_footer)?;
+    out.try_extend_from_slice(&footer(footer_head(temperature, count_u32, index_at), ContentId(digest_arr)))?;
 
     if u64::try_from(out.len()).unwrap_or(u64::MAX) != raw_len {
         return Err(WireSegmentError::Malformed { what: "reconstructed segment length mismatch", at: 24 });
@@ -886,7 +855,7 @@ struct VerifiedRecord {
     loc: PayloadLoc,
 }
 
-/// A `BZS1` wire segment decoded and verified ONCE against the exact canonical `BLPS` format-3
+/// A `BZS1` wire segment decoded and verified ONCE against the exact canonical `BLPS` format-4
 /// BLAKE3 digest (streaming over header, payloads, alignment padding, sorted index entries, and
 /// footer) WITHOUT materializing a redundant contiguous `BLPS` copy in RAM.
 pub struct VerifiedWireSegment<'w, A: Allocator + Copy> {
@@ -923,7 +892,7 @@ impl<'w, A: Allocator + Copy> VerifiedWireSegment<'w, A> {
     }
 }
 
-/// Decode `BZS1` wire bytes and verify the exact canonical `BLPS` format-3 BLAKE3 digest and
+/// Decode `BZS1` wire bytes and verify the exact canonical `BLPS` format-4 BLAKE3 digest and
 /// sorted-key invariants in one pass, WITHOUT allocating a second whole-segment `BLPS` buffer.
 ///
 /// The caller MUST still compare `verified.described().digest`, `count`, `index_at`, and
@@ -935,7 +904,7 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     alloc: A,
 ) -> Result<VerifiedWireSegment<'w, A>, WireSegmentError> {
     if wire.len() < WIRE_HEADER {
-        return Err(WireSegmentError::Malformed { what: "wire segment shorter than 64-byte header", at: u64::try_from(wire.len()).unwrap_or(u64::MAX) });
+        return Err(WireSegmentError::Malformed { what: "wire segment shorter than 65-byte header", at: u64::try_from(wire.len()).unwrap_or(u64::MAX) });
     }
     let magic_slice = wire.get(0..4).ok_or(WireSegmentError::Malformed { what: "missing magic", at: 0 })?;
     let found_magic: [u8; 4] = magic_slice.try_into().map_err(|_| WireSegmentError::Malformed { what: "magic bytes", at: 0 })?;
@@ -948,6 +917,8 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     }
 
     let namespace = Namespace(read_u64(wire, 8)?);
+    let temperature = Temperature::from_code(u32::from(wire[64]))
+        .ok_or(WireSegmentError::Malformed { what: "unknown segment temperature", at: 64 })?;
     let count_u32 = read_u32(wire, 16)?;
     let stream_count_u32 = read_u32(wire, 20)?;
     let raw_len = read_u64(wire, 24)?;
@@ -1170,22 +1141,7 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     // Stream the exact canonical BLPS bytes through BLAKE3 without copying payloads into a second
     // whole-segment buffer.
     let mut hasher = Hasher::new(BLPS_SEGMENT_DIGEST);
-    let mut blps_header = [0u8; HEADER];
-    blps_header[0..4].copy_from_slice(b"BLPS");
-    blps_header[4..8].copy_from_slice(&SEGMENT_FORMAT.to_le_bytes());
-    blps_header[8..16].copy_from_slice(&namespace.0.to_le_bytes());
-    blps_header[16..20].copy_from_slice(&count_u32.to_le_bytes());
-    blps_header[24..32].copy_from_slice(&index_at.to_le_bytes());
-    if count > 0 {
-        if let Some(first_key) = keys_slice.get(0..32) {
-            blps_header[32..64].copy_from_slice(first_key);
-        }
-        let last_off = count.saturating_sub(1).saturating_mul(32);
-        if let Some(last_key) = keys_slice.get(last_off..last_off.saturating_add(32)) {
-            blps_header[64..96].copy_from_slice(last_key);
-        }
-    }
-    hasher.update(&blps_header);
+    hasher.update(&header(namespace));
 
     let mut index_buf: Vec<u8, A> = Vec::try_with_capacity_in(count.saturating_mul(ENTRY), alloc)?;
     let mut records: Vec<VerifiedRecord, A> = Vec::try_with_capacity_in(count, alloc)?;
@@ -1252,11 +1208,7 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     }
     hasher.update(index_buf.as_slice());
 
-    let mut blps_footer_prefix = [0u8; 16];
-    blps_footer_prefix[0..4].copy_from_slice(b"BLPE");
-    blps_footer_prefix[4..8].copy_from_slice(&count_u32.to_le_bytes());
-    blps_footer_prefix[8..16].copy_from_slice(&index_at.to_le_bytes());
-    hasher.update(&blps_footer_prefix);
+    hasher.update(&footer_head(temperature, count_u32, index_at));
 
     let computed = hasher.finish();
     if computed != claimed {
@@ -1313,6 +1265,48 @@ mod tests {
     }
 
     #[test]
+    fn format_four_preserves_every_temperature_and_refuses_noncanonical_headers() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for records in [&[][..], &[(Tag(7), &b"temperature payload"[..])][..]] {
+            let mut raw = make_segment(records, alloc);
+            let foot_at = raw.len() - FOOTER;
+            let digest_at = raw.len() - 32;
+            for (temperature, magic) in [(Temperature::Cold, *b"BLE0"), (Temperature::Warm, *b"BLE1"), (Temperature::Hot, *b"BLE2")] {
+                raw.as_mut_slice()[foot_at..foot_at + 4].copy_from_slice(&magic);
+                let digest = ContentId::of(BLPS_SEGMENT_DIGEST, &raw.as_slice()[..digest_at]);
+                raw.as_mut_slice()[digest_at..].copy_from_slice(&digest.0);
+                let described = check_segment(raw.as_slice()).expect("format-4 segment");
+                assert_eq!(footer_temperature(&raw.as_slice()[foot_at..]), Some(temperature));
+                assert_eq!(&footer_head(temperature, described.count, described.index_at)[..4], &magic);
+
+                let mut wire = OwnVec::new_in(alloc);
+                encode_wire_segment(raw.as_slice(), &mut wire, alloc).expect("encode temperature");
+                assert_eq!(wire.as_slice()[64], temperature as u8);
+                let mut decoded = OwnVec::new_in(alloc);
+                decode_wire_segment(wire.as_slice(), raw.len() as u64, &mut decoded, alloc).expect("decode temperature");
+                assert_eq!(decoded.as_slice(), raw.as_slice());
+                let verified = decode_wire_segment_verified(wire.as_slice(), raw.len() as u64, alloc).expect("verify temperature");
+                assert_eq!(verified.described(), described);
+
+                wire.as_mut_slice()[64] = 3;
+                assert!(matches!(decode_wire_segment(wire.as_slice(), SEGMENT_MOST, &mut decoded, alloc), Err(WireSegmentError::Malformed { what: "unknown segment temperature", at: 64 })));
+                assert!(matches!(decode_wire_segment_verified(wire.as_slice(), SEGMENT_MOST, alloc), Err(WireSegmentError::Malformed { what: "unknown segment temperature", at: 64 })));
+            }
+
+            // Recompute the digest so the canonicality check, not integrity, rejects each byte.
+            for at in 16..HEADER {
+                raw.as_mut_slice()[at] = 1;
+                let digest = ContentId::of(BLPS_SEGMENT_DIGEST, &raw.as_slice()[..digest_at]);
+                raw.as_mut_slice()[digest_at..].copy_from_slice(&digest.0);
+                check_segment(raw.as_slice()).expect("valid but noncanonical reserved header");
+                let mut wire = OwnVec::new_in(alloc);
+                assert!(matches!(encode_wire_segment(raw.as_slice(), &mut wire, alloc), Err(WireSegmentError::NonCanonical { .. })));
+                raw.as_mut_slice()[at] = 0;
+            }
+        }
+    }
+
+    #[test]
     fn previous_magic_and_version_are_refused() {
         let alloc = blaze_own::testing::heap().alloc();
         let raw = make_segment(&[(Tag(7), b"hello blaze wire segment")], alloc);
@@ -1330,10 +1324,10 @@ mod tests {
         bad_v0.as_mut_slice()[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert!(matches!(decode_wire_segment(bad_v0.as_slice(), SEGMENT_MOST, &mut out, alloc), Err(WireSegmentError::UnsupportedVersion { found: 0, wanted: VERSION })));
 
-        let mut bad_v2 = OwnVec::new_in(alloc);
-        bad_v2.extend_from_slice(wire.as_slice());
-        bad_v2.as_mut_slice()[4..8].copy_from_slice(&2u32.to_le_bytes());
-        assert!(matches!(decode_wire_segment(bad_v2.as_slice(), SEGMENT_MOST, &mut out, alloc), Err(WireSegmentError::UnsupportedVersion { found: 2, wanted: VERSION })));
+        let mut bad_v1 = OwnVec::new_in(alloc);
+        bad_v1.extend_from_slice(wire.as_slice());
+        bad_v1.as_mut_slice()[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(decode_wire_segment(bad_v1.as_slice(), SEGMENT_MOST, &mut out, alloc), Err(WireSegmentError::UnsupportedVersion { found: 1, wanted: VERSION })));
     }
 
     #[test]

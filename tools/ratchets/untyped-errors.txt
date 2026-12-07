@@ -6,18 +6,19 @@
 # counted as it stood at the base (AGENTS.md errors-name-the-thing). Written by
 # scripts/src/bin/untyped.rs (`{"command": "write"}`), checked in CI.
 # crate	string	str	boxed	anyhow	aliases
+blaze-air	2	0	0	0	0
 blaze-audit	4	0	0	0	0
 blaze-build	0	1	0	0	0
 blaze-build-script	0	1	0	0	0
 blaze-cas	1	2	0	0	0
 blaze-cbor	0	1	0	0	0
 blaze-check	19	0	0	0	0
-blaze-cli	28	80	0	0	6
+blaze-cli	36	84	0	0	6
 blaze-core	4	1	0	0	0
 blaze-emit	0	24	0	0	0
 blaze-export	0	1	0	0	0
 blaze-fmt	1	7	0	0	0
-blaze-ladder	1	16	0	0	0
+blaze-ladder	1	15	0	0	0
 blaze-launch	1	0	0	0	0
 blaze-launch-rt	11	2	0	0	1
 blaze-launcher	3	0	0	0	0

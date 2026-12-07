@@ -611,6 +611,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// The steps of every finding's why-chain (`PendingDiag::why` ranges into it), in the
     /// order asked; exported at writeback as the record's `why` column.
     pub why_steps: Vec<crate::diag::PendingWhyStep, Alloc<'a>>,
+    alias_work: Vec<(Ty, bool), Alloc<'a>>,
+    alias_done: HashMap<Ty, Ty, Alloc<'a>>,
+    alias_items: Vec<Ty, Alloc<'a>>,
     /// Each one-segment value path that did not resolve, and its context's expectation: the
     /// holes `rules::suggest` ranks fixes for at writeback (empty in a body with none).
     pub named_holes: Vec<(ExprId, Expectation), Alloc<'a>>,
@@ -837,6 +840,9 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             capture_proj_rows: Vec::new_in(alloc),
             diags: Vec::new_in(alloc),
             why_steps: Vec::new_in(alloc),
+            alias_work: Vec::new_in(alloc),
+            alias_done: HashMap::new_in(alloc),
+            alias_items: Vec::new_in(alloc),
             named_holes: Vec::new_in(alloc),
             dyn_seen: Vec::new_in(alloc),
             errors: 0,
@@ -1937,6 +1943,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(found.map(|opaque| CheckError::OpaqueHiddenUnknown { opaque, trait_ }))
     }
 
+    pub(crate) fn method_goal_may_hold(&mut self, goal: Goal) -> Result<bool, Stop> {
+        let Goal::Trait { trait_, .. } = goal else { return self.ty.may_hold(goal, &mut self.reads) };
+        let defining = &self.defining;
+        let skip = |k| defining.iter().any(|&(d, _)| d == k);
+        let (answer, opaque) = self.ty.probe_answer(goal, &skip, &mut self.reads)?;
+        if let Some(opaque) = opaque {
+            return Err(CheckError::OpaqueHiddenUnknown { opaque, trait_ }.into());
+        }
+        Ok(answer != blaze_solve::Answer::No)
+    }
+
     /// [`Machine::why_chain`] for an undecided goal (`TypeCtx::why_maybe_chain`): the chain to
     /// the first goal under `goal` undecided by itself, its steps appended to `why_steps`;
     /// `None`, and no step, when the goal is decided under the walk.
@@ -2111,7 +2128,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         if root != raw_root && self.ty.ty_flags(root).is_empty() {
             return Ok(root);
         }
-        let mut selected_without_progress = false;
         if flags.has(TyFlags::HAS_INFER) && matches!(self.ty.view(root), TyView::Infer(_) | TyView::ConstInfer(_)) {
             if matches!(usage, AliasUse::Equality) {
                 return Ok(root);
@@ -2124,10 +2140,34 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             root = resolved;
         }
 
-        // Keep solved projections local to this walk: a later relation may bind a variable.
-        let mut work: Vec<(Ty, bool), Alloc<'a>> = Vec::new_in(self.alloc);
-        let mut done = HashMap::new_in(self.alloc);
-        let mut items = Vec::new_in(self.alloc);
+        if let TyView::Alias { trait_, name, args } = self.ty.view(root)
+            && self.ty.list_flags(args).is_empty()
+        {
+            return self.projection_for_use(root, trait_, args, name, usage);
+        }
+        // Check out the buffers so a recursive walk entered by selection has its own state.
+        let mut work = core::mem::replace(&mut self.alias_work, Vec::new_in(self.alloc));
+        let mut done = core::mem::replace(&mut self.alias_done, HashMap::new_in(self.alloc));
+        let mut items = core::mem::replace(&mut self.alias_items, Vec::new_in(self.alloc));
+        let result = self.normalize_alias_tree(root, usage, &mut work, &mut done, &mut items);
+        work.clear();
+        done.clear();
+        items.clear();
+        self.alias_work = work;
+        self.alias_done = done;
+        self.alias_items = items;
+        result
+    }
+
+    fn normalize_alias_tree(
+        &mut self,
+        root: Ty,
+        usage: AliasUse,
+        work: &mut Vec<(Ty, bool), Alloc<'a>>,
+        done: &mut HashMap<Ty, Ty, Alloc<'a>>,
+        items: &mut Vec<Ty, Alloc<'a>>,
+    ) -> Result<Ty, Stop> {
+        let mut selected_without_progress = false;
         work.push((root, false));
         while let Some((raw, expanded)) = work.pop() {
             let t = self.ty.shallow_resolve(raw);
@@ -2156,19 +2196,19 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             if !expanded {
                 work.push((t, true));
-                self.push_normalization_children(view, &mut work);
+                self.push_normalization_children(view, work);
                 continue;
             }
             let replacement = match view {
                 TyView::Alias { trait_, name, args } => {
-                    let args = self.normalized_list(args, &done, &mut items)?;
+                    let args = self.normalized_list(args, done, items)?;
                     self.projection_for_use(t, trait_, args, name, usage)?
                 }
-                other => self.rebuild_normalized(t, other, &done, &mut items)?,
+                other => self.rebuild_normalized(t, other, done, items)?,
             };
             done.insert(t, replacement);
         }
-        Ok(self.normalized_child(root, &done))
+        Ok(self.normalized_child(root, done))
     }
 
     fn projection_for_use(&mut self, original: Ty, trait_: ItemKey, args: TyList, name: Name, usage: AliasUse) -> Result<Ty, Stop> {
@@ -3407,7 +3447,7 @@ pub(crate) fn children(node: PNode, types: PTys<'_>, out: &mut Vec<PTy, Alloc<'_
 
 #[cfg(test)]
 #[test]
-fn normalization_follows_a_variable_bound_to_a_projection() {
+fn normalization_reuses_scratch_after_projection_bindings_change() {
     use crate::fixture::{Bb, Fx};
     use blaze_solve::Tys as _;
     use blaze_solve::term::Ty as SolverTy;
@@ -3418,7 +3458,9 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     let trait_ = world.tr("HasOutput", 1, std::vec![], &["Output"]);
     let boolean = world.ty(PNode::Bool);
     let byte = world.u8();
+    let word = world.u16();
     world.imp("HasOutput for bool", 0, boolean, Some((trait_, &[])), &[("Output", byte)], std::vec![]);
+    world.imp("HasOutput for u8", 0, byte, Some((trait_, &[])), &[("Output", word)], std::vec![]);
     world.finish();
 
     let mut body = Bb::new();
@@ -3435,14 +3477,30 @@ fn normalization_follows_a_variable_bound_to_a_projection() {
     // Applying a solver response structurally can bind the variable to the projection itself.
     let args = m.mk_list(&[boolean]).unwrap();
     let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args }).unwrap();
+    assert_eq!(m.try_structurally_resolve(alias), Ok(byte));
+    assert_eq!(m.alias_done.capacity(), 0, "a root alias with clean arguments needs no map");
+    let word = m.mk(TyView::Uint(crate::ids::UintTy::U16)).unwrap();
+    // Reserve more than these walks need so replacing any buffer changes its capacity.
+    m.alias_work.reserve(64);
+    m.alias_done.reserve(64);
+    m.alias_items.reserve(64);
+    let capacity = (m.alias_work.capacity(), m.alias_done.capacity(), m.alias_items.capacity());
     let mut deferred = Vec::new_in(alloc);
-    assert!(m.ty.terms.unify(SolverTy(var.0), SolverTy(alias.0), Relate::Structural, &mut deferred).unwrap());
-    assert!(deferred.is_empty());
-    assert_eq!(m.ty.shallow_resolve(var), alias);
+    for (input, output) in [(boolean, byte), (byte, word), (boolean, byte)] {
+        let snap = m.ty.snapshot();
+        let args = m.mk_list(&[input]).unwrap();
+        let alias = m.mk(TyView::Alias { trait_, name: Name::of("Output"), args }).unwrap();
+        assert!(m.ty.terms.unify(SolverTy(var.0), SolverTy(alias.0), Relate::Structural, &mut deferred).unwrap());
+        assert!(deferred.is_empty());
+        assert_eq!(m.ty.shallow_resolve(var), alias);
 
-    let elements = m.mk_list(&[boolean, byte, byte]).unwrap();
-    let expected = m.mk(TyView::Tuple(elements)).unwrap();
-    assert_eq!(m.try_structurally_resolve(tuple), Ok(expected));
+        let elements = m.mk_list(&[boolean, output, output]).unwrap();
+        let expected = m.mk(TyView::Tuple(elements)).unwrap();
+        assert_eq!(m.try_structurally_resolve(tuple), Ok(expected));
+        assert_eq!((m.alias_work.capacity(), m.alias_done.capacity(), m.alias_items.capacity()), capacity);
+        assert!(m.alias_work.is_empty() && m.alias_done.is_empty() && m.alias_items.is_empty());
+        m.ty.rollback_to(snap);
+    }
 }
 
 #[cfg(test)]

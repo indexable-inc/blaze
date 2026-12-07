@@ -84,7 +84,7 @@ Apply the steps in order to each allocator parameter or field. The first step th
    about 670 MIXED each) are not exceptions: a frame there grows garbage for a command (risk 1).
 6. **A generic `alloc: A`** (`A: Allocator + Copy`), ARENA or ARENA\*: used only in locals,
    the type parameter goes and it becomes `arena: Arena<'a>`; a parameter of a struct the
-   function returns or stores (`MemOptOutput<A>`) converts with that struct when every
+   function returns or stores (`MemSsaOutput<A>`) converts with that struct when every
    construction is ARENA, else both stay generic. JUDGEMENT: 350 parameters, 207 in blaze-lir.
 7. **A `frame: &'f Frame` parameter** used only to allocate becomes `arena: Arena<'f>` (the
    caller writes `frame.arena()`; the driver does this at resolved call sites); one that also

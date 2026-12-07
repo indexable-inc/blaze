@@ -102,6 +102,42 @@ enum Pass {
     Nothing,
 }
 
+#[cfg(test)]
+#[test]
+fn picking_a_method_only_evaluates_each_matched_candidate_once() {
+    use crate::fixture::{Bb, Fx};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut fx = Fx::new();
+    let p0 = fx.param(0);
+    let byte = fx.u8();
+    let missing = fx.tr("Missing", 1, std::vec![], &[]);
+    let bad = fx.tr("Bad", 1, std::vec![], &[]);
+    let good = fx.tr("Good", 1, std::vec![], &[]);
+    let bad_item = fx.trait_fn(bad, "pick", true, &[p0], byte);
+    let good_item = fx.trait_fn(good, "pick", true, &[p0], byte);
+    let clause = fx.bound(missing, &[byte]);
+    fx.imp("Bad for u8", 0, byte, Some((bad, &[])), &[], std::vec![clause]);
+    fx.imp("Good for u8", 0, byte, Some((good, &[])), &[], std::vec![]);
+    fx.use_trait(bad);
+    fx.use_trait(good);
+    fx.finish();
+
+    let mut body = Bb::new();
+    let root = body.bool();
+    let mut cx = crate::InferCtx::analysis_in(alloc);
+    let reads = crate::world::Reads::new_in(&fx, alloc);
+    let mut machine = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, crate::machine::Plant::None, alloc).unwrap();
+    let recv = machine.common.u8_;
+    let pick = machine.probe_method(recv, Name::of("pick"), ScopeId(0)).unwrap();
+    assert!(matches!(pick, Ok(pick) if pick.cand.item == good_item && pick.cand.item != bad_item));
+    let mut solve = crate::asks::Solve::default();
+    machine.ty.add_solver_counts(&mut solve);
+    // The failed trait and the applicable trait each get one root evaluation.
+    // Either an eager why_no or a second hidden-stall evaluation increases this count.
+    assert_eq!(solve.stats.evaluations, 2);
+}
+
 /// The probe's answer.
 struct Pick<'a> {
     cand: Cand,
@@ -522,14 +558,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // inferred) keeps it, as rustc's `predicate_may_hold` does.
         if let Some(tr) = c.trait_ {
             let goal = Goal::Trait { trait_: tr, args: parent };
-            if !self.ty.may_hold(goal, &mut self.reads)? {
+            if !self.method_goal_may_hold(goal)? {
                 return Ok(None);
-            }
-            // If `may_hold` stayed undecided solely because an auto-trait goal stalled on an
-            // unrevealed opaque type (`impl Trait`), surface `OpaqueHiddenUnknown` so the driver
-            // reveals the defining body and retries before picking a method candidate.
-            if let Some(gap) = self.hidden_stall(goal)? {
-                return Err(gap.into());
             }
         } else if !self.impl_clauses_may_hold(c.container, parent, cause)? {
             return Ok(None);
@@ -588,11 +618,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let wc = self.reads.predicates(imp)?;
         for &clause in wc.clauses.iter() {
             let Some(goal) = self.clause_goal(wc.types, clause, args, cause)? else { continue };
-            if !self.ty.may_hold(goal, &mut self.reads)? {
+            if !self.method_goal_may_hold(goal)? {
                 return Ok(false);
-            }
-            if let Some(gap) = self.hidden_stall(goal)? {
-                return Err(gap.into());
             }
         }
         Ok(true)

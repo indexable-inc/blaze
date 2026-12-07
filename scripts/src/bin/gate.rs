@@ -57,12 +57,15 @@ const MOST_SECONDS: u64 = 3600;
 /// How many of a failure's last lines are printed under it.
 const TAIL: usize = 12;
 
-/// The steps of the `ci` job allowed to run an extra check outside the list, each with why.
-const CI_ONLY_STEPS: [(&str, &str); 0] = [];
+/// The steps of the `ci` job allowed to perform CI-only work outside the gate list, each with why.
+const CI_ONLY_STEPS: [(&str, &str); 1] = [
+    ("compute affected workspace crates", "produces GitHub Actions outputs used by the later test step"),
+];
 
 /// The scripts `blaze.yaml` may call directly, each with why it is not a row of `tools/gate.txt`.
-const CI_ONLY_SCRIPTS: [(&str, &str); 1] = [
+const CI_ONLY_SCRIPTS: [(&str, &str); 2] = [
     ("gate", "the runner itself, called by the `ci` job's gate step"),
+    ("changed", "calculates affected workspace crates for GitHub Actions outputs used by the later test step"),
 ];
 
 /// Why the list or the workflow is refused (rule 19: each names the file and line).

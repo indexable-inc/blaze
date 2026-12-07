@@ -1,6 +1,96 @@
 use super::*;
 
 #[test]
+fn item_topology_round_trips_as_a_preorder_forest() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let file = ZirFile::parse("mod nest { fn left() {} mod inner { fn leaf() {} } } fn right() {}")
+            .expect("nested items parse");
+        assert_eq!(file.item_parent.as_slice(), &[NONE, 0, 0, 2, NONE]);
+        let tree = file.item_bp_tree();
+        assert_eq!(tree.len(), 5);
+        assert_eq!(file.item_first_child(0), Some(1));
+        assert_eq!(file.item_next_sibling(1), Some(2));
+        assert_eq!(file.item_next_sibling(0), Some(4));
+        assert_eq!(file.item_parent(0), None);
+        assert_eq!(file.item_subtree_size(0), 4);
+        assert_eq!(file.item_depth(3), 2);
+        assert_eq!(file.item_lca(1, 3), Some(0));
+        assert_eq!(file.item_lca(3, 4), None);
+        let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
+        let view = ZirView::read(&bytes).expect("reopen BPT1");
+        assert!(view == file.view());
+        let reopened = view.item_bp_tree();
+        for (i, &parent) in view.item_parent.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(reopened.parent(i).unwrap_or(NONE), parent);
+            assert_eq!(reopened.first_child(i), tree.first_child(i));
+            assert_eq!(reopened.next_sibling(i), tree.next_sibling(i));
+            assert_eq!(reopened.subtree_size(i), tree.subtree_size(i));
+            assert_eq!(reopened.depth(i), tree.depth(i));
+            for j in 0..tree.len() {
+                assert_eq!(reopened.lca(i, j), tree.lca(i, j));
+            }
+        }
+        file.drop_with(alloc);
+    }
+}
+
+#[test]
+fn empty_files_and_deferred_bodies_have_independent_forests() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let empty = ZirFile::parse("").expect("empty source");
+        let bytes = blaze_format::to_bytes(&empty, blaze_format::Own(alloc));
+        let view = ZirView::read(&bytes).expect("reopen empty forest");
+        assert!(view == empty.view());
+        assert!(view.item_bp_tree().is_empty());
+        assert!(empty.item_bp_tree().is_empty());
+        empty.drop_with(alloc);
+
+        let outlined = lower_file(b"fn outer() { fn local() {} local(); } fn next() {} const VALUE: i64 = 3;",
+            Edition::CURRENT, Extensions::NONE).expect("outline source");
+        assert_eq!(outlined.item_parent.as_slice(), &[NONE, NONE, NONE]);
+        assert_eq!(outlined.item_next_sibling(0), Some(1));
+        assert_eq!(outlined.item_subtree_size(0), 1);
+        let body = outlined.lower_body(ItemIdx(0)).expect("lower deferred body");
+        assert_eq!(body.file.item_name_text(0), "local");
+        assert_eq!(body.file.item_bp_tree().len(), 1);
+        assert_eq!(body.file.item_parent(0), None);
+        let bytes = blaze_format::to_bytes(&body.file, blaze_format::Own(alloc));
+        let view = ZirView::read(&bytes).expect("reopen body topology");
+        assert!(view == body.file.view());
+        assert_eq!(view.item_subtree_size(0), 1);
+        match outlined.lower_body(ItemIdx(2)) {
+            Err(error) => assert!(matches!(error, ParseError::NotBody(ItemIdx(2)))),
+            Ok(slab) => {
+                slab.drop_with(alloc);
+                panic!("expected NotBody for the const item");
+            }
+        }
+        body.file.drop_with(alloc);
+        outlined.drop_with(alloc);
+    }
+}
+
+#[test]
+fn record_rejects_bad_bpt1_encoding_and_parent_disagreement() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut file = ZirFile::parse("mod outer { fn nested() {} }").expect("nested item");
+        file.item_parent[1] = NONE;
+        let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
+        assert!(matches!(ZirView::read(&bytes),
+            Err(ZirRecordError::Invalid("BPT1 parent disagrees with item directory"))));
+        file.item_parent[1] = 0;
+        file.item_bp_bytes[0] = 0;
+        let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
+        assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("BPT1 encoding"))));
+        file.drop_with(alloc);
+    }
+}
+
+#[test]
 fn dispatch_syntax_survives_the_record() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {

@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: A producer's identity (decision D105) is a digest handed down from the entry in one table, never a version string a person bumps. Subject keys say what is asked; the producer enters where a result is cached (the drive's task key, the kept-expansion key, the code key), taken as an argument. Piece 1 derives a row from the binary's build id; piece 2 from the source of the crates its producer is made of, found from the manifests at build time (built for the code builder's row; the other rows wait for their producing functions to leave blaze-cli); when blaze builds blaze, from the producer function's code identity by reflection. A ratchet counts typed-in producer strings and only falls.
+summary: Producer identities are derived from the running binary’s linker build ID and build configuration. Subject keys identify the request and producer rows identify the code that made the cached result. Per-function code identity remains the planned finer-grained source.
 date: 2026-11-16
 ---
 # Producer identity
@@ -13,12 +13,7 @@ producer row is derived from the running binary's linker build identity (`Host::
 `bstd::host::build_id_self`) mixed with build configuration (`CARGO_PKG_VERSION`, `pins/toolchain`,
 target arch/OS, `debug_assertions`, and optional `BLAZE_GIT_SHA`). Earlier piece-2 source-closure
 wiring (`CODE_BUILDER_SOURCE`) was retired along with `blaze-cli`'s build script; per-function code
-identity by reflection remains the long-term end state when blaze builds blaze. Every other row is the
-binary's linker id (piece 1) until its producing function moves out of blaze-cli: a row that
-held blaze-cli's own files alone (`producer-own`) let two builds of blaze write different
-`CrateScope` bytes under one key, because the function called crates in no row and the binary's
-features change what it makes. blaze-producers refuses `producer-own` by name, and a row takes a
-source digest only when its producing function is in a crate that names the row.
+identity by reflection remains the long-term plan.
 
 ## The problem
 
@@ -88,63 +83,7 @@ ever stale. The three strings are deleted in one batch:
 - blaze-cli: `BODY_CHECKER` and `home::tool_of` go; `home::tool(&Producers)`; the producer test
   plants one row (`Producers::planted_for_tests(Row::BodyChecker, ..)`).
 
-## Piece 2: one row per producer
-
-**What a row is.** The digest of the source of the crates the producer is made of: its root
-crates and every workspace crate they depend on, transitively (normal and build dependencies;
-dev-dependencies are not in the binary); for a dependency from outside the workspace, its name,
-version and checksum from `Cargo.lock`; every file under the pins folder (`pins/`, the pinned toolchain's facts, which blaze-pins
-includes from outside its own directory).
-
-**Which crates are roots.** Declared in the root crate's own manifest, never in a list kept
-elsewhere:
-
-```toml
-[package.metadata.blaze]
-# The producers this crate's code makes values for (docs/plan/design/producer-id.md).
-producer = ["expander"]
-```
-
-Roots: blaze-expand and blaze-proc-macro (`expander`), blaze-lower (`lowering`), blaze-ladder
-(`body-checker`, `code-builder`), blaze-scope and blaze-world (`names`), and blaze-drive (every
-row: it writes every record's envelope and read list). A row with no root, or a name that is no
-row (or `whole`), is a typed refusal of the build. The build settings that change what code
-computes (the target, debug assertions) are mixed into the row.
-
-This doc and remote-read.md's "End state: what a record's key says about its producer" are one
-concept: its world (a) stage ids (pieces 2 to 4: a script, a stamp crate, a build entry) are
-this build step and table; its piece 1 (producers in the drive) is "The drive" below.
-
-**How it is computed.** blaze-cli's build script, a thin driver over the sans-IO core in
-blaze-producers (a build-dependency of blaze-cli alone; its `Walk` asks for a file or a listing
-by workspace-relative path and the driver answers, tested on an in-memory tree). It finds the
-workspace root, reads every member's manifest, follows `path` and `workspace = true`
-dependencies, and digests the row: for each crate in the closure, sorted by directory, every file
-under it except its top-level `tests/`, `benches/`, `examples/` and `target/` and any name
-starting with `.`, sorted by relative path, each as (path, length, bytes); then the
-`[workspace.dependencies]` entries the closure names, `[workspace.package] edition`, the lock
-rows (name, version, source, checksum) of every outside crate reached, and the files under
-`pins/`. A lock row with no source is a path crate (a `[patch]` under vendor/) and is digested by
-its files; an `optional = true` dependency the lock lacks is not built and not an input. A
-failure stops the build, naming what. Nothing of the machine (rule 25). It writes
-`$OUT_DIR/code_builder_producer.rs` and `cargo::rerun-if-changed` for what it read.
-
-**How often it reruns.** Every crate in a closure is already a dependency of blaze-cli, so an
-edit to its source recompiles blaze-cli anyway; the step adds a recompile only for a non-Rust
-file under a watched `src` and for the manifest of a crate outside every closure. Its run is one
-listing and one BLAKE3 pass over the closures' files (about 8 MB of source on 2026-11-16).
-
-Why a build script: it is the one step that sees the source as the binary is built, and only
-the entry depends on its output, so an edit to any crate reruns one script and recompiles only
-the crate that is recompiled anyway. It runs in blaze's deterministic sandbox, which serves a workspace member the workspace
-above `/workspace/<member dir>` (decision D96); every file it reads is in its read list, so it
-reruns exactly when a file of a closure changes.
-
-**What it cannot do at crate grain** (said, not written around): blaze-lower depends on
-blaze-typeck and blaze-scope, so an edit to the checker moves the lowering's row too; blaze-ladder
-holds both the front end (front2) and the run path, so the body checker's and the code builder's
-rows both move with either; the `#[cfg(test)]` files in `src/` count. Each over-approximates (a
-needless miss, never a stale answer). Splitting a crate sharpens its row with no change here.
+## Producer rows in the drive
 
 **The drive.** The drive's `Tool` stops holding the build id for kinds that have a row: the
 command's config holds a tool per kind (`tools: [Tool; KINDS]`, each the record forms' magics and
@@ -159,9 +98,8 @@ The row becomes the code identity of the producer's entry function by reflection
 `fn_info(f).code_id` is a constant):
 `Producers::of_code(&[(Row, ContentId)])`, the ids made in the entry by
 `fn_info(blaze_expand::expand).code_id` and its siblings. The seam is the one call in
-blaze-cli `src/producers.rs` that makes the table: the build script's digest goes and that call
-changes, nothing else. That is finer than crate grain (a function's identity is its callees'
-Merkle graph), and the over-approximations above go.
+blaze-cli `src/producers.rs` that makes the table: the table switches from linker build IDs to per-function code identities. That is finer than crate grain (a function's identity is its callees'
+Merkle graph), so unrelated code changes can reuse cached records.
 
 ## The gate
 

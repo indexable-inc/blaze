@@ -24,7 +24,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_emit::{Code, Isa, Os, emit};
+use blaze_emit::{Arch, Isa, Named, Names, Os, Outside, RecordEmitError, RoutinePlaces, emit_opt_record_measured};
 use blaze_launch_rt::exec::Executable;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::{BlockKind, Conv};
@@ -43,7 +43,7 @@ pub enum ReadBackError {
     /// The record breaks its form (a relocation past its allocation, a bad local).
     Record { why: &'static str },
     Build(blaze_lir::BuildError),
-    Emit(blaze_emit::EmitError),
+    Emit(RecordEmitError),
     /// The harness emits arm64 code and runs it here: this host is not arm64.
     NotArm64Host,
 }
@@ -66,6 +66,18 @@ impl core::error::Error for ReadBackError {}
 impl From<LayoutError> for ReadBackError {
     fn from(e: LayoutError) -> ReadBackError {
         ReadBackError::Layout(e)
+    }
+}
+
+struct ReadBackNames;
+
+impl Names for ReadBackNames {
+    fn name(&self, _: Outside) -> Option<Named<'_>> {
+        None
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        RoutinePlaces::NONE
     }
 }
 
@@ -99,8 +111,8 @@ fn int_ty(bytes: u64) -> Option<(Ty, u8)> {
 }
 
 /// The value of type `ty` that `record` holds, read back through emitted code (module doc).
-/// Its scratch (the placed allocations, the function, its code) and the leaves it returns are
-/// in `layouts`' allocator.
+/// The placed allocations, LIR function and returned leaves use `layouts`' allocator.
+/// Emission uses `cx.scratch`.
 pub fn read_back<A: Allocator + Clone>(
     ty: PTy,
     record: &DataRecord<A>,
@@ -263,17 +275,21 @@ pub fn read_back<A: Allocator + Clone>(
     }
     b.ret(&[]);
     let func = b.finish_verified().map_err(ReadBackError::Build)?;
-    let mut code = Code::new_in(alloc.clone());
-    // Every Apple M-series core implements FEAT_LSE; the function has no atomics anyway.
-    emit(func.verified(), &[], Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }, &mut code)
-        .map_err(ReadBackError::Emit)?;
-    if !code.fixups.is_empty() || !code.relocs.is_empty() {
-        return Err(ReadBackError::Record { why: "a read-back function with words to place (it calls nothing)" });
-    }
     if !cfg!(target_arch = "aarch64") {
         return Err(ReadBackError::NotArm64Host);
     }
-    let exec = Executable::written(code.bytes.len(), 0, |o, _| o.copy_from_slice(&code.bytes))
+    let isa = Isa {
+        arch: Arch::Arm64,
+        lse: cfg!(target_os = "macos"),
+        os: if cfg!(target_os = "macos") { Os::MacOs } else { Os::Linux },
+    };
+    let (emitted, _, _) =
+        emit_opt_record_measured(func.verified(), &ReadBackNames, &RoutinePlaces::NONE, isa, &[], cx.scratch)
+            .map_err(ReadBackError::Emit)?;
+    if !emitted.relocs.is_empty() || !emitted.words.is_empty() || !emitted.relro.is_empty() {
+        return Err(ReadBackError::Record { why: "a read-back function with parts to place (it calls nothing)" });
+    }
+    let exec = Executable::written(emitted.code.len(), 0, |o, _| o.copy_from_slice(&emitted.code))
         .map_err(|_| ReadBackError::Record { why: "the code did not map" })?;
     let mut got: Vec<u64, A> = Vec::new_in(alloc);
     got.resize(leaves as usize, 0);

@@ -28,6 +28,15 @@ const MTL_RESOURCE_USAGE_READ_WRITE: usize = 1 | 2;
 #[cfg(target_os = "macos")]
 const MTL_COMMAND_BUFFER_STATUS_COMPLETED: usize = 4;
 
+/// `MTLPipelineOptionFailOnBinaryArchiveMiss` from `<Metal/MTLDevice.h>`.
+pub const MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS: usize = 1 << 2;
+
+#[cfg(target_os = "macos")]
+const METAL_COMPUTE_BUFFER_SLOTS: usize = 31;
+
+#[cfg(target_os = "macos")]
+const METAL_INLINE_BYTES_LIMIT: usize = 4096;
+
 /// `MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite` (`0x0001 | 0x0002 = 3`) from `<Metal/MTLTexture.h>`.
 #[cfg(target_os = "macos")]
 const MTL_TEXTURE_USAGE_SHADER_READ_WRITE: usize = 1 | 2;
@@ -357,6 +366,14 @@ pub struct MetalDevice {
     queue: Id,
 }
 
+// SAFETY: Metal devices and command queues are thread-safe retained objects.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalDevice {}
+
+// SAFETY: Shared access to the device and queue only invokes thread-safe Metal methods.
+#[cfg(target_os = "macos")]
+unsafe impl Sync for MetalDevice {}
+
 /// Pixel formats for offscreen GPU-private [`MetalTexture2d`] attachments (exact `<Metal/MTLPixelFormat.h>` values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MetalTexFormat {
@@ -397,6 +414,11 @@ pub struct MetalBuffer {
     len_bytes: usize,
 }
 
+// SAFETY: Moving transfers the retained buffer and its CPU mapping; shared CPU access
+// is still confined to the owner, which must synchronize it with GPU execution.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalBuffer {}
+
 /// Type-safe owning handle to a `StorageModeShared` Metal buffer storing `len` elements of `T`.
 pub struct MetalBuf<T: Copy> {
     inner: MetalBuffer,
@@ -426,10 +448,45 @@ pub struct MetalKernel {
     thread_exec_width: usize,
 }
 
+// SAFETY: The retained Metal library, function, and pipeline can be transferred across threads.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalKernel {}
+
+/// A shared Metal buffer bound at a specific MSL buffer index.
+pub struct MetalSlotBinding<'a> {
+    pub slot: usize,
+    pub buffer: &'a MetalBuffer,
+}
+
+/// Uniform bytes copied into a Metal compute encoder at a specific MSL buffer index.
+pub struct MetalUniformBinding<'a> {
+    pub slot: usize,
+    pub bytes: &'a [u8],
+}
+
+/// A committed Metal command buffer that waits for execution before releasing its resources.
+#[must_use]
+pub(crate) struct MetalInFlightCmd {
+    #[cfg(target_os = "macos")]
+    command: Option<OwnedId>,
+    #[cfg(target_os = "macos")]
+    host_start_ns: u64,
+    #[cfg(not(target_os = "macos"))]
+    _unsupported: core::convert::Infallible,
+}
+
+// SAFETY: The committed, retained command buffer can be waited on and released on any thread.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MetalInFlightCmd {}
+
 #[cfg(target_os = "macos")]
 enum ComputeBinding<'a> {
     Root { root: &'a MetalBuffer, resident: &'a [&'a MetalBuffer] },
     Buffers(&'a [&'a MetalBuffer]),
+    Indexed {
+        buffers: &'a [MetalSlotBinding<'a>],
+        uniform: Option<MetalUniformBinding<'a>>,
+    },
 }
 
 impl MetalDevice {
@@ -538,7 +595,9 @@ impl MetalDevice {
                 MTL_RESOURCE_STORAGE_MODE_SHARED,
             )
         };
-        MetalBuffer::from_raw(raw, len_bytes)
+        let mut buffer = MetalBuffer::from_raw(raw, len_bytes)?;
+        buffer.as_mut_slice::<u8>().fill(0);
+        Ok(buffer)
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -1019,15 +1078,16 @@ impl MetalDevice {
         // SAFETY: `pipe_desc.0` is a valid `MTLComputePipelineDescriptor*` and `archives_arr` is a valid `NSArray*`.
         unsafe { msg1::<Id, ()>(pipe_desc.0, sel(c"setBinaryArchives:"), archives_arr) };
 
+        let options = if cache_hit { MTL_PIPELINE_OPTION_FAIL_ON_BINARY_ARCHIVE_MISS } else { 0 };
         let mut pipe_err: Id = core::ptr::null_mut();
-        // SAFETY: `self.device` and `pipe_desc.0` are valid; `options=0` (`MTLPipelineOptionNone`),
+        // SAFETY: `self.device` and `pipe_desc.0` are valid; `options` is an MTLPipelineOption,
         // `reflection=nil`, and `&raw mut pipe_err` match `-newComputePipelineStateWithDescriptor:options:reflection:error:`.
         let pipeline_raw: Id = unsafe {
             msg4(
                 self.device,
                 sel(c"newComputePipelineStateWithDescriptor:options:reflection:error:"),
                 pipe_desc.0,
-                0usize,
+                options,
                 core::ptr::null_mut::<c_void>(),
                 &raw mut pipe_err,
             )
@@ -1143,6 +1203,67 @@ impl MetalDevice {
         )))
     }
 
+    /// Commits a dispatch with explicit MSL buffer slots and an optional inline uniform.
+    ///
+    /// The command buffer retains the bound resources. CPU access to their shared
+    /// contents must remain suspended until the returned command has finished.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn submit_indexed(
+        &self,
+        kernel: &MetalKernel,
+        buffers: &[MetalSlotBinding<'_>],
+        uniform: Option<MetalUniformBinding<'_>>,
+        threadgroups: [usize; 3],
+        threads_per_tg: [usize; 3],
+    ) -> Result<MetalInFlightCmd, SiliconError> {
+        let mut occupied = [false; METAL_COMPUTE_BUFFER_SLOTS];
+        for binding in buffers {
+            let Some(slot) = occupied.get_mut(binding.slot) else {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "Metal buffer slot is outside 0..31",
+                )));
+            };
+            if core::mem::replace(slot, true) {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "Metal buffer slot is bound more than once",
+                )));
+            }
+        }
+        if let Some(binding) = &uniform {
+            if occupied.get(binding.slot) != Some(&false) {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "Metal uniform slot is occupied or outside 0..31",
+                )));
+            }
+            if binding.bytes.is_empty() || binding.bytes.len() > METAL_INLINE_BYTES_LIMIT {
+                return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                    "Metal inline uniforms require 1 to 4096 bytes",
+                )));
+            }
+        }
+        self.submit_internal(
+            kernel,
+            ComputeBinding::Indexed { buffers, uniform },
+            threadgroups,
+            threads_per_tg,
+        )
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn submit_indexed(
+        &self,
+        _kernel: &MetalKernel,
+        _buffers: &[MetalSlotBinding<'_>],
+        _uniform: Option<MetalUniformBinding<'_>>,
+        _threadgroups: [usize; 3],
+        _threads_per_tg: [usize; 3],
+    ) -> Result<MetalInFlightCmd, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal dispatch requires macOS",
+        )))
+    }
+
     #[cfg(target_os = "macos")]
     fn dispatch_internal(
         &self,
@@ -1151,6 +1272,17 @@ impl MetalDevice {
         threadgroups: [usize; 3],
         threads_per_tg: [usize; 3],
     ) -> Result<MetalDispatchTiming, SiliconError> {
+        self.submit_internal(kernel, binding, threadgroups, threads_per_tg)?.wait_and_finish()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn submit_internal(
+        &self,
+        kernel: &MetalKernel,
+        binding: ComputeBinding<'_>,
+        threadgroups: [usize; 3],
+        threads_per_tg: [usize; 3],
+    ) -> Result<MetalInFlightCmd, SiliconError> {
         if threadgroups[0] == 0
             || threadgroups[1] == 0
             || threadgroups[2] == 0
@@ -1173,7 +1305,7 @@ impl MetalDevice {
         }
 
         let _pool = AutoreleasePool::new();
-        let host_start = objc::monotonic_ns();
+        let host_start_ns = objc::monotonic_ns();
 
         // SAFETY: `self.queue` is a valid `id<MTLCommandQueue>`; `-commandBuffer` returns an
         // autoreleased `id<MTLCommandBuffer>` or null.
@@ -1235,6 +1367,32 @@ impl MetalDevice {
                     }
                 }
             }
+            ComputeBinding::Indexed { buffers, uniform } => {
+                for binding in buffers {
+                    // SAFETY: The encoder and buffer are live, and the slot has been validated.
+                    unsafe {
+                        msg3::<Id, usize, usize, ()>(
+                            enc,
+                            sel(c"setBuffer:offset:atIndex:"),
+                            binding.buffer.raw,
+                            0,
+                            binding.slot,
+                        )
+                    };
+                }
+                if let Some(binding) = uniform {
+                    // SAFETY: Metal copies the live slice during this call; size and slot were checked.
+                    unsafe {
+                        msg3::<*const u8, usize, usize, ()>(
+                            enc,
+                            sel(c"setBytes:length:atIndex:"),
+                            binding.bytes.as_ptr(),
+                            binding.bytes.len(),
+                            binding.slot,
+                        )
+                    };
+                }
+            }
         }
 
         let tg_grid =
@@ -1256,12 +1414,24 @@ impl MetalDevice {
 
         // SAFETY: Finalizes encoding on `enc` before committing `cmd`.
         unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
+        // SAFETY: Retains the live autoreleased command before the pool drains.
+        let command = OwnedId(unsafe { objc::retain(cmd) });
         // SAFETY: Submits `cmd` to `self.queue`.
         unsafe { msg0::<()>(cmd, sel(c"commit")) };
-        // SAFETY: Blocks until GPU execution of `cmd` finishes.
-        unsafe { msg0::<()>(cmd, sel(c"waitUntilCompleted")) };
+        Ok(MetalInFlightCmd { command: Some(command), host_start_ns })
+    }
+}
 
-        let host_elapsed_ns = objc::monotonic_ns().saturating_sub(host_start);
+impl MetalInFlightCmd {
+    /// Waits for the submitted command and reads its GPU timestamps.
+    #[cfg(target_os = "macos")]
+    pub fn wait_and_finish(mut self) -> Result<MetalDispatchTiming, SiliconError> {
+        let _pool = AutoreleasePool::new();
+        let command = self.command.take().expect("committed Metal command");
+        command.wait_until_completed();
+        let cmd = command.0;
+
+        let host_elapsed_ns = objc::monotonic_ns().saturating_sub(self.host_start_ns);
 
         // SAFETY: `cmd` has completed; `-status` returns `MTLCommandBufferStatus` (`usize`).
         let status: usize = unsafe { msg0(cmd, sel(c"status")) };
@@ -1278,13 +1448,40 @@ impl MetalDevice {
         let gpu_start: f64 = unsafe { msg0(cmd, sel(c"GPUStartTime")) };
         // SAFETY: `-GPUEndTime` returns `CFTimeInterval` (`f64` in `d0`).
         let gpu_end: f64 = unsafe { msg0(cmd, sel(c"GPUEndTime")) };
-        let gpu_elapsed_ns = if gpu_end > gpu_start && gpu_start > 0.0 {
-            ((gpu_end - gpu_start) * 1_000_000_000.0) as u64
-        } else {
-            0
-        };
+        if !gpu_start.is_finite() || !gpu_end.is_finite() || gpu_start <= 0.0 || gpu_end < gpu_start {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "Metal command buffer completed without valid GPU timestamps",
+            )));
+        }
+        let gpu_elapsed_ns = ((gpu_end - gpu_start) * 1_000_000_000.0) as u64;
 
         Ok(MetalDispatchTiming { gpu_elapsed_ns, host_elapsed_ns })
+    }
+
+    /// Refuses cleanly on non-macOS hosts.
+    #[cfg(not(target_os = "macos"))]
+    pub fn wait_and_finish(self) -> Result<MetalDispatchTiming, SiliconError> {
+        Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+            "Metal dispatch requires macOS",
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl OwnedId {
+    fn wait_until_completed(&self) {
+        // SAFETY: The caller holds a retained and committed Metal command buffer.
+        unsafe { msg0::<()>(self.0, sel(c"waitUntilCompleted")) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MetalInFlightCmd {
+    fn drop(&mut self) {
+        if let Some(command) = &self.command {
+            let _pool = AutoreleasePool::new();
+            command.wait_until_completed();
+        }
     }
 }
 

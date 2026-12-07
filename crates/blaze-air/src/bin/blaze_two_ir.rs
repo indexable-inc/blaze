@@ -8,12 +8,16 @@
 use std::path::Path;
 
 use blaze_air::{AirFunc, AirToSink, StageB, compile};
+#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+use blaze_air::native::DirectAArch64Sink;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+use blaze_air::native::NativeFunction;
 use blaze_zir::{Alloc, DropWith, Heap, ItemKind, LinearGuard, ZirFile, ZirInst, ZirTag};
 
 #[path = "blaze_two_ir/corpus.rs"]
 mod corpus;
 
-use corpus::{StreamSummary, check_zir, sources};
+use corpus::{StreamSummary, check_zir, sources, trivia_insert_at};
 
 struct Leaf {
     name: &'static str,
@@ -43,7 +47,7 @@ const LEAVES: &[Leaf] = &[
 
 fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String> using alloc: Alloc<'_> {
     let decoded = file.view();
-    let mut edited = String::from("// Rung 1 source shift\n\n");
+    let mut edited = String::from(text);
     let body = (0..file.item_count()).find_map(|item| {
         let body = file.item_body_range[item];
         (file.item_kind[item] == ItemKind::Fn as u8
@@ -53,16 +57,14 @@ fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String
     });
     if let Some(span) = body {
         // Change the body without altering the item directory or any signature.
-        let end = span.hi as usize - 1;
+        let end = (span.hi as usize).checked_sub(1)
+            .ok_or_else(|| format!("{}: empty function body span", path.display()))?;
         if text.as_bytes().get(end) != Some(&b'}') {
             return Err(format!("{}: invalid function body span", path.display()));
         }
-        edited.push_str(&text[..end]);
-        edited.push_str("\n;\n");
-        edited.push_str(&text[end..]);
-    } else {
-        edited.push_str(text);
+        edited.insert_str(end, "\n;\n");
     }
+    edited.insert_str(trivia_insert_at(text, file), "\n// Rung 1 source shift\n\n");
     let shifted = LinearGuard::new(
         ZirFile::parse(&edited)
             .map_err(|why| format!("{}: parse edited source: {why:?}", path.display()))?,
@@ -86,7 +88,7 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
     }
     let target = directory.join(leaf.file);
     let mut files = Vec::new();
-    sources(&directory, &mut files)?;
+    sources(&directory, &mut |path| files.push(path)).map_err(|why| why.to_string())?;
     files.sort();
     if files.is_empty() {
         return Err(format!("{} has no real Rust sources", leaf.name));
@@ -150,6 +152,19 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
             if !reference {
                 continue;
             }
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            let native = {
+                let native = NativeFunction::new(&proof, alloc)
+                    .map_err(|why| format!("{}::{name}: native: {why}", leaf.name))?;
+                assert_eq!(native.stats().lir_op_allocs, 0);
+                native
+            };
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            {
+                let native = DirectAArch64Sink::emit(&proof, alloc)
+                    .map_err(|why| format!("{}::{name}: native emission: {why}", leaf.name))?;
+                assert_eq!(native.stats.lir_op_allocs, 0);
+            }
             for &argument in leaf.arguments {
                 let actual = proof
                     .evaluate(&[argument])
@@ -160,6 +175,15 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
                         "{}::{name}({argument}): value {}, drops {:?}, expected {expected} and no drops",
                         leaf.name, actual.value, actual.drops,
                     ));
+                }
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                {
+                    let value = native.call(&[argument])
+                        .map_err(|why| format!("{}::{name}({argument}): native: {why}", leaf.name))?;
+                    if value != actual.value || value != expected {
+                        return Err(format!("{}::{name}({argument}): native {value}, AIR {}, reference {expected}",
+                            leaf.name, actual.value));
+                    }
                 }
                 evaluated += 1;
             }
@@ -192,21 +216,25 @@ fn smoke(root: &Path, leaf: &Leaf, requested: Option<&Path>) -> Result<bool, Str
 }
 
 fn main() -> Result<(), String> {
-    let alloc = Heap::process().alloc();
+    let heap = Heap::process();
+    let alloc = heap.alloc();
     let cwd = std::env::current_dir().map_err(|why| format!("read current directory: {why}"))?;
     let root = cwd
         .ancestors()
         .find(|path| path.join("crates/blaze-air/Cargo.toml").is_file())
-        .ok_or_else(|| format!("locate Rung 1 workspace above {}", cwd.display()))?;
+        .ok_or_else(|| format!("locate workspace above {}", cwd.display()))?;
     let mut args = std::env::args_os().skip(1);
     let requested = match args.next() {
-        Some(mode) if mode == "--corpus" => {
+        Some(mode) if mode == "--corpus" || mode == "--rung3" => {
             if args.next().is_some() {
-                return Err("expected no arguments after --corpus".to_owned());
+                return Err(format!("expected no arguments after {}", mode.to_string_lossy()));
             }
-            let result = with alloc = alloc {
-                corpus::verify(root, &["blaze-cas", "blaze-std", "blaze-core"])
+            let names = if mode == "--rung3" {
+                corpus::RUNG3_CRATES
+            } else {
+                &["blaze-cas", "blaze-std", "blaze-core"]
             };
+            let result = corpus::verify(root, names, heap);
             let counts = match &result {
                 Ok(counts) => counts,
                 Err(why) => &why.counts,
@@ -218,11 +246,12 @@ fn main() -> Result<(), String> {
                 items,
                 functions,
                 lowered,
+                native_emitted,
                 rejected,
             } in counts
             {
                 println!(
-                    "{name}: {verified_files}/{files} files passed ZIR round-trip and digest checks, {items} items; AIR verified {lowered}/{functions} function bodies ({rejected} rejected)",
+                    "{name} files={files} verified_files={verified_files} items={items} functions={functions} lowered={lowered} native_emitted={native_emitted} rejected={rejected}",
                 );
             }
             return result.map(|_| ()).map_err(|why| why.message);

@@ -70,14 +70,6 @@ impl Row {
         Row::Native,
     ];
 
-    /// How many manifest-walked rows ([`Row::FROM_SOURCE`]) there are.
-    pub const FROM_SOURCE_COUNT: usize = 5;
-
-    /// The rows a crate's `[package.metadata.blaze] producer` list may name (blaze-producers):
-    /// the 5 manifest-walked compiler-stage rows.
-    pub const FROM_SOURCE: [Row; 5] =
-        [Row::Expander, Row::Lowering, Row::BodyChecker, Row::Names, Row::CodeBuilder];
-
     /// All 11 source-keyed rows (every row except [`Row::Whole`]).
     pub const SOURCE_KEYED: [Row; 11] = [
         Row::Expander,

@@ -1,7 +1,7 @@
 //! Rung 1 AIR: typed columns, an allocation-preserving stage transition, and a
 //! check-once interpreter. Unsupported source constructs are explicit errors.
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 
@@ -11,6 +11,7 @@ use core::marker::PhantomData;
 
 #[path = "compile/mod.rs"]
 mod compiler;
+pub mod native;
 mod record;
 mod sink;
 mod verifier;
@@ -244,22 +245,24 @@ pub struct AirFunc<S> {
 impl<S> AirFunc<S> {
     /// Each column's address and capacity, retained exactly by `lower`.
     pub fn buffer_identity(&self) -> [(*const (), usize); 11] {
-        fn allocation<T>(column: &Vec<T>) -> (*const (), usize) {
-            (column.as_ptr().cast(), column.capacity())
+        macro_rules! allocation {
+            ($column:expr) => {
+                ($column.as_ptr().cast(), $column.capacity())
+            };
         }
 
         [
-            allocation(&self.ops),
-            allocation(&self.flags),
-            allocation(&self.tys),
-            allocation(&self.data),
-            allocation(&self.extra),
-            allocation(&self.attrs),
-            allocation(&self.locs),
-            allocation(&self.block_starts),
-            allocation(&self.block_kinds),
-            allocation(&self.places),
-            allocation(&self.params),
+            allocation!(self.ops),
+            allocation!(self.flags),
+            allocation!(self.tys),
+            allocation!(self.data),
+            allocation!(self.extra),
+            allocation!(self.attrs),
+            allocation!(self.locs),
+            allocation!(self.block_starts),
+            allocation!(self.block_kinds),
+            allocation!(self.places),
+            allocation!(self.params),
         ]
     }
 
@@ -270,7 +273,7 @@ impl<S> AirFunc<S> {
 }
 
 impl AirFunc<StageA> {
-    pub fn new(params: Vec<Ty>, return_ty: Ty) -> Self {
+    pub fn new(params: impl IntoIterator<Item = Ty>, return_ty: Ty) -> Self {
         Self {
             ops: Vec::new(),
             flags: Vec::new(),
@@ -282,7 +285,7 @@ impl AirFunc<StageA> {
             block_starts: vec![0],
             block_kinds: vec![0],
             places: Vec::new(),
-            params,
+            params: params.into_iter().collect(),
             return_ty,
             metadata: blaze_zir::ItemMetadata::default(),
             stage: PhantomData,

@@ -2331,7 +2331,7 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// `memcpy` (when statically disjoint) or `memmove` (otherwise). LIR's bulk copy preserves
     /// both uninitialised/padding bytes and pointer provenance ("Bytes keep their provenance"),
     /// avoids exploding nested enums into exponential per-variant switch trees, and lets LIR's
-    /// `sroa`/`memopt` and the backends lower small constant-length copies to loads and stores.
+    /// `sroa`/`memssa` and the backends lower small constant-length copies to loads and stores.
     fn copy_bytes(&mut self, l: u32, from: (Value, i32), to: (Value, i32)) {
         if self.layouts.0[l as usize].shape.dynamic() {
             if self.same_place(from, to) {

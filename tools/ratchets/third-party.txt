@@ -15,7 +15,6 @@ blaze-body-flow	0	0	51
 blaze-body-lower	0	0	51
 blaze-borrow	0	0	51
 blaze-build	0	0	51
-blaze-cc	0	0	51
 blaze-cli	0	0	51
 blaze-cli-spec	0	0	51
 blaze-code-db	0	0	51
@@ -33,6 +32,7 @@ blaze-proc-macro	0	0	51
 blaze-project	0	0	51
 blaze-project-ruby	0	0	51
 blaze-remote	0	0	38
+blaze-silicon	0	0	51
 blaze-std	4	0	51
 blaze-sys	0	1	0
 blaze-tar	0	1	0

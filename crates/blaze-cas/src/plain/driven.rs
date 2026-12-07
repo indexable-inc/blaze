@@ -148,7 +148,7 @@ impl Source for LocalDir {
             }
             let reference = SegmentRef::new(segment, len, described.index_at, described.count).map_err(|why| StoreError::Wire { what: "a local source's segment", why })?;
             for (key, slot) in keys.iter().zip(found.iter_mut()) {
-                if slot.is_some() || key.key.0[..] < head[32..64] || key.key.0[..] > head[64..96] {
+                if slot.is_some() {
                     continue;
                 }
                 let index_at = described.index_at;
@@ -249,10 +249,8 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         let driver = blaze_core::native(root, 2).map_err(|e| os("making the native driver", "the store's root", &e))?;
         let nonce = nonce();
         let spelled = root.as_os_str().as_encoded_bytes();
-        let mut own_root = Vec::with_capacity_in(spelled.len(), alloc.clone());
-        own_root.extend_from_slice(spelled);
-        let mut machine = Vec::with_capacity_in(1, alloc.clone());
-        machine.push(own_root);
+        let mut machine = PlainConfig::empty_machine(alloc.clone());
+        machine.insert(spelled);
         let cfg = PlainConfig {
             dir,
             tags: STORE_TAGS,
@@ -579,13 +577,17 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         Ok(found)
     }
 
-    /// Zero-allocation lookup of root `name` in the current manifest followed by a hinted read of
-    /// its root record (probing the root's creation generation before older/larger segments).
+    /// Opens root `name` with its manifest generation as a probe hint and counts a hit
+    /// toward S3-FIFO at the next commit.
     pub fn get_root(&mut self, name: &str) -> Result<Option<Found>, StoreError> {
         let Some((key, generation)) = self.core.root_target(name) else {
             return Ok(None);
         };
-        self.get_hinted(&key, Some(generation))
+        let found = self.get_hinted(&key, Some(generation))?;
+        if found.is_some() {
+            self.core.note_root_hit(name, key);
+        }
+        Ok(found)
     }
 
     /// The NEWEST record under `key` in [`Namespace::LOCAL`] ([`Plain::find_newest`]): what a
@@ -618,7 +620,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// Every row mapped and every parked row checked: whole from now on ([`Plain::map_all`]).
     /// The command asks it once, when the request's first pool task is about to start (the
-    /// handle cannot map); a commit, a compaction slice, a scrub and a fetch ask it first.
+    /// handle cannot map); scrub and fetch also ask it first.
     pub fn map_all(&mut self) -> Result<(), StoreError> {
         self.map_all_par(&Serial)
     }
@@ -879,13 +881,14 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
     /// [`Driven::compact`] at the calling thread's current priority (no [`lower_this_thread`]):
     /// for foreground `blaze gc` or a caller that already manages thread QoS itself.
     pub fn compact_foreground(&mut self, slices: u32) -> Result<Vec<Sliced, A>, StoreError> {
-        self.map_all()?;
         let mut out = Vec::new_in(self.core.alloc().clone());
         for _ in 0..slices {
+            let lost = self.core.report().lost.len();
             if !self.core.compact(&mut self.effects) {
                 return Err(StoreError::Busy { phase: self.core.what() });
             }
             self.run("compacting")?;
+            self.hand_losses(lost);
             let sliced = self.core.take_sliced().ok_or(StoreError::Unfinished { what: "a compaction slice" })?;
             out.push(sliced);
             if !sliced.more || sliced.aborted || (sliced.segments == 0 && sliced.evicted_roots == 0 && sliced.removed == 0 && sliced.orphans == 0) {
@@ -897,8 +900,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
 
     /// Read-only inspection of what a GC pass would reclaim now ([`Plain::plan_gc`]).
     pub fn plan_gc(&mut self) -> Result<GcPlan, StoreError> {
-        self.map_all()?;
         let now = self.driver.wall_ns();
+        let lost = self.core.report().lost.len();
+        while self.core.map_compact_reach(now, true, &mut self.effects)? {
+            self.run("mapping GC reachability candidates")?;
+        }
+        self.hand_losses(lost);
         self.core.plan_gc(now)
     }
 
@@ -922,14 +929,20 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         self.core.set_cap(cap_bytes);
     }
 
+    /// Sets the lifetime stream for records committed through this handle.
+    pub fn set_temperature(&mut self, temperature: super::Temperature) {
+        self.core.set_temperature(temperature);
+    }
+
     /// After the answer: one cleanup slice written with no lock, for the next commit's flip to
     /// name ([`Plain::fold_slice`]), on a lowered thread. Whether one is parked; a slice that
     /// found nothing to do is [`Driven::take_sliced`]'s at once.
     pub fn fold_slice(&mut self) -> Result<bool, StoreError> {
         lower_this_thread()?;
-        self.map_all()?;
+        let lost = self.core.report().lost.len();
         if self.core.fold_slice(&mut self.effects)? {
             self.run("writing a cleanup slice")?;
+            self.hand_losses(lost);
         }
         Ok(self.core.slice_parked())
     }
@@ -1226,7 +1239,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             if described.namespace != namespace {
                 return Err(StoreError::Namespace { found: described.namespace, wanted: namespace });
             }
-            let seg = Segment::of(&described, want.size());
+            let mut seg = Segment::of(&described, want.size());
+            seg.temperature = format::temperature(&bytes);
             let file = FileName::new(&format!("{}/seg-{:016x}", self.core.dir().as_str(), seg.id)).expect("a store's file");
             self.effects.push(Effect::WriteUnsynced { file: file.share(), bytes, tag: EffectTag(OWN_TAGS + i as u64) });
             self.run("writing a fetched segment")?;

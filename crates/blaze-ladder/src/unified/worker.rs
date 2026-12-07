@@ -7,7 +7,7 @@
 //!
 //! Produces:
 //! - persisted verified LIR (`blaze_lir::persist::to_bytes_in`, ready for `BLZLIR02` / LTO),
-//! - sealed AArch64 [`CodeRecord`](blaze_code::record::CodeRecord) bytes via `blaze_emit::emit_record`,
+//! - sealed native code records via `blaze_emit::emit_opt_record_measured`,
 //! - canonical `BZCV01` constant value records via `blaze_body_eval::eval_unified` +
 //!   `blaze_body_eval::bzcv::encode_data_record`.
 #![forbid(unsafe_code)]
@@ -20,9 +20,9 @@ use blaze_body_eval::{Bodied, BodyWorld, BzcvError, DropGlue, EvalError};
 use blaze_build::Adts;
 use blaze_build::layout::{LayoutFacts, Layouts, Missing, ReprAttrs, ValidRange};
 use blaze_code::record::Symbol;
-use blaze_tier::record::{BasicDeclares, Emitted, FormError, declare, encode, seal};
+use blaze_tier::record::{BasicDeclares, FormError, declare, encode, seal};
 use blaze_consteval::{Answer, ConstRecord, ConstWorld, FnKind as ConstFnKind, Limits, Need, RecordKey, Refusal, Typed};
-use blaze_emit::{Isa, Named, Names, Outside, RecordEmitError, RoutinePlaces};
+use blaze_emit::{Isa, Named, Names, Outside, RecordEmitError, RoutinePlaces, emit_opt_record_measured};
 use blaze_ids::{ContentId, Hasher};
 use blaze_mem::Frame;
 use blaze_own::{AVec, Alloc, Erased, Vec};
@@ -41,7 +41,7 @@ pub enum MonoWorkerError {
     Catalog(CatalogError),
     /// `blaze_body_build::build_unified` refused the body.
     Build(BodyBuildError),
-    /// `blaze_emit::emit_record` refused the LIR function.
+    /// The native record emitter refused the LIR function.
     Emit(RecordEmitError),
     /// `bzcode10` seal or encoding failed.
     Record(FormError),
@@ -332,8 +332,8 @@ impl<'m, 'f, C: Allocator> MonoWorker<'m, 'f, C> {
                 vtable_syms: vtable_syms.0.as_slice(),
                 tls_syms: tls_syms.0.as_slice(),
             };
-            let (mut record, _called): (Emitted<'_>, _) =
-                blaze_emit::emit_record(built.func.verified(), &names, &RoutinePlaces::NONE, isa, frame_alloc)
+            let (mut record, _insts, _called) =
+                emit_opt_record_measured(built.func.verified(), &names, &RoutinePlaces::NONE, isa, &built.traps, frame_alloc)
                     .map_err(MonoWorkerError::Emit)?;
             declare(&mut record, &BasicDeclares).map_err(MonoWorkerError::Record)?;
             let sealed = seal(record).map_err(MonoWorkerError::Record)?;

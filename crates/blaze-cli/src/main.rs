@@ -557,17 +557,16 @@ pub(crate) fn interrupted_by(error: &CliError) -> Option<bstd::procs::By> {
 
 impl core::error::Error for CliError {}
 
-macro_rules! from {
-    ($($variant:ident($ty:ty)),+) => {
-        $(impl From<$ty> for CliError {
-            fn from(error: $ty) -> CliError {
-                CliError::$variant(error)
-            }
-        })+
-    };
-}
-
-from!(Missing(Missing), Path(PathError), Fs(FsError), Out(OutError), BuildId(bstd::host::NoBuildId), Lints(lints::StepError), JournalHelper(journal_helper::HelperError), GrantSpec(grant_spec::GrantSpecError));
+blaze_own::enum_from!(CliError {
+    Missing(Missing),
+    Path(PathError),
+    Fs(FsError),
+    Out(OutError),
+    BuildId(bstd::host::NoBuildId),
+    Lints(lints::StepError),
+    JournalHelper(journal_helper::HelperError),
+    GrantSpec(grant_spec::GrantSpecError),
+});
 
 /// `blaze run` and `test` fail on any finding, lints included (bottom.md 11); `check` reports.
 /// A body whose types were not checked (`body_types::TYPES_NOT_CHECKED`) says what the command
@@ -667,6 +666,8 @@ pub(crate) struct Flags<'a> {
     pub(crate) opt_all: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,
+    /// `--bundle`: build a self-contained JIT executable.
+    pub(crate) bundle: bool,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
     /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
@@ -746,6 +747,7 @@ impl<'a> Flags<'a> {
             aot_experimental: false,
             opt_all: false,
             compile_all: false,
+            bundle: false,
             allow_unsafe: false,
             prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
             pgo_profile: None,
@@ -790,6 +792,7 @@ impl<'a> Flags<'a> {
             || self.aot_experimental
             || self.opt_all
             || self.compile_all
+            || self.bundle
             || self.live
             || !self.program.is_empty();
         if !has_extra {
@@ -861,6 +864,9 @@ impl<'a> Flags<'a> {
         }
         if self.compile_all {
             out.push_str(" --compile-all");
+        }
+        if self.bundle {
+            out.push_str(" --bundle");
         }
         if self.live {
             out.push_str(" --live");
@@ -1093,6 +1099,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     }
     if parsed.flag("compile-all") {
         flags.compile_all = true;
+    }
+    if parsed.flag("bundle") {
+        flags.bundle = true;
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
@@ -1647,7 +1656,7 @@ fn command(
         "gc" => gc::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
         // Hidden: the checkout's journal helper, run by hand until a command starts one
         // (journal_ask.rs `HelperStart`): one stream held open, asks answered on its socket.
-        "journal-helper" => journal_helper::run(cx, fs, &clock, host, rng, env, args, out),
+        "journal-helper" => journal_helper::run(cx, fs, &clock, host, rng, env, args, out, heap),
         // Hidden: executes a self-describing JIT-on-call binary produced by default `blaze build`.
         "jit-exec" => jit_exec::command(cx, args, fs, env, host, &clock, rng, out, err, phases, heap),
         "toolchain" => {

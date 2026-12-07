@@ -878,7 +878,7 @@ pub(crate) fn unify_header<'a>(
 
 /// Whether impl `imp` holds for the goal `args` (in `cx`); its arguments, in `cx`, if so.
 fn try_impl<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     imp: ItemKey,
     trait_: ItemKey,
@@ -983,7 +983,7 @@ pub(crate) fn select_in<W: World>(
 /// [`select_in`] at a call of a body whose check is being written back: a closure of that body
 /// among the arguments takes its facts from `own` (its signature a type of `ground`).
 pub(crate) fn select_owning<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     own: Option<OwnClosures<'_>>,
     trait_: ItemKey,
@@ -1002,7 +1002,7 @@ pub(crate) fn select_owning<W: World>(
 /// for projections whose self type is a concrete constructor carrying the body's parameters
 /// (e.g. `<Windows<'a, T> as Iterator>::Item`), assuming `owner`'s where-clauses.
 pub(crate) fn select_owning_owner<W: World>(
-    cx: &mut InferCtx<'_>,
+    cx: &mut InferCtxIn<'_, '_>,
     reads: &mut Reads<'_, '_, W>,
     owner: ItemKey,
     own: Option<OwnClosures<'_>>,
@@ -1063,7 +1063,7 @@ struct Holding<'x> {
 /// [`Holding`] at `args` (self first, in `ground`); `None` when no impl holds. When
 /// `allow_param` is true, a `TyView::Param` self type searches blanket impls (`Shape::Param`).
 fn holding_owning<'x, W: World>(
-    cx: &mut InferCtx<'x>,
+    cx: &mut InferCtxIn<'x, '_>,
     reads: &mut Reads<'_, '_, W>,
     own: Option<OwnClosures<'_>>,
     trait_: ItemKey,

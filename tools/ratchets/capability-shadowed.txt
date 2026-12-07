@@ -14,7 +14,7 @@ blaze-cad-field	1
 blaze-cad-out	1
 blaze-cas	7
 blaze-cbor	2
-blaze-cli	153
+blaze-cli	155
 blaze-consteval	5
 blaze-core	1
 blaze-data	1
@@ -27,13 +27,14 @@ blaze-flow	2
 blaze-flow-lower	3
 blaze-glob	1
 blaze-hash	2
-blaze-ladder	31
+blaze-ladder	30
 blaze-lir	72
 blaze-manifest	1
 blaze-mcp	1
 blaze-own	7
 blaze-parquet	13
 blaze-record	1
+blaze-remote	2
 blaze-scope	2
 blaze-solve	8
 blaze-sql	55

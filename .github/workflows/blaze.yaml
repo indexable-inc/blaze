@@ -38,6 +38,36 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
+      - name: configure swap headroom on 16 GiB hosted runner
+        if: runner.os == 'Linux' && runner.environment != 'self-hosted'
+        run: |
+          set -euo pipefail
+          if [ ! -f /swapfile-blaze ]; then
+            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+            if [ "${avail_gb:-0}" -ge 24 ]; then
+              sudo fallocate -l 16G /swapfile-blaze
+              sudo chmod 600 /swapfile-blaze
+              sudo mkswap /swapfile-blaze
+              sudo swapon /swapfile-blaze
+              sudo sysctl -w vm.swappiness=10
+              free -h
+            fi
+          fi
+      - name: setup prebuilt blaze and restore caches
+        id: blaze-setup
+        uses: ./.github/actions/blaze
+        with:
+          version: ${{ github.event_name == 'workflow_dispatch' && inputs.blaze_version || '' }}
+          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
+      - name: setup gate scripts
+        uses: ./.github/actions/script
+        with:
+          job: scripts
+          version: ${{ steps.blaze-setup.outputs.blaze-version }}
+          setup-blaze: "false"
+          cache-store: "false"
+          save-store: "false"
       - name: compute affected workspace crates
         id: scope
         env:
@@ -51,66 +81,19 @@ jobs:
             fi
           fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-              out=$(git diff --name-only HEAD^1 HEAD | .github/scripts/affected-crates.sh --threshold-pct 50 --files-stdin --format github-output)
+            if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              out=$(git diff --no-renames --name-only -z HEAD^1 HEAD | "$BLAZE_SCRIPTS/changed" '{"files_stdin": true, "threshold_pct": 50, "print": "github-output"}')
             elif [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
-              out=$(.github/scripts/affected-crates.sh --threshold-pct 50 --base "$BASE" --direct --format github-output)
+              out=$("$BLAZE_SCRIPTS/changed" "{\"base\": \"$BASE\", \"direct\": true, \"threshold_pct\": 50, \"print\": \"github-output\"}")
             else
-              out=$(.github/scripts/affected-crates.sh --threshold-pct 50 --force-full "pull_request missing base commit" --format github-output)
+              out=$("$BLAZE_SCRIPTS/changed" '{"force_full": "pull_request missing base commit", "threshold_pct": 50, "print": "github-output"}')
             fi
           else
-            out=$(.github/scripts/affected-crates.sh --threshold-pct 50 --force-full "event=$EVENT_NAME" --format github-output)
+            out=$("$BLAZE_SCRIPTS/changed" "{\"force_full\": \"event=$EVENT_NAME\", \"threshold_pct\": 50, \"print\": \"github-output\"}")
           fi
           printf '%s\n' "$out"
           printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
-      - name: configure swap headroom on 16 GiB hosted runner
-        if: runner.os == 'Linux' && steps.scope.outputs.mode != 'none'
-        run: |
-          set -euo pipefail
-          if [ "${RUNNER_ENVIRONMENT:-}" != self-hosted ] && [ ! -f /swapfile-blaze ]; then
-            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-            if [ "${avail_gb:-0}" -ge 24 ]; then
-              sudo fallocate -l 16G /swapfile-blaze
-              sudo chmod 600 /swapfile-blaze
-              sudo mkswap /swapfile-blaze
-              sudo swapon /swapfile-blaze
-              sudo sysctl -w vm.swappiness=10
-              free -h
-            fi
-          fi
-      - name: setup prebuilt blaze and restore caches
-        id: blaze-setup
-        if: steps.scope.outputs.mode != 'none'
-        uses: ./.github/actions/blaze
-        with:
-          version: ${{ github.event_name == 'workflow_dispatch' && inputs.blaze_version || '' }}
-          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
-          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
-          affected-packages: ${{ steps.scope.outputs.mode == 'scoped' && steps.scope.outputs.packages || '' }}
-      - name: setup gate scripts
-        uses: ./.github/actions/script
-        with:
-          job: scripts
-          version: ${{ steps.blaze-setup.outputs.blaze-version || (github.event_name == 'workflow_dispatch' && inputs.blaze_version || '') }}
-          # When workspace crates are affected, blaze.yaml already restores and saves ~/.blaze/* once;
-          # avoid duplicating hosted/fork ~/.blaze/* store restore/save inside script/action.yml.
-          cache-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
-          save-store: ${{ steps.scope.outputs.mode == 'none' && 'true' || 'false' }}
-      - name: fail-fast real-std AOT canary (blaze-fact-shim --aot-experimental)
-        if: steps.scope.outputs.mode != 'none'
-        run: |
-          set -euo pipefail
-          out_bin="$RUNNER_TEMP/blaze-fact-shim-canary"
-          timeout -k 30 300 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$out_bin" --remote-cache https://pkg.ix.dev --stats
-          chmod 755 "$out_bin"
-          rc=0
-          err_out="$(timeout -k 10 30 "$out_bin" 2>&1)" || rc=$?
-          if [ "$rc" -ne 127 ]; then
-            echo "::error::blaze-fact-shim AOT canary exited $rc (expected 127 without BLAZE_FACT_SHIM_RUN); output: $err_out" >&2
-            exit 1
-          fi
-          echo "Real-std AOT canary OK: $out_bin exited 127 cleanly ($err_out)"
-      - name: gate (tools/gate.txt) and blaze test
+      - name: gate, real-std AOT canary, and blaze test (parallel)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           SCOPE_MODE: ${{ steps.scope.outputs.mode }}
@@ -127,6 +110,19 @@ jobs:
             fi
           }
 
+          run_canary() {
+            out_bin="$RUNNER_TEMP/blaze-fact-shim-canary"
+            timeout -k 30 300 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$out_bin" --remote-cache https://pkg.ix.dev --stats
+            chmod 755 "$out_bin"
+            rc=0
+            err_out="$(timeout -k 10 30 "$out_bin" 2>&1)" || rc=$?
+            if [ "$rc" -ne 127 ]; then
+              echo "::error::blaze-fact-shim AOT canary exited $rc (expected 127 without BLAZE_FACT_SHIM_RUN); output: $err_out" >&2
+              exit 1
+            fi
+            echo "Real-std AOT canary OK: $out_bin exited 127 cleanly ($err_out)"
+          }
+
           if [ "$SCOPE_MODE" = "none" ]; then
             echo "No workspace crates affected ($SCOPE_REASON); running gate only"
             run_gate
@@ -140,10 +136,12 @@ jobs:
             test_cmd=(timeout -k 30 1800 blaze test . --remote-cache https://pkg.ix.dev --stats)
           fi
 
-          # Overlap gate (<=8 workers) and blaze test concurrently on the 32-core runner (Max, never Sum).
           gate_log="$RUNNER_TEMP/gate.log"
           run_gate >"$gate_log" 2>&1 &
           gate_pid=$!
+          canary_log="$RUNNER_TEMP/canary.log"
+          run_canary >"$canary_log" 2>&1 &
+          canary_pid=$!
 
           crash_marker="$RUNNER_TEMP/blaze-test-start.marker"
           touch "$crash_marker"
@@ -192,6 +190,15 @@ jobs:
 
           gate_rc=0
           wait "$gate_pid" || gate_rc=$?
+          canary_rc=0
+          wait "$canary_pid" || canary_rc=$?
+
+          echo "::group::real-std AOT canary [exit=$canary_rc]"
+          cat "$canary_log"
+          echo "::endgroup::"
+          if [ "$canary_rc" -ne 0 ]; then
+            echo "::error::real-std AOT canary failed with exit $canary_rc"
+          fi
 
           echo "::group::gate (tools/gate.txt) [exit=$gate_rc]"
           cat "$gate_log"
@@ -203,9 +210,9 @@ jobs:
           if [ "$test_rc" -ne 0 ]; then
             echo "::error::blaze test ($SCOPE_MODE) failed with exit $test_rc"
           fi
-          [ "$gate_rc" -eq 0 ] && [ "$test_rc" -eq 0 ]
+          (( gate_rc == 0 && canary_rc == 0 && test_rc == 0 ))
       - name: save incremental blaze store
-        if: always() && runner.environment != 'self-hosted' && steps.scope.outputs.mode != 'none' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
         uses: actions/cache/save@v6
         with:
           path: |

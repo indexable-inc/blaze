@@ -873,7 +873,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         goal: Goal,
         reads: &mut Vec<Read, Alloc<'a>>,
     ) -> Result<Answer, Stop> {
-        self.evaluate_from_opt(tys, src, mode, goal, Some(reads))
+        self.evaluate_from_opt(tys, src, mode, goal, Some(reads), false)
     }
 
     /// Like [`Solver::evaluate_from`], without exporting the solver's read list into a caller
@@ -886,7 +886,20 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         goal: Goal,
     ) -> Result<Answer, Stop> {
-        self.evaluate_from_opt(tys, src, mode, goal, None)
+        self.evaluate_from_opt(tys, src, mode, goal, None, false)
+    }
+
+    /// Evaluate normally, exporting the solver read log only for an undecided answer.
+    /// The source still sees all fact reads, including cache replays.
+    pub fn evaluate_from_with_stall_reads<T: Tys, S: FactSource<T>>(
+        &mut self,
+        tys: &mut T,
+        src: &mut S,
+        mode: TypingMode,
+        goal: Goal,
+        reads: &mut Vec<Read, Alloc<'a>>,
+    ) -> Result<Answer, Stop> {
+        self.evaluate_from_opt(tys, src, mode, goal, Some(reads), true)
     }
 
     fn evaluate_from_opt<T: Tys, S: FactSource<T>>(
@@ -896,15 +909,16 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         goal: Goal,
         reads: Option<&mut Vec<Read, Alloc<'a>>>,
+        stall_reads_only: bool,
     ) -> Result<Answer, Stop> {
         // The trace's root row (witness.rs): one test of `None` when off.
         let traced = match &self.trace {
             Some(t) => t.ask().matches(&*tys, goal.pred),
             None => None,
         };
-        let Some(before) = traced else { return self.evaluate_once(tys, src, mode, goal, reads) };
+        let Some(before) = traced else { return self.evaluate_once(tys, src, mode, goal, reads, stall_reads_only) };
         let at = self.scratch.stats;
-        let r = self.evaluate_once(tys, src, mode, goal, reads);
+        let r = self.evaluate_once(tys, src, mode, goal, reads, stall_reads_only);
         let now = self.scratch.stats;
         let how = if now.fast_path > at.fast_path {
             Answered::FastPath
@@ -949,7 +963,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.scratch.why_no = true;
         self.why.clear();
         self.why_on = true;
-        let r = self.evaluate_once(tys, src, mode, goal, Some(reads));
+        let r = self.evaluate_once(tys, src, mode, goal, Some(reads), false);
         self.why_on = false;
         self.scratch.why_no = false;
         self.scratch.off = off;
@@ -981,7 +995,7 @@ impl<'a, E: Emit> Solver<'a, E> {
         self.maybe.clear();
         self.why_on = true;
         self.maybe_on = true;
-        let r = self.evaluate_once(tys, src, mode, goal, Some(reads));
+        let r = self.evaluate_once(tys, src, mode, goal, Some(reads), false);
         self.why_on = false;
         self.maybe_on = false;
         self.scratch.off = off;
@@ -1117,12 +1131,13 @@ impl<'a, E: Emit> Solver<'a, E> {
         mode: TypingMode,
         goal: Goal,
         mut reads: Option<&mut Vec<Read, Alloc<'a>>>,
+        stall_reads_only: bool,
     ) -> Result<Answer, Stop> {
         self.scratch.stats.evaluations += 1;
         // A recording solver frames every goal (`with_emit_in`), as `why_no` does.
         if !E::ON
             && !self.why_on
-            && let Some(a) = self.fast_path(tys, mode, goal, reads.as_deref_mut())
+            && let Some(a) = self.fast_path(tys, mode, goal, if stall_reads_only { None } else { reads.as_deref_mut() })
         {
             self.scratch.stats.fast_path += 1;
             return Ok(a);
@@ -1134,14 +1149,15 @@ impl<'a, E: Emit> Solver<'a, E> {
             Ok((ans, orig_lo)) => {
                 let answer = self.apply_root(tys, ans, orig_lo);
                 self.origs.truncate(orig_lo as usize);
-                let answer = answer?;
-                self.remember_marker(tys, mode, goal, answer, reads_lo);
-                if let Some(reads) = reads {
-                    self.reads.export(reads_lo, reads);
+                if let Ok(answer) = answer {
+                    self.remember_marker(tys, mode, goal, answer, reads_lo);
+                    if let Some(reads) = reads && (!stall_reads_only || matches!(answer, Answer::Maybe(_))) {
+                        self.reads.export(reads_lo, reads);
+                    }
                 }
                 self.reads.seg.truncate(reads_lo);
                 self.resps.truncate_scratch((0, 0));
-                Ok(answer)
+                answer
             }
             Err(e) => {
                 self.reads.seg.truncate(reads_lo);
@@ -1369,29 +1385,79 @@ impl<'a, E: Emit> Solver<'a, E> {
     }
 
     /// Why a goal may not be shared, or `None` (share.rs, "WHAT IS SHARED"): `vars` is the
-    /// number of canonical variables of its input, `pred` its predicate in the arena.
-    fn share_refusal<T: Tys>(&mut self, tys: &T, pred: Pred, vars: u32) -> Result<Option<Refuse>, SolveError> {
-        if vars != 0 {
-            return Ok(Some(Refuse::Vars));
-        }
-        let mut local = false;
+    /// number of canonical variables of its input. For a finished frame, `goal` is the
+    /// instantiated input; the encoded response is checked separately.
+    fn share_refusal<T: Tys>(&mut self, tys: &T, goal: Goal, vars: u32) -> Result<Option<Refuse>, SolveError> {
         let work = &mut self.share_work;
-        pred_terms(tys, pred, &mut |t| {
-            if local {
-                return Ok(());
-            }
-            if tys.flags(t).has(Flags::HAS_INFER | Flags::HAS_PLACEHOLDER | Flags::HAS_ERROR | Flags::HAS_CANONICAL) {
-                local = true;
-                return Ok(());
-            }
-            fold::visit(tys, work, t, |_, k| {
-                if matches!(k, TyKind::Closure(..) | TyKind::Coroutine(..)) {
-                    local = true;
+        let mut local = false;
+        match (vars, goal.pred) {
+            (0, pred) => pred_terms(tys, pred, &mut |t| Self::share_visit(tys, work, t, &mut local))?,
+            (1, Pred::Projection { alias, term })
+                if goal.bound == 0 && matches!(tys.kind(term), TyKind::Infer(v) if v.kind == VarKind::Ty) =>
+            {
+                let mut check = |t| Self::share_projection_term(tys, work, t, &mut local);
+                check(alias)?;
+                for clause in env_slice(&self.env_clauses, &self.env_rows, goal.env) {
+                    if clause.bound != 0 {
+                        return Ok(Some(Refuse::Local));
+                    }
+                    pred_terms(tys, clause.pred, &mut check)?;
                 }
-                !local
-            })
-        })?;
+            }
+            _ => return Ok(Some(Refuse::Vars)),
+        }
         Ok(if local { Some(Refuse::Local) } else { None })
+    }
+
+    fn share_projection_term<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'a>>, t: Ty, local: &mut bool) -> Result<(), SolveError> {
+        if *local {
+            return Ok(());
+        }
+        fold::visit(tys, work, t, |_, k| {
+            // `visit` follows bindings, including variables inside an otherwise ground alias.
+            *local |= matches!(k, TyKind::Infer(_) | TyKind::Canonical(_) | TyKind::Error
+                | TyKind::Param(_) | TyKind::ConstParam(_) | TyKind::ReParam(_)
+                | TyKind::Bound(..) | TyKind::ReBound(..) | TyKind::Placeholder(..)
+                | TyKind::RePlaceholder(..) | TyKind::Closure(..) | TyKind::Coroutine(..));
+            !*local
+        })
+    }
+
+    fn share_visit<T: Tys>(tys: &T, work: &mut Vec<(Ty, u32), Alloc<'a>>, t: Ty, local: &mut bool) -> Result<(), SolveError> {
+        if *local {
+            return Ok(());
+        }
+        if tys.flags(t).has(Flags::HAS_INFER | Flags::HAS_PLACEHOLDER | Flags::HAS_ERROR | Flags::HAS_CANONICAL) {
+            *local = true;
+            return Ok(());
+        }
+        fold::visit(tys, work, t, |_, k| {
+            *local |= matches!(k, TyKind::Closure(..) | TyKind::Coroutine(..));
+            !*local
+        })
+    }
+
+    /// Validate the stored canonical value, which can differ from the live candidate's
+    /// bindings after merging responses. No returned goals or additional slots may escape.
+    fn share_projection_response<T: Tys>(&mut self, tys: &mut T, ans: Ans) -> Result<bool, SolveError> {
+        let Some(value) = ans.and_then(|id| self.resps.single_value(id)) else { return Ok(false) };
+        let snap = tys.snapshot();
+        self.decode.reset();
+        let decoded = self.decode.run(tys, value);
+        let result = match decoded {
+            Ok(None) if self.decode.slots.is_empty() => match self.decode.take_ty() {
+                Some(t) if !tys.flags(t).has(Flags::HAS_NON_RIGID_ALIAS) => {
+                    let mut local = false;
+                    Self::share_projection_term(tys, &mut self.share_work, t, &mut local).map(|()| !local)
+                }
+                _ => Ok(false),
+            },
+            Ok(_) => Ok(false),
+            Err(e) => Err(e),
+        };
+        self.decode.reset();
+        tys.rollback_to(snap);
+        result
     }
 
     fn count_refused(&mut self, why: Refuse) {
@@ -1437,7 +1503,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// checked against this body's facts first (`share_replay`, "THE SCOPE").
     fn share_root<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, input: u32, goal: Goal, opts: ShareOpts) -> Result<Shared<'a>, Stop> {
         let vars = self.canon.orig.len() as u32;
-        if self.share_refusal(&*tys, goal.pred, vars)?.is_some() {
+        if self.share_refusal(&*tys, goal, vars)?.is_some() {
             // Counted once, where the goal would be put (`share_after`).
             return Ok(Shared::Miss);
         }
@@ -2784,7 +2850,18 @@ impl<'a, E: Emit> Solver<'a, E> {
         }
         // Whether the goal may be shared (share.rs, "WHAT IS SHARED"): asked of its decoded
         // goal while its terms are still in the arena, before the pop rolls them back.
-        let share_why = if self.sharing { Some(self.share_refusal(&*tys, f.goal.pred, f.vars)?) } else { None };
+        let share_why = if self.sharing && is_scc_root {
+            // `start` has already entered the binder. Use the original count to
+            // exclude bound projection inputs even if their body did not use it.
+            let bound = self.inputs.words_of(f.input)[2];
+            let mut why = self.share_refusal(&*tys, Goal { bound, ..f.goal }, f.vars)?;
+            if why.is_none() && f.vars == 1 && !self.share_projection_response(tys, ans)? {
+                why = Some(Refuse::Local);
+            }
+            Some(why)
+        } else {
+            None
+        };
         // Pop.
         if let Some(s) = probes[top].take() {
             tys.rollback_to(s);
