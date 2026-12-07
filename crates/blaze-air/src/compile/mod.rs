@@ -227,6 +227,14 @@ struct Frame {
     exits: Vec<u32>,
 }
 
+struct LoopScope {
+    frame_depth: usize,
+    bindings: usize,
+    unsafe_depth: u32,
+    breaks: Vec<u32>,
+    continues: Vec<u32>,
+}
+
 struct Compiler<'a> {
     file: &'a ZirFile,
     enums: matching::Enums<'a>,
@@ -237,6 +245,7 @@ struct Compiler<'a> {
     unsafe_depth: u32,
     literal_hint: Option<Ty>,
     frames: Vec<Frame>,
+    loops: Vec<LoopScope>,
     closures: Vec<closures::Closure<'a>>,
     active_closures: Vec<(usize, usize)>,
 }
@@ -379,6 +388,7 @@ pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> {
         unsafe_depth: 0,
         literal_hint: None,
         frames: vec![Frame { item, method: None, bindings: 0, return_ty, return_slot: None, exits: Vec::new() }],
+        loops: Vec::new(),
         closures: Vec::new(),
         active_closures: Vec::new(),
     };
@@ -530,8 +540,20 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             if self.cursor.eat("while") {
-                self.while_loop()?;
+                self.repeat_loop(true)?;
                 value = self.constant(0, Ty::Unit);
+                continue;
+            }
+            if self.cursor.eat("loop") {
+                self.repeat_loop(false)?;
+                if !self.terminated { value = self.constant(0, Ty::Unit); }
+                continue;
+            }
+            if matches!(self.cursor.peek(), "break" | "continue") {
+                let breaking = self.cursor.eat("break");
+                if !breaking { self.cursor.expect("continue")?; }
+                if self.cursor.peek() != "}" { self.cursor.expect(";")?; }
+                self.loop_exit(breaking)?;
                 continue;
             }
             if self.cursor.eat("for") {
@@ -1000,23 +1022,57 @@ impl<'a> Compiler<'a> {
         self.emit(Op::StorageDead, Ty::Unit, &[slot]);
         Ok(value)
     }
-    fn while_loop(&mut self) -> Result<(), Error> {
+    fn loop_scope(&mut self, bindings: usize) {
+        self.loops.push(LoopScope {
+            frame_depth: self.frames.len(),
+            bindings,
+            unsafe_depth: self.unsafe_depth,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+    }
+
+    fn loop_exit(&mut self, breaking: bool) -> Result<(), Error> {
+        let scope = self.loops.last().filter(|scope| scope.frame_depth == self.frames.len())
+            .ok_or_else(|| self.cursor.unsupported())?;
+        let unsafe_depth = scope.unsafe_depth;
+        self.cleanup(scope.bindings);
+        for _ in unsafe_depth..self.unsafe_depth {
+            self.emit(Op::UnsafeExit, Ty::Unit, &[]);
+        }
+        let jump = self.emit(Op::Jump, Ty::Unit, &[0]);
+        let scope = self.loops.last_mut().expect("checked loop scope");
+        if breaking { scope.breaks.push(jump); } else { scope.continues.push(jump); }
+        Ok(())
+    }
+
+    fn repeat_loop(&mut self, conditional: bool) -> Result<(), Error> {
         let entry = self.emit(Op::Jump, Ty::Unit, &[0]);
         let head = self.start_block();
         self.patch(entry, 0, head);
-        let condition = self.condition()?;
-        let branch = self.emit(Op::Branch, Ty::Unit, &[condition, 0, 0]);
-        let body = self.start_block();
+        let branch = if conditional {
+            let condition = self.condition()?;
+            let branch = self.emit(Op::Branch, Ty::Unit, &[condition, 0, 0]);
+            let body = self.start_block();
+            self.patch(branch, 1, body);
+            Some(branch)
+        } else {
+            None
+        };
+        self.loop_scope(self.bindings.len());
         let value = self.block()?;
+        let scope = self.loops.pop().expect("loop scope");
         if !self.terminated {
             if self.air.tys[value as usize] != Ty::Unit {
                 return Err(Error::Type { inst: value as usize });
             }
             self.emit(Op::Jump, Ty::Unit, &[head]);
         }
+        for jump in scope.continues { self.patch(jump, 0, head); }
+        if branch.is_none() && scope.breaks.is_empty() { return Ok(()); }
         let exit = self.start_block();
-        self.patch(branch, 1, body);
-        self.patch(branch, 2, exit);
+        if let Some(branch) = branch { self.patch(branch, 2, exit); }
+        for jump in scope.breaks { self.patch(jump, 0, exit); }
         Ok(())
     }
 
@@ -1050,13 +1106,24 @@ impl<'a> Compiler<'a> {
         self.emit(Op::StorePlace, Ty::Unit, &[place, current]);
         let scope = self.bindings.len();
         self.bindings.push(Binding { name, place });
+        self.loop_scope(scope);
         let value = self.block()?;
+        let loop_scope = self.loops.pop().expect("range loop scope");
         let mut exhausted = None;
         if !self.terminated {
             if self.air.tys[value as usize] != Ty::Unit {
                 return Err(Error::Type { inst: value as usize });
             }
             self.cleanup(scope);
+            if !loop_scope.continues.is_empty() {
+                self.emit(Op::Jump, Ty::Unit, &[self.air.ops.len() as u32 + 1]);
+            }
+        }
+        if !loop_scope.continues.is_empty() {
+            let step = self.start_block();
+            for jump in loop_scope.continues { self.patch(jump, 0, step); }
+        }
+        if !self.terminated {
             // Inclusive ranges stop at the bound without incrementing MAX.
             if inclusive {
                 let at_end = self.emit(Op::Eq, Ty::Bool, &[current, last]);
@@ -1073,6 +1140,7 @@ impl<'a> Compiler<'a> {
         self.bindings.truncate(scope);
         let exit = self.start_block();
         self.patch(branch, 2, exit);
+        for jump in loop_scope.breaks { self.patch(jump, 0, exit); }
         if let Some(done) = exhausted {
             self.patch(done, 1, exit);
         }

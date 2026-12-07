@@ -60,6 +60,8 @@ pub(crate) fn parse_entry(
     let mut spans: Vec<ItemSpan> = Vec::new();
     let mut at = 0u32;
     let mut current_item = NONE;
+    // BPT1 encodes a forest. Node zero is the first actual item, if any.
+    let mut topology = blaze_file_items::BpTreeBuilder::new_in(alloc);
     let result = (|| -> Result<(), ParseError> {
         for step in using_syntax::steps(&output, prefixes.as_ref()) {
             match step {
@@ -74,7 +76,9 @@ pub(crate) fn parse_entry(
                     let previous_item = current_item;
                     let own_item = own_kind.is_some();
                     if let Some(item_kind) = own_kind {
+                        let node = topology.open().map_err(|_| ParseError::TooLarge)?;
                         current_item = add_item(&mut file, item_kind, current_item, at);
+                        debug_assert_eq!(node, current_item);
                         if previous_item != NONE {
                             file.item_flags[previous_item as usize] |= item_flags::HAS_INNER_ITEMS;
                         }
@@ -110,6 +114,7 @@ pub(crate) fn parse_entry(
                         finish_node(&mut file, &mut spans, &frame, &stack, at);
                     }
                     if frame.own_item {
+                        topology.close().map_err(|_| ParseError::BadExpansion("unbalanced item events"))?;
                         finish_item(&mut file, frame.item, at);
                         current_item = frame.previous_item;
                     }
@@ -181,6 +186,11 @@ pub(crate) fn parse_entry(
                     for _ in 0..if ends_in_dot { 1 } else { 2 } {
                         if let Some(frame) = stack.pop() {
                             if frame.inst != NONE { finish_node(&mut file, &mut spans, &frame, &stack, at); }
+                            if frame.own_item {
+                                topology.close().map_err(|_| ParseError::BadExpansion("unbalanced item events"))?;
+                                finish_item(&mut file, frame.item, at);
+                                current_item = frame.previous_item;
+                            }
                         }
                     }
                 }
@@ -189,6 +199,8 @@ pub(crate) fn parse_entry(
         if at as usize != token_count || !stack.is_empty() {
             return Err(ParseError::BadExpansion("parser did not consume the complete token stream"));
         }
+        let tree = topology.finish().map_err(|_| ParseError::BadExpansion("invalid item topology"))?;
+        file.item_bp_bytes.extend_from_slice(tree.as_bytes());
         Ok(())
     })();
     if let Some(prefixes) = prefixes {
@@ -356,8 +368,8 @@ fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) using alloc: Alloc<'_> {
 /// Hash normalized token grammar, not absolute instruction/string/pool indices. Binding
 /// references are lexical spellings here; the structural rows carry lexical scope. Resolution
 /// and alpha-renaming are later semantic work and never inputs to per-file lowering.
-fn digest(file: &ZirFile, range: RangeU32, domain: &str) -> [u8; 32] {
-    let mut h = blaze_blake3::Hasher::new_derive_key(domain);
+fn digest(file: &ZirFile, range: RangeU32, context_key: &[u8; 32]) -> [u8; 32] {
+    let mut h = blaze_blake3::Hasher::new_from_context_key(context_key);
     h.update(&[file.edition as u8, file.extensions.bits()]);
     for t in range.start..range.end {
         let word = file.raw_tokens[t as usize];
@@ -377,12 +389,14 @@ fn digest(file: &ZirFile, range: RangeU32, domain: &str) -> [u8; 32] {
 }
 
 fn finish_hashes(file: &mut ZirFile) using alloc: Alloc<'_> {
+    let signature_key = blaze_blake3::context_key("blaze ZIR normalized signature 1");
+    let body_key = blaze_blake3::context_key("blaze ZIR normalized body 1");
     for i in 0..file.item_count() {
         let signature = file.item_sig_tokens[i];
         let all = file.item_tokens[i];
-        let sig_hash = digest(file, signature, "blaze ZIR normalized signature 1");
+        let sig_hash = digest(file, signature, &signature_key);
         let body_hash = digest(file, RangeU32 { start: signature.end, end: all.end },
-            "blaze ZIR normalized body 1");
+            &body_key);
         file.item_sig_hash.push(sig_hash);
         file.item_body_hash.push(body_hash);
     }

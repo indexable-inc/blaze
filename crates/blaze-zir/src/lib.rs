@@ -285,6 +285,7 @@ pub struct ZirFile {
     pub item_flags: Vec<u16>,
     pub item_metadata: Vec<ItemMetadata>,
     pub item_parent: Vec<u32>,
+    item_bp_bytes: Vec<u8>,
     pub item_name: Vec<u32>,
     pub item_disambig: Vec<u32>,
     pub item_sig_range: Vec<RangeU32>,
@@ -327,6 +328,9 @@ impl ZirFile {
     /// A body slab has the same record schema as a file or macro expansion slab.
     pub fn lower_body(&self, item: ItemIdx) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
         let i = item.0 as usize;
+        if self.item_kind.get(i) != Some(&(ItemKind::Fn as u8)) {
+            return Err(ParseError::NotBody(item));
+        }
         let body = *self.item_body_range.get(i).ok_or(ParseError::NotBody(item))?;
         if body.is_empty() { return Err(ParseError::NotBody(item)); }
         let tokens = self.inst_tokens[body.start as usize];
@@ -342,6 +346,7 @@ impl ZirFile {
         Self {
             tags: Vec::new(), flags: Vec::new(), data: Vec::new(), extra: Vec::new(),
             item_kind: Vec::new(), item_flags: Vec::new(), item_metadata: Vec::new(), item_parent: Vec::new(),
+            item_bp_bytes: Vec::new(),
             item_name: Vec::new(), item_disambig: Vec::new(), item_sig_range: Vec::new(),
             item_body_range: Vec::new(), item_sig_hash: Vec::new(), item_body_hash: Vec::new(),
             inst_span_delta: Vec::new(), span_overflow: Vec::new(), span_overflow_inst: Vec::new(),
@@ -359,6 +364,7 @@ impl DropWith<Alloc<'_>> for ZirFile {
         self.tags.drop_with(alloc); self.flags.drop_with(alloc); self.data.drop_with(alloc);
         self.extra.drop_with(alloc); self.item_kind.drop_with(alloc); self.item_flags.drop_with(alloc);
         self.item_metadata.drop_with(alloc);
+        self.item_bp_bytes.drop_with(alloc);
         self.item_parent.drop_with(alloc); self.item_name.drop_with(alloc); self.item_disambig.drop_with(alloc);
         self.item_sig_range.drop_with(alloc); self.item_body_range.drop_with(alloc);
         self.item_sig_hash.drop_with(alloc); self.item_body_hash.drop_with(alloc);
