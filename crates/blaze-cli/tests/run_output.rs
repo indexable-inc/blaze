@@ -78,21 +78,25 @@ fn run_with_deadline(mut cmd: Command, label: &str, deadline: Duration) -> Outpu
     child.wait_with_output().unwrap_or_else(|e| panic!("{label}: wait_with_output failed: {e}"))
 }
 
-fn run_standalone(bin: &Path, label: &str) -> Output {
+fn standalone_cmd(bin: &Path, label: &str) -> Command {
     assert!(bin.is_file(), "{label}: exported binary missing at {}", bin.display());
     let mode = std::fs::metadata(bin).expect("metadata").permissions().mode();
     assert_ne!(mode & 0o111, 0, "{label}: exported binary at {} is not executable (mode {mode:#o})", bin.display());
     let mut cmd = Command::new(bin);
     cmd.env_clear();
-    run_with_deadline(cmd, label, secs(15))
+    cmd
+}
+
+fn run_standalone(bin: &Path, label: &str) -> Output {
+    run_with_deadline(standalone_cmd(bin, label), label, secs(15))
 }
 
 fn blaze_cmd(dir: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_blaze"));
     cmd.current_dir(dir)
         .env("HOME", home)
-        .env("CARGO_HOME", home.join(".cargo"))
-;
+        .env_remove(blaze_paths::env_vars::BLAZE_HOME)
+        .env("CARGO_HOME", home.join(".cargo"));
     cmd
 }
 
@@ -464,6 +468,76 @@ fn build_default_jit_refuses_compile_error_without_emitting_binary() {
     let built = run_with_deadline(cmd, "default blaze build on type error", secs(120));
     assert_ne!(built.status.code(), Some(0), "compile error must fail blaze build");
     assert!(!out_bin.exists(), "compile error must not emit an executable at {}", out_bin.display());
+    cleanup(&base);
+}
+
+mod bundled_jit_runs_with_no_checkout_store_or_launcher_on_path {
+    use super::*;
+
+    #[test]
+    fn kind_process() {
+        build_and_run_bundle();
+    }
+}
+
+fn build_and_run_bundle() {
+    use std::os::unix::process::CommandExt as _;
+
+    let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
+    let base = fresh_home("build_jit_bundle", true);
+    let dir = base.join("checkout");
+    copy_file(&ladder.join("Cargo.toml"), &dir.join("Cargo.toml"));
+    write_file(
+        &dir.join("src/main.rs"),
+        r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+unsafe extern "C" {
+    fn write(fd: i32, buf: *const u8, len: usize) -> isize;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    unsafe {
+        write(1, b"hello\n" as *const u8, 6);
+        write(1, *argv, 5);
+    }
+    argc
+}
+"#,
+    );
+
+    let executable = base.join("dist/hello");
+    let mut build = blaze_cmd(&dir, &base.join("home"));
+    build.args(["build", "--bundle", "--stats", "-o"]).arg(&executable);
+    let built = run_with_deadline(build, "blaze build --bundle", secs(120));
+    let stderr = utf8(&built.stderr);
+    assert!(built.status.code() == Some(0), "expected exit code 0, got {:?}; stderr: {stderr}", built.status.code());
+    assert!(utf8(&built.stdout).contains("(JIT bundle,"), "{}", utf8(&built.stdout));
+    assert!(!stderr.contains("link phases:"), "{stderr}");
+    cleanup(&dir);
+    cleanup(&base.join("home"));
+
+    let isolated = base.join("empty");
+    let standalone = isolated.join("hello");
+    copy_file(&executable, &standalone);
+    let mut run = standalone_cmd(&standalone, "standalone bundle");
+    run.current_dir(&isolated)
+        .env("PATH", "")
+        .env(blaze_paths::env_vars::BLAZE_HOME, &isolated)
+        .arg0("guest")
+        .args(["--viewer", "--open-explore"]);
+    let ran = run_with_deadline(run, "standalone bundle", secs(15));
+    assert!(ran.status.code() == Some(3), "expected exit code 3, got {:?}; stderr: {}", ran.status.code(), utf8(&ran.stderr));
+    assert!(&ran.stdout == b"hello\nguest", "expected stdout hello\\nguest, got {:?}", utf8(&ran.stdout));
+    assert!(!isolated.join(blaze_paths::home::names::STORE).exists());
     cleanup(&base);
 }
 

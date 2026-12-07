@@ -278,6 +278,11 @@ const CHECK_CMD: CommandSpec<'static> = CommandSpec {
 
 const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
+        long: "bundle",
+        help: "Embed all reachable JIT code in a self-contained executable",
+        ..
+    },
+    FlagSpec {
         long: "jit",
         help: "Build a fast slot-based JIT + persisted PGO executable (default; primary path)",
         ..
