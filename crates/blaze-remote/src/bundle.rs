@@ -2,7 +2,7 @@
 //! (namespace, toolchain, target, cfg set). Its records are the top tier only.
 //!
 //! Layout: `BLRB`, format u32, namespace u64, issued u64, key list serial u64, segments u32,
-//! zero u32, then the toolchain, target and cfg names, each zero-padded to 64 bytes (232 bytes
+//! sketch flag u32, then the toolchain, target and cfg names, each zero-padded to 64 bytes (232 bytes
 //! so far). Then per segment 56 bytes: digest 32, length u64, index offset u64, records u32,
 //! zero u32. Last come the signer's key (32) and signature (64).
 //!
@@ -14,6 +14,7 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_cas::plain::Namespace;
+use blaze_ids::ContentId;
 use blaze_own::{Alloc, FixedString, Vec};
 
 #[cfg(feature = "sign")]
@@ -31,6 +32,15 @@ use crate::{
 const DOMAIN: &str = "blaze-remote bundle 1";
 const ROW: usize = SegmentRef::ROW;
 const HEADER: usize = 232;
+const SKETCH_FLAG: u32 = 1;
+
+pub(crate) fn has_sketch(verified_manifest: &[u8]) -> bool {
+    u32_at(verified_manifest, 36) == SKETCH_FLAG
+}
+
+pub(crate) fn sketch_id(verified_manifest: &[u8]) -> ContentId {
+    ContentId::of("blaze-remote bundle sketch 1", verified_manifest)
+}
 /// The most segments a bundle names.
 pub const SEGMENTS_MOST: usize = 4096;
 /// The most bytes a manifest may be.
@@ -87,6 +97,16 @@ fn unpadded(field: &[u8]) -> Option<&str> {
 impl<'a> Bundle<'a> {
     #[cfg(feature = "sign")]
     pub fn encode<'o>(&self, signer: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        self.encode_manifest(signer, false, alloc)
+    }
+
+    #[cfg(feature = "sign")]
+    pub(crate) fn encode_with_sketch<'o>(&self, signer: &Signer, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
+        self.encode_manifest(signer, true, alloc)
+    }
+
+    #[cfg(feature = "sign")]
+    fn encode_manifest<'o>(&self, signer: &Signer, sketch: bool, alloc: Alloc<'o>) -> Vec<u8, Alloc<'o>> {
         let mut out = Vec::with_capacity_in(HEADER + self.segments.len() * ROW + 96, alloc);
         out.extend_from_slice(b"BLRB");
         put_u32(&mut out, 1);
@@ -94,7 +114,7 @@ impl<'a> Bundle<'a> {
         put_u64(&mut out, self.issued);
         put_u64(&mut out, self.keys_serial);
         put_u32(&mut out, self.segments.len() as u32);
-        put_u32(&mut out, 0);
+        put_u32(&mut out, if sketch { SKETCH_FLAG } else { 0 });
         padded(&mut out, self.id.toolchain.as_str());
         padded(&mut out, self.id.target.as_str());
         padded(&mut out, self.id.cfg.as_str());
@@ -116,6 +136,9 @@ impl<'a> Bundle<'a> {
         }
         if bytes.len() < HEADER + 96 || bytes[0..4] != *b"BLRB" || u32_at(bytes, 4) != 1 {
             return Err(refuse(Why::Malformed("not a bundle manifest of format 1")));
+        }
+        if !matches!(u32_at(bytes, 36), 0 | SKETCH_FLAG) {
+            return Err(refuse(Why::Malformed("unknown bundle sketch flag")));
         }
         let count = u32_at(bytes, 32) as usize;
         if count > SEGMENTS_MOST || bytes.len() != HEADER + count * ROW + 96 {

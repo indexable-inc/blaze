@@ -3504,6 +3504,13 @@ impl<A: Allocator + Clone> Plain<A> {
         out
     }
 
+    /// Segments available locally in this generation after mapping the store.
+    pub fn mapped_segments(&self, namespace: Namespace) -> impl Iterator<Item = &Segment> {
+        self.manifest.segments.iter().filter(move |it| {
+            it.namespace == namespace && self.by_id.get(&it.id).is_some()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn segment_touched(&self, id: u64) -> Option<u64> {
         self.manifest.segments.iter().find(|it| it.id == id).map(|it| it.touched)

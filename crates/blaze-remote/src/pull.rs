@@ -30,7 +30,10 @@
 
 use core::ops::Range;
 
-use blaze_cas::plain::{Namespace, Source};
+use blaze_cas::{
+    iblt::{Batch, Metrics, Reconciler, batch_len},
+    plain::{Namespace, Source},
+};
 use blaze_keyed::{
     exec::RecordRef,
     store::{Located, StoreError},
@@ -39,7 +42,8 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, CollectIn, Vec, VecDeque};
 
 use crate::{
     bucket::{Asks, Bucket, Counts, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, drive::drive, failed},
-    bundle::{Bundle, BundleId},
+    bundle::{self, Bundle, BundleId},
+    bundle_sketch::{frame_symbols, symbol_limit},
     find::{Answer, Cache, Find, Finding},
     name::{self, ObjectName},
     segment::{self, SegmentId, SegmentRef},
@@ -297,6 +301,7 @@ pub struct Remote<'b, 'a> {
     located: BTreeMap<SegmentId, Namespace, Alloc<'a>>,
     /// Segments fetched ahead (a bundle), unchecked, until the store asks for them.
     held: BTreeMap<SegmentId, Fetched<'a>, Alloc<'a>>,
+    reconciliation: Option<Metrics>,
     pub report: Report,
 }
 
@@ -313,6 +318,7 @@ impl<'b, 'a> Remote<'b, 'a> {
             cache: Cache::new(alloc),
             located: BTreeMap::new_in(alloc),
             held: BTreeMap::new_in(alloc),
+            reconciliation: None,
             report: Report::default(),
         }
     }
@@ -325,6 +331,11 @@ impl<'b, 'a> Remote<'b, 'a> {
     /// Where this source counts its checks.
     pub fn ledger(&self) -> &'b Ledger<'a> {
         self.ledger
+    }
+
+    /// Symbol and difference counts for the most recent successful sketch reconciliation.
+    pub fn reconciliation_metrics(&self) -> Option<Metrics> {
+        self.reconciliation
     }
 
     /// The verifier of `namespace`'s statements, counting in this source's ledger: what to hand
@@ -371,6 +382,16 @@ impl<'b, 'a> Remote<'b, 'a> {
     /// unchecked for the store, which checks each as it pulls it. The segments, as the store's
     /// `pull` takes them.
     pub fn bundle_ahead(&mut self, namespace: Namespace, id: &BundleId) -> Result<(Bundle<'a>, Vec<SegmentRef, Alloc<'a>>), Failure<'a>> {
+        self.fetch_bundle(namespace, id, None)
+    }
+
+    /// Fetches the bundle segments absent from the caller's mapped store inventory.
+    pub(crate) fn bundle_missing(&mut self, namespace: Namespace, id: &BundleId, known: &BTreeMap<SegmentId, SegmentRef, Alloc<'_>>) -> Result<(Bundle<'a>, Vec<SegmentRef, Alloc<'a>>), Failure<'a>> {
+        self.fetch_bundle(namespace, id, Some(known))
+    }
+
+    fn fetch_bundle(&mut self, namespace: Namespace, id: &BundleId, known: Option<&BTreeMap<SegmentId, SegmentRef, Alloc<'_>>>) -> Result<(Bundle<'a>, Vec<SegmentRef, Alloc<'a>>), Failure<'a>> {
+        self.reconciliation = None;
         let alloc = self.alloc;
         let object = id.object(namespace).map_err(|it| Refusal::new(id.toolchain.as_str(), None, Why::Name(it)))?;
         if self.trusted.toolchain != id.toolchain {
@@ -385,7 +406,13 @@ impl<'b, 'a> Remote<'b, 'a> {
             self.trusted.take_list(&keys_object, namespace, &keys, self.ledger)?;
         }
         self.trusted.list(namespace).ok_or(Failure::Misused(Misuse::NoKeyList))?.allows(&object, &signer, Roles::BUILD, bundle.issued)?;
-        let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), &bundle.segments, alloc);
+        let sketch = if bundle::has_sketch(&bytes) && (known.is_some() || self.held.values().any(|it| it.namespace == namespace)) {
+            Some(self.reconcile_bundle(&bundle, &bytes, known)?)
+        } else {
+            None
+        };
+        let missing = sketch.as_ref().map_or(&bundle.segments[..], |(missing, _)| missing.as_slice());
+        let mut fetch = Fetch::new(namespace, self.trusted.toolchain.clone(), missing, alloc);
         let mut held = Vec::new_in(alloc);
         let done = drive(
             &mut fetch,
@@ -397,14 +424,102 @@ impl<'b, 'a> Remote<'b, 'a> {
             alloc,
         );
         self.report.counts = self.bucket.counts();
-        done?;
+        let done = done?;
         for fetched in held {
-            self.located.insert(fetched.segment.digest(), namespace);
             self.held.insert(fetched.segment.digest(), fetched);
         }
-        self.report.segments += bundle.segments.len();
-        let segments = Vec::from_slice_in(&bundle.segments, alloc);
-        Ok((bundle, segments))
+        for it in &bundle.segments {
+            self.located.insert(it.digest(), namespace);
+        }
+        self.report.segments += done;
+        let (wanted, metrics) = match sketch {
+            Some((missing, metrics)) if known.is_some() => (missing, Some(metrics)),
+            sketch => (Vec::from_slice_in(&bundle.segments, alloc), sketch.map(|(_, metrics)| metrics)),
+        };
+        self.reconciliation = metrics;
+        Ok((bundle, wanted))
+    }
+
+    fn reconcile_bundle(&mut self, bundle: &Bundle<'_>, manifest: &[u8], known: Option<&BTreeMap<SegmentId, SegmentRef, Alloc<'_>>>) -> Result<(Vec<SegmentRef, Alloc<'a>>, Metrics), Failure<'a>> {
+        let alloc = self.alloc;
+        let object = name::bundle_sketch(bundle.namespace, &bundle.id.toolchain, &bundle::sketch_id(manifest))
+            .map_err(|why| Refusal::new("a bundle's sketch", None, Why::Name(why)))?;
+        let invalid = |_| Refusal::new(&object, None, Why::Malformed("invalid or incomplete bundle reconciliation sketch"));
+        let mismatch = || Refusal::new(&object, None, Why::Malformed("bundle reconciliation disagrees with the signed manifest"));
+        let mut remote = BTreeSet::new_in(alloc);
+        let mut local = BTreeSet::new_in(alloc);
+        for it in &bundle.segments {
+            let id = it.digest();
+            remote.insert(id.0.0);
+            let here = match known {
+                Some(known) => known.get(&id),
+                None => self.held.get(&id).filter(|held| held.namespace == bundle.namespace).map(|held| &held.segment),
+            };
+            if let Some(here) = here {
+                if here != it {
+                    return Err(mismatch().into());
+                }
+                local.insert(id.0.0);
+            }
+        }
+        // Keep the receiver's working set bounded by the signed bundle's size. Include
+        // matching segments before taking unrelated ones from the same namespace.
+        match known {
+            Some(known) => {
+                for id in known.keys() {
+                    if local.len() >= bundle.segments.len() {
+                        break;
+                    }
+                    local.insert(id.0.0);
+                }
+            }
+            None => {
+                for (id, held) in &self.held {
+                    if local.len() >= bundle.segments.len() {
+                        break;
+                    }
+                    if held.namespace == bundle.namespace {
+                        local.insert(id.0.0);
+                    }
+                }
+            }
+        }
+        let keys: Vec<[u8; 32], Alloc<'a>> = local.iter().copied().collect_in(alloc);
+        let mut receiver = Reconciler::new(&keys, alloc).map_err(invalid)?;
+        let (mut offset, mut at) = (0, 0);
+        while at < symbol_limit(bundle.segments.len()) && !receiver.is_complete() {
+            let count = frame_symbols(at);
+            let len = batch_len(count).map_err(invalid)? as u64;
+            let bytes = self.get(Op::Get { name: object, range: Some((offset, len)), most: len }, object)?;
+            let batch = Batch::decode(&bytes, count).map_err(invalid)?;
+            if bytes.len() as u64 != len {
+                return Err(mismatch().into());
+            }
+            for symbol in batch.symbols() {
+                receiver.push(symbol).map_err(invalid)?;
+            }
+            offset += len;
+            at += count;
+        }
+        let diff = receiver.finish().map_err(invalid)?;
+        // A checksum detects transport damage. The authenticated manifest also rules out a
+        // forged but decodable sketch before it can steer which segment requests we make.
+        for key in &diff.local_only {
+            if !local.remove(key) {
+                return Err(mismatch().into());
+            }
+        }
+        let mut remote_only = BTreeSet::new_in(alloc);
+        for key in &diff.remote_only {
+            if !local.insert(*key) || !remote_only.insert(*key) {
+                return Err(mismatch().into());
+            }
+        }
+        if local != remote {
+            return Err(mismatch().into());
+        }
+        let wanted = bundle.segments.iter().filter(|it| remote_only.contains(&it.digest().0.0)).copied().collect_in(alloc);
+        Ok((wanted, diff.metrics))
     }
 
     /// [`Remote::bundle_ahead`], each segment proven here and handed to `sink` (a taker that is

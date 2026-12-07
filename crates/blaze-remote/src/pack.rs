@@ -1561,10 +1561,14 @@ mod tests {
             let span = (payload_max - payload_min).max(1);
             let len = payload_min + (next_u64() as usize % span);
             let mut payload = OwnVec::with_capacity_in(len, alloc);
-            let base = (next_u64() & 0xff) as u8;
-            for j in 0..len {
-                payload.push(base.wrapping_add((j % 13) as u8));
+            // The planner measures density against the compressed wire length.
+            // Use incompressible payloads so sparse record selection stays sparse on wire.
+            let mut chunks = len / 8;
+            while chunks > 0 {
+                payload.extend_from_slice(&next_u64().to_le_bytes());
+                chunks -= 1;
             }
+            payload.extend_from_slice(&next_u64().to_le_bytes()[..len % 8]);
             let tag = if i % 3 == 0 {
                 ReservedTag::Code.tag()
             } else {

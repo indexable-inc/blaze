@@ -755,7 +755,7 @@ fn a_stale_key_list_is_refused() {
 /// The invariant: a bundle pulled ahead is every segment it names, each checked once, equal
 /// to what was pushed; the store's seam serves those bytes and statements unchanged.
 #[test]
-fn a_bundle_is_pulled_whole_and_checked_once() {
+fn iblt_bundle_is_pulled_whole_and_checked_once() {
     let alloc = alloc();
     let w = World::new(1);
     let recs = records(&Tape::seeded(13), 60, alloc);
@@ -796,6 +796,74 @@ fn a_bundle_is_pulled_whole_and_checked_once() {
     let mut bucket = Fake::new(&store, &Tape::seeded(3), Faults::default());
     let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
     let (_, wanted) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("ahead");
+    let before = bucket_requests(&remote);
+    let (_, warm) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("warm bundle");
+    assert_eq!(warm, wanted);
+    let metrics = remote.reconciliation_metrics().expect("the warm pull reconciled the held segments");
+    assert_eq!(metrics.symbols_exchanged, 1);
+    assert_eq!(metrics.local_only_count, 0);
+    assert_eq!(metrics.remote_only_count, 0);
+    // The warm pull requests only the manifest and the first sketch frame.
+    assert_eq!(bucket_requests(&remote) - before, 2);
+
+    let manifest = id.object(Namespace::PUBLIC).expect("bundle name");
+    let sketch = {
+        let store = store.borrow();
+        let signed = &store.objects.get(manifest.as_str()).expect("published manifest").bytes;
+        let digest = bundle::sketch_id(signed);
+        name::bundle_sketch(Namespace::PUBLIC, &id.toolchain, &digest).expect("sketch name")
+    };
+    let flip_sketch_byte = || {
+        store.borrow_mut().objects.get_mut(sketch.as_str()).expect("published sketch").bytes[0] ^= 1;
+    };
+    flip_sketch_byte();
+    let before = bucket_requests(&remote);
+    assert!(matches!(remote.bundle_ahead(Namespace::PUBLIC, &id), Err(Failure::Refused(_))));
+    assert_eq!(bucket_requests(&remote) - before, 2);
+    assert!(remote.reconciliation_metrics().is_none());
+    flip_sketch_byte();
+
+    let first = wanted[0];
+    let mut consumed = vec_in![alloc; 0u8; first.size() as usize];
+    remote.fetch_into(&first, 0..first.size(), &mut consumed).expect("consume one held segment");
+    assert_eq!(consumed.as_slice(), segs[0].as_slice());
+
+    // A forged frame with a valid checksum claims equality with the remaining held segments.
+    // The signed manifest still requires the segment we just consumed.
+    let remaining: Vec<[u8; 32], Alloc<'_>> = wanted[1..]
+        .iter()
+        .map(|it| {
+            let digest = it.digest().0;
+            digest.0
+        })
+        .collect_in(alloc);
+    let mut encoder = blaze_cas::iblt::Encoder::new(&remaining, alloc).expect("held segment encoder");
+    let fabricated = encoder.next_symbol().expect("first symbol");
+    let mut frame = Vec::new_in(alloc);
+    blaze_cas::iblt::encode_batch(&[fabricated], &mut frame).expect("well-formed forged frame");
+    let original = {
+        let mut store = store.borrow_mut();
+        let bytes = &mut store.objects.get_mut(sketch.as_str()).expect("published sketch").bytes;
+        let saved = Vec::from_slice_in(&bytes[..frame.len()], alloc);
+        bytes[..frame.len()].copy_from_slice(&frame);
+        saved
+    };
+    let before = bucket_requests(&remote);
+    assert!(matches!(remote.bundle_ahead(Namespace::PUBLIC, &id), Err(Failure::Refused(_))));
+    assert_eq!(bucket_requests(&remote) - before, 2);
+    assert!(remote.reconciliation_metrics().is_none());
+    store.borrow_mut().objects.get_mut(sketch.as_str()).expect("published sketch").bytes[..original.len()].copy_from_slice(&original);
+
+    let before = bucket_requests(&remote);
+    let (_, warm) = remote.bundle_ahead(Namespace::PUBLIC, &id).expect("warm bundle missing one segment");
+    assert_eq!(warm, wanted);
+    let metrics = remote.reconciliation_metrics().expect("the warm pull reconciled the held segments");
+    assert_eq!(metrics.symbols_exchanged, 1);
+    assert_eq!(metrics.local_only_count, 0);
+    assert_eq!(metrics.remote_only_count, 1);
+    // The missing segment and its statement add two requests to the warm pull.
+    assert_eq!(bucket_requests(&remote) - before, 4);
+
     let trusted = remote.trusted().clone();
     let verifier = trusted.verifier(Namespace::PUBLIC, &ledger);
     for (it, bytes) in wanted.iter().zip(segs.iter()) {
@@ -807,11 +875,23 @@ fn a_bundle_is_pulled_whole_and_checked_once() {
     }
     // Held bytes are let go once read whole: the same segment again is a ranged GET.
     let before = bucket_requests(&remote);
-    let first = wanted[0];
     let mut head = vec_in![alloc; 0u8; HEADER];
     remote.fetch_into(&first, 0..HEADER as u64, &mut head).expect("a ranged read");
     assert_eq!(head.as_slice(), &segs[0][..HEADER]);
     assert_eq!(bucket_requests(&remote), before + 1);
+
+    // A new pull command starts with no prefetched bytes and an inventory from its CAS.
+    let mut have = BTreeMap::new_in(alloc);
+    for it in &wanted[1..] {
+        have.insert(it.digest(), *it);
+    }
+    let mut bucket = Fake::new(&store, &Tape::seeded(4), Faults::default());
+    let mut remote = Remote::new(&mut bucket, "main", w.trusted(alloc), &ledger, alloc);
+    let (_, missing) = remote.bundle_missing(Namespace::PUBLIC, &id, &have).expect("pull from CAS inventory");
+    assert_eq!(missing.as_slice(), &[first]);
+    assert_eq!(remote.reconciliation_metrics().expect("sketch decoded").symbols_exchanged, 1);
+    // A manifest, key list, sketch frame, and the missing segment and its statement.
+    assert_eq!(bucket_requests(&remote), 5);
 }
 
 fn bucket_requests(remote: &Remote<'_, '_>) -> u64 {

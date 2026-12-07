@@ -38,7 +38,8 @@ use blaze_own::{Alloc, BTreeMap, CollectIn, FixedString, String, Vec, VecDeque};
 
 use crate::{
     bucket::{Asks, Cond, Failure, Machine, Misuse, Op, Pending, Replies, Reply, Step, failed},
-    bundle::{Bundle, BundleId},
+    bundle::{self, Bundle, BundleId},
+    bundle_sketch,
     find::{Answer, Cache, Find, RootSeen},
     name::{self, BadName, ObjectName, Toolchain},
     segment::{self, SegmentId, SegmentRef},
@@ -120,7 +121,8 @@ enum Doing {
     Finish(usize),
     PutStatement(usize),
     PutShard,
-    PutBundle,
+    PutSketch(usize, ObjectName),
+    PutBundle(usize),
     Load(ShardRef, bool),
     PutRoot,
     ReadBack,
@@ -164,7 +166,7 @@ pub struct Push<'p, 'a> {
     key_serial: u64,
     segs: Vec<Seg<'p>, Alloc<'a>>,
     entries: Vec<Entry, Alloc<'a>>,
-    bundles: Vec<Bundle<'a>, Alloc<'a>>,
+    bundles: Vec<(Bundle<'a>, Vec<u8, Alloc<'a>>), Alloc<'a>>,
     cas: bool,
     now_s: u64,
     trusted: Trusted<'a>,
@@ -262,7 +264,9 @@ impl<'p, 'a> Push<'p, 'a> {
                 refs.push(seg.at);
             }
             let segments = Bounded::new(refs).map_err(|why| refused(&object, None, why))?;
-            outs.push(Bundle { namespace, id: out.id, issued: now_s, keys_serial: list.serial, segments });
+            let bundle = Bundle { namespace, id: out.id, issued: now_s, keys_serial: list.serial, segments };
+            let manifest = bundle.encode_with_sketch(signer, alloc);
+            outs.push((bundle, manifest));
         }
 
         let report = Report { records: entries.len() as u64, sampled: sample.len() as u64, ..Report::default() };
@@ -384,7 +388,12 @@ impl<'p, 'a> Push<'p, 'a> {
                 self.signer.sign_statement(&mut statement);
                 Op::Put { name: self.statement_object(i), bytes: Vec::from_slice_in(&statement.encode(), alloc), cond: Cond::Absent }
             }
-            Doing::PutShard | Doing::PutBundle | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => unreachable!("asked directly, never queued"),
+            Doing::PutBundle(i) => {
+                let (bundle, manifest) = &self.bundles[i];
+                let name = bundle.id.object(self.namespace).expect("named in new");
+                Op::Put { name, bytes: manifest.clone(), cond: Cond::Any }
+            }
+            Doing::PutShard | Doing::PutSketch(..) | Doing::Load(..) | Doing::PutRoot | Doing::ReadBack => unreachable!("asked directly, never queued"),
         }
     }
 
@@ -464,7 +473,14 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
                 other => Err(failed(ObjectName::cut("an index shard"), other)),
             },
-            Doing::PutBundle => match reply {
+            Doing::PutSketch(i, name) => match reply {
+                Reply::Done { .. } | Reply::Precondition => {
+                    self.queue.push_back(Doing::PutBundle(i));
+                    Ok(())
+                }
+                other => Err(failed(name, other)),
+            },
+            Doing::PutBundle(_) => match reply {
                 Reply::Done { .. } => Ok(()),
                 other => Err(failed(ObjectName::cut("a bundle manifest"), other)),
             },
@@ -702,10 +718,14 @@ impl<'p, 'a> Push<'p, 'a> {
                         self.new_run = Some(Run::new(self.generation, shards).map_err(|why| refused(&self.root_object, None, why))?);
                     }
                     for i in 0..self.bundles.len() {
-                        let bundle = &self.bundles[i];
-                        let name = bundle.id.object(self.namespace).expect("named in new");
-                        let bytes = bundle.encode(self.signer, self.alloc);
-                        self.ask(now, out, Op::Put { name, bytes, cond: Cond::Any }, Doing::PutBundle);
+                        let (bundle, manifest) = &self.bundles[i];
+                        let name = name::bundle_sketch(self.namespace, &self.toolchain, &bundle::sketch_id(manifest)).expect("named in new");
+                        let mut keys: Vec<[u8; 32], Alloc<'a>> = bundle.segments.iter().map(|it| it.digest().0.0).collect_in(self.alloc);
+                        keys.sort_unstable();
+                        keys.dedup();
+                        let bytes = bundle_sketch::encode(&keys, bundle.segments.len(), self.alloc)
+                            .map_err(|_| refused(&name, None, Why::Malformed("cannot encode bundle reconciliation sketch")))?;
+                        self.ask(now, out, Op::Put { name, bytes, cond: Cond::Absent }, Doing::PutSketch(i, name));
                     }
                     if crate::planted(crate::Plant::RootBeforeShards) {
                         self.phase = Phase::Merge;

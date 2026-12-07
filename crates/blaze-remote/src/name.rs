@@ -259,6 +259,10 @@ pub fn bundle(namespace: Namespace, toolchain: &Toolchain, target: &str, cfg: &s
     Ok(ObjectName::built(format_args!("{}/bundles/{target}/{cfg}", under(namespace, toolchain)?)))
 }
 
+pub(crate) fn bundle_sketch(namespace: Namespace, toolchain: &Toolchain, digest: &ContentId) -> Result<ObjectName, BadName> {
+    Ok(ObjectName::built(format_args!("{}/bundle-sketches/{}", under(namespace, toolchain)?, hex(digest))))
+}
+
 /// The prefix of everything of one toolchain in a namespace: what expiry deletes.
 pub fn toolchain_prefix(namespace: Namespace, toolchain: &Toolchain) -> Result<ObjectName, BadName> {
     Ok(ObjectName::built(format_args!("{}/", under(namespace, toolchain)?)))
