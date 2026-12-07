@@ -2696,6 +2696,7 @@ pub struct Plain<A: Allocator + Clone> {
 pub struct SealedIndexProbes {
     pub ribbon_rejects: u64,
     pub ptrhash_hits: u64,
+    pub re_pgm_hits: u64,
 }
 
 /// The roots one process set and the keys they name: the command's cleanup line.
@@ -3915,6 +3916,14 @@ impl<A: Allocator + Clone> Plain<A> {
         debug_assert_eq!(mapped.boot(), self.boot);
         let row = match mapped.find(key) {
             IndexProbe::Sorted(row) => row,
+            IndexProbe::Learned(row) => {
+                if row.is_some() {
+                    let mut counts = self.sealed_index_probes.get();
+                    counts.re_pgm_hits += 1;
+                    self.sealed_index_probes.set(counts);
+                }
+                row
+            }
             IndexProbe::RibbonRejected => {
                 let mut counts = self.sealed_index_probes.get();
                 counts.ribbon_rejects += 1;

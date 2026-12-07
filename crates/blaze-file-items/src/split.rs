@@ -22,7 +22,7 @@ use blaze_own::{AVec, Alloc, Vec};
 use blaze_surface::{Attr, AttrSpan, ErrorOrigin, Item, ItemFlags, ItemIndex, Range, SyntaxError};
 use core::simd::{Simd, cmp::SimdPartialEq};
 
-use crate::Outline;
+use crate::{BpTree, Outline};
 
 /// The domain of [`Part::digest`]: a part's bytes, alone.
 pub const PART_DOMAIN: &str = "blaze v2 file part 1";
@@ -584,6 +584,7 @@ impl<'o, 'a> Assembled<'o, 'a> {
         let count = |len: usize| u32::try_from(len).expect("an outline's entries are counted in u32");
         let mut out = Outline {
             items: Vec::with_capacity_in(self.len(), alloc),
+            topology: None,
             attrs: Vec::with_capacity_in(wide(self.attrs), alloc),
             file_attrs: self.parts.first().map_or(AttrSpan::default(), |part| part.outline.file_attrs),
             errors: Vec::new_in(alloc),
@@ -599,6 +600,7 @@ impl<'o, 'a> Assembled<'o, 'a> {
             extensions: self.parts.first().map_or(parser::Extensions::NONE, |part| part.outline.extensions),
         };
         out.items.extend(self.items());
+        out.topology = Some(BpTree::from_items(&out.items, alloc));
         for part in &self.parts {
             out.attrs.extend_from_slice(&part.outline.attrs);
             // A names digest holds no position and no parent's place: a part's are the file's.

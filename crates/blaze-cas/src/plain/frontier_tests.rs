@@ -31,6 +31,27 @@ fn config(process: u64, boot: u64, alloc: Kept) -> PlainConfig<Kept> {
 }
 
 #[test]
+fn re_pgm_serves_sealed_sorted_segment_lookups() {
+    let alloc = Kept(MemTag::Store);
+    let mut store = Driven::with(Sim::new(37, Faults::default()), Path::new("/sim"), config(0, 1, alloc), alloc).expect("open writer");
+    for n in 0..128u32 {
+        store.put(key(n), Namespace::LOCAL, Tag(1), &n.to_le_bytes()).expect("put record");
+    }
+    let committed = store.commit_with(&[]).expect("commit records");
+    assert_eq!(committed.segments.len(), 1);
+    assert!(store.seal_foreground().expect("seal segment"));
+    let mut reader = Driven::with(store.into_driver(), Path::new("/sim"), config(1, 2, alloc), alloc).expect("reopen sealed segment");
+    for n in 0..128u32 {
+        let found = reader.get(&key(n)).expect("read committed key").expect("present");
+        assert_eq!(reader.got(found).bytes, &n.to_le_bytes());
+        let mut absent = key(n);
+        absent.0.0[31] ^= 1;
+        assert!(reader.get(&absent).expect("probe matching prefix").is_none());
+    }
+    assert_eq!(reader.core().sealed_index_probes().re_pgm_hits, 128);
+}
+
+#[test]
 fn lthash_ribbon_ptrhash_track_and_probe_a_sealed_segment() {
     let alloc = Kept(MemTag::Store);
     let mut store = Driven::with(Sim::new(37, Faults::default()), Path::new("/sim"), config(0, 1, alloc), alloc).expect("open writer");

@@ -22,8 +22,11 @@ pub mod lthash;
 pub mod machine;
 pub mod plain;
 pub mod ptrhash;
+pub mod re_pgm;
 pub mod rans;
 pub mod ribbon;
+
+pub use re_pgm::{RePgm, RePgmView};
 
 #[cfg(test)]
 mod frontier_tests;
