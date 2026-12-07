@@ -6,9 +6,11 @@
   </a>
 </p>
 
+<h3>The Rust compiler built for AI agents.</h3>
+
 <p>
-  <strong>blaze</strong> is built by <strong>Indexable</strong>. It rebuilds Rust edits in milliseconds so you and your agents can check every change.<br>
-  Drop-in for Cargo workspaces — zero <code>rustc</code>, zero <code>cargo</code>, already self-hosting.
+  <code>blaze</code> rebuilds your edits in milliseconds, so an agent can check every change it makes.<br>
+  It is a drop-in: your existing Rust projects work unchanged.
 </p>
 
 <p>
@@ -16,7 +18,7 @@
 </p>
 
 <p>
-  <a href="https://ix.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-indexable-dark.svg"><img alt="By Indexable" src="docs/assets/btn-indexable-light.svg" height="32"></picture></a>&nbsp;<a href="https://www.ycombinator.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-yc-dark.svg"><img alt="Backed by Y Combinator" src="docs/assets/btn-yc-light.svg" height="32"></picture></a>&nbsp;<a href="docs/paper/blaze.pdf"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-paper-dark.svg"><img alt="Paper (PDF)" src="docs/assets/btn-paper-light.svg" height="32"></picture></a>&nbsp;<a href="https://x.com/andrewgazelka"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-x-dark.svg"><img alt="@andrewgazelka" src="docs/assets/btn-x-light.svg" height="32"></picture></a>
+  <a href="docs/paper/blaze.pdf"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-paper-dark.svg"><img alt="Paper (PDF)" src="docs/assets/btn-paper-light.svg" height="32"></picture></a>&nbsp;<a href="https://x.com/andrewgazelka"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-x-dark.svg"><img alt="@andrewgazelka" src="docs/assets/btn-x-light.svg" height="32"></picture></a>
 </p>
 
 </div>
@@ -72,3 +74,9 @@ irm https://raw.githubusercontent.com/indexable-inc/blaze/main/site/install.ps1 
 | **Linux ARM64** | `aarch64-unknown-linux-gnu` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-tier1-dark.svg"><img alt="Tier 1 · Supported" src="docs/assets/status-tier1-light.svg" height="22"></picture> |
 | **Linux x86-64** | `x86_64-unknown-linux-gnu` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-supported-dark.svg"><img alt="Supported" src="docs/assets/status-supported-light.svg" height="22"></picture> |
 | **Windows x86-64** | `x86_64-pc-windows-msvc` | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/status-experimental-dark.svg"><img alt="Experimental" src="docs/assets/status-experimental-light.svg" height="22"></picture> |
+
+---
+
+<div align="center">
+  <a href="https://ix.dev"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-indexable-dark.svg"><img alt="By Indexable" src="docs/assets/btn-indexable-light.svg" height="32"></picture></a>&nbsp;<a href="https://www.ycombinator.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/btn-yc-dark.svg"><img alt="Backed by Y Combinator" src="docs/assets/btn-yc-light.svg" height="32"></picture></a>
+</div>
