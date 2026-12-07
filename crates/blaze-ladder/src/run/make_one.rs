@@ -11348,6 +11348,8 @@ pub extern "C" fn main() -> i32 {
         let arith_key = value_key("arith_mix");
         let struct_key = value_key("struct_fold");
         let float_key = value_key("float_blend");
+        let wide_key = value_key("wide_i128");
+        let loop_key = value_key("sum_loop");
 
         let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
         let mut lazy = LazyProgram::new(&names, &frame, &files, Some(main_key), alloc)
@@ -11373,13 +11375,27 @@ pub extern "C" fn main() -> i32 {
         walk.root::<&str>((main_key, main_name.as_slice()), 64).expect("root main");
 
         let mut row = 0usize;
+        let mut saw_wide = false;
+        let mut saw_loop = false;
         while row < walk.len() {
             let tabled = walk.tabled(row);
             let mut name_copy = blaze_own::Vec::new_in(alloc);
             name_copy.extend_from_slice(walk.name(row));
             let mut entry = blaze_own::Vec::new_in(alloc);
+            let before = state.direct_isel_stats();
             make_instance(&mut lazy, &mut typing, &mut state, &mut checks, tabled, name_copy.as_slice(), &mut entry)
                 .unwrap_or_else(|e| panic!("make_instance row {row}: {e}"));
+            let after = state.direct_isel_stats();
+            if tabled == wide_key {
+                saw_wide = true;
+                assert_eq!(after.hits, before.hits + 1, "wide_i128 must hit direct isel");
+                assert_eq!(after.unsupported, before.unsupported, "wide_i128 must emit directly");
+            }
+            if tabled == loop_key {
+                saw_loop = true;
+                assert_eq!(after.unsupported, before.unsupported + 1, "sum_loop must refuse the JIT back-edge");
+                assert_eq!(after.hits, before.hits, "sum_loop must take the fallback route");
+            }
             let view = EntryView::read(entry.as_slice()).unwrap_or_else(|e| panic!("EntryView row {row}: {e:?}"));
             let mut declared: blaze_own::Vec<(ItemKey, blaze_own::Vec<u8, _>), _> = blaze_own::Vec::new_in(alloc);
             view.each_declared(
@@ -11400,16 +11416,15 @@ pub extern "C" fn main() -> i32 {
             row += 1;
         }
 
-        // Rule 23 causal assertions: live cold JIT builds MUST hit DirectFastIselSink for loop-free
-        // cold scalar functions AND cleanly fall through for `i128` + JIT back-edge loops!
+        assert!(saw_wide && saw_loop, "walk must reach both counter controls");
         let stats = state.direct_isel_stats();
         assert!(
-            stats.hits >= 4,
-            "expected >= 4 live cold JIT DirectFastIselSink hits (arith_mix, struct_fold, float_blend, main), got {stats:?}"
+            stats.hits >= 5,
+            "expected at least five live cold JIT direct hits including wide_i128, got {stats:?}"
         );
         assert!(
-            stats.unsupported >= 2,
-            "expected >= 2 clean fallthroughs (wide_i128 + sum_loop JIT back-edge), got {stats:?}"
+            stats.unsupported >= 1,
+            "expected a clean fallthrough for the sum_loop JIT back-edge, got {stats:?}"
         );
 
         // 2. Native Apple Silicon bit-identical execution vs FuncSink/misel_fast on real Rust MIR->LIR!

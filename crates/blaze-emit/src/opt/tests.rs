@@ -1085,19 +1085,6 @@ pub(super) mod std_readiness_tests {
         fn fmodf(x: f32, y: f32) -> f32;
     }
 
-    extern "C" fn rt_udivti3(a: u128, b: u128) -> u128 {
-        a / b
-    }
-    extern "C" fn rt_divti3(a: i128, b: i128) -> i128 {
-        a / b
-    }
-    extern "C" fn rt_umodti3(a: u128, b: u128) -> u128 {
-        a % b
-    }
-    extern "C" fn rt_modti3(a: i128, b: i128) -> i128 {
-        a % b
-    }
-
     struct SymWords<'a> {
         got: &'a mut [u64],
         next_slot: usize,
@@ -1139,17 +1126,13 @@ pub(super) mod std_readiness_tests {
                 if s == Symbol::of_name("fmodf") {
                     return Some(fmodf as *const () as usize as u64);
                 }
-                if s == Symbol::of_name("__udivti3") {
-                    return Some(rt_udivti3 as *const () as usize as u64);
-                }
-                if s == Symbol::of_name("__divti3") {
-                    return Some(rt_divti3 as *const () as usize as u64);
-                }
-                if s == Symbol::of_name("__umodti3") {
-                    return Some(rt_umodti3 as *const () as usize as u64);
-                }
-                if s == Symbol::of_name("__modti3") {
-                    return Some(rt_modti3 as *const () as usize as u64);
+                for name in [c"__udivti3", c"__divti3", c"__umodti3", c"__modti3"] {
+                    if s == Symbol::of_name(name.to_str().expect("ASCII runtime symbol")) {
+                        use blaze_sys::posix::thread::{RTLD_DEFAULT, dlsym};
+                        // SAFETY: the name is NUL-terminated and the search handle is valid.
+                        let address = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+                        return (!address.is_null()).then_some(address as usize as u64);
+                    }
                 }
             }
             None

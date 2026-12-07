@@ -14132,8 +14132,7 @@ mod tests {
             }
         };
 
-        // 2. Unsupported cold AArch64 `i128` body (must record `direct_isel_unsupported == 1`
-        //    and cleanly fall through to `misel_fast` with zero errors).
+        // The wide multiply must also hit DirectFastIselSink.
         let build_i128_cold = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
             let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
             let sig = b.sig(
@@ -14165,14 +14164,46 @@ mod tests {
             }
         };
 
+        // The CRC32C intrinsic is implemented by misel_fast and refused by the direct selector.
+        let build_unsupported = |a: SharedAlloc<'static>| -> BuiltLir<SharedAlloc<'static>> {
+            let mut b = Builder::<SharedAlloc<'static>, Full>::new_in(64, a);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I32), Param::of(Ty::I64)],
+                &[Param::of(Ty::I32)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let crc = b.param(Ty::I32);
+            let data = b.param(Ty::I64);
+            let crc32cx = b.intrinsic("llvm.aarch64.crc32cx", sig);
+            let result = b.target_intrinsic(crc32cx, &[crc, data]);
+            b.ret(&[result]);
+            BuiltLir {
+                func: b.finish().expect("CRC32C cold func"),
+                funcs: Vec::new_in(a),
+                statics: Vec::new_in(a),
+                c_statics: Vec::new_in(a),
+                vtables: Vec::new_in(a),
+                vtable_data: Vec::new_in(a),
+                tls: Vec::new_in(a),
+                traps: Vec::new_in(a),
+                c_text: Vec::new_in(a),
+            }
+        };
+
         let mut walk = Walk::new_in(alloc);
         let r_scalar = walk.root::<&str>((ItemKey(9901), b"direct_isel_aot_scalar"), 64).expect("root scalar");
         let r_i128 = walk.root::<&str>((ItemKey(9902), b"direct_isel_aot_i128"), 64).expect("root i128");
-        let rows = [r_scalar, r_i128];
+        let r_unsupported = walk.root::<&str>((ItemKey(9903), b"direct_isel_aot_crc32c"), 64).expect("root CRC32C");
+        let rows = [r_scalar, r_i128, r_unsupported];
 
         let mut slab = InMemoryLirSlab::with_rows_in(walk.len(), shared);
         slab.insert(r_scalar, build_scalar_cold(shared), Vec::new_in(shared));
         slab.insert(r_i128, build_i128_cold(shared), Vec::new_in(shared));
+        slab.insert(r_unsupported, build_unsupported(shared), Vec::new_in(shared));
 
         struct PanicBuilder;
         impl ExportLirBuilder for PanicBuilder {
@@ -14217,47 +14248,50 @@ mod tests {
             &SequentialLtoRunner,
             &EmptyCache,
         )
-        .expect("cold AOT export with DirectFastIselSink + i128 fallback must succeed");
+        .expect("cold AOT export must emit all three bodies");
 
-        bstd::test::assert_eq!(out.times.cold_fast_bodies, 2, "both cold bodies route to EmitProfile::Fast");
-        bstd::test::assert_eq!(out.times.direct_isel_hits, 1, "scalar cold body MUST hit DirectFastIselSink (Rule 23)");
-        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "i128 cold body MUST fall through cleanly");
+        bstd::test::assert_eq!(out.times.cold_fast_bodies, 3, "all bodies route to EmitProfile::Fast");
+        bstd::test::assert_eq!(out.times.direct_isel_hits, 2, "scalar and wide multiply must hit direct isel");
+        bstd::test::assert_eq!(out.times.direct_isel_unsupported, 1, "CRC32C must fall through to misel_fast");
 
-        // Verify the emitted `bzcode10` record for `r_scalar` decodes and executes bit-identically
-        // to `emit_opt_record_for_machine_with_profile_and_abi` on native Apple Silicon!
-        let scalar_record_bytes = out
-            .rows
-            .iter()
-            .find_map(|r| match r {
-                LtoRowResult::Inline(body) if body.row == r_scalar => Some(body.record.as_slice()),
+        let code_record = |row| {
+            let bytes = out.rows.iter().find_map(|r| match r {
+                LtoRowResult::Inline(body) if body.row == row => Some(body.record.as_slice()),
                 _ => None,
-            })
-            .expect("inline scalar code record");
-        let rec_view = read_bzcode10(scalar_record_bytes).expect("valid bzcode10 from DirectFastIselSink");
-
-        let ref_built = build_scalar_cold(shared);
-        let ref_vf = blaze_lir::VerifiedFunc::new(ref_built.func).expect("verify ref");
+            }).expect("inline code record");
+            read_bzcode10(bytes).expect("valid bzcode10")
+        };
+        assert!(!code_record(r_unsupported).code().is_empty(), "CRC32C fallback must emit code");
         let empty_names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[] };
-        let (ref_emitted, _, _, _) = blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
-            ref_vf.verified(),
-            &empty_names,
-            &RoutinePlaces::NONE,
-            EmitProfile::Fast,
-            OptRecordAbiOpts::for_machine_fast(machine),
-            &[],
-            alloc,
-        )
-        .expect("ref misel_fast emit");
+        for (row, reference) in [(r_scalar, build_scalar_cold(shared)), (r_i128, build_i128_cold(shared))] {
+            let rec_view = code_record(row);
+            assert!(!rec_view.code().is_empty());
+            let ref_vf = blaze_lir::VerifiedFunc::new(reference.func).expect("verify reference");
+            let (ref_emitted, _, _, _) = blaze_emit::emit_opt_record_for_machine_with_profile_and_abi(
+                ref_vf.verified(),
+                &empty_names,
+                &RoutinePlaces::NONE,
+                EmitProfile::Fast,
+                OptRecordAbiOpts::for_machine_fast(machine),
+                &[],
+                alloc,
+            )
+            .expect("ref misel_fast emit");
+            assert!(!ref_emitted.code.is_empty());
 
-        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-        #[expect(unsafe_code, reason = "native ARM64 AOT equivalence check between DirectFastIselSink and misel_fast")]
-        unsafe {
-            let e_dir = blaze_launch_rt::exec::Executable::new(rec_view.code(), 0).expect("map direct aot");
-            let e_ref = blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0).expect("map ref aot");
-            let f_dir: extern "C" fn(i64, i64) -> i64 = e_dir.as_fn();
-            let f_ref: extern "C" fn(i64, i64) -> i64 = e_ref.as_fn();
-            for &(x, y) in &[(0, 0), (7, 13), (-42, 999), (0x1234_5678, -1)] {
-                assert_eq!(f_dir(x, y), f_ref(x, y), "AOT DirectFastIselSink mismatch for ({x}, {y})");
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            #[expect(unsafe_code, reason = "execute scalar and wide AOT code with their shared C ABI signature")]
+            unsafe {
+                let e_dir = blaze_launch_rt::exec::Executable::new(rec_view.code(), 0).expect("map direct aot");
+                let e_ref = blaze_launch_rt::exec::Executable::new(&ref_emitted.code, 0).expect("map ref aot");
+                let f_dir: extern "C" fn(i64, i64) -> i64 = e_dir.as_fn();
+                let f_ref: extern "C" fn(i64, i64) -> i64 = e_ref.as_fn();
+                for (x, y) in [(0, 0), (7, 13), (-42, 999), (0x1234_5678, -1), (i64::MAX, i64::MAX)] {
+                    assert_eq!(f_dir(x, y), f_ref(x, y), "AOT row {row} mismatch for ({x}, {y})");
+                    if row == r_i128 {
+                        assert_eq!(f_dir(x, y), x.wrapping_mul(y), "wide multiply low half");
+                    }
+                }
             }
         }
     }
