@@ -359,7 +359,7 @@ pub fn sum() -> u32 {
 
     let first = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
     let out = stdout(&io);
-    assert_eq!((first.failures, first.errors), (0, 0), "sibling path deps + #[path] must check cleanly:\n{out}\n{}", first.profile);
+    assert!((first.failures, first.errors) == (0, 0), "sibling path deps + #[path] must check cleanly:\n{out}\n{}", first.profile);
 
     // Repeat with unchanged files hits certificate.
     let repeat = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
@@ -367,10 +367,9 @@ pub fn sum() -> u32 {
 
     // Rule 25: identical repo at a different checkout path (`repo_b`) shares store records (0 tasks entered).
     let second_checkout = check_widened(&io, REPO_B, "coordinator-v2/Cargo.toml");
-    assert_eq!((second_checkout.failures, second_checkout.errors), (0, 0), "second checkout must pass:\n{}", second_checkout.profile);
-    assert_eq!(
-        second_checkout.engine().entered,
-        0,
+    assert!((second_checkout.failures, second_checkout.errors) == (0, 0), "second checkout must pass:\n{}", second_checkout.profile);
+    assert!(
+        second_checkout.engine().entered == 0,
         "second checkout must reuse store records (zero machine-path leakage):\n{}\n--- first:\n{}",
         second_checkout.profile,
         first.profile
@@ -382,7 +381,7 @@ pub fn sum() -> u32 {
     let broken_dep = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
     let broken_dep_out = &stdout(&io)[seen..];
     assert!(!broken_dep.stood(), "editing transitive sibling dep must invalidate certificate");
-    assert_eq!(broken_dep.failures, 0, "type error must not fail tasks:\n{broken_dep_out}");
+    assert!(broken_dep.failures == 0, "type error must not fail tasks:\n{broken_dep_out}");
     assert!(broken_dep.errors > 0, "type mismatch in transitive sibling dep must error:\n{broken_dep_out}");
     write_in(&io, REPO_A, "reencode/v5/src/lib.rs", v5_lib);
 
@@ -392,12 +391,12 @@ pub fn sum() -> u32 {
     let broken_attr = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
     let broken_attr_out = &stdout(&io)[seen..];
     assert!(!broken_attr.stood(), "editing #[path] sibling file must invalidate certificate");
-    assert_eq!(broken_attr.failures, 0, "type error must not fail tasks:\n{broken_attr_out}");
+    assert!(broken_attr.failures == 0, "type error must not fail tasks:\n{broken_attr_out}");
     assert!(broken_attr.errors > 0, "type mismatch in #[path] sibling file must error:\n{broken_attr_out}");
     write_in(&io, REPO_A, "coordinator/src/credentials.rs", creds_v1);
 
     let recovered = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
-    assert_eq!((recovered.failures, recovered.errors), (0, 0), "recovered sibling repo must pass cleanly:\n{}", recovered.profile);
+    assert!((recovered.failures, recovered.errors) == (0, 0), "recovered sibling repo must pass cleanly:\n{}", recovered.profile);
 
     // Negative security control: escaping `#[path = "../../../../../../etc/passwd"]` is refused cleanly.
     const EVIL: Checkout = Checkout { dir: "sec/evil", shown: "/sec/evil" };

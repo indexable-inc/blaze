@@ -327,7 +327,13 @@ impl core::fmt::Display for PickError {
                 write!(f, "`{path}`: is not a directory ({rule} `locate`)")
             }
             PickError::EnclosingAnchor { at, why } => {
-                write!(f, "enclosing checkout anchor `{at}`: {why} ({rule} `locate`)")
+                f.write_str("enclosing checkout anchor `")?;
+                f.write_str(at)?;
+                f.write_str("`: ")?;
+                f.write_str(why)?;
+                f.write_str(" (")?;
+                f.write_str(rule)?;
+                f.write_str(" `locate`)")
             }
         }
     }
@@ -788,7 +794,7 @@ const MAX_ENCLOSING_MANIFESTS: usize = 256;
 /// Plan to widen a command's checkout anchor `up` levels above `fs.root()` when the workspace
 /// or package reaches sibling `path = "../..."` dependencies (or repo-internal `#[path = "../..."]`
 /// module files) outside the start folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WidenedAnchor<'f> {
     /// How many directory levels above `fs.root()` the widened anchor sits (`>= 1`).
     pub(crate) up: u8,
@@ -984,7 +990,9 @@ pub(crate) fn plan_enclosing_anchor<'f>(
         return Ok(None);
     }
 
-    let bounded_ancestors = &ancestors[..max_up];
+    let Some(bounded_ancestors) = ancestors.get(..max_up) else {
+        return Ok(None);
+    };
     let ceiling_prefix = prefix_from_ancestors(bounded_ancestors, frame);
     let start_dir = join_rel_in(ceiling_prefix, root, frame);
 
@@ -1093,7 +1101,10 @@ pub(crate) fn plan_enclosing_anchor<'f>(
         return Ok(None);
     };
     let at = dots_up_in(chosen_up, frame);
-    let anchor_prefix = prefix_from_ancestors(&ancestors[..chosen_up], frame);
+    let Some(chosen_ancestors) = ancestors.get(..chosen_up) else {
+        return Ok(None);
+    };
+    let anchor_prefix = prefix_from_ancestors(chosen_ancestors, frame);
     let new_root = join_rel_in(anchor_prefix, root, frame);
     let new_member = if member.is_empty() {
         ""
@@ -1132,25 +1143,29 @@ fn collect_local_workspace_members<'f>(
         return Ok(());
     };
     for _ in 0..MOST_PASSES {
-        let needs = match layout.pass() {
-            Ok(Pass::Need(needs)) => needs,
-            Ok(Pass::Done(units)) => {
+        let Ok(pass) = layout.pass() else {
+            return Ok(());
+        };
+        let needs = match pass {
+            Pass::Need(needs) => needs,
+            Pass::Done(units) => {
                 for m in units.members.iter() {
                     out.push(kept(m.dir.as_str(), frame)?);
                 }
                 return Ok(());
             }
-            Err(_) => return Ok(()),
         };
         for need in needs.iter() {
             match need {
                 Need::Manifest(path) => {
                     let mut bytes = Bytes::new_in(frame, "workspace member manifest");
                     let text = match here.read_all(cx, &Path::new(path.as_str())?, &mut bytes) {
-                        Ok(_) => match core::str::from_utf8(bytes.as_slice()) {
-                            Ok(text) => Some(kept(text, frame)?),
-                            Err(_) => return Ok(()),
-                        },
+                        Ok(_) => {
+                            let Ok(text) = core::str::from_utf8(bytes.as_slice()) else {
+                                return Ok(());
+                            };
+                            Some(kept(text, frame)?)
+                        }
                         Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => None,
                         Err(error) => return Err(error.into()),
                     };
@@ -1160,12 +1175,12 @@ fn collect_local_workspace_members<'f>(
                 }
                 Need::Listing(dir) => {
                     let listing = crate::sweep::list_dir(cx, here, dir.as_str(), frame)?;
-                    let entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
-                        let mut entries = Vec::with_capacity_in(listing.dirs.len(), frame);
-                        entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
-                        entries
+                    let listed_entries: Option<Vec<Entry<'_>, &Frame>> = listing.as_ref().map(|listing| {
+                        let mut dir_entries = Vec::with_capacity_in(listing.dirs.len(), frame);
+                        dir_entries.extend(listing.entries().map(|(name, is_dir)| Entry { name, is_dir }));
+                        dir_entries
                     });
-                    layout.listing(dir.as_str(), entries.as_deref());
+                    layout.listing(dir.as_str(), listed_entries.as_deref());
                 }
             }
         }
@@ -1253,7 +1268,9 @@ fn read_above_or_here(
                 Err(error) => Err(error.into()),
             };
         }
-        let anc = &ancestors[cur_up - 1];
+        let Some(anc) = cur_up.checked_sub(1).and_then(|i| ancestors.get(i)) else {
+            return Ok(None);
+        };
         let toward = anc.toward();
         if cur_tail == toward {
             return Ok(None);
@@ -1417,7 +1434,10 @@ fn source_has_climbing_path_attr(bytes: &[u8], pkg_file_dir: &str, pkg_from_ceil
     let ceiling_file_dir = join_rel_in(pkg_from_ceiling, pkg_file_dir, frame);
     let mut rest = text;
     while let Some(at) = rest.find("#[") {
-        rest = &rest[at + 2..];
+        let Some(after_attr) = rest.get(at + 2..) else {
+            break;
+        };
+        rest = after_attr;
         let trimmed = rest.trim_start();
         let Some(after_path) = trimmed.strip_prefix("path") else {
             continue;
@@ -1450,21 +1470,19 @@ fn source_has_climbing_path_attr(bytes: &[u8], pkg_file_dir: &str, pkg_from_ceil
 fn extract_str_literal(s: &str) -> Option<&str> {
     if let Some(after_q) = s.strip_prefix('"') {
         let end = after_q.find('"')?;
-        return Some(&after_q[..end]);
+        return after_q.get(..end);
     }
     let after_r = s.strip_prefix('r')?;
     let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
     let body = after_r.get(hashes..)?.strip_prefix('"')?;
     let close = [b'#'; 16];
-    if hashes > close.len() {
-        return None;
-    }
+    let need = close.get(..hashes)?;
     let mut pos = 0usize;
     while let Some(q) = body.get(pos..)?.find('"') {
         let q_abs = pos + q;
         let tail = body.get(q_abs + 1..)?;
-        if tail.as_bytes().starts_with(&close[..hashes]) {
-            return Some(&body[..q_abs]);
+        if tail.as_bytes().starts_with(need) {
+            return body.get(..q_abs);
         }
         pos = q_abs + 1;
     }
@@ -3426,6 +3444,18 @@ inner = { path = \"../../../libs/inner\" }
         }
     }
 
+    fn started_above<T>(
+        files: &[(&str, &str)],
+        above: &[(&str, &[(&str, &str)])],
+        read: impl FnOnce(&Cx, &Fs) -> T,
+    ) -> T {
+        started(
+            files,
+            above.iter().map(|(toward, entries)| sim_above(toward, entries)).collect(),
+            read,
+        )
+    }
+
     /// Multi-package silo repos without a top-level `[workspace]` (e.g. `grim-replay-infra`):
     /// starting inside `verify-worker/`, `storage/router/`, `storage/` (with `Checkout::Under("router")`),
     /// or a standalone crate using repo-internal `#[path = "../../coordinator/src/credentials.rs"]`
@@ -3467,19 +3497,16 @@ grimrply = { path = \"vendor/grimrply\" }
 ";
         let grimrply_toml = package("grimrply");
         let files = [("Cargo.toml", verify_toml), ("src/main.rs", "fn main() {}\n")];
-        let above = std::vec![sim_above(
-            "verify-worker",
-            &[
-                (".git/HEAD", "ref: refs/heads/main\n"),
-                ("replay-reader/Cargo.toml", reader_toml),
-                ("reencode/v5/Cargo.toml", v5_toml),
-                ("reencode/v5/vendor/grimrply/Cargo.toml", grimrply_toml.as_str()),
-            ],
-        )];
-        started(&files, above, |cx, fs| {
+        let above_files: &[(&str, &str)] = &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("replay-reader/Cargo.toml", reader_toml),
+            ("reencode/v5/Cargo.toml", v5_toml),
+            ("reencode/v5/vendor/grimrply/Cargo.toml", grimrply_toml.as_str()),
+        ];
+        started_above(&files, &[("verify-worker", above_files)], |cx, fs| {
             let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(verify_toml.as_bytes()), cx.frame())
                 .expect("plan enclosing anchor");
-            assert_eq!(
+            bstd::test::assert_eq!(
                 plan,
                 Some(WidenedAnchor { up: 1, at: "..", root: "verify-worker", member: "" })
             );
@@ -3498,20 +3525,15 @@ grim-v5-storage = { path = \"../../reencode/v5\" }
 ";
         let deps_toml = package("grim-recording-dependencies");
         let router_files = [("Cargo.toml", router_toml), ("src/lib.rs", "")];
-        let two_up = std::vec![
-            sim_above("router", &[("dependencies/Cargo.toml", deps_toml.as_str())]),
-            sim_above(
-                "storage",
-                &[
-                    (".git/HEAD", "ref: refs/heads/main\n"),
-                    ("reencode/v5/Cargo.toml", v5_toml),
-                ],
-            ),
+        let router_up1: &[(&str, &str)] = &[("dependencies/Cargo.toml", deps_toml.as_str())];
+        let router_up2: &[(&str, &str)] = &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("reencode/v5/Cargo.toml", v5_toml),
         ];
-        started(&router_files, two_up, |cx, fs| {
+        started_above(&router_files, &[("router", router_up1), ("storage", router_up2)], |cx, fs| {
             let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(router_toml.as_bytes()), cx.frame())
                 .expect("plan 2-level enclosing anchor");
-            assert_eq!(
+            bstd::test::assert_eq!(
                 plan,
                 Some(WidenedAnchor { up: 2, at: "../..", root: "storage/router", member: "" })
             );
@@ -3524,17 +3546,10 @@ grim-v5-storage = { path = \"../../reencode/v5\" }
             ("dependencies/Cargo.toml", deps_toml.as_str()),
             ("dependencies/src/lib.rs", ""),
         ];
-        let one_up = std::vec![sim_above(
-            "storage",
-            &[
-                (".git/HEAD", "ref: refs/heads/main\n"),
-                ("reencode/v5/Cargo.toml", v5_toml),
-            ],
-        )];
-        started(&storage_files, one_up, |cx, fs| {
+        started_above(&storage_files, &[("storage", router_up2)], |cx, fs| {
             let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "router", "", Some(router_toml.as_bytes()), cx.frame())
                 .expect("plan intermediate enclosing anchor");
-            assert_eq!(
+            bstd::test::assert_eq!(
                 plan,
                 Some(WidenedAnchor { up: 1, at: "..", root: "storage/router", member: "" })
             );
@@ -3544,17 +3559,14 @@ grim-v5-storage = { path = \"../../reencode/v5\" }
         let solo_toml = package("solo-tool");
         let solo_main = "#[path = \"../../coordinator/src/credentials.rs\"]\nmod credentials;\nfn main() {}\n";
         let solo_files = [("Cargo.toml", solo_toml.as_str()), ("src/main.rs", solo_main)];
-        let solo_above = std::vec![sim_above(
-            "solo-tool",
-            &[
-                (".git/HEAD", "ref: refs/heads/main\n"),
-                ("coordinator/src/credentials.rs", "pub const OK: u32 = 1;\n"),
-            ],
-        )];
-        started(&solo_files, solo_above, |cx, fs| {
+        let solo_up: &[(&str, &str)] = &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("coordinator/src/credentials.rs", "pub const OK: u32 = 1;\n"),
+        ];
+        started_above(&solo_files, &[("solo-tool", solo_up)], |cx, fs| {
             let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(solo_toml.as_bytes()), cx.frame())
                 .expect("plan #[path] enclosing anchor");
-            assert_eq!(
+            bstd::test::assert_eq!(
                 plan,
                 Some(WidenedAnchor { up: 1, at: "..", root: "solo-tool", member: "" })
             );
@@ -3566,10 +3578,10 @@ grim-v5-storage = { path = \"../../reencode/v5\" }
             ("solo-tool/Cargo.toml", solo_toml.as_str()),
             ("solo-tool/src/main.rs", solo_main),
         ];
-        started(&repo_files, std::vec::Vec::new(), |cx, fs| {
+        started_above(&repo_files, &[], |cx, fs| {
             let loc = locate(cx, fs, &Checkout::Under(Path::new("solo-tool").expect("path")), cx.frame())
                 .unwrap_or_else(|e| panic!("{e}"));
-            assert_eq!((loc.at, loc.member, loc.manifest), ("", "", Some("solo-tool/Cargo.toml")));
+            bstd::test::assert_eq!((loc.at, loc.member, loc.manifest), ("", "", Some("solo-tool/Cargo.toml")));
         });
     }
 
@@ -3602,26 +3614,21 @@ leaf = { path = \"../../leaf\" }
 
         // Transitive 2-level chain (`a/b/app -> a/b/mid -> a/leaf`) with an unrelated 3rd ancestor:
         // picks exact LCA `up = 2` (NOT `up = 3`).
-        let three_up = std::vec![
-            sim_above("app", &[("mid/Cargo.toml", mid_with_leaf)]),
-            sim_above("b", &[("leaf/Cargo.toml", leaf_toml.as_str())]),
-            sim_above("a", &[("unrelated/Cargo.toml", "[package]\nname = \"u\"\nversion = \"0.1.0\"\n")]),
-        ];
-        started(&app_files, three_up, |cx, fs| {
+        let up1_trans: &[(&str, &str)] = &[("mid/Cargo.toml", mid_with_leaf)];
+        let up2_leaf: &[(&str, &str)] = &[("leaf/Cargo.toml", leaf_toml.as_str())];
+        let up3_unrel: &[(&str, &str)] = &[("unrelated/Cargo.toml", "[package]\nname = \"u\"\nversion = \"0.1.0\"\n")];
+        started_above(&app_files, &[("app", up1_trans), ("b", up2_leaf), ("a", up3_unrel)], |cx, fs| {
             let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(app_toml.as_bytes()), cx.frame())
                 .expect("plan non-git transitive");
-            assert_eq!(plan, Some(WidenedAnchor { up: 2, at: "../..", root: "b/app", member: "" }));
+            bstd::test::assert_eq!(plan, Some(WidenedAnchor { up: 2, at: "../..", root: "b/app", member: "" }));
         });
 
         // Control: 1-level sibling dep without transitive climb picks exact LCA `up = 1` (NOT `up = 2`).
-        let two_up_simple = std::vec![
-            sim_above("app", &[("mid/Cargo.toml", mid_solo.as_str())]),
-            sim_above("b", &[("leaf/Cargo.toml", leaf_toml.as_str())]),
-        ];
-        started(&app_files, two_up_simple, |cx, fs| {
+        let up1_solo: &[(&str, &str)] = &[("mid/Cargo.toml", mid_solo.as_str())];
+        started_above(&app_files, &[("app", up1_solo), ("b", up2_leaf)], |cx, fs| {
             let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(app_toml.as_bytes()), cx.frame())
                 .expect("plan non-git 1-level");
-            assert_eq!(plan, Some(WidenedAnchor { up: 1, at: "..", root: "app", member: "" }));
+            bstd::test::assert_eq!(plan, Some(WidenedAnchor { up: 1, at: "..", root: "app", member: "" }));
         });
     }
 
@@ -3667,39 +3674,42 @@ edition = \"2024\"
 outside = { path = \"../outside-repo\" }
 ";
         let outside_pkg = package("outside-repo");
+        let git_head: &[(&str, &str)] = &[(".git/HEAD", "ref: refs/heads/main\n")];
+        let outside_files: &[(&str, &str)] = &[("outside-repo/Cargo.toml", outside_pkg.as_str())];
+        let unrelated_files: &[(&str, &str)] = &[("unrelated/Cargo.toml", outside_pkg.as_str())];
 
         // 1. Inside `.git` at `up = 1`, `../../../../../../etc` climbs past `.git` -> refused (`None`).
-        started(
+        started_above(
             &[("Cargo.toml", escape_toml), ("src/lib.rs", "")],
-            std::vec![sim_above("evil", &[(".git/HEAD", "ref: refs/heads/main\n")])],
+            &[("evil", git_head)],
             |cx, fs| {
                 let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(escape_toml.as_bytes()), cx.frame())
                     .expect("escape inside git");
-                assert_eq!(plan, None, "escaping path past .git must not widen");
+                bstd::test::assert_eq!(plan, None, "escaping path past .git must not widen");
             },
         );
 
         // 2. `.git` at `here` (`up = 0`) is a hard ceiling: `../outside-repo` NEVER climbs above `.git`.
-        started(
+        started_above(
             &[(".git/HEAD", "ref: refs/heads/main\n"), ("Cargo.toml", sibling_toml), ("src/lib.rs", "")],
-            std::vec![sim_above("repo", &[("outside-repo/Cargo.toml", outside_pkg.as_str())])],
+            &[("repo", outside_files)],
             |cx, fs| {
                 let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(sibling_toml.as_bytes()), cx.frame())
                     .expect("escape past local git root");
-                assert_eq!(plan, None, "must never widen above a checkout that already contains .git");
+                bstd::test::assert_eq!(plan, None, "must never widen above a checkout that already contains .git");
             },
         );
 
         // 3. `#[path = "../../../../../../etc/passwd"]` escapes `.git` -> refused (`None`).
         let evil_src = "#[path = \"../../../../../../etc/passwd\"]\nmod passwd;\nfn main() {}\n";
         let plain_toml = package("evil-attr");
-        started(
+        started_above(
             &[("Cargo.toml", plain_toml.as_str()), ("src/main.rs", evil_src)],
-            std::vec![sim_above("evil-attr", &[(".git/HEAD", "ref: refs/heads/main\n")])],
+            &[("evil-attr", git_head)],
             |cx, fs| {
                 let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(plain_toml.as_bytes()), cx.frame())
                     .expect("escape #[path] inside git");
-                assert_eq!(plan, None, "escaping #[path] past .git must not widen");
+                bstd::test::assert_eq!(plan, None, "escaping #[path] past .git must not widen");
             },
         );
 
@@ -3709,13 +3719,13 @@ outside = { path = \"../outside-repo\" }
             ("absolute path", abs_toml),
             ("missing sibling without git", missing_toml),
         ] {
-            started(
+            started_above(
                 &[("Cargo.toml", toml), ("src/lib.rs", "")],
-                std::vec![sim_above("app", &[("unrelated/Cargo.toml", outside_pkg.as_str())])],
+                &[("app", unrelated_files)],
                 |cx, fs| {
                     let plan = plan_enclosing_anchor(cx, fs, &fs.root(), "", "", Some(toml.as_bytes()), cx.frame())
                         .expect(label);
-                    assert_eq!(plan, None, "{label} must not widen");
+                    bstd::test::assert_eq!(plan, None, "{label} must not widen");
                 },
             );
         }

@@ -4057,7 +4057,7 @@ name = \"grimrply\"
 version = \"0.1.0\"
 ";
 
-        let run_case = |dir_prefix: &str, with_lock: bool| -> (ContentId, std::vec::Vec<u8>) {
+        let run_case = |dir_prefix: &str, with_lock: bool| -> (ContentId, [u8; 32], usize) {
             let io = Io::simulated(SimWorld::new(1501, Limits::USUAL));
             let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
             let frame = cx.frame();
@@ -4107,10 +4107,8 @@ version = \"0.1.0\"
                 heap.alloc(),
             ) {
                 Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
-                other => panic!(
-                    "expected Made unit graph for transitive sibling path deps, got {}",
-                    match other { Err(e) => std::format!("{e}"), _ => "non-Made".into() }
-                ),
+                Err(e) => panic!("expected Made unit graph for transitive sibling path deps: {e}"),
+                Ok(_) => panic!("expected Made unit graph for transitive sibling path deps"),
             };
             let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
             for want in ["grim-verify-worker", "grim-replay-reader", "grim-v5-storage", "grimrply"] {
@@ -4129,18 +4127,18 @@ version = \"0.1.0\"
                     "expected path_root `{want_root}`"
                 );
             }
-            (source, made.record.as_slice().to_vec())
+            (source, blaze_blake3::hash(made.record.as_slice()), made.record.as_slice().len())
         };
 
         // Both WITH and WITHOUT Cargo.lock resolve all 4 packages cleanly, and different checkout
         // prefixes produce byte-identical units_source and UnitGraph records (Rule 25).
-        let (src_a, rec_a) = run_case("checkout-alpha/grim", true);
-        let (src_b, rec_b) = run_case("other-machine/nested/grim", true);
+        let (src_a, rec_a, len_a) = run_case("checkout-alpha/grim", true);
+        let (src_b, rec_b, len_b) = run_case("other-machine/nested/grim", true);
         bstd::test::assert_eq!(src_a, src_b, "units_source must be machine-path independent (Rule 25)");
-        bstd::test::assert_eq!(rec_a, rec_b, "UnitGraph record bytes must be machine-path independent (Rule 25)");
-        let (src_nolock, rec_nolock) = run_case("checkout-nolock/grim", false);
-        assert_ne!(src_nolock, ContentId([0; 32]));
-        assert!(!rec_nolock.is_empty());
+        bstd::test::assert_eq!((rec_a, len_a), (rec_b, len_b), "UnitGraph record bytes must be machine-path independent (Rule 25)");
+        let (src_nolock, _, len_nolock) = run_case("checkout-nolock/grim", false);
+        bstd::test::assert_ne!(src_nolock, ContentId([0; 32]));
+        assert!(len_nolock > 0);
 
         // Negative security control: escaping `path = "../../../../../../etc"` refuses loudly with PathOutsideAnchor.
         let io = Io::simulated(SimWorld::new(1502, Limits::USUAL));
@@ -4206,10 +4204,8 @@ version = \"0.1.0\"
                 bstd::test::assert_eq!(dep.as_str(), "etc");
                 bstd::test::assert_eq!(path.as_str(), "../../../../../../etc");
             }
-            other => panic!(
-                "expected PathOutsideAnchor for escaping path dep, got {}",
-                match other { Err(e) => std::format!("{e}"), _ => "Ok".into() }
-            ),
+            Err(e) => panic!("expected PathOutsideAnchor for escaping path dep, got {e}"),
+            Ok(_) => panic!("expected PathOutsideAnchor for escaping path dep, got Ok"),
         }
     }
 }

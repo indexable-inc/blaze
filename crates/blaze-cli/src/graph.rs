@@ -379,14 +379,18 @@ pub fn members_lock<'f>(units: &layout::Units<'_>, frame: &'f Frame) -> &'f [u8]
     let mut order: Vec<(bool, usize), &Frame> = Vec::with_capacity_in(total, frame);
     order.extend((0..units.members.len()).map(|i| (false, i)));
     order.extend((0..units.path_packages.len()).map(|i| (true, i)));
-    let pkg_of = |is_path: bool, idx: usize| -> &layout::Member<'_> {
-        if is_path { &units.path_packages[idx] } else { &units.members[idx] }
+    let pkg_of = |is_path: bool, idx: usize| -> Option<&layout::Member<'_>> {
+        if is_path { units.path_packages.get(idx) } else { units.members.get(idx) }
     };
-    order.sort_unstable_by(|&(pa, a), &(pb, b)| pkg_of(pa, a).name.as_str().cmp(pkg_of(pb, b).name.as_str()));
+    order.sort_unstable_by(|&(pa, a), &(pb, b)| {
+        pkg_of(pa, a).map(|m| m.name.as_str()).cmp(&pkg_of(pb, b).map(|m| m.name.as_str()))
+    });
     let mut text: Vec<u8, &'f Frame> = Vec::new_in(frame);
     text.extend_from_slice(b"version = 4\n");
     for &(is_path, at) in order.iter() {
-        let member = pkg_of(is_path, at);
+        let Some(member) = pkg_of(is_path, at) else {
+            continue;
+        };
         text.extend_from_slice(b"\n[[package]]\nname = \"");
         text.extend_from_slice(member.name.as_str().as_bytes());
         text.extend_from_slice(b"\"\nversion = \"");
@@ -398,7 +402,11 @@ pub fn members_lock<'f>(units: &layout::Units<'_>, frame: &'f Frame) -> &'f [u8]
                 continue;
             }
             match &dep.source {
-                layout::Source::Member(index) => deps.push(units.members[*index].name.as_str()),
+                layout::Source::Member(index) => {
+                    if let Some(m) = units.members.get(*index) {
+                        deps.push(m.name.as_str());
+                    }
+                }
                 layout::Source::Path(dir) => {
                     if let Some(target) = units
                         .path_packages

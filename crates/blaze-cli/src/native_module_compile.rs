@@ -4986,7 +4986,27 @@ const NATIVE_POS_CACHE_SHARDS: usize = 16;
 
 #[cold]
 fn static_compile_err(msg: &str) -> SelfCompileError {
-    SelfCompileError::Failed(std::string::String::from(msg))
+    SelfCompileError::Failed(msg.into())
+}
+
+#[cold]
+fn compile_err_with(
+    shared: SharedAlloc<'static>,
+    write_msg: impl for<'o> FnOnce(
+        &'o mut blaze_own::String<SharedAlloc<'static>>,
+    ) -> &'o mut blaze_own::String<SharedAlloc<'static>>,
+) -> SelfCompileError {
+    let msg = blaze_text::text_in(shared, write_msg);
+    SelfCompileError::Failed(msg.as_str().into())
+}
+
+macro_rules! compile_err_display {
+    ($shared:expr, $prefix:expr, $err:expr) => {
+        compile_err_with($shared, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str($prefix).put_display($err)
+        })
+    };
 }
 
 /// 16-way sharded cross-worker L2 cache of resolved `(ItemKey, site) -> (line, col)` source
@@ -5181,19 +5201,31 @@ fn materialize_native_record<'r>(
     )
     .map_err(|err| match err {
         MaterializeRecordError::Decode(why) => {
-            SelfCompileError::Failed(std::format!("decode code record: {why}"))
+            compile_err_display!(shared, "decode code record: ", &why)
         }
-        MaterializeRecordError::Source { row, error } => {
-            SelfCompileError::Failed(std::format!("position {row:?}: {error}"))
-        }
-        MaterializeRecordError::ZeroPosition { row } => {
-            SelfCompileError::Failed(std::format!("position {row:?} resolved to 0"))
-        }
-        MaterializeRecordError::PositionOutOfBounds { at } => {
-            SelfCompileError::Failed(std::format!("position offset {at} out of bounds"))
-        }
+        MaterializeRecordError::Source { row, error } => compile_err_with(shared, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("position at=")
+                .put_display(&row.at)
+                .str(" site=")
+                .put_display(&row.site)
+                .str(": ")
+                .put_display(&error)
+        }),
+        MaterializeRecordError::ZeroPosition { row } => compile_err_with(shared, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("position at=")
+                .put_display(&row.at)
+                .str(" site=")
+                .put_display(&row.site)
+                .str(" resolved to 0")
+        }),
+        MaterializeRecordError::PositionOutOfBounds { at } => compile_err_with(shared, |out| {
+            use blaze_text::{PutDisplay as _, Writes as _};
+            out.str("position offset ").put_display(&at).str(" out of bounds")
+        }),
         MaterializeRecordError::Seal(why) => {
-            SelfCompileError::Failed(std::format!("materialize code record seal: {why}"))
+            compile_err_display!(shared, "materialize code record seal: ", &why)
         }
     })?;
     match out {
@@ -5250,9 +5282,8 @@ fn assemble_one_native_row<'r>(
     let symbol = input.symbol;
     let entry_bytes = match input.payload {
         NativeAssemblePayload::Stub(stub_bytes) => {
-            let view = read_record(stub_bytes).map_err(|why| {
-                SelfCompileError::Failed(std::format!("decode stub code record: {why}"))
-            })?;
+            let view = read_record(stub_bytes)
+                .map_err(|why| compile_err_display!(shared, "decode stub code record: ", &why))?;
             return Ok(NativeAssembledRow {
                 func: Some((symbol, NativeAssembledRecord::Borrowed(view))),
                 datums: OwnVec::new_in(shared),
@@ -5262,14 +5293,14 @@ fn assemble_one_native_row<'r>(
         NativeAssemblePayload::Entry(entry_bytes) => entry_bytes,
     };
     let rec_bytes = statics::entry_record(entry_bytes)
-        .map_err(|why| SelfCompileError::Failed(std::format!("decode entry record: {why}")))?;
+        .map_err(|why| compile_err_display!(shared, "decode entry record: ", &why))?;
     let mut datums: OwnVec<NativeAssembledDatum<'r>, SharedAlloc<'static>> = OwnVec::new_in(shared);
     let decode_vtable = |vtable_sym: CodeSymbol,
                          datum_bytes: &'r [u8],
                          datums: &mut OwnVec<NativeAssembledDatum<'r>, SharedAlloc<'static>>|
      -> Result<(), SelfCompileError> {
         let view = DatumView::read(datum_bytes)
-            .map_err(|why| SelfCompileError::Failed(std::format!("decode datum record: {why}")))?;
+            .map_err(|why| compile_err_display!(shared, "decode datum record: ", &why))?;
         datums.push(native_datum_to_export(
             Target { space: Space::Vtable, symbol: vtable_sym },
             &view,
@@ -5289,9 +5320,7 @@ fn assemble_one_native_row<'r>(
                 }
                 NativeAssembledRecord::Materialized(bytes) => {
                     let view = read_record(bytes.as_slice()).map_err(|why| {
-                        SelfCompileError::Failed(std::format!(
-                            "materialize code record read back: {why}"
-                        ))
+                        compile_err_display!(shared, "materialize code record read back: ", &why)
                     })?;
                     if let Some(untrusted_crate) = input.untrusted_owner {
                         verify_untrusted_code_no_outside(untrusted_crate, module_name, &view)?;
@@ -5304,7 +5333,7 @@ fn assemble_one_native_row<'r>(
         RowKind::Static | RowKind::ThreadLocal => {
             let space = if input.kind == RowKind::ThreadLocal { Space::Tls } else { Space::Static };
             let view = DatumView::read(rec_bytes)
-                .map_err(|why| SelfCompileError::Failed(std::format!("decode datum record: {why}")))?;
+                .map_err(|why| compile_err_display!(shared, "decode datum record: ", &why))?;
             if let Some(untrusted_crate) = input.untrusted_owner {
                 verify_untrusted_datum_no_outside(untrusted_crate, module_name, &view)?;
             }
@@ -5315,7 +5344,7 @@ fn assemble_one_native_row<'r>(
     statics::each_vtable_datum(
         entry_bytes,
         |vtable_sym, datum_bytes| decode_vtable(vtable_sym, datum_bytes, &mut datums),
-        |why| SelfCompileError::Failed(std::format!("decode vtable entry: {why}")),
+        |why| compile_err_display!(shared, "decode vtable entry: ", &why),
     )?;
     Ok(NativeAssembledRow { func, datums, touches_tls })
 }
@@ -5467,7 +5496,7 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
         return Ok(OwnVec::new_in(shared));
     }
     let any_has_positions = inputs.iter().any(|i| i.has_positions);
-    let active = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1);
+    let active = if let Ok(n) = usize::try_from(workers.get().min(cx.workers())) { n } else { 1 };
     let num_chunks = row_count.div_ceil(NATIVE_ASSEMBLE_CHUNK_SIZE);
     let worker_count = active.min(num_chunks).max(1);
 
@@ -5573,9 +5602,11 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                 let worker_frame = if any_has_positions {
                     match Frame::with_reserve(NATIVE_ASSEMBLE_WORKER_FRAME, Tag::Other) {
                         Ok(f) => Some(f),
-                        Err(_) => {
-                            return Ok(Err(static_compile_err(
-                                "failed to reserve native assemble worker frame",
+                        Err(err) => {
+                            return Ok(Err(compile_err_display!(
+                                shared,
+                                "failed to reserve native assemble worker frame: ",
+                                &err
                             )));
                         }
                     }
@@ -5585,9 +5616,11 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                 let mut row_frame = if any_has_positions {
                     match Frame::with_reserve(NATIVE_ASSEMBLE_ROW_FRAME, Tag::Other) {
                         Ok(f) => Some(f),
-                        Err(_) => {
-                            return Ok(Err(static_compile_err(
-                                "failed to reserve native assemble row frame",
+                        Err(err) => {
+                            return Ok(Err(compile_err_display!(
+                                shared,
+                                "failed to reserve native assemble row frame: ",
+                                &err
                             )));
                         }
                     }
@@ -5646,9 +5679,9 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                     infra_err = Some(err);
                 }
             }
-            Err(_) => {
+            Err(err) => {
                 infra_err.get_or_insert_with(|| {
-                    static_compile_err("native assemble worker task panicked or stopped")
+                    compile_err_display!(shared, "native assemble worker task failed: ", &err)
                 });
             }
         }
@@ -6264,10 +6297,9 @@ fn emit_native_from_records<'a, 'p>(
     slot.set_label(|dst| {
         let _ = write!(dst, "{module_name} · linking");
     });
-    let export_workers = core::num::NonZeroU32::new(
-        u32::try_from(worker_budget).unwrap_or(1).max(1),
-    )
-    .unwrap_or(core::num::NonZeroU32::MIN);
+    let export_workers_u32 = if let Ok(n) = u32::try_from(worker_budget) { n.max(1) } else { 1 };
+    let export_workers = core::num::NonZeroU32::new(export_workers_u32)
+        .unwrap_or(core::num::NonZeroU32::MIN);
     let tls_getter_sym = tls_getter_symbol();
     let tls_desc_sym = tls_desc_symbol();
     let tls_ender_sym = tls_ender_symbol();
@@ -6303,27 +6335,29 @@ fn emit_native_from_records<'a, 'p>(
         } else {
             None
         };
+        let entry_has_positions = |slice: &[u8]| -> bool {
+            if kind != RowKind::Instance {
+                return false;
+            }
+            let Ok(rec) = statics::entry_record(slice) else {
+                return false;
+            };
+            let Ok(view) = read_record(rec) else {
+                return false;
+            };
+            view.position_slots() > 0
+        };
         let (payload, has_positions) = match res {
             WalkRowResult::Stub(stub_bytes) => {
                 (NativeAssemblePayload::Stub(stub_bytes.as_slice()), false)
             }
             WalkRowResult::Entry(entry_bytes) => {
                 let slice = entry_bytes.as_slice();
-                let has_pos = kind == RowKind::Instance
-                    && statics::entry_record(slice)
-                        .ok()
-                        .and_then(|rec| read_record(rec).ok())
-                        .is_some_and(|view| view.position_slots() > 0);
-                (NativeAssemblePayload::Entry(slice), has_pos)
+                (NativeAssemblePayload::Entry(slice), entry_has_positions(slice))
             }
             WalkRowResult::Pinned(pinned) => {
                 let slice = *pinned;
-                let has_pos = kind == RowKind::Instance
-                    && statics::entry_record(slice)
-                        .ok()
-                        .and_then(|rec| read_record(rec).ok())
-                        .is_some_and(|view| view.position_slots() > 0);
-                (NativeAssemblePayload::Entry(slice), has_pos)
+                (NativeAssemblePayload::Entry(slice), entry_has_positions(slice))
             }
         };
         assemble_inputs.push(NativeAssembleInput {
