@@ -25,12 +25,15 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
+use blaze_lir::builder::{MemAttrs, Param, Variadic};
+use blaze_lir::func::Conv;
+use blaze_lir::{BlockKind, Builder, Flags, Full, IntCond, Op, Ty, Value};
 use blaze_own::Alloc;
-use blaze_typeck::{CheckError, ItemKey, List, PNode, PTy, PTys, PortableTys};
+use blaze_typeck::{CheckError, ItemKey, List, PNode, PTy, PTys, PortableTys, UintTy};
 
 use crate::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
-use crate::layout::LayoutFacts;
-use crate::{BuildError, Instance, InstanceKey, instance_key};
+use crate::layout::{Layout, LayoutFacts};
+use crate::{BuildError, Built, Instance, InstanceKey, instance_key};
 
 /// Words before the methods: the drop glue, the size, the alignment.
 pub const HEADER_WORDS: u32 = 3;
@@ -182,7 +185,7 @@ impl<'a> Shape<'a> {
         // A trait object of auto traits alone (`dyn Send + Sync`, no principal trait) has no
         // methods and no supertrait pointers: its vtable is only the 3-word `[drop, size, align]`
         // header (the Reference, "Auto traits").
-        if principal == AUTO_ONLY_PRINCIPAL {
+        if principal == AUTO_ONLY_PRINCIPAL || principal == WITNESS_LAYOUT_PRINCIPAL {
             return Ok(Shape { principal, words, prefix, tys });
         }
         let mut seen = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
@@ -312,7 +315,7 @@ pub struct VtableRef {
     pub args: List,
     /// Optional bitmask of dispatchable method slots to materialize (`None` = full `dyn Trait`
     /// vtable with all methods and supertrait pointers; `Some(mask)` = witness table populating
-    /// ONLY the 3-word `[drop_in_place, size, align]` header plus method slots `s` with
+    /// the six-word value witness header plus method slots `s` with
     /// `(mask >> s) & 1 != 0`, leaving uncalled method slots and supertrait pointers zeroed so
     /// dead trait methods are never materialized or declared reachable).
     pub slot_mask: Option<u64>,
@@ -328,8 +331,15 @@ const VTABLE_DOMAIN: &str = "blaze-build vtable key 1";
 /// [`ObjectTrait::shape`]: the types written as trees ([`instance_key`]'s form), never as
 /// table indices.
 pub fn vtable_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: ContentId, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<VtableKey, BuildError> {
-    let mut code = Hasher::new(VTABLE_DOMAIN);
+    table_key(concrete, principal, args, shape, None, ground, scratch)
+}
+
+fn table_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: ContentId, mask: Option<u64>, ground: &mut PortableTys<'_>, scratch: Alloc<'_>) -> Result<VtableKey, BuildError> {
+    let mut code = Hasher::new(if mask.is_some() { "blaze-build poly witness table 2" } else { VTABLE_DOMAIN });
     code.id(&shape).update(&principal.0.to_le_bytes());
+    if let Some(mask) = mask {
+        code.update(&mask.to_le_bytes());
+    }
     let mut all = with alloc = scratch {
         crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
     };
@@ -407,8 +417,8 @@ pub struct Vtable<A: Allocator> {
 impl<A: Allocator + Copy> Vtable<A> {
     /// `concrete`'s table for `shape`'s principal at `args` (the principal's arguments, types of
     /// the ground table, which `concrete` is in too). `size` and `align` are bytes; `drop` the
-    /// glue instance when `concrete` needs drop; `slot_mask` restricts materialized entries for
-    /// witness tables (`None` materializes the full `dyn Trait` vtable).
+    /// glue instance when `concrete` needs drop. A witness supplies the selected method slots
+    /// and concrete layout for the extra-inhabitant words.
     pub fn build(
         shape: &Shape<'_>,
         concrete: PTy,
@@ -416,14 +426,15 @@ impl<A: Allocator + Copy> Vtable<A> {
         size: u64,
         align: u64,
         drop: Option<Instance>,
-        slot_mask: Option<u64>,
+        witness: Option<(u64, Layout)>,
         ground: &mut PortableTys<'_>,
         facts: &dyn LayoutFacts,
         scratch: Alloc<'_>,
         alloc: A,
     ) -> Result<Vtable<A>, BuildError> {
         let full = || BuildError::Malformed { what: "the ground table is full" };
-        let words = shape.words.len() + HEADER_WORDS as usize;
+        let header_words = if witness.is_some() { WITNESS_HEADER_WORDS } else { HEADER_WORDS };
+        let words = shape.words.len() + header_words as usize;
         let mut bytes = Vec::with_capacity_in(8 * words, alloc);
         bytes.resize(8 * words, 0u8);
         bytes[8..16].copy_from_slice(&size.to_le_bytes());
@@ -431,6 +442,15 @@ impl<A: Allocator + Copy> Vtable<A> {
         let mut relocs = Vec::with_capacity_in(words, alloc);
         if let Some(glue) = drop {
             relocs.push((0, VtableTarget::Fn(glue)));
+        }
+        if let Some((_, layout)) = witness {
+            let extra = layout.niche.map_or(0, |niche| niche.available().min(u128::from(u64::MAX)) as u64);
+            bytes[24..32].copy_from_slice(&extra.to_le_bytes());
+            let spec = SinglePayloadTagSpec::of(&layout)?;
+            let get = VwtEnumTag { is_store: false, spec }.instance(ground)?;
+            let store = VwtEnumTag { is_store: true, spec }.instance(ground)?;
+            relocs.push((WITNESS_GET_TAG_OFFSET as u32, VtableTarget::Fn(get)));
+            relocs.push((WITNESS_STORE_TAG_OFFSET as u32, VtableTarget::Fn(store)));
         }
         let mut with_args = with alloc = scratch {
             crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
@@ -444,13 +464,13 @@ impl<A: Allocator + Copy> Vtable<A> {
         let mut picked = crate::guarded::guard(blaze_own::cap::Vec::new(), scratch);
         for (i, w) in shape.words.iter().enumerate() {
             let word_idx = u32::try_from(i).map_err(|_| BuildError::Malformed { what: "a vtable past 2^32 words" })?;
-            if let Some(mask) = slot_mask {
+            if let Some((mask, _)) = witness {
                 match *w {
                     Word::Method { .. } if i < 64 && ((mask >> i) & 1) != 0 => {}
                     _ => continue,
                 }
             }
-            let offset = 8 * (HEADER_WORDS + word_idx);
+            let offset = 8 * (header_words + word_idx);
             let to = match *w {
                 Word::Method { item, args: TraitArgs::Principal, by_value, .. } => {
                     let inst = Instance { item, args: principal_args };
@@ -522,10 +542,11 @@ impl<A: Allocator + Copy> Vtable<A> {
 // Phase 2: Polymorphic Reference/Box Witness-Table Descriptors (`PolyWitness`)
 // ---------------------------------------------------------------------------
 
-/// Header word count shared by every [`PolyWitness`] table (`[drop_in_place, size, align]`),
-/// identical to [`HEADER_WORDS`] so single-trait witness tables deduplicate 1:1 with `dyn Tr`
-/// vtables (Rule 30).
-pub const WITNESS_HEADER_WORDS: u32 = HEADER_WORDS;
+/// Header word count of a [`PolyWitness`] table.
+pub const WITNESS_HEADER_WORDS: u32 = 6;
+
+/// Principal with no dispatch slots for witnesses used only for value operations.
+pub const WITNESS_LAYOUT_PRINCIPAL: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vwl1"));
 
 /// Byte offset of the `drop_in_place` function pointer inside a [`PolyWitness`] table (word 0).
 pub const WITNESS_DROP_OFFSET: i32 = 0;
@@ -535,6 +556,192 @@ pub const WITNESS_SIZE_OFFSET: i32 = 8;
 
 /// Byte offset of the concrete type's alignment inside a [`PolyWitness`] table (word 2).
 pub const WITNESS_ALIGN_OFFSET: i32 = 16;
+
+/// Byte offset of the count of extra inhabitants (word 3).
+pub const WITNESS_EXTRA_INHABITANTS_OFFSET: i32 = 24;
+/// Byte offset of the getter for a single-payload enum's tag (word 4).
+pub const WITNESS_GET_TAG_OFFSET: i32 = 32;
+/// Byte offset of the setter for a single-payload enum's tag (word 5).
+pub const WITNESS_STORE_TAG_OFFSET: i32 = 40;
+
+/// The part of a payload's layout read or written by its single-payload enum witnesses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SinglePayloadTagSpec {
+    Niche { offset: u32, prim_bytes: u8, start: u128 },
+    Direct { tag_bytes: u8 },
+}
+
+impl SinglePayloadTagSpec {
+    pub fn of(layout: &Layout) -> Result<Self, BuildError> {
+        if let Some(niche) = layout.niche
+            && let Some((start, reserved)) = niche.reserve(1)
+        {
+            let offset = u32::try_from(niche.offset)
+                .map_err(|_| BuildError::Malformed { what: "a witness enum niche offset exceeds u32" })?;
+            return Ok(Self::Niche { offset, prim_bytes: reserved.prim.size() as u8, start });
+        }
+        let tag_bytes = if layout.align <= 4 && (!layout.is_zst() || layout.align > 0) { 1 << layout.align } else { 1 };
+        Ok(Self::Direct { tag_bytes })
+    }
+}
+
+/// Synthetic C ABI leaf named solely by the operation and tag layout.
+pub const VWT_ENUM_TAG_ITEM: ItemKey = ItemKey(u128::from_be_bytes(*b"blaze-build vwe1"));
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VwtEnumTag {
+    pub is_store: bool,
+    pub spec: SinglePayloadTagSpec,
+}
+
+impl VwtEnumTag {
+    fn identity(self) -> (u64, u128) {
+        let store = u64::from(self.is_store);
+        match self.spec {
+            SinglePayloadTagSpec::Direct { tag_bytes } => (store | u64::from(tag_bytes) << 8, 0),
+            SinglePayloadTagSpec::Niche { offset, prim_bytes, start } => {
+                (store | 2 | u64::from(prim_bytes) << 8 | u64::from(offset) << 16, start)
+            }
+        }
+    }
+
+    fn instance(self, ground: &mut PortableTys<'_>) -> Result<Instance, BuildError> {
+        let full = |_| BuildError::Malformed { what: "the ground table is full" };
+        let (kind, start) = self.identity();
+        let ty = ground.intern(PNode::Uint(UintTy::U128)).map_err(full)?;
+        let kind = ground.intern(PNode::ConstValue { ty, bits: u128::from(kind) }).map_err(full)?;
+        let start = ground.intern(PNode::ConstValue { ty, bits: start }).map_err(full)?;
+        let args = ground.intern_list(&[kind, start]).map_err(full)?;
+        Ok(Instance { item: VWT_ENUM_TAG_ITEM, args })
+    }
+
+    pub fn of(instance: Instance, ground: PTys<'_>) -> Option<Self> {
+        if instance.item != VWT_ENUM_TAG_ITEM {
+            return None;
+        }
+        let [kind, start] = ground.list(instance.args).ok()? else { return None };
+        let PNode::ConstValue { bits: kind, .. } = ground.node(*kind).ok()? else { return None };
+        let PNode::ConstValue { bits: start, .. } = ground.node(*start).ok()? else { return None };
+        let bytes = (kind >> 8) as u8;
+        let spec = if (kind & 2) != 0 {
+            SinglePayloadTagSpec::Niche { offset: (kind >> 16) as u32, prim_bytes: bytes, start }
+        } else {
+            SinglePayloadTagSpec::Direct { tag_bytes: bytes }
+        };
+        let tag = Self { is_store: kind & 1 != 0, spec };
+        (matches!(bytes, 1 | 2 | 4 | 8 | 16) && tag.identity() == (u64::try_from(kind).ok()?, start)).then_some(tag)
+    }
+
+    /// Stable independently of the caller that first reached the witness table.
+    pub fn key(self) -> InstanceKey {
+        let (kind, start) = self.identity();
+        let mut hash = Hasher::new("blaze-build value witness enum tag 1");
+        hash.update(&kind.to_le_bytes()).update(&start.to_le_bytes());
+        InstanceKey(hash.finish())
+    }
+
+    /// Build a tag leaf as a verified LIR function.
+    pub fn build<A: Allocator + Copy>(self, alloc: A) -> Result<Built<A>, BuildError> {
+        let mut b = Builder::<A, Full>::new_in(64, alloc);
+        let params = [Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::I32)];
+        let rets = [Param::of(Ty::I32)];
+        let sig = if self.is_store {
+            b.sig(Conv::C, Variadic::No, &params, &[])
+        } else {
+            b.sig(Conv::C, Variadic::No, &params[..2], &rets)
+        };
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let addr = b.param(Ty::PTR);
+        let variant = b.param(Ty::I32);
+        let payload = if self.is_store { b.param(Ty::I32) } else { variant };
+        let (bytes, niche) = match self.spec {
+            SinglePayloadTagSpec::Direct { tag_bytes } => (tag_bytes, None),
+            SinglePayloadTagSpec::Niche { offset, prim_bytes, start } => (prim_bytes, Some((offset, start))),
+        };
+        let word = match bytes {
+            1 => Ty::I8,
+            2 => Ty::I16,
+            4 => Ty::I32,
+            8 | 16 => Ty::I64,
+            _ => return Err(BuildError::Malformed { what: "a witness enum tag has an unsupported width" }),
+        };
+        let mem = MemAttrs::aligned(0);
+        if self.is_store {
+            if let Some((offset, start)) = niche {
+                let same = b.icmp(IntCond::Eq, variant, payload);
+                let done = b.create_block(BlockKind::Normal);
+                let empty = b.create_block(BlockKind::Normal);
+                b.br(Flags::NONE, same, (done, &[]), (empty, &[]));
+                b.begin(empty);
+                let (addr, offset) = tag_addr(&mut b, addr, offset);
+                let lo = b.iconst(word, start as u64 as u128);
+                b.store(Flags::NONE, lo, addr, offset, mem);
+                if bytes == 16 {
+                    let hi = b.iconst(Ty::I64, start >> 64);
+                    b.store(Flags::NONE, hi, addr, offset + 8, mem);
+                }
+                b.jump((done, &[]));
+                b.begin(done);
+            } else {
+                let tag = match bytes {
+                    1 | 2 => b.convert(Op::Trunc, Flags::NONE, word, variant),
+                    4 => variant,
+                    _ => b.convert(Op::Zext, Flags::NONE, word, variant),
+                };
+                b.store(Flags::NONE, tag, addr, 0, mem);
+                if bytes == 16 {
+                    let zero = b.iconst(Ty::I64, 0);
+                    b.store(Flags::NONE, zero, addr, 8, mem);
+                }
+            }
+            b.ret(&[]);
+        } else {
+            let tag = if let Some((offset, start)) = niche {
+                let (addr, offset) = tag_addr(&mut b, addr, offset);
+                let lo = b.load(word, Flags::NONE, addr, offset, mem);
+                let start_lo = b.iconst(word, start as u64 as u128);
+                let mut absent = b.icmp(IntCond::Eq, lo, start_lo);
+                if bytes == 16 {
+                    let hi = b.load(Ty::I64, Flags::NONE, addr, offset + 8, mem);
+                    let start_hi = b.iconst(Ty::I64, start >> 64);
+                    let hi_equal = b.icmp(IntCond::Eq, hi, start_hi);
+                    absent = b.binary(Op::And, Flags::NONE, absent, hi_equal);
+                }
+                let one = b.iconst(Ty::I32, 1);
+                let empty = b.binary(Op::Sub, Flags::NONE, one, payload);
+                b.select(Flags::NONE, absent, empty, payload)
+            } else {
+                let tag = b.load(word, Flags::NONE, addr, 0, mem);
+                match bytes {
+                    1 | 2 => b.convert(Op::Zext, Flags::NONE, Ty::I32, tag),
+                    4 => tag,
+                    _ => b.convert(Op::Trunc, Flags::NONE, Ty::I32, tag),
+                }
+            };
+            b.ret(&[tag]);
+        }
+        Ok(Built {
+            func: b.finish_verified().map_err(BuildError::Lir)?,
+            refs: Vec::new_in(alloc),
+            statics: Vec::new_in(alloc),
+            thread_locals: Vec::new_in(alloc),
+            vtables: Vec::new_in(alloc),
+            traps: Vec::new_in(alloc),
+            copy_insts: 0,
+        })
+    }
+}
+
+fn tag_addr<A: Allocator + Copy>(b: &mut Builder<A, Full>, addr: Value, offset: u32) -> (Value, i32) {
+    if offset <= (i32::MAX - 8) as u32 {
+        (addr, offset as i32)
+    } else {
+        let offset = b.iconst(Ty::I64, u128::from(offset));
+        (b.ptr_add(Flags::NONE, addr, offset), 0)
+    }
+}
 
 /// Hard cap on hidden `*const PolyWitness` parameters passed to one witness-erased generic body
 /// (Rule 18: guarantees witness pointers fit in registers alongside normal arguments).
@@ -591,13 +798,12 @@ pub struct PolyWitnessSlot {
     pub slot: u32,
 }
 
-/// Content-addressed polymorphic witness-table descriptor extending [`Vtable`] (`HEADER_WORDS = 3`
-/// `[drop_in_place, size, align]` + dispatchable method pointers).
+/// Polymorphic witness-table descriptor with a six-word value witness header and method slots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PolyWitness {
-    /// Header word count (`WITNESS_HEADER_WORDS == 3`: `[drop_in_place, size, align]`).
+    /// Header word count (`WITNESS_HEADER_WORDS`).
     pub header_words: u32,
-    /// Number of method/supertrait words following the 3-word header.
+    /// Number of slots following the witness header.
     pub body_words: u32,
     /// Principal trait represented by this witness table.
     pub principal: ItemKey,
@@ -625,7 +831,7 @@ impl PolyWitness {
         8 * (self.header_words as u64 + self.body_words as u64)
     }
 
-    /// Byte offset of method slot `slot` (after the 3-word header): `8 * (HEADER_WORDS + slot)`.
+    /// Byte offset of method slot `slot`: `8 * (WITNESS_HEADER_WORDS + slot)`.
     pub fn method_offset(slot: u32) -> Result<i32, BuildError> {
         let word = WITNESS_HEADER_WORDS
             .checked_add(slot)
@@ -653,17 +859,16 @@ impl PolyWitness {
 
 /// Content-addressed key for `(concrete, bound.principal<bound.args>)`'s [`PolyWitness`] table.
 ///
-/// Shares [`vtable_key`] identically so witness tables and `dyn Trait` vtables for the same
-/// `(T, Trait)` reuse one canonical content-addressed datum in the store (Rule 21, Rule 30).
 pub fn poly_witness_key(
     concrete: PTy,
     principal: ItemKey,
     args: &[PTy],
     shape: ContentId,
+    slot_mask: u64,
     ground: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<VtableKey, BuildError> {
-    vtable_key(concrete, principal, args, shape, ground, scratch)
+    table_key(concrete, principal, args, shape, Some(slot_mask), ground, scratch)
 }
 
 #[cfg(test)]

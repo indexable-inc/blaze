@@ -204,15 +204,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Whether the parts of layout `l` (its glue after its own `Drop`) make any call.
     fn parts_need_drop(&self, l: usize) -> bool {
         let layout = &self.layouts.0[l];
+        if let Some((first, len)) = layout.shape.enum_rows() {
+            return (first..first + len).any(|v| {
+                let (ff, fl) = self.layout_variants.0[v as usize];
+                self.fields_need_drop(ff, fl)
+            });
+        }
         match layout.shape {
             Shape::Fields { .. } if layout.is_union => false,
             Shape::Fields { first, len } => self.fields_need_drop(first, len),
-            Shape::Enum { first, len, .. } => (first..first + len).any(|v| {
-                let (ff, fl) = self.layout_variants.0[v as usize];
-                self.fields_need_drop(ff, fl)
-            }),
             Shape::Array { elem, .. } => self.repr_needs_drop(elem),
-            Shape::WitnessByVal { .. } => false,
+            _ => false,
         }
     }
 
@@ -380,11 +382,12 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// (none of a union), the live variant's fields (a `switch` on the discriminant, as a
     /// `match` reads it, to each variant with a field that needs drop; every other variant and
     /// a niche's `None` drop nothing), an array's elements first to last.
-    fn drop_parts(&mut self, l: usize, p: Value) -> Result<(), BuildError> {
+    pub(super) fn drop_parts(&mut self, l: usize, p: Value) -> Result<(), BuildError> {
         match self.layouts.0[l].shape {
             Shape::Fields { .. } if self.layouts.0[l].is_union => {}
             Shape::Fields { first, len } => self.drop_fields(p, first, len)?,
-            Shape::Enum { id, first, len } => {
+            shape @ (Shape::Enum { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. }) => {
+                let (first, len) = shape.enum_rows().ok_or(malformed("an enum drop without variant rows"))?;
                 let exit = self.create();
                 let mut cases = with alloc = self.cap_alloc {
                     crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
@@ -399,17 +402,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     }
                     let block = self.create();
                     with alloc = self.cap_alloc {
-                        cases.0.push((self.discriminant_case(id, v)?, block));
+                        cases.0.push((self.variant_case(l as u32, v)?, block));
                     }
                     with alloc = self.cap_alloc {
                         bodies.0.push((block, ff, fl));
                     }
                 }
-                let d = self.read_discriminant(id, (p, 0))?;
+                let d = self.read_variant_discriminant(l as u32, (p, 0))?;
                 self.switch(d, exit, &cases.0);
                 for &(block, ff, fl) in bodies.0.iter() {
                     self.begin(block);
-                    self.drop_fields(p, ff, fl)?;
+                    self.drop_fields_of(p, ff, fl, Some(l as u32))?;
                     self.jump(exit, &[]);
                 }
                 self.begin(exit);
@@ -421,7 +424,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 let n = self.b.iconst(Ty::I64, u128::from(len));
                 self.elements(et, data, zero, n, stride)?;
             }
-            Shape::Array { .. } | Shape::WitnessByVal { .. } => {}
+            _ => {}
         }
         Ok(())
     }
@@ -430,6 +433,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// `p`, in declaration order, each a step of a ladder (field k's landing drops the fields
     /// after it).
     pub(super) fn drop_fields(&mut self, p: Value, first: u32, len: u32) -> Result<(), BuildError> {
+        self.drop_fields_of(p, first, len, None)
+    }
+
+    fn drop_fields_of(&mut self, p: Value, first: u32, len: u32, variant_layout: Option<u32>) -> Result<(), BuildError> {
         let mut steps = with alloc = self.cap_alloc {
             crate::guarded::guard(blaze_own::cap::Vec::with_capacity(len as usize), self.cap_alloc)
         };
@@ -438,9 +445,13 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             if let Repr::Agg(fl) = repr
                 && self.layouts.0[fl as usize].needs_drop
             {
-                let off = i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?;
+                let at = if let Some(l) = variant_layout {
+                    self.variant_field_place(l, i, (p, 0))?
+                } else {
+                    (p, i32::try_from(off).map_err(|_| malformed("a field offset past i32"))?)
+                };
                 with alloc = self.cap_alloc {
-                    steps.0.push(DropStep::Field { g: self.layouts.0[fl as usize].ty, at: (p, off) });
+                    steps.0.push(DropStep::Field { g: self.layouts.0[fl as usize].ty, at });
                 }
             }
         }

@@ -1542,3 +1542,496 @@ pub fn main() -> u64 {
     assert_eq!(fn_drop(&mut d1, &mut d2), (40 + 100) + (30 + 100) * 10);
     assert_eq!(drops_after, 2, "promoted monomorphic DropTracker must invoke Drop exactly twice");
 }
+
+// Collection fixtures deliberately vary payload size and alignment, including two distinct
+// destructors. Raw backing pointers let the Vec tests exercise erasure without an allocator.
+const COLLECTION_WITNESS_HEAD: &str = r#"#![feature(no_core, lang_items, intrinsics)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+#[lang = "copy"]
+trait Copy {}
+#[lang = "drop"]
+trait Drop { fn drop(&mut self); }
+#[lang = "drop_in_place"]
+pub unsafe fn drop_in_place<T: ?Sized>(_: *mut T) {}
+
+#[rustc_intrinsic]
+#[rustc_nounwind]
+pub const fn size_of<T>() -> usize;
+#[rustc_intrinsic]
+#[rustc_nounwind]
+pub const fn align_of<T>() -> usize;
+
+trait Measurable { fn measure(&self) -> u64; }
+struct Zst;
+impl Measurable for Zst {
+    fn measure(&self) -> u64 { 7 }
+}
+impl Measurable for u8 {
+    fn measure(&self) -> u64 { (*self as u64) + 1 }
+}
+impl Measurable for [u64; 3] {
+    fn measure(&self) -> u64 {
+        let [x, y, z] = *self;
+        x + y * 2 + z * 3
+    }
+}
+struct DropSmall { val: u64, drops: *mut u64 }
+impl Drop for DropSmall {
+    fn drop(&mut self) { unsafe { *self.drops = *self.drops + 1; } }
+}
+impl Measurable for DropSmall {
+    fn measure(&self) -> u64 { self.val + 100 }
+}
+struct DropWide { val: [u64; 3], drops: *mut u64 }
+impl Drop for DropWide {
+    fn drop(&mut self) { unsafe { *self.drops = *self.drops + 1; } }
+}
+impl Measurable for DropWide {
+    fn measure(&self) -> u64 {
+        let [x, y, z] = self.val;
+        x + y * 2 + z * 3 + 1000
+    }
+}
+enum Option<T> { None, Some(T) }
+enum Result<T, E> { Ok(T), Err(E) }
+"#;
+
+fn assert_collection_witness_program(
+    body: &str,
+    owners: &[(&str, usize, usize)],
+    expected_score: u64,
+    expected_drops: u64,
+) {
+    let src = format!("{COLLECTION_WITNESS_HEAD}\n{body}");
+    let f = fixture(&src);
+    let ids = ids_of(&f);
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    let (walk, _counts): (Walk<'_>, Counts) =
+        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
+            .expect("walk_records must compile collection witness regression");
+    let stats = maker.poly_stats();
+    let expected_bodies: usize = owners.iter().map(|(_, bodies, _)| *bodies).sum();
+    let expected_trampolines: usize = owners
+        .iter()
+        .filter(|(_, bodies, _)| *bodies != 0)
+        .map(|(_, _, rows)| *rows)
+        .sum();
+    assert_eq!(stats.unique_witness_bodies as usize, expected_bodies, "collection witness bodies: {stats:?}");
+    assert_eq!(stats.witness_trampolines as usize, expected_trampolines, "collection witness trampolines: {stats:?}");
+    for &(name, bodies, rows) in owners {
+        let owner = fn_named(&f, name);
+        assert_eq!(walk_has_witness_body_for(&walk, owner), bodies, "witness bodies for `{name}`");
+        assert_eq!(walk_concrete_rows_for(&walk, owner).len(), rows, "concrete slots for `{name}`");
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use blaze_launch_rt::run_mode::Memory as _;
+        let placed = native_harness::place_walk_natively(&walk, &store, false);
+        let thunk = placed.mem.thunk(blaze_run::SlotId(0));
+        // SAFETY: this fixture's `main` is `fn() -> u64`, placed in native ARM64 memory.
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+        let got = main_fn();
+        assert_eq!(got % 1_000_000, expected_score, "native collection score/layout mismatch (raw={got})");
+        assert_eq!(got / 1_000_000, expected_drops, "native collection drop count mismatch (raw={got})");
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = (expected_score, expected_drops);
+}
+
+/// Pointer-backed ADTs share by structure, including an arbitrarily named nested buffer.
+/// Native field reads check their layout; borrowing must leave both backing destructors to main.
+#[test]
+fn pointer_backed_vec_and_myvec_share_witness_bodies_natively() {
+    assert_collection_witness_program(
+        r#"
+#[repr(C)]
+struct Vec<T> { ptr: *const T, len: u64, cap: u64 }
+#[repr(C)]
+struct RawBuf<T> { cap: u64, ptr: *const T }
+#[repr(C)]
+struct MyVec<T> { len: u64, buf: RawBuf<T> }
+
+#[inline(never)]
+fn score_vec<T: Measurable>(x: &Vec<T>) -> u64 {
+    let score = unsafe { (&*x.ptr).measure() };
+    score + x.len * 10 + x.cap * 100
+}
+#[inline(never)]
+fn score_myvec<T: Measurable>(x: &MyVec<T>) -> u64 {
+    let score = unsafe { (&*x.buf.ptr).measure() };
+    score + x.len * 10 + x.buf.cap * 100
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    if size_of::<Vec<u8>>() != 24 || size_of::<Vec<[u64; 3]>>() != 24
+        || size_of::<MyVec<DropSmall>>() != 24 || size_of::<MyVec<DropWide>>() != 24
+        || align_of::<Vec<u8>>() != 8 || align_of::<MyVec<DropWide>>() != 8 {
+        return 900001;
+    }
+    let mut small_drops = 0u64;
+    let mut wide_drops = 0u64;
+    let score;
+    {
+        let bytes = [3u8, 8, 9];
+        let wides = [[1u64, 2, 3], [4u64, 5, 6]];
+        let byte_ptr = &bytes as *const [u8; 3] as *const u8;
+        let wide_ptr = &wides as *const [[u64; 3]; 2] as *const [u64; 3];
+        let small = DropSmall { val: 7, drops: &mut small_drops as *mut u64 };
+        let big = DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 };
+        score = score_vec(&Vec { ptr: byte_ptr, len: 2, cap: 3 })
+            + score_vec(&Vec { ptr: wide_ptr, len: 1, cap: 2 })
+            + score_vec(&Vec { ptr: &small, len: 1, cap: 1 })
+            + score_vec(&Vec { ptr: &big, len: 1, cap: 1 })
+            + score_myvec(&MyVec { len: 1, buf: RawBuf { cap: 3, ptr: byte_ptr } })
+            + score_myvec(&MyVec { len: 2, buf: RawBuf { cap: 2, ptr: wide_ptr } })
+            + score_myvec(&MyVec { len: 1, buf: RawBuf { cap: 1, ptr: &small } })
+            + score_myvec(&MyVec { len: 1, buf: RawBuf { cap: 1, ptr: &big } });
+        if small_drops != 0 || wide_drops != 0 { return 900002; }
+    }
+    if small_drops != 1 || wide_drops != 1 { return 900003; }
+    score + (small_drops + wide_drops) * 1_000_000
+}
+"#,
+        &[("score_vec", 1, 4), ("score_myvec", 1, 4)],
+        (324 + 224 + 217 + 1142) + (314 + 234 + 217 + 1142),
+        2,
+    );
+}
+
+/// Owned Option covers both tags at five payload layouts, including a ZST and custom drop glue.
+#[test]
+fn owned_option_five_layouts_and_drop_share_one_witness_body_natively() {
+    assert_collection_witness_program(
+        r#"
+#[inline(never)]
+fn score_option<T: Measurable>(x: Option<T>) -> u64 {
+    match x { Option::Some(value) => value.measure() + 100, Option::None => 17 }
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    if size_of::<Option<Zst>>() != 1 || size_of::<Option<u8>>() != 2
+        || size_of::<Option<[u64; 3]>>() != 32 || size_of::<Option<DropSmall>>() != 24
+        || size_of::<Option<DropWide>>() != 40 || align_of::<Option<u8>>() != 1
+        || align_of::<Option<DropWide>>() != 8 { return 900011; }
+    let mut small_drops = 0u64;
+    let mut wide_drops = 0u64;
+    let score = score_option(Option::Some(Zst))
+        + score_option(Option::Some(3u8))
+        + score_option(Option::Some([1u64, 2, 3]))
+        + score_option(Option::Some(DropSmall { val: 7, drops: &mut small_drops as *mut u64 }))
+        + score_option(Option::Some(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 }))
+        + score_option::<Zst>(Option::None)
+        + score_option::<u8>(Option::None)
+        + score_option::<[u64; 3]>(Option::None)
+        + score_option::<DropSmall>(Option::None)
+        + score_option::<DropWide>(Option::None);
+    if small_drops != 1 || wide_drops != 1 { return 900012; }
+    score + (small_drops + wide_drops) * 1_000_000
+}
+"#,
+        &[("score_option", 1, 5)],
+        107 + 104 + 114 + 207 + 1132 + 5 * 17,
+        2,
+    );
+}
+
+/// Owned Result erases both payload parameters, preserving which arm owns each destructor.
+#[test]
+fn owned_result_both_variants_and_drop_share_one_witness_body_natively() {
+    assert_collection_witness_program(
+        r#"
+#[inline(never)]
+fn score_result<T: Measurable, E: Measurable>(x: Result<T, E>) -> u64 {
+    match x { Result::Ok(value) => value.measure() + 100, Result::Err(error) => error.measure() + 200 }
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    if size_of::<Result<u8, [u64; 3]>>() != 32 || size_of::<Result<[u64; 3], u8>>() != 32
+        || size_of::<Result<DropSmall, DropWide>>() != 40
+        || size_of::<Result<DropWide, DropSmall>>() != 40
+        || align_of::<Result<u8, [u64; 3]>>() != 8
+        || align_of::<Result<DropWide, DropSmall>>() != 8 { return 900021; }
+    let mut small_drops = 0u64;
+    let mut wide_drops = 0u64;
+    let score = score_result::<u8, [u64; 3]>(Result::Ok(3u8))
+        + score_result::<u8, [u64; 3]>(Result::Err([1u64, 2, 3]))
+        + score_result::<[u64; 3], u8>(Result::Ok([1u64, 2, 3]))
+        + score_result::<[u64; 3], u8>(Result::Err(3u8))
+        + score_result::<DropSmall, DropWide>(Result::Ok(DropSmall { val: 7, drops: &mut small_drops as *mut u64 }))
+        + score_result::<DropSmall, DropWide>(Result::Err(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 }))
+        + score_result::<DropWide, DropSmall>(Result::Ok(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 }))
+        + score_result::<DropWide, DropSmall>(Result::Err(DropSmall { val: 7, drops: &mut small_drops as *mut u64 }));
+    if small_drops != 2 || wide_drops != 2 { return 900022; }
+    score + (small_drops + wide_drops) * 1_000_000
+}
+"#,
+        &[("score_result", 1, 4)],
+        104 + 214 + 114 + 204 + 207 + 1232 + 1132 + 307,
+        4,
+    );
+}
+
+/// Negative control: borrowed Result payload offsets still require concrete bodies.
+/// All payloads remain live after calls and drop only when the caller's scope ends.
+#[test]
+fn borrowed_result_keeps_concrete_bodies_and_caller_drops_natively() {
+    assert_collection_witness_program(
+        r#"
+#[inline(never)]
+fn score_borrowed_result<T: Measurable, E: Measurable>(x: &Result<T, E>) -> u64 {
+    match x { Result::Ok(value) => value.measure() + 100, Result::Err(error) => error.measure() + 200 }
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    if size_of::<Result<u8, [u64; 3]>>() != 32 || size_of::<Result<DropSmall, DropWide>>() != 40
+        || align_of::<Result<u8, [u64; 3]>>() != 8
+        || align_of::<Result<DropSmall, DropWide>>() != 8 { return 900031; }
+    let mut small_drops = 0u64;
+    let mut wide_drops = 0u64;
+    let score;
+    {
+        let small_ok = Result::Ok(DropSmall { val: 7, drops: &mut small_drops as *mut u64 });
+        let wide_err = Result::Err(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 });
+        let wide_ok = Result::Ok(DropWide { val: [4u64, 5, 6], drops: &mut wide_drops as *mut u64 });
+        let small_err = Result::Err(DropSmall { val: 7, drops: &mut small_drops as *mut u64 });
+        score = score_borrowed_result::<u8, [u64; 3]>(&Result::Ok(3u8))
+            + score_borrowed_result::<u8, [u64; 3]>(&Result::Err([1u64, 2, 3]))
+            + score_borrowed_result::<[u64; 3], u8>(&Result::Ok([1u64, 2, 3]))
+            + score_borrowed_result::<[u64; 3], u8>(&Result::Err(3u8))
+            + score_borrowed_result::<DropSmall, DropWide>(&small_ok)
+            + score_borrowed_result::<DropSmall, DropWide>(&wide_err)
+            + score_borrowed_result::<DropWide, DropSmall>(&wide_ok)
+            + score_borrowed_result::<DropWide, DropSmall>(&small_err);
+        if small_drops != 0 || wide_drops != 0 { return 900032; }
+    }
+    if small_drops != 2 || wide_drops != 2 { return 900033; }
+    score + (small_drops + wide_drops) * 1_000_000
+}
+"#,
+        &[("score_borrowed_result", 0, 4)],
+        104 + 214 + 114 + 204 + 207 + 1232 + 1132 + 307,
+        4,
+    );
+}
+
+/// Swift VWT extra-inhabitant ABI proof: niched `Option<&u64>` (8B null niche), `Option<bool>`
+/// (1B tag=2 niche), `Option<u64>` (16B Pass::Words), `Option<Align16>` (32B align 16), and
+/// `Option<DropSmall>` (24B + Drop) all share ONE witness body for borrowed `&Option<T>` (ZERO
+/// marshaling!) AND ONE witness body for constructing/returning owned `Option<T> -> Option<T>`,
+/// plus pointer-stride iteration over `Vec<T>` using runtime `witness.size` and mixed/returning
+/// `Result<T, E>`!
+#[test]
+fn swift_vwt_niched_option_zero_marshaling_vec_stride_and_result_return_natively() {
+    assert_collection_witness_program(
+        r#"
+#[rustc_intrinsic]
+#[rustc_nounwind]
+pub unsafe fn offset<Ptr, Delta>(dst: Ptr, offset: Delta) -> Ptr;
+
+#[repr(align(16))]
+struct Align16 { a: u64, b: u64 }
+impl Measurable for Align16 {
+    fn measure(&self) -> u64 { self.a + self.b * 2 }
+}
+
+impl Measurable for bool {
+    fn measure(&self) -> u64 { if *self { 11 } else { 5 } }
+}
+
+impl Measurable for u64 {
+    fn measure(&self) -> u64 { *self + 3 }
+}
+
+impl<'a> Measurable for &'a u64 {
+    fn measure(&self) -> u64 { **self + 50 }
+}
+
+#[repr(C)]
+struct Vec<T> { ptr: *const T, len: usize, cap: usize }
+
+#[repr(C)]
+struct TwoDrops(DropSmall, DropSmall);
+
+#[inline(never)]
+fn sum_vec_stride<T: Measurable>(v: &Vec<T>) -> u64 {
+    let mut acc = 0u64;
+    if v.len > 0 {
+        acc = acc + unsafe { (&*offset(v.ptr, 0isize)).measure() };
+    }
+    if v.len > 1 {
+        acc = acc + unsafe { (&*offset(v.ptr, 1isize)).measure() };
+    }
+    if v.len > 2 {
+        acc = acc + unsafe { (&*offset(v.ptr, 2isize)).measure() };
+    }
+    acc + (size_of::<T>() as u64) * 1000
+}
+
+#[inline(never)]
+fn peek_option<T: Measurable>(x: &Option<T>) -> u64 {
+    match x {
+        Option::Some(v) => v.measure() + 10,
+        Option::None => 7,
+    }
+}
+
+#[inline(never)]
+fn roundtrip_option<T: Measurable>(keep: bool, x: Option<T>) -> Option<T> {
+    if keep {
+        match x {
+            Option::Some(v) => {
+                let _ = v.measure();
+                Option::Some(v)
+            }
+            Option::None => Option::None,
+        }
+    } else {
+        // Drops `x` inside the witness body without moving payload out!
+        Option::None
+    }
+}
+
+#[inline(never)]
+fn flip_result<T: Measurable, E: Measurable>(r: Result<T, E>) -> Result<E, T> {
+    match r {
+        Result::Ok(v) => {
+            let _ = v.measure();
+            Result::Err(v)
+        }
+        Result::Err(e) => {
+            let _ = e.measure();
+            Result::Ok(e)
+        }
+    }
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    // Verify canonical Rust niche & over-aligned concrete layouts on the caller side:
+    if size_of::<Option<&u64>>() != 8
+        || size_of::<Option<bool>>() != 1
+        || size_of::<Option<u64>>() != 16
+        || size_of::<Option<Align16>>() != 32
+        || align_of::<Option<Align16>>() != 16
+    {
+        return 900101;
+    }
+
+    let mut drops = 0u64;
+    let dp = &mut drops as *mut u64;
+
+    // 1. Vec<T> runtime-stride iteration across Zst, u8, Align16, DropSmall:
+    let zsts = [Zst, Zst, Zst];
+    let bytes = [2u8, 4, 6];
+    let aligned = [Align16 { a: 1, b: 2 }, Align16 { a: 3, b: 4 }];
+    let mut vec_score = 0u64;
+    {
+        let drop_pair = TwoDrops(
+            DropSmall { val: 5, drops: dp },
+            DropSmall { val: 9, drops: dp },
+        );
+        vec_score = sum_vec_stride(&Vec { ptr: &zsts as *const [Zst; 3] as *const Zst, len: 3, cap: 3 })
+            + sum_vec_stride(&Vec { ptr: &bytes as *const [u8; 3] as *const u8, len: 3, cap: 3 })
+            + sum_vec_stride(&Vec { ptr: &aligned as *const [Align16; 2] as *const Align16, len: 2, cap: 2 })
+            + sum_vec_stride(&Vec { ptr: &drop_pair as *const TwoDrops as *const DropSmall, len: 2, cap: 2 });
+        if drops != 0 { return 900102; }
+    }
+    if drops != 2 { return 900103; }
+
+    // 2. Borrowed &Option<T> (ZERO marshaling!) across niched &u64, bool, Pass::Words u64, Align16, DropSmall:
+    let target: u64 = 42;
+    let opt_ref_some: Option<&u64> = Option::Some(&target);
+    let opt_ref_none: Option<&u64> = Option::None;
+    let opt_bool_t: Option<bool> = Option::Some(true);
+    let opt_bool_f: Option<bool> = Option::Some(false);
+    let opt_bool_n: Option<bool> = Option::None;
+    let opt_u64_s: Option<u64> = Option::Some(20);
+    let opt_u64_n: Option<u64> = Option::None;
+    let opt_a16_s: Option<Align16> = Option::Some(Align16 { a: 2, b: 5 });
+    let opt_a16_n: Option<Align16> = Option::None;
+    let opt_drop = Option::Some(DropSmall { val: 12, drops: dp });
+    let peek_score = peek_option(&opt_ref_some)
+        + peek_option(&opt_ref_none)
+        + peek_option(&opt_bool_t)
+        + peek_option(&opt_bool_f)
+        + peek_option(&opt_bool_n)
+        + peek_option(&opt_u64_s)
+        + peek_option(&opt_u64_n)
+        + peek_option(&opt_a16_s)
+        + peek_option(&opt_a16_n)
+        + peek_option(&opt_drop);
+    // `opt_drop` is still live (borrowed only):
+    if drops != 2 { return 900104; }
+
+    // 3. Owned Option<T> -> Option<T> (construct + return niched/Words/Align16/Drop + witness-body drop!):
+    let rt_ref = roundtrip_option(true, Option::Some(&target));
+    let rt_ref_n = roundtrip_option(false, Option::Some(&target));
+    let rt_bool = roundtrip_option(true, Option::Some(true));
+    let rt_bool_n = roundtrip_option(false, Option::Some(false));
+    let rt_u64 = roundtrip_option(true, Option::Some(30u64));
+    let rt_a16 = roundtrip_option(true, Option::Some(Align16 { a: 4, b: 6 }));
+    // `keep = false` MUST drop `DropSmall` inside the witness body (drops: 2 -> 3):
+    let rt_drop_dropped = roundtrip_option(false, Option::Some(DropSmall { val: 1, drops: dp }));
+    if drops != 3 { return 900105; }
+    // `keep = true` MUST move `DropSmall` out and return it (drops stays 3 until scope ends!):
+    let rt_drop_kept = roundtrip_option(true, Option::Some(DropSmall { val: 15, drops: dp }));
+    if drops != 3 { return 900106; }
+
+    let rt_score = match rt_ref { Option::Some(r) => *r, Option::None => 999 }
+        + match rt_ref_n { Option::Some(_) => 999, Option::None => 1 }
+        + match rt_bool { Option::Some(b) => if b { 2 } else { 999 }, Option::None => 999 }
+        + match rt_bool_n { Option::Some(_) => 999, Option::None => 3 }
+        + match rt_u64 { Option::Some(v) => v, Option::None => 999 }
+        + match rt_a16 { Option::Some(a) => a.a + a.b, Option::None => 999 }
+        + match rt_drop_dropped { Option::Some(_) => 999, Option::None => 4 }
+        + match rt_drop_kept { Option::Some(d) => d.val, Option::None => 999 };
+    // `rt_drop_kept` was moved into `d` and dropped at the end of the match arm (drops: 3 -> 4)!
+    if drops != 4 { return 900107; }
+
+    // 4. Owned Result<T, E> -> Result<E, T> return conversion across Align16 / bool / DropSmall:
+    let flipped1 = flip_result::<Align16, bool>(Result::Ok(Align16 { a: 5, b: 7 }));
+    let flipped2 = flip_result::<bool, DropSmall>(Result::Err(DropSmall { val: 21, drops: dp }));
+    if drops != 4 { return 900108; }
+    let res_score = match flipped1 { Result::Err(a) => a.a + a.b, Result::Ok(_) => 999 }
+        + match flipped2 { Result::Ok(d) => d.val, Result::Err(_) => 999 };
+    // `flipped2`'s `DropSmall` dropped after match arm (drops: 4 -> 5), `opt_drop` drops on return!
+    if drops != 5 { return 900109; }
+
+    let total = vec_score + peek_score + rt_score + res_score;
+    total + drops * 1_000_000
+}
+"#,
+        &[
+            ("sum_vec_stride", 1, 4),
+            ("peek_option", 1, 5),
+            ("roundtrip_option", 1, 5),
+            ("flip_result", 1, 2),
+        ],
+        // vec_score:
+        //   Zst: 3*7 + 0*1000 = 21
+        //   u8: (3+5+7) + 1*1000 = 1015
+        //   Align16: (5+11) + 16*1000 = 16016
+        //   DropSmall: (105+109) + 16*1000 = 16214
+        //   sum = 33266
+        // peek_score:
+        //   &42: 92+10=102, None: 7, true: 11+10=21, false: 5+10=15, None: 7,
+        //   20u64: 23+10=33, None: 7, Align16(2,5): 12+10=22, None: 7, DropSmall(12): 112+10=122
+        //   sum = 343
+        // rt_score: 42 + 1 + 2 + 3 + 30 + 10 + 4 + 15 = 107
+        // res_score: 12 + 21 = 33
+        // total = 33266 + 343 + 107 + 33 = 33749; drops at return expr = 5
+        33749,
+        5,
+    );
+}

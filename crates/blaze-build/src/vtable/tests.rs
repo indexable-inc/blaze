@@ -547,25 +547,31 @@ fn auto_only_principal_builds_header_only_vtable() {
 }
 
 #[test]
-fn poly_witness_descriptor_matches_header_words_and_dedups_vtable_key() {
+fn poly_witness_descriptor_matches_header_words_and_keys_slot_mask() {
     use super::{
-        PolyWitness, PolyWitnessBound, WITNESS_ALIGN_OFFSET, WITNESS_DROP_OFFSET, WITNESS_HEADER_WORDS,
-        WITNESS_SIZE_OFFSET, poly_witness_key,
+        PolyWitness, PolyWitnessBound, SinglePayloadTagSpec, VwtEnumTag, WITNESS_ALIGN_OFFSET,
+        WITNESS_DROP_OFFSET, WITNESS_EXTRA_INHABITANTS_OFFSET, WITNESS_GET_TAG_OFFSET,
+        WITNESS_HEADER_WORDS, WITNESS_SIZE_OFFSET, WITNESS_STORE_TAG_OFFSET, poly_witness_key,
     };
+    use crate::layout::{LayoutCx, Layouts};
 
     let alloc = blaze_own::testing::heap().alloc();
     let f = Fixture::new(false);
     let shape = Shape::of(C, |t| f.facts(t), alloc).expect("C shape");
     let desc = PolyWitness::of_shape(&shape, f.facts(C).unwrap().shape).expect("PolyWitness descriptor");
-    assert_eq!(WITNESS_HEADER_WORDS, HEADER_WORDS);
+    assert_eq!(HEADER_WORDS, 3);
+    assert_eq!(WITNESS_HEADER_WORDS, 6);
     assert_eq!(WITNESS_DROP_OFFSET, 0);
     assert_eq!(WITNESS_SIZE_OFFSET, 8);
     assert_eq!(WITNESS_ALIGN_OFFSET, 16);
-    assert_eq!(desc.header_words, 3);
+    assert_eq!(WITNESS_EXTRA_INHABITANTS_OFFSET, 24);
+    assert_eq!(WITNESS_GET_TAG_OFFSET, 32);
+    assert_eq!(WITNESS_STORE_TAG_OFFSET, 40);
+    assert_eq!(desc.header_words, 6);
     assert_eq!(desc.body_words as usize, shape.words.len());
-    assert_eq!(desc.byte_len(), 8 * (3 + shape.words.len() as u64));
-    assert_eq!(PolyWitness::method_offset(0).unwrap(), 24);
-    assert_eq!(PolyWitness::method_offset(1).unwrap(), 32);
+    assert_eq!(desc.byte_len(), 8 * (6 + shape.words.len() as u64));
+    assert_eq!(PolyWitness::method_offset(0).unwrap(), 48);
+    assert_eq!(PolyWitness::method_offset(1).unwrap(), 56);
 
     let mut g = PortableTys::new_in(alloc);
     let u32_ = g.intern(PNode::Uint(UintTy::U32)).unwrap();
@@ -573,15 +579,72 @@ fn poly_witness_descriptor_matches_header_words_and_dedups_vtable_key() {
     let bound = PolyWitnessBound { param_index: 1, principal: C, args: List::EMPTY };
     let vref = PolyWitness::vtable_ref_for(bound, Some(0b1), &[u32_, u64_]).expect("vtable ref for param 1");
     assert_eq!(vref, VtableRef { concrete: u64_, principal: C, args: List::EMPTY, slot_mask: Some(0b1) });
-    let k_witness = poly_witness_key(u64_, C, &[], desc.shape, &mut g, alloc).expect("witness key");
+    let k_witness = poly_witness_key(u64_, C, &[], desc.shape, 1, &mut g, alloc).expect("witness key");
     let k_vtable = vtable_key(u64_, C, &[], desc.shape, &mut g, alloc).expect("vtable key");
-    assert_eq!(k_witness, k_vtable, "single-trait PolyWitness must share canonical VtableKey");
+    assert_ne!(k_witness, k_vtable);
+    assert_ne!(k_witness, poly_witness_key(u64_, C, &[], desc.shape, 0, &mut g, alloc).unwrap());
 
-    // Masked witness vtable keeps identical byte length & slot offsets while emitting ONLY
-    // header + masked method slots (never uncalled sibling methods or supertrait pointers).
     let full_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, None, &mut g, &NoFacts, alloc, alloc).expect("full C vtable");
-    let masked_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, Some(1u64 << 0), &mut g, &NoFacts, alloc, alloc).expect("masked C vtable");
-    assert_eq!(masked_vt.bytes.len(), full_vt.bytes.len(), "masked witness vtable keeps identical slot offsets");
-    assert_eq!(masked_vt.relocs.len(), 1, "only slot 0 should be materialized, got {:?}", masked_vt.relocs);
-    assert_eq!(masked_vt.relocs[0].0, 24, "slot 0 stays at byte offset 24 (after 3-word header)");
+    let mut layouts = Layouts::new_in(alloc);
+    let id = layouts.of(u64_, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
+    let masked_vt = Vtable::build(&shape, u64_, &[], 8, 8, None, Some((1, *layouts.get(id))), &mut g, &NoFacts, alloc, alloc)
+        .expect("masked C vtable");
+    assert_eq!(masked_vt.bytes.len(), full_vt.bytes.len() + 24);
+    assert_eq!(full_vt.relocs[0].0, 24);
+    let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store)), (48, _)] = &masked_vt.relocs[..] else {
+        panic!("unexpected witness relocations {:?}", masked_vt.relocs);
+    };
+    let spec = SinglePayloadTagSpec::Direct { tag_bytes: 8 };
+    assert_eq!(VwtEnumTag::of(*get, g.view()), Some(VwtEnumTag { is_store: false, spec }));
+    assert_eq!(VwtEnumTag::of(*store, g.view()), Some(VwtEnumTag { is_store: true, spec }));
+}
+
+#[test]
+fn poly_witness_tag_functions_follow_layout_niche_and_tag_width() {
+    use super::{SinglePayloadTagSpec::{self, Direct, Niche}, VwtEnumTag, WITNESS_LAYOUT_PRINCIPAL};
+    use crate::layout::{LayoutCx, Layouts};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut g = PortableTys::new_in(alloc);
+    let u8_ = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let u64_ = g.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let align16 = g.intern(PNode::Uint(UintTy::U128)).unwrap();
+    let zst = g.intern(PNode::Tuple(List::EMPTY)).unwrap();
+    let ref_u64 = g.intern(PNode::Ref(Mutbl::Not, u64_)).unwrap();
+    let ref_u8 = g.intern(PNode::Ref(Mutbl::Not, u8_)).unwrap();
+    let bool_ = g.intern(PNode::Bool).unwrap();
+    let char_ = g.intern(PNode::Char).unwrap();
+    let null = Niche { offset: 0, prim_bytes: 8, start: 0 };
+    let mut layouts = Layouts::new_in(alloc);
+    let shape = Shape::of(WITNESS_LAYOUT_PRINCIPAL, |_| None, alloc).unwrap();
+    let mut pointer_tag = None;
+    for (ty, expected, extra) in [
+        (ref_u64, null, 1),
+        (ref_u8, null, 1),
+        (bool_, Niche { offset: 0, prim_bytes: 1, start: 2 }, 254),
+        (char_, Niche { offset: 0, prim_bytes: 4, start: 0xFFFF_FFFF }, 0xFFEF_0000),
+        (zst, Direct { tag_bytes: 1 }, 0),
+        (u8_, Direct { tag_bytes: 1 }, 0),
+        (u64_, Direct { tag_bytes: 8 }, 0),
+        (align16, Direct { tag_bytes: 16 }, 0),
+    ] {
+        let id = layouts.of(ty, &mut LayoutCx { ground: &mut g, facts: &NoFacts, scratch: alloc }).unwrap();
+        let layout = *layouts.get(id);
+        assert_eq!(SinglePayloadTagSpec::of(&layout).unwrap(), expected);
+        let table = Vtable::build(&shape, ty, &[], layout.size, layout.align_bytes(), None, Some((0, layout)), &mut g, &NoFacts, alloc, alloc).unwrap();
+        assert_eq!(u64::from_le_bytes(table.bytes[24..32].try_into().unwrap()), extra);
+        let [(32, VtableTarget::Fn(get)), (40, VtableTarget::Fn(store))] = &table.relocs[..] else {
+            panic!("unexpected value-only witness relocations {:?}", table.relocs);
+        };
+        for (f, is_store) in [(*get, false), (*store, true)] {
+            let tag = VwtEnumTag::of(f, g.view()).unwrap();
+            assert_eq!(tag, VwtEnumTag { is_store, spec: expected });
+            let _ = tag.build(alloc).expect("verified tag LIR");
+        }
+        if ty == ref_u64 {
+            pointer_tag = Some((*get, *store));
+        } else if ty == ref_u8 {
+            assert_eq!(pointer_tag, Some((*get, *store)), "references share the same tag functions");
+        }
+    }
 }

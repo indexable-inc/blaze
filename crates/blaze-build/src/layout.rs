@@ -584,7 +584,7 @@ impl Niche {
     ///
     /// `bool`'s `0..=1` is held to past the end (rustc: "this ought to work for `bool` too, but
     /// that seems to be hitting a miscompilation"): `Option<bool>`'s `None` is 2.
-    fn reserve(&self, count: u128) -> Option<(u128, Scalar)> {
+    pub(crate) fn reserve(&self, count: u128) -> Option<(u128, Scalar)> {
         if count == 0 || count > self.available() {
             return None;
         }

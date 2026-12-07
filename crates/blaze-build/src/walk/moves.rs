@@ -258,6 +258,7 @@ struct Node {
 #[derive(Clone, Copy)]
 enum Do {
     Visit(Node),
+    VisitVariant { node: Node, l: u32, row: u32, place: (Value, i32) },
     Begin(Block),
     Jump(Block),
     /// The `dyn` contents of a `Box` of type `g` at `place` (wide pointer at `off`), dropped via
@@ -433,10 +434,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// Number of direct field bits reserved for enum layout `l` (the maximum field count of any
     /// variant, since an enum holds at most one active variant at runtime).
     pub(super) fn enum_field_base(&self, l: u32) -> u32 {
-        match self.layouts.0[l as usize].shape {
-            Shape::Enum { first, len, .. } => (0..len).map(|v| self.layout_variants.0[(first + v) as usize].1).max().unwrap_or(0),
-            _ => 0,
-        }
+        self.layouts.0[l as usize].shape.enum_rows().map_or(0, |(first, len)| {
+            (0..len).map(|v| self.layout_variants.0[(first + v) as usize].1).max().unwrap_or(0)
+        })
     }
 
     /// Records a temporary aggregate spilled by `Task::Spill` whose type needs drop, so
@@ -594,7 +594,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         if len == 1
             && let Some(l) = own_l
             && let Some(Step::Variant { v, row }) = self.moves.steps.0.get(start as usize).copied()
-            && let Shape::Enum { first, .. } = self.layouts.0[l as usize].shape
+            && let Some((first, _)) = self.layouts.0[l as usize].shape.enum_rows()
             && let (ff, fl) = self.layout_variants.0[(first + v) as usize]
             && row >= ff
             && row < ff + fl
@@ -849,7 +849,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     #[must_use = "a refused layout of the local is the build's error"]
     pub(super) fn preregister_local_parts(&mut self, p: PatId, g: PTy, mask: SlotId) -> Result<(), BuildError> {
         let own_l = self.layout(g).map_err(|error| Self::pat_ty_err(p, error))?;
-        let own_is_enum = matches!(self.layouts.0[own_l as usize].shape, Shape::Enum { .. });
+        let own_is_enum = self.layouts.0[own_l as usize].shape.enum_rows().is_some();
         let base = self.enum_field_base(own_l);
         let mut pat_stack = crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc);
         let expr_count = self.body.exprs.len();
@@ -1124,7 +1124,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 _ => {}
             }
             let l = self.layout(g).map_err(|error| Self::pat_ty_err(q, error))?;
-            let is_enum = matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. });
+            let is_enum = self.layouts.0[l as usize].shape.enum_rows().is_some();
             let drops = self.layouts.0[l as usize].drop_fn.is_some();
             with alloc = self.cap_alloc {
                 seen.0.push((q, g, parent, step, drops));
@@ -1204,7 +1204,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
     /// flags are an enum's), an enum when a match by tests moved out of it.
     pub(super) fn moves_take(&mut self, g: PTy, slot: SlotId) -> Result<bool, BuildError> {
         let l = self.layout(g).map_err(|_| malformed("a binding with field flags and no layout"))?;
-        Ok(!matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. }) || self.moves.parts.0.iter().any(|q| q.mask == slot))
+        Ok(self.layouts.0[l as usize].shape.enum_rows().is_none() || self.moves.parts.0.iter().any(|q| q.mask == slot))
     }
 
     /// Drops the value of type `g` at `at` minus the parts moved out of it (word `mask`, a bit
@@ -1222,7 +1222,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         }
         // The switch's flags are an enum's only (a struct's word holds parts alone).
         let l = self.layout(g).map_err(|_| malformed("a value with a moves word and no layout"))?;
-        let switch_bits = switch_bits && matches!(self.layouts.0[l as usize].shape, Shape::Enum { .. });
+        let switch_bits = switch_bits && self.layouts.0[l as usize].shape.enum_rows().is_some();
         self.drop_tree(Node { g, off: 0, base: None, depth: 0, rep: ps.0.first().copied(), field_bit: None }, at, mask, switch_bits, &ps.0)
     }
 
@@ -1235,6 +1235,10 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 Do::Begin(b) => self.begin(b),
                 Do::Jump(b) => self.jump(b, &[]),
                 Do::Visit(n) => self.drop_node(n, at, mask, switch_bits && n.depth == 0, ps, &mut todo)?,
+                Do::VisitVariant { node, l, row, place } => {
+                    let (base, off) = self.variant_field_place(l, row, place)?;
+                    self.drop_node(Node { base: Some(base), off, ..node }, at, mask, false, ps, &mut todo)?;
+                }
                 Do::BoxDyn { g, place, off, bit, free } => {
                     let set = self.test_bit(mask, bit);
                     let yes = self.create();
@@ -1682,7 +1686,8 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     todo.push(Do::Visit(node));
                 }
             }
-            Shape::Enum { id, first, len } => {
+            shape @ (Shape::Enum { .. } | Shape::WitnessSinglePayloadEnum { .. } | Shape::WitnessMultiPayloadEnum { .. }) => {
+                let (first, len) = shape.enum_rows().ok_or(malformed("an enum drop without variant rows"))?;
                 // The variants a part moved out of (every one, for a local's switch flags);
                 // the rest drop whole by the glue, which reads the discriminant again.
                 let join = self.create();
@@ -1705,14 +1710,14 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     if moved {
                         let block = self.create();
                         with alloc = self.cap_alloc {
-                            cases.0.push((self.discriminant_case(id, v)?, block));
+                            cases.0.push((self.variant_case(l, v)?, block));
                         }
                         with alloc = self.cap_alloc {
                             bodies.0.push((block, v, ff, fl));
                         }
                     }
                 }
-                let d = self.read_discriminant(id, place)?;
+                let d = self.read_variant_discriminant(l, place)?;
                 self.switch(d, default, &cases.0);
                 self.begin(default);
                 self.drop_at(n.g, place)?;
@@ -1722,10 +1727,9 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     todo.push(Do::Jump(join));
                     for j in (0..fl).rev() {
                         let row = ff + j;
-                        let off = self.layout_fields.0[row as usize].1 as i32;
                         let field_bit = if root_switch { self.field_bit(l, v, j)? } else { None };
-                        let node = child(&*self,Step::Variant { v, row }, self.layout_field_tys.0[row as usize], off, field_bit);
-                        todo.push(Do::Visit(node));
+                        let node = child(&*self, Step::Variant { v, row }, self.layout_field_tys.0[row as usize], 0, field_bit);
+                        todo.push(Do::VisitVariant { node, l, row, place });
                     }
                     todo.push(Do::Begin(block));
                 }

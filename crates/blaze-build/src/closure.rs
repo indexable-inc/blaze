@@ -27,6 +27,39 @@ use blaze_typeck::{CaptureKind, EnvField};
 use super::*;
 use crate::FnTrait;
 
+#[derive(Clone, Copy)]
+struct WitnessEnumPayload {
+    size: u32,
+    align: u8,
+    concrete_offset: i32,
+}
+
+/// The two views of a by-value multipayload enum at the concrete call boundary.
+#[derive(Clone, Copy)]
+struct WitnessEnumBridge {
+    id: LayoutId,
+    payloads: [WitnessEnumPayload; 2],
+    offset: i32,
+    size: u32,
+    align: u8,
+}
+
+#[derive(Clone, Copy)]
+enum WitnessTrampolinePass {
+    Unchanged,
+    Indirect,
+    EnumBridge(WitnessEnumBridge),
+}
+
+impl WitnessTrampolinePass {
+    fn body_pass(self, concrete: Pass) -> Pass {
+        match self {
+            Self::Unchanged => concrete,
+            Self::Indirect | Self::EnumBridge(_) => Pass::Ref,
+        }
+    }
+}
+
 // The other function the language makes with no text: a tuple struct's or variant's ctor.
 #[path = "ctor_fn.rs"]
 mod ctor_fn;
@@ -1406,45 +1439,139 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         self.check_lir_error()
     }
 
-    /// Cold witness trampoline: adapts concrete by-value generic inputs/output (`Pass::Ignore`,
-    /// `Pass::Scalar`, `Pass::Wide`, `Pass::Ref`) into the 1× witness body's indirect `Ty::PTR`
-    /// ABI where needed, loads each concrete witness table's address via `DataAddr(Vtable)` into
-    /// the trailing hidden argument register(s), and tail-calls (or calls when owning scratch
-    /// stack slots) the 1× witness body.
-    fn witness_trampoline_byval_flags(
-        gv: PTys<'_>,
-        witness_target: Instance,
-        sig: &FnSig<'_>,
-        alloc: A,
-    ) -> Result<(Vec<bool, A>, bool), BuildError> {
-        let target = crate::witness_body_of(witness_target, gv)
-            .ok_or(malformed("a witness trampoline whose target is not a WITNESS_BODY_ITEM"))?;
-        let erased = gv
-            .list(target.erased_args)
-            .map_err(|_| malformed("a witness target's erased args past the ground table"))?;
-        let mut erased_byval: Vec<bool, A> = Vec::with_capacity_in(erased.len(), alloc);
-        for &ty in erased {
-            let is_bv = matches!(
-                gv.node(ty),
-                Ok(PNode::Foreign(k)) if crate::vtable::witness_byval_param_index(k).is_some()
-            );
-            erased_byval.push(is_bv);
+    fn witness_trampoline_pass(
+        &mut self,
+        from: PTys<'_>,
+        sig_ty: PTy,
+        concrete: PTy,
+        erased_args: &[PTy],
+    ) -> Result<WitnessTrampolinePass, BuildError> {
+        if let Ok(PNode::Param(p)) = from.node(sig_ty) {
+            return Ok(match erased_args.get(p as usize).and_then(|&arg| self.ground.view().node(arg).ok()) {
+                Some(PNode::Foreign(key)) if crate::vtable::witness_byval_param_index(key).is_some() => WitnessTrampolinePass::Indirect,
+                _ => WitnessTrampolinePass::Unchanged,
+            });
         }
-        let mut input_is_byval = Vec::with_capacity_in(sig.inputs.len(), alloc);
-        for &t in sig.inputs.iter() {
-            let bv = matches!(
-                sig.types.node(t),
-                Ok(PNode::Param(p)) if erased_byval.get(p as usize).copied().unwrap_or(false)
-            );
-            input_is_byval.push(bv);
+        let PNode::Adt(key, _) = self.ground_node(concrete).map_err(signature_error)? else {
+            return Ok(WitnessTrampolinePass::Unchanged);
+        };
+        if !self.adts.adt(key).is_some_and(|adt| adt.kind == AdtKind::Enum) {
+            return Ok(WitnessTrampolinePass::Unchanged);
         }
-        let out_is_byval = matches!(
-            sig.types.node(sig.output),
-            Ok(PNode::Param(p)) if erased_byval.get(p as usize).copied().unwrap_or(false)
-        );
-        Ok((input_is_byval, out_is_byval))
+        let erased = crate::instance::ground(from, sig_ty, erased_args, self.ground, self.scratch, self.adts.facts())
+            .map_err(|error| signature_error(ground_err(error)))?;
+        if erased == concrete {
+            return Ok(WitnessTrampolinePass::Unchanged);
+        }
+        let Repr::Agg(row) = self.repr(erased).map_err(signature_error)? else {
+            return Ok(WitnessTrampolinePass::Unchanged);
+        };
+        Ok(match self.layouts.0[row as usize].shape {
+            Shape::WitnessSinglePayloadEnum { .. } => WitnessTrampolinePass::Indirect,
+            Shape::WitnessMultiPayloadEnum { .. } => WitnessTrampolinePass::EnumBridge(self.witness_enum_bridge(concrete)?),
+            _ => WitnessTrampolinePass::Unchanged,
+        })
     }
 
+    fn witness_enum_bridge(&mut self, concrete: PTy) -> Result<WitnessEnumBridge, BuildError> {
+        let PNode::Adt(key, args_list) = self.ground_node(concrete).map_err(signature_error)? else {
+            return Err(malformed("a multipayload witness enum without a concrete ADT"));
+        };
+        let adt = self.adts.adt(key).ok_or(BuildError::NoAdt { adt: key })?;
+        let mut args = Vec::new_in(self.alloc);
+        args.extend_from_slice(
+            self.ground.view().list(args_list).map_err(|_| malformed("a concrete enum's arguments past the type table"))?,
+        );
+        let id = self.ls_of(concrete).map_err(signature_error)?;
+        let mut payload = |index: u32| -> Result<WitnessEnumPayload, BuildError> {
+            let variant = adt.variants.get(index as usize).ok_or(malformed("a multipayload enum variant past its ADT"))?;
+            let Some([field]) = adt.fields.get(variant.fields.range()) else {
+                return Err(malformed("a multipayload witness enum variant without exactly one field"));
+            };
+            let g = crate::instance::ground(adt.types, field.ty, &args, self.ground, self.scratch, self.adts.facts())
+                .map_err(|error| signature_error(ground_err(error)))?;
+            let field_id = self.ls_of(g).map_err(signature_error)?;
+            let field_layout = self.ls.get(field_id);
+            let size = u32::try_from(field_layout.size).map_err(|_| malformed("a multipayload enum field past 4 GiB"))?;
+            let concrete_offset = if size == 0 {
+                0
+            } else {
+                let offset = self.ls.variant(id, index).and_then(|v| self.ls.field_offset(v, 0))
+                    .ok_or(malformed("a multipayload enum field missing from its concrete layout"))?;
+                i32::try_from(offset).map_err(|_| malformed("a concrete enum field past 2 GiB"))?
+            };
+            Ok(WitnessEnumPayload { size, align: field_layout.align, concrete_offset })
+        };
+        let payloads = [payload(0)?, payload(1)?];
+        let align = payloads[0].align.max(payloads[1].align);
+        let offset = 1u32.checked_shl(u32::from(align)).ok_or(malformed("a multipayload enum alignment past 4 GiB"))?;
+        let size = payloads[0].size.max(payloads[1].size)
+            .checked_add(offset).and_then(|size| size.checked_next_multiple_of(offset))
+            .ok_or(malformed("a multipayload enum's witness layout past 4 GiB"))?;
+        let offset = i32::try_from(offset).map_err(|_| malformed("a multipayload enum's witness payload past 2 GiB"))?;
+        Ok(WitnessEnumBridge { id, payloads, offset, size, align })
+    }
+
+    /// Move only the active field. Concrete tag reads and writes use the layout's existing
+    /// direct/niche encoding, while the witness body always uses the variant index at byte 0.
+    fn bridge_witness_enum(
+        &mut self,
+        bridge: WitnessEnumBridge,
+        concrete: Value,
+        witness: Value,
+        into_witness: bool,
+    ) -> Result<(), BuildError> {
+        let is_first = if into_witness {
+            let tag = self.read_discriminant(bridge.id, (concrete, 0))?;
+            let first = self.discriminant_case(bridge.id, 0)?;
+            let first = self.b.iconst(Ty::I64, first);
+            self.b.icmp(IntCond::Eq, tag, first)
+        } else {
+            let tag = self.b.load(Ty::I8, Flags::NONE, witness, 0, MemAttrs::aligned(0));
+            let first = self.b.iconst(Ty::I8, 0);
+            self.b.icmp(IntCond::Eq, tag, first)
+        };
+        let variants = [self.create(), self.create()];
+        let done = self.create();
+        self.br(is_first, (variants[0], &[]), (variants[1], &[]));
+        for (index, (block, field)) in variants.into_iter().zip(bridge.payloads).enumerate() {
+            self.begin(block);
+            if field.size != 0 {
+                let concrete_field = self.address((concrete, field.concrete_offset));
+                let witness_field = self.address((witness, bridge.offset));
+                let (dst, src) = if into_witness { (witness_field, concrete_field) } else { (concrete_field, witness_field) };
+                let size = self.b.iconst(Ty::I64, u128::from(field.size));
+                let mut attrs = MemAttrs::aligned(field.align);
+                attrs.src_align = field.align;
+                self.b.bulk(Op::Memcpy, Flags::NONE, dst, src, size, attrs);
+            }
+            if into_witness {
+                let tag = self.b.iconst(Ty::I8, index as u128);
+                self.b.store(Flags::NONE, tag, witness, 0, MemAttrs::aligned(0));
+            } else {
+                self.write_tag(Some(bridge.id), index as u32, (concrete, 0));
+            }
+            self.jump(done, &[]);
+        }
+        self.begin(done);
+        Ok(())
+    }
+
+    fn witness_concrete_slot(&mut self, g: PTy) -> Result<Value, BuildError> {
+        let id = self.ls_of(g).map_err(signature_error)?;
+        let layout = self.ls.get(id);
+        let size = u32::try_from(layout.size).map_err(|_| malformed("a concrete witness slot past 4 GiB"))?;
+        let slot = self.b.slot(size, layout.align, SlotKind::Temp);
+        Ok(self.b.slot_addr(slot))
+    }
+
+    fn witness_enum_slot(&mut self, bridge: WitnessEnumBridge) -> Value {
+        let slot = self.b.slot(bridge.size, bridge.align, SlotKind::Temp);
+        self.b.slot_addr(slot)
+    }
+
+    /// Spill register-passed values into the witness body's indirect ABI and append the
+    /// concrete witness tables. Single-payload enums use their concrete bytes throughout.
     fn run_witness_trampoline(
         &mut self,
         owner: ItemKey,
@@ -1452,32 +1579,33 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         witness_target: Instance,
         tables: &[crate::vtable::VtableRef],
     ) -> Result<(), BuildError> {
-        let sig_err = |error: TyErr| match error {
-            TyErr::Unsupported(what) => BuildError::UnsupportedSig { what },
-            TyErr::Malformed(what) => malformed(what),
-            TyErr::Other(error) => error,
-        };
-        let (input_is_byval, out_is_byval) =
-            Self::witness_trampoline_byval_flags(self.ground.view(), witness_target, sig, self.alloc)?;
+        let target = crate::witness_body_of(witness_target, self.ground.view())
+            .ok_or(malformed("a witness trampoline whose target is not a WITNESS_BODY_ITEM"))?;
+        let mut erased_args = Vec::new_in(self.alloc);
+        erased_args.extend_from_slice(
+            self.ground.view().list(target.erased_args).map_err(|_| malformed("a witness target's erased args past the ground table"))?,
+        );
+        with alloc = self.cap_alloc {
+            self.witness_bounds_spec.0.extend_from_slice(target.bounds());
+        }
         let abi = self.adts.abi(owner).ok_or(BuildError::NoAbi { item: owner })?;
-        let mut concrete_reprs = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
-        let mut concrete_tys = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
+        let mut concrete_inputs = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
         let mut passes = Vec::with_capacity_in(sig.inputs.len(), self.alloc);
         let mut callee_passes = Vec::with_capacity_in(sig.inputs.len() + tables.len(), self.alloc);
-        for (idx, &t) in sig.inputs.iter().enumerate() {
-            let g = self.ground_in(sig.types, t).map_err(sig_err)?;
-            let repr = self.repr(g).map_err(sig_err)?;
+        for &t in sig.inputs {
+            let g = self.ground_in(sig.types, t).map_err(signature_error)?;
+            let repr = self.repr(g).map_err(signature_error)?;
             let pass = self.pass(g, repr, abi, Some(owner))?;
-            let bv = input_is_byval[idx];
-            concrete_tys.push(g);
-            concrete_reprs.push(repr);
+            let adapt = self.witness_trampoline_pass(sig.types, t, g, &erased_args)?;
+            concrete_inputs.push((g, repr, adapt));
             passes.push(pass);
-            callee_passes.push(if bv { Pass::Ref } else { pass });
+            callee_passes.push(adapt.body_pass(pass));
         }
-        let out_g = self.ground_in(sig.types, sig.output).map_err(sig_err)?;
-        self.ret = self.repr(out_g).map_err(sig_err)?;
+        let out_g = self.ground_in(sig.types, sig.output).map_err(signature_error)?;
+        self.ret = self.repr(out_g).map_err(signature_error)?;
         self.ret_pass = self.pass(out_g, self.ret, abi, Some(owner))?;
-        let callee_ret_pass = if out_is_byval { Pass::Ref } else { self.ret_pass };
+        let out_adapt = self.witness_trampoline_pass(sig.types, sig.output, out_g, &erased_args)?;
+        let callee_ret_pass = out_adapt.body_pass(self.ret_pass);
         for _ in tables {
             callee_passes.push(self.rust_pass(Repr::Ptr)?);
         }
@@ -1499,126 +1627,31 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
         let mut call_args = Vec::with_capacity_in(callee_params.0.len(), self.alloc);
         let mut needs_call_frame = false;
 
-        // Return pointer (`sret`) adaptation when output is indirect in either concrete or witness ABI.
-        let mut local_ret_slot: Option<(Value, u8)> = None;
+        // The concrete caller's return pointer has the concrete layout. Share it directly when
+        // possible and allocate a second slot only for the explicit-tag witness representation.
         let caller_sret = if matches!(self.ret_pass, Pass::Ref | Pass::Memory { .. }) {
             Some(next.next().ok_or(malformed("witness trampoline missing concrete sret param"))?)
         } else {
             None
         };
-        if out_is_byval {
-            match self.ret_pass {
-                Pass::Ref => {
-                    call_args.push(caller_sret.ok_or(malformed("witness trampoline missing sret"))?);
-                }
-                Pass::Ignore => {
-                    let align = self.ls_of(out_g).map(|id| self.ls.get(id).align).unwrap_or(0);
-                    let slot = self.b.slot(0, align, SlotKind::Temp);
-                    let addr = self.b.slot_addr(slot);
-                    call_args.push(addr);
-                    local_ret_slot = Some((addr, align));
-                    needs_call_frame = true;
-                }
-                Pass::Scalar { ty, .. } => {
-                    let bytes = ty.bits(PTR_BITS) / 8;
-                    let min_align = bytes.trailing_zeros() as u8;
-                    let (size, align) = self
-                        .ls_of(out_g)
-                        .ok()
-                        .and_then(|id| {
-                            let l = self.ls.get(id);
-                            u32::try_from(l.size).ok().map(|s| (s.max(bytes), l.align.max(min_align)))
-                        })
-                        .unwrap_or((bytes, min_align));
-                    let slot = self.b.slot(size, align, SlotKind::Temp);
-                    let addr = self.b.slot_addr(slot);
-                    call_args.push(addr);
-                    local_ret_slot = Some((addr, align));
-                    needs_call_frame = true;
-                }
-                Pass::Wide { .. } => {
-                    let (size, align) = self
-                        .ls_of(out_g)
-                        .ok()
-                        .and_then(|id| {
-                            let l = self.ls.get(id);
-                            u32::try_from(l.size).ok().map(|s| (s.max(16), l.align.max(3)))
-                        })
-                        .unwrap_or((16, 3));
-                    let slot = self.b.slot(size, align, SlotKind::Temp);
-                    let addr = self.b.slot_addr(slot);
-                    call_args.push(addr);
-                    local_ret_slot = Some((addr, align));
-                    needs_call_frame = true;
-                }
-                _ => {
-                    return Err(BuildError::UnsupportedSig {
-                        what: "unsupported concrete return pass in by-value witness trampoline",
-                    });
-                }
-            }
-        } else if let Some(sr) = caller_sret {
-            call_args.push(sr);
+        let concrete_result = match out_adapt {
+            WitnessTrampolinePass::Unchanged => caller_sret,
+            _ => Some(match caller_sret {
+                Some(addr) => addr,
+                None => self.witness_concrete_slot(out_g)?,
+            }),
+        };
+        let witness_result = match out_adapt {
+            WitnessTrampolinePass::EnumBridge(bridge) => Some(self.witness_enum_slot(bridge)),
+            _ => concrete_result,
+        };
+        if let Some(addr) = witness_result {
+            call_args.push(addr);
         }
+        needs_call_frame |= witness_result != caller_sret;
 
-        // Input parameter adaptation: spill concrete scalars/wides/ZSTs into trampoline stack slots
-        // for `WitnessByVal` params; forward `Pass::Ref` and non-byval params straight through.
-        for idx in 0..passes.len() {
-            let pass = passes[idx];
-            if input_is_byval[idx] {
-                match pass {
-                    Pass::Ref => {
-                        call_args.push(next.next().ok_or(malformed("witness trampoline missing ref arg"))?);
-                    }
-                    Pass::Ignore => {
-                        let align = self.ls_of(concrete_tys[idx]).map(|id| self.ls.get(id).align).unwrap_or(0);
-                        let slot = self.b.slot(0, align, SlotKind::Temp);
-                        call_args.push(self.b.slot_addr(slot));
-                        needs_call_frame = true;
-                    }
-                    Pass::Scalar { ty, .. } => {
-                        let v = next.next().ok_or(malformed("witness trampoline missing scalar arg"))?;
-                        let bytes = ty.bits(PTR_BITS) / 8;
-                        let min_align = bytes.trailing_zeros() as u8;
-                        let (size, align) = self
-                            .ls_of(concrete_tys[idx])
-                            .ok()
-                            .and_then(|id| {
-                                let l = self.ls.get(id);
-                                u32::try_from(l.size).ok().map(|s| (s.max(bytes), l.align.max(min_align)))
-                            })
-                            .unwrap_or((bytes, min_align));
-                        let slot = self.b.slot(size, align, SlotKind::Temp);
-                        let addr = self.b.slot_addr(slot);
-                        self.b.store(Flags::NONE, v, addr, 0, MemAttrs::aligned(align));
-                        call_args.push(addr);
-                        needs_call_frame = true;
-                    }
-                    Pass::Wide { .. } => {
-                        let p = next.next().ok_or(malformed("witness trampoline missing wide ptr"))?;
-                        let m = next.next().ok_or(malformed("witness trampoline missing wide meta"))?;
-                        let (size, align) = self
-                            .ls_of(concrete_tys[idx])
-                            .ok()
-                            .and_then(|id| {
-                                let l = self.ls.get(id);
-                                u32::try_from(l.size).ok().map(|s| (s.max(16), l.align.max(3)))
-                            })
-                            .unwrap_or((16, 3));
-                        let slot = self.b.slot(size, align, SlotKind::Temp);
-                        let addr = self.b.slot_addr(slot);
-                        self.b.store(Flags::NONE, p, addr, 0, MemAttrs::aligned(align));
-                        self.b.store(Flags::NONE, m, addr, 8, MemAttrs::aligned(3));
-                        call_args.push(addr);
-                        needs_call_frame = true;
-                    }
-                    _ => {
-                        return Err(BuildError::UnsupportedSig {
-                            what: "unsupported concrete input pass in by-value witness trampoline",
-                        });
-                    }
-                }
-            } else {
+        for ((g, repr, adapt), pass) in concrete_inputs.into_iter().zip(passes.into_iter()) {
+            if matches!(adapt, WitnessTrampolinePass::Unchanged) {
                 let n_words = match pass {
                     Pass::Ignore => 0,
                     Pass::Scalar { .. } | Pass::Ref | Pass::Memory { .. } => 1,
@@ -1629,9 +1662,29 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 for _ in 0..n_words {
                     call_args.push(next.next().ok_or(malformed("witness trampoline missing passthrough arg"))?);
                 }
+                continue;
             }
+            let concrete = match pass {
+                Pass::Ignore => self.witness_concrete_slot(g)?,
+                _ => match self.take_passed(repr, pass, &mut next)? {
+                    V::Place(ptr, 0) => ptr,
+                    val => {
+                        let ptr = self.witness_concrete_slot(g)?;
+                        self.store(val, repr, (ptr, 0))?;
+                        ptr
+                    }
+                },
+            };
+            let witness = if let WitnessTrampolinePass::EnumBridge(bridge) = adapt {
+                let witness = self.witness_enum_slot(bridge);
+                self.bridge_witness_enum(bridge, concrete, witness, true)?;
+                witness
+            } else {
+                concrete
+            };
+            call_args.push(witness);
+            needs_call_frame |= !matches!(pass, Pass::Ref | Pass::Memory { .. }) || witness != concrete;
         }
-        let _ = concrete_reprs;
 
         for &table in tables {
             let vt_ptr = self.vtable_addr(table)?;
@@ -1668,20 +1721,18 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             self.b.tail_call(Flags::NONE, callee_ref, callee_sig, &call_args);
         } else {
             let res = self.b.call(Flags::NONE, callee_ref, callee_sig, &call_args);
-            if let Some((ret_addr, ret_align)) = local_ret_slot {
-                match self.ret_pass {
-                    Pass::Ignore => self.b.ret(&[]),
-                    Pass::Scalar { ty, .. } => {
-                        let v = self.b.load(ty, Flags::NONE, ret_addr, 0, MemAttrs::aligned(ret_align));
-                        self.b.ret(&[v]);
-                    }
-                    Pass::Wide { metadata } => {
-                        let p = self.b.load(Ty::PTR, Flags::NONE, ret_addr, 0, MemAttrs::aligned(3));
-                        let m = self.b.load(metadata, Flags::NONE, ret_addr, 8, MemAttrs::aligned(3));
-                        self.b.ret(&[p, m]);
-                    }
-                    _ => self.b.ret(&[]),
+            if !matches!(out_adapt, WitnessTrampolinePass::Unchanged) {
+                let concrete = concrete_result.ok_or(malformed("a witness result without its concrete buffer"))?;
+                if let WitnessTrampolinePass::EnumBridge(bridge) = out_adapt {
+                    let witness = witness_result.ok_or(malformed("a witness enum result without its witness buffer"))?;
+                    self.bridge_witness_enum(bridge, concrete, witness, false)?;
                 }
+                let mut values = Vec::with_capacity_in(rets.0.len(), self.alloc);
+                if caller_sret.is_none() && self.ret_pass != Pass::Ignore {
+                    let value = self.load(self.ret, (concrete, 0));
+                    self.pass_arg_into(value, self.ret, self.ret_pass, |v| values.push(v))?;
+                }
+                self.b.ret(&values);
             } else {
                 match rets.0.len() {
                     0 => self.b.ret(&[]),

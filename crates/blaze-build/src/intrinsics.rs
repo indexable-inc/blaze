@@ -646,6 +646,51 @@ pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     c: &Call<'_>,
     cx: &mut IntrinsicCx<'_, '_, '_, A>,
 ) -> Result<Out, IntrinsicError> {
+    build_with_runtime_layout(b, c, cx, None)
+}
+
+/// A witness provides the element's byte size and alignment at run time.
+pub(crate) struct RuntimeLayout {
+    pub size: Value,
+    pub align: Value,
+    pub slice: bool,
+}
+
+/// The type whose layout this intrinsic can instead obtain from a witness. For a `*_of_val`
+/// query on a slice, use the element's layout and read the length from the wide pointer.
+pub(crate) fn runtime_layout_type(c: &Call<'_>, ground: PTys<'_>) -> Option<(PTy, bool)> {
+    use Which as W;
+    let ty = match c.which {
+        W::Offset | W::ArithOffset => match c.which.entry().element {
+            ElementArg::Is(i) => ty_arg(c, usize::from(i))?,
+            ElementArg::PointeeOf(i) => match ground.get(ty_arg(c, usize::from(i))?)? {
+                PNode::Ptr(_, p) | PNode::Ref(_, p) => *p,
+                _ => return None,
+            },
+            ElementArg::None => return None,
+        },
+        W::SliceGetUnchecked => ty_arg(c, 2)?,
+        W::SizeOfVal | W::AlignOfVal => {
+            let t = ty_arg(c, 0)?;
+            return Some(match ground.get(t)? {
+                PNode::Slice(elem) => (*elem, true),
+                _ => (t, false),
+            });
+        }
+        W::SizeOf | W::AlignOf | W::Copy | W::CopyNonoverlapping | W::WriteBytes | W::VolatileCopyMemory
+        | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory | W::ReadViaCopy | W::WriteViaMove
+        | W::PtrOffsetFrom | W::PtrOffsetFromUnsigned => ty_arg(c, 0)?,
+        _ => return None,
+    };
+    Some((ty, false))
+}
+
+pub(crate) fn build_with_runtime_layout<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
+    b: &mut Builder<LA, S>,
+    c: &Call<'_>,
+    cx: &mut IntrinsicCx<'_, '_, '_, A>,
+    runtime: Option<RuntimeLayout>,
+) -> Result<Out, IntrinsicError> {
     let mut s = B { b, cx, which: c.which };
     let t0 = ty_arg(c, 0);
     let scalar = |i: usize| match c.args.get(i) {
@@ -656,6 +701,19 @@ pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     let need_t = || IntrinsicError::Shape { which: c.which, why: "a missing type argument" };
     use Which as W;
     let out = match c.which {
+        W::SizeOf | W::AlignOf | W::SizeOfVal | W::AlignOfVal if runtime.is_some() => {
+            let l = runtime.ok_or_else(shape)?;
+            let value = match c.which {
+                W::AlignOf | W::AlignOfVal => l.align,
+                _ if l.slice => {
+                    let Some(Arg::Place(at)) = c.args.first() else { return Err(shape()) };
+                    let len = s.b.load(Ty::I64, Flags::NONE, *at, 8, MemAttrs::aligned(3));
+                    s.b.binary(Op::Mul, Flags::NONE, len, l.size)
+                }
+                _ => l.size,
+            };
+            Out::Scalar(value)
+        }
         W::SizeOf | W::AlignOf => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
             let l = *s.cx.layouts.get(id);
@@ -825,24 +883,30 @@ pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
         }
         W::Copy | W::CopyNonoverlapping | W::WriteBytes | W::VolatileCopyMemory | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory => {
-            let id = s.layout(t0.ok_or_else(need_t)?)?;
-            let l = *s.cx.layouts.get(id);
             let (Some(a), Some(x), Some(count)) = (scalar(0), scalar(1), scalar(2)) else { return Err(shape()) };
-            let size = s.usize(l.size);
+            let (size, align) = if let Some(ref l) = runtime {
+                (l.size, 0)
+            } else {
+                let id = s.layout(t0.ok_or_else(need_t)?)?;
+                let l = *s.cx.layouts.get(id);
+                (s.usize(l.size), l.align)
+            };
             let len = s.b.binary(Op::Mul, Flags::NONE, count, size);
             let volatile = matches!(c.which, W::VolatileCopyMemory | W::VolatileCopyNonoverlappingMemory | W::VolatileSetMemory);
             let flags = if volatile { Flags::VOLATILE } else { Flags::NONE };
-            let mut attrs = MemAttrs::aligned(l.align);
+            let mut attrs = MemAttrs::aligned(align);
+            attrs.src_align = align;
             match c.which {
                 // `copy(src, dst, count)`, `volatile_copy_memory(dst, src, count)`.
-                W::Copy => s.b.bulk(Op::Memmove, flags, x, a, len, { attrs.src_align = l.align; attrs }),
-                W::CopyNonoverlapping => s.b.bulk(Op::Memcpy, flags, x, a, len, { attrs.src_align = l.align; attrs }),
-                W::VolatileCopyMemory => s.b.bulk(Op::Memmove, flags, a, x, len, { attrs.src_align = l.align; attrs }),
-                W::VolatileCopyNonoverlappingMemory => s.b.bulk(Op::Memcpy, flags, a, x, len, { attrs.src_align = l.align; attrs }),
-                _ => s.b.bulk(Op::Memset, flags, a, x, len, attrs),
+                W::Copy => s.b.bulk(Op::Memmove, flags, x, a, len, attrs),
+                W::CopyNonoverlapping => s.b.bulk(Op::Memcpy, flags, x, a, len, attrs),
+                W::VolatileCopyMemory => s.b.bulk(Op::Memmove, flags, a, x, len, attrs),
+                W::VolatileCopyNonoverlappingMemory => s.b.bulk(Op::Memcpy, flags, a, x, len, attrs),
+                _ => s.b.bulk(Op::Memset, flags, a, x, len, MemAttrs::aligned(align)),
             }
             Out::None
         }
+        W::ReadViaCopy if runtime.is_some() => Out::At(scalar(0).ok_or_else(shape)?),
         W::ReadViaCopy | W::VolatileLoad | W::UnalignedVolatileLoad => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
             let l = *s.cx.layouts.get(id);
@@ -869,6 +933,13 @@ pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
                     Out::At(at)
                 }
             }
+        }
+        W::WriteViaMove if runtime.is_some() => {
+            let l = runtime.ok_or_else(shape)?;
+            let dst = scalar(0).ok_or_else(shape)?;
+            let Some(Arg::Place(src)) = c.args.get(1) else { return Err(shape()) };
+            s.b.bulk(Op::Memmove, Flags::NONE, dst, *src, l.size, MemAttrs::aligned(0));
+            Out::None
         }
         W::WriteViaMove | W::VolatileStore | W::UnalignedVolatileStore => {
             let id = s.layout(t0.ok_or_else(need_t)?)?;
@@ -919,29 +990,35 @@ pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
         W::Offset | W::ArithOffset => {
             // Each reads its generics by its own signature: the row says where the element is.
             let element = s.element(c)?;
-            let id = s.layout(element)?;
-            let size = s.cx.layouts.get(id).size;
+            let sz = if let Some(ref l) = runtime {
+                l.size
+            } else {
+                let id = s.layout(element)?;
+                s.usize(s.cx.layouts.get(id).size)
+            };
             let (Some(ptr), Some(delta)) = (scalar(0), scalar(1)) else { return Err(shape()) };
             let delta = s.resize(delta, Ty::I64, true);
-            let sz = s.usize(size);
             let bytes = s.b.binary(Op::Mul, Flags::NONE, delta, sz);
             let flags = if c.which == W::Offset { Flags::INBOUNDS } else { Flags::NONE };
             Out::Scalar(s.b.ptr_add(flags, ptr, bytes))
         }
         W::PtrOffsetFrom | W::PtrOffsetFromUnsigned => {
-            let id = s.layout(t0.ok_or_else(need_t)?)?;
-            let size = s.cx.layouts.get(id).size;
-            // `<*const T>::offset_from`: "This function panics if `T` is a Zero-Sized Type"; both
-            // methods assert `0 < pointee_size` before the call, so this one is never reached.
-            if size == 0 {
-                s.b.trap(ABORT_TRAP);
-                return Ok(Out::Diverges);
-            }
+            let sz = if let Some(ref l) = runtime {
+                l.size
+            } else {
+                let id = s.layout(t0.ok_or_else(need_t)?)?;
+                let size = s.cx.layouts.get(id).size;
+                // The caller asserts `0 < pointee_size` before calling this intrinsic.
+                if size == 0 {
+                    s.b.trap(ABORT_TRAP);
+                    return Ok(Out::Diverges);
+                }
+                s.usize(size)
+            };
             let (Some(a), Some(base)) = (scalar(0), scalar(1)) else { return Err(shape()) };
             let a = s.b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, a);
             let base = s.b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, base);
             let diff = s.b.binary(Op::Sub, Flags::NONE, a, base);
-            let sz = s.usize(size);
             let op = if c.which == W::PtrOffsetFrom { Op::Sdiv } else { Op::Udiv };
             Out::Scalar(s.b.binary(op, Flags::EXACT, diff, sz))
         }
@@ -1197,16 +1274,19 @@ pub fn build<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
             }
             let (Some(Arg::Place(at)), Some(index)) = (c.args.first().copied(), scalar(1)) else { return Err(shape()) };
             let data = s.b.load(Ty::PTR, Flags::NONE, at, 0, MemAttrs::aligned(3));
-            let id = s.layout(elem)?;
-            let size = s.cx.layouts.get(id).size;
-            if size == 0 {
-                Out::Scalar(data)
+            let sz = if let Some(ref l) = runtime {
+                l.size
             } else {
-                let index = s.resize(index, Ty::I64, false);
-                let sz = s.usize(size);
-                let bytes = s.b.binary(Op::Mul, Flags::NUW, index, sz);
-                Out::Scalar(s.b.ptr_add(Flags::INBOUNDS, data, bytes))
-            }
+                let id = s.layout(elem)?;
+                let size = s.cx.layouts.get(id).size;
+                if size == 0 {
+                    return Ok(Out::Scalar(data));
+                }
+                s.usize(size)
+            };
+            let index = s.resize(index, Ty::I64, false);
+            let bytes = s.b.binary(Op::Mul, Flags::NUW, index, sz);
+            Out::Scalar(s.b.ptr_add(Flags::INBOUNDS, data, bytes))
         }
         // A call of its run-time fn, which only the walk can make (lib.rs, "Intrinsics").
         W::ConstEvalSelect => return Err(s.shape("`const_eval_select` reached the intrinsic builder: the walk calls its run-time fn")),
