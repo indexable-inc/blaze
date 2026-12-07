@@ -160,6 +160,8 @@ pub enum EngineCheckError {
     /// A head record the request's table read did not read (engine_seeds.rs `RequestTable`): its
     /// form, or the store snapshot's refusal by key; the request stops at the merge.
     HeadRecord(crate::engine_seeds::HeadReadFault),
+    StoredHeadMissing { key: blaze_drive::Key, snapshot_gen: u64 },
+    MissingAnswerPayload { name: Name, record: blaze_drive::Key, key: blaze_drive::Key },
     /// The ready driver cannot serve this request (engine_ready_edit.rs `choose_driver`,
     /// `decide_ready`, `admit`): under `--driver=ready` any refusal, under no override a refusal
     /// that is a failure (`ReadyRefused::not_ready_edit` `None`); refused by name, never run on
@@ -362,6 +364,16 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::StartNoGraph => write!(f, "the checkout's answer has no dependency graph (no `Cargo.lock`, or its layout was refused): no program can start (engine_check.rs `check_for_start`)"),
             EngineCheckError::StoredShelf(fault) => write!(f, "{fault}"),
             EngineCheckError::HeadRecord(fault) => write!(f, "{fault}"),
+            EngineCheckError::StoredHeadMissing { key, snapshot_gen } => {
+                write!(f, "head record {key} from the prior stored answer is missing in store snapshot generation {snapshot_gen}")
+            }
+            EngineCheckError::MissingAnswerPayload { name, record, key } => {
+                if key == record {
+                    write!(f, "the answer page's {:?} record {key} is missing from the store", name.kind)
+                } else {
+                    write!(f, "record {key} owned by the answer page's {:?} record {record} is missing from the store", name.kind)
+                }
+            }
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: a page of the stored answer is refused ({why}), so the start cannot read its row (engine_run_answer.rs `Records`)"),
             EngineCheckError::PinnedProbe { name, why } => write!(f, "{name:?}: {} (engine_check.rs `seed_pinned_dep_probes`)", why.says()),
             EngineCheckError::ReadyRefused(refused) => write!(f, "{refused}"),
@@ -430,6 +442,8 @@ enum Ignore {
     AfterFailure,
     /// The error of an attempt the check recovers from by starting again (`check`'s recovery).
     Recovered,
+    /// The answer could not be cached after its findings were printed. The warning names the key.
+    SaveSkipped,
     /// The start's own error when the start's graph page was refused: the page's refusal
     /// (`EngineCheckError::StartPage`) is returned, naming the row the start was given none for.
     UnderStartPage,
@@ -447,6 +461,7 @@ impl bstd::error::Why for Ignore {
             Ignore::AfterFailure => "after-failure: the check already fails with an earlier error, which is returned; this one was met after it on the way out",
             Ignore::UnderStartPage => "under-start-page: the start's graph page was refused and that refusal (StartPage, naming the row) is returned; the start ran without the row, so its own error follows from the refusal",
             Ignore::Recovered => "recovered: the attempt's base named a record no longer in the store; the check starts again from another base or none, counted on the profile's base line (rule 78)",
+            Ignore::SaveSkipped => "save-skipped: the prior answer lost a payload after the check printed; the warning names the missing record",
             Ignore::ResplitSnapshot => "resplit-snapshot: reading the prior outline or resplit sidecar from the snapshot failed; returning None falls through to outlining the file freshly",
             Ignore::PipelinedHeldScan => "pipelined-held-scan: reading a standing member's snapshot record during pipelined Heads/Bodies readiness failed; the member waits for the standard stage",
         }
@@ -5260,6 +5275,12 @@ fn hole_is_an_error(root: &str, why: crate::engine_answer::Unreadable) -> Result
 /// `Unreadable::Missing`): report the unreadable prior answer visibly and answer in full once,
 /// overwriting the checkout's stored answer with a complete one.
 fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unreadable> {
+    #[cfg(test)]
+    if IGNORE_STORED_HEAD_MISSING.get()
+        && matches!(error, CliError::EngineCheck(EngineCheckError::StoredHeadMissing { .. }))
+    {
+        return None;
+    }
     match error {
         CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
             error: blaze_engine::last::LastError::Pages(missing @ blaze_engine::pages::PagesError::Missing { .. }),
@@ -5267,16 +5288,25 @@ fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unrea
         CliError::EngineCheck(EngineCheckError::Engine(EngineError::Last {
             error: blaze_engine::last::LastError::Pages(reach @ blaze_engine::pages::PagesError::Reach { .. }),
         })) => Some(crate::engine_answer::Unreadable::Pages(*reach)),
-        CliError::EngineCheck(EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { key, .. })) => {
+        CliError::EngineCheck(
+            EngineCheckError::StoredHeadMissing { key, .. }
+            | EngineCheckError::MissingAnswerPayload { key, .. }
+            | EngineCheckError::OutlineBack(crate::engine_store::OutlineBack::Missing { key, .. }),
+        ) => {
             Some(crate::engine_answer::Unreadable::Missing { key: *key })
         }
         _ => None,
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static IGNORE_STORED_HEAD_MISSING: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// How [`checking`] recovers when a prior stored answer's lazy page or standing outline is missing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StoredRecovery {
+pub(crate) enum StoredRecovery {
     /// Normal check: load this checkout's own answer (falling back to a compatible base if absent,
     /// unreadable, or from an older binary while a current-binary workspace base exists).
     Normal,
@@ -5286,6 +5316,32 @@ enum StoredRecovery {
     SkipOwn { exclude: blaze_drive::Key },
     /// Rebuild cleanly from no stored answer.
     Fresh,
+}
+
+impl StoredRecovery {
+    pub(crate) fn after_missing(
+        self,
+        error: &CliError,
+        used_pointer: Option<(blaze_drive::Key, bool)>,
+        allow_stale_fallback: bool,
+    ) -> Option<(Self, crate::engine_answer::Unreadable)> {
+        let unreadable = missing_stored_record(error)?;
+        let next = match (self, used_pointer) {
+            (Self::Normal, Some((exclude, false))) if allow_stale_fallback => Self::SkipOwn { exclude },
+            _ => Self::Fresh,
+        };
+        Some((next, unreadable))
+    }
+}
+
+/// After printing, a vanished carried payload can only prevent saving the answer.
+pub(crate) fn missing_carried_save_payload(
+    error: &CliError,
+    had_stored: bool,
+    changed: impl FnOnce(Name) -> bool,
+) -> bool {
+    matches!(error, CliError::EngineCheck(EngineCheckError::MissingAnswerPayload { name, .. })
+        if had_stored && !changed(*name))
 }
 
 /// Where a check's stored answer came from (the profile's `base:` line). The base is chosen
@@ -5597,13 +5653,7 @@ fn check_live<'f, 's: 'f>(
                     && recovery != StoredRecovery::Fresh
                     && opts.driver != Some(crate::engine_ready_edit::Driver::Ready) =>
             {
-                missing_stored_record(error).map(|unreadable| {
-                    let next = match (recovery, used_pointer) {
-                        (StoredRecovery::Normal, Some((exclude, false))) if allow_stale_fallback => StoredRecovery::SkipOwn { exclude },
-                        _ => StoredRecovery::Fresh,
-                    };
-                    (next, unreadable)
-                })
+                recovery.after_missing(error, used_pointer, allow_stale_fallback)
             }
             _ => None,
         };
@@ -7969,7 +8019,7 @@ fn checking<'f, 's: 'f>(
                 if finished.answer.row_facts(name).map_err(EngineError::from)?.is_some_and(|row| !row.failed) {
                     scope_check_buf.clear();
                     crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, rec, &mut scope_check_buf)
-                        .map_err(crate::engine_answer::reach_error)?;
+                        .map_err(|why| crate::engine_answer::payload_error(name, rec, why))?;
                 }
             }
         } else if let (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) = (chosen, stored.as_ref())
@@ -8148,25 +8198,38 @@ fn checking<'f, 's: 'f>(
         } else {
             crate::engine_answer::SaveBase::Skip
         };
-        let saved = match (chosen, stored.as_ref()) {
+        let save = match (chosen, stored.as_ref()) {
             (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), prev_stored, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
             _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
-        }?;
+        };
+        // A carried payload can disappear after diagnostics have been emitted. The page
+        // preflight or reach-index build has refused publication; preserve the check's result.
+        let (saved, save_skipped) = match save {
+            Ok(saved) => (saved, false),
+            Err(error) if missing_carried_save_payload(&error, stored.is_some(), |name| kept_answer.records.contains_key(&name)) =>
+            {
+                let warning = bstd::mem::format_in!(frame, "stored answer save skipped: {error}\n");
+                bstd::error::ignored(error, Ignore::SaveSkipped);
+                err.write_all(cx, warning.as_bytes())?;
+                (crate::engine_answer::Saved::default(), true)
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(sweep) = script_sweep.as_mut() { sweep.keep(cx, &mut store, answer_root.as_str(), &rows, frame)?; sweep_counts.status = Some(sweep.counts()); }
-        let stored_keys = crate::engine_answer::StoredKeys::of(&saved, stored.as_ref());
+        let stored_keys = (!save_skipped).then(|| crate::engine_answer::StoredKeys::of(&saved, stored.as_ref()));
         let (task_pages_read, header_pages_read) = stored.as_ref().map_or((0, 0), |one| one.read_counts());
         let pages_read = stored.as_ref().map(|one| one.pages_read_line()).unwrap_or_default();
         // Pin or O(1)-renew `<answer_root>.grains` and `<answer_root>.members`: skip rewriting the
         // 32-byte root record when this checkout's own root already names the exact same key, and
         // re-pin the standing key from `aux_read_root` on scoped `own_whole` / `OtherCheckout` runs.
         let same_own_root = !fresh && !own_whole && base != crate::engine_ready_edit::StoredBase::OtherCheckout;
-        if let Some(key) = next_grains {
+        if !save_skipped && let Some(key) = next_grains {
             let unchanged = same_own_root && grains_record == Some(key);
             if !unchanged || !opened.lent.rely_root(grains_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                 store.pin(grains_root.as_str(), &[key])?;
             }
         }
-        if let Some(key) = next_members {
+        if !save_skipped && let Some(key) = next_members {
             let unchanged = same_own_root && members_record == Some(key);
             if !unchanged || !opened.lent.rely_root(members_root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                 store.pin(members_root.as_str(), &[key])?;
@@ -8258,11 +8321,15 @@ fn checking<'f, 's: 'f>(
             let _ = writeln!(text, "{pages_read}");
             // The rows asked of the stored answer by kind, repeats and distinct names apart (rule
             // 17: which rows the request's reads are, before why they scale).
-            let _ = writeln!(text, "stored answer {}", stored_keys.asked);
+            if let Some(stored_keys) = &stored_keys {
+                let _ = writeln!(text, "stored answer {}", stored_keys.asked);
+            }
             // Which driver ran the edit (D187): the ready drive's wake and tasks by kind, or why the
             // phases ran (engine_ready_edit.rs `PhasesWhy`).
             let _ = writeln!(text, "{driver_line}");
-            let _ = writeln!(text, "{stored_keys}");
+            if let Some(stored_keys) = &stored_keys {
+                let _ = writeln!(text, "{stored_keys}");
+            }
             let _ = writeln!(text, "files: {} outline(s) read back from the store (file not read), {} outlined (file read), {} probed by the planner", file_counts.read_back, file_counts.outlined, file_counts.probed);
             let _ = writeln!(text, "{sweep_counts}");
             let _ = writeln!(text, "{journal_counts}");
@@ -8357,7 +8424,7 @@ fn checking<'f, 's: 'f>(
             seeds: blaze_own::Box::into_inner(seed_counts),
             phase_mem: blaze_own::Box::into_inner(phase_mem),
             names_oracle: oracle,
-            stored: Some(stored_keys),
+            stored: stored_keys,
             members_stood: bodies.members_stood(),
             member_rows: bodies.member_row_counts(),
         }, heap.alloc()))
@@ -11298,7 +11365,7 @@ fn build_heads_overlay(
             Some(row) if row.failed => crate::engine_seeds::HeadEntry::Failed,
             Some(row) if row.out == crate::engine_heads::no_units_out(name) => crate::engine_seeds::HeadEntry::None,
             Some(_) => match maybe_key {
-                Some(key) => crate::engine_seeds::HeadEntry::Record(key),
+                Some(key) => crate::engine_seeds::HeadEntry::Record { key, source: crate::engine_seeds::HeadSource::Overlay },
                 None => return Err(CliError::Text { what: "a head task's row has no record key (pages.rs `records`; engine_seeds.rs `RequestTable::build`)" }),
             },
         };
@@ -11386,7 +11453,7 @@ fn bodies_phase<'r, 'm, 'p>(
                     // built on the process heap (engine_seeds.rs `RequestTable::build`, `heap:
                     // &'static Heap`): to take `&mem`'s `SharedAlloc<'p>`, when its growth is freed
                     // at the phase's end.
-                    Some(records.lookup(|record| crate::engine_seeds::RequestTable::build(cx, &mut *store, planned, engine.view(), record, crates, &seed_root, seed_tool, heap))?)
+                    Some(records.check_refusal(crate::engine_seeds::RequestTable::build(cx, &mut *store, planned, engine.view(), records, crates, &seed_root, seed_tool, heap))?)
                 }
             },
             // No crate list: no body is checked, each says why (engine_bodies.rs `groups`).
@@ -12902,7 +12969,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
                             let Some(Some(key)) = records.changes.get(&pre.done.name).copied() else {
                                 return Err(CliError::Text { what: "a ready head task's row has no record key (engine_check.rs `ready_drive`)" });
                             };
-                            crate::engine_seeds::HeadEntry::Record(key)
+                            crate::engine_seeds::HeadEntry::Record { key, source: crate::engine_seeds::HeadSource::Overlay }
                         };
                         overlay.push((pre.done.name, entry));
                     }
@@ -15400,6 +15467,12 @@ pub(crate) struct RecordKeys<'a> {
 }
 
 impl RecordKeys<'_> {
+    pub(crate) fn head_record(&self, name: Name) -> Result<Option<crate::engine_seeds::HeadEntry>, CliError> {
+        use crate::engine_seeds::{HeadEntry, HeadSource};
+        let source = if self.changes.contains_key(&name) { HeadSource::Overlay } else { HeadSource::Stored };
+        Ok(self.get(name)?.map(|key| HeadEntry::Record { key, source }))
+    }
+
     pub(crate) fn get(&self, name: Name) -> Result<Option<blaze_drive::Key>, CliError> {
         if let Some(key) = self.changes.get(&name) {
             return Ok(*key);
@@ -15417,7 +15490,10 @@ impl RecordKeys<'_> {
 
     /// Return any stored-page refusal before accepting the stage's result or filing a phase.
     fn lookup<T>(&self, run: impl FnOnce(&dyn Fn(Name) -> Result<Option<blaze_drive::Key>, CliError>) -> Result<T, CliError>) -> Result<T, CliError> {
-        let result = run(&|name| self.get(name));
+        self.check_refusal(run(&|name| self.get(name)))
+    }
+
+    fn check_refusal<T>(&self, result: Result<T, CliError>) -> Result<T, CliError> {
         // A stored-page refusal is the cause returned: the stage ran with its answer read as no
         // key, so its own error came of it (an early return dropped `result` unread).
         let refusal = self.base.and_then(StoredPages::refusal).map(crate::engine_answer::page_error);

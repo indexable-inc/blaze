@@ -588,9 +588,8 @@ impl Declares for EntryDeclares<'_, '_> {
                         .statics
                         .iter()
                         .copied()
-                        .find(|&s| static_symbol(s) == t.symbol)
-                        .map_or(0, |k| k.0);
-                    Some(Declare { kind: DeclaredKind::Static, item, name: &[] })
+                        .find(|&s| static_symbol(s) == t.symbol)?;
+                    Some(Declare { kind: DeclaredKind::Static, item: item.0, name: &[] })
                 }
             }
             Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 0, name: b"vt" }),
@@ -600,12 +599,42 @@ impl Declares for EntryDeclares<'_, '_> {
                     .tls
                     .iter()
                     .copied()
-                    .find(|&s| tls_symbol(s) == t.symbol)
-                    .map_or(0, |k| k.0);
-                Some(Declare { kind: DeclaredKind::ThreadLocal, item, name: &[] })
+                    .find(|&s| tls_symbol(s) == t.symbol)?;
+                Some(Declare { kind: DeclaredKind::ThreadLocal, item: item.0, name: &[] })
             }
             Space::Outside | Space::WeakOutside => None,
         }
+    }
+}
+
+#[test]
+fn entry_declarations_require_known_static_and_tls_symbols() {
+    let static_item = ItemKey(1);
+    let tls_item = ItemKey(2);
+    let names = InstanceNames { funcs: &[], statics: &[static_item], c_statics: &[], vtables: &[], tls: &[tls_item] };
+    let declares = EntryDeclares {
+        declared: &[],
+        names: &names,
+        tls_getter: tls_getter_symbol(),
+        tls_desc: tls_desc_symbol(),
+    };
+    for (space, symbol, kind, item) in [
+        (Space::Static, static_symbol(static_item), DeclaredKind::Static, static_item.0),
+        (Space::Tls, tls_symbol(tls_item), DeclaredKind::ThreadLocal, tls_item.0),
+        (Space::Static, tls_desc_symbol(), DeclaredKind::TlsDescriptor, 0),
+    ] {
+        let declaration = declares.declared(Target { space, symbol }).unwrap();
+        assert_eq!(declaration.kind, kind);
+        assert_eq!(declaration.item, item);
+    }
+    let unknown = ItemKey(3);
+    let alloc = blaze_own::testing::heap().alloc();
+    for (space, symbol) in [(Space::Static, static_symbol(unknown)), (Space::Tls, tls_symbol(unknown))] {
+        let target = Target { space, symbol };
+        assert!(declares.declared(target).is_none());
+        let mut record = blaze_tier::record::Emitted::new_in(alloc);
+        record.target(target);
+        assert_eq!(declare(&mut record, &declares), Err(FormError::DeclaredMissing { symbol, space }));
     }
 }
 

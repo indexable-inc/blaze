@@ -3330,7 +3330,6 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
                 let rec_id = blaze_blake3::hash(opt_bytes);
                 self.loaded_opt_records.borrow_mut().insert(rec_id, opt_bytes);
                 self.loaded_opt_keys.borrow_mut().push((ptr, rec));
-                self.loaded_opt_symbols.borrow_mut().insert(symbol.0, ());
                 out.extend_from_slice(opt_bytes);
                 true
             }
@@ -3340,6 +3339,10 @@ impl<F: Front, D: Driver> Front for TierUpFront<'_, '_, F, D> {
                 false
             }
         }
+    }
+
+    fn opt_selected(&self, symbol: WireSymbol) {
+        self.loaded_opt_symbols.borrow_mut().insert(symbol.0, ());
     }
 
     fn read_opt_record(&self, record: &blaze_launch::wire::RecordId, into: &mut bstd::mem::Bytes<'_>) -> bool {

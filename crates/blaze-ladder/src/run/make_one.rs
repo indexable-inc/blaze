@@ -69,7 +69,7 @@ use crate::code_records::CodeStore;
 use crate::code_records::{Builder, Callee, CodeRecordError, Declared, DirectIselCounters, EntryView, InstanceNames, VtableDatum, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
-use crate::front2::program::lazy::LazyRefusal;
+use crate::front2::program::lazy::{LazyRefusal, StaticMade};
 use super::lay_states::{LaidOnly, Lay, forget_laid_in, lay_and_build_one, lay_only, roots_of_instance, unchecked_owner};
 use crate::symbols::{append_witness_context, decode_instance, encode_instance, fn_symbol_of_name, vtable_symbol, witness_specialization_context};
 pub use crate::symbols::CallContextKey;
@@ -8470,12 +8470,14 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let fn_alloc = fn_erased.handle();
         core.work.last_make = None;
         core.work.last_make_reportable = false;
-        let kind = program.make_static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
+        let StaticMade::Rust { kind, value } = program.make_static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))? else {
+            let refusal = program.static_refusal(item, "a foreign static has no Rust datum or thread-local template");
+            return Err(RunError::Front2(Front2Refusal::Lazy(refusal)));
+        };
         let mut vtable_keys = guard(CapVec::new(), fn_alloc);
         let mut fn_keys = guard(CapVec::new(), fn_alloc);
         let mut static_keys = guard(CapVec::new(), fn_alloc);
         with alloc = fn_alloc {
-            let value = program.static_value(item).map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
             for a in value.allocs.iter() {
                 for r in a.relocs.iter() {
                     match r.target {
@@ -9082,6 +9084,59 @@ mod ask_progress_tests {
     use blaze_scope::names::{self, Written};
     use blaze_surface::{Namespace, PathKind};
     use blaze_typeck::{List, Mutbl, PNode, PTy, PTys, PortableTys};
+
+    #[test]
+    fn lazy_static_outcome_distinguishes_rust_value_from_foreign_kind() {
+        let files = [SourceFile {
+            path: "src/main.rs",
+            text: "#![feature(no_core, lang_items)]
+#![no_core]
+#[lang = \"sized\"]
+trait Sized {}
+#[lang = \"copy\"]
+trait Copy {}
+impl Copy for i32 {}
+static LOCAL: i32 = 42;
+unsafe extern \"C\" { static mut FOREIGN: i32; }
+fn main() -> i32 { 0 }
+",
+        }];
+        let alloc = blaze_own::testing::heap().alloc();
+        let toolchain = Toolchain::none(alloc);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::On };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &toolchain, blaze_build::Panic::Unwind)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &toolchain).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let value_key = |name: &'static str| {
+            let segments: &[&str] = &[name];
+            let written = Written { kind: PathKind::Plain, segments };
+            let found = names::path(&names, names.root(0), Namespace::Values, written, alloc).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            checker_of(found.whole(1).expect("one path segment").key)
+        };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut lazy = LazyProgram::new(&names, &frame, &files, Some(value_key("main")), alloc).unwrap_or_else(|e| panic!("lazy: {e}"));
+        let local = value_key("LOCAL");
+        let foreign = value_key("FOREIGN");
+
+        // Verify the same contract during evaluation and when both kinds are already cached.
+        for _ in 0..2 {
+            let made = lazy.make_static_value(local).unwrap_or_else(|e| panic!("make LOCAL: {e}"));
+            let super::StaticMade::Rust { kind, value } = made else {
+                panic!("expected a Rust static with its evaluated datum");
+            };
+            assert!(!kind.mutable);
+            assert_eq!(value.allocs[0].bytes.as_slice(), &42i32.to_le_bytes());
+
+            let made = lazy.make_static_value(foreign).unwrap_or_else(|e| panic!("make FOREIGN: {e}"));
+            let super::StaticMade::Foreign { kind } = made else {
+                panic!("expected a foreign static with its declaration kind");
+            };
+            assert!(kind.mutable);
+        }
+    }
 
     #[test]
     fn ask_progress_allows_forward_progress_and_caps_stuck_loops() {

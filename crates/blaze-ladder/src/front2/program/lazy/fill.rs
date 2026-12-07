@@ -14,6 +14,14 @@ use crate::front2::keys::Origin;
 use crate::front2::lower_made::{LowerTarget, lower_made};
 use crate::run::make_one::LoweringCounts;
 
+/// A static made for record verification or emission.
+pub enum StaticMade<'a> {
+    /// An evaluated initializer and the kind used to emit it.
+    Rust { kind: blaze_build::StaticItem, value: &'a crate::seam::SeamData },
+    /// An extern declaration whose storage is supplied by its C symbol.
+    Foreign { kind: blaze_build::StaticItem },
+}
+
 #[derive(Default)]
 pub(super) struct Lowerings {
     count: LoweringCounts,
@@ -1385,7 +1393,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     }
 
 
-    fn static_refusal(&self, item: ItemKey, why: &str) -> LazyRefusal {
+    pub(crate) fn static_refusal(&self, item: ItemKey, why: &str) -> LazyRefusal {
         let static_ = self.static_shown(item);
         let function = (&*static_).into();
         LazyRefusal::Row { function, refusal: Box::new(Front2Refusal::Static { static_, why: why.into() }) }
@@ -1396,9 +1404,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// (make_one.rs `verify_today`): foreign statics record their C symbol and kind via the shared
     /// `statics::foreign_static_of` without evaluating a constant body; Rust statics evaluate via
     /// `statics::one_static`. A refusal names the static.
-    pub fn make_static_value(&mut self, item: ItemKey) -> Result<blaze_build::StaticItem, LazyRefusal> {
+    pub fn make_static_value(&mut self, item: ItemKey) -> Result<StaticMade<'_>, LazyRefusal> {
         if let Some(kind) = self.statics.kind(item) {
-            return Ok(kind);
+            return if self.statics.foreign(item).is_some() {
+                Ok(StaticMade::Foreign { kind })
+            } else {
+                Ok(StaticMade::Rust { kind, value: self.static_value(item)? })
+            };
         }
         let shared = self.shared();
         if let Some(ref shared) = shared
@@ -1411,7 +1423,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
                 self.statics.kinds.insert(at, (item, kind));
             }
-            return Ok(kind);
+            return Ok(StaticMade::Rust { kind, value: self.static_value(item)? });
         }
         // Locate the static first so body-local statics (both Rust `static X: OnceLock<..>`
         // and in-body foreign `extern "C" { static mut environ; }` inside a cached function
@@ -1419,7 +1431,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         // and `self.store.locals` before `foreign_static_of` / `one_static` inspects them.
         self.locate(item)?;
         if let Some(kind) = self.ensure_foreign_static_located(item)? {
-            return Ok(kind);
+            return Ok(StaticMade::Foreign { kind });
         }
         let made = {
             let mut r = self.records(true);
@@ -1435,7 +1447,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if let Err(at) = self.statics.kinds.binary_search_by_key(&item, |(x, _)| *x) {
             self.statics.kinds.insert(at, (item, kind));
         }
-        Ok(kind)
+        Ok(StaticMade::Rust { kind, value: self.static_value(item)? })
     }
 
     /// Ensures static `item`'s foreign C symbol and kind are filed in `self.statics` when an
@@ -1471,7 +1483,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         }
     }
 
-    /// Static `item`'s value after [`Self::make_static_value`] has made it available.
+    /// Reborrow a Rust static's value after [`Self::make_static_value`] returned
+    /// [`StaticMade::Rust`].
     /// This read-only half keeps the value borrow separate from the mutable evaluation above, so
     /// a caller can resolve the function instances named by the value while it builds the entry.
     pub fn static_value(&self, item: ItemKey) -> Result<&crate::seam::SeamData, LazyRefusal> {

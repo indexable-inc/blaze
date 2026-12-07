@@ -42,6 +42,7 @@ pub mod shared;
 pub mod typed;
 /// The per-fn seam rules both programs answer by (rule 30), `Front2Program`'s calls included.
 pub(in crate::front2::program) mod seam_rules;
+pub use fill::StaticMade;
 pub use seam_rules::{PositionSource, body_place};
 pub use shared::{
     BackingHeadsHandle, FrozenHeadSource, SharedFnRowFacts, SharedLazyFront, SharedLazyFrontStats,
