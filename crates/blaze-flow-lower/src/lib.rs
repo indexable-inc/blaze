@@ -2087,10 +2087,7 @@ fn pty_is_copy_ans<'a, 'c, F: Facts, A: Allocator + Copy, E>(
     list: impl Fn(List) -> Option<&'a [PTy]>,
     on_err: &impl Fn(CopyWalkError) -> E,
 ) -> Result<CopyAns, E> {
-    let root_ix = match usize::try_from(root.0) {
-        Ok(ix) => ix,
-        Err(_overflow) => usize::MAX,
-    };
+    let root_ix = usize::try_from(root.0).unwrap_or(usize::MAX);
     if let Some(cell) = walk.copy_memo.get(root_ix) {
         let v = cell.get();
         if v != 0 {
@@ -2141,10 +2138,7 @@ fn pty_is_copy_ans<'a, 'c, F: Facts, A: Allocator + Copy, E>(
         if steps > MOST_POSITIONS {
             return Err(on_err(CopyWalkError::Bound));
         }
-        let cell_opt = match usize::try_from(t.0) {
-            Ok(ix) => walk.copy_memo.get(ix),
-            Err(_overflow) => None,
-        };
+        let cell_opt = walk.copy_memo.get(usize::try_from(t.0).unwrap_or(usize::MAX));
         if let Some(cell) = cell_opt {
             let v = cell.get();
             if v == 1 {
@@ -3278,9 +3272,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
 
     fn is_copy_pty_ans(&self, root: PTy, e: ExprId) -> Result<CopyAns, Refusal> {
         let inline_slot = if self.copy_memo.is_empty() {
-            let slot_opt = match usize::try_from(root.0) {
-                Ok(ix) => self.copy_inline.get(ix & (INLINE_MEMO - 1)),
-                Err(_overflow) => None,
+            let slot_opt = if let Ok(ix) = usize::try_from(root.0) {
+                self.copy_inline.get(ix & (INLINE_MEMO - 1))
+            } else {
+                None
             };
             if let Some(slot) = slot_opt {
                 let (k, v) = slot.get();

@@ -71,7 +71,7 @@ blaze-export	254
 blaze-fetch	320
 blaze-file-items	314
 blaze-flow	1106
-blaze-flow-lower	425
+blaze-flow-lower	420
 blaze-fmt	392
 blaze-format	17
 blaze-format-core	101
@@ -134,7 +134,7 @@ blaze-report	150
 blaze-rng	3
 blaze-roots	6
 blaze-run	296
-blaze-scope	1214
+blaze-scope	1208
 blaze-screen	105
 blaze-script	114
 blaze-semver	9
@@ -170,7 +170,7 @@ blaze-toolchain	97
 blaze-trace	56
 blaze-tts	69
 blaze-ty	205
-blaze-typeck	826
+blaze-typeck	824
 blaze-unicode	7
 blaze-unit-graph	54
 blaze-units	7
