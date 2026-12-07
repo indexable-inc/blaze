@@ -10,8 +10,8 @@ import { ABONE, FX, type FoxPose, RB, TAIL_LINK, TAIL_RS, TAIL_SECTION, TAIL_THI
 import { type Foot, Spring, Stepper, ease, easeAngle, foxGait, placeOf } from './gait';
 import { BARK, BEG, BIRD_CREEP, CHASE, DIG, EXCITED, GROWL, HACKLES, HAPPY, HOPEFUL, JUMP, LEAN, NUDGE, PAWLIFT, POUNCE, PRESS, REAR, SAD, SHAKE, SHIVER, SIGH, SNEEZE, SNIFF, SNUGGLE, STALK, TAIL_FIRE, THORN, VISITOR, WIGGLE, YAWN } from './foxacts';
 import { birdEye, birdFid, groundBirds } from './birds';
-import { type Hull, boneBalls, boneSupport, floorUnder } from './hull';
-import { worksSoft } from './projects';
+import { CLEAR, CLEAR_CTX, type Hull, WHO_HULL, boneBalls, boneCover, boneSupport, floorUnder, resetClearCtx } from './hull';
+import { worksLaidPosts, worksSoft } from './projects';
 import { fillOf, inWater } from './water';
 import { type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, foxRoom, pushOut, solidDist3 } from './body';
 import { FINDS, type FindName, FLOOR, type Leap, type Level, PLACES, POOLS, SURFACES, TOP_DEPTH, type Solid, drawnGroundAt, groundAt, heightAt, hopRoute, hopsFrom, levelOf, slabAt, topAt } from './world';
@@ -78,12 +78,12 @@ import type { Sim } from './sim';
  * first): what scripts/hero-collide-check.ts holds to no pop and no shake as the nose.
  */
 export const HEAD_FIT_NOSE = 0;
-/** The head's mesh's furthest places each way (hull.ts `boneSupport`), its foremost first (`HEAD_FIT_NOSE`). */
+/** The head's mesh's ε-cover (hull.ts `boneCover`: every vertex including concave snout/cheek recesses within 16 mm), its foremost first (`HEAD_FIT_NOSE`). */
 const headSupport = (() => {
 	let s: Float64Array | null = null;
 	return (): Float64Array => {
 		if (s) return s;
-		const at = boneSupport(ABONE.foxHead);
+		const at = boneCover(ABONE.foxHead, 0.016);
 		let f = 0;
 		for (let i = 3; i < at.length; i += 3) if (at[i] > at[f]) f = i;
 		const o = Array.from(at);
@@ -129,8 +129,8 @@ const headBones = (() => {
 		return b;
 	};
 })();
-/** The most a head place's ball may be (its skin and a `Give`'s slack, 0.008 at most) for `headSure` to answer for it. */
-const HEAD_SURE = 0.02;
+/** The most a head place's ball may be (its skin and `Give`'s 18 mm cushion slack) for `headSure` to answer for it. */
+const HEAD_SURE = 0.024;
 /**
  * Which of `pts` (`headMesh`'s, 1 each) a ball of up to `HEAD_SURE` at surely touches nothing of
  * the head fit's world: each bone's places in one ball round them, clear of every box of `among` and every plate
@@ -138,9 +138,41 @@ const HEAD_SURE = 0.02;
  * off `others`' balls and posts. So a bone in the open costs a ball, not its dozens of places; a place marked is
  * one the full test would find clear (what the fit's `out` skips).
  */
-function headSure(pts: readonly V3[], hull: Hull, among: readonly Solid[], others: Around): Uint8Array {
+/** Reusable scratch buffers for fox clearance queries (module-level so `state.ts` ignores them). */
+const FOX_PUSH = new Float64Array(3);
+let FOX_WORKS_AVOID: Disc[] = [];
+let FOX_ROBOT_GROW: Float64Array | null = null;
+let FOX_ROBOT_OFF: boolean[] | null = null;
+function foxRobotClear(hull: Hull, laidHand: number): { grow: Float64Array; off: boolean[]; most: number } {
+	const n = hull.pieces.length;
+	if (!FOX_ROBOT_GROW || FOX_ROBOT_GROW.length !== n) {
+		FOX_ROBOT_GROW = new Float64Array(n);
+		FOX_ROBOT_OFF = new Array<boolean>(n);
+		for (let i = 0; i < n; i++) {
+			const b = hull.pieces[i].bone;
+			FOX_ROBOT_GROW[i] =
+				b === ABONE.robotFootL || b === ABONE.robotFootR
+					? 0.035
+					: b === ABONE.robotKey
+						? 0.03
+						: b === ABONE.robotArmL || b === ABONE.robotArmR || b === ABONE.robotForeL || b === ABONE.robotForeR
+							? 0.025
+							: 0.02;
+		}
+	}
+	const skipBone = laidHand === 0 ? ABONE.robotForeL : laidHand === 1 ? ABONE.robotForeR : -1;
+	for (let i = 0; i < n; i++) {
+		const pc = hull.pieces[i];
+		FOX_ROBOT_OFF![i] = pc.who !== WHO_HULL.robot || pc.bone === skipBone;
+	}
+	return { grow: FOX_ROBOT_GROW, off: FOX_ROBOT_OFF!, most: 0.035 };
+}
+
+function headSure(pts: readonly V3[], hull: Hull, among: readonly Solid[], otherBalls: readonly Ball[], checkRobotHull: boolean): Uint8Array {
 	const b = headBones();
 	const sure = new Uint8Array(pts.length);
+	const rB = WHO_HULL.robot * 6;
+	const rHull = checkRobotHull && hull.on[WHO_HULL.robot];
 	for (let k = 0; k + 1 < b.length; k++) {
 		const n = b[k + 1] - b[k];
 		const c: V3 = [0, 0, 0];
@@ -152,9 +184,12 @@ function headSure(pts: readonly V3[], hull: Hull, among: readonly Solid[], other
 		}
 		const r = Math.sqrt(r2) + HEAD_SURE;
 		if (!hull.ballClear(c, r, among) || c[1] < floorUnder(c[0], c[2], r)) continue;
+		if (rHull) {
+			const g = r + 0.04;
+			if (c[0] >= hull.bodyBox[rB] - g && c[0] <= hull.bodyBox[rB + 3] + g && c[1] >= hull.bodyBox[rB + 1] - g && c[1] <= hull.bodyBox[rB + 4] + g && c[2] >= hull.bodyBox[rB + 2] - g && c[2] <= hull.bodyBox[rB + 5] + g) continue;
+		}
 		const sq = (x: number, y: number, z: number, d: number) => x * x + y * y + z * z < d * d;
-		if (others.balls.some((o) => sq(c[0] - o.p[0], c[1] - o.p[1], c[2] - o.p[2], o.r + r))) continue;
-		if (others.posts.some((o) => c[1] - r < o.top && sq(c[0] - o.x, 0, c[2] - o.z, o.r + r))) continue;
+		if (otherBalls.some((o) => sq(c[0] - o.p[0], c[1] - o.p[1], c[2] - o.p[2], o.r + r))) continue;
 		sure.fill(1, b[k], b[k + 1]);
 	}
 	return sure;
@@ -357,6 +392,7 @@ export class Fox extends Walker {
 		const rm = this.robotNear;
 		const c = Math.cos(h);
 		const s = Math.sin(h);
+		const avoid = this.mover.level === 0 && FOX_WORKS_AVOID.length > 0 ? FOX_WORKS_AVOID : null;
 		let room = Infinity;
 		for (const [d, r] of FOX_SPINE) {
 			const px = x + c * d;
@@ -366,6 +402,12 @@ export class Fox extends Walker {
 			room = Math.min(room, this.deck.walls.at(px, pz) - r, Math.hypot(px - rm.x, pz - rm.z) - BARREL_R - r);
 			// (Its feet, under its chest and its hips, with a little to spare for the measure.)
 			if (Math.abs(d) <= 0.2) room = Math.min(room, this.deck.lows.at(px, pz) - r - 0.02 + SEARCH_GAP);
+			if (avoid && Math.abs(d) <= 0.25) {
+				for (let i = 0; i < avoid.length; i++) {
+					const a = avoid[i];
+					room = Math.min(room, Math.hypot(px - a.x, pz - a.z) - a.r);
+				}
+			}
 		}
 		return room;
 	};
@@ -506,7 +548,12 @@ export class Fox extends Walker {
 	*manoeuvre(goal: Pose | ((x: number, z: number, h: number) => boolean)): Run<Pose[] | null> {
 		const m = this.mover;
 		// (It stands the few steps the search takes: a moment's thought before a turn in a tight place.)
-		return yield* poseSearch([m.x, m.z, m.h], this.roomFast, this.tailCost, goal, SEARCH_GAP, 1.3, 4000, this.tailSweep);
+		FOX_WORKS_AVOID = m.level === 0 ? worksSoft(this.sim, true).map((d) => ({ x: d.x, z: d.z, r: Math.max(0.14, d.r - 0.06) })) : [];
+		try {
+			return yield* poseSearch([m.x, m.z, m.h], this.roomFast, this.tailCost, goal, SEARCH_GAP, 1.3, 4000, this.tailSweep);
+		} finally {
+			FOX_WORKS_AVOID = [];
+		}
 	}
 	/**
 	 * Where to stand for a wish to stand at (x, z) facing `face` (null: any way): there, if its whole length fits
@@ -519,6 +566,14 @@ export class Fox extends Walker {
 		const f0 = face ?? coming;
 		if (this.sim.story.phase !== 'none') return [x, z, f0];
 		const need = TURN_GAP + 0.05;
+		const avoid = m.level === 0 ? worksSoft(this.sim, true) : [];
+		const clearOfWorks = (px: number, pz: number) => {
+			for (let i = 0; i < avoid.length; i++) {
+				const d = avoid[i];
+				if (Math.hypot(px - d.x, pz - d.z) < d.r) return false;
+			}
+			return true;
+		};
 		let best: Pose | null = null;
 		let cost = Infinity;
 		for (let ring = 0; ring <= 5 && !best; ring++) {
@@ -527,6 +582,7 @@ export class Fox extends Walker {
 				const px = x + ring * 0.1 * Math.cos((a / n) * 2 * Math.PI);
 				const pz = z + ring * 0.1 * Math.sin((a / n) * 2 * Math.PI);
 				if (ring && !this.grid.open(px, pz)) continue;
+				if (!clearOfWorks(px, pz)) continue;
 				for (let k = 0; k <= 12; k++)
 					for (const side of k ? [1, -1] : [1]) {
 						const h = f0 + (side * k * Math.PI) / 12;
@@ -644,7 +700,9 @@ export class Fox extends Walker {
 		return rm.level === this.mover.level ? rm : AWAY;
 	}
 	private get robotLimbs(): readonly Ball[] {
-		return this.sim.robot.mover.level === this.mover.level ? this.sim.robot.limbs : [];
+		if (this.sim.robot.mover.level !== this.mover.level) return [];
+		const kb = this.sim.robot.keyBall;
+		return kb.r > 0 ? this.sim.robot.limbs.concat(kb) : this.sim.robot.limbs;
 	}
 	/** Every step and every turn is held to its whole length: nose to the root of its tail out of every wall and of the robot, or going that way. */
 	/**
@@ -685,10 +743,12 @@ export class Fox extends Walker {
 		const giving = this.sim.time < this.pastSoft;
 		const limbs = giving ? [] : this.robotLimbs;
 		const ok = (will: number, was: () => number) => will >= gap || will > was() + 1e-5;
+		const laidPosts = m.level === 0 ? worksLaidPosts(this.sim) : [];
 		if (
 			!ok(foxRoom(x, z, h, this.walls, [], []), () => foxRoom(m.x, m.z, m.h, this.walls, [], [])) ||
 			!ok(foxRoom(x, z, h, [], post, []), () => foxRoom(m.x, m.z, m.h, [], post, [])) ||
-			!ok(foxRoom(x, z, h, this.lows, [], [], FOX_FEET) + gap, () => foxRoom(m.x, m.z, m.h, this.lows, [], [], FOX_FEET) + gap)
+			!ok(foxRoom(x, z, h, this.lows, [], [], FOX_FEET) + gap, () => foxRoom(m.x, m.z, m.h, this.lows, [], [], FOX_FEET) + gap) ||
+			(laidPosts.length > 0 && !ok(foxRoom(x, z, h, [], laidPosts, [], FOX_FEET) + gap, () => foxRoom(m.x, m.z, m.h, [], laidPosts, [], FOX_FEET) + gap))
 		)
 			return false;
 		let soft = limbs.length === 0 || ok(foxRoom(x, z, h, [], [], limbs), () => foxRoom(m.x, m.z, m.h, [], [], limbs));
@@ -711,10 +771,11 @@ export class Fox extends Walker {
 	}
 	/** Until when it goes on past what gives way to it (the robot's hands, its own turned head by a wall). */
 	private pastSoft = -1;
-	/** The room its head, muzzle and nose would have, as they are held now, with its body at a pose: from the walls, and from the robot. */
+	/** The room its head, muzzle and nose would have, as they are held now, with its body at a pose: from the walls, and from the robot (barrel and wind-up key). */
 	private headRoom(x: number, z: number, h: number): [walls: number, robot: number] {
 		const m = this.mover;
 		const rm = this.sim.robot.mover;
+		const kb = rm.level === m.level && this.sim.robot.keyBall.r > 0 ? this.sim.robot.keyBall : null;
 		const c = Math.cos(h - m.h);
 		const s = Math.sin(h - m.h);
 		let wall = Infinity;
@@ -726,6 +787,7 @@ export class Fox extends Walker {
 			const p: V3 = [x + rx * c + rz * s, b.p[1], z - rx * s + rz * c];
 			for (const w of this.walls) wall = Math.min(wall, solidDist3(w, p) - b.r);
 			bot = Math.min(bot, Math.hypot(p[0] - rm.x, p[2] - rm.z) - b.r - BARREL_R);
+			if (kb) bot = Math.min(bot, Math.hypot(p[0] - kb.p[0], p[1] - kb.p[1], p[2] - kb.p[2]) - b.r - kb.r);
 		}
 		return [wall, bot];
 	}
@@ -739,7 +801,7 @@ export class Fox extends Walker {
 	}
 	/** The tail as joints that give way, and where its root and the hips' heading were a step ago. */
 	// (Its tip goes no faster than four metres a second: a brush, not a whip.)
-	readonly tail = new Give([0.002, 0.0006, 0.0006, 0.002, 0.0006, 0.0006], 0.055, true);
+	readonly tail = new Give([0.002, 0.0006, 0.0006, 0.002, 0.0006, 0.0006], 0.055);
 	private tBase: V3 = [0, 0, 0];
 	private tHead = 0;
 	tailScratch: M4[] = [];
@@ -824,33 +886,64 @@ export class Fox extends Walker {
 		this.crowded = robot || near.some(deck.tall);
 		// ---- the head and neck first: turned aside and lifted off whatever the skull, the muzzle or the nose would be in ----
 		let base = foxBones(pose, this.tailScratch);
-		// (The robot's arms and its barrel where it leans: taken a little big, for the step it takes before the fox's next.)
-		// (Its shoes move a good deal faster than the rest of it.)
-		// (Less the robot's hand laid on it in a scene, `Sim.touch`: the head leans into that hand, not away from it.)
+		// (The robot's arms, barrel, shoes, and wind-up key where it leans: taken a little big, for the step it takes
+		// before the fox's next. Less the robot's hand laid on it in a scene, `Sim.touch`: the head leans into that hand.)
+		const laidHand = sim.touch ? sim.touch.hand : -1;
 		const laid = sim.touch ? (sim.touch.hand ? 5 : 2) : -1;
-		const limbs = robot ? sim.robot.barrel.map((b) => ({ p: b.p, r: b.r + 0.02 })).concat(sim.robot.limbs.filter((_, k) => k !== laid).map((b) => ({ p: b.p, r: b.r + 0.025 }))).concat(sim.robot.shoes.map((b) => ({ p: b.p, r: b.r + 0.035 }))) : [];
-		const around: Around = { solids: near, balls: limbs, posts: [] };
+		const useRobotHull = robot && sim.hull.on[WHO_HULL.robot];
+		const kb = sim.robot.keyBall;
+		const fallbackLimbs =
+			robot && !useRobotHull
+				? sim.robot.barrel
+						.map((b) => ({ p: b.p, r: b.r + 0.02 }))
+						.concat(sim.robot.limbs.filter((_, k) => k !== laid).map((b) => ({ p: b.p, r: b.r + 0.025 })))
+						.concat(sim.robot.shoes.map((b) => ({ p: b.p, r: b.r + 0.035 })))
+						.concat(kb.r > 0 ? [{ p: kb.p, r: kb.r + 0.03 }] : [])
+				: [];
 		const moved = (Math.hypot(m.vx, m.vz) + Math.abs(m.omega) * 0.7) * dt + 0.02;
-		// It looks at the robot from a head's reach: where the turn of its head would put its nose to the barrel (the
-		// robot come up beside it, or its own body turning), it turns its head less, before there is anything to
-		// push it back. (A nose pointed straight at a barrel is the one way a neck cannot give: back along itself.)
+		// It looks at the robot from a head's reach: where the turn of its head would put its nose to the barrel or key
+		// (the robot come up beside it, or its own body turning), it turns its head less, before there is anything to
+		// push it back. Solved continuously by bisection (zero 0.25 quantization pops).
 		let let_ = 1;
-		if (robot)
-			for (const k of [1, 0.75, 0.5, 0.25, 0]) {
-				let_ = k;
+		if (robot && Math.abs(pose.headYaw) > 1e-4) {
+			const headClear = (k: number): number => {
 				const f = foxHead(base.neckBase, base.chestH, base.pitch, { headYaw: pose.headYaw * k, headPitch: pose.headPitch, neck: pose.neck, headRoll: pose.headRoll, bobF: pose.bobF });
-				if (Math.hypot(f.nose[0] - rm.x, f.nose[2] - rm.z) - BARREL_R - HEAD_RS[2] >= 0.07 && Math.hypot(f.hp[0] - rm.x, f.hp[2] - rm.z) - BARREL_R - HEAD_RS[0] >= 0.05) break;
+				let clr = Math.min(
+					Math.hypot(f.nose[0] - rm.x, f.nose[2] - rm.z) - BARREL_R - HEAD_RS[2] - 0.07,
+					Math.hypot(f.hp[0] - rm.x, f.hp[2] - rm.z) - BARREL_R - HEAD_RS[0] - 0.05,
+				);
+				if (kb.r > 0) {
+					clr = Math.min(
+						clr,
+						Math.hypot(f.nose[0] - kb.p[0], f.nose[1] - kb.p[1], f.nose[2] - kb.p[2]) - kb.r - HEAD_RS[2] - 0.05,
+						Math.hypot(f.hp[0] - kb.p[0], f.hp[1] - kb.p[1], f.hp[2] - kb.p[2]) - kb.r - HEAD_RS[0] - 0.04,
+					);
+				}
+				return clr;
+			};
+			if (headClear(1) < 0) {
+				if (headClear(0) <= 0) {
+					let_ = 0;
+				} else {
+					let lo = 0;
+					let hi = 1;
+					for (let it = 0; it < 6; it++) {
+						const mid = (lo + hi) * 0.5;
+						if (headClear(mid) >= 0) lo = mid;
+						else hi = mid;
+					}
+					let_ = lo;
+				}
 			}
-		this.headIn = ease(this.headIn, let_, dt, let_ < this.headIn ? 0.04 : 0.3);
+		}
+		this.headIn = ease(this.headIn, let_, dt, let_ < this.headIn ? 0.1 : 0.3);
 		pose.headYaw *= this.headIn;
-		// The head as drawn (`headMesh`), kept out of the world as the check measures it (hull.ts `ballOut`: the
-		// solids of every level as they stand there, each raised place's plate) within its reach of the neck's base,
-		// off the robot, and over the ground: one shape and one world with the check, as the tail's.
+		// The head as drawn (`headMesh`), kept out of the world, ground, and robot (including `robotKey`) through unified
+		// `Hull.clearancePush` so planner, solver, and collide check share one world.
 		const nb = base.neckBase;
 		const hAmong = this.headNear;
 		hAmong.length = 0;
 		sim.hull.solidsNear([nb[0] - HEAD_REACH, nb[1] - HEAD_REACH, nb[2] - HEAD_REACH], [nb[0] + HEAD_REACH, nb[1] + HEAD_REACH, nb[2] + HEAD_REACH], hAmong);
-		const hOthers: Around = { solids: [], balls: around.balls, posts: around.posts };
 		const shrink = sim.plant.blind ? 0.6 : 1;
 		// (The ground is in no `hAmong`: it is near when the head as posed comes within `HEAD_GROUND_NEAR` of it, lying,
 		// curled or nose down; up on a raised place its plate is a solid of `hAmong`. Reject fast by the head's 0.30 m
@@ -864,6 +957,21 @@ export class Fox extends Walker {
 				if (fh[13] >= floorUnder(fh[12], fh[14], 0.3 + HEAD_SKIN + HEAD_GROUND_NEAR)) return false;
 				return headMesh(fh, pose.jaw, pose.earL, pose.earR, shrink).some((p) => p[1] < floorUnder(p[0], p[2], HEAD_SKIN + HEAD_GROUND_NEAR));
 			})();
+		const hCtx = resetClearCtx(CLEAR_CTX);
+		hCtx.solids = hAmong;
+		hCtx.hullSolids = true;
+		if (robot) {
+			if (useRobotHull) {
+				const rc = foxRobotClear(sim.hull, laidHand);
+				hCtx.otherWho = WHO_HULL.robot;
+				hCtx.otherGrow = rc.grow;
+				hCtx.otherOff = rc.off;
+				hCtx.otherMost = rc.most;
+			} else {
+				hCtx.otherBalls = fallbackLimbs;
+			}
+		}
+		const hMask = CLEAR.SOLIDS | CLEAR.GROUND | (robot ? CLEAR.OTHER_ACTOR : 0);
 		// (Each bone's places tried in one ball first: those it answers for need no test of their own, `headSure`. A
 		// place the fit asks about is one of the last few calls' points: `Give.fit` tests what it just posed.)
 		const tried: { pts: V3[]; sure: Uint8Array }[] = [];
@@ -873,7 +981,7 @@ export class Fox extends Walker {
 			[1.6, 1, 1],
 			(a) => {
 				const pts = headMesh(foxHead(nb, base.chestH, base.pitch, { headYaw: a[0], headPitch: a[1], neck: a[2], headRoll: pose.headRoll, bobF: pose.bobF }).head, pose.jaw, pose.earL, pose.earR, shrink);
-				tried.push({ pts, sure: headSure(pts, sim.hull, hAmong, hOthers) });
+				tried.push({ pts, sure: headSure(pts, sim.hull, hAmong, fallbackLimbs, useRobotHull) });
 				if (tried.length > 4) tried.shift();
 				return pts;
 			},
@@ -885,11 +993,7 @@ export class Fox extends Walker {
 							if (tried[q].sure[j]) return null;
 							break;
 						}
-				const w = sim.hull.ballOut(p, R, hAmong);
-				const pw: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
-				// (Up on a raised place its plate is in `ballOut`; else the ground under it is its floor.)
-				const o = pushOut(pw, R, hOthers, sim.hull.levelAt(pw[0], pw[1], pw[2]) ? null : floorUnder(pw[0], pw[2], R));
-				return w ? (o ? ([w[0] + o[0], w[1] + o[1], w[2] + o[2]] as V3) : w) : o;
+				return sim.hull.clearancePush(p[0], p[1], p[2], R, hMask, hCtx, FOX_PUSH) ? [FOX_PUSH[0], FOX_PUSH[1], FOX_PUSH[2]] : null;
 			},
 			hAmong.length > 0 || robot || grounded,
 			moved,
@@ -917,7 +1021,7 @@ export class Fox extends Walker {
 		const tb = base.tailBase;
 		const hH = base.hipsH;
 		if (tail.ang) tail.ang[0] -= Math.atan2(Math.sin(hH - this.tHead), Math.cos(hH - this.tHead));
-		const own: Around = { solids: [], balls: [ABONE.foxHips, ABONE.foxBelly, ABONE.foxChest, ABONE.foxHead].map((i) => ({ p: [this.tailScratch[i][12], this.tailScratch[i][13], this.tailScratch[i][14]] as V3, r: 0.07 })), posts: [] };
+		const ownBalls: Ball[] = [ABONE.foxHips, ABONE.foxBelly, ABONE.foxChest, ABONE.foxHead].map((i) => ({ p: [this.tailScratch[i][12], this.tailScratch[i][13], this.tailScratch[i][14]] as V3, r: 0.07 }));
 		// Over the floor as drawn, as the trunk is (`fitBody`): the tail as posed is lifted till the brush as drawn
 		// clears it at each ball (`TAIL_LOW_RS`), the bend spread up the chain (`liftTail`), whether it is swept over the
 		// grass or lying; and what it gives way to it gives way to over that same floor.
@@ -928,13 +1032,28 @@ export class Fox extends Walker {
 		const fl = pose.fluff;
 		const rs = tailHull(tb, hH, pose.tailYaw, pose.tailUp, fl, this.tailBuf).radii;
 		if (sim.plant.blind) for (let j = 0; j < rs.length; j++) rs[j] *= 0.6;
-		// And out of the world as the check measures it (hull.ts `ballOut`): the solids of every level as they stand
-		// there (the firebox's side under the roof's edge, the drum under its lid), within a tail's reach of its root.
+		// And out of the world, ground, robot (including `robotKey`), and own body via unified `Hull.clearancePush`.
 		const TR = FX.tail[0] + FX.tail[1] + FX.tail[2] + 0.15;
 		const among = this.tailNear;
 		among.length = 0;
 		sim.hull.solidsNear([tb[0] - TR, tb[1] - TR, tb[2] - TR], [tb[0] + TR, tb[1] + TR, tb[2] + TR], among);
-		const others: Around = { solids: [], balls: around.balls, posts: around.posts };
+		const tCtx = resetClearCtx(CLEAR_CTX);
+		tCtx.solids = among;
+		tCtx.hullSolids = true;
+		tCtx.foxSelf = ownBalls;
+		if (robot) {
+			if (useRobotHull) {
+				const rc = foxRobotClear(sim.hull, laidHand);
+				tCtx.otherWho = WHO_HULL.robot;
+				tCtx.otherGrow = rc.grow;
+				tCtx.otherOff = rc.off;
+				tCtx.otherMost = rc.most;
+			} else {
+				tCtx.otherBalls = fallbackLimbs;
+			}
+		}
+		const tBaseMask = CLEAR.SOLIDS | CLEAR.GROUND | (robot ? CLEAR.OTHER_ACTOR : 0);
+		const ownFrom = tailOwnFrom();
 		const th = tail.fit(
 			[...pose.tailYaw, ...pose.tailUp],
 			[-2.6, -2.4, -2.4, -1.3, -1.3, -1.3],
@@ -942,16 +1061,9 @@ export class Fox extends Walker {
 			(a) => tailHull(tb, hH, [a[0], a[1], a[2]], [a[3], a[4], a[5]], fl, this.tailBuf).at,
 			(p, j, slack) => {
 				const R = rs[j] + slack;
-				const w = sim.hull.ballOut(p, R, among);
-				const pw: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
-				// (Up on a raised place its plate is in `ballOut`; else the ground under it is its floor.)
-				const o = pushOut(pw, R, others, sim.hull.levelAt(pw[0], pw[1], pw[2]) ? null : floorUnder(pw[0], pw[2], R));
-				const d = w ? (o ? [w[0] + o[0], w[1] + o[1], w[2] + o[2]] as V3 : w) : o;
 				// (Its root's two bones are against its rump: kept out of its own body from the second length on.)
-				if (j < tailOwnFrom()) return d;
-				const q: V3 = d ? [p[0] + d[0], p[1] + d[1], p[2] + d[2]] : p;
-				const e = pushOut(q, R, own, null);
-				return e ? (d ? [d[0] + e[0], d[1] + e[1], d[2] + e[2]] : e) : d;
+				const mask = j < ownFrom ? tBaseMask : tBaseMask | CLEAR.FOX_SELF;
+				return sim.hull.clearancePush(p[0], p[1], p[2], R, mask, tCtx, FOX_PUSH) ? [FOX_PUSH[0], FOX_PUSH[1], FOX_PUSH[2]] : null;
 			},
 			among.length > 0 || robot,
 			Math.hypot(tb[0] - this.tBase[0], tb[1] - this.tBase[1], tb[2] - this.tBase[2]),

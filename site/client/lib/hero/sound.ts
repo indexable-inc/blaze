@@ -2637,7 +2637,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			curve[i] = e;
 			peak = Math.max(peak, e);
 		}
-		const level = k * (0.09 + 0.42 * n ** 1.3);
+		const level = k * (0.086 + 0.39 * n ** 1.3);
 		for (let i = 0; i < N; i++) curve[i] = (curve[i] / (peak || 1)) * level;
 		curve[0] = 0;
 		curve[N - 1] = 0;
@@ -2661,7 +2661,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		// Warm distant rolling thunder across the lake: echo softly into farWild for deep resonant depth on live playback.
 		if (shared && d >= 1800) {
 			const lakeSend = ctx.createGain();
-			lakeSend.gain.value = 0.2;
+			lakeSend.gain.value = 0.09;
 			g.connect(lakeSend).connect(farWild);
 			src.onended = () => {
 				g.disconnect();

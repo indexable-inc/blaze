@@ -20,7 +20,7 @@
  */
 import { Math } from './dmath';
 import { RIG, buildActors } from './actors';
-import { type Room, solidDist3XYZ } from './body';
+import { type Ball, type Room, barrelDistXYZ, headDistXYZ, solidDist3XYZ } from './body';
 import { type M4, type V3 } from './math';
 import { Mesh, STRIDE } from './mesh';
 import { ABONE } from './rig';
@@ -501,6 +501,51 @@ export function boneSupport(bone: number, dense = false): Float64Array {
 	return s;
 }
 
+/**
+ * An ε-cover of a bone's drawn mesh vertices: starts from `boneSupport(bone)` (every extreme convex-hull vertex) and
+ * greedily adds the farthest uncovered vertex until every vertex on the mesh — including non-convex recesses such as
+ * the fox's snout-to-cheek saddle — lies within `eps` metres of a sample point. Cached once per (bone, eps).
+ */
+export function boneCover(bone: number, eps = 0.016): Float64Array {
+	const key = bone + 4096 + Math.round(eps * 1000) * 65536;
+	let s = supportOfBone.get(key);
+	if (s) return s;
+	const base = boneSupport(bone, false);
+	const pc = pieceOfBone.get(bone)!;
+	const at = pc.at;
+	const nv = at.length / 3;
+	const minD2 = new Float64Array(nv);
+	minD2.fill(Infinity);
+	const out: number[] = [];
+	const addPt = (x: number, y: number, z: number) => {
+		out.push(x, y, z);
+		for (let v = 0; v < nv; v++) {
+			const dx = at[v * 3] - x;
+			const dy = at[v * 3 + 1] - y;
+			const dz = at[v * 3 + 2] - z;
+			const d2 = dx * dx + dy * dy + dz * dz;
+			if (d2 < minD2[v]) minD2[v] = d2;
+		}
+	};
+	for (let i = 0; i < base.length; i += 3) addPt(base[i], base[i + 1], base[i + 2]);
+	const eps2 = eps * eps;
+	while (out.length < 768) {
+		let bestV = -1;
+		let bestD2 = eps2;
+		for (let v = 0; v < nv; v++) {
+			if (minD2[v] > bestD2) {
+				bestD2 = minD2[v];
+				bestV = v;
+			}
+		}
+		if (bestV < 0) break;
+		addPt(at[bestV * 3], at[bestV * 3 + 1], at[bestV * 3 + 2]);
+	}
+	s = Float64Array.from(out);
+	supportOfBone.set(key, s);
+	return s;
+}
+
 /** Where a point of a bone's frame is in the world. */
 const px = (m: M4, p: V3) => m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
 const py = (m: M4, p: V3) => m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
@@ -574,7 +619,75 @@ function boxOf(s: Solid): { lo: V3; hi: V3 } {
 }
 // Reusable scratch buffers for `Hull` queries (single-threaded, non-reentrant; kept at module scope so `state.ts` does not serialize them).
 const HULL_HITS: Solid[] = [];
+const CLR_WAY = new Float64Array(4);
 let lastSolidK = 0;
+
+/** Bitmask of obstacle layers evaluated by `Hull.clearance` and `Hull.clearancePush`. */
+export const CLEAR = {
+	GROUND: 1 << 0,
+	SOLIDS: 1 << 1,
+	WORKS: 1 << 2,
+	ROBOT_SELF: 1 << 3,
+	FOX_SELF: 1 << 4,
+	OTHER_ACTOR: 1 << 5,
+} as const;
+
+/** Caller-populated context for `Hull.clearance` / `Hull.clearancePush`. Never stored on `Sim` (`state.ts` ignores module globals). */
+export type ClearCtx = {
+	solids: readonly Solid[];
+	hullSolids: boolean;
+	works: readonly Ball[];
+	robotBody: M4 | null;
+	robotHead: M4 | null;
+	robotOthers: readonly Ball[];
+	foxSelf: readonly Ball[];
+	otherWho: number;
+	otherPad: number;
+	otherGrow: Float64Array | null;
+	otherOff: readonly boolean[] | null;
+	otherMost: number;
+	otherBalls: readonly Ball[];
+	floorAt: ((x: number, y: number, z: number, r: number) => number | null) | null;
+};
+
+/** Reusable module-level zero-alloc clearance context. */
+export const CLEAR_CTX: ClearCtx = {
+	solids: [],
+	hullSolids: true,
+	works: [],
+	robotBody: null,
+	robotHead: null,
+	robotOthers: [],
+	foxSelf: [],
+	otherWho: -1,
+	otherPad: 0,
+	otherGrow: null,
+	otherOff: null,
+	otherMost: 0,
+	otherBalls: [],
+	floorAt: null,
+};
+
+/** Resets all fields of a `ClearCtx` in place (zero allocation). */
+export function resetClearCtx(ctx: ClearCtx = CLEAR_CTX): ClearCtx {
+	ctx.solids = EMPTY_SOLIDS;
+	ctx.hullSolids = true;
+	ctx.works = EMPTY_BALLS;
+	ctx.robotBody = null;
+	ctx.robotHead = null;
+	ctx.robotOthers = EMPTY_BALLS;
+	ctx.foxSelf = EMPTY_BALLS;
+	ctx.otherWho = -1;
+	ctx.otherPad = 0;
+	ctx.otherGrow = null;
+	ctx.otherOff = null;
+	ctx.otherMost = 0;
+	ctx.otherBalls = EMPTY_BALLS;
+	ctx.floorAt = null;
+	return ctx;
+}
+const EMPTY_SOLIDS: readonly Solid[] = [];
+const EMPTY_BALLS: readonly Ball[] = [];
 function walkSolidsNear(nd: Node, lo0: number, lo1: number, lo2: number, hi0: number, hi1: number, hi2: number, out: Solid[]): void {
 	if (lo0 > nd.hi[0] || nd.lo[0] > hi0 || lo1 > nd.hi[1] || nd.lo[1] > hi1 || lo2 > nd.hi[2] || nd.lo[2] > hi2) return;
 	if (nd.s) out.push(nd.s);
@@ -1364,5 +1477,434 @@ export class Hull {
 		}
 		const dy = Math.max(top - TOP_DEPTH - py0, py0 - top);
 		return h > 0 || dy > 0 ? Math.hypot(Math.max(h, 0), Math.max(dy, 0)) : Math.max(h, dy);
+	}
+	/**
+	 * Unified signed clearance for a ball of radius `r` at `(x, y, z)` against all obstacle layers selected by `mask`
+	 * (`CLEAR.*`), reading obstacle state from `ctx` with zero heap allocations. Positive = clear by that many metres;
+	 * negative = penetrated. When `outGrad` is provided, writes the outward unit gradient `[gx, gy, gz]` of the active
+	 * minimum-clearance obstacle.
+	 */
+	clearance(x: number, y: number, z: number, r: number, mask: number, ctx: ClearCtx = CLEAR_CTX, outGrad: Float64Array | null = null): number {
+		let least = Infinity;
+		let gx = 0, gy = 1, gz = 0;
+		const E = 1e-3;
+		if (mask & CLEAR.GROUND) {
+			const fl = ctx.floorAt ? ctx.floorAt(x, y, z, r) : this.levelAt(x, y, z) ? null : floorUnder(x, z, r);
+			if (fl !== null) {
+				const d = y - fl;
+				if (d < least) {
+					least = d;
+					gx = 0;
+					gy = 1;
+					gz = 0;
+				}
+			}
+		}
+		if (mask & CLEAR.SOLIDS) {
+			const solids = ctx.solids;
+			if (ctx.hullSolids) {
+				for (let i = 0; i < solids.length; i++) {
+					const s = solids[i];
+					const d = this.solidAtXYZ(s, x, y, z) - r;
+					if (d < least) {
+						least = d;
+						if (outGrad) {
+							const dx = this.solidAtXYZ(s, x + E, y, z) - this.solidAtXYZ(s, x - E, y, z);
+							const dy = this.solidAtXYZ(s, x, y + E, z) - this.solidAtXYZ(s, x, y - E, z);
+							const dz = this.solidAtXYZ(s, x, y, z + E) - this.solidAtXYZ(s, x, y, z - E);
+							const l = Math.hypot(dx, dy, dz) || 1;
+							gx = dx / l;
+							gy = dy / l;
+							gz = dz / l;
+						}
+					}
+				}
+				const raised = this.raised;
+				for (let i = 0; i < raised.length; i++) {
+					const d = this.plateAtXYZ(i, x, y, z) - r;
+					if (d < least) {
+						least = d;
+						if (outGrad) {
+							const dx = this.plateAtXYZ(i, x + E, y, z) - this.plateAtXYZ(i, x - E, y, z);
+							const dy = this.plateAtXYZ(i, x, y + E, z) - this.plateAtXYZ(i, x, y - E, z);
+							const dz = this.plateAtXYZ(i, x, y, z + E) - this.plateAtXYZ(i, x, y, z - E);
+							const l = Math.hypot(dx, dy, dz) || 1;
+							gx = dx / l;
+							gy = dy / l;
+							gz = dz / l;
+						}
+					}
+				}
+			} else {
+				for (let i = 0; i < solids.length; i++) {
+					const s = solids[i];
+					const d = solidDist3XYZ(s, x, y, z) - r;
+					if (d < least) {
+						least = d;
+						if (outGrad) {
+							const dx = solidDist3XYZ(s, x + E, y, z) - solidDist3XYZ(s, x - E, y, z);
+							const dy = solidDist3XYZ(s, x, y + E, z) - solidDist3XYZ(s, x, y - E, z);
+							const dz = solidDist3XYZ(s, x, y, z + E) - solidDist3XYZ(s, x, y, z - E);
+							const l = Math.hypot(dx, dy, dz) || 1;
+							gx = dx / l;
+							gy = dy / l;
+							gz = dz / l;
+						}
+					}
+				}
+			}
+		}
+		if (mask & CLEAR.WORKS) {
+			const works = ctx.works;
+			for (let i = 0; i < works.length; i++) {
+				const b = works[i];
+				const dx = x - b.p[0], dy = y - b.p[1], dz = z - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				const d = l - b.r - r;
+				if (d < least) {
+					least = d;
+					if (outGrad && l > 1e-9) {
+						gx = dx / l;
+						gy = dy / l;
+						gz = dz / l;
+					}
+				}
+			}
+		}
+		if (mask & CLEAR.ROBOT_SELF) {
+			const body = ctx.robotBody;
+			const head = ctx.robotHead;
+			let lx = x, ly = y, lz = z;
+			if (body) {
+				const tx = x - body[12], ty = y - body[13], tz = z - body[14];
+				lx = body[0] * tx + body[1] * ty + body[2] * tz;
+				ly = body[4] * tx + body[5] * ty + body[6] * tz;
+				lz = body[8] * tx + body[9] * ty + body[10] * tz;
+			}
+			const SE = 0.002;
+			const db = barrelDistXYZ(lx, ly, lz) - r;
+			if (db < least) {
+				least = db;
+				if (outGrad) {
+					const dx = barrelDistXYZ(lx + SE, ly, lz) - barrelDistXYZ(lx - SE, ly, lz);
+					const dy = barrelDistXYZ(lx, ly + SE, lz) - barrelDistXYZ(lx, ly - SE, lz);
+					const dz = barrelDistXYZ(lx, ly, lz + SE) - barrelDistXYZ(lx, ly, lz - SE);
+					const l = Math.hypot(dx, dy, dz) || 1;
+					const nx = dx / l, ny = dy / l, nz = dz / l;
+					if (body) {
+						gx = body[0] * nx + body[4] * ny + body[8] * nz;
+						gy = body[1] * nx + body[5] * ny + body[9] * nz;
+						gz = body[2] * nx + body[6] * ny + body[10] * nz;
+					} else {
+						gx = nx;
+						gy = ny;
+						gz = nz;
+					}
+				}
+			}
+			if (head) {
+				const hx = lx - head[12], hy = ly - head[13], hz = lz - head[14];
+				const qx = head[0] * hx + head[1] * hy + head[2] * hz;
+				const qy = head[4] * hx + head[5] * hy + head[6] * hz;
+				const qz = head[8] * hx + head[9] * hy + head[10] * hz;
+				const dh = headDistXYZ(qx, qy, qz) - r;
+				if (dh < least) {
+					least = dh;
+					if (outGrad) {
+						const dx = headDistXYZ(qx + SE, qy, qz) - headDistXYZ(qx - SE, qy, qz);
+						const dy = headDistXYZ(qx, qy + SE, qz) - headDistXYZ(qx, qy - SE, qz);
+						const dz = headDistXYZ(qx, qy, qz + SE) - headDistXYZ(qx, qy, qz - SE);
+						const l = Math.hypot(dx, dy, dz) || 1;
+						const bx = (head[0] * dx + head[4] * dy + head[8] * dz) / l;
+						const by = (head[1] * dx + head[5] * dy + head[9] * dz) / l;
+						const bz = (head[2] * dx + head[6] * dy + head[10] * dz) / l;
+						if (body) {
+							gx = body[0] * bx + body[4] * by + body[8] * bz;
+							gy = body[1] * bx + body[5] * by + body[9] * bz;
+							gz = body[2] * bx + body[6] * by + body[10] * bz;
+						} else {
+							gx = bx;
+							gy = by;
+							gz = bz;
+						}
+					}
+				}
+			}
+			const others = ctx.robotOthers;
+			for (let i = 0; i < others.length; i++) {
+				const b = others[i];
+				const dx = lx - b.p[0], dy = ly - b.p[1], dz = lz - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				const d = l - b.r - r;
+				if (d < least) {
+					least = d;
+					if (outGrad && l > 1e-9) {
+						const nx = dx / l, ny = dy / l, nz = dz / l;
+						if (body) {
+							gx = body[0] * nx + body[4] * ny + body[8] * nz;
+							gy = body[1] * nx + body[5] * ny + body[9] * nz;
+							gz = body[2] * nx + body[6] * ny + body[10] * nz;
+						} else {
+							gx = nx;
+							gy = ny;
+							gz = nz;
+						}
+					}
+				}
+			}
+		}
+		if (mask & CLEAR.FOX_SELF) {
+			const self = ctx.foxSelf;
+			for (let i = 0; i < self.length; i++) {
+				const b = self[i];
+				const dx = x - b.p[0], dy = y - b.p[1], dz = z - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				const d = l - b.r - r;
+				if (d < least) {
+					least = d;
+					if (outGrad && l > 1e-9) {
+						gx = dx / l;
+						gy = dy / l;
+						gz = dz / l;
+					}
+				}
+			}
+		}
+		if (mask & CLEAR.OTHER_ACTOR) {
+			if (ctx.otherWho >= 0 && this.on[ctx.otherWho]) {
+				const d = this.room(ctx.otherWho, x, y, z, r + ctx.otherPad, outGrad ? CLR_WAY : null, 0.06, ctx.otherGrow, ctx.otherOff, ctx.otherMost, least);
+				if (d < least) {
+					least = d;
+					if (outGrad) {
+						gx = CLR_WAY[0];
+						gy = CLR_WAY[1];
+						gz = CLR_WAY[2];
+					}
+				}
+			}
+			const balls = ctx.otherBalls;
+			for (let i = 0; i < balls.length; i++) {
+				const b = balls[i];
+				const dx = x - b.p[0], dy = y - b.p[1], dz = z - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				const d = l - b.r - r;
+				if (d < least) {
+					least = d;
+					if (outGrad && l > 1e-9) {
+						gx = dx / l;
+						gy = dy / l;
+						gz = dz / l;
+					}
+				}
+			}
+		}
+		if (outGrad) {
+			outGrad[0] = gx;
+			outGrad[1] = gy;
+			outGrad[2] = gz;
+		}
+		return least;
+	}
+	/**
+	 * Unified multi-layer push-out vector for a ball of radius `r` at `(x, y, z)` against `mask` (`CLEAR.*`).
+	 * Sequentially projects out of all violated layers (solids, ground, works, other actor, self) into `outPush`
+	 * (`[dx, dy, dz]`) with zero heap allocation. Returns `true` if any layer penetrated.
+	 */
+	clearancePush(x: number, y: number, z: number, r: number, mask: number, ctx: ClearCtx = CLEAR_CTX, outPush: Float64Array): boolean {
+		let qx = x, qy = y, qz = z;
+		let hit = false;
+		const E = 1e-3;
+		if (mask & CLEAR.SOLIDS) {
+			const solids = ctx.solids;
+			if (ctx.hullSolids) {
+				for (let i = 0; i < solids.length; i++) {
+					const s = solids[i];
+					const d = this.solidAtXYZ(s, qx, qy, qz);
+					if (d >= r) continue;
+					const dx = this.solidAtXYZ(s, qx + E, qy, qz) - this.solidAtXYZ(s, qx - E, qy, qz);
+					const dy = this.solidAtXYZ(s, qx, qy + E, qz) - this.solidAtXYZ(s, qx, qy - E, qz);
+					const dz = this.solidAtXYZ(s, qx, qy, qz + E) - this.solidAtXYZ(s, qx, qy, qz - E);
+					const l = Math.hypot(dx, dy, dz);
+					if (l < 1e-9) continue;
+					const k = (r - d) / l;
+					qx += dx * k;
+					qy += dy * k;
+					qz += dz * k;
+					hit = true;
+				}
+				const raised = this.raised;
+				for (let i = 0; i < raised.length; i++) {
+					const d = this.plateAtXYZ(i, qx, qy, qz);
+					if (d >= r) continue;
+					const dx = this.plateAtXYZ(i, qx + E, qy, qz) - this.plateAtXYZ(i, qx - E, qy, qz);
+					const dy = this.plateAtXYZ(i, qx, qy + E, qz) - this.plateAtXYZ(i, qx, qy - E, qz);
+					const dz = this.plateAtXYZ(i, qx, qy, qz + E) - this.plateAtXYZ(i, qx, qy, qz - E);
+					const l = Math.hypot(dx, dy, dz);
+					if (l < 1e-9) continue;
+					const k = (r - d) / l;
+					qx += dx * k;
+					qy += dy * k;
+					qz += dz * k;
+					hit = true;
+				}
+			} else {
+				for (let i = 0; i < solids.length; i++) {
+					const s = solids[i];
+					const d = solidDist(s, qx, qz);
+					const over = qy - s.h;
+					if (d >= r || over >= r) continue;
+					if (over > 0 && d > 0) {
+						const d3 = Math.hypot(d, over);
+						if (d3 >= r) continue;
+						const dx = solidDist(s, qx + 0.01, qz) - solidDist(s, qx - 0.01, qz);
+						const dz = solidDist(s, qx, qz + 0.01) - solidDist(s, qx, qz - 0.01);
+						const gn = Math.hypot(dx, dz) || 1e-6;
+						const f = (r - d3) / (d3 || 1e-6);
+						qx += (dx / gn) * d * f;
+						qz += (dz / gn) * d * f;
+						qy += over * f;
+					} else if (s.h + r - qy < Math.min(r - d, 0.3)) {
+						qy = s.h + r;
+					} else {
+						const dx = solidDist(s, qx + 0.01, qz) - solidDist(s, qx - 0.01, qz);
+						const dz = solidDist(s, qx, qz + 0.01) - solidDist(s, qx, qz - 0.01);
+						const gn = Math.hypot(dx, dz) || 1e-6;
+						qx += (dx / gn) * (r - d);
+						qz += (dz / gn) * (r - d);
+					}
+					hit = true;
+				}
+			}
+		}
+		if (mask & CLEAR.GROUND) {
+			const fl = ctx.floorAt ? ctx.floorAt(qx, qy, qz, r) : this.levelAt(qx, qy, qz) ? null : floorUnder(qx, qz, r);
+			if (fl !== null && qy < fl) {
+				qy = fl;
+				hit = true;
+			}
+		}
+		if (mask & CLEAR.WORKS) {
+			const works = ctx.works;
+			for (let i = 0; i < works.length; i++) {
+				const b = works[i];
+				const dx = qx - b.p[0], dy = qy - b.p[1], dz = qz - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				if (l >= b.r + r) continue;
+				const f = (b.r + r - l) / (l || 1e-6);
+				qx += dx * f;
+				qy += dy * f;
+				qz += dz * f;
+				hit = true;
+			}
+		}
+		if (mask & CLEAR.OTHER_ACTOR) {
+			if (ctx.otherWho >= 0 && this.on[ctx.otherWho]) {
+				const d = this.room(ctx.otherWho, qx, qy, qz, r + ctx.otherPad, CLR_WAY, 0.06, ctx.otherGrow, ctx.otherOff, ctx.otherMost, 0);
+				if (d < 0) {
+					qx -= CLR_WAY[0] * d;
+					qy -= CLR_WAY[1] * d;
+					qz -= CLR_WAY[2] * d;
+					hit = true;
+				}
+			}
+			const balls = ctx.otherBalls;
+			for (let i = 0; i < balls.length; i++) {
+				const b = balls[i];
+				const dx = qx - b.p[0], dy = qy - b.p[1], dz = qz - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				if (l >= b.r + r) continue;
+				const f = (b.r + r - l) / (l || 1e-6);
+				qx += dx * f;
+				qy += dy * f;
+				qz += dz * f;
+				hit = true;
+			}
+		}
+		if (mask & CLEAR.ROBOT_SELF) {
+			const body = ctx.robotBody;
+			const head = ctx.robotHead;
+			let lx = qx, ly = qy, lz = qz;
+			if (body) {
+				const tx = qx - body[12], ty = qy - body[13], tz = qz - body[14];
+				lx = body[0] * tx + body[1] * ty + body[2] * tz;
+				ly = body[4] * tx + body[5] * ty + body[6] * tz;
+				lz = body[8] * tx + body[9] * ty + body[10] * tz;
+			}
+			let sx = 0, sy = 0, sz = 0;
+			let selfHit = false;
+			const SE = 0.002;
+			const db = barrelDistXYZ(lx, ly, lz) - r;
+			if (db < 0) {
+				const dx = barrelDistXYZ(lx + SE, ly, lz) - barrelDistXYZ(lx - SE, ly, lz);
+				const dy = barrelDistXYZ(lx, ly + SE, lz) - barrelDistXYZ(lx, ly - SE, lz);
+				const dz = barrelDistXYZ(lx, ly, lz + SE) - barrelDistXYZ(lx, ly, lz - SE);
+				const l = Math.hypot(dx, dy, dz) || 1;
+				sx -= (db * dx) / l;
+				sy -= (db * dy) / l;
+				sz -= (db * dz) / l;
+				selfHit = true;
+			}
+			if (head) {
+				const hx = lx - head[12], hy = ly - head[13], hz = lz - head[14];
+				const hx0 = head[0] * hx + head[1] * hy + head[2] * hz;
+				const hy0 = head[4] * hx + head[5] * hy + head[6] * hz;
+				const hz0 = head[8] * hx + head[9] * hy + head[10] * hz;
+				const dh = headDistXYZ(hx0, hy0, hz0) - r;
+				if (dh < 0) {
+					const dx = headDistXYZ(hx0 + SE, hy0, hz0) - headDistXYZ(hx0 - SE, hy0, hz0);
+					const dy = headDistXYZ(hx0, hy0 + SE, hz0) - headDistXYZ(hx0, hy0 - SE, hz0);
+					const dz = headDistXYZ(hx0, hy0, hz0 + SE) - headDistXYZ(hx0, hy0, hz0 - SE);
+					const l = Math.hypot(dx, dy, dz) || 1;
+					const k = -dh / l;
+					sx += (head[0] * dx + head[4] * dy + head[8] * dz) * k;
+					sy += (head[1] * dx + head[5] * dy + head[9] * dz) * k;
+					sz += (head[2] * dx + head[6] * dy + head[10] * dz) * k;
+					selfHit = true;
+				}
+			}
+			const others = ctx.robotOthers;
+			for (let i = 0; i < others.length; i++) {
+				const b = others[i];
+				const dx = lx + sx - b.p[0], dy = ly + sy - b.p[1], dz = lz + sz - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				if (l >= r + b.r || l < 1e-6) continue;
+				const k = (r + b.r - l) / l;
+				sx += dx * k;
+				sy += dy * k;
+				sz += dz * k;
+				selfHit = true;
+			}
+			if (selfHit) {
+				if (body) {
+					qx += body[0] * sx + body[4] * sy + body[8] * sz;
+					qy += body[1] * sx + body[5] * sy + body[9] * sz;
+					qz += body[2] * sx + body[6] * sy + body[10] * sz;
+				} else {
+					qx += sx;
+					qy += sy;
+					qz += sz;
+				}
+				hit = true;
+			}
+		}
+		if (mask & CLEAR.FOX_SELF) {
+			const self = ctx.foxSelf;
+			for (let i = 0; i < self.length; i++) {
+				const b = self[i];
+				const dx = qx - b.p[0], dy = qy - b.p[1], dz = qz - b.p[2];
+				const l = Math.hypot(dx, dy, dz);
+				if (l >= b.r + r) continue;
+				const f = (b.r + r - l) / (l || 1e-6);
+				qx += dx * f;
+				qy += dy * f;
+				qz += dz * f;
+				hit = true;
+			}
+		}
+		if (!hit) return false;
+		outPush[0] = qx - x;
+		outPush[1] = qy - y;
+		outPush[2] = qz - z;
+		return true;
 	}
 }

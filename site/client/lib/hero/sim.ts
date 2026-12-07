@@ -1884,9 +1884,9 @@ export class Sim {
 		if (!this.plant.hull) {
 			robotBones(this.robot.pose, this.hullBones);
 			this.hull.pose(this.hullBones, [WHO_HULL.robot]);
-			// (Its shoes and legs as drawn, for the fox to keep its head and tail out of.)
+			// (Its shoes, arms, and wind-up key as drawn, for the fox to keep its head and tail out of.)
 			const sb: number[] = [];
-			for (const b of [ABONE.robotFootL, ABONE.robotFootR, ABONE.robotArmL, ABONE.robotArmR]) boneBalls(b, this.hullBones[b], sb);
+			for (const b of [ABONE.robotFootL, ABONE.robotFootR, ABONE.robotArmL, ABONE.robotArmR, ABONE.robotKey]) boneBalls(b, this.hullBones[b], sb);
 			this.robot.shoes = Array.from({ length: sb.length / 4 }, (_, k): Ball => ({ p: [sb[4 * k], sb[4 * k + 1], sb[4 * k + 2]], r: sb[4 * k + 3] }));
 		}
 		this.fox.update(DT);

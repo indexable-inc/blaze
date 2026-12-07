@@ -1276,7 +1276,17 @@ export function worksSoft(sim: Sim, forFox = false): { x: number; z: number; r: 
 		const k = PARTS.findIndex((p) => p.name === b.part);
 		if (!forFox && k === TRAY && w.at[k] === AT.fitted) out.push({ x: b.p[0], z: b.p[2], r: b.r + 0.46 });
 		if (!forFox && k === ROOF_SHEET && w.at[k] === AT.fitted) out.push({ x: b.p[0], z: b.p[2], r: b.r + 0.38 });
-		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (!forFox && w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + FOOTING });
+		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + (forFox ? 0.36 : FOOTING) });
+	}
+	return out;
+}
+/** Low laid-out parts lying on the stone as 2D circles for `Fox.free` (`FOX_FEET`), so the fox's paws never tread on them. */
+export function worksLaidPosts(sim: Sim): { x: number; z: number; r: number; top: number }[] {
+	const w = sim.works;
+	const out: { x: number; z: number; r: number; top: number }[] = [];
+	for (const b of worksBalls(sim)) {
+		const k = PARTS.findIndex((p) => p.name === b.part);
+		if (PARTS[k].project === w.project && (w.at[k] === AT.laid || (w.at[k] === AT.start && !PARTS[k].onHeap))) out.push({ x: b.p[0], z: b.p[2], r: b.r + 0.04, top: b.p[1] + b.r + 0.1 });
 	}
 	return out;
 }

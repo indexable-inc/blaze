@@ -9,21 +9,17 @@ import { ABONE, type Arm, FX, POLE, RB, type Reach, type RobotPose, armAngles, a
 import { Spring, Stepper, WADDLE, ease } from './gait';
 import { THORN, VISITOR } from './foxacts';
 import { TRUST, birdAbout, birdFid, robotVisitClear, robotVisitFlight } from './birds';
-import { WHO_HULL, boneBalls } from './hull';
+import { CLEAR, CLEAR_CTX, WHO_HULL, boneBalls, resetClearCtx } from './hull';
 import { WORKS_ACTS, worksArms, worksBeat, worksCarry, worksDue, worksHeld, worksSoft } from './projects';
 import { inWater } from './water';
 import { ARM_BALLS, ARM_RS, type Around, BARREL_R, type Ball, Give, HEAD_AT, HEAD_HALF, HEAD_RS, SELF_GAP, armClear, armRoom, barrelDist, pushOut, selfPush, solidDist3, toLocal } from './body';
 import { hidesFire } from './place';
 import { DESK_YAW, FLOOR, PLACES, SCREEN, STOVE, type Solid, drawnGroundAt, onDesk } from './world';
 import {
-	ARM_BACK_STEP,
 	ARM_EASE,
 	ARM_EASE_MOST,
 	ARM_KEEP,
 	ARM_KETTLE,
-	ARM_LIFT_AHEAD,
-	ARM_LIFT_AFTER,
-	ARM_LIFT_OFF,
 	ARMS_OUT,
 	CARRY,
 	DT,
@@ -36,7 +32,6 @@ import {
 	KETTLE_GRIP,
 	KEY_BALL,
 	KNOB,
-	LEADS,
 	OFF_KETTLE,
 	ON_FOX,
 	PAT_ARC,
@@ -70,7 +65,6 @@ import {
 	THORN_UNDER,
 	THORN_WAY,
 	THORN_WORK,
-	THORN_WORK_POLE,
 	TOUCH_BACK,
 	TOUCH_DROP,
 	TOUCH_PRESS,
@@ -113,8 +107,11 @@ function armKept(): readonly number[][] {
 	}
 	return ARM_KEPT.balls;
 }
-/** The way out a laying arm's piece has from the fox (`Hull.room`'s `out`), written by `Robot.giveWay`. */
-const ARM_WAY = new Float64Array(4);
+/** Reusable scratch push vectors for `Robot.giveWay` unified clearance queries. */
+const ROB_PUSH = new Float64Array(3);
+const ROB_PUSH2 = new Float64Array(3);
+/** Exact `ARM_BALLS` radii for `[elbow, mid-forearm, hand]` so `Give` agrees with `armClear` (`SELF_GAP = 8 mm`). */
+const SELF_ARM_RS = [0.064, 0.056, 0.078] as const;
 const HAND_DRAWN: { balls: (readonly [number, number])[] | null } = { balls: null };
 /**
  * The hand as drawn (hull.ts `boneBalls` of the forearm, past `HAND_FROM`): each ball's distance down the forearm
@@ -1217,8 +1214,8 @@ export class Robot extends Walker {
 		// (Brought up and in to its chest for a turn on the spot that would swing them into the fox, `turnClear`.)
 		const tuck = this.tuck(t);
 		if (desk > 0) {
-			aL = mixArm(aL, ARM_KEYS, 0.9 * desk * (1 - tuck));
-			aR = mixArm(aR, ARM_KEYS, 0.9 * desk * (1 - tuck));
+			aL = mixArm(aL, ARM_KEYS, desk * (1 - tuck));
+			aR = mixArm(aR, ARM_KEYS, desk * (1 - tuck));
 		}
 		if (tuck > 0) {
 			aL = clearOfBarrel(mixArm(aL, ARMS_IN.reach, tuck));
@@ -1620,7 +1617,7 @@ export class Robot extends Walker {
 					return lerp3(w2, p, smooth(0.4, 1, u));
 				};
 				const toArm = (p: V3): Reach => elbowAt(1, p, [0, -0.25, 1]);
-				const toWork = (p: V3): Reach => elbowAt(1, p, THORN_WORK_POLE);
+				const toWork = (p: V3): Reach => elbowAt(1, p, POLE);
 				const mirror = (p: V3): V3 => [p[0], p[1], -p[2]];
 				const holdR = way(this.leadR ? hold : mirror(hold), go);
 				const workW = way(this.leadR ? mirror(work) : work, goW);
@@ -1629,7 +1626,7 @@ export class Robot extends Walker {
 					const h = xform(body, [workW[0], workW[1], -ls * workW[2]]);
 					const v: V3 = [P[0] - h[0], P[1] - h[1], P[2] - h[2]];
 					const l = Math.hypot(v[0], v[1], v[2]);
-					return l > 1e-6 ? onFur(workW, null, -ls, THORN_WORK_POLE) : workW;
+					return l > 1e-6 ? onFur(workW, null, -ls, POLE) : workW;
 				})();
 				if (this.leadR) {
 					aR = mixArm(aR, toArm(holdR), k);
@@ -2192,9 +2189,6 @@ export class Robot extends Walker {
 	private readonly arms = [new Give([0.001, 0.001, 0.001, 0.001], 0.04), new Give([0.001, 0.001, 0.001, 0.001], 0.04)];
 	/** How far each hand is carried up before its chest, 0 to 1 (no room for it at its side). */
 	private readonly carry = [0, 0];
-	/** For how long each hand has hung off its pose (seconds), and whether it is being brought back to it (`ARM_LIFT_OFF`). */
-	private readonly hungFor = [0, 0];
-	private readonly lifting = [false, false];
 	/** The two arms' solvers, for the check's trace. */
 	get armGives(): readonly Give[] {
 		return this.arms;
@@ -2217,7 +2211,9 @@ export class Robot extends Walker {
 		const near = alone ? [] : this.sim.bodySolids.filter((s) => solidDist(s, m.x, m.z) < 0.75);
 		const shift = (Math.hypot(m.vx, m.vz) + Math.abs(m.omega) * 0.6) * dt + 0.02;
 		if (!alone) {
-			const walls: Around = { solids: near.filter((s) => s.h > 0.3), balls: [], posts: [] };
+			const lCtx = resetClearCtx(CLEAR_CTX);
+			lCtx.solids = near.filter((s) => s.h > 0.3);
+			lCtx.hullSolids = false;
 			const b = this.lean.fit(
 				[pose.lean, pose.sway],
 				[-0.4, -0.06],
@@ -2226,8 +2222,8 @@ export class Robot extends Walker {
 					const body = robotBody({ ...pose, lean: a[0], sway: a[1] });
 					return [xform(body, [0, 0.22, 0]), xform(body, [0, 0.36, 0])];
 				},
-				(p, _j, slack) => pushOut(p, BARREL_R + 0.005 + slack, walls, null),
-				walls.solids.length > 0,
+				(p, _j, slack) => (this.sim.hull.clearancePush(p[0], p[1], p[2], BARREL_R + 0.005 + slack, CLEAR.SOLIDS, lCtx, ROB_PUSH) ? [ROB_PUSH[0], ROB_PUSH[1], ROB_PUSH[2]] : null),
+				lCtx.solids.length > 0,
 				shift,
 			);
 			if (b) [pose.lean, pose.sway] = b;
@@ -2260,7 +2256,9 @@ export class Robot extends Walker {
 		for (let i = 0; i < 2; i++) {
 			const side = i ? 1 : -1;
 			const mine = (r: Reach): Reach => (i ? r : { hand: [r.hand[0], r.hand[1], -r.hand[2]], elbow: [r.elbow[0], r.elbow[1], -r.elbow[2]] });
-			const solve = (r: Reach) => (unclear ? { reach: elbowAt(side, r.hand, [r.elbow[0] - RB.shoulder[0], r.elbow[1] - RB.shoulder[1], r.elbow[2] - side * RB.shoulder[2]]), moved: 0 } : armClear(side, r, headIn, others));
+			const prevArm = robotArm(IDENT, side, this.was[i]);
+			const prevEl: V3 = [prevArm.fore[12], prevArm.fore[13], prevArm.fore[14]];
+			const solve = (r: Reach) => (unclear ? { reach: elbowAt(side, r.hand, [r.elbow[0] - RB.shoulder[0], r.elbow[1] - RB.shoulder[1], r.elbow[2] - side * RB.shoulder[2]]), moved: 0 } : armClear(side, r, headIn, others, true, prevEl));
 			// (A key's tap is quick and small: it is added after the springs, which would swallow it, and before the arm
 			// is put clear of itself, as a place: a hand dropped onto the key, not a wrist curled into the barrel.)
 			const w = want[i];
@@ -2273,32 +2271,61 @@ export class Robot extends Walker {
 			let posed = solve(asked);
 			if (!alone) {
 				// An arm hanging at its side needs the width of a hand between its barrel and whatever it passes. Where
-				// there is not that (walking in along the desk's front), it carries the hand up before its chest, clear of
-				// the desk's top, from a step or two before the pinch: nobody trails a hand along a table's edge.
+				// clearance narrows (walking along the desk or past the fox), it carries the hand up before its chest
+				// along a smooth continuous clearance ramp (zero binary 0/1 pinch pops).
 				const el = xform(body, posed.reach.elbow);
 				const hd = xform(body, posed.reach.hand);
 				const hang: V3[] = [el, [(el[0] + hd[0]) / 2, (el[1] + hd[1]) / 2, (el[2] + hd[2]) / 2], hd];
-				// (Nor lets a fox pressed in against its side push its hand into its barrel: that hand comes up too.)
-				const pinched = (dx: number, dz: number) =>
-					hang.some((p, j) => {
+				const balls = (touch?.hand === i ? onFox : around).balls;
+				const minClearAt = (dx: number, dz: number): number => {
+					let best = Infinity;
+					for (let j = 0; j < 3; j++) {
+						const p = hang[j];
 						const q: V3 = [p[0] + dx, p[1], p[2] + dz];
-						return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035) || (touch?.hand === i ? onFox : around).balls.some((b) => Math.hypot(b.p[0] - q[0], b.p[1] - q[1], b.p[2] - q[2]) < ARM_RS[j] + b.r + 0.035);
-					});
-				const turned = (a: number) => hang.some((p, j) => {
-					const rx = p[0] - m.x;
-					const rz = p[2] - m.z;
-					const q: V3 = [m.x + rx * Math.cos(a) + rz * Math.sin(a), p[1], m.z - rx * Math.sin(a) + rz * Math.cos(a)];
-					return around.solids.some((s) => s.h > 0.3 && solidDist3(s, q) < ARM_RS[j] + 0.035);
-				});
-				// (Not its hands at the fox's held-out paw: they are meant to be there, before the fox's chest; nor the hand
-				// laying itself on the fox (`layer`): it is meant to go to it, round what is in the way by its act's own way
-				// (greet's pat over the head, `PAT_ARC`), and carried it was held up before the chest off the fox's back all
-				// through comfort, and off the head in the pat's ways in and out; nor that hand while it turns to it,
-				// `laysNext`. Nor a hand
-				// asked higher than it carries one (`CARRY`): the carry is a lift, and up in a cheer's V as it turns round by
-				// the desk the hand was pulled down to its chest, half a metre off.)
-				const pinch = !this.tending && layer !== i && this.laysNext !== i && w.hand[1] < CARRY.hand[1] && (pinched(0, 0) || pinched(m.vx * 0.4, m.vz * 0.4) || (Math.abs(m.omega) > 0.2 && turned(m.omega * 0.35)));
-				this.carry[i] = ease(this.carry[i], pinch ? 1 : 0, dt, pinch ? 0.07 : 0.3);
+						for (let s = 0; s < around.solids.length; s++) {
+							const sol = around.solids[s];
+							if (sol.h <= 0.3) continue;
+							const c = solidDist3(sol, q) - ARM_RS[j];
+							if (c < best) best = c;
+						}
+						for (let b = 0; b < balls.length; b++) {
+							const bb = balls[b];
+							const c = Math.hypot(bb.p[0] - q[0], bb.p[1] - q[1], bb.p[2] - q[2]) - ARM_RS[j] - bb.r;
+							if (c < best) best = c;
+						}
+					}
+					return best;
+				};
+				const minClearTurn = (a: number): number => {
+					let best = Infinity;
+					const ca = Math.cos(a);
+					const sa = Math.sin(a);
+					for (let j = 0; j < 3; j++) {
+						const p = hang[j];
+						const rx = p[0] - m.x;
+						const rz = p[2] - m.z;
+						const q: V3 = [m.x + rx * ca + rz * sa, p[1], m.z - rx * sa + rz * ca];
+						for (let s = 0; s < around.solids.length; s++) {
+							const sol = around.solids[s];
+							if (sol.h <= 0.3) continue;
+							const c = solidDist3(sol, q) - ARM_RS[j];
+							if (c < best) best = c;
+						}
+					}
+					return best;
+				};
+				let wantCarry = 0;
+				if (!this.tending && layer !== i && this.laysNext !== i && w.hand[1] < CARRY.hand[1]) {
+					let clr = Math.min(minClearAt(0, 0), minClearAt(m.vx * 0.4, m.vz * 0.4));
+					if (Math.abs(m.omega) > 0.2) clr = Math.min(clr, minClearTurn(m.omega * 0.35));
+					const heightGate = smooth(CARRY.hand[1], CARRY.hand[1] - 0.12, w.hand[1]);
+					// Anticipate obstacles earlier while walking/turning so the arm lifts gently before grazing;
+					// while standing still at an act (`watch`, `pet`, `awe`), keep the tight 40->15 mm threshold.
+					const moveK = Math.max(smooth(0.03, 0.15, m.v), smooth(0.08, 0.25, Math.abs(m.omega)));
+					wantCarry = smooth(lerp(0.04, 0.08, moveK), lerp(0.015, 0.03, moveK), clr) * heightGate;
+				}
+				const activeArm = this.tending || layer === i || this.laysNext === i;
+				this.carry[i] = ease(this.carry[i], wantCarry, dt, wantCarry > this.carry[i] ? 0.16 : activeArm ? 0.1 : 0.3);
 				if (this.carry[i] > 0.005) posed = solve(mine(mixArm(want[i], CARRY, smooth(0, 1, this.carry[i]))));
 			}
 			this.cleared[i] = posed.moved;
@@ -2331,94 +2358,43 @@ export class Robot extends Walker {
 			if (had) had[3] -= 2 * Math.PI * Math.round(had[3] / (2 * Math.PI));
 			const start = had ? armNear([arm.pitch, arm.spread, arm.bend, arm.twist], had) : [arm.pitch, arm.spread, arm.bend, arm.twist];
 			if (!alone) {
-				// Out of the world and the fox, and not into itself on the way: the body's own parts push too.
+				// Unified clearance for the robot's arm against static solids, the fox, and its own barrel/head/other arm.
+				const aCtx = resetClearCtx(CLEAR_CTX);
+				aCtx.solids = around.solids;
+				aCtx.hullSolids = false;
+				aCtx.robotBody = body;
+				aCtx.robotHead = headIn;
+				aCtx.robotOthers = others;
+				const extMask = CLEAR.SOLIDS | CLEAR.OTHER_ACTOR;
 				const out = (p: V3, j: number, slack: number): V3 | null => {
 					if (j >= 3) {
 						if (!laying) return null;
-						const v = this.sim.hull.room(WHO_HULL.fox, p[0], p[1], p[2], kept[j - 3][4] + kept[j - 3][5] + slack, ARM_WAY);
-						return v < 0 ? [-ARM_WAY[0] * v, -ARM_WAY[1] * v, -ARM_WAY[2] * v] : null;
+						aCtx.otherWho = WHO_HULL.fox;
+						aCtx.otherBalls = [];
+						return this.sim.hull.clearancePush(p[0], p[1], p[2], kept[j - 3][4] + kept[j - 3][5] + slack, CLEAR.OTHER_ACTOR, aCtx, ROB_PUSH) ? [ROB_PUSH[0], ROB_PUSH[1], ROB_PUSH[2]] : null;
 					}
-					const w = pushOut(p, ARM_RS[j] + slack, j === 2 && touch?.hand === i ? laid : around, null);
-					if (unclear) return w;
-					const q: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
-					const own = selfPush(toLocal(body, q), ARM_RS[j] + slack, headIn, others);
-					if (!own) return w;
-					const o: V3 = [body[0] * own[0] + body[4] * own[1] + body[8] * own[2], body[1] * own[0] + body[5] * own[1] + body[9] * own[2], body[2] * own[0] + body[6] * own[1] + body[10] * own[2]];
-					return w ? [w[0] + o[0], w[1] + o[1], w[2] + o[2]] : o;
+					aCtx.otherWho = -1;
+					aCtx.otherBalls = (j === 2 && touch?.hand === i ? laid : around).balls;
+					const hitExt = this.sim.hull.clearancePush(p[0], p[1], p[2], ARM_RS[j] + slack, extMask, aCtx, ROB_PUSH);
+					if (unclear) return hitExt ? [ROB_PUSH[0], ROB_PUSH[1], ROB_PUSH[2]] : null;
+					const qx = hitExt ? p[0] + ROB_PUSH[0] : p[0];
+					const qy = hitExt ? p[1] + ROB_PUSH[1] : p[1];
+					const qz = hitExt ? p[2] + ROB_PUSH[2] : p[2];
+					const hitSelf = this.sim.hull.clearancePush(qx, qy, qz, SELF_ARM_RS[j] + slack, CLEAR.ROBOT_SELF, aCtx, ROB_PUSH2);
+					if (!hitExt && !hitSelf) return null;
+					return [
+						(hitExt ? ROB_PUSH[0] : 0) + (hitSelf ? ROB_PUSH2[0] : 0),
+						(hitExt ? ROB_PUSH[1] : 0) + (hitSelf ? ROB_PUSH2[1] : 0),
+						(hitExt ? ROB_PUSH[2] : 0) + (hitSelf ? ROB_PUSH2[2] : 0),
+					];
 				};
 				const give = this.arms[i];
-				// At the thorn's paw (`LEADS`), an arm the solver leaves hanging off its pose, clear of everything, for
-				// `ARM_LIFT_AFTER`: it eases back by its angles, and their way may run up into its barrel's shoulder, whose push
-				// then holds it under it (both hands 0.2 m low for good once the bow had come). So it is led back by its places:
-				// each step the solver goes toward a place `ARM_LIFT_AHEAD` along the way to the pose, the elbow swung round the
-				// barrel where the way runs into it (`armClear`), clear of the world and of itself (`Give.take`), and gives way as
-				// ever on its way there; till it is near the pose, or no such place is clear.
-				const lead = ((): number[] | null => {
-					if (unclear || !give.ang || !(this.act in LEADS)) {
-						this.hungFor[i] = 0;
-						this.lifting[i] = false;
-						return null;
-					}
-					const g = give.ang;
-					const had = robotArm(IDENT, side, { pitch: g[0], spread: g[1], bend: g[2], twist: g[3] });
-					const got: Reach = { hand: had.hand, elbow: [had.fore[12], had.fore[13], had.fore[14]] };
-					const to = posed.reach;
-					const off = Math.hypot(got.hand[0] - to.hand[0], got.hand[1] - to.hand[1], got.hand[2] - to.hand[2]);
-					this.hungFor[i] = off > ARM_LIFT_OFF ? this.hungFor[i] + dt : 0;
-					const was = this.lifting[i];
-					this.lifting[i] = false;
-					if (!(was ? off > ARM_LIFT_OFF / 2 : this.hungFor[i] >= ARM_LIFT_AFTER) || armRoom(side, got, headIn, others) < -0.002) return null;
-					const k = Math.min(1, ARM_LIFT_AHEAD / off);
-					for (const by of [k, k / 2]) {
-						const c = armClear(side, mixArm(got, to, by), headIn, others).reach;
-						const step = Math.max(Math.hypot(c.hand[0] - got.hand[0], c.hand[1] - got.hand[1], c.hand[2] - got.hand[2]), Math.hypot(c.elbow[0] - got.elbow[0], c.elbow[1] - got.elbow[1], c.elbow[2] - got.elbow[2]));
-						if (Math.hypot(c.hand[0] - to.hand[0], c.hand[1] - to.hand[1], c.hand[2] - to.hand[2]) > off - 0.001 || step > ARM_BACK_STEP || armRoom(side, c, headIn, others) < 0) continue;
-						const ca = armAngles(side, c, arm);
-						const ang = [ca.pitch, ca.spread, ca.bend, ca.twist];
-						if (at(ang).some((p, j) => out(p, j, 0))) continue;
-						this.lifting[i] = true;
-						return ang;
-					}
-					return null;
-				})();
-				if (lead) give.take(lead, 2);
 				const a = give.fit(start, [-1.2, -0.2, 0, -20], [2.8, 1.6, 2.6, 20], at, out, around.solids.length > 0 || fox, shift, [], ARM_TOWARD[i]);
 				if (a) {
 					arm.pitch = a[0];
 					arm.spread = a[1];
 					arm.bend = a[2];
 					arm.twist = a[3];
-					// What the world gave way by is eased back to the pose by its angles, and the world's pushes are
-					// felt by them: either may take the arm through its own barrel or head (a hand pushed up over the
-					// shoulder drops in behind it, between the barrel's top and the head, where neither push gets it
-					// out). So last of all, by its places: an arm in itself is put back toward the pose, which is clear
-					// of itself, by as little as frees it, and the solver goes on from there.
-					if (!unclear) {
-						const own = robotArm(IDENT, side, arm);
-						const got: Reach = { hand: own.hand, elbow: [own.fore[12], own.fore[13], own.fore[14]] };
-						if (armRoom(side, got, headIn, others) < -0.002) {
-							// (A way out found by swinging the elbow round the line to the hand (body.ts `armSwivel`) is taken
-							// only where it is near (`ARM_BACK_STEP`): further, it would throw the forearm across in a step,
-							// and the arm is put back toward the pose without it.)
-							const far = (c: Reach) => Math.max(Math.hypot(c.hand[0] - got.hand[0], c.hand[1] - got.hand[1], c.hand[2] - got.hand[2]), Math.hypot(c.elbow[0] - got.elbow[0], c.elbow[1] - got.elbow[1], c.elbow[2] - got.elbow[2]));
-							let back = posed.reach;
-							find: for (const swivel of [true, false])
-								for (const k of [0, 0.25, 0.5, 0.75]) {
-									const c = armClear(side, mixArm(got, posed.reach, k), headIn, others, swivel).reach;
-									if (armRoom(side, c, headIn, others) >= -0.002 && (!swivel || far(c) < ARM_BACK_STEP)) {
-										back = c;
-										break find;
-									}
-								}
-							const c = armAngles(side, back, arm);
-							arm.pitch = c.pitch;
-							arm.spread = c.spread;
-							arm.bend = c.bend;
-							arm.twist = c.twist;
-							give.ang = [c.pitch, c.spread, c.bend, c.twist];
-							give.pts = at(give.ang);
-						}
-					}
 				}
 			}
 			if (i) pose.armR = arm;

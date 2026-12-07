@@ -339,21 +339,6 @@ export const THORN_HOLD = 11;
 /** How far an arm's solver takes its elbow and hand toward the pose's in a step (`armToward`): this share of the way, and at most this far (metres). */
 export const ARM_EASE = 0.3;
 export const ARM_EASE_MOST = 0.06;
-/** The furthest an arm found in itself is swung out of itself in one step, at the hand or the elbow (metres): under what hero-nav-check takes for a snap. */
-export const ARM_BACK_STEP = 0.05;
-/** How far off the pose's hand an arm may hang, clear of everything, before it is brought back to it by its places (`Robot.giveWay`, metres). */
-export const ARM_LIFT_OFF = 0.03;
-/** For how long it hangs so first (seconds): the solver brings a free arm to its pose in less. */
-export const ARM_LIFT_AFTER = 0.2;
-/** How far ahead along its way back the solver is led, each step (metres, at the hand). */
-export const ARM_LIFT_AHEAD = 0.04;
-/**
- * The acts in which a hand hanging off its pose is led back to it (`ARM_LIFT_OFF`): the hands at the thorn's paw,
- * both meant to be there, before the fox's chest, once it is taken (in `pawTake`, the bow coming, it led them to
- * where the pose had been: hero-reach-check). Everywhere, it moved arms the solver had held back for a reason (a
- * forearm into the feeder at the works, a hand shaking against the fox in pet: hero-collide-check).
- */
-export const LEADS = { thornPull: 1, bandageWrap: 1 } as const;
 /** How far from the robot's middle the fox stands to lick its hand, after. */
 export const THORN_THANK = 1.3;
 /**
@@ -362,13 +347,6 @@ export const THORN_THANK = 1.3;
  */
 export const THORN_ARMS_OUT = 0.6;
 export const THORN_ARMS_AHEAD = 0.9;
-/**
- * The way the working arm's elbow is out, in its body's frame (its own side's, `elbowAt`): out and down. Out to the
- * side at the shoulder's height, its upper arm lay out straight to the side, where its pitch and twist turn about
- * one line: a little way in of its hand there was half a turn of them, which `Give` eases by, and the hand swung
- * 0.3 m off the paw for a third of a second as it came in (hero-reach-check).
- */
-export const THORN_WORK_POLE: V3 = [0, -0.7, 1];
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
 /** (place.ts `hidesFire`, re-exported for the walkers' importers.) */
 export { hidesFire };
