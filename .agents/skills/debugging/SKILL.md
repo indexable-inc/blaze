@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` for heavy codebase exploration and bug diagnosis (zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English (giving probabilities or ranges only when asked for an estimate or forecast). Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -136,6 +136,26 @@ it prominently at the top of your reply in clear plain English (no siren emojis 
 bury partial compilation failures in footnotes, never treat a subset passing as the whole repo
 working, and never report benchmark timings from an incomplete check without explicitly naming the
 repo, exit status, unchecked item count, and root cause upfront.
+
+## codex-for-big-refactors (rule 104)
+
+**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis & big edits (`blaze codemod` ->
+code-only `codex` `gpt-6.2-sol` -> our `inherit` workers):** Default to `bunx @openai/codex@latest
+--yolo -m gpt-6.2-sol` (code-only, fast mode) for **heavy codebase exploration, bug diagnosis, and
+big/mechanical code edits** (paired with `blaze codemod` where syntax-driven), while our own workers
+(using the default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep
+first (where syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical
+token-pattern, path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex`
+`gpt-6.2-sol` worker for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo
+-m gpt-6.2-sol` by default for heavy codebase exploration, root-cause bug diagnosis, simple
+well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated isolated
+git worktree). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST
+NOT run any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
+creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
+actions. (3) **Our `inherit`-model workers own orchestration, verification & landing:** our own
+subagents/workers (using the default `inherit` model) scope briefs and orchestrate lanes, inspect
+the diagnosis or worktree diff, run `blaze check` / `blaze test` (and exact-tree Rule-68 smoke),
+open and merge the PR, and clean up the worktree.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 

@@ -1,6 +1,6 @@
 ---
 name: changing-code
-description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (using code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast mode inside an isolated git worktree for simple tasks and large mechanical/multi-file refactors, paired with `blaze codemod` where syntax-driven — zero git push/merge/PR/CI/Cloudflare/deploy actions; our verifier checks, tests & lands), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
+description: "How a change that spans the tree is made: open your third eye to the speed-of-light and hardware floor (rethinking legacy protocols, cache tarballs, sequential probes, multi-RTT handshakes, and phase barriers from scratch, and making the old/slow way impossible via `using`, `machine`, `#[blaze::linear]`, `#[repr(wire)]`, `#[repr(soa)]`, proof tokens, and deny-by-default lints), **Subtraction-First / Delete-on-Sight** (treat ALL surrounding scaffolding — slow runners, sidecar scripts, duplicate workflows/jobs, dead crates, dual pipelines, external task runners/wrappers — as mutable product surface, never fixed scenery; absorb into `blaze`/`bstd` and delete the legacy layer unprompted in the same wave, aiming for negative net LOC), a type before a lint before a rule, moves through astlog rules and `.clippy.toml` bans, Rust edited only with edit tools, `blaze codemod`, astlog or `ast-grep` (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` for heavy codebase exploration, bug diagnosis, and big/mechanical code edits in an isolated git worktree, paired with `blaze codemod` where syntax-driven — zero git push/merge/PR/CI/Cloudflare/deploy actions; our own `inherit`-model workers orchestrate, verify, and land), zero backward compatibility — everything (language, `bstd`, APIs, CLI, formats, wire) can break at any time because LLMs rewrite callers trivially, so always delete old shapes/shims/aliases/deprecated wrappers and ship the cleanest 2040 abstraction in one whole port, one canonical name and home per concept, functional-first 85/15 cores, <T> generics for layout/value types/comptime vs using/&dyn for runtime capabilities/IO seams, **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), root-cause/5-Whys fixes and post-change friction refactors by construction, narrow collection views, renaming surprising methods, enum-union macros (no manual `From`), questioning and replacing flawed architectures/primitives before optimizing (never micro-optimizing a broken design), designing every architecture, primitive, and UX for 2040 (not incremental 2026 patches) with everything LLM-first (typed callable APIs in `blaze-repl` & `blaze-shell`/`blaze-sh` + dual non-terminal/terminal front ends over one typed core, never weakening LLM power), a spec before a design, and stopping at the second fix to one mechanism. Load before renaming or moving a type, path or API, changing a shared signature, adding a lint, removing a duplicate, optimizing an existing design, rethinking a protocol/system, fixing a mechanism a second time, refactoring, or choosing a design. Tests for persisted, durable or concurrent state are the `testing` skill."
 ---
 
 # Changing code across blaze
@@ -629,27 +629,30 @@ as a crutch for first-party code.
 
 ## codex-for-big-refactors (rule 104)
 
-**3-layer fast-coding & big-refactor pyramid (`blaze codemod` -> code-only `codex` `gpt-6.2-sol`
-fast -> our verifier):** Use `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in **fast mode** for
-**simple tasks and large mechanical/multi-file refactors** (paired with `blaze codemod` where
-syntax-driven), strictly **code-only** inside an isolated git worktree: (1) **Deterministic sweep
+**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis & big edits (`blaze codemod` ->
+code-only `codex` `gpt-6.2-sol` -> our `inherit` workers):** Default to `bunx @openai/codex@latest
+--yolo -m gpt-6.2-sol` (code-only, fast mode) for **heavy codebase exploration, bug diagnosis, and
+big/mechanical code edits** (paired with `blaze codemod` where syntax-driven), while our own workers
+(using the default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep
 first (where syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical
 token-pattern, path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex`
-fast-mode worker in an isolated git worktree:** for simple well-scoped tasks and the remaining large
-mechanical/multi-file refactors, invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` in fast
-mode inside a dedicated isolated git worktree. **Strict boundary — code changes ONLY:** external
-`codex` workers MUST NOT run any git remote, release, or ops actions — zero `git push`, zero `git
-merge`, zero PR creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero
-deploy/publish actions. (3) **Our verifier/coordinator owns verification & landing:** our own
-verifier/coordinator reviews the worktree diff, runs `blaze check` / `blaze test` (and exact-tree
-Rule-68 smoke), opens and merges the PR, and cleans up the worktree.
+`gpt-6.2-sol` worker for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo
+-m gpt-6.2-sol` by default for heavy codebase exploration, root-cause bug diagnosis, simple
+well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated isolated
+git worktree). **Strict boundary — code and read-only analysis ONLY:** external `codex` workers MUST
+NOT run any git remote, release, or ops actions — zero `git push`, zero `git merge`, zero PR
+creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
+actions. (3) **Our `inherit`-model workers own orchestration, verification & landing:** our own
+subagents/workers (using the default `inherit` model) scope briefs and orchestrate lanes, inspect
+the diagnosis or worktree diff, run `blaze check` / `blaze test` (and exact-tree Rule-68 smoke),
+open and merge the PR, and clean up the worktree.
 
 <!-- End of the generated rules. Hand-written notes follow. -->
 
-## 3-layer big-refactor pyramid
+## 3-layer exploration, diagnosis & big-edit pyramid
 
-For big refactors and large multi-file code sweeps, run changes in three strict layers:
+For heavy codebase exploration, bug diagnosis, and big/mechanical code edits, run work in three strict layers:
 
-1. **Deterministic `blaze codemod` first:** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern, path-rename, and AST rewrites.
-2. **Code-only `codex` (`gpt-6.2-sol` fast) in an isolated git worktree:** run `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` (fast mode) inside a dedicated isolated git worktree for large multi-file semantic refactors. **Strict boundary — code changes ONLY:** zero `git push`, `git merge`, `gh pr`, CI triggers, Cloudflare commands, or deploy/release actions.
-3. **Our verifier/coordinator verifies and lands:** our own verifier/coordinator inspects the diff, runs `blaze check` / `blaze test` (plus exact-tree Rule-68 smoke), opens and merges the PR, and removes the temporary worktree.
+1. **Deterministic `blaze codemod` first (where syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern, path-rename, and AST rewrites.
+2. **Code-only `codex` (`gpt-6.2-sol`) by default:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol` for heavy codebase exploration, bug diagnosis, and big/mechanical multi-file edits (running edits inside a dedicated isolated git worktree). **Strict boundary — code and read-only analysis ONLY:** zero `git push`, `git merge`, `gh pr`, CI triggers, Cloudflare commands, or deploy/release actions.
+3. **Our `inherit`-model workers orchestrate, verify, and land:** our own workers (using the default `inherit` model) scope briefs, inspect the diagnosis or diff, run `blaze check` / `blaze test` (plus exact-tree Rule-68 smoke), open and merge the PR, and remove the temporary worktree.
