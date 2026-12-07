@@ -83,11 +83,16 @@ export function bodySolids(solids: readonly Solid[] = SOLIDS): Solid[] {
 	});
 }
 
+/** The signed distance from a point (x, y, z) to a solid standing on the ground to its height: negative inside. */
+export function solidDist3XYZ(s: Solid, x: number, y: number, z: number): number {
+	const d = solidDist(s, x, z);
+	const up = y - s.h;
+	return d > 0 || up > 0 ? Math.hypot(Math.max(d, 0), Math.max(up, 0)) : Math.max(d, up);
+}
+
 /** The signed distance from a point to a solid standing on the ground to its height: negative inside. */
 export function solidDist3(s: Solid, p: V3): number {
-	const d = solidDist(s, p[0], p[2]);
-	const up = p[1] - s.h;
-	return d > 0 || up > 0 ? Math.hypot(Math.max(d, 0), Math.max(up, 0)) : Math.max(d, up);
+	return solidDist3XYZ(s, p[0], p[1], p[2]);
 }
 
 /**
@@ -185,13 +190,9 @@ export function pushOut(p: V3, R: number, a: Around, floor: number | null): V3 |
 		dy = floor - p[1];
 		hit = true;
 	}
-	const grad = (s: Solid, x: number, z: number): [number, number] => {
-		const gx = solidDist(s, x + 0.01, z) - solidDist(s, x - 0.01, z);
-		const gz = solidDist(s, x, z + 0.01) - solidDist(s, x, z - 0.01);
-		const n = Math.hypot(gx, gz) || 1e-6;
-		return [gx / n, gz / n];
-	};
-	for (const s of a.solids) {
+	const solids = a.solids;
+	for (let i = 0; i < solids.length; i++) {
+		const s = solids[i];
 		const x = p[0] + dx;
 		const z = p[2] + dz;
 		const d = solidDist(s, x, z);
@@ -201,20 +202,26 @@ export function pushOut(p: V3, R: number, a: Around, floor: number | null): V3 |
 			// By its top edge: straight out from the edge.
 			const d3 = Math.hypot(d, over);
 			if (d3 >= R) continue;
-			const n = grad(s, x, z);
+			const gx = solidDist(s, x + 0.01, z) - solidDist(s, x - 0.01, z);
+			const gz = solidDist(s, x, z + 0.01) - solidDist(s, x, z - 0.01);
+			const gn = Math.hypot(gx, gz) || 1e-6;
 			const f = (R - d3) / (d3 || 1e-6);
-			dx += n[0] * d * f;
-			dz += n[1] * d * f;
+			dx += (gx / gn) * d * f;
+			dz += (gz / gn) * d * f;
 			dy += over * f;
 		} else if (s.h + R - (p[1] + dy) < Math.min(R - d, 0.3)) dy += s.h + R - (p[1] + dy);
 		else {
-			const n = grad(s, x, z);
-			dx += n[0] * (R - d);
-			dz += n[1] * (R - d);
+			const gx = solidDist(s, x + 0.01, z) - solidDist(s, x - 0.01, z);
+			const gz = solidDist(s, x, z + 0.01) - solidDist(s, x, z - 0.01);
+			const gn = Math.hypot(gx, gz) || 1e-6;
+			dx += (gx / gn) * (R - d);
+			dz += (gz / gn) * (R - d);
 		}
 		hit = true;
 	}
-	for (const c of a.posts) {
+	const posts = a.posts;
+	for (let i = 0; i < posts.length; i++) {
+		const c = posts[i];
 		if (p[1] + dy - R >= c.top) continue;
 		const x = p[0] + dx - c.x;
 		const z = p[2] + dz - c.z;
@@ -225,7 +232,9 @@ export function pushOut(p: V3, R: number, a: Around, floor: number | null): V3 |
 		dz += z * f;
 		hit = true;
 	}
-	for (const c of a.balls) {
+	const balls = a.balls;
+	for (let i = 0; i < balls.length; i++) {
+		const c = balls[i];
 		const x = p[0] + dx - c.p[0];
 		const y = p[1] + dy - c.p[1];
 		const z = p[2] + dz - c.p[2];
@@ -237,16 +246,37 @@ export function pushOut(p: V3, R: number, a: Around, floor: number | null): V3 |
 		dz += z * f;
 		hit = true;
 	}
-	for (const b of a.bodies ?? []) {
-		const d = b.room(p[0] + dx, p[1] + dy, p[2] + dz, R, WAY);
-		if (d >= 0) continue;
-		dx -= WAY[0] * d;
-		dy -= WAY[1] * d;
-		dz -= WAY[2] * d;
-		hit = true;
+	const bodies = a.bodies;
+	if (bodies) {
+		for (let i = 0; i < bodies.length; i++) {
+			const d = bodies[i].room(p[0] + dx, p[1] + dy, p[2] + dz, R, WAY);
+			if (d >= 0) continue;
+			dx -= WAY[0] * d;
+			dy -= WAY[1] * d;
+			dz -= WAY[2] * d;
+			hit = true;
+		}
 	}
 	return hit ? [dx, dy, dz] : null;
 }
+
+// Reusable scratch buffers for `Give.fit` (single-threaded, non-reentrant; kept at module scope so `state.ts` does not serialize them).
+const SCR_LOW = new Float64Array(8);
+const SCR_HIGH = new Float64Array(8);
+const SCR_START = new Float64Array(8);
+const SCR_FULL = new Float64Array(8);
+const SCR_A = new Float64Array(64);
+const SCR_RHS = new Float64Array(8);
+const SCR_X = new Float64Array(8);
+const SCR_FRACS = new Float64Array(3);
+const SCR_TH: number[] = [];
+const SCR_CAND: number[] = [];
+const SCR_PROBE: number[] = [];
+const SCR_THROUGH: number[] = [];
+const SCR_ALT: number[] = [];
+const SCR_PUSH: (V3 | null)[] = [];
+let SCR_WANT = new Float64Array(256);
+let SCR_J = new Float64Array(256 * 8);
 
 /**
  * A few joints that give way: a tail, a neck, an arm. Its angles are the unknowns, so its lengths hold by
@@ -279,11 +309,14 @@ export class Give {
 	}
 	/**
 	 * `stiff`: how unwilling each angle is to change (the damping on it). `reach`: the furthest any point may go in a
-	 * step, metres.
+	 * step, metres. `settles`: a rig that follows no target in the world and lies on what it gives way to (a tail):
+	 * it takes a solved pose only if that is nearer the pose asked for than where it lay, or where it lay is no longer
+	 * free.
 	 */
 	constructor(
 		private readonly stiff: readonly number[],
 		private readonly reach = 0.08,
+		private readonly settles = false,
 	) {}
 	/** Steps it has stayed as it lay for want of a free pose within reach. */
 	private held = 0;
@@ -320,102 +353,181 @@ export class Give {
 	 * Returns the angles, or null for the pose's own.
 	 */
 	fit(posed: readonly number[], lo: readonly number[], hi: readonly number[], at: (a: number[]) => V3[], out: (p: V3, j: number, slack: number) => V3 | null, crowd: boolean, shift = 0, alts: readonly (readonly number[])[] = [], toward: ((from: readonly number[], to: readonly number[]) => number[]) | null = null): number[] | null {
+		const n = posed.length;
 		this.lastAt = at;
-		this.lastPosed = posed.slice();
+		this.lastPosed.length = n;
+		for (let i = 0; i < n; i++) this.lastPosed[i] = posed[i];
 		this.gave = false;
 		if (!crowd && !this.ang) return null;
-		const n = posed.length;
-		const low = lo.map((v, i) => Math.min(v, posed[i]));
-		const high = hi.map((v, i) => Math.max(v, posed[i]));
-		// (From where it was: back within its joints' limits by a little a step, if it was bent past them.)
-		const start = this.ang ? this.ang.map((v, i) => Math.min(Math.max(high[i], v - 0.15), Math.max(Math.min(low[i], v + 0.15), v))) : posed.slice();
-		let th = start.slice();
+		for (let i = 0; i < n; i++) {
+			SCR_LOW[i] = Math.min(lo[i], posed[i]);
+			SCR_HIGH[i] = Math.max(hi[i], posed[i]);
+		}
+		// (`SCR_START` stays at `this.ang` so `as it lay` and fractional steps always start from where the limb really was;
+		// `SCR_TH` steps back toward the joints' limits by up to 0.15 rad, subject to `allowed`.)
+		SCR_TH.length = n;
+		if (this.ang) {
+			for (let i = 0; i < n; i++) {
+				const v = this.ang[i];
+				SCR_START[i] = v;
+				SCR_TH[i] = Math.min(Math.max(SCR_HIGH[i], v - 0.15), Math.max(Math.min(SCR_LOW[i], v + 0.15), v));
+			}
+		} else {
+			for (let i = 0; i < n; i++) {
+				SCR_START[i] = posed[i];
+				SCR_TH[i] = posed[i];
+			}
+		}
 		let off = 0;
 		if (this.other) {
 			this.otherFor -= 1 + (this.kept ? 0 : shift * 1250);
 			if (this.otherFor <= 0 || !crowd) this.other = null;
 		}
 		const goal = this.other ?? posed;
-		for (let i = 0; i < n; i++) off = Math.max(off, Math.abs(posed[i] - th[i]));
-		if (toward) th = toward(th, goal);
-		else for (let i = 0; i < n; i++) th[i] += Math.min(0.12, Math.max(-0.12, (goal[i] - th[i]) * 0.3));
-		if (!crowd && off < 0.04) {
+		for (let i = 0; i < n; i++) off = Math.max(off, Math.abs(posed[i] - SCR_TH[i]));
+		if (!this.other && !crowd && off < (toward ? 0.04 : 0.004)) {
 			this.drop();
 			return null;
 		}
-		const m = at(th).length;
+		if (toward) {
+			const tw = toward(SCR_TH, goal);
+			for (let i = 0; i < n; i++) SCR_TH[i] = tw[i];
+		} else {
+			for (let i = 0; i < n; i++) {
+				const d = (goal[i] - SCR_TH[i]) * 0.3;
+				SCR_TH[i] += d > 0.15 ? 0.15 : d < -0.15 ? -0.15 : d;
+			}
+		}
+		let pts = at(SCR_TH);
+		const m = pts.length;
+		SCR_PROBE.length = n;
+		const stiff = this.stiff;
 		// Out of whatever its points are in, by the angles' step that moves them so (damped least squares), a few times over.
-		const relax = (from: number[], passes: number, wide = 0): [number[], V3[]] => {
-			let th = from;
-			let pts = at(th);
+		// Mutates `dst` in place and returns the points at the solved `dst`.
+		const relax = (dst: number[], passes: number, wide = 0, startPts: V3[] | null = null): V3[] => {
+			let curPts = startPts ?? at(dst);
+			SCR_PUSH.length = m;
 			for (let it = 0; it < passes; it++) {
-				const push = pts.map((q, j) => out(q, j, 0.008));
-				this.log?.(`    pass ${it}: angles ${th.map((v) => v.toFixed(2)).join(' ')}; to move (mm) ${push.map((d) => (d ? d.map((v) => (v * 1000).toFixed(0)).join(',') : '-')).join(' | ')}`);
-				if (!push.some((d) => d)) break;
-				// What each angle does to each point that must move.
-				const J: number[][] = [];
-				for (let i = 0; i < n; i++) {
-					const a = th.slice();
-					a[i] += 0.02;
-					const moved = at(a);
-					const col: number[] = [];
-					for (let j = 0; j < m; j++) if (push[j]) for (let c = 0; c < 3; c++) col.push((moved[j][c] - pts[j][c]) / 0.02);
-					J.push(col);
+				let wantLen = 0;
+				for (let j = 0; j < m; j++) {
+					const d = out(curPts[j], j, 0.008);
+					SCR_PUSH[j] = d;
+					if (d) wantLen += 3;
 				}
-				const want: number[] = [];
-				for (const d of push) if (d) want.push(d[0], d[1], d[2]);
-				const A = this.stiff.map((v, i) => this.stiff.map((_, k) => (i === k ? v : 0)));
-				const rhs = this.stiff.map(() => 0);
+				if (this.log) {
+					this.log(`    pass ${it}: angles ${dst.map((v) => v.toFixed(2)).join(' ')}; to move (mm) ${SCR_PUSH.slice(0, m).map((d) => (d ? d.map((v) => (v * 1000).toFixed(0)).join(',') : '-')).join(' | ')}`);
+				}
+				if (wantLen === 0) break;
+				if (wantLen > SCR_WANT.length) SCR_WANT = new Float64Array(wantLen * 2);
+				if (n * wantLen > SCR_J.length) SCR_J = new Float64Array(n * wantLen * 2);
+				// What each angle does to each point that must move.
 				for (let i = 0; i < n; i++) {
-					for (let k = i; k < n; k++) {
-						let sum = 0;
-						for (let r = 0; r < want.length; r++) sum += J[i][r] * J[k][r];
-						A[i][k] += sum;
-						if (k !== i) A[k][i] += sum;
+					for (let k = 0; k < n; k++) SCR_PROBE[k] = dst[k];
+					SCR_PROBE[i] += 0.02;
+					const moved = at(SCR_PROBE);
+					let r = i * wantLen;
+					for (let j = 0; j < m; j++) {
+						if (!SCR_PUSH[j]) continue;
+						const mj = moved[j];
+						const pj = curPts[j];
+						SCR_J[r++] = (mj[0] - pj[0]) / 0.02;
+						SCR_J[r++] = (mj[1] - pj[1]) / 0.02;
+						SCR_J[r++] = (mj[2] - pj[2]) / 0.02;
 					}
-					for (let r = 0; r < want.length; r++) rhs[i] += J[i][r] * want[r];
+				}
+				let wi = 0;
+				for (let j = 0; j < m; j++) {
+					const d = SCR_PUSH[j];
+					if (!d) continue;
+					SCR_WANT[wi++] = d[0];
+					SCR_WANT[wi++] = d[1];
+					SCR_WANT[wi++] = d[2];
+				}
+				for (let i = 0; i < n; i++) {
+					const row = i * n;
+					for (let k = 0; k < n; k++) SCR_A[row + k] = i === k ? stiff[i] : 0;
+					SCR_RHS[i] = 0;
+				}
+				for (let i = 0; i < n; i++) {
+					const ji = i * wantLen;
+					for (let k = i; k < n; k++) {
+						const jk = k * wantLen;
+						let sum = 0;
+						for (let r = 0; r < wantLen; r++) sum += SCR_J[ji + r] * SCR_J[jk + r];
+						SCR_A[i * n + k] += sum;
+						if (k !== i) SCR_A[k * n + i] += sum;
+					}
+					let rsum = 0;
+					for (let r = 0; r < wantLen; r++) rsum += SCR_J[ji + r] * SCR_WANT[r];
+					SCR_RHS[i] += rsum;
 				}
 				// (A handful of unknowns: plain elimination.)
 				for (let i = 0; i < n; i++) {
+					const aii = SCR_A[i * n + i];
 					for (let k = i + 1; k < n; k++) {
-						const f = A[k][i] / A[i][i];
-						for (let c = i; c < n; c++) A[k][c] -= f * A[i][c];
-						rhs[k] -= f * rhs[i];
+						const f = SCR_A[k * n + i] / aii;
+						const kn = k * n;
+						const in_ = i * n;
+						for (let c = i; c < n; c++) SCR_A[kn + c] -= f * SCR_A[in_ + c];
+						SCR_RHS[k] -= f * SCR_RHS[i];
 					}
 				}
-				const x = rhs.map(() => 0);
+				let most = 0;
 				for (let i = n - 1; i >= 0; i--) {
-					let v = rhs[i];
-					for (let c = i + 1; c < n; c++) v -= A[i][c] * x[c];
-					x[i] = v / A[i][i];
+					let v = SCR_RHS[i];
+					const in_ = i * n;
+					for (let c = i + 1; c < n; c++) v -= SCR_A[in_ + c] * SCR_X[c];
+					const xi = v / SCR_A[in_ + i];
+					SCR_X[i] = xi;
+					const ax = Math.abs(xi);
+					if (ax > most) most = ax;
 				}
-				const most = Math.max(...x.map(Math.abs));
 				const k = most > 0.3 ? 0.3 / most : 1;
-				th = th.map((v, i) => Math.min(high[i] + wide, Math.max(low[i] - wide, v + x[i] * k)));
-				pts = at(th);
+				for (let i = 0; i < n; i++) {
+					const hiLim = Math.max(SCR_HIGH[i], SCR_START[i]) + wide;
+					const loLim = Math.min(SCR_LOW[i], SCR_START[i]) - wide;
+					dst[i] = Math.min(hiLim, Math.max(loLim, dst[i] + SCR_X[i] * k));
+				}
+				curPts = at(dst);
 			}
-			return [th, pts];
+			return curPts;
 		};
-		let pts: V3[];
-		[th, pts] = relax(th, 6);
+		pts = relax(SCR_TH, 6, 0, pts);
 		// From where it was to the solved pose, as far as it can go in a step without a whip and without ending in
 		// anything.
 		{
 			// (Its first step is counted from the pose it was in: it does not jump to its solved place.)
-			const old = this.pts ?? at(start);
+			let old: V3[];
+			if (this.pts) old = this.pts;
+			else {
+				SCR_CAND.length = n;
+				for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_START[i];
+				old = at(SCR_CAND);
+			}
 			const allowed = this.reach + shift;
-			const grade = (cp: V3[]): [moved: number, deep: number] => {
+			let gMoved = 0;
+			let gDeep = 0;
+			const grade = (cp: V3[]) => {
 				let moved = 0;
 				let deep = 0;
 				for (let j = 0; j < m; j++) {
-					moved = Math.max(moved, Math.hypot(cp[j][0] - old[j][0], cp[j][1] - old[j][1], cp[j][2] - old[j][2]));
-					const d = out(cp[j], j, 0.003);
-					if (d) deep = Math.max(deep, Math.hypot(d[0], d[1], d[2]));
+					const cj = cp[j];
+					const oj = old[j];
+					const dm = Math.hypot(cj[0] - oj[0], cj[1] - oj[1], cj[2] - oj[2]);
+					if (dm > moved) moved = dm;
+					const d = out(cj, j, 0.003);
+					if (d) {
+						const dd = Math.hypot(d[0], d[1], d[2]);
+						if (dd > deep) deep = dd;
+					}
 				}
-				return [moved, deep];
+				gMoved = moved;
+				gDeep = deep;
 			};
-			const full = th;
-			const [fullMoved, fullDeep] = grade(pts);
+			for (let i = 0; i < n; i++) SCR_FULL[i] = SCR_TH[i];
+			grade(pts);
+			const fullMoved = gMoved;
+			const fullDeep = gDeep;
 			this.log?.(`    all the way: ${(fullDeep * 1000).toFixed(0)} mm in, moves ${(fullMoved * 1000).toFixed(0)} of ${(allowed * 1000).toFixed(0)} mm`);
 			if (fullMoved > allowed || fullDeep > 0) {
 				// Part of the way, then: and where part of the way is in something (the straight line between two free
@@ -423,47 +535,61 @@ export class Give {
 				let done = false;
 				let least = fullMoved > allowed ? Infinity : fullDeep;
 				this.deep = least;
-				let through: [number[], V3[]] | null = null;
-				// (As far as its reach lets it, and shorter.)
-				const far = fullMoved > allowed ? (allowed / fullMoved) * 0.95 : 0.6;
-				for (const f of [Math.min(0.6, far), Math.min(0.3, far * 0.6), Math.min(0.12, far * 0.3)]) {
-					let c = start.map((v, i) => v + (full[i] - v) * f);
-					let cp = at(c);
-					let [moved, deep] = grade(cp);
-					if (moved > allowed) continue;
-					through ??= [c, cp];
-					if (deep > 0) {
-						[c, cp] = relax(c, 3);
-						[moved, deep] = grade(cp);
+				let hasThrough = false;
+				let throughPts: V3[] | null = null;
+				// (As far as its reach lets it, and shorter: keep `far` continuous at the `allowed` boundary and step down gently.)
+				const far = fullMoved > allowed ? (allowed / fullMoved) * 0.9 : 0.6;
+				SCR_FRACS[0] = far;
+				SCR_FRACS[1] = far * 0.78;
+				SCR_FRACS[2] = far * 0.25;
+				SCR_CAND.length = n;
+				for (let fi = 0; fi < 3; fi++) {
+					const f = SCR_FRACS[fi];
+					for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_START[i] + (SCR_FULL[i] - SCR_START[i]) * f;
+					let cp = at(SCR_CAND);
+					grade(cp);
+					if (gMoved > allowed) continue;
+					if (!hasThrough) {
+						hasThrough = true;
+						SCR_THROUGH.length = n;
+						for (let i = 0; i < n; i++) SCR_THROUGH[i] = SCR_CAND[i];
+						throughPts = cp;
 					}
-					this.log?.(`    ${f.toFixed(2)} of the way: ${(deep * 1000).toFixed(0)} mm in, moves ${(moved * 1000).toFixed(0)} of ${(allowed * 1000).toFixed(0)} mm`);
-					if (moved > allowed * 1.2) continue;
-					if (deep < least) {
-						least = deep;
-						this.deep = deep;
-						th = c;
+					if (gDeep > 0) {
+						cp = relax(SCR_CAND, 3, 0, cp);
+						grade(cp);
+					}
+					this.log?.(`    ${f.toFixed(2)} of the way: ${(gDeep * 1000).toFixed(0)} mm in, moves ${(gMoved * 1000).toFixed(0)} of ${(allowed * 1000).toFixed(0)} mm`);
+					if (gMoved > allowed * 1.2) continue;
+					if (gDeep < least) {
+						least = gDeep;
+						this.deep = gDeep;
+						for (let i = 0; i < n; i++) SCR_TH[i] = SCR_CAND[i];
 						pts = cp;
 					}
-					if (deep === 0) {
+					if (gDeep === 0) {
 						done = true;
 						break;
 					}
 				}
 				if (!done) {
-					const sp = at(start);
-					const [, deep] = grade(sp);
-					if (deep === 0 && alts.length === 0 && (fullDeep > 0 || this.held < 12 || !through)) {
+					SCR_CAND.length = n;
+					for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_START[i];
+					const sp = at(SCR_CAND);
+					grade(sp);
+					const deep = gDeep;
+					if (deep === 0 && alts.length === 0 && (fullDeep > 0 || this.held < 12 || !hasThrough)) {
 						// Nothing nearer the pose is free: it stays as it lies (a tail held against a corner).
 						this.held++;
 						this.deep = 0;
-						th = start;
+						for (let i = 0; i < n; i++) SCR_TH[i] = SCR_START[i];
 						pts = sp;
 					} else if (alts.length > 0 && deep === 0) {
 						// Held a fifth of a second with a free pose in sight beyond its reach, and another way to hold
 						// itself to go by: it makes for that (up and over what is between), never through.
 						this.held++;
 						this.deep = 0;
-						th = start;
+						for (let i = 0; i < n; i++) SCR_TH[i] = SCR_START[i];
 						pts = sp;
 						// (Or, with no free pose in sight at all, wedged where the pose it is asked for cannot be reached:
 						// after half a second.)
@@ -473,15 +599,16 @@ export class Give {
 							this.kept = false;
 							this.held = 0;
 						}
-					} else if (alts.length === 0 && fullDeep === 0 && through && (deep > 0 || this.held >= 12)) {
+					} else if (alts.length === 0 && fullDeep === 0 && hasThrough && (deep > 0 || this.held >= 12)) {
 						// In something, or held a fifth of a second with a free pose in sight beyond its reach: toward that
 						// pose as fast as a limb may go, through what is between. The way out is what matters.
-						[th, pts] = through;
+						for (let i = 0; i < n; i++) SCR_TH[i] = SCR_THROUGH[i];
+						pts = throughPts!;
 						this.held = 0;
 						this.deep = Math.max(deep, 0.003);
 					} else if (deep <= least) {
 						this.deep = deep;
-						th = start;
+						for (let i = 0; i < n; i++) SCR_TH[i] = SCR_START[i];
 						pts = sp;
 					}
 					this.log?.(`    as it lay: ${(deep * 1000).toFixed(0)} mm in; held ${this.held}`);
@@ -489,30 +616,89 @@ export class Give {
 			} else {
 				this.held = 0;
 				this.deep = 0;
+				// (Settling, `settles`: no nearer the pose than where it lay, with that as free as the solve (8 mm clear, if
+				// the solve is), it stays as it lies. Gone a part of the way back toward the pose each step and put out
+				// again elsewhere, by whichever of its points were in, a tail curled by its own head went round three places
+				// twenty times a second.)
+				if (this.settles && this.ang && !this.other && shift < 0.003) {
+					let gapFull = 0;
+					let gapStart = 0;
+					for (let i = 0; i < n; i++) {
+						const df = SCR_FULL[i] - goal[i];
+						const ds = SCR_START[i] - goal[i];
+						gapFull += df * df;
+						gapStart += ds * ds;
+					}
+					if (gapFull >= gapStart) {
+						SCR_CAND.length = n;
+						for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_START[i];
+						const sp = at(SCR_CAND);
+						let clear3 = true;
+						for (let j = 0; j < m; j++) {
+							if (out(sp[j], j, 0.003)) {
+								clear3 = false;
+								break;
+							}
+						}
+						if (clear3) {
+							// 2.5 mm hysteresis deadband below `relax`'s 8 mm target prevents period-2 hold/release chatter.
+							let clear5Start = true;
+							for (let j = 0; j < m; j++) {
+								if (out(sp[j], j, 0.0055)) {
+									clear5Start = false;
+									break;
+								}
+							}
+							let clear8Pts = true;
+							if (!clear5Start) {
+								for (let j = 0; j < m; j++) {
+									if (out(pts[j], j, 0.008)) {
+										clear8Pts = false;
+										break;
+									}
+								}
+							}
+							if (clear5Start || !clear8Pts) {
+								for (let i = 0; i < n; i++) SCR_TH[i] = SCR_START[i];
+								pts = sp;
+							}
+						}
+					}
+				}
 			}
 		}
 		if (this.deep > 0.0015) {
 			// Still in something, with every bend its joints allow tried: the joints give further than they like to
 			// (a tail folds sharp against a wall, as a real one does, before it goes into the wall), by the least that
 			// frees it. It is out of the fold again as soon as there is room.
-			let [c, cp] = relax(th, 10, 0.9);
+			SCR_CAND.length = n;
+			for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_TH[i];
+			let cp = relax(SCR_CAND, 10, 0.9);
 			// (No further in the step than a limb goes, as ever: the rest of the way out the next step.)
 			const old = this.pts ?? pts;
 			let moved = 0;
-			for (let j = 0; j < m; j++) moved = Math.max(moved, Math.hypot(cp[j][0] - old[j][0], cp[j][1] - old[j][1], cp[j][2] - old[j][2]));
+			for (let j = 0; j < m; j++) {
+				const cj = cp[j];
+				const oj = old[j];
+				const dm = Math.hypot(cj[0] - oj[0], cj[1] - oj[1], cj[2] - oj[2]);
+				if (dm > moved) moved = dm;
+			}
 			if (moved > this.reach + shift) {
 				const f = (this.reach + shift) / moved;
-				c = th.map((v, i) => v + (c[i] - v) * f);
-				cp = at(c);
+				for (let i = 0; i < n; i++) SCR_CAND[i] = SCR_START[i] + (SCR_CAND[i] - SCR_START[i]) * f;
+				cp = at(SCR_CAND);
 			}
 			let deep = 0;
 			for (let j = 0; j < m; j++) {
 				const d = out(cp[j], j, 0.003);
-				if (d) deep = Math.max(deep, Math.hypot(d[0], d[1], d[2]));
+				if (d) {
+					const dd = Math.hypot(d[0], d[1], d[2]);
+					if (dd > deep) deep = dd;
+				}
 			}
 			this.log?.(`    past its joints' limits: ${(deep * 1000).toFixed(0)} mm in`);
 			if (deep < this.deep) {
-				th = c;
+				for (let i = 0; i < n; i++) SCR_TH[i] = SCR_CAND[i];
 				pts = cp;
 				// (Still counted as squeezed: the body waits for it, and another way to hold itself is looked for.)
 				this.deep = Math.max(deep, 0.0021);
@@ -523,8 +709,11 @@ export class Give {
 			// Squeezed for a tenth of a second, and no bending from where it lies gets it out: it makes for another way
 			// to hold itself, the first of those offered that is free, and keeps to it till its root has moved on a
 			// hand's breadth (or a couple of seconds have gone, to see whether there is room again).
-			for (const alt of alts) {
-				const [, cp] = relax(alt.map((v, i) => Math.min(high[i], Math.max(low[i], v))), 6);
+			SCR_ALT.length = n;
+			for (let ai = 0; ai < alts.length; ai++) {
+				const alt = alts[ai];
+				for (let i = 0; i < n; i++) SCR_ALT[i] = Math.min(SCR_HIGH[i], Math.max(SCR_LOW[i], alt[i]));
+				const cp = relax(SCR_ALT, 6);
 				let clear = true;
 				for (let j = 0; j < m && clear; j++) clear = !out(cp[j], j, 0.003);
 				this.log?.(`    another way to hold itself: ${clear ? 'free' : 'not free'}`);
@@ -536,10 +725,15 @@ export class Give {
 				break;
 			}
 		}
-		this.ang = th;
+		let outAng = this.ang;
+		if (!outAng || outAng.length !== n) {
+			outAng = new Array<number>(n);
+			this.ang = outAng;
+		}
+		for (let i = 0; i < n; i++) outAng[i] = SCR_TH[i];
 		this.pts = pts;
 		this.gave = true;
-		return th;
+		return outAng;
 	}
 }
 
@@ -587,23 +781,31 @@ export function toLocal(m: M4, p: V3): V3 {
 	const z = p[2] - m[14];
 	return [m[0] * x + m[1] * y + m[2] * z, m[4] * x + m[5] * y + m[6] * z, m[8] * x + m[9] * y + m[10] * z];
 }
-/** How far a point in the body's frame is from the barrel (its neck and the dial on its chest too): negative inside. */
-export function barrelDist(q: V3): number {
-	const lathe = latheDist(BARREL_PROFILE, Math.hypot(q[0], q[2]), q[1]);
+/** How far a point (x, y, z) in the body's frame is from the barrel (its neck and the dial on its chest too): negative inside. */
+function barrelDistXYZ(x: number, y: number, z: number): number {
+	const lathe = latheDist(BARREL_PROFILE, Math.hypot(x, z), y);
 	// (The dial: a short drum standing out of the chest.)
-	const dial = Math.hypot(q[0] - 0.3, q[1] - 0.42, q[2]) - 0.062;
+	const dial = Math.hypot(x - 0.3, y - 0.42, z) - 0.062;
 	return Math.min(lathe, dial);
 }
-/** How far a point in the head's frame is from the head's dome and its ears. */
-export function headDist(q: V3): number {
-	const x = q[0] - HEAD_AT[0];
-	const y = q[1] - HEAD_AT[1];
-	const z = q[2] - HEAD_AT[2];
+/** How far a point in the body's frame is from the barrel (its neck and the dial on its chest too): negative inside. */
+export function barrelDist(q: V3): number {
+	return barrelDistXYZ(q[0], q[1], q[2]);
+}
+/** How far a point (x, y, z) in the head's frame is from the head's dome and its ears. */
+function headDistXYZ(qx: number, qy: number, qz: number): number {
+	const x = qx - HEAD_AT[0];
+	const y = qy - HEAD_AT[1];
+	const z = qz - HEAD_AT[2];
 	const k0 = Math.hypot(x / HEAD_HALF[0], y / HEAD_HALF[1], z / HEAD_HALF[2]);
 	const k1 = Math.hypot(x / HEAD_HALF[0] ** 2, y / HEAD_HALF[1] ** 2, z / HEAD_HALF[2] ** 2);
 	const dome = k1 > 0 ? (k0 * (k0 - 1)) / k1 : -HEAD_HALF[1];
 	const ear = latheDist(EAR_PROFILE, Math.hypot(x, y), Math.abs(z));
 	return Math.min(dome, ear);
+}
+/** How far a point in the head's frame is from the head's dome and its ears. */
+export function headDist(q: V3): number {
+	return headDistXYZ(q[0], q[1], q[2]);
 }
 /** How far a point in the aerial's frame is from its wire and the ball on it. */
 export function aerialDist(q: V3, len: number): number {
@@ -696,30 +898,35 @@ export function handShown(bones: M4[], side: number, toEye: V3): number {
 
 /** The room an arm is given from the robot's own parts when it is put clear of them. */
 export const SELF_GAP = 0.008;
-/** How far a ball of radius `R` at `p` (the body's frame) must move to be out of the barrel, the head (`head`: its bone in the body's frame) and `others` (balls, as the other arm's): null if it is out. */
-export function selfPush(p: V3, R: number, head: M4, others: readonly Ball[]): V3 | null {
+const SCR_SELF = new Float64Array(3);
+function selfPushXYZ(px: number, py: number, pz: number, R: number, head: M4, others: readonly Ball[]): boolean {
 	let x = 0;
 	let y = 0;
 	let z = 0;
 	let hit = false;
 	const E = 0.002;
-	const d = barrelDist(p) - R;
+	const d = barrelDistXYZ(px, py, pz) - R;
 	if (d < 0) {
-		const gx = barrelDist([p[0] + E, p[1], p[2]]) - barrelDist([p[0] - E, p[1], p[2]]);
-		const gy = barrelDist([p[0], p[1] + E, p[2]]) - barrelDist([p[0], p[1] - E, p[2]]);
-		const gz = barrelDist([p[0], p[1], p[2] + E]) - barrelDist([p[0], p[1], p[2] - E]);
+		const gx = barrelDistXYZ(px + E, py, pz) - barrelDistXYZ(px - E, py, pz);
+		const gy = barrelDistXYZ(px, py + E, pz) - barrelDistXYZ(px, py - E, pz);
+		const gz = barrelDistXYZ(px, py, pz + E) - barrelDistXYZ(px, py, pz - E);
 		const l = Math.hypot(gx, gy, gz) || 1;
 		x -= (d * gx) / l;
 		y -= (d * gy) / l;
 		z -= (d * gz) / l;
 		hit = true;
 	}
-	const q = toLocal(head, p);
-	const dh = headDist(q) - R;
+	const tx = px - head[12];
+	const ty = py - head[13];
+	const tz = pz - head[14];
+	const qx = head[0] * tx + head[1] * ty + head[2] * tz;
+	const qy = head[4] * tx + head[5] * ty + head[6] * tz;
+	const qz = head[8] * tx + head[9] * ty + head[10] * tz;
+	const dh = headDistXYZ(qx, qy, qz) - R;
 	if (dh < 0) {
-		const gx = headDist([q[0] + E, q[1], q[2]]) - headDist([q[0] - E, q[1], q[2]]);
-		const gy = headDist([q[0], q[1] + E, q[2]]) - headDist([q[0], q[1] - E, q[2]]);
-		const gz = headDist([q[0], q[1], q[2] + E]) - headDist([q[0], q[1], q[2] - E]);
+		const gx = headDistXYZ(qx + E, qy, qz) - headDistXYZ(qx - E, qy, qz);
+		const gy = headDistXYZ(qx, qy + E, qz) - headDistXYZ(qx, qy - E, qz);
+		const gz = headDistXYZ(qx, qy, qz + E) - headDistXYZ(qx, qy, qz - E);
 		const l = Math.hypot(gx, gy, gz) || 1;
 		// (The way out, turned from the head's frame to the body's.)
 		const k = -dh / l;
@@ -728,10 +935,11 @@ export function selfPush(p: V3, R: number, head: M4, others: readonly Ball[]): V
 		z += (head[2] * gx + head[6] * gy + head[10] * gz) * k;
 		hit = true;
 	}
-	for (const b of others) {
-		const ox = p[0] + x - b.p[0];
-		const oy = p[1] + y - b.p[1];
-		const oz = p[2] + z - b.p[2];
+	for (let i = 0; i < others.length; i++) {
+		const b = others[i];
+		const ox = px + x - b.p[0];
+		const oy = py + y - b.p[1];
+		const oz = pz + z - b.p[2];
 		const l = Math.hypot(ox, oy, oz);
 		if (l >= R + b.r || l < 1e-6) continue;
 		const k = (R + b.r - l) / l;
@@ -740,7 +948,15 @@ export function selfPush(p: V3, R: number, head: M4, others: readonly Ball[]): V
 		z += oz * k;
 		hit = true;
 	}
-	return hit ? [x, y, z] : null;
+	if (!hit) return false;
+	SCR_SELF[0] = x;
+	SCR_SELF[1] = y;
+	SCR_SELF[2] = z;
+	return true;
+}
+/** How far a ball of radius `R` at `p` (the body's frame) must move to be out of the barrel, the head (`head`: its bone in the body's frame) and `others` (balls, as the other arm's): null if it is out. */
+export function selfPush(p: V3, R: number, head: M4, others: readonly Ball[]): V3 | null {
+	return selfPushXYZ(p[0], p[1], p[2], R, head, others) ? [SCR_SELF[0], SCR_SELF[1], SCR_SELF[2]] : null;
 }
 /**
  * An arm put clear of the robot's own body, by construction: the hand place and the elbow asked for (`want`, that
@@ -751,22 +967,42 @@ export function selfPush(p: V3, R: number, head: M4, others: readonly Ball[]): V
  */
 /** The least room an arm placed so (in the body's frame) has from the robot's barrel, head and `others` (the other arm): negative inside. */
 export function armRoom(side: number, r: Reach, head: M4, others: readonly Ball[]): number {
-	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	const sx = RB.shoulder[0];
+	const sy = RB.shoulder[1];
+	const sz = side * RB.shoulder[2];
 	let least = Infinity;
-	for (const [bone, down, rad] of ARM_BALLS) {
+	for (let bi = 0; bi < ARM_BALLS.length; bi++) {
+		const [bone, down, rad] = ARM_BALLS[bi];
 		const t = down / (bone ? RB.fore : RB.upper);
-		const a = bone ? r.elbow : s;
-		const b = bone ? r.hand : r.elbow;
-		const p: V3 = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
-		least = Math.min(least, barrelDist(p) - rad, headDist(toLocal(head, p)) - rad);
-		for (const o of others) least = Math.min(least, Math.hypot(p[0] - o.p[0], p[1] - o.p[1], p[2] - o.p[2]) - rad - o.r);
+		const ax = bone ? r.elbow[0] : sx;
+		const ay = bone ? r.elbow[1] : sy;
+		const az = bone ? r.elbow[2] : sz;
+		const bx = bone ? r.hand[0] : r.elbow[0];
+		const by = bone ? r.hand[1] : r.elbow[1];
+		const bz = bone ? r.hand[2] : r.elbow[2];
+		const px = ax + (bx - ax) * t;
+		const py = ay + (by - ay) * t;
+		const pz = az + (bz - az) * t;
+		const tx = px - head[12];
+		const ty = py - head[13];
+		const tz = pz - head[14];
+		const qx = head[0] * tx + head[1] * ty + head[2] * tz;
+		const qy = head[4] * tx + head[5] * ty + head[6] * tz;
+		const qz = head[8] * tx + head[9] * ty + head[10] * tz;
+		least = Math.min(least, barrelDistXYZ(px, py, pz) - rad, headDistXYZ(qx, qy, qz) - rad);
+		for (let oi = 0; oi < others.length; oi++) {
+			const o = others[oi];
+			least = Math.min(least, Math.hypot(px - o.p[0], py - o.p[1], pz - o.p[2]) - rad - o.r);
+		}
 	}
 	return least;
 }
 export function armClear(side: number, want: Reach, head: M4, others: readonly Ball[], swivel = true): { reach: Reach; moved: number } {
-	const s: V3 = [RB.shoulder[0], RB.shoulder[1], side * RB.shoulder[2]];
+	const sx = RB.shoulder[0];
+	const sy = RB.shoulder[1];
+	const sz = side * RB.shoulder[2];
 	let hand: V3 = [want.hand[0], want.hand[1], want.hand[2]];
-	let pole: V3 = [want.elbow[0] - s[0], want.elbow[1] - s[1], want.elbow[2] - s[2]];
+	let pole: V3 = [want.elbow[0] - sx, want.elbow[1] - sy, want.elbow[2] - sz];
 	let r = elbowAt(side, hand, pole);
 	for (let it = 0; it < 8; it++) {
 		let hx = 0;
@@ -777,26 +1013,30 @@ export function armClear(side: number, want: Reach, head: M4, others: readonly B
 		let ez = 0;
 		let nh = 0;
 		let ne = 0;
-		for (const [bone, down, rad] of ARM_BALLS) {
+		for (let bi = 0; bi < ARM_BALLS.length; bi++) {
+			const [bone, down, rad] = ARM_BALLS[bi];
 			const t = down / (bone ? RB.fore : RB.upper);
-			const a = bone ? r.elbow : s;
-			const b = bone ? r.hand : r.elbow;
-			const push = selfPush([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t], rad + SELF_GAP, head, others);
-			if (!push) continue;
+			const ax = bone ? r.elbow[0] : sx;
+			const ay = bone ? r.elbow[1] : sy;
+			const az = bone ? r.elbow[2] : sz;
+			const bx = bone ? r.hand[0] : r.elbow[0];
+			const by = bone ? r.hand[1] : r.elbow[1];
+			const bz = bone ? r.hand[2] : r.elbow[2];
+			if (!selfPushXYZ(ax + (bx - ax) * t, ay + (by - ay) * t, az + (bz - az) * t, rad + SELF_GAP, head, others)) continue;
 			// (A ball of the forearm is moved by the hand and by the elbow, as it lies between them; one of the upper
 			// arm by the elbow, and a little by the hand, for where the elbow alone cannot get it out.)
 			const toHand = bone ? Math.min(1, t * 1.3) : 0.25;
 			const toElbow = bone ? 1 - t : 1;
 			if (toHand > 0.01) {
-				hx += push[0] * toHand;
-				hy += push[1] * toHand;
-				hz += push[2] * toHand;
+				hx += SCR_SELF[0] * toHand;
+				hy += SCR_SELF[1] * toHand;
+				hz += SCR_SELF[2] * toHand;
 				nh++;
 			}
 			if (toElbow > 0.01) {
-				ex += push[0] * toElbow;
-				ey += push[1] * toElbow;
-				ez += push[2] * toElbow;
+				ex += SCR_SELF[0] * toElbow;
+				ey += SCR_SELF[1] * toElbow;
+				ez += SCR_SELF[2] * toElbow;
 				ne++;
 			}
 		}
@@ -804,7 +1044,7 @@ export function armClear(side: number, want: Reach, head: M4, others: readonly B
 		const kh = nh ? 1.2 / nh : 0;
 		const ke = ne ? 1.2 / ne : 0;
 		hand = [r.hand[0] + hx * kh, r.hand[1] + hy * kh, r.hand[2] + hz * kh];
-		pole = [r.elbow[0] + ex * ke * 2 - s[0], r.elbow[1] + ey * ke * 2 - s[1], r.elbow[2] + ez * ke * 2 - s[2]];
+		pole = [r.elbow[0] + ex * ke * 2 - sx, r.elbow[1] + ey * ke * 2 - sy, r.elbow[2] + ez * ke * 2 - sz];
 		r = elbowAt(side, hand, pole);
 	}
 	if (swivel && armRoom(side, r, head, others) < 0) r = armSwivel(side, r, head, others);

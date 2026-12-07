@@ -20,7 +20,7 @@
  */
 import { Math } from './dmath';
 import { RIG, buildActors } from './actors';
-import { type Room, solidDist3 } from './body';
+import { type Room, solidDist3XYZ } from './body';
 import { type M4, type V3 } from './math';
 import { Mesh, STRIDE } from './mesh';
 import { ABONE } from './rig';
@@ -441,32 +441,54 @@ export function boneBalls(bone: number, m: M4, out: number[], pad = 0): number[]
 	if (!pc) throw new Error(`hull: no piece on bone ${bone}`);
 	const sc = most(m);
 	const lb = pc.balls;
+	const m0 = m[0], m1 = m[1], m2 = m[2], m4 = m[4], m5 = m[5], m6 = m[6], m8 = m[8], m9 = m[9], m10 = m[10], m12 = m[12], m13 = m[13], m14 = m[14];
 	for (let k = 0; k < lb.length; k += 4) {
-		const l: V3 = [lb[k], lb[k + 1], lb[k + 2]];
-		out.push(px(m, l), py(m, l), pz(m, l), lb[k + 3] * sc + pad);
+		const lx = lb[k], ly = lb[k + 1], lz = lb[k + 2];
+		out.push(m0 * lx + m4 * ly + m8 * lz + m12, m1 * lx + m5 * ly + m9 * lz + m13, m2 * lx + m6 * ly + m10 * lz + m14, lb[k + 3] * sc + pad);
 	}
 	return out;
 }
 
+/** Denser sphere lattice option for `boneSupport` (e.g. smooth `foxHips`: `< 1.5 mm` sagitta); default stays `K` (96) so `headMesh` stays lean in startup's walk. */
+const SUP_K = 320;
+const SUP_DIRS = (() => {
+	const d = new Float64Array(SUP_K * 3);
+	const g = Math.PI * (3 - Math.sqrt(5));
+	for (let k = 0; k < SUP_K; k++) {
+		const y = 1 - (2 * (k + 0.5)) / SUP_K;
+		const r = Math.sqrt(1 - y * y);
+		d[k * 3] = Math.cos(g * k) * r;
+		d[k * 3 + 1] = y;
+		d[k * 3 + 2] = Math.sin(g * k) * r;
+	}
+	return d;
+})();
+
 const supportOfBone = new Map<number, Float64Array>();
 /**
- * The places on a bone's mesh furthest out each of the `K` ways (its solid's corners, in the bone's frame, as
- * [x, y, z] runs): however the bone is turned, its lowest place is one of these, to within a few millimetres. What a
- * solver sets a trunk on the ground by, exactly as drawn (behave.ts `Fox.fitBody`).
+ * The places on a bone's mesh furthest out each way (its solid's corners, in the bone's frame, as [x, y, z] runs):
+ * however the bone is turned, its lowest place is one of these (`dense = true` uses `SUP_K = 320` directions for
+ * smooth trunk parts like `foxHips` to within ~1.5 mm; default `K = 96` keeps `headMesh` fast).
  */
-export function boneSupport(bone: number): Float64Array {
-	let s = supportOfBone.get(bone);
+export function boneSupport(bone: number, dense = false): Float64Array {
+	const key = dense ? bone + 1024 : bone;
+	let s = supportOfBone.get(key);
 	if (s) return s;
 	if (!pieceOfBone.size) for (const p of hullFit().pieces) pieceOfBone.set(p.bone, p);
 	const pc = pieceOfBone.get(bone);
 	if (!pc) throw new Error(`hull: no piece on bone ${bone}`);
 	const at = pc.at;
 	const keep = new Set<number>();
-	for (let k = 0; k < K; k++) {
+	const count = dense ? SUP_K : K;
+	const dirs = dense ? SUP_DIRS : DIRS;
+	for (let k = 0; k < count; k++) {
 		let best = -Infinity;
 		let bi = 0;
+		const dx = dirs[k * 3];
+		const dy = dirs[k * 3 + 1];
+		const dz = dirs[k * 3 + 2];
 		for (let i = 0; i < at.length; i += 3) {
-			const d = DIRS[k * 3] * at[i] + DIRS[k * 3 + 1] * at[i + 1] + DIRS[k * 3 + 2] * at[i + 2];
+			const d = dx * at[i] + dy * at[i + 1] + dz * at[i + 2];
 			if (d > best) {
 				best = d;
 				bi = i;
@@ -475,7 +497,7 @@ export function boneSupport(bone: number): Float64Array {
 		keep.add(bi);
 	}
 	s = Float64Array.from([...keep].flatMap((i) => [at[i], at[i + 1], at[i + 2]]));
-	supportOfBone.set(bone, s);
+	supportOfBone.set(key, s);
 	return s;
 }
 
@@ -535,10 +557,39 @@ export type Contact = { i: number; j: number; solid: Solid | null; depth: number
 
 /** A node of the world's tree of boxes: a leaf holds one solid. */
 type Node = { lo: V3; hi: V3; kids: [Node, Node] | null; s: Solid | null };
-function boxOf(s: Solid): { lo: V3; hi: V3 } {
+/** Cached world-space AABB `[lo0, lo1, lo2, hi0, hi1, hi2]` per `Solid` (module-level WeakMap: computed once per solid, invisible to `state.ts`). */
+const SOLID_BOX = new WeakMap<Solid, Float64Array>();
+function solidBox(s: Solid): Float64Array {
+	let b = SOLID_BOX.get(s);
+	if (b) return b;
 	const e = s.r !== undefined ? s.r : Math.abs(Math.cos(s.yaw)) * s.hx + Math.abs(Math.sin(s.yaw)) * s.hz;
 	const f = s.r !== undefined ? s.r : Math.abs(Math.sin(s.yaw)) * s.hx + Math.abs(Math.cos(s.yaw)) * s.hz;
-	return { lo: [s.x - e, -1e3, s.z - f], hi: [s.x + e, s.h, s.z + f] };
+	b = new Float64Array([s.x - e, -1e3, s.z - f, s.x + e, s.h, s.z + f]);
+	SOLID_BOX.set(s, b);
+	return b;
+}
+function boxOf(s: Solid): { lo: V3; hi: V3 } {
+	const b = solidBox(s);
+	return { lo: [b[0], b[1], b[2]], hi: [b[3], b[4], b[5]] };
+}
+// Reusable scratch buffers for `Hull` queries (single-threaded, non-reentrant; kept at module scope so `state.ts` does not serialize them).
+const HULL_HITS: Solid[] = [];
+let lastSolidK = 0;
+function walkSolidsNear(nd: Node, lo0: number, lo1: number, lo2: number, hi0: number, hi1: number, hi2: number, out: Solid[]): void {
+	if (lo0 > nd.hi[0] || nd.lo[0] > hi0 || lo1 > nd.hi[1] || nd.lo[1] > hi1 || lo2 > nd.hi[2] || nd.lo[2] > hi2) return;
+	if (nd.s) out.push(nd.s);
+	else if (nd.kids) {
+		walkSolidsNear(nd.kids[0], lo0, lo1, lo2, hi0, hi1, hi2, out);
+		walkSolidsNear(nd.kids[1], lo0, lo1, lo2, hi0, hi1, hi2, out);
+	}
+}
+function walkWorldBody(nd: Node, b0: number, b1: number, b2: number, b3: number, b5: number, gap: number, out: Solid[]): void {
+	if (b0 - gap > nd.hi[0] || nd.lo[0] - gap > b3 || b1 - gap > nd.hi[1] || b2 - gap > nd.hi[2] || nd.lo[2] - gap > b5) return;
+	if (nd.s) out.push(nd.s);
+	else if (nd.kids) {
+		walkWorldBody(nd.kids[0], b0, b1, b2, b3, b5, gap, out);
+		walkWorldBody(nd.kids[1], b0, b1, b2, b3, b5, gap, out);
+	}
 }
 function buildTree(ss: readonly Solid[]): Node | null {
 	if (!ss.length) return null;
@@ -640,9 +691,14 @@ export class Hull {
 	levelAt(x: number, y: number, z: number): number {
 		let top = -Infinity;
 		let level = 0;
-		this.raised.forEach((r, i) => {
-			if (r.top > top && y > r.top - TOP_DEPTH && within(r.at, x, z, 0)) [top, level] = [r.top, i + 1];
-		});
+		const raised = this.raised;
+		for (let i = 0; i < raised.length; i++) {
+			const r = raised[i];
+			if (r.top > top && y > r.top - TOP_DEPTH && within(r.at, x, z, 0)) {
+				top = r.top;
+				level = i + 1;
+			}
+		}
 		return level;
 	}
 	/** The floor under (x, y, z): the top of its level (`levelAt`), or on the ground `groundAt`'s. */
@@ -656,55 +712,95 @@ export class Hull {
 	 * meet it up to under the lowest of them; above that it is what is under the places, a block under each down from
 	 * its plate (the firebox under the roof), for the block's height is a stand-in for the ways round it.
 	 */
-	private solidAt(s: Solid, p: V3): number {
-		const [x, y, z] = p;
+	private solidAtXYZ(s: Solid, x: number, y: number, z: number): number {
 		const from = this.floors.get(s);
-		if (from !== undefined) return Math.max(solidDist3(s, p), from - y);
+		if (from !== undefined) return Math.max(solidDist3XYZ(s, x, y, z), from - y);
 		if (this.grounded.has(s) && this.levelAt(x, y, z)) return 1;
 		const h = this.holds.get(s);
-		if (!h || y <= Math.min(...h.map((r) => r.top)) - TOP_DEPTH) return solidDist3(s, p);
-		let d = Infinity;
-		for (const r of h) {
-			const dx = Math.max(r.at.x0 - x, x - r.at.x1), dz = Math.max(r.at.z0 - z, z - r.at.z1), dy = y - (r.top - TOP_DEPTH);
-			const out = Math.hypot(Math.max(dx, 0), Math.max(dy, 0), Math.max(dz, 0));
-			d = Math.min(d, out > 0 ? out : Math.max(dx, dy, dz));
+		if (h) {
+			let minTop = h[0].top;
+			for (let i = 1; i < h.length; i++) if (h[i].top < minTop) minTop = h[i].top;
+			if (y > minTop - TOP_DEPTH) {
+				let d = Infinity;
+				for (let i = 0; i < h.length; i++) {
+					const r = h[i];
+					const dx = Math.max(r.at.x0 - x, x - r.at.x1);
+					const dz = Math.max(r.at.z0 - z, z - r.at.z1);
+					const dy = y - (r.top - TOP_DEPTH);
+					const out = Math.hypot(Math.max(dx, 0), Math.max(dy, 0), Math.max(dz, 0));
+					d = Math.min(d, out > 0 ? out : Math.max(dx, dy, dz));
+				}
+				return d;
+			}
 		}
-		return d;
+		return solidDist3XYZ(s, x, y, z);
 	}
 	/** Each capsule of the bodies named (all by default) put where `bones` has its bones. */
 	pose(bones: readonly M4[], who: readonly number[] = [0, 1, 2, 3]): this {
-		for (const w of who) {
+		let mask = 0;
+		const bb = this.bodyBox;
+		for (let wi = 0; wi < who.length; wi++) {
+			const w = who[wi];
+			mask |= 1 << w;
 			this.on[w] = true;
-			this.bodyBox.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], w * 6);
+			const B = w * 6;
+			bb[B] = Infinity;
+			bb[B + 1] = Infinity;
+			bb[B + 2] = Infinity;
+			bb[B + 3] = -Infinity;
+			bb[B + 4] = -Infinity;
+			bb[B + 5] = -Infinity;
 		}
+		const A = this.at;
+		const box = this.box;
 		for (let i = 0; i < this.n; i++) {
 			const c = this.caps[i];
-			if (!who.includes(c.who)) continue;
+			if (!(mask & (1 << c.who))) continue;
 			const ma = bones[c.bone];
 			const mb = bones[c.bone2];
 			if (!ma || !mb) continue;
 			const r = c.r * Math.max(most(ma), most(mb));
 			const o = i * 7;
-			this.at[o] = px(ma, c.a);
-			this.at[o + 1] = py(ma, c.a);
-			this.at[o + 2] = pz(ma, c.a);
-			this.at[o + 3] = px(mb, c.b);
-			this.at[o + 4] = py(mb, c.b);
-			this.at[o + 5] = pz(mb, c.b);
-			this.at[o + 6] = r;
+			const ax = px(ma, c.a);
+			const ay = py(ma, c.a);
+			const az = pz(ma, c.a);
+			const bx = px(mb, c.b);
+			const by = py(mb, c.b);
+			const bz = pz(mb, c.b);
+			A[o] = ax;
+			A[o + 1] = ay;
+			A[o + 2] = az;
+			A[o + 3] = bx;
+			A[o + 4] = by;
+			A[o + 5] = bz;
+			A[o + 6] = r;
 			const q = i * 6;
-			for (let k = 0; k < 3; k++) {
-				this.box[q + k] = Math.min(this.at[o + k], this.at[o + 3 + k]) - r;
-				this.box[q + 3 + k] = Math.max(this.at[o + k], this.at[o + 3 + k]) + r;
-				const B = c.who * 6;
-				this.bodyBox[B + k] = Math.min(this.bodyBox[B + k], this.box[q + k]);
-				this.bodyBox[B + 3 + k] = Math.max(this.bodyBox[B + 3 + k], this.box[q + 3 + k]);
-			}
+			const B = c.who * 6;
+			const x0 = (ax < bx ? ax : bx) - r;
+			const y0 = (ay < by ? ay : by) - r;
+			const z0 = (az < bz ? az : bz) - r;
+			const x1 = (ax > bx ? ax : bx) + r;
+			const y1 = (ay > by ? ay : by) + r;
+			const z1 = (az > bz ? az : bz) + r;
+			box[q] = x0;
+			box[q + 1] = y0;
+			box[q + 2] = z0;
+			box[q + 3] = x1;
+			box[q + 4] = y1;
+			box[q + 5] = z1;
+			if (x0 < bb[B]) bb[B] = x0;
+			if (y0 < bb[B + 1]) bb[B + 1] = y0;
+			if (z0 < bb[B + 2]) bb[B + 2] = z0;
+			if (x1 > bb[B + 3]) bb[B + 3] = x1;
+			if (y1 > bb[B + 4]) bb[B + 4] = y1;
+			if (z1 > bb[B + 5]) bb[B + 5] = z1;
 		}
 		// Each piece's solid: a plane n.q <= d of the bone's frame is (M^-T n).p <= d + (M^-T n).t in the world.
+		const W = this.balls;
+		const pbox = this.pbox;
 		for (let pi = 0; pi < this.pieces.length; pi++) {
 			const pc = this.pieces[pi];
-			if (!who.includes(pc.who)) continue;
+			if (!(mask & (1 << pc.who))) continue;
 			const m = bones[pc.bone];
 			this.mats[pi] = m ?? null;
 			// (Its planes are posed when first asked for: most pieces are near nothing most steps.)
@@ -712,20 +808,33 @@ export class Hull {
 			if (!m) continue;
 			const sc = most(m);
 			const lb = pc.balls;
+			const m0 = m[0], m1 = m[1], m2 = m[2], m4 = m[4], m5 = m[5], m6 = m[6], m8 = m[8], m9 = m[9], m10 = m[10], m12 = m[12], m13 = m[13], m14 = m[14];
 			for (let k = 0, o = this.ballAt[pi] * 4; k < lb.length; k += 4, o += 4) {
-				const l: V3 = [lb[k], lb[k + 1], lb[k + 2]];
-				this.balls[o] = px(m, l);
-				this.balls[o + 1] = py(m, l);
-				this.balls[o + 2] = pz(m, l);
-				this.balls[o + 3] = lb[k + 3] * sc;
+				const lx = lb[k], ly = lb[k + 1], lz = lb[k + 2];
+				W[o] = m0 * lx + m4 * ly + m8 * lz + m12;
+				W[o + 1] = m1 * lx + m5 * ly + m9 * lz + m13;
+				W[o + 2] = m2 * lx + m6 * ly + m10 * lz + m14;
+				W[o + 3] = lb[k + 3] * sc;
 			}
 			const q = pi * 6;
-			this.pbox.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], q);
-			for (const ci of pc.caps)
-				for (let k = 0; k < 3; k++) {
-					this.pbox[q + k] = Math.min(this.pbox[q + k], this.box[ci * 6 + k]);
-					this.pbox[q + 3 + k] = Math.max(this.pbox[q + 3 + k], this.box[ci * 6 + 3 + k]);
-				}
+			let px0 = Infinity, py0 = Infinity, pz0 = Infinity;
+			let px1 = -Infinity, py1 = -Infinity, pz1 = -Infinity;
+			const pcaps = pc.caps;
+			for (let ci_ = 0; ci_ < pcaps.length; ci_++) {
+				const c6 = pcaps[ci_] * 6;
+				if (box[c6] < px0) px0 = box[c6];
+				if (box[c6 + 1] < py0) py0 = box[c6 + 1];
+				if (box[c6 + 2] < pz0) pz0 = box[c6 + 2];
+				if (box[c6 + 3] > px1) px1 = box[c6 + 3];
+				if (box[c6 + 4] > py1) py1 = box[c6 + 4];
+				if (box[c6 + 5] > pz1) pz1 = box[c6 + 5];
+			}
+			pbox[q] = px0;
+			pbox[q + 1] = py0;
+			pbox[q + 2] = pz0;
+			pbox[q + 3] = px1;
+			pbox[q + 4] = py1;
+			pbox[q + 5] = pz1;
 		}
 		return this;
 	}
@@ -758,8 +867,8 @@ export class Hull {
 			}
 		}
 	}
-	/** How far a point is outside piece pi's solid (the most of its planes: exact inside, at most the true distance outside), and the plane that says so. */
-	solidRoom(pi: number, x: number, y: number, z: number): { d: number; k: number } {
+	/** Scalar fast path for `solidRoom` (writes best plane index to `lastSolidK`, zero allocation). */
+	private solidRoomD(pi: number, x: number, y: number, z: number): number {
 		if (!this.planed[pi]) this.plane(pi);
 		const P = this.planes;
 		const o = pi * K * 4;
@@ -772,7 +881,13 @@ export class Hull {
 				best = k;
 			}
 		}
-		return { d, k: best };
+		lastSolidK = best;
+		return d;
+	}
+	/** How far a point is outside piece pi's solid (the most of its planes: exact inside, at most the true distance outside), and the plane that says so. */
+	solidRoom(pi: number, x: number, y: number, z: number): { d: number; k: number } {
+		const d = this.solidRoomD(pi, x, y, z);
+		return { d, k: lastSolidK };
 	}
 	/**
 	 * The least room a ball of radius `r` at (x, y, z) has from body `who`: for each of its pieces near, the further
@@ -833,17 +948,27 @@ export class Hull {
 				}
 			}
 			if (cd - gp >= enough) continue;
-			const s = this.solidRoom(pi, x, y, z);
-			const o = pi * K * 4 + s.k * 4;
+			const sd = this.solidRoomD(pi, x, y, z);
+			const o = pi * K * 4 + lastSolidK * 4;
 			// (Each holds the mesh, so the mesh is at least as far as the furthest of the three.)
-			const far = Math.max(cd, s.d, bd);
+			const far = Math.max(cd, sd, bd);
 			const d = far - r - (grow ? grow[pi] : 0);
 			if (d < least) {
 				least = d;
 				if (out) {
-					if (far === s.d) [out[0], out[1], out[2]] = [this.planes[o], this.planes[o + 1], this.planes[o + 2]];
-					else if (far === bd) [out[0], out[1], out[2]] = [bn0, bn1, bn2];
-					else [out[0], out[1], out[2]] = [cn0, cn1, cn2];
+					if (far === sd) {
+						out[0] = this.planes[o];
+						out[1] = this.planes[o + 1];
+						out[2] = this.planes[o + 2];
+					} else if (far === bd) {
+						out[0] = bn0;
+						out[1] = bn1;
+						out[2] = bn2;
+					} else {
+						out[0] = cn0;
+						out[1] = cn1;
+						out[2] = cn2;
+					}
 					out[3] = pi;
 				}
 			}
@@ -890,7 +1015,7 @@ export class Hull {
 	 */
 	depthIn(j: number, x: number, y: number, z: number): number {
 		if (!this.mats[j]) return -Infinity;
-		let d = -this.solidRoom(j, x, y, z).d;
+		let d = -this.solidRoomD(j, x, y, z);
 		let bd = -Infinity;
 		const W = this.balls;
 		for (let o = this.ballAt[j] * 4; o < this.ballAt[j + 1] * 4; o += 4) {
@@ -958,17 +1083,25 @@ export class Hull {
 	/** The deepest any place on piece pi's mesh is in solid s. */
 	meshInSolid(pi: number, s: Solid): { depth: number; p: V3 } {
 		const m = this.mats[pi];
-		let best = { depth: -Infinity, p: [0, 0, 0] as V3 };
-		if (!m) return best;
+		let bestDepth = -Infinity;
+		let bx = 0, by = 0, bz = 0;
+		if (!m) return { depth: bestDepth, p: [0, 0, 0] };
 		const at = this.pieces[pi].at;
+		const m0 = m[0], m1 = m[1], m2 = m[2], m4 = m[4], m5 = m[5], m6 = m[6], m8 = m[8], m9 = m[9], m10 = m[10], m12 = m[12], m13 = m[13], m14 = m[14];
 		for (let k = 0; k < at.length; k += 3) {
-			const x = m[0] * at[k] + m[4] * at[k + 1] + m[8] * at[k + 2] + m[12];
-			const y = m[1] * at[k] + m[5] * at[k + 1] + m[9] * at[k + 2] + m[13];
-			const z = m[2] * at[k] + m[6] * at[k + 1] + m[10] * at[k + 2] + m[14];
-			const d = -this.solidAt(s, [x, y, z]);
-			if (d > best.depth) best = { depth: d, p: [x, y, z] };
+			const ax = at[k], ay = at[k + 1], az = at[k + 2];
+			const x = m0 * ax + m4 * ay + m8 * az + m12;
+			const y = m1 * ax + m5 * ay + m9 * az + m13;
+			const z = m2 * ax + m6 * ay + m10 * az + m14;
+			const d = -this.solidAtXYZ(s, x, y, z);
+			if (d > bestDepth) {
+				bestDepth = d;
+				bx = x;
+				by = y;
+				bz = z;
+			}
 		}
-		return best;
+		return { depth: bestDepth, p: [bx, by, bz] };
 	}
 	/**
 	 * Body `who` as a thing a solver keeps a part out of (body.ts `Room`): its mesh as posed last, each piece grown by
@@ -1028,7 +1161,9 @@ export class Hull {
 	capSolid(i: number, s: Solid): Contact {
 		const A = this.at;
 		const o = i * 7;
-		const f = (t: number) => this.solidAt(s, [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t]);
+		const ax = A[o], ay = A[o + 1], az = A[o + 2];
+		const dx = A[o + 3] - ax, dy = A[o + 4] - ay, dz = A[o + 5] - az;
+		const f = (t: number) => this.solidAtXYZ(s, ax + dx * t, ay + dy * t, az + dz * t);
 		// (The signed distance of a convex thing is convex along a line: golden section finds its least.)
 		let lo = 0;
 		let hi = 1;
@@ -1055,38 +1190,43 @@ export class Hull {
 		let d = f(t);
 		const e0 = f(0);
 		const e1 = f(1);
-		if (e0 < d) [t, d] = [0, e0];
-		if (e1 < d) [t, d] = [1, e1];
-		const p: V3 = [A[o] + (A[o + 3] - A[o]) * t, A[o + 1] + (A[o + 4] - A[o + 1]) * t, A[o + 2] + (A[o + 5] - A[o + 2]) * t];
+		if (e0 < d) {
+			t = 0;
+			d = e0;
+		}
+		if (e1 < d) {
+			t = 1;
+			d = e1;
+		}
+		const px0 = ax + dx * t;
+		const py0 = ay + dy * t;
+		const pz0 = az + dz * t;
 		const E = 1e-3;
-		const g: V3 = [this.solidAt(s, [p[0] + E, p[1], p[2]]) - this.solidAt(s, [p[0] - E, p[1], p[2]]), this.solidAt(s, [p[0], p[1] + E, p[2]]) - this.solidAt(s, [p[0], p[1] - E, p[2]]), this.solidAt(s, [p[0], p[1], p[2] + E]) - this.solidAt(s, [p[0], p[1], p[2] - E])];
-		const l = Math.hypot(g[0], g[1], g[2]) || 1;
-		return { i, j: -1, solid: s, depth: A[o + 6] - d, p, n: [g[0] / l, g[1] / l, g[2] / l] };
+		const gx = this.solidAtXYZ(s, px0 + E, py0, pz0) - this.solidAtXYZ(s, px0 - E, py0, pz0);
+		const gy = this.solidAtXYZ(s, px0, py0 + E, pz0) - this.solidAtXYZ(s, px0, py0 - E, pz0);
+		const gz = this.solidAtXYZ(s, px0, py0, pz0 + E) - this.solidAtXYZ(s, px0, py0, pz0 - E);
+		const l = Math.hypot(gx, gy, gz) || 1;
+		return { i, j: -1, solid: s, depth: A[o + 6] - d, p: [px0, py0, pz0], n: [gx / l, gy / l, gz / l] };
 	}
 	/** Every capsule of the posed bodies deeper into a world solid than `-gap` (the tree of boxes first, then each capsule's box). */
 	world(gap = 0, out: Contact[] = [], skip?: (i: number, s: Solid) => boolean): Contact[] {
 		const tree = this.tree;
 		if (!tree) return out;
-		const hits: Solid[] = [];
-		const walk = (nd: Node, w: number) => {
-			const B = w * 6;
-			if (this.bodyBox[B] - gap > nd.hi[0] || nd.lo[0] - gap > this.bodyBox[B + 3] || this.bodyBox[B + 1] - gap > nd.hi[1] || this.bodyBox[B + 2] - gap > nd.hi[2] || nd.lo[2] - gap > this.bodyBox[B + 5]) return;
-			if (nd.s) hits.push(nd.s);
-			else if (nd.kids) {
-				walk(nd.kids[0], w);
-				walk(nd.kids[1], w);
-			}
-		};
+		const bb = this.bodyBox;
+		const box = this.box;
 		for (let w = 0; w < HULL_WHO.length; w++) {
 			if (!this.on[w]) continue;
-			hits.length = 0;
-			walk(tree, w);
-			for (const s of hits) {
-				const b = boxOf(s);
+			HULL_HITS.length = 0;
+			const B = w * 6;
+			walkWorldBody(tree, bb[B], bb[B + 1], bb[B + 2], bb[B + 3], bb[B + 5], gap, HULL_HITS);
+			for (let hi = 0; hi < HULL_HITS.length; hi++) {
+				const s = HULL_HITS[hi];
+				const b = solidBox(s);
+				const blo0 = b[0] - gap, blo2 = b[2] - gap, bhi0 = b[3] + gap, bhi1 = b[4] + gap, bhi2 = b[5] + gap;
 				for (let i = 0; i < this.n; i++) {
 					if (this.caps[i].who !== w) continue;
 					const q = i * 6;
-					if (this.box[q] - gap > b.hi[0] || b.lo[0] - gap > this.box[q + 3] || this.box[q + 1] - gap > b.hi[1] || this.box[q + 2] - gap > b.hi[2] || b.lo[2] - gap > this.box[q + 5]) continue;
+					if (box[q] > bhi0 || blo0 > box[q + 3] || box[q + 1] > bhi1 || box[q + 2] > bhi2 || blo2 > box[q + 5]) continue;
 					if (skip?.(i, s)) continue;
 					const c = this.capSolid(i, s);
 					if (c.depth > -gap) out.push(c);
@@ -1127,15 +1267,7 @@ export class Hull {
 	}
 	/** The world's solids whose boxes meet the box `lo`..`hi` (the tree of boxes): all a limb that stays in that box can meet. */
 	solidsNear(lo: V3, hi: V3, out: Solid[] = []): Solid[] {
-		const walk = (nd: Node) => {
-			if (lo[0] > nd.hi[0] || nd.lo[0] > hi[0] || lo[1] > nd.hi[1] || nd.lo[1] > hi[1] || lo[2] > nd.hi[2] || nd.lo[2] > hi[2]) return;
-			if (nd.s) out.push(nd.s);
-			else if (nd.kids) {
-				walk(nd.kids[0]);
-				walk(nd.kids[1]);
-			}
-		};
-		if (this.tree) walk(this.tree);
+		if (this.tree) walkSolidsNear(this.tree, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], out);
 		return out;
 	}
 	/**
@@ -1145,68 +1277,92 @@ export class Hull {
 	 * a bone's few places in one go by it, and each place by `ballOut` only where it is false.
 	 */
 	ballClear(p: V3, r: number, among: readonly Solid[]): boolean {
-		const meets = (lo: V3, hi: V3) => p[0] + r > lo[0] && p[0] - r < hi[0] && p[1] + r > lo[1] && p[1] - r < hi[1] && p[2] + r > lo[2] && p[2] - r < hi[2];
-		for (const s of among) {
-			const b = boxOf(s);
-			if (meets(b.lo, b.hi)) return false;
-			// (Above its lowest place's plate it is a block under each of its places: `solidAt`.)
-			for (const { at, top } of this.holds.get(s) ?? []) if (meets([at.x0, -1e3, at.z0], [at.x1, top, at.z1])) return false;
+		const px0 = p[0], py0 = p[1], pz0 = p[2];
+		const xHi = px0 + r, xLo = px0 - r, yHi = py0 + r, yLo = py0 - r, zHi = pz0 + r, zLo = pz0 - r;
+		for (let i = 0; i < among.length; i++) {
+			const s = among[i];
+			const b = solidBox(s);
+			if (xHi > b[0] && xLo < b[3] && yHi > b[1] && yLo < b[4] && zHi > b[2] && zLo < b[5]) return false;
+			// (Above its lowest place's plate it is a block under each of its places: `solidAtXYZ`.)
+			const h = this.holds.get(s);
+			if (h) {
+				for (let j = 0; j < h.length; j++) {
+					const { at, top } = h[j];
+					if (xHi > at.x0 && xLo < at.x1 && yHi > -1e3 && yLo < top && zHi > at.z0 && zLo < at.z1) return false;
+				}
+			}
 		}
-		for (const { at, top } of this.raised) if (meets([at.x0, top - TOP_DEPTH, at.z0], [at.x1, top, at.z1])) return false;
+		const raised = this.raised;
+		for (let i = 0; i < raised.length; i++) {
+			const { at, top } = raised[i];
+			if (xHi > at.x0 && xLo < at.x1 && yHi > top - TOP_DEPTH && yLo < top && zHi > at.z0 && zLo < at.z1) return false;
+		}
 		return true;
 	}
 	/**
 	 * The way out of the world's solids for a ball of radius `r` at `p`, as the check measures a mesh in them
-	 * (`solidAt`, the same world): each of `among` (`solidsNear`) it is within `r` of pushes it out along that
+	 * (`solidAtXYZ`, the same world): each of `among` (`solidsNear`) it is within `r` of pushes it out along that
 	 * solid's distance's gradient, by what it lacks, one after another from where the last left it; then each raised
-	 * place's plate (`plateAt`), which a mesh under its top is measured into (`meshGround`). Null: clear of all.
+	 * place's plate (`plateAtXYZ`), which a mesh under its top is measured into (`meshGround`). Null: clear of all.
 	 * What a solver keeps a limb out of the world by (behave.ts `Fox.fitTail`), so that the solver and the check are
 	 * one world.
 	 */
 	ballOut(p: V3, r: number, among: readonly Solid[]): V3 | null {
-		const q: V3 = [p[0], p[1], p[2]];
+		let qx = p[0], qy = p[1], qz = p[2];
 		let hit = false;
 		const E = 1e-3;
-		for (const s of among) {
-			const d = this.solidAt(s, q);
+		for (let i = 0; i < among.length; i++) {
+			const s = among[i];
+			const d = this.solidAtXYZ(s, qx, qy, qz);
 			if (d >= r) continue;
-			const g: V3 = [this.solidAt(s, [q[0] + E, q[1], q[2]]) - this.solidAt(s, [q[0] - E, q[1], q[2]]), this.solidAt(s, [q[0], q[1] + E, q[2]]) - this.solidAt(s, [q[0], q[1] - E, q[2]]), this.solidAt(s, [q[0], q[1], q[2] + E]) - this.solidAt(s, [q[0], q[1], q[2] - E])];
-			const l = Math.hypot(g[0], g[1], g[2]);
+			const gx = this.solidAtXYZ(s, qx + E, qy, qz) - this.solidAtXYZ(s, qx - E, qy, qz);
+			const gy = this.solidAtXYZ(s, qx, qy + E, qz) - this.solidAtXYZ(s, qx, qy - E, qz);
+			const gz = this.solidAtXYZ(s, qx, qy, qz + E) - this.solidAtXYZ(s, qx, qy, qz - E);
+			const l = Math.hypot(gx, gy, gz);
 			if (l < 1e-9) continue;
 			const k = (r - d) / l;
-			q[0] += g[0] * k;
-			q[1] += g[1] * k;
-			q[2] += g[2] * k;
+			qx += gx * k;
+			qy += gy * k;
+			qz += gz * k;
 			hit = true;
 		}
-		for (let i = 0; i < this.raised.length; i++) {
-			const d = this.plateAt(i, q);
+		const raised = this.raised;
+		for (let i = 0; i < raised.length; i++) {
+			const d = this.plateAtXYZ(i, qx, qy, qz);
 			if (d >= r) continue;
-			const g: V3 = [this.plateAt(i, [q[0] + E, q[1], q[2]]) - this.plateAt(i, [q[0] - E, q[1], q[2]]), this.plateAt(i, [q[0], q[1] + E, q[2]]) - this.plateAt(i, [q[0], q[1] - E, q[2]]), this.plateAt(i, [q[0], q[1], q[2] + E]) - this.plateAt(i, [q[0], q[1], q[2] - E])];
-			const l = Math.hypot(g[0], g[1], g[2]);
+			const gx = this.plateAtXYZ(i, qx + E, qy, qz) - this.plateAtXYZ(i, qx - E, qy, qz);
+			const gy = this.plateAtXYZ(i, qx, qy + E, qz) - this.plateAtXYZ(i, qx, qy - E, qz);
+			const gz = this.plateAtXYZ(i, qx, qy, qz + E) - this.plateAtXYZ(i, qx, qy, qz - E);
+			const l = Math.hypot(gx, gy, gz);
 			if (l < 1e-9) continue;
 			const k = (r - d) / l;
-			q[0] += g[0] * k;
-			q[1] += g[1] * k;
-			q[2] += g[2] * k;
+			qx += gx * k;
+			qy += gy * k;
+			qz += gz * k;
 			hit = true;
 		}
-		return hit ? [q[0] - p[0], q[1] - p[1], q[2] - p[2]] : null;
+		return hit ? [qx - p[0], qy - p[1], qz - p[2]] : null;
 	}
 	/**
 	 * The signed distance from a point to raised place i's plate as `levelAt` has it: its footprint out to its overhang
 	 * (less what is cut out of it), from its top down `TOP_DEPTH`. Negative inside.
 	 */
-	private plateAt(i: number, p: V3): number {
+	private plateAtXYZ(i: number, px0: number, py0: number, pz0: number): number {
 		const { at, top } = this.raised[i];
-		const box = (x0: number, x1: number, z0: number, z1: number) => {
-			const dx = Math.max(x0 - p[0], p[0] - x1);
-			const dz = Math.max(z0 - p[2], p[2] - z1);
-			return dx > 0 || dz > 0 ? Math.hypot(Math.max(dx, 0), Math.max(dz, 0)) : Math.max(dx, dz);
-		};
-		let h = box(at.x0, at.x1, at.z0, at.z1);
-		for (const o of at.out ?? []) h = Math.max(h, -box(o.x0, o.x1, o.z0, o.z1));
-		const dy = Math.max(top - TOP_DEPTH - p[1], p[1] - top);
+		const dx0 = Math.max(at.x0 - px0, px0 - at.x1);
+		const dz0 = Math.max(at.z0 - pz0, pz0 - at.z1);
+		let h = dx0 > 0 || dz0 > 0 ? Math.hypot(Math.max(dx0, 0), Math.max(dz0, 0)) : Math.max(dx0, dz0);
+		const outs = at.out;
+		if (outs) {
+			for (let j = 0; j < outs.length; j++) {
+				const o = outs[j];
+				const odx = Math.max(o.x0 - px0, px0 - o.x1);
+				const odz = Math.max(o.z0 - pz0, pz0 - o.z1);
+				const oh = odx > 0 || odz > 0 ? Math.hypot(Math.max(odx, 0), Math.max(odz, 0)) : Math.max(odx, odz);
+				if (-oh > h) h = -oh;
+			}
+		}
+		const dy = Math.max(top - TOP_DEPTH - py0, py0 - top);
 		return h > 0 || dy > 0 ? Math.hypot(Math.max(h, 0), Math.max(dy, 0)) : Math.max(h, dy);
 	}
 }

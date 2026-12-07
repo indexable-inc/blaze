@@ -340,7 +340,7 @@ function sideOn(a: Post, b: Post, from: number, to: number, y: number, solids: r
  * its bowed head stays over the fox's turned-away one.
  */
 const THORN_WORK: readonly [number, number] = [0.31, 0.61];
-const THORN_SIDE = 0.12;
+const THORN_SIDE = 0.14;
 const THORN_REACH = 0.6;
 /** A hand's way in to the paw, in the frame of a right hand (mirrored for the left): first out at its side and up, then in front at the paw's height. */
 const THORN_WAY: readonly [V3, V3] = [[0.12, 0.66, 0.58], [0.3, 0.64, 0.34]];
@@ -413,7 +413,7 @@ const THORN_ARMS_AHEAD = 0.9;
  * one line: a little way in of its hand there was half a turn of them, which `Give` eases by, and the hand swung
  * 0.3 m off the paw for a third of a second as it came in (hero-reach-check).
  */
-const THORN_WORK_POLE: V3 = [0, -1, 1];
+const THORN_WORK_POLE: V3 = [0, -0.7, 1];
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
 /**
  * Whether a body standing at (x, z), `r` wide and `h` tall, is in the way of the fire's mirror image. From this
@@ -3420,9 +3420,9 @@ export class Robot extends Walker {
 				if (this.pose) ({ at: this.thornAt, off: this.thornOff } = this.thornHold(ls, this.pose, this.thornAt, this.thornOff));
 				const g = this.thornGrips(body, ls)[this.thornAt];
 				const hold: V3 = [g[0], g[1], g[2] + ls * this.thornOff];
-				let work: V3 = [q[0] - 0.01, q[1] + 0.01, q[2] - ls * (2 * THORN_SIDE - THORN_GRIP * Math.cos(THORN_UNDER))];
-				// (The free hand comes in after the holding one has the paw.)
-				let kw = a === 'pawTake' ? smooth(0.5, D, at) : k;
+				let work: V3 = [q[0] + 0.015, q[1] + 0.015, q[2] - ls * (2 * THORN_SIDE - THORN_GRIP * Math.cos(THORN_UNDER) + 0.02)];
+				// (The free hand comes in after the holding one has the paw, lifting out along `THORN_WAY` before swinging in.)
+				let kw = a === 'pawTake' ? smooth(0.4, 0.85, at) : k;
 				// (How far along the way in each hand is: out of the way at the start of the take, back along it as it lets go.)
 				const go = a === 'pawTake' ? smooth(0.05, D - 0.1, at) : a === 'pawLet' ? 1 - smooth(0, 0.65 * D, at) : 1;
 				const goW = a === 'pawTake' ? smooth(0.5, D, at) : go;
@@ -3434,13 +3434,13 @@ export class Robot extends Walker {
 					const tug = smooth(T.tug, T.tug + 0.1, at) * (1 - smooth(T.tug + 0.15, T.show, at));
 					const show = smooth(T.tug + 0.1, T.show, at) * (1 - smooth(T.flick + 0.2, D, at));
 					const flick = smooth(T.flick, T.flick + 0.08, at) * (1 - smooth(T.flick + 0.25, D, at));
-					work = [work[0] - 0.01 * pinch - 0.05 * tug - 0.03 * show, work[1] + 0.01 * pinch - 0.01 * tug + 0.24 * show + 0.04 * flick, work[2] - ls * (0.02 * tug + 0.2 * show + 0.12 * flick)];
+					work = [work[0] - 0.01 * pinch - 0.03 * tug - 0.03 * show, work[1] + 0.01 * pinch - 0.01 * tug + 0.24 * show + 0.04 * flick, work[2] - ls * (0.05 * tug + 0.2 * show + 0.12 * flick)];
 					eyes = Math.max(eyes, 1 + 0.2 * smooth(0, 0.8, at) + 0.15 * show * (1 - flick));
 				} else if (a === 'bandageWrap') {
-					// (Round and round: down past the paw's far side and up past its near, never nearer the leg than the grip.)
+					// (Round and round the paw's sock: tilted along the bow and eased outward at the bottom so hand and elbow stay clear of the barrel.)
 					const w = Math.max(0, at - THORN.wrap.at) * 7.5;
 					const go = span(at, THORN.wrap.at - 0.2, THORN.wrap.at + THORN.wrap.long + 0.1, 0.2);
-					work = [work[0] + 0.035 * Math.cos(w) * go, work[1] + 0.05 * Math.sin(w) * go, work[2] - ls * (0.012 + 0.012 * Math.cos(w)) * go];
+					work = [work[0] + (0.015 + 0.025 * Math.cos(w) - 0.025 * Math.sin(w)) * go, work[1] + (0.015 + 0.04 * Math.sin(w)) * go, work[2] - ls * (0.015 + 0.01 * Math.cos(w) - 0.015 * Math.sin(w)) * go];
 					eyes = Math.max(eyes, 1.12);
 				} else if (a === 'pawLet') kw = 1 - smooth(0.6 * D, D, at);
 				if (a === 'pawLet') k = 1 - smooth(0.6 * D, D, at);
@@ -3537,7 +3537,7 @@ export class Robot extends Walker {
 				}
 				// (The hand's middle a grip's depth over the grip's middle: there the kettle hangs as it stood. It comes in
 				// over the kettle and down onto the grip as it closes, not up from beside it through the kettle.)
-				const over = 0.12 * (1 - smooth(0.5, 0.7, at));
+				const over = 0.13 * (1 - smooth(0.5, 0.7, at));
 				handTo([KETTLE_GRIP[0], KETTLE_GRIP[1] + GRIP - 0.02 + over + 0.14 * up, KETTLE_GRIP[2]], out);
 				// (Leant well in: it stands a hand's breadth back from the stove, `SPOTS.kettle`.)
 				lean += 0.34 * out - 0.1 * up;
@@ -4058,7 +4058,7 @@ export class Robot extends Walker {
 					const body = robotBody({ ...pose, lean: a[0], sway: a[1] });
 					return [xform(body, [0, 0.22, 0]), xform(body, [0, 0.36, 0])];
 				},
-				(p, _j, slack) => pushOut(p, BARREL_R - 0.005 + slack, walls, null),
+				(p, _j, slack) => pushOut(p, BARREL_R + 0.005 + slack, walls, null),
 				walls.solids.length > 0,
 				shift,
 			);
@@ -4497,6 +4497,8 @@ const headSupport = (() => {
 })();
 /** How far from the neck's base the head's mesh may reach, its ears' tips the furthest (`Fox.fitTail`'s box of solids). */
 const HEAD_REACH = FX.neck + 0.035 + 0.45;
+/** How near the ground (m, past `HEAD_SKIN`) the head as posed may come before its fit keeps it out of the ground. */
+const HEAD_GROUND_NEAR = 0.05;
 /** How far off a solid or the floor the head's mesh's places are kept (its fit's balls are points on the mesh). */
 const HEAD_SKIN = 0.003;
 /**
@@ -5104,7 +5106,9 @@ export class Fox extends Walker {
 	 */
 	private drawnFloorAt(p: V3): number {
 		const m = this.mover;
-		return m.level || m.flight ? this.floorAt(p) : drawnGroundAt(p[0], p[2]);
+		if (m.level || m.flight) return this.floorAt(p);
+		// Slab-edge safe: a bone's bottom edge between two support vertices can overhang a slab step by ~3 cm.
+		return Math.max(drawnGroundAt(p[0], p[2]), floorUnder(p[0], p[2], 0.035) - 0.035);
 	}
 	/**
 	 * How high the middle of a ball of radius `R` at `p` must be to touch no floor as drawn: on the ground, hull.ts
@@ -5220,7 +5224,7 @@ export class Fox extends Walker {
 	}
 	/** The tail as joints that give way, and where its root and the hips' heading were a step ago. */
 	// (Its tip goes no faster than four metres a second: a brush, not a whip.)
-	readonly tail = new Give([0.002, 0.0006, 0.0006, 0.002, 0.0006, 0.0006], 0.055);
+	readonly tail = new Give([0.002, 0.0006, 0.0006, 0.002, 0.0006, 0.0006], 0.055, true);
 	private tBase: V3 = [0, 0, 0];
 	private tHead = 0;
 	private tailScratch: M4[] = [];
@@ -5247,11 +5251,11 @@ export class Fox extends Walker {
 			foxBones(pose, this.tailScratch);
 			const want: [number, number] = [-Infinity, -Infinity];
 			for (const [bone, ends] of [[ABONE.foxChest, [0]], [ABONE.foxLFu, [0]], [ABONE.foxRFu, [0]], [ABONE.foxBelly, [0, 1]], [ABONE.foxHips, [1]], [ABONE.foxLHu, [1]], [ABONE.foxRHu, [1]]] as const) {
-				const sup = boneSupport(bone);
+				const sup = boneSupport(bone, bone === ABONE.foxHips);
 				const m = this.tailScratch[bone];
 				for (let k = 0; k < sup.length; k += 3) {
 					const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
-					const short = this.drawnFloorAt(p) + 0.002 - p[1];
+					const short = this.drawnFloorAt(p) + 0.003 - p[1];
 					for (const e of ends) want[e] = Math.max(want[e], short);
 				}
 			}
@@ -5262,7 +5266,28 @@ export class Fox extends Walker {
 			if (goal[0] <= cur[0] && goal[1] <= cur[1]) break;
 		}
 		// (Up at once: eased even over a few milliseconds, an eighth of a lift asked stayed in the ground for a step.)
-		for (const e of [0, 1]) this.lift0[e] = goal[e] > cur[e] ? goal[e] : ease(cur[e], goal[e], dt, 0.25);
+		const next: [number, number] = [
+			goal[0] > cur[0] ? goal[0] : ease(cur[0], goal[0], dt, 0.25),
+			goal[1] > cur[1] ? goal[1] : ease(cur[1], goal[1], dt, 0.25),
+		];
+		// When an end eases downward (e.g. near a slab edge), verify the eased height stays clear of the floor.
+		if (next[0] < cur[0] || next[1] < cur[1]) {
+			pose.lift = [next[0], next[1]];
+			foxBones(pose, this.tailScratch);
+			const want: [number, number] = [-Infinity, -Infinity];
+			for (const [bone, ends] of [[ABONE.foxChest, [0]], [ABONE.foxLFu, [0]], [ABONE.foxRFu, [0]], [ABONE.foxBelly, [0, 1]], [ABONE.foxHips, [1]], [ABONE.foxLHu, [1]], [ABONE.foxRHu, [1]]] as const) {
+				const sup = boneSupport(bone, bone === ABONE.foxHips);
+				const m = this.tailScratch[bone];
+				for (let k = 0; k < sup.length; k += 3) {
+					const p = xform(m, [sup[k], sup[k + 1], sup[k + 2]]);
+					const short = this.drawnFloorAt(p) + 0.003 - p[1];
+					for (const e of ends) want[e] = Math.max(want[e], short);
+				}
+			}
+			for (const e of [0, 1]) if (want[e] > 0) next[e] += want[e];
+		}
+		this.lift0[0] = next[0];
+		this.lift0[1] = next[1];
 		pose.lift = [this.lift0[0], this.lift0[1]];
 	}
 	/**
@@ -5312,6 +5337,18 @@ export class Fox extends Walker {
 		sim.hull.solidsNear([nb[0] - HEAD_REACH, nb[1] - HEAD_REACH, nb[2] - HEAD_REACH], [nb[0] + HEAD_REACH, nb[1] + HEAD_REACH, nb[2] + HEAD_REACH], hAmong);
 		const hOthers: Around = { solids: [], balls: around.balls, posts: around.posts };
 		const shrink = sim.plant.blind ? 0.6 : 1;
+		// (The ground is in no `hAmong`: it is near when the head as posed comes within `HEAD_GROUND_NEAR` of it, lying,
+		// curled or nose down; up on a raised place its plate is a solid of `hAmong`. Reject fast by the head's 0.30 m
+		// bounding sphere before allocating `headMesh`.)
+		const grounded =
+			hAmong.length === 0 &&
+			!robot &&
+			!sim.hull.levelAt(nb[0], nb[1], nb[2]) &&
+			(() => {
+				const fh = foxHead(nb, base.chestH, base.pitch, pose).head;
+				if (fh[13] >= floorUnder(fh[12], fh[14], 0.3 + HEAD_SKIN + HEAD_GROUND_NEAR)) return false;
+				return headMesh(fh, pose.jaw, pose.earL, pose.earR, shrink).some((p) => p[1] < floorUnder(p[0], p[2], HEAD_SKIN + HEAD_GROUND_NEAR));
+			})();
 		// (Each bone's places tried in one ball first: those it answers for need no test of their own, `headSure`. A
 		// place the fit asks about is one of the last few calls' points: `Give.fit` tests what it just posed.)
 		const tried: { pts: V3[]; sure: Uint8Array }[] = [];
@@ -5339,7 +5376,7 @@ export class Fox extends Walker {
 				const o = pushOut(pw, R, hOthers, sim.hull.levelAt(pw[0], pw[1], pw[2]) ? null : floorUnder(pw[0], pw[2], R));
 				return w ? (o ? ([w[0] + o[0], w[1] + o[1], w[2] + o[2]] as V3) : w) : o;
 			},
-			hAmong.length > 0 || robot,
+			hAmong.length > 0 || robot || grounded,
 			moved,
 		);
 		if (hd) {
@@ -5645,10 +5682,14 @@ export class Fox extends Walker {
 		this.snug = false;
 		if (this.posture !== 'stand') yield* this.settle('stand');
 	}
-	/** Full puddles: it goes round them when it can. */
+	/**
+	 * Full puddles, and what the robot has laid out or stood in the open grass (projects.ts `worksSoft(sim, true)`: the
+	 * spinner's mast once planted and parts laid out, without disturbing the fox's ways round the stone's starting parts;
+	 * the feeder post is already in `SOLIDS`): it goes round them when it can.
+	 */
 	protected soft(): Disc[] {
-		if (this.sim.wx.pool < 0.3) return [];
-		const out: Disc[] = [];
+		const out: Disc[] = worksSoft(this.sim, true);
+		if (this.sim.wx.pool < 0.3) return out;
 		for (const h of POOLS) {
 			const f = Math.sqrt(fillOf(h, this.sim.wx.pool));
 			if (f < 0.3) continue;

@@ -395,6 +395,11 @@ const REAR_PITCH = 1.15;
  * at, not tucked to the chest), `stretch` of their length, each swinging `swing` radians either way as it swipes.
  */
 const REAR_REACH = { angle: 0.95, stretch: 0.93, swing: 0.28 } as const;
+/**
+ * How far a lying fox's fore elbow keeps over the ground its paw is on (m, the elbow's middle: the upper leg's round
+ * underside reaches about 5 cm below it).
+ */
+const ELBOW_OVER = 0.055;
 const POLE_STAND_H: V3 = [-1, 0.5, 0];
 
 /**
@@ -526,7 +531,24 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 		const reach = (l1 + l2) * 0.985;
 		const dh = Math.hypot(ankle[0] - joint[0], ankle[2] - joint[2]);
 		if (dh < reach && air < 1) ankle[1] = Math.max(ankle[1], joint[1] - Math.sqrt(reach * reach - dh * dh));
-		const k = leg2(joint, ankle, l1, l2, pole);
+		let k = leg2(joint, ankle, l1, l2, pole);
+		// Lying, a fore elbow keeps `ELBOW_OVER` over the ground its paw is on: its bend is turned up (the pole raised,
+		// by as little as does it, found by halving) rather than the chest lifted, which with the paw held would only
+		// bring the elbow down toward the line from shoulder to paw (`Fox.fitBody` asked more every round and the
+		// trunk jumped). Weighed by how far it lies, so lying down and getting up move it smoothly.
+		const over = p.ground[i] + ELBOW_OVER;
+		if (front && wl > 0 && air === 0 && k.knee[1] < over) {
+			const at = (up: number) => leg2(joint, ankle, l1, l2, [pole[0], pole[1] + up, pole[2]]);
+			let lo = 0;
+			let hi = 4;
+			if (at(hi).knee[1] < over) lo = hi;
+			else for (let n = 0; n < 7; n++) {
+				const mid = (lo + hi) / 2;
+				if (at(mid).knee[1] < over) lo = mid;
+				else hi = mid;
+			}
+			k = at(hi * wl);
+		}
 		out[legBones[i][0]] = hang(joint, k.knee, fw);
 		out[legBones[i][1]] = hang(k.knee, k.foot, fw);
 		soles.push([k.foot[0], k.foot[1] - FX.ankle, k.foot[2]]);
@@ -547,15 +569,8 @@ export function foxBones(p: FoxPose, out: M4[]): FoxPoints {
 	// ---- tail ----
 	const tb = xform(hips, FX.tailBase);
 	const fl = scale(1, p.fluff, p.fluff);
-	// Three lengths, and a short link round each of the two joints that takes half the bend at either end: a curve,
-	// not two corners. (`tailTo` solves for this same chain.)
-	const [l1, l2, l3] = FX.tail;
-	const half = (i: number) => chain(rotY(p.tailYaw[i] / 2), rotZ(-p.tailUp[i] / 2));
-	const t1 = chain(translate(tb[0], tb[1], tb[2]), rotY(hH + p.tailYaw[0]), rotZ(-p.tailUp[0]));
-	const ta = chain(t1, translate(-(l1 - TAIL_LINK), 0, 0), half(1));
-	const t2 = chain(ta, translate(-2 * TAIL_LINK, 0, 0), half(1));
-	const tc = chain(t2, translate(-(l2 - 2 * TAIL_LINK), 0, 0), half(2));
-	const t3 = chain(tc, translate(-2 * TAIL_LINK, 0, 0), half(2));
+	const l3 = FX.tail[2];
+	const [t1, ta, t2, tc, t3] = tailFrames(tb, hH, p.tailYaw, p.tailUp);
 	out[ABONE.foxTail1] = mul(t1, fl);
 	out[ABONE.foxTailA] = mul(ta, fl);
 	out[ABONE.foxTail2] = mul(t2, fl);

@@ -29,6 +29,7 @@
  * hidden, the reader's presence (how much of the scene is on the screen, from the scroll: leaving it is a crossfade),
  * and a `hero-sound` event on the figure for client/home.ts to count. The AudioContext is made only inside a gesture.
  */
+import { getSharedAudioWorld } from '../audio-world';
 import { RIG } from './actors';
 import { type Frame, type View } from './engine';
 import { cameraAxes } from './frames';
@@ -509,7 +510,7 @@ export type Ear = {
 const KEY = 'bz.sound';
 const remembered = (): 'on' | 'off' | null => {
 	try {
-		const v = sessionStorage.getItem(KEY);
+		const v = localStorage.getItem(KEY) ?? sessionStorage.getItem(KEY);
 		return v === 'on' || v === 'off' ? v : null;
 	} catch {
 		return null;
@@ -517,6 +518,7 @@ const remembered = (): 'on' | 'off' | null => {
 };
 const remember = (v: 'on' | 'off') => {
 	try {
+		localStorage.setItem(KEY, v);
 		sessionStorage.setItem(KEY, v);
 	} catch {
 		// storage refused: the choice lasts this page only
@@ -580,7 +582,8 @@ export function heroEar(figure: HTMLElement): Ear {
 				if (!r.ok) throw new Error(`ear.ts: ${squirrelAt}: HTTP ${r.status}`);
 				return r.arrayBuffer();
 			});
-			sound = createHeroSound({ igniter, thorn, squirrel });
+			const shared = getSharedAudioWorld().ensureGraph() ?? undefined;
+			sound = createHeroSound({ shared, igniter, thorn, squirrel });
 			listener.reset();
 			// `?hero-sound-debug` lets a script ask what is sounding (`heroSound.debug()`).
 			if (new URLSearchParams(location.search).has('hero-sound-debug')) Object.assign(globalThis, { heroSound: sound });
@@ -607,7 +610,7 @@ export function heroEar(figure: HTMLElement): Ear {
 	// The first click or tap on the scene starts it, unless the visitor turned it off this visit.
 	const onScene = (e: MouseEvent) => {
 		const t = e.target;
-		if (t instanceof Node && buttons.some((b) => b.contains(t))) return;
+		if (t instanceof Node && (buttons.some((b) => b.contains(t)) || (t instanceof Element && t.closest('button.piano-toggle')))) return;
 		if (!sound && remembered() !== 'off') start('scene');
 	};
 	// Turned on earlier this visit: the browser still wants a gesture, so the first one anywhere starts it.

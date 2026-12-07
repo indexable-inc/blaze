@@ -44,8 +44,9 @@
  *                                          each file's statement lines, or why it cannot be probed; those lines as probed
  */
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { createInterface } from 'node:readline';
 
 const SITE = new URL('..', import.meta.url).pathname.replace(/\/$/, '');
 const HERE = import.meta.path;
@@ -194,7 +195,8 @@ const js = (text: string): string | null => {
 		return null;
 	}
 };
-const PROBE = /^[ \t]*__pcov\d+\[\d+\] = 1;\n/gm;
+// Bun.Transpiler folds round integers like 1000/10000 into scientific notation (1e3/1e4).
+const PROBE = /^[ \t]*__pcov\d+\[\d+(?:e\d+)?\] = 1;\n/gm;
 /** `src` with a probe at each statement line, or why it cannot be probed. */
 function probe(src: string, k: number): { code: string; lines: number[] } | { why: string } {
 	const lines = statementLines(lex(src));
@@ -220,10 +222,21 @@ function probe(src: string, k: number): { code: string; lines: number[] } | { wh
 
 // ---- the probes, in a part's process ----
 
+type ProbeFile = { rel: string; lines: number[]; ran: Uint8Array | null; base: Uint8Array | null; why?: string };
+type ProbeState = { files: ProbeFile[] };
+const probeGlobal = globalThis as unknown as { __partMapProbe?: ProbeState };
+
+function writeProbed(files: ProbeFile[], to: string) {
+	const out: Probed = {};
+	for (const f of files) out[f.rel] = f.ran ? { lines: f.lines, ran: f.lines.filter((n) => f.ran?.[n]) } : { lines: [], ran: [], whole: f.why };
+	writeFileSync(to, JSON.stringify(out));
+}
+
 if (process.env.PART_PROBE) {
 	const to = process.env.PART_PROBE;
 	const skip = new Set([HERE, process.argv[1]]);
-	const files: { rel: string; lines: number[]; ran: Uint8Array | null; why?: string }[] = [];
+	const files: ProbeFile[] = [];
+	probeGlobal.__partMapProbe = { files };
 	const g = globalThis as unknown as Record<string, Uint8Array>;
 	const esc = SITE.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	Bun.plugin({
@@ -235,21 +248,34 @@ if (process.env.PART_PROBE) {
 				const k = files.length;
 				const p = probe(src, k);
 				if ('why' in p) {
-					files.push({ rel: relative(SITE, path), lines: [], ran: null, why: p.why });
+					files.push({ rel: relative(SITE, path), lines: [], ran: null, base: null, why: p.why });
 					return { contents: src, loader: 'ts' };
 				}
 				const ran = new Uint8Array(src.split('\n').length + 2);
 				g[`__pcov${k}`] = ran;
-				files.push({ rel: relative(SITE, path), lines: p.lines, ran });
+				files.push({ rel: relative(SITE, path), lines: p.lines, ran, base: null });
 				return { contents: p.code, loader: 'ts' };
 			});
 		},
 	});
-	process.on('exit', () => {
-		const out: Probed = {};
-		for (const f of files) out[f.rel] = f.ran ? { lines: f.lines, ran: f.lines.filter((n) => f.ran?.[n]) } : { lines: [], ran: [], whole: f.why };
-		writeFileSync(to, JSON.stringify(out));
-	});
+	if (to !== 'worker') process.on('exit', () => writeProbed(files, to));
+}
+
+/** Snapshot module-load coverage once so each task in a persistent worker starts from the exact same baseline. */
+function captureProbeBase() {
+	const st = probeGlobal.__partMapProbe;
+	if (!st) return;
+	for (const f of st.files) if (f.ran && !f.base) f.base = f.ran.slice();
+}
+function resetProbe() {
+	const st = probeGlobal.__partMapProbe;
+	if (!st) return;
+	for (const f of st.files) if (f.ran && f.base) f.ran.set(f.base);
+}
+function flushProbe(to: string) {
+	const st = probeGlobal.__partMapProbe;
+	if (!st) return;
+	writeProbed(st.files, to);
 }
 
 // ---- the map ----
@@ -497,11 +523,89 @@ export function light(changed: Changed | undefined): boolean {
 	return true;
 }
 
-/** One part's process: `bun <script> <args>`, probed into `probed` when given. Its stdout, or null when it failed. */
-export async function runPart(script: string, args: string[], probed?: string): Promise<string | null> {
-	const child = Bun.spawn(['bun', ...(probed ? ['--preload', HERE] : []), script, ...args], { env: probed ? { ...process.env, PART_PROBE: probed } : undefined, stdout: 'pipe', stderr: 'inherit' });
-	const out = await new Response(child.stdout).text();
-	return (await child.exited) === 0 ? out : null;
+/** Default worker count for CPU-bound rehearsal pools: scales with available cores while leaving headroom. */
+export const DEFAULT_JOBS = Math.min(12, Math.max(6, Math.floor(availableParallelism() * 0.65)));
+
+const POOL_TAG = '@@POOL ';
+
+/** Persistent worker loop (`--worker`): reads `{ req, probe? }` JSON lines from stdin and writes `@@POOL <json>`. */
+export async function servePool<Req, Res>(handle: (req: Req) => Res): Promise<never> {
+	captureProbeBase();
+	const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+	for await (const line of rl) {
+		if (!line) continue;
+		const msg = JSON.parse(line) as { req: Req; probe?: string };
+		resetProbe();
+		const res = handle(msg.req);
+		if (msg.probe) flushProbe(msg.probe);
+		process.stdout.write(`${POOL_TAG}${JSON.stringify(res)}\n`);
+	}
+	process.exit(0);
+}
+
+/**
+ * Runs `tasks` across at most `jobs` persistent `--worker` Bun processes in LPT order (heaviest `weight` first),
+ * reusing each worker's module load, `layWorld()`/`Hull` setup, JIT warm-up, and (when `probed`) coverage probes.
+ */
+export async function runPool<Req, Res>(
+	script: string,
+	baseArgs: string[],
+	tasks: { label: string; req: Req; probe?: string; weight?: number }[],
+	jobs: number,
+	probed: boolean,
+): Promise<Res[]> {
+	if (!tasks.length) return [];
+	const order = tasks.map((_, i) => i).sort((a, b) => (tasks[b]!.weight ?? 0) - (tasks[a]!.weight ?? 0));
+	const results = new Array<Res>(tasks.length);
+	const workers = Math.min(Math.max(1, jobs), tasks.length);
+	let next = 0;
+
+	const runWorker = async () => {
+		const child = Bun.spawn(['bun', ...(probed ? ['--preload', HERE] : []), script, '--worker', ...baseArgs], {
+			env: probed ? { ...process.env, PART_PROBE: 'worker' } : undefined,
+			stdin: 'pipe',
+			stdout: 'pipe',
+			stderr: 'inherit',
+		});
+		const reader = child.stdout.getReader();
+		const dec = new TextDecoder();
+		let buf = '';
+		const readLine = async (): Promise<string | null> => {
+			for (;;) {
+				const nl = buf.indexOf('\n');
+				if (nl >= 0) {
+					const line = buf.slice(0, nl);
+					buf = buf.slice(nl + 1);
+					if (line.startsWith(POOL_TAG)) return line.slice(POOL_TAG.length);
+					continue;
+				}
+				const { done, value } = await reader.read();
+				if (done) return null;
+				buf += dec.decode(value, { stream: true });
+			}
+		};
+		try {
+			while (next < order.length) {
+				const idx = order[next++]!;
+				const task = tasks[idx]!;
+				child.stdin.write(`${JSON.stringify({ req: task.req, probe: task.probe })}\n`);
+				await child.stdin.flush();
+				const payload = await readLine();
+				if (payload === null) throw new Error(`worker exited early on "${task.label}"`);
+				results[idx] = JSON.parse(payload) as Res;
+			}
+		} finally {
+			try {
+				child.stdin.end();
+			} catch {}
+			reader.releaseLock();
+		}
+		const code = await child.exited;
+		if (code !== 0) throw new Error(`worker exited with code ${code}`);
+	};
+
+	await Promise.all(Array.from({ length: workers }, runWorker));
+	return results;
 }
 
 /** A whole run's recorder, or null (said) when there is no git work tree to key the map by. */

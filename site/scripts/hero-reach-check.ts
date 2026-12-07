@@ -40,7 +40,7 @@ import { robotBody, robotHead } from '../client/lib/hero/rig';
 import { layWorld } from '../client/lib/hero/scene';
 import { SOLIDS } from '../client/lib/hero/world';
 import { heavyProcess } from './heavy';
-import { CONTROLS, changedParts, light, readMap, recorder, runPart } from './part-map';
+import { CONTROLS, DEFAULT_JOBS, changedParts, light, readMap, recorder, runPool, servePool } from './part-map';
 import { type Part, robotActParts, sceneParts, spellPart, worksParts } from './hero-rehearsal';
 
 const arg = (name: string): string | undefined => {
@@ -52,8 +52,9 @@ const has = (name: string) => process.argv.includes(`--${name}`);
 const MISS = 0.05;
 /** How much worse an entry's p95 may come out before the ratchet fails (metres): an act's draws moved by a change elsewhere. */
 const SLACK = 0.01;
-/** How many processes run the parts at once. */
-const JOBS = 6;
+/** How many persistent worker processes run the parts at once. */
+const JOBS = Math.max(1, Number(arg('jobs') ?? DEFAULT_JOBS));
+const WORKER = has('worker');
 const BASELINE = new URL('./hero-reach-baseline.json', import.meta.url).pathname;
 const PLANT = arg('plant');
 if (PLANT && PLANT !== 'reach') throw new Error(`--plant: reach (got ${PLANT})`);
@@ -136,7 +137,11 @@ if (CHANGED?.run?.size === 0) {
 /** A partial run of a few parts, and each of its parts' processes, takes no heavy slot (part-map.ts `light`). */
 const LIGHT = light(CHANGED);
 // One of the Mac's heavy slots while this runs (none more when a run that holds one started it): scripts/heavy.ts.
-if (!LIGHT) await heavyProcess('hero-reach-check');
+if (!LIGHT && !WORKER) await heavyProcess('hero-reach-check');
+
+if (WORKER) {
+	await servePool<number, Entry[]>((idx) => measure(PARTS[idx]!));
+}
 
 // One part, as one of the processes that run them: its entries as JSON on the last line.
 const ONE = arg('one');
@@ -207,17 +212,19 @@ const t0 = performance.now();
 const base: Baseline | null = has('ratchet') ? await Bun.file(BASELINE).json() : null;
 /** A whole ratchet that passes records the map (scripts/part-map.ts): every part run probed. */
 const RECORD = base && !PARTIAL && !PLANT ? recorder(MAP, import.meta.path, PARTS.map((p) => p.name), `seed ${SEED}`) : null;
-const runs: Entry[][] = [];
-let next = 0;
-const worker = async () => {
-	while (next < todo.length) {
-		const i = todo[next++];
-		const out = await runPart(import.meta.path, ['--one', String(i), '--seed', String(SEED), ...(PLANT ? ['--plant', PLANT] : []), ...(LIGHT ? ['--light'] : [])], RECORD?.probe((PARTS[i] as Part).name));
-		if (out === null) throw new Error(`hero-reach-check: part "${PARTS[i].name}" failed`);
-		runs[i] = JSON.parse(out.trim().split('\n').at(-1) as string) as Entry[];
-	}
-};
-await Promise.all(Array.from({ length: JOBS }, worker));
+const tasks = todo.map((i) => ({
+	label: PARTS[i]!.name,
+	req: i,
+	probe: RECORD?.probe(PARTS[i]!.name),
+	weight: PARTS[i]!.secs,
+}));
+const runs = await runPool<number, Entry[]>(
+	import.meta.path,
+	['--seed', String(SEED), ...(PLANT ? ['--plant', PLANT] : []), ...(LIGHT ? ['--light'] : [])],
+	tasks,
+	JOBS,
+	Boolean(RECORD),
+);
 const now = runs.flat();
 const byKey = new Map(now.map((e) => [e.key, e]));
 console.log(`hero-reach-check: ${todo.length} parts, ${now.length} act hands, ${now.reduce((a, e) => a + e.steps, 0)} steps measured in ${((performance.now() - t0) / 1000).toFixed(1)} s (seed ${SEED}${PLANT ? `, planted ${PLANT}` : ''})`);
