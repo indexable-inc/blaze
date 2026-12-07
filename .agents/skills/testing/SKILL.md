@@ -1,6 +1,6 @@
 ---
 name: testing
-description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; **No Unit-Tested Islands & failing-e2e-first** across every domain (compiler passes, runtime subsystems, transports, CLI, UI) — every new production pass/driver/handler must have a live non-test caller (`blaze::test_only`), never silently discard decision/session values (`#[blaze::linear]`/`#[must_use]`), never ship hardcoded stub callbacks (e.g. always-`NotFound` probes), and prove every shipped feature red->green end-to-end through its real production entry point rather than isolated helper unit tests; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before starting any cross-layer feature, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
+description: "How blaze tests and formally verifies its own code, the one home for it: few tests, each for hard-to-verify logic behind a stable interface; **No Unit-Tested Islands & failing-e2e-first** across every domain (compiler passes, runtime subsystems, transports, CLI, UI) — every new production pass/driver/handler must have a live non-test caller (`blaze::test_only`), never silently discard decision/session values (`#[blaze::linear]`/`#[must_use]`), never ship hardcoded stub callbacks (e.g. always-`NotFound` probes), and prove every shipped feature red->green end-to-end through its real production entry point rather than isolated helper unit tests; property tests, differential fuzzing, and deterministic simulation tests (DST) on blaze's own engine, `blaze-sim` (a case is a function of one tape of choices, shrunk and replayed; hostile-scale tiny caps via `SimLimits`/`Tape::tiny_cap`/`Tape::tiny_cap_or_shipped` + typed reach points so every seed crosses rollovers/splits/evictions/compactions; and durable-storage fault injection via `StorageFaultSwarm`/`StorageFault`/`StorageFaultPoint` for missing old segments/indexes, torn tails, stale manifests, reordered syncs, and mid-GC crash recovery), which replaces Hegel; `blaze_core::sim::Sim` (virtual clock, shuffled completions, failure injection, crashes that tear unsynced writes) for blaze-core's effects and `blaze-check` for interleaved atomics; an invariant oracle with planted-bug controls and tape replay; sans-IO cores as the precondition; round-trip tests for persisted state; testing a causal claim by removing the cause; and Blaze's 3-tier formal verification strategy (99% Blaze type-system proofs, ~1% `requires`/`ensures` + `crates/blaze-verify` feeding `Op::Assume`, ~0.01% Lean 4 ONLY for zero-TCB checkers like `BinaryVerifier` and Lean->Rust generated tables — never hand-mirroring compiler passes). What a persisted type is and where memory lives are the `memory-and-data` skill. Proof for concurrent, durable, crash-recovering, billing and data-deletion code is a DST, never a code review. Load before writing or changing a test, Lean proof, or `requires`/`ensures` contract, before starting any cross-layer feature, before changing anything concurrent, persisted, crash-recovering, billing or data-deleting (the store, the certificate, the profile history, a lock-free structure, a ring), and before claiming such code is correct."
 ---
 
 # Testing blaze
@@ -35,34 +35,45 @@ also gets a DST (`dst-not-review`) that crashes it at every point and checks the
 
 Code that is concurrent (atomics, locks, lock-free rings, two threads or processes sharing state),
 durable (anything written to disk that must survive), crash-recovering, billing or data-deleting is
-proven by a deterministic simulation test (DST): one test on blaze's own engine (`blaze_sim::check`)
-that draws an operation sequence, the fault classes to turn on, crash points and schedules from one
-tape, runs the code as a sans-IO core in the simulation (`blaze_core::sim::Sim` for blaze-core's
-effects; `blaze-check` where two threads' atomics must interleave), and checks an oracle that states
-the invariant ("every row recorded appears exactly once after any crash"), with planted-bug controls
-the oracle must catch and a failing tape that replays. A code review is not evidence that such code
-is right: it finds candidates, and each one it finds becomes a case the DST must catch before the
-fix lands. A Lean proof or a model check is evidence on top of the DST, never in place of it. A
-change to such code without a DST that covers it is unfinished, whoever reviewed or proved it. The
-same simulation is the default for any behaviour over time (an edit after a build, a restart, a
-crash, two requests at once, a file replaced under a watcher, a cache hit after a key change, a
-retry, a timeout): write the test against the sans-IO core driven by `blaze_core::sim::Sim` (virtual
-clock, a simulated filesystem and network that can be slow, fail, tear or reorder, crashes at any
-step), not against a spawned blaze process, real files, real sleeps or real threads. Such a test is
-declarative (the steps and what must hold after each), runs under many seeds, and prints the seed
-and the step on failure so it replays exactly. For incremental behaviour the shape is the revision
-test: a small project and a sequence of source revisions with state kept between them, asserting
-after each what was redone, what was reused, and that the result equals a clean build of that
-revision byte for byte. Reach for a real process only for what a kernel alone can show (the order
-file events really arrive in, executing a built program, signals, code signing, a real socket), keep
-those tests few, and say in each which fact needed the real thing. Code that cannot run under the
-simulation (it starts threads, opens sockets, reads the clock, spawns a process or touches the
-filesystem directly) breaks `sans-io-cores`: cut the seam as part of the change, or record exactly
-what blocks it and where, and never paper over it with a slower, flakier end-to-end test. A bug
-found by hand or in production gets a simulated reproduction before its fix, minimized to the
-smallest revision sequence or transcript that shows it. Prefer a property over examples, a reference
-model over assertions about internals, and comparison with a clean build over expected output typed
-by hand.
+proven by a deterministic simulation test (DST): one test on blaze's own engine (`blaze_sim::check`
+/ `blaze_sim::simulate`) that draws an operation sequence, hostile tiny limits, the fault classes to
+turn on, crash points and schedules from one tape, runs the code as a sans-IO core in the simulation
+(`blaze_core::sim::Sim` for blaze-core's effects; `blaze-check` where two threads' atomics must
+interleave), and checks an oracle that states the invariant ("every row recorded appears exactly
+once after any crash"), with planted-bug controls (`plants!`, `controls`) the oracle must catch and
+a failing tape that replays. **Hostile-scale / tiny-cap mandate:** Every DST for bounded storage,
+segments, WALs, rings, caches, or batchers MUST parameterize its caps and limits down to tiny
+boundary-crossing values (e.g. `64 B–4 KiB` byte caps or `1–4` slots via `blaze_sim::{SimLimits,
+Limits}` and `Tape::tiny_cap` / `Tape::tiny_cap_or_shipped`) paired with typed reach points
+(`points!`, `Config::must_reach_points`) so EVERY run triggers rollovers, multi-segment splits,
+evictions, and compactions — never test a production cap such as 4 GiB only with 4 GiB.
+**Missing-artifact & torn-state fault injection mandate:** Every durable store DST MUST inject
+missing/evicted old files, segments, or indexes, torn unsynced tail writes, stale manifest roots,
+reordered syncs, and mid-GC/compaction crash + restart recovery cycles
+(`blaze_sim::storage::{StorageFaultSwarm, StorageFault, StorageFaultPoint}` and/or
+`blaze_core::sim::Sim::{delete, rot, crash, every_cut}`), with planted-bug controls proving the
+oracle catches every missing safeguard. A code review is not evidence that such code is right: it
+finds candidates, and each one it finds becomes a case the DST must catch before the fix lands. A
+Lean proof or a model check is evidence on top of the DST, never in place of it. A change to such
+code without a DST that covers it is unfinished, whoever reviewed or proved it. The same simulation
+is the default for any behaviour over time (an edit after a build, a restart, a crash, two requests
+at once, a file replaced under a watcher, a cache hit after a key change, a retry, a timeout): write
+the test against the sans-IO core driven by `blaze_core::sim::Sim` (virtual clock, a simulated
+filesystem and network that can be slow, fail, tear or reorder, crashes at any step), not against a
+spawned blaze process, real files, real sleeps or real threads. Such a test is declarative (the
+steps and what must hold after each), runs under many seeds, and prints the seed and the step on
+failure so it replays exactly. For incremental behaviour the shape is the revision test: a small
+project and a sequence of source revisions with state kept between them, asserting after each what
+was redone, what was reused, and that the result equals a clean build of that revision byte for
+byte. Reach for a real process only for what a kernel alone can show (the order file events really
+arrive in, executing a built program, signals, code signing, a real socket), keep those tests few,
+and say in each which fact needed the real thing. Code that cannot run under the simulation (it
+starts threads, opens sockets, reads the clock, spawns a process or touches the filesystem directly)
+breaks `sans-io-cores`: cut the seam as part of the change, or record exactly what blocks it and
+where, and never paper over it with a slower, flakier end-to-end test. A bug found by hand or in
+production gets a simulated reproduction before its fix, minimized to the smallest revision sequence
+or transcript that shows it. Prefer a property over examples, a reference model over assertions
+about internals, and comparison with a clean build over expected output typed by hand.
 
 ## invariants-are-stated (rule 53)
 
@@ -230,6 +241,31 @@ A DST runs real blaze code (not a model of it) against a simulated machine whose
 drawn: when a completion arrives, which effect fails, where the power goes out, which thread
 runs next. The engine searches those choices, shrinks a failure to the smallest run that still
 fails, and replays it exactly.
+
+### Hostile-scale tiny caps & storage fault injection (`blaze-sim`)
+
+Never test a production cap (like a 4 GiB segment or 4096-slot cache) only at production scale,
+and never write a durable-store DST that omits missing artifacts, torn tails, stale roots, or
+mid-GC crashes:
+
+- **Hostile tiny limits (`blaze_sim::{SimLimits, Limits}`, `Tape::tiny_cap`, `Tape::tiny_cap_or_shipped`):**
+  Every bounded store, segment log, WAL, ring, cache, or batcher takes its caps as a value struct
+  (never a hardcoded `const`) and draws tiny boundary-crossing values (`64 B..=4 KiB` bytes,
+  `1..=4` slots) via `SimLimits::draw_hostile(tape)` / `tape.tiny_cap(min, max, label)` /
+  `tape.tiny_cap_or_shipped(shipped, min, hostile_max, label)` so every seed triggers rollovers,
+  multi-segment splits, evictions, and compactions while still exercising `SHIPPED` on a slice of
+  seeds. Pair every cap with a typed reach point (`points!`, `Config::must_reach_points`) so a
+  run that never crossed the boundary fails by name (`Verdict::Unreached`).
+- **Missing-artifact & torn-state fault injection (`blaze_sim::storage`):**
+  Every durable-store DST draws a swarm via `StorageFaultSwarm::draw(tape)` and injects faults
+  through `swarm.draw_fault(tape, state)` + `fault.apply(&mut target, tape)` (implementing
+  `StorageFaultTarget`) covering all five durable-storage fault classes:
+  `MissingArtifact` (externally unlinked/evicted old segment or index), `TornTail` (byte- or
+  512 B sector-truncated unsynced tail), `StaleManifestRoot` (lagging/reverted manifest root),
+  `ReorderedSync` (later sync durable ahead of an earlier unsynced write), and `CrashMidGc`
+  (power loss mid-GC/compaction + crash-recovery reopen). Require `<StorageFaultPoint as Point>::IDS`
+  in `Config::must_reach_points` and add planted-bug controls (`plants!`, `controls`) proving the
+  oracle catches each missing safeguard. Worked example: `crates/blaze-sim/src/tests/storage.rs`.
 
 ### What exists today: `blaze_core::sim::Sim`
 

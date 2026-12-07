@@ -181,19 +181,21 @@ multiple actionable gaps surface across disjoint areas — across (1) user criti
 feedback, (2) benchmark, profile, or dogfooding gaps, and (3) follow-up fixes, PR/CI findings, or
 sibling-class sweeps. Briefly note any tradeoff, immediately launch ALL best long-term SOTA fixes in
 parallel subagents across disjoint paths/branches, verify once, and admin-merge unprompted (stopping
-only for truly irreversible or security/billing-boundary decisions). **Merge-Train batching:**
-Parallel worker lanes run ONLY fast crate-local unit tests and commit cleanly on their branch —
-NEVER duplicate `blaze-cli --release` builds, Rule-68 smokes, or per-branch PRs across parallel
-workers. Instead, ONE dedicated **merge-train integrator** subagent combines all staged cars onto
-`origin/main` in ONE shared warm store, runs ONE release build + combined verification + ONE
-exact-tree Rule-68 `blaze-smoke 2`, admin-merges the batch PR, refreshes installed binaries, marks
-the batch done via `blaze run -q -p scripts --bin tasks -- '{"command": "done", ...}'` (or the live
+only for truly irreversible or security/billing-boundary decisions). **Write code in parallel, build
+once on ONE warm builder / merge-train (default):** Parallel coding lanes write code in parallel
+across disjoint files/branches (running at most fast crate-local checks/unit tests, or strictly
+write-only for coupled changes) and commit cleanly — NEVER duplicate `blaze-cli --release` builds,
+cold full-workspace builds, Rule-68 smokes, or per-branch PRs across parallel workers. Instead, ONE
+dedicated **warm builder / merge-train integrator** subagent combines all staged cars onto
+`origin/main` in ONE shared warm store, builds once, runs combined verification + ONE exact-tree
+Rule-68 `blaze-smoke 2`, admin-merges the batch PR, refreshes installed binaries, marks the batch
+done via `blaze run -q -p scripts --bin tasks -- '{"command": "done", ...}'` (or the live
 Git-attested task coordinator), and cleans up merged branches/worktrees. For coupled work on
 disjoint files in one directory (`sota-first`, `fan-out-write-only`, `one-directory-for-lanes`), fan
 out write-only coding lanes in one parallel sweep with zero intermediate per-lane builds and have
-the verifier/integrator build and test the combined tree once at the end. There is no cap on the
-number of lanes: what limits them is disjoint files. A lane that finds itself appending to a list
-every other lane appends to has found a duplicated fact: say so, and the list becomes one
+the single warm verifier/integrator build and test the combined tree once at the end. There is no
+cap on the number of lanes: what limits them is disjoint files. A lane that finds itself appending
+to a list every other lane appends to has found a duplicated fact: say so, and the list becomes one
 declaration. Do not give one lane a numbered list of pieces that do not depend on each other, and do
 not stage intermediate piecemeal waves when the full ideal end-state can be written in one parallel
 sweep. When you say a piece is "queued", "next" or "when a lane frees up", and nothing it needs is

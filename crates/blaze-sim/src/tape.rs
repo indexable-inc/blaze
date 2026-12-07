@@ -939,6 +939,72 @@ impl Tape {
         self.span("limits", L::draw)
     }
 
+    /// A hostile-scale cap inside `min..=max` biased hard to tiny boundary-crossing values (`min`,
+    /// `min + 1`, `2 * min`, `4 * min`, logarithmic/power-of-two steps, and `max`) so every DST
+    /// seed triggers rollovers, multi-segment splits, evictions, and compactions.
+    ///
+    /// Calm (`0`) is `min`, so shrinking converges to the tightest failing cap. When `min == max`,
+    /// nothing is drawn and `min` is returned. Panics naming `label` if `min > max`.
+    pub fn tiny_cap<T: Int>(&self, min: T, max: T, label: &'static str) -> T {
+        let (low, high) = (min.to_ordered(), max.to_ordered());
+        assert!(
+            low <= high,
+            "the tiny cap `{label}`: its minimum is above its maximum"
+        );
+        if low == high {
+            return min;
+        }
+        let kind = self.below(crate::limits::TINY_CAP_KINDS, label);
+        let value = match crate::limits::tiny_cap_of_kind(kind, low, high) {
+            crate::limits::TinyCapChoice::Fixed(value) => value,
+            crate::limits::TinyCapChoice::Uniform => self.ordered_in(low, high, label),
+            crate::limits::TinyCapChoice::LogScale => {
+                let span = high - low;
+                let bits = u64::from(u128::BITS - span.leading_zeros());
+                let exp = self.below(bits + 1, label);
+                if exp == 0 {
+                    low
+                } else {
+                    let band_hi = if exp >= u64::from(u128::BITS) {
+                        span
+                    } else {
+                        ((1u128 << exp) - 1).min(span)
+                    };
+                    let band_lo = if exp == 1 { 1 } else { (1u128 << (exp - 1)).min(band_hi) };
+                    low + self.ordered_in(band_lo, band_hi, label)
+                }
+            }
+        };
+        T::from_ordered(value)
+    }
+
+    /// Draws a cap biased 7/8 of the time into the hostile tiny range `min..=hostile_max` (via
+    /// [`Tape::tiny_cap`]) and 1/8 of the time at `shipped`, so production-sized limits (such as a
+    /// 4 GiB segment cap) cross rollovers on nearly every seed while `shipped` is still exercised.
+    ///
+    /// Calm (`0`) lands on `min`. Panics naming `label` unless `min <= hostile_max <= shipped`.
+    pub fn tiny_cap_or_shipped<T: Int>(
+        &self,
+        shipped: T,
+        min: T,
+        hostile_max: T,
+        label: &'static str,
+    ) -> T {
+        let (low, cap_hi, prod) = (min.to_ordered(), hostile_max.to_ordered(), shipped.to_ordered());
+        assert!(
+            low <= cap_hi && cap_hi <= prod,
+            "the limit `{label}`: expected min <= hostile_max <= shipped"
+        );
+        if low == prod {
+            return shipped;
+        }
+        if self.below(8, label) == 7 {
+            shipped
+        } else {
+            self.tiny_cap(min, hostile_max, label)
+        }
+    }
+
     /// Ends the case as not counted: sets `discarded` and panics.
     #[blaze::noalloc]
     pub fn discard(&self) -> ! {

@@ -17,8 +17,12 @@
 //!   plants. Typed (D165): [`controls`] over a [`plants!`] enum, each plant naming the invariant
 //!   of the oracle's error type it must trip ([`Broken`]); the text form [`control`](fn@control)
 //!   is deprecated.
-//! - [`limits`]: a component's caps drawn by a simulation ([`Limits`], `Tape::limit`) and typed
-//!   reach points ([`points!`], `Tape::reach`, `Config::must_reach_points`).
+//! - [`limits`]: a component's caps drawn by a simulation ([`Limits`], [`SimLimits`],
+//!   `Tape::limit`, `Tape::tiny_cap`, `Tape::tiny_cap_or_shipped`) and typed reach points
+//!   ([`points!`], `Tape::reach`, `Config::must_reach_points`).
+//! - [`storage`]: durable-storage fault and corruption injection helpers ([`StorageFaultSwarm`],
+//!   [`StorageFault`], [`StorageFaultPoint`], [`StorageFaultTarget`]) for missing artifacts, torn
+//!   tail writes, stale manifest roots, reordered syncs, and mid-GC crash recovery.
 //! - [`kind`]: a test's kind in its path ([`kind_test!`]), and [`simulate`], a simulation's entry
 //!   point, which fails a draw that never varied.
 //! - [`draw`]: the draws tests need beyond the tape's own (floats, text, maps, options), built
@@ -84,6 +88,7 @@ pub mod search;
 pub mod formal;
 pub mod shape;
 pub mod shrink;
+pub mod storage;
 pub mod tape;
 pub mod text;
 
@@ -97,8 +102,12 @@ pub use control::{
     controls,
 };
 pub use kind::{Kind, simulate};
-pub use limits::{Limits, Point, PointId};
+pub use limits::{Limits, Point, PointId, SimLimits, tiny_cap};
 pub use observe::ObserveMode;
+pub use storage::{
+    STORAGE_SECTOR_BYTES, StorageFault, StorageFaultKind, StorageFaultPoint, StorageFaultState,
+    StorageFaultSwarm, StorageFaultTarget, TearGranularity,
+};
 pub use differ::{Answer, Approved, Differ, Pair, Side, differ, differ_all};
 pub use any_in::AnyIn;
 pub use draw::Any;

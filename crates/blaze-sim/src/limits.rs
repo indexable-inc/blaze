@@ -173,3 +173,132 @@ pub(crate) fn limit_of_kind(kind: u64, smallest: u128, shipped: u128) -> Option<
         _ => Some(shipped),
     }
 }
+
+/// The kinds of `Tape::tiny_cap`'s choice: sixteen, so the choice is one `below(16)`.
+pub(crate) const TINY_CAP_KINDS: u64 = 16;
+
+/// How `Tape::tiny_cap` resolves a drawn kind into a boundary-crossing cap inside `min..=max`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TinyCapChoice {
+    /// A fixed boundary value (calm `min`, `min + 1`, `2x`, `4x`, or `max`).
+    Fixed(u128),
+    /// Draw across logarithmic / power-of-two scales inside `min..=max` so byte caps like
+    /// `64..=4096` reliably exercise `64`, `128`, `256`, `512`, `1 KiB`, `2 KiB`, and `4 KiB`.
+    LogScale,
+    /// Draw uniformly across `min..=max`.
+    Uniform,
+}
+
+/// Maps `kind` (below [`TINY_CAP_KINDS`]) into a hostile-scale cap choice in `min..=max`
+/// (`min < max`). Calm (`0`) is `min`, so shrinking converges to the tightest failing cap.
+#[blaze::pure]
+#[blaze::nopanic]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+pub(crate) fn tiny_cap_of_kind(kind: u64, min: u128, max: u128) -> TinyCapChoice {
+    match kind {
+        0..=4 => TinyCapChoice::Fixed(min),
+        5..=7 => TinyCapChoice::Fixed(min.saturating_add(1).min(max)),
+        8..=9 => TinyCapChoice::Fixed(min.saturating_mul(2).max(min.saturating_add(2)).min(max)),
+        10..=11 => TinyCapChoice::Fixed(min.saturating_mul(4).max(min.saturating_add(3)).min(max)),
+        12..=13 => TinyCapChoice::LogScale,
+        14 => TinyCapChoice::Uniform,
+        _ => TinyCapChoice::Fixed(max),
+    }
+}
+
+/// Draws a hostile-scale tiny cap inside `min..=max` biased toward tight boundaries (`min`,
+/// `min + 1`, `2 * min`, `4 * min`, logarithmic/power-of-two steps, and `max`) so every DST seed
+/// crosses rollovers, multi-segment splits, evictions, and compactions.
+///
+/// Shorthand for [`Tape::tiny_cap`].
+pub fn tiny_cap<T: crate::tape::Int>(tape: &Tape, min: T, max: T, label: &'static str) -> T {
+    tape.tiny_cap(min, max, label)
+}
+
+/// Reusable hostile-scale limits bundle for bounded storage, segmented logs, rings, caches, and
+/// batchers.
+///
+/// Production caps (such as a 4 GiB segment or 4096-slot cache) are almost never crossed by a
+/// short simulation; drawing [`SimLimits`] via [`SimLimits::draw_hostile`] or [`Tape::limits`]
+/// biases caps down to tiny boundary-crossing values (`64 B..=4 KiB` bytes, `1..=4` slots) so
+/// every DST seed exercises rollovers, splits, evictions, and compactions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SimLimits {
+    /// Max bytes per segment / WAL / slab before rollover (`64..=4096` in hostile mode).
+    pub segment_bytes: u64,
+    /// Max live segments / rings retained before eviction or compaction (`1..=4` in hostile mode).
+    pub max_segments: usize,
+    /// Max items buffered in one flush / compaction batch (`1..=4` in hostile mode).
+    pub batch_items: usize,
+    /// Max entries held in an in-memory index / cache before eviction (`1..=4` in hostile mode).
+    pub cache_slots: usize,
+}
+
+impl SimLimits {
+    /// Tightest legal hostile-scale limits (what the calm tape draws).
+    pub const HOSTILE_MIN: SimLimits =
+        SimLimits { segment_bytes: 64, max_segments: 1, batch_items: 1, cache_slots: 1 };
+
+    /// Upper bound of the default hostile-scale range (`64 B..=4 KiB`, `1..=4` slots).
+    pub const HOSTILE_MAX: SimLimits =
+        SimLimits { segment_bytes: 4096, max_segments: 4, batch_items: 4, cache_slots: 4 };
+
+    /// Representative production-scale limits (4 GiB segment cap, 64 segments, 1024-item batch,
+    /// 4096 cache slots) exercised on a slice of seeds via [`Limits::draw`].
+    pub const SHIPPED: SimLimits = SimLimits {
+        segment_bytes: 4 * 1024 * 1024 * 1024,
+        max_segments: 64,
+        batch_items: 1024,
+        cache_slots: 4096,
+    };
+
+    /// Draws strictly hostile-scale limits inside `HOSTILE_MIN..=HOSTILE_MAX` so every seed
+    /// crosses rollovers, splits, evictions, and compactions.
+    pub fn draw_hostile(tape: &Tape) -> SimLimits {
+        SimLimits::draw_between(tape, SimLimits::HOSTILE_MIN, SimLimits::HOSTILE_MAX)
+    }
+
+    /// Draws hostile-scale limits inside a caller-chosen `min..=max` envelope.
+    pub fn draw_between(tape: &Tape, min: SimLimits, max: SimLimits) -> SimLimits {
+        tape.span("sim limits", |tape| SimLimits {
+            segment_bytes: tape.tiny_cap(min.segment_bytes, max.segment_bytes, "segment bytes"),
+            max_segments: tape.tiny_cap(min.max_segments, max.max_segments, "max segments"),
+            batch_items: tape.tiny_cap(min.batch_items, max.batch_items, "batch items"),
+            cache_slots: tape.tiny_cap(min.cache_slots, max.cache_slots, "cache slots"),
+        })
+    }
+}
+
+impl Limits for SimLimits {
+    const SHIPPED: SimLimits = SimLimits::SHIPPED;
+
+    fn draw(tape: &Tape) -> SimLimits {
+        SimLimits {
+            segment_bytes: tape.tiny_cap_or_shipped(
+                SimLimits::SHIPPED.segment_bytes,
+                SimLimits::HOSTILE_MIN.segment_bytes,
+                SimLimits::HOSTILE_MAX.segment_bytes,
+                "segment bytes",
+            ),
+            max_segments: tape.tiny_cap_or_shipped(
+                SimLimits::SHIPPED.max_segments,
+                SimLimits::HOSTILE_MIN.max_segments,
+                SimLimits::HOSTILE_MAX.max_segments,
+                "max segments",
+            ),
+            batch_items: tape.tiny_cap_or_shipped(
+                SimLimits::SHIPPED.batch_items,
+                SimLimits::HOSTILE_MIN.batch_items,
+                SimLimits::HOSTILE_MAX.batch_items,
+                "batch items",
+            ),
+            cache_slots: tape.tiny_cap_or_shipped(
+                SimLimits::SHIPPED.cache_slots,
+                SimLimits::HOSTILE_MIN.cache_slots,
+                SimLimits::HOSTILE_MAX.cache_slots,
+                "cache slots",
+            ),
+        }
+    }
+}
