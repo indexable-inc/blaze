@@ -62,7 +62,7 @@ for (const cmd of document.querySelectorAll<HTMLElement>('code.cmd[data-copy]'))
 			say('Selected. Copy it with your keyboard.', 'selected');
 			return;
 		}
-		say(done?.textContent ?? 'Copied.', 'copied');
+		say(done?.textContent ?? 'Copied', 'copied');
 		// The plate lights for a moment (styles/home.css `data-lit`; nothing where motion is reduced): restarted on each copy.
 		cmd.removeAttribute('data-lit');
 		void cmd.offsetWidth;
@@ -95,7 +95,7 @@ function selectInstallOs(os: string): void {
 		if (!cmd) continue;
 		const nextCmd = picked.dataset.cmd ?? '';
 		const nextPrompt = picked.dataset.prompt ?? '$ ';
-		const nextDone = picked.dataset.done ?? 'Copied.';
+		const nextDone = picked.dataset.done ?? 'Copied';
 		cmd.dataset.copy = nextCmd;
 		cmd.setAttribute('aria-label', `Copy the install command: ${nextCmd}`);
 		const promptEl = cmd.querySelector<HTMLElement>('.cmd-prompt');
@@ -610,18 +610,14 @@ if (board) {
 		cargoEl: el.querySelector<HTMLElement>('[data-v="cargo"]'),
 		blazeEl: el.querySelector<HTMLElement>('[data-v="blaze"]'),
 	}));
+	const boardRun = board.querySelector<HTMLElement>('.board-run');
 	const runBtn = board.querySelector<HTMLButtonElement>('button[data-run]');
 	const runLabel = board.querySelector<HTMLElement>('[data-run-label]');
-	const say = board.querySelector<HTMLElement>('[data-say]');
-	const scaleLine = say?.textContent ?? '';
 	const setBar = (bar: SVGRectElement[], pct: number | string) => {
 		for (const r of bar) r.setAttribute('width', `${pct}%`);
 	};
 	// A running count in the form of its final value: seconds for a build of a second or more, else milliseconds.
 	const count = (ms: number, final: number) => (final >= 1000 ? `${(ms / 1000).toFixed(final >= 10_000 ? 1 : 2)} s` : `${Math.round(ms)} ms`);
-	const tell = (text: string) => {
-		if (say) say.textContent = text;
-	};
 
 	let marked: Row | null = null;
 	let running: Row | null = null;
@@ -647,23 +643,19 @@ if (board) {
 		if (r.cargoEl) r.cargoEl.textContent = r.cargo;
 		if (r.blazeEl) r.blazeEl.textContent = r.blaze;
 	};
-	const idleLine = () => (calm.matches ? scaleLine : `Press a project to replay its rebuild at the measured times. ${scaleLine}`);
 
 	const run = (r: Row) => {
 		finish();
 		mark(r);
 		running = r;
 		const t0 = performance.now();
-		let blazeHome = false;
 		board.dataset.run = 'on';
 		r.el.dataset.running = '';
 		if (runLabel) runLabel.textContent = 'Skip';
-		tell(`Replaying ${r.name} at the measured times.`);
 		const frame = (now: number) => {
 			const t = now - t0;
 			if (t >= r.cargoMs) {
 				finish();
-				tell(`${r.name}: cargo took ${r.cargo}, blaze ${r.blaze}. A replay of measured times.`);
 				return;
 			}
 			const b = Math.min(t, r.blazeMs);
@@ -671,10 +663,6 @@ if (board) {
 			setBar(r.blazeBar, (b / r.blazeMs) * r.blazePct);
 			if (r.cargoEl) r.cargoEl.textContent = count(t, r.cargoMs);
 			if (r.blazeEl) r.blazeEl.textContent = b >= r.blazeMs ? r.blaze : count(b, r.blazeMs);
-			if (b >= r.blazeMs && !blazeHome) {
-				blazeHome = true;
-				tell(`${r.name}: blaze is done in ${r.blaze}. cargo is still building.`);
-			}
 			raf = requestAnimationFrame(frame);
 		};
 		setBar(r.cargoBar, 0);
@@ -687,28 +675,24 @@ if (board) {
 		r.el.addEventListener('click', () => {
 			if (running === r) {
 				finish();
-				tell(idleLine());
 			} else if (calm.matches) {
 				mark(r);
-				tell(`${r.name}: cargo took ${r.cargo}, blaze ${r.blaze}.`);
 			} else run(r);
 		});
 	}
 	runBtn?.addEventListener('click', () => {
 		if (running) {
 			finish();
-			tell(idleLine());
 			return;
 		}
 		const r = marked ?? firstRow();
 		if (r) run(r);
 	});
 	const allow = () => {
+		if (boardRun) boardRun.hidden = calm.matches;
 		if (runBtn) runBtn.hidden = calm.matches;
 		if (calm.matches && running) finish();
-		if (!running) tell(idleLine());
 	};
-	say?.setAttribute('aria-live', 'polite');
 	allow();
 	calm.addEventListener('change', allow);
 

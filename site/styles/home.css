@@ -801,7 +801,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .claim-x { font: 400 88px/0.78 var(--pixel); font-variant-ligatures: none; letter-spacing: -0.02em; color: var(--fire-text); white-space: nowrap; }
 .claim-to { font-size: 44px; letter-spacing: 0; color: var(--ink-quiet); }
 .score-head .claim-w { font-size: clamp(30px, 3.3vw, 46px); line-height: 1.04; letter-spacing: -0.035em; }
-.score-lede { margin: 16px 0 0; font-size: 18px; line-height: 1.5; color: var(--ink-soft); text-wrap: pretty; }
 .board {
   margin: 30px var(--px2) 0 var(--px);
   padding: 9px;
@@ -882,7 +881,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .pick-x { font: 400 22px/1 var(--pixel); font-variant-ligatures: none; color: var(--flame); text-align: right; white-space: nowrap; }
 /* While a row replays, its multiple is not shown: it comes back when cargo's bar is home. */
 .pick[data-running] .pick-x { visibility: hidden; }
-/* The strip under the rows: the key, and one line that says what the board is doing. */
+/* The strip under the rows: the replay button. */
 .board-run {
   display: flex;
   align-items: center;
@@ -891,6 +890,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   padding: 13px 24px 12px;
   background: repeating-linear-gradient(90deg, #4b554a 0 6px, transparent 6px 12px) 0 0 / 100% 3px no-repeat;
 }
+.board-run[hidden] { display: none; }
 .run-btn {
   flex: none;
   display: inline-flex;
@@ -913,14 +913,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .run-btn:active { box-shadow: inset var(--px) var(--px) 0 #d99b2b; padding-top: 5px; }
 .run-ico { margin-top: -2px; }
 .board[data-run="on"] .run-ico { display: none; }
-.stage-say { margin: 0; font-size: 13px; line-height: 1.45; color: var(--crt-dim); text-wrap: pretty; }
-.board .board-note {
-  margin: 0;
-  padding: 16px 24px 15px;
-  background: repeating-linear-gradient(90deg, #4b554a 0 6px, transparent 6px 12px) 0 0 / 100% 3px no-repeat;
-  font-size: 13px;
-  color: var(--crt-dim);
-}
 
 /* The footnote, directly under the board it annotates. */
 .note {
@@ -1849,7 +1841,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   .claim-x { font-size: 66px; }
   .claim-to { font-size: 33px; }
   .score-claim { gap: 12px 20px; }
-  .score-lede { font-size: 16px; }
   .board { margin-top: 22px; }
   .board-top { padding: 13px 14px 11px; }
   .pick-head { display: none; }
@@ -1861,15 +1852,12 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
     padding: 13px 14px 12px;
   }
   .board-run { flex-wrap: wrap; gap: 10px 14px; padding: 13px 14px 12px; }
-  /* Two lines kept for the line under the key, so the note below does not move when its words change. */
-  .stage-say { flex: 1 1 100%; min-height: 2.9em; }
   .pick-cur { grid-area: cur; }
   .pick-name { grid-area: name; }
   .pick-bars { grid-area: bars; }
   .pick-c { grid-area: c; }
   .pick-b { grid-area: b; }
   .pick-x { grid-area: x; align-self: center; }
-  .board .board-note { padding: 14px 14px 13px; }
   .community-head { flex-wrap: wrap; }
   .qcard { width: 258px; }
   .fox-sit { width: 72px; margin: 0 15px -21px 0; }
