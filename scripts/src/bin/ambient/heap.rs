@@ -380,13 +380,20 @@ pub(super) fn write_table(list: &str, root: &Path, over: &[String], text: &str) 
 }
 
 /// Prints any under-row notes and, if any crate is over its row, prints refusals and exits 1.
-pub(super) fn report_problems(over: &[String], under: &[String]) {
+pub(super) fn report_problems_ok(over: &[String], under: &[String]) -> bool {
     for note in under {
         println!("{SCRIPT}: {note}");
     }
     if !over.is_empty() {
         let lines: Vec<String> = over.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
         eprintln!("{}", lines.join("\n"));
+        return false;
+    }
+    true
+}
+
+pub(super) fn report_problems(over: &[String], under: &[String]) {
+    if !report_problems_ok(over, under) {
         std::process::exit(1);
     }
 }
@@ -398,9 +405,14 @@ type HeapSite = RatchetSite<HeapUse>;
 type HeapCounts = RatchetCounts<HeapUse>;
 
 fn count_heap(root: &Path) -> Result<HeapCounts, TreeError> {
+    let walked = walk(root)?;
+    count_heap_from(root, &walked)
+}
+
+fn count_heap_from(root: &Path, walked: &Walked) -> Result<HeapCounts, TreeError> {
     // Test code here is `testing`: test code, and `cfg(any(test, feature = "testing"))` modules
     // (a test's root, which takes `testing::heap()`).
-    let Walked { scanned, testing, .. } = walk(root)?;
+    let Walked { scanned, testing, .. } = walked;
     let mut out: HeapCounts = BTreeMap::new();
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
     for (parts, found) in scanned {
@@ -409,7 +421,7 @@ fn count_heap(root: &Path) -> Result<HeapCounts, TreeError> {
         }
         let path = parts.join("/");
         let whole_test = testing.contains(&path);
-        let krate = crate_of(root, &parts, &mut manifests);
+        let krate = crate_of(root, parts, &mut manifests);
         let (outside, inside) = out.entry(krate).or_default();
         // An entry file's `fn main` takes the heap freely: that is where it is taken.
         let entry = entry_file(&path);
@@ -634,6 +646,31 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     over.extend(grown());
     report_problems(&over, &under);
     println!("{SCRIPT}: outside tests {}, each crate at or under its row in {HEAP_LIST}", summary(totals(|it| &it.0)));
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_heap_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let mut total_out = [0usize; 5];
+    for it in counts.values() {
+        for (sum, n) in total_out.iter_mut().zip(tally_heap(&it.0)) {
+            *sum += n;
+        }
+    }
+    let summary = format!(
+        "{} `Alloc::global()`, {} `SharedAlloc::global()`, {} `testing::heap()`, {} `Heap::process()`, {} `Root::leak(..)`",
+        total_out[0], total_out[1], total_out[2], total_out[3], total_out[4]
+    );
+    let (_, rows) = load_table_rows(&HEAP_POLICY, root, false);
+    let at_base = base.map(|base| table_base(&HEAP_POLICY, root, base, &counts, |it: &HeapUse| it.column(), count_heap));
+    let (mut over, under) = heap_problems(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
+    if let Some(at) = &at_base {
+        over.extend(at.moves.grown(HEAP_LIST, &HEAP_POLICY.columns.map(|it| it.name), HEAP_POLICY.rule));
+    }
+    if !report_problems_ok(&over, &under) {
+        return false;
+    }
+    println!("{SCRIPT}: outside tests {summary}, each crate at or under its row in {HEAP_LIST}");
+    true
 }
 
 /// The cases of the heap's count, for the script's selftest.

@@ -42,7 +42,7 @@
 
 use super::heap::{
     ColumnSpec, RatchetCounts, RatchetSite, TableListError, TablePolicy, check_table_problems, load_table_rows, table_base,
-    parse_table_rows, render_table, report_problems, write_table,
+    parse_table_rows, render_table, report_problems, report_problems_ok, write_table,
 };
 use super::*;
 
@@ -326,7 +326,12 @@ type ProducerSite = RatchetSite<ProducerUse>;
 type ProducerCounts = RatchetCounts<ProducerUse>;
 
 fn count_producers(root: &Path) -> Result<ProducerCounts, TreeError> {
-    let Walked { scanned, skipped, .. } = walk(root)?;
+    let walked = walk(root)?;
+    count_producers_from(root, &walked)
+}
+
+fn count_producers_from(root: &Path, walked: &Walked) -> Result<ProducerCounts, TreeError> {
+    let Walked { scanned, skipped, .. } = walked;
     let mut out: ProducerCounts = BTreeMap::new();
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
     for (parts, found) in scanned {
@@ -335,13 +340,13 @@ fn count_producers(root: &Path) -> Result<ProducerCounts, TreeError> {
         }
         let path = parts.join("/");
         let whole_test = skipped.contains(&path);
-        let krate = crate_of(root, &parts, &mut manifests);
+        let krate = crate_of(root, parts, &mut manifests);
         let (outside, inside) = out.entry(krate).or_default();
-        for (line, what) in found.producers {
-            let site = ProducerSite { path: path.clone(), line, what };
+        for (line, what) in &found.producers {
+            let site = ProducerSite { path: path.clone(), line: *line, what: what.clone() };
             if whole_test { inside.push(site) } else { outside.push(site) }
         }
-        inside.extend(found.test_producers.into_iter().map(|(line, what)| ProducerSite { path: path.clone(), line, what }));
+        inside.extend(found.test_producers.iter().map(|(line, what)| ProducerSite { path: path.clone(), line: *line, what: what.clone() }));
     }
     for (outside, inside) in out.values_mut() {
         outside.sort();
@@ -425,6 +430,22 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     over.extend(grown());
     report_problems(&over, &under);
     println!("{SCRIPT}: {total} producer strings outside tests, each crate at or under its row in {PRODUCERS_LIST}");
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let counts = count_producers_from(root, walked).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let total: usize = counts.values().map(|(outside, _)| outside.len()).sum();
+    let (_, rows) = load_table_rows(&PRODUCERS_POLICY, root, false);
+    let at_base = base.map(|base| table_base(&PRODUCERS_POLICY, root, base, &counts, |_: &ProducerUse| 0, count_producers));
+    let (mut over, under) = producer_problems_rows(&counts, &rows, at_base.as_ref().map(|it| &it.since.added));
+    if let Some(at) = &at_base {
+        over.extend(at.moves.grown(PRODUCERS_LIST, &[], PRODUCERS_POLICY.rule));
+    }
+    if !report_problems_ok(&over, &under) {
+        return false;
+    }
+    println!("{SCRIPT}: {total} producer strings outside tests, each crate at or under its row in {PRODUCERS_LIST}");
+    true
 }
 
 /// The cases of the producer-string count, for the script's selftest: each of today's forms

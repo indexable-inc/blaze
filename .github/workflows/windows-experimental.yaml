@@ -47,7 +47,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      RUSTFLAGS: "--cfg blaze_stage0_rustc"
+      RUSTFLAGS: "--cfg blaze_stage0_rustc -C link-arg=/STACK:16777216"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -283,7 +283,7 @@ jobs:
       contents: write
     env:
       TARGET: x86_64-pc-windows-msvc
-      RUSTFLAGS: "--cfg blaze_stage0_rustc"
+      RUSTFLAGS: "--cfg blaze_stage0_rustc -C link-arg=/STACK:16777216"
     steps:
       - uses: actions/checkout@v7
         with:

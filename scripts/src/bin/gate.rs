@@ -348,7 +348,7 @@ fn main_with(it: &Args) {
         .iter()
         .map(|row| command_of(row, scripts, it.base.as_deref()).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())))
         .collect();
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8).min(rows.len());
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4).min(rows.len());
     let next = AtomicUsize::new(0);
     // Print results in tools/gate.txt order, flushing any contiguous completed prefix immediately.
     struct Outcome {

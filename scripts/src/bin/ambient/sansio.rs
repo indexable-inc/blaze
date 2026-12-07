@@ -1612,8 +1612,13 @@ fn read_lossy(root: &Path, path: &str) -> Result<String, TreeError> {
 }
 
 fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeError> {
+    let walked = walk(root)?;
+    count_sans_from(root, &walked, allowed)
+}
+
+fn count_sans_from(root: &Path, walked: &Walked, allowed: &AllowedStatics) -> Result<SansCounts, TreeError> {
     let none = BTreeSet::new();
-    let Walked { scanned, skipped, children, packages, .. } = walk(root)?;
+    let Walked { scanned, skipped, children, packages, .. } = walked;
     let mut out: SansCounts = BTreeMap::new();
     // Each package's root and what it says (a package under `tests` or `benches` is a fixture).
     for parts in packages.iter().filter(|it| !test_path(it)) {
@@ -1631,19 +1636,21 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
         facts.root = Some((path, marks));
     }
     let mut manifests: BTreeMap<Vec<String>, bool> = BTreeMap::new();
-    let crate_of_file: Vec<(String, String)> =
-        scanned.iter().map(|(parts, _)| (parts.join("/"), crate_of(root, parts, &mut manifests))).collect();
+    let crate_of_file: Vec<(String, String, bool)> = scanned
+        .iter()
+        .map(|(parts, found)| (parts.join("/"), crate_of(root, parts, &mut manifests), found.has_sans_io_attr))
+        .collect();
     // The files marked sans-IO: each whose crate's root says so, each whose own top says so, and
     // every module such a file declares, at any depth.
     let mut core: BTreeSet<String> = BTreeSet::new();
-    for (path, krate) in &crate_of_file {
+    for (path, krate, has_sans_io_attr) in &crate_of_file {
         let root_says = out.get(krate).and_then(|it| it.root.as_ref()).is_some_and(|(_, marks)| marks.sans_io);
         if root_says {
             core.insert(path.clone());
-        } else if !skipped.contains(path) {
+        } else if *has_sans_io_attr && !skipped.contains(path) {
             // Lexed only when its text names the attribute.
             let text = read_lossy(root, path)?;
-            if text.contains("sans_io") && marks_of(&text).sans_io {
+            if marks_of(&text).sans_io {
                 core.insert(path.clone());
             }
         }
@@ -1657,9 +1664,44 @@ fn count_sans(root: &Path, allowed: &AllowedStatics) -> Result<SansCounts, TreeE
             }
         }
     }
-    for (path, krate) in crate_of_file {
-        let test = skipped.contains(&path);
-        let found = scan_tokens_in(&read_lossy(root, &path)?, test, core.contains(&path), allowed.get(&krate).unwrap_or(&none));
+    let n = crate_of_file.len();
+    let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).clamp(1, 4).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut results: Vec<Option<Result<FileScan, TreeError>>> = (0..n).map(|_| None).collect();
+    let slots = std::sync::Mutex::new(&mut results);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let files_ref = &crate_of_file;
+            let skipped_ref = skipped;
+            let core_ref = &core;
+            let none_ref = &none;
+            let next_ref = &next;
+            let slots_ref = &slots;
+            scope.spawn(move || {
+                let mut local: Vec<(usize, Result<FileScan, TreeError>)> = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= n {
+                        break;
+                    }
+                    let (path, krate, _) = &files_ref[idx];
+                    let test = skipped_ref.contains(path);
+                    let in_core = core_ref.contains(path);
+                    let res = read_lossy(root, path).map(|text| {
+                        scan_tokens_in(&text, test, in_core, allowed.get(krate).unwrap_or(none_ref))
+                    });
+                    local.push((idx, res));
+                }
+                if let Ok(mut guard) = slots_ref.lock() {
+                    for (idx, res) in local {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+    for ((path, krate, _), item) in crate_of_file.into_iter().zip(results.into_iter()) {
+        let found = item.expect("every file index scanned")?;
         let exempt_stored_alloc = STORED_ALLOC_ADT_EXEMPT.contains(&krate.as_str());
         let facts = out.entry(krate).or_default();
         for name in found.declared {
@@ -2311,6 +2353,70 @@ pub(super) fn main_with(command: &str, base: Option<&str>, root: &Path) {
     }
     println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}, {} done crates at 0", summary(&counts), done.len());
     println!("{SCRIPT}: {}", bare_summary(&counts, &verdicts));
+}
+
+pub(super) fn check_with_walked(root: &Path, base: Option<&str>, walked: &Walked) -> bool {
+    let allowed = match read_text(&root.join(ALLOWED_TABLE)) {
+        Some(text) => parse_allowed(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+        None => fail(SCRIPT, &format!("{ALLOWED_TABLE} could not be read: it holds the statics C3 allows, which the statics column reads")),
+    };
+    let mut counts = count_sans_from(root, walked, &allowed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let reached = match read_text(&root.join(REACHED_LIST)) {
+        Some(text) => parse_reached(&text).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+        None => fail(SCRIPT, &format!("{REACHED_LIST} could not be read: the gate reads the reached crates there")),
+    };
+    for (krate, _) in EXEMPT {
+        if !counts.contains_key(krate) {
+            fail(SCRIPT, &format!("the exemption table names {krate}, which is no crate under crates/: take its row out"));
+        }
+    }
+    let verdicts = bare_crates(&counts, &reached);
+    add_bare(&mut counts, &verdicts);
+    for (krate, names) in &allowed {
+        for name in names {
+            let times = counts.get(krate).and_then(|facts| facts.declared.get(name)).copied().unwrap_or(0);
+            if times != 1 {
+                fail(SCRIPT, &SansError::AllowedNotDeclared { krate: krate.clone(), name: name.clone(), times }.to_string());
+            }
+        }
+    }
+    let third_party = match read_text(&root.join(THIRD_PARTY_LIST)) {
+        Some(text) => parse_numbers::<3>(&text, THIRD_PARTY_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
+        None => fail(SCRIPT, &format!("{THIRD_PARTY_LIST} could not be read: the gate reads each crate's third-party row there")),
+    };
+    let Some(listed) = read_text(&root.join(SANS_LIST)) else {
+        fail(SCRIPT, &format!("{SANS_LIST} could not be read: every crate is held to its row there (command `sansio-write` makes it)"))
+    };
+    let rows = parse_sans_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
+    let base_rows = base.map(|base| base_sans_rows(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())));
+    let (since, moves) = match (base, &base_rows) {
+        (Some(base), Some(Some(_))) => {
+            let (since, moves) = sans_moves(root, base, &counts);
+            (Some(since), moves)
+        }
+        (Some(base), _) => (Some(ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))), Moves::none()),
+        (None, _) => (None, Moves::none()),
+    };
+    let done = match read_text(&root.join(DONE_LIST)) {
+        Some(text) => parse_done(&text),
+        None => fail(SCRIPT, &format!("{DONE_LIST} could not be read: it names the crates that claim C7 (empty is fine, absent is not)")),
+    };
+    if let (Some(base), Some(None)) = (base, &base_rows) {
+        println!("{SCRIPT}: {base} has no {SANS_LIST}: the list begins with this change, so no row is compared with the base");
+    }
+    let (over, under) =
+        sans_problems(&counts, &rows, base_rows.flatten().as_ref(), since.as_ref().map(|it| &it.added), &moves, &done, &third_party);
+    for note in &under {
+        println!("{SCRIPT}: {note}");
+    }
+    if !over.is_empty() {
+        let lines: Vec<String> = over.iter().map(|w| format!("{SCRIPT}: {w}")).collect();
+        eprintln!("{}", lines.join("\n"));
+        return false;
+    }
+    println!("{SCRIPT}: {}; each crate at or under its row in {SANS_LIST}, {} done crates at 0", summary(&counts), done.len());
+    println!("{SCRIPT}: {}", bare_summary(&counts, &verdicts));
+    true
 }
 
 /// The sites of `text` outside test code, as `(line, what)`.
