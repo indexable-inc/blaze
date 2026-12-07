@@ -740,11 +740,11 @@ pub const NATIVE_BOOTSTRAP_HEADER: &str = "blaze build-script module native 1";
 
 /// Identity line written by Blaze's native self-compiler (`native_module_compile.rs`) to mark
 /// self-compiled host build-script binaries (`script.bin`).
-pub const NATIVE_SELF_BUILDER_LINE: &str = "builder blaze-native";
+pub const NATIVE_SELF_LINE: &str = "builder blaze-native";
 
 /// Identity line prefix committing a self-compiled native build-script module to the canonical
 /// `ProducerId<Scripts>` hex digest (Issue #3075, Rule 21).
-pub const PRODUCER_LINE_PREFIX: &str = "producer ";
+pub const PRODUCED_ID_PREFIX: &str = "producer ";
 
 /// The record whose header matches [`NATIVE_MODULE_HEADER`] or [`NATIVE_BOOTSTRAP_HEADER`]
 /// (for `host: Some`) or [`NATIVE_BOOTSTRAP_HEADER`] (for `host: None`), and whose identity names
@@ -805,8 +805,8 @@ fn module_where(
         if !(header_fits && runner_fits && files_fits && deps_fits && lines.iter().all(|want| identity.lines().any(|l| l == want))) {
             continue;
         }
-        let record_producer = identity.lines().find_map(|l| l.strip_prefix(PRODUCER_LINE_PREFIX));
-        let is_self_compiled = identity.lines().any(|l| l == NATIVE_SELF_BUILDER_LINE);
+        let record_producer = identity.lines().find_map(|l| l.strip_prefix(PRODUCED_ID_PREFIX));
+        let is_self_compiled = identity.lines().any(|l| l == NATIVE_SELF_LINE);
         match (producer, record_producer) {
             (Some(want), Some(got)) if got == want => exact_matches.push(dir),
             (Some(_), Some(_)) => {}
@@ -1433,7 +1433,7 @@ mod tests {
             format!(
                 "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\ntoolchain nightly-2026-10-27\n{}\n",
                 super::NATIVE_BOOTSTRAP_HEADER,
-                super::NATIVE_SELF_BUILDER_LINE,
+                super::NATIVE_SELF_LINE,
             ),
         )
         .expect("write stale identity");
@@ -1453,8 +1453,8 @@ mod tests {
             format!(
                 "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\ntoolchain nightly-2026-10-27\n{}{prod_a}\n{}\n",
                 super::NATIVE_BOOTSTRAP_HEADER,
-                super::PRODUCER_LINE_PREFIX,
-                super::NATIVE_SELF_BUILDER_LINE,
+                super::PRODUCED_ID_PREFIX,
+                super::NATIVE_SELF_LINE,
             ),
         )
         .expect("write dir_a identity");
@@ -1466,8 +1466,8 @@ mod tests {
             format!(
                 "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\ntoolchain nightly-2026-10-27\n{}{prod_b}\n{}\n",
                 super::NATIVE_BOOTSTRAP_HEADER,
-                super::PRODUCER_LINE_PREFIX,
-                super::NATIVE_SELF_BUILDER_LINE,
+                super::PRODUCED_ID_PREFIX,
+                super::NATIVE_SELF_LINE,
             ),
         )
         .expect("write dir_b identity");
@@ -1500,8 +1500,8 @@ mod tests {
             format!(
                 "{}\nname local-pkg\nversion 0.1.0\nfeatures \ntarget {host}\nfiles {files_hex}\n{}{prod_a}\n{}\n",
                 super::NATIVE_BOOTSTRAP_HEADER,
-                super::PRODUCER_LINE_PREFIX,
-                super::NATIVE_SELF_BUILDER_LINE,
+                super::PRODUCED_ID_PREFIX,
+                super::NATIVE_SELF_LINE,
             ),
         )
         .expect("write path_a");
@@ -1548,8 +1548,8 @@ mod tests {
             format!(
                 "{}\nname serde\nversion 1.0.219\nfeatures default,std\ntarget {host}\n{}{prod_a}\n{}\n",
                 super::NATIVE_BOOTSTRAP_HEADER,
-                super::PRODUCER_LINE_PREFIX,
-                super::NATIVE_SELF_BUILDER_LINE,
+                super::PRODUCED_ID_PREFIX,
+                super::NATIVE_SELF_LINE,
             ),
         )
         .expect("write dup_a");

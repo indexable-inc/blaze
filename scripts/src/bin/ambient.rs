@@ -235,7 +235,6 @@ impl Input for Args {
                     "reach-report",
                     "reach-sites",
                     "producers-check",
-                    "producers-write",
                     "producers-sites",
                     "sansio-check",
                     "sansio-write",

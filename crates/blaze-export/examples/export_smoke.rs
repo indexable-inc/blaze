@@ -17,6 +17,10 @@
 //! `program`, so the move to `#[bstd::main]` waits on those two. The library it drives is
 //! sans-IO.
 
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
+
 use core::fmt::{self, Write as _};
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;

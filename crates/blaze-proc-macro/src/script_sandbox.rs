@@ -20,6 +20,8 @@
 //!   blaze (`blaze_build_script::probe`), a C toolchain program by the C mode, anything else is
 //!   refused. A refusal stops the script: it never returns an error the script could swallow.
 
+#![blaze::host_glue]
+
 #[cfg(not(unix))]
 use std::{
     io::{self, ErrorKind},

@@ -2708,9 +2708,9 @@ fn forward_loads_memssa<A: Allocator + Copy>(
 
                     // Priority 2: Little-endian sub-word `NarrowFromWide` & mixed-width
                     // `WideFromPieces` forwarding on proven non-escaping stack slots.
+                    // Blaze LIR targets (aarch64, x86-64, wasm32/64) are little-endian.
                     let mut subword_matched = false;
-                    if cfg!(target_endian = "little")
-                        && matches!(partition, Partition::NonEscapingSlot(_))
+                    if matches!(partition, Partition::NonEscapingSlot(_))
                         && let Some(load_bytes) = scalar_int_bytes(load_ty)
                     {
                         // Case 2a: Narrow scalar-int load completely inside an enclosing wider store.

@@ -14,6 +14,8 @@
 //! - [`ensure_shelf_with`]: the exact same state machine over injectable [`ArchiveFetcher`] and
 //!   [`ArchiveUnpacker`] seams so tests prove the real code path without hitting GitHub.
 
+#![blaze::host_glue]
+
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;

@@ -304,7 +304,7 @@ impl<'a> Facts<'a> {
 
     /// The facts' digest, for the record's key with the read list's.
     pub fn digest(&self) -> Digest {
-        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-comptime 2026-11-20 facts");
+        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-comptime facts 1");
         for fact in self.iter() {
             h.update(&[match fact.kind {
                 FactKind::Env => 0,
@@ -910,7 +910,7 @@ impl<'g, 'a, P: Planted<HostPlant>> Host<'g, 'a, P> {
             self.spare.extend_from_slice(&len.to_le_bytes());
             self.spare.extend_from_slice(&self.scratch[wide(at)..wide(at) + wide(len)]);
         }
-        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-comptime 2026-11-20 command answer");
+        let mut h = blaze_blake3::Hasher::new_derive_key("blaze-comptime command answer 1");
         h.update(&status.to_le_bytes()).update(&len64(stdout.len()).to_le_bytes()).update(stdout).update(stderr);
         let digest = Digest(h.finalize());
         if let Err(full) = self.facts.push(FactKind::Spawn, &self.spare, Some(digest), self.grants.limits) {

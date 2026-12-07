@@ -10,6 +10,8 @@
 //! compiled and bound before the entry runs (no lazy stubs); the records are this module's
 //! table, not the store's code records.
 
+#![blaze::host_glue]
+
 use core::alloc::{Allocator, Layout};
 
 use std::alloc::Global;

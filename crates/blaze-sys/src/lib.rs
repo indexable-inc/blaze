@@ -253,3 +253,93 @@ pub fn set_process_name(name: &'static core::ffi::CStr) {
         let _ = name;
     }
 }
+
+/// Canonical host-machine identity and process-local host helpers (one home, rule 30).
+///
+/// Compiler crates read target properties from `Machine` (never host `cfg!`); callers that
+/// genuinely inspect or execute on the running host process read from here.
+pub mod host {
+    /// Host operating system.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum HostOs {
+        MacOs,
+        Linux,
+        Windows,
+        Other,
+    }
+
+    /// Host CPU architecture.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum HostArch {
+        Aarch64,
+        X86_64,
+        Other,
+    }
+
+    /// The operating system of the running host process.
+    pub const OS: HostOs = if cfg!(target_os = "macos") {
+        HostOs::MacOs
+    } else if cfg!(target_os = "linux") {
+        HostOs::Linux
+    } else if cfg!(target_os = "windows") {
+        HostOs::Windows
+    } else {
+        HostOs::Other
+    };
+
+    /// The CPU architecture of the running host process.
+    pub const ARCH: HostArch = if cfg!(target_arch = "aarch64") {
+        HostArch::Aarch64
+    } else if cfg!(target_arch = "x86_64") {
+        HostArch::X86_64
+    } else {
+        HostArch::Other
+    };
+
+    /// Canonical target triple of the running host process.
+    pub const TRIPLE: &str = match (OS, ARCH) {
+        (HostOs::MacOs, HostArch::Aarch64) => "aarch64-apple-darwin",
+        (HostOs::Linux, HostArch::Aarch64) => "aarch64-unknown-linux-gnu",
+        (HostOs::Linux, HostArch::X86_64) => "x86_64-unknown-linux-gnu",
+        (HostOs::Windows, HostArch::X86_64) => "x86_64-pc-windows-msvc",
+        (HostOs::Windows, HostArch::Aarch64) => "aarch64-pc-windows-msvc",
+        _ => "unknown-unknown-unknown",
+    };
+
+    /// Calling thread's OS-assigned identifier on the host.
+    #[inline]
+    pub fn current_thread_id() -> u64 {
+        #[cfg(unix)]
+        {
+            crate::posix::thread::thread_id()
+        }
+        #[cfg(windows)]
+        {
+            u64::from(crate::windows::threading::get_current_thread_id())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            0
+        }
+    }
+
+    /// Optional Apple Silicon ARM64 CPU features probed via macOS `sysctl` (`sme`, `sme2`, `cssc`, `sha3`).
+    pub fn macos_arm64_optional_features() -> (bool, bool, bool, bool) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let has = |name: &core::ffi::CStr| {
+                matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0)
+            };
+            (
+                has(c"hw.optional.arm.FEAT_SME"),
+                has(c"hw.optional.arm.FEAT_SME2"),
+                has(c"hw.optional.arm.FEAT_CSSC"),
+                has(c"hw.optional.arm.FEAT_SHA3"),
+            )
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            (false, false, false, false)
+        }
+    }
+}

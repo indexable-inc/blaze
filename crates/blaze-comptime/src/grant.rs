@@ -23,7 +23,7 @@ pub struct CallKey(pub [u8; 32]);
 pub struct Seed(pub [u8; 32]);
 
 impl Seed {
-    pub const CONTEXT: &'static str = "blaze-comptime 2026-11-20 random stream of a call";
+    pub const CONTEXT: &'static str = "blaze-comptime random stream of a call 1";
 
     pub fn of(key: CallKey) -> Seed {
         Seed(blaze_blake3::derive_key(Seed::CONTEXT, &key.0))

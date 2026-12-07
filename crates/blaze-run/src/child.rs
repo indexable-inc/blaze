@@ -205,7 +205,7 @@ pub fn read_name(asked: &Asked<'_>) -> ReadName {
         Asked::OutsideListing(path) => (5, path),
         Asked::Var(name) => (6, name),
     };
-    let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze 2026-11-16 test outside read");
+    let mut hasher = blaze_blake3::Hasher::new_derive_key(crate::oscall::READ_NAME_DOMAIN);
     hasher.update(&[tag]);
     hasher.update(text.as_bytes());
     ReadName(hasher.finalize())

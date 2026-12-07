@@ -27,7 +27,7 @@ pub(super) const REACH_DOC: &str = r#"
                             the same from every member with dev edges too; and one line
                             `<our crate><TAB><name>` per crate of ours the binary reaches and
                             third-party package it names directly. A package under vendor/ is
-                            third-party until tools/ratchets/vendored.txt names it with why. A
+                            third-party. A
                             pair not in the file is refused with D180's row for the name; a
                             count over the file's is refused; one under it, or a pair gone, asks
                             for `reach-write` (`just lint-write`). Test-only names (named in a
@@ -45,10 +45,9 @@ pub(super) const REACH_DOC: &str = r#"
                             closure (those the binary reaches only through it)
 "#;
 
-/// The ratchet, the test-only list and the vendored list, from the root.
+/// The ratchet and the test-only list, from the root.
 pub(super) const RATCHET: &str = "tools/ratchets/thirdparty.txt";
 pub(super) const TESTS: &str = "tools/ratchets/thirdparty-tests.txt";
-pub(super) const VENDORED: &str = "tools/ratchets/vendored.txt";
 /// Where `[source]` tables live.
 const CONFIG: &str = ".cargo/config.toml";
 const ROOT: &str = "Cargo.toml";
@@ -356,7 +355,7 @@ impl Graph {
                 .filter(|(from, deps)| !self.third(&self.pkgs[*from], kept) && !self.pkgs[*from].vendor && deps.iter().any(|(to, _)| to == id))
                 .map(|(from, _)| self.pkgs[from].name.clone())
                 .collect();
-            let from = pkg.source.clone().unwrap_or_else(|| "vendor/, not in tools/ratchets/vendored.txt".to_owned());
+            let from = pkg.source.clone().unwrap_or_else(|| "vendor/".to_owned());
             out.push(Finding::ThirdParty { name: pkg.name.clone(), version: pkg.version.clone(), from, by: by.into_iter().collect() });
         }
         out
@@ -428,26 +427,12 @@ pub(super) fn parse_tests(text: &str) -> Result<BTreeMap<(String, String), Strin
     Ok(out)
 }
 
-/// vendored.txt: a package under vendor/ to why it is still there.
-pub(super) fn parse_vendored(text: &str) -> Result<BTreeMap<String, String>, ReachError> {
-    let mut out = BTreeMap::new();
-    for (line, raw, fields) in rows(text) {
-        let [name, why] = fields.as_slice() else {
-            return Err(ReachError::Line { file: VENDORED, line, text: raw.to_owned(), what: "not `<package><TAB><why>`" });
-        };
-        if name.is_empty() || why.trim().is_empty() || out.insert((*name).to_owned(), (*why).to_owned()).is_some() {
-            return Err(ReachError::Line { file: VENDORED, line, text: raw.to_owned(), what: "a line with an empty field or a repeated package" });
-        }
-    }
-    Ok(out)
-}
-
 const HELD_HEADER: &str = "# The third-party packages the `blaze` binary reaches (docs/plan/design/end-state.md, D180).\n\
                            # Target 0. `(reached)`: packages with a source (registry or git) reached from blaze-cli's\n\
                            # `blaze` by normal and build edges, every platform; `(with tests)`: from every member, dev\n\
                            # edges too; then `<our crate><TAB><third-party name>` for each name a reached crate of ours\n\
-                           # names directly (a package under vendor/ is third-party unless tools/ratchets/vendored.txt\n\
-                           # names it). Only falls: `just lint-write` lowers it; a new pair or a higher count is refused.\n\
+                           # names directly (packages under vendor/ count as third-party). Only falls: `just lint-write`\n\
+                           # lowers it; a new pair or a higher count is refused.\n\
                            # Empty or absent, the gate refuses every third-party package outright. Checked by\n\
                            # scripts/src/bin/thirdparty.rs (`reach-check`), a row of tools/gate.txt.\n";
 
@@ -490,8 +475,6 @@ pub(super) enum Finding {
     NewTest { name: String, krate: String },
     /// A test-only line the tree no longer has.
     TestGone { name: String, krate: String },
-    /// A vendored.txt line naming no package under vendor/ in the graph.
-    VendoredGone { name: String },
     /// The end state: a third-party package anywhere.
     ThirdParty { name: String, version: String, from: String, by: Vec<String> },
     /// The end state: a fetched `[patch]`, `[source]` or root entry.
@@ -501,7 +484,7 @@ pub(super) enum Finding {
 impl Finding {
     /// Whether a write cannot settle it.
     fn raises(&self) -> bool {
-        !matches!(self, Finding::Fell { .. } | Finding::PairGone { .. } | Finding::TestGone { .. } | Finding::VendoredGone { .. })
+        !matches!(self, Finding::Fell { .. } | Finding::PairGone { .. } | Finding::TestGone { .. })
     }
 }
 
@@ -519,7 +502,6 @@ impl fmt::Display for Finding {
                 "`{krate}`'s dev-dependencies name the third-party package `{name}`, which {TESTS} does not hold: a test-only package is added by a person, with why it is there ({RULE})"
             ),
             Finding::TestGone { name, krate } => write!(f, "`{krate}` no longer names `{name}` in its dev-dependencies: remove its line from {TESTS} (`just lint-write`)"),
-            Finding::VendoredGone { name } => write!(f, "{VENDORED} names `{name}`, which is no package under vendor/ in the graph: remove its line"),
             Finding::ThirdParty { name, version, from, by } => {
                 let by = if by.is_empty() { "named by no crate of ours: reached through another package".to_owned() } else { format!("named by {}", by.join(", ")) };
                 write!(f, "the third-party package `{name}` {version} ({from}) is in the graph, {by}; D180 for it: {} ({RULE})", how_of(name))
@@ -588,18 +570,9 @@ fn fetched(tree: &dyn Tree) -> Result<Vec<Finding>, ReachError> {
 
 /// The verdict on the graph `g` with the lists of `tree`.
 pub(super) fn judge(g: &Graph, tree: &dyn Tree) -> Result<Verdict, ReachError> {
-    let vendored = match tree.read(VENDORED).map_err(ReachError::Deps)? {
-        Some(text) => parse_vendored(&text)?,
-        None => BTreeMap::new(),
-    };
-    let kept: BTreeSet<String> = vendored.keys().cloned().collect();
+    let kept: BTreeSet<String> = BTreeSet::new();
     let now = g.reach(&kept);
     let mut findings = Vec::new();
-    for name in &kept {
-        if !g.pkgs.values().any(|p| p.vendor && p.name == *name) {
-            findings.push(Finding::VendoredGone { name: name.clone() });
-        }
-    }
     let held_text = tree.read(RATCHET).map_err(ReachError::Deps)?;
     let held = match &held_text {
         Some(text) => parse_held(text)?,
@@ -658,11 +631,8 @@ fn status(now: &Reach) -> String {
 }
 
 /// The report: D180's table.
-fn report(g: &Graph, tree: &dyn Tree, now: &Reach) -> Result<String, ReachError> {
-    let kept: BTreeSet<String> = match tree.read(VENDORED).map_err(ReachError::Deps)? {
-        Some(text) => parse_vendored(&text)?.into_keys().collect(),
-        None => BTreeSet::new(),
-    };
+fn report(g: &Graph, _tree: &dyn Tree, now: &Reach) -> Result<String, ReachError> {
+    let kept: BTreeSet<String> = BTreeSet::new();
     let mut out = format!("{:<20} {:>8} {:>10}  by\n", "named directly", "closure", "exclusive");
     for (name, crates, closure, exclusive) in g.table(&kept, now) {
         out.push_str(&format!("{name:<20} {closure:>8} {exclusive:>10}  {}\n", crates.join(", ")));
@@ -768,26 +738,23 @@ fn metadata(edges: &[(&str, &str, Option<&str>)]) -> String {
     json::to_string(&json!({"packages": packages, "workspace_members": members, "resolve": {"nodes": nodes, "root": null}}))
 }
 
-fn lists(held: &str, tests: &str, vendored: Option<&str>) -> Fixture {
+fn lists(held: &str, tests: &str) -> Fixture {
     let mut files = BTreeMap::new();
     files.insert(RATCHET.to_owned(), held.to_owned());
     files.insert(TESTS.to_owned(), tests.to_owned());
-    if let Some(v) = vendored {
-        files.insert(VENDORED.to_owned(), v.to_owned());
-    }
     Fixture { files }
 }
 
 const BASE_HELD: &str = "(reached)\t2\n(with tests)\t3\nblaze-a\treg-x\nblaze-cli\tvend\n";
 const BASE_TESTS: &str = "reg-z\tblaze-a\tthe reference\nreg-z\tblaze-t\tthe reference\n";
 
-fn verdict(edges: &[(&str, &str, Option<&str>)], held: &str, tests: &str, vendored: Option<&str>) -> Verdict {
+fn verdict(edges: &[(&str, &str, Option<&str>)], held: &str, tests: &str) -> Verdict {
     let g = graph("m.json", &metadata(edges)).unwrap_or_else(|e| super::fail("thirdparty selftest", &e.to_string()));
-    judge(&g, &lists(held, tests, vendored)).unwrap_or_else(|e| super::fail("thirdparty selftest", &e.to_string()))
+    judge(&g, &lists(held, tests)).unwrap_or_else(|e| super::fail("thirdparty selftest", &e.to_string()))
 }
 
 pub(super) fn selftest() {
-    let base = verdict(&EDGES, BASE_HELD, BASE_TESTS, None);
+    let base = verdict(&EDGES, BASE_HELD, BASE_TESTS);
     expect(base.findings.is_empty(), "the base graph holds at its lists");
     expect(base.now.reached == 2 && base.now.with_tests == 3, "two registry packages reached from the binary, three with dev edges");
     expect(
@@ -805,13 +772,13 @@ pub(super) fn selftest() {
     );
     let mut more_tests: Vec<(&str, &str, Option<&str>)> = EDGES.to_vec();
     more_tests.push(("blaze-t", "reg-y", Some("dev")));
-    let v = verdict(&more_tests, BASE_HELD, BASE_TESTS, None);
+    let v = verdict(&more_tests, BASE_HELD, BASE_TESTS);
     expect(
         v.findings == vec![Finding::NewTest { name: "reg-y".to_owned(), krate: "blaze-t".to_owned() }] && v.findings.iter().all(Finding::raises),
         "a new test-only package is refused until a person adds it with why",
     );
     let fewer: Vec<(&str, &str, Option<&str>)> = EDGES.iter().copied().filter(|e| *e != ("blaze-t", "reg-z", Some("dev"))).collect();
-    let v = verdict(&fewer, BASE_HELD, BASE_TESTS, None);
+    let v = verdict(&fewer, BASE_HELD, BASE_TESTS);
     expect(
         v.findings == vec![Finding::TestGone { name: "reg-z".to_owned(), krate: "blaze-t".to_owned() }] && !v.findings[0].raises(),
         "a test-only line gone asks for a write",
@@ -820,28 +787,22 @@ pub(super) fn selftest() {
     // A new pair: blaze-a names reg-y.
     let mut new_pair: Vec<(&str, &str, Option<&str>)> = EDGES.to_vec();
     new_pair.push(("blaze-a", "reg-y", None));
-    let v = verdict(&new_pair, BASE_HELD, BASE_TESTS, None);
+    let v = verdict(&new_pair, BASE_HELD, BASE_TESTS);
     expect(v.findings == vec![Finding::NewPair { krate: "blaze-a".to_owned(), name: "reg-y".to_owned() }], "a new pair is refused by name");
     expect(v.findings[0].to_string().contains(NEW_NAME) && how_of("libc").contains("blaze-sys"), "a refused pair carries D180's row, or says it has none");
 
     // A rising count, and a falling one.
-    let v = verdict(&EDGES, "(reached)\t1\n(with tests)\t3\nblaze-a\treg-x\nblaze-cli\tvend\n", BASE_TESTS, None);
+    let v = verdict(&EDGES, "(reached)\t1\n(with tests)\t3\nblaze-a\treg-x\nblaze-cli\tvend\n", BASE_TESTS);
     expect(v.findings == vec![Finding::Rose { what: REACHED, now: 2, held: 1 }] && v.findings[0].raises(), "a count over the ratchet is refused");
-    let v = verdict(&EDGES, "(reached)\t2\n(with tests)\t9\nblaze-a\treg-x\nblaze-cli\tvend\n", BASE_TESTS, None);
+    let v = verdict(&EDGES, "(reached)\t2\n(with tests)\t9\nblaze-a\treg-x\nblaze-cli\tvend\n", BASE_TESTS);
     expect(v.findings == vec![Finding::Fell { what: WITH_TESTS, now: 3, held: 9 }] && !v.findings[0].raises(), "a count under the ratchet asks for a write");
 
-    // vendored.txt keeps a vendored package out of the count; a line naming nothing is refused.
-    let v = verdict(&EDGES, "(reached)\t2\n(with tests)\t3\nblaze-a\treg-x\n", BASE_TESTS, Some("vend\tthe TLS closure\n"));
-    expect(v.findings.is_empty(), "a vendored package vendored.txt names is no pair");
-    let v = verdict(&EDGES, BASE_HELD, BASE_TESTS, Some("gone\twhy\n"));
-    expect(v.findings == vec![Finding::VendoredGone { name: "gone".to_owned() }], "a vendored.txt line naming no vendored package is refused");
-
     // The end state: an empty ratchet refuses every third-party package by name.
-    let v = verdict(&EDGES, "", BASE_TESTS, None);
+    let v = verdict(&EDGES, "", BASE_TESTS);
     let named: BTreeSet<String> = v.findings.iter().filter_map(|f| if let Finding::ThirdParty { name, .. } = f { Some(name.clone()) } else { None }).collect();
     expect(v.end_state && named == BTreeSet::from(["reg-x", "reg-y", "reg-z", "vend"].map(str::to_owned)), "an empty ratchet refuses every third-party package");
     let clean: Vec<(&str, &str, Option<&str>)> = vec![("blaze-cli", "blaze-a", None)];
-    let v = verdict(&clean, "", "", None);
+    let v = verdict(&clean, "", "");
     expect(v.end_state && v.findings.is_empty(), "with no third-party package the end state holds");
     let mut files = BTreeMap::new();
     files.insert(ROOT.to_owned(), "[workspace.dependencies]\nours = { path = \"crates/ours\" }\nfar = \"1.0\"\n[patch.crates-io]\nnear = { path = \"vendor/near\" }\nfetched = { git = \"https://example.invalid/x\" }\n".to_owned());
@@ -873,5 +834,5 @@ pub(super) fn selftest() {
         "metadata without the resolve (`--no-deps`) is refused",
     );
     expect(parse_held("a\tb\tc\n").is_err() && parse_held("(reached)\t1\na\tb\n").is_err() && parse_held("(other)\t1\n").is_err(), "a bad ratchet line is refused");
-    expect(parse_tests("a\tb\t \n").is_err() && parse_vendored("a\n").is_err(), "a list line without why is refused");
+    expect(parse_tests("a\tb\t \n").is_err(), "a list line without why is refused");
 }

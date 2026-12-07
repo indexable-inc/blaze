@@ -33,7 +33,9 @@
 //! the items of bstd, core and alloc reachable from them by names alone. A measurement and a
 //! smoke run (rule 82), not a test.
 
-#![feature(allocator_api)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, PathBuf};

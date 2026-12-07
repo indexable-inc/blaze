@@ -2672,7 +2672,7 @@ pub(crate) struct Launched<'c, 'h, 'l, 'a, 'p, 's, 'n> {
 /// test, deriving the 32-byte seed purely from the test's item key (covered by `TestId`, rule 21)
 /// while keeping wall clock on `:os` so `SystemTime::now()` remains `NotKept::Clock`.
 fn format_test_provider<A: core::alloc::Allocator>(test: LibKey, out: &mut String<A>) {
-    let seed = ContentId::of("blaze 2026-12-02 test provider seed", &test.0.0).0;
+    let seed = ContentId::of("blaze test provider seed 1", &test.0.0).0;
     out.push_str("1:");
     blaze_hex::encode_append(&seed, out);
     out.push_str(":os");

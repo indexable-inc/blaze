@@ -5,6 +5,10 @@
 //! `blaze-http`), verifies exact byte size + archive SHA-256 + per-member `shelf_programs`
 //! SHA-256s, and atomically unpacks it into `<shelf>/<sha256>/`.
 
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::host_glue]
+
 use std::process::ExitCode;
 
 use blaze_proc_macro::clang_shelf::{EnsureOutcome, ShelfMode, TlsCertPlaces, ensure_clang_shelf_at_root};

@@ -43,7 +43,7 @@ use crate::result::Refusal;
 
 /// Domain string for hashing outside reads into deterministic [`ReadName`] keys (matches
 /// `crate::child::read_name`, rule 30).
-pub const READ_NAME_DOMAIN: &str = "blaze 2026-11-16 test outside read";
+pub const READ_NAME_DOMAIN: &str = "blaze test outside read 1";
 
 /// Maximum distinct outside reads recorded per test run; exceeding this bound marks the run
 /// `NotKept::Untraced` rather than growing unboundedly (rule 18).

@@ -278,8 +278,52 @@ fn f(alloc: bstd::mem::Alloc<'_>) {
     assert!(parsed.errors().is_empty(), "rewritten rust had parse errors: {:?}", parsed.errors());
 }
 
+fn compile_and_run_generated(tag: &str, harness: &str) {
+    let tmp_dir = std::env::temp_dir().join(format!("blaze_bstd_convert_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let project_dir = tmp_dir.join("project");
+    let src_dir = project_dir.join("src");
+    let home_dir = tmp_dir.join("home");
+    std::fs::create_dir_all(&src_dir).expect("mkdir project");
+    std::fs::create_dir_all(home_dir.join(".blaze")).expect("mkdir home/.blaze");
+    if let Some(real_home) = std::env::var_os("HOME") {
+        let real_tc = std::path::PathBuf::from(real_home).join(".blaze").join("toolchain");
+        if real_tc.exists() {
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&real_tc, home_dir.join(".blaze").join("toolchain"));
+        }
+    }
+    std::fs::write(
+        project_dir.join("Cargo.toml"),
+        format!("[workspace]\n[package]\nname = \"{tag}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        project_dir.join("Cargo.lock"),
+        format!("version = 4\n\n[[package]]\nname = \"{tag}\"\nversion = \"0.1.0\"\n"),
+    )
+    .expect("write Cargo.lock");
+    std::fs::write(src_dir.join("main.rs"), harness).expect("write main.rs");
+
+    let blaze = std::env::var("BLAZE_BIN").unwrap_or_else(|_| "blaze".to_owned());
+    let run = std::process::Command::new(&blaze)
+        .arg("run")
+        .current_dir(&project_dir)
+        .env("HOME", &home_dir)
+        .env("CARGO_HOME", home_dir.join(".cargo"))
+        .output()
+        .expect("run blaze");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        run.status.success(),
+        "generated sans-IO state machine failed under blaze!\nstdout:\n{}\nstderr:\n{}\n---\nsource:\n{harness}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 #[test]
-fn emitted_sans_io_state_machine_compiles_and_runs_under_rustc() {
+fn emitted_sans_io_state_machine_compiles_and_runs_under_blaze() {
     let src = r#"
 use std::{env, fs};
 
@@ -324,31 +368,7 @@ pub fn load_and_write(prefix: &str, unused_later: u32) -> Result<String, String>
         sm.sans_io_code
     );
 
-    let tmp_dir = std::env::temp_dir().join(format!("blaze_bstd_convert_sm_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
-    let rs_path = tmp_dir.join("sm_test.rs");
-    let bin_path = tmp_dir.join("sm_test");
-    std::fs::write(&rs_path, &harness).expect("write harness");
-
-    let compile = std::process::Command::new("rustc")
-        .args(["--edition=2024", "-o"])
-        .arg(&bin_path)
-        .arg(&rs_path)
-        .output()
-        .expect("run rustc");
-    assert!(
-        compile.status.success(),
-        "generated sans-IO state machine failed to compile!\nstderr:\n{}\n---\nsource:\n{harness}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-
-    let run = std::process::Command::new(&bin_path).output().expect("run compiled SM");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    assert!(
-        run.status.success(),
-        "generated sans-IO state machine failed at runtime!\nstderr:\n{}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    compile_and_run_generated("sm_test", &harness);
 }
 
 #[test]
@@ -423,7 +443,7 @@ pub fn sync_item(key: &str) -> Result<String, String> {
 }
 
 #[test]
-fn cyclic_loop_with_mut_var_compiles_and_runs_under_rustc() {
+fn cyclic_loop_with_mut_var_compiles_and_runs_under_blaze() {
     let src = r#"
 use std::fs;
 
@@ -456,26 +476,7 @@ pub fn count_lines(paths: Vec<String>) -> Result<usize, String> {
         sm.sans_io_code
     );
 
-    let tmp_dir = std::env::temp_dir().join(format!("blaze_bstd_convert_loop_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
-    let rs_path = tmp_dir.join("loop_sm.rs");
-    let bin_path = tmp_dir.join("loop_sm");
-    std::fs::write(&rs_path, &harness).expect("write loop harness");
-
-    let compile = std::process::Command::new("rustc")
-        .args(["--edition=2024", "-o"])
-        .arg(&bin_path)
-        .arg(&rs_path)
-        .output()
-        .expect("run rustc");
-    assert!(
-        compile.status.success(),
-        "cyclic loop SM failed to compile!\nstderr:\n{}\n---\nsource:\n{harness}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let run = std::process::Command::new(&bin_path).output().expect("run loop SM");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    assert!(run.status.success(), "cyclic loop SM runtime failed: {}", String::from_utf8_lossy(&run.stderr));
+    compile_and_run_generated("loop_sm", &harness);
 }
 
 #[test]

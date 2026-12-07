@@ -8,7 +8,7 @@
 # constructed, those with no `#[blaze::lock_exception(..)]` (D179), and non-test sans-IO
 # structs/enums storing allocators (Rule 11/73). Only falls; a crate with no row is held to 0 in every column, except by a file moved in whole from another crate, counted as it stood at the base. Written by
 # scripts/src/bin/ambient.rs (`{"command": "sansio-write"}`), checked by
-# `{"command": "sansio-check"}`; tools/ratchets/sans-io-done.txt holds its crates at 0 (a lock with its reason aside).
+# `{"command": "sansio-check"}`.
 # crate	std	alloc	global	global_tests	alloc_global	alloc_global_tests	implicit	statics	clock	env	random	io	no_std	unmarked	breaks	bare	locks_constructed	locks_without_reason	stored_alloc_adts
 bgit	56	2	6	0	0	4	841	2	34	26	0	195	1	1	0	0	0	0	0
 blaze-algebra	0	0	0	0	0	0	0	0	0	0	0	0	0	0	0	1	0	0	6

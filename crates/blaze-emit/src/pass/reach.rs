@@ -86,7 +86,7 @@ pub(crate) enum Reach {
     Islands,
     /// The short forms only: a target past ±1 MiB is refused in `settle` (the control of the
     /// reach tests: the pass as it was before islands).
-    #[cfg_attr(not(all(test, target_arch = "aarch64")), expect(dead_code, reason = "the reach tests' control (reach_tests.rs); no build path takes it"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the reach tests' control (reach_tests.rs); no build path takes it"))]
     ShortOnly,
 }
 
@@ -361,5 +361,15 @@ impl<A: core::alloc::Allocator> Pass<'_, '_, A> {
         let at = self.here();
         self.code.extend_from_slice(&[0; 8]);
         at
+    }
+}
+
+#[cfg(test)]
+mod reach_mode_tests {
+    use super::Reach;
+
+    #[test]
+    fn short_only_is_distinct_from_islands() {
+        assert_ne!(Reach::Islands, Reach::ShortOnly);
     }
 }

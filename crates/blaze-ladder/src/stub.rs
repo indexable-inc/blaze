@@ -12,6 +12,8 @@
 //! replace these when the program runs in a child: the refusal's words are what the parent
 //! answers with.
 
+#![blaze::host_glue]
+
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 

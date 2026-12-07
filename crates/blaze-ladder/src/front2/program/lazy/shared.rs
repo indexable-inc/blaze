@@ -527,14 +527,7 @@ enum ProbeResult<V> {
 
 #[inline]
 fn current_thread_id() -> u64 {
-    #[cfg(unix)]
-    {
-        blaze_sys::posix::thread::thread_id()
-    }
-    #[cfg(windows)]
-    {
-        u64::from(blaze_sys::windows::threading::get_current_thread_id())
-    }
+    blaze_sys::host::current_thread_id()
 }
 
 impl<K: Copy + Eq + core::hash::Hash> ShardedSingleflight<K> {

@@ -1018,7 +1018,7 @@ pub struct MovedCount<const N: usize> {
 /// not hold more than it held at the base ([`Moves::grown`]). A move is what git finds a rename
 /// (not declared by hand), so the tree's sum never rises, and a file that is only alike (no
 /// rename by git's rule) is credited nothing: its sites are new. A crate a ratchet holds at 0
-/// whatever its row (`sans-io-done.txt`, a policy's `at_zero`) is held there by its own check,
+/// whatever its row (a policy's `at_zero`) is held there by its own check,
 /// which no move reaches.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Moves<const N: usize> {

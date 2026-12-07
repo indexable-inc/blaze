@@ -1058,18 +1058,19 @@ pub fn export_machine(isa: Isa) -> blaze_tier::Machine {
     };
     let mut features = (if isa.lse { Machine::LSE } else { 0 })
         | (if isa.os == Os::MacOs { Machine::DOTPROD | Machine::CRC32 } else { 0 });
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if isa.os == Os::MacOs {
-        const PROBES: [(&core::ffi::CStr, u64); 4] = [
-            (c"hw.optional.arm.FEAT_SME", Machine::SME),
-            (c"hw.optional.arm.FEAT_SME2", Machine::SME2),
-            (c"hw.optional.arm.FEAT_CSSC", Machine::CSSC),
-            (c"hw.optional.arm.FEAT_SHA3", Machine::SHA3),
-        ];
-        for (name, bit) in PROBES {
-            if matches!(blaze_sys::macos::sysctl_u32(name), Ok(Some(v)) if v != 0) {
-                features |= bit;
-            }
+    if isa.os == Os::MacOs && isa.arch == Arch::Arm64 {
+        let (sme, sme2, cssc, sha3) = blaze_sys::host::macos_arm64_optional_features();
+        if sme {
+            features |= Machine::SME;
+        }
+        if sme2 {
+            features |= Machine::SME2;
+        }
+        if cssc {
+            features |= Machine::CSSC;
+        }
+        if sha3 {
+            features |= Machine::SHA3;
         }
     }
     match isa.arch {
