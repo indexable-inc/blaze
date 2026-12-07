@@ -38,7 +38,7 @@ namespace BlazeAarch64
 
 /-! ### Pinned Bare-Metal Serverless ABI Registers & Forbidden Word Predicates -/
 
-/-- Pinned signed fuel counter register (`x27`). -/
+/-- Pinned fuel counter register (`x27`). -/
 def FUEL_REG : Reg := X27
 
 /-- Pinned power-of-two aligned `TenantMemorySlice` base pointer (`x26`, read-only in tenant code). -/
@@ -364,6 +364,166 @@ def verifyAarch64Blob (words : List (BitVec 32)) (policy : VerifyPolicy) : Bool 
   4 * words.length < 2 ^ 64 &&
   checkEntryPolicy words policy &&
   checkAllIndices words words.length
+
+/-! ### Opt-in unsigned instruction metering -/
+
+private def outOfFuelWord : BitVec 32 := encBrk 0xFE12#16
+private def boundsTrapWord : BitVec 32 := encBrk 0xFF02#16
+
+private def meteredPrefix : VerifyPolicy → List (BitVec 32)
+  | .basic => []
+  | .slh => [encBtiC, encSb]
+  | .strict => [encBtiC, encMsrSsbs false, encSb]
+
+private def meteredBranchTarget (words : List (BitVec 32)) (i : Nat)
+    (delta : Int) : Option Nat :=
+  let tgt := (i : Int) + delta
+  if 0 ≤ tgt && tgt < (words.length : Int) then some tgt.toNat else none
+
+private def meteredInstAt (words : List (BitVec 32)) (i : Nat) : Option ArmInst :=
+  (words[i]?).bind decode
+
+private def meteredFuelBranchAt (words : List (BitVec 32)) (i : Nat) : Bool :=
+  match meteredInstAt words i with
+  | some (.bCond .lo imm) =>
+    (meteredBranchTarget words i imm.toInt).bind (fun tgt => words[tgt]?) == some outOfFuelWord
+  | _ => false
+
+private def meteredFuelWeightAt (words : List (BitVec 32)) (i : Nat) : Option Nat :=
+  match meteredInstAt words i with
+  | some (.subsImm rd rn weight false) =>
+    if rd == FUEL_REG && rn == FUEL_REG && 0 < weight.toNat && meteredFuelBranchAt words (i + 1)
+    then some weight.toNat else none
+  | _ => none
+
+/-- Treat the existing SLH compare, bounds branch, clamp, barrier and access as one region. -/
+private def meteredBoundsBranchAt (words : List (BitVec 32)) (i : Nat) : Bool :=
+  match meteredInstAt words i, meteredInstAt words (i + 3) with
+  | some (.bCond .hs imm), some mem =>
+    match tenantMemOffReg mem with
+    | some rm =>
+      isSlhGuardedAt words (i + 3) rm &&
+      (meteredBranchTarget words i imm.toInt).bind (fun tgt => words[tgt]?) == some boundsTrapWord
+    | none => false
+  | _, _ => false
+
+private def meteredChargeEntry (words : List (BitVec 32)) (prefix i : Nat) : Bool :=
+  i == 0 ||
+    (prefix < i && (meteredFuelWeightAt words i).isSome &&
+      (i < 2 || (meteredFuelWeightAt words (i - 2)).isNone))
+
+private def checkMeteredInstAt (words : List (BitVec 32)) (prefix i : Nat) : Bool :=
+  match words[i]? with
+  | none => false
+  | some w =>
+    if isSvcWord w || isMrsWord w then false
+    else match decode w with
+    | none => false
+    | some inst =>
+      !isForbiddenInstAt words i inst &&
+      isAllowedMemAt words i inst &&
+      (!((writtenGprs inst).any isPinnedAbiReg) || isVerifiedHostcallBlrAt words i) &&
+      (!((writtenGprs inst).any (· == FUEL_REG)) || (meteredFuelWeightAt words i).isSome) &&
+      isVerifiedTenantMemAt words i &&
+      (match branchDelta inst with
+       | none =>
+         match inst with
+         | .blr _ => (meteredFuelWeightAt words (i + 1)).isSome
+         | _ => true
+       | some delta =>
+         if (1 ≤ i && (meteredFuelWeightAt words (i - 1)).isSome) ||
+            meteredBoundsBranchAt words i
+         then true
+         else match meteredBranchTarget words i delta with
+         | none => false
+         | some tgt =>
+           meteredChargeEntry words prefix tgt &&
+             (match inst with
+              | .b _ => true
+              | _ => (meteredFuelWeightAt words (i + 1)).isSome))
+
+private inductive MeteredRegion where
+  | idle
+  | charge (cost prefix : Nat)
+  | payload (cost seen : Nat)
+
+private def meterNextCharge (prefix weight : Nat) : MeteredRegion → Option MeteredRegion
+  | .idle => some (.charge weight prefix)
+  | .charge cost seen => some (.charge (cost + weight) seen)
+  | .payload cost seen => if seen == cost then some (.charge weight 0) else none
+
+private def meteredRegionEndsAt (words : List (BitVec 32)) (i : Nat) (inst : ArmInst) : Bool :=
+  match inst with
+  | .ret _ | .brk _ | .blr _ => true
+  | _ => (branchDelta inst).isSome && !meteredBoundsBranchAt words i
+
+private def meterNextPayload (terminal : Bool) (w : BitVec 32) :
+    MeteredRegion → Option MeteredRegion
+  | .idle => if w == outOfFuelWord || w == boundsTrapWord then some .idle else none
+  | .charge cost seen | .payload cost seen =>
+    if w == outOfFuelWord then none
+    else if terminal then
+      if seen + 1 == cost then some .idle else none
+    else if seen < cost then some (.payload cost (seen + 1)) else none
+
+private def checkMeteredRegions (words : List (BitVec 32)) (prefix : Nat) :
+    Nat → MeteredRegion → List (BitVec 32) → Bool
+  | _, .idle, [] => true
+  | _, _, [] => false
+  | i, region, w :: rest =>
+    match meteredFuelWeightAt words i with
+    | some weight =>
+      match rest, meterNextCharge (if i == prefix then prefix else 0) weight region with
+      | _ :: tail, some next => checkMeteredRegions words prefix (i + 2) next tail
+      | _, _ => false
+    | none =>
+      match decode w with
+      | none => false
+      | some inst =>
+        match meterNextPayload (meteredRegionEndsAt words i inst) w region with
+        | some next => checkMeteredRegions words prefix (i + 1) next rest
+        | none => false
+
+/--
+Executable specification of the opt-in metering rules over the Lean ISA subset.
+Each region prepays its final instruction count with one or more adjacent unsigned
+decrement and trap pairs. The first charge includes the hardening prefix. Only the
+complete entry, first decrement of a charge, and verified terminal trap edges are
+legal branch destinations. A hostcall ends a region, and its architectural return
+address starts a new charge. The existing soundness theorem concerns
+`verifyAarch64Blob`.
+-/
+def verifyMeteredAarch64Blob (words : List (BitVec 32)) (policy : VerifyPolicy) : Bool :=
+  let prefix := meteredPrefix policy
+  4 * words.length < 2 ^ 64 &&
+  words.take prefix.length == prefix &&
+  (meteredFuelWeightAt words prefix.length).isSome &&
+  (List.range words.length).all (checkMeteredInstAt words prefix.length) &&
+  checkMeteredRegions words prefix.length prefix.length .idle (words.drop prefix.length)
+
+private def meteredLoop (cost : BitVec 12) : List (BitVec 32) :=
+  [encSubsImm FUEL_REG FUEL_REG cost false, encBCond .lo 2#19,
+   encB (BitVec.ofInt 26 (-2)), outOfFuelWord]
+
+example : verifyMeteredAarch64Blob (meteredLoop 1#12) .basic = true := by decide
+
+example : verifyMeteredAarch64Blob (meteredLoop 2#12) .basic = false := by decide
+
+example : verifyMeteredAarch64Blob [encB 0#26] .basic = false := by decide
+
+example : verifyMeteredAarch64Blob
+    [encSubsImm FUEL_REG FUEL_REG 1#12 false, encBCond .lo 2#19,
+     encSubsImm FUEL_REG FUEL_REG 0#12 false, outOfFuelWord] .basic = false := by decide
+
+example : verifyMeteredAarch64Blob
+    [encBtiC, encMsrSsbs false, encSb, encSubsImm FUEL_REG FUEL_REG 4#12 false,
+     encBCond .lo 2#19, encRet, outOfFuelWord] .strict = true := by decide
+
+example : verifyMeteredAarch64Blob
+    [encSubsImm FUEL_REG FUEL_REG 2#12 false, encBCond .lo 6#19,
+     encLdrImm64 HOSTCALL_SCRATCH_REG HOSTCALL_TABLE_REG 0#12, encBlr HOSTCALL_SCRATCH_REG,
+     encSubsImm FUEL_REG FUEL_REG 1#12 false, encBCond .lo 2#19, encRet,
+     outOfFuelWord] .basic = true := by decide
 
 /-! ### Forbidden-Instruction Rejection & Entry Hardening Proofs -/
 

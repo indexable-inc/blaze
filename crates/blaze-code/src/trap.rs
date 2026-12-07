@@ -33,6 +33,8 @@ pub const KEY_CREATE_FAILED: u32 = 0xfe04;
 pub const ASYNC_RESUMED: u32 = 0xfe10;
 /// A coroutine's tag that names no state (blaze-lir coroutine.rs `TAG_TRAP`).
 pub const NO_STATE: u32 = 0xfe11;
+/// The tenant exhausted its deterministic instruction budget.
+pub const OUT_OF_FUEL: u32 = 0xfe12;
 /// A division or remainder by zero (the emitter's check).
 pub const DIV_ZERO: u32 = 0xff00;
 /// A signed division of the least value by -1 (the emitter's check).
@@ -50,6 +52,7 @@ pub enum Reason {
     KeyCreateFailed,
     AsyncResumed,
     NoState,
+    OutOfFuel,
     DivZero,
     DivOverflow,
     Unreachable,
@@ -67,6 +70,7 @@ impl Reason {
             KEY_CREATE_FAILED => Reason::KeyCreateFailed,
             ASYNC_RESUMED => Reason::AsyncResumed,
             NO_STATE => Reason::NoState,
+            OUT_OF_FUEL => Reason::OutOfFuel,
             DIV_ZERO => Reason::DivZero,
             DIV_OVERFLOW => Reason::DivOverflow,
             UNREACHABLE => Reason::Unreachable,
@@ -84,6 +88,7 @@ impl Reason {
             Reason::KeyCreateFailed => KEY_CREATE_FAILED,
             Reason::AsyncResumed => ASYNC_RESUMED,
             Reason::NoState => NO_STATE,
+            Reason::OutOfFuel => OUT_OF_FUEL,
             Reason::DivZero => DIV_ZERO,
             Reason::DivOverflow => DIV_OVERFLOW,
             Reason::Unreachable => UNREACHABLE,
@@ -105,6 +110,7 @@ impl Reason {
             Reason::DivOverflow => "a signed division overflowed (the least value by -1)",
             Reason::Unreachable => "an `unreachable` reached (code the compiler holds is never run)",
             Reason::Other(_) => "a `trap` with a code no producer of blaze names",
+            Reason::OutOfFuel => "the tenant exhausted its deterministic instruction budget",
         }
     }
 }
@@ -144,7 +150,7 @@ mod tests {
     /// as itself and an unnamed one as `Other`.
     #[test]
     fn trap_codes_read_back_from_their_instructions() {
-        for code in [ABORT, NO_MEMORY, SET_FAILED, BAD_ROW, KEY_CREATE_FAILED, ASYNC_RESUMED, NO_STATE, DIV_ZERO, DIV_OVERFLOW, UNREACHABLE, 7] {
+        for code in [ABORT, NO_MEMORY, SET_FAILED, BAD_ROW, KEY_CREATE_FAILED, ASYNC_RESUMED, NO_STATE, OUT_OF_FUEL, DIV_ZERO, DIV_OVERFLOW, UNREACHABLE, 7] {
             let word = 0xd420_0000 | (code << 5);
             assert_eq!(brk(word), Some(code), "brk #{code:#x}");
             assert_eq!(Reason::of(code).code(), code);

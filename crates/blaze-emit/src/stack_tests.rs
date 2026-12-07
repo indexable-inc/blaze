@@ -188,9 +188,9 @@ const A0: [i64; 3] = [0, -1, 0x0bad_cafe_f00d];
 /// Rust calls the emitted callee: each stacked parameter read from `x29 + 16` at Apple's
 /// packed offsets, and every register one where it was.
 ///
-/// Expected: `test stack_tests::an_emitted_callee_reads_its_stacked_parameters ... ok`.
+/// Expected: `test stack_tests::an_emitted_callee_reads_its_stacked_arguments ... ok`.
 #[test]
-fn an_emitted_callee_reads_its_stacked_parameters() {
+fn an_emitted_callee_reads_its_stacked_arguments() {
     let func = callee();
     let code = emitted(func.view(), &[]).unwrap_or_else(|why| panic!("{why}\n{}", blaze_lir::print(func.view())));
     let exec = run::place(&code, |_| unreachable!("no literal words"));
