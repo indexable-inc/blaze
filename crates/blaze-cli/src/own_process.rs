@@ -1972,8 +1972,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let name = core::str::from_utf8(&name_buf).expect("ASCII boot image filename");
         bstd::mem::format_in!(frame, "{}/{name}", store.as_str())
     });
-    if let Some(ref path) = boot_image_path {
-        vars.push(("BLAZE_LAUNCH_IMAGE", path.as_str()));
+    let boot_image_digest = boot_image_record.map(|record| {
+        bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&record.0.0))
+    });
+    if let (Some(path), Some(digest)) = (boot_image_path.as_ref(), boot_image_digest.as_ref()) {
+        vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
+        vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
     }
     // Live shared-memory telemetry ring (non-comptime, opt-out via `BLAZE_NO_TELEMETRY=1`);
     // opening the Explore web page is opt-in via `blaze run --open`.

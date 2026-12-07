@@ -581,14 +581,15 @@ pub(crate) fn launch_env<'e, A: Allocator>(
     grants: Option<&'e str>,
     out: &mut Vec<(&'e str, &'e str), A>,
 ) {
-    // BLAZE_LAUNCH_NATIVE, BLAZE_LAUNCH_IMAGE and BLAZE_LAUNCH_TELEMETRY are the parent's word
-    // alone: one of the command's own is never passed on. The image path carries its CAS digest.
-    const OURS: [&str; 13] = [
+    // BLAZE_LAUNCH_NATIVE, BLAZE_LAUNCH_IMAGE, BLAZE_LAUNCH_IMAGE_DIGEST and BLAZE_LAUNCH_TELEMETRY
+    // are the parent's word alone: one of the command's own is never passed on.
+    const OURS: [&str; 14] = [
         "BLAZE_LAUNCH_FD",
         "BLAZE_LAUNCH_STORE",
         "BLAZE_LAUNCH_ENTRY",
         "BLAZE_LAUNCH_NATIVE",
-        "BLAZE_LAUNCH_IMAGE",
+        blaze_launch::WARM_BOOT_IMAGE_ENV,
+        blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV,
         "BLAZE_LAUNCH_UNWOUND_FILE",
         "BLAZE_LAUNCH_SANDBOX_TEMP",
         "BLAZE_LAUNCH_BINS_DIR",

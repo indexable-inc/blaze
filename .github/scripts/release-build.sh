@@ -97,14 +97,19 @@ build_canary() {
   fi
 }
 
-build_and_archive_target() {
+archive_target() {
+  local NAME=$1 xz_threads=$2
+  bounded 600 bash -o pipefail -c 'tar cf - "$1" | xz -6 -T"$2" > "dist/$1.tar.xz"' -- "$NAME" "$xz_threads"
+  (cd dist && sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256")
+}
+
+build_and_stage_target() {
   local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
-  local xz_threads=$2 launcher=blaze target_args
+  local target_args
   target_flags "$TARGET"
   bounded 12000 blaze build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
   chmod 755 "$SRC/blaze"
-  if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then launcher="./$SRC/blaze"; fi
-  bounded 3600 "$launcher" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
+  bounded 3600 blaze build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
   verify_binary "$TARGET" "$SRC/blaze"
   verify_binary "$TARGET" "$SRC/blaze-launcher"
 
@@ -120,17 +125,15 @@ build_and_archive_target() {
   if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
     bash .github/scripts/release-smoke.sh "$PWD/$NAME/blaze"
   fi
-  bounded 600 bash -o pipefail -c 'tar cf - "$1" | xz -6 -T"$2" > "dist/$1.tar.xz"' -- "$NAME" "$xz_threads"
-  (cd dist && sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256")
 }
 
 build_target_pipeline() {
-  local target=$1 xz_threads=$2
+  local target=$1
   if [[ "$target" != aarch64-unknown-linux-gnu ]]; then
     bounded 600 blaze warm-toolchain --target "$target" --stats
   fi
   build_canary "$target"
-  build_and_archive_target "$target" "$xz_threads"
+  build_and_stage_target "$target"
 }
 
 case "$1" in
@@ -147,47 +150,38 @@ case "$1" in
     read -r -a targets_arr <<< "$RELEASE_TARGETS"
     (( ${#targets_arr[@]} > 0 )) || die "no release targets selected"
     bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
-    bounded 900 blaze check -p blaze-cli -p blaze-launcher -p blaze-fact-shim "${remote[@]}"
-    if (( ${#targets_arr[@]} == 1 )); then
-      build_target_pipeline "${targets_arr[0]}" 0
-    else
-      total_cores=$(nproc 2>/dev/null || echo 32)
-      per_target_cores=$(( (total_cores + ${#targets_arr[@]} - 1) / ${#targets_arr[@]} ))
-      if (( per_target_cores < 4 )); then per_target_cores=4; fi
-      pids=()
-      for target in "${targets_arr[@]}"; do
-        rc_file="$RUNNER_TEMP/release-${target}.rc"
-        rm -f "$rc_file"
-        (
-          trap 'printf "%s\n" "$?" > "$rc_file"' EXIT
-          export BLAZE_CORES="$per_target_cores"
-          build_target_pipeline "$target" "$per_target_cores"
-        ) >"$RUNNER_TEMP/release-${target}.log" 2>&1 &
-        pids+=("$!")
-      done
-      wait_statuses=()
-      for pid in "${pids[@]}"; do
-        rc=0
-        wait "$pid" || rc=$?
-        wait_statuses+=("$rc")
-      done
-      failed=0
-      for i in "${!targets_arr[@]}"; do
-        target=${targets_arr[i]}
-        log="$RUNNER_TEMP/release-${target}.log"
-        rc_file="$RUNNER_TEMP/release-${target}.rc"
-        rc=${wait_statuses[i]}
-        if [[ -s "$rc_file" ]]; then read -r rc < "$rc_file"; fi
-        echo "::group::build target ${target} [exit=${rc}]"
-        if [[ -f "$log" ]]; then cat "$log"; fi
-        echo "::endgroup::"
-        if (( rc != 0 )); then
-          echo "::error::build target ${target} failed (exit=${rc})" >&2
-          failed=1
-        fi
-      done
-      (( failed == 0 )) || die "release target builds failed"
-    fi
+    bounded 1800 blaze check -p blaze-cli -p blaze-launcher -p blaze-fact-shim "${remote[@]}"
+    # Run one blaze build at a time at full 32 cores (one process already saturates ~28.5/32 cores;
+    # 3 concurrent blaze AOT processes triple RAM and OOM-kill Runner.Worker), overlapping only
+    # lightweight background xz/sha256 archiving across targets.
+    archive_pids=()
+    archive_names=()
+    for idx in "${!targets_arr[@]}"; do
+      target=${targets_arr[idx]}
+      name="blaze-v$BLAZE_RELEASE-$target"
+      echo "::group::build target ${target}"
+      build_target_pipeline "$target"
+      echo "::endgroup::"
+      if (( idx + 1 == ${#targets_arr[@]} )); then
+        archive_target "$name" 0
+      else
+        archive_target "$name" 4 >"$RUNNER_TEMP/archive-${target}.log" 2>&1 &
+        archive_pids+=("$!")
+        archive_names+=("$target")
+      fi
+    done
+    archive_failed=0
+    for idx in "${!archive_pids[@]}"; do
+      rc=0
+      wait "${archive_pids[idx]}" || rc=$?
+      target=${archive_names[idx]}
+      if (( rc != 0 )); then
+        echo "::error::archive target ${target} failed (exit=${rc})" >&2
+        if [[ -f "$RUNNER_TEMP/archive-${target}.log" ]]; then cat "$RUNNER_TEMP/archive-${target}.log"; fi
+        archive_failed=1
+      fi
+    done
+    (( archive_failed == 0 )) || die "release target archiving failed"
     mv "$library"/library-*.tar.xz dist/
     ;;
   *) die "expected prepare or build" ;;

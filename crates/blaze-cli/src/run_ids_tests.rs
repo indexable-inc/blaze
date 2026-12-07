@@ -246,6 +246,29 @@ fn the_gate_gives_each_grain_its_own_proof() {
     assert!(Checked::Clean.runs(main.item).is_ok_and(|proof| proof.covers(main.item, symbol)), "control: a clean verdict runs");
 }
 
+/// Every compiler-synthesized crate-less item (`blaze_build::synthetic_item::FIXED_KEYS` and
+/// `witness_byval_foreign_key`) must pass both `RunIds::runnable` and `BodyIds::body_check`
+/// (with live `today` reads) so no synthetic shim such as `VWT_ENUM_TAG_ITEM` (`blaze-build vwe1`)
+/// can ever be refused as `NoGrain` or `WalkError::NoBody`.
+#[test]
+fn synthetic_items_pass_runnable_gate_and_body_check() {
+    let ids = ids(ToolchainId([7; 32]), &table([1; 32]));
+    let symbol = blaze_launch::wire::run::Symbol([0; 32]);
+    let byval = blaze_ladder::body_ids::witness_byval_foreign_key(0);
+    for &key in blaze_ladder::body_ids::SYNTHETIC_FIXED_KEYS.iter().chain(core::iter::once(&byval)) {
+        let proof = ids.runnable(key).unwrap_or_else(|why| panic!("synthetic key {:#x} must be runnable: {why}", key.0));
+        assert!(proof.covers(key, symbol), "synthetic proof must cover {:#x}", key.0);
+        let body = ids.body_check(key).unwrap_or_else(|| panic!("synthetic key {:#x} must have a BodyId", key.0));
+        assert!(!body.reads.is_empty(), "synthetic BodyId for {:#x} must carry a live read", key.0);
+        for read in body.reads {
+            assert_eq!(ids.today(&read.fact), Some(read.digest), "synthetic BodyId read must match today");
+        }
+    }
+    let stray = item(0x32, 1);
+    assert_eq!(ids.runnable(stray), Err(NotRunnable::NoGrain { function: stray }));
+    assert!(ids.body_check(stray).is_none());
+}
+
 /// Helper: returns `(dir_row_offset, shard_start_offset, shard_len)` for the first shard with
 /// `body_count > 0` of a bundled `BZRM` v6 table (`flags == 1`).
 fn bundled_first_body_shard(bytes: &[u8]) -> (usize, usize, usize) {
