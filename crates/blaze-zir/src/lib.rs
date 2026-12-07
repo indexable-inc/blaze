@@ -6,7 +6,7 @@
 //! as raw token rows. [`ZirFile::lower_body`] produces a separate immutable body slab on demand.
 //! All growing operations take the caller's allocator capability and store no allocator.
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(register_tool, custom_inner_attributes, portable_simd)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
@@ -14,18 +14,52 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod body_paths;
+mod bp_tree;
+mod expand;
+pub mod file_items;
+mod header;
 mod lower;
+pub mod names_digest;
+pub mod nested;
+mod outline;
 mod record;
+mod split;
+mod syntax;
 #[cfg(test)]
 mod tests;
 
 use blaze_own::cap::Vec;
 pub use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
-pub use parser::{Edition, Extensions};
+pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
+pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
+pub use expand::{ExpansionInput, RenderedItems};
+pub use file_items::{
+    Assembled, ByBytes, ByTokens, CHAIN_DOMAIN, Children, Feed, TokenEntry, TokenOutline,
+    TokenOutlineRefused, chain_at, chain_digest, head_of, item_chain, outline_token_record,
+};
+pub use header::{
+    GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_header, impl_may_dangle_params,
+};
+pub use outline::{
+    Bodies, ITEM_DOMAIN, NAMES_DOMAIN, Outline, OutlineErrors, OutlineItem, OutlineScratch, SIGNATURE_DOMAIN,
+    SURFACE_DOMAIN, TokensRefused, outline, outline_auto_extensions, outline_fed_by, outline_hashed_by,
+    outline_item, outline_tokens, outline_with, outline_with_extensions, written_visibility,
+};
+pub use parser::{Edition, Extensions, SyntaxKind, word_kind};
 pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
+pub use split::{
+    Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
+    common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
+    split_top_level,
+};
+pub use syntax::{detect_blaze_extensions, parser_edition, place_bytes, syntax_kind, token_place};
 
 /// No instruction, item, hygiene parent or expansion origin.
 pub const NONE: u32 = u32::MAX;
+
+/// Content key of the source bytes named by a FileItems record.
+pub const FILE_ITEMS_DOMAIN: &str = "blaze v2 vfs file 1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ZirInst(pub u32);
@@ -65,33 +99,38 @@ blaze_format::record! {
     }
 }
 blaze_format::record! {
-    /// Structural hygiene: no process-local pointer or address is serialized.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct CtxNode: 1 {
-        pub parent: u32,
-        pub mark: u32,
-        pub transparency: u32,
-        pub reserved: u32,
+    /// Origin of one raw expansion token, in the call's or definition's stream.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Origin: 2 {
+        word: u64,
     }
 }
-blaze_format::record! {
-    /// One expansion instruction's origin, kept outside semantic columns and hashes.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct Origin: 1 {
-        pub slab: u32,
-        pub inst: u32,
-        pub lo: u32,
-        pub hi: u32,
+impl Origin {
+    pub fn from_token_origin(origin: blaze_expand::TokenOrigin) -> Self {
+        Self { word: origin.to_word() }
+    }
+
+    pub fn token_origin(self) -> Option<blaze_expand::TokenOrigin> {
+        blaze_expand::TokenOrigin::from_word(self.word)
     }
 }
+
 blaze_format::record! {
     /// A location-sensitive builtin deferred until literal evaluation or presentation.
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct Hole: 1 {
-        pub inst: u32,
-        pub kind: u32,
-        pub hygiene_ctx: u32,
-        pub reserved: u32,
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Hole: 2 {
+        /// Raw token index. This also addresses literals inside opaque macro arguments.
+        pub token: u32,
+        kind: u32,
+    }
+}
+impl Hole {
+    pub fn new(token: u32, kind: blaze_expand::HoleOf) -> Self {
+        Self { token, kind: kind as u32 }
+    }
+
+    pub fn kind(self) -> Option<blaze_expand::HoleOf> {
+        blaze_expand::HoleOf::from_byte(u8::try_from(self.kind).ok()?)
     }
 }
 
@@ -134,7 +173,7 @@ impl ZirTag {
 #[repr(u8)]
 pub enum ItemKind {
     Fn, Struct, Enum, Union, Trait, Impl, Mod, Use, Const, Static, Type,
-    MacroDef, MacroCall, ExternBlock, ExternCrate, Variant, Field,
+    MacroDef, MacroCall, ExternBlock, ExternCrate, Variant, Field, MacroRules, TraitAlias,
 }
 impl ItemKind {
     pub fn from_byte(kind: u8) -> Option<Self> {
@@ -143,7 +182,8 @@ impl ItemKind {
             4 => Self::Trait, 5 => Self::Impl, 6 => Self::Mod, 7 => Self::Use,
             8 => Self::Const, 9 => Self::Static, 10 => Self::Type, 11 => Self::MacroDef,
             12 => Self::MacroCall, 13 => Self::ExternBlock, 14 => Self::ExternCrate,
-            15 => Self::Variant, 16 => Self::Field, _ => return None,
+            15 => Self::Variant, 16 => Self::Field, 17 => Self::MacroRules,
+            18 => Self::TraitAlias, _ => return None,
         })
     }
 }
@@ -271,6 +311,8 @@ pub enum ParseError {
     TooLarge,
     Utf8(core::str::Utf8Error),
     Syntax { byte: u32, message: parser::Message },
+    Surface(blaze_surface::BuildError),
+    SurfaceRecord(blaze_format::FormatError),
     NotBody(ItemIdx),
     BadExpansion(&'static str),
 }
@@ -305,12 +347,18 @@ pub struct ZirFile {
     pub inst_tokens: Vec<RangeU32>,
     pub item_tokens: Vec<RangeU32>,
     pub item_sig_tokens: Vec<RangeU32>,
-    pub hygiene: Vec<CtxNode>,
+    pub hygiene: Vec<NodeRow>,
+    pub token_inputs: Vec<RangeU32>,
+    pub token_contexts: Vec<u32>,
     pub origin_map: Vec<Origin>,
     pub holes: Vec<Hole>,
+    surface_record: Option<blaze_surface::OwnedFileItems>,
+    surface_digest: [u8; 32],
+    surface_names: Vec<[u8; 32]>,
     pub edition: Edition,
     pub extensions: Extensions,
     pub(crate) source_len: u32,
+    rendered_expansion: bool,
 }
 
 impl ZirFile {
@@ -329,17 +377,47 @@ impl ZirFile {
     /// A body slab has the same record schema as a file or macro expansion slab.
     pub fn lower_body(&self, item: ItemIdx) -> Result<ZirSlab, ParseError> using alloc: Alloc<'_> {
         let i = item.0 as usize;
-        if self.item_kind.get(i) != Some(&(ItemKind::Fn as u8)) {
+        if self.item_kind.get(i) != Some(&(ItemKind::Fn as u8))
+            || self.item_flags[i] & item_flags::LAZY_BODY == 0 {
             return Err(ParseError::NotBody(item));
         }
         let body = *self.item_body_range.get(i).ok_or(ParseError::NotBody(item))?;
-        if body.is_empty() { return Err(ParseError::NotBody(item)); }
+        if body.is_empty() || self.tags.get(body.start as usize) != Some(&(ZirTag::LazyBody as u8)) {
+            return Err(ParseError::NotBody(item));
+        }
         let tokens = self.inst_tokens[body.start as usize];
-        let end = self.inst_tokens[(body.end - 1) as usize].end;
         let lo = self.token_ranges[tokens.start as usize].start;
-        let hi = self.token_ranges[(end - 1) as usize].end;
-        let text = core::str::from_utf8(&self.strings[lo as usize..hi as usize]).map_err(ParseError::Utf8)?;
-        let file = lower::parse(text, self.edition, self.extensions, false, true)?;
+        let hi = self.token_ranges[(tokens.end - 1) as usize].end;
+        let bytes = &self.strings[lo as usize..hi as usize];
+        let file = if self.rendered_expansion {
+            let mut file = Self::empty(self.edition, self.extensions);
+            file.rendered_expansion = true;
+            file.source_len = hi - lo;
+            file.strings.extend_from_slice(bytes);
+            file.raw_tokens.extend_from_slice(&self.raw_tokens[tokens.as_range()]);
+            file.token_ranges.extend_from_iter(self.token_ranges[tokens.as_range()].iter().map(|range| {
+                RangeU32 { start: range.start - lo, end: range.end - lo }
+            }));
+            file.hygiene.extend_from_slice(&self.hygiene);
+            // These indexes are relative to the original expansion stream. Keep that coordinate
+            // space even though the body owns only its slice of parser words.
+            file.token_contexts.extend_from_slice(&self.token_contexts);
+            file.origin_map.extend_from_slice(&self.origin_map);
+            let parent = self.view();
+            file.token_inputs.extend_from_iter(tokens.as_range().map(|token| {
+                parent.token_input(token as u32).expect("rendered expansion token has provenance")
+            }));
+            file.holes.extend_from_iter(self.holes.iter().filter_map(|hole| {
+                tokens.as_range().contains(&(hole.token as usize)).then(|| Hole {
+                    token: hole.token - tokens.start,
+                    ..*hole
+                })
+            }));
+            lower::lower_tokens(file, parser::TopEntryPoint::Expr, false)?
+        } else {
+            let text = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
+            lower::parse(text, self.edition, self.extensions, false, true)?
+        };
         Ok(ZirSlab { file })
     }
 
@@ -354,8 +432,10 @@ impl ZirFile {
             inst_item: Vec::new(), item_file_starts: Vec::new(), line_starts: Vec::new(),
             strings: Vec::new(), raw_tokens: Vec::new(), token_ranges: Vec::new(),
             inst_tokens: Vec::new(), item_tokens: Vec::new(), item_sig_tokens: Vec::new(),
-            hygiene: Vec::new(), origin_map: Vec::new(), holes: Vec::new(),
-            edition, extensions, source_len: 0,
+            hygiene: Vec::new(), token_inputs: Vec::new(), token_contexts: Vec::new(),
+            origin_map: Vec::new(), holes: Vec::new(),
+            surface_record: None, surface_digest: [0; 32], surface_names: Vec::new(),
+            edition, extensions, source_len: 0, rendered_expansion: false,
         }
     }
 }
@@ -374,7 +454,10 @@ impl DropWith<Alloc<'_>> for ZirFile {
         self.item_file_starts.drop_with(alloc); self.line_starts.drop_with(alloc);
         self.strings.drop_with(alloc); self.raw_tokens.drop_with(alloc); self.token_ranges.drop_with(alloc);
         self.inst_tokens.drop_with(alloc); self.item_tokens.drop_with(alloc); self.item_sig_tokens.drop_with(alloc);
-        self.hygiene.drop_with(alloc); self.origin_map.drop_with(alloc); self.holes.drop_with(alloc);
+        self.hygiene.drop_with(alloc); self.token_inputs.drop_with(alloc); self.token_contexts.drop_with(alloc);
+        self.origin_map.drop_with(alloc); self.holes.drop_with(alloc);
+        self.surface_record.drop_with(alloc);
+        self.surface_names.drop_with(alloc);
     }
 }
 
@@ -391,21 +474,5 @@ impl DropWith<Alloc<'_>> for ZirSlab {
     fn drop_with(self, alloc: Alloc<'_>) { self.file.drop_with(alloc); }
 }
 impl ZirSlab {
-    /// Expansion output is parsed with the ordinary parser and the identical record layout.
-    /// Origins must cover all instructions; hygiene parents must precede their children.
-    pub fn parse_expansion(
-        text: &str, edition: Edition, ext: Extensions, entry: parser::TopEntryPoint,
-        hygiene: &[CtxNode], origin: Origin,
-    ) -> Result<Self, ParseError> using alloc: Alloc<'_> {
-        for (i, ctx) in hygiene.iter().enumerate() {
-            if ctx.parent != NONE && ctx.parent as usize >= i {
-                return Err(ParseError::BadExpansion("hygiene parent must precede child"));
-            }
-        }
-        let mut file = lower::parse_entry(text, edition, ext, entry, false)?;
-        file.hygiene.extend_from_slice(hygiene);
-        file.origin_map.resize(file.inst_count(), origin);
-        Ok(Self { file })
-    }
     pub fn view(&self) -> ZirView<'_> { self.file.view() }
 }

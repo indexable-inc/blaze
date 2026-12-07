@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn a_finding_names_the_whole_fn() {
         let text = "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn same(input: TokenStream) -> TokenStream {\n    input\n}\n";
-        let outline = blaze_file_items::outline(text, Edition::E2021, blaze_own::testing::heap().alloc());
+        let outline = blaze_zir::file_items::outline(text, Edition::E2021, blaze_own::testing::heap().alloc());
         let item = outline.items().iter().find(|i| matches!(i.kind(), ItemKind::Function)).expect("the outline lists `fn same`");
         assert_eq!(shown_name(item, text), "same", "a finding names its fn by the whole name");
         let name = item.name.expect("a fn has a name");

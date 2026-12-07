@@ -640,7 +640,7 @@ fn previous_scope_version_9_is_rejected() {
 
 #[test]
 fn previous_scope_version_10_is_rejected_and_macro_effects_round_trip_v11() {
-    use blaze_file_items::nested::MacroEffect;
+    use blaze_zir::nested::MacroEffect;
 
     let bump = super::SyncFrame::leaked();
     let g = bump.alloc();

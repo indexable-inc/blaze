@@ -1796,15 +1796,15 @@ impl Par for SysrootPar<'_> {
         files: &[(&'a str, &'a str)],
         edition: blaze_surface::Edition,
         alloc: Alloc<'a>,
-        out: &mut AVec<'a, blaze_file_items::Outline<'a>>,
+        out: &mut AVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if files.len() < 2 || par_workers <= 1 {
             for &(_, text) in files {
-                out.push(blaze_file_items::outline_auto_extensions(
+                out.push(blaze_zir::file_items::outline_auto_extensions(
                     text,
                     edition,
-                    blaze_file_items::Bodies::Skipped,
+                    blaze_zir::Bodies::Skipped,
                     alloc,
                 ));
             }

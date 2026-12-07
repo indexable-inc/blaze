@@ -604,7 +604,7 @@ fn main() {}
 /// generic type declarations are followed by a trait, followed by the keyword `for`"): the
 /// inherent items named `m` of `X` come from `impl X` blocks only, so a trait impl whose header
 /// is refused cannot stand in the way of `X.m()`. An impl's kind is read from its header's
-/// tokens (`blaze_file_items::impl_header`) before anything of it is lowered.
+/// tokens (`blaze_zir::impl_header`) before anything of it is lowered.
 /// Two crates. `plain`: the refused trait impl is at module level (`impl Display for dyn
 /// Tr<W<{ size_of::<u16>() }>>`, the form of `a_refused_impl_blocks_only_its_crates_goals`).
 /// `block`: zerocopy 0.8.63's src/impls.rs:751..800 reduced: `const _: () = { pub enum value {}

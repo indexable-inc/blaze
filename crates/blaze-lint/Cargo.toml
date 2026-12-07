@@ -28,6 +28,8 @@ blaze-hash.workspace = true
 blaze-memchr.workspace = true
 # `Item`: an outline's entries, which `Units::plan` makes a file's lint units of.
 blaze-surface.workspace = true
+# The item topology and prelexed source tokens of `Units::plan_zir` and `Units::lint_all_zir`.
+blaze-zir.workspace = true
 # `bstd::automaton`: L1-resident equivalence-class + comb-compressed `const fn` DFA (`TokenDfa`).
 blaze-std.workspace = true
 # Single declarative battery replacement registry (`batteries::BATTERY_REPLACEMENTS`).
@@ -37,8 +39,6 @@ blaze-lint-defs.workspace = true
 blaze-sim.workspace = true
 # `testing`: the heap the tests lint in.
 blaze-own = { workspace = true, features = ["std", "testing"] }
-# `outline`: a file's items, whose own bytes the tests and the examples lint one by one.
-blaze-file-items.workspace = true
 
 [lints]
 workspace = true

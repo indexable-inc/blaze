@@ -36,7 +36,6 @@ use blaze_expand::{
     MacroDefinition, Place as HostPlace, PlaceOf, ProcCall, Produced, Raw, Spacing, TokenKind,
     TokenStream, expand, lex, CallKind, Inside, NestedCall, NestedKind, call_key,
 };
-use blaze_file_items::{DelimToken, LitToken, Outline, TokenColumns, outline, outline_tokens};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
@@ -51,6 +50,10 @@ use blaze_surface::{
 };
 use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
 use blaze_unit_graph::Implicit;
+use blaze_zir::{RenderedItems, ZirSlab};
+use blaze_zir::file_items::{
+    Bodies, DelimToken, LitToken, Outline, TokenColumns, outline, outline_auto_extensions,
+};
 
 use crate::graph::{CrateGraph, CrateId, ExternGone, GraphCrate, GraphDep, GraphError, RootAttrs, Sysroot};
 use crate::guarded::{Guarded, guard};
@@ -2915,7 +2918,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let unread = |error| NamesError::SourceUnread { krate: input.name, error };
     let root_text = sources.source(index, input.root).known().map_err(unread)?.ok_or(NamesError::RootNotRead { krate: input.name, path: input.root })?;
     let mut set = FileSet::new_in(alloc);
-    let root_outline = blaze_file_items::outline_auto_extensions(root_text, edition, blaze_file_items::Bodies::Skipped, alloc);
+    let root_outline = outline_auto_extensions(root_text, edition, Bodies::Skipped, alloc);
     let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump));
     let cfg_version = file_enables_feature(cfg, &set.at(usize::try_from(root_file).unwrap_or(0)).outline, root_text, "cfg_version", alloc);
     let cfg_with_version = if cfg_version {
@@ -3659,7 +3662,7 @@ enum BlocksAt {
 
 /// The blocks of `bodies` (written by `writer`, an expansion, or by a file: `None`) as the
 /// solve's [`BlocksAt`] says: made, or held. A body is held only when its blocks can write an
-/// item ([`blaze_file_items::nested::Nested::writes`], the scan [`make_blocks`] reads first):
+/// item ([`blaze_zir::nested::Nested::writes`], the scan [`make_blocks`] reads first):
 /// any other body's blocks declare nothing a name or an impl table reads, and its own lowering
 /// answers its block-local names.
 fn blocks_of<'a, S: SourceTexts<'a>>(
@@ -3674,8 +3677,8 @@ fn blocks_of<'a, S: SourceTexts<'a>>(
         BlocksAt::Crate | BlocksAt::Body => make_blocks(base, run, bodies, writer.and_then(|writer| writer.made.call_part()), scratch, deferred_tokens),
         BlocksAt::Held => {
             let writes = |b: &crate::task::BodySrc<'a>| {
-                let nested = blaze_file_items::nested::scan(b.text, scratch);
-                nested.end == blaze_file_items::nested::NestedEnd::Whole && nested.writes()
+                let nested = blaze_zir::nested::scan(b.text, scratch);
+                nested.end == blaze_zir::nested::NestedEnd::Whole && nested.writes()
             };
             for &b in bodies.iter() {
                 if writes(&b) {
@@ -4496,12 +4499,12 @@ impl<'a, S> ScopeFacts for Facts<'_, 'a, '_, '_, S> {
             }
         }
         match cached.effect {
-            blaze_file_items::nested::TextualEffect::Never => true,
-            blaze_file_items::nested::TextualEffect::IfInputMay => {
+            blaze_zir::nested::TextualEffect::Never => true,
+            blaze_zir::nested::TextualEffect::IfInputMay => {
                 src.kind == CallShape::FnLike
-                    && !blaze_file_items::nested::call_input_may_emit_textual(src.input)
+                    && !blaze_zir::nested::call_input_may_emit_textual(src.input)
             }
-            blaze_file_items::nested::TextualEffect::Always => false,
+            blaze_zir::nested::TextualEffect::Always => false,
         }
     }
 }
@@ -5037,9 +5040,9 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
             MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. } => None,
         };
         let input_may = if format_args_builtin {
-            blaze_file_items::nested::may_declare_format_args(src.input)
+            blaze_zir::nested::may_declare_format_args(src.input)
         } else {
-            blaze_file_items::nested::may_declare(src.input)
+            blaze_zir::nested::may_declare(src.input)
         };
         if def_may == Some(false) && !input_may {
             return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
@@ -5300,41 +5303,27 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
 
     let recorded_cols = token_rec.finish(rendered.as_str());
     let roots_written = roots_written_for(&roots, &expansion, here);
+    let (slab, projected) = match outline_expansion(&expansion, &rendered, recorded_cols.as_ref(), &placed, edition, alloc) {
+        Ok(result) => result,
+        Err(error) => return fail_with(
+            expansion_outline_note(mac.name, error, par_bump),
+            &mut notes,
+            &mut last,
+            eager_checked_cell.into_inner(),
+        ),
+    };
     let mut pre_block_items: Option<(AString<'_>, AVec<'_, crate::crate_roots::Copied>, AVec<'_, u32>)> = None;
-    let mut probed_outline: Option<Outline<'_>> = None;
-    if in_call.in_block {
-        let probe_res = outline_recorded(rendered.as_str(), recorded_cols.as_ref(), edition, alloc);
-        debug_assert!(
-            probe_res.is_ok(),
-            "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
-            mac.name,
-            probe_res.as_ref().err()
-        );
-        let probe = match probe_res {
-            Ok(probe) => probe,
+    if in_call.in_block && projected.has_surface_errors() {
+        match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
+            Ok(None) => return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
+            Ok(Some((items, copies, synthetic_blocks))) => {
+                pre_block_items = Some((items, copies, synthetic_blocks));
+            }
             Err(refused) => {
-                return fail_with(
-                    ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) },
-                    &mut notes,
-                    &mut last,
-                    eager_checked_cell.into_inner(),
-                );
+                let not_items = ExpandNote::NotItems { macro_name: mac.name, message: refused.message() };
+                notes.push(NamesNote::Expand { call, at: Some(src.loc), note: not_items });
+                return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
             }
-        };
-        if probe.errors().first().is_some() {
-            match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
-                Ok(None) => return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
-                Ok(Some((items, copies, synthetic_blocks))) => {
-                    pre_block_items = Some((items, copies, synthetic_blocks));
-                }
-                Err(refused) => {
-                    let not_items = ExpandNote::NotItems { macro_name: mac.name, message: refused.message() };
-                    notes.push(NamesNote::Expand { call, at: Some(src.loc), note: not_items });
-                    return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
-                }
-            }
-        } else {
-            probed_outline = Some(probe);
         }
     }
 
@@ -5346,8 +5335,12 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
-    let mark_of = |at: usize| expansion.text_mark_of(at, own_key.0);
-    let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &expansion.origins, input_index, &mark_of, alloc);
+    let mark_of = |at: usize| {
+        let last = at + expansion.tokens.dollar_crate_len(at).unwrap_or(1) - 1;
+        expansion.text_mark_of(last, own_key.0)
+    };
+    let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &slab.0.file.origin_map, input_index, &mark_of, alloc);
+    drop(slab);
     let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
         &'a str,
         &'a str,
@@ -5398,29 +5391,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         let origins: Result<&'a [u8], crate::expansion_origins::OriginsError> = origin_column
             .and_then(|column| crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &column, alloc))
             .map(|bytes| &*par_bump.alloc_slice_copy(&bytes));
-        let rendered_outline = match probed_outline {
-            Some(probe) => probe.copy_in(par_alloc),
-            None => {
-                let res = outline_recorded(rendered_text, recorded_cols.as_ref(), edition, par_alloc);
-                debug_assert!(
-                    res.is_ok(),
-                    "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
-                    mac.name,
-                    res.as_ref().err()
-                );
-                match res {
-                    Ok(out) => out,
-                    Err(refused) => {
-                        return fail_with(
-                            ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) },
-                            &mut notes,
-                            &mut last,
-                            eager_checked_cell.into_inner(),
-                        );
-                    }
-                }
-            }
-        };
+        let rendered_outline = projected.copy_surface_outline(par_alloc);
         let made: &'a ExpansionText<'a> = par_bump.alloc_val(ExpansionText::new(rendered_text, rendered_outline, origins));
         let column = match made.column {
             Ok(column) => Some(column),
@@ -5950,7 +5921,7 @@ fn is_clean_char_lit(body: &str, flavor: CharFlavor) -> bool {
 }
 
 /// Records [`TokenColumns`] in lockstep with [`render_with`] so macro expansions are outlined via
-/// [`outline_tokens`] without re-lexing (`LexedStr::new`), changing expansion outlining from
+/// [`outline_expansion`] without re-lexing (`LexedStr::new`), changing expansion outlining from
 /// O(N) re-lex + O(N) parse to O(N) direct parse over recorded columns.
 ///
 /// When the token stream contains a glued boundary or token form whose rendered text lexes
@@ -6294,33 +6265,30 @@ impl<'a> TokenRecorder<'a> {
     }
 }
 
-/// Outlines rendered expansion `text` directly from [`TokenRecorder`]'s columns when recorded
-/// (`Some`), or lexes `text` via [`outline`] when `TokenRecorder` explicitly classified the
-/// stream as `needs_lex` (`None`). Returns `Err(TokensRefused)` without falling back to
-/// `outline` if recorded columns ever fail validation (rule 3).
-#[inline]
-fn outline_recorded<'a>(
+/// The slab and the declaration rows come from one parse in the renderer's byte coordinates.
+/// The rows are copied to the crate only after block-call classification.
+fn outline_expansion<'a>(
+    expansion: &blaze_expand::Expansion<'_>,
     text: &str,
-    cols: Option<&TokenColumns<'_>>,
+    columns: Option<&TokenColumns<'_>>,
+    places: &[(u32, u32, u32)],
     edition: Edition,
     alloc: Alloc<'a>,
-) -> Result<Outline<'a>, blaze_file_items::TokensRefused> {
-    match cols {
-        Some(cols) => outline_tokens(text, cols, edition, alloc),
-        None => Ok(outline(text, edition, alloc)),
-    }
+) -> Result<(Guarded<'a, ZirSlab>, blaze_zir::OutlineScratch<'a>), blaze_zir::ParseError> {
+    let mut scratch = blaze_zir::OutlineScratch::new_in(alloc);
+    let slab = with alloc = alloc {
+        ZirSlab::from_expansion(
+            expansion, blaze_zir::parser_edition(edition), blaze_zir::Extensions::NONE,
+            RenderedItems { text, columns, places, scratch: &mut scratch },
+        )
+    }?;
+    Ok((guard(slab, alloc), scratch))
 }
 
-fn tokens_refused_message(refused: blaze_file_items::TokensRefused) -> &'static str {
-    match refused {
-        blaze_file_items::TokensRefused::Empty { .. } => "recorded expansion token has empty byte range",
-        blaze_file_items::TokensRefused::Overlaps { .. } => "recorded expansion token overlaps previous token",
-        blaze_file_items::TokensRefused::Word { .. } => "recorded expansion token has invalid parser word",
-        blaze_file_items::TokensRefused::NotAToken { .. } => "recorded expansion token has trivia or EOF kind",
-        blaze_file_items::TokensRefused::TextTooLong { .. } => "rendered expansion exceeds u32 byte limit",
-        blaze_file_items::TokensRefused::OutsideText { .. } => "recorded expansion token ends past rendered text",
-        blaze_file_items::TokensRefused::SplitsChar { .. } => "recorded expansion token splits UTF-8 character",
-    }
+fn expansion_outline_note<'a>(macro_name: &'a str, error: blaze_zir::ParseError, bump: Bump<'a>) -> ExpandNote<'a> {
+    let mut message = BString::new_in(bump);
+    write!(message, "{error:?}").expect("writing to an arena string");
+    ExpandNote::NotItems { macro_name, message: message.into_bump_str() }
 }
 
 /// A token stream as source text: a space between tokens unless the first is glued to the
@@ -6358,7 +6326,7 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
     // ([`crate::nested_input::InputTokens::written`]: a nested call's input indexes as written).
     mut words: Option<&mut blaze_own::Vec<Option<u32>, W>>,
     // With `Some`, records lexer-equivalent `TokenColumns` in lockstep so the expansion is
-    // outlined via `outline_tokens` without re-lexing (`LexedStr::new`).
+    // outlined via `outline_expansion` without re-lexing (`LexedStr::new`).
     mut token_rec: Option<&mut TokenRecorder<'_>>,
     alloc: Alloc<'a>,
 ) -> Result<AString<'a>, crate::crate_roots::ForeignDollarCrate> {
@@ -6570,7 +6538,7 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
         note_word(&mut words, Some(word));
         let mut own = 1;
         match token.kind {
-            TokenKind::Punct { char: '$', .. } if tokens.get(at + 1).is_some_and(|next| stream.text_of(next) == "crate") => {
+            TokenKind::Punct { char: '$', .. } if stream.dollar_crate_len(at) == Some(2) => {
                 at += 1;
                 // The pair's `crate`: the same word(s) as its `$`.
                 note_word(&mut words, Some(word));
@@ -6580,7 +6548,7 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                     rec.record_dollar_crate(spaced, in_def.is_some(), start, out.len());
                 }
             }
-            TokenKind::Ident { .. } if text == "$crate" => {
+            TokenKind::Ident { raw: Raw::No, .. } if text == "$crate" => {
                 own = crate_words;
                 root = crate_of(&mut out, dollar(at), in_def.is_some(), &mut def_crate_seen)?;
                 if let Some(rec) = token_rec.as_deref_mut() {
@@ -6626,7 +6594,13 @@ pub(crate) fn render_with<'a, W: core::alloc::Allocator>(
                     LitKind::CStrRaw(n) => quoted(&mut out, "cr", n, '"', body, suffix),
                     LitKind::Char => quoted(&mut out, "", 0, '\'', body, suffix),
                     LitKind::Byte => quoted(&mut out, "b", 0, '\'', body, suffix),
-                    LitKind::Integer | LitKind::Float | LitKind::Err => out.push_str(text),
+                    LitKind::Integer | LitKind::Float => {
+                        // A proc macro can supply a negative number as a single stream
+                        // literal. Source lexing sees the minus and the number separately.
+                        own = 1 + u32::from(text.starts_with('-'));
+                        out.push_str(text);
+                    }
+                    LitKind::Err => out.push_str(text),
                 }
                 if let Some(rec) = token_rec.as_deref_mut() {
                     rec.record_lit(spaced, kind, text, suffix_len, start, out.len());
@@ -6782,7 +6756,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // in an expression, `let v = vec![1]`) is expanded here only for the items its expansion may
     // declare in that block (the Reference, "Statements", "Item declarations"). An expansion is
     // its definition's transcribed text with fragments of the call's input: when neither may
-    // write an item (blaze_file_items::nested::may_declare, a superset; the definition's answer
+    // write an item (blaze_zir::nested::may_declare, a superset; the definition's answer
     // read once by its key, `Prepares::may_declare`), it declares nothing, and its blocks hold
     // no item or call, so no module of it is named by the body (front2 scope_table.rs gives
     // such a block no ordinal). The body's lowering expands it alone, as before it was listed.
@@ -6838,9 +6812,9 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             MacroBody::BuiltinDerive { .. } | MacroBody::BuiltinOther(_) | MacroBody::Proc { .. } => None,
         };
         let input_may = if format_args_builtin {
-            blaze_file_items::nested::may_declare_format_args(src.input)
+            blaze_zir::nested::may_declare_format_args(src.input)
         } else {
-            blaze_file_items::nested::may_declare(src.input)
+            blaze_zir::nested::may_declare(src.input)
         };
         if def_may == Some(false) && !input_may {
             return Some((DeclsBuilder::new_in(home), None));
@@ -7311,38 +7285,26 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // resettable `call_scratch`: if outlining fails and `statements_as_items` yields no items (or
     // refuses), return without ever building `origin_column` or copying `rendered`/`Outline` into
     // `home_bump` (saves ~15% of all expansion renders & outlines on `core`).
+    part(ExpandPart::Outline, mac.name, rendered.len());
+    let (slab, projected) = match outline_expansion(&expansion, &rendered, recorded_cols.as_ref(), &placed, edition, alloc) {
+        Ok(result) => result,
+        Err(error) => {
+            note(expansion_outline_note(mac.name, error, home_bump));
+            return None;
+        }
+    };
     let mut pre_block_items: Option<(AString<'_>, AVec<'_, crate::crate_roots::Copied>, AVec<'_, u32>)> = None;
-    let mut probed_outline: Option<Outline<'_>> = None;
-    if in_block {
-        part(ExpandPart::Outline, mac.name, rendered.len());
-        let probe_res = outline_recorded(rendered.as_str(), recorded_cols.as_ref(), edition, alloc);
-        debug_assert!(
-            probe_res.is_ok(),
-            "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
-            mac.name,
-            probe_res.as_ref().err()
-        );
-        let probe = match probe_res {
-            Ok(probe) => probe,
+    if in_block && projected.has_surface_errors() {
+        part(ExpandPart::Lower, mac.name, rendered.len());
+        match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
+            Ok(None) => return Some((DeclsBuilder::new_in(home), None)),
+            Ok(Some((items, copies, synthetic_blocks))) => {
+                pre_block_items = Some((items, copies, synthetic_blocks));
+            }
             Err(refused) => {
-                note(ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) });
-                return None;
+                note(ExpandNote::NotItems { macro_name: mac.name, message: refused.message() });
+                return Some((DeclsBuilder::new_in(home), None));
             }
-        };
-        if probe.errors().first().is_some() {
-            part(ExpandPart::Lower, mac.name, rendered.len());
-            match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
-                Ok(None) => return Some((DeclsBuilder::new_in(home), None)),
-                Ok(Some((items, copies, synthetic_blocks))) => {
-                    pre_block_items = Some((items, copies, synthetic_blocks));
-                }
-                Err(refused) => {
-                    note(ExpandNote::NotItems { macro_name: mac.name, message: refused.message() });
-                    return Some((DeclsBuilder::new_in(home), None));
-                }
-            }
-        } else {
-            probed_outline = Some(probe);
         }
     }
     let input_index = match written_input.as_deref() {
@@ -7353,8 +7315,12 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
-    let mark_of = |at: usize| expansion.text_mark_of(at, own_key.0);
-    let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &expansion.origins, input_index, &mark_of, alloc);
+    let mark_of = |at: usize| {
+        let last = at + expansion.tokens.dollar_crate_len(at).unwrap_or(1) - 1;
+        expansion.text_mark_of(last, own_key.0)
+    };
+    let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &slab.0.file.origin_map, input_index, &mark_of, alloc);
+    drop(slab);
     let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
         &'a str,
         &'a str,
@@ -7409,26 +7375,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             let origins: Result<&'a [u8], crate::expansion_origins::OriginsError> = origin_column
                 .and_then(|column| crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &column, alloc))
                 .map(|bytes| &*home_bump.alloc_slice_copy(&bytes));
-            let rendered_outline = match probed_outline {
-                Some(probe) => probe.copy_in(home),
-                None => {
-                    part(ExpandPart::Outline, mac.name, rendered_text.len());
-                    let res = outline_recorded(rendered_text, recorded_cols.as_ref(), edition, home);
-                    debug_assert!(
-                        res.is_ok(),
-                        "TokenRecorder produced invalid TokenColumns for `{}`: {:?}",
-                        mac.name,
-                        res.as_ref().err()
-                    );
-                    match res {
-                        Ok(out) => out,
-                        Err(refused) => {
-                            note(ExpandNote::NotItems { macro_name: mac.name, message: tokens_refused_message(refused) });
-                            return None;
-                        }
-                    }
-                }
-            };
+            let rendered_outline = projected.copy_surface_outline(home);
             let made: &'a ExpansionText<'a> = home_bump.alloc_val(ExpansionText::new(rendered_text, rendered_outline, origins));
             part(ExpandPart::Lower, mac.name, rendered_text.len());
             let column = match made.column {
@@ -7714,7 +7661,7 @@ fn make_blocks<'a, S: SourceTexts<'a>>(
     let mut work: AVec<'_, (crate::task::BodySrc<'a>, u32)> = AVec::with_capacity_in(bodies.len(), scratch);
     work.extend(bodies.iter().map(|&b| (b, 0u32)));
     while let Some((body, block_depth)) = work.pop() {
-        let nested = blaze_file_items::nested::scan(body.text, scratch);
+        let nested = blaze_zir::nested::scan(body.text, scratch);
         // An unbalanced body is the parser's error to report; nothing is read from it.
         // A block is a module when it holds an item that makes one (its head is made in the
         // block's module by the ordinary code; front2's `Locals::keep` derives the same module
@@ -7722,7 +7669,7 @@ fn make_blocks<'a, S: SourceTexts<'a>>(
         // once it is expanded: crate::expanded_blocks), or a local fn, const or static whose
         // own body writes a block (`NestedItem::body_writes`: the item is then the block
         // module's, and its body comes back to this loop with the module's items' bodies).
-        if nested.end != blaze_file_items::nested::NestedEnd::Whole || !nested.writes() {
+        if nested.end != blaze_zir::nested::NestedEnd::Whole || !nested.writes() {
             continue;
         }
         if block_depth >= MAX_BLOCK_DEPTH {

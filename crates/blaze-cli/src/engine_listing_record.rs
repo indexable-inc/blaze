@@ -34,7 +34,7 @@
 //!   expansion moved remakes rather than trusts what its directory row did not say);
 //! - each file's text facts as its outline holds them ([`entries_of`]): for every entry, in
 //!   order, its kind, parent, last descendant, name, disambiguator, head digest
-//!   (blaze-file-items `head_of`: what `item_chain`, an unnamed entry's shown head and
+//!   (blaze-zir `head_of`: what `item_chain`, an unnamed entry's shown head and
 //!   `covering_entry` read) and whether its body holds items, with today's surface. NO byte
 //!   range is in it: a body edit that writes no item leaves it equal. A file with no outline
 //!   keys by its whole text's digest, so any byte makes it again;
@@ -388,7 +388,7 @@ pub(crate) fn entries_of(one: &Outlined<'_>) -> ContentId {
         let parent = entry.parent.map_or(u32::MAX, |up| up.0);
         h.update(&[entry.kind().byte()]).update(&parent.to_le_bytes()).update(&entry.end.0.to_le_bytes());
         h.part(entry.name.as_bytes()).update(&entry.disambiguator.to_le_bytes());
-        h.id(&blaze_file_items::head_of(&entry.item));
+        h.id(&blaze_zir::head_of(&entry.item));
         let holds = matches!(
             entry.item.detail,
             blaze_surface::ItemDetail::Fn { body_holds_items: true } | blaze_surface::ItemDetail::Const { body_holds_items: true } | blaze_surface::ItemDetail::Static { body_holds_items: true }

@@ -20,7 +20,7 @@ blaze-hash.workspace = true
 blaze-ids.workspace = true
 blaze-own.workspace = true
 blaze-surface.workspace = true
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 blaze-typeck.workspace = true
 # `Fragment`: what a body's macro call is parsed as. The expansion itself comes through the
 # caller's `Expand` (this crate stays sans-IO and names no definition).

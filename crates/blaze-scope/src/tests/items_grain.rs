@@ -130,7 +130,7 @@ fn an_edit_voids_only_the_items_it_touches() {
     // 2. `g`'s body edited.
     fresh("`f` after `g`'s body edit", now(record, bytes, names.key, G_BODY, f), &was_f, F_TEXT, false);
     fresh("`g` after its body edit", now(record, bytes, names.key, G_BODY, gk), &was_g, "fn g() -> u8 { 2 }", true);
-    let outline = blaze_file_items::outline(G_BODY, record.edition(), g);
+    let outline = blaze_zir::file_items::outline(G_BODY, record.edition(), g);
     let g_now = outline.item(was_g.outline);
     assert!(g_now.hash != pieces_g.body, "`g`'s body piece did not change with its body");
 

@@ -349,7 +349,7 @@ impl World {
         &self.io
     }
 
-    /// THE GATE of fn `function` of `path` (a top-level fn: blaze-file-items' outline), after
+    /// THE GATE of fn `function` of `path` (a top-level fn in ZIR's outline), after
     /// [`World::check`]: its verdict in the engine's stored answer, read as the run path reads
     /// it (`EngineAnswer::body`), and the key the check covered.
     pub(super) fn gate(&self, path: &str, function: &str) -> Gated {
@@ -390,7 +390,7 @@ fn stderr(io: &Io) -> std::string::String {
 /// The `BodyCheck` name of top-level fn `name` of `source` at checkout path `path`, as
 /// work.rs `body_name` makes it.
 fn body_of(path: &str, source: &str, name: &str) -> Name {
-    let outline = blaze_file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
+    let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2024, blaze_own::testing::heap().alloc());
     let item = outline
         .items()
         .iter()

@@ -27,7 +27,7 @@
 //!
 //! - A signature record's key is [`signature_key`]: [`SIGNATURE_KEY_DOMAIN`] (a subject key: the
 //!   lowering's code is the filer's `ProducerId`, D105), the edition, whether the item has a body, and the
-//!   item's signature text (blaze-file-items' `signature` range for a fn, const or static; the
+//!   item's signature text (the ZIR outline's `signature` range for a fn, const or static; the
 //!   whole item for the rest). Its read list: the `cfg` atoms it asked ([`View::cfg_reads`]).
 //! - A body record's key is [`body_key`]: [`BODY_KEY_DOMAIN`], the edition and the item's
 //!   whole text. Its read list: the `cfg` atoms and the lang items its desugarings name

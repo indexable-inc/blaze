@@ -37,7 +37,6 @@ blaze-causal	9
 blaze-cbor	4
 blaze-cert	75
 blaze-check	37
-blaze-cir	30
 blaze-cli	334
 blaze-cli-spec	9
 blaze-code	16
@@ -64,7 +63,6 @@ blaze-env	26
 blaze-expand	41
 blaze-export	44
 blaze-fetch	74
-blaze-file-items	23
 blaze-fixed	1
 blaze-flow	29
 blaze-fmt	56
@@ -79,7 +77,6 @@ blaze-h1	1
 blaze-h2	3
 blaze-hash	92
 blaze-hex	2
-blaze-hlir	35
 blaze-html	1
 blaze-http	24
 blaze-hw-probe	2

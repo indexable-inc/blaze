@@ -2869,7 +2869,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                             };
                             records.with_outline(file, worker_g, &mut |text, outline| {
                                 let mut chain_mark = ctx.clock.now();
-                                let chains = index_outlined_by_chain(file, run, text, outline, &blaze_file_items::item_chain, worker_g);
+                                let chains = index_outlined_by_chain(file, run, text, outline, &blaze_zir::item_chain, worker_g);
                                 *chains_ns = chains_ns.saturating_add(lap(ctx.clock, &mut chain_mark));
                                 *entries_keyed = entries_keyed.saturating_add(chains.as_ref().map_or(0, |by| u64::try_from(by.rows().len()).unwrap_or(u64::MAX)));
                                 let parent_item = |p: blaze_surface::ItemIndex| usize::try_from(p.0).ok().and_then(|i| outline.items().get(i)).copied();
@@ -2889,7 +2889,7 @@ fn execute_member_job<'f, 'r, 'snap>(
                                     if !body && !work::expansion_entry(outline, item, text) {
                                         continue;
                                     }
-                                    let chain = blaze_file_items::item_chain(outline, item, text);
+                                    let chain = blaze_zir::item_chain(outline, item, text);
                                     let name = work::body_name_from_chain(file_name, chain);
                                     let own_view = match (ctx.owed_reach, job.own_rank) {
                                         (Some(plan), Some(rank)) => {
@@ -4287,9 +4287,9 @@ fn planted_silent_absent() -> bool {
 }
 
 /// Where a body's finding is in its item. By tokens, never bytes (rule 71): the task's key is
-/// its item's tokens (blaze-file-items, "Identity"), so it stands across a comment or a reformat
+/// its item's tokens (blaze-zir, "Identity"), so it stands across a comment or a reformat
 /// and its stored lines are printed again unentered; a byte range would then point into the old
-/// layout, a token place points at the same tokens in the new (`blaze_file_items::place_bytes`,
+/// layout, a token place points at the same tokens in the new (`blaze_zir::place_bytes`,
 /// at print time).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FoundAt {
@@ -4859,7 +4859,7 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
     let edition = blaze_surface::Edition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
     let erased = blaze_own::Erased::new(frame);
-    let outline = blaze_file_items::outline(text, edition, erased.handle());
+    let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
     let mut found = Vec::new_in(frame);
     for item in outline.items().iter() {
         if work::checked_body(&outline, item).is_none() && !work::expansion_entry(&outline, item, text) {
@@ -5885,7 +5885,7 @@ impl DependencyFiles {
             return cached.open_checked(snapshot, index, text, expected_surface, check_surface).map(Some);
         }
         // 2. Committed CAS lookup: zero-copy `FileItemsView` straight from `snapshot`. Because
-        //    `pack_file_items_key` binds `PACK_FILE_ITEMS_SOURCE`, all four outliner domains,
+        //    `pack_file_items_key` binds the producer digest, all four outliner domains,
         //    edition, and text digest, a stored surface mismatch is a typed CAS conflict error
         //    (`FileItemsSurfaceConflict`), never silently re-outlined.
         let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
@@ -5955,7 +5955,7 @@ impl DependencyFiles {
         blaze_mem::frame::task(bstd::mem::Tag::Parse, |scratch| -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
             let erased = blaze_own::Erased::new(scratch);
             let alloc = erased.handle();
-            let outline = blaze_file_items::outline(text, edition, alloc);
+            let outline = blaze_zir::file_items::outline(text, edition, alloc);
             let raw = outline.to_file_items(text, digest, alloc)
                 .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
             let surface = outline.surface();
@@ -12321,7 +12321,7 @@ where
                 if let Some((text, edition)) = item_text
                     && let Some((start, end, label)) = scan_stage2_unsafe_tokens(text)
                 {
-                    let at = blaze_file_items::token_place(text, edition, start..end)
+                    let at = blaze_zir::token_place(text, edition, start..end)
                         .map_or(FoundAt::Start, FoundAt::Tokens);
                     disallowed = Some((at, label));
                 }
@@ -12858,7 +12858,7 @@ fn found_of<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&s
         None => {
             let (text, edition) = item.ok_or(ITEM_TEXT_UNREAD)?;
             let range = line.start as usize..line.end as usize;
-            FoundAt::Tokens(blaze_file_items::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?)
+            FoundAt::Tokens(blaze_zir::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?)
         }
         Some(unplaced) => {
             message.extend_from_slice(b"in `");
@@ -12890,10 +12890,10 @@ fn syntax_found<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option
     }
     let (text, edition) = item.ok_or(ITEM_TEXT_UNREAD)?;
     let erased = blaze_own::Erased::new(scratch);
-    let outline = blaze_file_items::outline_with(text, edition, blaze_file_items::Bodies::Parsed, erased.handle());
+    let outline = blaze_zir::file_items::outline_with(text, edition, blaze_zir::Bodies::Parsed, erased.handle());
     let error = outline.errors().iter().find(|error| error.range.start >= line.start).ok_or(SYNTAX_UNFOUND)?;
     let range = error.range.start as usize..error.range.end as usize;
-    let at = FoundAt::Tokens(blaze_file_items::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?);
+    let at = FoundAt::Tokens(blaze_zir::token_place(text, edition, range).map_err(|_| NOT_TOKENS)?);
     let message = scratch.alloc_slice_copy(outline.message(error).as_bytes());
     Ok(BodyFinding { rule: work::SYNTAX, at, message: &*message })
 }
@@ -12933,7 +12933,7 @@ fn left_found<'s>(
     let placed = match item {
         Some((text, edition)) if !from.is_empty() && entry.start <= at && at < entry.end => {
             let start = (at - entry.start) as usize;
-            blaze_file_items::token_place(text, edition, start..start + call.len()).ok()
+            blaze_zir::token_place(text, edition, start..start + call.len()).ok()
         }
         _ => None,
     };
@@ -12949,7 +12949,7 @@ const SYNTAX_UNFOUND: &str = "the lowering found a syntax error the parser of th
 /// Why a body's finding has no place: its entry's text was not in its crate's records.
 const ITEM_TEXT_UNREAD: &str = "its entry's text is not in its crate's records (front2 `Records::file_now`), so its findings cannot be placed by tokens";
 /// Why a body's finding has no place: its range is no range of its item's tokens.
-const NOT_TOKENS: &str = "a finding's range starts or ends in trivia or cuts a token of its item (blaze_file_items::token_place, rule 71)";
+const NOT_TOKENS: &str = "a finding's range starts or ends in trivia or cuts a token of its item (blaze_zir::token_place, rule 71)";
 
 /// The note of the bodies a macro wrote that no entry covers: how many, the first by label.
 struct Uncovered<'l> {
@@ -13731,7 +13731,7 @@ mod worker_frame_caps_tests {
 
         let text = "pub fn wrapping_demo(x: u64) -> u64 { x.wrapping_add(1) }\n";
         let ed = blaze_surface::Edition::E2021;
-        let expected_surface = blaze_file_items::outline(text, ed, alloc).surface();
+        let expected_surface = blaze_zir::file_items::outline(text, ed, alloc).surface();
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -13777,7 +13777,7 @@ mod worker_frame_caps_tests {
 
         // Non-toolchain pack file pins into `member_rows` on persist.
         let dep_text = "pub const DEP_VAL: u32 = 42;\n";
-        let dep_surface = blaze_file_items::outline(dep_text, ed, alloc).surface();
+        let dep_surface = blaze_zir::file_items::outline(dep_text, ed, alloc).surface();
         let _ = warm_deps
             .get_or_outline(&warm_snap, 2, 0, dep_text, None, dep_surface, ed, DepFilePin::MemberRow, bump)
             .expect("non-toolchain dep file");
@@ -13790,7 +13790,7 @@ mod worker_frame_caps_tests {
         let stale_text = "pub fn stale_surface_demo(a: i32) -> i32 { a + 1 }\n";
         let stale_digest = ContentId::of(crate::sweep::FILE_DOMAIN, stale_text.as_bytes());
         let stale_key = crate::front_load::pack_file_items_key(ed, stale_digest);
-        let real_outline = blaze_file_items::outline(stale_text, ed, alloc);
+        let real_outline = blaze_zir::file_items::outline(stale_text, ed, alloc);
         let real_surface = real_outline.surface();
         let bogus_surface = ContentId([0xAB; 32]);
         assert_ne!(real_surface, bogus_surface);
@@ -13847,8 +13847,8 @@ mod worker_frame_caps_tests {
         let tc_text = "pub fn shared_toolchain_fn(x: u64) -> u64 { x.rotate_left(3) }\n";
         let dep_text = "pub const SHARED_DEP_CONST: u32 = 17;\n";
         let ed = blaze_surface::Edition::E2021;
-        let tc_surface = blaze_file_items::outline(tc_text, ed, alloc).surface();
-        let dep_surface = blaze_file_items::outline(dep_text, ed, alloc).surface();
+        let tc_surface = blaze_zir::file_items::outline(tc_text, ed, alloc).surface();
+        let dep_surface = blaze_zir::file_items::outline(dep_text, ed, alloc).surface();
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
@@ -14010,7 +14010,7 @@ mod worker_frame_caps_tests {
 
         let mk_fixture = |world_at: usize, index: u32, text: &'static str, pin: DepFilePin| -> Fixture {
             let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
-            let outline = blaze_file_items::outline(text, ed, alloc);
+            let outline = blaze_zir::file_items::outline(text, ed, alloc);
             let surface = outline.surface();
             assert_ne!(surface, bogus_surface);
             Fixture {
@@ -14036,7 +14036,7 @@ mod worker_frame_caps_tests {
         // Pre-build a conflicting CAS record under `fixtures[2].key` with `bogus_surface != real_surface`.
         let conflict_record = {
             let f = fixtures[2];
-            let outline = blaze_file_items::outline(f.text, ed, alloc);
+            let outline = blaze_zir::file_items::outline(f.text, ed, alloc);
             let raw = outline.to_file_items(f.text, f.digest, alloc).expect("conflict to_file_items");
             let head = crate::front_load::pack_file_items_head(f.key, f.digest, bogus_surface, raw.len(), alloc);
             let mut rec = Vec::with_capacity_in(head.len() + raw.len(), alloc);

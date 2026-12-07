@@ -901,11 +901,11 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 Err(other) => return Err(other),
             };
             let edition = Edition::from_byte(job.edition).ok_or(Unread::Text("a part's edition byte is no edition"))?;
-            // blaze-file-items allocates through a one-word handle; the scratch carries no header
+            // blaze-zir allocates through a one-word handle; the scratch carries no header
             // of its own, so it is erased into one here, on this stack, for this task. What the
             // record keeps is copied into `into` below.
             let erased = blaze_own::Erased::new(scratch);
-            let outline = blaze_file_items::outline(text, edition, erased.handle());
+            let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
             let mut parts = Vec::new_in(held);
             let mut paths = Vec::new_in(held);
             let mut path_bytes = Vec::new_in(held);
@@ -1065,7 +1065,7 @@ const BODY_DOMAIN: &str = "blaze-cli body check name 2";
 
 /// Whether `item` is a body's own entry: a `fn`, `const` or `static` with a body, under none:
 /// an item written inside a body is parsed with it, never twice. Its body range, entry-relative.
-pub(crate) fn checked_body(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item) -> Option<blaze_surface::Range> {
+pub(crate) fn checked_body(outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item) -> Option<blaze_surface::Range> {
     let holds = |kind: ItemKind| matches!(kind, ItemKind::Function | ItemKind::Const | ItemKind::Static);
     if !holds(item.kind()) {
         return None;
@@ -1106,7 +1106,7 @@ pub(crate) fn checked_body_view(view: blaze_surface::FileItemsView<'_>, item: &b
 /// macro); a top-level `fn main`, which a blaze edition's root gives `std::main` unasked
 /// (D104; covered.rs `Root::Replaced`). A filter, never the answer: an entry it lets through
 /// whose expansions wrote nothing covers nothing more.
-pub(crate) fn may_expand(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> bool {
+pub(crate) fn may_expand(outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> bool {
     may_expand_attrs(outline.attrs(item).iter().copied(), item, text)
 }
 
@@ -1158,7 +1158,7 @@ fn inert_attribute(attr: &str) -> bool {
 /// stands in modules only): its `BodyCheck` covers the methods/consts that macro call writes into
 /// the container (`body_types/covered.rs` `written_by`), while the container's `Signature` still
 /// owns their heads (`signature.rs` `covering_entry`).
-fn is_member_macro_call(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item) -> bool {
+fn is_member_macro_call(outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item) -> bool {
     if item.kind() != ItemKind::MacroCall {
         return false;
     }
@@ -1183,7 +1183,7 @@ fn is_member_macro_call(outline: &blaze_file_items::Outline<'_>, item: &blaze_su
 /// module-level macro call, a macro call directly inside a module-level `impl` or `trait` block,
 /// or an item a derive or an attribute takes ([`may_expand`]), where its `Signature` (or its
 /// container's `Signature`) covers the heads they write (signature.rs `is_signature_entry`).
-pub(crate) fn expansion_entry(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> bool {
+pub(crate) fn expansion_entry(outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> bool {
     checked_body(outline, item).is_none()
         && (crate::signature::is_signature_entry(outline, item) || is_member_macro_call(outline, item))
         && may_expand(outline, item, text)
@@ -1230,13 +1230,13 @@ pub(crate) fn expansion_entry_view(view: blaze_surface::FileItemsView<'_>, item:
 /// A body's name: its file's subject and its entry's chain up to the file (each kind, name as
 /// written and disambiguator), so it stands while other items move and its own text changes.
 ///
-/// The chain is the ONE chain of an item (blaze-file-items chain.rs `item_chain`, rule 30), which
+/// The chain is the ONE chain of an item (blaze-zir chain.rs `item_chain`, rule 30), which
 /// holds an unnamed entry's head. This function walked the chain itself without that head until
 /// 2026-11-17, so two unnamed siblings with different heads (`write_p!();` beside `write_q!();`,
 /// each with disambiguator 0) had ONE name, and the bodies stage kept one of the two calls'
 /// tasks and dropped the other without a word (`two_macro_calls_side_by_side_are_two_bodies`).
-pub(crate) fn body_name(file: Name, outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> Name {
-    body_name_from_chain(file, blaze_file_items::item_chain(outline, item, text))
+pub(crate) fn body_name(file: Name, outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> Name {
+    body_name_from_chain(file, blaze_zir::item_chain(outline, item, text))
 }
 
 /// [`body_name`] from an already-computed item chain digest (e.g. `signature::stored_chain`).
@@ -1253,10 +1253,10 @@ const CHAIN_DOMAIN: &str = "blaze-cli item chain 2";
 /// chain up to the file (each kind, name as written and disambiguator), as [`body_name`] names
 /// a body. A record that places a finding in an item holds this and the range from the item's
 /// start; the printer finds the item's start in the file as it is today ([`item_by_chain`]).
-pub(crate) fn item_chain(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> u64 {
-    // The one chain (blaze-file-items chain.rs, with an unnamed entry's head), under this
+pub(crate) fn item_chain(outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item, text: &str) -> u64 {
+    // The one chain (blaze-zir chain.rs, with an unnamed entry's head), under this
     // record's own domain and cut to the 64 bits a placed finding holds.
-    chain_word(blaze_file_items::item_chain(outline, item, text))
+    chain_word(blaze_zir::item_chain(outline, item, text))
 }
 
 /// [`item_chain`] of a STORED outline's entry `at` (signature.rs `stored_chain`: the same chain
@@ -1280,12 +1280,12 @@ fn chain_word(chain: blaze_ids::ContentId) -> u64 {
 }
 
 /// The item of `outline` whose [`item_chain`] is `chain`: its start in the file today.
-pub(crate) fn item_by_chain(outline: &blaze_file_items::Outline<'_>, text: &str, chain: u64) -> Option<u32> {
+pub(crate) fn item_by_chain(outline: &blaze_zir::file_items::Outline<'_>, text: &str, chain: u64) -> Option<u32> {
     outline.items().iter().find(|item| item_chain(outline, item, text) == chain).map(|item| item.range.start)
 }
 
 /// The innermost item of `outline` whose range holds `offset`.
-pub(crate) fn item_holding<'o>(outline: &'o blaze_file_items::Outline<'_>, offset: u32) -> Option<&'o blaze_surface::Item> {
+pub(crate) fn item_holding<'o>(outline: &'o blaze_zir::file_items::Outline<'_>, offset: u32) -> Option<&'o blaze_surface::Item> {
     outline.items().iter().filter(|item| item.range.start <= offset && offset < item.range.end).min_by_key(|item| item.range.end - item.range.start)
 }
 
@@ -1378,7 +1378,7 @@ fn module_file<'f, 't>(
     path: &str,
     owns_dir: bool,
     text: &'t str,
-    outline: &blaze_file_items::Outline<'_>,
+    outline: &blaze_zir::file_items::Outline<'_>,
     item: &blaze_surface::Item,
     segment: Segment<'t>,
     frame: &'f Frame,
@@ -1426,7 +1426,7 @@ fn module_file<'f, 't>(
 
 /// Whether every entry enclosing `item` is an inline module: it is in item position of the
 /// file, not inside a body, an impl or a trait.
-fn in_modules(outline: &blaze_file_items::Outline<'_>, item: &blaze_surface::Item) -> bool {
+fn in_modules(outline: &blaze_zir::file_items::Outline<'_>, item: &blaze_surface::Item) -> bool {
     let mut parent = item.parent;
     while let Some(at) = parent {
         let entry = outline.item(at);
@@ -1639,7 +1639,7 @@ mod tests {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
-        let outline = blaze_file_items::outline(text, Edition::E2024, erased.handle());
+        let outline = blaze_zir::file_items::outline(text, Edition::E2024, erased.handle());
         let mut out = std::vec::Vec::new();
         for item in outline.items() {
             let ItemDetail::Mod { inline: false, path: attr } = item.detail else { continue };

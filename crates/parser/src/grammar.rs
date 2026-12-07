@@ -127,7 +127,7 @@ pub(crate) mod entry {
         }
 
         pub(crate) fn macro_items<S: Sink>(p: &mut Parser<'_, S>) {
-            let m = p.start();
+            let m = p.start_list(MACRO_ITEMS);
             items::mod_contents(p, false);
             m.complete(p, MACRO_ITEMS);
         }

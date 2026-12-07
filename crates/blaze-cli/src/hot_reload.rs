@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use blaze_code_db::{CodeDbError, LtHash};
-use blaze_file_items::{Bodies, OutlineScratch};
 use blaze_launch::wire::run::{BYTES_PART_MOST, Down, FnSigHash, HotPatchUp, PatchBind, SlotSig};
 use blaze_launch::wire::{List, RecordId, WireError};
 use blaze_launch::{Slot, Txn};
@@ -31,6 +30,7 @@ use blaze_sys::fs_watch::{
     ChangedToken, DebounceOpts, FsWatcher, MAX_WATCHED_FDS, WatchDebouncer, WatchError,
     WatchEvent, WatchToken,
 };
+use blaze_zir::file_items::{Bodies, OutlineScratch};
 
 use crate::guarded::Scratch;
 use crate::run_parent::{Needs, WireOut};
@@ -127,7 +127,7 @@ pub(crate) struct ParsedFnSnapshot {
     pub(crate) body_hash: [u8; 32],
 }
 
-/// Parses a Rust source file with `blaze_file_items` to detect syntax errors before touching the live
+/// Parses a Rust source file with `blaze_zir::file_items` to detect syntax errors before touching the live
 /// process, and extracts deterministic `(name, sig_hash, body_hash)` snapshots for top-level and
 /// impl functions.
 pub(crate) fn inspect_source_functions(

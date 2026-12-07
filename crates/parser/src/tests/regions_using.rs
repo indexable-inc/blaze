@@ -55,6 +55,16 @@ fn fn_using_clause_and_empty_using() {
     );
     assert_eq!(after_where_no_comma.iter().filter(|it| *it == "WHERE_CLAUSE").count(), 1);
     assert_eq!(after_where_no_comma.iter().filter(|it| *it == "USING_CLAUSE").count(), 1);
+
+    for text in ["fn f() using cap: Cap -> Value {}", "fn f() using { mut cap: Cap } -> Value {}"] {
+        let prefix = clean!(text);
+        assert_eq!(prefix.iter().filter(|it| *it == "USING_PARAM").count(), 1);
+        assert_eq!(prefix.iter().filter(|it| *it == "RET_TYPE").count(), 1);
+    }
+
+    let path_body = clean!("fn f() using { module::run(); }");
+    assert_eq!(path_body.iter().filter(|it| *it == "USING_PARAM").count(), 0);
+    assert_eq!(path_body.iter().filter(|it| *it == "CALL_EXPR").count(), 1);
 }
 
 #[test]

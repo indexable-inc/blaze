@@ -349,7 +349,7 @@ impl Names<'_, '_, '_> {
         self.root.read_all(self.cx, &Path::new(path)?, &mut bytes)?;
         let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "a source file is not UTF-8" })?;
         let erased = blaze_own::Erased::new(self.frame);
-        let outline = blaze_file_items::outline(text, edition, erased.handle());
+        let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
         let file = Name::file(path.as_bytes());
         let mut found = blaze_own::Vec::new_in(self.frame);
         for item in outline.items().iter() {

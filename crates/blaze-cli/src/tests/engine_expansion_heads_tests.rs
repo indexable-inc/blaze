@@ -299,7 +299,7 @@ fn engine_expansion_heads_unnamed_entries_show_their_heads() {
     );
     let frame = bstd::mem::Frame::with_reserve(1 << 22, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
-    let outline = blaze_file_items::outline(TEXT, blaze_surface::Edition::E2021, erased.handle());
+    let outline = blaze_zir::file_items::outline(TEXT, blaze_surface::Edition::E2021, erased.handle());
     let shown: std::vec::Vec<&str> = outline.items().iter().map(|item| crate::item_name::shown_name(item, TEXT)).collect();
     println!("shown: {shown:?}");
     assert!(!shown.contains(&"<unnamed>"), "no entry is shown as `<unnamed>`: {shown:?}");

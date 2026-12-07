@@ -202,20 +202,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-file-items"
+name = "blaze-expand"
 version = "0.0.0"
 dependencies = [
- "blaze-blake3",
- "blaze-hash",
+ "blaze-format",
+ "blaze-id",
  "blaze-ids",
  "blaze-leb128",
- "blaze-lex",
  "blaze-mem",
- "blaze-memchr",
  "blaze-own",
+ "blaze-pins",
  "blaze-surface",
  "blaze-tokens",
  "parser",
+ "rustc_lexer",
 ]
 
 [[package]]
@@ -453,6 +453,10 @@ name = "blaze-phf"
 version = "0.0.0"
 
 [[package]]
+name = "blaze-pins"
+version = "0.0.0"
+
+[[package]]
 name = "blaze-queue"
 version = "0.0.0"
 dependencies = [
@@ -642,9 +646,16 @@ name = "blaze-zir"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
- "blaze-file-items",
+ "blaze-expand",
  "blaze-format",
+ "blaze-hash",
+ "blaze-ids",
+ "blaze-leb128",
+ "blaze-lex",
+ "blaze-memchr",
  "blaze-own",
+ "blaze-surface",
+ "blaze-tokens",
  "parser",
 ]
 

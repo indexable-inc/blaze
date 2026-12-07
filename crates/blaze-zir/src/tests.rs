@@ -153,6 +153,52 @@ fn parse_errors_own_their_messages() {
 }
 
 #[test]
+fn capability_clauses_lower_in_source_order() {
+    let text = concat!(
+        "struct Cap(i64);",
+        "fn start(x: i64) using cap: Cap -> i64 { x }",
+        "fn middle(x: i64) using { cap: Cap } -> i64 { x }",
+        "fn end(x: i64) -> i64 using { cap: Cap } { x }",
+    );
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let eager = ZirFile::parse(text).expect("eager capability syntax");
+        let outline = lower_file(text.as_bytes(), Edition::CURRENT, Extensions::NONE)
+            .expect("outline capability syntax");
+        assert_eq!(eager.item_count(), 5);
+        assert_eq!(eager.item_sig_tokens.as_slice(), outline.item_sig_tokens.as_slice());
+        for file in [&eager, &outline] {
+            assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::UsingClause as u8).count(), 3);
+            assert_eq!(file.tags.iter().filter(|&&tag| tag == ZirTag::Capability as u8).count(), 3);
+        }
+        outline.drop_with(alloc);
+        eager.drop_with(alloc);
+    }
+}
+
+#[test]
+fn mapped_outline_keeps_exact_rows_and_deferred_diagnostics() {
+    let text = "fn first() {} fn deferred() { let x = ; } fn last() {}";
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let file = lower_file(text.as_bytes(), Edition::CURRENT, Extensions::NONE).expect("outline");
+        let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
+        let view = ZirView::read(&bytes).expect("mapped surface");
+        let outline = view.outline();
+        assert!(outline.errors_exact().is_none());
+        let diagnostics = outline.errors_with_bodies_exact(alloc).expect("deferred syntax error");
+        assert!(diagnostics.errors().iter().all(|error| {
+            error.range.start >= text.find("let").unwrap() as u32 && !diagnostics.message(error).is_empty()
+        }));
+        assert!(outline.surface_items().any(|entry| entry.name == "last"));
+        assert_eq!(outline.surface(), file.view().outline().surface());
+        let exact_record = outline.to_file_items().expect("FileItems record bytes");
+        assert!(bytes.as_ptr_range().contains(&exact_record.as_ptr()));
+        file.drop_with(alloc);
+    }
+}
+
+#[test]
 fn outlines_lower_bodies_without_changing_parent_columns() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
@@ -168,6 +214,58 @@ fn outlines_lower_bodies_without_changing_parent_columns() {
         assert_eq!(file.tags.as_ptr(), tags);
         assert_eq!(file.item_body_hash[0], hash);
         body.drop_with(alloc);
+        file.drop_with(alloc);
+    }
+}
+
+#[test]
+fn deferred_expansion_body_preserves_token_provenance_and_holes() {
+    use blaze_expand::{Expansion, HoleOf, Reads, TokenOrigin};
+    use blaze_own::AVec;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let text = "fn f() -> u32 { 0u32 }";
+        let places = [
+            (0, 2, 0), (3, 4, 1), (4, 5, 2), (5, 6, 3), (7, 8, 4),
+            (8, 9, 5), (10, 13, 6), (14, 15, 7), (16, 20, 8), (21, 22, 9),
+        ];
+        let tokens = blaze_expand::lex(text, blaze_expand::Edition::E2021, alloc).expect("expansion tokens");
+        assert_eq!(tokens.len(), places.len());
+        let mut origins = AVec::new_in(alloc);
+        origins.extend(places.iter().map(|&(_, _, index)| TokenOrigin::Def(index)));
+        let mut holes = AVec::new_in(alloc);
+        holes.push(blaze_expand::Hole { token: 8, of: HoleOf::Line });
+        let expansion = Expansion {
+            tokens, origins, holes, nested: AVec::new_in(alloc), reads: Reads::new_in(alloc),
+            diagnostics: AVec::new_in(alloc), notes: AVec::new_in(alloc), arm: None,
+        };
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let slab = ZirSlab::from_expansion(&expansion, Edition::Edition2021, Extensions::NONE, RenderedItems {
+            text, columns: None, places: &places, scratch: &mut scratch,
+        }).expect("rendered expansion");
+        let body = slab.file.lower_body(ItemIdx(0)).expect("deferred generated body");
+        let bytes = blaze_format::to_bytes(&body.file, blaze_format::Own(alloc));
+        let view = ZirView::read(&bytes).expect("reopen generated body");
+        assert_eq!(view.raw_token_text(1), "0u32");
+        assert_eq!(view.holes, &[Hole::new(1, HoleOf::Line)]);
+        assert_eq!(view.token_input(1), Some(RangeU32 { start: 8, end: 9 }));
+        assert_eq!(view.token_context(1), slab.view().input_token_context(8));
+        assert_eq!(view.origin_map[8].token_origin(), Some(TokenOrigin::Def(8)));
+        body.drop_with(alloc);
+        slab.drop_with(alloc);
+    }
+}
+
+#[test]
+fn records_refuse_empty_lazy_body_token_ranges() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut file = lower_file(b"fn f() {}", Edition::CURRENT, Extensions::NONE).expect("outline");
+        let lazy = file.item_body_range[0].start as usize;
+        file.inst_tokens[lazy].end = file.inst_tokens[lazy].start;
+        let bytes = blaze_format::to_bytes(&file, blaze_format::Own(alloc));
+        assert!(matches!(ZirView::read(&bytes), Err(ZirRecordError::Invalid("deferred function body"))));
         file.drop_with(alloc);
     }
 }

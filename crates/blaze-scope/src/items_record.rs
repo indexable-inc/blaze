@@ -193,7 +193,7 @@ const WASM_IMPORT: u8 = 1 << 7;
 const HAS_TRAIT: u8 = 1;
 /// The trait path is written with no generic arguments.
 const BARE: u8 = 1 << 1;
-/// The header did not read ([`blaze_file_items::impl_header`] refused it).
+/// The header did not read ([`blaze_zir::impl_header`] refused it).
 const HEADER_UNREAD: u8 = 1 << 2;
 /// The trait is not written as a plain path (`for<'a> Tr<'a>`, a macro call).
 const TRAIT_UNREAD: u8 = 1 << 3;
@@ -283,7 +283,7 @@ pub enum ItemsRecordError {
     /// The text of `item` (a struct, enum, union, trait, alias or associated type) does not
     /// read as one whose generics' lifetimes can be counted (D155): its row's count cannot be
     /// written, so the record is not written.
-    Generics { item: ItemKey, why: blaze_file_items::GenericsError },
+    Generics { item: ItemKey, why: blaze_zir::GenericsError },
     /// The loader could not serve file `file`'s `FileItems`: `what` says where, `why` what
     /// refused it ([`OpenRefusal`]: the loader's own finding, or its store's read).
     FileItemsUnavailable { file: u32, what: &'static str, why: OpenRefusal },
@@ -358,7 +358,7 @@ fn put32(out: &mut RecordBytes<'_>, n: u32) {
 }
 
 /// The lifetimes field of the row of `item`, of kind `detail` and whole text `text` (D155):
-/// the count its own generics declare ([`blaze_file_items::declared_lifetimes`]) PLUS ONE for
+/// the count its own generics declare ([`blaze_zir::declared_lifetimes`]) PLUS ONE for
 /// a struct, enum, union, trait, trait alias or type alias (a trait's or impl's associated type
 /// is a `TypeAlias` member); 0 for any other kind (a fn's lifetimes are its head's, an impl's
 /// its header's, a module's none). So a zeroed or unwritten field reads as "declares none
@@ -366,8 +366,8 @@ fn put32(out: &mut RecordBytes<'_>, n: u32) {
 fn lifetimes_field(item: ItemKey, detail: ItemDetail, text: &str, edition: Edition) -> Result<u16, ItemsRecordError> {
     match detail {
         ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::TypeAlias => {
-            let n = blaze_file_items::declared_lifetimes(text, edition).map_err(|why| ItemsRecordError::Generics { item, why })?;
-            n.checked_add(1).ok_or(ItemsRecordError::Generics { item, why: blaze_file_items::GenericsError::TooMany })
+            let n = blaze_zir::declared_lifetimes(text, edition).map_err(|why| ItemsRecordError::Generics { item, why })?;
+            n.checked_add(1).ok_or(ItemsRecordError::Generics { item, why: blaze_zir::GenericsError::TooMany })
         }
         _ => Ok(0),
     }
@@ -492,13 +492,13 @@ fn span_in(base: &str, part: &str) -> Option<(u32, u32)> {
 /// `"C"` for a bare `extern` (the Reference, [items.extern.abi.default]); `None` when `entry`'s
 /// direct parent in `outline` is no `extern` block (or it has none).
 ///
-/// The outline's ABI range is the block's `Abi` node, `extern "abi"` (blaze-file-items
+/// The outline's ABI range is the block's `Abi` node, `extern "abi"` (blaze-zir
 /// walk/rows.rs `(EXTERN_BLOCK, ABI)`), relative to the block's start (rule 71). A range outside
 /// the text is [`ItemsRecordError::Range`]; a written ABI that is not one quoted string (a raw
 /// string, an escape) is [`ItemsRecordError::ForeignAbi`], never read as "C" (rule 3).
 /// Whether the `extern` block `block` in `outline` of `text` carries a non-doc attribute naming
 /// `wasm_import_module` (e.g. `#[link(wasm_import_module = "blaze_seed")]`).
-pub fn extern_block_wasm_import(text: &str, outline: &blaze_file_items::Outline<'_>, block: &blaze_surface::Item) -> bool {
+pub fn extern_block_wasm_import(text: &str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item) -> bool {
     outline.attrs(block).iter().any(|attr| {
         if attr.kind == blaze_surface::AttrKind::Doc {
             return false;
@@ -509,7 +509,7 @@ pub fn extern_block_wasm_import(text: &str, outline: &blaze_file_items::Outline<
     })
 }
 
-fn foreign_block_in_outline<'t>(text: &'t str, outline: &blaze_file_items::Outline<'_>, entry: &blaze_surface::Item, item: ItemKey, krate: CrateItemKey) -> Result<Option<(&'t str, bool)>, ItemsRecordError> {
+fn foreign_block_in_outline<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, entry: &blaze_surface::Item, item: ItemKey, krate: CrateItemKey) -> Result<Option<(&'t str, bool)>, ItemsRecordError> {
     let Some(parent) = entry.parent else { return Ok(None) };
     let block = outline.item(parent);
     let ItemDetail::ExternBlock { abi } = block.detail else { return Ok(None) };
@@ -914,7 +914,7 @@ fn list_shape(inside: &str) -> (u16, bool, bool) {
     (commas, semi, trailing)
 }
 
-/// The head of the self type `ty` (trimmed, as [`blaze_file_items::ImplHeader::self_ty`] gives
+/// The head of the self type `ty` (trimmed, as [`blaze_zir::ImplHeader::self_ty`] gives
 /// it) of an impl whose generic parameters are `params`; for a path, the path without its
 /// arguments.
 fn self_head<'t>(ty: &'t str, params: &[&str]) -> (SelfHead, Option<&'t str>) {
@@ -1026,7 +1026,7 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     names: &'n CrateNames<'_>,
     heads: &H,
     include_grain: bool,
-    effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+    effects: Option<&[(ItemKey, blaze_zir::nested::MacroEffect)]>,
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> {
     with alloc = alloc {
@@ -1045,7 +1045,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     names: &'n CrateNames<'_>,
     heads: &H,
     include_grain: bool,
-    effects: Option<&[(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+    effects: Option<&[(ItemKey, blaze_zir::nested::MacroEffect)]>,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> using alloc: Alloc<'b> {
     let tables = &names.tables;
     if names.files.len() >= EXPANSION as usize {
@@ -1603,7 +1603,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     } else {
         None
     };
-    let effects_slice: &[(ItemKey, blaze_file_items::nested::MacroEffect)] = match (effects, computed_effects.as_ref()) {
+    let effects_slice: &[(ItemKey, blaze_zir::nested::MacroEffect)] = match (effects, computed_effects.as_ref()) {
         (Some(e), _) => e,
         (None, Some(c)) => c.as_slice(),
         (None, None) => &[],
@@ -1645,7 +1645,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         let effect = effects_slice
             .binary_search_by_key(key, |e| e.0)
             .ok()
-            .map_or(blaze_file_items::nested::MacroEffect::ANY, |ix| effects_slice[ix].1);
+            .map_or(blaze_zir::nested::MacroEffect::ANY, |ix| effects_slice[ix].1);
         let effect_byte = crate::macro_effect::encode_effect(effect);
         macro_rows.extend_from_slice(&key.0.0);
         for n in [module_at(m.module)?, name.0, name.1, body.0, body.1, body.2, second.0, second.1] {
@@ -1758,7 +1758,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
 /// The impl `i` of the crate `krate` (edition `edition`) as its row is written: its header
 /// read, and where the bucket index files it, resolved by `heads` ([`buckets::filing`]).
 fn impl_out<'n, 'x: 'n, H: buckets::HeadNames>(heads: &H, krate: CrateItemKey, edition: Edition, i: &crate::task::ImplSrc<'x>, alloc: Alloc<'_>) -> Result<ImplOut<'n>, ItemsRecordError> {
-    let h = match blaze_file_items::impl_header(i.header, edition, alloc) {
+    let h = match blaze_zir::impl_header(i.header, edition, alloc) {
         Ok(h) => h,
         // Not a quiet default: the row is marked unread (`HEADER_UNREAD`, unfiled as
         // `NotFiled::HeaderUnread`), and every reader refuses to file it from the row by that
@@ -1956,7 +1956,7 @@ fn find_keyed(rows: &[u8], width: usize, key: &[u8; 32]) -> Option<usize> {
 
 /// The content domain of the FileItems producer (blaze-vfs FILE_DOMAIN). The solve's
 /// `DigestedText::id` is another domain's (`resolve::file_id`), so it is not this digest.
-const FILE_ITEMS_DOMAIN: &str = "blaze v2 vfs file 1";
+const FILE_ITEMS_DOMAIN: &str = blaze_zir::FILE_ITEMS_DOMAIN;
 
 /// A file text's digest in [`FILE_ITEMS_DOMAIN`], the `file` a FileItems record names. Made
 /// only here, from the text it is paired with, so a digest of another domain or text cannot
@@ -1982,19 +1982,19 @@ impl FileItemsId {
 }
 
 impl<'a> CurrentFile<'a> {
-    pub fn from_outline(file: u32, text: &'a str, outline: &blaze_file_items::Outline<'_>, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
+    pub fn from_outline(file: u32, text: &'a str, outline: &blaze_zir::file_items::Outline<'_>, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
         Self::from_digested(file, text, FileItemsId::of(text), outline, alloc)
     }
 
     /// [`CurrentFile::from_outline`] with the text's digest made already (in a batch).
-    fn from_digested(file: u32, text: &'a str, digest: FileItemsId, outline: &blaze_file_items::Outline<'_>, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
+    fn from_digested(file: u32, text: &'a str, digest: FileItemsId, outline: &blaze_zir::file_items::Outline<'_>, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
         let bytes = outline.to_file_items(text, digest.0, alloc.alloc()).map_err(|why| ItemsRecordError::FileItemsBuild { file, why })?;
         let view = FileItemsView::read(crate::resolve::aligned(&bytes, alloc)).map_err(|why| ItemsRecordError::FileItemsRead { file, why })?;
         Ok(Self { view, text, surface: outline.surface() })
     }
 
     pub fn from_text(file: u32, text: &'a str, edition: Edition, alloc: Bump<'a>) -> Result<Self, ItemsRecordError> {
-        let outline = blaze_file_items::outline(text, edition, alloc.alloc());
+        let outline = blaze_zir::file_items::outline(text, edition, alloc.alloc());
         Self::from_outline(file, text, &outline, alloc)
     }
 }
@@ -2183,7 +2183,7 @@ pub struct MacroRow<'a> {
     pub export: bool,
     pub local_inner: bool,
     pub dollar_crate: Option<CrateItemKey>,
-    pub effect: blaze_file_items::nested::MacroEffect,
+    pub effect: blaze_zir::nested::MacroEffect,
     pub body: MacroBodyAt<'a>,
 }
 
@@ -3259,9 +3259,9 @@ impl<'a> ItemsRecord<'a> {
         self.macro_row(key_at(self.bytes, self.row(T_MACROS, i)))
     }
 
-    /// The persisted [`blaze_file_items::nested::MacroEffect`] of macro `def` (D189, `ItemsRecord`
+    /// The persisted [`blaze_zir::nested::MacroEffect`] of macro `def` (D189, `ItemsRecord`
     /// v21), read in O(log M) without opening any source file or re-lexing macro text.
-    pub fn macro_effect(&self, def: ItemKey) -> Result<Option<blaze_file_items::nested::MacroEffect>, ItemsRecordError> {
+    pub fn macro_effect(&self, def: ItemKey) -> Result<Option<blaze_zir::nested::MacroEffect>, ItemsRecordError> {
         let Some(i) = self.find(T_MACROS, def) else { return Ok(None) };
         let (b, r) = (self.bytes, self.row(T_MACROS, i));
         let byte = b[r + 67];

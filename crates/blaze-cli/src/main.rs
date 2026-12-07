@@ -2538,7 +2538,7 @@ mod tests {
 
     const MANIFEST: &str = "[package]\nname = \"wide\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     /// Smaller than the workspace's outlines together, larger than any one but `big.rs`'s. An
-    /// outline takes about 2 KiB of scratch a top-level item (blaze-file-items walks each part
+    /// outline takes about 2 KiB of scratch a top-level item (blaze-zir walks each part
     /// with vectors of its own, never reused: 1,000 one-line functions passed 2 MiB, measured).
     const SCRATCH: usize = 2 << 20;
     const MODULES: usize = 40;

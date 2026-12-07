@@ -11,7 +11,7 @@
 //! lane at the floor and 24 measured (41.6 M inputs/s of 64 B): about 85 to 90 ns an input, so
 //! about 2 times faster, not 8: the scalar chain already keeps the core's several vector units
 //! half busy, and what lanes save is the waiting, not the operations. The outline measured
-//! the same ratio on library/'s entries (blaze-file-items digest.rs: 88 ns side by side in
+//! the same ratio on library/'s entries (the FileItems digest: 88 ns side by side in
 //! batches of 64, 168 ns one shot). Inputs of equal block counts gain a little more than mixed
 //! ones only at a batch's end, where lanes go idle: a lane takes the next input the step after
 //! its last block, so mixed lengths cost little.

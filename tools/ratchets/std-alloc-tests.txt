@@ -61,7 +61,6 @@ blaze-engine	17	0	4	240	0	2	1	0	0	0
 blaze-expand	40	8	0	80	0	0	0	0	0	0
 blaze-export	65	7	0	4	26	12	2	2	0	0
 blaze-fetch	105	0	9	103	0	0	0	0	0	0
-blaze-file-items	52	5	0	88	6	0	0	0	0	0
 blaze-flow	70	0	0	56	0	4	0	0	0	0
 blaze-fmt	4	1	0	25	2	0	0	0	0	1
 blaze-format	6	0	0	33	0	0	0	0	0	0

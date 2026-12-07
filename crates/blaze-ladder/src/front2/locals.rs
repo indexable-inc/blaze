@@ -69,7 +69,7 @@ pub enum LocalKind {
 
 impl LocalKind {
     fn of(syntax: u16) -> LocalKind {
-        match blaze_file_items::syntax_kind(syntax) {
+        match blaze_zir::syntax_kind(syntax) {
             SyntaxKind::FN => LocalKind::Fn,
             SyntaxKind::CONST => LocalKind::Const,
             SyntaxKind::STATIC => LocalKind::Static,
@@ -148,7 +148,7 @@ impl LocalKind {
     }
 
     /// Whether an item of this kind is an item of its block's MODULE in the names library
-    /// (blaze-scope blocks.rs; `blaze_file_items::nested::NestedKind::makes_module`): a
+    /// (blaze-scope blocks.rs; `blaze_zir::nested::NestedKind::makes_module`): a
     /// struct, enum, union, type alias or trait. Its key is the library's, its head is made by
     /// the ordinary code ([`super::heads`]'s `Store::step`), and a path naming it is resolved
     /// by the one name solver at that module ([`Row::module`]). A trait's methods are also
@@ -418,7 +418,7 @@ pub(super) fn owner_scanned_text<'n, S: NamesSource<'n>>(names: S, owner_item: L
         return Some(if let Some(header) = it.impl_header {
             header
         } else if matches!(names.detail_of(owner_item), Some(ItemDetail::Trait)) {
-            blaze_file_items::nested::trait_head(it.text)
+            blaze_zir::nested::trait_head(it.text)
         } else {
             it.text
         });
@@ -761,7 +761,7 @@ impl<'n> Locals<'n> {
         // or static's own body is the library's item of its block's module when its blocks
         // are written (`Self::library_twin`). A head-level anonymous constant maps its blocks
         // back to its enclosing library item's block modules (`self.head_anons`).
-        let nested = blaze_file_items::nested::scan(at.text, alloc);
+        let nested = blaze_zir::nested::scan(at.text, alloc);
         let (modules, scope_body) = self.body_block_modules(names, keys, crate_key, at.item, at.owner, at.text, &nested, alloc);
         // The module of each block scope of the body, by the scope (super::scope_table): built
         // once, here, and kept with the body. A refusal names the whole item: the table is the
@@ -1027,10 +1027,10 @@ impl<'n> Locals<'n> {
         item: LibKey,
         owner: ItemKey,
         text: &str,
-        nested: &blaze_file_items::nested::Nested<'_>,
+        nested: &blaze_zir::nested::Nested<'_>,
         alloc: Alloc<'a>,
     ) -> (Option<super::scope_table::OwnedHandBlocks<'a>>, Option<LibKey>) {
-        if nested.end != blaze_file_items::nested::NestedEnd::Whole {
+        if nested.end != blaze_zir::nested::NestedEnd::Whole {
             return (None, None);
         }
         if let Some(body) = self.library_body(names, keys, item, owner, text) {
@@ -1119,8 +1119,8 @@ impl<'n> Locals<'n> {
         let Some(owner_text) = owner_scanned_text(names, ha.owner_item) else {
             return (None, None);
         };
-        let owner_nested = blaze_file_items::nested::scan(owner_text, alloc);
-        if owner_nested.end != blaze_file_items::nested::NestedEnd::Whole {
+        let owner_nested = blaze_zir::nested::scan(owner_text, alloc);
+        if owner_nested.end != blaze_zir::nested::NestedEnd::Whole {
             return (None, None);
         }
         let owner_modules = blaze_scope::blocks::block_modules(crate_key, ha.owner_item, &owner_nested, alloc);
@@ -1204,7 +1204,7 @@ impl<'n> Locals<'n> {
     /// For a local `fn`, `const`, or `static` whose own text writes a block (making it an item of
     /// its block's names-library module via `NestedItem::body_writes`), returns its names-library
     /// twin key and the subslice of `text` aligned with that twin's scanned text (with leading
-    /// comments/whitespace adjusted to match `blaze-file-items::nested::scan`).
+    /// comments/whitespace adjusted to match `blaze_zir::nested::scan`).
     pub(super) fn local_head_owner<S: NamesSource<'n>>(&self, names: S, key: ItemKey, text: &'n str) -> Option<(LibKey, &'n str)> {
         let h = self.heads.get().0.get(&key)?;
         let twin = self.library_twin(names, h, text)?;
@@ -1222,7 +1222,7 @@ impl<'n> Locals<'n> {
     /// The names library's item for the local `fn`, `const` or `static` `h` whose text is
     /// `text`: the item of the same name its block's module ([`LocalHead::names_at`]) declares
     /// itself, with the same text. The library writes a block holding such an item as a module
-    /// when the item's own body writes a block (blaze-file-items nested.rs
+    /// when the item's own body writes a block (blaze-zir nested.rs
     /// `NestedItem::body_writes`: std's `init` > `fn reset_sigpipe` > `mod sigpipe`), and then
     /// makes that body's blocks modules under the item's key, which
     /// `blaze_scope::blocks::block_modules` derives from it. `None` when the block is no
@@ -1237,7 +1237,7 @@ impl<'n> Locals<'n> {
         let written = blaze_scope::names::Written { kind: blaze_surface::PathKind::Plain, segments: &segments };
         let found = names.walk(h.names_at, blaze_surface::Namespace::Values, written).ok()?.whole(1)?;
         let it = names.text_of(found.key)?;
-        // `blaze-file-items::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
+        // `blaze_zir::nested::scan` skips leading comments (`///`, `/**`, `//`, `/*`) when
         // slicing `NestedItem::range`, whereas `blaze-lower`'s parser `FN`/`CONST`/`STATIC` node
         // includes leading doc comments (e.g. `std::sys::process::unix::<impl Command>::posix_spawn::get_posix_spawn_addchdir`).
         (it.module == h.names_at && strip_leading_trivia(it.text) == strip_leading_trivia(text)).then_some(found.key)

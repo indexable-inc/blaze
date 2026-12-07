@@ -556,7 +556,7 @@ pub(crate) fn in_blocks<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>
 /// last segment), each given to `each` (once a definition: the caller's read list keeps one
 /// read a name), for the `Surface` reads of an entry whose
 /// expansions they wrote: an edit of such a macro's body in another file moves that file's
-/// `Surface` (it holds a macro's tokens: blaze-file-items `Outline::surface`), and with it the
+/// `Surface` (it holds a macro's tokens: blaze-zir `Outline::surface`), and with it the
 /// entry's check. By name, not by resolution: a macro of that name the call did not use costs
 /// a rerun, never a stale check. A macro defined in an expansion, or in another crate, is not
 /// here: another crate's is under its `CrateScope` and `MacroModule` reads.

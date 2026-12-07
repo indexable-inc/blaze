@@ -161,9 +161,9 @@ pub(crate) struct Parts<'p> {
     /// Each enum's variants, in declaration order (the order is the enum's).
     pub(crate) enums: &'p [(ItemKey, &'p [Variant<&'p str>])],
     pub(crate) macros: &'p [(ItemKey, MacroSrc<'p>)],
-    /// Precomputed [`blaze_file_items::nested::MacroEffect`]s sorted by definition key (D189).
+    /// Precomputed [`blaze_zir::nested::MacroEffect`]s sorted by definition key (D189).
     /// When `None` or a key is absent, the row records [`MacroEffect::ANY`] (conservative).
-    pub(crate) macro_effects: Option<&'p [(ItemKey, blaze_file_items::nested::MacroEffect)]>,
+    pub(crate) macro_effects: Option<&'p [(ItemKey, blaze_zir::nested::MacroEffect)]>,
 }
 
 fn u32_of(n: usize, table: &'static str) -> Result<u32, BuildError> {
@@ -310,7 +310,7 @@ pub(crate) fn write<'b>(parts: &Parts<'_>, alloc: Alloc<'b>) -> Result<RecordByt
         let effect = parts
             .macro_effects
             .and_then(|list| list.binary_search_by_key(&def, |e| e.0).ok().map(|ix| list[ix].1))
-            .unwrap_or(blaze_file_items::nested::MacroEffect::ANY);
+            .unwrap_or(blaze_zir::nested::MacroEffect::ANY);
         let effect_byte = crate::macro_effect::encode_effect(effect);
         macro_rows.extend_from_slice(&[
             u8::from(m.export),
@@ -1020,9 +1020,9 @@ impl<'a> DepRecord<'a> {
         self.macro_at(row)
     }
 
-    /// A macro's persisted [`blaze_file_items::nested::MacroEffect`] (D189, `ScopeRecord` v11),
+    /// A macro's persisted [`blaze_zir::nested::MacroEffect`] (D189, `ScopeRecord` v11),
     /// read in O(log M) without re-lexing its definition text.
-    pub fn macro_effect(&self, def: ItemKey) -> Option<blaze_file_items::nested::MacroEffect> {
+    pub fn macro_effect(&self, def: ItemKey) -> Option<blaze_zir::nested::MacroEffect> {
         let row = self.row(MACROS, def)?;
         crate::macro_effect::decode_effect(self.bytes[row + 93])
     }

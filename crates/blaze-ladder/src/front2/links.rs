@@ -13,8 +13,6 @@
 //! A new stage: it changes what no existing producer makes, so no key domain is bumped.
 
 use blaze_expand::AttrLiteralError;
-use blaze_file_items::Outline;
-use blaze_file_items::nested::{NestedEnd, NestedItem, NestedKind};
 use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_lower::{AttrMeta, Lowered, head};
@@ -24,6 +22,8 @@ use blaze_own::{AVec, Alloc, Arena, Bump, Erased};
 use blaze_scope::attr_values::{RowRefusal, RowValue, ValueRow, is_call, row};
 use blaze_scope::resolve::{At, CrateNames, ExpansionText};
 use blaze_surface::{CallShape, Edition, Item, ItemDetail, ItemIndex, Range};
+use blaze_zir::file_items::Outline;
+use blaze_zir::nested::{NestedEnd, NestedItem, NestedKind};
 
 use super::heads::CrateCfg;
 use crate::guarded::Covariant;
@@ -387,7 +387,7 @@ pub(crate) fn text_links<'a>(
     atoms: &[(&str, Option<&str>)],
     bump: Bump<'a>,
 ) -> Result<CrateLinks<'a>, LinksError<'a>> {
-    let outline = blaze_file_items::outline(text, Edition::E2021, bump.alloc());
+    let outline = blaze_zir::file_items::outline(text, Edition::E2021, bump.alloc());
     let mut gather = Gather::new(krate, Edition::E2021, atoms, &[], bump)?;
     gather.text(TextOf::File("src/lib.rs"), text, &outline, &|at| Entry::Keyed(exports_tests::index_key(at)))?;
     gather.finish()
@@ -880,7 +880,7 @@ impl<'a, 'c> Gather<'a, 'c> {
             let mut work = Covariant::new(Vec::new(), alloc);
             with alloc = alloc { work.try_push((item_text, true)) }.map_err(|_| LinksError::Alloc)?;
             while let Some((body, top)) = work.pop() {
-                let nested = blaze_file_items::nested::scan(body, alloc);
+                let nested = blaze_zir::nested::scan(body, alloc);
                 if nested.end != NestedEnd::Whole {
                     return Err(self.attr_err(at, "a body whose brackets do not balance: the extern blocks in its blocks are not read"));
                 }
@@ -928,7 +928,7 @@ impl<'a, 'c> Gather<'a, 'c> {
                         Some(outer) => outer,
                         None => Outer { at, path: self.item_path(text, outline, at)? },
                     };
-                    let block = blaze_file_items::outline(t, self.edition, alloc);
+                    let block = blaze_zir::file_items::outline(t, self.edition, alloc);
                     let (place, outer) = (self.place, self.body_of.replace(here));
                     let walk = self.text(place, t, &block, &|_| Entry::Unkeyed);
                     self.place = place;
@@ -946,7 +946,7 @@ impl<'a, 'c> Gather<'a, 'c> {
     /// under the crate's cfg: a block's statement's outer attributes are read as the names
     /// library's module text writes them, on an item (blaze-scope expanded_blocks.rs `render`:
     /// on the block's `mod`), by the one signature lowering.
-    fn block_holds(&self, body: &'a str, nested: &blaze_file_items::nested::Nested<'_>, b: u32, at: ItemIndex) -> Result<bool, LinksError<'a>> {
+    fn block_holds(&self, body: &'a str, nested: &blaze_zir::nested::Nested<'_>, b: u32, at: ItemIndex) -> Result<bool, LinksError<'a>> {
         let mut next = Some(b);
         // A chain is at most as long as the body's blocks.
         for _ in 0..nested.blocks.len() {
@@ -1388,7 +1388,7 @@ mod tests {
 
     /// The facts of one file `text` as the only text of crate `t`, under `atoms`.
     fn links_of<'a>(text: &'a str, atoms: &[(&str, Option<&str>)], bump: Bump<'a>) -> Result<CrateLinks<'a>, LinksError<'a>> {
-        let outline = blaze_file_items::outline(text, Edition::E2021, bump.alloc());
+        let outline = blaze_zir::file_items::outline(text, Edition::E2021, bump.alloc());
         let mut gather = Gather::new("t", Edition::E2021, atoms, &[], bump)?;
         gather.text(TextOf::File("src/lib.rs"), text, &outline, &|at| Entry::Keyed(index_key(at)))?;
         gather.finish()
@@ -1571,7 +1571,7 @@ mod tests {
         let text = "extern \"C\" { #[link_name = concat!(prefix!(), stringify!(f))] fn f(); }\n\
                     #[export_name = concat!(prefix!(), \"g\")] pub extern \"C\" fn g() {}\n";
         let with = |rows: &'static [ValueRow<'static>]| {
-            let outline = blaze_file_items::outline(text, Edition::E2021, bump.alloc());
+            let outline = blaze_zir::file_items::outline(text, Edition::E2021, bump.alloc());
             let mut gather = Gather::new("t", Edition::E2021, MAC, rows, bump)?;
             gather.text(TextOf::File("src/lib.rs"), text, &outline, &|at| Entry::Keyed(index_key(at)))?;
             gather.finish()
@@ -1657,11 +1657,11 @@ mod tests {
         let file = "extern \"C\" {\n    prefixed_item! { link_name f { fn f(); } }\n}\n";
         let expansion = "#[link_name = \"ring_core_f\"] fn f();\n";
         fn walk<'a>(file: &'a str, expansion: &'a str, top_foreign: bool, bump: Bump<'a>) -> Result<CrateLinks<'a>, LinksError<'a>> {
-            let outline = blaze_file_items::outline(file, Edition::E2021, bump.alloc());
+            let outline = blaze_zir::file_items::outline(file, Edition::E2021, bump.alloc());
             let mut gather = Gather::new("t", Edition::E2021, MAC, &[], bump)?;
             gather.text(TextOf::File("src/lib.rs"), file, &outline, &|at| Entry::Keyed(index_key(at)))?;
             assert_eq!(gather.met.as_slice(), [(index_key(ItemIndex(1)), true)], "the call is met inside the block");
-            let made = blaze_file_items::outline(expansion, Edition::E2021, bump.alloc());
+            let made = blaze_zir::file_items::outline(expansion, Edition::E2021, bump.alloc());
             gather.top_foreign = top_foreign;
             gather.text(TextOf::Expansion(index_key(ItemIndex(1))), expansion, &made, &|at| Entry::Keyed(index_key(at)))?;
             gather.finish()
@@ -1670,7 +1670,7 @@ mod tests {
         assert_eq!(read.foreign.as_slice(), ["ring_core_f"]);
         let as_items = walk(file, expansion, false, bump).unwrap_or_else(|e| panic!("refused: {e:?}"));
         assert!(as_items.foreign.is_empty(), "control: a module's bodiless fn is no root: {:?}", as_items.foreign.as_slice());
-        let outline = blaze_file_items::outline(file, Edition::E2021, bump.alloc());
+        let outline = blaze_zir::file_items::outline(file, Edition::E2021, bump.alloc());
         let mut unkeyed = Gather::new("t", Edition::E2021, MAC, &[], bump).unwrap_or_else(|e| panic!("gather: {e:?}"));
         assert_eq!(
             unkeyed.text(TextOf::File("src/lib.rs"), file, &outline, &|_| Entry::Unkeyed).err(),
@@ -1704,7 +1704,7 @@ mod tests {
                       }\n\
                       }\n";
         let walk = |text: &'static str| {
-            let outline = blaze_file_items::outline(text, Edition::E2021, bump.alloc());
+            let outline = blaze_zir::file_items::outline(text, Edition::E2021, bump.alloc());
             let mut gather = Gather::new("gcloud_sdk", Edition::E2021, MAC, &[], bump)?;
             gather.text(TextOf::Expansion(index_key(ItemIndex(9))), text, &outline, &|_| Entry::Unkeyed)?;
             gather.finish()
@@ -1713,11 +1713,11 @@ mod tests {
         assert!(links.foreign.is_empty() && links.exports.is_empty() && links.decls.is_empty(), "nothing to link");
 
         // The cause's CONTROL: what the old rule refused on.
-        let outline = blaze_file_items::outline(gcloud, Edition::E2021, bump.alloc());
+        let outline = blaze_zir::file_items::outline(gcloud, Edition::E2021, bump.alloc());
         let member = outline.item(ItemIndex(2));
         let body = cut(gcloud, member.range).unwrap_or_else(|| panic!("entry 2 is outside its text"));
         assert!(body.contains("extern") && !has_extern_word(body), "the bytes `extern` are there, the word is not");
-        assert!(blaze_file_items::nested::scan(body, bump.alloc()).writes(), "the body writes a block (its `stringify!` call)");
+        assert!(blaze_zir::nested::scan(body, bump.alloc()).writes(), "the body writes a block (its `stringify!` call)");
 
         // CONTROL: the same member declaring an extern block needs its key, and names itself.
         let declares: &'static str = std::boxed::Box::leak(gcloud.replace("let name", "extern \"C\" { fn real(); }\nlet name").into_boxed_str());
@@ -1746,7 +1746,7 @@ mod tests {
         let text = "#[no_mangle] pub extern \"C\" fn taken() { extern \"C\" { fn inside(); } }\n\
                     #[no_mangle] pub extern \"C\" fn kept() {}\n";
         let walk = |input: bool| {
-            let outline = blaze_file_items::outline(text, Edition::E2021, bump.alloc());
+            let outline = blaze_zir::file_items::outline(text, Edition::E2021, bump.alloc());
             let mut gather = Gather::new("t", Edition::E2021, MAC, &[], bump).unwrap_or_else(|e| panic!("gather: {e:?}"));
             let key_of = |at: ItemIndex| if input && at == ItemIndex(0) { Entry::Input } else { Entry::Keyed(index_key(at)) };
             gather.text(TextOf::File("src/lib.rs"), text, &outline, &key_of).unwrap_or_else(|e| panic!("refused: {e:?}"));
@@ -1768,7 +1768,7 @@ mod tests {
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let file = "mod ffi {\n    extern \"C\" {\n        prefixed_item! { link_name f { fn f(); } }\n    }\n}\n";
-        let outline = blaze_file_items::outline(file, Edition::E2021, bump.alloc());
+        let outline = blaze_zir::file_items::outline(file, Edition::E2021, bump.alloc());
         let mut gather = Gather::new("t", Edition::E2021, MAC, &[], bump).unwrap_or_else(|e| panic!("gather: {e:?}"));
         assert_eq!(
             gather.text(TextOf::File("src/ffi.rs"), file, &outline, &|_| Entry::Unkeyed).err(),
@@ -1790,7 +1790,7 @@ mod tests {
                 format_into(&mut text, format_args!("#[cfg(unix)] pub fn f_{i}(x: u64, y: u64) -> u64 {{ x + y }}\n"));
             }
         };
-        let outline = blaze_file_items::outline(text.as_str(), Edition::E2021, src_erased.handle());
+        let outline = blaze_zir::file_items::outline(text.as_str(), Edition::E2021, src_erased.handle());
 
         let out_frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("out frame");
         let out_erased = Erased::new(&out_frame);

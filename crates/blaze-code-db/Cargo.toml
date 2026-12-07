@@ -16,7 +16,7 @@ doctest = false
 [dependencies]
 blaze-blake3.workspace = true
 blaze-codemod.workspace = true
-blaze-file-items.workspace = true
+blaze-zir.workspace = true
 blaze-git.workspace = true
 blaze-git-fetch.workspace = true
 blaze-id.workspace = true

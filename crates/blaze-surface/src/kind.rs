@@ -3,7 +3,7 @@
 //! class, a binding's target, origin and state, rustc's ambiguity kinds, a macro's call shape,
 //! where an item is written, an index among a file's items and a byte range.
 //!
-//! blaze-file-items, blaze-scope, blaze-impls and blaze-expand import these; none defines its
+//! blaze-zir, blaze-scope, blaze-impls and blaze-expand import these; none defines its
 //! own.
 
 use core::fmt;

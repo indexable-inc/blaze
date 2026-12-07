@@ -812,7 +812,7 @@ struct Timed<'w> {
 
 /// `--records <folder>`: each crate's two records kept between runs, one file a crate
 /// (`<hex of its key>`), with its read list: each checkout file its solve read and that file's
-/// surface (`blaze_file_items::Outline::surface`; an absent file: zeros), then each crate whose
+/// surface (`blaze_zir::Outline::surface`; an absent file: zeros), then each crate whose
 /// exports record it was handed, by key, with that record's digest. A crate is found when every
 /// surface and every digest is the same today: a body edit moves no surface, a private item
 /// moves its own crate's surface only, and its dependents see its exports digest unchanged.
@@ -899,7 +899,15 @@ impl KeptDir<'_> {
     fn surface(&self, krate: usize, path: &str) -> [u8; 32] {
         self.outlined.fetch_add(1, Ordering::Relaxed);
         match self.texts.inner.read(krate, path) {
-            Some(text) => blaze_file_items::outline(text, self.inputs[krate].edition, g()).surface().0,
+            Some(text) => {
+                let alloc = g();
+                let edition = blaze_zir::parser_edition(self.inputs[krate].edition);
+                let file = blaze_zir::outline_auto_extensions(text, edition, blaze_zir::Bodies::Skipped, alloc)
+                    .expect("checkout file outline");
+                let surface = file.view().outline().surface();
+                blaze_zir::DropWith::drop_with(file, alloc);
+                surface.expect("source file surface").0
+            }
             None => [0; 32],
         }
     }

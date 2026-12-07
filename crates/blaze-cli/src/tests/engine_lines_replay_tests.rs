@@ -128,7 +128,7 @@ fn every_place_from_the_table_is_the_items_own_lex() {
     const TEXT: &str = "//! inner doc\n#![allow(dead_code)]\n\n// a plain comment led item\n/// doc\n#[inline]\npub fn one(x: u32) -> u32 { /* block */ x + 1 }\n\nstruct S<'a> { a: u8, b: &'a str }\n\nimpl S<'_> {\n    // a member's comment\n    fn m(&self) -> u8 { self.a >> 1 }\n}\n\nmod inner {\n    pub const C: &str = r#\"raw \"str\"\"#;\n    /* before */ pub fn deep() -> i8 { -1 }\n}\n";
     let frame = Frame::with_reserve(1 << 24, bstd::mem::Tag::Other).unwrap();
     let erased = blaze_own::Erased::new(&frame);
-    let outline = blaze_file_items::outline(TEXT, EDITION, erased.handle());
+    let outline = blaze_zir::file_items::outline(TEXT, EDITION, erased.handle());
     let table = |text: &str| {
         let (mut keys, mut comments) = (std::vec::Vec::new(), std::vec::Vec::new());
         parser::token_key::file_tokens(text, PARSER_EDITION, |start, len| keys.push((start, len)), |start, len| comments.push((start, len))).unwrap();

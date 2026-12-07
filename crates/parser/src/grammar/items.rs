@@ -538,9 +538,10 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     // test function_ret_type
     // fn foo() {}
     // fn bar() -> () {}
+    let prefix_using = opt_using_clause(p);
     // With no return type, a clause's keyword (`fn f(x: u32) requires x < 10 {}`,
     // `fn f(x: u32) using alloc: Alloc {}`) is the clause, not a return type missing its `->`.
-    if !verify::fn_ret_type(p) && !verify::at_clause_kw(p, 0) && !at_using_clause(p) {
+    if !verify::fn_ret_type(p) && !prefix_using && !verify::at_clause_kw(p, 0) {
         // test_err function_ret_type_missing_arrow
         // fn foo() usize {}
         // fn bar() super::Foo {}
@@ -559,7 +560,7 @@ fn fn_<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_in_trait: bool) {
     let had_effects = types::opt_effect_row(p);
 
     // `using alloc: Alloc, ...` or `using {}` capability clause (before or after `where`).
-    let had_using = opt_using_clause(p);
+    let had_using = prefix_using || opt_using_clause(p);
 
     // test function_where_clause
     // fn foo<T>() where T: Copy {}
@@ -695,61 +696,61 @@ fn machine_transition<S: Sink>(p: &mut Parser<'_, S>) {
     m.complete(p, MACHINE_TRANSITION);
 }
 
-fn at_using_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
-    p.at_contextual_kw(T![using])
-}
-
-/// Optional `using` capability clause on a function signature:
-/// - `using alloc: Alloc, mut clock: &mut Clock`
-/// - `using (alloc: Alloc, mut clock: &mut Clock)`
-/// - `using {}` or `using ()` (explicitly empty / pure / sans-IO capability set)
+/// A `using` clause with bare, parenthesized, or braced capability parameters.
 fn opt_using_clause<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-    if !at_using_clause(p) {
+    if !p.at_contextual_kw(T![using]) {
         return false;
     }
     let m = p.start();
     p.bump_remap(T![using]);
     p.in_full(|p| {
-        if p.at(T!['{']) && p.nth_at(1, T!['}']) {
+        let close = if p.eat(T!['(']) {
+            Some(T![')'])
+        } else if using_brace(p) {
             p.bump(T!['{']);
-            p.bump(T!['}']);
-        } else if p.eat(T!['(']) {
-            while !matches!(p.current(), EOF | T![')'] | T!['{'] | T![;] | T![where])
-                && !verify::at_clause_kw(p, 0)
-            {
-                let pm = p.start();
-                p.eat(T![mut]);
-                name(p);
+            Some(T!['}'])
+        } else {
+            None
+        };
+        while !matches!(p.current(), EOF | T!['{'] | T![;] | T![where])
+            && close != Some(p.current())
+            && !p.at(T![->])
+            && !verify::at_clause_kw(p, 0)
+        {
+            let pm = p.start();
+            p.eat(T![mut]);
+            name(p);
+            if close.is_some() {
                 if !p.eat(T![:]) {
                     p.error("expected `:`");
                 }
-                types::type_no_bounds(p);
-                pm.complete(p, USING_PARAM);
-                if !p.eat(T![,]) {
-                    break;
-                }
-            }
-            if !p.eat(T![')']) {
-                p.error("expected `)`");
-            }
-        } else {
-            while !matches!(p.current(), EOF | T!['{'] | T![;] | T![where])
-                && !verify::at_clause_kw(p, 0)
-            {
-                let pm = p.start();
-                p.eat(T![mut]);
-                name(p);
+            } else {
                 p.expect(T![:]);
-                types::type_no_bounds(p);
-                pm.complete(p, USING_PARAM);
-                if !p.eat(T![,]) {
-                    break;
-                }
             }
+            types::type_no_bounds(p);
+            pm.complete(p, USING_PARAM);
+            if !p.eat(T![,]) {
+                break;
+            }
+        }
+        if let Some(close) = close
+            && !p.eat(close)
+        {
+            p.error(if close == T![')'] { "expected `)`" } else { "expected `}`" });
         }
     });
     m.complete(p, USING_CLAUSE);
     true
+}
+
+/// A nonempty capability list starts with a parameter, distinct from a function body.
+fn using_brace<S: Sink>(p: &Parser<'_, S>) -> bool {
+    if !p.at(T!['{']) {
+        return false;
+    }
+    let name = 1 + usize::from(p.nth_at(1, T![mut]));
+    p.nth_at(1, T!['}'])
+        || (p.nth_at(name, IDENT) && p.nth_at(name + 1, T![:]) && !p.nth_at(name + 1, T![::]))
 }
 
 fn macro_call<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {

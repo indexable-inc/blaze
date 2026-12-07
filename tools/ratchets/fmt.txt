@@ -73,7 +73,6 @@ blaze-expand	27	5	176	171	141
 blaze-export	8	1	70	108	34
 blaze-fact-shim	0	0	1	19	0
 blaze-fetch	14	4	115	116	78
-blaze-file-items	5	1	34	73	20
 blaze-fixed	1	2	3	1	13
 blaze-flow	7	0	47	36	34
 blaze-fmt	49	10	307	492	248

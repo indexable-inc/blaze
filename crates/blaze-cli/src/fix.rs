@@ -204,7 +204,7 @@ pub(crate) const ITEM_GRAMMAR: blaze_surface::Edition = blaze_surface::Edition::
 
 pub(crate) fn item_of(text: &str, at: u32, edition: Option<blaze_surface::Edition>, frame: &Frame) -> (u32, u32, u64) {
     let erased = blaze_own::Erased::new(frame);
-    let outline = edition.map(|edition| blaze_file_items::outline(text, edition, erased.handle()));
+    let outline = edition.map(|edition| blaze_zir::file_items::outline(text, edition, erased.handle()));
     item_in(outline.as_ref(), text, at)
 }
 
@@ -216,7 +216,7 @@ pub(crate) fn text_id(text: &[u8]) -> blaze_ids::ContentId {
 
 /// [`item_of`] over an outline its caller made (one a file, whatever its findings' count):
 /// `None` for a file that is not Rust.
-pub(crate) fn item_in(outline: Option<&blaze_file_items::Outline<'_>>, text: &str, at: u32) -> (u32, u32, u64) {
+pub(crate) fn item_in(outline: Option<&blaze_zir::file_items::Outline<'_>>, text: &str, at: u32) -> (u32, u32, u64) {
     if let Some(outline) = outline {
         if let Some(item) = crate::work::item_holding(outline, at) {
             return (item.range.start, item.range.end, crate::work::item_chain(outline, item, text));

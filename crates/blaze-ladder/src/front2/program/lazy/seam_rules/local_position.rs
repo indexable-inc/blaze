@@ -5,7 +5,7 @@
 //! the ordinal of the declarations actually written in the enclosing text.
 
 use super::{Anchor, LibKey, NamesSource, PositionGap, PositionSource, Start, checker_of, position_at};
-use blaze_file_items::nested::{NestedEnd, NestedKind};
+use blaze_zir::nested::{NestedEnd, NestedKind};
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_own::{AVec, Alloc};
 use blaze_surface::{Edition, ItemKind, Range};
@@ -27,7 +27,7 @@ fn find(
     bodies.push((top, 0u32, text));
     let mut found = None;
     while let Some((parent, base, body)) = bodies.pop() {
-        let nested = blaze_file_items::nested::scan(body, alloc);
+        let nested = blaze_zir::nested::scan(body, alloc);
         if nested.end != NestedEnd::Whole {
             return Err(PositionGap::NoItem);
         }
@@ -44,7 +44,7 @@ fn find(
                 break;
             }
             let part = body.get(entry.range.start as usize..entry.range.end as usize).ok_or(PositionGap::PastText)?;
-            let declaration = blaze_file_items::outline_item(part, edition, alloc);
+            let declaration = blaze_zir::file_items::outline_item(part, edition, alloc);
             let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
             let name = item.name.map(|r| item.text(part, r)).unwrap_or("_");
             let ordinal = ranks.entry((tag, name)).or_insert(0u32);
@@ -87,7 +87,7 @@ pub(super) fn key_at<'n, S: NamesSource<'n>>(names: S, krate: usize, top: Anchor
 /// `text`, past whitespace and comments, doc comments among them. A local item as the lowering
 /// ranges it starts at its first outer attribute, and a doc comment is one (the Reference,
 /// "Comments", "Doc comments": `///` is the attribute `#[doc = ".."]`); the text scan [`find`]
-/// keys declarations by (blaze-file-items nested.rs `scan`) reads comments as whitespace, so
+/// keys declarations by (blaze-zir nested.rs `scan`) reads comments as whitespace, so
 /// its declaration starts at the first token after them. curve25519-dalek 4.1.3's `fn m`, local
 /// to `<&FieldElement51 as Mul>::mul` (field.rs:116, two `///` lines, then
 /// `#[inline(always)]`), was ranged from its comment and matched no declaration of the scan, so
@@ -147,7 +147,7 @@ fn collect_all<'n>(
     let mut bodies = AVec::new_in(alloc);
     bodies.push((top, 0u32, text));
     while let Some((parent, base, body)) = bodies.pop() {
-        let nested = blaze_file_items::nested::scan(body, alloc);
+        let nested = blaze_zir::nested::scan(body, alloc);
         if nested.end != NestedEnd::Whole {
             return Err(PositionGap::NoItem);
         }
@@ -163,7 +163,7 @@ fn collect_all<'n>(
             let start = usize::try_from(entry.range.start).map_err(|_| PositionGap::PastText)?;
             let end = usize::try_from(entry.range.end).map_err(|_| PositionGap::PastText)?;
             let part = body.get(start..end).ok_or(PositionGap::PastText)?;
-            let declaration = blaze_file_items::outline_item(part, edition, alloc);
+            let declaration = blaze_zir::file_items::outline_item(part, edition, alloc);
             let item = declaration.items().first().ok_or(PositionGap::NoItem)?;
             let name = item.name.map(|r| item.text(part, r)).unwrap_or("_");
             let ordinal = ranks.entry((tag, name)).or_insert(0u32);
@@ -230,7 +230,7 @@ pub(super) fn in_source<'n, S: PositionSource<'n>>(
 /// with the block modules' spelling, so the spelling only rules a text out; the fragment key
 /// rules it in. Two bodies under one key: refused (`NoItem`).
 fn block_body_of<'n, S: PositionSource<'n>>(
-    names: S, krate: usize, outline: &blaze_file_items::Outline<'_>, text: &str, fragment: LibKey,
+    names: S, krate: usize, outline: &blaze_zir::file_items::Outline<'_>, text: &str, fragment: LibKey,
 ) -> Result<Option<LibKey>, PositionGap> {
     let is_block = outline.children(None).any(|(_, item)| item.kind() == ItemKind::Module
         && item.name.is_some_and(|r| blaze_scope::blocks::is_block_module(item.text(text, r))));
@@ -265,7 +265,7 @@ pub(super) fn block_call_site<'n, S: PositionSource<'n>>(
     names: S, krate: usize, fragment: LibKey, text: &str, at: impl FnOnce() -> Result<u32, PositionGap>, alloc: Alloc<'_>,
 ) -> Result<Option<(Anchor<'n>, u32)>, PositionGap> {
     let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-    let outline = blaze_file_items::outline(text, edition, alloc);
+    let outline = blaze_zir::file_items::outline(text, edition, alloc);
     let Some(lib) = block_body_of(names, krate, &outline, text, fragment)? else { return Ok(None) };
     let body = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
     let written = body.text(names).ok_or(PositionGap::NoItem)?;
@@ -276,7 +276,7 @@ pub(super) fn block_call_site<'n, S: PositionSource<'n>>(
 /// `body` rendered again (`blaze_scope::blocks::module_text`) must be `rendered`, else the
 /// byte would be counted in another text (refused, `NoItem`, as a byte in no copied slice).
 fn copied_from(body: &str, rendered: &str, at: u32, alloc: Alloc<'_>) -> Result<u32, PositionGap> {
-    let nested = blaze_file_items::nested::scan(body, alloc);
+    let nested = blaze_zir::nested::scan(body, alloc);
     if nested.end != NestedEnd::Whole {
         return Err(PositionGap::NoItem);
     }
@@ -304,7 +304,7 @@ pub(super) fn copied_declaration<'n, S: PositionSource<'n>>(
 ) -> Result<Option<(Anchor<'n>, ContentId)>, PositionGap> {
     let original = names.expansion_text(krate, call).ok_or(PositionGap::NoFile)?;
     let edition = names.edition_of(krate).ok_or(PositionGap::NoFile)?;
-    let outline = blaze_file_items::outline(original, edition, alloc);
+    let outline = blaze_zir::file_items::outline(original, edition, alloc);
     let Some(lib) = block_body_of(names, krate, &outline, original, call)? else { return Ok(None) };
     let parent = Anchor::from_lib(names, lib).ok_or(PositionGap::NoItem)?;
     let index = match anchor {
@@ -312,13 +312,13 @@ pub(super) fn copied_declaration<'n, S: PositionSource<'n>>(
         Anchor::Member { row, .. } => row.item,
     };
     let entry = outline.items().get(index.0 as usize).ok_or(PositionGap::NoItem)?;
-    Ok(Some((parent, blaze_file_items::item_chain(&outline, entry, original))))
+    Ok(Some((parent, blaze_zir::item_chain(&outline, entry, original))))
 }
 
 /// The original source range of the declaration with this outline chain in the
 /// block module rendered from today's enclosing body.
 pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, alloc: Alloc<'_>) -> Result<Range, PositionGap> {
-    let nested = blaze_file_items::nested::scan(body, alloc);
+    let nested = blaze_zir::nested::scan(body, alloc);
     if nested.end != NestedEnd::Whole {
         return Err(PositionGap::NoItem);
     }
@@ -327,10 +327,10 @@ pub(super) fn written_range(body: &str, chain: ContentId, edition: Edition, allo
     // The one item of this chain in the block module's text as rendered now: an outline of
     // this small text alone (not a lookup in a record; the items record no longer finds an item
     // by chain, lane A4). Two items of one chain is no answer.
-    let outline = blaze_file_items::outline(&rendered, edition, alloc);
+    let outline = blaze_zir::file_items::outline(&rendered, edition, alloc);
     let mut current = None;
     for item in outline.items() {
-        if blaze_file_items::item_chain(&outline, item, &rendered) == chain {
+        if blaze_zir::item_chain(&outline, item, &rendered) == chain {
             if current.is_some() {
                 return Err(PositionGap::NoItem);
             }
@@ -394,15 +394,15 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         for call in ["stream_select!(a, b)", "stream_select! { a, b }"] {
             let body = format!("fn f() {{\n    #[expect(clippy::needless_continue)]\n    let events = {call};\n}}\n");
-            let nested = blaze_file_items::nested::scan(&body, alloc);
+            let nested = blaze_zir::nested::scan(&body, alloc);
             let rendered = blaze_scope::blocks::module_text(&body, &nested, &mut |_| {}, alloc);
-            let outline = blaze_file_items::outline(&rendered, Edition::E2024, alloc);
+            let outline = blaze_zir::file_items::outline(&rendered, Edition::E2024, alloc);
             let macro_item = outline
                 .items()
                 .iter()
                 .find(|it| it.kind() == ItemKind::MacroCall)
                 .expect("macro call in rendered block module");
-            let chain = blaze_file_items::item_chain(&outline, macro_item, &rendered);
+            let chain = blaze_zir::item_chain(&outline, macro_item, &rendered);
             let range = written_range(&body, chain, Edition::E2024, alloc)
                 .unwrap_or_else(|e| panic!("attributed `{call}` must resolve: {e:?}"));
             assert_eq!(&body[range.start as usize..range.end as usize], call);

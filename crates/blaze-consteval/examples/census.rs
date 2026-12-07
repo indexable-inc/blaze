@@ -180,7 +180,7 @@ impl Sink for Keep {
         // lowered from an expansion, the item's text with the expansion grown onto it.
         let (bytes, unhandled, text) = match outcome {
             Outcome::Record { bytes, view } => {
-                let u = view.unhandled().next().map(|u| format_in!(alloc, "{:?} ({:?})", blaze_file_items_kind(u.syntax), u.why));
+                let u = view.unhandled().next().map(|u| format_in!(alloc, "{:?} ({:?})", blaze_zir::syntax_kind(u.syntax), u.why));
                 let mut held = AVec::new_in(alloc);
                 held.extend_from_slice(bytes);
                 (Some(held), u, view.item())
@@ -205,10 +205,6 @@ impl Sink for Keep {
             unhandled,
         });
     }
-}
-
-fn blaze_file_items_kind(syntax: u16) -> blaze_file_items::SyntaxKind {
-    blaze_file_items::syntax_kind(syntax)
 }
 
 /// A site's refusal: the stage, the cause and the cause's owner.

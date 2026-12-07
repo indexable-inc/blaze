@@ -346,7 +346,7 @@ pub fn body_scope_scratch<'a, S: SourceTexts<'a>>(
     let mut solved = solve_held_body_scratch(tree, deps, input, source, body, sources, prepares, hook, bump).map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;
 
     // The ordinals: the body's written blocks in text order, as crate::blocks numbers them.
-    let nested = blaze_file_items::nested::scan(body.src.text, alloc);
+    let nested = blaze_zir::nested::scan(body.src.text, alloc);
     let ordinals = with alloc = alloc {
         block_ordinals(c.key, body.src.key, &nested)
     };
@@ -439,7 +439,7 @@ pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
     let mut solved = crate::resolve::solve_held_body_from_records(host, row, deps, input, source, sources, prepares, hook, bump)
         .map_err(|error| BodyScopeRefusal::Undecided { body: at, error })?;
 
-    let nested = blaze_file_items::nested::scan(body_text, alloc);
+    let nested = blaze_zir::nested::scan(body_text, alloc);
     let ordinals = with alloc = alloc {
         block_ordinals(krate, row.key, &nested)
     };
@@ -502,7 +502,7 @@ pub fn body_scope_from_records<'a, S: SourceTexts<'a>>(
 fn block_ordinals<'a>(
     krate: CrateItemKey,
     body: ItemKey,
-    nested: &blaze_file_items::nested::Nested<'_>,
+    nested: &blaze_zir::nested::Nested<'_>,
 ) -> Guarded<'a, Vec<(ItemKey, u32)>> using alloc: Alloc<'a> {
     let keys = crate::blocks::block_modules(krate, body, nested, alloc);
     let mut ordinals = guard(Vec::with_capacity(keys.len()), alloc);

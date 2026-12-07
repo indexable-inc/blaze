@@ -13,7 +13,7 @@
 //! module continues into that module's items.
 //!
 //! So: the block's `mod util` and `extern crate core as c` are items of the block's module in
-//! the names library (blaze-file-items nested.rs `NestedKind::makes_module`; blaze-scope
+//! the names library (blaze-zir nested.rs `NestedKind::makes_module`; blaze-scope
 //! blocks.rs), a written type in the block is read there (front2 body.rs `env_at`, through
 //! `BodyLocals::blocks`), and a body path whose first segment names them is resolved at that
 //! module (front2 world_paths.rs). The crate's own `mod util` has `Mask = bool` and

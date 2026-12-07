@@ -18,7 +18,7 @@
 //! written in its body, then `unsafe { panic_impl(&pi) }`.
 //!
 //! What is here: the block's text read by the ONE outline every module-level `extern` block is
-//! read by (`blaze_file_items::outline_item`): its ABI as written and, per declared fn or
+//! read by (`blaze_zir::file_items::outline_item`): its ABI as written and, per declared fn or
 //! static, the name, the text (attributes included, as a module-level foreign item's text is)
 //! and whether `safe` is written. [`super::locals`]'s `Locals::keep` files each as a row of its
 //! block, of kind fn or static, so the body's path lookup and the store's head (`Store::step`,
@@ -134,7 +134,7 @@ fn slice(text: &str, r: Range) -> Result<&str, Refused> {
 /// text for its signature's lowering, which applies them under the same cfg
 /// (`blaze_lower::lower_signature`).
 pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, alloc: Alloc<'a>) -> Result<(&'t str, AVec<'a, Declared<'t>>), Refused> {
-    let outline = blaze_file_items::outline_item(block, edition, alloc);
+    let outline = blaze_zir::file_items::outline_item(block, edition, alloc);
     if !outline.errors().is_empty() {
         return Err(Refused::Syntax);
     }

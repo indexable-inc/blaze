@@ -1106,7 +1106,7 @@ impl<'n> crate::front2::source::Records<'n> {
                         return Err(Unmapped::NoText { call });
                     }
                     let entry = self.text_of(row.key).ok_or(Unmapped::NoText { call })?;
-                    let current = blaze_file_items::outline_item(entry.text, edition, alloc);
+                    let current = blaze_zir::file_items::outline_item(entry.text, edition, alloc);
                     let item = current.items().first().ok_or(Unmapped::Input { call })?;
                     let body_hash = record.file_body_hash(file, row.outline).map_err(|_| Unmapped::Input { call })?;
                     if item.hash != body_hash {
@@ -1134,7 +1134,7 @@ impl<'n> crate::front2::source::Records<'n> {
             }
         }
         let text = self.whole_text(krate, view.text).ok_or(Unmapped::NoText { call })?;
-        let outline = blaze_file_items::outline(text, edition, alloc);
+        let outline = blaze_zir::file_items::outline(text, edition, alloc);
         let entry = outline.items().get(view.item.0 as usize).ok_or(Unmapped::NoText { call })?.range;
         Ok(CallOrigin { view, text, shown, entry: (entry.start, entry.end), edition })
     }
@@ -1186,7 +1186,7 @@ impl<'n> Start<'n> {
                 let start = if let Some(at) = blaze_scope::expansion_origins::offset_in(text, part) {
                     at
                 } else {
-                    let outline = blaze_file_items::outline(text, names.edition_of(krate).ok_or(PositionGap::NoFile)?, alloc);
+                    let outline = blaze_zir::file_items::outline(text, names.edition_of(krate).ok_or(PositionGap::NoFile)?, alloc);
                     let ix = usize::try_from(index.0).map_err(|_| PositionGap::NoItem)?;
                     let range = outline.items().get(ix).ok_or(PositionGap::NoItem)?.range;
                     let lo = usize::try_from(range.start).map_err(|_| PositionGap::NoItem)?;

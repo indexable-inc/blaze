@@ -12,11 +12,10 @@
 
 use core::{fmt::{self, Write}, num::{NonZeroU32, NonZeroUsize}};
 
-use blaze_file_items::outline;
 use blaze_hash::cap::{Map, Set};
-use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, Variants, lex_floor, lint_in};
-use blaze_own::{Alloc, DropWith, LinearGuard, cap::{BTreeMap, String, Vec}, replace_linear};
-use blaze_surface::{Edition, ItemDetail, ItemIndex};
+use blaze_lint::{Findings, Rule, RuleSet, Scope, Span, TestBits, Unit, UnitPlan, Units, Variants, holes_in, lex_floor, lint_in};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::{BTreeMap, String, Vec}, format_in, replace_linear};
+use blaze_zir::{Edition, ItemKind, detect_blaze_extensions, lower_file};
 use bstd::{
     Cx,
     args::Args,
@@ -30,23 +29,6 @@ use bstd::{
     task::Class,
 };
 
-/// One unit of a file: its range, its children's ranges (item-relative), which units they are.
-#[blaze::linear]
-struct UnitPlan {
-    base: u32,
-    end: u32,
-    holes: Vec<Span>,
-    children: Vec<usize>,
-}
-
-impl<'a> DropWith<Alloc<'a>> for UnitPlan {
-    fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { holes, children, .. } = self;
-        holes.drop_with(alloc);
-        children.drop_with(alloc);
-    }
-}
-
 #[blaze::linear]
 struct File {
     /// The file's path beneath the folder the program starts in: `parts` joined by `/`.
@@ -54,6 +36,10 @@ struct File {
     parts: Vec<String>,
     text: String,
     units: Vec<UnitPlan>,
+    holes: Vec<Span>,
+    children: Vec<u32>,
+    /// The closing brace of a leaf function selected for the edit benchmark.
+    edit_at: Option<usize>,
     /// The out-of-line `mod name;` declarations: unit index and name.
     mods: Vec<(usize, String)>,
     bin_root: bool,
@@ -63,11 +49,13 @@ struct File {
 
 impl<'a> DropWith<Alloc<'a>> for File {
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { path, parts, text, units, mods, .. } = self;
+        let Self { path, parts, text, units, holes, children, mods, .. } = self;
         path.drop_with(alloc);
         parts.drop_with_alloc_elems(alloc);
         text.drop_with(alloc);
-        units.drop_with_alloc_elems(alloc);
+        units.drop_with(alloc);
+        holes.drop_with(alloc);
+        children.drop_with(alloc);
         mods.drop_with_fn(alloc, |(_, name)| name.drop_with(alloc));
     }
 }
@@ -99,33 +87,35 @@ fn joined(parts: &[String]) -> String using alloc: Alloc<'_> {
     path
 }
 
-fn plan(parts: Vec<String>, text: String) -> File using alloc: Alloc<'_> {
-    let lines = outline(&text, Edition::E2024, alloc);
-    let items = lines.items();
-    let mut units = Vec::with_capacity(items.len() + 1);
+fn plan(cx: &Cx, parts: Vec<String>, text: String) -> Result<File, Error> using alloc: Alloc<'_> {
+    let parts = LinearGuard::new(parts, move |parts| parts.drop_with_alloc_elems(alloc));
+    let text = LinearGuard::new(text, move |text| text.drop_with(alloc));
+    let path = LinearGuard::new(joined(&parts), move |path| path.drop_with(alloc));
+    let zir = lower_file(text.as_bytes(), Edition::Edition2024, detect_blaze_extensions(&text))
+        .map_err(|error| Error::new(format_in!(cx.frame(), "{}: {error:?}", path.as_str()).as_str()))?;
+    let zir = LinearGuard::new(zir, move |zir| zir.drop_with(alloc));
+    let view = zir.view();
+    let planned = Units::plan_zir(view, alloc)
+        .map_err(|error| Error::new(format_in!(cx.frame(), "{}: {error:?}", path.as_str()).as_str()))?;
+    let units = Vec::from_slice(&planned.list);
+    let holes = Vec::from_slice(&planned.holes);
+    let children = Vec::from_slice(&planned.children);
+    let mut leaves = view.item_kind.iter().enumerate().filter(|&(item, &kind)| {
+        kind == ItemKind::Fn as u8
+            && !view.item_body_range[item].is_empty()
+            && units[item + 1].children.is_empty()
+    });
+    let middle = leaves.clone().count() / 2;
+    let edit_at = leaves.nth(middle).and_then(|(item, _)| {
+        let close = units[item + 1].end.checked_sub(1)? as usize;
+        (text.as_bytes().get(close) == Some(&b'}')).then_some(close)
+    });
     let mut mods = Vec::new();
-    // Unit 0 is the root; unit `i + 1` is entry `i`.
-    for at in 0..=items.len() {
-        let (base, end, parent) = match at {
-            0 => (0, text.len() as u32, None),
-            _ => {
-                let item = &items[at - 1];
-                if let ItemDetail::Mod { inline: false, .. } = item.detail
-                    && let Some(name) = item.name
-                {
-                    let name = &text[(item.range.start + name.start) as usize..(item.range.start + name.end) as usize];
-                    mods.push((at, String::from_str(name.trim_start_matches("r#"))));
-                }
-                (item.range.start, item.range.end, Some(ItemIndex(at as u32 - 1)))
-            }
-        };
-        let mut holes = Vec::new();
-        let mut children = Vec::new();
-        for (index, child) in lines.children(parent) {
-            holes.push(Span::new(child.range.start - base, child.range.end - base));
-            children.push(index.at() + 1);
+    for (item, &kind) in view.item_kind.iter().enumerate() {
+        if kind == ItemKind::Mod as u8 && view.item_body_range[item].is_empty() {
+            let name = view.item_name_text(item).trim_start_matches("r#");
+            mods.push((item + 1, String::from_str(name)));
         }
-        units.push(UnitPlan { base, end, holes, children });
     }
     let name = parts.last().map_or("", String::as_str);
     let dirs = &parts[..parts.len().saturating_sub(1)];
@@ -137,13 +127,32 @@ fn plan(parts: Vec<String>, text: String) -> File using alloc: Alloc<'_> {
         [.., dir, _] => BIN_DIRS.contains(&dir.as_str()),
         _ => false,
     };
-    let path = joined(&parts);
-    File { path, parts, text, units, mods, bin_root, build_script, test }
+    Ok(File {
+        path: LinearGuard::dismiss(path), parts: LinearGuard::dismiss(parts), text: LinearGuard::dismiss(text),
+        units, holes, children, edit_at, mods, bin_root, build_script, test,
+    })
 }
 
 impl File {
     fn scope(&self) -> Scope {
         Scope::file(if self.test { TestBits::CFG } else { TestBits::NONE }, self.bin_root, self.build_script)
+    }
+
+    fn children(&self, unit: UnitPlan) -> &[u32] {
+        &self.children[unit.children.from as usize..unit.children.to as usize]
+    }
+
+    // The benchmark lints source slices. Comments, whitespace and child boundaries are
+    // observable to its rules, so normalized item keys cannot stand for this input.
+    fn lint_bytes_key(&self, unit: UnitPlan) -> [u8; 32] {
+        let mut key = blaze_blake3::Hasher::new_derive_key("blaze lint run unit bytes 1");
+        key.update(&unit.children.len().to_le_bytes());
+        for hole in holes_in(unit, &self.holes) {
+            key.update(&hole.start.to_le_bytes());
+            key.update(&hole.end.to_le_bytes());
+        }
+        key.update(&self.text.as_bytes()[unit.base as usize..unit.end as usize]);
+        key.finalize()
     }
 
     /// Lints every unit in order; `each` sees each unit's index, scope and the findings it
@@ -160,14 +169,14 @@ impl File {
             true => Variants::gather(&self.text, alloc).unwrap_or_else(|error| panic!("{}: {error:?}", self.path.as_str())),
             false => Variants::new_in(alloc),
         };
-        for (at, unit) in self.units.iter().enumerate() {
-            let input = Unit { text: &self.text[unit.base as usize..unit.end as usize], holes: &unit.holes, scope: scopes[at] };
+        for (at, &unit) in self.units.iter().enumerate() {
+            let input = Unit { text: &self.text[unit.base as usize..unit.end as usize], holes: holes_in(unit, &self.holes), scope: scopes[at] };
             let linted = match lint_in(rules, &input, &variants, unit.base, alloc, out) {
                 Ok(linted) => linted,
                 Err(error) => panic!("{}: unit {at}: {error:?}", self.path.as_str()),
             };
-            for (child, scope) in unit.children.iter().zip(linted.children.iter()) {
-                scopes[*child] = *scope;
+            for (&child, scope) in self.children(unit).iter().zip(linted.children.iter()) {
+                scopes[child as usize] = *scope;
             }
             each(at, scopes[at], out, linted.findings, linted.test_at_end);
         }
@@ -383,7 +392,7 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
         let file_path = Path::new(&path);
         path.drop_with(alloc);
         root.read_all(cx, &file_path?, &mut held)?;
-        files.push(plan(LinearGuard::dismiss(parts), text_of(held.as_slice())));
+        files.push(plan(cx, LinearGuard::dismiss(parts), text_of(held.as_slice()))?);
     }
 
     // Which files are test code: a test path, or a module declared in test code (to a fixed
@@ -459,61 +468,58 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     out.line(cx, format_args!("1 worker:  lint {}  lex (floor) {}  ratio {:.2}", Ms(lint_one), Ms(lex_one), lint_one / lex_one))?;
     out.line(cx, format_args!("{workers} workers: lint {}  lex (floor) {}  ratio {:.2}", Ms(lint_all), Ms(lex_all), lint_all / lex_all))?;
 
-    // One edit: a statement added at the end of a leaf item in the middle of the largest file.
-    // The file is outlined again; a unit is linted again only when its key (its bytes' hash and
-    // its scope's key) is not one the first run kept.
+    // One edit: a tracked comment added at the end of a leaf function in the largest file.
+    // The file is outlined again and units are linted when their bytes, scope or enum facts change.
     // (Vendored generated bindings are left out: one item per line, not the code people edit.)
     let Some(largest) = files.iter().filter(|f| !f.parts.iter().any(|p| p == "vendor")).max_by_key(|f| f.text.len()) else {
         return Ok(());
     };
-    let before = outline(&largest.text, Edition::E2024, alloc);
-    let mut kept = Set::new();
-    let mut found = Findings::new_in(alloc);
-    let mut scopes = largest.lint_all(&RuleSet::ALL, &mut found, |_, _, _, _, _| {});
-    for (at, item) in before.items().iter().enumerate() {
-        kept.insert((item.hash, scopes[at + 1].key()));
-    }
-    let mut leaves = Vec::new();
-    leaves.extend_from_iter((1..largest.units.len())
-        .filter(|u| largest.units[*u].children.is_empty() && largest.text[..largest.units[*u].end as usize].ends_with('}')));
-    let target = leaves.get(leaves.len() / 2).copied();
-    leaves.free();
-    let Some(target) = target else {
-        kept.free();
-        scopes.free();
+    let Some(at) = largest.edit_at else {
         return Ok(());
     };
-    let at = largest.units[target].end as usize - 1;
+    let mut kept = LinearGuard::new(Vec::with_capacity(largest.units.len()), move |kept| kept.drop_with(alloc));
+    let mut found = Findings::new_in(alloc);
+    let old_variants = Variants::gather(&largest.text, alloc).unwrap_or_else(|error| panic!("{error:?}"));
+    let scopes = largest.lint_all(&RuleSet::ALL, &mut found, |u, scope, _, findings, _| {
+        let unit = largest.units[u];
+        let reads = old_variants.unit_key(unit.base, unit.end - unit.base, holes_in(unit, &largest.holes));
+        kept.push(((largest.lint_bytes_key(unit), scope.key(), reads), findings.len()));
+    });
+    let mut scopes = LinearGuard::new(scopes, move |scopes| scopes.drop_with(alloc));
     let mut edited = String::new();
     edited.push_str(&largest.text[..at]);
-    edited.push_str("    let edit = x.clone();\n");
+    edited.push_str("\n    // alloc: lint benchmark edit\n");
     edited.push_str(&largest.text[at..]);
     let start = clock.now();
     let mut parts = Vec::new();
     for part in largest.parts.iter() {
         parts.push(String::from_str(part.as_str()));
     }
-    let after = plan(parts, edited);
+    let after = plan(cx, parts, edited)?;
     let outlined = seconds_since(&clock, start);
-    let new_outline = outline(&after.text, Edition::E2024, alloc);
     let mut found = Findings::new_in(alloc);
     // The edit adds no item, so unit `u` is the same entry before and after: a hit's children
     // start from the scopes the first run gave them, and a linted parent overwrites them.
     let mut relinted = 0;
+    let mut reused_findings = 0;
     let start = clock.now();
     // The file's `variant-count` fact is gathered again: an edit's cost includes it.
     let variants = Variants::gather(&after.text, alloc).unwrap_or_else(|error| panic!("{error:?}"));
-    for (u, unit) in after.units.iter().enumerate() {
-        if u > 0 && kept.contains(&(new_outline.items()[u - 1].hash, scopes[u].key())) {
+    for (u, &unit) in after.units.iter().enumerate() {
+        let holes = holes_in(unit, &after.holes);
+        let reads = variants.unit_key(unit.base, unit.end - unit.base, holes);
+        let (key, count) = kept[u];
+        if key == (after.lint_bytes_key(unit), scopes[u].key(), reads) {
             // A hit: its findings and its children's scopes are the record's.
+            reused_findings += count;
             continue;
         }
         relinted += 1;
-        let input = Unit { text: &after.text[unit.base as usize..unit.end as usize], holes: &unit.holes, scope: scopes[u] };
+        let input = Unit { text: &after.text[unit.base as usize..unit.end as usize], holes, scope: scopes[u] };
         match lint_in(&RuleSet::ALL, &input, &variants, unit.base, alloc, &mut found) {
             Ok(linted) => {
-                for (child, scope) in unit.children.iter().zip(linted.children.iter()) {
-                    scopes[*child] = *scope;
+                for (&child, scope) in after.children(unit).iter().zip(linted.children.iter()) {
+                    scopes[child as usize] = *scope;
                 }
             }
             Err(error) => panic!("{error:?}"),
@@ -530,11 +536,9 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
             relinted,
             after.units.len(),
             relint * 1e6,
-            found.list.len()
+            reused_findings + found.list.len()
         ),
     );
-    kept.free();
-    scopes.free();
     after.drop_with(alloc);
     printed?;
     Ok(())

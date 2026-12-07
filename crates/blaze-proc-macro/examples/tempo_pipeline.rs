@@ -564,7 +564,7 @@ impl Bodies {
         }
         self.seen[from] += 1;
         let cause = if let Some(u) = view.unhandled().next() {
-            let kind = format!("{:?} ({:?})", blaze_file_items::syntax_kind(u.syntax), u.why);
+            let kind = format!("{:?} ({:?})", blaze_zir::syntax_kind(u.syntax), u.why);
             if kind.starts_with("MACRO_CALL") {
                 let piece = view.text_at(u.range).unwrap_or("");
                 format!("lower: a macro call, not expanded: {}", piece.split('!').next().unwrap_or(piece).trim())

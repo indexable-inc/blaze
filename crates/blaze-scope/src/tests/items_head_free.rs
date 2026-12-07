@@ -1,5 +1,5 @@
 //! The items record holds nothing its read list does not cover (D114 rulings, "Signatures";
-//! D116's rule). A crate's `CrateScope` reads each file's `Surface` (blaze-file-items
+//! D116's rule). A crate's `CrateScope` reads each file's `Surface` (blaze-zir
 //! names_digest.rs: no parameter, return or field type, no generics or bounds), so every FACT
 //! of an item row, a member row and a grain row must be equal for two texts that differ only in
 //! a parameter's type, a return type, a trait member's return type and a generic bound. Before
@@ -128,14 +128,14 @@ fn facts<'a>(record: &ItemsRecord<'a>) -> std::vec::Vec<Fact<'a>> {
 /// in `text`'s outline), the fact the grain row held before the ruling.
 fn facts_with_head<'a>(record: &ItemsRecord<'a>, text: &str) -> std::vec::Vec<Fact<'a>> {
     let mut out = facts(record);
-    let outline = blaze_file_items::outline(text, record.edition(), Alloc::global());
+    let outline = blaze_zir::file_items::outline(text, record.edition(), Alloc::global());
     for i in 0..record.items() {
         let row = record.item_at(i).ok().flatten().unwrap_or_else(|| panic!("no item row {i}"));
         if row.text.is_none() {
             continue;
         }
         let Some(item) = outline.items().get(row.outline.0 as usize) else { continue };
-        out.push(Fact::Head { key: row.key, head: blaze_file_items::head_of(item) });
+        out.push(Fact::Head { key: row.key, head: blaze_zir::file_items::head_of(item) });
     }
     out
 }

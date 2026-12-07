@@ -2,7 +2,7 @@
 //!
 //! Three records keep token streams and all three read this text: the kept expansions set
 //! ([`crate::kept_set`]), a crate's proc-macro results table (blaze-proc-macro's
-//! `record::table`) and the outline's token entry (blaze-file-items, when it takes tokens).
+//! `record::table`) and ZIR's token outline.
 //!
 //! ```text
 //! row    one u32, little-endian: an atom id. A stream of n tokens is 4n bytes, any alignment.

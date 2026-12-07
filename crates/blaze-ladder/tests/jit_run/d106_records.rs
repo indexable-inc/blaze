@@ -2133,7 +2133,7 @@ fn local_types_of_a_body_are_found_over_names_records() {
         }));
         let g = g.expect("g");
         let text = records.text_of(g).expect("text").text;
-        let nested = blaze_file_items::nested::scan(text, alloc());
+        let nested = blaze_zir::nested::scan(text, alloc());
         let modules = blaze_scope::blocks::block_modules(f.keys[0], g, &nested, alloc());
         let ms: Vec<_> = modules.iter().copied().flatten().collect();
         assert_eq!(ms.len(), 1, "g's body is one block module");
@@ -2156,7 +2156,7 @@ fn local_types_of_a_body_are_found_over_names_records() {
 }
 
 /// A struct in the body of a fn that is itself declared in a body is an item of that body's
-/// block module (blaze-file-items nested.rs `NestedItem::body_writes`: the local fn `h` is then
+/// block module (blaze-zir nested.rs `NestedItem::body_writes`: the local fn `h` is then
 /// an item of `g`'s block module, and `h`'s own block a module under it): it is checked, built
 /// and run, 3. Until 2026-11-17 it was refused as "a struct in a block that a macro call wrote
 /// or that is in a local item's body" (locals.rs `LocalKind::unplaced`); the control is
@@ -2262,7 +2262,7 @@ fn a_block_mod_is_read_through_its_path() {
 /// The pinned std's `sys::pal::unix::init` shape (std-hello's stop of g174916: "`mod sigpipe`
 /// .. is not built yet"): a local `unsafe fn reset` whose `#[cfg(..)]` block declares `mod
 /// sigpipe { pub const DEFAULT: u8 = 0; .. }` and matches on `sigpipe::DEFAULT`. The local fn
-/// is an item of `g`'s block module, its body's blocks modules under it (blaze-file-items
+/// is an item of `g`'s block module, its body's blocks modules under it (blaze-zir
 /// nested.rs `NestedItem::body_writes`, front2 locals.rs `Locals::library_twin`): walked over
 /// names records and run, `reset(0)` is 3. Without `body_writes` the walk is refused with "a
 /// mod in a block that a macro call wrote or that is in a local item's body".

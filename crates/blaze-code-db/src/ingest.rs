@@ -1,6 +1,6 @@
 //! Pure `#![no_std]` `#![blaze::sans_io]` streaming Rust workspace ingest and Git PACK bridge.
 //!
-//! - Reuses [`blaze_file_items::OutlineScratch`] + [`blaze_item_merkle::canonicalize_surface_text`]
+//! - Reuses [`blaze_zir::file_items::OutlineScratch`] + [`blaze_item_merkle::canonicalize_surface_text`]
 //!   to decompose Rust source files into `BZMN01` item nodes (with topological [`MerkleEdge`]
 //!   linking), `BZMT01` module trees, `BZMD01` logical module records, and `BZSN01` snapshots.
 //! - Reuses [`blaze_git::pack_write`] (`write_pack_from_store` / `unpack_pack_into_store`),
@@ -14,7 +14,7 @@
 use core::alloc::Allocator;
 
 use blaze_blake3::Hasher;
-use blaze_file_items::OutlineScratch;
+use blaze_zir::file_items::OutlineScratch;
 use blaze_git::objects::TreeIter;
 use blaze_git::pack_write::{PackWriteOpts, unpack_pack_into_store, write_pack_from_store};
 use blaze_git::storage::{
@@ -324,7 +324,7 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for ParsedModule 
     }
 }
 
-/// Parses a single Rust file into `ParsedModule` + `ParsedItem`s using `blaze_file_items`.
+/// Parses a single Rust file into `ParsedModule` + `ParsedItem`s using `blaze_zir`.
 fn parse_rust_file_into<'id, A: Allocator>(
     crate_name: &str,
     rel_path: &str,

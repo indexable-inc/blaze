@@ -145,7 +145,7 @@ fn an_edit_inside_one_method_relints_that_method_alone() {
 /// Each unit of `text` by its shown name ("file" for the file's unit) and its key under `K`.
 fn keys<K: UnitKey>(text: &str) -> std::vec::Vec<(std::string::String, ContentId)> {
     let alloc = blaze_own::testing::heap().alloc();
-    let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, alloc);
+    let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
     let file = ContentId::of("lint holes tests", PATH.as_bytes());
     let mut parts = blaze_own::Vec::new_in(Global);
     let rules = Step::Suggest.rules().with(Rule::Allocs);
@@ -204,7 +204,7 @@ type Answered = std::vec::Vec<(usize, blaze_drive::Name, ContentId, std::vec::Ve
 /// linted under `S`.
 fn lint_every_unit<S: Split>(cx: &bstd::cx::Cx, text: &str, rules: &RuleSet) -> (LintCounts, Answered) {
     let alloc = blaze_own::testing::heap().alloc();
-    let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, alloc);
+    let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
     let file = ContentId::of("lint holes tests", PATH.as_bytes());
     let marks = crate::lints::marks_of(text, text);
     let mut parts = blaze_own::Vec::new_in(Global);
@@ -330,7 +330,7 @@ fn a_clean_file_of_a_thousand_items_is_one_row() {
 /// `rules`) and its file task's name.
 fn outline_of(text: &str, rules: &RuleSet) -> (std::vec::Vec<u8>, std::vec::Vec<crate::engine_lints::UnitPart, Global>, blaze_drive::Name) {
     let alloc = blaze_own::testing::heap().alloc();
-    let outline = blaze_file_items::outline(text, blaze_surface::Edition::E2024, alloc);
+    let outline = blaze_zir::file_items::outline(text, blaze_surface::Edition::E2024, alloc);
     let file = crate::signature::file_subject(PATH);
     let mut parts = blaze_own::Vec::new_in(Global);
     crate::lints::parts_in(&outline, text, PATH, file, crate::lints::marks_of(text, text), rules, alloc, &mut parts).expect("the file's lint parts");

@@ -1,6 +1,6 @@
 //! The attribute names the toolchain reads itself, by what each one is to name resolution: the
 //! one home (AGENTS.md rule 30) of the lists blaze-scope's lowering (the taker test), its crate
-//! root (the built-in attribute scope the cells answer from), blaze-file-items' names digest and
+//! root (the built-in attribute scope the cells answer from), ZIR's names digest and
 //! blaze-real's census read (names-attr-3).
 //!
 //! Rust's rules, which this follows: a built-in attribute (the Reference, "Attributes", "Built-in

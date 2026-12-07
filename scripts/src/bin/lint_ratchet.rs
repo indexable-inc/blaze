@@ -70,7 +70,7 @@ const DISCARDED_AT_ZERO: [&str; 1] = ["blaze-cas"];
 
 const RECURSION_NEW_LAYER: [&str; 15] = [
     "blaze-surface",
-    "blaze-file-items",
+    "blaze-zir",
     "blaze-scope",
     "blaze-impls",
     "blaze-expand",

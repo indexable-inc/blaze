@@ -54,7 +54,7 @@ pub enum OutlineStrStep<'a> {
 
 /// Which tokens of a text are joint ([`crate::JOINT`]), from where each stands in it: the one
 /// rule, whether the tokens come from the lexer ([`LexedStr::each_input_token`]) or from a
-/// renderer that wrote the text and knows where each token is (blaze-file-items'
+/// renderer that wrote the text and knows where each token is (ZIR's
 /// `outline_tokens`). Fed in order: [`Joiner::gap`] wherever bytes that are no token's lie
 /// before the next token (whitespace, a comment), [`Joiner::token`] for each token.
 ///
