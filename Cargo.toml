@@ -84,6 +84,8 @@ lock = "required"
 # that meet neither; a new crate not on it is refused by `std-not-bstd`.
 std = "bstd"
 std-allow-rust = [
+    # The Rung 1 executable uses the host filesystem to drive the no_std IRs.
+    "blaze-air",
     "blaze-alloc-count",
     "blaze-audit",
     "blaze-body-build",
@@ -350,6 +352,7 @@ rustls = { path = "vendor/rustls" }
 [workspace.dependencies]
 # Workspace 1 local crates + W1-only third-party crates (byte-sorted).
 blake3 = { version = "1.8", default-features = false, features = ["std", "neon", "wasm32_simd"] }
+blaze-air = { path = "crates/blaze-air" }
 blaze-algebra = { path = "crates/blaze-algebra" }
 blaze-alloc-count = { path = "crates/blaze-alloc-count" }
 blaze-answer = { path = "crates/blaze-answer" }
@@ -524,6 +527,7 @@ blaze-url = { path = "crates/blaze-url" }
 blaze-verify = { path = "crates/blaze-verify" }
 blaze-world = { path = "crates/blaze-world" }
 blaze-ws-query = { path = "crates/blaze-ws-query" }
+blaze-zir = { path = "crates/blaze-zir" }
 blaze-zstd = { path = "crates/blaze-zstd" }
 bytes = "1.11.1"
 edition = { path = "crates/edition", version = "0.0.0" }

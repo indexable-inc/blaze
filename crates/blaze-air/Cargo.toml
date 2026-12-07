@@ -1,0 +1,27 @@
+[package]
+name = "blaze-air"
+description = "Two-stage typed AIR and its checked Rung 1 interpreter"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "blaze-two-ir"
+path = "src/bin/blaze_two_ir.rs"
+
+[dependencies]
+blaze-format.workspace = true
+blaze-zir.workspace = true
+
+[dev-dependencies]
+blaze-sim.workspace = true
+
+[lints]
+workspace = true
