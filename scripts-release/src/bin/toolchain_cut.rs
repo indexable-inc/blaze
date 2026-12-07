@@ -3,9 +3,8 @@
 //! other tools, beside the reader it writes for (crates/blaze-toolchain, which opens no file).
 //!
 //! ```text
-//! {"tree": "/path/to/blaze", "targets": ["aarch64-apple-darwin"],
-//!  "registry": "~/.cargo/registry/cache/index.crates.io-…", "shelf": "~/.blaze/toolchain",
-//!  "write_pin": true, "check": false, "macro_side": false}
+//! {"tree": "/path/to/blaze", "shelf": "/tmp/tc-shelf", "registry": "/tmp/tc-registry",
+//!  "write_pin": true, "fetch": true}
 //! ```
 //!
 //! - Resolves, per target, the sysroot's units with blaze-unit-graph: `sysroot` (its default
@@ -20,6 +19,7 @@
 //!   temporary name and renamed; a file already there is read and its digest compared), and
 //!   with `write_pin` the id to `crates/blaze-toolchain/PINNED`.
 //! - With `check`, writes nothing and fails when `PINNED` is not the id the tree cuts to.
+//!   Both pin operations require the release targets and macro side, which are the defaults.
 //! - With `macro_side`, also cuts the macro side, `wasm32-wasip1` (blaze_toolchain::side): the
 //!   library proc macros and build scripts are built against, kept apart from the target side's
 //!   by type. The triples cut are the targets and the macro side's, sorted, each once; one not
@@ -50,6 +50,12 @@ use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
 const SCRIPT: &str = "toolchain_cut";
+const CANONICAL_RELEASE_TARGETS: &[&str] = &[
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "wasm64-blaze-wasip1",
+];
 
 struct Args {
     tree: String,
@@ -76,16 +82,33 @@ impl Input for Args {
     const FIELDS: &'static [&'static str] =
         &["tree", "targets", "registry", "sources", "fetch", "shelf", "write_pin", "check", "macro_side", "cfront"];
     fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
+        let mut targets = if f.get("targets").is_some() {
+            f.strs("targets")?
+        } else {
+            CANONICAL_RELEASE_TARGETS.iter().map(|target| (*target).to_owned()).collect()
+        };
+        targets.sort_unstable();
+        targets.dedup();
+        let macro_side = f.bool("macro_side", Some(true))?;
+        let write_pin = f.bool("write_pin", Some(false))?;
+        let check = f.bool("check", Some(false))?;
+        let canonical_targets = targets.len() == CANONICAL_RELEASE_TARGETS.len()
+            && targets.iter().all(|target| CANONICAL_RELEASE_TARGETS.contains(&target.as_str()));
+        if (write_pin || check) && (!macro_side || !canonical_targets) {
+            return Err(InputError(format!(
+                "write_pin and check require macro_side: true and the canonical release targets {CANONICAL_RELEASE_TARGETS:?}; omit both fields to use these defaults"
+            )));
+        }
         Ok(Args {
             tree: f.str("tree", None)?,
-            targets: f.strs_required("targets")?,
+            targets,
             registry: f.str("registry", Some(""))?,
             sources: f.str("sources", Some(""))?,
             fetch: f.bool("fetch", Some(false))?,
             shelf: f.str("shelf", None)?,
-            write_pin: f.bool("write_pin", Some(false))?,
-            check: f.bool("check", Some(false))?,
-            macro_side: f.bool("macro_side", Some(false))?,
+            write_pin,
+            check,
+            macro_side,
             cfront: f.str("cfront", Some(""))?,
         })
     }
@@ -1021,7 +1044,7 @@ fn main() {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
         // The pin file is the 64 digits and an optional LF or CRLF newline.
         if blaze_hex::decode_lower_array::<32>(strip_pin_newline(&pinned)) != Ok(id.0) {
-            fail(&format!("{} is not {id}: run toolchain_cut with \"write_pin\": true", pinned_path.display()));
+            fail(&format!("{} is not {id}: rerun toolchain_cut with \"check\": false and \"write_pin\": true", pinned_path.display()));
         }
         println!("check         {} is the tree's toolchain", pinned_path.display());
         return;
@@ -1053,6 +1076,23 @@ mod tests {
         let given = blaze_script::json!({"tree": ".", "targets": ["x"], "shelf": "s", "shelves": "t"});
         let said = input::of::<Args>(&given, "").err().expect("an unknown field is refused").0;
         assert!(said.starts_with("no field shelves (the fields are "), "{said}");
+    }
+
+    #[test]
+    fn pin_operations_require_the_canonical_cut() {
+        for operation in ["write_pin", "check"] {
+            for (overrides, accepted) in [
+                ("", true),
+                (r#", "targets": ["aarch64-apple-darwin"]"#, false),
+                (r#", "targets": []"#, false),
+                (r#", "macro_side": false"#, false),
+            ] {
+                let json =
+                    format!(r#"{{"tree": ".", "shelf": "s", "{operation}": true{overrides}}}"#);
+                let given = blaze_script::json::parse(&json).expect("valid test input");
+                assert_eq!(input::of::<Args>(&given, "").is_ok(), accepted, "{json}");
+            }
+        }
     }
 
     /// The tree's `library/` resolved as the cut resolves it, for `triple`, with `features`
