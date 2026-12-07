@@ -258,10 +258,8 @@ const SPEED_ROWS: SpeedRow[] = [
 	{ label: 'just', note: 'Task runner', cargoMs: 1_510, blazeMs: 43 },
 	{ label: 'ripgrep', note: 'Text search', cargoMs: 1_180, blazeMs: 62 },
 ];
-const SPEED_NOTE = 'Open-source projects at pinned commits. Linux aarch64, 16 cores, both warm, same linker, median of 5 edits. blaze v1, October 2026.';
 /** The project the board replays on its own, once, when it first comes into view: the best known of them. No row is marked before that. */
 const SPEED_FIRST = 'ripgrep';
-const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
 
 function fmtMs(ms: number): string {
 	if (ms >= 1000) return `${(ms / 1000).toFixed(ms >= 10_000 ? 1 : 2)} s`;
@@ -306,12 +304,11 @@ const barPct = (ms: number, scaleMs: number) => Math.max(0.5, (ms / scaleMs) * 1
  * comes from `rows`; each button carries its row's milliseconds and its printed forms (`data-*`), so the client
  * prints the same characters.
  */
-function renderScoreboard(rows: SpeedRow[], note: string, first: string): string {
+function renderScoreboard(rows: SpeedRow[], first: string): string {
 	const by = [...rows].sort((a, b) => a.cargoMs / a.blazeMs - b.cargoMs / b.blazeMs);
 	const lo = by[0]!;
 	const hi = by[by.length - 1]!;
 	const range = `${esc(fmtRatio(lo.cargoMs, lo.blazeMs))}<span class="claim-to"> to </span>${esc(fmtRatio(hi.cargoMs, hi.blazeMs))}`;
-	const count = NUMBER_WORDS[rows.length] ?? String(rows.length);
 	const scale = Math.max(...rows.map((r) => r.cargoMs));
 	const pick = (r: SpeedRow) =>
 		`<button type="button" class="pick" data-pick="${esc(r.label)}" data-cargo-ms="${r.cargoMs}" data-blaze-ms="${r.blazeMs}"` +
@@ -329,17 +326,14 @@ function renderScoreboard(rows: SpeedRow[], note: string, first: string): string
 		`<header class="score-head">` +
 		`<p class="score-tag"><span class="tag"><span class="tag-text">Instant</span>${FOOTNOTE_MARK}</span></p>` +
 		`<h2 class="view-title score-claim" id="proof-heading"><span class="claim-x">${range}</span> <span class="claim-w">faster rebuilds than cargo.</span></h2>` +
-		`<p class="score-lede">The same one-function edit in ${count} open-source projects.</p>` +
 		`</header>` +
 		`<div class="board machine" data-score data-first="${esc(first)}">` +
 		`<p class="board-top"><span class="board-title">Rebuild after one edit</span>${CHART_KEY}</p>` +
 		`<p class="pick-head" aria-hidden="true"><span></span><span>Project</span><span>One scale: the track is ${esc(fmtMs(scale))}</span><span class="ph-r">cargo</span><span class="ph-r">blaze</span><span class="ph-r">faster</span></p>` +
 		`<div class="picks" role="group" aria-label="Projects">${rows.map(pick).join('')}</div>` +
-		`<div class="board-run">` +
+		`<div class="board-run" hidden>` +
 		`<button type="button" class="run-btn" data-run data-track="proof-run" hidden>${px('px-play', 10, 18, 'run-ico')}<span data-run-label>Run it</span></button>` +
-		`<p class="stage-say" data-say>Every bar is on one scale: the whole track is ${esc(fmtMs(scale))}.</p>` +
 		`</div>` +
-		`<p class="chart-note board-note">${esc(note)}</p>` +
 		`</div>` +
 		`</section>`
 	);
@@ -639,7 +633,7 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 			id: 'instant',
 			no: '01',
 			label: 'Instant',
-			title: 'Edit one function. Rebuild only what changed.',
+			title: 'Rebuild only what changed.',
 			lede: 'blaze tracks what every function and test depends on, so an edit recompiles and reruns only what it touched.',
 			points: [
 				`${code('blaze test')} skips every test your edit cannot affect, so large suites answer in milliseconds.`,
@@ -670,7 +664,7 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 			title: 'Rust catches the mistakes AI makes.',
 			lede: 'Rust runs at native speed, and its compiler rejects whole classes of bugs before the code runs. blaze removes the wait, so one language can do everything.',
 			points: [
-				`Short, precise errors and auto-fixing lints (${code('blaze-lint')}, ${code('astlog')}) let coding agents iterate in milliseconds.`,
+				`${code('blaze check')} is a superset of Clippy, with short errors and auto-fixes.`,
 			],
 			visual: renderTradeoffCard(),
 		},
@@ -762,10 +756,10 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 	const renderInstall = (where: 'top' | 'end') =>
 		`<div class="install" data-os="unix">
         <div class="install-os" role="tablist" aria-label="Install platform">
-          <button type="button" class="os-tab" role="tab" aria-selected="true" data-os-pick="unix" data-cmd="${esc(INSTALL_UNIX)}" data-prompt="$ " data-done="Copied. Paste it in a terminal." data-track="${where === 'top' ? 'install-os-unix' : 'install-os-unix-end'}">macOS / Linux</button>
-          <button type="button" class="os-tab" role="tab" aria-selected="false" data-os-pick="windows" data-cmd="${esc(INSTALL_WIN)}" data-prompt="&gt; " data-done="Copied. Paste it in PowerShell." data-track="${where === 'top' ? 'install-os-windows' : 'install-os-windows-end'}">Windows <span class="os-note">(experimental)</span></button>
+          <button type="button" class="os-tab" role="tab" aria-selected="true" data-os-pick="unix" data-cmd="${esc(INSTALL_UNIX)}" data-prompt="$ " data-done="Copied" data-track="${where === 'top' ? 'install-os-unix' : 'install-os-unix-end'}">macOS / Linux</button>
+          <button type="button" class="os-tab" role="tab" aria-selected="false" data-os-pick="windows" data-cmd="${esc(INSTALL_WIN)}" data-prompt="&gt; " data-done="Copied" data-track="${where === 'top' ? 'install-os-windows' : 'install-os-windows-end'}">Windows <span class="os-note">(experimental)</span></button>
         </div>
-        <code class="cmd" data-copy="${esc(INSTALL_UNIX)}" data-track="${where === 'top' ? 'copy-install' : 'copy-install-end'}"><span class="cmd-text"><span class="cmd-prompt" aria-hidden="true">$ </span><span class="cmd-line">${esc(INSTALL_UNIX)}</span></span><span class="cmd-hint" aria-hidden="true" hidden><kbd class="cmd-key">C</kbd>${px('px-copy', 16, 18, 'cmd-mark')}<span class="cmd-label">Copy</span></span><span class="cmd-done" aria-hidden="true">Copied. Paste it in a terminal.</span></code>
+        <code class="cmd" data-copy="${esc(INSTALL_UNIX)}" data-track="${where === 'top' ? 'copy-install' : 'copy-install-end'}"><span class="cmd-text"><span class="cmd-prompt" aria-hidden="true">$ </span><span class="cmd-line">${esc(INSTALL_UNIX)}</span></span><span class="cmd-hint" aria-hidden="true" hidden><kbd class="cmd-key">C</kbd>${px('px-copy', 16, 18, 'cmd-mark')}<span class="cmd-label">Copy</span></span><span class="cmd-done" aria-hidden="true">Copied</span></code>
         <span class="sr" role="status" data-cmd-said></span>
         <a class="repo" data-track="${where === 'top' ? 'github-card' : 'github-card-end'}" href="${esc(githubJson.html_url)}" target="_blank" rel="noopener noreferrer" data-gh-endpoint="${esc(href('/github.json'))}"><span class="repo-name">indexable-inc/blaze on GitHub</span><span class="sr">, </span><span class="repo-stars">${px('px-star', 18, 18, 'repo-star')}<span data-gh-stars>${githubJson.stars.toLocaleString('en-US')}</span><span class="sr"> stars</span></span></a>
       </div>`;
@@ -896,7 +890,7 @@ ${renderDefs()}
   </section>
 
   <div class="page">
-  ${renderScoreboard(SPEED_ROWS, SPEED_NOTE, SPEED_FIRST)}
+  ${renderScoreboard(SPEED_ROWS, SPEED_FIRST)}
   <p class="note" id="note-1"><span class="sup">1</span> Not instant. Really f<span class="scramble" aria-hidden="true">****</span><span class="sr">ucki</span>ng fast.</p>
 
   <section class="community" aria-labelledby="community-heading">
