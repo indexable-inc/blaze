@@ -228,7 +228,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 }
 
 /* A HUD label: the pixel face at its own size, capitals, a little apart. */
-.hud, .tag, .chart-head, .vt-btn, .hud-chip, .ctoc-num, .clause-num {
+.hud, .tag, .chart-head, .hud-chip, .ctoc-num {
   font-family: var(--pixel);
   font-weight: 400;
   font-variant-ligatures: none;
@@ -603,7 +603,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
    the plate's edge, which stands `--cmd-m` in from the column's).
    client/home.ts makes the plate a button: the hint (the copy mark and "Copy"; the key C beside it when the
    keyboard brought the focus) is shown, the plate answers a hover, and after a copy it says so in place. */
-.cmd, .chip, .code-card pre, .clause code, .formal-pre, .tip-code, .cmds code { font-variant-ligatures: none; }
+.cmd, .chip, .code-card pre, .tip-code, .cmds code { font-variant-ligatures: none; }
 .hero, .ending {
   --cmd-size: 16.5px;
   --cmd-pad: 14px;
@@ -1542,7 +1542,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .sign-contact .lnk { display: inline-flex; align-items: center; min-height: 44px; color: var(--hud-ink); text-decoration: underline; text-decoration-color: var(--crt-fire); text-underline-offset: 4px; text-decoration-thickness: 2px; }
 .sign-contact .lnk:hover { color: var(--flame); }
 
-/* ---------- Charter: one column of the same page. Contents, numbered clauses, the Lean 4 view ---------- */
+/* ---------- Charter: contents and section typography ---------- */
 .hero-charter { padding: clamp(40px, 7vw, 80px) 0 0; }
 .charter-head {
   display: flex;
@@ -1570,7 +1570,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   text-decoration: none;
 }
 .ctoc-item:hover { color: var(--fire-ink); }
-.ctoc-num, .clause-num {
+.ctoc-num {
   flex: none;
   font-size: 11px;
   line-height: 1.5;
@@ -1590,83 +1590,20 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
   text-wrap: balance;
   color: var(--ink);
 }
-.clauses { margin-top: 20px; display: flex; flex-direction: column; gap: 16px; }
-.clause {
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
-  gap: 8px;
-  align-items: baseline;
-  margin: 0 0 0 -8px;
-  padding: 3px 8px;
+.sec-title .lnk { display: inline-block; padding-block: 9px; }
+.charter-body {
+  margin: 16px 0 0;
   line-height: 1.7;
   color: var(--ink-soft);
 }
-.clause strong { color: var(--ink); font-weight: 600; }
-.clause code {
+.charter-body code {
   padding: 1px 6px 2px;
   background: var(--deep);
   font-family: var(--mono);
   font-size: 0.86em;
   color: var(--ink);
+  font-variant-ligatures: none;
 }
-/* A clause's number is its link: its box runs down beside the clause's second line, tall enough for a finger. */
-.clause-num { padding-bottom: 30px; margin-bottom: -30px; text-decoration: none; }
-.sec-title .lnk { display: inline-block; padding-block: 9px; }
-.clause-num:hover { color: var(--ink); }
-.clause:target { scroll-margin-top: 32px; background: var(--panel); box-shadow: var(--box); }
-.xref {
-  color: var(--ink);
-  text-decoration: underline dotted;
-  text-decoration-color: var(--ink-quiet);
-  text-underline-offset: 4px;
-}
-.xref:hover { text-decoration-color: var(--fire); }
-/* A marked passage: flame yellow, flat. */
-.hl {
-  padding: 1px 3px;
-  background: var(--mark);
-  color: var(--ink);
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
-}
-.view-toggle { display: inline-flex; margin: var(--px); background: var(--panel); box-shadow: var(--box); }
-.vt-btn {
-  appearance: none;
-  border: 0;
-  border-radius: 0;
-  min-height: 44px;
-  padding: 2px 18px 0;
-  background: var(--deep);
-  box-shadow: var(--bevel);
-  color: var(--ink);
-  font-size: 11px;
-  line-height: 1;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  cursor: pointer;
-}
-.vt-btn:hover { background: var(--flame); color: var(--on-flame); }
-.vt-btn.vt-active { background: var(--chip); box-shadow: none; color: var(--on-chip); }
-.formal-wrap { margin-top: 36px; }
-.formal-note { margin: 0 0 24px; font-size: var(--fs-small); line-height: 1.6; color: var(--ink-quiet); }
-.formal-pre {
-  margin: 0 var(--px);
-  padding: 24px;
-  background: var(--panel);
-  box-shadow: var(--box);
-  overflow-x: auto;
-  font-family: var(--mono);
-  font-size: 13px;
-  line-height: 1.7;
-  color: var(--ink-soft);
-  tab-size: 2;
-}
-.formal-pre code { font-family: inherit; }
-.ln-kw { color: var(--fire-ink); }
-.ln-ty { color: var(--slate-ink); }
-.ln-op { color: var(--ink); }
-.ln-cm { color: var(--ink-quiet); }
-#charter-prose[hidden], #charter-formal[hidden] { display: none; }
 
 .footer {
   margin-top: clamp(72px, 9vw, 128px);
@@ -1711,8 +1648,7 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .footer-night .footer-copy { color: var(--crt-dim); }
 .footer-night a:focus-visible { outline-color: var(--flame); }
 
-/* Tooltips: the install command's parts, the footnote (client/home.ts), the charter's references (client/charter.ts):
-   a small panel */
+/* Tooltips for the install command and footnote (client/home.ts). */
 .tip-pop {
   position: fixed;
   z-index: 999;
@@ -1729,8 +1665,6 @@ a:focus-visible, button:focus-visible, [tabindex]:focus-visible {
 .tip-rows { display: flex; flex-direction: column; gap: 4px; }
 .tip-row { display: flex; gap: 16px; align-items: baseline; }
 .tip-code { flex: none; min-width: 24px; font-family: var(--mono); color: var(--fire-ink); }
-.ctip-head { font: 700 15px/1.4 var(--sans); color: var(--ink); margin-bottom: 4px; }
-#charter-tip { max-width: 360px; }
 
 /* ---------- Motion: small loops in steps, and only where it is allowed ---------- */
 @media (prefers-reduced-motion: no-preference) {

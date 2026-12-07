@@ -683,7 +683,7 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 			points: [
 				`${code('blaze {build,run,test,check}')} takes the same flags as Cargo.`,
 				'blaze already builds, checks, tests and ships itself, with no cargo or rustc.',
-				`Open source under Apache-2.0, governed by a public <a class="lnk-u" href="${esc(href('/charter'))}">Charter</a> with a machine-checked specification.`,
+				`Open source under Apache-2.0, guided by a public <a class="lnk-u" href="${esc(href('/charter'))}">Charter</a>.`,
 			],
 			art: 'crates',
 			visual: renderCommandsPlate(),
@@ -1032,251 +1032,17 @@ export function renderCharterHtml(repoRoot: string, base: string, origin: string
 
 	const canonical = origin ? `<link rel="canonical" href="${esc(origin + base + '/charter')}" />\n` : '';
 	const ogImage = origin ? `${origin}${base}/og.png` : href('/og.png');
-	const description =
-		'The blaze charter: compatibility, opt-in additions, verification, performance and targets, isolation, governance, definitions, and amendments.';
+	// The Flecs page is the source for both render paths. Read its description and Section/P body declarations.
+	const charter = readFileSync(path.join(repoRoot, 'site/content/charter.flecs'), 'utf8');
+	const description = charter.match(/^\s*Description: \{"([^"\n]+)"\}$/m)?.[1];
+	const sections = [...charter.matchAll(/^\s*Section (\w+)\(title: "([^"\n]+)"\) \{\n\s*P body\("([^"\n]+)"\)\n\s*\}/gm)]
+		.map(([, id, title, body]) => ({ id: id.replaceAll('_', '-'), title, body }));
+	if (!description || sections.length !== 6) throw new Error('Invalid site/content/charter.flecs: expected a description and six sections');
 
-	const xref = (id: string, label: string) => `<a class="xref" href="#${id}">${esc(label)}</a>`;
-
-	const sections: { id: string; title: string; clauses: { num: string; lead: string; text: string }[] }[] = [
-		{
-			id: 'compatibility',
-			title: '1. Compatibility',
-			clauses: [
-				{
-					num: '1.1',
-					lead: 'Stable Rust.',
-					text: `Valid ${xref('s-7-3', 'Standard Rust crates')} build with blaze and preserve their ${xref('s-7-4', 'Well-defined behavior')} across active editions, <code>std</code>, and existing Rust packages, for as long as ${xref('s-7-1', 'Upstream Rust')} remains an active ecosystem. Unspecified or undefined behavior is not guaranteed to match any other compiler.`,
-				},
-				{
-					num: '1.2',
-					lead: 'Non-breakage.',
-					text: `Changes to blaze must not break supported ${xref('s-7-3', 'Standard Rust crates')}. Where a new rule or feature conflicts with supported ${xref('s-7-2', 'Stable Rust')}, it must be an ${xref('s-7-6', 'Opt-in addition')} under ${xref('s-2-1', '2.1')}.`,
-				},
-				{
-					num: '1.3',
-					lead: 'Precedence and sunset.',
-					text: `While compatibility with an external Rust edition or ecosystem remains in force, it takes precedence over opt-in additions under ${xref('additions', 'Section 2')}. <mark class="hl">Support for legacy editions or ${xref('s-7-1', 'Upstream Rust')} may be retired by charter amendment</mark> under ${xref('s-8-3', '8.3')} once it no longer serves active users.`,
-				},
-			],
-		},
-		{
-			id: 'additions',
-			title: '2. Opt-in additions',
-			clauses: [
-				{
-					num: '2.1',
-					lead: 'Interoperability.',
-					text: `${xref('s-7-6', 'Opt-in additions')} (new language features, stricter checks, and blaze’s standard library) interoperate with ${xref('s-7-3', 'Standard Rust crates')} and <code>std</code> within the same program.`,
-				},
-				{
-					num: '2.2',
-					lead: 'Evolution.',
-					text: `<mark class="hl">${xref('s-7-6', 'Opt-in additions')} and ${xref('s-7-5', 'Blaze crates')} are not frozen for backwards compatibility.</mark> Any opt-in feature or blaze library API may be changed or removed when replaced by a better design, relying on automated migration to update callers while leaving Standard Rust crates unaffected under ${xref('s-1-2', '1.2')}.`,
-				},
-			],
-		},
-		{
-			id: 'verification',
-			title: '3. Verification',
-			clauses: [
-				{
-					num: '3.1',
-					lead: 'Mechanically checked guarantees.',
-					text: `Where a property can be verified mechanically (${xref('s-7-7', 'Static checks')}, capabilities, formal proofs, deterministic tests), blaze prefers machine-checkable guarantees over conventions, comments, or human trust, regardless of whether code is authored by humans or automated systems.`,
-				},
-				{
-					num: '3.2',
-					lead: 'No required ceremony.',
-					text: 'Every required annotation must enforce a checked guarantee. Optional hints and metadata remain permitted.',
-				},
-				{
-					num: '3.3',
-					lead: 'Explicit specification.',
-					text: 'Language semantics are defined by a versioned, public specification and executable verification suite, not by undocumented compiler behavior.',
-				},
-			],
-		},
-		{
-			id: 'performance',
-			title: '4. Performance and targets',
-			clauses: [
-				{
-					num: '4.1',
-					lead: 'Compile time.',
-					text: `Build work scales with the scope of the edit, not the size of the repository. Routine incremental edits complete within ${xref('s-7-8', 'Interactive latency')}.`,
-				},
-				{
-					num: '4.2',
-					lead: 'Run time.',
-					text: `Release builds target the performance ceiling of the target ${xref('s-7-9', 'Compute substrate')}; <mark class="hl">${xref('s-7-7', 'Static checks')} and formal verification under ${xref('verification', 'Section 3')} must not impose runtime overhead</mark>.`,
-				},
-				{
-					num: '4.3',
-					lead: 'Target generality.',
-					text: `<mark class="hl">One language targets all ${xref('s-7-9', 'Compute substrates')}</mark> (general-purpose processors, accelerators, bare metal, and future hardware architectures) rather than splitting programs across separate languages.`,
-				},
-			],
-		},
-		{
-			id: 'isolation',
-			title: '5. Isolation and reproducibility',
-			clauses: [
-				{
-					num: '5.1',
-					lead: 'Explicitness.',
-					text: 'In blaze’s own libraries and opt-in features, dependencies, capabilities, and side effects are explicit rather than ambient.',
-				},
-				{
-					num: '5.2',
-					lead: 'Sandboxing.',
-					text: `${xref('s-7-10', 'Compile-time code execution')} <mark class="hl">executes sandboxed and deterministically by default</mark>. If a sandbox cannot be established, execution fails closed rather than falling back to unsandboxed host execution. Wider host access requires explicit opt-in.`,
-				},
-				{
-					num: '5.3',
-					lead: 'Reproducible builds.',
-					text: `Builds are ${xref('s-7-11', 'Hermetic builds')} by default: identical declared inputs produce identical outputs, independent of host paths, system clock, or machine state. Isolation and determinism under this section are never bypassed for compile speed under ${xref('s-4-1', '4.1')}.`,
-				},
-			],
-		},
-		{
-			id: 'governance',
-			title: '6. Governance',
-			clauses: [
-				{
-					num: '6.1',
-					lead: 'Stewardship.',
-					text: `<mark class="hl">One lead steward holds final technical authority</mark> over the project to preserve architectural coherence and decision speed. The steward maintains a standing succession order in the ${xref('s-7-15', 'Governance record')}.`,
-				},
-				{
-					num: '6.2',
-					lead: 'Core maintainers.',
-					text: `A publicly listed core of ${xref('s-7-13', 'Active core maintainers')} owns designated subsystems and advises the steward. Admitting a new core member requires concurrence of both the steward and a ${xref('s-7-14', 'majority')} of active core maintainers (or a ${xref('s-7-14', 'Supermajority')} of active core maintainers during a stewardship vacancy). Membership is held by ${xref('s-7-12', 'Natural persons')} (one vote per person, preventing automated or Sybil capture), cannot be revoked unilaterally by the steward, and lapses on prolonged inactivity so absent members cannot deadlock governance.`,
-				},
-				{
-					num: '6.3',
-					lead: 'Succession and removal.',
-					text: `If the steward resigns, becomes unavailable, or materially violates this charter, a ${xref('s-7-14', 'Supermajority')} of active core maintainers may appoint a successor or remove and replace the steward. On any removal motion, the steward is recused from both the vote and the denominator.`,
-				},
-				{
-					num: '6.4',
-					lead: 'Open record and forkability.',
-					text: `Proposals, technical tradeoffs, and final decisions are publicly archived in the ${xref('s-7-15', 'Governance record')}, independent of any single host. All source code remains under an OSI-approved open-source license, and no single entity may hold exclusive control over the ability to build, distribute, or fork the toolchain.`,
-				},
-				{
-					num: '6.5',
-					lead: 'Upstream alignment.',
-					text: `While ${xref('s-7-1', 'Upstream Rust')} remains active and addresses the same problem, blaze aligns with upstream design and terminology where practical, subject to ${xref('s-1-3', '1.3')}.`,
-				},
-			],
-		},
-		{
-			id: 'definitions',
-			title: '7. Definitions',
-			clauses: [
-				{
-					num: '7.1',
-					lead: 'Upstream Rust.',
-					text: 'The reference Rust language specification, standard library (<code>std</code>), and release train published by the Rust Project.',
-				},
-				{
-					num: '7.2',
-					lead: 'Stable Rust.',
-					text: `The subset of ${xref('s-7-1', 'Upstream Rust')} that builds on an official stable release channel without unstable feature gates (<code>#![feature(...)]</code>) or nightly-only compiler flags.`,
-				},
-				{
-					num: '7.3',
-					lead: 'Standard Rust crate.',
-					text: `A compilation unit targeting a supported edition of ${xref('s-7-2', 'Stable Rust')} without opting into blaze-specific language features or libraries.`,
-				},
-				{
-					num: '7.4',
-					lead: 'Well-defined behavior.',
-					text: 'Program execution whose observable output is uniquely determined by the language specification, excluding undefined behavior, unspecified memory layout, hash randomization, and platform-specific timing.',
-				},
-				{
-					num: '7.5',
-					lead: 'Blaze crate.',
-					text: `A compilation unit that opts into blaze-specific language features, stricter static checks, or blaze’s standard library under ${xref('additions', 'Section 2')}.`,
-				},
-				{
-					num: '7.6',
-					lead: 'Opt-in addition.',
-					text: `Any syntax, semantic rule, check, or library API provided by blaze that activates only when explicitly enabled by a crate or build configuration and has zero effect on ${xref('s-7-3', 'Standard Rust crates')}.`,
-				},
-				{
-					num: '7.7',
-					lead: 'Static check.',
-					text: 'A mechanical verification pass (type checking, capability checking, borrow checking, or formal proof checking) executed before program execution that rejects invalid programs without inserting runtime instrumentation into release binaries.',
-				},
-				{
-					num: '7.8',
-					lead: 'Interactive latency.',
-					text: 'Compile-to-result latency bounded by the syntactic and semantic delta of an edit rather than total repository size, targeting sub-second feedback on routine edits.',
-				},
-				{
-					num: '7.9',
-					lead: 'Compute substrate.',
-					text: 'Any physical or virtual execution target capable of running compiled programs, including general-purpose CPUs, GPUs, neural or domain-specific accelerators, bare-metal firmware, and future hardware architectures.',
-				},
-				{
-					num: '7.10',
-					lead: 'Compile-time code execution.',
-					text: 'Any user-supplied or third-party code run by the build system prior to or during compilation, including build scripts, procedural macros, and comptime evaluators.',
-				},
-				{
-					num: '7.11',
-					lead: 'Hermetic build.',
-					text: 'A build whose outputs are a pure function of declared inputs (source text, dependency digests, target triple, and explicit build flags), isolated from ambient filesystem state, network access, host paths, and wall-clock time.',
-				},
-				{
-					num: '7.12',
-					lead: 'Natural person.',
-					text: `A living human individual with a unique public cryptographic identity in the ${xref('s-7-15', 'Governance record')}, holding at most one vote to prevent automated or Sybil capture.`,
-				},
-				{
-					num: '7.13',
-					lead: 'Active core maintainer.',
-					text: `A ${xref('s-7-12', 'Natural person')} listed in the ${xref('s-7-15', 'Governance record')} who holds designated subsystem ownership and has not lapsed under the published inactivity threshold.`,
-				},
-				{
-					num: '7.14',
-					lead: 'Supermajority and majority.',
-					text: `A Supermajority is at least two-thirds (<code>&ge; 2/3</code>) of all ${xref('s-7-13', 'Active core maintainers')}, and a majority is strictly more than half (<code>&gt; 1/2</code>), in each case requiring at least one active core maintainer (preventing vacuous zero-of-zero votes). Inactivity, unavailability, and public notice periods are fixed in the ${xref('s-7-15', 'Governance record')}, may be changed only by the amendment procedure in ${xref('s-8-3', '8.3')}, and never apply retroactively to alter a pending vote.`,
-				},
-				{
-					num: '7.15',
-					lead: 'Governance record.',
-					text: `The publicly archived, cryptographically signed, host-independent ledger of ${xref('s-7-13', 'Active core maintainers')}, the steward’s succession order, published thresholds, technical decisions, and charter amendments.`,
-				},
-			],
-		},
-		{
-			id: 'charter',
-			title: '8. This charter',
-			clauses: [
-				{
-					num: '8.1',
-					lead: 'Scope.',
-					text: 'This charter establishes binding general principles, not roadmaps, release versions, or implementation details.',
-				},
-				{
-					num: '8.2',
-					lead: 'Style.',
-					text: 'Written in dry, direct prose without metaphors, promotional language, or self-explanation.',
-				},
-				{
-					num: '8.3',
-					lead: 'Amendments.',
-					text: `This charter is amended in the open only when a governing principle changes, following the public notice period in the ${xref('s-7-15', 'Governance record')}. <mark class="hl">Amendments require the concurrence of both the steward and a ${xref('s-7-14', 'Supermajority')} of active core maintainers</mark>, or a Supermajority of active core maintainers alone during a stewardship vacancy. Before a core is first constituted, the steward exercises amendment authority temporarily; once active subsystem maintainers exist, a core must be constituted, and once constituted it cannot be dissolved to restore unilateral amendment authority.`,
-				},
-				{
-					num: '8.4',
-					lead: 'Authoritative text.',
-					text: 'This charter is maintained in Lean 4 alongside this prose summary. <mark class="hl">Where the prose and the formal Lean 4 specification diverge, the Lean 4 specification governs.</mark>',
-				},
-			],
-		},
-	];
+	const inlineHtml = (body: string) => esc(body)
+		.replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g,
+			'<a class="lnk-u" href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+		.replace(/`([^`]+)`/g, '<code>$1</code>');
 
 	const tocHtml =
 		`<nav class="charter-toc" aria-label="Charter sections">` +
@@ -1295,41 +1061,9 @@ export function renderCharterHtml(repoRoot: string, base: string, origin: string
 			(s) =>
 				`<section class="sec sec-prose" id="${esc(s.id)}">` +
 				`<h2 class="sec-title"><a class="lnk" href="#${esc(s.id)}">${esc(s.title)}</a></h2>` +
-				`<div class="clauses">` +
-				s.clauses
-					.map((c) => {
-						const cid = `s-${c.num.replace('.', '-')}`;
-						return `<p class="clause" id="${cid}"><a class="clause-num" href="#${cid}">${esc(c.num)}</a><span><strong>${esc(c.lead)}</strong> ${c.text}</span></p>`;
-					})
-					.join('') +
-				`</div>` +
-				`</section>`,
+				`<p class="charter-body">${inlineHtml(s.body)}</p></section>`,
 		)
 		.join('\n');
-
-	const highlightLean = (src: string) =>
-		src
-			.split('\n')
-			.map((line) => {
-				const cmIdx = line.indexOf('--');
-				const codePart = cmIdx >= 0 ? line.slice(0, cmIdx) : line;
-				const cmPart = cmIdx >= 0 ? line.slice(cmIdx) : '';
-				const hiCode = esc(codePart)
-					.replace(
-						/\b(namespace|end|structure|inductive|def|axiom|theorem|opaque|where|by|if|then|else|let|in|intro|exact|simp|at|match|with|some|none|true|false)\b/g,
-						'<span class="ln-kw">$1</span>',
-					)
-					.replace(
-						/\b(Prop|Type|Nat|Bool|List|Option|RustProject|Edition|FeatureGate|Substrate|Compiler|BuildInput|BuildOutput|Spec|PublicKey|Crate|NaturalPerson|GovState)\b/g,
-						'<span class="ln-ty">$1</span>',
-					)
-					.replace(/(∀|∃|→|↔|∧|∨|¬|≤|≥|≠)/g, '<span class="ln-op">$1</span>');
-				const hiCm = cmPart ? `<span class="ln-cm">${esc(cmPart)}</span>` : '';
-				return hiCode + hiCm;
-			})
-			.join('\n');
-
-	const leanCharter = readFileSync(path.join(repoRoot, 'site/content/charter.lean'), 'utf8').trim();
 
 	return `<!doctype html>
 <html lang="en">
@@ -1365,22 +1099,11 @@ ${renderDefs()}
   <section class="hero-charter">
     <div class="charter-head">
       <h1 class="title">Charter</h1>
-      <div class="view-toggle" role="group" aria-label="Charter format">
-        <button type="button" class="vt-btn vt-active" data-charter-view="prose" aria-pressed="true">Prose</button>
-        <button type="button" class="vt-btn" data-charter-view="formal" aria-pressed="false">Lean 4</button>
-      </div>
     </div>
   </section>
 
-  <div id="charter-prose">
-    ${tocHtml}
-    ${bodyHtml}
-  </div>
-
-  <div id="charter-formal" class="formal-wrap" hidden>
-    <p class="formal-note">Authoritative formal specification of the charter in Lean 4 (<a class="xref" href="https://github.com/indexable-inc/blaze/blob/main/site/content/charter.lean" target="_blank" rel="noopener noreferrer">charter.lean</a>), including machine-checked proofs of the anti-packing, anti-coup, and core-irreversibility invariants.</p>
-    <pre class="formal-pre"><code>${highlightLean(leanCharter)}</code></pre>
-  </div>
+  ${tocHtml}
+  ${bodyHtml}
 
   <footer class="footer">
     ${dither('dither-foot')}
@@ -1390,7 +1113,6 @@ ${renderDefs()}
     <span class="footer-copy">&copy; 2026 Indexable, Inc.</span>
   </footer>
 </main>
-<div class="tip-pop" id="charter-tip" hidden role="tooltip"></div>
 </body>
 </html>
 `;
