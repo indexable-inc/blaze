@@ -58,7 +58,7 @@
  * `createHeroSound()` makes its own AudioContext, so call it inside a user gesture; scripts pass an
  * OfflineAudioContext. Buffers are made in slices with yields between (`ready`), so a click never blocks a frame.
  */
-import { type SharedAudioGraph, F_MAJOR_LYDIAN_SCALE, midiToFreq, playHarmonicTone } from '../audio-world';
+import { type SharedAudioGraph, F_MAJOR_LYDIAN_SCALE, getSharedAudioWorld, midiToFreq, playHarmonicTone } from '../audio-world';
 import { mulberry32 } from '../film-voices';
 import type { Beat, FoxAct } from './behave';
 import { BARK, GROWL, HAPPY, JUMP, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
@@ -126,6 +126,15 @@ export type SoundFrame = {
 	weather: Weather;
 	/** The lightning stroke now (null between strokes); its sound comes from its bearing (space.ts `strikeDir`). */
 	strike: Strike | null;
+	/** World-reactive robot projects (optional so synthetic renders without builds stay valid). */
+	works?: {
+		/** Nest roof is built & standing: rain patters softly on its corrugated tin awning. */
+		roof: boolean;
+		roofAt: Spot;
+		/** Cup spinner vane speed (0..1) once fitted: ultra-subtle airy bearing whisper. */
+		spinner: number;
+		spinnerAt: Spot;
+	};
 };
 
 /**
@@ -180,7 +189,8 @@ export type SoundKind =
 	| 'sq-chatter'
 	| 'sq-scold'
 	| 'sq-crack'
-	| 'sq-baffle';
+	| 'sq-baffle'
+	| 'robot-chime';
 
 const FAMILY_OF: Record<SoundKind, Family> = {
 	'step-stone': 'life',
@@ -245,6 +255,7 @@ const FAMILY_OF: Record<SoundKind, Family> = {
 	'sq-scold': 'wild',
 	'sq-crack': 'wild',
 	'sq-baffle': 'wild',
+	'robot-chime': 'machine',
 };
 
 /**
@@ -1336,6 +1347,13 @@ type Bufs = {
 	flutter: AudioBuffer;
 	roll: AudioBuffer;
 	room: AudioBuffer;
+	crickets: AudioBuffer;
+	tinRoof: AudioBuffer;
+	spinner: AudioBuffer;
+	loonWail: AudioBuffer[];
+	loonTremolo: AudioBuffer;
+	owlHoot: AudioBuffer[];
+	sparrow: AudioBuffer[];
 };
 
 /** Every buffer, made a few at a time with a yield between, so the page keeps its frames. */
@@ -1494,7 +1512,205 @@ async function makeBufs(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<
 
 	await yieldNow();
 	const board = await makeBoard(ctx, r, yieldNow);
-	return { noise, board, wind, rustle, grass, breath, hiss, rainFar, rainNear, patter, flutter, roll, room };
+
+	// ---- Northern Minnesota / Boundary Waters 24-hour acoustic buffers + world-reactive build acoustics ----
+	// Uses its own deterministic stream so every core buffer above stays bit-identical.
+	const nr = mulberry32(0x6047_4b1d);
+	const smoothEdge = (x: Float32Array, fadeInS: number, fadeOutS: number) => {
+		const a = Math.min(x.length, Math.round(fadeInS * sr));
+		const b = Math.min(x.length, Math.round(fadeOutS * sr));
+		for (let i = 0; i < a; i++) x[i] *= 0.5 - 0.5 * Math.cos((Math.PI * i) / Math.max(1, a));
+		for (let i = 0; i < b; i++) x[x.length - 1 - i] *= 0.5 - 0.5 * Math.cos((Math.PI * i) / Math.max(1, b));
+		return x;
+	};
+	// Velvety Northwoods twilight crickets (4 s stereo loop): soft pure-sine rhythmic chirps around 3.95-4.25 kHz,
+	// low-passed softly so there is zero harsh tinnitus hiss.
+	const crickets = loop2(4, (n, ch) => {
+		const x = new Float32Array(n);
+		const voices = [
+			{ f: 3960, rate: 2.75, phase: 0.1, pan: 0.25 },
+			{ f: 4110, rate: 3.1, phase: 0.45, pan: 0.78 },
+			{ f: 4240, rate: 2.5, phase: 0.72, pan: 0.52 },
+		];
+		for (const v of voices) {
+			const g = ch === 0 ? Math.cos(v.pan * Math.PI * 0.5) : Math.sin(v.pan * Math.PI * 0.5);
+			const period = sr / v.rate;
+			const start = Math.floor(v.phase * period);
+			for (let base = start; base < n; base += Math.floor(period)) {
+				// 3-4 soft raised-cosine micro-pulses per chirp
+				const pulses = 3 + (nr() < 0.4 ? 1 : 0);
+				for (let p = 0; p < pulses; p++) {
+					const at = base + Math.floor(p * 0.022 * sr);
+					const len = Math.floor(0.015 * sr);
+					const freq = v.f * (0.996 + 0.008 * nr());
+					for (let i = 0; i < len && at + i < n; i++) {
+						const u = i / len;
+						const env = Math.sin(Math.PI * u) ** 2;
+						x[at + i] += g * env * 0.35 * Math.sin((TAU * freq * i) / sr);
+					}
+				}
+			}
+		}
+		biquad(x, 'hp', 3400, 0.65, sr);
+		biquad(x, 'lp', 4600, 0.6, sr);
+		return toRms(x, 0.06);
+	});
+	// Cozy rain on the corrugated-tin Nest Roof (3 s stereo loop): warm hollow muffled tin patter.
+	const tinRoof = loop2(3, (n, ch) => {
+		const x = grains(n, sr, nr, 420, [0.0018, 0.0055], ch, 2.2);
+		const body = grains(n, sr, nr, 140, [0.006, 0.014], ch, 1.8);
+		biquad(biquad(body, 'hp', 240, 0.6, sr), 'lp', 950, 0.65, sr);
+		biquad(biquad(x, 'hp', 480, 0.6, sr), 'lp', 2400, 0.6, sr);
+		for (let i = 0; i < n; i++) x[i] = x[i] * 0.65 + body[i] * 0.85;
+		return toRms(x, 0.14);
+	});
+	// Cup Spinner breeze whisper (2.5 s mono loop): airy soft tin bearing flutter/shimmer.
+	const spinner = (() => {
+		const len = S(2.5);
+		const fade = S(0.25);
+		const x = pink(len + fade, nr);
+		biquad(biquad(x, 'hp', 650, 0.6, sr), 'lp', 2200, 0.6, sr);
+		for (let i = 0; i < x.length; i++) {
+			const t = i / sr;
+			// Gentle 3-cup rhythmic breeze modulation
+			x[i] *= 0.65 + 0.35 * Math.sin(TAU * 1.2 * t);
+		}
+		return mono(toRms(seamless(x, len, fade), 0.1));
+	})();
+	await yieldNow();
+
+	// Distant Common Loon wails (2 variants in F Major / Lydian: F5->C6->A5 and G5->D6->A5)
+	const makeLoonWail = (fStart: number, fPeak: number, fEnd: number): AudioBuffer => {
+		const dur = 3.1;
+		const n = S(dur);
+		const x = new Float32Array(n);
+		const breath = biquad(biquad(pink(n, nr), 'hp', fStart * 0.7, 0.6, sr), 'lp', fPeak * 1.35, 0.6, sr);
+		let ph = 0;
+		for (let i = 0; i < n; i++) {
+			const t = i / sr;
+			let f: number;
+			let env: number;
+			if (t < 0.55) {
+				const u = t / 0.55;
+				const s = u * u * (3 - 2 * u);
+				f = fStart + (fPeak - fStart) * s;
+				env = Math.sin((Math.PI / 2) * u) ** 1.5;
+			} else if (t < 1.65) {
+				const u = (t - 0.55) / 1.1;
+				const vib = 1 + 0.011 * Math.sin(TAU * 5.1 * t) * Math.min(1, u * 3);
+				f = (fPeak - (fPeak - fEnd) * 0.12 * u) * vib;
+				env = 1 - 0.08 * u;
+			} else {
+				const u = (t - 1.65) / (dur - 1.65);
+				const s = u * u * (3 - 2 * u);
+				const vib = 1 + 0.008 * Math.sin(TAU * 4.8 * t) * (1 - u);
+				f = (fPeak * 0.88 + fEnd * 0.12 + (fEnd - (fPeak * 0.88 + fEnd * 0.12)) * s) * vib;
+				env = 0.92 * Math.cos((Math.PI / 2) * Math.min(1, u)) ** 1.6;
+			}
+			ph += (TAU * f) / sr;
+			const tone = Math.sin(ph) + 0.07 * Math.sin(ph * 2) + 0.045 * breath[i];
+			x[i] = env * tone;
+		}
+		biquad(x, 'lp', 2200, 0.55, sr);
+		return mono(toPeak(smoothEdge(x, 0.04, 0.12), 0.9));
+	};
+	const loonWail = [
+		makeLoonWail(midiToFreq(77), midiToFreq(84), midiToFreq(81)), // F5 -> C6 -> A5
+		makeLoonWail(midiToFreq(79), midiToFreq(86), midiToFreq(81)), // G5 -> D6 -> A5
+	];
+	// Rare distant loon tremolo (6 shimmering laughing vibrato pulses across dark water)
+	const loonTremolo = (() => {
+		const dur = 2.4;
+		const n = S(dur);
+		const x = new Float32Array(n);
+		const breath = biquad(biquad(pink(n, nr), 'hp', 600, 0.6, sr), 'lp', 1800, 0.6, sr);
+		let ph = 0;
+		const fHi = midiToFreq(81); // A5
+		const fLo = midiToFreq(77); // F5
+		for (let i = 0; i < n; i++) {
+			const t = i / sr;
+			const u = t / dur;
+			const arch = Math.sin(Math.PI * u) ** 1.3;
+			const pulse = 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(TAU * 6.8 * t));
+			const f = (fHi - (fHi - fLo) * 0.55 * u) * (1 + 0.045 * Math.sin(TAU * 6.8 * t));
+			ph += (TAU * f) / sr;
+			x[i] = arch * pulse * (Math.sin(ph) + 0.06 * Math.sin(ph * 2) + 0.04 * breath[i]);
+		}
+		biquad(x, 'lp', 2000, 0.55, sr);
+		return mono(toPeak(smoothEdge(x, 0.05, 0.15), 0.85));
+	})();
+	// Distant Northwoods Owl (2 variants: Great Horned `hoo... hoo-hoo... hooo` & gentle Barred cadence around F4/D4)
+	const makeOwl = (notes: readonly { at: number; dur: number; midi: number; drop?: number }[]): AudioBuffer => {
+		const dur = 3.0;
+		const n = S(dur);
+		const x = new Float32Array(n);
+		const air = biquad(biquad(pink(n, nr), 'hp', 220, 0.6, sr), 'lp', 750, 0.6, sr);
+		for (const note of notes) {
+			const o = S(note.at);
+			const len = Math.min(n - o, S(note.dur));
+			const f0 = midiToFreq(note.midi);
+			const drop = note.drop ?? 0.02;
+			let ph = 0;
+			for (let i = 0; i < len; i++) {
+				const u = i / Math.max(1, len);
+				const env = Math.sin(Math.PI * Math.min(1, u / 0.25)) ** 1.2 * (u < 0.25 ? 1 : Math.cos((Math.PI / 2) * ((u - 0.25) / 0.75)) ** 1.5);
+				const f = f0 * (1 - drop * u * u);
+				ph += (TAU * f) / sr;
+				x[o + i] += env * (Math.sin(ph) + 0.04 * Math.sin(ph * 2) + 0.08 * air[o + i]);
+			}
+		}
+		biquad(x, 'lp', 920, 0.55, sr);
+		return mono(toPeak(smoothEdge(x, 0.03, 0.1), 0.9));
+	};
+	const owlHoot = [
+		makeOwl([
+			{ at: 0.05, dur: 0.42, midi: 65, drop: 0.015 }, // hoo (F4)
+			{ at: 0.78, dur: 0.2, midi: 65, drop: 0.01 }, // hoo
+			{ at: 1.06, dur: 0.24, midi: 65, drop: 0.01 }, // hoo
+			{ at: 1.58, dur: 0.82, midi: 62, drop: 0.045 }, // hooo (D4)
+		]),
+		makeOwl([
+			{ at: 0.05, dur: 0.3, midi: 65, drop: 0.01 },
+			{ at: 0.46, dur: 0.28, midi: 64, drop: 0.015 },
+			{ at: 0.95, dur: 0.34, midi: 62, drop: 0.02 },
+			{ at: 1.48, dur: 0.9, midi: 60, drop: 0.05 }, // gentle C4 sigh
+		]),
+	];
+	// Dawn White-throated Sparrow (2 variants: rising 2-note pure whistle + delicate triplet shimmer in F Major)
+	const makeSparrow = (m0: number, m1: number): AudioBuffer => {
+		const dur = 2.6;
+		const n = S(dur);
+		const x = new Float32Array(n);
+		const breath = biquad(biquad(pink(n, nr), 'hp', 1400, 0.6, sr), 'lp', 3400, 0.6, sr);
+		const addWhistle = (atS: number, durS: number, midi: number, amp: number, shimmer = false) => {
+			const o = S(atS);
+			const len = Math.min(n - o, S(durS));
+			const f0 = midiToFreq(midi);
+			let ph = 0;
+			for (let i = 0; i < len; i++) {
+				const u = i / Math.max(1, len);
+				const rise = Math.min(1, u / 0.12);
+				const fall = Math.min(1, (1 - u) / 0.18);
+				const env = rise * fall * (shimmer ? 0.8 + 0.2 * Math.sin(TAU * 18 * (i / sr)) : 1);
+				const f = f0 * (1 + 0.003 * Math.sin(TAU * 4.2 * (i / sr)));
+				ph += (TAU * f) / sr;
+				x[o + i] += amp * env * (Math.sin(ph) + 0.03 * breath[o + i]);
+			}
+		};
+		addWhistle(0.04, 0.56, m0, 0.85);
+		addWhistle(0.68, 0.52, m1, 0.95);
+		addWhistle(1.28, 0.2, m1, 0.72, true);
+		addWhistle(1.56, 0.2, m1, 0.64, true);
+		addWhistle(1.84, 0.24, m1, 0.52, true);
+		biquad(x, 'lp', 3600, 0.55, sr);
+		return mono(toPeak(smoothEdge(x, 0.02, 0.08), 0.9));
+	};
+	const sparrow = [
+		makeSparrow(77, 84), // F5 -> C6 + delicate C6 triplet
+		makeSparrow(72, 77), // C5 -> F5 + delicate F5 triplet
+	];
+
+	return { noise, board, wind, rustle, grass, breath, hiss, rainFar, rainNear, patter, flutter, roll, room, crickets, tinRoof, spinner, loonWail, loonTremolo, owlHoot, sparrow };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1568,6 +1784,8 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const thornRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x7402) >>> 0);
 	/** The squirrel's own stream, likewise. */
 	const squirrelRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x5c1e) >>> 0);
+	/** Boundary Waters / Northwoods wilderness stream (isolated so core & squirrel renders stay deterministic). */
+	const northRand = mulberry32(((o.seed ?? 0x5eed) ^ 0x4b0d) >>> 0);
 	/** The last lighting's catch on the audio clock: the `ignite` that follows it is its crackles alone. */
 	let igniterCatch = -1e9;
 	const on = (f: Family) => !o.only || o.only.includes(f);
@@ -1632,6 +1850,39 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const uiIn = ctx.createGain();
 	uiIn.connect(limit);
 	const sharedWet = shared?.wetSend ?? wet;
+	// Gentle ~2.5 dB mix ducking for ambient beds (rain/wind/crickets) while the one-shot felt piano plays.
+	const ambDuck = ctx.createGain();
+	const pianoDuckTarget = (playing: boolean) => (playing ? 10 ** (-2.5 / 20) : 1);
+	let unsubPiano: (() => void) | null = null;
+	if (shared) {
+		const world = getSharedAudioWorld();
+		ambDuck.gain.value = pianoDuckTarget(world.pianoPlaying);
+		unsubPiano = world.onPianoChange((playing) => {
+			if (ctx.state === 'closed') return;
+			const now = ctx.currentTime;
+			ambDuck.gain.cancelScheduledValues(now);
+			ambDuck.gain.setTargetAtTime(pianoDuckTarget(playing), now, playing ? 1.8 : 2.4);
+		});
+	} else {
+		ambDuck.gain.value = 1;
+	}
+	// Far wilderness bus (loons, owls, dawn sparrow): quiet dry, deeply reverbed + gentle misty water echo,
+	// routed upstream of level/presence/mute/hide so muting hero audio silences everything 100%.
+	const farWild = ctx.createGain();
+	const farWildDry = ctx.createGain();
+	farWildDry.gain.value = 0.26;
+	const farWildWet = ctx.createGain();
+	farWildWet.gain.value = 1.05;
+	const farEcho = ctx.createDelay(0.6);
+	farEcho.delayTime.value = 0.34;
+	const farEchoLp = ctx.createBiquadFilter();
+	farEchoLp.type = 'lowpass';
+	farEchoLp.frequency.value = 1500;
+	const farEchoG = ctx.createGain();
+	farEchoG.gain.value = 0.32;
+	farWild.connect(farWildDry).connect(dry);
+	farWild.connect(farWildWet).connect(wet);
+	farWild.connect(farEcho).connect(farEchoLp).connect(farEchoG).connect(wet);
 	/** The reader's presence: its target, the two smoothing stages (`p` is what is heard), and when it last moved. */
 	const pres = { target: 1, mid: 1, p: 1, at: 0, near: true, zeroSince: Number.NaN };
 	const presNow = () => {
@@ -1696,6 +1947,9 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		fox: place(0.7, 8000),
 		puddle: place(1, 6000),
 		pond: place(1.3, 6000),
+		roof: place(0.95, 3600),
+		spinner: place(0.85, 3200),
+		crickets: bed(),
 		rainAir: bed(),
 		// The crack's top as its old place gave it (thunder sets its own by distance).
 		bolt: place(1.4, 5300),
@@ -1780,7 +2034,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	};
 	/** A looping source started now at a random point, with its own gain (silent until a frame sets it). */
 	const loops: Record<string, GainNode> = {};
-	const loop = (name: string, b: AudioBuffer, rate = 1) => {
+	const loop = (name: string, b: AudioBuffer, rate = 1, r: Rand = rand) => {
 		const s = ctx.createBufferSource();
 		s.buffer = b;
 		s.loop = true;
@@ -1788,7 +2042,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		const g = ctx.createGain();
 		g.gain.value = 0;
 		s.connect(g);
-		s.start(ctx.currentTime, rand() * b.duration);
+		s.start(ctx.currentTime, r() * b.duration);
 		nodes.push(s);
 		loops[name] = g;
 		return { s, g };
@@ -1933,10 +2187,95 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		hit(to, t, { dur: 0.01 + rand() * 0.006, attack: 0.003, hp: 140, lp: 850 + rand() * 350, gain: 0.02 * k });
 	};
 
+	/** Plays a pre-baked far wilderness call (loon, owl, dawn sparrow) panned gently across the lake/pines. */
+	const playFarCall = (b: AudioBuffer, t: number, gain0: number, pan: number, rate = 1) => {
+		startable('far call', t);
+		const gain = gain0 * eventsK;
+		if (!(gain > 1e-5)) return;
+		const s = ctx.createBufferSource();
+		s.buffer = b;
+		s.playbackRate.value = rate;
+		const g = ctx.createGain();
+		g.gain.setValueAtTime(0, t);
+		g.gain.linearRampToValueAtTime(gain, t + 0.015);
+		const p = typeof ctx.createStereoPanner === 'function' ? ctx.createStereoPanner() : null;
+		if (p) {
+			p.pan.value = clamp(pan, -0.75, 0.75);
+			s.connect(g).connect(p).connect(farWild);
+			s.onended = () => {
+				g.disconnect();
+				p.disconnect();
+			};
+		} else {
+			s.connect(g).connect(farWild);
+			s.onended = () => g.disconnect();
+		}
+		s.start(t);
+	};
+	/** Ultra-quiet brass pocket-watch / wind-up escapement ticks for the heirloom robot's rare thinking/winding moments. */
+	const clockTicks = (to: AudioNode, t: number, n: number, k: number) => {
+		for (let i = 0; i < n; i++) {
+			const at = t + i * (0.13 + 0.025 * rand());
+			const v = (0.75 + 0.25 * rand()) * (i === 0 ? 1 : 0.82);
+			hit(to, at, { dur: 0.0018, attack: 0.0012, hp: 1800, lp: 4200, gain: 0.0075 * k * v });
+			hit(to, at + 0.001, { dur: 0.005, attack: 0.0015, hp: 620, lp: 1900, gain: 0.0045 * k * v });
+		}
+	};
+	/** Tiny, warm, worn 2-note brass music-box chest chime (F Major fifth/third), strictly for rare heartfelt moments. */
+	const musicBoxChime = (to: AudioNode, t: number, k: number) => {
+		const pairs: readonly [number, number][] = [
+			[65, 72], // F4 -> C5
+			[69, 72], // A4 -> C5
+			[65, 69], // F4 -> A4
+		];
+		const [a, b] = pairs[Math.floor(rand() * pairs.length)]!;
+		const note = (midi: number, at: number, amp: number) => {
+			const gain = amp * k * eventsK;
+			if (!(gain > 1e-5)) return;
+			const freq = midiToFreq(midi) * (0.996 + 0.008 * rand());
+			const dur = 0.65;
+			const osc1 = ctx.createOscillator();
+			osc1.type = 'sine';
+			osc1.frequency.setValueAtTime(freq, at);
+			const osc2 = ctx.createOscillator();
+			osc2.type = 'sine';
+			osc2.frequency.setValueAtTime(freq * 2.756, at); // gentle music-box tine overtone
+			const g2 = ctx.createGain();
+			g2.gain.setValueAtTime(0.14, at);
+			g2.gain.exponentialRampToValueAtTime(0.0001, at + 0.11);
+			const lp = ctx.createBiquadFilter();
+			lp.type = 'lowpass';
+			lp.frequency.value = 2400;
+			lp.Q.value = 0.55;
+			const env = ctx.createGain();
+			env.gain.setValueAtTime(0.0001, at);
+			env.gain.linearRampToValueAtTime(gain, at + 0.006);
+			env.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+			osc1.connect(lp);
+			osc2.connect(g2).connect(lp);
+			lp.connect(env).connect(to);
+			osc1.start(at);
+			osc2.start(at);
+			osc1.stop(at + dur + 0.03);
+			osc2.stop(at + 0.14);
+			osc1.onended = () => {
+				env.disconnect();
+				lp.disconnect();
+				g2.disconnect();
+			};
+		};
+		note(a, t, 0.022);
+		note(b, t + 0.165, 0.018);
+	};
+
 	type Voices = ReturnType<typeof build>;
 	let v: Voices | null = null;
 	function build(B: Bufs) {
 		wet.buffer = B.room;
+		// Dedicated per-bed ducking taps driven by ambDuck (actually connect ambDuck via GainNode fan-out):
+		// Instead of merging stereo into mono, route each ambient bed's gain through its own GainNode or use a shared
+		// stereo-safe ducking bus? Each bed feeds P.*.input (stereo), so we simply scale the target gains by `ambScale`
+		// or connect `g -> lp -> bed.input` and apply `pianoDuck` cleanly inside the 30 Hz param update!
 		const windBands = [P.windL, P.windC, P.windR].map((p, i) => {
 			const src = loop(`wind${i}`, B.wind, 0.92 + i * 0.05);
 			const lp = filter('lowpass', 400);
@@ -1975,7 +2314,16 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		patter.g.connect(duck[1]).connect(P.tree.wide);
 		const spatter = loop('spatter', B.rainNear);
 		spatter.g.connect(duck[2]).connect(P.near.input);
-		return { windBands, grass, brush, canopy, canopyLp, breath, breathLp, fireAir, burner, tail, thrum, simmer, rainFar, rainLp, patter, spatter, duck };
+
+		// Northwoods twilight crickets + world-reactive tin Nest Roof rain + Cup Spinner breeze whisper
+		const crickets = loop('crickets', B.crickets, 1, northRand);
+		crickets.g.connect(P.crickets.input);
+		const tinRoof = loop('tinRoof', B.tinRoof, 1, northRand);
+		tinRoof.g.connect(P.roof.wide);
+		const spinner = loop('spinner', B.spinner, 1, northRand);
+		spinner.g.connect(P.spinner.wide);
+
+		return { windBands, grass, brush, canopy, canopyLp, breath, breathLp, fireAir, burner, tail, thrum, simmer, rainFar, rainLp, patter, spatter, duck, crickets, tinRoof, spinner };
 	}
 
 	/** The igniter's recorded snaps and catch (`SoundOpts.igniter`). */
@@ -2006,6 +2354,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		drums: new Poisson(rand),
 		plops: new Poisson(rand),
 		after: new Poisson(rand),
+		tinDrops: new Poisson(northRand),
+		loon: new Poisson(northRand),
+		owl: new Poisson(northRand),
+		sparrow: new Poisson(northRand),
 	};
 	let horizon = 0;
 	let lastParams = -1;
@@ -2058,8 +2410,9 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		if (now - lastParams >= 0.03) {
 			lastParams = now;
 			const t = now;
+			const ambK = ambDuck.gain.value;
 			if (on('wind')) {
-				const w = clamp(s.wind * W.wind, 0, 3) * calm * (1 + 0.3 * cell);
+				const w = clamp(s.wind * W.wind, 0, 3) * calm * (1 + 0.3 * cell) * ambK;
 				v.windBands.forEach((b, i) => {
 					const g = 0.15 + 0.85 * s.gusts[i];
 					// 0.13 (was 0.34, about 8 dB down): the air sat over the steps, the fire and the machine.
@@ -2075,6 +2428,13 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				smoothTo(v.canopy.g.gain, 0.12 * w * (0.08 + 0.92 * canopy) ** 1.5 * (1 + 0.4 * storm), t, 0.4);
 				smoothTo(v.canopyLp.frequency, 1500 + 3500 * canopy, t, 0.4);
 				P.tree.at(s.canopyAt, t);
+				// Cup Spinner breeze whisper when built & turning in the wind
+				const spin = s.works?.spinner ?? 0;
+				smoothTo(v.spinner.g.gain, spin > 0.04 ? 0.0085 * spin * ambK : 0, t, 0.45);
+				if (spin > 0.04 && s.works) {
+					v.spinner.s.playbackRate.setTargetAtTime(0.72 + 0.55 * spin, t, 0.45);
+					P.spinner.at(s.works.spinnerAt, t);
+				}
 			}
 			if (on('fire')) {
 				const [box, stove, fox] = s.fires;
@@ -2103,16 +2463,26 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				P.puddle.at(s.at.puddle, t);
 				P.pond.at(s.at.pond, t);
 			}
+			if (on('wild')) {
+				// Soft velvety Northwoods twilight/night crickets (hushed at dawn or during rain)
+				const cricketAmt = clamp(s.night + 0.45 * s.dusk) * (1 - clamp(s.dawn * 2.2)) * (1 - clamp(rain * 3.5)) * (1 - 0.55 * fog);
+				smoothTo(v.crickets.g.gain, 0.013 * cricketAmt * ambK, t, 1.4);
+				P.crickets.at(bedOf(air, 0, 0.62, 5200, 0.18, 5), t);
+			}
 			if (on('weather')) {
 				// Rain: an even bed. Light rain is soft and dark; harder rain brighter and fuller, never sharp.
-				smoothTo(v.rainFar.g.gain, 0.1 * rain ** 0.5 * (1 + 0.7 * pour), t, 0.8);
+				smoothTo(v.rainFar.g.gain, 0.1 * rain ** 0.5 * (1 + 0.7 * pour) * ambK, t, 0.8);
 				smoothTo(v.rainLp.frequency, 1100 + 3000 * rain ** 0.8 + 800 * dark + 700 * pour, t, 0.8);
 				P.rainAir.at(bedOf(air, 0, 0.67, 7650, 0.12, 4), t);
-				smoothTo(v.patter.g.gain, 0.06 * rain ** 1.2 * (1 + 1.0 * pour), t, 0.8);
+				smoothTo(v.patter.g.gain, 0.06 * rain ** 1.2 * (1 + 1.0 * pour) * ambK, t, 0.8);
 				P.tree.at(s.canopyAt, t);
-				smoothTo(v.spatter.g.gain, 0.026 * rain ** 1.5 * (1 + 1.0 * pour), t, 0.8);
+				smoothTo(v.spatter.g.gain, 0.026 * rain ** 1.5 * (1 + 1.0 * pour) * ambK, t, 0.8);
 				P.near.at(bedOf(air, 0.7 * clamp(s.gustX, -0.6, 0.6), 0.93, 14000, 0.031, -1.5), t, 0.4);
 				P.machine.at(s.at.machine, t);
+				// Cozy warm rain on the corrugated-tin Nest Roof once the robot has built it
+				const roofRain = s.works?.roof && rain > 0.04 ? 0.022 * rain ** 1.1 * (1 + 0.6 * pour) * ambK : 0;
+				smoothTo(v.tinRoof.g.gain, roofRain, t, 0.6);
+				if (s.works?.roof) P.roof.at(s.works.roofAt, t);
 			}
 		}
 
@@ -2150,6 +2520,35 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				hit(P.machine.input, t, { dur: 0.0008, attack: 0.001, hp: 700, lp: 3000, gain: 0.01 * size(rand, 0.5, 2) });
 			});
 		}
+		if (on('wild')) {
+			// Northern Minnesota / Boundary Waters 24-hour wilderness calls (sparse, deeply reverbed, hushed in rain)
+			const dryAir = 1 - clamp(rain * 3);
+			const calmNight = clamp(s.night + 0.35 * s.dusk) * (1 - clamp(s.dawn * 2.2)) * dryAir;
+			const calmDawn = clamp(s.dawn) * dryAir;
+			pois.loon.run(calmNight > 0.35 ? 0.022 * calmNight : 0, from, until, (t) => {
+				count('loon');
+				const pan = (northRand() < 0.5 ? -1 : 1) * (0.28 + 0.34 * northRand());
+				const rate = 0.985 + 0.03 * northRand();
+				if (northRand() < 0.22) {
+					playFarCall(bufs!.loonTremolo, t, 0.014 * (0.85 + 0.3 * northRand()), pan, rate);
+				} else {
+					const buf = bufs!.loonWail[northRand() < 0.5 ? 0 : 1]!;
+					playFarCall(buf, t, 0.017 * (0.85 + 0.3 * northRand()), pan, rate);
+				}
+			});
+			pois.owl.run(calmNight > 0.45 ? 0.015 * calmNight : 0, from, until, (t) => {
+				count('owl');
+				const pan = (northRand() < 0.5 ? -1 : 1) * (0.22 + 0.3 * northRand());
+				const buf = bufs!.owlHoot[northRand() < 0.55 ? 0 : 1]!;
+				playFarCall(buf, t, 0.013 * (0.85 + 0.3 * northRand()), pan, 0.97 + 0.06 * northRand());
+			});
+			pois.sparrow.run(calmDawn > 0.35 ? 0.042 * calmDawn : 0, from, until, (t) => {
+				count('sparrow');
+				const pan = (northRand() < 0.5 ? -1 : 1) * (0.2 + 0.32 * northRand());
+				const buf = bufs!.sparrow[northRand() < 0.55 ? 0 : 1]!;
+				playFarCall(buf, t, 0.011 * (0.85 + 0.3 * northRand()), pan, 0.99 + 0.02 * northRand());
+			});
+		}
 		if (on('weather')) weather(s, from, until, rain, dark);
 	}
 
@@ -2167,6 +2566,11 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		pois.drums.run(3 * rain, from, until, (t) => {
 			count('drum');
 			hit(P.machine.input, t, { dur: 0.01 + rand() * 0.01, attack: 0.002, hp: 120, lp: 450, gain: 0.03 * (0.5 + rand()) });
+		});
+		// Cozy hollow raindrop patters on the corrugated-tin Nest Roof when built
+		pois.tinDrops.run(s.works?.roof && rain > 0.05 ? 4.2 * rain : 0, from, until, (t) => {
+			count('tin-drop');
+			hit(P.roof.input, t, { dur: 0.009 + northRand() * 0.008, attack: 0.002, hp: 280, lp: 1550, gain: 0.016 * (0.55 + 0.7 * northRand()) }, northRand);
 		});
 		// Soft plops in the puddles as they fill.
 		pois.plops.run(2.5 * rain * pool, from, until, (t) => {
@@ -2254,9 +2658,20 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		g.gain.setValueCurveAtTime(curve, t0, dur);
 		P.roll.at(bedOf(air, 0.3 * lateral(crackAt), 0.84, 14000, 0.098, 0), t0 - 0.01, 0.004);
 		src.connect(lp1).connect(lp2).connect(g).connect(P.roll.input);
+		// Warm distant rolling thunder across the lake: echo softly into farWild for deep resonant depth on live playback.
+		if (shared && d >= 1800) {
+			const lakeSend = ctx.createGain();
+			lakeSend.gain.value = 0.2;
+			g.connect(lakeSend).connect(farWild);
+			src.onended = () => {
+				g.disconnect();
+				lakeSend.disconnect();
+			};
+		} else {
+			src.onended = () => g.disconnect();
+		}
 		src.start(t0, thunderRand() * (bufs.roll.duration - dur / src.playbackRate.value - 0.1));
 		src.stop(t0 + dur + 0.05);
-		src.onended = () => g.disconnect();
 
 		// The thump at mid distance: a dull low push before the roll.
 		if (thump > 0.02) hit(P.roll.mono, t0, { dur: 0.12, attack: 0.025, lp: 160, gain: 0.2 * thump * k }, thunderRand);
@@ -2444,9 +2859,12 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			case 'gauge':
 				hit(placeAt(here, t), t, { dur: 0.001, attack: 0.001, hp: 800, lp: 3000, gain: 0.006 * k });
 				break;
-			case 'tap':
-				knock(placeAt(here, t), t, k, 900);
+			case 'tap': {
+				const dst = placeAt(here, t);
+				knock(dst, t, k, 900);
+				clockTicks(dst, t + 0.05, 2, 0.65 * k);
 				break;
+			}
 			case 'lamp':
 				knock(placeAt(here, t), t, 0.8 * k, 450);
 				break;
@@ -2552,12 +2970,17 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				break;
 			}
 			case 'poke-robot': {
-				// Cozy hollow-wood + muted felt-bell open fifth (F3 + C4) when the visitor taps the robot.
+				// Heirloom analog caretaker (~95% mute): 2 quiet brass pocket-watch ticks + tiny worn 2-note brass music-box chest chime.
 				const dst = P.robot.input;
-				knock(dst, t, 0.55 * k, 460);
-				const root = F_MAJOR_LYDIAN_SCALE[Math.floor(rand() * 3)]!; // F3, G3, or A3
-				playHarmonicTone(ctx, dst, sharedWet, { at: t + 0.005, midi: root, gain: 0.06 * k * eventsK, dur: 0.62, attack: 0.009, warmth: 0.82, wetSend: 0.36, rand });
-				playHarmonicTone(ctx, dst, sharedWet, { at: t + 0.014, midi: root + 7, gain: 0.036 * k * eventsK, dur: 0.52, attack: 0.012, warmth: 0.84, wetSend: 0.4, rand });
+				clockTicks(dst, t, 2, 0.85 * k);
+				musicBoxChime(dst, t + 0.24, 0.9 * k);
+				break;
+			}
+			case 'robot-chime': {
+				// Rare heartfelt moment (comforting the fox or finishing a build): whisper-soft brass ticks + tiny worn music-box fifth.
+				const dst = P.robot.input;
+				clockTicks(dst, t, 2, 0.65 * k);
+				musicBoxChime(dst, t + 0.22, 0.72 * k);
 				break;
 			}
 			case 'relay':
@@ -2719,6 +3142,8 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		},
 		close() {
 			started = false;
+			unsubPiano?.();
+			unsubPiano = null;
 			if (governor) clearInterval(governor);
 			for (const n of nodes) {
 				try {

@@ -7,16 +7,18 @@
  *
  * Playback lifecycle:
  * - Zero AudioContext or reverb-buffer work at page load (protects opening-scene startup budgets).
- * - Early user gestures before 10 s silently unlock/prime the shared AudioContext without starting music early.
- * - ~10 s after page load (`pageStart = performance.now()`), gently fades in and **loops continuously** across all
- *   6 phrases (Fmaj9 -> Dm9 -> Bbmaj7 -> C6/9 -> Am7 -> Fmaj7, with organic rubato and delicate repeat-pass octave
- *   shimmer) for the entire visit.
+ * - Does NOT auto-start on a fixed page-load timer by default (`autoStart: false`). On `/`, `home.ts` calls
+ *   `trigger()` once after 10 continuous seconds of active rainfall during the hero's first rain/storm.
+ * - Opens with a gentle ~8-second Minecraft-like sunrise bloom (`0.0001 -> 0.07` over 3.2 s, then smooth
+ *   exponential approach to `MASTER_LEVEL = 0.50`).
+ * - Plays **2 passes** of the 6 phrases (~1.5 min total, keeping the delicate octave shimmer on pass 2 and ending
+ *   on `lingering note`'s lone echoing `C5`), then gently fades pad & master gain to silence and settles into `'idle'`.
  * - If autoplay is blocked (`ctx.state === 'suspended'`), arms a one-shot gesture listener so playback fades in on
  *   the visitor's first interaction.
- * - Clicking a toggle button before 10 s starts immediately; clicking while playing mutes and persists the opt-out
- *   in `localStorage` (`bz.piano.mute`).
+ * - Clicking a toggle button anytime starts/replays immediately when idle/muted, or mutes when playing and persists
+ *   the opt-out in `localStorage` (`bz.piano.mute`).
  * - Pauses scheduling and fades quietly when the tab is hidden (`document.hidden`) or while the Film plays,
- *   resuming cleanly on return.
+ *   resuming cleanly on return if the piece had not yet finished.
  */
 
 import { type SharedAudioGraph, getSharedAudioWorld, midiToFreq } from './audio-world';
@@ -28,8 +30,10 @@ export type PianoState = 'idle' | 'playing' | 'muted';
 
 export type AmbientPiano = {
 	readonly state: PianoState;
-	/** Toggles playback (starts immediately if idle/muted, mutes if playing). */
+	/** Toggles playback (starts/replays immediately if idle/muted, mutes if playing). */
 	toggle(): void;
+	/** One-shot cue (e.g. hero's first storm): fades the piece in once unless muted, already playing, or already triggered. */
+	trigger(): void;
 	/** Temporarily pauses playback while another media experience (e.g. the film) is active. */
 	setExternalPause(paused: boolean): void;
 	/** Cleans up timers and listeners (keeps the shared AudioContext alive for any other audio). */
@@ -38,14 +42,18 @@ export type AmbientPiano = {
 
 export type MountOptions = {
 	buttons: HTMLButtonElement[];
+	/** When true, arms a delayed auto-start after `delayMs`. Defaults to `false` (click-to-play or explicit `trigger()`). */
+	autoStart?: boolean;
 	delayMs?: number;
 	onState?: (state: PianoState, info: { awaitingGesture: boolean; pastDelay: boolean }) => void;
 };
 
 const STORAGE_KEY = 'bz.piano.mute';
 const DEFAULT_DELAY_MS = 10_000;
-/** Warm background reading level clearly audible on laptop speakers alongside hero SFX. */
-const MASTER_LEVEL = 0.62;
+/** Gentle background reading level clearly audible alongside rain & campfire ambience without overpowering them. */
+const MASTER_LEVEL = 0.5;
+/** One-shot song arc: play 2 passes of the 6 phrases (~1.5 min), then fade cleanly to silence. */
+const TOTAL_PASSES = 2;
 /** Lush hall distance and warm wool-felt damping (matching Nuance's sweet spot). */
 const DISTANCE = 0.74;
 const FELT = 0.7;
@@ -176,7 +184,10 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 	let pastDelay = false;
 	let awaitingGesture = false;
 	let pausedByHidden = false;
+	let pausedByExternal = false;
 	let externalPause = false;
+	let autoTriggered = false;
+	let songFinished = false;
 	let destroyed = false;
 	let phraseIdx = 0;
 	let passCount = 0;
@@ -194,6 +205,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			b.setAttribute('aria-pressed', pressed);
 			b.dataset.pianoState = st;
 		}
+		world.setPianoPlaying(st === 'playing');
 		opts.onState?.(st, { awaitingGesture, pastDelay });
 	};
 
@@ -293,7 +305,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 		return bus;
 	};
 
-	const setPadNotes = (midis: readonly [number, number] | null, active: boolean) => {
+	const setPadNotes = (midis: readonly [number, number] | null, active: boolean, fadeTau?: number) => {
 		if (!bus) return;
 		const now = bus.shared.ctx.currentTime;
 		if (midis) {
@@ -301,7 +313,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			bus.padVoices[1].frequency.setTargetAtTime(midiToFreq(midis[1]), now, 1.4);
 		}
 		const target = active ? 0.042 * (0.55 + DISTANCE * 0.65) * MASTER_LEVEL : 0.0001;
-		bus.padGain.gain.setTargetAtTime(target, now, active ? 1.8 : 0.6);
+		bus.padGain.gain.setTargetAtTime(target, now, fadeTau ?? (active ? 2.4 : 0.6));
 	};
 
 	const playFeltPiano = (midi: number, velocity = 0.35, duration = 5.0) => {
@@ -438,10 +450,31 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			scheduledTimers.push(id);
 		});
 
-		// Loop continuously across all 6 phrases forever while unmuted and tab is visible.
+		// One-shot song arc: play TOTAL_PASSES (2) passes of the 6 phrases, then let the final echoing C5
+		// bloom and fade pad + master gain gently to silence, settling cleanly back into `'idle'`.
+		const isFinalPhrase = phraseIdx === PHRASES.length - 1 && passCount >= TOTAL_PASSES - 1;
 		const nextDelayMs = (phrase.length + (Math.random() - 0.4) * 0.6) * 1000;
 		const nextId = setTimeout(() => {
 			if (!isPlaying || destroyed) return;
+			if (isFinalPhrase) {
+				if (bus) {
+					const now = bus.shared.ctx.currentTime;
+					bus.pianoMaster.gain.cancelScheduledValues(now);
+					bus.pianoMaster.gain.setTargetAtTime(0.0001, now, 2.0);
+					setPadNotes(null, false, 2.0);
+				}
+				const settleId = setTimeout(() => {
+					if (!isPlaying || destroyed) return;
+					clearSchedule();
+					isPlaying = false;
+					songFinished = true;
+					phraseIdx = 0;
+					passCount = 0;
+					syncUI();
+				}, 5_500);
+				scheduledTimers.push(settleId);
+				return;
+			}
 			phraseIdx = (phraseIdx + 1) % PHRASES.length;
 			if (phraseIdx === 0) passCount += 1;
 			schedulePhrase();
@@ -449,18 +482,27 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 		scheduledTimers.push(nextId);
 	};
 
-	const beginPlaying = () => {
+	const beginPlaying = (sunriseBloom = true) => {
 		if (destroyed || isPlaying || userMuted || externalPause || document.hidden) return;
 		const b = ensurePianoBus();
 		if (!b) return;
 		isPlaying = true;
+		songFinished = false;
 		pausedByHidden = false;
+		pausedByExternal = false;
 		awaitingGesture = false;
 		disarmEarlyListeners();
 		disarmFallbackListeners();
 		const now = b.shared.ctx.currentTime;
 		b.pianoMaster.gain.cancelScheduledValues(now);
-		b.pianoMaster.gain.setTargetAtTime(MASTER_LEVEL, now, 0.9);
+		if (sunriseBloom) {
+			// Slow ~8-second Minecraft-like sunrise bloom from silence to MASTER_LEVEL (0.50).
+			b.pianoMaster.gain.setValueAtTime(0.0001, now);
+			b.pianoMaster.gain.linearRampToValueAtTime(0.07, now + 3.2);
+			b.pianoMaster.gain.setTargetAtTime(MASTER_LEVEL, now + 3.2, 2.6);
+		} else {
+			b.pianoMaster.gain.setTargetAtTime(MASTER_LEVEL, now, 1.2);
+		}
 		syncUI();
 		schedulePhrase();
 	};
@@ -539,7 +581,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 
 	const tryAutoStart = () => {
 		pastDelay = true;
-		if (destroyed || userMuted || externalPause || document.hidden || isPlaying) {
+		if (destroyed || userMuted || externalPause || document.hidden || isPlaying || songFinished) {
 			syncUI();
 			return;
 		}
@@ -549,7 +591,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			return;
 		}
 		if (audioCtx.state === 'running') {
-			beginPlaying();
+			beginPlaying(true);
 			return;
 		}
 		// Browser may allow autoplay after resume() or stay suspended until a gesture.
@@ -561,11 +603,27 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 		void audioCtx
 			.resume()
 			.then(() => {
-				if (!destroyed && !userMuted && !externalPause && !document.hidden && !isPlaying && audioCtx.state === 'running') {
-					beginPlaying();
+				if (!destroyed && !userMuted && !externalPause && !document.hidden && !isPlaying && !songFinished && audioCtx.state === 'running') {
+					beginPlaying(true);
 				}
 			})
 			.catch(() => {});
+	};
+
+	const trigger = () => {
+		if (destroyed || autoTriggered || userMuted || isPlaying || songFinished) return;
+		autoTriggered = true;
+		phraseIdx = 0;
+		passCount = 0;
+		if (externalPause) {
+			pausedByExternal = true;
+			return;
+		}
+		if (document.hidden) {
+			pausedByHidden = true;
+			return;
+		}
+		tryAutoStart();
 	};
 
 	const toggle = () => {
@@ -576,6 +634,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			userMuted = true;
 			awaitingGesture = false;
 			pausedByHidden = false;
+			pausedByExternal = false;
 			writeMuted(true);
 			disarmEarlyListeners();
 			disarmFallbackListeners();
@@ -584,6 +643,9 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 		}
 		userMuted = false;
 		pastDelay = true;
+		songFinished = false;
+		phraseIdx = 0;
+		passCount = 0;
 		awaitingGesture = false;
 		writeMuted(false);
 		disarmEarlyListeners();
@@ -595,13 +657,13 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 				.resume()
 				.then(() => {
 					if (!destroyed && !userMuted && !externalPause && !document.hidden && !isPlaying && audioCtx.state === 'running') {
-						beginPlaying();
+						beginPlaying(true);
 					}
 				})
 				.catch(() => {});
 		}
 		if (audioCtx.state === 'running') {
-			beginPlaying();
+			beginPlaying(true);
 		} else {
 			awaitingGesture = true;
 			syncUI();
@@ -624,13 +686,11 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			}
 			return;
 		}
-		if (userMuted || externalPause) return;
+		if (userMuted || externalPause || songFinished) return;
 		if (pausedByHidden) {
 			pausedByHidden = false;
-			if (world.ctx?.state === 'running') beginPlaying();
+			if (world.ctx?.state === 'running') beginPlaying(false);
 			else tryAutoStart();
-		} else if (pastDelay && !isPlaying) {
-			tryAutoStart();
 		}
 	};
 	document.addEventListener('visibilitychange', onVisibility);
@@ -639,16 +699,21 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 		if (destroyed || externalPause === paused) return;
 		externalPause = paused;
 		if (paused) {
-			if (isPlaying) pauseQuietly(0.2);
-		} else if (!userMuted && !document.hidden && pastDelay && !isPlaying) {
-			if (world.ctx?.state === 'running') beginPlaying();
+			if (isPlaying) {
+				pausedByExternal = true;
+				pauseQuietly(0.2);
+			}
+		} else if (!userMuted && !document.hidden && !songFinished && pausedByExternal && !isPlaying) {
+			pausedByExternal = false;
+			if (world.ctx?.state === 'running') beginPlaying(false);
 			else tryAutoStart();
 		}
 	};
 
-	// Arm delayed gentle start (~10 s after page load) unless visitor explicitly muted.
+	// Default is click-to-play (or explicit `trigger()` on first storm). Only arm a delayed page-load timer
+	// when a caller explicitly opts into `autoStart: true`.
 	syncUI();
-	if (!userMuted) {
+	if (opts.autoStart && !userMuted) {
 		armEarlyListeners();
 		const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - pageStart;
 		const remaining = Math.max(0, delayMs - elapsed);
@@ -660,6 +725,7 @@ export function mountAmbientPiano(opts: MountOptions): AmbientPiano {
 			return currentState();
 		},
 		toggle,
+		trigger,
 		setExternalPause,
 		destroy() {
 			destroyed = true;

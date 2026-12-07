@@ -10,7 +10,7 @@
 import { Math } from './dmath';
 import { type Collider, ROPE, type Strand, colliderDist, nearest } from './ivy';
 import { type Rng, type V3, TAU, add, chain, clamp, cross, dot, fbm2, hex, lerp, lerp3, mulS, noise2, norm, rng, rotX, rotY, rotZ, smooth, spline, sub, translate } from './math';
-import { SUN } from './engine';
+import { SUN } from './frames';
 import { MAT, type Mesh, WHO } from './mesh';
 import type { Bounds } from './nav';
 

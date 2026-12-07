@@ -41,7 +41,7 @@ import { type ActCue, type HeroSound, type KeyCue, type SoundFrame, type SoundKi
 import { type Head, type Spot, headOf, occlusion, spotOf } from './space';
 import { type Input, cues as simCues } from './story';
 import { inWater } from './water';
-import { BONE, FLOOR, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, SOLIDS, STOVE, TREE, grows, slabAt } from './world';
+import { BONE, FLOOR, KETTLE_SPOUT, KEYS, PLACES, PUDDLES, ROBOT, SCREEN, SOLIDS, STOVE, TREE, WORKS, grows, slabAt } from './world';
 
 export type Cue = { kind: SoundKind; at: Spot; strength: number; to?: Spot; key?: KeyCue; act?: ActCue };
 /** What stands between a source and the head: the solid things a metre high or more (the machine, cabinets, trees). */
@@ -108,9 +108,12 @@ function moved(a: M4 | undefined, b: M4 | undefined): number {
 	for (let i = 0; i < 16; i++) s += Math.abs(a[i] - b[i]);
 	return s;
 }
-/** The angle a bone turns about z (the reels, the needles). */
+/** The angle a bone turns about z (the reels, the needles), or about y (the cup spinner vane). */
 const zAngle = (m: M4 | undefined) => (m ? Math.atan2(m[1], m[0]) : 0);
+const yAngle = (m: M4 | undefined) => (m ? Math.atan2(m[2], m[0]) : 0);
 const wrapAngle = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+const ROOF_POS: V3 = [WORKS.roof.x, FLOOR + WORKS.roof.len, WORKS.roof.z];
+const SPINNER_POS: V3 = [WORKS.spinner.x, FLOOR + WORKS.spinner.len, WORKS.spinner.z];
 
 /** The panel cabinet's lamps: beside the tape unit (world.ts `CABS[1]`). */
 const PANEL: V3 = [PLACES.reels[1][0] + 1.0, 1.55, PLACES.reels[1][2]];
@@ -172,6 +175,7 @@ type Snap = {
 	needles: number[];
 	needleV: number[];
 	reel: number;
+	vane: number;
 	lid: number;
 	birds: (V3 | null)[];
 	spark: boolean;
@@ -181,6 +185,7 @@ type Snap = {
 export class Listener {
 	private prev: Snap | null = null;
 	private reels = 0;
+	private spinnerSpeed = 0;
 	private lastTime = Number.NaN;
 	private lastPointer: V3 = [0, -50, 0];
 	private brush = 0;
@@ -266,6 +271,7 @@ export class Listener {
 				needles: [BONE.needleA, BONE.needleB, BONE.needleC].map((k) => zAngle(b[k])),
 				needleV: [0, 0, 0],
 				reel: zAngle(b[BONE.reelA]),
+				vane: yAngle(b[BONE.spinVane]),
 				lid: b[BONE.lid] ? b[BONE.lid][13] : 0,
 				birds,
 				spark: spark !== null,
@@ -275,6 +281,9 @@ export class Listener {
 			if (prev && gap > 0 && gap < 0.5) {
 				snap.needleV = snap.needles.map((a, i) => (a - prev.needles[i]) / gap);
 				this.reels = wrapAngle(snap.reel - prev.reel) / gap;
+				const vb = b[BONE.spinVane];
+				const vaneFitted = Boolean(vb && vb[13] > FLOOR + 0.4 && Math.hypot(vb[12] - WORKS.spinner.x, vb[14] - WORKS.spinner.z) < 0.25);
+				this.spinnerSpeed = vaneFitted ? clamp(Math.abs(wrapAngle(snap.vane - prev.vane)) / (gap * 2.5)) : 0;
 				const pb = prev.bones;
 				const rm = moved(pb[BONE.robotBody], b[BONE.robotBody]) + moved(pb[BONE.robotHead], b[BONE.robotHead]) + 0.5 * (moved(pb[ABONE.robotForeL], b[ABONE.robotForeL]) + moved(pb[ABONE.robotForeR], b[ABONE.robotForeR]));
 				this.robotMove = clamp((rm / gap) * 0.12);
@@ -292,7 +301,7 @@ export class Listener {
 				// (A scene's moments, `scene`, are heard only where `THORN_HEARD` gives one a sound: the other scenes' have
 				// no voice here yet, by `Beat`. A night visitor's eyes, `visitor`, are silent: what is heard of it is the fox.)
 				if (e.kind === 'step' || e.kind === 'splash' || e.kind === 'visitor') continue;
-				if (e.kind === 'scene' && (e.scene !== 'thorn' || !THORN_HEARD[e.beat])) continue;
+				if (e.kind === 'scene' && !((e.scene === 'thorn' && THORN_HEARD[e.beat]) || (e.scene === 'comfort' && e.beat === 'comfort_touch'))) continue;
 				if (this.heard.has(e)) continue;
 				this.heard.add(e);
 				if (e.time < stepT - 0.1 - (e.kind === 'key' ? 0 : lag)) continue;
@@ -315,6 +324,10 @@ export class Listener {
 					continue;
 				}
 				if (e.kind === 'scene') {
+					if (e.scene === 'comfort' && e.beat === 'comfort_touch') {
+						cues.push({ kind: 'robot-chime', at: at(robot), strength: 0.9, act: { delay, dur: 0.6 } });
+						continue;
+					}
 					// The thorn scene: the fox's voice from its head, its licks and tugs from its muzzle at the paw, the robot's
 					// from where it kneels (the thorn's tink from where it lands), each on the beat's clock.
 					const kind = THORN_HEARD[e.beat];
@@ -390,6 +403,9 @@ export class Listener {
 		const { night } = hour(d);
 		const dn = d > 36 ? d - DAY : d;
 
+		const rb = b[BONE.roofSheet];
+		const roofStands = Boolean(rb && rb[13] > FLOOR + 0.5 && Math.hypot(rb[12] - WORKS.roof.x, rb[14] - WORKS.roof.z) < 0.25);
+
 		const sf: SoundFrame = {
 			time,
 			hour: d / DAY,
@@ -438,6 +454,12 @@ export class Listener {
 			weather,
 			head,
 			strike: weather.strike ?? null,
+			works: {
+				roof: roofStands,
+				roofAt: at(ROOF_POS),
+				spinner: this.spinnerSpeed,
+				spinnerAt: at(SPINNER_POS),
+			},
 		};
 		return { frame: sf, cues };
 	}

@@ -8,6 +8,8 @@ import { type V3, cross, norm } from './math';
 export const YAW = Math.PI / 4;
 /** 30 degrees down: lines along the ground's axes climb one pixel for every two across. */
 export const PITCH = Math.PI / 6;
+/** The afternoon sun direction (unit vector), shared by engine, sky, plants, and world canopy layout. */
+export const SUN: V3 = norm([-0.62, 0.66, 0.42]);
 
 /**
  * The two frames the stills are rendered in. `aspect` is width over height; `halfH` is how many metres of the world
