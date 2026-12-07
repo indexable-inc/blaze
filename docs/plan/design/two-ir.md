@@ -2,10 +2,15 @@
 status: plan
 summary: "Blaze's 2-Flat-SoA-IR Architecture (untyped per-file flat SoA ZIR + unified two-stage typed SSA flat SoA SIL/AIR) plus an in-RAM DBSP/differential overlay over blaze-code-db and LtHash for < 1 ms live edits, a 3-phase strangler/whole-port execution plan with net-negative LOC deletion targets, and a differential blaze-sim DST oracle + bottom-up real-crate graduation ladder."
 date: 2026-12-07
-phase: unstarted
-unbuilt: [crates/blaze-zir, crates/blaze-air, crates/blaze-code-db/src/overlay.rs]
+phase: partial
+built: [crates/blaze-zir, crates/blaze-air, crates/blaze-code-db/src/diff_overlay.rs]
 ---
 # Two Flat-SoA IRs and an In-RAM Differential Overlay
+
+## Today
+
+- `crates/blaze-zir` and `crates/blaze-air` have initial implementations that the `blaze-two-ir` binary exercises. Integration into the main compiler pipeline remains planned.
+- Built: `crates/blaze-code-db/src/diff_overlay.rs` implements the differential overlay. Integration with the daemon, IDE, and REPL remains planned.
 
 ## Thesis
 
@@ -15,7 +20,7 @@ This spec defines Blaze's end-state compiler core: **exactly two immutable, zero
 
 1. **IR 1 — `ZIR` (`crates/blaze-zir`):** Untyped, per-file, flat SoA representation lowered directly from `crates/parser` tokens, with a cold item-relative span side-table, opaque macro-call nodes, and identical-format macro-expansion side-slabs. Zero dependency on types, name resolution, `cfg`, or other crates.
 2. **IR 2 — `SIL/AIR` (`crates/blaze-air` unified with `crates/blaze-lir`):** Unified typed SSA flat SoA buffer with **single-buffer, two-stage in-place lowering** — Stage A high-level ownership/place/region ops checked in-place by borrowck, moveck, drop elaboration, and O(1) typed lints, then lowered in-place to Stage B raw SSA ops consumed directly by `aegraph` (hot path) and TPDE `DirectFastIselSink` (cold path, `lir_op_allocs == 0`) — paired with check-once polymorphism, Swift-style witness tables, and PGO-guided hot specialization.
-3. **In-RAM Differential Overlay (`crates/blaze-code-db/src/overlay.rs`):** Thin DBSP Z-set overlay over persistent `crates/blaze-code-db` (`CodeDb`/`CodeDbTx`) and `crates/blaze-cas` (`LtHash`, `HomogeneousRibbon`, `PtrHash`, plain segments) delivering `< 1 ms` live daemon/IDE/REPL edit latency while preserving 100% stateless CAS durability and cold-restart determinism ([bottom.md](bottom.md)).
+3. **In-RAM Differential Overlay (`crates/blaze-code-db/src/diff_overlay.rs`):** Thin DBSP Z-set overlay over persistent `crates/blaze-code-db` (`CodeDb`/`CodeDbTx`) and `crates/blaze-cas` (`LtHash`, `HomogeneousRibbon`, `PtrHash`, plain segments) delivering `< 1 ms` live daemon/IDE/REPL edit latency while preserving 100% stateless CAS durability and cold-restart determinism ([bottom.md](bottom.md)).
 
 ---
 
@@ -198,7 +203,7 @@ Two zero-copy backend paths consume Stage B directly:
 
 ---
 
-## 4. In-RAM Differential Overlay over `blaze-code-db` + `LtHash` (`crates/blaze-code-db/src/overlay.rs`)
+## 4. In-RAM Differential Overlay over `blaze-code-db` + `LtHash` (`crates/blaze-code-db/src/diff_overlay.rs`)
 
 ### 4.1 Design Goal: `< 1 ms` Live Edits Without Weakening Stateless CAS
 
@@ -273,7 +278,7 @@ Each phase follows Rule 24 (**whole-ports**: once parity reaches 100%, delete th
 
 ### Phase 3 — Collapse `syntax` / `blaze-file-items` / `blaze-lower` / `blaze-surface` / `front2` into `ZIR` + Wire In-RAM Overlay
 
-- **Scope:** Implement `crates/blaze-zir` (`BZZIR01`) lowering directly from `crates/parser` events, and route `crates/blaze-expand` directly into identical-format `ZirSlab`s. Port `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` (`SEQ_DFA` + structural rules) onto `ZirView<'a>`. Implement and enable `crates/blaze-code-db/src/overlay.rs` (`DiffOverlay` + `LtHash` early cutoff) for daemon, IDE, and `blaze repl`.
+- **Scope:** Implement `crates/blaze-zir` (`BZZIR01`) lowering directly from `crates/parser` events, and route `crates/blaze-expand` directly into identical-format `ZirSlab`s. Port `crates/blaze-scope` (R1–R11 module cells), `crates/blaze-typeck`, and `crates/blaze-lint` (`SEQ_DFA` + structural rules) onto `ZirView<'a>`. Enable `crates/blaze-code-db/src/diff_overlay.rs` (`DiffOverlay` + `LtHash` early cutoff) for daemon, IDE, and `blaze repl`.
 - **Invariant checks:**
   - Byte-identical `ZirFile` across 1-thread vs N-thread execution; zero `item_sig_hash`/`item_body_hash` churn across formatting, comment, or item-reordering edits.
   - 100% pass rate on all R1–R11 randomized completion-order name-resolution DSTs.

@@ -41,7 +41,7 @@ use crate::{
             sig_fingerprint,
         },
         eliminate_redundant_checks, fuse_streams, hoist_loop_invariants, if_convert,
-        memopt::scalarize_small_memops, optimize_memory, plan_opportunistic_inlining,
+        memssa::{optimize_memssa, scalarize_small_memops}, plan_opportunistic_inlining,
         plan_ssa_regalloc, promote_heap_to_stack, propagate, rewrite_local_aos_to_soa,
         scalar_replace, schedule_dag, slp_vectorize, speculative_devirt, summarize_escape,
         superopt_a64, tail_duplicate_dispatch, thread_jumps, unroll_scalar_loops, unswitch_loops,
@@ -2772,7 +2772,7 @@ fn opt_optimize_body<A: Allocator + Copy>(
     }
     let stores = (0..cur.view().len()).filter(|&i| cur.view().op(i) == Op::Store).count();
     if has_loops || stores >= 2 {
-        cur = optimize_memory(cur.view(), alloc)?.func;
+        cur = optimize_memssa(cur.view(), alloc)?.func;
     }
     if has_loops && !cur.view().slots.is_empty() {
         let soa = rewrite_local_aos_to_soa(cur.view(), alloc)?;

@@ -39,7 +39,6 @@ blaze-cap	13
 blaze-cas	226
 blaze-causal	51
 blaze-cbor	27
-blaze-cc	8
 blaze-cert	468
 blaze-check	198
 blaze-cir	324
@@ -56,7 +55,6 @@ blaze-cond	116
 blaze-consteval	209
 blaze-core	925
 blaze-ctx	68
-blaze-cunit	41
 blaze-data	55
 blaze-deflate	228
 blaze-diag-parse	33
@@ -124,7 +122,6 @@ blaze-pins	1
 blaze-pqc	166
 blaze-preview	30
 blaze-proc-macro	421
-blaze-producers	25
 blaze-project	1
 blaze-project-ruby	84
 blaze-queue	9

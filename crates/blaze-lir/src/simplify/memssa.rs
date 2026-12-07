@@ -5699,6 +5699,9 @@ fn copy_inst_same_blocks<A: Allocator>(
 // ============================================================================
 
 #[cfg(test)]
+mod regression_tests;
+
+#[cfg(test)]
 mod tests {
     use blaze_own::testing::TestHeap;
 

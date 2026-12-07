@@ -73,7 +73,6 @@ use blaze_lir::{
     ifconv::{BranchProfile, IfConvOpts, IfConvTarget, if_convert, if_convert_with_opts},
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
     mach_egraph::{MachEGraphOpts, optimize_mach_egraph_hot},
-    memopt::{optimize_memory, scalarize_small_memops},
     modulo_sched::{ModuloSchedOpts, swing_modulo_schedule},
     pre::{PreOpts, eliminate_partial_redundancies_with_opts},
     prefetch::insert_software_prefetch,
@@ -86,6 +85,7 @@ use blaze_lir::{
         aegraph::{AegraphOpts, aegraph_optimize},
         coalesce_cfg, dead, dead_strip_assumes,
         licm::hoist_loop_invariants,
+        memssa::{optimize_memssa, scalarize_small_memops},
         propagate,
         reg_budget::RegBudget,
         scalar_replace,
@@ -1211,10 +1211,10 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         }
     }
 
-    // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-memopt SROA/jump-thread
+    // Stage 1c: Alias-aware Memory LICM + Dead Store Elimination + post-MemorySSA SROA/jump-thread
     // cleanup + Loop Fusion & 2D Interchange.
     if has_loops || store_count(st.view()) >= 2 || st.plants(MidendPass::OptimizeMemory) {
-        let o = st.ran(MidendPass::OptimizeMemory, optimize_memory(st.view(), alloc))?;
+        let o = st.ran(MidendPass::OptimizeMemory, optimize_memssa(st.view(), alloc))?;
         let mem_changed = o.stats.loads_hoisted > 0 || o.stats.dead_stores_eliminated > 0;
         if mem_changed || st.plants(MidendPass::OptimizeMemory) {
             st.take(MidendPass::OptimizeMemory, o.func)?;
@@ -1271,7 +1271,7 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         if has_loops {
             if machine.arch == Arch::Arm64 {
                 // Retry GEMM recognition only when intervening passes (`unswitch_loops`,
-                // `if_convert`, `optimize_memory`, `fuse_adjacent_loops`, or
+                // `if_convert`, `optimize_memssa`, `fuse_adjacent_loops`, or
                 // `interchange_and_tile_loops`) actually modified the IR after Stage 1b-0's
                 // initial `optimize_gemm_loops` scan.
                 if !did_gemm && gemm_ir_changed {

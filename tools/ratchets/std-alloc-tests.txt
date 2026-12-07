@@ -38,7 +38,6 @@ blaze-cad-poly	1	0	0	0	0	0	0	0	0	0
 blaze-cad-print	3	0	0	0	0	0	0	0	0	0
 blaze-cas	110	0	0	552	20	0	2	0	0	0
 blaze-cbor	3	0	0	0	0	0	1	0	0	0
-blaze-cc	6	0	0	1	0	0	0	0	0	0
 blaze-cert	7	0	0	2	0	0	0	0	0	2
 blaze-check	2	0	0	31	0	0	48	0	0	0
 blaze-cli	1645	29	0	937	365	102	10	7	0	0
@@ -50,7 +49,6 @@ blaze-cond	1	0	0	0	0	0	0	0	0	0
 blaze-consteval	88	0	0	16	0	0	0	0	0	0
 blaze-core	654	0	0	964	425	108	38	5	0	0
 blaze-ctx	1	0	5	3	0	0	0	0	0	0
-blaze-cunit	2	0	0	0	0	0	0	0	0	0
 blaze-data	7	0	0	3	0	0	2	0	0	0
 blaze-deflate	10	0	0	3	0	0	0	0	0	0
 blaze-diag-parse	1	0	0	0	0	0	0	0	0	0

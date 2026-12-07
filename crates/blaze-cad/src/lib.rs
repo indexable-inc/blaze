@@ -205,21 +205,8 @@ pub enum ModelError {
     Png(PngError),
 }
 
-macro_rules! enum_from {
-    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        $(
-            impl core::convert::From<$ty> for $name {
-                #[inline]
-                fn from(v: $ty) -> Self {
-                    Self::$variant(v)
-                }
-            }
-        )+
-    };
-}
-
 // `?` on a layer's error gives the model's: one error type for an author to match.
-enum_from!(ModelError {
+blaze_own::enum_from!(ModelError {
     Cad(CadError),
     Compile(CompileError),
     Eval(EvalError),

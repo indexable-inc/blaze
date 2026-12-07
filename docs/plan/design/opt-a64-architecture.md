@@ -7,7 +7,7 @@ date: 2026-11-26
 
 ## Architecture Overview (4 Pillars Shipped)
 
-All four V3 architectural pillars are built, wired end-to-end, and verified on Apple Silicon (`aarch64-apple-darwin`) and `blaze-zstd`, replacing legacy u32-disassembling `mach_a64.rs` (`-9,523` lines deleted) and duplicated `memopt.rs` passes (`-2,314` lines deleted):
+All four V3 architectural pillars are built, wired end-to-end, and verified on Apple Silicon (`aarch64-apple-darwin`) and `blaze-zstd`, replacing legacy u32-disassembling `mach_a64.rs` (`-9,523` lines deleted) and duplicated memory optimization passes (`-2,314` lines deleted):
 
 1. **Guaranteed RVO Destination-Passing Lowering (`crates/blaze-build/src/walk.rs`)**:
    - Fresh uninitialized `Stmt::Let` bindings (`Pat::Bind { by_ref: false }`, `!let_owns_parts`, `Repr::Agg` with `size > 0`, exact `expr_repr == local_repr`) pass the local's slot directly into `[c; N]` (`Repeat`) and `Copy`/no-drop aggregate constructors, eliminating `temp -> local` `Op::Memcpy` and stack-frame bloat at the source.
@@ -15,7 +15,7 @@ All four V3 architectural pillars are built, wired end-to-end, and verified on A
 
 2. **Unified MemorySSA (`crates/blaze-lir/src/simplify/memssa.rs`)**:
    - Single canonical home for alias partitioning (proven non-escaping `Op::Slot` byte intervals `[lo, hi)` + disjoint-base Rust alias proofs vs Escaped/Heap `MemVersion` chain + loop-header `MemPhi` barriers), store-to-load forwarding (exact interval + uniform-byte `Memset` constant folding), Dead-Store Elimination, dead-temp bulk-copy elision + slot compaction, and `DataAddr`/noalias Memory LICM hoisting.
-   - Replaced and deleted `-2,314` lines of duplicated forwarding/bulk-copy logic in `crates/blaze-lir/src/simplify/memopt.rs`.
+   - Unified forwarding and bulk-copy optimization under MemorySSA.
 
 3. **Pure-SSA Typed SoA AArch64 Machine IR (`crates/blaze-emit/src/opt/{mfunc,misel,mopt,msched,mra,memitter,mfmt}.rs`)**:
    - **`mfunc.rs`**: Flat bump-allocated SoA SSA `MFunc<'a>` with typed AArch64 `MOp` (including `CarryAddSub` for `adc`/`adcs`/`sbc`/`sbcs`), `VReg(u32)` (`Gpr32`/`Gpr64`/`Fp32`/`Fp64`/`Vec128`/`Nzcv`), explicit `VFlag`, distinct `PReg::Sp` vs `PReg::Xzr` (excluding `X18` on macOS, enabling `X29`+`X30` in 28-GPR zero-call leaf frames), `MNote` reloc/trap/unwind/jump-table attachments on `MInst` IDs, fallthrough-safe backward-branch-target 16-byte loop alignment, structural verifier `mverify(&MFunc)`, and 1-pass `mencode` with `Branch14`/`Branch19` range relaxation for >32 KiB functions.

@@ -84,8 +84,8 @@ const FRONT_FIELDS: [&str; 8] =
     ["status", "summary", "date", "superseded_by", "unbuilt", "phase", "built", "switches"];
 /// Top-level directories whose paths a doc names in backticks; anything else in backticks is a
 /// command, a type or a relative path, not checked.
-const TREE: [&str; 12] =
-    ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "demo", "licenses", "scripts", "scripts-release"];
+const TREE: [&str; 11] =
+    ["crates", "harness", "tools", "docs", "site", "library", "vendor", ".github", "licenses", "scripts", "scripts-release"];
 /// Top-level repo roots checked in a `plan` doc's body and valid in its `unbuilt` list.
 const PLAN_ROOTS: [&str; 7] = ["crates", "scripts", "scripts-release", "tools", "pins", "library", "agents"];
 const PLAN_RATCHET: &str = "tools/ratchets/plan-frontmatter.txt";
@@ -1216,7 +1216,7 @@ fn plan_ratchet_after(docs: &[Doc], listed: &[String]) -> String {
 
 /// Whether `path` is a source file of blaze itself whose settings a person sets: under crates/
 /// or harness/, and not a test, a bench, an example, a build script or a frontend case (a
-/// program blaze builds, whose variables are its own). demo/ is left out for the same reason.
+/// program blaze builds, whose variables are its own).
 fn own_source(path: &str) -> bool {
     const OUT: [&str; 4] = ["/tests/", "/benches/", "/examples/", "/cases/"];
     path.ends_with(".rs")
@@ -1456,7 +1456,6 @@ fn selftest(p: &Patterns) {
             && !own_source("crates/a/tests/t.rs")
             && !own_source("crates/a/build.rs")
             && !own_source("harness/frontend/cases/c/main.rs")
-            && !own_source("demo/life/src/window.rs")
             && !own_source("scripts/src/bin/docs.rs"),
         "a setting is read by blaze's own non-test sources",
     );

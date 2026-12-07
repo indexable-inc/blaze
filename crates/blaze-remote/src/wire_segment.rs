@@ -108,20 +108,7 @@ pub enum WireSegmentError {
     Alloc(AllocFailure),
 }
 
-macro_rules! enum_from {
-    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        $(
-            impl core::convert::From<$ty> for $name {
-                #[inline]
-                fn from(v: $ty) -> Self {
-                    Self::$variant(v)
-                }
-            }
-        )+
-    };
-}
-
-enum_from!(WireSegmentError { Segment(StoreError), Alloc(AllocFailure) });
+blaze_own::enum_from!(WireSegmentError { Segment(StoreError), Alloc(AllocFailure) });
 
 impl fmt::Display for WireSegmentError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

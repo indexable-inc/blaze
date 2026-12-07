@@ -140,7 +140,7 @@ pub use simplify::{
     BvTranslationCert, BvTranslationVerdict, CertifiedParamProof, ParamProof, RewriteRuleReport,
     SemProofOutput, SemProofStats, aegraph, amac, apply_semantic_proofs, apply_semantic_proofs_auto,
     bce, bce_hoist, cert_validate, certified_opt, coldsplit, coro_opt, devirt, escape, gemm,
-    ifconv, jump_thread, licm, loopnest, mach_egraph, memopt, modulo_sched, prefetch, reg_budget,
+    ifconv, jump_thread, licm, loopnest, mach_egraph, modulo_sched, prefetch, reg_budget,
     rvsdg, sched, semproof, simd_idioms, slp, soa, stream_fusion, superopt, taildup, thread_jumps,
     unroll, unswitch, validate_pass_bv_lrat, vectorize, verify_optimizer_rewrite_suite,
 };

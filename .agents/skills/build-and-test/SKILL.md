@@ -89,9 +89,7 @@ the builds on behalf of the root coordinator (write-only coding lanes run none:
 with its own target directory, outputs kept outside `/tmp`, the disk watched (a 312 GB target filled
 it on 2026-11-13; the machine restarted under load on 2026-11-15). A measurement a claim rests on
 runs alone, since three runs at once made every number of a night unusable; it names the load it was
-taken under, and the edit-loop table compares base and new alternately in one window
-(`scripts/src/bin/bench_wave.rs` runs alternating isolated A/B trials and the rule 68 smoke in one
-command).
+taken under, and the edit-loop table compares base and new alternately in one window.
 
 See [docs/contributing.md#working-in-parallel](../../../docs/contributing.md#working-in-parallel).
 

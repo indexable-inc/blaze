@@ -33,7 +33,7 @@ const DOC: &str = r#"untyped: the function signatures whose error is untyped onl
                       whole from other crates as they stood at the base, less those moved out,
                       and no moved file holds more than it did (CI)
               write   write the list from the tree as it is
-              findings  print every site as a `blaze_script::finding` document (for `advise`)
+              findings  print every site as a `blaze_script::finding` document
     root      the checkout (".")
     base      the commit the change is against, or null: its list (`git show`) holds every
               row down, and the lines added since it (`git diff --unified=0`) name a crate's
@@ -234,7 +234,7 @@ impl Kind {
         }
     }
 
-    /// The kind as a finding (`blaze_script::finding`), for `advise`.
+    /// The kind as a finding (`blaze_script::finding`).
     const fn finding(self) -> finding::Kind {
         finding::Kind { name: self.name(), label: self.what(), rule: "19 errors-name-the-thing", instead: self.instead(), mechanical: false }
     }

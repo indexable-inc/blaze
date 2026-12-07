@@ -34,7 +34,7 @@ pub enum GltfIoError {
     OutOfBounds,
 }
 
-crate::enum_from!(GltfIoError { Alloc(AllocFailure) });
+blaze_own::enum_from!(GltfIoError { Alloc(AllocFailure) });
 
 /// One joint in a glTF skeleton hierarchy.
 pub struct JointDef<'a> {

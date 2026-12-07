@@ -37,7 +37,7 @@ blaze-lex.workspace = true
 # `reality`: the paths of the pins in a checkout (pins/README.md).
 blaze-pins.workspace = true
 edition.workspace = true
-# Canonical `.blaze/` checkout and home paths (`smoke`, `bench_wave`, `homes`).
+# Canonical `.blaze/` checkout and home paths (`smoke`, `homes`).
 blaze-paths.workspace = true
 
 [dev-dependencies]

@@ -55,20 +55,6 @@ pub use crate::rustfmt_diff::{ModifiedChunk, ModifiedLines};
 #[macro_use]
 mod utils;
 
-macro_rules! enum_from {
-    ($name:ident { $($variant:ident($ty:ty)),+ $(,)? }) => {
-        $(
-            impl core::convert::From<$ty> for $name {
-                #[inline]
-                fn from(v: $ty) -> Self {
-                    Self::$variant(v)
-                }
-            }
-        )+
-    };
-}
-pub(crate) use enum_from;
-
 pub mod ast;
 mod ast_pretty;
 mod attr;
@@ -224,7 +210,7 @@ const _: fn() = || {
     send_sync::<workspace::WorkspaceError>();
 };
 
-enum_from!(ErrorKind {
+blaze_own::enum_from!(ErrorKind {
     ModuleResolutionError(ModuleResolutionErrors),
     IoError(io::Error),
 });

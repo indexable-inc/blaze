@@ -60,7 +60,6 @@ blaze-own	65
 blaze-pg	2
 blaze-pqc	8
 blaze-proc-macro	117
-blaze-producers	13
 blaze-radix	5
 blaze-remote	45
 blaze-repl	13

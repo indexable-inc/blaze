@@ -9,8 +9,6 @@
 //!   [`NodeKind::Tile`], [`NodeKind::SoaField`]) with explicit uniformity and numeric contracts.
 //! - **Tree-level Combinator Fusion** ([`fuse`]): collapses `Map ∘ Filter ∘ Map ∘ Reduce`/`Scan`/`Zip`
 //!   chains into a single zero-allocation [`NodeKind::FusedPipeline`] loop + dead-node elimination.
-//! - **`blaze-cir` Bridge** ([`cir_bridge`]): unifies `blaze-cir` compute graphs as a front-end view
-//!   directly into `blaze-hlir` without duplicating backends.
 //! - **Direct CPU LIR Lowering** ([`lower_lir`]): lowers verified RVSDG into verified [`blaze_lir::Func`].
 //! - **Direct Structured GPU Lowering** ([`lower_gpu`]): emits structured **MSL** and **WGSL**
 //!   directly from RVSDG regions with zero Relooper and zero `goto` state machines.
@@ -25,7 +23,6 @@
 #![deny(blaze::implicit_allocator)]
 #![deny(blaze::process_static)]
 
-pub mod cir_bridge;
 pub mod fuse;
 pub mod ir;
 pub mod lower_gpu;
@@ -37,10 +34,6 @@ pub mod verify;
 #[cfg(test)]
 mod tests;
 
-pub use cir_bridge::{
-    CirBridgeError, CirElemOp, CirGraphSource, CirMonoidOp, CirNodeDesc, CirNumericPolicy,
-    CirOpDesc, CirScalarTy, CirShape, lower_cir_to_hlir,
-};
 pub use fuse::{FuseError, FusionStats, fuse_module};
 pub use ir::{
     AddrSpace, BinaryOp, EffectMask, FusedSink, FusedStage, GpuBuiltinKind, HlirFunc, HlirModule,

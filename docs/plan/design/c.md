@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "C in blaze without a build script. One pinned C toolchain shipped as records and run natively as blaze's own hermetic tool; a header is imported by a built-in macro whose expansion is a record of Rust declarations keyed by the headers it read; C sources are units compiled per file, lazily, to code records; existing crates' `cc` and `bindgen` calls are answered by the same machinery. Built, not wired: the declaration model and seam (crates/blaze-c) and the clang helper and its driver (crates/blaze-cc); the macro in expansion, C units and the existing-crate answers are not built."
+summary: "Hermetic C import and compilation design for Blaze. The declaration model and import seam exist in blaze-c. The planned toolchain helper would serve header reads through Blaze and produce declarations or code records."
 date: 2026-11-20
 ---
 # C in blaze
@@ -158,19 +158,7 @@ C4 is not expected to pass whole at first; it is there so "what is left out" is 
 worst header in common use and not an opinion. Each real-library failure gets a reduced header in
 the crate's tests (the standing rule for real-project bugs).
 
-**The harness** (crates/blaze-cc/src/ladder.rs, `process` kind tests): each rung runs the real
-helper over the real headers through `driver::run_native`, with a `HostView` reading the
-package's files (read only) from a directory named by `BLAZE_CC_LADDER` at build time, which
-holds `blaze-cfront`, `shelf/clang`, `shelf/sdk`, `ref-c-corpus` and `registry` (links). A rung
-whose helper or source is absent is skipped by name ("skipped: ... not set", "no helper at",
-"source not on disk at"); none passes without running. Each prints its read counts and census,
-asserts the lines its API must have (`fn ZSTD_compress`, `record 0 z_stream_s`, `macro str
-SQLITE_VERSION`, `fn PyArray_NDIM`, `macro slot PyArray_Type`, `macro addr Py_None`, ...), a
-least count of functions and constants, and for a compile rung (zstd's `entropy_common.c`,
-zlib's `adler32.c`, sqlite3.c) a Mach-O with `MH_SUBSECTIONS_VIA_SYMBOLS` or an ELF with
-`.text.` sections. Rungs written: zstd, zlib, lz4, sqlite, rocksdb `c.h`, blst, aws-lc `sha.h`,
-c-kzg, cpython, numpy. None has run: the helper is not built (pins/cfront.json `targets` is
-empty until the llvm workflow builds it).
+A future harness should exercise each rung against real headers and verify both emitted declarations and compiled object sections.
 
 C4's headers by a grep census: CPython 3.13 has 1042 function-like macros and 1002 `static
 inline` functions, numpy 151 and 303 + 44 table slots (`PyArray_API[n]`, `PyUFunc_API[n]`);
@@ -201,9 +189,7 @@ The two C4 designs:
 ## Order
 1. Built: the declaration model, its record and rendering, the import's key and read list, the
    `CFrontEnd` seam and the macro's grammar, sans-IO, in `crates/blaze-c`.
-2. Built, not wired: the toolchain side in `crates/blaze-cc` (the helper in `helper/`, the wire
-   in `wire.rs` version 2, the machine in `job.rs`, `ClangFrontEnd` in `front.rs`), pinned by
-   `pins/cfront.json`. No crate outside blaze-c and blaze-cc depends on them.
+2. Implement and wire the toolchain helper and its driver.
 3. The built-in macro wired into expansion; the first real import (tempo's rocksdb `c.h`),
    compared with what bindgen writes for the same header.
 4. Units as tasks and code records; the symbol index; `run` on a C function.
@@ -213,10 +199,7 @@ The two C4 designs:
 ## The toolchain side (D174)
 
 ### The decision: a helper linked to clang, not the clang binary
-blaze runs the pinned clang natively, in its own process, as **blaze-cfront**: a small C++
-program linked to the pinned build's clang libraries (crates/blaze-cc/helper, built by llvm.py
-with `"cfront": true`, pinned in pins/cfront.json, put on the shelf by toolchain_cut as
-`<shelf>/cfront/<sha256>/blaze-cfront`). It runs clang's own driver and its cc1 job in process,
+The design runs pinned clang natively in its own process as **blaze-cfront**, a small C++ program linked to clang libraries. The proposed artifact is described by `pins/cfront.json` and staged by `toolchain_cut` as `<shelf>/cfront/<sha256>/blaze-cfront`. It runs clang’s own driver and its cc1 job in process,
 over a virtual file system whose only source is blaze: each stat or open is a message on bstd's
 served channel, answered from the roots, and so recorded, found or missing. It is one process per
 task: a crash fails that task (rule 20).
@@ -288,15 +271,14 @@ keyed by digest, so two Xcode versions build different bytes.
   one concept, rule 30), a planted-bug home in `Mounts` (the job plants `DropsDotDot` in its own
   copy of the walk), and a root kind for the SDK read from the machine (decision 1: it is a
   `Tree` with its digest computed at the read, not a record).
-- **Environment**: cleared. Arguments: exactly `flags::args`, listed with why in
-  crates/blaze-cc/src/flags.rs: `--no-default-config` (no `clang.cfg` from beside the
+- **Environment**: cleared. Arguments include `--no-default-config` (no `clang.cfg` from beside the
   binary), `-no-canonical-prefixes`, the target and `-isysroot /sdk` or `--sysroot=/sdk`,
   `-fdebug-compilation-dir=/package` and the coverage twin, `-gno-record-gcc-switches`, no
   colour, `-fmessage-length=0`, `-fno-crash-diagnostics` (no reproducer written to a temporary
-  folder), `-ffunction-sections -fdata-sections -fno-common -fPIC` (checked in flags.rs; on Mach-O clang sets `MH_SUBSECTIONS_VIA_SYMBOLS` itself, which the ladder's
+  folder), `-ffunction-sections -fdata-sections -fno-common -fPIC` (on Mach-O clang sets `MH_SUBSECTIONS_VIA_SYMBOLS` itself, which the ladder's
   compile rungs assert in the object's header). `__DATE__`, `__TIME__` and `__TIMESTAMP__` are
-  fixed by `-D` (flags.rs `FIXED`); there is no clock.
-- **The OS hold, before the first message** (helper/main.cpp `confine`): macOS, `sandbox_init`
+  fixed by `-D`; there is no clock.
+- **The OS hold, before the first message**: macOS, `sandbox_init`
   with `(version 1)(deny default)(allow sysctl-read)(allow signal (target self))` (a private
   API, rule 45; the ladder's rungs are the test that its symbol exists, as a Hello saying
   Seatbelt); Linux, `PR_SET_NO_NEW_PRIVS`, a Landlock ruleset handling every file right with no
@@ -309,7 +291,7 @@ keyed by digest, so two Xcode versions build different bytes.
 - What the base crates lack: bstd's `RunSpec` has no sandbox field (the helper confines
   itself), and `RunChild::recv_message` takes `alloc`'s `Vec`, not blaze-own's.
 
-### The wire (crates/blaze-cc/src/wire.rs and helper/wire.h, version 2, big-endian)
+### Proposed wire protocol (version 2, big-endian)
 Each message is a 4-byte length, then the body, on the served channel (fd 3). From the helper:
 `Hello{version, confinement}`, `Look{id, op: stat|read|list, guest path}`, `Out{object|decls,
 bytes}` (pieces of at most 1 MiB), `Done{errors}`, `Diagnostic{level, clang's id, offset, guest
@@ -320,7 +302,7 @@ admitted by its root; a read that meets a directory is a directory seen (clang o
 candidate without a stat first). The file's digest is blaze's (the driver hashes what it sends);
 it is not on the wire.
 
-### The helper (crates/blaze-cc/helper: CMakeLists.txt, wire.h, main.cpp)
+### Proposed helper
 - **Linked**: clangFrontend, clangCodeGen, clangDriver, clangParse, clangSema, clangAnalysis,
   clangAST, clangASTMatchers, clangEdit, clangLex, clangBasic, clangSerialization,
   clangSupport; LLVM's AArch64 and X86 targets, Core, Support, Option, MC, TargetParser,
@@ -354,7 +336,7 @@ it is not on the wire.
 - **Nothing ambient**: no environment read, no clock, no thread, descriptor 3 only; the exit
   status names the class of a stop (2 wire, 3 confinement, 4 job, 5 driver, 6 front end).
 
-### The machine (crates/blaze-cc/src/job.rs) and the driver
+### Proposed job and driver
 `Job::new(JobOpts)`, `step(now, Event)`, `next_effect`, `next_deadline`, `state`, `finish`: it
 spawns, checks the greeting, admits each lookup against the roots before it is answered
 (`NotUnderRoot` otherwise), caps looks, file sizes and output, and ends in `Finished{errors,
@@ -365,7 +347,7 @@ null, its own group and the strongest parent-death signal. Planted bugs (forgets
 `..`) are caught by the simulation's oracle.
 
 ### The declaration dump: `cfront-decls 2`
-Not clang's JSON AST: a line format of blaze's (crates/blaze-cc/src/decls.rs), one line per
+Not clang's JSON AST: a line format of blaze's, one line per
 call of blaze-c's `DeclsBuilder`, so the model (crates/blaze-c/src/model.rs) is the one
 statement of what a front end gives and the format is its spelling; ids are positional. Its
 lines and the model's columns:
@@ -392,11 +374,10 @@ Linux's `struct __va_list`), which has no header, so `__builtin_va_list` lowers 
 unexpressible row there. `DeclsReader` is a codec (`feed` → `Progress`, then `finish`), proven
 invariant under how the bytes are split.
 
-### The front end (crates/blaze-cc/src/front.rs `ClangFrontEnd`)
+### Proposed front end
 blaze-c's `CFrontEnd` over one decls `Job`: each Look becomes an ask of the import (a place's
 search is one folder), so the import's read list holds every probe clang made, present or
-absent. It lives in blaze-cc because blaze-c depends on base crates alone. What the seam lacks,
-met in front.rs and to be moved into blaze-c: a directory ask and a listing (a stat of a root
+absent. The import seam needs: a directory ask and a listing (a stat of a root
 is a directory, any other missing stat `NotAFile`; a listing is refused, `TOOL_LIST`); a typed
 fault for the tool (the job's refusals arrive as diagnostics with codes at or above `TOOL`); a
 separate SDK root; one `RelPath` for both crates; one read list (the job's duplicates the

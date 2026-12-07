@@ -5,7 +5,6 @@
 # crate	sites
 bgit	98
 blaze-cas	438
-blaze-cc	51
 blaze-cli	5932
 blaze-cli-spec	343
 blaze-code-db	137
@@ -16,7 +15,6 @@ blaze-ladder	3881
 blaze-launcher	10
 blaze-lint	648
 blaze-proc-macro	1028
-blaze-producers	17
 blaze-project-ruby	8
 blaze-ssh	19
 blaze-tokens	42

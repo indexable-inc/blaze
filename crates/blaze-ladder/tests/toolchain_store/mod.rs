@@ -1,6 +1,6 @@
-//! The std world, made ONCE per machine and read by every test binary: the toolchain's crate
-//! records in a plain store under the cargo target dir, keyed by everything they are a
-//! function of (lane TS1, wave 2311; the fixture-cost job, wave 1119).
+//! The std world, made once per test binary on this machine and read across its processes:
+//! the toolchain's crate records in a plain store under the cargo target dir, keyed by
+//! everything they are a function of (lane TS1, wave 2311; the fixture-cost job, wave 1119).
 //!
 //! WHY: a test that calls `Toolchain::open` + `Inputs::new` + `inputs.resolve` solves every
 //! toolchain crate (core, alloc, std, bstd and the ~60 crates under them) from source,
@@ -11,8 +11,8 @@
 //!
 //! THE FLOOR (rule 67): the toolchain's records are a pure function of the pinned shelf, the
 //! code that makes them and the crate inputs this harness builds, so they are made once per
-//! machine. A test that finds them pays: the shelf's manifest and packs mapped and verified,
-//! one walk of the `names` producer row per process, the store opened, three sections per
+//! binary on this machine. A test that finds them pays: the shelf's manifest and packs mapped
+//! and verified, the running image's linker build id read in place, the store opened, three sections per
 //! toolchain crate read in place, and its OWN crate solved. The floor is that program crate's
 //! solve plus the reads; today's cost is the whole toolchain's solve (~15 s). The guard
 //! (tests/fixture_cost.rs) prints the construction's time beside the program solve's and their
@@ -25,14 +25,14 @@
 //! ([`shelf_dir`]), read-only. A key no longer made leaves its directory: removing the base
 //! removes them all (the target dir's own lifetime).
 //!
-//! THE KEY ([`world_key`], rule 21): the shelf id ([`PINNED`]), the `names` producer row
-//! (blaze-producers' digest of the source closure of the crates naming `names`: blaze-scope,
-//! whose `resolve_by_records`, `names_record::encode` and `items_record::encode_with` make
-//! every byte stored here, and blaze-world, blaze-drive; D105), and every field of every
+//! THE KEY ([`world_key`], rule 21): the shelf id ([`PINNED`]), the running test binary's full
+//! linker build id ([`bstd::host::build_id_self`]), and every field of every
 //! toolchain `CrateInput` this harness solves (name, key, edition, implicit, root, package
 //! directory, features, dependencies, cfg: what src/crates.rs derives from the shelf, its
 //! `TRIPLE` and its `PROFILE`). The program crate is not in it: the toolchain's records do not
-//! read it (they are solved without it, [`toolchain_only`]). Each section's key adds the
+//! read it (they are solved without it, [`toolchain_only`]). A rebuilt binary has another
+//! build id and re-makes the world; an unchanged binary reads it across processes without
+//! walking workspace source. A binary without a build id is refused. Each section's key adds the
 //! crate's key and the section's name; an expansion's adds the call's key. A `done` key, put
 //! in the same commit, says every crate of the world was written.
 //!
@@ -57,7 +57,6 @@ use std::time::{Duration, Instant};
 use blaze_cas::Key;
 use blaze_cas::plain::{Driven, Lent, LentError, Namespace, Settings, Tag};
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_ids::producer::Row;
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::crates::{CratesError, DirShelf, Inputs, Texts, Toolchain, UserCrate};
 use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};
@@ -76,8 +75,8 @@ use blaze_scope::task::Serial;
 use blaze_toolchain::{PINNED, ToolchainId};
 
 /// The domain every key of the test store is hashed under; a change of what a section holds
-/// that neither its record's form nor the `names` row says moves this name.
-const KEY_DOMAIN: &str = "blaze-ladder test store: the toolchain's world 2";
+/// that neither its record's form nor the binary's build id says moves this name.
+const KEY_DOMAIN: &str = "blaze-ladder test store: the toolchain's world 3";
 
 /// The environment variable that places the test store: read in [`store_base`] and nowhere
 /// else.
@@ -93,9 +92,6 @@ const SOLVE_WAIT: Duration = Duration::from_secs(600);
 /// The world key this process has seen made (written by it or found with its `done`): the
 /// threads of one test binary make a world once, and a later construction skips the check.
 static MADE: Mutex<Option<ContentId>> = Mutex::new(None);
-
-/// The `names` producer row, walked once per process ([`names_row`]).
-static NAMES_ROW: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
 /// The toolchain shelf this harness reads: `$HOME/.blaze/toolchain`, the installed one,
 /// read-only. The one place a test's shelf is named.
@@ -132,15 +128,8 @@ pub enum TestStoreError {
     /// A toolchain crate has a build script's outputs: the key does not cover them, so it is
     /// refused here, never keyed without them.
     Script { krate: &'static str },
-    /// The workspace file or directory at `path` (relative to the workspace root) could not be
-    /// read for the producer walk.
-    ProducerFile { path: String, why: std::io::Error },
-    /// A directory entry under `dir` has a name that is not UTF-8.
-    ProducerName { dir: String },
-    /// The producer walk refused.
-    Producers { why: blaze_producers::Refused<'static> },
-    /// The walk could not say the `names` row.
-    NamesRow { why: blaze_producers::Refused<'static> },
+    /// The running test binary has no linker build id to key its records by.
+    BuildId(bstd::host::NoBuildId),
     /// The test store at `root` refused.
     Store { root: PathBuf, why: LentError },
     /// The by-records solve of the toolchain stopped at crate `krate`.
@@ -173,10 +162,7 @@ impl core::fmt::Display for TestStoreError {
             TestStoreError::Toolchain { shelf, why } => write!(f, "the toolchain at {shelf}: {why}"),
             TestStoreError::Crates(why) => write!(f, "the program's crates: {why}"),
             TestStoreError::Script { krate } => write!(f, "the toolchain crate `{krate}` has a build script's outputs, which the test store's key does not cover"),
-            TestStoreError::ProducerFile { path, why } => write!(f, "the producer walk, reading `{path}`: {why}"),
-            TestStoreError::ProducerName { dir } => write!(f, "the producer walk: an entry of `{dir}` has a name that is not UTF-8"),
-            TestStoreError::Producers { why } => write!(f, "the producer walk: {why}"),
-            TestStoreError::NamesRow { why } => write!(f, "the `names` producer row: {why}"),
+            TestStoreError::BuildId(why) => write!(f, "the test world's code identity: {why}"),
             TestStoreError::Store { root, why } => write!(f, "the test store at {}: {why}", root.display()),
             TestStoreError::Solve { krate, why } => write!(f, "the toolchain's by-records solve, at crate `{krate}`: {why:?}"),
             TestStoreError::Program { why } => write!(f, "the program crate over the toolchain's records: {why:?}"),
@@ -285,77 +271,11 @@ impl TestStore {
     }
 }
 
-/// The `names` producer row (D105): blaze-producers' walk over this workspace, its files read
-/// here, once per process. The rows' digests are the product's code identity of a producer;
-/// the `names` row covers the crates whose functions make every record this store holds.
-pub fn names_row(alloc: Alloc<'static>) -> Result<[u8; 32], TestStoreError> {
-    let mut kept = NAMES_ROW.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(row) = *kept {
-        return Ok(row);
-    }
-    let row = walk_names_row(alloc)?;
-    *kept = Some(row);
-    Ok(row)
-}
-
-fn walk_names_row(alloc: Alloc<'static>) -> Result<[u8; 32], TestStoreError> {
-    use blaze_producers::{Digest, Entry, Step, Walk};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut walk = Walk::new(alloc);
-    loop {
-        // The step's path, owned, so the walk can be answered.
-        let (list, path) = match walk.next().map_err(|why| TestStoreError::Producers { why })? {
-            Step::Done => break,
-            Step::Read(path) => (false, path.to_owned()),
-            Step::List(path) => (true, path.to_owned()),
-        };
-        let place = root.join(&path);
-        if !list {
-            let bytes = match std::fs::read(&place) {
-                Ok(bytes) => Some(bytes),
-                Err(why) if why.kind() == std::io::ErrorKind::NotFound => None,
-                Err(why) => return Err(TestStoreError::ProducerFile { path, why }),
-            };
-            walk.read(bytes.as_deref()).map_err(|why| TestStoreError::Producers { why })?;
-            continue;
-        }
-        let dir = match std::fs::read_dir(&place) {
-            Ok(dir) => dir,
-            Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
-                walk.listed(None).map_err(|why| TestStoreError::Producers { why })?;
-                continue;
-            }
-            Err(why) => return Err(TestStoreError::ProducerFile { path, why }),
-        };
-        let mut found: Vec<(String, bool)> = Vec::new();
-        for entry in dir {
-            let entry = entry.map_err(|why| TestStoreError::ProducerFile { path: path.clone(), why })?;
-            let name = entry.file_name().into_string().map_err(|_| TestStoreError::ProducerName { dir: path.clone() })?;
-            // A symbolic link answers for what it points at (`Entry`'s contract).
-            let is_dir = std::fs::metadata(entry.path()).map_err(|why| TestStoreError::ProducerFile { path: format!("{path}/{name}"), why })?.is_dir();
-            found.push((name, is_dir));
-        }
-        let entries: Vec<Entry<'_>> = found.iter().map(|(name, is_dir)| Entry { name: name.as_str(), is_dir: *is_dir }).collect();
-        walk.listed(Some(&entries)).map_err(|why| TestStoreError::Producers { why })?;
-    }
-    let digests = walk.finish().map_err(|why| TestStoreError::Producers { why })?;
-    for (row, digest) in digests.rows {
-        if !matches!(row, Row::Names) {
-            continue;
-        }
-        return match digest {
-            Digest::Source(digest) => Ok(digest),
-            Digest::Refused(why) => Err(TestStoreError::NamesRow { why }),
-        };
-    }
-    unreachable!("blaze-producers' rows hold `names` (Row::FROM_SOURCE)")
-}
-
 /// The key of the toolchain's world: everything its records are a function of (the module's
 /// docs, THE KEY). `toolchain` is the crates as [`toolchain_only`] gives them.
-pub fn world_key(shelf: ToolchainId, names_row: &[u8; 32], toolchain: &[CrateInput<'_>]) -> ContentId {
+pub fn world_key(shelf: ToolchainId, build_id: &[u8], toolchain: &[CrateInput<'_>]) -> ContentId {
     let mut h = Hasher::new(KEY_DOMAIN);
-    h.part(&shelf.0).part(names_row).part(&(toolchain.len() as u64).to_le_bytes());
+    h.part(&shelf.0).part(build_id).part(&(toolchain.len() as u64).to_le_bytes());
     for c in toolchain {
         h.part(c.name.as_bytes()).id(&c.key.0);
         h.part(format!("{:?}", c.edition).as_bytes()).part(format!("{:?}", c.implicit).as_bytes());
@@ -631,7 +551,10 @@ pub fn front_over_records(shelf_dir: &str, user: &'static UserCrate<'static>, al
     let crates: &'static [CrateInput<'static>] = Vec::leak(inputs.crates());
     let sysroot = without_program(sysroot_of(crates));
     let toolchain = toolchain_only(crates)?;
-    let world = world_key(PINNED, &names_row(alloc)?, toolchain);
+    let Some(build_id) = bstd::host::build_id_self() else {
+        return Err(TestStoreError::BuildId(bstd::host::NoBuildId));
+    };
+    let world = world_key(PINNED, build_id.as_bytes(), toolchain);
     let root = store_root(world)?;
 
     let reads: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
