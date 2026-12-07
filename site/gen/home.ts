@@ -580,6 +580,18 @@ const soundKey = (cls: string, inner: (icon: string) => string = (icon) => icon)
 	) +
 	`</button>`;
 
+/**
+ * Ambient felt-piano toggle (client/lib/ambient-piano.ts drives every `button.piano-toggle` on the page):
+ * a crisp pixel eighth note on the same 12x10 grid as `soundKey`, with a subtle glowing pixel pulse while playing
+ * and a tiny mute cross when explicitly muted.
+ */
+const pianoKey = (cls: string, tip: 'data-tip' | 'title', inner: (icon: string) => string = (icon) => icon) =>
+	`<button class="piano-toggle ${cls}" type="button" aria-pressed="false" data-piano-state="idle" aria-label="Ambient felt piano · Click to play"${tip === 'data-tip' ? ' data-tip="piano"' : ' title="Ambient felt piano · Click to play"'}>` +
+	inner(
+		`<svg class="piano-icon" viewBox="0 0 12 10" width="24" height="20" aria-hidden="true" shape-rendering="crispEdges"><path class="piano-note" d="M4 1h5v1H4zM4 2h1v5H4zM8 2h1v2H8zM2 6h3v1H2zM1 7h4v2H1zM2 9h2v1H2z"/><path class="piano-pulse" d="M9 7h2v2H9z"/><path class="piano-cross" d="M8 6h1v1H8zM9 7h1v1H9zM10 8h1v1h-1zM10 6h1v1h-1zM8 8h1v1H8z"/></svg>`,
+	) +
+	`</button>`;
+
 function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'charter'): string {
 	const charter =
 		here === 'charter'
@@ -596,6 +608,7 @@ function renderBar(href: (p: string) => string, ycSvg: string, here: 'home' | 'c
     <nav class="bar-links" aria-label="Primary">
       ${charter}
       <a class="lnk hud-chip" href="https://github.com/indexable-inc/blaze" target="_blank" rel="noopener noreferrer">GitHub<span class="chip-ext" aria-hidden="true">↗</span></a>${here === 'home' ? `\n      ${soundKey('hud-chip bar-sound')}` : ''}
+      ${pianoKey('hud-chip bar-piano', here === 'home' ? 'data-tip' : 'title')}
     </nav>
   </header>`;
 }
@@ -818,7 +831,8 @@ export function renderHomeHtml(repoRoot: string, base: string, origin: string, f
 		railSep +
 		railLink('install', railMark(px('px-play', 5, 9)), 'Install') +
 		railSep +
-		soundKey('rail-sound', (icon) => railMark(icon));
+		soundKey('rail-sound', (icon) => railMark(icon)) +
+		pianoKey('rail-piano', 'data-tip', (icon) => railMark(icon));
 
 	/** The manual's contents: the seven entries as a menu. */
 	const contents = sections
@@ -1000,6 +1014,7 @@ ${renderDefs()}
 
 <div class="tip-pop" id="tip-pop" hidden role="tooltip"></div>
 <template data-tip-key="sound"><div>Sound: the fire, the rain and the machines. Off until you turn it on.</div></template>
+<template data-tip-key="piano"><div>Ambient felt piano · Click to play</div></template>
 <template data-tip-key="note-1"><div>Not instant. Really f<span class="scramble">****</span>ng fast.</div></template>
 <script type="application/json" id="film-script">${filmJson(film)}</script>
 </body>

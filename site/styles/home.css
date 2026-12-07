@@ -2155,3 +2155,35 @@ html.film-open, html.film-open body { overflow: hidden; }
   body:has(.print[data-live]) .hero .bar-sound { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; padding-inline: 10px; }
   .hero .bar-sound[aria-pressed="true"] { color: var(--flame); }
 }
+
+/* Ambient felt-piano toggle (client/lib/ambient-piano.ts drives every `button.piano-toggle`):
+   same pixel grid as `.print-sound`, always visible so visitors can start or mute the ambient piece at any time. */
+.piano-toggle { display: none; border: 0; border-radius: 0; margin: 0; padding: 0; background: none; color: inherit; cursor: pointer; }
+.piano-icon { display: block; fill: currentColor; }
+.piano-pulse, .piano-cross { display: none; }
+.piano-toggle[data-piano-state="muted"] .piano-note { opacity: 0.68; }
+.piano-toggle[data-piano-state="muted"] .piano-cross { display: inline; }
+.piano-toggle[aria-pressed="true"] .piano-pulse { display: inline; animation: piano-breathe 2.6s steps(2, end) infinite; }
+@keyframes piano-breathe {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .piano-toggle[aria-pressed="true"] .piano-pulse { animation: none; }
+}
+@media (min-width: 1180px) {
+  .home .rail-piano { display: grid; place-items: center; width: 40px; height: 34px; }
+  .rail-piano .piano-icon { width: 12px; height: 10px; }
+  .rail-piano:hover .rail-no { background: var(--flame); color: var(--on-flame); }
+  .rail-piano[aria-pressed="true"] .rail-no, .rail-piano[aria-pressed="true"]:hover .rail-no { background: var(--chip); box-shadow: 0 0 0 2px var(--chip); color: var(--flame); }
+  .rail-piano:focus-visible { outline-offset: -2px; }
+}
+@media (max-width: 1179.98px) {
+  .home .hero .bar-piano { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; padding-inline: 10px; }
+  .home .hero .bar-piano .piano-icon { width: 14px; height: 12px; }
+  .home .hero .bar-piano[aria-pressed="true"] { color: var(--flame); }
+}
+.charter .bar-piano { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; padding-inline: 10px; }
+.charter .bar-piano .piano-icon { width: 14px; height: 12px; }
+.charter .bar-piano[aria-pressed="true"] { background: var(--chip); box-shadow: var(--box); color: var(--flame); }
+.charter .bar-piano[aria-pressed="true"]:hover { background: var(--flame); color: var(--on-flame); }

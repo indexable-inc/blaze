@@ -58,6 +58,7 @@
  * `createHeroSound()` makes its own AudioContext, so call it inside a user gesture; scripts pass an
  * OfflineAudioContext. Buffers are made in slices with yields between (`ready`), so a click never blocks a frame.
  */
+import { type SharedAudioGraph, F_MAJOR_LYDIAN_SCALE, midiToFreq, playHarmonicTone } from '../audio-world';
 import { mulberry32 } from '../film-voices';
 import type { Beat, FoxAct } from './behave';
 import { BARK, GROWL, HAPPY, JUMP, SHAKE, SHIVER, SNEEZE, SNIFF, YAWN } from './foxacts';
@@ -299,6 +300,8 @@ export type HeroSound = {
 export type SoundOpts = {
 	/** A context to play into (an OfflineAudioContext for a render); by default a new AudioContext. */
 	ctx?: BaseAudioContext;
+	/** Shared live acoustic world (`audio-world.ts`): routes hero SFX into the same AudioContext, warm tape bus, and dark wooden hall as the ambient felt piano. */
+	shared?: SharedAudioGraph;
 	/** Only these families (a render's solo); all by default. */
 	only?: readonly Family[];
 	seed?: number;
@@ -585,29 +588,29 @@ const LETTERS: Letter[] = ROWS.flatMap((row, ri) => [...row].map((ch, ci) => ({ 
 /** The board's modes for a key: `j` spreads a value by a fraction at random (each variant its own). */
 function keyModes(cap: Keycap, row: number, u: number, r: Rand): { body: Mode[]; tick: Mode[] } {
 	const j = (x: number, s: number) => x * (1 + s * (r() * 2 - 1));
-	const m = (f: number, tau: number, a: number): Mode => ({ f: j(f, 0.03), tau: j(tau, 0.15), a: j(a, 0.2) });
+	const m = (f: number, tau: number, a: number): Mode => ({ f: j(f, 0.035), tau: j(tau, 0.15), a: j(a, 0.18) });
 	const edge = u * u;
 	switch (cap) {
 		case 'alpha':
 			return {
-				body: [m(112, 0.02, 0.3), m(205 * (1 + 0.06 * edge), 0.012, 1 - 0.3 * edge), m(400 + 25 * row, 0.008, 0.8 * (0.8 + 0.4 * (1 - edge))), m(560, 0.006, 0.6), m(CAP_HZ[row], 0.006, 1), m(1150, 0.004, 0.55)],
-				tick: [m(1750, 0.003, 1.1), m(2600, 0.002, 0.7), m(3600, 0.0013, 0.5), m(5200, 0.0008, 0.3)],
+				body: [m(118, 0.022, 0.38), m(215 * (1 + 0.05 * edge), 0.014, 1 - 0.25 * edge), m(390 + 22 * row, 0.009, 0.8 * (0.85 + 0.3 * (1 - edge))), m(560, 0.007, 0.55), m(CAP_HZ[row], 0.006, 0.78), m(1050, 0.004, 0.35)],
+				tick: [m(1450, 0.0026, 0.65), m(2150, 0.0018, 0.35), m(2850, 0.0011, 0.16)],
 			};
 		case 'space':
-			// A long bar: its own bending mode low, a long hollow under it, the case and desk answering more.
+			// A warm, velvety thocky spacebar: soft low resonance, zero metallic ping.
 			return {
-				body: [m(108, 0.026, 0.45), m(152, 0.022, 0.9), m(212, 0.016, 0.8), m(430, 0.011, 0.75), m(600, 0.007, 0.55), m(1050, 0.004, 0.35)],
-				tick: [m(1500, 0.0035, 1.3), m(2400, 0.0022, 0.8), m(3300, 0.0013, 0.45), m(4800, 0.0008, 0.2)],
+				body: [m(110, 0.028, 0.5), m(156, 0.022, 0.92), m(220, 0.017, 0.8), m(410, 0.011, 0.7), m(580, 0.007, 0.48), m(960, 0.004, 0.25)],
+				tick: [m(1320, 0.003, 0.7), m(1980, 0.002, 0.35), m(2650, 0.0011, 0.14)],
 			};
 		case 'enter':
 			return {
-				body: [m(110, 0.022, 0.35), m(186, 0.016, 1), m(370, 0.01, 0.75), m(610, 0.007, 0.9), m(1050, 0.004, 0.45)],
-				tick: [m(1650, 0.003, 1), m(2500, 0.002, 0.6), m(3400, 0.0013, 0.35), m(5000, 0.0008, 0.18)],
+				body: [m(114, 0.024, 0.42), m(192, 0.017, 1), m(365, 0.011, 0.72), m(590, 0.007, 0.78), m(980, 0.004, 0.32)],
+				tick: [m(1400, 0.0028, 0.62), m(2050, 0.0018, 0.32), m(2750, 0.0011, 0.12)],
 			};
 		case 'back':
 			return {
-				body: [m(112, 0.02, 0.3), m(196, 0.015, 0.9), m(385, 0.009, 0.75), m(650, 0.0065, 0.9), m(1100, 0.004, 0.45)],
-				tick: [m(1700, 0.003, 1), m(2600, 0.002, 0.65), m(3500, 0.0013, 0.4), m(5100, 0.0008, 0.2)],
+				body: [m(116, 0.022, 0.38), m(200, 0.016, 0.92), m(380, 0.01, 0.72), m(620, 0.0065, 0.76), m(1020, 0.004, 0.32)],
+				tick: [m(1420, 0.0026, 0.62), m(2100, 0.0018, 0.32), m(2800, 0.0011, 0.12)],
 			};
 	}
 }
@@ -620,39 +623,39 @@ function stemsOf(cap: Keycap, r: Rand): [number, number][] {
 /** Seconds of ring kept after a strike's start (each buffer ends faded, under -60 dB of its peak). */
 const RING = { alpha: 0.12, space: 0.2, enter: 0.16, back: 0.15 } as const;
 /**
- * A press (`hard` 0 soft .. 1 hard): the bottom-out at sample 0. Soft presses push a wider pulse (darker), hard ones
- * a narrower (a little more clack). The tactile bump is played separately (its lead varies with the press).
+ * A felt-damped key press (`hard` 0 soft .. 1 hard): warm wooden-desk thock with soft wool damping,
+ * rounded upper spectrum (<= 3 kHz) so typing sits peacefully under the ambient felt piano.
  */
 function pressOf(cap: Keycap, row: number, u: number, hard: number, sr: number, r: Rand): Float32Array {
 	const out = new Float32Array(Math.round(RING[cap] * sr));
 	const { body, tick } = keyModes(cap, row, u, r);
 	const stems = stemsOf(cap, r);
-	const wide = cap === 'space' ? 1.25 : 1;
-	collide(out, 0, sr, body, (0.00075 - 0.00025 * hard) * wide, 0.25, r, 1, stems);
-	// The pole on the nylon floor: a short hard tick, muted (lube, PBT, the foam under the plate).
-	collide(out, 0, sr, tick, 0.00018, 0.4, r, 0.7 + 0.4 * hard, stems);
-	grit(out, 0, sr, 0.0008, 900, 6000, 0.08 + 0.06 * hard, r);
+	const wide = cap === 'space' ? 1.3 : 1.08;
+	collide(out, 0, sr, body, (0.0009 - 0.00024 * hard) * wide, 0.2, r, 1, stems);
+	collide(out, 0, sr, tick, 0.00028, 0.28, r, 0.42 + 0.28 * hard, stems);
+	grit(out, 0, sr, 0.001, 500, 2900, 0.04 + 0.03 * hard, r);
+	biquad(out, 'lp', 3000, 0.55, sr);
 	return fadeOut(out, sr);
 }
-/** A release: the slider tops out against the housing's top (the return bump a few ms before): quieter, higher, shorter. */
+/** A release: gentle felt-damped return bump, warmer and softer. */
 function releaseOf(cap: Keycap, row: number, u: number, sr: number, r: Rand): Float32Array {
 	const out = new Float32Array(Math.round(RING[cap] * 0.8 * sr));
 	const { body, tick } = keyModes(cap, row, u, r);
 	const up = (ms: Mode[], f: number, a: number, tau: number) => ms.map((m) => ({ f: m.f * f, a: m.a * a, tau: m.tau * tau }));
-	// The return bump: a faint scuff of the legs back over the leaf.
 	const lead = Math.round((0.004 + 0.003 * r()) * sr);
-	grit(out, 0, sr, 0.0015, 600, 2400, 0.006, r);
-	// The board hears less of it (no finger pushing the cap into the plate); the cap and the top housing more.
-	const low = body.map((m, i) => ({ f: m.f * (i < 2 ? 1 : 1.12), a: m.a * (i < 2 ? 0.25 : 0.6), tau: m.tau * 0.7 }));
-	collide(out, lead, sr, low, 0.0005, 0.25, r, 0.3, stemsOf(cap, r));
-	collide(out, lead, sr, up(tick, 1.15, 1, 0.8), 0.0002, 0.4, r, 0.16, stemsOf(cap, r));
+	grit(out, 0, sr, 0.0015, 450, 2000, 0.004, r);
+	const low = body.map((m, i) => ({ f: m.f * (i < 2 ? 1 : 1.08), a: m.a * (i < 2 ? 0.25 : 0.5), tau: m.tau * 0.7 }));
+	collide(out, lead, sr, low, 0.0006, 0.22, r, 0.28, stemsOf(cap, r));
+	collide(out, lead, sr, up(tick, 1.08, 0.7, 0.75), 0.0003, 0.3, r, 0.1, stemsOf(cap, r));
+	biquad(out, 'lp', 2800, 0.55, sr);
 	return fadeOut(out, sr);
 }
-/** The tactile bump on the way down: the stem's legs over the leaf, lubed: a soft, dull, short scuff with a little body. */
+/** The tactile bump on the way down: soft, warm, lubed felt-switch scuff. */
 function bumpOf(sr: number, r: Rand): Float32Array {
 	const out = new Float32Array(Math.round(0.03 * sr));
-	grit(out, 0, sr, 0.002, 400, 2600, 0.12, r);
-	collide(out, 0, sr, [{ f: 760 * (0.9 + 0.2 * r()), tau: 0.003, a: 0.5 }, { f: 1600 * (0.9 + 0.2 * r()), tau: 0.0015, a: 0.3 }, { f: 300, tau: 0.004, a: 0.3 }], 0.0006, 0.4, r, 0.35);
+	grit(out, 0, sr, 0.002, 320, 2100, 0.08, r);
+	collide(out, 0, sr, [{ f: 620 * (0.92 + 0.16 * r()), tau: 0.0035, a: 0.5 }, { f: 1250 * (0.92 + 0.16 * r()), tau: 0.0018, a: 0.24 }, { f: 260, tau: 0.0045, a: 0.32 }], 0.0008, 0.3, r, 0.3);
+	biquad(out, 'lp', 2400, 0.55, sr);
 	return fadeOut(out, sr);
 }
 /** Fades the last 3 ms to nothing (a buffer that stops on a sample that is not zero clicks). */
@@ -663,46 +666,52 @@ function fadeOut(x: Float32Array, sr: number): Float32Array {
 }
 
 /**
- * A relay pulling in, for the page's menu (`HeroSound.ui`), peak 1. `select`, a choice taken: a faint tick as the
- * armature leaves its stop; 6 to 9 ms later it seats on the core, a hard short contact (the frame's and the contact
- * spring's bright modes, gone in a few milliseconds) with the contacts' bounce (three more touches, each weaker, within
- * 4 ms) over a dull knock of the housing (a low mode, 20 ms); then 35 to 55 ms on, the spring settles with a small
- * second tick. `tick`, the cursor moving: one small dry contact, no housing. Warmed by a gentle low-pass and the peaks
- * rounded (tanh), a little analog. Every number varies a few per cent with `r`, so each variant is its own.
+ * Handcrafted warm wooden/felt UI tones (`HeroSound.ui`), harmonized to F Major / Lydian:
+ * - `tick` (cursor move): delicate muted wooden key-cap tap with a whisper-soft Fmaj9 harmonic breath (no metallic ping).
+ * - `select` (choice taken): warm felt-marimba fifth/ninth double-stop over a soft wooden body knock, smoothly faded
+ *   and low-passed so it feels part of the same calm acoustic room as the felt piano.
  */
 function relayOf(sr: number, r: Rand, kind: UiKind): Float32Array<ArrayBuffer> {
-	const v = () => 0.9 + 0.2 * r();
-	const out = new Float32Array(Math.round((kind === 'select' ? 0.2 : 0.04) * sr));
-	/** One part of the sound, made alone and put in at its own peak, so the balance is set here and not by the modes' gains. */
-	const part = (fill: (x: Float32Array) => void, peak: number) => {
-		const x = new Float32Array(out.length);
-		fill(x);
-		let m = 0;
-		for (const s of x) m = Math.max(m, Math.abs(s));
-		if (m > 0) for (let i = 0; i < x.length; i++) out[i] += (x[i] / m) * peak;
+	const v = () => 0.96 + 0.08 * r();
+	const dur = kind === 'select' ? 0.34 : 0.075;
+	const out = new Float32Array(Math.round(dur * sr));
+	const addFeltNote = (midi: number, atSec: number, amp: number, tau: number) => {
+		const f0 = midiToFreq(midi) * (0.996 + 0.008 * r());
+		const o = Math.round(atSec * sr);
+		const attack = Math.max(1, Math.round(0.005 * sr));
+		for (let i = 0; o + i < out.length; i++) {
+			const u = i / sr;
+			const env = (i < attack ? i / attack : 1) * Math.exp(-u / tau);
+			const sig = Math.sin(TAU * f0 * u) + 0.24 * Math.sin(TAU * f0 * 2.001 * u) * Math.exp(-u / (tau * 0.45));
+			out[o + i] += amp * env * sig;
+		}
 	};
 	if (kind === 'tick') {
-		part((x) => collide(x, 0, sr, [{ f: 2600 * v(), tau: 0.0018, a: 1 }, { f: 4300 * v(), tau: 0.0012, a: 0.6 }, { f: 900 * v(), tau: 0.0025, a: 0.4 }], 0.0003, 0.3, r, 1), 0.8);
-		part((x) => grit(x, 0, sr, 0.0004, 1800, 8000, 1, r), 0.35);
+		// Soft wooden felt tap + tiny Fmaj9 upper-voice ghost (C5 / D5 / E5 / G5)
+		const notes = [72, 74, 76, 79];
+		const midi = notes[Math.floor(r() * notes.length)]!;
+		collide(out, 0, sr, [{ f: 420 * v(), tau: 0.004, a: 0.65 }, { f: 980 * v(), tau: 0.0022, a: 0.38 }], 0.0007, 0.22, r, 0.55);
+		grit(out, 0, sr, 0.0012, 350, 1900, 0.08, r);
+		addFeltNote(midi, 0.002, 0.34, 0.022);
+		biquad(out, 'lp', 2200, 0.55, sr);
 	} else {
-		const seat = Math.round((0.006 + 0.003 * r()) * sr);
-		const latch = seat + Math.round((0.035 + 0.02 * r()) * sr);
-		const bounce: [number, number][] = [
-			[0, 1],
-			[0.0011 * v(), 0.45],
-			[0.0025 * v(), 0.2],
-			[0.004 * v(), 0.07],
+		// Warm wooden body tap + open Fmaj9 / Lydian fifth-ninth felt-marimba bloom
+		const pairs: readonly [number, number][] = [
+			[65, 72], // F4 + C5
+			[69, 76], // A4 + E5
+			[67, 74], // G4 + D5
+			[60, 69], // C4 + A4
 		];
-		part((x) => grit(x, 0, sr, 0.0005, 2000, 7000, 1, r), 0.12);
-		part((x) => collide(x, seat, sr, [{ f: 1900 * v(), tau: 0.005, a: 1 }, { f: 3300 * v(), tau: 0.0035, a: 0.7 }, { f: 5200 * v(), tau: 0.002, a: 0.4 }], 0.00035, 0.35, r, 1, bounce), 0.75);
-		part((x) => collide(x, seat, sr, [{ f: 150 * v(), tau: 0.02, a: 1 }, { f: 430 * v(), tau: 0.009, a: 0.5 }], 0.0012, 0.2, r, 1), 0.55);
-		part((x) => grit(x, seat, sr, 0.0012, 1500, 9000, 1, r), 0.3);
-		part((x) => collide(x, latch, sr, [{ f: 2400 * v(), tau: 0.003, a: 1 }, { f: 4100 * v(), tau: 0.002, a: 0.6 }], 0.0003, 0.3, r, 1), 0.18);
+		const [root, top] = pairs[Math.floor(r() * pairs.length)]!;
+		collide(out, 0, sr, [{ f: 185 * v(), tau: 0.016, a: 0.85 }, { f: 440 * v(), tau: 0.007, a: 0.45 }], 0.0014, 0.18, r, 0.42);
+		grit(out, 0, sr, 0.0018, 280, 1600, 0.06, r);
+		addFeltNote(root, 0.003, 0.58, 0.095);
+		addFeltNote(top, 0.018 + 0.006 * r(), 0.42, 0.115);
+		biquad(out, 'lp', 2600, 0.55, sr);
 	}
-	biquad(out, 'lp', kind === 'select' ? 6500 : 8000, 0.6, sr);
 	let m = 0;
 	for (let i = 0; i < out.length; i++) {
-		out[i] = Math.tanh(1.8 * out[i]);
+		out[i] = Math.tanh(1.15 * out[i]);
 		m = Math.max(m, Math.abs(out[i]));
 	}
 	if (m > 0) for (let i = 0; i < out.length; i++) out[i] /= m;
@@ -783,15 +792,15 @@ function throat(sr: number, r: Rand, v: Throat): Float32Array {
 		let prev = 0;
 		let cur = Math.sin(th);
 		let tone = w[1] * cur;
-		// sin(k θ) by the recurrence, up to 9 kHz.
-		for (let k = 2; k <= H && k * f < 9000; k++) {
+		// Softened harmonic series capped at 3.2 kHz (warm, breathy, never raspy or buzzy).
+		for (let k = 2; k <= H && k * f < 3200; k++) {
 			const next = c2 * cur - prev;
 			prev = cur;
 			cur = next;
 			tone += w[k] * cur;
 		}
 		const air = valueAt(v.air, t);
-		const voiced = tone * (2 - j) * (odd ? 1 - 0.55 * v.rough : 1);
+		const voiced = tone * (2 - j) * (odd ? 1 - 0.35 * v.rough : 1);
 		src[i] = valueAt(v.amp, t) * ((1 - air) * voiced + air * (r() * 2 - 1) * (0.6 + 0.4 * Math.cos(th)));
 	}
 	const out = new Float32Array(n);
@@ -814,43 +823,45 @@ function throat(sr: number, r: Rand, v: Throat): Float32Array {
 			out[i] += y;
 		}
 	}
-	return out;
+	biquad(out, 'lp', 2800, 0.55, sr);
+	return fadeOut(out, sr);
 }
-/** A small hard contact (teeth meeting, a claw on stone, a lick's smack): a few short bright modes and a grain of grit. */
+/** A small soft contact (teeth meeting, a claw on stone, a lick's tap): warm damped modes with subtle air. */
 function tick(sr: number, r: Rand, modes: readonly number[], tau: number): Float32Array {
 	const x = new Float32Array(Math.round((tau * 8 + 0.004) * sr));
-	collide(x, 0, sr, modes.map((f, i) => ({ f: f * (0.9 + 0.2 * r()), tau: tau * (0.8 + 0.4 * r()), a: 1 / (1 + i) })), 0.00035, 0.4, r, 1);
-	grit(x, 0, sr, 0.0006, 1500, 8000, 0.3 * peakOf(x), r);
-	return x;
+	collide(x, 0, sr, modes.map((f, i) => ({ f: Math.min(2800, f * 0.72) * (0.94 + 0.12 * r()), tau: tau * (0.85 + 0.3 * r()), a: 1 / (1 + i) })), 0.00055, 0.28, r, 1);
+	grit(x, 0, sr, 0.0008, 800, 3200, 0.16 * peakOf(x), r);
+	return fadeOut(x, sr);
 }
-/** The short whines (each a few tenths of a second): a press noticed, the happy bounce's, a sleepy grumble, a dream's whimper. */
+/** The short whines: gentle, breathy vocal contours harmonized softly to F Major / Lydian so they blend with the piano. */
 type Whine = 'chirp' | 'happy' | 'sleepy' | 'whimper';
 export function whineOf(sr: number, r: Rand, kind: Whine): Float32Array {
-	const f = 0.88 + 0.24 * r();
-	const d = 0.9 + 0.2 * r();
+	const f = 0.98 + 0.04 * r();
+	const d = 0.92 + 0.16 * r();
 	const F = (t: number, a: number, b: number): { f: Knots; bw: number; g: number }[] => [
-		{ f: [[0, a], [t, b]], bw: 380, g: 1 },
-		{ f: [[0, 2500 * f]], bw: 500, g: 0.45 },
-		{ f: [[0, 4200]], bw: 800, g: 0.2 },
+		{ f: [[0, a], [t, b]], bw: 420, g: 1 },
+		{ f: [[0, 1850 * f]], bw: 560, g: 0.35 },
 	];
 	switch (kind) {
 		case 'chirp': {
-			// Up, curious, and a little down at the end.
+			// Curious warm rise along A4 -> D5 -> C5 (Fmaj9)
 			const T = 0.24 * d;
-			return throat(sr, r, { dur: T, f0: [[0, 620 * f], [T * 0.6, 1150 * f], [T, 980 * f]], amp: [[0, 0], [0.03, 0.8], [T * 0.5, 1], [T, 0]], air: [[0, 0.5], [T * 0.4, 0.25], [T, 0.4]], formants: F(T, 900, 1250), jitter: 0.01, rough: 0, tilt: 1.7 });
+			return throat(sr, r, { dur: T, f0: [[0, midiToFreq(69) * f], [T * 0.6, midiToFreq(74) * f], [T, midiToFreq(72) * f]], amp: [[0, 0], [0.035, 0.85], [T * 0.55, 1], [T, 0]], air: [[0, 0.55], [T * 0.4, 0.35], [T, 0.5]], formants: F(T, 850, 1150), jitter: 0.008, rough: 0, tilt: 2.1 });
 		}
 		case 'happy': {
-			const T = 0.13 * d;
-			return throat(sr, r, { dur: T, f0: [[0, 900 * f], [T * 0.6, 1300 * f], [T, 1150 * f]], amp: [[0, 0], [0.02, 1], [T, 0]], air: [[0, 0.35], [T, 0.4]], formants: F(T, 1100, 1200), jitter: 0.012, rough: 0, tilt: 1.8 });
+			// Gentle affectionate bounce on C5 -> E5 -> D5
+			const T = 0.14 * d;
+			return throat(sr, r, { dur: T, f0: [[0, midiToFreq(72) * f], [T * 0.6, midiToFreq(76) * f], [T, midiToFreq(74) * f]], amp: [[0, 0], [0.024, 1], [T, 0]], air: [[0, 0.45], [T, 0.5]], formants: F(T, 950, 1100), jitter: 0.008, rough: 0, tilt: 2.2 });
 		}
 		case 'sleepy': {
-			// Mouth shut: a low, nasal, breathy grumble falling away.
+			// Warm low breathy sigh on F4 -> D4
 			const T = 0.42 * d;
-			return throat(sr, r, { dur: T, f0: [[0, 340 * f], [T, 250 * f]], amp: [[0, 0], [0.08, 1], [T * 0.6, 0.7], [T, 0]], air: [[0, 0.7], [T, 0.8]], formants: [{ f: [[0, 650]], bw: 300, g: 1 }, { f: [[0, 1600]], bw: 500, g: 0.4 }], jitter: 0.02, rough: 0.2, tilt: 1.5 });
+			return throat(sr, r, { dur: T, f0: [[0, midiToFreq(65) * f], [T, midiToFreq(62) * f]], amp: [[0, 0], [0.09, 1], [T * 0.6, 0.7], [T, 0]], air: [[0, 0.72], [T, 0.82]], formants: [{ f: [[0, 600]], bw: 320, g: 1 }, { f: [[0, 1350]], bw: 520, g: 0.32 }], jitter: 0.014, rough: 0.1, tilt: 1.9 });
 		}
 		case 'whimper': {
-			const T = (0.16 + 0.1 * r()) * d;
-			return throat(sr, r, { dur: T, f0: [[0, 950 * f], [T * 0.45, 1250 * f], [T, 900 * f]], amp: [[0, 0], [0.03, 1], [T * 0.6, 0.6], [T, 0]], air: [[0, 0.45], [T, 0.55]], formants: F(T, 1000, 900), jitter: 0.02, rough: 0, tilt: 1.9 });
+			// Soft gentle sigh on A4 -> C5 -> G4
+			const T = (0.18 + 0.08 * r()) * d;
+			return throat(sr, r, { dur: T, f0: [[0, midiToFreq(69) * f], [T * 0.45, midiToFreq(72) * f], [T, midiToFreq(67) * f]], amp: [[0, 0], [0.035, 1], [T * 0.6, 0.6], [T, 0]], air: [[0, 0.52], [T, 0.6]], formants: F(T, 900, 820), jitter: 0.012, rough: 0, tilt: 2.2 });
 		}
 	}
 }
@@ -1210,18 +1221,21 @@ function pieceOf(x: Float32Array, sr: number, from: number, len: number, fade: n
 	return y;
 }
 
-/** The thorn landing: a tiny bright tink (two partials of a stiff splinter, rung a few milliseconds), then a fainter bounce. */
+/** The thorn landing: a tiny warm wooden-glass chime harmonized to F Lydian (E5 / A5), with a soft micro-bounce. */
 function tinkOf(sr: number, r: Rand): Float32Array {
-	const x = new Float32Array(Math.round(0.08 * sr));
-	const f = [4600 + 700 * r(), 6900 + 900 * r()];
-	for (const [at, g] of [[0, 1], [0.035 + 0.015 * r(), 0.3]]) {
+	const x = new Float32Array(Math.round(0.11 * sr));
+	const f0 = midiToFreq(76) * (0.98 + 0.04 * r()); // E5
+	const f1 = midiToFreq(81) * (0.98 + 0.04 * r()); // A5
+	for (const [at, g] of [[0, 1], [0.038 + 0.014 * r(), 0.28]]) {
 		const o = Math.round(at * sr);
+		const atk = Math.max(1, Math.round(0.002 * sr));
 		for (let i = 0; o + i < x.length; i++) {
 			const u = i / sr;
-			x[o + i] += g * Math.exp(-u / 0.005) * (Math.sin(TAU * f[0] * u) + 0.5 * Math.sin(TAU * f[1] * u));
+			const env = (i < atk ? i / atk : 1) * Math.exp(-u / 0.016);
+			x[o + i] += g * env * (Math.sin(TAU * f0 * u) + 0.32 * Math.sin(TAU * f1 * u) * Math.exp(-u / 0.008));
 		}
 	}
-	return x;
+	return fadeOut(x, sr);
 }
 
 /** A key's sounds: presses (soft and hard) and releases, variants of each. */
@@ -1343,7 +1357,7 @@ async function makeBufs(ctx: BaseAudioContext, r: Rand, yieldNow: () => Promise<
 		return stereo(seamless(make(n + fade, 0), n, fade), seamless(make(n + fade, 1), n, fade));
 	};
 
-	const noise = mono(white(S(6), r));
+	const noise = mono(toRms(pink(S(6), r), 0.32));
 	// Air: brown noise with some pink in it; the bands' low-passes shape it live.
 	const wind = loop2(11, (n) => {
 		const b = brown(n, r);
@@ -1534,8 +1548,10 @@ function groundAt(h: Head, u: number, d: number): Spot {
 }
 
 export function createHeroSound(o: SoundOpts = {}): HeroSound {
-	const own = !o.ctx;
-	const ctx: BaseAudioContext = o.ctx ?? new AudioContext({ latencyHint: 'interactive' });
+	const shared = o.shared ?? null;
+	const own = !o.ctx && !shared;
+	const isLive = own || Boolean(shared);
+	const ctx: BaseAudioContext = o.ctx ?? shared?.ctx ?? new AudioContext({ latencyHint: 'interactive' });
 	const rand = mulberry32(o.seed ?? 0x5eed);
 	// The fox's own stream: its sounds are made when wanted, and the scene's stream stays as it would be without them.
 	const foxRand = mulberry32(((o.seed ?? 0x5eed) ^ 0xf0c5) >>> 0);
@@ -1600,10 +1616,20 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const muteG = ctx.createGain();
 	const hideG = ctx.createGain();
 	glue.connect(limit).connect(level).connect(presLp).connect(split);
-	merge.connect(presG).connect(muteG).connect(hideG).connect(ctx.destination);
+	merge.connect(presG).connect(muteG).connect(hideG);
+	if (shared) {
+		// Unified acoustic world: hero SFX & ambience enter the same warm tape soft-clipper, limiter, and shared dark wooden hall as the ambient felt piano.
+		hideG.connect(shared.dryBus);
+		const hallBridge = ctx.createGain();
+		hallBridge.gain.value = 0.22;
+		hideG.connect(hallBridge).connect(shared.wetSend);
+	} else {
+		hideG.connect(ctx.destination);
+	}
 	// The page's menu (`ui`) joins at the limiter: past the glue, which a click would pump.
 	const uiIn = ctx.createGain();
 	uiIn.connect(limit);
+	const sharedWet = shared?.wetSend ?? wet;
 	/** The reader's presence: its target, the two smoothing stages (`p` is what is heard), and when it last moved. */
 	const pres = { target: 1, mid: 1, p: 1, at: 0, near: true, zeroSince: Number.NaN };
 	const presNow = () => {
@@ -1640,7 +1666,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	/** When the button's or the tab's fade-out ends (the clock may stop then). */
 	let quietAt = Number.POSITIVE_INFINITY;
 	let bufs: Bufs | null = null;
-	const yieldNow = () => (own ? new Promise<void>((res) => setTimeout(res, 0)) : Promise.resolve());
+	const yieldNow = () => (isLive ? new Promise<void>((res) => setTimeout(res, 0)) : Promise.resolve());
 	const nodes: AudioScheduledSourceNode[] = [];
 
 	const air = { fog: 0 };
@@ -1695,18 +1721,18 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const startable = (what: string, t: number) => {
 		if (!(Number.isFinite(t) && t >= 0)) throw new Error(`hero sound: ${what} scheduled at ${t} s (before the context's zero, or not a number)`);
 	};
-	/** One soft noise one-shot at `t` into `to` (see `Hit`). */
+	/** One soft organic noise one-shot at `t` into `to` (pre-baked pink noise, smooth non-clicking ramps, subtle ±3% filter jitter). */
 	const hit = (to: AudioNode, t: number, h: Hit, r: Rand = rand) => {
 		startable('a hit', t);
 		if (!bufs || !(h.gain * eventsK > 1e-5)) return;
 		const s = ctx.createBufferSource();
 		s.buffer = bufs.noise;
-		const attack = Math.max(0.001, h.attack ?? 0.001);
-		const lo = h.hp ?? 20;
-		const hi = Math.min(h.lp ?? 16000, 16000);
-		// Make up the band's loss against full-band white noise, so gains mean loudness.
+		const attack = Math.max(0.002, h.attack ?? 0.0025);
+		const lo = (h.hp ?? 20) * (0.96 + 0.08 * r());
+		const hi = Math.min((h.lp ?? 4800) * (0.96 + 0.08 * r()), 5200);
+		// Make up the band's loss softly so gains mean warm perceived loudness without sharp spikes.
 		const g = ctx.createGain();
-		const peak = h.gain * eventsK * Math.sqrt(16000 / Math.max(60, hi - lo));
+		const peak = h.gain * eventsK * Math.sqrt(5200 / Math.max(80, hi - lo));
 		g.gain.setValueAtTime(0, t);
 		g.gain.linearRampToValueAtTime(peak, t + attack);
 		g.gain.setTargetAtTime(0, t + attack, h.dur);
@@ -1869,22 +1895,40 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		count(`key-${cap}`);
 		strike(to, Math.max(ctx.currentTime + 0.002, t + 0.004 * spread()), cap, letter, clamp(k * (0.75 + 0.25 * rand())));
 	};
-	/** A dull knock on iron or glass: no ring. */
-	const knock = (to: AudioNode, t: number, k: number, body = 600) => {
-		hit(to, t, { dur: 0.003, attack: 0.001, hp: 400, lp: 2500, gain: 0.015 * k });
-		hit(to, t + 0.001, { dur: 0.012, attack: 0.002, lp: body, gain: 0.03 * k });
+	/** A warm damped wooden/iron body knock: rounded transient, soft organic resonance. */
+	const knock = (to: AudioNode, t: number, k: number, body = 520) => {
+		const v = 0.94 + 0.12 * rand();
+		hit(to, t, { dur: 0.005, attack: 0.002, hp: 280, lp: 1800, gain: 0.012 * k * v });
+		hit(to, t + 0.0015, { dur: 0.016, attack: 0.003, lp: body * v, gain: 0.026 * k * v });
 	};
-	/** A crackle: a sharp little click of a cell bursting, now and then two or three in a row, sometimes a soft pop under it. */
+	/** A cozy hearth crackle: soft warm wooden-ember snap, capped well below harsh hiss. */
 	const crackle = (to: AudioNode, t: number, k: number) => {
-		const lp = 2500 + rand() * 4500;
-		hit(to, t, { dur: 0.0004 + rand() * 0.0012, attack: 0.001, hp: 600, lp, gain: 0.02 * k });
-		if (rand() < 0.3) for (let i = 1; i <= 1 + Math.floor(rand() * 3); i++) hit(to, t + i * (0.006 + rand() * 0.02), { dur: 0.0005, attack: 0.001, hp: 800, lp, gain: 0.008 * k * rand() });
-		if (rand() < 0.25) hit(to, t, { dur: 0.006, attack: 0.0015, lp: 380, gain: 0.025 * k });
+		const lp = 1800 + rand() * 1900;
+		hit(to, t, { dur: 0.0008 + rand() * 0.0014, attack: 0.0018, hp: 480, lp, gain: 0.015 * k });
+		if (rand() < 0.28) for (let i = 1; i <= 1 + Math.floor(rand() * 2); i++) hit(to, t + i * (0.008 + rand() * 0.022), { dur: 0.0008, attack: 0.0018, hp: 620, lp, gain: 0.006 * k * rand() });
+		if (rand() < 0.25) hit(to, t, { dur: 0.008, attack: 0.002, lp: 340, gain: 0.02 * k });
 	};
-	/** A soft plop into water: a rounded tap and a hint of splash, no bubble's pitch. */
+	/** A serene organic water droplet: gentle F Major / Lydian bubble-bloom sine glide + whisper-soft surface tap. */
+	const DROP_NOTES = [77, 79, 81, 84] as const; // F5, G5, A5, C6
 	const plop = (to: AudioNode, t: number, k: number) => {
-		hit(to, t, { dur: 0.008 + rand() * 0.006, attack: 0.002, hp: 150, lp: 900 + rand() * 500, gain: 0.03 * k });
-		hit(to, t + 0.006, { dur: 0.004, attack: 0.002, hp: 1500, lp: 5000, gain: 0.004 * k });
+		const note = DROP_NOTES[Math.floor(rand() * DROP_NOTES.length)]!;
+		const f0 = midiToFreq(note) * (0.98 + 0.04 * rand());
+		const osc = ctx.createOscillator();
+		osc.type = 'sine';
+		osc.frequency.setValueAtTime(f0 * 0.78, t);
+		osc.frequency.exponentialRampToValueAtTime(f0 * 1.12, t + 0.055);
+		const g = ctx.createGain();
+		const peak = 0.018 * k * eventsK * (0.85 + 0.3 * rand());
+		if (peak > 1e-5) {
+			g.gain.setValueAtTime(0.0001, t);
+			g.gain.linearRampToValueAtTime(peak, t + 0.005);
+			g.gain.exponentialRampToValueAtTime(0.0001, t + 0.09);
+			osc.connect(g).connect(to);
+			osc.start(t);
+			osc.stop(t + 0.1);
+			osc.onended = () => g.disconnect();
+		}
+		hit(to, t, { dur: 0.01 + rand() * 0.006, attack: 0.003, hp: 140, lp: 850 + rand() * 350, gain: 0.02 * k });
 	};
 
 	type Voices = ReturnType<typeof build>;
@@ -1976,7 +2020,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const last: { s: SoundFrame | null } = { s: null };
 
 	// A page's clock asleep hears nothing (a render's context suspends itself each frame on purpose).
-	const live = () => v && bufs && started && (!own || ctx.state === 'running');
+	const live = () => v && bufs && started && (!isLive || ctx.state === 'running');
 
 	function frame(s: SoundFrame) {
 		if (!live() || !v || !bufs) return;
@@ -2344,38 +2388,37 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				keyAt(p.input, t, k, key);
 				break;
 			}
-			case 'press':
-				// The visitor's one key, firm.
-				keyAt(placeAt(here, t), t, 0.9 * k, { cap: 'enter' });
+			case 'press': {
+				// The visitor's press on terminal or firebox: warm felt keycap + gentle Fmaj9 wooden confirmation tone.
+				const dst = placeAt(here, t);
+				keyAt(dst, t, 0.8 * k, { cap: 'enter' });
+				const note = [65, 69, 72][Math.floor(rand() * 3)]!; // F4, A4, C5
+				playHarmonicTone(ctx, dst, sharedWet, { at: t + 0.004, midi: note, gain: 0.055 * k * eventsK, dur: 0.55, attack: 0.01, warmth: 0.78, wetSend: 0.38, rand });
 				break;
+			}
 			case 'spark': {
-				// A few dry crackles where the tail touches the terminal.
+				// Warm gentle ember crackles where the tail touches the terminal.
 				const p = placeAt(here, t);
-				for (let i = 0; i < 5; i++) crackle(p, t + rand() * 0.35, 0.5 * size(rand, 0.6, 2));
+				for (let i = 0; i < 4; i++) crackle(p, t + rand() * 0.32, 0.45 * size(rand, 0.6, 1.8));
 				break;
 			}
 			case 'fizz': {
-				// The splice shorting in the wet (sky.ts `Weather.fizz`), from the joint, quiet: at each crack (`act.ticks`,
-				// the second smaller) a sharp snap, then an arc's buzz (clicks at about the mains' 110 a second, uneven, thinning
-				// out over a fifth of a second) and the water on it sizzling off for half a second or so.
-				// A crack is heard from when it fell, or now if that is just past (the frame that saw it); one gone by more than
-				// a tenth of a second is not heard late (a render begun just after a fizz has one before its zero).
+				// The wet splice sizzling softly: warm filtered steam hiss + a few soft rounded sparks (never harsh static).
 				const now = ctx.currentTime + LEAD;
 				const p = placeAt(here, Math.max(t0, now));
 				(act?.ticks ?? [0]).forEach((pop, j) => {
 					const fell = t0 + pop;
 					if (!o.untrimmed && now - fell > 0.1) return;
 					const s0 = o.untrimmed ? fell : Math.max(fell, now);
-					const kk = k * (j ? 0.6 : 1);
-					hit(p, s0, { dur: 0.0015, attack: 0.0004, hp: 1400, lp: 9000, gain: 0.05 * kk }, fizzRand);
-					const n = Math.round(10 + 18 * kk * fizzRand());
-					let c = s0 + 0.004;
+					const kk = k * (j ? 0.55 : 0.85);
+					hit(p, s0, { dur: 0.003, attack: 0.002, hp: 600, lp: 3200, gain: 0.022 * kk }, fizzRand);
+					const n = Math.round(4 + 6 * kk * fizzRand());
+					let c = s0 + 0.01;
 					for (let i = 0; i < n; i++) {
-						hit(p, c, { dur: 0.0006 + 0.0008 * fizzRand(), attack: 0.0003, hp: 1000, lp: 6000 + 3000 * fizzRand(), gain: 0.022 * kk * (1 - i / n) ** 0.6 * (0.4 + 0.6 * fizzRand()) }, fizzRand);
-						c += (1 / 110) * (0.75 + 0.5 * fizzRand());
+						hit(p, c, { dur: 0.002 + 0.002 * fizzRand(), attack: 0.002, hp: 650, lp: 2400 + 1000 * fizzRand(), gain: 0.011 * kk * (1 - i / n) ** 0.7 * (0.5 + 0.5 * fizzRand()) }, fizzRand);
+						c += 0.018 * (0.75 + 0.5 * fizzRand());
 					}
-					hit(p, s0 + 0.002, { dur: 0.05 + 0.1 * kk, attack: 0.003, hp: 2000, lp: 7000, gain: 0.006 * kk }, fizzRand);
-					hit(p, s0 + 0.04, { dur: 0.18 + 0.12 * kk, attack: 0.06, hp: 3500, lp: 9000, lpTo: 4500, gain: 0.005 * kk }, fizzRand);
+					hit(p, s0 + 0.03, { dur: 0.16 + 0.1 * kk, attack: 0.04, hp: 1100, lp: 3400, lpTo: 1600, gain: 0.005 * kk }, fizzRand);
 				});
 				break;
 			}
@@ -2484,10 +2527,27 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 				hit(P.fox.input, t, { dur: 0.04, attack: 0.008, hp: 900, lp: 4000, gain: THORN_LEVEL.pull * k }, thornRand);
 				hit(P.fox.input, t + 0.08 + 0.04 * thornRand(), { dur: 0.1, attack: 0.03, hp: 1800, lp: 5500, gain: 0.5 * THORN_LEVEL.pull * k }, thornRand);
 				break;
-			// Heard as nothing: the fox answers a press in its own voice (`chirp`, from the simulation); the robot's
-			// response and the panel's relays have none.
-			case 'poke-fox':
-			case 'poke-robot':
+			case 'poke-fox': {
+				// Affectionate gentle F Major / Lydian felt-marimba two-note interval when the visitor pets/clicks the fox.
+				const pairs: readonly [number, number][] = [
+					[69, 72], // A4 -> C5
+					[67, 69], // G4 -> A4
+					[65, 69], // F4 -> A4
+				];
+				const [a, b] = pairs[Math.floor(fr() * pairs.length)]!;
+				playHarmonicTone(ctx, P.fox.input, sharedWet, { at: t, midi: a, gain: 0.062 * k * eventsK, dur: 0.5, attack: 0.01, warmth: 0.76, wetSend: 0.42, rand: fr });
+				playHarmonicTone(ctx, P.fox.input, sharedWet, { at: t + 0.095, midi: b, gain: 0.052 * k * eventsK, dur: 0.65, attack: 0.012, warmth: 0.8, wetSend: 0.48, rand: fr });
+				break;
+			}
+			case 'poke-robot': {
+				// Cozy hollow-wood + muted felt-bell open fifth (F3 + C4) when the visitor taps the robot.
+				const dst = P.robot.input;
+				knock(dst, t, 0.55 * k, 460);
+				const root = F_MAJOR_LYDIAN_SCALE[Math.floor(rand() * 3)]!; // F3, G3, or A3
+				playHarmonicTone(ctx, dst, sharedWet, { at: t + 0.005, midi: root, gain: 0.06 * k * eventsK, dur: 0.62, attack: 0.009, warmth: 0.82, wetSend: 0.36, rand });
+				playHarmonicTone(ctx, dst, sharedWet, { at: t + 0.014, midi: root + 7, gain: 0.036 * k * eventsK, dur: 0.52, attack: 0.012, warmth: 0.84, wetSend: 0.4, rand });
+				break;
+			}
 			case 'relay':
 				break;
 		}
@@ -2527,9 +2587,9 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		hp.Q.value = 0.6;
 		const lp = ctx.createBiquadFilter();
 		lp.type = 'lowpass';
-		lp.Q.value = 0.6;
-		lp.frequency.setValueAtTime(2400, t);
-		lp.frequency.exponentialRampToValueAtTime(450, t + glide);
+		lp.Q.value = 0.55;
+		lp.frequency.setValueAtTime(1400, t);
+		lp.frequency.exponentialRampToValueAtTime(340, t + glide);
 		const g = ctx.createGain();
 		const rise = 0.09;
 		const peak = UI_AIR * (0.85 + 0.3 * uiRand());
@@ -2572,13 +2632,16 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 	const asleep = () => ctx.state !== 'running';
 	let waking = false;
 	const govern = () => {
-		if (!own || !(ctx instanceof AudioContext) || !started || ctx.state === 'closed') return;
+		if (!(ctx instanceof AudioContext) || !started || ctx.state === 'closed') return;
 		const wall = performance.now() / 1000;
 		const p = presNow();
 		applyPresence(p, 0.05);
 		if (p < 5e-4) {
 			if (Number.isNaN(pres.zeroSince)) pres.zeroSince = wall;
 		} else pres.zeroSince = Number.NaN;
+		// When running on the shared audio world, never suspend the shared AudioContext (the ambient piano uses it);
+		// muteG / hideG / presG handle smooth silent fading for the scene independently.
+		if (!own) return;
 		const want = !muted && !hidden && (pres.target > 0 || pres.near || p >= 5e-4);
 		if (want && asleep() && !waking) {
 			waking = true;
@@ -2593,7 +2656,7 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 			if (wall > quietAt || presenceGone) void ctx.suspend();
 		}
 	};
-	const governor = own ? setInterval(govern, 50) : undefined;
+	const governor = own || shared ? setInterval(govern, 50) : undefined;
 
 	return {
 		ctx,
@@ -2608,10 +2671,10 @@ export function createHeroSound(o: SoundOpts = {}): HeroSound {
 		},
 		presence(p: number, near: boolean) {
 			const target = clamp(p);
-			if (own) presNow();
+			if (isLive) presNow();
 			pres.target = target;
 			pres.near = near || target > 0;
-			if (!own) {
+			if (!isLive) {
 				pres.mid = pres.p = target;
 				applyPresence(target, 0.001);
 			}

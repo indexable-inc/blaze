@@ -120,6 +120,8 @@ const U = { viewProj: 0, sunProj: 16, camRight: 32, camUp: 36, camFwd: 40, camPo
 const U_FLOATS = U.prints + PRINTS * 4;
 /** No footprints (a frame without them): all long gone. */
 const NO_PRINTS = new Float32Array(PRINTS * 4).fill(-1e9);
+/** Identity bone matrix (reused for absent bones with zero per-frame allocation). */
+const IDENT_M4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 const MAX_LIGHTS = 12;
 const SHADOW_SIZE = 2048;
 const MAX_DYN_CARDS = 96;
@@ -184,8 +186,11 @@ export class Engine {
 	}
 	private g0M: GPUBindGroup;
 	private mirCol: GPUTexture | null = null;
+	private mirColView: GPUTextureView | null = null;
 	private mirMark: GPUTexture | null = null;
+	private mirMarkView: GPUTextureView | null = null;
 	private mirDepth: GPUTexture | null = null;
+	private mirDepthView: GPUTextureView | null = null;
 	private vBuf: GPUBuffer;
 	private iBuf: GPUBuffer;
 	private pvBuf: GPUBuffer;
@@ -195,13 +200,20 @@ export class Engine {
 	private dynBuf: GPUBuffer;
 	private nCards: number;
 	private shadowTex: GPUTexture;
+	private shadowView: GPUTextureView;
 	private atlasTex: GPUTexture;
+	private nearestSamp: GPUSampler;
 	private col: GPUTexture | null = null;
+	private colView: GPUTextureView | null = null;
 	private mark: GPUTexture | null = null;
+	private markView: GPUTextureView | null = null;
 	private depth: GPUTexture | null = null;
+	private depthView: GPUTextureView | null = null;
 	private comp: GPUTexture | null = null;
+	private compView: GPUTextureView | null = null;
 	/** The thing under the pointer drawn alone (r8: 1 where any of it is), for its outline: SCENE `selV`. */
 	private sel: GPUTexture | null = null;
+	private selView: GPUTextureView | null = null;
 	/** A pick asked for (`pick`): the canvas pixel, and who waits for the answer. One buffer, one read at a time. */
 	private pickAsk: { x: number; y: number; wait: ((who: number) => void)[] } | null = null;
 	private pickBuf: GPUBuffer | null = null;
@@ -227,6 +239,12 @@ export class Engine {
 	private iw = 0;
 	private ih = 0;
 	private sunProj: M4;
+	private lastSunX = Number.NaN;
+	private lastSunY = Number.NaN;
+	private lastSunZ = Number.NaN;
+	private lastYaw = Number.NaN;
+	private lastPitch = Number.NaN;
+	private camAxes: { right: V3; up: V3; fwd: V3 } = cameraAxes(0, 0);
 	private query: GPUQuerySet | null = null;
 	private queryBuf: GPUBuffer | null = null;
 	private queryRead: GPUBuffer | null = null;
@@ -274,6 +292,8 @@ export class Engine {
 		this.dynBuf = d.createBuffer({ size: MAX_DYN_CARDS * 48, usage: B.VERTEX | B.COPY_DST });
 		const T = GPUTextureUsage;
 		this.shadowTex = d.createTexture({ size: [SHADOW_SIZE, SHADOW_SIZE], format: 'depth32float', usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
+		this.shadowView = this.shadowTex.createView();
+		this.nearestSamp = d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' });
 		const aw = model.atlas.width;
 		const ah = model.atlas.height;
 		this.atlasTex = d.createTexture({ size: [aw, ah], format: 'rgba8unorm', usage: T.TEXTURE_BINDING | T.COPY_DST | T.RENDER_ATTACHMENT });
@@ -326,13 +346,22 @@ export class Engine {
 		this.gScene = d.createBindGroup({
 			layout: pipes.lScene,
 			entries: [
-				{ binding: 0, resource: this.shadowTex.createView() },
+				{ binding: 0, resource: this.shadowView },
 				{ binding: 1, resource: d.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' }) },
 				{ binding: 2, resource: this.atlasTex.createView() },
 				{ binding: 3, resource: d.createSampler({ magFilter: 'linear', minFilter: 'linear' }) },
 			],
 		});
+		// Static uniform fields populated once instead of every frame.
+		this.uni[U.fire] = model.fire[0];
+		this.uni[U.fire + 1] = model.fire[1];
+		this.uni[U.fire + 2] = model.fire[2];
+		this.uni[U.fire + 3] = 0;
+		if (model.roof) this.uni.set(model.roof, U.roof);
 		this.sunProj = this.fitSun(SUN);
+		this.lastSunX = SUN[0];
+		this.lastSunY = SUN[1];
+		this.lastSunZ = SUN[2];
 		if (timing && d.features.has('timestamp-query')) {
 			this.query = d.createQuerySet({ type: 'timestamp', count: 2 });
 			this.queryBuf = d.createBuffer({ size: 16, usage: B.QUERY_RESOLVE | B.COPY_SRC });
@@ -415,32 +444,40 @@ export class Engine {
 		const T = GPUTextureUsage;
 		const mk = (format: GPUTextureFormat) => d.createTexture({ size: [w, h], format, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING | T.COPY_SRC });
 		this.col = mk('rgba8unorm');
+		this.colView = this.col.createView();
 		// (rgba16float: its w is the outline id plus 256 times the WHO, whole numbers: SCENE `markOf`.)
 		this.mark = mk(MARK_FORMAT);
+		this.markView = this.mark.createView();
 		this.depth = mk('depth32float');
+		this.depthView = this.depth.createView();
 		this.comp = mk('rgba8unorm');
+		this.compView = this.comp.createView();
 		this.sel = mk('r8unorm');
+		this.selView = this.sel.createView();
 		// The mirror image: the same size, so a pixel of it is a pixel of the water.
 		this.mirCol = mk('rgba8unorm');
+		this.mirColView = this.mirCol.createView();
 		this.mirMark = mk(MARK_FORMAT);
+		this.mirMarkView = this.mirMark.createView();
 		this.mirDepth = mk('depth32float');
+		this.mirDepthView = this.mirDepth.createView();
 		this.iw = w;
 		this.ih = h;
 		this.gCompose = d.createBindGroup({
 			layout: this.pipes.lCompose,
 			entries: [
-				{ binding: 0, resource: this.col.createView() },
-				{ binding: 1, resource: this.mark.createView() },
-				{ binding: 2, resource: this.depth.createView() },
-				{ binding: 3, resource: this.mirCol.createView() },
-				{ binding: 4, resource: this.sel.createView() },
+				{ binding: 0, resource: this.colView },
+				{ binding: 1, resource: this.markView },
+				{ binding: 2, resource: this.depthView },
+				{ binding: 3, resource: this.mirColView },
+				{ binding: 4, resource: this.selView },
 			],
 		});
 		this.gPresent = d.createBindGroup({
 			layout: this.pipes.lPresent,
 			entries: [
-				{ binding: 0, resource: this.comp.createView() },
-				{ binding: 1, resource: d.createSampler({ magFilter: 'nearest', minFilter: 'nearest' }) },
+				{ binding: 0, resource: this.compView },
+				{ binding: 1, resource: this.nearestSamp },
 			],
 		});
 	}
@@ -462,25 +499,62 @@ export class Engine {
 	private fill(view: View, f: Frame, env: Env, internal: [number, number]): boolean {
 		const [iw, ih] = internal;
 		const u = this.uni;
-		const { right, up, fwd } = cameraAxes(view.yaw, view.pitch);
+		if (view.yaw !== this.lastYaw || view.pitch !== this.lastPitch) {
+			this.camAxes = cameraAxes(view.yaw, view.pitch);
+			this.lastYaw = view.yaw;
+			this.lastPitch = view.pitch;
+		}
+		const { right, up, fwd } = this.camAxes;
 		const halfW = (view.halfH * iw) / ih;
 		u.set(ortho(view.centre, right, up, fwd, halfW, view.halfH, DEPTH_RANGE), U.viewProj);
-		this.sunProj = this.fitSun(env.sun);
+		if (env.sun[0] !== this.lastSunX || env.sun[1] !== this.lastSunY || env.sun[2] !== this.lastSunZ) {
+			this.sunProj = this.fitSun(env.sun);
+			this.lastSunX = env.sun[0];
+			this.lastSunY = env.sun[1];
+			this.lastSunZ = env.sun[2];
+		}
 		u.set(this.sunProj, U.sunProj);
-		u.set([...right, (2 * view.halfH) / ih], U.camRight);
-		u.set([...up, view.grid?.[0] ?? 0], U.camUp);
-		u.set([...fwd, DEPTH_RANGE], U.camFwd);
-		u.set([...view.centre, view.grid?.[1] ?? 0], U.camPos);
-		u.set([...env.sun, f.time], U.sunDir);
+		u[U.camRight] = right[0];
+		u[U.camRight + 1] = right[1];
+		u[U.camRight + 2] = right[2];
+		u[U.camRight + 3] = (2 * view.halfH) / ih;
+		u[U.camUp] = up[0];
+		u[U.camUp + 1] = up[1];
+		u[U.camUp + 2] = up[2];
+		u[U.camUp + 3] = view.grid?.[0] ?? 0;
+		u[U.camFwd] = fwd[0];
+		u[U.camFwd + 1] = fwd[1];
+		u[U.camFwd + 2] = fwd[2];
+		u[U.camFwd + 3] = DEPTH_RANGE;
+		u[U.camPos] = view.centre[0];
+		u[U.camPos + 1] = view.centre[1];
+		u[U.camPos + 2] = view.centre[2];
+		u[U.camPos + 3] = view.grid?.[1] ?? 0;
+		u[U.sunDir] = env.sun[0];
+		u[U.sunDir + 1] = env.sun[1];
+		u[U.sunDir + 2] = env.sun[2];
+		u[U.sunDir + 3] = f.time;
 		// (sunCol.w: how near the stroke whose bolt is drawn, 1 overhead to 0 at BOLT_FAR, for its size. skyCol.w: how
 		// bright the cloud is lit from inside by a stroke at any distance, 0..1: sheet lightning, and the far wood's
 		// glow and the pools' under a near one.)
-		const stk = env.weather.strike;
-		u.set([...env.sunCol, stk ? 1 - Math.min(1, Math.max(0, (stk.distance - 300) / (BOLT_FAR - 300))) : 0], U.sunCol);
-		u.set([...env.up, Math.min(1, env.weather.flash * 2.4)], U.skyCol);
-		u.set([...env.down, this.model.water], U.gndCol);
 		const w = env.weather;
-		u.set([w.windDir[0], w.windDir[1], f.wind * w.wind, w.windTurn ?? -1], U.wind);
+		const stk = w.strike;
+		u[U.sunCol] = env.sunCol[0];
+		u[U.sunCol + 1] = env.sunCol[1];
+		u[U.sunCol + 2] = env.sunCol[2];
+		u[U.sunCol + 3] = stk ? 1 - Math.min(1, Math.max(0, (stk.distance - 300) / (BOLT_FAR - 300))) : 0;
+		u[U.skyCol] = env.up[0];
+		u[U.skyCol + 1] = env.up[1];
+		u[U.skyCol + 2] = env.up[2];
+		u[U.skyCol + 3] = Math.min(1, w.flash * 2.4);
+		u[U.gndCol] = env.down[0];
+		u[U.gndCol + 1] = env.down[1];
+		u[U.gndCol + 2] = env.down[2];
+		u[U.gndCol + 3] = this.model.water;
+		u[U.wind] = w.windDir[0];
+		u[U.wind + 1] = w.windDir[1];
+		u[U.wind + 2] = f.wind * w.wind;
+		u[U.wind + 3] = w.windTurn ?? -1;
 		// (The lee follows the wind's direction, which drifts slowly: worked out again when it has turned TURN.)
 		if (this.leeTurns(w)) {
 			this.leeDir = Math.atan2(w.windDir[1], w.windDir[0]);
@@ -493,48 +567,142 @@ export class Engine {
 		this.onRopes?.(this.ropes, f.time);
 		// The weather and the hour as a mood (composeF): how cold and heavy (a storm), how much relief (the light back
 		// after rain, the ground still wet and shining), how hushed (fog), how dark.
-		u.set([w.gloom, Math.min(1, 0.8 * w.mist + 0.6 * w.wet * (1 - w.cloud) * (1 - Math.min(1, 4 * w.rain))), w.fog, env.night], U.mood);
+		u[U.mood] = w.gloom;
+		u[U.mood + 1] = Math.min(1, 0.8 * w.mist + 0.6 * w.wet * (1 - w.cloud) * (1 - Math.min(1, 4 * w.rain)));
+		u[U.mood + 2] = w.fog;
+		u[U.mood + 3] = env.night;
 		// (wx.x above 1: the sky opening after a near crack, Weather.pour; dropsOf reads it, all else clamps at 1.)
-		u.set([w.rain * (1 + 0.35 * w.pour), w.wet, w.pool, Math.min(1, w.fog + 0.5 * w.mist)], U.wx);
+		u[U.wx] = w.rain * (1 + 0.35 * w.pour);
+		u[U.wx + 1] = w.wet;
+		u[U.wx + 2] = w.pool;
+		u[U.wx + 3] = Math.min(1, w.fog + 0.5 * w.mist);
 		// (Two of the pad's hollows never dry, so there is always water to mirror in.)
 		// The mirror image costs a second pass: it is drawn only while the stone is wet, and eased in (wx2.w) from the
 		// plain water (sky and lamps) the two hollows that never dry show in fair weather.
 		const wetness = Math.max(w.wet, w.pool, w.rain);
 		const fade = this.model.mirror ? Math.min(1, Math.max(0, (wetness - 0.02) / 0.25)) : 0;
 		const mirror = fade > 0;
-		u.set([w.mist, env.cloudTravel, w.cloud, fade], U.wx2);
-		u.set([f.pointer[0], f.pointer[1], f.pointer[2], f.push], U.ptr);
-		u.set([iw, ih, 1 / iw, 1 / ih], U.res);
-		u.set(view.quiet ?? [0, 0, 1, 2], U.quiet);
-		for (let i = 0; i < 2; i++) u.set([...(f.spin?.[i] ?? [0, 0, 0.1]), 0], U.spin + i * 4);
+		u[U.wx2] = w.mist;
+		u[U.wx2 + 1] = env.cloudTravel;
+		u[U.wx2 + 2] = w.cloud;
+		u[U.wx2 + 3] = fade;
+		u[U.ptr] = f.pointer[0];
+		u[U.ptr + 1] = f.pointer[1];
+		u[U.ptr + 2] = f.pointer[2];
+		u[U.ptr + 3] = f.push;
+		u[U.res] = iw;
+		u[U.res + 1] = ih;
+		u[U.res + 2] = 1 / iw;
+		u[U.res + 3] = 1 / ih;
+		const q = view.quiet;
+		if (q) {
+			u[U.quiet] = q[0];
+			u[U.quiet + 1] = q[1];
+			u[U.quiet + 2] = q[2];
+			u[U.quiet + 3] = q[3];
+		} else {
+			u[U.quiet] = 0;
+			u[U.quiet + 1] = 0;
+			u[U.quiet + 2] = 1;
+			u[U.quiet + 3] = 2;
+		}
+		for (let i = 0; i < 2; i++) {
+			const sp = f.spin?.[i];
+			const o = U.spin + i * 4;
+			u[o] = sp ? sp[0] : 0;
+			u[o + 1] = sp ? sp[1] : 0;
+			u[o + 2] = sp ? sp[2] : 0.1;
+			u[o + 3] = 0;
+		}
 		// (w: a near stroke's light now, for the little that a flash is lifted above white and the wet ground's glints.)
-		const st = env.weather.strike;
-		const near = st ? env.weather.flash * (1 - Math.min(1, Math.max(0, (st.distance - 700) / 2500))) : 0;
-		u.set([this.hdr === 'on' ? 1 : 0, this.hdr === 'map' ? 1 : this.hdr === 'sim' ? 2 : 0, 0, near], U.hdr);
-		u.set([f.scroll, f.typed, (2 * this.model.radius) / SHADOW_SIZE, 0.5], U.misc);
-		u.set([view.shadow[0], env.shafts, view.shadow[1], view.shadow[2]], U.shade);
-		u.set([env.hover, this.plantSel ? 1 : 0, this.inkOff ? 1 : 0, 0], U.hover);
+		const near = stk ? w.flash * (1 - Math.min(1, Math.max(0, (stk.distance - 700) / 2500))) : 0;
+		u[U.hdr] = this.hdr === 'on' ? 1 : 0;
+		u[U.hdr + 1] = this.hdr === 'map' ? 1 : this.hdr === 'sim' ? 2 : 0;
+		u[U.hdr + 2] = 0;
+		u[U.hdr + 3] = near;
+		u[U.misc] = f.scroll;
+		u[U.misc + 1] = f.typed;
+		u[U.misc + 2] = (2 * this.model.radius) / SHADOW_SIZE;
+		u[U.misc + 3] = 0.5;
+		u[U.shade] = view.shadow[0];
+		u[U.shade + 1] = env.shafts;
+		u[U.shade + 2] = view.shadow[1];
+		u[U.shade + 3] = view.shadow[2];
+		u[U.hover] = env.hover;
+		u[U.hover + 1] = this.plantSel ? 1 : 0;
+		u[U.hover + 2] = this.inkOff ? 1 : 0;
+		u[U.hover + 3] = 0;
 		// The bolt (composeF): how bright its channel is now, its shape (a number from the stroke), and where across the
 		// picture it stands (`boltPlace`).
-		const place = st && w.bolt > 0 ? boltPlace(st.bearing, view.yaw, view.pitch) : { face: 0, x: 0 };
-		u.set([st ? w.bolt * place.face : 0, st ? (st.at * 0.6180339887) % 1 : 0, place.x, w.petals], U.hoverR);
-		u.set([...this.model.fire, 0], U.fire);
-		if (this.model.roof) u.set(this.model.roof, U.roof);
+		if (stk && w.bolt > 0) {
+			const place = boltPlace(stk.bearing, view.yaw, view.pitch);
+			u[U.hoverR] = w.bolt * place.face;
+			u[U.hoverR + 1] = (stk.at * 0.6180339887) % 1;
+			u[U.hoverR + 2] = place.x;
+		} else {
+			u[U.hoverR] = 0;
+			u[U.hoverR + 1] = stk ? (stk.at * 0.6180339887) % 1 : 0;
+			u[U.hoverR + 2] = 0;
+		}
+		u[U.hoverR + 3] = w.petals;
 		for (let i = 0; i < 16; i++) u[U.lit + i] = f.lit[i] ?? 0;
-		for (let i = 0; i < 6; i++) u.set(f.rings?.[i] ?? [0, 0, 0, 0], U.rings + i * 4);
-		for (let i = 0; i < 2; i++) u.set(f.walkers?.[i] ?? [0, 0, 0, -100], U.walk + i * 4);
+		for (let i = 0; i < 6; i++) {
+			const r = f.rings?.[i];
+			const o = U.rings + i * 4;
+			if (r) {
+				u[o] = r[0];
+				u[o + 1] = r[1];
+				u[o + 2] = r[2];
+				u[o + 3] = r[3];
+			} else {
+				u[o] = 0;
+				u[o + 1] = 0;
+				u[o + 2] = 0;
+				u[o + 3] = 0;
+			}
+		}
+		for (let i = 0; i < 2; i++) {
+			const wk = f.walkers?.[i];
+			const o = U.walk + i * 4;
+			if (wk) {
+				u[o] = wk[0];
+				u[o + 1] = wk[1];
+				u[o + 2] = wk[2];
+				u[o + 3] = wk[3];
+			} else {
+				u[o] = 0;
+				u[o + 1] = 0;
+				u[o + 2] = 0;
+				u[o + 3] = -100;
+			}
+		}
 		u.set(f.prints ?? NO_PRINTS, U.prints);
 		for (let i = 0; i < MAX_LIGHTS; i++) {
 			const L = f.lights[i];
 			const o = U.lights + i * 8;
 			if (L) {
-				u.set([L.pos[0], L.pos[1], L.pos[2], L.radius, L.col[0], L.col[1], L.col[2], 0], o);
-			} else u.set([0, -100, 0, 0.001, 0, 0, 0, 0], o);
+				u[o] = L.pos[0];
+				u[o + 1] = L.pos[1];
+				u[o + 2] = L.pos[2];
+				u[o + 3] = L.radius;
+				u[o + 4] = L.col[0];
+				u[o + 5] = L.col[1];
+				u[o + 6] = L.col[2];
+				u[o + 7] = 0;
+			} else {
+				u[o] = 0;
+				u[o + 1] = -100;
+				u[o + 2] = 0;
+				u[o + 3] = 0.001;
+				u[o + 4] = 0;
+				u[o + 5] = 0;
+				u[o + 6] = 0;
+				u[o + 7] = 0;
+			}
 		}
 		for (let i = 0; i < BONES; i++) {
 			const b = f.bones[i];
-			if (b) u.set(b, U.bones + i * 16);
-			else u.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1], U.bones + i * 16);
+			u.set(b ?? IDENT_M4, U.bones + i * 16);
 		}
 		return mirror;
 	}
@@ -600,7 +768,7 @@ export class Engine {
 		{
 			const pass = enc.beginRenderPass({
 				colorAttachments: [],
-				depthStencilAttachment: { view: this.shadowTex.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+				depthStencilAttachment: { view: this.shadowView, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
 				...(timed ? { timestampWrites: { querySet: this.query!, beginningOfPassWriteIndex: 0 } } : {}),
 			});
 			pass.setBindGroup(0, this.g0);
@@ -631,10 +799,10 @@ export class Engine {
 			x1 = Math.min(iw, Math.ceil(x1) + 6); y1 = Math.min(ih, Math.ceil(y1) + 6);
 			const pass = enc.beginRenderPass({
 				colorAttachments: [
-					{ view: this.mirCol!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' },
-					{ view: this.mirMark!.createView(), clearValue: [0.5, 0.5, 0, 0], loadOp: 'clear', storeOp: 'discard' },
+					{ view: this.mirColView!, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' },
+					{ view: this.mirMarkView!, clearValue: [0.5, 0.5, 0, 0], loadOp: 'clear', storeOp: 'discard' },
 				],
-				depthStencilAttachment: { view: this.mirDepth!.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
+				depthStencilAttachment: { view: this.mirDepthView!, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
 			});
 			pass.setScissorRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
 			pass.setBindGroup(0, this.g0M);
@@ -662,10 +830,10 @@ export class Engine {
 		{
 			const pass = enc.beginRenderPass({
 				colorAttachments: [
-					{ view: this.col!.createView(), clearValue: [0.09, 0.19, 0.17, 1], loadOp: 'clear', storeOp: 'store' },
-					{ view: this.mark!.createView(), clearValue: [0.5, 0.5, 0, 0], loadOp: 'clear', storeOp: 'store' },
+					{ view: this.colView!, clearValue: [0.09, 0.19, 0.17, 1], loadOp: 'clear', storeOp: 'store' },
+					{ view: this.markView!, clearValue: [0.5, 0.5, 0, 0], loadOp: 'clear', storeOp: 'store' },
 				],
-				depthStencilAttachment: { view: this.depth!.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+				depthStencilAttachment: { view: this.depthView!, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
 			});
 			pass.setBindGroup(0, this.g0);
 			pass.setBindGroup(1, this.gScene);
@@ -691,7 +859,7 @@ export class Engine {
 		}
 		if (env.hover > 0) {
 			// The thing under the pointer alone, whole: compose draws its outline round this (SCENE `selV`).
-			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.sel!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.selView!, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
 			pass.setPipeline(p.sel);
 			pass.setBindGroup(0, this.g0);
 			pass.setVertexBuffer(0, this.vBuf);
@@ -714,7 +882,7 @@ export class Engine {
 			this.pickAt = { ox, oy, cx, cy, wait: ask.wait };
 		}
 		{
-			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.comp!.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
+			const pass = enc.beginRenderPass({ colorAttachments: [{ view: this.compView!, clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
 			pass.setPipeline(p.compose);
 			pass.setBindGroup(0, this.g0);
 			pass.setBindGroup(1, this.gCompose!);

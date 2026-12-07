@@ -32,6 +32,9 @@ import { BONE, DAY_DIAL, DESK, FLOOR, FOX, PLACES, ROBOT, WORLD_BONE } from './w
 type Rect = { left: number; top: number; width: number; height: number };
 type Shot = View & { upp: number; internal: [number, number] };
 
+/** Cached camera basis for the fixed hero isometric angle (avoiding per-frame trig & allocations). */
+const HERO_AXES = cameraAxes(YAW, PITCH);
+
 /**
  * The camera for a canvas of `cw` x `ch` CSS pixels in which the frame `name` occupies `rect`. `px` is the side of an
  * art pixel in CSS pixels, `artPx` in device pixels. `pan` moves the view, in art pixels and parts of one: the whole
@@ -52,10 +55,22 @@ function viewFor(name: FrameName, cw: number, ch: number, rect: Rect, px: number
 	// is left over slides the picture left and up, never the other way, so the spare column and row are enough.
 	const ia = Math.round((f.look[0] + dx * upp) / u) + Math.floor(pan[0]);
 	const ib = Math.round((f.look[1] - dy * upp) / u) + Math.ceil(pan[1]);
-	const slide: [number, number] = [Math.round((pan[0] - Math.floor(pan[0])) * artPx), Math.round((Math.ceil(pan[1]) - pan[1]) * artPx)];
-	const mod4 = (n: number) => ((n % 4) + 4) % 4;
-	const { right, up } = cameraAxes(YAW, PITCH);
-	return { centre: add(mulS(right, ia * u), mulS(up, ib * u)), halfH: (u * ih) / 2, yaw: YAW, pitch: PITCH, shadow: [artPx, slide[0], slide[1], 0], grid: [mod4(ia), mod4(-ib)], upp, internal: [iw, ih], quiet: rect.width > cw * 1.2 ? undefined : f.quiet };
+	const slide0 = Math.round((pan[0] - Math.floor(pan[0])) * artPx);
+	const slide1 = Math.round((Math.ceil(pan[1]) - pan[1]) * artPx);
+	const { right, up } = HERO_AXES;
+	const ax = ia * u;
+	const by = ib * u;
+	return {
+		centre: [right[0] * ax + up[0] * by, right[1] * ax + up[1] * by, right[2] * ax + up[2] * by],
+		halfH: (u * ih) / 2,
+		yaw: YAW,
+		pitch: PITCH,
+		shadow: [artPx, slide0, slide1, 0],
+		grid: [((ia % 4) + 4) % 4, ((-ib % 4) + 4) % 4],
+		upp,
+		internal: [iw, ih],
+		quiet: rect.width > cw * 1.2 ? undefined : f.quiet,
+	};
 }
 
 /** The view's slow drift and its lean after the pointer, in art pixels (and parts of one: viewFor makes it a glide). */
@@ -117,26 +132,79 @@ type Spot = { who: Who; at: V3 };
  */
 const WADE = 0.45;
 const waded: Record<string, { x: number; z: number; t: number; speed: number }> = {};
+const wadeRingPool: [number, number, number, number][] = [
+	[0, 0, 0, 0],
+	[0, 0, 0, 0],
+	[0, 0, 0, 0],
+	[0, 0, 0, 0],
+];
+const wadeRings: [number, number, number, number][] = [];
+const wadeWalkers: [[number, number, number, number], [number, number, number, number]] = [
+	[0, 0, 0, -100],
+	[0, 0, 0, -100],
+];
 function wade(frame: Frame, t: number, pool: number) {
-	const rings: [number, number, number, number][] = [];
-	for (const c of CLICKS) {
-		if (c.who === 'terminal') continue;
-		const [x, , z] = c.at;
-		const was = waded[c.who];
-		const dt = was ? t - was.t : 0;
-		const speed = was && dt > 0.001 && dt < 0.5 ? Math.hypot(x - was.x, z - was.z) / dt : was && dt === 0 ? was.speed : 0;
-		waded[c.who] = { x, z, t, speed };
+	wadeRings.length = 0;
+	let rAt: V3 | undefined;
+	let fAt: V3 | undefined;
+	for (let i = 0; i < CLICKS.length; i++) {
+		const c = CLICKS[i]!;
+		if (c.who === 'robot') rAt = c.at;
+		else if (c.who === 'fox') fAt = c.at;
+		else continue;
+		const x = c.at[0];
+		const z = c.at[2];
+		let was = waded[c.who];
+		if (!was) {
+			was = { x, z, t, speed: 0 };
+			waded[c.who] = was;
+		} else {
+			const dt = t - was.t;
+			const speed = dt > 0.001 && dt < 0.5 ? Math.hypot(x - was.x, z - was.z) / dt : dt === 0 ? was.speed : 0;
+			was.x = x;
+			was.z = z;
+			was.t = t;
+			was.speed = speed;
+		}
 		if (!inWater(x, z, pool)) continue;
 		const k = Math.floor(t / WADE);
-		const strength = Math.min(1, 0.12 + speed * 1.6);
-		for (let j = 0; j < 2; j++) rings.push([x, z, (k - j) * WADE, strength]);
+		const strength = Math.min(1, 0.12 + was.speed * 1.6);
+		for (let j = 0; j < 2 && wadeRings.length < wadeRingPool.length; j++) {
+			const slot = wadeRingPool[wadeRings.length]!;
+			slot[0] = x;
+			slot[1] = z;
+			slot[2] = (k - j) * WADE;
+			slot[3] = strength;
+			wadeRings.push(slot);
+		}
 	}
-	frame.rings = rings;
+	frame.rings = wadeRings;
 	// (And where the two stand, for the shadows they throw in the firebox's light.)
-	const of = (who: 'robot' | 'fox') => CLICKS.find((c) => c.who === who)?.at;
-	const r = of('robot');
-	const f = of('fox');
-	frame.walkers = [r ? [r[0], r[2], 0.3, FLOOR + 1.15] : [0, 0, 0, -100], f ? [f[0], f[2], 0.2, FLOOR + 0.5] : [0, 0, 0, -100]];
+	const rw = wadeWalkers[0];
+	if (rAt) {
+		rw[0] = rAt[0];
+		rw[1] = rAt[2];
+		rw[2] = 0.3;
+		rw[3] = FLOOR + 1.15;
+	} else {
+		rw[0] = 0;
+		rw[1] = 0;
+		rw[2] = 0;
+		rw[3] = -100;
+	}
+	const fw = wadeWalkers[1];
+	if (fAt) {
+		fw[0] = fAt[0];
+		fw[1] = fAt[2];
+		fw[2] = 0.2;
+		fw[3] = FLOOR + 0.5;
+	} else {
+		fw[0] = 0;
+		fw[1] = 0;
+		fw[2] = 0;
+		fw[3] = -100;
+	}
+	frame.walkers = wadeWalkers;
 }
 function spots(): Spot[] {
 	const of = (who: 'robot' | 'fox', rest: V3): V3 => CLICKS.find((c) => c.who === who)?.at ?? rest;
@@ -155,25 +223,40 @@ function spots(): Spot[] {
  * `aim` after each new step, `ease` before each frame drawn.
  */
 function calmer() {
-	const held: number[] = [];
-	const want: number[] = [];
+	const held = new Float32Array(36);
+	const want = new Float32Array(36);
+	let primed = false;
 	return {
 		aim(f: Frame) {
-			for (let i = 0; i < 12; i++) for (let c = 0; c < 3; c++) want[i * 3 + c] = f.lights[i]?.col[c] ?? 0;
+			for (let i = 0; i < 12; i++) {
+				const col = f.lights[i]?.col;
+				const j = i * 3;
+				want[j] = col ? col[0] : 0;
+				want[j + 1] = col ? col[1] : 0;
+				want[j + 2] = col ? col[2] : 0;
+			}
 		},
 		ease(f: Frame, dt: number) {
-			const k = 1 - Math.exp(-dt * 7);
+			if (!primed) {
+				held.set(want);
+				primed = true;
+			} else {
+				const k = 1 - Math.exp(-dt * 7);
+				for (let j = 0; j < 36; j++) held[j] = held[j]! + (want[j]! - held[j]!) * k;
+			}
 			for (let i = 0; i < 12; i++) {
 				const L = f.lights[i];
-				for (let c = 0; c < 3; c++) {
-					const j = i * 3 + c;
-					held[j] = held[j] === undefined ? want[j] : held[j] + (want[j] - held[j]) * k;
-					if (L) L.col[c] = held[j];
-				}
+				if (!L) continue;
+				const j = i * 3;
+				L.col[0] = held[j]!;
+				L.col[1] = held[j + 1]!;
+				L.col[2] = held[j + 2]!;
 			}
 		},
 	};
 }
+
+const lumOf = (c: V3) => 0.25 * c[0] + 0.6 * c[1] + 0.15 * c[2];
 
 /** The opening's record (`data-hero-state`: static/brand/first-fire.sim, gzipped), or why there is none. */
 async function openingRecord(url: string | undefined): Promise<Uint8Array | string> {
@@ -275,12 +358,17 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 			return;
 		}
 		if (typeof engine === 'string') console.warn('hero: the opening picture stays a still:', engine);
-		if (typeof engine !== 'string' && engine.hdr === 'on' && wants !== '1') {
+		const onRange = () => {
+			if (typeof engine !== 'string') engine.hdr = range.matches ? 'on' : 'off';
+		};
+		const watchRange = typeof engine !== 'string' && engine.hdr === 'on' && wants !== '1';
+		if (watchRange) {
 			// (The window moved to a screen without the range, or back: there the lift would only clip the fire's colour.)
-			range.addEventListener('change', () => (engine.hdr = range.matches ? 'on' : 'off'));
+			range.addEventListener('change', onRange);
 		}
 		if (typeof engine !== 'string') figure.setAttribute('data-hdr', engine.hdr);
 		if (typeof engine === 'string' || stopped) {
+			if (watchRange) range.removeEventListener('change', onRange);
 			if (typeof engine !== 'string') engine.destroy();
 			return;
 		}
@@ -317,7 +405,7 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		let pan: [number, number] = [0, 0];
 		let view = viewFor(name, cw, ch, rect, px, artPx, pan);
 		const toWorld = (x: number, y: number, height: number): V3 => {
-			const { right, up, fwd } = cameraAxes(view.yaw, view.pitch);
+			const { right, up, fwd } = view.yaw === YAW && view.pitch === PITCH ? HERO_AXES : cameraAxes(view.yaw, view.pitch);
 			const mx = (view.internal[0] * px) / 2;
 			const my = (view.internal[1] * px) / 2;
 			const p = add(view.centre, add(mulS(right, (x - mx) * view.upp), mulS(up, -(y - my) * view.upp)));
@@ -327,20 +415,21 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		// thing pressed is the thing outlined. `pickN` drops an answer that a newer move or a leave has overtaken.
 		const WHO_OF = Object.fromEntries(Object.entries(WHO).map(([k, v]) => [v, k as Who])) as Record<number, Who>;
 		let pickN = 0;
-		const pressable = (clientX: number, clientY: number): Promise<{ who: Who | null; n: number }> => {
-			const cb = canvas.getBoundingClientRect();
+		const pressable = (clientX: number, clientY: number, cb = canvas.getBoundingClientRect()): Promise<{ who: Who | null; n: number }> => {
 			const n = ++pickN;
+			if (cb.width <= 0 || cb.height <= 0) return Promise.resolve({ who: null, n });
 			return engine.pick(((clientX - cb.left) * canvas.width) / cb.width, ((clientY - cb.top) * canvas.height) / cb.height).then((w) => ({ who: WHO_OF[w] ?? null, n }));
 		};
 		let over: Who | null = null;
 		const calm = calmer();
 		const onMove = (e: PointerEvent) => {
 			const cb = canvas.getBoundingClientRect();
+			if (cb.width <= 0 || cb.height <= 0) return;
 			target.x = clamp(((e.clientX - cb.left) / cb.width) * 2 - 1, -1, 1);
 			target.y = clamp(((e.clientY - cb.top) / cb.height) * 2 - 1, -1, 1);
 			target.on = true;
 			input.pointer = toWorld(e.clientX - cb.left, e.clientY - cb.top, 0.3);
-			void pressable(e.clientX, e.clientY).then(({ who, n }) => {
+			void pressable(e.clientX, e.clientY, cb).then(({ who, n }) => {
 				if (n !== pickN || !target.on) return;
 				over = who;
 				figure.style.cursor = over ? 'pointer' : '';
@@ -358,7 +447,8 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		const start = clock;
 		const onClick = async (e: MouseEvent) => {
 			const cb = canvas.getBoundingClientRect();
-			const who = (await pressable(e.clientX, e.clientY)).who;
+			if (cb.width <= 0 || cb.height <= 0) return;
+			const who = (await pressable(e.clientX, e.clientY, cb)).who;
 			const hit = who && spots().find((c) => c.who === who);
 			if (!hit) {
 				// A press on open ground: the fox goes to see what is there (behave.ts `investigate`).
@@ -401,8 +491,7 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 		// is written at once.
 		const told = { on: (figure.closest('.hero') as HTMLElement | null) ?? figure, light: -1, warm: -1, at: -1 };
 		const tell = (env: Env, f: Frame) => {
-			const lum = (c: V3) => 0.25 * c[0] + 0.6 * c[1] + 0.15 * c[2];
-			const light = Math.round(Math.min(1, (lum(env.up) + 0.45 * lum(env.sunCol)) / 0.88) ** 0.6 * 50) / 50;
+			const light = Math.round(Math.min(1, (lumOf(env.up) + 0.45 * lumOf(env.sunCol)) / 0.88) ** 0.6 * 50) / 50;
 			const warm = Math.round(Math.min(1, Math.max(0, (f.lights[0]?.col[0] ?? 0) / 3.4)) * 50) / 50;
 			const jump = Math.abs(light - told.light) >= 0.1;
 			if (!jump && clock - told.at < 0.25) return;
@@ -461,13 +550,24 @@ export function mount(figure: HTMLElement, off: ModelOff): Handle {
 			raf = requestAnimationFrame(tick);
 		};
 		const kick = () => {
-			if (!raf && !stopped) raf = requestAnimationFrame(tick);
+			if (stopped || engine.lost) return;
+			if (!seen || document.visibilityState !== 'visible') {
+				if (raf) {
+					cancelAnimationFrame(raf);
+					raf = 0;
+				}
+				last = 0;
+				return;
+			}
+			if (!raf) raf = requestAnimationFrame(tick);
 		};
 		kick();
 		cleanup = () => {
 			cancelAnimationFrame(raf);
+			raf = 0;
 			ro.disconnect();
 			io.disconnect();
+			if (watchRange) range.removeEventListener('change', onRange);
 			document.removeEventListener('visibilitychange', onVis);
 			figure.removeEventListener('pointermove', onMove);
 			figure.removeEventListener('pointerleave', onLeave);

@@ -10,6 +10,7 @@
  *   mounted when the figure is on screen, the browser has WebGPU and motion is allowed; otherwise its still stays
  * - The marquee's drift, the GitHub line's live numbers, analytics, and the film's entry
  */
+import { mountAmbientPiano } from './lib/ambient-piano';
 import type { FilmOpts, FilmPreview, FilmScript } from './lib/film-player';
 import { modelOff, phoneOf } from './lib/hero/modelstart';
 import { startTracking, track } from './lib/track';
@@ -231,7 +232,7 @@ for (const el of document.querySelectorAll<HTMLElement>('[data-tip]')) {
 	el.addEventListener('focus', () => showTip(el));
 	el.addEventListener('mouseleave', hideTip);
 	el.addEventListener('blur', hideTip);
-	if (el.tagName === 'BUTTON') {
+	if (el.tagName === 'BUTTON' && !el.classList.contains('piano-toggle')) {
 		el.addEventListener('click', (e) => {
 			e.stopPropagation();
 			if (activeTip === el && pop && !pop.hidden) hideTip();
@@ -252,6 +253,29 @@ window.addEventListener(
 	},
 	{ passive: true },
 );
+
+// Ambient felt-piano background music (~10 s gentle delayed start, autoplay fallback, persisted mute).
+const pianoButtons = [...document.querySelectorAll<HTMLButtonElement>('button.piano-toggle')];
+const pianoTipTpl = document.querySelector<HTMLTemplateElement>('template[data-tip-key="piano"]');
+const piano = mountAmbientPiano({
+	buttons: pianoButtons,
+	onState: (state) => {
+		const label =
+			state === 'playing'
+				? 'Ambient felt piano · Click to mute'
+				: state === 'muted'
+					? 'Ambient felt piano (muted) · Click to play'
+					: 'Ambient felt piano · Click to play';
+		for (const b of pianoButtons) b.setAttribute('aria-label', label);
+		if (pianoTipTpl) {
+			const div = pianoTipTpl.content.firstElementChild;
+			if (div) div.textContent = label;
+		}
+		if (activeTip && pianoButtons.includes(activeTip as HTMLButtonElement) && pop && !pop.hidden) {
+			showTip(activeTip);
+		}
+	},
+});
 
 // The page's small motions. Without this class nothing waits to be seen: every rule and bar is simply there.
 if (!calm.matches && 'IntersectionObserver' in window) {
@@ -707,6 +731,7 @@ function playVideo(button: HTMLButtonElement, why: 'no-webgpu' | 'failed'): void
 	root.append(video, top);
 	document.body.append(root);
 	document.documentElement.classList.add('film-open');
+	piano.setExternalPause(true);
 	requestAnimationFrame(() => root.classList.add('film-in'));
 	video.focus();
 	track('film.video', { why });
@@ -715,6 +740,7 @@ function playVideo(button: HTMLButtonElement, why: 'no-webgpu' | 'failed'): void
 		track('film.video_close', { seconds: Math.round(video.currentTime), ended: video.ended });
 		video.pause();
 		document.documentElement.classList.remove('film-open');
+		piano.setExternalPause(false);
 		root.remove();
 		button.focus({ preventScroll: true });
 	};
@@ -889,6 +915,7 @@ if (filmWrap && poster && scriptEl) {
 		const play = async (at = 0) => {
 			if (playing) return;
 			playing = true;
+			piano.setExternalPause(true);
 			poster.classList.add('fp-loading');
 			try {
 				const m = await load();
@@ -908,6 +935,7 @@ if (filmWrap && poster && scriptEl) {
 					video: poster.dataset.video ? () => playVideo(poster, 'failed') : undefined,
 					onClose: () => {
 						playing = false;
+						piano.setExternalPause(false);
 						sync();
 					},
 				});
@@ -920,6 +948,7 @@ if (filmWrap && poster && scriptEl) {
 				await opening;
 			} catch (e) {
 				playing = false;
+				piano.setExternalPause(false);
 				throw e;
 			} finally {
 				poster.classList.remove('fp-loading');
