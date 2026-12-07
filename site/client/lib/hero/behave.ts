@@ -927,6 +927,55 @@ function clearOfBarrel(r: Reach): Reach {
 }
 const IDENT = translate(0, 0, 0);
 /**
+ * How far a hand laid on the fox goes into its body as drawn (hull.ts `Hull.room`, whose pieces hold the mesh with a
+ * little to spare): the coat's tips, on it and not through it.
+ */
+const TOUCH_PRESS = 0.004;
+/** How far a hand laid on the fox's head may come down from where the act puts it, to lie on the coat (`onFur`). */
+const TOUCH_DROP = 0.08;
+/** How far back along its way in a hand laid on the fox is looked for, at most, and in what steps (metres). */
+const TOUCH_BACK = 0.25;
+const TOUCH_STEP = 0.01;
+/** Where the hand as drawn begins down its forearm, from the elbow (metres): its balls from here on are what touch. */
+const HAND_FROM = 0.17;
+/** The way out a hand's deepest ball has from the fox (`Hull.room`'s `out`), written by `onFur`. */
+const TOUCH_WAY = new Float64Array(4);
+/** How far a laying arm's pieces short of its hand (`armKept`) keep off the fox as drawn (metres). */
+const ARM_KEEP = 0.004;
+/**
+ * A laying arm's pieces as drawn that keep out of the fox (`Robot.giveWay`): hull.ts `boneBalls` of its upper arm and of
+ * its forearm short of the hand (`HAND_FROM`: the hand's lie on the coat, `onFur`), as [bone (0 upper, 1 fore), x, y, z, r,
+ * how far off it keeps] in the bone's frame.
+ */
+const ARM_KEPT: { balls: number[][] | null } = { balls: null };
+function armKept(): readonly number[][] {
+	if (!ARM_KEPT.balls) {
+		const out: number[][] = [];
+		const up = boneBalls(ABONE.robotArmR, IDENT, []);
+		for (let o = 0; o < up.length; o += 4) out.push([0, up[o], up[o + 1], up[o + 2], up[o + 3], ARM_KEEP]);
+		const fo = boneBalls(ABONE.robotForeR, IDENT, []);
+		for (let o = 0; o < fo.length; o += 4) if (-fo[o + 1] < HAND_FROM) out.push([1, fo[o], fo[o + 1], fo[o + 2], fo[o + 3], ARM_KEEP]);
+		ARM_KEPT.balls = out;
+	}
+	return ARM_KEPT.balls;
+}
+/** The way out a laying arm's piece has from the fox (`Hull.room`'s `out`), written by `Robot.giveWay`. */
+const ARM_WAY = new Float64Array(4);
+const HAND_DRAWN: { balls: (readonly [number, number])[] | null } = { balls: null };
+/**
+ * The hand as drawn (hull.ts `boneBalls` of the forearm, past `HAND_FROM`): each ball's distance down the forearm
+ * from the elbow, and its radius. (On the forearm's line: the mesh's balls are within a centimetre of it.)
+ */
+function handDrawn(): readonly (readonly [number, number])[] {
+	if (!HAND_DRAWN.balls) {
+		const b = boneBalls(ABONE.robotForeR, IDENT, []);
+		const out: (readonly [number, number])[] = [];
+		for (let o = 0; o < b.length; o += 4) if (-b[o + 1] >= HAND_FROM) out.push([-b[o + 1], b[o + 3]]);
+		HAND_DRAWN.balls = out;
+	}
+	return HAND_DRAWN.balls;
+}
+/**
  * Of the ways one arm is written by its angles (`armAngles`' own; its twin, the pitch and the twist on a half turn and
  * the spread over its quarter turn; either on whole turns), the one nearest `like`: the same arm, the same hand.
  */
@@ -3062,6 +3111,93 @@ export class Robot extends Walker {
 			const r: V3 = [clamp(q[0] + off[0], 0.18, 0.62), clamp(q[1] + off[1], 0.12, 0.85), clamp(q[2] * ls + off[2], 0.22, 0.66)];
 			lead(elbowAt(1, r, pole), k);
 		};
+		/**
+		 * A hand laid on the fox: `r` (in the frame of the hand on side `side`, as `handTo` keeps it, its elbow by
+		 * `pole`) moved back against `dir` (its way in, a unit, in the world) till the hand as drawn (`handDrawn`) is on the
+		 * fox's body as drawn (`Sim.hull`, as it was a step ago), `TOUCH_PRESS` into its coat; with `drop`, first brought
+		 * on along `dir` by up to that, to lie on it and not over it (the place is where it rests, from the act's measure
+		 * of where the fox is). A hand already clear of it and not dropped is left where it is.
+		 * (The authored places were in the fox's coarse balls, a skull's middle and a fixed rest over it: under the coat
+		 * where its head is drawn lower, or held off where it is higher; the arm solver then fought the hand to it.)
+		 */
+		const onFur = (r: V3, dir: V3 | null, side: number, pole: V3, drop = 0): V3 => {
+			if (!fox || sim.rehearsing) return r;
+			/** Its way out of the fox where it is deepest in at the last place measured (`Hull.room`'s, in the world). */
+			const away: V3 = [0, 1, 0];
+			/** How far the hand as drawn, at `p` (in its frame), is from the fox's body as drawn, less the press. */
+			const roomAt = (p: V3) => {
+				const a = elbowAt(1, p, pole);
+				const ux = a.hand[0] - a.elbow[0];
+				const uy = a.hand[1] - a.elbow[1];
+				const uz = a.hand[2] - a.elbow[2];
+				const ul = Math.hypot(ux, uy, uz) || 1;
+				let least = Infinity;
+				for (const [down, rad] of handDrawn()) {
+					const t = down / ul;
+					const w = xform(body, [a.elbow[0] + ux * t, a.elbow[1] + uy * t, (a.elbow[2] + uz * t) * side]);
+					const v = sim.hull.room(WHO_HULL.fox, w[0], w[1], w[2], rad, TOUCH_WAY);
+					if (v < least) {
+						least = v;
+						[away[0], away[1], away[2]] = [TOUCH_WAY[0], TOUCH_WAY[1], TOUCH_WAY[2]];
+					}
+				}
+				return least + TOUCH_PRESS;
+			};
+			// (No way in given: the way straight out of the coat where it is deepest in, from the place asked for.)
+			if (!dir && roomAt(r) >= 0) return r;
+			const v = dir ?? [-away[0], -away[1], -away[2]];
+			const dl = toLocal(body, [body[12] + v[0], body[13] + v[1], body[14] + v[2]]);
+			const d: V3 = [dl[0], dl[1], dl[2] * side];
+			const at = (s: number): V3 => [r[0] - d[0] * s, r[1] - d[1] * s, r[2] - d[2] * s];
+			/** How far the hand as drawn is from the fox's body as drawn, less the press: placed `s` back along its way. */
+			const room = (s: number) => roomAt(at(s));
+			/** Between a place clear (`out`) and one in the coat (`hit`), the clear end of the edge between them. */
+			const edge = (out: number, hit: number) => {
+				for (let i = 0; i < 6; i++) {
+					const mid = (out + hit) / 2;
+					if (room(mid) < 0) hit = mid;
+					else out = mid;
+				}
+				return out;
+			};
+			let s = 0;
+			if (drop > 0) {
+				// (Dropped: in from up to `TOUCH_BACK` back along its way, to the first place it meets the coat, what is behind a part
+				// it meets not looked at; meeting none down to `drop` on, where the act put it.)
+				let out = TOUCH_BACK;
+				for (let u = TOUCH_BACK - TOUCH_STEP; u >= -drop - 1e-9; u -= TOUCH_STEP) {
+					if (room(u) < 0) {
+						s = room(out) < 0 ? out : edge(out, u);
+						break;
+					}
+					out = u;
+				}
+			} else if (room(0) < 0) {
+				// (In the coat: back out along its way to the nearest place clear of it, `TOUCH_BACK` at most.)
+				let hit = 0;
+				for (let u = TOUCH_STEP; u <= TOUCH_BACK + 1e-9; u += TOUCH_STEP) {
+					if (room(u) >= 0) {
+						s = edge(u, hit);
+						break;
+					}
+					hit = u;
+					s = u;
+				}
+			}
+			return at(s);
+		};
+		/**
+		 * The lead hand laid on the fox at `p` (`onFox`, with no lift), from above (`onFur`, dropped `drop`), and lifted
+		 * `lift` off it: kept before its shoulder as `handTo` keeps it, and then put on the coat.
+		 */
+		const touchTo = (p: V3, lift: number, k: number, drop: number, pole: V3 = [-0.2, 0.3, 1]) => {
+			const q = toLocal(body, p);
+			const r: V3 = [clamp(q[0], 0.18, 0.62), clamp(q[1], 0.12, 0.85), clamp(q[2] * ls, 0.22, 0.66)];
+			const t = onFur(r, [0, -1, 0], ls, pole, drop);
+			// (Lifted straight up in the world, in its frame: its body leans.)
+			const up = toLocal(body, [body[12], body[13] + 1, body[14]]);
+			lead(elbowAt(1, [t[0] + up[0] * lift, t[1] + up[1] * lift, t[2] + up[2] * ls * lift], pole), k);
+		};
 		/** Turns its head to look at a place (yaw and pitch from its body), by `k`. */
 		const lookAt = (p: V3, k: number) => {
 			const dx = p[0] - m.x;
@@ -3157,7 +3293,7 @@ export class Robot extends Walker {
 				}
 				if (fox) {
 					const p = onFox('head', along, lift, aside);
-					handTo(p, k);
+					touchTo(onFox('head', along, 0, aside), lift, k, TOUCH_DROP);
 					lookAt(p, smooth(0, 0.4, at));
 					if (foxNear && k > 0.3) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.pet };
 				}
@@ -3174,7 +3310,7 @@ export class Robot extends Walker {
 				const lift = 0.09 * (1 - bump(at, 0.95, 0.14) - bump(at, 1.6, 0.14)) + 0.06 * smooth(1.8, 2.2, at);
 				if (fox) {
 					const p = onFox('head', 0, lift);
-					handTo(p, k);
+					touchTo(onFox('head', 0, 0), lift, k, TOUCH_DROP);
 					lookAt(p, smooth(0, 0.3, at));
 					if (foxNear && k > 0.3 && lift < 0.03) sim.touch = { hand: this.leadR ? 1 : 0, on: ON_FOX.pat };
 				}
@@ -3284,7 +3420,14 @@ export class Robot extends Walker {
 				const toWork = (p: V3): Reach => elbowAt(1, p, THORN_WORK_POLE);
 				const mirror = (p: V3): V3 => [p[0], p[1], -p[2]];
 				const holdR = way(this.leadR ? hold : mirror(hold), go);
-				const workR = way(this.leadR ? mirror(work) : work, goW);
+				const workW = way(this.leadR ? mirror(work) : work, goW);
+				// (Its fingertips to the pad: on the paw as drawn, never in it. Its way in is toward the paw.)
+				const workR = ((): V3 => {
+					const h = xform(body, [workW[0], workW[1], -ls * workW[2]]);
+					const v: V3 = [P[0] - h[0], P[1] - h[1], P[2] - h[2]];
+					const l = Math.hypot(v[0], v[1], v[2]);
+					return l > 1e-6 ? onFur(workW, null, -ls, THORN_WORK_POLE) : workW;
+				})();
 				if (this.leadR) {
 					aR = mixArm(aR, toArm(holdR), k);
 					aL = mixArm(aL, toWork(workR), kw);
@@ -3908,6 +4051,8 @@ export class Robot extends Walker {
 		/** The arm solved before this one (the left), in the body's frame: the right is kept out of it. */
 		const others: Ball[] = [];
 		const unclear = !!this.sim.plant.self;
+		/** The hand going to lay itself on the fox in a scene (`ON_FOX`'s acts, from their start: `Sim.touch` is laid partway), 1 its right. */
+		const layer = fox && ON_FOX[this.act] && !this.sim.rehearsing ? (this.leadR ? 1 : 0) : -1;
 		for (let i = 0; i < 2; i++) {
 			const side = i ? 1 : -1;
 			const mine = (r: Reach): Reach => (i ? r : { hand: [r.hand[0], r.hand[1], -r.hand[2]], elbow: [r.elbow[0], r.elbow[1], -r.elbow[2]] });
@@ -3957,10 +4102,19 @@ export class Robot extends Walker {
 			this.was[i] = { ...arm };
 			// (All four angles are solved together: three eased back toward the pose under a fourth that has already gone
 			// somewhere else make another arm, which may swing its forearm through the barrel in a step.)
+			// (Its elbow, its forearm's middle and its hand, by `ARM_RS`: what is kept out of the world, the fox's balls and
+			// itself. Then, the same many every step for the solver, its pieces as drawn short of the hand (`armKept`): the
+			// arm laying its hand on the fox keeps them out of the fox as drawn, `Sim.hull`, so that a forearm or an upper arm
+			// brought in over the head to the crown does not go through it; the hand lies on the coat, `onFur`.)
+			const kept = armKept();
+			const laying = layer === i;
 			const at = (a: readonly number[]): V3[] => {
 				const r = robotArm(body, side, { pitch: a[0], spread: a[1], bend: a[2], twist: a[3] });
 				const el: V3 = [r.fore[12], r.fore[13], r.fore[14]];
-				return [el, [(el[0] + r.hand[0]) / 2, (el[1] + r.hand[1]) / 2, (el[2] + r.hand[2]) / 2], r.hand];
+				const pts: V3[] = [el, [(el[0] + r.hand[0]) / 2, (el[1] + r.hand[1]) / 2, (el[2] + r.hand[2]) / 2], r.hand];
+				// (Not laying a hand, each is at the elbow: nothing to the solver, whose step is held to how far its points go.)
+				for (const [bone, x, y, z] of kept) pts.push(laying ? xform(bone ? r.fore : r.upper, [x, y, z * side]) : el);
+				return pts;
 			};
 			// (The pose as the solver is to go to it: written the way nearest the angles it has, the same arm (`armNear`), so
 			// it eases to it the short way (`armToward`). Its own twist kept within a half turn of none, by whole turns, the
@@ -3971,6 +4125,11 @@ export class Robot extends Walker {
 			if (!alone) {
 				// Out of the world and the fox, and not into itself on the way: the body's own parts push too.
 				const out = (p: V3, j: number, slack: number): V3 | null => {
+					if (j >= 3) {
+						if (!laying) return null;
+						const v = this.sim.hull.room(WHO_HULL.fox, p[0], p[1], p[2], kept[j - 3][4] + kept[j - 3][5] + slack, ARM_WAY);
+						return v < 0 ? [-ARM_WAY[0] * v, -ARM_WAY[1] * v, -ARM_WAY[2] * v] : null;
+					}
 					const w = pushOut(p, ARM_RS[j] + slack, j === 2 && touch?.hand === i ? laid : around, null);
 					if (unclear) return w;
 					const q: V3 = w ? [p[0] + w[0], p[1] + w[1], p[2] + w[2]] : p;
@@ -4057,7 +4216,7 @@ export class Robot extends Walker {
 			if (i) pose.armR = arm;
 			else pose.armL = arm;
 			const pts = (!alone && this.arms[i].pts) || at([arm.pitch, arm.spread, arm.bend, arm.twist]);
-			pts.forEach((p, j) => limbs.push({ p, r: ARM_RS[j] }));
+			for (let j = 0; j < 3; j++) limbs.push({ p: pts[j], r: ARM_RS[j] });
 			if (!i) for (let j = 0; j < 3; j++) others.push({ p: toLocal(body, pts[j]), r: ARM_RS[j] });
 		}
 		this.limbs = limbs;

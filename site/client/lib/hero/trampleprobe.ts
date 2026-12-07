@@ -79,6 +79,11 @@ export type TrampleResult = {
 	popFree: number;
 	popFreeAt: TrampleAt | null;
 	popHeld: number;
+	/**
+	 * How deep into a body any of them was as bent, before the vertex stage's push put it out (m, as `deepest`): what
+	 * the push had to do. Over the skin, the planted nopush fails the run (hero-trample-check's `covers`).
+	 */
+	bentDeep: number;
 };
 /** A plant bent at least this far (rad) counts as pressed; it is back when within `BACK`. */
 export const BENT = 0.15;
@@ -129,7 +134,8 @@ const plantEdit = (name?: string) => {
 const REACH = (H: number) => 1.05 * H + 0.03;
 
 /** vec4s a plant in the probe's answer: its deepest, bend and memory, and which capsule; with `why`, the worst triangle too. */
-const STRIDE = (why: boolean) => (why ? 16 : 3);
+// (The last of them: how deep any of it is as bent, before the push: `TrampleResult.bentDeep`.)
+const STRIDE = (why: boolean) => (why ? 17 : 4);
 const KERNEL = (nc: number, vb: number, why: boolean) => /* wgsl */ `
 // How deep p is in a body (m; -1 if under the floor or in none), and in which capsule.
 var<private> trWhich: f32;
@@ -159,11 +165,14 @@ fn trDeep(p: vec3f) -> f32 {
   var deep = -1.0;
   var info = vec4f(-1.0);
   var worst = 0u;
+  var bentDeep = -1.0;
   for (var t = 0u; t < u32(m.z); t += 3u) {
     var q: array<vec3f, 3>;
+    var qb: array<vec3f, 3>;
     for (var j = 0u; j < 3u; j++) {
-      let v = cards[${vb}u + u32(m.y) + t + j];
-      q[j] = trample(plant(v, i0, i1, i2, 1.0), i0, i1, ix).pos;
+      let pl = plant(cards[${vb}u + u32(m.y) + t + j], i0, i1, i2, 1.0);
+      q[j] = trample(pl, i0, i1, ix).pos;
+      qb[j] = trBent(pl, i0, i1, ix).pos;
     }
     // (The three corners, the edges' middles, the middle.)
     for (var s = 0u; s < 7u; s++) {
@@ -172,6 +181,10 @@ fn trDeep(p: vec3f) -> f32 {
       if (s == 6u) { p = (q[0] + q[1] + q[2]) / 3.0; }
       let dd = trDeep(p);
       if (dd > deep) { deep = dd; worst = t; info = vec4f(trWhich, p.y - groundAt(p.xz).x, cards[${vb}u + u32(m.y) + t + (s % 3u)].y, f32(s)); }
+      var pb = qb[s % 3u];
+      if (s >= 3u && s < 6u) { pb = 0.5 * (qb[s - 3u] + qb[(s - 2u) % 3u]); }
+      if (s == 6u) { pb = (qb[0] + qb[1] + qb[2]) / 3.0; }
+      bentDeep = max(bentDeep, trDeep(pb));
     }
   }
   let b = trampled[ix * 2u];
@@ -179,7 +192,8 @@ fn trDeep(p: vec3f) -> f32 {
   let o = k * ${STRIDE(why)}u;
   out[o] = vec4f(deep, b.z, b.x, b.y);
   out[o + 1u] = vec4f(mem.w, step(1.5, b.w), bodyCaps[0].x - mem.z, 0.0);
-  out[o + 2u] = info;${
+  out[o + 2u] = info;
+  out[o + ${STRIDE(why) - 1}u] = vec4f(bentDeep, 0.0, 0.0, 0.0);${
 		why
 			? `
   // The worst triangle's corners: standing (plant's), bent, then drawn (put out of the bodies), and plant()'s way
@@ -382,7 +396,7 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 	const kernel = KERNEL(nc, vb, !!run.why);
 	const roots = cand.map((i) => [P[i * 12], P[i * 12 + 1], P[i * 12 + 2], P[i * 12 + 3]].map((v) => +v.toFixed(3)));
 	const where = (f: number, k: number): TrampleAt => ({ t: +frames[f].time.toFixed(3), root: roots[k], fox: [...fox.subarray(f * 3, f * 3 + 3)].map((v) => +v.toFixed(2)) });
-	const res: TrampleResult = { ...(run.kind === 'routes' ? { legs: legsAt } : {}), frames: n, ms, plants: nc, pressed: 0, deepest: -1, deepestAt: null, framesIn: 0, letGo: 0, timed: 0, slowest: 0, slowestAt: null, p95: 0, nests: 0, nestHeld: Infinity, dwell: 0, dwellAt: null, popFree: 0, popFreeAt: null, popHeld: 0 };
+	const res: TrampleResult = { ...(run.kind === 'routes' ? { legs: legsAt } : {}), frames: n, ms, plants: nc, pressed: 0, deepest: -1, deepestAt: null, framesIn: 0, letGo: 0, timed: 0, slowest: 0, slowestAt: null, p95: 0, nests: 0, nestHeld: Infinity, dwell: 0, dwellAt: null, popFree: 0, popFreeAt: null, popHeld: 0, bentDeep: -1 };
 	// Per plant, as the frames go by: its last two bends (as vectors), whether it was held, and an open letting-go.
 	const prev = new Float32Array(nc * 4).fill(Number.NaN);
 	// (The last few frames' bend and how long since it was held, for saying what a pop was.)
@@ -412,6 +426,7 @@ export async function trampleProbe(run: TrampleRun, skin = 0.004): Promise<Tramp
 				if (deep > skin) inFrame = true;
 				const held = age <= 0 && th > 1e-4;
 				if (held && th >= BENT) pressed++;
+				res.bentDeep = Math.max(res.bentDeep, got[o + 4 * (S - 1)]);
 				// The change of its change of bend: a pop is a jump, or a start or stop with no easing.
 				const q = k * 4;
 				if (!Number.isNaN(prev[q + 2])) {
