@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-label="Blaze item-granular architecture and shared content-addressed store">
+  <title>Blaze Architecture — Item-Granular Compilation and Shared Content-Addressed Store</title>
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#bfc8d2"/>
+    </marker>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e0461a"/>
+    </marker>
+  </defs>
+
+  <!-- Outer card -->
+  <rect x="1" y="1" width="958" height="398" rx="14" fill="#ffffff" stroke="#d8dee4" stroke-width="1.5"/>
+
+  <!-- Top title bar -->
+  <text x="32" y="34" class="mono" font-size="11" font-weight="700" fill="#6e7781" letter-spacing="0.9">VERTICAL CO-DESIGN · SOURCE TO MACHINE CODE</text>
+  <text x="928" y="34" text-anchor="end" class="mono" font-size="11" fill="#6e7781">ZERO DAEMON · ZERO REVERSE-DEP GRAPH</text>
+  <line x1="32" y1="48" x2="928" y2="48" stroke="#d8dee4" stroke-width="1"/>
+
+  <!-- COLUMN 1: PARALLEL WORKTREES + FRONT END -->
+  <g transform="translate(32, 70)">
+    <text x="0" y="12" class="mono" font-size="10.5" font-weight="700" fill="#6e7781" letter-spacing="0.7">01 · PARALLEL AGENT WORKTREES</text>
+
+    <!-- 3 worktree pills -->
+    <rect x="0" y="22" width="244" height="32" rx="7" fill="#fff3eb" stroke="#f5b895" stroke-width="1.2"/>
+    <circle cx="15" cy="38" r="4" fill="#e0461a"/>
+    <text x="27" y="42" class="mono" font-size="12" font-weight="700" fill="#1f2328">worktree-1</text>
+    <text x="232" y="42" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#c23810">1 fn edited</text>
+
+    <rect x="0" y="60" width="244" height="28" rx="7" fill="#f8fafc" stroke="#d8dee4" stroke-width="1"/>
+    <circle cx="15" cy="74" r="3.5" fill="#6e7781"/>
+    <text x="27" y="78" class="mono" font-size="11.5" fill="#57606a">worktree-2</text>
+    <text x="232" y="78" text-anchor="end" class="mono" font-size="10.5" fill="#6e7781">cache hit</text>
+
+    <rect x="0" y="94" width="244" height="28" rx="7" fill="#f8fafc" stroke="#d8dee4" stroke-width="1"/>
+    <circle cx="15" cy="108" r="3.5" fill="#6e7781"/>
+    <text x="27" y="112" class="mono" font-size="11.5" fill="#57606a">worktree-3</text>
+    <text x="232" y="112" text-anchor="end" class="mono" font-size="10.5" fill="#6e7781">cache hit</text>
+
+    <!-- Down arrow from worktrees to front-end -->
+    <line x1="122" y1="124" x2="122" y2="152" stroke="#e0461a" stroke-width="1.6" marker-end="url(#arrow-accent)"/>
+
+    <!-- Item-Granular Front End box -->
+    <rect x="0" y="158" width="244" height="136" rx="10" fill="#f8fafc" stroke="#d8dee4" stroke-width="1.2"/>
+    <text x="16" y="182" class="sans" font-size="14" font-weight="700" fill="#1f2328">Item-Granular Front End</text>
+    <line x1="16" y1="194" x2="228" y2="194" stroke="#d8dee4" stroke-width="1"/>
+
+    <text x="16" y="216" class="mono" font-size="11.5" fill="#57606a">&#8226; Normalized token keys (K)</text>
+    <text x="16" y="238" class="mono" font-size="11.5" fill="#57606a">&#8226; Sealed read lists (R)</text>
+    <text x="16" y="260" class="mono" font-size="11.5" fill="#57606a">&#8226; Single-pass lint &amp; outline</text>
+    <text x="16" y="282" class="mono" font-size="11.5" fill="#6e7781">&#8226; No whole-crate cascade</text>
+  </g>
+
+  <!-- Arrow Col 1 -> Col 2 -->
+  <line x1="280" y1="226" x2="322" y2="226" stroke="#e0461a" stroke-width="1.8" marker-end="url(#arrow-accent)"/>
+
+  <!-- COLUMN 2: SHARED CONTENT-ADDRESSED STORE -->
+  <g transform="translate(330, 70)">
+    <text x="0" y="12" class="mono" font-size="10.5" font-weight="700" fill="#c23810" letter-spacing="0.7">02 · SHARED CONTENT-ADDRESSED STORE</text>
+
+    <rect x="0" y="22" width="268" height="272" rx="12" fill="#f8fafc" stroke="#f5b895" stroke-width="1.5"/>
+
+    <!-- Header band -->
+    <rect x="14" y="36" width="240" height="36" rx="8" fill="#fff3eb" stroke="#f5b895" stroke-width="1"/>
+    <text x="134" y="59" text-anchor="middle" class="mono" font-size="13.5" font-weight="700" fill="#c23810">~/.blaze/store</text>
+
+    <!-- Store properties -->
+    <g transform="translate(18, 92)">
+      <text x="0" y="0" class="sans" font-size="12.5" font-weight="700" fill="#1f2328">Write once, read in place</text>
+      <text x="0" y="17" class="sans" font-size="11.5" fill="#57606a">Immutable records served straight</text>
+      <text x="0" y="32" class="sans" font-size="11.5" fill="#57606a">from the OS page cache (pread/mmap).</text>
+
+      <line x1="0" y1="48" x2="232" y2="48" stroke="#d8dee4" stroke-width="1"/>
+
+      <text x="0" y="68" class="sans" font-size="12.5" font-weight="700" fill="#1f2328">Shared across all worktrees</text>
+      <text x="0" y="85" class="sans" font-size="11.5" fill="#57606a">Keys exclude checkout paths, so every</text>
+      <text x="0" y="100" class="sans" font-size="11.5" fill="#57606a">agent branch shares one cache.</text>
+
+      <line x1="0" y1="116" x2="232" y2="116" stroke="#d8dee4" stroke-width="1"/>
+
+      <text x="0" y="136" class="sans" font-size="12.5" font-weight="700" fill="#1f2328">Self-cleaning storage</text>
+      <text x="0" y="153" class="sans" font-size="11.5" fill="#57606a">Append-only segments with background</text>
+      <text x="0" y="168" class="sans" font-size="11.5" fill="#57606a">GC replace N &#215; target/ folders.</text>
+    </g>
+  </g>
+
+  <!-- Branching arrows Col 2 -> Col 3 (3 outputs) -->
+  <path d="M 624 226 L 624 134 L 648 134" fill="none" stroke="#bfc8d2" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 624 226 L 624 318 L 648 318" fill="none" stroke="#bfc8d2" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="602" y1="226" x2="648" y2="226" stroke="#e0461a" stroke-width="1.8" marker-end="url(#arrow-accent)"/>
+  <circle cx="624" cy="226" r="2.8" fill="#e0461a"/>
+
+  <!-- COLUMN 3: THREE PARALLEL OUTPUTS -->
+  <g transform="translate(656, 70)">
+    <text x="0" y="12" class="mono" font-size="10.5" font-weight="700" fill="#6e7781" letter-spacing="0.7">03 · SELECTIVE EXECUTION &amp; PROOFS</text>
+
+    <!-- Card A: Selective Check & Test -->
+    <rect x="0" y="22" width="272" height="82" rx="10" fill="#f8fafc" stroke="#d8dee4" stroke-width="1.2"/>
+    <text x="16" y="45" class="sans" font-size="13.5" font-weight="700" fill="#1f2328">Selective Check &amp; Test</text>
+    <rect x="192" y="31" width="66" height="19" rx="9.5" fill="#eaf8ee" stroke="#9cd6ad" stroke-width="1"/>
+    <text x="225" y="44" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#1a7f37">O(edited)</text>
+    <text x="16" y="67" class="sans" font-size="11.5" fill="#57606a">Reruns only tests reaching edited</text>
+    <text x="16" y="83" class="sans" font-size="11.5" fill="#57606a">functions; skips everything else.</text>
+
+    <!-- Card B: Non-LLVM Native Backend -->
+    <rect x="0" y="116" width="272" height="82" rx="10" fill="#f8fafc" stroke="#f5b895" stroke-width="1.2"/>
+    <text x="16" y="139" class="sans" font-size="13.5" font-weight="700" fill="#1f2328">Non-LLVM Native Backend</text>
+    <rect x="202" y="125" width="56" height="19" rx="9.5" fill="#fff3eb" stroke="#f5b895" stroke-width="1"/>
+    <text x="230" y="138" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#c23810">JIT+PGO</text>
+    <text x="16" y="161" class="sans" font-size="11.5" fill="#57606a">Deforested cold isel, hot e-graph opt,</text>
+    <text x="16" y="177" class="sans" font-size="11.5" fill="#57606a">parallel AOT, Metal / WebGPU / ANE.</text>
+
+    <!-- Card C: 3-Tier Confinement & Proofs -->
+    <rect x="0" y="210" width="272" height="84" rx="10" fill="#f8fafc" stroke="#d8dee4" stroke-width="1.2"/>
+    <text x="16" y="233" class="sans" font-size="13.5" font-weight="700" fill="#1f2328">Confinement &amp; Proofs</text>
+    <rect x="200" y="219" width="58" height="19" rx="9.5" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+    <text x="229" y="232" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#57606a">LEAN 4</text>
+    <text x="16" y="255" class="sans" font-size="11.5" fill="#57606a">Tier-0 reflect · Tier-1 SFI (x27 fuel)</text>
+    <text x="16" y="271" class="sans" font-size="11.5" fill="#57606a">Tier-2 hvbox · in-process CIC kernel.</text>
+  </g>
+</svg>
