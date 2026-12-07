@@ -1,0 +1,126 @@
+name: Setup Blaze
+description: Install Blaze, cache the content-addressed store, and warm the pinned toolchain for fast Rust CI.
+branding:
+  icon: zap
+  color: orange
+
+inputs:
+  channel:
+    description: Release channel to install (`stable` or `canary`). Ignored when `version` is set.
+    required: false
+    default: stable
+  version:
+    description: Optional explicit Blaze release version pin (e.g. `0.20261207.0`).
+    required: false
+    default: ""
+  cache:
+    description: Cache `~/.blaze/store` on GitHub-hosted runners via `actions/cache@v4` (auto-skipped on self-hosted runners).
+    required: false
+    default: "true"
+  remote-cache:
+    description: Optional remote CAS URL exported to `BLAZE_REMOTE_CACHE`.
+    required: false
+    default: ""
+  warm-toolchain:
+    description: Warm the pinned Blaze sysroot/toolchain (`true` or `false`).
+    required: false
+    default: "true"
+
+outputs:
+  version:
+    description: Resolved Blaze version installed.
+    value: ${{ steps.install.outputs.version }}
+  target:
+    description: Detected target triple (`aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, or `aarch64-apple-darwin`).
+    value: ${{ steps.install.outputs.target }}
+
+runs:
+  using: composite
+  steps:
+    - name: Configure Linux sandbox and locked memory
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        can_sudo=false
+        if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+          can_sudo=true
+        fi
+        if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
+          if [ "$can_sudo" = "true" ]; then
+            sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null || \
+              echo "::notice::blaze/setup: could not clear kernel.apparmor_restrict_unprivileged_userns"
+          else
+            echo "::notice::blaze/setup: kernel.apparmor_restrict_unprivileged_userns is restricted and passwordless sudo is unavailable"
+          fi
+        fi
+        if [ "$(ulimit -l)" != "unlimited" ]; then
+          worker=$(pgrep -o -f Runner.Worker 2>/dev/null || true)
+          if [ -n "$worker" ] && [ "$can_sudo" = "true" ]; then
+            sudo -n prlimit --pid "$worker" --memlock=unlimited:unlimited || \
+              echo "::notice::blaze/setup: could not raise RLIMIT_MEMLOCK on Runner.Worker"
+          fi
+        fi
+
+    - name: Install Blaze
+      id: install
+      shell: bash
+      env:
+        INPUT_CHANNEL: ${{ inputs.channel }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CACHE: ${{ inputs.cache }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
+        INPUT_WARM_TOOLCHAIN: ${{ inputs.warm-toolchain }}
+      run: |
+        set -euo pipefail
+        bash "$GITHUB_ACTION_PATH/.github/actions/setup/install.sh"
+
+    - name: Cache Blaze store
+      id: cache
+      if: inputs.cache == 'true' && runner.environment != 'self-hosted'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ steps.install.outputs.blaze-home }}/store
+          ${{ steps.install.outputs.blaze-home }}/warm-toolchain
+          ${{ steps.install.outputs.blaze-home }}/sources
+          ${{ steps.install.outputs.blaze-home }}/proc-macro
+          ${{ steps.install.outputs.blaze-home }}/native-sysroot-v1
+        key: blaze-store-v1-${{ steps.install.outputs.target }}-${{ steps.install.outputs.version }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}-${{ github.sha }}
+        restore-keys: |
+          blaze-store-v1-${{ steps.install.outputs.target }}-${{ steps.install.outputs.version }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}-
+          blaze-store-v1-${{ steps.install.outputs.target }}-${{ steps.install.outputs.version }}-
+
+    - name: Warm pinned Blaze toolchain
+      if: inputs.warm-toolchain == 'true'
+      shell: bash
+      env:
+        BLAZE_RESOLVED_VERSION: ${{ steps.install.outputs.version }}
+        BLAZE_RESOLVED_TARGET: ${{ steps.install.outputs.target }}
+      run: |
+        set -euo pipefail
+        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+        bin="$blaze_home/bin"
+        export PATH="$bin:$PATH"
+        marker_dir="$blaze_home/warm-toolchain"
+        marker_file="$marker_dir/.warm-v1-${BLAZE_RESOLVED_VERSION}-${BLAZE_RESOLVED_TARGET}"
+        actual_ver=$("$bin/blaze" --version 2>/dev/null || true)
+        expected_stamp="${BLAZE_RESOLVED_VERSION}|${BLAZE_RESOLVED_TARGET}|${actual_ver}"
+
+        if [ -d "$blaze_home/store" ] && [ -n "$(ls -A "$blaze_home/store" 2>/dev/null || true)" ] \
+          && [ -f "$marker_file" ] && [ "$(cat "$marker_file" 2>/dev/null || true)" = "$expected_stamp" ]; then
+          echo "Blaze toolchain already warmed for ${BLAZE_RESOLVED_VERSION} (${BLAZE_RESOLVED_TARGET}); skipping."
+          exit 0
+        fi
+
+        echo "Warming pinned Blaze toolchain for ${BLAZE_RESOLVED_VERSION} (${BLAZE_RESOLVED_TARGET})..."
+        if command -v timeout >/dev/null 2>&1; then
+          timeout -k 30 600 "$bin/blaze" warm-toolchain
+        elif command -v gtimeout >/dev/null 2>&1; then
+          gtimeout -k 30 600 "$bin/blaze" warm-toolchain
+        else
+          "$bin/blaze" warm-toolchain
+        fi
+
+        mkdir -p "$marker_dir"
+        printf '%s\n' "$expected_stamp" > "$marker_file"
