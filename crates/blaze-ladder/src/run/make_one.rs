@@ -6181,7 +6181,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
         None => return Ok(None),
     };
     let mut poly_bounds: AVec<'f, PolyWitnessBound> = AVec::with_capacity_in(plan.bounds.len(), fn_alloc);
-    let mut vtable_refs = [VtableRef { concrete: PTy(0), principal: ItemKey(0), args: List::EMPTY }; MAX_WITNESS_BOUNDS];
+    let mut vtable_refs = [VtableRef { concrete: PTy(0), principal: ItemKey(0), args: List::EMPTY, slot_mask: None }; MAX_WITNESS_BOUNDS];
     let mut table_count: usize = 0;
 
     for &b in plan.bounds.iter() {
@@ -6212,7 +6212,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
             principal: b.trait_,
             args: grounded_args,
         };
-        let Ok(vref) = blaze_build::vtable::PolyWitness::vtable_ref_for(bound, raw_args.as_slice()) else {
+        let Ok(vref) = blaze_build::vtable::PolyWitness::vtable_ref_for(bound, Some(b.slot_mask), raw_args.as_slice()) else {
             return Ok(None);
         };
         poly_bounds.push(bound);
@@ -7355,7 +7355,7 @@ fn vtable_rows<'f, P: FrontEnd>(
         let glue_item = glue.map(|g| g.item);
         let args = ground.view().list(t.args).map_err(|_| full())?;
         let targs = with alloc = alloc { guard(CapVec::from_slice(args), alloc) };
-        let table = Vtable::build(&shape, t.concrete, targs.0.as_slice(), size, align, glue, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
+        let table = Vtable::build(&shape, t.concrete, targs.0.as_slice(), size, align, glue, t.slot_mask, &mut *ground, adts, alloc, alloc).map_err(|e| fail(VtableFail::Build(e)))?;
         // The table's datum (code_records.rs `VtableDatum`): its bytes as built (the header's
         // size and alignment, every address word 0), each address word a target by symbol.
         let mut datum = blaze_code::datum::Datum::new_in(blaze_code::datum::Place::ReadOnly, 3, alloc);

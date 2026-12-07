@@ -1934,15 +1934,23 @@ impl blaze_lir::legalize::QuadRoutines for NoQuad {
 /// whole function is taken to its lanes (`blaze-lir` `legalize`) before the selector runs. A
 /// compare's mask is the selector's.
 fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
-    let (avx2, avx512) = (machine.features & Machine::AVX2 != 0, machine.features & Machine::AVX512 != 0);
+    let (fma, avx2, avx512) = (
+        machine.features & Machine::FMA != 0,
+        machine.features & Machine::AVX2 != 0,
+        machine.features & Machine::AVX512 != 0,
+    );
     let held = |ty: blaze_lir::Ty| {
         matches!(ty.form(), blaze_lir::ty::Form::Scalar | blaze_lir::ty::Form::Compound)
             || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
             || lir_helpers::is_vec_mask_ty(ty).is_some()
     };
+    let has_target_intrinsic = (0..view.len()).any(|inst| view.op(inst) == blaze_lir::Op::TargetIntrinsic);
     view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
         || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))
-        || (0..view.len()).any(|inst| x86_64::x64_vec64_unbuilt(view, inst))
+        || (0..view.len()).any(|inst| {
+            x86_64::x64_vec64_unbuilt(view, inst)
+                || (!has_target_intrinsic && !x86_64::x64_vec_op_supported(view, inst, fma, avx2, avx512))
+        })
 }
 
 impl Tier for Optimizer {

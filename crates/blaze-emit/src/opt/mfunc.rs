@@ -694,6 +694,27 @@ pub enum VecAluOp {
     Uzp2_4s,
 }
 
+impl VecAluOp {
+    /// True if this NEON op reads `dst` in addition to writing it (`bsl`/`bit`/`bif`/`mla`/`mls`/`fmla`/`fmls`/`ins`/`sdot`/`udot`).
+    #[inline]
+    pub const fn is_rmw(self) -> bool {
+        matches!(
+            self,
+            Self::Bsl
+                | Self::Bit
+                | Self::Bif
+                | Self::Mla
+                | Self::Mls
+                | Self::Fmla
+                | Self::Fmls
+                | Self::InsGpr { .. }
+                | Self::InsElem0 { .. }
+                | Self::Sdot
+                | Self::Udot
+        )
+    }
+}
+
 /// Typed AArch64 machine instruction enum.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MOp {
@@ -1086,6 +1107,105 @@ impl MOp {
             | Self::Tbz { target, .. }
             | Self::Tbnz { target, .. } => Some(target),
             _ => None,
+        }
+    }
+
+    /// Maximum distinct FP/NEON register uses of any single non-`ParallelCopy` [`MOp`].
+    ///
+    /// `mra.rs` enforces `const { assert!(MOp::MAX_FP_USES <= FP_SCRATCHES.len()) }` so every
+    /// instruction's spilled FP/NEON operands fit in the reserved FP scratch registers by
+    /// construction.
+    pub const MAX_FP_USES: usize = 3;
+
+    /// Upper bound on distinct FP/NEON register uses read by this single [`MOp`] (exhaustive over
+    /// all variants so any new FP/NEON instruction must declare its scratch demand here).
+    #[inline]
+    pub const fn max_fp_uses(&self) -> usize {
+        match *self {
+            Self::Sha256H { .. } | Self::Sha256H2 { .. } | Self::Sha256Su1 { .. } => 3,
+            Self::FpAlu { rm, ra, .. } => 1 + (rm.is_some() as usize) + (ra.is_some() as usize),
+            Self::VecAlu { op, rm, .. } => match op {
+                VecAluOp::Zero | VecAluOp::MoviImm { .. } => 0,
+                _ => (op.is_rmw() as usize) + 1 + (rm.is_some() as usize),
+            },
+            Self::Sha256Su0 { .. } | Self::FpCmp { .. } | Self::Fcsel { .. } => 2,
+            Self::Stp { size, .. } => {
+                if size.is_fp_or_vec() { 2 } else { 0 }
+            }
+            Self::Str { size, .. } => {
+                if size.is_fp_or_vec() { 1 } else { 0 }
+            }
+            Self::RawWord { uses_fp, .. } => uses_fp.count_ones() as usize,
+            Self::Mov { .. }
+            | Self::MovImm { .. }
+            | Self::MovSp { .. }
+            | Self::AddImm { .. }
+            | Self::SubImm { .. }
+            | Self::AddReg { .. }
+            | Self::SubReg { .. }
+            | Self::AddExt { .. }
+            | Self::SubExt { .. }
+            | Self::LogicalImm { .. }
+            | Self::LogicalReg { .. }
+            | Self::Mvn { .. }
+            | Self::ShiftVar { .. }
+            | Self::Ubfm { .. }
+            | Self::Sbfm { .. }
+            | Self::Bfxil { .. }
+            | Self::Extr { .. }
+            | Self::Rbit { .. }
+            | Self::Clz { .. }
+            | Self::Rev { .. }
+            | Self::Mul { .. }
+            | Self::Madd { .. }
+            | Self::Msub { .. }
+            | Self::Umulh { .. }
+            | Self::Smulh { .. }
+            | Self::CarryAddSub { .. }
+            | Self::Udiv { .. }
+            | Self::Sdiv { .. }
+            | Self::Umin { .. }
+            | Self::Umax { .. }
+            | Self::Smin { .. }
+            | Self::Smax { .. }
+            | Self::CmpImm { .. }
+            | Self::CmpReg { .. }
+            | Self::TstImm { .. }
+            | Self::TstReg { .. }
+            | Self::CcmpImm { .. }
+            | Self::CcmpReg { .. }
+            | Self::Csel { .. }
+            | Self::Csinc { .. }
+            | Self::Csinv { .. }
+            | Self::Csneg { .. }
+            | Self::Ldr { .. }
+            | Self::Ldp { .. }
+            | Self::Adrp { .. }
+            | Self::AddLo12 { .. }
+            | Self::AdrTable { .. }
+            | Self::Bl
+            | Self::BExt
+            | Self::Blr { .. }
+            | Self::Br { .. }
+            | Self::B { .. }
+            | Self::BCond { .. }
+            | Self::Cbz { .. }
+            | Self::Cbnz { .. }
+            | Self::Tbz { .. }
+            | Self::Tbnz { .. }
+            | Self::Ret
+            | Self::Brk { .. }
+            | Self::Prfm { .. }
+            | Self::Crc32 { .. }
+            | Self::Ldar { .. }
+            | Self::Stlr { .. }
+            | Self::LseRmw { .. }
+            | Self::LseCas { .. }
+            | Self::Ldxr { .. }
+            | Self::Stxr { .. }
+            | Self::Udf
+            | Self::Nop
+            | Self::ParallelCopy { .. } => 0,
         }
     }
 }

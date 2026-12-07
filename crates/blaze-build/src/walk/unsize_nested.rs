@@ -321,7 +321,7 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
             (PNode::Dynamic(_), _, _) | (_, _, Some(_)) => return Err(malformed("an unsizing of a trait object to other than a trait object")),
             (_, PNode::Dynamic(_), None) => {
                 let (principal, args) = self.principal(e, to)?.unwrap_or((crate::vtable::AUTO_ONLY_PRINCIPAL, blaze_typeck::List::EMPTY));
-                self.vtable_addr(crate::vtable::VtableRef { concrete: from, principal, args })?
+                self.vtable_addr(crate::vtable::VtableRef { concrete: from, principal, args, slot_mask: None })?
             }
             _ => return Err(refused(e, None, "an unsizing whose pointer's pointee changes to other than a slice or a trait object")),
         })

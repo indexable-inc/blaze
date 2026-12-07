@@ -754,7 +754,14 @@ fn encode_vtable_trees(table: VtableRef, ground: PTys<'_>, out: &mut NameOut<'_,
 using alloc: Alloc<'_> {
     encode_forest(&[table.concrete], ground, out)?;
     let args = ground.list(table.args).map_err(|_| SymbolError::NotGround { what: "a vtable's argument list past the ground table" })?;
-    encode_forest(args, ground, out)
+    encode_forest(args, ground, out)?;
+    if let Some(mask) = table.slot_mask {
+        let mut suffix = [0u8; 9];
+        suffix[0] = 0xFF;
+        suffix[1..9].copy_from_slice(&mask.to_le_bytes());
+        out.append(&suffix);
+    }
+    Ok(())
 }
 
 /// The symbol of the vtable of `principal` whose trees are `trees` ([`vtable_trees`]): what a

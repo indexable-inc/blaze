@@ -1987,7 +1987,7 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             }
             (_, PNode::Dynamic(_), None) => {
                 let (principal, args) = self.principal(t)?.unwrap_or((vtable::AUTO_ONLY_PRINCIPAL, List::EMPTY));
-                self.vtable_addr(VtableRef { concrete: f, principal, args })
+                self.vtable_addr(VtableRef { concrete: f, principal, args, slot_mask: None })
             }
             _ => return Err(self.unsupported("an unsizing coercion of an unsupported shape")),
         };

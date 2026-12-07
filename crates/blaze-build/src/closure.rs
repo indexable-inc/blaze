@@ -1521,18 +1521,34 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                 }
                 Pass::Scalar { ty, .. } => {
                     let bytes = ty.bits(PTR_BITS) / 8;
-                    let align = bytes.trailing_zeros() as u8;
-                    let slot = self.b.slot(bytes, align, SlotKind::Temp);
+                    let min_align = bytes.trailing_zeros() as u8;
+                    let (size, align) = self
+                        .ls_of(out_g)
+                        .ok()
+                        .and_then(|id| {
+                            let l = self.ls.get(id);
+                            u32::try_from(l.size).ok().map(|s| (s.max(bytes), l.align.max(min_align)))
+                        })
+                        .unwrap_or((bytes, min_align));
+                    let slot = self.b.slot(size, align, SlotKind::Temp);
                     let addr = self.b.slot_addr(slot);
                     call_args.push(addr);
                     local_ret_slot = Some((addr, align));
                     needs_call_frame = true;
                 }
                 Pass::Wide { .. } => {
-                    let slot = self.b.slot(16, 3, SlotKind::Temp);
+                    let (size, align) = self
+                        .ls_of(out_g)
+                        .ok()
+                        .and_then(|id| {
+                            let l = self.ls.get(id);
+                            u32::try_from(l.size).ok().map(|s| (s.max(16), l.align.max(3)))
+                        })
+                        .unwrap_or((16, 3));
+                    let slot = self.b.slot(size, align, SlotKind::Temp);
                     let addr = self.b.slot_addr(slot);
                     call_args.push(addr);
-                    local_ret_slot = Some((addr, 3));
+                    local_ret_slot = Some((addr, align));
                     needs_call_frame = true;
                 }
                 _ => {
@@ -1563,8 +1579,16 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     Pass::Scalar { ty, .. } => {
                         let v = next.next().ok_or(malformed("witness trampoline missing scalar arg"))?;
                         let bytes = ty.bits(PTR_BITS) / 8;
-                        let align = bytes.trailing_zeros() as u8;
-                        let slot = self.b.slot(bytes, align, SlotKind::Temp);
+                        let min_align = bytes.trailing_zeros() as u8;
+                        let (size, align) = self
+                            .ls_of(concrete_tys[idx])
+                            .ok()
+                            .and_then(|id| {
+                                let l = self.ls.get(id);
+                                u32::try_from(l.size).ok().map(|s| (s.max(bytes), l.align.max(min_align)))
+                            })
+                            .unwrap_or((bytes, min_align));
+                        let slot = self.b.slot(size, align, SlotKind::Temp);
                         let addr = self.b.slot_addr(slot);
                         self.b.store(Flags::NONE, v, addr, 0, MemAttrs::aligned(align));
                         call_args.push(addr);
@@ -1573,9 +1597,17 @@ impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {
                     Pass::Wide { .. } => {
                         let p = next.next().ok_or(malformed("witness trampoline missing wide ptr"))?;
                         let m = next.next().ok_or(malformed("witness trampoline missing wide meta"))?;
-                        let slot = self.b.slot(16, 3, SlotKind::Temp);
+                        let (size, align) = self
+                            .ls_of(concrete_tys[idx])
+                            .ok()
+                            .and_then(|id| {
+                                let l = self.ls.get(id);
+                                u32::try_from(l.size).ok().map(|s| (s.max(16), l.align.max(3)))
+                            })
+                            .unwrap_or((16, 3));
+                        let slot = self.b.slot(size, align, SlotKind::Temp);
                         let addr = self.b.slot_addr(slot);
-                        self.b.store(Flags::NONE, p, addr, 0, MemAttrs::aligned(3));
+                        self.b.store(Flags::NONE, p, addr, 0, MemAttrs::aligned(align));
                         self.b.store(Flags::NONE, m, addr, 8, MemAttrs::aligned(3));
                         call_args.push(addr);
                         needs_call_frame = true;

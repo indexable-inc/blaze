@@ -80,13 +80,56 @@ const DEFAULT_GPR_SCRATCH: [u8; 16] = [9, 10, 11, 12, 13, 14, 15, 8, 0, 1, 2, 3,
 /// Callee-saved GPR pool (`X19..=X28`; `X29`/`X30` appended only when `allow_x29_leaf && !has_calls`).
 const CALLEE_SAVED_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 
-/// Caller-saved FP/NEON allocation order (`V16..=V28, V0..=V7, V29`; `V30`/`V31` reserved).
-const FP_SCRATCH_POOL: [u8; 22] = [
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7, 29,
+/// Reserved FP/NEON spill-scratch registers (`V30`, `V31`, `V29`).
+///
+/// Three reserved FP scratches guarantee that all 3-FP-use AArch64 ops (`Sha256H`, `Sha256H2`,
+/// `Sha256Su1`, `FpAlu` FMA `Fmadd`/`Fmsub`/`Fnmadd`/`Fnmsub`, and RMW `VecAlu` ops such as
+/// `Bsl`/`Mla`/`Mls`/`Sdot`/`Udot`) can reload 3 distinct spilled FP operands without exhausting
+/// scratches. `V30`/`V31` stay first so 1-2 operand ops preserve their existing scratch order.
+const FP_SCRATCHES: [PReg; 3] = [PReg::V(30), PReg::V(31), PReg::V(29)];
+
+/// Caller-saved FP/NEON allocation order (`V16..=V28, V0..=V7`; `V29`/`V30`/`V31` reserved).
+const FP_SCRATCH_POOL: [u8; 21] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7,
 ];
 
 /// Callee-saved FP/NEON pool (`V8..=V15`).
 const CALLEE_SAVED_FPS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+// Compile-time invariants preventing `SpillScratchExhausted` drift:
+// 1. Reserved FP scratch count must cover `MOp::MAX_FP_USES` (3).
+// 2. Every reserved FP scratch must be distinct and strictly disjoint from allocatable FP pools.
+const _: () = {
+    assert!(MOp::MAX_FP_USES <= FP_SCRATCHES.len());
+    let mut i = 0;
+    while i < FP_SCRATCHES.len() {
+        let hw = match FP_SCRATCHES[i] {
+            PReg::V(r) => r,
+            _ => panic!("FP_SCRATCHES must contain only PReg::V"),
+        };
+        assert!(hw > 28, "reserved FP scratch must be outside allocatable V0..=V28");
+        let mut j = i + 1;
+        while j < FP_SCRATCHES.len() {
+            let other = match FP_SCRATCHES[j] {
+                PReg::V(r) => r,
+                _ => panic!("FP_SCRATCHES must contain only PReg::V"),
+            };
+            assert!(hw != other, "FP_SCRATCHES entries must be distinct");
+            j += 1;
+        }
+        let mut k = 0;
+        while k < FP_SCRATCH_POOL.len() {
+            assert!(FP_SCRATCH_POOL[k] != hw, "reserved FP scratch leaked into FP_SCRATCH_POOL");
+            k += 1;
+        }
+        let mut c = 0;
+        while c < CALLEE_SAVED_FPS.len() {
+            assert!(CALLEE_SAVED_FPS[c] != hw, "reserved FP scratch leaked into CALLEE_SAVED_FPS");
+            c += 1;
+        }
+        i += 1;
+    }
+};
 
 /// Bitmask of callee-saved GPRs (`X19..=X29`: bits 19..=29).
 const CALLEE_SAVED_GPR_MASK: u32 = 0x3ff8_0000;
@@ -373,7 +416,7 @@ struct RegPools {
     gpr_scratch_len: usize,
     gpr_callee: [u8; 12],
     gpr_callee_len: usize,
-    fp_scratch: [u8; 22],
+    fp_scratch: [u8; 21],
     fp_callee: [u8; 8],
     reserved_gprs: u32,
 }
@@ -461,7 +504,7 @@ impl RegPools {
                 }
                 false
             }
-            RegBank::Fp => hw <= 29,
+            RegBank::Fp => hw <= 28,
         }
     }
 
@@ -787,20 +830,7 @@ const fn is_call_op(op: &MOp, flags: MInstFlags) -> bool {
 
 #[inline]
 const fn is_vec_rmw(op: VecAluOp) -> bool {
-    matches!(
-        op,
-        VecAluOp::Bsl
-            | VecAluOp::Bit
-            | VecAluOp::Bif
-            | VecAluOp::Mla
-            | VecAluOp::Mls
-            | VecAluOp::Fmla
-            | VecAluOp::Fmls
-            | VecAluOp::InsGpr { .. }
-            | VecAluOp::InsElem0 { .. }
-            | VecAluOp::Sdot
-            | VecAluOp::Udot
-    )
+    op.is_rmw()
 }
 
 #[inline]
@@ -2742,15 +2772,15 @@ fn rewrite_single_inst(
             out,
         );
     }
-    if fp_use_len >= 3 {
+    if fp_use_len > FP_SCRATCHES.len() {
         return Err(MRaError::SpillScratchExhausted { inst });
     }
 
     // Bind each spilled/remat USE operand to its reserved scratch register and emit materialization.
     let gpr_scratches = [PReg::X16, PReg::X17];
-    let fp_scratches = [PReg::V(30), PReg::V(31)];
+    let fp_scratches = FP_SCRATCHES;
 
-    let mut use_binds = [ScratchBinding { vreg: NONE_U32, scratch: PReg::X16 }; 4];
+    let mut use_binds = [ScratchBinding { vreg: NONE_U32, scratch: PReg::X16 }; 5];
     let mut use_bind_len = 0usize;
 
     // Materialize FP/NEON uses FIRST while `X16` is still free to serve as large-offset address
@@ -2847,10 +2877,19 @@ fn rewrite_single_inst(
                                 return MReg::P(sc);
                             }
                             let sc = if size.is_fp_or_vec() {
-                                let mut cand = slice_at(&fp_scratches, next_fp_def_sc.min(1), PReg::V(30));
+                                let mut cand = slice_at(
+                                    &fp_scratches,
+                                    next_fp_def_sc.min(FP_SCRATCHES.len() - 1),
+                                    FP_SCRATCHES[0],
+                                );
                                 next_fp_def_sc += 1;
                                 if rmw_fp_sc == Some(cand) {
-                                    cand = if cand == PReg::V(30) { PReg::V(31) } else { PReg::V(30) };
+                                    cand = slice_at(
+                                        &fp_scratches,
+                                        next_fp_def_sc.min(FP_SCRATCHES.len() - 1),
+                                        FP_SCRATCHES[1],
+                                    );
+                                    next_fp_def_sc += 1;
                                 }
                                 cand
                             } else {
@@ -2941,12 +2980,13 @@ fn rewrite_single_inst(
                 out.emit_spill_store(sc0, off0, sz0, sc1)?;
             } else {
                 // Both spill slots exceed direct unsigned-scaled `str` range (`> 32 KiB` for
-                // 64-bit). Park `sc1` losslessly in an unused reserved FP scratch (`V30` or
-                // `V31`) so `sc1` can safely materialize `SP + (off0 & ~0xfff)`.
-                let v30_live = subslice(&fp_stores, 0, fp_store_len)
+                // 64-bit). Park `sc1` losslessly in an unused reserved FP scratch (`V30`/`V31`/`V29`)
+                // so `sc1` can safely materialize `SP + (off0 & ~0xfff)`.
+                let park_fp = FP_SCRATCHES
                     .iter()
-                    .any(|&(fp, _, _)| fp == PReg::V(30));
-                let park_fp = if v30_live { PReg::V(31) } else { PReg::V(30) };
+                    .copied()
+                    .find(|&cand| !subslice(&fp_stores, 0, fp_store_len).iter().any(|&(fp, _, _)| fp == cand))
+                    .unwrap_or(PReg::V(29));
                 out.emit_park_gpr_in_fp(park_fp, sc1);
                 out.emit_spill_store(sc0, off0, sz0, sc1)?;
                 out.emit_unpark_gpr_from_fp(sc1, park_fp);
@@ -8957,6 +8997,85 @@ mod tests {
             assert!(out.stats.spill_slots_used > 0, "17 values across a call spill");
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             run_chain(&chain, &out, 3000, 16, &callee, alloc);
+        }
+    }
+
+    #[test]
+    fn rewrite_three_spilled_fp_uses_uses_v29_v30_v31_without_exhaustion() {
+        use super::{AllocLoc, FP_SCRATCHES, RegBank, RewriteOut, VRegMeta, rewrite_single_inst, visit_op_uses};
+        use crate::opt::mfunc::{FpAluOp, MemSize, VecAluOp};
+
+        let alloc = test_alloc();
+        let alloc_loc = [
+            AllocLoc::Spill { off: 0x100, size: MemSize::Q128 },
+            AllocLoc::Spill { off: 0x110, size: MemSize::Q128 },
+            AllocLoc::Spill { off: 0x120, size: MemSize::Q128 },
+            AllocLoc::Spill { off: 0x130, size: MemSize::D64 },
+        ];
+        let mut m_fp = VRegMeta::new(VRegClass::Vec128);
+        m_fp.bank = RegBank::Fp;
+        let metas = [m_fp, m_fp, m_fp, m_fp];
+        let orig_notes = [super::NO_NOTE];
+
+        let ops = [
+            MOp::Sha256H { dst: MReg::V(VReg(0)), rn: MReg::V(VReg(1)), rm: MReg::V(VReg(2)) },
+            MOp::Sha256H2 { dst: MReg::V(VReg(0)), rn: MReg::V(VReg(1)), rm: MReg::V(VReg(2)) },
+            MOp::Sha256Su1 { dst: MReg::V(VReg(0)), rn: MReg::V(VReg(1)), rm: MReg::V(VReg(2)) },
+            MOp::FpAlu {
+                op: FpAluOp::Madd,
+                dst: MReg::V(VReg(3)),
+                rn: MReg::V(VReg(0)),
+                rm: Some(MReg::V(VReg(1))),
+                ra: Some(MReg::V(VReg(2))),
+                double: true,
+            },
+            MOp::VecAlu {
+                op: VecAluOp::Bsl,
+                dst: MReg::V(VReg(0)),
+                rn: MReg::V(VReg(1)),
+                rm: Some(MReg::V(VReg(2))),
+                elem_size: 0,
+            },
+        ];
+
+        for op in ops {
+            let mut use_count = 0usize;
+            visit_op_uses(&op, &[], |_| use_count += 1);
+            assert_eq!(use_count, 3, "expected 3 FP uses for {op:?}");
+            assert!(
+                op.max_fp_uses() <= FP_SCRATCHES.len() && use_count <= op.max_fp_uses(),
+                "MOp::max_fp_uses invariant violated for {op:?}"
+            );
+
+            let orig_ops = [op];
+            let mut out = RewriteOut::new(16, &[], 0x200, PReg::Sp, 0x100, alloc);
+            rewrite_single_inst(
+                0,
+                op,
+                MInstFlags::NONE,
+                super::NO_VFLAG,
+                super::NO_VFLAG,
+                super::NO_NOTE,
+                &alloc_loc,
+                &metas,
+                &orig_ops,
+                &orig_notes,
+                &mut out,
+            )
+            .unwrap_or_else(|e| panic!("3-FP-use op {op:?} must not exhaust FP scratches: {e:?}"));
+
+            for sc in FP_SCRATCHES {
+                assert!(
+                    out.ops.iter().any(|o| matches!(*o, MOp::Ldr { dst: MReg::P(r), .. } if r == sc)),
+                    "expected reload into {sc:?} for {op:?}, ops={:?}",
+                    out.ops
+                );
+            }
+            assert!(
+                out.ops.iter().any(|o| matches!(*o, MOp::Str { src: MReg::P(r), .. } if FP_SCRATCHES.contains(&r))),
+                "expected post-store from reserved FP scratch for {op:?}, ops={:?}",
+                out.ops
+            );
         }
     }
 }

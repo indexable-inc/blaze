@@ -3047,7 +3047,7 @@ impl Tables<'_> {
             // Word 0: `drop_in_place::<T>`, the glue instance at the concrete type.
             let glue_args = self.ground.intern_list(&[t.concrete]).expect("the glue's arguments");
             let drop = glue.map(|item| Instance { item, args: glue_args });
-            let table = crate::vtable::Vtable::build(&shape, t.concrete, &args, size, align, drop, self.ground, &world, alloc, Global).expect("the table");
+            let table = crate::vtable::Vtable::build(&shape, t.concrete, &args, size, align, drop, t.slot_mask, self.ground, &world, alloc, Global).expect("the table");
             let mut pushed_super = false;
             for &(_, to) in table.relocs.iter() {
                 if let VtableTarget::Super(sup) = to

@@ -310,6 +310,12 @@ pub struct VtableRef {
     pub concrete: PTy,
     pub principal: ItemKey,
     pub args: List,
+    /// Optional bitmask of dispatchable method slots to materialize (`None` = full `dyn Trait`
+    /// vtable with all methods and supertrait pointers; `Some(mask)` = witness table populating
+    /// ONLY the 3-word `[drop_in_place, size, align]` header plus method slots `s` with
+    /// `(mask >> s) & 1 != 0`, leaving uncalled method slots and supertrait pointers zeroed so
+    /// dead trait methods are never materialized or declared reachable).
+    pub slot_mask: Option<u64>,
 }
 
 /// A key naming one table: [`vtable_key`]'s.
@@ -401,7 +407,8 @@ pub struct Vtable<A: Allocator> {
 impl<A: Allocator + Copy> Vtable<A> {
     /// `concrete`'s table for `shape`'s principal at `args` (the principal's arguments, types of
     /// the ground table, which `concrete` is in too). `size` and `align` are bytes; `drop` the
-    /// glue instance when `concrete` needs drop.
+    /// glue instance when `concrete` needs drop; `slot_mask` restricts materialized entries for
+    /// witness tables (`None` materializes the full `dyn Trait` vtable).
     pub fn build(
         shape: &Shape<'_>,
         concrete: PTy,
@@ -409,6 +416,7 @@ impl<A: Allocator + Copy> Vtable<A> {
         size: u64,
         align: u64,
         drop: Option<Instance>,
+        slot_mask: Option<u64>,
         ground: &mut PortableTys<'_>,
         facts: &dyn LayoutFacts,
         scratch: Alloc<'_>,
@@ -436,6 +444,12 @@ impl<A: Allocator + Copy> Vtable<A> {
         let mut picked = crate::guarded::guard(blaze_own::cap::Vec::new(), scratch);
         for (i, w) in shape.words.iter().enumerate() {
             let word_idx = u32::try_from(i).map_err(|_| BuildError::Malformed { what: "a vtable past 2^32 words" })?;
+            if let Some(mask) = slot_mask {
+                match *w {
+                    Word::Method { .. } if i < 64 && ((mask >> i) & 1) != 0 => {}
+                    _ => continue,
+                }
+            }
             let offset = 8 * (HEADER_WORDS + word_idx);
             let to = match *w {
                 Word::Method { item, args: TraitArgs::Principal, by_value, .. } => {
@@ -460,7 +474,7 @@ impl<A: Allocator + Copy> Vtable<A> {
                 }
                 Word::Super { trait_, args: TraitArgs::Principal } => {
                     let args: List = ground.intern_list(args).map_err(|_| full())?;
-                    VtableTarget::Super(VtableRef { concrete, principal: trait_, args })
+                    VtableTarget::Super(VtableRef { concrete, principal: trait_, args, slot_mask: None })
                 }
                 Word::Super { trait_, args: TraitArgs::At(list) } => {
                     let at = shape_view.list(list).map_err(|_| BuildError::Malformed { what: "a supertrait word's arguments past its shape's table" })?;
@@ -472,7 +486,7 @@ impl<A: Allocator + Copy> Vtable<A> {
                         }
                     }
                     let args: List = ground.intern_list(&picked.0).map_err(|_| full())?;
-                    VtableTarget::Super(VtableRef { concrete, principal: trait_, args })
+                    VtableTarget::Super(VtableRef { concrete, principal: trait_, args, slot_mask: None })
                 }
             };
             relocs.push((offset, to));
@@ -623,15 +637,17 @@ impl PolyWitness {
     }
 
     /// Builds the content-addressed [`VtableRef`] for `bound` at concrete generic arguments
-    /// `concrete_args` (ground types).
+    /// `concrete_args` (ground types), scoped to `slot_mask` so witness tables materialize ONLY
+    /// the method slots actually invoked by the witness body.
     pub fn vtable_ref_for(
         bound: PolyWitnessBound,
+        slot_mask: Option<u64>,
         concrete_args: &[PTy],
     ) -> Result<VtableRef, BuildError> {
         let concrete = *concrete_args
             .get(bound.param_index as usize)
             .ok_or(BuildError::Malformed { what: "a poly-witness bound param index past concrete args" })?;
-        Ok(VtableRef { concrete, principal: bound.principal, args: bound.args })
+        Ok(VtableRef { concrete, principal: bound.principal, args: bound.args, slot_mask })
     }
 }
 

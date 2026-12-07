@@ -1058,8 +1058,8 @@ pub fn each_item(name: &[u8], mut each: impl FnMut(ItemKey)) -> Result<(), NameE
         };
         if keyed {
             let item = key_at(at + 1)?;
-            // Synthetic polymorphization opaque-thin marker (`PNode::Foreign`) has no user crate.
-            if item != crate::front2::poly_canon::OPAQUE_THIN_FOREIGN_KEY {
+            // Synthetic polymorphization markers (`OpaqueThin`, `WitnessByVal`) have no user crate.
+            if !crate::front2::poly_canon::is_synthetic_poly_foreign_key(item) {
                 each(item);
             }
         }
@@ -3156,6 +3156,22 @@ mod tests {
         let last = name.len() - 4;
         name[last] = 1;
         assert_eq!(each_item(&name, |_| {}), Err(NameError::Ref { at: last }));
+
+        // Synthetic polymorphization foreign markers (`OpaqueThin`, `WitnessByVal`) have no
+        // defining user crate and MUST be skipped by `each_item` so Rule 21 crate-fact lookup
+        // never turns Phase 2/3 witness instances into unbuilt stubs.
+        for synthetic in [
+            crate::front2::poly_canon::OPAQUE_THIN_FOREIGN_KEY,
+            blaze_build::vtable::witness_byval_foreign_key(0),
+            blaze_build::vtable::witness_byval_foreign_key(4),
+        ] {
+            let synthetic_name = name_of(TWICE, Some(synthetic.0), alloc);
+            items.clear();
+            with alloc = alloc {
+                each_item(&synthetic_name, |item| items.push(item)).expect("synthetic poly foreign key name");
+            }
+            assert_eq!(items.as_slice(), &[ItemKey(TWICE)], "synthetic marker {synthetic:?} must not emit a crate fact");
+        }
     }
 
     /// The polymorphic recursion model: `fn r<T>() { r::<(T,)>() }` (rustc: "reached the

@@ -1092,7 +1092,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 } else {
                     let concrete = old.vtable.concrete;
                     let key = try_step!(self.vtable_key_of(concrete, principal, args));
-                    let vt = try_step!(self.vtable_ptr(ConstVtable { key, vtable: VtableRef { concrete, principal, args } }));
+                    let vt = try_step!(self.vtable_ptr(ConstVtable { key, vtable: VtableRef { concrete, principal, args, slot_mask: None } }));
                     self.set(b, dst, Out::Pair(Pair::of(pair.first(), Scalar::Ptr(vt))));
                 }
             }
@@ -2522,7 +2522,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                     return self.build_option_val(rt, None);
                 }
                 let key = self.vtable_key_of(concrete, principal, args)?;
-                let vt = self.vtable_ptr(ConstVtable { key, vtable: VtableRef { concrete, principal, args } })?;
+                let vt = self.vtable_ptr(ConstVtable { key, vtable: VtableRef { concrete, principal, args, slot_mask: None } })?;
                 let (_, some_v) = self.option_variants(rt)?;
                 let ft = self.field_ty(rt, some_v, 0)?;
                 let ft_info = self.tyinfo(ft)?;
