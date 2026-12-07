@@ -397,6 +397,15 @@ fn trRecover(age: f32, dwell: f32, key: f32) -> f32 {
     pts[j] = plant(vec4f(0.0, s, select(0.0, TR_ARCH * s * s, fern), w), i0, i1, i2, 1.0).pos - root;
   }
   var flat = trFlat(pts, H, dn);
+  // Whether the solve below set a new bend (mem is stamped from it once, after every branch has joined again), and
+  // whether that stamp forgets how long it was held (it was up). Why this shape, no break in the searches, the
+  // decision's | not ||, and one write of mem at the end: Apple's GPUs (an M5 Max under Chrome's Metal) now and
+  // then ran this kernel wrong for some lanes of a SIMD group, a variable set on the iteration a loop broke out on,
+  // or just before a branch's end, read as it was before (a held blade let go at once, a pop); the same inputs gave
+  // another answer in another copy. Written this way it gave none in long runs (site/README.md, "trample and Apple's
+  // GPUs"); Engine.probe runs the step twice a frame and fails on any difference (so every hero check does).
+  var stamp = false;
+  var reset = false;
   if (near != 0u) {
     // How far across it reaches at the root, a third, two thirds and the tip, of its height (plants.ts: a blade
     // narrowing to its tip), and a stem's flower round its tip. A frond: its leaflets as drawn (frond.ts), each
@@ -446,9 +455,11 @@ fn trRecover(age: f32, dwell: f32, key: f32) -> f32 {
       // centimetre and a half, where a body lying is on the grass).
       var lo = 0.0;
       var hi = top + TR_OVER;
+      var found = false;
       for (var t = 0.06; t < top; t += 0.06) {
-        if (!trInside(root, shape, H, d, t, top, near, gy)) { hi = t; break; }
-        lo = t;
+        if (!found) {
+          if (trInside(root, shape, H, d, t, top, near, gy)) { lo = t; } else { hi = t; found = true; }
+        }
       }
       for (var it = 0; it < 5; it++) {
         let m = 0.5 * (lo + hi);
@@ -456,35 +467,70 @@ fn trRecover(age: f32, dwell: f32, key: f32) -> f32 {
       }
       // Held further already (it was bent more), and clear that way: it stays as it was while the body is on it. Not
       // clear that way, it goes the body's way, bent as far as it was if that is clear too (no jump up).
-      if (hi >= hl || trInside(root, shape, H, dn, hl, flat, near, gn)) {
+      let heldIn = trInside(root, shape, H, dn, hl, flat, near, gn);
+      if ((hi >= hl) | heldIn) {
         th = select(hi, min(hl, top + TR_OVER), hl > hi && !trInside(root, shape, H, d, min(hl, top + TR_OVER), top, near, gy));
         dn = d;
         flat = top;
         // (How long it was held down counts from when it was last up: forgetting it as it comes up would change how
         // it comes up, a jump.)
-        mem = vec4f(d * th, hd.x, select(mem.w, 0.0, hl < 0.01) + hd.y * step(1.0, th));
-      } else {
-        // (Held as it is: the body is still on it, and it does not spring back from under it.)
-        mem = vec4f(dn * hl, hd.x, mem.w + hd.y * step(1.0, hl));
+        reset = hl < 0.01;
       }
+      // (Otherwise held as it is, th still hl: the body is still on it, and it does not spring back from under it.)
+      stamp = true;
     } else if (hl > 1e-4 && trInside(root, shape, H, dn, hl, flat, near, gn)) {
       // Clear standing, but a body has come down on it as it lies bent (a foot on a blade still springing back): it is
       // pressed further down its own way, to clear it, or flat.
       var lo = hl;
       var hi = flat + TR_OVER;
+      var found = false;
       for (var t = hl + 0.06; t < flat; t += 0.06) {
-        if (!trInside(root, shape, H, dn, t, flat, near, gn)) { hi = t; break; }
-        lo = t;
+        if (!found) {
+          if (trInside(root, shape, H, dn, t, flat, near, gn)) { lo = t; } else { hi = t; found = true; }
+        }
       }
       for (var it = 0; it < 5; it++) {
         let m = 0.5 * (lo + hi);
         if (trInside(root, shape, H, dn, m, flat, near, gn)) { lo = m; } else { hi = m; }
       }
       th = hi;
-      mem = vec4f(dn * th, hd.x, mem.w + hd.y * step(1.0, th));
+      stamp = true;
     }
   }
+  mem = select(mem, vec4f(dn * th, hd.x, select(mem.w, 0.0, reset) + hd.y * step(1.0, th)), stamp);
   trState[ix * 2u] = vec4f(dn, th, trFold(th, flat) + select(0.0, 2.0, near != 0u));
   trState[ix * 2u + 1u] = mem;
+}
+`;
+
+/**
+ * The trample step's answer against a second run of it on the same state (`Engine.probe`, every frame it asks): `a`
+ * the plants as the step left them, `b` as its twin did, `was` as they were before either. A plant whose two answers
+ * differ counts in `n[0]` and, the first eight, is kept in `rec`: its index, then was, a, b (two vec4s each).
+ */
+export const TRAMPLE_SAME = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> was: array<vec4f>;
+@group(0) @binding(1) var<storage, read> a: array<vec4f>;
+@group(0) @binding(2) var<storage, read> b: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> n: array<atomic<u32>, 4>;
+@group(0) @binding(4) var<storage, read_write> rec: array<vec4f>;
+@compute @workgroup_size(64) fn same(@builtin(global_invocation_id) id: vec3u) {
+  let ix = id.x;
+  if (ix >= arrayLength(&a) / 2u) { return; }
+  let a0 = a[ix * 2u];
+  let a1 = a[ix * 2u + 1u];
+  let b0 = b[ix * 2u];
+  let b1 = b[ix * 2u + 1u];
+  if (all(a0 == b0) && all(a1 == b1)) { return; }
+  let k = atomicAdd(&n[0], 1u);
+  if (k >= 8u) { return; }
+  let o = k * 7u;
+  rec[o] = vec4f(f32(ix), 0.0, 0.0, 0.0);
+  rec[o + 1u] = was[ix * 2u];
+  rec[o + 2u] = was[ix * 2u + 1u];
+  rec[o + 3u] = a0;
+  rec[o + 4u] = a1;
+  rec[o + 5u] = b0;
+  rec[o + 6u] = b1;
 }
 `;
