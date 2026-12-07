@@ -482,6 +482,106 @@ fn match_exhaust_is_uninhabited_unit_variant_enum_short_circuits_without_fetchin
     }
 }
 
+/// Regression test for GitHub issue #3251 (`const_at::pull -> front2::check::check_body ->
+/// stalled::check_deferring -> blaze_typeck::run -> walk` 100% CPU hang on `serde_json::to_string`):
+/// matching a `Result`-like enum whose `Err` payload wraps a cold/unfetched nested ADT
+/// (e.g. `serde_json::Error` wrapping `ErrorImpl`) through `stalled::check_deferring` MUST
+/// terminate immediately on round 1 with `Outcome::Need(Question::Adt(inner))` instead of spinning
+/// forever in `match_exhaust::is_uninhabited`, and settle cleanly once the ADT is loaded.
+#[test]
+fn check_deferring_const_pull_cold_adt_match_terminates_issue_3251() {
+    use crate::world::Question;
+
+    let mut fx = Fx::new();
+    let u32_t = fx.ty(PNode::Uint(UintTy::U32));
+    let empty = fx.list(&[]);
+    let err_inner = fx.strukt("SerdeErrInner", 0, &[("code", u32_t)]);
+    let err_inner_ty = fx.ty(PNode::Adt(err_inner, empty));
+    let err_wrap = fx.strukt("SerdeErr", 0, &[("inner", err_inner_ty)]);
+    let err_wrap_ty = fx.ty(PNode::Adt(err_wrap, empty));
+    let (res_enum, _) = fx.enum_full(
+        "SerdeRes",
+        0,
+        &[
+            ("Ok", CtorKind::Tuple, &[("0", u32_t)]),
+            ("Err", CtorKind::Tuple, &[("0", err_wrap_ty)]),
+        ],
+    );
+    let res_ty = fx.ty(PNode::Adt(res_enum, empty));
+    let f_partial = fx.func("pull_const_partial_match", 0, &[res_ty], u32_t, Default::default());
+    let f_full = fx.func("pull_const_full_match", 0, &[res_ty], u32_t, Default::default());
+    fx.finish();
+
+    let mut b_partial = Bb::new();
+    let r = b_partial.param("r");
+    let scr = b_partial.local(r);
+    let v = b_partial.bind("v");
+    let p_ok = b_partial.variant_pat(&["SerdeRes", "Ok"], &[v]);
+    let v_e = b_partial.local(v);
+    let m_partial = b_partial.match_(scr, &[(p_ok, v_e)]);
+
+    // Round 1 (cold nested ADT hole via `stalled::check_deferring`, matching `const_at::pull`).
+    fx.withhold(Question::Adt(err_inner));
+    {
+        let a = heap().alloc();
+        let mut tc = InferCtx::new_in(a);
+        match crate::check_deferring(&b_partial.view(f_partial, m_partial), &fx, &mut tc, &Needs::new_in(a), a) {
+            Ok(Outcome::Need(needs)) => {
+                assert!(
+                    needs.questions.contains(&Question::Adt(err_inner)),
+                    "cold nested ADT hole in check_deferring must record Question::Adt(SerdeErrInner), got {:?}",
+                    needs.questions
+                );
+            }
+            Ok(Outcome::Done(c)) => {
+                panic!("expected Outcome::Need on withheld SerdeErrInner, got Done({:?})", c.diags);
+            }
+            Err(e) => panic!("check_deferring failed on cold nested ADT hole: {e:?}"),
+        }
+    }
+    fx.clear_withheld();
+
+    // Round 2 (warm): missing `Err(SerdeErr)` arm is diagnosed cleanly without hanging.
+    {
+        let a = heap().alloc();
+        let mut tc = InferCtx::new_in(a);
+        match crate::check_deferring(&b_partial.view(f_partial, m_partial), &fx, &mut tc, &Needs::new_in(a), a) {
+            Ok(Outcome::Done(c)) => {
+                assert!(
+                    c.diags.iter().any(|d| d.code == DiagCode::NonExhaustiveMatch),
+                    "loaded inhabited SerdeErr missing arm must report NonExhaustiveMatch, got {:?}",
+                    c.diags
+                );
+            }
+            Ok(Outcome::Need(n)) => panic!("unexpected Need on warm check_deferring: {:?}", n.questions),
+            Err(e) => panic!("warm check_deferring failed: {e:?}"),
+        }
+    }
+
+    // Control: exhaustive `Ok(v) => v | Err(_) => 0u32` passes cleanly via `check_deferring`.
+    let mut b_full = Bb::new();
+    let r2 = b_full.param("r");
+    let scr2 = b_full.local(r2);
+    let v2 = b_full.bind("v");
+    let p_ok2 = b_full.variant_pat(&["SerdeRes", "Ok"], &[v2]);
+    let v2_e = b_full.local(v2);
+    let w_err = b_full.wild();
+    let p_err2 = b_full.variant_pat(&["SerdeRes", "Err"], &[w_err]);
+    let zero = b_full.int(Some(IntSuffix::Uint(UintTy::U32)));
+    let m_full = b_full.match_(scr2, &[(p_ok2, v2_e), (p_err2, zero)]);
+    {
+        let a = heap().alloc();
+        let mut tc = InferCtx::new_in(a);
+        match crate::check_deferring(&b_full.view(f_full, m_full), &fx, &mut tc, &Needs::new_in(a), a) {
+            Ok(Outcome::Done(c)) => {
+                assert!(c.diags.is_empty(), "exhaustive SerdeRes match must check clean, got {:?}", c.diags);
+            }
+            Ok(Outcome::Need(n)) => panic!("unexpected Need on exhaustive SerdeRes match: {:?}", n.questions),
+            Err(e) => panic!("exhaustive check_deferring failed: {e:?}"),
+        }
+    }
+}
+
 // =================================================================================================
 // 2. `&out T` Definite-Initialization Soundness (loops, breaks, aliases, closures)
 // =================================================================================================
