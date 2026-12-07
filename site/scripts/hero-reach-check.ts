@@ -20,6 +20,8 @@
  *   bun scripts/hero-reach-check.ts --ratchet --plant reach
  *                                                        the right hand asked for 10 cm in toward the barrel's middle
  *                                                        (behave.ts \`Sim.fault('reach')\`): must FAIL
+ *   bun scripts/hero-reach-check.ts --ratchet --only 'scene pet'
+ *                                                        a quick partial ratchet: only those parts (see ONLY)
  *   bun scripts/hero-reach-check.ts                      every act's hand, worst p95 first
  *   bun scripts/hero-reach-check.ts --at thornPull [--part 'scene thorn'] [--every 0.25] [--seed 2]
  *                                                        that act step by step: each hand asked for and as drawn, its
@@ -171,13 +173,23 @@ if (AT !== undefined) {
 	process.exit(0);
 }
 
+/**
+ * `--only <name>[,<name>...]`: those parts of the rehearsal alone (a part's whole name or its first words: `scene pet`,
+ * `works feeder`, `robot`). With `--ratchet` it is a quick partial ratchet for a change to those parts: new and worse
+ * entries are held as ever, gone ones are not told (the other parts did not run), `--shrink` is refused, and (collide)
+ * the seeded minutes are skipped. check:hero always runs the whole.
+ */
+const ONLY = arg('only')?.split(',').map((s) => s.trim());
+if (ONLY && has('shrink')) throw new Error('--only with --shrink: the baseline only gets tighter from a whole run');
+const todo = PARTS.map((p, i) => [p, i] as const).filter(([p]) => !ONLY || ONLY.some((o) => p.name === o || p.name.startsWith(`${o} `))).map(([, i]) => i);
+if (!todo.length) throw new Error(`--only ${ONLY}: no part (${PARTS.map((p) => p.name).join(', ')})`);
 const t0 = performance.now();
 const base: Baseline | null = has('ratchet') ? await Bun.file(BASELINE).json() : null;
 const runs: Entry[][] = [];
 let next = 0;
 const worker = async () => {
-	while (next < PARTS.length) {
-		const i = next++;
+	while (next < todo.length) {
+		const i = todo[next++];
 		const child = Bun.spawn(['bun', import.meta.path, '--one', String(i), '--seed', String(SEED), ...(PLANT ? ['--plant', PLANT] : [])], { stdout: 'pipe', stderr: 'inherit' });
 		const out = await new Response(child.stdout).text();
 		if ((await child.exited) !== 0) throw new Error(`hero-reach-check: part "${PARTS[i].name}" failed`);
@@ -187,7 +199,7 @@ const worker = async () => {
 await Promise.all(Array.from({ length: JOBS }, worker));
 const now = runs.flat();
 const byKey = new Map(now.map((e) => [e.key, e]));
-console.log(`hero-reach-check: ${PARTS.length} parts, ${now.length} act hands, ${now.reduce((a, e) => a + e.steps, 0)} steps measured in ${((performance.now() - t0) / 1000).toFixed(1)} s (seed ${SEED}${PLANT ? `, planted ${PLANT}` : ''})`);
+console.log(`hero-reach-check: ${todo.length} parts, ${now.length} act hands, ${now.reduce((a, e) => a + e.steps, 0)} steps measured in ${((performance.now() - t0) / 1000).toFixed(1)} s (seed ${SEED}${PLANT ? `, planted ${PLANT}` : ''})`);
 let failed = false;
 if (!base) {
 	for (const e of now.slice().sort((a, b) => b.p95 - a.p95)) if (e.p95 > MISS || has('all')) console.log(`  ${e.p95 > MISS ? 'MISS' : '    '} ${show(e)}`);
@@ -201,12 +213,12 @@ if (!base) {
 	const fresh = now.filter((e) => !known.has(e.key) && e.p95 > MISS);
 	const worse = now.filter((e) => known.has(e.key) && e.p95 > (known.get(e.key) as Entry).p95 + SLACK);
 	const better = now.filter((e) => known.has(e.key) && e.p95 < (known.get(e.key) as Entry).p95 - SLACK);
-	const gone = base.entries.filter((e) => !byKey.has(e.key));
+	const gone = ONLY ? [] : base.entries.filter((e) => !byKey.has(e.key));
 	for (const e of fresh) console.log(`  NEW    ${show(e)}`);
 	for (const e of worse) console.log(`  WORSE  ${show(e)}; the baseline's p95 ${cm((known.get(e.key) as Entry).p95)}`);
 	for (const e of better) console.log(`  BETTER ${show(e)}; the baseline's p95 ${cm((known.get(e.key) as Entry).p95)}`);
 	for (const e of gone) console.log(`  GONE   ${e.key}: no longer played`);
-	console.log(`ratchet: ${now.length} act hands against ${known.size} in the baseline: ${fresh.length} new misses, ${worse.length} worse, ${better.length} better, ${gone.length} gone${better.length + gone.length && !has('shrink') ? ' (run --ratchet --shrink to take them in)' : ''}`);
+	console.log(`ratchet: ${now.length} act hands against ${known.size} in the baseline: ${fresh.length} new misses, ${worse.length} worse, ${better.length} better, ${gone.length} gone${better.length + gone.length && !has('shrink') && !ONLY ? ' (run --ratchet --shrink to take them in)' : ''}${ONLY ? ` (partial: --only ${ONLY.join(',')})` : ''}`);
 	failed = fresh.length + worse.length > 0;
 	if (has('shrink') && !failed) {
 		// (Each as measured now, but no looser than it was; one new to it taken in as it is.)
