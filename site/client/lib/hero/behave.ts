@@ -43,6 +43,7 @@ import { airSolids } from './flow';
 import { PITCH, inFrame } from './frames';
 import { type Collider, colliderDist } from './ivy';
 import { ARM_BALLS, ARM_RS, type Around, BARREL_R, type Ball, FOX_FEET, FOX_SPINE, Give, HEAD_AT, HEAD_HALF, HEAD_RS, SELF_GAP, armClear, armRoom, barrelDist, bodySolids, foxRoom, pushOut, selfPush, solidDist3, toLocal } from './body';
+import { hidesFire } from './place';
 import { DESK, DESK_YAW, FINDS, FLOOR, FOX, FOX_PRINT, type FindName, M, PLACES, POOLS, PRINTS, ROBOT, SCREEN, SOLIDS, STOVE, SURFACES, TOP_DEPTH, type Leap, type Level, type PerchSpot, type Solid, drawnGroundAt, groundAt, grows, heightAt, hopRoute, hopsFrom, levelOf, ivySolids, onDesk, pathAt, printTake, slabAt, topAt, underNestRoof, wireAt } from './world';
 
 export const DT = 1 / 60;
@@ -415,21 +416,8 @@ const THORN_ARMS_AHEAD = 0.9;
  */
 const THORN_WORK_POLE: V3 = [0, -0.7, 1];
 /** Whether (x, z) is in a puddle, grown by `by` metres. */
-/**
- * Whether a body standing at (x, z), `r` wide and `h` tall, is in the way of the fire's mirror image. From this
- * camera (looking down at `TILT` along -x -z) a thing's reflection in standing water lies straight below it on the
- * picture: the firebox door's lies on the stone `rise / tan(TILT)` toward the eye from the door's foot, and a body
- * hides the ground behind it for `h / tan(TILT)`. So: in the door's column, from just behind the image to as far
- * before it as the body is tall.
- */
-const TILT = Math.PI / 6;
-export function hidesFire(x: number, z: number, r: number, h: number): boolean {
-	const door = PLACES.door;
-	const across = (x - door[0] - (z - door[2])) / Math.SQRT2;
-	const toward = (x - door[0] + (z - door[2])) / Math.SQRT2;
-	const image = door[1] / Math.tan(TILT);
-	return Math.abs(across) < 0.4 + r && toward > image - 0.9 - r && toward < image + 0.5 + h / Math.tan(TILT);
-}
+/** (place.ts `hidesFire`, re-exported for the walkers' importers.) */
+export { hidesFire };
 
 /** The ground's height under a foot: the slabs' top, or the earth. */
 /** (world.ts `groundAt`, for the walkers' importers.) */
