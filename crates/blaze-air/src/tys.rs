@@ -5,8 +5,8 @@ use core::mem::offset_of;
 
 use blaze_format::{FormatError, Placed, Record, Rel, Slice, SpanRef, Writer, WriterIn, WriterOpts, field};
 use blaze_lir::func::{
-    AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, DataPositionRec, DataRec, DataRelocRec,
-    InlinedRec, IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefRec, SigRec,
+    AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, CompoundRec, DataPositionRec, DataRec, DataRelocRec,
+    InlinedRec, IntrinsicRec, MemAttrsRec, ParamFactsRec, ParamRec, RangeRec, RefKind, RefRec, SigRec,
     SlotRec, VarRec,
 };
 use blaze_lir::{Head, LirTablesView};
@@ -18,7 +18,7 @@ use crate::record::{AirRecordError, LirMetaRecord, STAGE_B_SCHEMA, open_stage_b_
 use crate::{StageB, VerifiedAir};
 
 pub const BZAIR_MAGIC: [u8; 8] = *b"BZAIR01\0";
-pub const BZAIR_VERSION: u32 = 1;
+pub const BZAIR_VERSION: u32 = 2;
 
 pub mod record_flags {
     pub const DROP_ELABORATED: u32 = 1 << 0;
@@ -797,6 +797,14 @@ wire_enum! {
     }
 }
 
+/// An AIR-only assembly template piece. Its operands are a constant ID and an integer format.
+pub const ASM_CONST_PIECE: u32 = 2;
+
+wire_enum! {
+    /// The target architecture used when checking the assembly's registers.
+    pub enum AsmArch { Aarch64 = 0, X86_64 = 1 }
+}
+
 wire_enum! {
     pub enum StmtKind {
         Nop = 0,
@@ -818,7 +826,7 @@ wire_enum! {
         Return = 16,
         Resume = 17,
         Unreachable = 18,
-        InlineAsm { asm: u32, operands: Range, next: Option<Block>, unwind: Unwind } = 19,
+        InlineAsm { asm: u32, arch: AsmArch, operands: Range, outputs: Range, next: Option<Block>, unwind: Unwind } = 19,
         Intrinsic { callee: CalleeId, args: Range, dest: Option<PlaceId>, next: Option<Block>, unwind: Unwind } = 20,
         Assert { cond: Operand, expected: bool, kind: AssertKind, msg: Range, next: Block, unwind: Unwind } = 21,
         Assume(cond: Operand) = 22,
@@ -954,6 +962,7 @@ macro_rules! body_columns {
             blocks: BlockDecl => 3,
             statements: Statement => 16,
             operands: Operand => 2,
+            asm_outputs: Option<PlaceId> => 2,
             cases: SwitchCase => 5,
             loans: LoanDecl => 4,
             subsets: Subset => 3,
@@ -1249,6 +1258,7 @@ pub enum BodyColumn {
     Blocks,
     Statements,
     Operands,
+    AsmOutputs,
     Cases,
     Loans,
     Subsets,
@@ -1453,6 +1463,7 @@ impl Columns<'_> {
             }
         })?;
         verify_rows(self.operands, BodyColumn::Operands, |_, op| self.operand(op))?;
+        verify_rows(self.asm_outputs, BodyColumn::AsmOutputs, |_, output| output.is_none_or(place))?;
         verify_rows(self.cases, BodyColumn::Cases, |_, case| self.block(case.target))?;
         verify_rows(self.loans, BodyColumn::Loans, |index, loan| {
             place(loan.place)
@@ -1592,8 +1603,61 @@ impl Columns<'_> {
                     })
             }
             StmtKind::Goto(id) | StmtKind::Defer(id) => block(id),
-            StmtKind::InlineAsm { asm, operands: ops, next, unwind } => {
-                (asm as usize) < self.lir.asms.len() && operands(ops)
+            StmtKind::InlineAsm { asm, operands: ops, outputs, next, unwind, .. } => {
+                let Some(row) = self.lir.asms.get(asm as usize) else { return false };
+                let Some(registers) = asm_rows(self.lir.asm_operands, row.operands_first, row.operands_len)
+                else { return false };
+                let Some(pieces) = asm_rows(self.lir.asm_pieces, row.pieces_first, row.pieces_len)
+                else { return false };
+                let text = |first, len| asm_rows(self.lir.asm_text, first, len)
+                    .is_some_and(|bytes| core::str::from_utf8(bytes).is_ok());
+                if !text(row.clobbers_first, row.clobbers_len)
+                    || row.options & !AsmRec::NAMED.iter().fold(0, |all, option| all | option.0) != 0
+                    || next.is_none() != (row.options & AsmRec::NORETURN != 0)
+                    || (row.options & AsmRec::NORETURN != 0 && !outputs.is_empty())
+                    || (row.options & AsmRec::MAY_UNWIND == 0 && unwind != Unwind::Unreachable)
+                    || !pieces.iter().all(|piece| match piece.kind {
+                        AsmPieceRec::TEXT => text(piece.a, piece.b),
+                        AsmPieceRec::OPERAND => piece.a < row.operands_len
+                            && (piece.b == 0 || char::from_u32(piece.b).is_some_and(|m| m.is_ascii_alphanumeric())),
+                        ASM_CONST_PIECE => self.consts.get(piece.a as usize).is_some_and(|row| {
+                            matches!(row.kind,
+                                ConstKind::Scalar { .. } | ConstKind::Item { .. }
+                                    | ConstKind::Anon(_) | ConstKind::Param(_))
+                        }) && matches!(piece.b & 0xff, 8 | 16 | 32 | 64 | 128) && piece.b >> 8 <= 1,
+                        _ => false,
+                    })
+                {
+                    return false;
+                }
+                let mut inputs = 0;
+                let mut output_count = 0;
+                for reg in registers {
+                    let Some(kind) = AsmOperandKind::from_byte(reg.kind) else { return false };
+                    if kind == AsmOperandKind::Label || reg.class > 1 || reg.pad != [0; 2]
+                        || !text(reg.reg_first, reg.reg_len)
+                    {
+                        return false;
+                    }
+                    inputs += u32::from(kind.takes());
+                    output_count += u32::from(kind.gives());
+                    if kind == AsmOperandKind::Sym
+                        && !self.lir.refs.get(reg.aux as usize).is_some_and(|reference| {
+                            match RefKind::from_word(reference.kind) {
+                                Some(RefKind::Func) => matches!(self.callees.get(reference.place as usize),
+                                    Some(Callee::FnItem { .. } | Callee::Method { .. })),
+                                Some(RefKind::Static) => self.refs.get(reference.place as usize)
+                                    .is_some_and(|item| item.kind == ref_kind::STATIC
+                                        && item.flags & ref_flags::IS_THREAD_LOCAL == 0),
+                                _ => false,
+                            }
+                        })
+                    {
+                        return false;
+                    }
+                }
+                operands(ops) && ops.len() == inputs
+                    && outputs.fits(self.asm_outputs.len()) && outputs.len() == output_count
                     && next.is_none_or(block) && self.unwind(unwind)
             }
             StmtKind::Assert { cond, msg, next, unwind, .. } => {
@@ -1610,6 +1674,11 @@ impl Columns<'_> {
             | StmtKind::Cancelled | StmtKind::Terminate => true,
         }
     }
+}
+
+fn asm_rows<T>(rows: &[T], first: u32, len: u32) -> Option<&[T]> {
+    let end = first.checked_add(len)?;
+    rows.get(first as usize..end as usize)
 }
 
 macro_rules! air_body_record {

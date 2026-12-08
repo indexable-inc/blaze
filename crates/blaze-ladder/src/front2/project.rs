@@ -1661,6 +1661,11 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
                 _ => Target::Unseen(Unseen::Foreign),
             }));
         }
+        if let ItemRow::Trusted { bound, trusted } = head.effects
+            && bound.union(trusted).contains(EffectSet::HOST_ALL)
+        {
+            return Ok(Answer::Have(Target::Row { row: bound, from: RowFrom::Trusted }));
+        }
         let inst = EffectInst::item_with_args(key, args);
         if is_allocator {
             Ok(Answer::Have(Target::Allocator(inst)))

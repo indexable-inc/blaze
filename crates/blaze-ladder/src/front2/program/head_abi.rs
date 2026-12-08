@@ -90,72 +90,17 @@ pub(super) fn placed_ctor<'n, S: crate::front2::source::NamesSource<'n>>(names: 
     lib.map_or(At { file: 0, place: 0 }, |lib| item_at(names, lib))
 }
 
-/// The ABI a fn's own head is written with (front2 heads.rs `abi_of`, read by types.rs
-/// `fn_ptr_abi`). Exhaustive: a new ABI in the checker's [`tc::Abi`] stops this match from
-/// compiling instead of being guessed. `None`: no builder ABI (refused by the caller).
+/// The ABI on a function's own head. [`Abi::from_typeck`] also classifies function pointers.
 pub(super) fn of_head(abi: tc::Abi) -> Option<BuildAbi> {
-    match abi {
-        tc::Abi::Rust
-        | tc::Abi::RustCold
-        | tc::Abi::RustPreserveNone
-        | tc::Abi::RustTail => Some(BuildAbi { abi: Abi::Rust, nounwind: false }),
-        tc::Abi::RustCall => Some(BuildAbi { abi: Abi::RustCall, nounwind: false }),
-        tc::Abi::C => Some(BuildAbi { abi: Abi::C, nounwind: true }),
-        tc::Abi::CUnwind => Some(BuildAbi { abi: Abi::C, nounwind: false }),
-        tc::Abi::System => Some(BuildAbi { abi: Abi::C, nounwind: true }),
-        tc::Abi::SystemUnwind => Some(BuildAbi { abi: Abi::C, nounwind: false }),
-        // No builder ABI: a declaration of an `extern "llvm-intrinsic"` block is routed by
-        // tabled.rs `row` before its ABI is asked (a target intrinsic: front2/llvm_intrinsic.rs);
-        // a fn DEFINED with this ABI, or one left out whose ABI the builder asks, is refused.
-        tc::Abi::LlvmIntrinsic => None,
-        // Every other ABI of the nightly is a type the checker carries; the builder emits none
-        // of them: refused by name by the caller.
-        tc::Abi::Swift
-        | tc::Abi::Aapcs
-        | tc::Abi::AapcsUnwind
-        | tc::Abi::AvrInterrupt
-        | tc::Abi::AvrNonBlockingInterrupt
-        | tc::Abi::Cdecl
-        | tc::Abi::CdeclUnwind
-        | tc::Abi::CmseNonsecureCall
-        | tc::Abi::CmseNonsecureEntry
-        | tc::Abi::Custom
-        | tc::Abi::EfiApi
-        | tc::Abi::Fastcall
-        | tc::Abi::FastcallUnwind
-        | tc::Abi::GpuKernel
-        | tc::Abi::Msp430Interrupt
-        | tc::Abi::PtxKernel
-        | tc::Abi::RiscvInterruptM
-        | tc::Abi::RiscvInterruptS
-        | tc::Abi::RustInvalid
-        | tc::Abi::Stdcall
-        | tc::Abi::StdcallUnwind
-        | tc::Abi::SysV64
-        | tc::Abi::SysV64Unwind
-        | tc::Abi::Thiscall
-        | tc::Abi::ThiscallUnwind
-        | tc::Abi::Vectorcall
-        | tc::Abi::VectorcallUnwind
-        | tc::Abi::Win64
-        | tc::Abi::Win64Unwind
-        | tc::Abi::X86Interrupt => None,
-    }
+    let (abi, nounwind) = Abi::from_typeck(abi)?;
+    Some(BuildAbi { abi, nounwind })
 }
 
 /// The ABI of an `extern` block, as program.rs `placed` gives it (unquoted; a bare `extern` is
 /// "C"): the ABI of every fn the block declares. `None` for any other string: the caller
 /// refuses the fn by name ([`Front2Refusal::Abi`]).
 pub(super) fn of_block(written: &str) -> Option<BuildAbi> {
-    match written {
-        "C" => Some(BuildAbi { abi: Abi::C, nounwind: true }),
-        "C-unwind" => Some(BuildAbi { abi: Abi::C, nounwind: false }),
-        "system" => Some(BuildAbi { abi: Abi::C, nounwind: true }),
-        "system-unwind" => Some(BuildAbi { abi: Abi::C, nounwind: false }),
-        "Rust" => Some(BuildAbi { abi: Abi::Rust, nounwind: false }),
-        "rust-call" => Some(BuildAbi { abi: Abi::RustCall, nounwind: false }),
-        _ => None,
-    }
+    of_head(tc::Abi::of_name(written)?)
 }
 
 #[cfg(test)]
@@ -194,7 +139,7 @@ mod tests {
         assert_eq!(defined("\"system-unwind\""), Some(BuildAbi { abi: Abi::C, nounwind: false }));
         assert_eq!(defined("\"Rust\""), Some(BuildAbi { abi: Abi::Rust, nounwind: false }));
         assert_eq!(defined("\"rust-preserve-none\""), Some(BuildAbi { abi: Abi::Rust, nounwind: false }));
-        assert_eq!(defined("\"rust-cold\""), Some(BuildAbi { abi: Abi::Rust, nounwind: false }));
+        assert_eq!(defined("\"rust-cold\""), Some(BuildAbi { abi: Abi::RustCold, nounwind: false }));
         assert_eq!(defined("\"tail\""), Some(BuildAbi { abi: Abi::Rust, nounwind: false }));
         assert_eq!(defined("\"rust-call\""), Some(BuildAbi { abi: Abi::RustCall, nounwind: false }));
         // A declaration: a call of a foreign "C" fn never unwinds; of a "C-unwind" one, may.
@@ -203,6 +148,12 @@ mod tests {
         assert_eq!(of_block("system"), Some(BuildAbi { abi: Abi::C, nounwind: true }));
         assert_eq!(of_block("system-unwind"), Some(BuildAbi { abi: Abi::C, nounwind: false }));
         assert_eq!(of_block("Rust"), Some(BuildAbi { abi: Abi::Rust, nounwind: false }));
+        for (written, abi) in [("sysv64", Abi::SysV64), ("win64", Abi::Win64), ("aapcs", Abi::Aapcs)] {
+            assert_eq!(of_block(written), Some(BuildAbi { abi, nounwind: true }));
+        }
+        assert_eq!(of_block("sysv64-unwind"), Some(BuildAbi { abi: Abi::SysV64, nounwind: false }));
+        assert_eq!(of_block("win64-unwind"), Some(BuildAbi { abi: Abi::Win64, nounwind: false }));
+        assert_eq!(of_block("aapcs-unwind"), Some(BuildAbi { abi: Abi::Aapcs, nounwind: false }));
         // An ABI the build has no reading of is refused by its caller, never guessed.
         assert_eq!(of_block("stdcall"), None);
         std::println!("head_abi: \"C\" aborts, \"C-unwind\" unwinds, for a definition and a declaration");

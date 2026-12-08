@@ -85,7 +85,10 @@ using alloc: Alloc<'a> {
                         elem,
                         u64::try_from(bits).map_err(|_| malformed("array length past u64"))?,
                     ),
-                    _ => PortableTy::ArrayGeneric(elem, self.convert_type(len, depth)?),
+                    Ok(PNode::ConstParam(_)) => {
+                        PortableTy::ArrayGeneric(elem, self.convert_type(len, depth)?)
+                    }
+                    _ => return Err(malformed("an AIR array length without a value or parameter")),
                 }
             }
             PNode::Pat(ty, list) => PortableTy::Pattern {
@@ -263,6 +266,11 @@ using alloc: Alloc<'a> {
                 ConstKind::StaticAddr(id) => ConstKind::StaticAddr(item(id)),
                 kind => kind,
             };
+        }
+        for reference in self.air.0.lir.refs.iter_mut() {
+            if reference.kind == blaze_lir::func::RefKind::Static as u32 {
+                reference.place = item(ItemId(reference.place)).0;
+            }
         }
         Ok(())
     }

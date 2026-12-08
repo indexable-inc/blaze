@@ -2475,8 +2475,8 @@ fn map_step_build_error<P: FrontEnd>(program: &P, i: usize, error: BuildError) -
         BuildError::Unsupported { expr, .. }
         | BuildError::UnsupportedType { expr, .. }
         | BuildError::NoConstBlockValue { expr, .. }
-        | BuildError::NoConstFnInstance { expr, .. }
-        | BuildError::NoConstVtable { expr, .. }
+        | BuildError::NoConstFnInstance { expr: Some(expr), .. }
+        | BuildError::NoConstVtable { expr: Some(expr), .. }
         | BuildError::Become { expr, .. } => {
             body.and_then(|body| ranges(&body.expr_ranges, expr.0))
         }

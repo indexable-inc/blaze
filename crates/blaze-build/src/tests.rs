@@ -388,19 +388,18 @@ struct TestWorld {
     planted: crate::Planted,
     /// The fns declared `#[track_caller]` (`Adts::track_caller`; tests/track_caller.rs).
     tracked: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
-    /// What `Adts::location_adt` answers; when set, `Adts::caller_site` answers
-    /// [`TRACK_SITE`] for every expression.
+    /// What `Adts::location_adt` answers and whether the world places caller sites.
     location: Option<ItemKey>,
     /// What `Adts::fn_trait_method` answers for each of `Fn`, `FnMut`, `FnOnce`: the item a
     /// fn shim's body is named by (tests/track_caller.rs).
     fn_trait_method: Option<ItemKey>,
-    /// What `Adts::def_site` answers for every item (tests/track_caller.rs).
+    /// The one definition site `Adts::def_site` can answer (tests/track_caller.rs).
     def_site: Option<crate::CallerSite<'static>>,
     /// The fns declared `#[unsafe(naked)]` (`Adts::fn_attrs`; tests/asm.rs).
     naked: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
 }
 
-/// Where every expression is, to `Adts::caller_site` (tests/track_caller.rs).
+/// Where the call in the tracked-caller test is written (tests/track_caller.rs).
 const TRACK_SITE: crate::CallerSite<'static> = crate::CallerSite { file: "src/main.rs", item: MAIN, offset: 30 };
 
 const DEREF: ItemKey = ItemKey(90);
@@ -1043,12 +1042,20 @@ impl Adts for TestAdts<'_> {
         Ok(self.world.fns.0.iter().any(|f| f.key == item).then(|| self.world.tracked.0.contains(&item)))
     }
 
-    fn caller_site(&self, _: ItemKey, _: ExprId) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
-        self.world.location.map(|_| TRACK_SITE).ok_or(crate::SiteGap::Unanswered)
+    fn caller_site(&self, owner: ItemKey, expr: ExprId) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
+        let range = self.body.expr_ranges.0.get(expr.ix()).ok_or(crate::SiteGap::NoRange { owner, expr })?;
+        self.caller_site_at(owner, range.start)
     }
 
-    fn def_site(&self, _: ItemKey) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
-        self.world.def_site.ok_or(crate::SiteGap::Unanswered)
+    fn caller_site_at(&self, owner: ItemKey, offset: u32) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
+        self.world.location
+            .filter(|_| owner == TRACK_SITE.item)
+            .map(|_| crate::CallerSite { offset, ..TRACK_SITE })
+            .ok_or(crate::SiteGap::Unanswered)
+    }
+
+    fn def_site(&self, item: ItemKey) -> Result<crate::CallerSite<'_>, crate::SiteGap> {
+        self.world.def_site.filter(|site| site.item == item).ok_or(crate::SiteGap::Unanswered)
     }
 
     fn fn_trait_method(&self, _: crate::FnTrait) -> Option<ItemKey> {
@@ -1195,8 +1202,61 @@ fn checked_body_streams_through_the_air_stage_b_entry() {
         .expect("the AIR literal lowers to verified Stage B");
     let (func, coroutine) = stage.lir.into_parts();
     assert!(coroutine.is_none());
-    let built = crate::air_stage_b::build_from_stage_b(func, stage.refs, Global);
+    let built = crate::air_stage_b::build_from_stage_b(func, stage.refs, stage.statics, stage.vtables, Global);
     assert_eq!(one(&built, &[]), 42);
+}
+
+#[test]
+fn air_stage_b_drops_only_on_the_initializing_branch() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    let g = g_world(&mut world);
+    world.func(MAIN.0, "main", &[PNode::Bool], UNIT);
+    let mut body = BodyBuf::new();
+    let cond = body.bind("cond");
+    with alloc = alloc { body.params.0.push(cond); }
+    let local = body.bind("g");
+    let ty = body.types.intern(g).expect("fixture type");
+    let lhs = body.local(local);
+    let rhs = g_lit(&mut body, 1);
+    let assign = body.e(Expr::Assign { lhs, rhs });
+    let then = body.block(&[Stmt::Expr { expr: assign, semi: true }], None);
+    let cond = body.local(cond);
+    let branch = body.e(Expr::If { cond, then, else_: None });
+    let root = body.block(&[
+        Stmt::Let { pat: local, ty: Some(ty), init: None, else_: None },
+        Stmt::Expr { expr: branch, semi: true },
+    ], None);
+    let view = body.view(MAIN, root);
+    let mut infer = InferCtx::new_in(alloc);
+    let Outcome::Done(checked) =
+        blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc).expect("type check")
+    else {
+        panic!("fixture needs additional facts");
+    };
+    assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+    let sig = world.sig(MAIN).expect("fixture signature");
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let adts = TestAdts { world: &world, body: &body };
+    let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)
+        .expect("fixture lowers to AIR");
+    let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+    let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)
+        .expect("conditional drop lowers to verified LIR");
+    assert_eq!(stage.refs.len(), 1);
+    assert_eq!(stage.refs[0].item, DROP_IN_PLACE);
+    assert_eq!(stage.lir.view().slots.iter().filter(|slot| slot.size == 1).count(), 1);
+    assert!(matches!(
+        blaze_lir::eval::run_in(stage.lir.view(), &[Val::Int(0)], 256, Global),
+        Ok(Run::Returned(values)) if values.is_empty()
+    ));
+    // The evaluator has no callee for the one external reference. Reaching it
+    // proves that this path takes the guarded destructor call.
+    assert!(matches!(
+        blaze_lir::eval::run_in(stage.lir.view(), &[Val::Int(1)], 256, Global),
+        Err(blaze_lir::eval::EvalError::Unsupported { op: blaze_lir::Op::Call, .. })
+    ));
 }
 
 #[test]

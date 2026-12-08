@@ -26,7 +26,7 @@ use crate::lower_stage_b::{
     StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB, lower_stage_a_to_sink_in,
 };
 use crate::native::{LirAdapter, NativeEmitError};
-use crate::tys::VerifiedAirBody;
+use crate::tys::{Callee, StmtKind, VerifiedAirBody};
 use crate::{AirToSink, StageB, VerifiedAir};
 
 #[derive(Debug)]
@@ -648,11 +648,16 @@ pub fn plan_stage_a_cold_direct_isel<'a>(
     let view = body.view();
     if opts.ptr_bits != 64 || opts.conv != Conv::C || opts.coroutine_ty.is_some()
         || view.blocks.iter().any(|block| block.kind != crate::tys::BlockKind::Normal)
-        || view.statements.iter().any(|row| matches!(
-            row.kind, crate::tys::StmtKind::InlineAsm { .. }
-                | crate::tys::StmtKind::Suspend { .. } | crate::tys::StmtKind::Cancelled
-        ))
+        || view.statements.iter().any(|row| match row.kind {
+            StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
+            | StmtKind::Suspend { .. } | StmtKind::Cancelled => true,
+            StmtKind::CallPoly { callee, .. } => matches!(view.callees[callee.index()], Callee::Intrinsic { .. }),
+            _ => false,
+        })
     {
+        return Ok(None);
+    }
+    if cx.entry_abi(opts.conv).map_err(SinkBridgeError::StageB)?.variadic.is_some() {
         return Ok(None);
     }
     let sink = PlanSink {

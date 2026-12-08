@@ -1063,11 +1063,7 @@ fn drop_answer(answer: &Result<Option<ItemKey>, BuildError>) -> ContentId {
 
 /// An `Abi` answer: none, or the ABI's own number.
 fn abi_answer(answer: Option<Abi>) -> ContentId {
-    let abi = answer.map(|abi| match abi {
-        Abi::Rust => 0u8,
-        Abi::C => 1,
-        Abi::RustCall => 2,
-    });
+    let abi = answer.map(Abi::to_byte);
     self::answer(ReadKind::Abi, &abi)
 }
 
@@ -1991,8 +1987,11 @@ mod tests {
         }
         by_kind.push((ReadKind::PolyBodyText, poly));
 
-        let abi = [None, Some(Abi::Rust), Some(Abi::C), Some(Abi::RustCall)].map(|a| (label("abi", a), abi_answer(a)));
-        by_kind.push((ReadKind::Abi, abi.to_vec()));
+        let abi = core::iter::once(None)
+            .chain(Abi::ALL.into_iter().map(Some))
+            .map(|a| (label("abi", a), abi_answer(a)))
+            .collect();
+        by_kind.push((ReadKind::Abi, abi));
 
         let mut statics = std::vec![(label("static", "none"), static_answer(None))];
         for bits in 0u8..8 {

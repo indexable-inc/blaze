@@ -48,7 +48,7 @@ fn prepare<A: Allocator + Copy>(
     backing: A,
 ) -> Result<(LoweredAir<A>, AirCoroutine), BuildError> using alloc: Alloc<'_>
 {
-    let LoweredAir { body, mut ground_types, refs, callees, .. } = air;
+    let LoweredAir { body, owner, mut ground_types, refs, callees, .. } = air;
     let mut body =
         LinearGuard::new(body.into_builder(), |body: AirBodyBuilder| body.drop_with(alloc));
     let mut args = Vec::new_in(backing);
@@ -184,7 +184,7 @@ fn prepare<A: Allocator + Copy>(
     };
     let body = LinearGuard::dismiss(body).finish();
     Ok((
-        LoweredAir { body, entry: None, ground_types, refs, callees },
+        LoweredAir { body, owner, entry: None, witness_params: 0, ground_types, refs, callees },
         AirCoroutine { ty: pointer, plan },
     ))
 }
@@ -244,7 +244,7 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
 ) -> Result<LoweredAir<A>, BuildError> {
     let erased = Erased::new(backing);
     let arena = erased.handle();
-    let LoweredAir { body, mut ground_types, refs, mut callees, .. } = air;
+    let LoweredAir { body, owner, entry, mut ground_types, refs, mut callees, .. } = air;
     let mut body =
         LinearGuard::new(body.into_builder(), |body: AirBodyBuilder| body.drop_with(arena));
     if body.statements.iter().any(|statement| {
@@ -325,7 +325,9 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             callees[index] = None;
         }
         let body = LinearGuard::dismiss(body).finish();
-        Ok(LoweredAir { body, entry: None, ground_types, refs, callees })
+        Ok(LoweredAir {
+            body, owner, entry, witness_params: bounds.len() as u32, ground_types, refs, callees,
+        })
     }
 }
 

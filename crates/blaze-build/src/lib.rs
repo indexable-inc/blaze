@@ -830,16 +830,93 @@ pub enum WitnessBuiltin {
 
 /// The ABI a fn is declared with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum Abi {
     /// blaze's Rust ABI (the module doc).
-    Rust,
+    Rust = 0,
     /// `extern "C"`.
-    C,
+    C = 1,
     /// `extern "rust-call"` (core's `Fn*::call*`): blaze's Rust ABI with the last parameter, a
     /// tuple, crossing the call as its fields, each a Rust parameter of its own (codegen.md,
     /// "Closures and the Fn traits"). Callers spread a written tuple the same way, so a call
     /// through the trait and a direct call of the same fn agree.
-    RustCall,
+    RustCall = 2,
+    SysV64 = 3,
+    Win64 = 4,
+    Aapcs = 5,
+    RustCold = 6,
+}
+
+impl Abi {
+    pub const ALL: [Self; 7] = [
+        Self::Rust, Self::C, Self::RustCall, Self::SysV64, Self::Win64, Self::Aapcs, Self::RustCold,
+    ];
+
+    pub const fn to_byte(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        if (byte as usize) < Self::ALL.len() {
+            Some(Self::ALL[byte as usize])
+        } else {
+            None
+        }
+    }
+
+    pub const fn lir_conv(self) -> blaze_lir::func::Conv {
+        use blaze_lir::func::Conv;
+        match self {
+            Self::Rust | Self::C | Self::RustCall => Conv::C,
+            Self::SysV64 => Conv::SysV64,
+            Self::Win64 => Conv::Win64,
+            Self::Aapcs => Conv::Aapcs,
+            Self::RustCold => Conv::PreserveMost,
+        }
+    }
+
+    /// The machine ABI and whether the written ABI forbids unwinding.
+    pub const fn from_typeck(abi: blaze_typeck::Abi) -> Option<(Self, bool)> {
+        use blaze_typeck::Abi as Surface;
+        Some(match abi {
+            Surface::Rust | Surface::RustPreserveNone | Surface::RustTail => (Self::Rust, false),
+            Surface::RustCall => (Self::RustCall, false),
+            Surface::RustCold => (Self::RustCold, false),
+            Surface::C | Surface::System => (Self::C, true),
+            Surface::CUnwind | Surface::SystemUnwind => (Self::C, false),
+            Surface::SysV64 => (Self::SysV64, true),
+            Surface::SysV64Unwind => (Self::SysV64, false),
+            Surface::Win64 => (Self::Win64, true),
+            Surface::Win64Unwind => (Self::Win64, false),
+            Surface::Aapcs => (Self::Aapcs, true),
+            Surface::AapcsUnwind => (Self::Aapcs, false),
+            Surface::LlvmIntrinsic
+            | Surface::Swift
+            | Surface::AvrInterrupt
+            | Surface::AvrNonBlockingInterrupt
+            | Surface::Cdecl
+            | Surface::CdeclUnwind
+            | Surface::CmseNonsecureCall
+            | Surface::CmseNonsecureEntry
+            | Surface::Custom
+            | Surface::EfiApi
+            | Surface::Fastcall
+            | Surface::FastcallUnwind
+            | Surface::GpuKernel
+            | Surface::Msp430Interrupt
+            | Surface::PtxKernel
+            | Surface::RiscvInterruptM
+            | Surface::RiscvInterruptS
+            | Surface::RustInvalid
+            | Surface::Stdcall
+            | Surface::StdcallUnwind
+            | Surface::Thiscall
+            | Surface::ThiscallUnwind
+            | Surface::Vectorcall
+            | Surface::VectorcallUnwind
+            | Surface::X86Interrupt => return None,
+        })
+    }
 }
 
 /// The `Fn*` trait a closure is called through, weakest bound first: a closure's kind is the
@@ -1037,10 +1114,10 @@ pub enum BuildError {
     NoPromotedValue { expr: ExprId, owner: ItemKey },
     /// The value of constant path, const block or promoted borrow `expr` holds a fn pointer to
     /// instance `key`, which [`Adts::const_fn_instance`] does not give.
-    NoConstFnInstance { expr: ExprId, key: InstanceKey },
+    NoConstFnInstance { expr: Option<ExprId>, key: InstanceKey },
     /// The value of constant path, const block or promoted borrow `expr` holds a vtable pointer
     /// `key`, which [`Adts::const_vtable_ref`] does not give.
-    NoConstVtable { expr: ExprId, key: vtable::VtableKey },
+    NoConstVtable { expr: Option<ExprId>, key: vtable::VtableKey },
     /// Path pattern `pat` names const `item`, whose value [`Adts::const_value`] does not hold.
     NoPatConstValue { pat: PatId, item: ItemKey },
     /// A layout read a record that is not made yet: `item`'s (an enum's explicit discriminant).
@@ -1326,21 +1403,25 @@ impl fmt::Display for BuildError {
                 )
             }
             BuildError::NoConstFnInstance { expr, key } => {
+                if let Some(expr) = expr {
+                    write!(f, "expression {}: ", expr.0)?;
+                }
                 write!(
                     f,
-                    "expression {}: the value of the constant, const block or promoted borrow here holds a fn pointer to instance {key:?}, \
+                    "the value of the constant, const block or promoted borrow here holds a fn pointer to instance {key:?}, \
                      which no record the build's `Adts` holds names (every evaluated record names the instance of each of its fn words: \
-                     blaze-consteval `ConstRecord::fns`)",
-                    expr.0
+                     blaze-consteval `ConstRecord::fns`)"
                 )
             }
             BuildError::NoConstVtable { expr, key } => {
+                if let Some(expr) = expr {
+                    write!(f, "expression {}: ", expr.0)?;
+                }
                 write!(
                     f,
-                    "expression {}: the value of the constant, const block or promoted borrow here holds a vtable pointer {key:?}, \
+                    "the value of the constant, const block or promoted borrow here holds a vtable pointer {key:?}, \
                      which no record the build's `Adts` holds names (every evaluated record names the table of each of its vtable words: \
-                     blaze-consteval `ConstRecord::vtables`)",
-                    expr.0
+                     blaze-consteval `ConstRecord::vtables`)"
                 )
             }
             BuildError::NoPatConstValue { pat, item } => {
@@ -1583,7 +1664,7 @@ fn build_lowered_air<A: Allocator + Copy>(
     let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
     let lowered = build_air_stage_b(&air, subst, adts, None, scratch, alloc)?;
     let (func, _) = lowered.lir.into_parts();
-    Ok(air_stage_b::build_from_stage_b(func, lowered.refs, alloc))
+    Ok(air_stage_b::build_from_stage_b(func, lowered.refs, lowered.statics, lowered.vtables, alloc))
 }
 
 /// Builds the 1× compiled witness-parameterized generic body (`WITNESS_BODY_ITEM`) for `body`,

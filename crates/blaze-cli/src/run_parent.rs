@@ -225,7 +225,9 @@ pub enum ParentError {
     /// The code record of `symbol` does not read as a code record (asked whether it lands).
     Decode { symbol: [u8; 32], why: blaze_tier::record::FormError },
     /// An item-relative slot of this code record could not be filled from today's source.
-    Position { symbol: [u8; 32], row: blaze_code::record::PositionRow, why: blaze_ladder::seam::PositionGap },
+    /// `detail`: the first logged `Records` source error (e.g. `ItemsRecordError::Stale` when a
+    /// pinned `blaze jit-exec` binary runs after checkout files changed on disk), when any.
+    Position { symbol: [u8; 32], row: blaze_code::record::PositionRow, why: blaze_ladder::seam::PositionGap, detail: Option<Box<str>> },
     /// The code record of `symbol` has unwind rows that do not read (asked whether it lands).
     Unwind { symbol: [u8; 32], why: blaze_code::unwind::UnwindError },
     /// The resolver was asked twice for `symbol` (`Needs` asks once: a bug).
@@ -478,7 +480,13 @@ impl fmt::Display for ParentError {
                 )
             }
             ParentError::Decode { symbol, why } => write!(f, "{rule}: the code record of symbol {} does not read: {why}", Hex(symbol)),
-            ParentError::Position { symbol, row, why } => write!(f, "{rule}: symbol {}, {:?} offset {} needs the {:?} of item {:#x} at byte {}: {why}", Hex(symbol), row.part, row.at, row.field, row.item, row.site),
+            ParentError::Position { symbol, row, why, detail } => {
+                write!(f, "{rule}: symbol {}, {:?} offset {} needs the {:?} of item {:#x} at byte {}: {why}", Hex(symbol), row.part, row.at, row.field, row.item, row.site)?;
+                if let Some(detail) = detail {
+                    write!(f, " ({detail}; if running a pinned `blaze build` JIT binary after editing the checkout, rebuild it)")?;
+                }
+                Ok(())
+            }
             ParentError::Unwind { symbol, why } => write!(f, "{rule}: the unwind rows of the code record of symbol {}: {why}", Hex(symbol)),
             ParentError::ResolvedTwice { symbol } => write!(f, "{rule}: the symbol {} was resolved twice (run_parent.rs `Needs` asks once a symbol)", Hex(symbol)),
             ParentError::SpecialStatic { symbol } => write!(f, "{rule}: the run's special record {} names a static, and the specials are made over no program (run.md, \"Statics in the run\")", Hex(symbol)),
@@ -1486,9 +1494,23 @@ pub(crate) fn record_publication<'h>(
         // today's names records needs neither a body check nor a maker.
         let records = names()?.records;
         let alloc = *values.allocator();
-        position_values(&view, symbol, values, |item, site| records.source_position(item, site, alloc))?;
+        position_values(&view, symbol, values, |item, site| records.source_position(item, site, alloc))
+            .map_err(|err| attach_position_source_error(err, records))?;
     }
     Ok(false)
+}
+
+fn attach_position_source_error(
+    err: ParentError,
+    records: &blaze_ladder::front2::source::Records<'_>,
+) -> ParentError {
+    match err {
+        ParentError::Position { symbol, row, why, detail: None } => {
+            let detail = records.errors().first().map(|first| std::format!("{first}").into_boxed_str());
+            ParentError::Position { symbol, row, why, detail }
+        }
+        other => other,
+    }
 }
 
 fn position_values(
@@ -1504,7 +1526,7 @@ fn position_values(
         let answer = match previous {
             Some((last, answer)) if last == site => answer,
             _ => {
-                let answer = source(site.0, site.1).map_err(|why| ParentError::Position { symbol, row, why })?;
+                let answer = source(site.0, site.1).map_err(|why| ParentError::Position { symbol, row, why, detail: None })?;
                 previous = Some((site, answer));
                 answer
             }
@@ -6379,8 +6401,31 @@ fn positioned_groups_are_listed_with_their_values_and_replayed_under_todays_cert
     let mut out = std::vec::Vec::new();
     // Matched by variant, so the error is ended here (any other variant panics, shown).
     let error = bstd::test::expect_err(needs.answer(Needed::Symbol(FUNCTION), &mut front, &mut out));
-    let ParentError::Position { symbol, row, why: PositionGap::Unanswered } = error else { panic!("no resolver: not the position refusal: {error:?}") };
+    let ParentError::Position { symbol, row, why: PositionGap::Unanswered, detail: None } = error else { panic!("no resolver: not the position refusal: {error:?}") };
     assert!(symbol == FUNCTION.0 && row == line);
     assert!(out.is_empty() && needs.first().is_empty());
     std::println!("positions: (11, 7) then (14, 7); today's list replays (11, 7) with no lookup; another certificate's resolves (14, 7); missing source refused");
+}
+
+#[cfg(test)]
+#[test]
+fn position_error_surfaces_logged_records_detail() {
+    use blaze_code::record::{PositionField, PositionPart, PositionRow};
+    use blaze_ladder::seam::PositionGap;
+
+    let row = PositionRow { part: PositionPart::Relro, at: 8, item: 0xdead_beef, site: 1203, field: PositionField::Line };
+    let bare = ParentError::Position { symbol: [0xaa; 32], row, why: PositionGap::NoItem, detail: None };
+    let bare_text = std::format!("{bare}");
+    assert!(bare_text.contains("item 0xdeadbeef at byte 1203"), "{bare_text}");
+    assert!(!bare_text.contains("rebuild it"), "{bare_text}");
+
+    let stale = ParentError::Position {
+        symbol: [0xaa; 32],
+        row,
+        why: PositionGap::NoItem,
+        detail: Some(Box::from("stale file surface")),
+    };
+    let stale_text = std::format!("{stale}");
+    assert!(stale_text.contains("stale file surface"), "{stale_text}");
+    assert!(stale_text.contains("rebuild it"), "{stale_text}");
 }

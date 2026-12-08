@@ -2,11 +2,11 @@ use core::alloc::Allocator;
 
 use blaze_air::tys::{AirTy, BlockKind, CalleeId, LocalKind, Operand, PlaceId, Proj};
 use blaze_own::{Alloc, Vec};
-use blaze_typeck::env_fields::{Cover, cover, use_path};
+use blaze_typeck::env_fields::{Cover, Step, cover, use_path};
 use blaze_typeck::{CaptureKind, Expr, ExprId, Mutbl, PNode};
 
 use super::{Lower, ix, malformed};
-use crate::{BuildError, FnTrait, ground};
+use crate::{BuildError, FnTrait, instance::closure_method_instance};
 
 #[derive(Clone, Copy)]
 pub(super) struct CapturePlace {
@@ -34,7 +34,7 @@ using alloc: Alloc<'a> {
         let closure_pty = self.ground_types[closure.index()];
         let mut stored = Vec::new_in(self.backing);
         let mut referents = Vec::new_in(self.backing);
-        for field in self.checked.env_fields(expr) {
+        for field in self.checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
             let ty =
                 field.place_ty(self.checked).ok_or(malformed("a closure's captured place type"))?;
             let referent = self.check_type(ty)?;
@@ -124,6 +124,24 @@ using alloc: Alloc<'a> {
         expr: ExprId,
         adjusted: u32,
     ) -> Result<Option<PlaceId>, BuildError> {
+        self.capture_projection(expr, adjusted, None)
+    }
+
+    pub(super) fn captured_field(
+        &self,
+        base: ExprId,
+        variant: u32,
+        field: u32,
+    ) -> Result<Option<PlaceId>, BuildError> {
+        self.capture_projection(base, u32::MAX, Some(Step::Field { variant, field }))
+    }
+
+    fn capture_projection(
+        &self,
+        expr: ExprId,
+        adjusted: u32,
+        field: Option<Step>,
+    ) -> Result<Option<PlaceId>, BuildError> {
         if self.capture_fields.is_empty() {
             return Ok(None);
         }
@@ -132,6 +150,12 @@ using alloc: Alloc<'a> {
         })?
         else {
             return Ok(None);
+        };
+        let path = match field {
+            Some(step) => path.with_step(step).map_err(|_| {
+                self.unsupported(expr, "an AIR upvar place with an invalid projection path")
+            })?,
+            None => path,
         };
         Ok(match cover(self.checked, &self.capture_fields, &path) {
             Cover::Exact(index) => Some(self.captures[index].referent),
@@ -146,7 +170,7 @@ using alloc: Alloc<'a> {
         ty: AirTy,
     ) -> Result<(CalleeId, Operand), BuildError>
 using alloc: Alloc<'a> {
-        let PNode::Closure { owner, ordinal, args } = self.node(ty)? else {
+        let PNode::Closure { owner, ordinal, .. } = self.node(ty)? else {
             return Err(malformed("an AIR closure call with a non-closure callee"));
         };
         let facts = self
@@ -154,57 +178,15 @@ using alloc: Alloc<'a> {
             .facts()
             .closure(owner, ordinal)
             .ok_or(BuildError::ClosureOwnerUnchecked { owner, ordinal })?;
-        let method_name = match facts.kind {
-            FnTrait::Fn => "call",
-            FnTrait::FnMut => "call_mut",
-            FnTrait::FnOnce => "call_once",
-        };
-        let method = self
-            .adts
-            .fn_trait_method(facts.kind)
-            .ok_or(BuildError::NoLangFn { expr: Some(expr), name: method_name })?;
-        let PNode::FnPtr(sig, _) =
-            facts.types.node(facts.sig).map_err(|_| malformed("a closure's checked signature"))?
-        else {
-            return Err(malformed("a closure signature that is not a function type"));
-        };
-        let signature =
-            facts.types.list(sig).map_err(|_| malformed("a closure's signature types"))?;
-        let (_, inputs) =
-            signature.split_last().ok_or(malformed("a closure signature without an output"))?;
-        let mut substitutions = Vec::new_in(self.backing);
-        substitutions.extend_from_slice(
-            self.subst
-                .ground
-                .view()
-                .list(args)
-                .map_err(|_| malformed("closure generic arguments"))?,
-        );
-        let mut arguments = Vec::new_in(self.backing);
-        for &input in inputs {
-            arguments.push(ground(
-                facts.types,
-                input,
-                &substitutions,
-                self.subst.ground,
-                self.subst.scratch,
-                self.adts.facts(),
-            )?);
-        }
-        let list = self
-            .subst
-            .ground
-            .intern_list(&arguments)
-            .map_err(|_| malformed("closure tuple arguments"))?;
-        let tuple = self.new_type(PNode::Tuple(list))?;
         let closure = self.ground_types[ty.index()];
-        let tuple = self.ground_types[tuple.index()];
-        let args = self
-            .subst
-            .ground
-            .intern_list(&[closure, tuple])
-            .map_err(|_| malformed("closure instance arguments"))?;
-        let callee = self.direct_callee(method, args, true)?;
+        let instance = closure_method_instance(
+            closure, facts.kind, self.subst.ground, self.adts, self.subst.scratch,
+        )
+        .map_err(|error| match error {
+            BuildError::NoLangFn { name, .. } => BuildError::NoLangFn { expr: Some(expr), name },
+            error => error,
+        })?;
+        let callee = self.direct_callee(instance.item, instance.args, true)?;
         let place = self.place_base(expr)?;
         let receiver = match facts.kind {
             FnTrait::FnOnce => self.consume(place)?,

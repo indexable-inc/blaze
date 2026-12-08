@@ -22,7 +22,7 @@
 
 use core::alloc::Allocator;
 
-use crate::cabi::{self, CAbiError, Class};
+use crate::cabi;
 use crate::drop_facts::needs_drop;
 use crate::intrinsics::{
     IntrinsicError, caller_location_at, lir, pack_tbi_ptr, read_discriminant, resize_in,
@@ -71,6 +71,37 @@ pub(crate) fn layout_error(error: LayoutError) -> BuildError {
     }
 }
 
+/// Resolves the owned box pointer through the first field of its storage wrappers.
+pub(crate) fn box_pointer_offset<A: Allocator + Copy>(
+    mut ty: PTy,
+    layouts: &mut Layouts<A>,
+    cx: &mut LayoutCx<'_, '_>,
+    fields: &mut Vec<PTy, A>,
+) -> Result<u64, BuildError> {
+    let bad = || BuildError::Malformed { what: "an owned box without its wrapped pointer field" };
+    let mut offset = 0u64;
+    for _ in 0..16 {
+        match cx.ground.view().node(ty).map_err(|_| bad())? {
+            PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_) => return Ok(offset),
+            PNode::Pat(base, _) => {
+                ty = base;
+                continue;
+            }
+            _ => {}
+        }
+        let id = layouts.of(ty, cx).map_err(layout_error)?;
+        if !matches!(layouts.get(id).fields, Fields::Struct { .. }) {
+            return Err(bad());
+        }
+        let field_offset = layouts.field_offset(id, 0).ok_or_else(bad)?;
+        offset = offset.checked_add(field_offset).ok_or_else(bad)?;
+        fields.clear();
+        layouts.field_types(ty, cx, fields).map_err(layout_error)?;
+        ty = *fields.first().ok_or_else(bad)?;
+    }
+    Err(bad())
+}
+
 pub(crate) fn needs_drop_error(error: NeedsDropError<BuildError>) -> BuildError {
     match error {
         NeedsDropError::Ask(error) | NeedsDropError::Ground(error) => error,
@@ -97,43 +128,10 @@ enum V {
     Mem { ptr: Value, off: i32, lay: LayoutId },
 }
 
-fn classify_hfa(
-    count: u8,
-    size: u8,
-    layout_size: u64,
-    layout_align: u8,
-    refuse: impl FnOnce(&'static str) -> BuildError,
-) -> Result<Pass, BuildError> {
-    let ty = match size {
-        4 => Ty::F32,
-        8 => Ty::F64,
-        _ => return Err(refuse("a non-f32/f64 homogeneous float aggregate")),
-    };
-    if !(1..=4).contains(&count)
-        || layout_size != u64::from(count) * u64::from(size)
-        || layout_align < Pass::hfa_elem_align(ty)
-    {
-        return Err(refuse("a homogeneous float aggregate with an invalid size or alignment"));
-    }
-    Ok(Pass::Hfa { ty, count })
-}
-
 fn second(lay: &Layout) -> i32 {
     let Some((a, b)) = lay.pair else { return 0 };
     let align = 1u64 << b.prim.align();
     (a.prim.size().div_ceil(align) * align) as i32
-}
-
-fn pointer_abi(abi: blaze_typeck::Abi) -> Option<Abi> {
-    use blaze_typeck::Abi as Surface;
-    match abi {
-        Surface::Rust | Surface::RustCold | Surface::RustPreserveNone | Surface::RustTail => {
-            Some(Abi::Rust)
-        }
-        Surface::C | Surface::CUnwind => Some(Abi::C),
-        Surface::RustCall => Some(Abi::RustCall),
-        _ => None,
-    }
 }
 
 /// What a shim call targets.
@@ -153,7 +151,7 @@ enum DropStep {
     /// Call `drop_in_place::<ty>` on wide pointer `(data, meta)` (unsized).
     DropWide { ty: PTy, data: Value, meta: Value, meta_ty: Ty },
     /// Drop the contents of `Box<T>` at `p` (`list` is `Box`'s generic args `[T, A]`).
-    BoxContents { list: List, p: Value },
+    BoxContents { list: List, p: Value, pointer_offset: i32 },
     /// Drop the fields/variants/elements of `ty` (of layout `lay`) at `p`.
     Parts { ty: PTy, lay: LayoutId, p: Value },
 }
@@ -245,65 +243,21 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     }
 
     fn pass_of_abi(&mut self, g: PTy, abi: Abi) -> Result<Pass, BuildError> {
-        if matches!(abi, Abi::Rust | Abi::RustCall) {
-            return self.pass_of(g);
+        match abi {
+            Abi::Rust | Abi::RustCall => return self.pass_of(g),
+            Abi::C => {}
+            Abi::SysV64 | Abi::Win64 | Abi::Aapcs | Abi::RustCold => {
+                return Err(BuildError::UnsupportedSig {
+                    what: "a generated function shim requiring an explicit machine calling convention",
+                });
+            }
         }
-        let refuse = |why| BuildError::CAbi { item: None, why };
-        let id = self.layout(g)?;
-        let class = {
-            let mut cx = LayoutCx {
-                ground: &mut *self.subst.ground,
-                facts: self.adts.facts(),
-                scratch: self.subst.scratch,
-            };
-            cabi::class_of(&mut self.layouts, g, &mut cx, self.alloc)
+        let mut cx = LayoutCx {
+            ground: &mut *self.subst.ground,
+            facts: self.adts.facts(),
+            scratch: self.subst.scratch,
         };
-        let class = class.map_err(|error| match error {
-            CAbiError::Layout(error) => layout_error(error),
-            CAbiError::Refused { why, .. } => refuse(why),
-            CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
-        })?;
-        let l = *self.layouts.get(id);
-        Ok(match class {
-            Class::Ignore => Pass::Ignore,
-            Class::Int { size: 16, .. } => {
-                return Err(refuse("a 128-bit integer (a register pair)"));
-            }
-            Class::Int { size, signed } => {
-                let ext = match (size < 4, signed) {
-                    (true, true) => Ext::Sext,
-                    (true, false) => Ext::Zext,
-                    (false, _) => Ext::None,
-                };
-                let s =
-                    l.scalar.ok_or(self.malformed("a C integer class of a type with no scalar"))?;
-                Pass::Scalar { ty: lir(s.prim).0, ext, agg: l.fields != Fields::Primitive }
-            }
-            Class::Float { .. } => {
-                let s =
-                    l.scalar.ok_or(self.malformed("a C float class of a type with no scalar"))?;
-                Pass::Scalar {
-                    ty: lir(s.prim).0,
-                    ext: Ext::None,
-                    agg: l.fields != Fields::Primitive,
-                }
-            }
-            Class::Hfa { count, size } => classify_hfa(count, size, l.size, l.align, refuse)?,
-            Class::Composite { size, align } if size > 16 => {
-                let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                Pass::Memory { size, align }
-            }
-            Class::Composite { align: 4.., .. } => {
-                return Err(refuse("a 16-byte-aligned composite (an even register pair)"));
-            }
-            Class::Composite { size, .. } => match self.pass_of(g)? {
-                wide @ Pass::Wide { .. } => wide,
-                _ => {
-                    let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
-                    Pass::Words { size }
-                }
-            },
-        })
+        cabi::pass_of(&mut self.layouts, g, &mut cx, self.alloc, Conv::C, None)
     }
 
     fn func_ref(&mut self, instance: Instance) -> Result<RefId, BuildError> {
@@ -824,8 +778,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         item: ItemKey,
         site_item: ItemKey,
     ) -> Result<Value, BuildError> {
-        let loc_adt = self
-            .adts
+        let adts = self.adts;
+        let site = adts.def_site(site_item).map_err(|gap| BuildError::TrackCaller {
+            expr: None,
+            item,
+            why: "the definition site needed by the shim is unavailable (`Adts::def_site`)",
+            gap: Some(gap),
+        })?;
+        let loc_adt = adts
             .location_adt()
             .ok_or(BuildError::NoLangFn { expr: None, name: "panic_location" })?;
         let loc_ty = self
@@ -834,12 +794,6 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .intern(PNode::Adt(loc_adt, List::EMPTY))
             .map_err(|_| self.malformed("the ground table is full"))?;
         let layout = self.layout(loc_ty)?;
-        let site = self.adts.def_site(site_item).map_err(|gap| BuildError::TrackCaller {
-            expr: None,
-            item,
-            why: "the definition site needed by the shim is unavailable",
-            gap: Some(gap),
-        })?;
         caller_location_at(&mut self.b, &self.layouts, layout, site).map_err(|error| match error {
             IntrinsicError::Layout(error) => layout_error(error),
             IntrinsicError::Shape { why, .. } | IntrinsicError::Unsupported { why, .. } => {
@@ -1071,6 +1025,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         &mut self,
         list: List,
         p: Value,
+        pointer_offset: i32,
         unwinding: bool,
     ) -> Result<Option<blaze_lir::Block>, BuildError> {
         let t = *self
@@ -1081,10 +1036,14 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             .map_err(|_| self.malformed("a `Box`'s arguments past the ground table"))?
             .first()
             .ok_or(self.malformed("a `Box` without its type argument"))?;
+        let pointer_bytes = self.layouts.ptr_bytes();
+        let metadata_offset = pointer_offset.checked_add(i32::from(pointer_bytes))
+            .ok_or(self.malformed("a `Box` pointer metadata offset past i32"))?;
+        let pointer_align = MemAttrs::aligned(pointer_bytes.trailing_zeros() as u8);
         match self.node(t)? {
             PNode::Dynamic(_) => {
-                let data = self.b.load(Ty::PTR, Flags::NONE, p, 0, MemAttrs::aligned(3));
-                let vt = self.b.load(Ty::PTR, Flags::NONE, p, 8, MemAttrs::aligned(3));
+                let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
+                let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
                 let word = self.b.load(Ty::I64, Flags::NONE, vt, 0, MemAttrs::aligned(3));
                 let zero = self.b.iconst(Ty::I64, 0);
                 let set = self.b.icmp(IntCond::Ne, word, zero);
@@ -1101,22 +1060,22 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 Ok(pad)
             }
             PNode::Slice(_) | PNode::Str => {
-                let data = self.b.load(Ty::PTR, Flags::NONE, p, 0, MemAttrs::aligned(3));
-                let len = self.b.load(Ty::I64, Flags::NONE, p, 8, MemAttrs::aligned(3));
+                let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
+                let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
                 self.emit_slice_glue(t, data, len, unwinding)
             }
             _ => {
                 if self.needs_drop_of(t)? {
                     let t_lay = self.layout(t)?;
-                    let data = self.b.load(Ty::PTR, Flags::NONE, p, 0, MemAttrs::aligned(3));
+                    let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
                     match self.layouts.get(t_lay).tail {
                         Tail::Sized => self.emit_drop_sized_call(t, data, 0, unwinding),
                         Tail::Slice { .. } => {
-                            let len = self.b.load(Ty::I64, Flags::NONE, p, 8, MemAttrs::aligned(3));
+                            let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
                             self.emit_drop_wide_call(t, data, len, Ty::I64, unwinding)
                         }
                         Tail::Dyn => {
-                            let vt = self.b.load(Ty::PTR, Flags::NONE, p, 8, MemAttrs::aligned(3));
+                            let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
                             self.emit_drop_wide_call(t, data, vt, Ty::PTR, unwinding)
                         }
                     }
@@ -1438,7 +1397,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             DropStep::DropWide { ty, data, meta, meta_ty } => {
                 self.emit_drop_wide_call(ty, data, meta, meta_ty, unwinding)
             }
-            DropStep::BoxContents { list, p } => self.emit_box_contents(list, p, unwinding),
+            DropStep::BoxContents { list, p, pointer_offset } => {
+                self.emit_box_contents(list, p, pointer_offset, unwinding)
+            }
             DropStep::Parts { ty, lay, p } => {
                 self.emit_parts(ty, lay, p, unwinding)?;
                 Ok(None)
@@ -1695,8 +1656,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         if let PNode::Adt(k, list) = self.node(g)?
             && self.adts.lang_adt(LangItem::OwnedBox) == Some(k)
         {
+            let mut fields = Vec::new_in(self.alloc);
+            let mut cx = LayoutCx {
+                ground: self.subst.ground,
+                facts: self.adts.facts(),
+                scratch: self.subst.scratch,
+            };
+            let offset = box_pointer_offset(g, &mut self.layouts, &mut cx, &mut fields)?;
+            let pointer_offset = i32::try_from(offset)
+                .map_err(|_| self.malformed("a `Box` pointer offset past i32"))?;
             let mut steps: Vec<DropStep, A> = Vec::with_capacity_in(3, self.alloc);
-            steps.push(DropStep::BoxContents { list, p });
+            steps.push(DropStep::BoxContents { list, p, pointer_offset });
             if let Some(item) = drop_fn {
                 let args = self
                     .subst
@@ -2014,7 +1984,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         "a fn pointer shim whose tuple and signature differ in length",
                     ));
                 }
-                let abi = pointer_abi(header.abi)
+                let (abi, _) = Abi::from_typeck(header.abi)
                     .ok_or(self.malformed("a fn pointer of unsupported ABI in fn shim"))?;
                 (None, abi, output)
             }

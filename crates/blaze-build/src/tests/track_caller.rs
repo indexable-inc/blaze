@@ -1,4 +1,4 @@
-//! `#[track_caller]` (walk/track_caller.rs): the hidden last parameter, made at an untracked
+//! `#[track_caller]`: the hidden last parameter, made at an untracked
 //! caller and forwarded by a tracked one.
 //!
 //! The world (keys in brackets):
@@ -43,6 +43,7 @@ fn build_main(tracked_main: bool) -> Result<Built<Global>, String> {
     }
     let x_e = b.local(x);
     let root = b.call("callee", &[x_e]);
+    b.expr_ranges.0[root.ix()] = Range { start: TRACK_SITE.offset, end: TRACK_SITE.offset + 1 };
     build(&w, &b, root)
 }
 

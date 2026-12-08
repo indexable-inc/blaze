@@ -12,7 +12,7 @@ use blaze_typeck::{
 };
 
 use super::{Lower, ix, malformed};
-use crate::{BuildError, Instance, Intrinsic, WitnessBuiltin, ground, intrinsics::Which};
+use crate::{BecomeRefusal, BuildError, Instance, Intrinsic, WitnessBuiltin, ground, intrinsics::Which};
 
 #[path = "fmt.rs"]
 mod fmt;
@@ -20,6 +20,7 @@ mod fmt;
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn lower_into(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
+        let expr = self.unadjusted_parens(expr)?;
         if self.depth == 256 {
             return Err(self.unsupported(expr, "AIR expression nesting exceeds 256 levels"));
         }
@@ -35,6 +36,16 @@ using alloc: Alloc<'a> {
         };
         self.depth -= 1;
         result
+    }
+
+    fn unadjusted_parens(&self, mut expr: ExprId) -> Result<ExprId, BuildError> {
+        while let Expr::Paren(inner) = self.expr(expr)? {
+            if !self.adjustments(expr).is_empty() || self.outlined_cold_expr(expr).is_some() {
+                break;
+            }
+            expr = inner;
+        }
+        Ok(expr)
     }
 
     fn adjustments(&self, expr: ExprId) -> Vec<(AdjustKind, PTy), A> {
@@ -241,6 +252,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn operand(&mut self, expr: ExprId) -> Result<Operand, BuildError> using alloc: Alloc<'a>
     {
+        let expr = self.unadjusted_parens(expr)?;
         let adjusts = self.adjustments(expr);
         if adjusts.is_empty() {
             self.raw_operand(expr)
@@ -288,6 +300,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn place(&mut self, expr: ExprId) -> Result<PlaceId, BuildError> using alloc: Alloc<'a>
     {
+        let expr = self.unadjusted_parens(expr)?;
         if let Some(place) = self.captured_place(expr, 0)? {
             return Ok(place);
         }
@@ -371,16 +384,7 @@ using alloc: Alloc<'a> {
                 let span = self.span(expr);
                 let len = match self.node(base_ty)? {
                     PNode::Array(_, len) => {
-                        let len = self
-                            .subst
-                            .ground
-                            .view()
-                            .node(len)
-                            .map_err(|_| malformed("array length"))?;
-                        let PNode::ConstValue { bits, .. } = len else {
-                            return Err(malformed("nonconstant array length"));
-                        };
-                        self.constant(idx_ty, ConstKind::Scalar { bits })?
+                        self.constant(idx_ty, self.const_arg_kind(len)?)?
                     }
                     PNode::Slice(_) => {
                         let len = self.temp(idx_ty, expr)?;
@@ -473,6 +477,7 @@ using alloc: Alloc<'a> {
 
     pub(super) fn place_base(&mut self, expr: ExprId) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
+        let expr = self.unadjusted_parens(expr)?;
         let expr_def = self.expr_def(expr);
         if self.adjustments(expr).is_empty()
             && (matches!(
@@ -625,7 +630,7 @@ using alloc: Alloc<'a> {
     fn call(
         &mut self,
         expr: ExprId,
-        dest: PlaceId,
+        dest: Option<PlaceId>,
         callee: Option<ExprId>,
         receiver: Option<ExprId>,
         args: List,
@@ -638,38 +643,75 @@ using alloc: Alloc<'a> {
         if let Some(callee) = callee
             && let Some(Def::Ctor { kind: CtorKind::Tuple, variant, .. }) = self.expr_def(callee)
         {
+            let dest = dest.ok_or(BuildError::Become { expr, why: BecomeRefusal::Ctor })?;
             return self.aggregate(expr, dest, expressions, AggregateKind::Adt(variant));
         }
+        let checked = self.callee_of(expr);
+        let through_fn_trait = checked.is_some_and(|(item, _)| {
+            [crate::FnTrait::Fn, crate::FnTrait::FnMut, crate::FnTrait::FnOnce]
+                .into_iter()
+                .any(|which| self.adts.fn_trait_method(which) == Some(item))
+        });
         let mut prefix = None;
-        if let Some(callee_expr) = callee {
-            let ty = self.adjusted_type(callee_expr)?;
-            if matches!(self.node(ty)?, PNode::Closure { .. }) {
-                prefix = Some(self.closure_callee(callee_expr, ty)?);
+        let mut overloaded = false;
+        let direct = match callee {
+            Some(callee) => {
+                let ty = self.adjusted_type(callee)?;
+                match self.node(ty)? {
+                    PNode::FnDef(item, args) => match checked {
+                        Some((resolved, written)) if !through_fn_trait => {
+                            Some((resolved, self.ground_args(written)?))
+                        }
+                        _ => Some((item, args)),
+                    },
+                    PNode::FnPtr(..) => None,
+                    PNode::Closure { .. } if !through_fn_trait && dest.is_some() => {
+                        prefix = Some(self.closure_callee(callee, ty)?);
+                        None
+                    }
+                    _ => {
+                        if dest.is_none() {
+                            return Err(BuildError::Become { expr, why: BecomeRefusal::CalleeNotFn });
+                        }
+                        overloaded = through_fn_trait;
+                        match checked {
+                            Some((key, written)) => Some((key, self.ground_args(written)?)),
+                            None => None,
+                        }
+                    }
+                }
+            }
+            None => {
+                let (key, written) = checked.ok_or(malformed("a method call without a resolved callee"))?;
+                Some((key, self.ground_args(written)?))
+            }
+        };
+        if dest.is_none() && let Some((item, _)) = direct {
+            if self.adts.intrinsic(item).is_some() || self.adts.witness_builtin(item).is_some() {
+                return Err(BuildError::Become { expr, why: BecomeRefusal::Intrinsic });
+            }
+            if self.adts.c_variadic(item).is_some() {
+                return Err(BuildError::Become { expr, why: BecomeRefusal::CVariadic });
             }
         }
-        let direct = if prefix.is_some() {
-            None
-        } else if let Some((key, written)) = self.callee_of(expr) {
-            Some((key, self.ground_args(written)?))
-        } else if let Some(callee) = callee {
-            let ty = self.check_type(self.raw_ty(callee)?)?;
-            match self.node(ty)? {
-                PNode::FnDef(item, args) => Some((item, args)),
-                _ => None,
-            }
-        } else {
-            return Err(malformed("a method call without a resolved callee"));
-        };
         if let Some((item, args)) = direct
+            && let Some(dest) = dest
             && receiver.is_none()
             && expressions.is_empty()
             && let Some(value) = self.layout_builtin(expr, dest, item, args)?
         {
             return self.assign(dest, value, self.span(expr));
         }
+        if let Some((item, _)) = direct
+            && let Some(dest) = dest
+            && matches!(self.adts.intrinsic(item), Some(Intrinsic::Table(Which::ConstEvalSelect)))
+        {
+            return self.const_eval_select(expr, dest, receiver, expressions);
+        }
+        let function = callee;
         let callee = match (prefix, direct) {
             (Some((callee, _)), _) => callee,
-            (None, Some((key, args))) => self.direct_callee(key, args, receiver.is_some())?,
+            (None, Some((key, args))) => self.direct_callee(key, args, receiver.is_some() || overloaded)?,
             (None, None) => {
                 let expr =
                     callee.ok_or(malformed("an indirect call without a callee expression"))?;
@@ -678,10 +720,21 @@ using alloc: Alloc<'a> {
                 self.callee(Callee::Value(value), None)?
             }
         };
+        let spread_tuple = !overloaded && match self.air.0.callees[callee.index()] {
+            Callee::Value(value) if prefix.is_none() => {
+                matches!(self.node(self.operand_type(value))?, PNode::FnPtr(_, header)
+                    if header.abi == blaze_typeck::Abi::RustCall)
+            }
+            _ => direct.is_some_and(|(key, _)| self.adts.abi(key) == Some(crate::Abi::RustCall)),
+        };
         let mut activate = Vec::new_in(self.backing);
         let mut args = Vec::new_in(self.backing);
         if let Some((_, receiver)) = prefix {
             args.push(receiver);
+        }
+        if overloaded {
+            let receiver = function.ok_or(malformed("an overloaded call without a receiver"))?;
+            args.push(self.call_argument(receiver, &mut activate)?);
         }
         if let Some(receiver) = receiver {
             args.push(self.call_argument(receiver, &mut activate)?);
@@ -692,7 +745,12 @@ using alloc: Alloc<'a> {
             {
                 continue;
             }
-            args.push(self.call_argument(arg, &mut activate)?);
+            let operand = self.call_argument(arg, &mut activate)?;
+            if spread_tuple && i + 1 == expressions.len() {
+                self.spread_call_tuple(operand, arg, &mut args)?;
+            } else {
+                args.push(operand);
+            }
         }
         let mut using = Vec::new_in(self.backing);
         for row in self.checked.call_using_args_of(expr) {
@@ -727,7 +785,131 @@ using alloc: Alloc<'a> {
         for &loan in &activate {
             self.emit(StmtKind::TwoPhaseActivate(loan), self.span(expr))?;
         }
-        self.emit_call(callee, &args, &using, Some(dest), expr)
+        if dest.is_some() {
+            return self.emit_call(callee, &args, &using, dest, expr);
+        }
+        args.extend_from_slice(&using);
+        self.emit_tail_call(callee, &args, expr)
+    }
+
+    fn lower_become(&mut self, value: ExprId) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let refuse = |expr, why| BuildError::Become { expr, why };
+        if self.ready.is_some() {
+            return Err(refuse(value, BecomeRefusal::Coroutine));
+        }
+        let mut call = value;
+        let mut parens = 0;
+        while let Expr::Paren(inner) = self.expr(call)? {
+            if parens == 16 {
+                return Err(refuse(value, BecomeRefusal::Parens));
+            }
+            call = inner;
+            parens += 1;
+        }
+        if !self.adjustments(value).is_empty() || !self.adjustments(call).is_empty() {
+            return Err(refuse(value, BecomeRefusal::Adjusted));
+        }
+        match self.expr(call)? {
+            Expr::Call { callee, args } => self.call(call, None, Some(callee), None, args),
+            Expr::MethodCall { receiver, args, .. } => self.call(call, None, None, Some(receiver), args),
+            _ => Err(refuse(value, BecomeRefusal::NotACall)),
+        }
+    }
+
+    fn emit_tail_call(&mut self, callee: CalleeId, args: &[Operand], expr: ExprId) -> Result<(), BuildError>
+using alloc: Alloc<'a> {
+        let pointer = match self.air.0.callees[callee.index()] {
+            Callee::Value(value) => {
+                if matches!(self.node(self.operand_type(value))?, PNode::FnPtr(_, header) if header.c_variadic) {
+                    return Err(BuildError::Become { expr, why: BecomeRefusal::CVariadic });
+                }
+                Some(value)
+            }
+            Callee::WitnessMethod { .. } => {
+                return Err(BuildError::Become { expr, why: BecomeRefusal::DynMethod });
+            }
+            _ => None,
+        };
+        let span = self.span(expr);
+        let args_range = self.ops(args)?;
+        // Keep the already evaluated argument homes across the caller's cleanup.
+        // Putting them first also leaves them live on a destructor's unwind edge.
+        let mut saved = Vec::new_in(self.backing);
+        saved.extend_from_slice(&self.live);
+        let kept = |live: &super::Live| {
+            args.iter().copied().chain(pointer).any(|operand| {
+                let (Operand::Copy(place) | Operand::Move(place)) = operand else { return false };
+                self.air.0.places[place.index()].local == self.air.0.places[live.place.index()].local
+            })
+        };
+        let mut ordered = Vec::new_in(self.backing);
+        ordered.extend(saved.iter().copied().filter(&kept));
+        let mark = ordered.len();
+        ordered.extend(saved.iter().copied().filter(|live| !kept(live)));
+        for live in &mut ordered {
+            live.cleanup = None;
+        }
+        self.live = ordered;
+        let result = self.run_defers(0, span)
+            .and_then(|()| self.drop_entries(mark, span))
+            .and_then(|()| self.emit(StmtKind::TailCall { callee, args: args_range }, span));
+        self.live = saved;
+        result
+    }
+
+    fn spread_call_tuple(
+        &mut self,
+        operand: Operand,
+        expr: ExprId,
+        args: &mut Vec<Operand, A>,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let ty = self.operand_type(operand);
+        let PNode::Tuple(fields) = self.node(ty)? else {
+            return Err(malformed("a call argument to unpack that is not a tuple"));
+        };
+        let mut field_types = Vec::new_in(self.backing);
+        field_types.extend_from_slice(self.subst.ground.view().list(fields)
+            .map_err(|_| malformed("a call's argument tuple outside the ground table"))?);
+        if field_types.is_empty() {
+            return Ok(());
+        }
+        let tuple = match operand {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            Operand::Const(_) => {
+                let place = self.temp(ty, expr)?;
+                self.assign(place, Value::Use(operand), self.span(expr))?;
+                place
+            }
+        };
+        for (field, ty) in field_types.into_iter().enumerate() {
+            let ty = self.air_type(ty)?;
+            let place = self.project(tuple, Proj::Field(ix(field)?), ty)?;
+            args.push(self.consume(place)?);
+        }
+        Ok(())
+    }
+
+    fn const_eval_select(
+        &mut self,
+        expr: ExprId,
+        dest: PlaceId,
+        receiver: Option<ExprId>,
+        expressions: &[ExprId],
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let (None, &[tuple, const_fn, runtime_fn]) = (receiver, expressions) else {
+            return Err(malformed("a const_eval_select call without three arguments"));
+        };
+        let operand = self.operand(tuple)?;
+        let operand = self.freeze(operand, tuple)?;
+        self.operand(const_fn)?;
+        let function = self.operand(runtime_fn)?;
+        let PNode::FnDef(item, generics) = self.node(self.operand_type(function))? else {
+            return Err(self.unsupported(expr, "const_eval_select with a run-time function that is not a function item"));
+        };
+        let mut args = Vec::new_in(self.backing);
+        self.spread_call_tuple(operand, tuple, &mut args)?;
+        let callee = self.direct_callee(item, generics, false)?;
+        self.emit_call(callee, &args, &[], Some(dest), expr)
     }
 
     fn layout_builtin(
@@ -798,7 +980,13 @@ using alloc: Alloc<'a> {
                 return Err(malformed("an AIR two-phase call argument without a reservation"));
             }
         }
-        self.freeze(value, expr)
+        if matches!(self.node(self.operand_type(value))?, PNode::Dynamic(_)) {
+            // A by-value object receiver moves from its original place at the
+            // call, allowing an earlier unwind to drop the owning Box normally.
+            Ok(value)
+        } else {
+            self.freeze(value, expr)
+        }
     }
 
     fn aggregate(
@@ -831,7 +1019,7 @@ using alloc: Alloc<'a> {
             .field_inits
             .get(fields.start as usize..(fields.start + fields.len) as usize)
             .ok_or(malformed("struct field expressions"))?;
-        let (variant, names, count) = match self.node(ty)? {
+        let (variant, names, is_union) = match self.node(ty)? {
             PNode::Adt(item, _) => {
                 let variant = match self.expr_def(expr) {
                     Some(Def::Ctor { variant, .. }) => variant,
@@ -839,9 +1027,6 @@ using alloc: Alloc<'a> {
                     _ => return Err(malformed("an unresolved struct constructor")),
                 };
                 let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
-                if adt.kind == AdtKind::Union {
-                    return Err(self.unsupported(expr, "a union initializer with a selected field"));
-                }
                 let def =
                     adt.variants.get(variant as usize).ok_or(malformed("struct variant index"))?;
                 let start = def.fields.start as usize;
@@ -850,7 +1035,7 @@ using alloc: Alloc<'a> {
                     adt.fields.get(start..start + count).ok_or(malformed("variant field types"))?;
                 let mut names = Vec::new_in(self.backing);
                 names.extend(fields.iter().map(|field| field.name));
-                (variant, names, count)
+                (variant, names, adt.kind == AdtKind::Union)
             }
             PNode::Record(schema, _) => {
                 let fields = self
@@ -861,12 +1046,26 @@ using alloc: Alloc<'a> {
                     .ok_or(malformed("record field names"))?;
                 let mut names = Vec::new_in(self.backing);
                 names.extend_from_slice(fields);
-                (0, names, fields.len())
+                (0, names, false)
             }
             _ => return Err(malformed("a struct literal of non-aggregate type")),
         };
+        if is_union {
+            let [field] = fields else {
+                return Err(malformed("a union initializer without exactly one field"));
+            };
+            if base != StructBase::None {
+                return Err(malformed("a union initializer with a base"));
+            }
+            let index = names.iter().position(|&name| name == field.name)
+                .ok_or(malformed("a union initializer's selected field"))?;
+            let index = ix(index)?;
+            let ty = self.field_type(ty, variant, index)?;
+            let target = self.project(dest, Proj::Field(index), ty)?;
+            return self.lower_into(field.expr, target);
+        }
         let mut ordered = Vec::new_in(self.backing);
-        ordered.resize(count, None);
+        ordered.resize(names.len(), None);
         for field in fields {
             let index = names
                 .iter()
@@ -881,13 +1080,28 @@ using alloc: Alloc<'a> {
             ordered[index] = Some(self.consume(place)?);
         }
         if let StructBase::Expr(base) = base {
-            let src = self.place_base(base)?;
-            let src = self.variant_place(src, variant)?;
+            let mut source = None;
             let (indices, tys) = self.checked.fru_fields_of(expr);
             for (&index, &ty) in indices.iter().zip(tys) {
-                let ty = self.check_type(ty)?;
-                let place = self.project(src, Proj::Field(index), ty)?;
+                let place = if let Some(place) = self.captured_field(base, variant, index)? {
+                    place
+                } else {
+                    let src = match source {
+                        Some(src) => src,
+                        None => {
+                            let src = self.place_base(base)?;
+                            let src = self.variant_place(src, variant)?;
+                            source = Some(src);
+                            src
+                        }
+                    };
+                    let ty = self.check_type(ty)?;
+                    self.project(src, Proj::Field(index), ty)?
+                };
                 ordered[index as usize] = Some(self.consume(place)?);
+            }
+            if indices.is_empty() {
+                self.place_base(base)?;
             }
         } else if base == StructBase::Defaults {
             let (indices, items) = self.checked.default_fields_of(expr);
@@ -1023,9 +1237,9 @@ using alloc: Alloc<'a> {
                 }
                 Ok(())
             }
-            Expr::Call { callee, args } => self.call(expr, dest, Some(callee), None, args),
+            Expr::Call { callee, args } => self.call(expr, Some(dest), Some(callee), None, args),
             Expr::MethodCall { receiver, args, .. } => {
-                self.call(expr, dest, None, Some(receiver), args)
+                self.call(expr, Some(dest), None, Some(receiver), args)
             }
             Expr::Unary { op, operand } => {
                 let literal_negation = matches!(self.expr(operand)?, Expr::Lit(Lit::Int(_)));
@@ -1191,6 +1405,8 @@ using alloc: Alloc<'a> {
                 self.struct_expr(expr, dest, fields, base)
             }
             Expr::ConstBlock { .. } => {
+                // The block is a compile-time computation, even when its generic arguments
+                // are symbolic. Its assertions must never enter runtime effect AIR.
                 let value = self.constant(ty, ConstKind::Anon(expr.0))?;
                 self.assign(dest, Value::Use(value), span)
             }
@@ -1215,19 +1431,82 @@ using alloc: Alloc<'a> {
             Expr::Let { .. } => {
                 Err(self.unsupported(expr, "an AIR let expression outside a condition"))
             }
-            Expr::Become { .. } => Err(self.unsupported(expr, "AIR tail calls")),
+            Expr::Become { value } => self.lower_become(value),
             Expr::Closure { is_async: true, .. } | Expr::AsyncBlock { .. } | Expr::Await(_) => {
                 Err(self.unsupported(expr, "an async coroutine expression in AIR"))
             }
             Expr::Asm { pieces, operands, options, clobber_abis, arch } => {
                 self.inline_asm(expr, dest, pieces, operands, options, clobber_abis, arch)
             }
-            Expr::OffsetOf { .. } => Err(self.unsupported(expr, "an AIR offset_of field path")),
+            Expr::OffsetOf { ty, fields } => self.offset_of(expr, ty, fields, dest),
             Expr::FormatArgs { args, uses } => self.format_args(expr, dest, args, uses),
             Expr::Missing | Expr::Underscore => {
                 Err(malformed("a non-value expression used as an AIR value"))
             }
         }
+    }
+
+    fn offset_of(
+        &mut self,
+        expr: ExprId,
+        written: PTy,
+        fields: List,
+        dest: PlaceId,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        use crate::layout::{LayoutCx, Layouts};
+
+        let adts = self.adts;
+        let ground = ground(
+            self.body.types, written, self.subst.args, self.subst.ground,
+            self.subst.scratch, adts.facts(),
+        )?;
+        let owner = self.air_type(ground)?;
+        let mut ty = owner;
+        let steps = self.body.segments.get(fields.range())
+            .filter(|steps| !steps.is_empty()).ok_or(malformed("an offset_of field path"))?;
+        let mut layouts = Layouts::new_in(self.backing);
+        let mut total = 0u64;
+        let start = ix(self.air.0.data.len())?;
+        for step in steps {
+            let index = match self.node(ty)? {
+                PNode::Adt(item, _) => {
+                    let adt = adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                    if adt.kind == AdtKind::Enum {
+                        return Err(self.unsupported(expr, "offset_of through an enum variant"));
+                    }
+                    let fields = adt.variants.first().ok_or(malformed("an ADT without fields"))?.fields;
+                    adt.fields.get(fields.range()).ok_or(malformed("offset_of ADT fields"))?
+                        .iter().position(|field| field.name == step.name)
+                }
+                PNode::Record(schema, _) => self.subst.ground.view().record_names(schema)
+                    .and_then(|names| names.iter().position(|name| *name == step.name)),
+                PNode::Tuple(fields) => (0..fields.len as usize)
+                    .find(|&index| blaze_typeck::Name::of_index(index as u32) == step.name),
+                _ => return Err(self.unsupported(expr, "offset_of through a non-product type")),
+            }.ok_or(malformed("an offset_of step naming a missing field"))?;
+            let index = ix(index)?;
+            if adts.symbolic_air() {
+                // Symbolic AIR keeps declaration indices until the layouts are ground.
+                self.air.0.data.extend_from_slice(&index.to_le_bytes());
+            } else {
+                let ground = self.ground_types[ty.index()];
+                let layout = layouts.of(ground, &mut LayoutCx {
+                    ground: self.subst.ground, facts: adts.facts(), scratch: self.subst.scratch,
+                }).map_err(crate::shims::layout_error)?;
+                let offset = layouts.field_offset(layout, index)
+                    .ok_or(malformed("an offset_of field without a layout offset"))?;
+                total = total.checked_add(offset).ok_or(malformed("an offset_of path past u64"))?;
+            }
+            ty = self.field_type(ty, 0, index)?;
+        }
+        let value = if adts.symbolic_air() {
+            let fields = Range { start, end: ix(self.air.0.data.len())? };
+            Value::OffsetOf { ty: owner, fields }
+        } else {
+            let ty = self.air.0.places[dest.index()].ty;
+            Value::Use(self.constant(ty, ConstKind::Scalar { bits: u128::from(total) })?)
+        };
+        self.assign(dest, value, self.span(expr))
     }
 
     fn closure_value(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
@@ -1238,7 +1517,7 @@ using alloc: Alloc<'a> {
         };
         let mut captures = Vec::new_in(self.backing);
         let mut capture_types = Vec::new_in(self.backing);
-        for field in self.checked.env_fields(expr) {
+        for field in self.checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
             let mut place = self.binding(field.base)?;
             for offset in 0..field.len {
                 use blaze_typeck::env_fields::CaptureProj;
@@ -1308,32 +1587,35 @@ using alloc: Alloc<'a> {
                 Some(Def::Ctor { variant, .. }) => {
                     return self.aggregate(expr, dest, &[], AggregateKind::Adt(variant));
                 }
-                Some(Def::Const(key)) => {
-                    let args =
-                        self.ground_args(self.checked.const_args_of(expr).unwrap_or(List::EMPTY))?;
-                    ConstKind::Item {
-                        item: self.item(key, ref_kind::CONST)?,
-                        args: self.type_list(args, 0)?,
-                    }
-                }
+                Some(Def::Const(_) | Def::TyParam(_)) => self.const_path_kind(expr)?,
                 Some(Def::Static(..)) => {
                     let place = self.place(expr)?;
                     return self.assign(dest, Value::Use(self.consume(place)?), span);
-                }
-                Some(Def::TyParam(i)) => {
-                    let arg = self
-                        .subst
-                        .args
-                        .get(i as usize)
-                        .copied()
-                        .ok_or(malformed("a const generic argument"))?;
-                    self.const_arg_kind(arg)?
                 }
                 _ => return Err(self.unsupported(expr, "an unresolved AIR value path")),
             }
         };
         let value = self.constant(ty, kind)?;
         self.assign(dest, Value::Use(value), span)
+    }
+
+    pub(super) fn const_path_kind(&mut self, expr: ExprId) -> Result<ConstKind, BuildError>
+    using alloc: Alloc<'a> {
+        match self.expr_def(expr) {
+            Some(Def::Const(key)) => {
+                let args = self.ground_args(self.checked.const_args_of(expr).unwrap_or(List::EMPTY))?;
+                Ok(ConstKind::Item {
+                    item: self.item(key, ref_kind::CONST)?,
+                    args: self.type_list(args, 0)?,
+                })
+            }
+            Some(Def::TyParam(index)) => {
+                let arg = self.subst.args.get(index as usize).copied()
+                    .ok_or(malformed("a const generic argument"))?;
+                self.const_arg_kind(arg)
+            }
+            _ => Err(self.unsupported(expr, "an AIR const path without a resolved constant")),
+        }
     }
 
     fn const_arg_kind(&self, arg: PTy) -> Result<ConstKind, BuildError> {
@@ -1421,7 +1703,7 @@ using alloc: Alloc<'a> {
         self.cast_value(expr, operand, ty, kind)
     }
 
-    fn int_shape(&self, ty: AirTy) -> Result<Option<(u32, bool)>, BuildError> {
+    pub(super) fn int_shape(&self, ty: AirTy) -> Result<Option<(u32, bool)>, BuildError> {
         use blaze_typeck::{IntTy, UintTy};
         let ptr = crate::layout::PTR_BYTES as u32 * 8;
         let (width, signed) = match self.node(ty)? {

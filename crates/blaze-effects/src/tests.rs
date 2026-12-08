@@ -7,7 +7,7 @@
 use core::convert::Infallible;
 
 use blaze_air::tys::{
-    AirBody, AirBodyBuilder, AirBodyView, AirTy, BinOp, Block, BlockDecl, BlockKind, BorrowKind,
+    AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind,
     Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl,
     Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range,
     RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind,
@@ -39,6 +39,7 @@ const SHARED_NONCAPTURING: AirTy = AirTy(10);
 const SHARED_WORD: AirTy = AirTy(11);
 const ATOMIC: AirTy = AirTy(12);
 const SHARED_ATOMIC: AirTy = AirTy(13);
+const BOOL: AirTy = AirTy(14);
 
 const KEYS: &[u128] = &[
     0x03, 0x04, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
@@ -74,6 +75,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
         PortableTy::SharedRef(WORD),
         PortableTy::Adt { item: item(0x04), args: Range::EMPTY },
         PortableTy::SharedRef(ATOMIC),
+        PortableTy::Bool,
     ] {
         tys.push(ty);
     }
@@ -228,6 +230,29 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             f.stmt(StmtKind::Suspend { kind, resume: Block(1), drop: Block(2) }, (0, 10));
             f.stmt(StmtKind::Return, (0, 0));
             f.stmt(StmtKind::Cancelled, (0, 0));
+        }
+        0x76 | 0x77 => {
+            let input = f.local(BOOL, LocalKind::Param(0));
+            let cond = f.local(BOOL, LocalKind::Temp(0));
+            let value = if inst == 0x76 {
+                f.constant(BOOL, ConstKind::Scalar { bits: 1 })
+            } else {
+                Operand::Copy(input)
+            };
+            f.assign(cond, Value::Use(value), (0, 1));
+            f.stmt(StmtKind::Assert {
+                cond: Operand::Copy(cond),
+                expected: true,
+                kind: AssertKind::User,
+                msg: Range::EMPTY,
+                next: Block(1),
+                unwind: Unwind::Unreachable,
+            }, (1, 2));
+            f.stmt(StmtKind::DropPlace {
+                place: cond,
+                next: Block(2),
+                unwind: Unwind::Unreachable,
+            }, (2, 3));
         }
         _ => panic!("no body k{inst:x}"),
     }
@@ -507,6 +532,12 @@ fn judged(root: u128) -> Judged<u128> {
 
 fn pure(root: u128) -> Result<(), crate::check::Violation<u128>> {
     check_declared(&judged(root), Declared::Bound(EffectSet::PURE_BOUND))
+}
+
+#[test]
+fn assert_folding_keeps_the_definition_of_a_temp_dropped_at_scope_exit() {
+    assert!(!judged(0x76).row.contains(EffectSet::PANIC));
+    assert!(judged(0x77).row.contains(EffectSet::PANIC));
 }
 
 /// The bodies a refusal's chain walks for `word` (index into `EffectSet::WORDS`).

@@ -199,7 +199,7 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         if self.plant == Some(key) {
             r = r.map(|abi| match abi {
                 Abi::Rust => Abi::C,
-                Abi::C | Abi::RustCall => Abi::Rust,
+                Abi::C | Abi::RustCall | Abi::SysV64 | Abi::Win64 | Abi::Aapcs | Abi::RustCold => Abi::Rust,
             });
         }
         self.note(format_args!("fn_abi {key:?}"), |o| write!(o, "{r:?}"));

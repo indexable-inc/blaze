@@ -2,7 +2,9 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::{DropState, StageBError};
+use blaze_air::lower_stage_b::{
+    DropField, DropFlags, DropPlan, DropState, DropStep, StageBError, VariantDrop,
+};
 use blaze_air::tys::{
     AirBodyView, AirTy, Block, BorrowKind, Callee, CalleeId, LocalKind, Operand, PlaceId,
     PortableTy, Proj, Range, StmtKind, SuspendKind, Unwind, Value, VerifiedAirBody,
@@ -15,20 +17,39 @@ use blaze_flow::flow::{
 use blaze_flow::moves::{self, DropKind, Inits};
 use blaze_flow::record::Plant;
 use blaze_own::Vec;
+use blaze_typeck::{AdtKind, PNode, PTy, PortableTys};
 
-use crate::BuildError;
+use crate::{Adts, BuildError};
 
 #[derive(Clone, Copy)]
 enum State {
     Init,
     Uninit,
+    Maybe,
     Partial(Range),
     Unsupported(&'static str),
 }
 
+#[derive(Clone, Copy)]
+enum Shape {
+    Struct(usize),
+    Enum(Range),
+    Box,
+    Destructor,
+}
+
+#[derive(Clone, Copy)]
+struct Variant {
+    discriminant: u128,
+    fields: usize,
+}
+
 pub(crate) struct DropAnalysis<A: Allocator> {
     states: Vec<(u32, State), A>,
-    fields: Vec<PlaceId, A>,
+    steps: Vec<DropStep, A>,
+    variants: Vec<VariantDrop, A>,
+    flags: Vec<PlaceId, A>,
+    affected: Vec<Range, A>,
 }
 
 impl<A: Allocator> DropAnalysis<A> {
@@ -40,18 +61,34 @@ impl<A: Allocator> DropAnalysis<A> {
         match self.states[index].1 {
             State::Init => Ok(DropState::Init),
             State::Uninit => Ok(DropState::Uninit),
-            State::Partial(fields) => Ok(DropState::Partial(&self.fields[fields.range()])),
+            State::Maybe => Ok(DropState::Maybe),
+            State::Partial(root) => Ok(DropState::Partial(DropPlan {
+                root, steps: &self.steps, variants: &self.variants,
+            })),
             State::Unsupported(operation) => Err(StageBError::Unsupported { statement, operation }),
         }
+    }
+
+    pub(crate) fn flags(&self) -> DropFlags<'_> {
+        DropFlags { places: &self.flags, affected: &self.affected }
     }
 }
 
 pub(crate) fn analyze<A: Allocator + Copy>(
     body: VerifiedAirBody<'_>,
+    ground_types: &[PTy],
+    ground: &mut PortableTys<'_>,
+    adts: &dyn Adts,
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
     let view = body.view();
-    let mut analysis = DropAnalysis { states: Vec::new_in(alloc), fields: Vec::new_in(alloc) };
+    let mut analysis = DropAnalysis {
+        states: Vec::new_in(alloc),
+        steps: Vec::new_in(alloc),
+        variants: Vec::new_in(alloc),
+        flags: Vec::new_in(alloc),
+        affected: Vec::new_in(alloc),
+    };
     if !view
         .statements
         .iter()
@@ -60,7 +97,7 @@ pub(crate) fn analyze<A: Allocator + Copy>(
         return Ok(analysis);
     }
     let projection = Projection::new(view, alloc)?;
-    let Projection { builder, places, drops, uncertain, .. } = projection.run()?;
+    let Projection { builder, places, drops, uncertain, changed, .. } = projection.run()?;
     let error = |what| BuildError::AirDrop { statement: 0, what };
     let flow = builder.finish().map_err(|_| error("invalid control flow for move analysis"))?;
     let inits = moves::inits(&flow, Plant::None, alloc)
@@ -73,9 +110,69 @@ pub(crate) fn analyze<A: Allocator + Copy>(
     }
     children.sort_unstable_by_key(|&(parent, child, _)| (parent.0, child.0));
     children.dedup_by_key(|entry| (entry.0.0, entry.1.0));
+    let mut modified = Vec::new_in(alloc);
+    modified.resize(flow.places.len(), false);
+    for (&path, &changed) in places.iter().zip(&changed) {
+        modified[path.index()] |= changed;
+    }
+    let mut split = Vec::new_in(alloc);
+    split.resize(flow.places.len(), false);
+    for &(parent, child, _) in children.iter().rev() {
+        if !matches!(flow.place(child).proj, Some(FlowProj::Deref)) {
+            split[parent.index()] |= modified[child.index()] || split[child.index()];
+        }
+    }
+    let mut shapes = Vec::new_in(alloc);
+    shapes.resize(view.tys.len(), None);
+    let mut variants = Vec::new_in(alloc);
+    for (row, path) in view.places.iter().zip(&places) {
+        let Some(PortableTy::Adt { .. }) = view.tys.get(row.ty) else {
+            continue;
+        };
+        let shape = &mut shapes[row.ty.index()];
+        if !split[path.index()] || shape.is_some() {
+            continue;
+        }
+        let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("an ADT without a ground type"))?;
+        let Ok(PNode::Adt(item, _)) = ground.view().node(ty) else {
+            return Err(error("an AIR ADT whose ground type is not an ADT"));
+        };
+        let adt = adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+        *shape = match adt.kind {
+            _ if adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item) => Some(Shape::Box),
+            _ if adts.drop_impl(ty, ground)?.is_some() => Some(Shape::Destructor),
+            AdtKind::Struct => {
+                let variant = adt.variants.first().ok_or_else(|| error("a struct without its variant"))?;
+                Some(Shape::Struct(variant.fields.len as usize))
+            }
+            AdtKind::Enum => {
+                let start = variants.len();
+                let mut previous = None::<i128>;
+                for (index, variant) in adt.variants.iter().enumerate() {
+                    let written = adts.facts().discriminant(item, index as u32)
+                        .map_err(|missing| crate::shims::layout_error(crate::layout::LayoutError {
+                            ty, why: crate::layout::Refusal::Missing(missing),
+                        }))?;
+                    let value = match (written, previous) {
+                        (Some(value), _) => value,
+                        (None, None) => 0,
+                        (None, Some(value)) => value.checked_add(1)
+                            .ok_or_else(|| error("an enum discriminant exceeds i128"))?,
+                    };
+                    previous = Some(value);
+                    variants.push(Variant { discriminant: value as u128, fields: variant.fields.len as usize });
+                }
+                Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?))
+            }
+            _ => None,
+        };
+    }
+    let mut flagged = Vec::new_in(alloc);
+    flagged.resize(flow.places.len(), None);
     for row in drops {
         let block = flow.stmt_block[row.flow.index()];
         let place = view.places[row.place.index()];
+        let step_start = analysis.steps.len();
         let state = if !inits.reached[block.index()] {
             State::Uninit
         } else if let Some(what) = uncertain[place.local.index()] {
@@ -90,12 +187,77 @@ pub(crate) fn analyze<A: Allocator + Copy>(
                 stmt: row.flow,
                 places: &places,
                 children: &children,
+                split: &split,
+                shapes: &shapes,
+                variants: &variants,
+                #[cfg(test)]
+                planted: adts.planted(),
             };
-            drop.plan(row.place, row.contextual, &mut analysis.fields, alloc)
+            drop.plan(row.place, row.contextual, &mut analysis, alloc)
         };
+        match state {
+            State::Maybe => flagged[places[row.place.index()].index()] = Some(row.place),
+            State::Partial(_) => {
+                for step in &analysis.steps[step_start..] {
+                    let field = match step {
+                        DropStep::Field(field) | DropStep::BoxFree(field)
+                        | DropStep::Untouched { owner: field, .. }
+                        | DropStep::Match { field, .. } => field,
+                    };
+                    if field.flagged {
+                        flagged[places[field.place.index()].index()] = Some(field.place);
+                    }
+                }
+            }
+            _ => {}
+        }
         analysis.states.push((row.statement, state));
     }
+    analysis.states.sort_unstable_by_key(|&(statement, _)| statement);
+    if flagged.iter().any(Option::is_some) {
+        let mut ranges = Vec::new_in(alloc);
+        ranges.resize(flow.places.len(), Range::EMPTY);
+        let mut pending = Vec::new_in(alloc);
+        // A preorder puts a place's own flag first and keeps its subtree contiguous.
+        for local in 0..view.locals.len() {
+            pending.push((flow.local_place(FlowLocal(local as u32)), false));
+            while let Some((path, exiting)) = pending.pop() {
+                let range = &mut ranges[path.index()];
+                let cursor = analysis.flags.len() as u32;
+                if exiting {
+                    range.end = cursor;
+                } else {
+                    range.start = cursor;
+                    if let Some(place) = flagged[path.index()] {
+                        analysis.flags.push(place);
+                    }
+                    pending.push((path, true));
+                    for &(_, child, _) in children_of(&children, path).iter().rev() {
+                        pending.push((child, false));
+                    }
+                }
+            }
+        }
+        analysis.affected.extend(places.iter().map(|path| ranges[path.index()]));
+    }
     Ok(analysis)
+}
+
+fn table_range(start: usize, end: usize) -> Result<Range, &'static str> {
+    let bound = "partial drop table exceeds u32";
+    Ok(Range {
+        start: u32::try_from(start).map_err(|_| bound)?,
+        end: u32::try_from(end).map_err(|_| bound)?,
+    })
+}
+
+fn children_of(
+    children: &[(FlowPlace, FlowPlace, PlaceId)],
+    parent: FlowPlace,
+) -> &[(FlowPlace, FlowPlace, PlaceId)] {
+    let start = children.partition_point(|entry| entry.0.0 < parent.0);
+    let end = children[start..].partition_point(|entry| entry.0 == parent) + start;
+    &children[start..end]
 }
 
 fn indirect(view: AirBodyView<'_>, mut place: PlaceId) -> bool {
@@ -118,6 +280,11 @@ struct DropAt<'a, A: Allocator> {
     stmt: FlowStmt,
     places: &'a [FlowPlace],
     children: &'a [(FlowPlace, FlowPlace, PlaceId)],
+    split: &'a [bool],
+    shapes: &'a [Option<Shape>],
+    variants: &'a [Variant],
+    #[cfg(test)]
+    planted: crate::Planted,
 }
 
 impl<A: Allocator + Copy> DropAt<'_, A> {
@@ -129,7 +296,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         &self,
         place: PlaceId,
         contextual: bool,
-        fields: &mut Vec<PlaceId, A>,
+        analysis: &mut DropAnalysis<A>,
         alloc: A,
     ) -> State {
         let kind = self.kind(place);
@@ -140,58 +307,146 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                     return State::Uninit;
                 }
             }
-            DropKind::Flag => {
-                return State::Unsupported("drop needs a runtime initialization flag");
-            }
+            DropKind::Flag if !self.split[self.places[place.index()].index()] => return State::Maybe,
+            DropKind::Flag => {}
             DropKind::Open => {}
         }
         if contextual {
             return State::Unsupported("partial contextual drop");
         }
-        let start = fields.len();
-        if let Err(what) = self.collect_fields(place, fields, alloc) {
-            fields.truncate(start);
-            return State::Unsupported(what);
+        let start = analysis.steps.len();
+        let variant_start = analysis.variants.len();
+        let mut steps = Vec::new_in(alloc);
+        match self.collect_open(place, kind, &mut steps, analysis, alloc)
+            .and_then(|()| Self::save_steps(analysis, &steps))
+        {
+            Ok(range) if range.start == range.end => State::Uninit,
+            Ok(range) => State::Partial(range),
+            Err(what) => {
+                analysis.steps.truncate(start);
+                analysis.variants.truncate(variant_start);
+                State::Unsupported(what)
+            }
         }
-        let end = fields.len();
-        if end == start {
-            return State::Uninit;
-        }
-        // Stage B's drop chain consumes the stack from its end. Rust field
-        // destruction runs in declaration order, including nested tuples.
-        let Ok(start_id) = u32::try_from(start) else {
-            fields.truncate(start);
-            return State::Unsupported("partial drop field table exceeds u32");
-        };
-        let Ok(end_id) = u32::try_from(end) else {
-            fields.truncate(start);
-            return State::Unsupported("partial drop field table exceeds u32");
-        };
-        fields[start..end].reverse();
-        State::Partial(Range { start: start_id, end: end_id })
     }
 
-    fn collect_fields(
+    fn save_steps(analysis: &mut DropAnalysis<A>, steps: &[DropStep]) -> Result<Range, &'static str> {
+        let start = analysis.steps.len();
+        analysis.steps.extend_from_slice(steps);
+        table_range(start, analysis.steps.len())
+    }
+
+    fn collect(
         &self,
         place: PlaceId,
-        fields: &mut Vec<PlaceId, A>,
+        steps: &mut Vec<DropStep, A>,
+        analysis: &mut DropAnalysis<A>,
         alloc: A,
     ) -> Result<(), &'static str> {
-        let mut pending = Vec::new_in(alloc);
-        self.push_fields(place, &mut pending)?;
-        while let Some(field) = pending.pop() {
-            match self.kind(field) {
-                DropKind::Static => fields.push(field),
-                DropKind::Nothing => {
-                    if self.inits.drop_may_run(self.flow, self.stmt, self.places[field.index()]) {
-                        self.push_fields(field, &mut pending)?;
+        let path = self.places[place.index()];
+        let kind = self.kind(place);
+        match kind {
+            DropKind::Nothing if !self.inits.drop_may_run(self.flow, self.stmt, path) => {}
+            DropKind::Static => steps.push(DropStep::Field(DropField { place, flagged: false })),
+            DropKind::Flag if !self.split[path.index()] => {
+                steps.push(DropStep::Field(DropField { place, flagged: true }));
+            }
+            _ => self.collect_open(place, kind, steps, analysis, alloc)?,
+        }
+        Ok(())
+    }
+
+    fn collect_open(
+        &self,
+        place: PlaceId,
+        kind: DropKind,
+        steps: &mut Vec<DropStep, A>,
+        analysis: &mut DropAnalysis<A>,
+        alloc: A,
+    ) -> Result<(), &'static str> {
+        let ty = self.view.places[place.index()].ty;
+        let path = self.places[place.index()];
+        let children = children_of(self.children, path);
+        let field = DropField { place, flagged: kind == DropKind::Flag };
+        match self.shapes[ty.index()] {
+            Some(Shape::Box) => {
+                #[cfg(test)]
+                if self.planted == crate::Planted::MovedBoxDroppedWhole {
+                    steps.push(DropStep::Field(field));
+                    return Ok(());
+                }
+                let [(_, contents, original)] = children else {
+                    return Err("an open Box without exactly one contents move path");
+                };
+                if self.flow.place(*contents).proj != Some(FlowProj::DerefBox)
+                    || kind == DropKind::Nothing
+                {
+                    return Err("an open Box without an initialized allocation");
+                }
+                self.collect(*original, steps, analysis, alloc)?;
+                #[cfg(test)]
+                if self.planted == crate::Planted::MovedBoxNotFreed {
+                    return Ok(());
+                }
+                steps.push(DropStep::BoxFree(field));
+            }
+            Some(Shape::Enum(range)) => {
+                if kind == DropKind::Nothing {
+                    return Err("an open enum without an initialized discriminant");
+                }
+                let variants = &self.variants[range.range()];
+                let mut arms = Vec::new_in(alloc);
+                let mut branch = Vec::new_in(alloc);
+                let mut fields = Vec::new_in(alloc);
+                for (index, variant) in variants.iter().enumerate() {
+                    if variant.fields == 0 {
+                        continue;
+                    }
+                    let downcast = children.iter().find_map(|&(_, child, _)| {
+                        (self.flow.place(child).proj == Some(FlowProj::Downcast(index as u32)))
+                            .then_some(child)
+                    }).ok_or("partial drop has an unrepresented enum variant")?;
+                    self.push_children(
+                        children_of(self.children, downcast),
+                        core::iter::repeat_n(None, variant.fields),
+                        &mut fields,
+                        Self::field_index,
+                    )?;
+                    for child in fields.drain(..) {
+                        self.collect(child, &mut branch, analysis, alloc)?;
+                    }
+                    if !branch.is_empty() {
+                        arms.push(VariantDrop {
+                            discriminant: variant.discriminant,
+                            steps: Self::save_steps(analysis, &branch)?,
+                        });
+                        branch.clear();
                     }
                 }
-                DropKind::Flag => return Err("partial drop needs a runtime initialization flag"),
-                DropKind::Open => self.push_fields(field, &mut pending)?,
+                if !arms.is_empty() {
+                    let start = analysis.variants.len();
+                    analysis.variants.extend_from_slice(&arms);
+                    let variants = table_range(start, analysis.variants.len())?;
+                    steps.push(DropStep::Match { field, variants });
+                }
+            }
+            Some(Shape::Destructor) => return Err("a move out of a type that implements `Drop` (E0509)"),
+            _ => {
+                let mut fields = Vec::new_in(alloc);
+                self.push_fields(place, &mut fields)?;
+                for child in fields {
+                    self.collect(child, steps, analysis, alloc)?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn field_index(proj: FlowProj) -> Option<u32> {
+        match proj {
+            FlowProj::Field(index) => Some(index),
+            _ => None,
+        }
     }
 
     fn push_fields(
@@ -201,35 +456,39 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
     ) -> Result<(), &'static str> {
         let ty = self.view.places[place.index()].ty;
         let parent = self.places[place.index()];
-        let start = self.children.partition_point(|entry| entry.0.0 < parent.0);
-        let end = self.children[start..].partition_point(|entry| entry.0 == parent) + start;
-        let children = &self.children[start..end];
+        let children = children_of(self.children, parent);
+        let incomplete = "partial drop requires a complete field tree without a custom destructor";
         match self.view.tys.get(ty) {
-            Some(PortableTy::Tuple(types)) => {
+            Some(PortableTy::Tuple(types) | PortableTy::Record { fields: types, .. }) => {
                 let Some(types) = self.view.tys.list(types) else {
                     return Err("partial drop tuple field types");
                 };
-                self.push_children(children, types, pending, |proj| match proj {
-                    FlowProj::Field(index) => Some(index),
-                    _ => None,
-                })
+                self.push_children(children, types.map(Some), pending, Self::field_index)
+            }
+            Some(PortableTy::Closure { .. }) => {
+                // Closures have a single field, their capture tuple.
+                self.push_children(children, core::iter::once(None), pending, Self::field_index)
+            }
+            Some(PortableTy::Adt { .. }) => {
+                let Some(Shape::Struct(count)) = self.shapes[ty.index()] else { return Err(incomplete) };
+                self.push_children(children, core::iter::repeat_n(None, count), pending, Self::field_index)
             }
             Some(PortableTy::Array(elem, count)) => {
                 let count = usize::try_from(count).map_err(|_| "partial array drop length")?;
-                let types = core::iter::repeat_n(elem, count);
+                let types = core::iter::repeat_n(Some(elem), count);
                 self.push_children(children, types, pending, |proj| match proj {
                     FlowProj::ConstantIndex { offset, from_end: false, .. } => Some(offset),
                     _ => None,
                 })
             }
-            _ => Err("partial drop requires a complete field tree without a custom destructor"),
+            _ => Err(incomplete),
         }
     }
 
     fn push_children(
         &self,
         children: &[(FlowPlace, FlowPlace, PlaceId)],
-        types: impl ExactSizeIterator<Item = AirTy>,
+        types: impl ExactSizeIterator<Item = Option<AirTy>>,
         pending: &mut Vec<PlaceId, A>,
         index: impl Fn(FlowProj) -> Option<u32>,
     ) -> Result<(), &'static str> {
@@ -246,11 +505,10 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
             }
         }
         for (field, ty) in pending[start..].iter().zip(types) {
-            if self.view.places.get(field.index()).is_none_or(|place| place.ty != ty) {
+            if self.view.places.get(field.index()).is_none_or(|place| ty.is_some_and(|ty| place.ty != ty)) {
                 return Err("partial drop has an unrepresented field");
             }
         }
-        pending[start..].reverse();
         Ok(())
     }
 }
@@ -281,6 +539,7 @@ struct Projection<'a, A: Allocator + Copy> {
     places: Vec<FlowPlace, A>,
     uncertain: Vec<Option<&'static str>, A>,
     ambiguous: Vec<bool, A>,
+    changed: Vec<bool, A>,
     drops: Vec<DropRow, A>,
     scratch: FlowPlace,
     operands: Vec<FlowOperand, A>,
@@ -365,12 +624,15 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         }
         let mut uncertain = Vec::new_in(alloc);
         uncertain.resize(view.locals.len(), None);
+        let mut changed = Vec::new_in(alloc);
+        changed.resize(view.places.len(), false);
         Ok(Self {
             view,
             builder,
             places,
             uncertain,
             ambiguous,
+            changed,
             drops: Vec::new_in(alloc),
             scratch,
             operands: Vec::new_in(alloc),
@@ -387,6 +649,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
     }
 
     fn write(&mut self, place: PlaceId) -> FlowPlace {
+        self.changed[place.index()] = true;
         if self.ambiguous[place.index()] {
             self.mark_uncertain(place, "drop after writing through an overlapping projection");
         }
@@ -397,6 +660,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         match operand {
             Operand::Copy(place) => FlowOperand::Copy(self.place(place)),
             Operand::Move(place) => {
+                self.changed[place.index()] = true;
                 if self.ambiguous[place.index()] || indirect(self.view, place) {
                     self.mark_uncertain(
                         place,
@@ -654,7 +918,25 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             | StmtKind::Cancelled => {
                 self.abort(span);
             }
-            StmtKind::InlineAsm { .. } | StmtKind::Defer(_) => {
+            StmtKind::InlineAsm { operands, outputs, next, unwind, .. } => {
+                self.gather(operands);
+                self.builder.call(&self.operands, self.scratch, span);
+                if let Some(next) = next {
+                    if let Unwind::Cleanup(cleanup) = unwind {
+                        let normal = self.builder.block();
+                        self.builder.switch(self.scratch, &[normal, FlowBlock(cleanup.0)], span);
+                        self.builder.start(normal);
+                    }
+                    for &place in self.view.asm_outputs[outputs.range()].iter().flatten() {
+                        let place = self.write(place);
+                        self.builder.assign(place, FlowOperand::Const, span);
+                    }
+                    self.builder.goto(FlowBlock(next.0), span);
+                } else {
+                    self.finish_edge(None, unwind, span);
+                }
+            }
+            StmtKind::Defer(_) => {
                 return Err(BuildError::AirDrop {
                     statement,
                     what: "statement has no move analysis projection",

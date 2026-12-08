@@ -4,7 +4,7 @@
 use core::alloc::Allocator;
 
 use crate::tys::{
-    AggregateKind, AirBodyView, AirTy, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
+    AggregateKind, AirBodyView, AirTy, AsmArch, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
     CastKind, ConstId, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
     Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedAirBody,
 };
@@ -12,9 +12,9 @@ use blaze_format::SpanRef;
 use blaze_lir::builder::{FuncSink, LirSink, MemAttrs, Param, Sink, To, Variadic};
 use blaze_lir::coroutine::{self, Shape, StateLayout};
 use blaze_lir::coroutine_machine::{self, MachineShape};
-use blaze_lir::func::{Conv, LirTablesView, RefId, RefKind, SlotId, SlotKind};
+use blaze_lir::func::{Conv, Ext, FnAttrs, LirTablesView, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind};
 use blaze_lir::{
-    Block, BlockKind, BuildError, Builder, Flags, IntCond, Op, Ty, Value as Ssa, Verified,
+    Block, BlockKind, BuildError, Builder, Flags, FloatCond, IntCond, Op, Ty, Value as Ssa, Verified,
     VerifiedFunc, VerifyError, View,
 };
 use blaze_own::cap::Vec;
@@ -22,12 +22,14 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldLayout {
-    pub ty: AirTy,
+    /// A sibling field can have a physical offset without a type in this body.
+    pub ty: Option<AirTy>,
     pub offset: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnumTag<'a> {
+    Single { variant: u32, discriminant: u128 },
     Explicit {
         offset: u64,
         ty: Ty,
@@ -39,6 +41,8 @@ pub enum EnumTag<'a> {
         offset: u64,
         ty: Ty,
         data_variant: u32,
+        first_tagged: u32,
+        last_tagged: u32,
         /// Physical encodings for the alternatives. The data variant's row is ignored.
         values: &'a [u128],
         /// Rust discriminants, including that of the data variant.
@@ -56,6 +60,8 @@ pub struct EnumLayout<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutKind<'a> {
     Scalar(Ty),
+    WidePointer(Ty),
+    Unsized { metadata: Ty },
     Aggregate,
     Enum(EnumLayout<'a>),
     /// Enum variant fields in a flat caller-owned table.
@@ -85,6 +91,9 @@ impl<'a> TypeLayout<'a> {
     fn variant_fields(self, index: u32) -> Option<&'a [FieldLayout]> {
         match self.kind {
             LayoutKind::Enum(layout) => layout.variants.get(index as usize).copied(),
+            LayoutKind::FlatEnum { tag: EnumTag::Single { variant, .. }, .. } => {
+                (index == variant).then_some(self.fields)
+            }
             LayoutKind::FlatEnum { variants, .. } => self.fields.get(variants.get(index as usize)?.clone()),
             _ => None,
         }
@@ -100,22 +109,52 @@ pub enum NeedsDrop {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VariantDrop<'a> {
+pub struct VariantDrop {
     pub discriminant: u128,
-    pub fields: &'a [PlaceId],
+    pub steps: Range,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropField {
+    pub place: PlaceId,
+    pub flagged: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropStep {
+    Field(DropField),
+    BoxFree(DropField),
+    Untouched { owner: DropField, projection: DropProjection },
+    Match { field: DropField, variants: Range },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropProjection {
+    pub variant: Option<u32>,
+    pub field: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropPlan<'a> {
+    pub root: Range,
+    pub steps: &'a [DropStep],
+    pub variants: &'a [VariantDrop],
+}
+
+/// Stack flags in move-path preorder and the flags below each AIR place.
+/// A flagged place's own flag is first in its range.
+#[derive(Clone, Copy, Default)]
+pub struct DropFlags<'a> {
+    pub places: &'a [PlaceId],
+    pub affected: &'a [Range],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropState<'a> {
     Uninit,
     Init,
-    Maybe(Local),
-    /// Initialized places in declaration order.
-    Partial(&'a [PlaceId]),
-    Enum {
-        tag_place: PlaceId,
-        variants: &'a [VariantDrop<'a>],
-    },
+    Maybe,
+    Partial(DropPlan<'a>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +173,7 @@ pub enum WitnessPlan {
     },
     /// An erased entry reads the method through its hidden witness parameter.
     ErasedMethod { method_offset: u32, conv: Conv },
+    Dynamic { method_offset: i32, by_value: bool },
     Indirect { conv: Conv },
     Unavailable,
 }
@@ -161,23 +201,178 @@ pub struct DoMachineAbi {
 pub struct DropTarget {
     pub reference: u32,
     pub conv: Conv,
+    pub tracks_caller: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxDropCall {
+    pub offset: u64,
+    pub target: DropTarget,
+}
+
+#[derive(Clone, Copy)]
+struct DropUnwind {
+    landing: Option<Block>,
+    forward: DropForward,
+    clean_remaining: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DropForward {
+    Resume,
+    Air(AirBlock),
+    Local(Block),
 }
 
 pub struct StageBAsm<'a> {
     pub tables: LirTablesView<'a>,
     pub descriptor: u32,
+    pub arch: AsmArch,
     pub inputs: &'a [Ssa],
+    pub outputs: &'a [Option<Ty>],
     pub statement: u32,
     pub has_next: bool,
     pub unwind: Unwind,
 }
 
+#[derive(Clone, Copy)]
+pub enum UnsizeMetadata {
+    Length(u128),
+    Vtable(u32),
+    Upcast(Option<i32>),
+}
+
+#[derive(Clone, Copy)]
+pub struct UnsizeCopy {
+    pub source: u64,
+    pub dest: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectReceiver {
+    pub size: u32,
+    pub align: u8,
+    pub pointer_offset: u64,
+}
+
+pub struct DynamicReceiverPlan<'a> {
+    pub wide_pointer_offset: u64,
+    pub indirect: Option<IndirectReceiver>,
+    /// The non-pointer fields of the box, described in thin-to-wide order.
+    pub copies: &'a [UnsizeCopy],
+}
+
+pub struct UnsizePlan<'a> {
+    pub source_pointer: u64,
+    pub dest_pointer: u64,
+    pub metadata: UnsizeMetadata,
+    pub copies: &'a [UnsizeCopy],
+}
+
+#[derive(Clone, Copy)]
+pub enum IntrinsicValue {
+    None,
+    Scalar(Ssa),
+    At(Ssa),
+}
+
+pub struct StageBIntrinsic<'a> {
+    pub callee: CalleeId,
+    pub inputs: &'a [(AirTy, IntrinsicValue)],
+    pub result: Option<AirTy>,
+    pub diverges: bool,
+    pub statement: u32,
+    pub inherited: Option<Ssa>,
+}
+
+pub enum IntrinsicResult {
+    Value(IntrinsicValue),
+    Pair([(u64, Ssa); 2]),
+    Diverges,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallPass {
     Ignore,
-    Scalar(Ty),
+    Scalar { ty: Ty, ext: Ext, aggregate: bool },
     Wide(Ty),
     Indirect,
+    Memory { size: u32, align: u8 },
+    Word(u8),
+    Pair { first: Ty, second: Ty, second_offset: u8, last_bytes: Option<u8> },
+    Hfa { ty: Ty, count: u8, stride: u8 },
+}
+
+impl CallPass {
+    fn indirect(self) -> bool {
+        matches!(self, Self::Indirect | Self::Memory { .. })
+    }
+
+    fn registers(self, result: bool) -> [Param; 4] {
+        let none = Param::of(Ty::NONE);
+        let ptr = Param::of(Ty::PTR);
+        match self {
+            Self::Ignore => [none; 4],
+            Self::Indirect => [ptr, none, none, none],
+            Self::Memory { size, align } => [
+                Param {
+                    kind: if result { ParamKind::Sret } else { ParamKind::Byval },
+                    facts: blaze_lir::builder::Facts { size, align, ..ptr.facts },
+                    ..ptr
+                },
+                none, none, none,
+            ],
+            Self::Scalar { ty, ext, .. } => [Param { ext, ..Param::of(ty) }, none, none, none],
+            Self::Wide(metadata) => [ptr, Param::of(metadata), none, none],
+            Self::Word(_) => [Param::of(Ty::I64), none, none, none],
+            Self::Pair { first, second, .. } => [Param::of(first), Param::of(second), none, none],
+            Self::Hfa { ty, count, .. } => {
+                let p = Param::of(ty);
+                [p, if count >= 2 { p } else { none },
+                    if count >= 3 { p } else { none }, if count >= 4 { p } else { none }]
+            }
+        }
+    }
+
+    fn fields(self, pointer_bytes: u8) -> [(u8, Option<u8>); 4] {
+        core::array::from_fn(|i| match self {
+            Self::Wide(_) => (i as u8 * pointer_bytes, None),
+            Self::Word(bytes) => (0, Some(bytes)),
+            Self::Pair { second_offset, last_bytes, .. } if i == 1 => (second_offset, last_bytes),
+            Self::Hfa { stride, .. } => (i as u8 * stride, None),
+            _ => (0, None),
+        })
+    }
+
+    fn advance_float_registers(self, used: &mut u8, ptr_bits: u32) -> bool {
+        match self {
+            Self::Scalar { ty, .. } if ty.is_float() => *used = (*used + 1).min(8),
+            Self::Hfa { ty, .. } if *used == 8 && ty.bits(ptr_bits) >= 64 => {}
+            Self::Hfa { count, .. } if *used + count <= 8 => *used += count,
+            Self::Hfa { .. } => return false,
+            _ => {}
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallAbi {
+    pub conv: Conv,
+    pub c_abi: bool,
+    pub variadic: Option<u32>,
+    pub nounwind: bool,
+}
+
+impl CallAbi {
+    pub const fn rust(conv: Conv) -> Self {
+        Self { conv, c_abi: false, variadic: None, nounwind: false }
+    }
+
+    fn variadic(self) -> Variadic {
+        if self.variadic.is_some() { Variadic::Yes } else { Variadic::No }
+    }
 }
 
 /// Item-relative, target-specific facts supplied by the compiler's caller.
@@ -188,16 +383,60 @@ pub trait StageBLowerCx {
         Err(StageBError::MissingScalarConstant { constant })
     }
 
+    /// Address of the evaluated record's root, or of the named static.
+    fn constant_address<A: Allocator + Clone, S: Sink<A>>(
+        &mut self,
+        _builder: &mut Builder<A, S>,
+        constant: ConstId,
+    ) -> Result<Ssa, StageBError> {
+        Err(StageBError::MissingConstantData { constant })
+    }
+
     fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError>;
-    fn call_pass(&mut self, ty: AirTy, tys: &PortableTys) -> Result<CallPass, StageBError> {
+    /// Storage representation without the aggregate's field directory.
+    fn storage_layout(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+        self.layout_of(ty, tys)
+    }
+    fn box_pointer_offset(&mut self, ty: AirTy) -> Result<u64, StageBError> {
+        Err(StageBError::Layout { ty })
+    }
+
+    fn dynamic_receiver_plan(&mut self, _ty: AirTy) -> Result<DynamicReceiverPlan<'_>, StageBError> {
+        Ok(DynamicReceiverPlan { wide_pointer_offset: 0, indirect: None, copies: &[] })
+    }
+
+    fn dyn_tail_offset<A: Allocator + Clone, S: Sink<A>>(
+        &mut self, _builder: &mut Builder<A, S>, ty: AirTy, _vtable: Ssa,
+    ) -> Result<Ssa, StageBError> {
+        Err(StageBError::Layout { ty })
+    }
+    fn entry_abi(&mut self, conv: Conv) -> Result<CallAbi, StageBError> {
+        Ok(CallAbi::rust(conv))
+    }
+
+    fn entry_attrs(&self) -> FnAttrs {
+        FnAttrs::default()
+    }
+
+    fn callee_abi(&mut self, _callee: CalleeId, conv: Conv) -> Result<CallAbi, StageBError> {
+        Ok(CallAbi::rust(conv))
+    }
+
+    fn call_pass(&mut self, ty: AirTy, tys: &PortableTys, _abi: CallAbi) -> Result<CallPass, StageBError> {
         let layout = self.layout_of(ty, tys)?;
         match layout.kind {
+            LayoutKind::Unsized { .. } => Err(StageBError::Layout { ty }),
             _ if layout.size == 0 => Ok(CallPass::Ignore),
-            LayoutKind::Scalar(scalar) => Ok(CallPass::Scalar(scalar)),
+            LayoutKind::Scalar(ty) => Ok(CallPass::Scalar { ty, ext: Ext::None, aggregate: false }),
+            LayoutKind::WidePointer(metadata) => Ok(CallPass::Wide(metadata)),
             _ => Err(StageBError::Layout { ty }),
         }
     }
     fn needs_drop(&mut self, ty: AirTy, tys: &PortableTys) -> NeedsDrop;
+    fn unsize_plan(&mut self, from: AirTy, to: AirTy) -> Result<UnsizePlan<'_>, StageBError> {
+        Err(StageBError::Layout { ty: to })
+    }
+
     fn witness_for(&mut self, callee: CalleeId, tys: &PortableTys) -> WitnessPlan;
     fn coroutine_layout(
         &mut self,
@@ -209,6 +448,10 @@ pub trait StageBLowerCx {
         Err(StageBError::MissingDropState { statement })
     }
 
+    fn drop_flags(&self) -> DropFlags<'_> {
+        DropFlags::default()
+    }
+
     fn drop_target(
         &mut self,
         ty: AirTy,
@@ -218,8 +461,42 @@ pub trait StageBLowerCx {
         Err(StageBError::MissingDropTarget { ty })
     }
 
+    fn box_drop_calls(&mut self, ty: AirTy) -> Result<&[BoxDropCall], StageBError> {
+        Err(StageBError::MissingDropTarget { ty })
+    }
+
+    fn untouched_drop_call(
+        &mut self, ty: AirTy, _: DropProjection,
+    ) -> Result<Option<BoxDropCall>, StageBError> {
+        Err(StageBError::MissingDropTarget { ty })
+    }
+
     fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
         Err(StageBError::Unsupported { statement, operation: "panic target" })
+    }
+
+    fn entry_tracks_caller(&self) -> bool {
+        false
+    }
+
+    fn entry_witnesses(&self) -> u32 {
+        0
+    }
+
+    fn call_tracks_caller(&mut self, _callee: CalleeId) -> Result<bool, StageBError> {
+        Ok(false)
+    }
+
+    fn caller_location_at<A: Allocator + Clone, S: Sink<A>>(
+        &mut self,
+        _builder: &mut Builder<A, S>,
+        statement: u32,
+    ) -> Result<Ssa, StageBError> {
+        Err(StageBError::Unsupported { statement, operation: "caller location" })
+    }
+
+    fn reify_function(&mut self, ty: AirTy) -> Result<u32, StageBError> {
+        Err(StageBError::Layout { ty })
     }
 
     fn noalias(&mut self, _local: Local) -> bool {
@@ -230,13 +507,35 @@ pub trait StageBLowerCx {
         None
     }
 
-    /// Emit the target's inline assembly descriptor with the evaluated register inputs.
+    fn asm_vector_type(&mut self, ty: AirTy) -> Result<Ty, StageBError> {
+        Err(StageBError::Layout { ty })
+    }
+
+    /// Emit the target's inline assembly and return its result in register-output order.
     fn inline_asm<A: Allocator + Clone, S: Sink<A>>(
         &mut self,
         _builder: &mut Builder<A, S>,
         asm: StageBAsm<'_>,
-    ) -> Result<(), StageBError> {
+    ) -> Result<Ssa, StageBError> {
         Err(StageBError::Unsupported { statement: asm.statement, operation: "inline assembly" })
+    }
+
+    fn intrinsic<A: Allocator + Clone, S: Sink<A>>(
+        &mut self,
+        _builder: &mut Builder<A, S>,
+        request: StageBIntrinsic<'_>,
+    ) -> Result<IntrinsicResult, StageBError> {
+        Err(StageBError::Unsupported { statement: request.statement, operation: "intrinsic emission" })
+    }
+
+    /// Initialize the entry's trailing VaList, which has no ABI parameter of its own.
+    fn va_start<A: Allocator + Clone, S: Sink<A>>(
+        &mut self,
+        _builder: &mut Builder<A, S>,
+        ty: AirTy,
+        _dest: Option<Ssa>,
+    ) -> Result<Option<Ssa>, StageBError> {
+        Err(StageBError::Layout { ty })
     }
 }
 
@@ -255,6 +554,7 @@ pub struct StageBStats {
 #[derive(Debug)]
 pub enum StageBError {
     MissingScalarConstant { constant: ConstId },
+    MissingConstantData { constant: ConstId },
     MissingDropState { statement: u32 },
     MissingDropTarget { ty: AirTy },
     Layout { ty: AirTy },
@@ -332,6 +632,17 @@ struct LocalLayout {
     size: u64,
     align: u64,
     ty: Option<Ty>,
+}
+
+struct PlaceAddress {
+    data: Ssa,
+    metadata: Option<Ssa>,
+}
+
+impl PlaceAddress {
+    fn thin(data: Ssa) -> Self {
+        Self { data, metadata: None }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -449,6 +760,14 @@ using alloc: Alloc<'_> {
         }
     }
     let plan = opts.coroutine_ty.map(|ty| cx.coroutine_layout(ty, tys)).transpose()?;
+    let flags = cx.drop_flags();
+    let affected = scratch(Vec::from_slice(flags.affected), alloc);
+    let mut drop_slots = scratch(Vec::with_capacity(flags.places.len()), alloc);
+    for &place in flags.places {
+        let row = view.places.get(place.index()).ok_or(StageBError::Place { place })?;
+        let initialized = matches!(view.locals[row.local.index()].kind, LocalKind::Param(_));
+        drop_slots.push((builder.slot(1, 0, SlotKind::Temp), initialized));
+    }
     let has_landing = view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal);
     let mut blocks = scratch(Vec::with_capacity(view.blocks.len()), alloc);
     for block in view.blocks {
@@ -469,11 +788,14 @@ using alloc: Alloc<'_> {
         builder,
         locals: locals.as_mut_slice(),
         blocks: blocks.as_slice(),
+        drop_slots: drop_slots.as_slice(),
+        drop_affected: affected.as_slice(),
         stats: StageBStats::default(),
         opts,
         plan,
         exception: None,
         return_address: None,
+        caller_location: None,
         terminate: None,
         unresumed_lir: None,
         statement: 0,
@@ -575,11 +897,14 @@ struct Lower<'a, 'b, A: Allocator + Clone, C, S: Sink<A>> {
     builder: Builder<A, S>,
     locals: &'a mut [LocalState],
     blocks: &'a [Blocks],
+    drop_slots: &'a [(SlotId, bool)],
+    drop_affected: &'a [Range],
     stats: StageBStats,
     opts: StageBOpts,
     plan: Option<CoroutinePlan>,
     exception: Option<SlotId>,
     return_address: Option<Ssa>,
+    caller_location: Option<Ssa>,
     terminate: Option<Block>,
     unresumed_lir: Option<Block>,
     statement: u32,
@@ -610,12 +935,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn local_layout(&mut self, ty: AirTy) -> Result<LocalLayout, StageBError> {
-        let layout = self.cx.layout_of(ty, self.tys)?;
+        let layout = self.cx.storage_layout(ty, self.tys)?;
         if align_log(layout.align).is_none() {
             return Err(StageBError::Layout { ty });
         }
         let lir = match layout.kind {
             LayoutKind::Scalar(scalar) => Some(scalar),
+            LayoutKind::Unsized { .. } => return Err(StageBError::Layout { ty }),
             _ if layout.size == 0 => Some(Ty::NONE),
             _ => None,
         };
@@ -623,22 +949,32 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn emit(&mut self, has_landing: bool) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        let abi = self.cx.entry_abi(self.opts.conv)?;
+        let mut attrs = self.cx.entry_attrs();
+        if abi.nounwind {
+            attrs.0 |= FnAttrs::NOUNWIND;
+        }
+        let naked = attrs.0 & FnAttrs::NAKED != 0;
         let mut params = scratch(Vec::new(), alloc);
         let mut arguments = scratch(Vec::new(), alloc);
         let mut returns = scratch(Vec::new(), alloc);
+        let mut float_registers = 0;
+        let mut va_list = None;
+        let tracks_caller = self.cx.entry_tracks_caller();
         let do_machine = self.plan.is_some_and(|plan| plan.do_machine.is_some());
         let return_pass = if do_machine {
             CallPass::Ignore
         } else if let Some(local) = self.view.locals.iter().find(|row| row.kind == LocalKind::Return) {
-            self.cx.call_pass(local.ty, self.tys)?
+            self.cx.call_pass(local.ty, self.tys, abi)?
         } else {
             CallPass::Ignore
         };
-        match return_pass {
-            CallPass::Ignore => {}
-            CallPass::Scalar(ty) => returns.push(Param::of(ty)),
-            CallPass::Wide(metadata) => returns.extend_from_slice(&[Param::of(Ty::PTR), Param::of(metadata)]),
-            CallPass::Indirect => params.push(Param::of(Ty::PTR)),
+        for param in return_pass.registers(true).into_iter().filter(|param| !param.ty.is_none()) {
+            if return_pass.indirect() {
+                params.push(param);
+            } else {
+                returns.push(param);
+            }
         }
         let mut throw_storage = has_landing;
         if self.view.statements.iter().any(|row| matches!(
@@ -654,6 +990,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         }
         for (index, local) in self.view.locals.iter().copied().enumerate() {
             let layout = self.local_layout(local.ty)?;
+            let pass = match local.kind {
+                LocalKind::Param(ordinal) if abi.variadic != Some(ordinal) =>
+                    Some(self.cx.call_pass(local.ty, self.tys, abi)?),
+                _ => None,
+            };
             let state = &mut self.locals[index];
             state.ty = layout.ty;
             // Landing blocks accept only the exception pointer. Future poll
@@ -663,34 +1004,45 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             if machine_pointer && state.address_taken {
                 return Err(StageBError::CoroutineLayout);
             }
-            if state.address_taken || layout.ty.is_none()
+            // The caller already owns and passes a private by-value copy under the Rust ABI.
+            let incoming_copy = !abi.c_abi && pass == Some(CallPass::Indirect)
+                && layout.ty.is_none() && self.plan.is_none() && !throw_storage;
+            if !naked && !incoming_copy && (state.address_taken || layout.ty.is_none()
                 || ((throw_storage || (self.plan.is_some() && !do_machine)) && layout.size != 0 && !machine_pointer)
-            {
+            ) {
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty: local.ty })?;
                 let kind = if matches!(local.kind, LocalKind::Var(_)) { SlotKind::Named } else { SlotKind::Temp };
                 state.slot = Some(self.builder.slot(size.max(1), layout.align.trailing_zeros() as u8, kind));
                 self.stats.address_taken_locals += u32::from(state.address_taken);
-            } else if layout.ty.is_some_and(|ty| !ty.is_none()) {
+            } else if !naked && layout.ty.is_some_and(|ty| !ty.is_none()) {
                 self.stats.ssa_promoted_locals += 1;
             }
-            if matches!(local.kind, LocalKind::Param(_)) {
-                let pass = self.cx.call_pass(local.ty, self.tys)?;
+            if let LocalKind::Param(ordinal) = local.kind {
                 let id = Local(index as u32);
-                let ty = match pass {
-                    CallPass::Ignore => continue,
-                    CallPass::Scalar(ty) => ty,
-                    CallPass::Wide(_) | CallPass::Indirect => Ty::PTR,
+                let Some(pass) = pass else {
+                    debug_assert_eq!(abi.variadic, Some(ordinal));
+                    va_list = Some(id);
+                    continue;
                 };
-                let mut param = Param::of(ty);
-                if ty.is_ptr() && self.cx.noalias(id) {
-                    param.facts.bits |= blaze_lir::func::ParamFactsRec::NOALIAS;
+                if abi.c_abi && !pass.advance_float_registers(&mut float_registers, self.opts.ptr_bits) {
+                    return Err(self.unsupported("C homogeneous float argument crosses the register boundary"));
                 }
-                params.push(param);
-                if let CallPass::Wide(metadata) = pass {
-                    params.push(Param::of(metadata));
+                if pass == CallPass::Ignore {
+                    continue;
+                }
+                for (i, mut param) in pass.registers(false).into_iter()
+                    .filter(|param| !param.ty.is_none()).enumerate()
+                {
+                    if i == 0 && param.ty.is_ptr() && self.cx.noalias(id) {
+                        param.facts.bits |= blaze_lir::func::ParamFactsRec::NOALIAS;
+                    }
+                    params.push(param);
                 }
                 arguments.push((id, pass));
             }
+        }
+        if abi.variadic.is_some() && va_list.is_none() {
+            return Err(self.unsupported("a variadic entry without a VaList local"));
         }
         if do_machine {
             if self.plan.is_none_or(|plan| plan.state_param != 0)
@@ -700,8 +1052,20 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             }
             returns.extend_from_slice(&[Param::of(Ty::I64), Param::of(Ty::I64)]);
         }
-        let sig = self.builder.sig(self.opts.conv, Variadic::No, &params, &returns);
+        let caller_location_at = if tracks_caller {
+            let witnesses = self.cx.entry_witnesses() as usize;
+            let param = params.len().checked_sub(witnesses)
+                .ok_or_else(|| self.unsupported("tracked entry witness parameters"))?;
+            let argument = arguments.len().checked_sub(witnesses)
+                .ok_or_else(|| self.unsupported("tracked entry witness arguments"))?;
+            params.insert_shift(param, Param::of(Ty::PTR));
+            Some(argument)
+        } else {
+            None
+        };
+        let sig = self.builder.sig(abi.conv, abi.variadic(), &params, &returns);
         self.builder.set_signature(sig);
+        self.builder.set_attrs(attrs);
         for (i, row) in self.view.blocks.iter().copied().enumerate() {
             let block = self.blocks[i];
             if self.plan.is_some_and(|plan| plan.unresumed.0 as usize == i) {
@@ -719,29 +1083,48 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 self.builder.jump((block.body, &[]));
                 self.builder.begin(block.body);
             }
-            if i == 0 {
-                if return_pass == CallPass::Indirect {
+            if i == 0 && naked {
+                // The signature describes the incoming registers. The assembly owns them.
+                for param in params.iter() {
+                    self.builder.param(param.ty);
+                }
+            } else if i == 0 {
+                if return_pass.indirect() {
                     self.return_address = Some(self.builder.param(Ty::PTR));
                 }
                 // Emit all block parameters before any instructions in the entry.
                 let mut received = scratch(Vec::with_capacity(arguments.len()), alloc);
-                for &(_, pass) in arguments.iter() {
-                    let words = match pass {
-                        CallPass::Scalar(ty) => [self.builder.param(ty), ZST],
-                        CallPass::Indirect => [self.builder.param(Ty::PTR), ZST],
-                        CallPass::Wide(metadata) => [self.builder.param(Ty::PTR), self.builder.param(metadata)],
-                        CallPass::Ignore => return Err(self.unsupported("ignored function parameter")),
-                    };
+                for (index, &(_, pass)) in arguments.iter().enumerate() {
+                    if caller_location_at == Some(index) {
+                        self.caller_location = Some(self.builder.param(Ty::PTR));
+                    }
+                    let words = pass.registers(false).map(|param| {
+                        if param.ty.is_none() { ZST } else { self.builder.param(param.ty) }
+                    });
                     received.push(words);
+                }
+                if caller_location_at == Some(arguments.len()) {
+                    self.caller_location = Some(self.builder.param(Ty::PTR));
+                }
+                for &(slot, initialized) in self.drop_slots {
+                    self.store_drop_flag(slot, initialized);
                 }
                 for (&(local, pass), &words) in arguments.iter().zip(received.iter()) {
                     self.locals[local.index()].param = Some(words[0]);
+                    if pass == CallPass::Indirect && self.locals[local.index()].slot.is_none()
+                        && self.locals[local.index()].ty.is_none()
+                    {
+                        continue;
+                    }
                     let place = self.root(local)?;
-                    if let CallPass::Wide(_) = pass {
-                        let address = self.address(place)?;
-                        self.write_wide(address, words);
-                    } else {
-                        self.write(place, words[0])?;
+                    self.write_passed(place, pass, words)?;
+                }
+                if let Some(local) = va_list {
+                    let place = self.root(local)?;
+                    let ty = self.view.locals[local.index()].ty;
+                    let dest = if self.local_layout(ty)?.ty.is_none() { Some(self.address(place)?) } else { None };
+                    if let Some(value) = self.cx.va_start(&mut self.builder, ty, dest)? {
+                        self.write(place, value)?;
                     }
                 }
                 for state in self.locals.iter_mut() {
@@ -764,7 +1147,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 self.statement = index as u32;
                 let row = self.view.statements[index];
                 self.builder.set_loc(self.cx.span_ref(row.span));
-                self.emit_statement(row.kind, return_pass)?;
+                self.emit_statement(row.kind, &returns, return_pass)?;
             }
         }
         if let Some(block) = self.terminate {
@@ -776,8 +1159,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn slot_address(&mut self, local: Local) -> Option<Ssa> {
-        let slot = self.locals[local.0 as usize].slot?;
-        Some(self.builder.slot_addr(slot))
+        let state = self.locals[local.index()];
+        match state.slot {
+            Some(slot) => Some(self.builder.slot_addr(slot)),
+            None if state.ty.is_none() => state.param,
+            None => None,
+        }
     }
 
     fn add_offset(&mut self, address: Ssa, offset: u64) -> Ssa {
@@ -801,6 +1188,124 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         self.builder.store(Flags::NONE, metadata, address, offset, MemAttrs::default());
     }
 
+    fn abi_resize(&mut self, value: Ssa, to: Ty, ext: Ext) -> Ssa {
+        let from = self.builder.ty(value);
+        if from == to {
+            return value;
+        }
+        let op = if from.bits(self.opts.ptr_bits) > to.bits(self.opts.ptr_bits) {
+            Op::Trunc
+        } else if ext == Ext::Sext {
+            Op::Sext
+        } else {
+            Op::Zext
+        };
+        self.builder.convert(op, Flags::NONE, to, value)
+    }
+
+    fn word_chunks(bytes: u8) -> impl Iterator<Item = (u8, Ty)> {
+        let mut offset = 0;
+        core::iter::from_fn(move || {
+            if offset >= bytes {
+                return None;
+            }
+            let ty = match bytes - offset {
+                8 => Ty::I64,
+                4..=7 => Ty::I32,
+                2..=3 => Ty::I16,
+                _ => Ty::I8,
+            };
+            let start = offset;
+            offset += (ty.bits(64) / 8) as u8;
+            Some((start, ty))
+        })
+    }
+
+    fn read_passed(&mut self, value: Ssa, pass: CallPass) -> [Ssa; 4] {
+        if pass.indirect() {
+            return [value, ZST, ZST, ZST];
+        }
+        if let CallPass::Scalar { ty, ext, aggregate: false } = pass {
+            return [self.abi_resize(value, ty, ext), ZST, ZST, ZST];
+        }
+        let fields = pass.fields((self.opts.ptr_bits / 8) as u8);
+        let registers = pass.registers(false);
+        core::array::from_fn(|i| {
+            let ty = registers[i].ty;
+            let (offset, bytes) = fields[i];
+            if ty.is_none() {
+                ZST
+            } else if let Some(bytes) = bytes {
+                let mut word = None;
+                for (start, chunk) in Self::word_chunks(bytes) {
+                    let part = self.builder.load(
+                        chunk, Flags::NONE, value, i32::from(offset + start), MemAttrs::default(),
+                    );
+                    let part = self.abi_resize(part, Ty::I64, Ext::Zext);
+                    word = Some(match word {
+                        None => part,
+                        Some(previous) => {
+                            let bits = self.builder.iconst(Ty::I64, u128::from(start) * 8);
+                            let part = self.builder.binary(Op::Shl, Flags::NONE, part, bits);
+                            self.builder.binary(Op::Or, Flags::NONE, previous, part)
+                        }
+                    });
+                }
+                word.expect("an ABI word has at least one byte")
+            } else {
+                self.builder.load(ty, Flags::NONE, value, i32::from(offset), MemAttrs::default())
+            }
+        })
+    }
+
+    fn write_passed(
+        &mut self, place: PlaceId, pass: CallPass, values: [Ssa; 4],
+    ) -> Result<(), StageBError> {
+        if pass == CallPass::Ignore {
+            return Ok(());
+        }
+        if pass.indirect() {
+            return self.write(place, values[0]);
+        }
+        if let CallPass::Scalar { ext, aggregate: false, .. } = pass {
+            let ty = self.view.places[place.index()].ty;
+            let ty = self.local_layout(ty)?.ty.ok_or(StageBError::Place { place })?;
+            let value = self.abi_resize(values[0], ty, ext);
+            return self.write(place, value);
+        }
+        let address = self.address(place)?;
+        for ((offset, bytes), value) in pass.fields((self.opts.ptr_bits / 8) as u8).into_iter().zip(values) {
+            if value == ZST {
+                break;
+            }
+            if let Some(bytes) = bytes {
+                for (start, chunk) in Self::word_chunks(bytes) {
+                    let part = if start == 0 {
+                        value
+                    } else {
+                        let bits = self.builder.iconst(Ty::I64, u128::from(start) * 8);
+                        self.builder.binary(Op::Lshr, Flags::NONE, value, bits)
+                    };
+                    let part = self.abi_resize(part, chunk, Ext::None);
+                    self.builder.store(
+                        Flags::NONE, part, address, i32::from(offset + start), MemAttrs::default(),
+                    );
+                }
+            } else {
+                self.builder.store(Flags::NONE, value, address, i32::from(offset), MemAttrs::default());
+            }
+        }
+        Ok(())
+    }
+
+    fn wide_address(&mut self, words: [Ssa; 2]) -> Ssa {
+        let word_bytes = self.opts.ptr_bits / 8;
+        let slot = self.builder.slot(2 * word_bytes, word_bytes.trailing_zeros() as u8, SlotKind::Temp);
+        let address = self.builder.slot_addr(slot);
+        self.write_wide(address, words);
+        address
+    }
+
     fn copy_aggregate(&mut self, dest: Ssa, source: Ssa, size: u64) {
         let size = self.builder.iconst(self.builder.usize_ty(), u128::from(size));
         self.builder.bulk(Op::Memmove, Flags::NONE, dest, source, size, MemAttrs::default());
@@ -813,8 +1318,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn slice_words(&mut self, place: PlaceId) -> Result<[Ssa; 2], StageBError> {
-        let address = self.address(place)?;
-        Ok(self.read_wide(address, self.builder.usize_ty()))
+        let address = self.place_address(place)?;
+        let metadata = address.metadata.filter(|&value| self.builder.ty(value) == self.builder.usize_ty())
+            .ok_or(StageBError::Place { place })?;
+        Ok([address.data, metadata])
     }
 
     fn indexed_address(&mut self, data: Ssa, index: Ssa, stride: u64) -> Ssa {
@@ -829,15 +1336,46 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     }
 
     fn address(&mut self, id: PlaceId) -> Result<Ssa, StageBError> {
+        Ok(self.place_address(id)?.data)
+    }
+
+    fn reference_value(&mut self, place: PlaceId) -> Result<Ssa, StageBError> {
+        let PlaceAddress { data, metadata } = self.place_address(place)?;
+        Ok(match metadata {
+            Some(metadata) => self.wide_address([data, metadata]),
+            None => data,
+        })
+    }
+
+    fn place_address(&mut self, id: PlaceId) -> Result<PlaceAddress, StageBError> {
         let place = self.view.places[id.0 as usize];
         let Some(parent) = place.parent else {
-            return self.slot_address(place.local).ok_or(StageBError::Place { place: id });
+            return self.slot_address(place.local).map(PlaceAddress::thin).ok_or(StageBError::Place { place: id });
         };
         let parent_ty = self.view.places[parent.0 as usize].ty;
         let projection = place.projection.ok_or(StageBError::Place { place: id })?;
         match projection {
-            Proj::Deref | Proj::DerefBox => self.read(parent),
-            Proj::Downcast(_) => self.address(parent),
+            Proj::Deref | Proj::DerefBox => {
+                let pointer = self.read(parent)?;
+                if pointer == ZST || !self.builder.ty(pointer).is_ptr() {
+                    return Err(StageBError::Place { place: id });
+                }
+                if projection == Proj::DerefBox {
+                    let metadata = match self.cx.storage_layout(place.ty, self.tys)?.kind {
+                        LayoutKind::Unsized { metadata } => Some(metadata),
+                        _ => None,
+                    };
+                    let offset = self.cx.box_pointer_offset(parent_ty)?;
+                    let address = self.add_offset(pointer, offset);
+                    return Ok(self.load_pointer(address, metadata));
+                }
+                Ok(match self.cx.storage_layout(parent_ty, self.tys)?.kind {
+                    LayoutKind::WidePointer(metadata) => self.load_pointer(pointer, Some(metadata)),
+                    LayoutKind::Scalar(Ty::PTR) => PlaceAddress::thin(pointer),
+                    _ => return Err(StageBError::Place { place: id }),
+                })
+            }
+            Proj::Downcast(_) => self.place_address(parent),
             Proj::Field(index) => {
                 let parent_row = self.view.places[parent.0 as usize];
                 let (base_ty, variant) = match parent_row.projection {
@@ -854,22 +1392,29 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     (Some(_), None) => return Err(StageBError::Place { place: id }),
                     (None, _) => layout.fields,
                 };
-                let offset = fields.get(index as usize).filter(|field| field.ty == place.ty)
+                let offset = fields.get(index as usize).filter(|field| field.ty == Some(place.ty))
                     .ok_or(StageBError::Place { place: id })?.offset;
-                let address = self.address(parent)?;
-                Ok(self.add_offset(address, offset))
+                let base = self.place_address(parent)?;
+                let metadata = match self.cx.storage_layout(place.ty, self.tys)?.kind {
+                    LayoutKind::Unsized { .. } => Some(base.metadata.ok_or(StageBError::Place { place: id })?),
+                    _ => None,
+                };
+                let data = if let Some(vtable) = metadata.filter(|&value| offset != 0 && self.builder.ty(value).is_ptr()) {
+                    let offset = self.cx.dyn_tail_offset(&mut self.builder, base_ty, vtable)?;
+                    self.builder.ptr_add(Flags::NONE, base.data, offset)
+                } else {
+                    self.add_offset(base.data, offset)
+                };
+                Ok(PlaceAddress { data, metadata })
             }
             Proj::Index(local) => {
-                let base = match self.tys.get(parent_ty) {
-                    Some(PortableTy::Slice(_)) => self.slice_words(parent)?[0],
-                    _ => self.address(parent)?,
-                };
+                let base = self.address(parent)?;
                 let index = self.read(self.root(local)?)?;
-                let stride = self.cx.layout_of(place.ty, self.tys)?.stride;
-                Ok(self.indexed_address(base, index, stride))
+                let stride = self.cx.storage_layout(place.ty, self.tys)?.stride;
+                Ok(PlaceAddress::thin(self.indexed_address(base, index, stride)))
             }
             Proj::ConstIndex { offset, from_end, .. } => {
-                let stride = self.cx.layout_of(place.ty, self.tys)?.stride;
+                let stride = self.cx.storage_layout(place.ty, self.tys)?.stride;
                 match self.tys.get(parent_ty) {
                     Some(PortableTy::Array(_, len)) => {
                         let index = if from_end {
@@ -879,17 +1424,17 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         };
                         let base = self.address(parent)?;
                         let offset = stride.checked_mul(index).ok_or(StageBError::Place { place: id })?;
-                        Ok(self.add_offset(base, offset))
+                        Ok(PlaceAddress::thin(self.add_offset(base, offset)))
                     }
-                    Some(PortableTy::Slice(_)) => {
+                    Some(PortableTy::Slice(_) | PortableTy::Str) => {
                         let [data, len] = self.slice_words(parent)?;
                         if from_end {
                             let index = self.from_end(len, offset);
-                            Ok(self.indexed_address(data, index, stride))
+                            Ok(PlaceAddress::thin(self.indexed_address(data, index, stride)))
                         } else {
                             let offset = stride.checked_mul(u64::from(offset))
                                 .ok_or(StageBError::Place { place: id })?;
-                            Ok(self.add_offset(data, offset))
+                            Ok(PlaceAddress::thin(self.add_offset(data, offset)))
                         }
                     }
                     _ => Err(StageBError::Place { place: id }),
@@ -905,14 +1450,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         if self.tys.get(place.ty) != Some(PortableTy::Array(elem, count)) {
                             return Err(StageBError::Place { place: id });
                         }
-                        let stride = self.cx.layout_of(elem, self.tys)?.stride;
+                        let stride = self.cx.storage_layout(elem, self.tys)?.stride;
                         let offset = stride.checked_mul(u64::from(from))
                             .ok_or(StageBError::Place { place: id })?;
                         let base = self.address(parent)?;
-                        Ok(self.add_offset(base, offset))
+                        Ok(PlaceAddress::thin(self.add_offset(base, offset)))
                     }
-                    Some(PortableTy::Slice(elem)) if self.tys.get(place.ty) == Some(PortableTy::Slice(elem)) => {
-                        let stride = self.cx.layout_of(elem, self.tys)?.stride;
+                    Some(slice @ (PortableTy::Slice(_) | PortableTy::Str)) if self.tys.get(place.ty) == Some(slice) => {
+                        let stride = self.cx.storage_layout(parent_ty, self.tys)?.stride;
                         let offset = stride.checked_mul(u64::from(from))
                             .ok_or(StageBError::Place { place: id })?;
                         let [data, len] = self.slice_words(parent)?;
@@ -924,18 +1469,22 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                             let count = to.checked_sub(from).ok_or(StageBError::Place { place: id })?;
                             self.builder.iconst(word_ty, u128::from(count))
                         };
-                        // Unsized slice places use the address of their data/length pair.
-                        // Construct a fresh pair so the parent metadata is left intact.
-                        let word_bytes = self.opts.ptr_bits / 8;
-                        let slot = self.builder.slot(2 * word_bytes, word_bytes.trailing_zeros() as u8, SlotKind::Temp);
-                        let address = self.builder.slot_addr(slot);
-                        self.write_wide(address, [data, len]);
-                        Ok(address)
+                        Ok(PlaceAddress { data, metadata: Some(len) })
                     }
                     _ => Err(StageBError::Place { place: id }),
                 }
             }
             _ => Err(self.unsupported("multi-field projection")),
+        }
+    }
+
+    fn load_pointer(&mut self, address: Ssa, metadata: Option<Ty>) -> PlaceAddress {
+        match metadata {
+            Some(metadata) => {
+                let [data, metadata] = self.read_wide(address, metadata);
+                PlaceAddress { data, metadata: Some(metadata) }
+            }
+            None => PlaceAddress::thin(self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default())),
         }
     }
 
@@ -966,7 +1515,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             return Err(StageBError::Place { place });
         }
         let state = &mut self.locals[row.local.0 as usize];
-        if row.parent.is_none() && state.slot.is_none() {
+        if row.parent.is_none() && state.slot.is_none() && layout.ty.is_some() {
             state.value = Some(value);
             return Ok(());
         }
@@ -988,23 +1537,92 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn operand(&mut self, operand: Operand) -> Result<Ssa, StageBError> {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => self.read(place),
+            Operand::Copy(place) => self.read(place),
+            Operand::Move(place) => {
+                let value = self.read(place)?;
+                self.set_drop_flags(place, false);
+                Ok(value)
+            }
             Operand::Const(id) => {
                 let row = self.view.consts[id.0 as usize];
                 match row.kind {
                     ConstKind::Scalar { bits } => self.constant(row.ty, bits),
-                    ConstKind::Item { .. } => {
-                        let bits = self.cx.scalar_constant(id)?;
-                        self.constant(row.ty, bits)
+                    ConstKind::FnItem { .. } if self.local_layout(row.ty)?.size == 0 => Ok(ZST),
+                    ConstKind::Item { .. } | ConstKind::Anon(_) => self.symbolic_constant(id, row.ty),
+                    ConstKind::Promoted(_) | ConstKind::StaticAddr(_) => {
+                        self.cx.constant_address(&mut self.builder, id)
                     }
-                    ConstKind::Bytes(bytes) | ConstKind::CStr(bytes)
-                        if self.local_layout(row.ty)?.ty == Some(Ty::PTR) =>
-                    {
-                        let data = self.builder.data(&self.view.data[index_range(bytes)], 0, &[]);
-                        Ok(self.builder.data_addr(data))
+                    ConstKind::Bytes(bytes) | ConstKind::CStr(bytes) => {
+                        let data = &self.view.data[index_range(bytes)];
+                        let kind = self.cx.storage_layout(row.ty, self.tys)?.kind;
+                        let length = match kind {
+                            LayoutKind::Scalar(Ty::PTR) => None,
+                            LayoutKind::WidePointer(metadata) if metadata == self.builder.usize_ty() => {
+                                Some(self.builder.iconst(metadata, data.len() as u128))
+                            }
+                            _ => return Err(self.unsupported("byte constant without pointer layout")),
+                        };
+                        let reference = self.builder.data(data, 0, &[]);
+                        let pointer = self.builder.data_addr(reference);
+                        Ok(match length {
+                            Some(length) => self.wide_address([pointer, length]),
+                            None => pointer,
+                        })
                     }
-                    _ => Err(self.unsupported("relocatable constant")),
+                    ConstKind::FnItem { .. } => Err(self.unsupported("function item with nonzero size")),
+                    ConstKind::Param(_) => Err(self.unsupported("ungrounded constant parameter")),
                 }
+            }
+        }
+    }
+
+    fn symbolic_constant(&mut self, id: ConstId, ty: AirTy) -> Result<Ssa, StageBError> {
+        let layout = self.local_layout(ty)?;
+        match layout.ty {
+            Some(Ty::NONE) => {
+                // Check that an evaluated record exists even for a zero-sized item.
+                self.cx.scalar_constant(id)?;
+                Ok(ZST)
+            }
+            Some(ty_lir) if !ty_lir.is_ptr() => {
+                let bits = self.cx.scalar_constant(id)?;
+                self.constant(ty, bits)
+            }
+            Some(ty_lir) => {
+                let address = self.cx.constant_address(&mut self.builder, id)?;
+                Ok(self.builder.load(ty_lir, Flags::NONE, address, 0, MemAttrs::default()))
+            }
+            None => {
+                // An indirect by-value call may mutate or drop its argument in place.
+                let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
+                let source = self.cx.constant_address(&mut self.builder, id)?;
+                let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
+                let dest = self.builder.slot_addr(slot);
+                self.copy_aggregate(dest, source, layout.size);
+                Ok(dest)
+            }
+        }
+    }
+
+    fn store_drop_flag(&mut self, slot: SlotId, initialized: bool) {
+        let value = self.builder.iconst(Ty::I8, u128::from(initialized));
+        self.store_drop_flag_value(slot, value);
+    }
+
+    fn store_drop_flag_value(&mut self, slot: SlotId, value: Ssa) {
+        let addr = self.builder.slot_addr(slot);
+        self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+    }
+
+    fn load_drop_flag(&mut self, slot: SlotId) -> Ssa {
+        let addr = self.builder.slot_addr(slot);
+        self.builder.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::default())
+    }
+
+    fn set_drop_flags(&mut self, place: PlaceId, initialized: bool) {
+        if let Some(range) = self.drop_affected.get(place.index()) {
+            for index in range.range() {
+                self.store_drop_flag(self.drop_slots[index].0, initialized);
             }
         }
     }
@@ -1045,7 +1663,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn write_machine_out(&mut self, value: Ssa, ty: AirTy) -> Result<(), StageBError> {
         let out = self.machine_pointer(2)?;
-        self.write_field(out, FieldLayout { ty, offset: 0 }, value)
+        self.write_field(out, FieldLayout { ty: Some(ty), offset: 0 }, value)
     }
 
     fn unwind_block(&mut self, unwind: Unwind) -> Result<Option<Block>, StageBError> {
@@ -1083,6 +1701,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let ty = self.builder.ty(lhs);
         if ty.is_float() {
             let op = match op {
+                BinOp::Eq => return Ok(self.builder.fcmp(FloatCond::Oeq, lhs, rhs)),
+                BinOp::Ne => return Ok(self.builder.fcmp(FloatCond::Une, lhs, rhs)),
+                BinOp::Lt => return Ok(self.builder.fcmp(FloatCond::Olt, lhs, rhs)),
+                BinOp::Le => return Ok(self.builder.fcmp(FloatCond::Ole, lhs, rhs)),
+                BinOp::Gt => return Ok(self.builder.fcmp(FloatCond::Ogt, lhs, rhs)),
+                BinOp::Ge => return Ok(self.builder.fcmp(FloatCond::Oge, lhs, rhs)),
                 BinOp::Add => Op::Fadd, BinOp::Sub => Op::Fsub, BinOp::Mul => Op::Fmul,
                 BinOp::Div => Op::Fdiv, BinOp::Rem => Op::Frem,
                 _ => return Err(self.unsupported("floating binary operation")),
@@ -1113,8 +1737,40 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         Ok(self.builder.binary(op, Flags::NONE, lhs, rhs))
     }
 
+    fn checked_binary(
+        &mut self, dest: PlaceId, op: BinOp, lhs: Operand, rhs: Operand,
+    ) -> Result<(), StageBError> {
+        let signed = self.signed(self.operand_ty(lhs));
+        let op = match (op, signed) {
+            (BinOp::Add, false) => Op::UaddOverflow,
+            (BinOp::Add, true) => Op::SaddOverflow,
+            (BinOp::Sub, false) => Op::UsubOverflow,
+            (BinOp::Sub, true) => Op::SsubOverflow,
+            (BinOp::Mul, false) => Op::UmulOverflow,
+            (BinOp::Mul, true) => Op::SmulOverflow,
+            _ => return Err(self.unsupported("checked binary operation")),
+        };
+        let lhs = self.operand(lhs)?;
+        let rhs = self.operand(rhs)?;
+        if lhs == ZST || rhs == ZST || !self.builder.ty(lhs).is_int() {
+            return Err(self.unsupported("checked binary operands"));
+        }
+        let ty = self.view.places[dest.index()].ty;
+        let layout = self.cx.layout_of(ty, self.tys)?;
+        let &[result, overflow] = layout.fields else {
+            return Err(StageBError::Layout { ty });
+        };
+        let pair = self.builder.overflow(op, lhs, rhs);
+        let value = self.builder.project(pair, 0);
+        let flag = self.builder.project(pair, 1);
+        let address = self.address(dest)?;
+        self.write_field(address, result, value)?;
+        self.write_field(address, overflow, flag)
+    }
+
     fn write_field(&mut self, address: Ssa, field: FieldLayout, value: Ssa) -> Result<(), StageBError> {
-        let layout = self.local_layout(field.ty)?;
+        let ty = field.ty.ok_or_else(|| self.unsupported("field type outside the AIR body"))?;
+        let layout = self.local_layout(ty)?;
         if layout.size == 0 {
             return Ok(());
         }
@@ -1127,7 +1783,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let size = self.builder.iconst(self.builder.usize_ty(), u128::from(layout.size));
                 self.builder.bulk(Op::Memmove, Flags::NONE, addr, value, size, MemAttrs::default());
             }
-            _ => return Err(StageBError::Layout { ty: field.ty }),
+            _ => return Err(StageBError::Layout { ty }),
         }
         Ok(())
     }
@@ -1135,8 +1791,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     fn tag_bits(&mut self, ty: Ty, bits: u128) -> Result<Ssa, StageBError> {
         if ty.is_int() {
             Ok(self.builder.iconst(ty, bits))
-        } else if ty.is_ptr() && bits == 0 {
-            Ok(self.builder.null())
+        } else if ty.is_ptr() {
+            if bits == 0 {
+                return Ok(self.builder.null());
+            }
+            let address = self.builder.iconst(self.builder.usize_ty(), bits);
+            Ok(self.builder.convert(Op::FromExposed, Flags::NONE, ty, address))
         } else {
             Err(self.unsupported("enum tag representation"))
         }
@@ -1147,9 +1807,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let layout = self.cx.layout_of(air_ty, self.tys)?;
         let tag = layout.enum_tag().ok_or(StageBError::Layout { ty: air_ty })?;
         let (offset, ty, values) = match tag {
+            EnumTag::Single { variant: present, .. } => {
+                return if variant == present { Ok(()) } else { Err(StageBError::Layout { ty: air_ty }) };
+            }
             EnumTag::Explicit { offset, ty, values, .. } => (offset, ty, values),
             EnumTag::Niche { data_variant, .. } if data_variant == variant => return Ok(()),
-            EnumTag::Niche { offset, ty, values, .. } => (offset, ty, values),
+            EnumTag::Niche { offset, ty, values, first_tagged, last_tagged, .. }
+                if (first_tagged..=last_tagged).contains(&variant) => (offset, ty, values),
+            EnumTag::Niche { .. } => return Err(StageBError::Layout { ty: air_ty }),
         };
         let bits = *values.get(variant as usize).ok_or(StageBError::Layout { ty: air_ty })?;
         let addr = self.address(place)?;
@@ -1161,25 +1826,30 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn discriminant(&mut self, place: PlaceId, result: Ty) -> Result<Ssa, StageBError> using alloc: Alloc<'_> {
         let air_ty = self.view.places[place.0 as usize].ty;
-        let addr = self.address(place)?;
         let layout = self.cx.layout_of(air_ty, self.tys)?;
         let tag = layout.enum_tag().ok_or(StageBError::Layout { ty: air_ty })?;
         let (offset, tag_ty, signed, table) = match tag {
+            EnumTag::Single { discriminant, .. } => return self.tag_bits(result, discriminant),
             EnumTag::Explicit { offset, ty, signed, .. } => (offset, ty, signed, None),
-            EnumTag::Niche { offset, ty, data_variant, values, discriminants } => {
-                if values.len() != discriminants.len() || data_variant as usize >= values.len() {
+            EnumTag::Niche { offset, ty, data_variant, first_tagged, last_tagged, values, discriminants } => {
+                if values.len() != discriminants.len()
+                    || data_variant as usize >= values.len()
+                    || first_tagged > last_tagged
+                    || last_tagged as usize >= values.len()
+                {
                     return Err(StageBError::Layout { ty: air_ty });
                 }
                 let default = discriminants[data_variant as usize];
-                let mut comparisons = scratch(Vec::with_capacity(values.len().saturating_sub(1)), alloc);
-                for (i, (&physical, &logical)) in values.iter().zip(discriminants).enumerate() {
-                    if i != data_variant as usize {
-                        comparisons.push((physical, logical));
+                let mut comparisons = scratch(Vec::with_capacity((last_tagged - first_tagged) as usize + 1), alloc);
+                for index in first_tagged..=last_tagged {
+                    if index != data_variant {
+                        comparisons.push((values[index as usize], discriminants[index as usize]));
                     }
                 }
                 (offset, ty, false, Some((default, comparisons)))
             }
         };
+        let addr = self.address(place)?;
         let addr = self.add_offset(addr, offset);
         let bits = self.builder.load(tag_ty, Flags::NONE, addr, 0, MemAttrs::default());
         if let Some((default, table)) = table {
@@ -1258,12 +1928,167 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         Ok(address)
     }
 
+    fn unsize(&mut self, operand: Operand, dest: PlaceId) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        let from = self.operand_ty(operand);
+        let to = self.view.places[dest.index()].ty;
+        if from == to {
+            let value = self.operand(operand)?;
+            return self.write(dest, value);
+        }
+        let scalar = self.local_layout(from)?.ty;
+        let source = self.capture_value(operand)?;
+        let target = self.address(dest)?;
+        let plan = self.cx.unsize_plan(from, to)?;
+        let source_pointer = plan.source_pointer;
+        let dest_pointer = plan.dest_pointer;
+        let metadata = plan.metadata;
+        let copies = scratch(Vec::from_slice(plan.copies), alloc);
+        let source_ptr = if let Some(Ty::PTR) = scalar {
+            source
+        } else {
+            self.add_offset(source, source_pointer)
+        };
+        let (data, old_metadata) = if matches!(metadata, UnsizeMetadata::Upcast(_)) {
+            let [data, old] = self.read_wide(source_ptr, Ty::PTR);
+            (data, Some(old))
+        } else if scalar == Some(Ty::PTR) {
+            (source_ptr, None)
+        } else {
+            let data = self.builder.load(Ty::PTR, Flags::NONE, source_ptr, 0, MemAttrs::default());
+            (data, None)
+        };
+        let metadata = match metadata {
+            UnsizeMetadata::Length(length) => self.builder.iconst(self.builder.usize_ty(), length),
+            UnsizeMetadata::Vtable(place) => {
+                let reference = self.builder.reference(RefKind::Vtable, place);
+                self.builder.data_addr(reference)
+            }
+            UnsizeMetadata::Upcast(offset) => {
+                let table = old_metadata.ok_or_else(|| self.unsupported("missing source vtable for upcast"))?;
+                match offset {
+                    Some(offset) => self.builder.load(Ty::PTR, Flags::NONE, table, offset, MemAttrs::default()),
+                    None => table,
+                }
+            }
+        };
+        for copy in copies.iter() {
+            let source = self.add_offset(source, copy.source);
+            let target = self.add_offset(target, copy.dest);
+            self.copy_aggregate(target, source, copy.size);
+        }
+        let target = self.add_offset(target, dest_pointer);
+        self.write_wide(target, [data, metadata]);
+        Ok(())
+    }
+
+    fn repeat_byte(&self, operand: Operand, elem: LocalLayout) -> Option<u8> {
+        let Operand::Const(id) = operand else { return None };
+        let ConstKind::Scalar { bits } = self.view.consts[id.index()].kind else { return None };
+        let ty = elem.ty?;
+        if !ty.is_scalar() || ty.is_ptr() && bits != 0
+            || u64::from(ty.bits(self.opts.ptr_bits)) != elem.size.checked_mul(8)?
+        {
+            return None;
+        }
+        let bytes = bits.to_le_bytes();
+        let (&first, rest) = bytes.get(..usize::try_from(elem.size).ok()?)?.split_first()?;
+        rest.iter().all(|&byte| byte == first).then_some(first)
+    }
+
+    fn repeat(&mut self, dest: PlaceId, operand: Operand, count: ConstId) -> Result<(), StageBError> {
+        let ty = self.view.places[dest.index()].ty;
+        let layout = self.local_layout(ty)?;
+        let elem = match self.tys.get(ty) {
+            Some(PortableTy::Array(elem, _) | PortableTy::ArrayGeneric(elem, _)) => elem,
+            _ => return Err(StageBError::Layout { ty }),
+        };
+        let elem_layout = self.local_layout(elem)?;
+        let count = match self.view.consts[count.index()].kind {
+            ConstKind::Scalar { bits } => u64::try_from(bits).map_err(|_| StageBError::Layout { ty })?,
+            // A specialized AIR array already carries the evaluated const parameter in its layout.
+            ConstKind::Param(_) if elem_layout.size != 0 => layout.size / elem_layout.size,
+            ConstKind::Param(_) => 0,
+            _ => return Err(self.unsupported("repeat length without a constant value")),
+        };
+        if elem_layout.size.checked_mul(count) != Some(layout.size) {
+            return Err(StageBError::Layout { ty });
+        }
+        if layout.size == 0 {
+            self.operand(operand)?;
+            return Ok(());
+        }
+        let dest = self.address(dest)?;
+        if let Some(byte) = self.repeat_byte(operand, elem_layout) {
+            let fill = self.builder.iconst(Ty::I8, u128::from(byte));
+            let bytes = self.builder.iconst(self.builder.usize_ty(), u128::from(layout.size));
+            self.builder.bulk(Op::Memset, Flags::NONE, dest, fill, bytes, MemAttrs::default());
+            return Ok(());
+        }
+
+        // Snapshot an address-represented element once, before writing any overlapping destination.
+        let value = self.capture_value(operand)?;
+        let field = FieldLayout { ty: Some(elem), offset: 0 };
+        if count <= 16 && elem_layout.ty.is_some() {
+            for index in 0..count {
+                self.write_field(dest, FieldLayout { offset: index * elem_layout.size, ..field }, value)?;
+            }
+            return Ok(());
+        }
+
+        let header = self.builder.create_block(BlockKind::Normal);
+        let body = self.builder.create_block(BlockKind::Normal);
+        let exit = self.builder.create_block(BlockKind::Normal);
+        let word = self.builder.usize_ty();
+        let zero = self.builder.iconst(word, 0);
+        let limit = self.builder.iconst(word, u128::from(count));
+        self.builder.jump((header, &[zero]));
+        self.builder.begin(header);
+        let index = self.builder.param(word);
+        let more = self.builder.icmp(IntCond::Ult, index, limit);
+        self.builder.br(Flags::NONE, more, (body, &[]), (exit, &[]));
+        self.builder.begin(body);
+        let address = self.indexed_address(dest, index, elem_layout.size);
+        self.write_field(address, field, value)?;
+        let one = self.builder.iconst(word, 1);
+        let next = self.builder.binary(Op::Add, Flags::NONE, index, one);
+        self.builder.jump((header, &[next]));
+        self.builder.begin(exit);
+        Ok(())
+    }
+
     fn assign(&mut self, dest: PlaceId, value: Value) -> Result<(), StageBError> using alloc: Alloc<'_> {
         let ty = self.view.places[dest.0 as usize].ty;
         let value = match value {
             Value::Use(operand) => self.operand(operand)?,
-            Value::RawAddress { place, .. } => self.address(place)?,
+            Value::RawAddress { place, .. } => self.reference_value(place)?,
             Value::Binary { op, lhs, rhs } => self.binary(op, lhs, rhs)?,
+            Value::CheckedBinary { op, lhs, rhs } => return self.checked_binary(dest, op, lhs, rhs),
+            Value::Repeat { operand, count } => return self.repeat(dest, operand, count),
+            Value::ThreadLocalAddr(id) => self.cx.constant_address(&mut self.builder, id)?,
+            Value::Unary { op: UnOp::PtrMetadata, operand } => {
+                let source_ty = self.operand_ty(operand);
+                let metadata = match self.cx.storage_layout(source_ty, self.tys)?.kind {
+                    LayoutKind::WidePointer(metadata) => metadata,
+                    LayoutKind::Scalar(Ty::PTR) => {
+                        self.operand(operand)?;
+                        return self.write(dest, ZST);
+                    }
+                    _ => return Err(self.unsupported("pointer metadata on a value without pointer layout")),
+                };
+                let pointer = self.operand(operand)?;
+                let offset = (self.opts.ptr_bits / 8) as i32;
+                let value = self.builder.load(metadata, Flags::NONE, pointer, offset, MemAttrs::default());
+                let layout = self.local_layout(ty)?;
+                if layout.ty.is_none() {
+                    if layout.size != u64::from(self.opts.ptr_bits / 8) {
+                        return Err(StageBError::Layout { ty });
+                    }
+                    let address = self.address(dest)?;
+                    self.builder.store(Flags::NONE, value, address, 0, MemAttrs::default());
+                    return Ok(());
+                }
+                value
+            }
             Value::Unary { op, operand } => {
                 let value = self.operand(operand)?;
                 if value == ZST {
@@ -1273,9 +2098,38 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     UnOp::Not => Op::Not,
                     UnOp::Neg if self.builder.ty(value).is_float() => Op::Fneg,
                     UnOp::Neg => Op::Neg,
-                    _ => return Err(self.unsupported("pointer metadata")),
+                    UnOp::PtrMetadata => unreachable!(),
                 };
                 self.builder.unary(op, Flags::NONE, value)
+            }
+            Value::Cast { kind: CastKind::ReifyFnPointer | CastKind::ClosureFnPointer, operand, .. } => {
+                let ty = self.operand_ty(operand);
+                self.operand(operand)?;
+                let place = self.cx.reify_function(ty)?;
+                let reference = self.builder.reference(RefKind::Func, place);
+                self.builder.func_addr(reference)
+            }
+            Value::Cast { kind: CastKind::Unsize, operand, .. } => {
+                return self.unsize(operand, dest);
+            }
+            Value::Cast { kind: CastKind::PtrToPtr | CastKind::MutToConstPointer | CastKind::ArrayToPointer, operand, ty } => {
+                let source_ty = self.operand_ty(operand);
+                let source = match self.cx.storage_layout(source_ty, self.tys)?.kind {
+                    LayoutKind::Scalar(Ty::PTR) => None,
+                    LayoutKind::WidePointer(metadata) => Some(metadata),
+                    _ => return Err(self.unsupported("pointer cast without source pointer layout")),
+                };
+                let target = match self.cx.storage_layout(ty, self.tys)?.kind {
+                    LayoutKind::Scalar(Ty::PTR) => None,
+                    LayoutKind::WidePointer(metadata) => Some(metadata),
+                    _ => return Err(self.unsupported("pointer cast without target pointer layout")),
+                };
+                let value = self.operand(operand)?;
+                match (source, target) {
+                    (a, b) if a == b => value,
+                    (Some(_), None) => self.builder.load(Ty::PTR, Flags::NONE, value, 0, MemAttrs::default()),
+                    _ => return Err(self.unsupported("pointer cast changing metadata representation")),
+                }
             }
             Value::Cast { kind, operand, ty } => {
                 let from_air = self.operand_ty(operand);
@@ -1301,8 +2155,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     CastKind::FromExposedAddr => Op::FromExposed,
                     CastKind::Transmute if from == to => return self.write(dest, operand),
                     CastKind::Transmute => Op::Bitcast,
-                    CastKind::PtrToPtr | CastKind::FnPtrToPtr | CastKind::UnsafeFnPointer
-                    | CastKind::MutToConstPointer | CastKind::ArrayToPointer if from == to => {
+                    CastKind::FnPtrToPtr | CastKind::UnsafeFnPointer if from == to => {
                         return self.write(dest, operand);
                     }
                     _ => return Err(self.unsupported("unsupported cast ABI")),
@@ -1320,14 +2173,15 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 _ => return Err(self.unsupported("length of a non-array or slice place")),
             },
             Value::SizeOf(of) => {
-                let size = self.cx.layout_of(of, self.tys)?.size;
+                let size = self.local_layout(of)?.size;
                 self.constant(ty, u128::from(size))?
             }
             Value::AlignOf(of) => {
-                let align = self.cx.layout_of(of, self.tys)?.align;
+                let align = self.local_layout(of)?.align;
                 self.constant(ty, u128::from(align))?
             }
-            _ => return Err(self.unsupported("value representation")),
+            Value::OffsetOf { .. } => return Err(self.unsupported("unresolved offset_of field path")),
+            Value::FormatArgs { .. } => return Err(self.unsupported("unresolved format argument template")),
         };
         self.write(dest, value)
     }
@@ -1374,6 +2228,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let mut params = scratch(Vec::with_capacity(args.len()), alloc);
         params.extend_from_iter(args.iter().map(|&value| Param::of(self.builder.ty(value))));
         let sig = self.builder.sig(conv, Variadic::No, &params, returns);
+        self.call_with_sig(target, sig, args, unwind)
+    }
+
+    fn call_with_sig(&mut self, target: Target, sig: SigId, args: &[Ssa], unwind: Option<Block>) -> Ssa {
         if let Some(unwind) = unwind {
             let next = self.builder.create_block(BlockKind::Normal);
             let value = match target {
@@ -1390,31 +2248,155 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         }
     }
 
+    fn intrinsic(
+        &mut self, callee: CalleeId, witness_args: Range, using_args: Range, args: Range,
+        dest: Option<PlaceId>, next: Option<AirBlock>,
+    ) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        let mut inputs = scratch(Vec::new(), alloc);
+        for &arg in self.view.operands[index_range(witness_args)].iter()
+            .chain(&self.view.operands[index_range(using_args)])
+            .chain(&self.view.operands[index_range(args)])
+        {
+            let ty = self.operand_ty(arg);
+            let kind = self.local_layout(ty)?.ty;
+            let value = self.operand(arg)?;
+            let value = match kind {
+                Some(Ty::NONE) => IntrinsicValue::None,
+                Some(_) => IntrinsicValue::Scalar(value),
+                None => IntrinsicValue::At(value),
+            };
+            inputs.push((ty, value));
+        }
+        let result = dest.map(|place| self.view.places[place.index()].ty);
+        let out = self.cx.intrinsic(&mut self.builder, StageBIntrinsic {
+            callee,
+            inputs: &inputs,
+            result,
+            diverges: next.is_none(),
+            statement: self.statement,
+            inherited: self.caller_location,
+        })?;
+        if matches!(out, IntrinsicResult::Diverges) {
+            return Ok(());
+        }
+        if let Some((dest, ty)) = dest.zip(result) {
+            let layout = self.local_layout(ty)?;
+            if layout.ty != Some(Ty::NONE) {
+                match out {
+                    IntrinsicResult::Value(IntrinsicValue::None) => {
+                        return Err(self.unsupported("intrinsic result without a value"));
+                    }
+                    IntrinsicResult::Value(IntrinsicValue::At(addr)) => {
+                        let value = match layout.ty {
+                            Some(ty) => self.builder.load(ty, Flags::NONE, addr, 0, MemAttrs::default()),
+                            None => addr,
+                        };
+                        self.write(dest, value)?;
+                    }
+                    IntrinsicResult::Value(IntrinsicValue::Scalar(mut value)) => match layout.ty {
+                        Some(ty) => {
+                            if ty == Ty::I1 && self.builder.ty(value) == Ty::I8 {
+                                value = self.builder.convert(Op::Trunc, Flags::NONE, ty, value);
+                            }
+                            self.write(dest, value)?;
+                        }
+                        None => {
+                            let addr = self.address(dest)?;
+                            self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
+                        }
+                    },
+                    IntrinsicResult::Pair(fields) => {
+                        let addr = self.address(dest)?;
+                        for (offset, value) in fields {
+                            let at = self.add_offset(addr, offset);
+                            self.builder.store(Flags::NONE, value, at, 0, MemAttrs::default());
+                        }
+                    }
+                    IntrinsicResult::Diverges => unreachable!(),
+                }
+            }
+            if next.is_some() {
+                self.set_drop_flags(dest, true);
+            }
+        }
+        if let Some(next) = next {
+            self.jump(next)?;
+        } else {
+            self.builder.unreachable();
+        }
+        Ok(())
+    }
+
+    fn dynamic_receiver(
+        &mut self, receiver: Operand, method_offset: i32, by_value: bool,
+    ) -> Result<(Ssa, Ssa), StageBError> {
+        let [argument, table] = if by_value {
+            let Operand::Move(place) = receiver else {
+                return Err(self.unsupported("a by-value trait receiver outside an owned place"));
+            };
+            let address = self.place_address(place)?;
+            self.set_drop_flags(place, false);
+            [address.data, address.metadata.ok_or_else(|| self.unsupported("a trait receiver without vtable metadata"))?]
+        } else {
+            let ty = self.operand_ty(receiver);
+            let value = self.operand(receiver)?;
+            let size = self.local_layout(ty)?.size;
+            if value == ZST || !self.builder.ty(value).is_ptr() {
+                return Err(self.unsupported("a trait receiver with a non-pointer ABI"));
+            }
+            let plan = self.cx.dynamic_receiver_plan(ty)?;
+            let word = self.opts.ptr_bits / 8;
+            let offset = i32::try_from(plan.wide_pointer_offset)
+                .ok()
+                .filter(|_| plan.wide_pointer_offset.saturating_add(u64::from(word) * 2) <= size)
+                .ok_or(StageBError::Layout { ty })?;
+            let meta_offset = offset.checked_add(word as i32).ok_or(StageBError::Layout { ty })?;
+            let data = self.builder.load(Ty::PTR, Flags::NONE, value, offset, MemAttrs::default());
+            let table = self.builder.load(Ty::PTR, Flags::NONE, value, meta_offset, MemAttrs::default());
+            let argument = match plan.indirect {
+                Some(layout) => {
+                    let slot = self.builder.slot(layout.size, layout.align, SlotKind::Temp);
+                    let address = self.builder.slot_addr(slot);
+                    let offset = i32::try_from(layout.pointer_offset).map_err(|_| StageBError::Layout { ty })?;
+                    self.builder.store(Flags::NONE, data, address, offset, MemAttrs::default());
+                    for copy in plan.copies {
+                        let source = self.builder.iconst(self.builder.usize_ty(), u128::from(copy.dest));
+                        let source = self.builder.ptr_add(Flags::NONE, value, source);
+                        let dest = self.builder.iconst(self.builder.usize_ty(), u128::from(copy.source));
+                        let dest = self.builder.ptr_add(Flags::NONE, address, dest);
+                        let bytes = self.builder.iconst(self.builder.usize_ty(), u128::from(copy.size));
+                        self.builder.bulk(Op::Memmove, Flags::NONE, dest, source, bytes, MemAttrs::default());
+                    }
+                    address
+                }
+                None => data,
+            };
+            [argument, table]
+        };
+        let method = self.builder.load(Ty::PTR, Flags::NONE, table, method_offset, MemAttrs::default());
+        Ok((method, argument))
+    }
+
     fn call_poly(
         &mut self, callee: CalleeId, witness_args: Range, using_args: Range, args: Range,
         dest: Option<PlaceId>, next: Option<AirBlock>, unwind: Unwind,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        if matches!(self.view.callees[callee.index()], Callee::Intrinsic { .. }) {
+            return self.intrinsic(callee, witness_args, using_args, args, dest, next);
+        }
         let plan = self.cx.witness_for(callee, self.tys);
-        let mut arguments = scratch(Vec::new(), alloc);
         let witnesses = &self.view.operands[index_range(witness_args)];
-        let (target, conv) = match plan {
+        let regular = &self.view.operands[index_range(args)];
+        let using = &self.view.operands[index_range(using_args)];
+        let mut dynamic_receiver = None;
+        let (target, conv, pass_witnesses) = match plan {
             WitnessPlan::Monomorphic { reference, pass_witnesses, conv } => {
                 self.stats.specialized_calls += 1;
-                if pass_witnesses {
-                    for &arg in witnesses {
-                        let value = self.operand(arg)?;
-                        if value != ZST { arguments.push(value); }
-                    }
-                }
-                (Target::Direct(self.builder.reference(RefKind::Func, reference)), conv)
+                (Target::Direct(self.builder.reference(RefKind::Func, reference)), conv, pass_witnesses)
             }
             WitnessPlan::Shared { table_arg, method_offset, conv } => {
                 let table_arg = witnesses.get(table_arg as usize).copied()
                     .ok_or(StageBError::Witness { callee })?;
-                for &arg in witnesses {
-                    let value = self.operand(arg)?;
-                    if value != ZST { arguments.push(value); }
-                }
                 let table = self.operand(table_arg)?;
                 if table == ZST || !self.builder.ty(table).is_ptr() {
                     return Err(StageBError::Witness { callee });
@@ -1422,7 +2404,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let address = self.add_offset(table, u64::from(method_offset));
                 let method = self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default());
                 self.stats.shared_witness_calls += 1;
-                (Target::Indirect(method), conv)
+                (Target::Indirect(method), conv, true)
             }
             WitnessPlan::Indirect { conv } => {
                 let Callee::Value(value) = self.view.callees[callee.0 as usize] else {
@@ -1432,7 +2414,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 if value == ZST || !self.builder.ty(value).is_ptr() {
                     return Err(StageBError::Witness { callee });
                 }
-                (Target::Indirect(value), conv)
+                (Target::Indirect(value), conv, false)
             }
             WitnessPlan::ErasedMethod { method_offset, conv } => {
                 let Callee::WitnessMethod { witness, .. } = self.view.callees[callee.index()] else {
@@ -1445,57 +2427,115 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let address = self.add_offset(table, u64::from(method_offset));
                 let method = self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default());
                 self.stats.shared_witness_calls += 1;
-                (Target::Indirect(method), conv)
+                (Target::Indirect(method), conv, false)
+            }
+            WitnessPlan::Dynamic { method_offset, by_value } => {
+                let receiver = *regular.first().ok_or(StageBError::Witness { callee })?;
+                let (method, data) = self.dynamic_receiver(receiver, method_offset, by_value)?;
+                dynamic_receiver = Some(data);
+                (Target::Indirect(method), Conv::C, false)
             }
             WitnessPlan::Unavailable => return Err(StageBError::Witness { callee }),
         };
-        for &arg in self.view.operands[index_range(using_args)].iter()
-            .chain(&self.view.operands[index_range(args)])
+        let abi = self.cx.callee_abi(callee, conv)?;
+        let fixed = abi.variadic.map_or(regular.len(), |count| count as usize);
+        let tracked = self.cx.call_tracks_caller(callee)?;
+        if fixed > regular.len()
+            || abi.variadic.is_some() && (!abi.nounwind || !using.is_empty() || tracked || pass_witnesses)
         {
-            let ty = self.operand_ty(arg);
-            match self.cx.call_pass(ty, self.tys)? {
-                CallPass::Ignore => {}
-                CallPass::Scalar(_) => arguments.push(self.operand(arg)?),
-                CallPass::Indirect => arguments.push(self.capture_value(arg)?),
-                CallPass::Wide(metadata) => {
-                    let address = self.operand(arg)?;
-                    arguments.extend_from_slice(&self.read_wide(address, metadata));
-                }
-            }
+            return Err(self.unsupported("variadic call signature"));
         }
+        let mut params = scratch(Vec::new(), alloc);
+        let mut arguments = scratch(Vec::new(), alloc);
+        let mut float_registers = 0;
         let ty = dest.map(|place| self.view.places[place.index()].ty);
         let pass = match ty {
-            Some(ty) => self.cx.call_pass(ty, self.tys)?,
+            Some(ty) => self.cx.call_pass(ty, self.tys, abi)?,
             None => CallPass::Ignore,
         };
         let mut returns = scratch(Vec::new(), alloc);
         let mut indirect = None;
-        match pass {
-            CallPass::Ignore => {}
-            CallPass::Scalar(ty) => returns.push(Param::of(ty)),
-            CallPass::Wide(metadata) => returns.extend_from_slice(&[Param::of(Ty::PTR), Param::of(metadata)]),
-            CallPass::Indirect => {
+        for param in pass.registers(true).into_iter().filter(|param| !param.ty.is_none()) {
+            if pass.indirect() {
                 let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
                 let layout = self.local_layout(ty)?;
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
                 let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
                 let address = self.builder.slot_addr(slot);
-                arguments.insert_shift(0, address);
+                params.push(param);
+                arguments.push(address);
                 indirect = Some(address);
+            } else {
+                returns.push(param);
             }
         }
-        let unwind = self.unwind_block(unwind)?;
-        let value = self.call_target(target, conv, &arguments, &returns, unwind);
-        if let Some(dest) = dest {
-            match pass {
-                CallPass::Ignore => {}
-                CallPass::Scalar(_) => self.write(dest, value)?,
-                CallPass::Indirect => self.write(dest, indirect.ok_or_else(|| self.unsupported("missing indirect result"))?)?,
-                CallPass::Wide(_) => {
-                    let words = [self.builder.project(value, 0), self.builder.project(value, 1)];
-                    let address = self.address(dest)?;
-                    self.write_wide(address, words);
+        for (index, &arg) in regular.iter().chain(using.iter()).enumerate() {
+            if index == 0 && let Some(data) = dynamic_receiver {
+                params.push(Param::of(Ty::PTR));
+                arguments.push(data);
+                continue;
+            }
+            if index >= fixed && abi.variadic.is_some() {
+                let value = self.operand(arg)?;
+                if value == ZST || !matches!(self.builder.ty(value), Ty::PTR | Ty::I32 | Ty::I64 | Ty::F64)
+                    || self.local_layout(self.operand_ty(arg))?.ty.is_none()
+                {
+                    return Err(self.unsupported("C variadic argument without default promotion"));
                 }
+                arguments.push(value);
+                continue;
+            }
+            let pass = self.cx.call_pass(self.operand_ty(arg), self.tys, abi)?;
+            if abi.c_abi && !pass.advance_float_registers(&mut float_registers, self.opts.ptr_bits) {
+                return Err(self.unsupported("C homogeneous float argument crosses the register boundary"));
+            }
+            if pass == CallPass::Ignore {
+                if let Operand::Move(place) = arg {
+                    self.set_drop_flags(place, false);
+                }
+                continue;
+            }
+            let value = if pass.indirect() { self.capture_value(arg)? } else { self.operand(arg)? };
+            params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
+            arguments.extend_from_iter(self.read_passed(value, pass).into_iter().filter(|&value| value != ZST));
+        }
+        if tracked {
+            if dynamic_receiver.is_some() {
+                return Err(self.unsupported("tracked dynamic method"));
+            }
+            let location = self.caller_location_argument()?;
+            params.push(Param::of(Ty::PTR));
+            arguments.push(location);
+        }
+        if pass_witnesses {
+            for &arg in witnesses {
+                let value = self.operand(arg)?;
+                if value == ZST || !self.builder.ty(value).is_ptr() {
+                    return Err(StageBError::Witness { callee });
+                }
+                params.push(Param::of(Ty::PTR));
+                arguments.push(value);
+            }
+        } else {
+            for &arg in witnesses {
+                if let Operand::Move(place) = arg {
+                    self.set_drop_flags(place, false);
+                }
+            }
+        }
+        let unwind = if abi.nounwind { None } else { self.unwind_block(unwind)? };
+        let sig = self.builder.sig(abi.conv, abi.variadic(), &params, &returns);
+        let value = self.call_with_sig(target, sig, &arguments, unwind);
+        if let Some(dest) = dest {
+            let values = core::array::from_fn(|i| match returns.len() {
+                0 if i == 0 => indirect.unwrap_or(ZST),
+                1 if i == 0 => value,
+                n if n > 1 && i < n => self.builder.project(value, i as u32),
+                _ => ZST,
+            });
+            self.write_passed(dest, pass, values)?;
+            if next.is_some() {
+                self.set_drop_flags(dest, true);
             }
         }
         if let Some(next) = next {
@@ -1503,6 +2543,93 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         } else {
             self.builder.unreachable();
         }
+        Ok(())
+    }
+
+    fn drop_step(
+        &mut self, step: DropStep, plan: DropPlan<'_>, context: Option<Local>, unwind: DropUnwind,
+    ) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        let field = match step {
+            DropStep::Field(field) | DropStep::BoxFree(field) | DropStep::Match { field, .. } => field,
+            DropStep::Untouched { owner, .. } => owner,
+        };
+        let place = field.place;
+        let ty = self.view.places.get(place.index()).ok_or(StageBError::Place { place })?.ty;
+        let untouched = if let DropStep::Untouched { projection, .. } = step {
+            let Some(call) = self.cx.untouched_drop_call(ty, projection)? else { return Ok(()) };
+            Some(call)
+        } else {
+            None
+        };
+        let join = if field.flagged {
+            let range = self.drop_affected.get(place.index())
+                .filter(|range| range.start < range.end)
+                .ok_or_else(|| self.unsupported("missing runtime drop flag"))?;
+            let condition = self.load_drop_flag(self.drop_slots[range.start as usize].0);
+            let drop = self.builder.create_block(BlockKind::Normal);
+            let join = self.builder.create_block(BlockKind::Normal);
+            self.builder.switch(condition, (drop, &[]), &[(0, (join, &[]))]);
+            self.builder.begin(drop);
+            Some(join)
+        } else {
+            None
+        };
+        match step {
+            DropStep::Field(_) => {
+                self.set_drop_flags(place, false);
+                self.drop_one(place, context, unwind.landing)?;
+            }
+            DropStep::BoxFree(_) => {
+                self.set_drop_flags(place, false);
+                let base = self.address(place)?;
+                let calls = scratch(Vec::from_slice(self.cx.box_drop_calls(ty)?), alloc);
+                self.drop_chain(&calls, unwind, |this, call, unwind| {
+                    this.drop_at_offset(base, call, unwind.landing)
+                })?;
+            }
+            DropStep::Untouched { .. } => {
+                let base = self.address(place)?;
+                let call = untouched.ok_or_else(|| self.unsupported("missing untouched field drop call"))?;
+                self.drop_at_offset(base, call, unwind.landing)?;
+            }
+            DropStep::Match { variants, .. } => {
+                let tag = self.discriminant(place, Ty::I128)?;
+                let variants = &plan.variants[index_range(variants)];
+                let after = self.builder.create_block(BlockKind::Normal);
+                let mut cases = scratch(Vec::with_capacity(variants.len()), alloc);
+                for variant in variants {
+                    cases.push((variant.discriminant, (self.builder.create_block(BlockKind::Normal), &[][..])));
+                }
+                self.builder.switch(tag, (after, &[]), &cases);
+                for (&(_, (block, _)), variant) in cases.iter().zip(variants) {
+                    self.builder.begin(block);
+                    self.drop_steps(plan, variant.steps, context, unwind)?;
+                    self.builder.jump((after, &[]));
+                }
+                self.builder.begin(after);
+                self.set_drop_flags(place, false);
+            }
+        }
+        if let Some(join) = join {
+            self.builder.jump((join, &[]));
+            self.builder.begin(join);
+        }
+        Ok(())
+    }
+
+    fn drop_at_offset(
+        &mut self, base: Ssa, call: BoxDropCall, unwind: Option<Block>,
+    ) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        let data = self.add_offset(base, call.offset);
+        let reference = self.builder.reference(RefKind::Func, call.target.reference);
+        let mut args = [data; 2];
+        let count = if call.target.tracks_caller {
+            args[1] = self.cx.caller_location_at(&mut self.builder, self.statement)?;
+            2
+        } else {
+            1
+        };
+        self.call_target(Target::Direct(reference), call.target.conv, &args[..count], &[], unwind);
         Ok(())
     }
 
@@ -1516,71 +2643,97 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let context_ty = context.map(|local| self.view.locals[local.0 as usize].ty);
         let target = self.cx.drop_target(ty, context_ty, self.tys)?;
         let reference = self.builder.reference(RefKind::Func, target.reference);
-        let (args, count) = self.drop_arguments(place, context)?;
-        self.call_target(Target::Direct(reference), target.conv, &args[..count], &[], unwind);
+        let mut args = scratch(Vec::new(), alloc);
+        let mut params = scratch(Vec::new(), alloc);
+        if let Some(context) = context {
+            let context = self.root(context)?;
+            let abi = CallAbi::rust(target.conv);
+            for place in [place, context] {
+                let ty = self.view.places[place.index()].ty;
+                let pass = self.cx.call_pass(ty, self.tys, abi)?;
+                if pass != CallPass::Ignore {
+                    let value = self.read(place)?;
+                    args.extend_from_iter(self.read_passed(value, pass).into_iter().filter(|&value| value != ZST));
+                    params.extend_from_iter(pass.registers(false).into_iter().filter(|param| !param.ty.is_none()));
+                }
+            }
+        } else {
+            let PlaceAddress { data, metadata } = self.place_address(place)?;
+            for value in [Some(data), metadata].into_iter().flatten() {
+                args.push(value);
+                params.push(Param::of(self.builder.ty(value)));
+            }
+        }
+        if target.tracks_caller {
+            args.push(self.caller_location_argument()?);
+            params.push(Param::of(Ty::PTR));
+        }
+        let sig = self.builder.sig(target.conv, Variadic::No, &params, &[]);
+        self.call_with_sig(Target::Direct(reference), sig, &args, unwind);
         Ok(())
     }
 
-    fn drop_arguments(
-        &mut self, place: PlaceId, context: Option<Local>,
-    ) -> Result<([Ssa; 2], usize), StageBError> {
-        let Some(context) = context else {
-            return Ok(([self.address(place)?, ZST], 1));
-        };
-        // DropWith consumes self. A value passed as a scalar must be loaded,
-        // and either zero-sized argument takes no machine argument slot.
-        let value = self.read(place)?;
-        let context = self.read(self.root(context)?)?;
-        if value == ZST {
-            Ok(([context, ZST], usize::from(context != ZST)))
-        } else {
-            Ok(([value, context], 1 + usize::from(context != ZST)))
-        }
+    fn drop_steps(
+        &mut self, plan: DropPlan<'_>, range: Range, context: Option<Local>, unwind: DropUnwind,
+    ) -> Result<(), StageBError> using alloc: Alloc<'_> {
+        self.drop_chain(&plan.steps[index_range(range)], unwind, |this, step, handler| {
+            this.drop_step(step, plan, context, handler)
+        })
     }
 
-    fn drop_chain(
-        &mut self, places: &[PlaceId], context: Option<Local>, unwind: Unwind,
+    fn drop_chain<T: Copy>(
+        &mut self, steps: &[T], unwind: DropUnwind,
+        mut emit: impl FnMut(&mut Self, T, DropUnwind) -> Result<(), StageBError>,
     ) -> Result<(), StageBError> using alloc: Alloc<'_> {
-        let normal_unwind = self.unwind_block(unwind)?;
         // A panic after one of several field drops must still drop the
         // remaining fields. Shared suffixes keep each field's cleanup code
         // present once regardless of how many preceding drops can panic.
-        if places.len() < 2 || matches!(unwind, Unwind::Unreachable | Unwind::Terminate) {
-            for &place in places.iter().rev() {
-                self.drop_one(place, context, normal_unwind)?;
+        if steps.len() < 2 || !unwind.clean_remaining {
+            for &step in steps {
+                emit(self, step, unwind)?;
             }
             return Ok(());
         }
-        let mut suffix = scratch(Vec::with_capacity(places.len() - 1), alloc);
-        for _ in 1..places.len() {
+        let mut suffix = scratch(Vec::with_capacity(steps.len() - 1), alloc);
+        for _ in 1..steps.len() {
             suffix.push((
                 self.builder.create_block(BlockKind::Cleanup),
                 self.builder.create_block(BlockKind::Normal),
             ));
         }
-        for (i, &place) in places.iter().enumerate().rev() {
-            let handler = if i == 0 { normal_unwind } else { Some(suffix[i - 1].0) };
-            self.drop_one(place, context, handler)?;
+        for (i, &step) in steps.iter().enumerate() {
+            let handler = suffix.get(i).map_or(unwind, |&(landing, body)| DropUnwind {
+                landing: Some(landing), forward: DropForward::Local(body), clean_remaining: true,
+            });
+            emit(self, step, handler)?;
         }
         let continue_ = self.builder.create_block(BlockKind::Normal);
         self.builder.jump((continue_, &[]));
-        let double_panic = self.unwind_block(Unwind::Terminate)?;
-        for (i, &(landing, body)) in suffix.iter().enumerate().rev() {
+        let double_panic = DropUnwind {
+            landing: self.unwind_block(Unwind::Terminate)?,
+            forward: DropForward::Resume,
+            clean_remaining: false,
+        };
+        for (i, &(landing, body)) in suffix.iter().enumerate() {
             self.builder.begin(landing);
             let raised = self.builder.param(Ty::PTR);
             self.builder.jump((body, &[raised]));
             self.builder.begin(body);
             let raised = self.builder.param(Ty::PTR);
-            self.drop_one(places[i], context, double_panic)?;
-            if i != 0 {
-                self.builder.jump((suffix[i - 1].1, &[raised]));
-            } else if let Unwind::Cleanup(target) = unwind {
-                let slot = self.exception.ok_or_else(|| self.unsupported("partial drop unwind storage"))?;
-                let addr = self.builder.slot_addr(slot);
-                self.builder.store(Flags::NONE, raised, addr, 0, MemAttrs::default());
-                self.builder.jump((self.block(target)?.body, &[]));
+            emit(self, steps[i + 1], double_panic)?;
+            if let Some(&(_, next)) = suffix.get(i + 1) {
+                self.builder.jump((next, &[raised]));
             } else {
-                self.builder.resume(raised);
+                match unwind.forward {
+                    DropForward::Local(next) => self.builder.jump((next, &[raised])),
+                    DropForward::Air(target) => {
+                        let slot = self.exception.ok_or_else(|| self.unsupported("partial drop unwind storage"))?;
+                        let addr = self.builder.slot_addr(slot);
+                        self.builder.store(Flags::NONE, raised, addr, 0, MemAttrs::default());
+                        self.builder.jump((self.block(target)?.body, &[]));
+                    }
+                    DropForward::Resume => self.builder.resume(raised),
+                }
             }
         }
         self.builder.begin(continue_);
@@ -1605,70 +2758,45 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             && matches!(needs, NeedsDrop::No | NeedsDrop::DropWithBumpElidable)
         {
             self.stats.elided_bump_drops += 1;
+            self.set_drop_flags(place, false);
             return self.jump(next);
         }
         if context.is_none() && needs == NeedsDrop::No {
+            self.set_drop_flags(place, false);
             return self.jump(next);
         }
-        let mut fields = scratch(Vec::new(), alloc);
-        let mut variants = scratch(Vec::new(), alloc);
-        let (flag, tag_place) = match self.cx.drop_state(self.statement)? {
-            DropState::Uninit => return self.jump(next),
-            DropState::Init => { fields.push(place); (None, None) }
-            DropState::Maybe(flag) => { fields.push(place); (Some(flag), None) }
-            DropState::Partial(places) => { fields.extend_from_slice(places); (None, None) }
-            DropState::Enum { tag_place, variants: rows } => {
-                for row in rows {
-                    let start = fields.len();
-                    fields.extend_from_slice(row.fields);
-                    variants.push((row.discriminant, start..fields.len()));
-                }
-                (None, Some(tag_place))
-            }
+        let handler = DropUnwind {
+            landing: self.unwind_block(unwind)?,
+            forward: match unwind {
+                Unwind::Cleanup(target) => DropForward::Air(target),
+                _ => DropForward::Resume,
+            },
+            clean_remaining: !matches!(unwind, Unwind::Unreachable | Unwind::Terminate),
         };
-        if let Some(flag) = flag {
-            if !matches!(
-                self.view.locals.get(flag.0 as usize).map(|local| local.kind),
-                Some(LocalKind::DropFlag(_))
-            ) {
-                return Err(self.unsupported("drop flag local"));
+        match self.cx.drop_state(self.statement)? {
+            DropState::Uninit => {
+                self.set_drop_flags(place, false);
+                return self.jump(next);
             }
-            let flag_place = self.root(flag)?;
-            let condition = self.read(flag_place)?;
-            let clear = self.builder.iconst(Ty::I1, 0);
-            // Both branches leave the place uninitialized, including the edge
-            // to a destructor's unwind target.
-            self.write(flag_place, clear)?;
-            let drop = self.builder.create_block(BlockKind::Normal);
-            let mut args = scratch(Vec::new(), alloc);
-            self.edge_args(&mut args);
-            self.builder.br(Flags::NONE, condition, (drop, &[]), (self.block(next)?.body, &args));
-            self.builder.begin(drop);
+            state @ (DropState::Init | DropState::Maybe) => {
+                let field = DropField { place, flagged: state == DropState::Maybe };
+                let plan = DropPlan { root: Range::EMPTY, steps: &[], variants: &[] };
+                self.drop_step(DropStep::Field(field), plan, context, handler)?;
+            }
+            DropState::Partial(plan) => {
+                let root = plan.root;
+                let steps = scratch(Vec::from_slice(plan.steps), alloc);
+                let variants = scratch(Vec::from_slice(plan.variants), alloc);
+                self.drop_steps(DropPlan { root, steps: &steps, variants: &variants }, root, context, handler)?;
+            }
         }
-        if let Some(&bad) = fields.iter().find(|field| field.0 as usize >= self.view.places.len()) {
-            return Err(StageBError::Place { place: bad });
-        }
-        if let Some(tag_place) = tag_place {
-            if tag_place.0 as usize >= self.view.places.len() {
-                return Err(StageBError::Place { place: tag_place });
-            }
-            let tag = self.discriminant(tag_place, Ty::I128)?;
-            let mut cases = scratch(Vec::with_capacity(variants.len()), alloc);
-            for &(discriminant, _) in variants.iter() {
-                cases.push((discriminant, (self.builder.create_block(BlockKind::Normal), &[][..])));
-            }
-            let mut args = scratch(Vec::new(), alloc);
-            self.edge_args(&mut args);
-            self.builder.switch(tag, (self.block(next)?.body, &args), &cases);
-            for ((_, (block, _)), (_, range)) in cases.iter().zip(variants.iter()) {
-                self.builder.begin(*block);
-                self.drop_chain(&fields[range.clone()], context, unwind)?;
-                self.jump(next)?;
-            }
-            Ok(())
-        } else {
-            self.drop_chain(&fields, context, unwind)?;
-            self.jump(next)
+        self.jump(next)
+    }
+
+    fn caller_location_argument(&mut self) -> Result<Ssa, StageBError> {
+        match self.caller_location {
+            Some(location) => Ok(location),
+            None => self.cx.caller_location_at(&mut self.builder, self.statement),
         }
     }
 
@@ -1689,6 +2817,9 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             if value != ZST { inputs.push(value); }
         }
         let target = self.cx.assert_target(self.statement)?;
+        if target.tracks_caller {
+            inputs.push(self.caller_location_argument()?);
+        }
         let reference = self.builder.reference(RefKind::Func, target.reference);
         let unwind = self.unwind_block(unwind)?;
         self.call_target(Target::Direct(reference), target.conv, &inputs, &[], unwind);
@@ -1696,26 +2827,57 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         Ok(())
     }
 
-    fn inline_asm(&mut self, asm: u32, operands: Range, next: Option<AirBlock>, unwind: Unwind)
+    fn asm_register_type(&mut self, ty: AirTy) -> Result<Ty, StageBError> {
+        match self.local_layout(ty)?.ty {
+            Some(Ty::NONE) => Err(self.unsupported("zero-sized inline assembly register value")),
+            Some(ty) => Ok(ty),
+            None => self.cx.asm_vector_type(ty),
+        }
+    }
+
+    fn inline_asm(&mut self, asm: u32, arch: AsmArch, operands: Range, outputs: Range, next: Option<AirBlock>, unwind: Unwind)
         -> Result<(), StageBError> using alloc: Alloc<'_> {
         let arguments = &self.view.operands[index_range(operands)];
         let mut inputs = scratch(Vec::with_capacity(arguments.len()), alloc);
         for &arg in arguments {
+            let ty = self.asm_register_type(self.operand_ty(arg))?;
             let value = self.operand(arg)?;
-            if value == ZST || self.local_layout(self.operand_ty(arg))?.ty.is_none() {
-                return Err(self.unsupported("inline assembly input without a scalar register value"));
-            }
+            let value = if ty.is_vector() {
+                self.builder.load(ty, Flags::NONE, value, 0, MemAttrs::default())
+            } else { value };
             inputs.push(value);
         }
-        self.cx.inline_asm(&mut self.builder, StageBAsm {
+        let destinations = &self.view.asm_outputs[index_range(outputs)];
+        let mut output_types = scratch(Vec::with_capacity(destinations.len()), alloc);
+        for &dest in destinations {
+            output_types.push(dest.map(|place| {
+                self.asm_register_type(self.view.places[place.index()].ty)
+            }).transpose()?);
+        }
+        let result = self.cx.inline_asm(&mut self.builder, StageBAsm {
             tables: self.view.lir,
             descriptor: asm,
+            arch,
             inputs: &inputs,
+            outputs: &output_types,
             statement: self.statement,
             has_next: next.is_some(),
             unwind,
         })?;
         if let Some(next) = next {
+            for (index, (&dest, &ty)) in destinations.iter().zip(output_types.iter()).enumerate() {
+                if let Some((dest, ty)) = dest.zip(ty) {
+                    let value = if destinations.len() == 1 { result }
+                        else { self.builder.project(result, index as u32) };
+                    if ty.is_vector() {
+                        let address = self.address(dest)?;
+                        self.builder.store(Flags::NONE, value, address, 0, MemAttrs::default());
+                    } else {
+                        self.write(dest, value)?;
+                    }
+                    self.set_drop_flags(dest, true);
+                }
+            }
             self.jump(next)?;
         } else {
             self.builder.unreachable();
@@ -1723,27 +2885,42 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         Ok(())
     }
 
-    fn emit_statement(&mut self, stmt: StmtKind, return_pass: CallPass) -> Result<(), StageBError> using alloc: Alloc<'_> {
+    fn emit_statement(&mut self, stmt: StmtKind, returns: &[Param], return_pass: CallPass) -> Result<(), StageBError> using alloc: Alloc<'_> {
         match stmt {
-            StmtKind::Assign { dest, value } => self.assign(dest, value)?,
+            StmtKind::Assign { dest, value } => {
+                self.assign(dest, value)?;
+                self.set_drop_flags(dest, true);
+            }
             StmtKind::BorrowPlace { dest, place, .. } => {
-                let addr = self.address(place)?;
+                let addr = self.reference_value(place)?;
                 self.write(dest, addr)?;
+                self.set_drop_flags(dest, true);
             }
             StmtKind::LoadPlace { dest, place } | StmtKind::MovePlace { dest, place } => {
                 let value = self.read(place)?;
+                if matches!(stmt, StmtKind::MovePlace { .. }) {
+                    self.set_drop_flags(place, false);
+                }
                 self.write(dest, value)?;
+                self.set_drop_flags(dest, true);
             }
             StmtKind::StorePlace { place, value } => {
                 let value = self.operand(value)?;
                 self.write(place, value)?;
+                self.set_drop_flags(place, true);
             }
             StmtKind::StorageLive(local) => {
+                if !self.drop_slots.is_empty() {
+                    self.set_drop_flags(self.root(local)?, false);
+                }
                 if let Some(slot) = self.locals[local.0 as usize].slot {
                     self.builder.slot_live(slot);
                 }
             }
             StmtKind::StorageDead(local) => {
+                if !self.drop_slots.is_empty() {
+                    self.set_drop_flags(self.root(local)?, false);
+                }
                 if let Some(slot) = self.locals[local.0 as usize].slot {
                     self.builder.slot_dead(slot);
                 }
@@ -1755,11 +2932,16 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             StmtKind::CallPoly { callee, witness_args, using_args, args, dest, next, unwind } => {
                 self.call_poly(callee, witness_args, using_args, args, dest, next, unwind)?;
             }
-            StmtKind::Intrinsic { callee, args, dest, next, unwind } => {
-                self.call_poly(callee, Range { start: 0, end: 0 }, Range { start: 0, end: 0 }, args, dest, next, unwind)?;
+            StmtKind::Intrinsic { callee, args, dest, next, .. } => {
+                self.intrinsic(callee, Range::EMPTY, Range::EMPTY, args, dest, next)?;
             }
-            StmtKind::MakeClosure { dest, callee, captures, .. } => self.make_closure(dest, callee, captures)?,
-            StmtKind::InlineAsm { asm, operands, next, unwind } => self.inline_asm(asm, operands, next, unwind)?,
+            StmtKind::MakeClosure { dest, callee, captures, .. } => {
+                self.make_closure(dest, callee, captures)?;
+                self.set_drop_flags(dest, true);
+            }
+            StmtKind::InlineAsm { asm, arch, operands, outputs, next, unwind } => {
+                self.inline_asm(asm, arch, operands, outputs, next, unwind)?;
+            }
             StmtKind::SetDiscriminant { place, variant } => self.set_tag(place, variant)?,
             StmtKind::Goto(target) => self.jump(target)?,
             StmtKind::SwitchInt { on, cases, otherwise } => {
@@ -1787,19 +2969,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         .ok_or_else(|| self.unsupported("missing return local"))?;
                     let place = self.root(Local(index as u32))?;
                     let result = self.read(place)?;
-                    match return_pass {
-                        CallPass::Ignore => unreachable!(),
-                        CallPass::Scalar(_) => self.builder.ret(&[result]),
-                        CallPass::Wide(metadata) => {
-                            let words = self.read_wide(result, metadata);
-                            self.builder.ret(&words);
-                        }
-                        CallPass::Indirect => {
-                            let address = self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?;
-                            let size = self.local_layout(self.view.places[place.index()].ty)?.size;
-                            self.copy_aggregate(address, result, size);
-                            self.builder.ret(&[]);
-                        }
+                    if return_pass.indirect() {
+                        let address = self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?;
+                        let size = self.local_layout(self.view.places[place.index()].ty)?.size;
+                        self.copy_aggregate(address, result, size);
+                        self.builder.ret(&[]);
+                    } else {
+                        let values = self.read_passed(result, return_pass);
+                        self.builder.ret(&values[..returns.len()]);
                     }
                 }
             }
@@ -1833,10 +3010,23 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         // target's block parameters after reading the answer.
                         let resume_bridge = self.builder.create_block(BlockKind::Normal);
                         let drop_bridge = self.builder.create_block(BlockKind::Normal);
+                        // The machine state can carry the flag bytes as SSA values.
+                        // End their stack slots before suspension to keep the state relocatable.
+                        let mut saved_flags = scratch(Vec::with_capacity(self.drop_slots.len()), alloc);
+                        for &(slot, _) in self.drop_slots {
+                            saved_flags.push((slot, self.load_drop_flag(slot)));
+                            self.builder.slot_dead(slot);
+                        }
                         self.builder.suspend(point, resume_bridge, drop_bridge, &pending);
                         self.builder.begin(drop_bridge);
+                        for &(slot, value) in saved_flags.iter() {
+                            self.store_drop_flag_value(slot, value);
+                        }
                         self.jump(drop)?;
                         self.builder.begin(resume_bridge);
+                        for &(slot, value) in saved_flags.iter() {
+                            self.store_drop_flag_value(slot, value);
+                        }
                         let address = self.machine_pointer(1)?;
                         let ty = self.view.places[dest.0 as usize].ty;
                         let answer = match self.local_layout(ty)?.ty {
@@ -1845,6 +3035,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                             None => address,
                         };
                         self.write(dest, answer)?;
+                        self.set_drop_flags(dest, true);
                         return self.jump(resume);
                     }
                     _ => return Err(StageBError::CoroutineLayout),
@@ -1858,6 +3049,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             StmtKind::Resume => self.resume_exception()?,
             StmtKind::Unreachable => self.builder.unreachable(),
             StmtKind::Terminate => self.builder.trap(0xfe12),
+            StmtKind::Deinit(place) => self.set_drop_flags(place, false),
             StmtKind::TwoPhaseActivate(_) | StmtKind::FakeRead(_) | StmtKind::Nop => {}
             _ => return Err(self.unsupported("statement representation")),
         }
@@ -1905,7 +3097,7 @@ mod tests {
 
     struct DropFacts {
         fields: [FieldLayout; 4],
-        live: [PlaceId; 4],
+        live: [DropStep; 4],
         live_len: usize,
         drop_row: u32,
         heap_row: u32,
@@ -1942,12 +3134,16 @@ mod tests {
 
         fn drop_target(&mut self, ty: AirTy, context: Option<AirTy>, _: &PortableTys)
             -> Result<DropTarget, StageBError> {
-            Ok(DropTarget { reference: ty.0 + if context.is_some() { 100 } else { 0 }, conv: Conv::C })
+            Ok(DropTarget { reference: ty.0 + if context.is_some() { 100 } else { 0 }, conv: Conv::C, tracks_caller: false })
         }
 
         fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
             Ok(if statement == self.drop_row {
-                DropState::Partial(&self.live[..self.live_len])
+                DropState::Partial(DropPlan {
+                    root: Range { start: 0, end: self.live_len as u32 },
+                    steps: &self.live[..self.live_len],
+                    variants: &[],
+                })
             } else if statement == self.heap_row && self.skip_context {
                 DropState::Uninit
             } else {
@@ -2034,7 +3230,7 @@ mod tests {
             let bump_droppable = add_local(&mut body, nontrivial, LocalKind::Param(2));
             let context = Local(1);
             let aggregate = add_local(&mut body, aggregate_ty, LocalKind::Var(0));
-            let mut live = [PlaceId(0); 4];
+            let mut live = [DropStep::Field(DropField { place: PlaceId(0), flagged: false }); 4];
             let include_third = tape.coin("third field initialized");
             let raise = if tape.coin("unwind from first drop") && !plant.has(DropPlant::SkipContext)
                 && !plant.has(DropPlant::ElideDroppable)
@@ -2050,7 +3246,7 @@ mod tests {
                     local: Local(4), parent: Some(aggregate), projection: Some(Proj::Field(index as u32)), ty,
                 });
                 if index < 2 || (index == 2 && include_third) {
-                    live[live_len] = place;
+                    live[live_len] = DropStep::Field(DropField { place, flagged: false });
                     live_len += 1;
                     let value = ConstId(body.consts.len() as u32);
                     body.consts.push(ConstDecl { ty, kind: ConstKind::Scalar { bits: index as u128 + 1 } });
@@ -2080,12 +3276,12 @@ mod tests {
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let checked = body.verify().unwrap();
             let mut facts = DropFacts {
-                fields: core::array::from_fn(|i| FieldLayout { ty: field_tys[i], offset: [0, 2, 4, 8][i] }),
+                fields: core::array::from_fn(|i| FieldLayout { ty: Some(field_tys[i]), offset: [0, 2, 4, 8][i] }),
                 live, live_len, drop_row, heap_row: drop_row + 2,
                 skip_context: plant.has(DropPlant::SkipContext),
                 elide_droppable: plant.has(DropPlant::ElideDroppable),
             };
-            if plant.has(DropPlant::Reverse) {
+            if !plant.has(DropPlant::Reverse) {
                 facts.live[..live_len].reverse();
             }
             if plant.has(DropPlant::SkipField) {
@@ -2150,9 +3346,16 @@ mod tests {
 
     impl StageBLowerCx for DispatchFacts<'_> {
         fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+            if matches!(tys.get(ty), Some(PortableTy::Slice(_))) {
+                return Ok(TypeLayout { size: 0, align: 1, stride: 1, kind: LayoutKind::Unsized { metadata: Ty::I64 }, fields: &[] });
+            }
             let (size, align, kind, fields) = match tys.get(ty) {
                 Some(PortableTy::U8) => (1, 1, LayoutKind::Scalar(Ty::I8), &[][..]),
                 Some(PortableTy::I32) => (4, 4, LayoutKind::Scalar(Ty::I32), &[][..]),
+                Some(PortableTy::Usize) => (8, 8, LayoutKind::Scalar(Ty::I64), &[][..]),
+                Some(PortableTy::SharedRef(pointee)) if matches!(tys.get(pointee), Some(PortableTy::Slice(_))) => {
+                    (16, 8, LayoutKind::WidePointer(Ty::I64), &[][..])
+                }
                 Some(PortableTy::RawConst(_)) => (8, 8, LayoutKind::Scalar(Ty::PTR), &[][..]),
                 Some(PortableTy::Closure { .. }) => (16, 8, LayoutKind::Closure { entry_offset: 0 }, self.captures),
                 Some(PortableTy::Adt { .. }) => (
@@ -2180,6 +3383,62 @@ mod tests {
 
     const EMPTY: Range = Range { start: 0, end: 0 };
     const OPTS: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
+
+    #[test]
+    fn reborrow_subslice_preserves_data_and_adjusted_length() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut types = PortableTys::new();
+            let byte = types.push(PortableTy::U8);
+            let word = types.push(PortableTy::Usize);
+            let slice = types.push(PortableTy::Slice(byte));
+            let reference = types.push(PortableTy::SharedRef(slice));
+            let mut body = AirBodyBuilder::new(types);
+            let result = add_local(&mut body, word, LocalKind::Return);
+            let source = add_local(&mut body, reference, LocalKind::Var(0));
+            let borrowed = add_local(&mut body, reference, LocalKind::Var(1));
+            let length = add_local(&mut body, word, LocalKind::Var(2));
+            let byte_value = add_local(&mut body, word, LocalKind::Var(3));
+            let whole = PlaceId(5);
+            let middle = PlaceId(6);
+            let reborrowed = PlaceId(7);
+            let last = PlaceId(8);
+            body.places.extend_from_slice(&[
+                Place { local: Local(1), parent: Some(source), projection: Some(Proj::Deref), ty: slice },
+                Place { local: Local(1), parent: Some(whole), projection: Some(Proj::Subslice { from: 1, to: 1, from_end: true }), ty: slice },
+                Place { local: Local(2), parent: Some(borrowed), projection: Some(Proj::Deref), ty: slice },
+                Place { local: Local(2), parent: Some(reborrowed), projection: Some(Proj::ConstIndex { offset: 1, min_length: 1, from_end: true }), ty: byte },
+            ]);
+            body.data.extend_from_slice(b"abyz");
+            body.consts.push(ConstDecl { ty: reference, kind: ConstKind::Bytes(Range { start: 0, end: 4 }) });
+            add_statement(&mut body, StmtKind::Assign { dest: source, value: Value::Use(Operand::Const(ConstId(0))) });
+            let kind = crate::tys::BorrowKind::Shared;
+            body.origins = 1;
+            body.loans.push(crate::tys::LoanDecl { place: middle, kind, origin: 0, statement: 1 });
+            add_statement(&mut body, StmtKind::BorrowPlace { dest: borrowed, place: middle, kind, loan: 0 });
+            add_statement(&mut body, StmtKind::Assign { dest: length, value: Value::Len(reborrowed) });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: result, value: Value::Unary { op: UnOp::PtrMetadata, operand: Operand::Copy(borrowed) },
+            });
+            add_statement(&mut body, StmtKind::Assign {
+                dest: byte_value, value: Value::Cast { kind: CastKind::IntToInt, operand: Operand::Copy(last), ty: word },
+            });
+            for rhs in [length, byte_value] {
+                add_statement(&mut body, StmtKind::Assign {
+                    dest: result, value: Value::Binary { op: BinOp::Add, lhs: Operand::Copy(result), rhs: Operand::Copy(rhs) },
+                });
+            }
+            add_statement(&mut body, StmtKind::Return);
+            end_block(&mut body, 0);
+            let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
+            let mut facts = DispatchFacts {
+                enum_: None, niche: false, witness: WitnessPlan::Unavailable, captures: &[], coroutine: None,
+            };
+            let lowered = lower_stage_a_to_b(&body.verify().unwrap(), &mut facts, OPTS).unwrap();
+            assert!(matches!(run_in(lowered.view(), &[], 256, alloc).unwrap(), Outcome::Returned(values)
+                if values.as_slice() == [Val::Int(u128::from(b'y') + 4)]));
+        }
+    }
 
     fn niche_case(tape: &Tape, plant: impl Planted<DispatchPlant>) -> Result<(), Broken<DispatchOracle>> {
         let alloc = blaze_own::testing::heap().alloc();
@@ -2210,14 +3469,14 @@ mod tests {
             end_block(&mut body, 0);
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let checked = body.verify().unwrap();
-            let field = [FieldLayout { ty: byte, offset: 0 }];
+            let field = [FieldLayout { ty: Some(byte), offset: 0 }];
             let variants = [&[][..], &field[..], &[][..]];
             let discriminants = [3, 7, 9];
             let niche_disc = if plant.has(DispatchPlant::BadDiscriminant) { [4, 8, 10] } else { discriminants };
             let tags = [
                 EnumTag::Explicit { offset: 1, ty: Ty::I8, signed: false, values: &discriminants },
                 EnumTag::Niche {
-                    offset: 0, ty: Ty::I8, data_variant: 1,
+                    offset: 0, ty: Ty::I8, data_variant: 1, first_tagged: 0, last_tagged: 2,
                     values: &[0, 0, 1], discriminants: &niche_disc,
                 },
             ];
@@ -2422,7 +3681,7 @@ mod tests {
             end_block(&mut body, 2);
             let body = LinearGuard::new(body.finish(), |body| body.drop_with(alloc));
             let body = body.verify().unwrap();
-            let captures = [FieldLayout { ty: int, offset: 8 }, FieldLayout { ty: int, offset: 12 }];
+            let captures = [FieldLayout { ty: Some(int), offset: 8 }, FieldLayout { ty: Some(int), offset: 12 }];
             let mut facts = DispatchFacts {
                 enum_: None, niche: false, captures: &captures, coroutine: None,
                 witness: WitnessPlan::Monomorphic { reference: 0, pass_witnesses: false, conv: Conv::C },

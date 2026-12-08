@@ -9,7 +9,8 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Builder, Flags, Full, Op, Ty, Value};
+use blaze_lir::builder::Sink;
+use blaze_lir::{Builder, Flags, Op, Ty, Value};
 
 /// An AArch64 polynomial multiply-long intrinsic.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,7 +41,7 @@ pub fn named(link_name: &str) -> Option<PmullFn> {
 }
 
 /// Builds 64x64 -> 128-bit carry-less multiply over GF(2), returning `(lo: i64, hi: i64)`.
-pub fn build_pmull64<A: Allocator + Clone>(b: &mut Builder<A, Full>, lhs: Value, rhs: Value) -> (Value, Value) {
+pub fn build_pmull64<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, lhs: Value, rhs: Value) -> (Value, Value) {
     let zero = b.iconst(Ty::I64, 0);
     let one = b.iconst(Ty::I64, 1);
 
@@ -68,7 +69,7 @@ pub fn build_pmull64<A: Allocator + Clone>(b: &mut Builder<A, Full>, lhs: Value,
 }
 
 /// Builds one 8x8 -> 16-bit carry-less multiply lane over GF(2) (`i8, i8 -> i16`).
-pub fn build_pmull8<A: Allocator + Clone>(b: &mut Builder<A, Full>, lhs: Value, rhs: Value) -> Value {
+pub fn build_pmull8<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, lhs: Value, rhs: Value) -> Value {
     let a = b.convert(Op::Zext, Flags::NONE, Ty::I32, lhs);
     let d = b.convert(Op::Zext, Flags::NONE, Ty::I32, rhs);
     let zero = b.iconst(Ty::I32, 0);

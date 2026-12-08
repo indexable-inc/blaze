@@ -801,7 +801,10 @@ pub fn scan<'a, F: EffectFacts>(
                 StmtKind::Terminate => {
                     out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) })
                 }
-                StmtKind::InlineAsm { .. } => {
+                StmtKind::InlineAsm { operands: inputs, .. } => {
+                    for op in operands(body, inputs) {
+                        have!(operand_events(&w, op, at, &mut out));
+                    }
                     let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
                     out.word(EffectSet::HOST_ALL, w);
                 }
@@ -1331,15 +1334,11 @@ fn build_ssa_consts<'a>(
             StmtKind::CallPoly { dest: Some(p), .. }
             | StmtKind::Intrinsic { dest: Some(p), .. }
             | StmtKind::Suspend { kind: SuspendKind::Do { dest: p, .. }, .. }
-            | StmtKind::DropPlace { place: p, .. }
-            | StmtKind::DropWith { place: p, .. }
-            | StmtKind::SetDiscriminant { place: p, .. }
-            | StmtKind::Deinit(p) => invalidate(&mut defs, p),
-            StmtKind::InlineAsm { operands: range, .. } => {
-                for op in operands(body, range) {
-                    if let Operand::Copy(p) | Operand::Move(p) = op {
-                        invalidate(&mut defs, p);
-                    }
+            | StmtKind::Deinit(p)
+            | StmtKind::SetDiscriminant { place: p, .. } => invalidate(&mut defs, p),
+            StmtKind::InlineAsm { outputs, .. } => {
+                for &place in body.asm_outputs[outputs.range()].iter().flatten() {
+                    invalidate(&mut defs, place);
                 }
             }
             _ => {}

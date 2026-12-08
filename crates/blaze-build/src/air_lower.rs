@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 
 use blaze_air::tys::{
-    AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
+    AggregateKind, AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
     ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalDecl, LocalKind, Operand,
     Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
 };
@@ -27,8 +27,12 @@ pub use crate::air_stage_b::build_air_stage_b;
 /// AIR with the world-specific type and item identities the native builder uses.
 pub struct LoweredAir<A: Allocator> {
     pub body: AirBody,
+    /// Source owner for item-relative positions, including bodies with synthetic ABIs.
+    pub owner: ItemKey,
     /// The source function's instance when AIR retains its written entry ABI.
     pub entry: Option<Instance>,
+    /// Hidden witness pointers at the tail of the AIR entry parameters.
+    pub witness_params: u32,
     /// One ground type in `Subst::ground` per portable AIR type.
     pub ground_types: Vec<PTy, A>,
     /// One identity per AIR reference directory row.
@@ -63,7 +67,11 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
         });
     }
     let generics = sig.parent_count.checked_add(sig.own_count).ok_or(malformed("generic count"))?;
-    if subst.args.len() != generics as usize || sig.inputs.len() != body.params.len() {
+    let variadic = adts.c_variadic(body.owner);
+    if subst.args.len() != generics as usize
+        || sig.inputs.len() + usize::from(variadic.is_some()) != body.params.len()
+        || variadic.is_some_and(|fixed| fixed as usize != sig.inputs.len())
+    {
         return Err(malformed("checked AIR function parameter count"));
     }
     let erased = Erased::new(&alloc);
@@ -307,12 +315,59 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let output = self.sig_type(sig, sig.output)?;
         let ret = self.local(output, LocalKind::Return, true)?;
         self.ret = Some(ret);
+        let naked = self.adts.fn_attrs(self.body.owner).0 & blaze_lir::func::FnAttrs::NAKED != 0;
+        let spread = if self.adts.abi(self.body.owner) == Some(crate::Abi::RustCall) {
+            Some(sig.explicit_input_count().checked_sub(1)
+                .ok_or(malformed("a rust-call entry without a tuple parameter"))?)
+        } else {
+            None
+        };
+        let mut parameters = Vec::with_capacity_in(self.body.params.len(), self.backing);
+        let mut tuple = None;
+        let mut param = 0;
         for (i, &ty) in sig.inputs.iter().enumerate() {
             let ty = self.sig_type(sig, ty)?;
-            self.local(ty, LocalKind::Param(ix(i)?), true)?;
+            if spread == Some(i) {
+                let PNode::Tuple(fields) = self.node(ty)? else {
+                    return Err(malformed("a rust-call entry with a non-tuple final argument"));
+                };
+                let mut field_types = Vec::new_in(self.backing);
+                field_types.extend_from_slice(self.subst.ground.view().list(fields)
+                    .map_err(|_| malformed("a rust-call entry tuple outside the ground table"))?);
+                let mut values = Vec::with_capacity_in(field_types.len(), self.backing);
+                for field in field_types {
+                    let ty = self.air_type(field)?;
+                    let place = self.local(ty, LocalKind::Param(param), false)?;
+                    param += 1;
+                    if !naked {
+                        values.push(self.consume(place)?);
+                    }
+                }
+                if !naked {
+                    tuple = Some((i, ty, self.ops(&values)?));
+                }
+                parameters.push(None);
+            } else {
+                parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+                param += 1;
+            }
+        }
+        if let Some(&pat) = self.body.params.get(sig.inputs.len()) {
+            let ty = *self.checked.pat_ty.get(pat.ix()).ok_or(malformed("a variadic parameter type"))?;
+            let ty = self.check_type(ty)?;
+            parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+        }
+        if naked {
+            return self.lower_into(self.body.root, ret);
+        }
+        if let Some((index, ty, operands)) = tuple {
+            let place = self.local(ty, LocalKind::Temp(self.body.root.0), true)?;
+            let value = Value::Aggregate { kind: AggregateKind::Tuple, ty, operands };
+            self.assign(place, value, self.pat_span(self.body.params[index]))?;
+            parameters[index] = Some(place);
         }
         for (i, &pat) in self.body.params.iter().enumerate() {
-            let place = self.roots[i + 1];
+            let place = parameters[i].ok_or(malformed("a source parameter without an AIR place"))?;
             self.schedule(place, false, self.pat_span(pat))?;
             if matches!(self.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none())
                 && self.binding_type(pat)? == self.air.0.places[place.index()].ty
@@ -382,7 +437,9 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let (body, _) = LinearGuard::dismiss(air);
         Ok(LoweredAir {
             body,
+            owner: self.body.owner,
             entry,
+            witness_params: 0,
             ground_types: self.ground_types,
             refs: self.refs,
             callees: self.callees,
@@ -522,21 +579,28 @@ using alloc: Alloc<'a> {
         ty: AirTy,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         use blaze_air::tys::Proj;
-        if matches!(projection, Proj::Field(_)) {
+        // A projected product needs its siblings for partial-drop analysis.
+        if matches!(projection, Proj::Field(_))
+            && !self.air.0.places.iter().any(|place| {
+                place.parent == Some(base) && matches!(place.projection, Some(Proj::Field(_)))
+            })
+        {
             let base_ty = self.air.0.places[base.index()].ty;
-            if let PNode::Tuple(fields) | PNode::Record(_, fields) = self.node(base_ty)? {
-                let fields = self
-                    .subst
-                    .ground
-                    .view()
-                    .list(fields)
-                    .map_err(|_| malformed("a projected tuple's field types"))?;
-                let mut fields_copy = Vec::new_in(self.backing);
-                fields_copy.extend_from_slice(fields);
-                for (i, &field_ty) in fields_copy.iter().enumerate() {
-                    let field_ty = self.air_type(field_ty)?;
-                    self.intern_projection(base, Proj::Field(ix(i)?), field_ty)?;
+            let count = match self.node(base_ty)? {
+                PNode::Tuple(fields) | PNode::Record(_, fields) => fields.len,
+                PNode::Adt(item, _) => {
+                    let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                    if adt.kind == blaze_typeck::AdtKind::Struct {
+                        adt.variants.first().ok_or(malformed("a struct without its variant"))?.fields.len
+                    } else {
+                        0
+                    }
                 }
+                _ => 0,
+            };
+            for index in 0..count {
+                let field_ty = self.field_type(base_ty, 0, index)?;
+                self.intern_projection(base, Proj::Field(index), field_ty)?;
             }
         }
         self.intern_projection(base, projection, ty)
@@ -570,7 +634,13 @@ using alloc: Alloc<'a> {
         let local = self.air.0.places[place.index()].local;
         let ty = self.ground_types[self.air.0.places[place.index()].ty.index()];
         let needs_drop = if self.adts.symbolic_air() {
-            true
+            match self.node(self.air.0.places[place.index()].ty)? {
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Never | PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..)
+                | PNode::FnDef(..) => false,
+                PNode::Tuple(fields) => fields.len != 0,
+                _ => true,
+            }
         } else {
             crate::drop_facts::needs_drop(
                 ty,
@@ -624,7 +694,7 @@ using alloc: Alloc<'a> {
     }
 
     fn binding(&self, pat: PatId) -> Result<PlaceId, BuildError> {
-        self.bindings.get(pat.ix()).copied().flatten().ok_or(malformed("use of an unbound pattern"))
+        self.bindings.get(pat.ix()).copied().flatten().ok_or(malformed("a local used before its binding"))
     }
 
     fn block(&mut self, kind: BlockKind) -> Result<Block, BuildError> {

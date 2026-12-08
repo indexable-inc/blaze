@@ -2661,12 +2661,7 @@ pub fn poly_body_text_digest(
     scratch: Alloc<'_>,
 ) -> Result<ContentId, PolyError> {
     let mut h = Hasher::new(POLY_TEXT_DOMAIN);
-    let abi_tag: u8 = match abi {
-        blaze_build::Abi::Rust => 0,
-        blaze_build::Abi::C => 1,
-        blaze_build::Abi::RustCall => 2,
-    };
-    h.update(&[abi_tag]);
+    h.update(&[abi.to_byte()]);
     h.update(&sig.parent_count.to_le_bytes());
     h.update(&sig.own_count.to_le_bytes());
     h.update(&sig.declared_count.to_le_bytes());

@@ -1,12 +1,14 @@
 use core::alloc::Allocator;
 
-use blaze_air::tys::{BlockKind, PlaceId, StmtKind, Unwind};
-use blaze_lir::func::{AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec};
+use blaze_air::tys::{
+    AsmArch, BlockKind, Callee, ConstKind, Operand, PlaceId, Proj, Range, StmtKind, Unwind, Value, ref_kind,
+};
+use blaze_lir::func::{AsmOperandKind, AsmOperandRec, AsmPieceRec, AsmRec, RefKind, RefRec};
 use blaze_own::{Alloc, Vec};
-use blaze_typeck::{AsmKind, AsmPiece, AsmReg, ExprId, List};
+use blaze_typeck::{AsmKind, AsmPiece, AsmReg, Def, Expr, ExprId, List, PNode, UnOp};
 
 use super::{Lower, ix, malformed};
-use crate::BuildError;
+use crate::{BuildError, Instance};
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn inline_asm(
@@ -19,16 +21,10 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         clobbers: List,
         arch: blaze_typeck::AsmArch,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
-        let host = match crate::layout::LayoutArch::host() {
-            crate::layout::LayoutArch::Aarch64 => blaze_typeck::AsmArch::Aarch64,
-            crate::layout::LayoutArch::X86_64 => blaze_typeck::AsmArch::X86_64,
-            _ => return Err(self.unsupported(expr, "AIR inline assembly on this architecture")),
+        let arch = match arch {
+            blaze_typeck::AsmArch::Aarch64 => AsmArch::Aarch64,
+            blaze_typeck::AsmArch::X86_64 => AsmArch::X86_64,
         };
-        if arch != host {
-            return Err(
-                self.unsupported(expr, "AIR inline assembly for a different target architecture")
-            );
-        }
         let pieces = self
             .body
             .asm_pieces
@@ -50,31 +46,62 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             text.get(first..first + len as usize).ok_or(malformed("AIR assembly text range"))
         };
         let options = u32::from(options);
-        let operands_first = ix(self.air.0.lir.asm_operands.len())?;
         let mut args = Vec::new_in(self.backing);
+        let mut registers = Vec::new_in(self.backing);
+        let mut outputs = Vec::new_in(self.backing);
+        let mut template_operands = Vec::new_in(self.backing);
         for operand in operands {
-            if operand.kind != AsmKind::In {
-                return Err(
-                    self.unsupported(expr, "an AIR assembly operand other than a register input")
-                );
+            let index = ix(registers.len())?;
+            let kind = match operand.kind {
+                AsmKind::In => AsmOperandKind::In,
+                AsmKind::Out => AsmOperandKind::Out,
+                AsmKind::LateOut => AsmOperandKind::LateOut,
+                AsmKind::InOut => AsmOperandKind::InOut,
+                AsmKind::InLateOut => AsmOperandKind::InLateOut,
+                AsmKind::Sym => AsmOperandKind::Sym,
+                AsmKind::Const => {
+                    template_operands.push(Err(self.asm_const(operand.expr)?));
+                    continue;
+                }
+                AsmKind::Label => return Err(self.unsupported(expr, "AIR assembly label operands")),
+            };
+            template_operands.push(Ok(index));
+            let input = operand.expr;
+            if kind.takes() && (!kind.gives() || operand.out_expr.is_some()) {
+                let value = self.operand(input)?;
+                args.push(self.freeze(value, input)?);
             }
+            if kind.gives() {
+                let output = operand.out_expr.unwrap_or(input);
+                let place = if matches!(self.expr(output)?, Expr::Underscore) {
+                    None
+                } else {
+                    let place = self.place(output)?;
+                    Some(self.asm_output_place(place, output)?)
+                };
+                if kind.takes() && operand.out_expr.is_none() {
+                    let place = place.ok_or(malformed("an AIR inout operand without a place"))?;
+                    args.push(self.freeze(Operand::Copy(place), input)?);
+                }
+                outputs.push(place);
+            }
+            let aux = if kind == AsmOperandKind::Sym { self.asm_sym(input)? } else { 0 };
             let (class, first, len) = match operand.reg {
                 Some(AsmReg::Class { first, len }) => (1, first, len),
                 Some(AsmReg::Explicit { first, len }) => (0, first, len),
-                None => return Err(malformed("an AIR assembly input without a register")),
+                None if kind == AsmOperandKind::Sym => (1, 0, 0),
+                None => return Err(malformed("an AIR assembly operand without a register")),
             };
             let reg_first = ix(self.air.0.lir.asm_text.len())?;
             self.air.0.lir.asm_text.extend_from_slice(text_range(first, len)?);
-            self.air.0.lir.asm_operands.push(AsmOperandRec {
+            registers.push(AsmOperandRec {
                 reg_first,
                 reg_len: len,
-                aux: 0,
-                kind: AsmOperandKind::In as u8,
+                aux,
+                kind: kind as u8,
                 class,
                 pad: [0; 2],
             });
-            let value = self.operand(operand.expr)?;
-            args.push(self.freeze(value, operand.expr)?);
         }
         let pieces_first = ix(self.air.0.lir.asm_pieces.len())?;
         for piece in pieces {
@@ -89,11 +116,19 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
                     self.air.0.lir.asm_text.push(b'\n');
                     AsmPieceRec { kind: AsmPieceRec::TEXT, a: start, b: 1 }
                 }
-                AsmPiece::Operand { index, modifier } => AsmPieceRec {
-                    kind: AsmPieceRec::OPERAND,
-                    a: index,
-                    b: modifier.map_or(0, u32::from),
-                },
+                AsmPiece::Operand { index, modifier } => {
+                    match *template_operands.get(index as usize)
+                        .ok_or(malformed("an AIR assembly template operand index"))?
+                    {
+                        Ok(index) => AsmPieceRec {
+                            kind: AsmPieceRec::OPERAND, a: index, b: modifier.map_or(0, u32::from),
+                        },
+                        Err((constant, format)) if modifier.is_none() => AsmPieceRec {
+                            kind: blaze_air::tys::ASM_CONST_PIECE, a: constant, b: format,
+                        },
+                        Err(_) => return Err(self.unsupported(expr, "a modifier on an assembly const operand")),
+                    }
+                }
             };
             self.air.0.lir.asm_pieces.push(rec);
         }
@@ -106,11 +141,13 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         }
         let asm = ix(self.air.0.lir.asms.len())?;
         let clobbers_len = ix(self.air.0.lir.asm_text.len())? - clobbers_first;
+        let operands_first = ix(self.air.0.lir.asm_operands.len())?;
+        self.air.0.lir.asm_operands.extend_from_slice(&registers);
         self.air.0.lir.asms.push(AsmRec {
             pieces_first,
             pieces_len: ix(pieces.len())?,
             operands_first,
-            operands_len: ix(operands.len())?,
+            operands_len: ix(registers.len())?,
             options,
             clobbers_first,
             clobbers_len,
@@ -127,11 +164,93 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         } else {
             Unwind::Unreachable
         };
-        self.emit(StmtKind::InlineAsm { asm, operands, next, unwind }, span)?;
+        let outputs_first = ix(self.air.0.asm_outputs.len())?;
+        self.air.0.asm_outputs.extend_from_slice(&outputs);
+        let outputs = Range { start: outputs_first, end: ix(self.air.0.asm_outputs.len())? };
+        self.emit(StmtKind::InlineAsm { asm, arch, operands, outputs, next, unwind }, span)?;
         if let Some(next) = next {
             self.begin(next)?;
             self.unit(dest, span)?;
         }
         Ok(())
+    }
+
+    /// Keep a projected output's address components at the time its operand is evaluated.
+    fn asm_output_place(&mut self, place: PlaceId, expr: ExprId) -> Result<PlaceId, BuildError>
+    using alloc: Alloc<'a> {
+        let row = self.air.0.places[place.index()];
+        let (Some(parent), Some(projection)) = (row.parent, row.projection) else {
+            return Ok(place);
+        };
+        if matches!(projection, Proj::DerefBox) {
+            let pointee = self.ground_types[row.ty.index()];
+            let ptr = self.new_type(PNode::Ptr(blaze_typeck::Mutbl::Mut, pointee))?;
+            let saved = self.temp(ptr, expr)?;
+            self.assign(saved, Value::RawAddress { place, mutable: true }, self.span(expr))?;
+            return self.project(saved, Proj::Deref, row.ty);
+        }
+        let snapshot = |this: &mut Self, source: PlaceId| {
+            let ty = this.air.0.places[source.index()].ty;
+            let saved = this.temp(ty, expr)?;
+            this.assign(saved, Value::Use(Operand::Copy(source)), this.span(expr))?;
+            Ok::<_, BuildError>(saved)
+        };
+        let parent = match projection {
+            Proj::Deref => snapshot(self, parent)?,
+            _ => self.asm_output_place(parent, expr)?,
+        };
+        let projection = match projection {
+            Proj::Index(index) => {
+                let source = self.roots[index.index()];
+                let saved = snapshot(self, source)?;
+                Proj::Index(self.air.0.places[saved.index()].local)
+            }
+            other => other,
+        };
+        self.project(parent, projection, row.ty)
+    }
+
+    fn asm_sym(&mut self, expr: ExprId) -> Result<u32, BuildError> using alloc: Alloc<'a> {
+        let ty = self.check_type(self.raw_ty(expr)?)?;
+        let (kind, place) = if let PNode::FnDef(item, args) = self.node(ty)? {
+            let id = self.item(item, ref_kind::FN)?;
+            let row = Callee::FnItem { item: id, args: self.type_list(args, 0)? };
+            (RefKind::Func, self.callee(row, Some(Instance { item, args }))?.0)
+        } else if let Some(Def::Static(key, _)) = self.expr_def(expr) {
+            let static_ = self.adts.static_item(key).ok_or(BuildError::NoStatic { expr, item: key })?;
+            if static_.thread_local {
+                return Err(self.unsupported(expr, "an assembly symbol for a thread-local static"));
+            }
+            (RefKind::Static, self.item(key, ref_kind::STATIC)?.0)
+        } else {
+            return Err(malformed("an AIR assembly symbol without a function or static"));
+        };
+        let reference = ix(self.air.0.lir.refs.len())?;
+        self.air.0.lir.refs.push(RefRec { kind: kind as u32, place });
+        Ok(reference)
+    }
+
+    fn asm_const(&mut self, mut expr: ExprId) -> Result<(u32, u32), BuildError> using alloc: Alloc<'a> {
+        while let Expr::Paren(inner) = self.expr(expr)? {
+            expr = inner;
+        }
+        let ty = self.check_type(self.raw_ty(expr)?)?;
+        let (width, signed) = self.int_shape(ty)?
+            .ok_or_else(|| self.unsupported(expr, "a non-integer assembly const operand"))?;
+        let owner = self.body.owner;
+        let literal = |id| self.adts.int_lit(owner, id).ok_or(BuildError::NoLiteralValue { expr: id });
+        let kind = match self.expr(expr)? {
+            Expr::Lit(_) => ConstKind::Scalar { bits: literal(expr)? },
+            Expr::Unary { op: UnOp::Neg, operand } if matches!(self.expr(operand)?, Expr::Lit(_)) => {
+                ConstKind::Scalar { bits: literal(operand)?.wrapping_neg() }
+            }
+            Expr::ConstBlock { .. } => ConstKind::Anon(expr.0),
+            Expr::Path(_) => self.const_path_kind(expr)?,
+            _ => return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant")),
+        };
+        let Operand::Const(id) = self.constant(ty, kind)? else {
+            return Err(malformed("an AIR assembly constant"));
+        };
+        Ok((id.0, width | (u32::from(signed) << 8)))
     }
 }

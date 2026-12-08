@@ -38,9 +38,12 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_typeck::{AdtKind, PNode, PTy};
+use blaze_lir::{Ty, func::{Conv, Ext as LirExt}};
+use blaze_typeck::{AdtKind, ItemKey, PNode, PTy};
 
-use crate::layout::{LayoutCx, LayoutError, Layouts, Prim, Tail};
+use crate::BuildError;
+use crate::abi::Pass;
+use crate::layout::{Fields, LayoutCx, LayoutError, Layouts, Prim, Tail};
 
 /// The target's variant of AAPCS64.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,6 +205,84 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
         }
         (None, ..) => Ok(Class::Composite { size: l.size, align: l.align }),
     }
+}
+
+/// The C ABI class expressed through LIR signature parameters and returns.
+pub(crate) fn pass_of<A: Allocator + Copy>(
+    layouts: &mut Layouts<A>,
+    ty: PTy,
+    cx: &mut LayoutCx<'_, '_>,
+    scratch: A,
+    conv: Conv,
+    item: Option<ItemKey>,
+) -> Result<Pass, BuildError> {
+    let refuse = |why| BuildError::CAbi { item, why };
+    let id = layouts.of(ty, cx).map_err(crate::shims::layout_error)?;
+    let layout = *layouts.get(id);
+    let class = class_of(layouts, layout.call_ty, cx, scratch).map_err(|error| match error {
+        CAbiError::Layout(error) => crate::shims::layout_error(error),
+        CAbiError::Refused { why, .. } => refuse(why),
+        CAbiError::TooLarge => refuse("more than 2 GiB of stacked arguments"),
+    })?;
+    // Machine-independent layouts carry no architecture. The function convention,
+    // not the layout table's optional instruction-set features, selects the C ABI.
+    if !matches!(conv, Conv::C | Conv::Aapcs)
+        && matches!(class, Class::Hfa { .. } | Class::Composite { .. })
+    {
+        return Err(refuse("an aggregate in an explicit x86-64 convention"));
+    }
+    let scalar = |ext| -> Result<Pass, BuildError> {
+        let scalar = layout.scalar.ok_or(BuildError::Malformed {
+            what: "a scalar C ABI class without a scalar layout",
+        })?;
+        Ok(Pass::Scalar {
+            ty: crate::intrinsics::lir(scalar.prim).0,
+            ext,
+            agg: layout.fields != Fields::Primitive,
+        })
+    };
+    Ok(match class {
+        Class::Ignore => Pass::Ignore,
+        Class::Int { size: 16, .. } => return Err(refuse("a 128-bit integer (a register pair)")),
+        Class::Int { size, signed } => {
+            let ext = match (size < 4, signed) {
+                (true, true) => LirExt::Sext,
+                (true, false) => LirExt::Zext,
+                (false, _) => LirExt::None,
+            };
+            scalar(ext)?
+        }
+        Class::Float { .. } => scalar(LirExt::None)?,
+        Class::Hfa { count, size } => {
+            let ty = match size {
+                4 => Ty::F32,
+                8 => Ty::F64,
+                _ => return Err(refuse("a non-f32/f64 homogeneous float aggregate")),
+            };
+            if !(1..=4).contains(&count)
+                || layout.size != u64::from(count) * u64::from(size)
+                || layout.align < Pass::hfa_elem_align(ty)
+            {
+                return Err(refuse("a homogeneous float aggregate with an invalid size or alignment"));
+            }
+            Pass::Hfa { ty, count }
+        }
+        Class::Composite { size, align } if size > 16 => {
+            let size = u32::try_from(size).map_err(|_| refuse("a composite past 4 GiB"))?;
+            Pass::Memory { size, align }
+        }
+        Class::Composite { align: 4.., .. } => {
+            return Err(refuse("a 16-byte-aligned composite (an even register pair)"));
+        }
+        Class::Composite { size, .. } => {
+            let rust = layout.rust_pass(cx.ground.view())
+                .map_err(|why| crate::shims::layout_error(LayoutError { ty, why }))?;
+            match rust {
+                wide @ Pass::Wide { .. } => wide,
+                _ => Pass::Words { size: size as u32 },
+            }
+        }
+    })
 }
 
 /// How an integer narrower than 32 bits is widened by the caller.

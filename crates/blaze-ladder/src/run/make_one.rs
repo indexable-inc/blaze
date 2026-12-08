@@ -416,13 +416,13 @@ impl<'b, 'f> BuiltRef<'b, 'f> {
         }
     }
 
-    fn of_air(body: CodeBody<'b, 'f>, refs: &'b [Instance]) -> Self {
+    fn of_air(body: CodeBody<'b, 'f>, refs: &'b [Instance], statics: &'b [ItemKey], vtables: &'b [VtableRef]) -> Self {
         Self {
             body,
             refs,
-            statics: &[],
+            statics,
             thread_locals: &[],
-            vtables: &[],
+            vtables,
             traps: &[],
             copy_insts: 0,
         }
@@ -4191,9 +4191,9 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     let from_coroutine = built_phase.from_coroutine;
     let built = match (&built_phase.own, from_coroutine) {
         (Some(OwnBuilt::PreparedAir(b)), _) => {
-            BuiltRef::of_air(CodeBody::PreparedAir(b), b.refs())
+            BuiltRef::of_air(CodeBody::PreparedAir(b), b.refs(), &[], b.vtables())
         }
-        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(CodeBody::Lir(b.lir.verified()), &b.refs),
+        (Some(OwnBuilt::Air(b)), _) => BuiltRef::of_air(CodeBody::Lir(b.lir.verified()), &b.refs, &b.statics, &b.vtables),
         (Some(OwnBuilt::Generated(b)), _) => BuiltRef::of(b),
         (None, Some((at, part))) => BuiltRef::of(work.stash[at].parts[part].as_ref().ok_or_else(twice)?),
         (None, None) => return Err(twice()),
@@ -4607,8 +4607,8 @@ fn build_refusal<P: FrontEnd>(program: &P, function: Named, body: Option<&blaze_
         BuildError::Unsupported { expr, .. }
         | BuildError::UnsupportedType { expr, .. }
         | BuildError::NoConstBlockValue { expr, .. }
-        | BuildError::NoConstFnInstance { expr, .. }
-        | BuildError::NoConstVtable { expr, .. }
+        | BuildError::NoConstFnInstance { expr: Some(expr), .. }
+        | BuildError::NoConstVtable { expr: Some(expr), .. }
         | BuildError::Become { expr, .. } => {
             body.and_then(|body| ranges(&body.expr_ranges, expr.0))
         }

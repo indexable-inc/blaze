@@ -5127,7 +5127,7 @@ impl<A: core::alloc::Allocator + Copy> RegionFacts for RegionReader<'_, A> {
 pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
 
 /// Current version of the `BZHV` extended head envelope.
-pub const EXTENDED_HEAD_VERSION: u32 = 2;
+pub const EXTENDED_HEAD_VERSION: u32 = 3;
 
 /// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
 pub const FN_ROW_NONE: u32 = u32::MAX;
@@ -5300,7 +5300,7 @@ impl FnRowKind {
 pub struct FnRowFacts {
     /// [`FnRowKind`] discriminant (`0..=6`).
     pub kind: u8,
-    /// `blaze_build::Abi` discriminant (`0=Rust`, `1=C`, `2=RustCall`).
+    /// [`blaze_build::Abi`] discriminant, or `u8::MAX` for an ABI the builder does not support.
     pub abi: u8,
     /// Non-unwinding state (`0=may unwind`, `1=nounwind`, `2=unsaid`).
     pub nounwind: u8,
@@ -5333,7 +5333,7 @@ impl FnRowFacts {
     pub const fn new_rust(kind: FnRowKind) -> FnRowFacts {
         FnRowFacts {
             kind: kind.to_byte(),
-            abi: 0,
+            abi: blaze_build::Abi::Rust.to_byte(),
             nounwind: 0,
             track_caller: 0,
             is_std_internal: 0,
@@ -5359,12 +5359,9 @@ impl FnRowFacts {
         } else {
             FnRowKind::Free
         };
-        let (abi, nounwind) = match head.header.abi {
-            tc::Abi::Rust => (0u8, 0u8),
-            tc::Abi::RustCall => (2u8, 0u8),
-            tc::Abi::CUnwind | tc::Abi::SystemUnwind | tc::Abi::AapcsUnwind => (1u8, 0u8),
-            tc::Abi::C | tc::Abi::System | tc::Abi::Aapcs | tc::Abi::Swift | tc::Abi::LlvmIntrinsic => (1u8, 1u8),
-            _ => (1u8, 2u8),
+        let (abi, nounwind) = match blaze_build::Abi::from_typeck(head.header.abi) {
+            Some((abi, nounwind)) => (abi.to_byte(), u8::from(nounwind)),
+            None => (u8::MAX, 2),
         };
         let c_variadic = if head.c_variadic {
             u32::try_from(head.inputs.len()).unwrap_or(FN_ROW_NONE)
@@ -5396,12 +5393,7 @@ impl FnRowFacts {
 
     #[inline]
     pub const fn abi_enum(self) -> Option<blaze_build::Abi> {
-        match self.abi {
-            0 => Some(blaze_build::Abi::Rust),
-            1 => Some(blaze_build::Abi::C),
-            2 => Some(blaze_build::Abi::RustCall),
-            _ => None,
-        }
+        blaze_build::Abi::from_byte(self.abi)
     }
 
     #[inline]
@@ -5464,7 +5456,7 @@ impl FnRowFacts {
         if FnRowKind::from_byte(b[0]).is_none() {
             return Err(E::Byte { what: "FnRowFacts::kind", byte: b[0] });
         }
-        if b[1] > 2 {
+        if b[1] != u8::MAX && blaze_build::Abi::from_byte(b[1]).is_none() {
             return Err(E::Byte { what: "FnRowFacts::abi", byte: b[1] });
         }
         if b[2] > 2 {
@@ -5663,7 +5655,7 @@ pub enum HeadViewKind {
     FnRefused,
 }
 
-/// Input bundle for [`encode_extended_head`] (`BZHV` v1 zero-copy envelope).
+/// Input bundle for [`encode_extended_head`] (`BZHV` zero-copy envelope).
 #[derive(Clone, Copy)]
 pub struct ExtendedHeadInput<'a> {
     pub key: ItemKey,
@@ -5724,7 +5716,7 @@ impl<'m> HeadView<'m> {
         HeadView::open_extended(bytes)
     }
 
-    /// Opens and strictly verifies an extended `BZHV` v1 record in place with zero heap
+    /// Opens and strictly verifies an extended `BZHV` record in place with zero heap
     /// allocations.
     pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
         let (hdr, mut rest) = bytes.split_at_checked(28).ok_or(E::Short { what: "BZHV header", at: 0 })?;
@@ -5863,7 +5855,7 @@ impl<'m> HeadView<'m> {
     }
 }
 
-/// Encodes one extended zero-copy `BZHV` v1 head record into `alloc`.
+/// Encodes one extended zero-copy `BZHV` head record into `alloc`.
 pub fn encode_extended_head<'a>(input: &ExtendedHeadInput<'_>, alloc: Alloc<'a>) -> Result<RecordBytes<'a>, HeadRecordError> {
     let mut out = RecordBytes::new_in(alloc);
     let mut flags: u8 = 0;

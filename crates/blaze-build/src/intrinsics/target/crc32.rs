@@ -17,7 +17,8 @@ use core::alloc::Allocator;
 
 use blaze_lir::builder::{Param, Variadic};
 use blaze_lir::func::Conv;
-use blaze_lir::{Builder, Full, Ty, Value};
+use blaze_lir::builder::Sink;
+use blaze_lir::{Builder, Ty, Value};
 
 /// A hardware CRC32 or CRC32C intrinsic (AArch64 `FEAT_CRC32` or x86 SSE4.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,7 +106,7 @@ pub fn named(link_name: &str) -> Option<Crc32Fn> {
 
 /// Builds the CRC32/CRC32C update over `crc: f.crc_ty()` and `data: f.data_ty()`, returning
 /// `f.crc_ty()` as a native `Op::TargetIntrinsic` lowered directly to hardware `crc32`.
-pub fn build<A: Allocator + Clone>(b: &mut Builder<A, Full>, f: Crc32Fn, crc: Value, data: Value) -> Value {
+pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Crc32Fn, crc: Value, data: Value) -> Value {
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(f.crc_ty()), Param::of(f.data_ty())], &[Param::of(f.crc_ty())]);
     let id = b.intrinsic(f.link_name(), sig);
     b.target_intrinsic(id, &[crc, data])

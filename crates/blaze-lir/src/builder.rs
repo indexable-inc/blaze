@@ -1108,10 +1108,18 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         clobbers: &str,
     ) -> AsmId {
         let pieces_first = self.tables.asm_pieces.len() as u32;
+        let mut pieces_len = 0;
+        let mut text_before = false;
         for piece in template {
             let rec = match *piece {
+                AsmPiece::Text("") => continue,
                 AsmPiece::Text(text) => {
                     let first = self.push_text(text);
+                    if text_before {
+                        self.tables.asm_pieces[(pieces_first + pieces_len - 1) as usize].b +=
+                            text.len() as u32;
+                        continue;
+                    }
                     AsmPieceRec { kind: AsmPieceRec::TEXT, a: first, b: text.len() as u32 }
                 }
                 AsmPiece::Operand { index, modifier } => AsmPieceRec {
@@ -1120,7 +1128,9 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
                     b: modifier.map_or(0, u32::from),
                 },
             };
+            text_before = rec.kind == AsmPieceRec::TEXT;
             self.tables.asm_pieces.push(rec);
+            pieces_len += 1;
         }
         let operands_first = self.tables.asm_operands.len() as u32;
         for operand in operands {
@@ -1141,7 +1151,7 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         let row = self.tables.asms.len() as u32;
         self.tables.asms.push(AsmRec {
             pieces_first,
-            pieces_len: template.len() as u32,
+            pieces_len,
             operands_first,
             operands_len: operands.len() as u32,
             options,
