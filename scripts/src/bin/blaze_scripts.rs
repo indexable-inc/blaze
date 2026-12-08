@@ -7,9 +7,9 @@
 //!   dispatches directly to that script with `argv[1..]`.
 //! - Directly as `blaze-scripts <script> [args...]` or `blaze_scripts <script> [args...]`.
 //! - Batch modes (called by `tools/gate.txt`):
-//!   - `blaze_scripts selftests` — runs every active gate script's `selftest` in one process.
-//!   - `blaze_scripts ledgers` — runs rules, reality, kb, docs, invariants, lean sources, lint
-//!     table, hash domains, and shaders stale in one process.
+//!   - `blaze_scripts selftests [--shard <i/N>]` — runs active gate script selftests (full or LPT shard).
+//!   - `blaze_scripts ledgers [--shard <i/N>]` — runs rules, reality, kb, docs, invariants, lean
+//!     sources, lint table, hash domains, and shaders stale (full or weighted-LPT shard).
 //!   - `blaze_scripts structure '<json>'` — runs homes (`all`), thirdparty (`all`), and layouts
 //!     (`check`), forwarding optional `base` and `root`.
 //!   - `blaze_scripts ratchets '<json>'` — runs allocs (`check`), untyped (`check`), and dups
@@ -248,37 +248,59 @@ fn run_selftests(args: &[String]) {
     }
 }
 
-fn run_ledgers(args: &[String]) {
-    if !args.is_empty() {
-        eprintln!("usage: blaze-scripts ledgers");
-        std::process::exit(1);
-    }
-    let start = Instant::now();
-    // Run `invariants` (~50s) concurrently with the other 8 ledger checks so
-    // `docs & ledgers` finishes in Max rather than Sum.
-    let others: &[(&str, Entry, &str)] = &[
-        ("rules", rules::run_cli, r#"{"command": "check"}"#),
-        ("reality", reality::run_cli, r#"{"command": "check"}"#),
-        ("kb", kb::run_cli, r#"{"command": "check", "max_stale": 0, "max_facts_bytes": 65536, "strict_crates": true}"#),
-        ("docs", docs::run_cli, "check"),
-        ("lean_gate", lean_gate::run_cli, r#"{"command": "sources"}"#),
-        ("lint_table", lint_table::run_cli, r#"{"command": "check"}"#),
-        ("domains", domains::run_cli, r#"{"root": "."}"#),
-        ("shaders", shaders::run_cli, r#"{"command": "stale"}"#),
-    ];
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let t0 = Instant::now();
-            invariants::run_cli(&[r#"{"command": "check"}"#.to_owned()]);
-            println!("ledgers: invariants ok ({:.2} s)", t0.elapsed().as_secs_f64());
-        });
-        for &(name, entry, arg) in others {
-            let t0 = Instant::now();
-            entry(&[arg.to_owned()]);
-            println!("ledgers: {name} ok ({:.2} s)", t0.elapsed().as_secs_f64());
+/// All 9 active ledger checks with relative cost weights (heaviest-first) for LPT multi-process
+/// sharding. In the 2-way gate split (`tools/gate.txt`), shard `0/2` runs `invariants` + `docs`
+/// and shard `1/2` runs the remaining 7 ledgers (`kb`, `domains`, `reality`, `rules`, `lint_table`,
+/// `lean_gate`, `shaders`) with zero intra-process JIT stub-binding contention.
+const LEDGERS: &[(&str, Entry, &str, u32)] = &[
+    ("invariants", invariants::run_cli, r#"{"command": "check"}"#, 55),
+    ("kb", kb::run_cli, r#"{"command": "check", "max_stale": 0, "max_facts_bytes": 65536, "strict_crates": true}"#, 20),
+    ("domains", domains::run_cli, r#"{"root": "."}"#, 16),
+    ("reality", reality::run_cli, r#"{"command": "check"}"#, 12),
+    ("rules", rules::run_cli, r#"{"command": "check"}"#, 10),
+    ("docs", docs::run_cli, "check", 10),
+    ("lint_table", lint_table::run_cli, r#"{"command": "check"}"#, 3),
+    ("lean_gate", lean_gate::run_cli, r#"{"command": "sources"}"#, 3),
+    ("shaders", shaders::run_cli, r#"{"command": "stale"}"#, 3),
+];
+
+/// Weighted LPT (heaviest-first into least-loaded shard) partition of `LEDGERS` across `total`
+/// shards so each shard gets balanced load with zero intra-process JIT stub-binding contention.
+fn ledger_shard(shard: usize, total: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..LEDGERS.len()).collect();
+    order.sort_by(|&a, &b| LEDGERS[b].3.cmp(&LEDGERS[a].3).then_with(|| a.cmp(&b)));
+    let mut loads = vec![0u64; total];
+    let mut picked = Vec::new();
+    for idx in order {
+        let mut best = 0usize;
+        for s in 1..total {
+            if loads[s] < loads[best] {
+                best = s;
+            }
         }
-    });
-    println!("ledgers: all {} passed in {:.2} s", others.len() + 1, start.elapsed().as_secs_f64());
+        loads[best] += u64::from(LEDGERS[idx].3);
+        if best == shard {
+            picked.push(idx);
+        }
+    }
+    picked
+}
+
+fn run_ledgers(args: &[String]) {
+    let (shard, total) = parse_batch_shard("ledgers", args);
+    let start = Instant::now();
+    let picked = ledger_shard(shard, total);
+    for &idx in &picked {
+        let (name, entry, arg, _) = LEDGERS[idx];
+        let t0 = Instant::now();
+        entry(&[arg.to_owned()]);
+        println!("ledgers: {name} ok ({:.2} s)", t0.elapsed().as_secs_f64());
+    }
+    if total == 1 {
+        println!("ledgers: all {} passed in {:.2} s", picked.len(), start.elapsed().as_secs_f64());
+    } else {
+        println!("ledgers[{shard}/{total}]: {} passed in {:.2} s", picked.len(), start.elapsed().as_secs_f64());
+    }
 }
 
 fn parse_batch(script: &str, args: &[String]) -> BatchArgs {
@@ -635,5 +657,33 @@ mod tests {
         assert_eq!(parse_shard("3/4"), Some((3, 4)));
         assert_eq!(parse_shard("4/4"), None);
         assert_eq!(parse_shard("0/0"), None);
+    }
+
+    #[test]
+    fn ledger_shard_covers_all_entries_once_and_balances_two_way() {
+        assert_eq!(LEDGERS.len(), 9);
+        let mut names = BTreeSet::new();
+        for &(name, _, _, weight) in LEDGERS {
+            assert!(lookup(name).is_some(), "ledger entry {name} missing from SCRIPTS");
+            assert!(names.insert(name), "duplicate ledger entry {name}");
+            assert!(weight > 0, "ledger {name} must have positive LPT weight");
+        }
+        for total in [1usize, 2, 3, 4] {
+            let mut seen = BTreeSet::new();
+            for shard in 0..total {
+                for idx in ledger_shard(shard, total) {
+                    assert!(idx < LEDGERS.len(), "out-of-range ledger idx {idx}");
+                    assert!(seen.insert(idx), "duplicate ledger idx {idx} in {total}-shard split");
+                }
+            }
+            assert_eq!(seen.len(), LEDGERS.len(), "missing ledger in {total}-shard split");
+        }
+        let s0: Vec<&str> = ledger_shard(0, 2).into_iter().map(|i| LEDGERS[i].0).collect();
+        let s1: Vec<&str> = ledger_shard(1, 2).into_iter().map(|i| LEDGERS[i].0).collect();
+        assert_eq!(s0, vec!["invariants", "docs"]);
+        assert_eq!(s1, vec!["kb", "domains", "reality", "rules", "lint_table", "lean_gate", "shaders"]);
+        assert_eq!(parse_shard("0/2"), Some((0, 2)));
+        assert_eq!(parse_shard("1/2"), Some((1, 2)));
+        assert_eq!(parse_shard("2/2"), None);
     }
 }
