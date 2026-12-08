@@ -73,6 +73,14 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
     /// of `passes` are its declared parameters (the rest the `...` ones), `None` for any other
     /// call. One home for building a call: `emit_call` is this with `None`.
     pub(super) fn emit_call_from(&mut self, callee: Callee, reprs: &[Repr], passes: &[Pass], declared: Option<usize>, callee_nounwind: bool, rrepr: Repr, rpass: Pass) -> Result<(), BuildError> {
+        // Prevent-by-construction: a witness-erased dynamic value (`WitnessByVal` or a witness
+        // enum) uses an indirect-pointer ABI that concrete callees do not share. Never silently
+        // emit an ABI-mismatched call (which would shift registers / corrupt stack pointers).
+        if !self.witness_bounds_spec.0.is_empty()
+            && (self.dynamic_repr(rrepr) || reprs.iter().any(|&r| self.dynamic_repr(r)))
+        {
+            return Err(malformed("a witness-erased value crossing a concrete call ABI boundary"));
+        }
         let named = match declared {
             Some(n) if n <= passes.len() => &passes[..n],
             Some(_) => return Err(malformed("a C-variadic call with fewer arguments than declared parameters (the checker's E0061)")),
