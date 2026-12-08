@@ -105,11 +105,14 @@ archive_target() {
 
 build_and_stage_target() {
   local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
-  local target_args
+  local launcher="$PWD/target/release/aarch64-unknown-linux-gnu/blaze" target_args
   target_flags "$TARGET"
   bounded 12000 blaze build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
   chmod 755 "$SRC/blaze"
-  bounded 3600 blaze build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
+  # Use the freshly built ARM64 blaze (f7s4, with BodyIds::crate_fact fixes) to build
+  # blaze-launcher for every target; aarch64-unknown-linux-gnu always runs first in RELEASE_TARGETS.
+  [[ -x "$launcher" ]] || die "missing freshly built ARM64 blaze at $launcher (aarch64-unknown-linux-gnu must build first)"
+  bounded 3600 "$launcher" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
   verify_binary "$TARGET" "$SRC/blaze"
   verify_binary "$TARGET" "$SRC/blaze-launcher"
 
