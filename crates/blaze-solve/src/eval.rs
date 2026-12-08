@@ -20,17 +20,23 @@
 //! fill ([`crate::facts::Stopping`]) stops the whole evaluation (`Stop::Need`): then every
 //! snapshot is rolled back and the caller fills the fact and asks the root again.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_own::cap::{Arc, Vec as CapVec};
 use blaze_own::{Alloc, Vec};
 
+use crate::DbspSolveStats;
 use crate::assembly::{AStep, Added, Cand, Clause, Cx, Done, EnvId, Goal, Langs, Merger, Rule as CandRule, Source, Step, Via};
 use crate::canon::{self, Canon, Decode, RespGoal, RespId, Responses};
+use crate::congruence::{CanonTyId, CongruenceError, CongruencePlant, CongruenceTable};
 use crate::error::{Limit, Malformed, SolveError, Stop};
 use crate::facts::{Ask, Facts, Question, Read, Source as FactSource, Stopping, TraitFlags};
-use crate::share::{self, Audit, GoalHit, GoalKey, NewGoal, Taken, Refuse, ShareError, ShareOpts, ShareRefused, SharedAns, SharedGoal};
 use crate::fold::{self, Inst, Scratch};
+use crate::guarded::{Guarded, guard};
 use crate::readlog::{ReadLog, SegLog};
 use crate::search::{Ans, FIXPOINT_STEP_LIMIT, Heads, Inputs, MAX_DEPTH, PathKind, Prov};
+use crate::share::{self, Audit, GoalHit, GoalKey, NewGoal, Refuse, ShareError, ShareOpts, ShareRefused, SharedAns, SharedGoal, Taken};
 use crate::term::{Certainty, Def, Flags, GoalSource, Lang, MarkerTrait, Polarity, Pred, Ty, TyKind, TypingMode, VarKind};
 use crate::trait_goals;
 use crate::tys::Tys;
@@ -44,6 +50,20 @@ pub enum Answer {
     No,
     Yes,
     Maybe(Certainty),
+}
+
+/// A canonical term ID issued by one solver for its current fact epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalTermId {
+    id: CanonTyId,
+    generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectionProof {
+    reads_lo: usize,
+    reads_hi: usize,
+    depth: u32,
 }
 
 /// The rules of goal kinds with one way to prove them (solve/mod.rs).
@@ -283,6 +303,17 @@ pub struct Solver<'a, E = NoDerivation> {
     /// repeated shared-goal hits verify and collect interned read ids in O(1) without calling
     /// `Ask::replay`, `Source::fill`, or `ReadLog::intern` again.
     share_verified: Map<Question, (u64, Option<u32>), FixedState, Alloc<'a>>,
+    congruence: Guarded<'a, CongruenceTable>,
+    congruence_generation: u64,
+    congruence_inputs: Map<u32, CanonTyId, FixedState, Alloc<'a>>,
+    congruence_keys: Map<CanonTyId, u32, FixedState, Alloc<'a>>,
+    congruence_reads: Vec<Read, Alloc<'a>>,
+    congruence_proofs: Vec<ProjectionProof, Alloc<'a>>,
+    congruence_plant: CongruencePlant,
+    dbsp_epoch: Option<Guarded<'a, Arc<AtomicU64>>>,
+    dbsp_revision: Option<u64>,
+    dbsp_active: bool,
+    dbsp_stats: DbspSolveStats,
     /// The step count ([`Solver::steps_now`]) when the root being solved started.
     steps_at: u64,
 }
@@ -671,6 +702,17 @@ impl<'a, E: Emit> Solver<'a, E> {
             share_reads: Vec::new_in(alloc),
             share_work: Vec::new_in(alloc),
             share_verified: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            congruence: guard(CongruenceTable::new(), alloc),
+            congruence_generation: 0,
+            congruence_inputs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            congruence_keys: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            congruence_reads: Vec::new_in(alloc),
+            congruence_proofs: Vec::new_in(alloc),
+            congruence_plant: CongruencePlant::None,
+            dbsp_epoch: None,
+            dbsp_revision: None,
+            dbsp_active: false,
+            dbsp_stats: DbspSolveStats::default(),
             steps_at: 0,
         };
         if E::ON {
@@ -726,9 +768,60 @@ impl<'a, E: Emit> Solver<'a, E> {
         Stats { distinct_goals: self.inputs.len() as u64, ..self.scratch.stats }
     }
 
+    /// Incremental update and canonical cache counters.
+    pub fn dbsp_stats(&self) -> DbspSolveStats {
+        self.dbsp_stats
+    }
+
+    /// Intern a canonical term in the active congruence epoch.
+    pub fn canonical_term_id(&mut self, words: &[u32]) -> Result<CanonicalTermId, CongruenceError> {
+        self.refresh_congruence_epoch();
+        let alloc = self.alloc;
+        let (id, _) = with alloc = alloc { self.congruence.0.intern_canon_term(words) }?;
+        Ok(CanonicalTermId { id, generation: self.congruence_generation })
+    }
+
+    /// Resolve an ID issued in the active epoch to its current representative.
+    pub fn canonical_class_id(&self, term: CanonicalTermId) -> CanonicalTermId {
+        assert_eq!(self.dbsp_revision, self.congruence_revision(), "canonical ID is from a previous fact epoch");
+        assert_eq!(term.generation, self.congruence_generation, "canonical ID is from a cleared table");
+        CanonicalTermId { id: self.congruence.0.class_id(term.id), generation: term.generation }
+    }
+
+    #[doc(hidden)]
+    pub fn set_congruence_plant(&mut self, plant: CongruencePlant) {
+        self.congruence_plant = plant;
+    }
+
+    fn reset_congruence(&mut self) {
+        self.congruence_generation = self.congruence_generation.checked_add(1).expect("congruence generation overflow");
+        let alloc = self.alloc;
+        with alloc = alloc { self.congruence.0.clear() }
+        self.congruence_inputs.clear();
+        self.congruence_keys.clear();
+        self.congruence_reads.clear();
+        self.congruence_proofs.clear();
+    }
+
+    fn congruence_revision(&self) -> Option<u64> {
+        self.dbsp_epoch.as_ref().map(|epoch| epoch.0.load(Ordering::Relaxed))
+    }
+
+    fn refresh_congruence_epoch(&mut self) {
+        let revision = self.congruence_revision();
+        if self.dbsp_revision != revision {
+            self.reset_congruence();
+            self.dbsp_revision = revision;
+        }
+    }
+
     /// Sets the recursion limit (clamped to the stack's bound, `MAX_DEPTH`).
     pub fn set_recursion_limit(&mut self, n: u32) {
-        self.limit = n.clamp(1, MAX_DEPTH);
+        let limit = n.clamp(1, MAX_DEPTH);
+        if self.limit != limit {
+            self.reset_congruence();
+            self.limit = limit;
+        }
     }
 
     /// The clauses of `env`.
@@ -900,6 +993,45 @@ impl<'a, E: Emit> Solver<'a, E> {
         reads: &mut Vec<Read, Alloc<'a>>,
     ) -> Result<Answer, Stop> {
         self.evaluate_from_opt(tys, src, mode, goal, Some(reads), true)
+    }
+
+    pub(crate) fn evaluate_dbsp<T: Tys, S: FactSource<T>>(
+        &mut self,
+        tys: &mut T,
+        src: &mut S,
+        mode: TypingMode,
+        goal: Goal,
+        reads: &mut Vec<Read, Alloc<'a>>,
+        epoch: &Arc<AtomicU64>,
+        epoch_alloc: Alloc<'a>,
+        stats: &mut DbspSolveStats,
+    ) -> Result<Answer, Stop> {
+        if self.dbsp_epoch.as_ref().is_none_or(|old| !Arc::ptr_eq(&old.0, epoch)) {
+            self.dbsp_epoch = Some(guard(epoch.share(), epoch_alloc));
+            self.dbsp_revision = None;
+        }
+        self.refresh_congruence_epoch();
+        self.dbsp_stats.delta_impls_applied = stats.delta_impls_applied;
+        self.dbsp_stats.invalidated_goals = stats.invalidated_goals;
+        let hits = self.dbsp_stats.congruence_hits;
+        // Local answers and marker proofs implicitly name one immutable fact snapshot.
+        // The DBSP store keeps cross-evaluation answers with explicit read dependencies.
+        self.inputs.discard_answers();
+        self.resps.discard_cached();
+        self.langs = Langs::new();
+        let summaries_off = core::mem::replace(&mut self.scratch.off.summaries, true);
+        self.dbsp_active = true;
+        let result = self.evaluate_from(tys, src, mode, goal, reads);
+        self.dbsp_active = false;
+        self.scratch.off.summaries = summaries_off;
+        self.inputs.discard_answers();
+        self.resps.discard_cached();
+        self.langs = Langs::new();
+        self.marker_reads.clear();
+        self.marker_pool.clear();
+        self.share_verified.clear();
+        stats.congruence_hits += self.dbsp_stats.congruence_hits - hits;
+        result
     }
 
     fn evaluate_from_opt<T: Tys, S: FactSource<T>>(
@@ -1133,10 +1265,14 @@ impl<'a, E: Emit> Solver<'a, E> {
         mut reads: Option<&mut Vec<Read, Alloc<'a>>>,
         stall_reads_only: bool,
     ) -> Result<Answer, Stop> {
+        if !self.dbsp_active && self.dbsp_epoch.take().is_some() {
+            self.refresh_congruence_epoch();
+        }
         self.scratch.stats.evaluations += 1;
         // A recording solver frames every goal (`with_emit_in`), as `why_no` does.
         if !E::ON
             && !self.why_on
+            && !self.dbsp_active
             && let Some(a) = self.fast_path(tys, mode, goal, if stall_reads_only { None } else { reads.as_deref_mut() })
         {
             self.scratch.stats.fast_path += 1;
@@ -1150,7 +1286,9 @@ impl<'a, E: Emit> Solver<'a, E> {
                 let answer = self.apply_root(tys, ans, orig_lo);
                 self.origs.truncate(orig_lo as usize);
                 if let Ok(answer) = answer {
-                    self.remember_marker(tys, mode, goal, answer, reads_lo);
+                    if !self.dbsp_active {
+                        self.remember_marker(tys, mode, goal, answer, reads_lo);
+                    }
                     if let Some(reads) = reads && (!stall_reads_only || matches!(answer, Answer::Maybe(_))) {
                         self.reads.export(reads_lo, reads);
                     }
@@ -1253,7 +1391,7 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// is canonicalized (`canonicalized`). `self.words` holds the canonical words only after a
     /// walk: read them back by `Inputs::words_of`.
     fn input_of<T: Tys>(&mut self, tys: &T, mode: TypingMode, goal: Goal) -> Result<u32, Stop> {
-        let key = if !self.scratch.off.memo { plain_key(tys, mode, goal)? } else { None };
+        let key = if !self.dbsp_active && !self.scratch.off.memo { plain_key(tys, mode, goal)? } else { None };
         if let Some((k, single_orig)) = key
             && let Some(&input) = self.plain.get(&k)
         {
@@ -1342,10 +1480,20 @@ impl<'a, E: Emit> Solver<'a, E> {
         let r = self.drive(tys, src, &mut snaps, &mut probes);
         self.sharing = false;
         let r = match r {
-            Ok(ans) => match self.share_after(&*tys, &*src, ans, root_lo, goal, audit) {
-                Ok(()) => Ok(ans),
-                Err(e) => Err(e),
-            },
+            Ok(ans) => {
+                let shared = self.share_after(&*tys, src, ans, root_lo, goal, audit);
+                if shared.is_ok()
+                    && self.dbsp_active
+                    && !self.why_on
+                    && matches!(goal.pred, Pred::Projection { .. } | Pred::NormalizesTo { .. })
+                    && let Some(entry) = self.inputs.lookup(input, self.limit, true)
+                    && !entry.overflow
+                    && entry.ans == ans
+                {
+                    self.learn_root_projection(src.facts(), input, ans, root_lo, entry.required_depth);
+                }
+                shared.map(|()| ans)
+            }
             Err(e) => Err(e),
         };
         self.share_new.clear();
@@ -1499,17 +1647,153 @@ impl<'a, E: Emit> Solver<'a, E> {
         Ok(())
     }
 
+    fn intern_goal_input(&mut self, input: u32) -> Option<CanonTyId> {
+        if let Some(&id) = self.congruence_inputs.get(&input) {
+            return Some(self.congruence.0.class_id(id));
+        }
+        let mut words = core::mem::replace(&mut self.share_key, Vec::new_in(self.alloc));
+        let alloc = self.alloc;
+        let id = self.key_words(input, &mut words).ok().and_then(|()| {
+            with alloc = alloc { self.congruence.0.intern_canon_goal_key(&words).ok().map(|(id, _)| id) }
+        });
+        self.share_key = words;
+        if let Some(id) = id {
+            let _ = self.congruence_inputs.insert(input, id);
+        }
+        id
+    }
+
+    fn learn_root_projection<F: Facts>(&mut self, facts: &F, input: u32, ans: Ans, root_lo: usize, depth: u32) {
+        let Some(ans) = ans else { return };
+        let mut key = core::mem::replace(&mut self.share_key, Vec::new_in(self.alloc));
+        let mut reads = core::mem::replace(&mut self.share_reads, Vec::new_in(self.alloc));
+        let mut got = core::mem::replace(&mut self.share_got, Taken::new_in(self.alloc));
+        if self.key_words(input, &mut key).is_ok() {
+            got.words.clear();
+            got.words.extend_from_slice(self.resps.words_of(ans));
+            reads.clear();
+            self.reads.export(root_lo, &mut reads);
+            self.learn_projection(facts, &key, self.resps.certainty(ans), &got.words, &reads, depth);
+        }
+        self.share_key = key;
+        self.share_reads = reads;
+        self.share_got = got;
+    }
+
+    fn learn_projection<F: Facts>(
+        &mut self, facts: &F, key: &[u32], certainty: Certainty, response: &[u32], reads: &[Read], depth: u32,
+    ) {
+        // A projection under assumptions, another typing mode or a binder cannot justify a
+        // global equality. Only replayable facts can support an equality used by shared goals.
+        if certainty != Certainty::Yes
+            || !matches!(key, [share::SOLVER_CODE_ID, _, 0, 0, 0, ..])
+            || reads.is_empty()
+            || reads.iter().any(|r| matches!(r.question,
+                Question::ConstHolds(..) | Question::Opaque(_) | Question::OpaqueHidden(_)
+                    | Question::Impls(_, crate::term::Shape::Closure(_) | crate::term::Shape::Coroutine(_))))
+        {
+            return;
+        }
+        let value = if Responses::identity_words(response) {
+            None
+        } else {
+            let Some(value) = Responses::single_value_words(response) else { return };
+            Some(value)
+        };
+        if self.congruence_reads.iter().any(|r| Ask::new(facts).replay(r.question) != Ok(r.digest)) {
+            self.reset_congruence();
+        }
+        let Ok(proof) = u32::try_from(self.congruence_proofs.len()) else { return };
+        let storage = self.alloc;
+        with alloc = storage {
+            let terms = match value {
+                Some(value) => self.congruence.0.intern_goal_projection_value(key, value),
+                None => self.congruence.0.intern_goal_projection(key),
+            };
+            if let Ok(Some((alias, output))) = terms
+                && !self.congruence.0.equiv(alias, output)
+            {
+                let mut premises = guard(CapVec::new(), storage);
+                if self.congruence.0.explain_goal(key, &mut premises.0).is_err()
+                    || value.is_some_and(|value| self.congruence.0.explain_term(value, &mut premises.0).is_err())
+                {
+                    return;
+                }
+                premises.0.sort_unstable();
+                if premises.0.last().is_some_and(|&label| label >= proof) {
+                    return;
+                }
+                let mark = self.congruence.0.checkpoint();
+                let mut depth = depth.saturating_add(1);
+                if self.congruence.0.merge_proven(alias, output, self.congruence_plant, proof).is_ok() {
+                    let start = self.congruence_reads.len();
+                    self.congruence_reads.extend_from_slice(reads);
+                    let mut previous = None;
+                    for &label in premises.0.iter() {
+                        if previous == Some(label) {
+                            continue;
+                        }
+                        previous = Some(label);
+                        let premise = self.congruence_proofs[label as usize];
+                        depth = depth.saturating_add(premise.depth);
+                        for at in premise.reads_lo..premise.reads_hi {
+                            let read = self.congruence_reads[at];
+                            self.congruence_reads.push(read);
+                        }
+                    }
+                    self.congruence_reads[start..].sort_unstable();
+                    let mut end = start;
+                    for at in start..self.congruence_reads.len() {
+                        let read = self.congruence_reads[at];
+                        if end == start || self.congruence_reads[end - 1] != read {
+                            self.congruence_reads[end] = read;
+                            end += 1;
+                        }
+                    }
+                    self.congruence_reads.truncate(end);
+                    self.congruence_proofs.push(ProjectionProof { reads_lo: start, reads_hi: end, depth });
+                    for (winner, loser) in self.congruence.0.merged_classes_since(mark) {
+                        if let Some(input) = self.congruence_keys.remove(&loser)
+                            && !self.congruence_keys.contains_key(&winner)
+                        {
+                            let _ = self.congruence_keys.insert(winner, input);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn rewrite_answer(got: &Taken<'_>) -> bool {
+        matches!(got.ans, Some((Certainty::Yes, _))) && !got.overflow && Responses::identity_words(&got.words)
+    }
+
     /// The root goal `input` looked up in the request's table (share.rs). A hit's read list is
     /// checked against this body's facts first (`share_replay`, "THE SCOPE").
-    fn share_root<T: Tys, S: FactSource<T>>(&mut self, tys: &mut T, src: &mut S, input: u32, goal: Goal, opts: ShareOpts) -> Result<Shared<'a>, Stop> {
+    fn share_root<T: Tys, S: FactSource<T>>(
+        &mut self,
+        tys: &mut T,
+        src: &mut S,
+        input: u32,
+        goal: Goal,
+        opts: ShareOpts,
+    ) -> Result<Shared<'a>, Stop> {
         let vars = self.canon.orig.len() as u32;
         if self.share_refusal(&*tys, goal, vars)?.is_some() {
             // Counted once, where the goal would be put (`share_after`).
             return Ok(Shared::Miss);
         }
+        let rewrite = self.dbsp_active
+            && vars == 0
+            && matches!(goal.pred, Pred::Trait { polarity: Polarity::Positive, .. })
+            && !opts.audit
+            && !opts.one_read_only
+            && !opts.plant_hit_without_read;
+        let projection = matches!(goal.pred, Pred::Projection { .. } | Pred::NormalizesTo { .. });
+        let canonical = if rewrite { self.intern_goal_input(input) } else { None };
         let mut kw = core::mem::replace(&mut self.share_key, Vec::new_in(self.alloc));
         let mut got = core::mem::replace(&mut self.share_got, Taken::new_in(self.alloc));
-        let r = self.share_root_with(tys, src, input, opts, &mut kw, &mut got);
+        let r = self.share_root_with(tys, src, input, opts, canonical, rewrite, projection, &mut kw, &mut got);
         self.share_key = kw;
         self.share_got = got;
         r
@@ -1521,37 +1805,104 @@ impl<'a, E: Emit> Solver<'a, E> {
         src: &mut S,
         input: u32,
         opts: ShareOpts,
+        canonical: Option<CanonTyId>,
+        rewrite: bool,
+        projection: bool,
         kw: &mut Vec<u32, Alloc<'a>>,
         got: &mut Taken<'a>,
     ) -> Result<Shared<'a>, Stop> {
         self.key_words(input, kw)?;
-        let digest = share::key_digest(kw);
+        let key = GoalKey { digest: share::key_digest(kw), words: kw };
+        let mut digest = key.digest;
         got.clear();
-        let found = match src.goals() {
-            Some(table) => table.get(GoalKey { digest, words: &kw[..] }, &mut |g| got.fill(g)),
-            None => return Ok(Shared::Miss),
-        };
-        let found = match found {
+        let Some(table) = src.goals() else { return Ok(Shared::Miss) };
+        let exact = match table.get(key, &mut |g| got.fill(g)) {
             Ok(found) => found,
             Err(ShareRefused::Collision { digest }) => return Err(Stop::Error(SolveError::Share(ShareError::Collision { digest }))),
             Err(ShareRefused::Full { .. }) => false,
         };
-        if !found {
-            return Ok(Shared::Miss);
+        let rewritten = !exact;
+        if rewritten {
+            let Some(class) = canonical else { return Ok(Shared::Miss) };
+            let Some(&representative) = self.congruence_keys.get(&class) else {
+                return Ok(Shared::Miss);
+            };
+            if !rewrite
+                || !matches!(key.words, [share::SOLVER_CODE_ID, _, 0, 0, 0, ..])
+                || self.congruence_reads.is_empty()
+                || representative == input
+            {
+                return Ok(Shared::Miss);
+            }
+            let mut words = Vec::new_in(self.alloc);
+            self.key_words(representative, &mut words)?;
+            digest = share::key_digest(&words);
+            let rep = GoalKey { digest, words: &words };
+            match table.get(rep, &mut |g| got.fill(g)) {
+                Ok(true) => {}
+                Ok(false) | Err(ShareRefused::Full { .. }) => return Ok(Shared::Miss),
+                Err(ShareRefused::Collision { digest }) => return Err(Stop::Error(SolveError::Share(ShareError::Collision { digest }))),
+            }
+            // Read replay validates the fact scope. A rewritten proof must be a complete
+            // ground success at the requested depth, with no bindings or deferred obligations.
+            if !Self::rewrite_answer(got) {
+                return Ok(Shared::Miss);
+            }
+            let storage = self.alloc;
+            let mut proof = guard(CapVec::new(), storage);
+            let explains = with alloc = storage {
+                self.congruence.0.explain_goal(key.words, &mut proof.0) == Ok(class)
+                    && self.congruence.0.explain_goal(rep.words, &mut proof.0) == Ok(class)
+            };
+            if !explains || proof.0.is_empty() {
+                return Ok(Shared::Miss);
+            }
+            proof.0.sort_unstable();
+            let mut previous = None;
+            for &label in proof.0.iter() {
+                if previous == Some(label) {
+                    continue;
+                }
+                previous = Some(label);
+                let Some(proof) = self.congruence_proofs.get(label as usize) else {
+                    return Ok(Shared::Miss);
+                };
+                // Charge the projection subproofs to the representative's required depth.
+                got.required_depth = got.required_depth.saturating_add(proof.depth);
+                got.reads.extend_from_slice(&self.congruence_reads[proof.reads_lo..proof.reads_hi]);
+            }
+            if got.required_depth >= self.limit {
+                return Ok(Shared::Miss);
+            }
         }
         let plant = opts.plant_hit_without_read;
         let record_ids = !opts.one_read_only && !plant && !opts.audit;
+        let replay_mode = if rewritten { share::ReplayMode::Standard } else { opts.replay };
         let mut ids = core::mem::replace(&mut self.share_ids, Vec::new_in(self.alloc));
         ids.clear();
+        let representative_reads_digest = got.reads_digest;
+        if rewritten {
+            got.reads.sort_unstable();
+            got.reads.dedup();
+            got.reads_digest = share::reads_digest(&got.reads);
+        }
         // THE SCOPE: the entry is taken only if every fact it read answers the same digest in
         // this body's facts (filled where they lack one, as solving the goal here would).
         if !opts.one_read_only {
-            let replayed = self.share_replay(tys, src, &got.reads, opts.replay, record_ids, &mut ids);
+            let replayed = match self.share_replay(tys, src, &got.reads, replay_mode, record_ids, &mut ids) {
+                Err(Stop::Need(_)) if self.dbsp_active => Ok(false),
+                replayed => replayed,
+            };
             match replayed {
                 Ok(true) => {}
                 Ok(false) => {
                     self.share_ids = ids;
                     self.count_refused(Refuse::Scope);
+                    if rewritten {
+                        self.reset_congruence();
+                    } else {
+                        src.forget_stale_shared_goal(digest);
+                    }
                     return Ok(Shared::Miss);
                 }
                 Err(e) => {
@@ -1560,8 +1911,33 @@ impl<'a, E: Emit> Solver<'a, E> {
                 }
             }
         }
+        if let Some(id) = canonical
+            && exact
+            && Self::rewrite_answer(got)
+        {
+            let _ = self.congruence_keys.insert(id, input);
+        }
+        if rewritten {
+            let ans = got.ans.map(|(certainty, via)| SharedAns { certainty, via, words: &got.words });
+            let derived = SharedGoal {
+                ans,
+                required_depth: got.required_depth,
+                overflow: false,
+                reads: &got.reads,
+                reads_digest: got.reads_digest,
+            };
+            match src.put_shared_goal(key, derived) {
+                Ok(true) => self.scratch.stats.shared_puts += 1,
+                Ok(false) => self.scratch.stats.shared_present += 1,
+                Err(ShareRefused::Full { .. }) => self.count_refused(Refuse::Full),
+                Err(ShareRefused::Collision { digest }) => {
+                    self.share_ids = ids;
+                    return Err(Stop::Error(SolveError::Share(ShareError::Collision { digest })));
+                }
+            }
+        }
         self.scratch.stats.shared_hits += 1;
-        self.share_hits.push(GoalHit { key: digest, reads_digest: got.reads_digest });
+        self.share_hits.push(GoalHit { key: digest, reads_digest: representative_reads_digest });
         if opts.audit {
             self.share_ids = ids;
             // THE AUDIT: the hit is solved again by the caller (`evaluate_root`), the fresh
@@ -1576,7 +1952,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             None => None,
         };
         if record_ids {
-            if matches!(opts.replay, share::ReplayMode::Standard) {
+            if matches!(replay_mode, share::ReplayMode::Standard) {
                 for &r in got.reads.iter() {
                     ids.push(self.reads.intern(r)?);
                 }
@@ -1589,12 +1965,18 @@ impl<'a, E: Emit> Solver<'a, E> {
             let lo = self.reads.lo;
             self.reads.seg.extend(lo, &ids)?;
         }
-        if !opts.one_read_only {
+        if !opts.one_read_only && !rewritten {
             // Into this solver's own cache, applicable only with an empty stack (its nested
             // goals are not known here): the next root ask of it is this solver's hit.
             self.inputs.insert(input, self.limit, got.overflow, ans, got.required_depth, &[], true, &ids)?;
         }
+        if self.dbsp_active && exact && projection && !opts.one_read_only && !got.overflow && let Some((certainty, _)) = got.ans {
+            self.learn_projection(src.facts(), key.words, certainty, &got.words, &got.reads, got.required_depth);
+        }
         self.share_ids = ids;
+        if rewritten {
+            self.dbsp_stats.congruence_hits += 1;
+        }
         Ok(Shared::Hit(ans))
     }
 
@@ -1676,8 +2058,8 @@ impl<'a, E: Emit> Solver<'a, E> {
 
     /// After a root finished: each final goal of its solve put in the request's table, and the
     /// audit's comparison when the root was a hit solved again.
-    fn share_after<T: Tys, S: FactSource<T>>(&mut self, tys: &T, src: &S, root_ans: Ans, root_lo: usize, goal: Goal, audit: Option<Audit<'a>>) -> Result<(), Stop> {
-        let Some(table) = src.goals() else { return Ok(()) };
+    fn share_after<T: Tys, S: FactSource<T>>(&mut self, tys: &T, src: &mut S, root_ans: Ans, root_lo: usize, goal: Goal, audit: Option<Audit<'a>>) -> Result<(), Stop> {
+        let Some(opts) = src.goals().map(|table| table.opts()) else { return Ok(()) };
         let pending = core::mem::take(&mut self.share_refused_pending);
         let s = &mut self.scratch.stats;
         s.shared_refused += pending[0] + pending[1] + pending[2] + pending[3] + pending[4] + pending[5];
@@ -1690,17 +2072,18 @@ impl<'a, E: Emit> Solver<'a, E> {
         let news = core::mem::replace(&mut self.share_new, Vec::new_in(self.alloc));
         let mut kw = core::mem::replace(&mut self.share_key, Vec::new_in(self.alloc));
         let mut rs = core::mem::replace(&mut self.share_reads, Vec::new_in(self.alloc));
-        let r = self.share_after_with(tys, table, &news, root_ans, root_lo, goal, audit, &mut kw, &mut rs);
+        let r = self.share_after_with(tys, src, opts, &news, root_ans, root_lo, goal, audit, &mut kw, &mut rs);
         self.share_new = news;
         self.share_key = kw;
         self.share_reads = rs;
         r
     }
 
-    fn share_after_with<T: Tys>(
+    fn share_after_with<T: Tys, S: FactSource<T>>(
         &mut self,
         tys: &T,
-        table: &dyn share::GoalShare,
+        src: &mut S,
+        opts: ShareOpts,
         news: &[NewGoal],
         root_ans: Ans,
         root_lo: usize,
@@ -1727,7 +2110,7 @@ impl<'a, E: Emit> Solver<'a, E> {
                 Some(share::AuditMiss::Answer)
             } else if fresh != a.reads_digest {
                 Some(share::AuditMiss::EntryReads)
-            } else if !table.opts().one_read_only && a.hit_reads != fresh {
+            } else if !opts.one_read_only && a.hit_reads != fresh {
                 Some(share::AuditMiss::HitReads)
             } else {
                 None
@@ -1768,6 +2151,7 @@ impl<'a, E: Emit> Solver<'a, E> {
             }
             self.key_words(n.input, kw)?;
             let key = GoalKey { digest: share::key_digest(&kw[..]), words: &kw[..] };
+            let Some(table) = src.goals() else { break };
             match table.contains(key) {
                 Ok(true) => {
                     self.scratch.stats.shared_present += 1;
@@ -1785,7 +2169,21 @@ impl<'a, E: Emit> Solver<'a, E> {
             rs.dedup();
             let reads_digest = share::reads_digest(rs);
             let ans = n.entry.ans.map(|id| SharedAns { certainty: self.resps.certainty(id), via: self.resps.via(id), words: self.resps.words_of(id) });
-            let put = table.put(key, SharedGoal { ans, required_depth: n.entry.required_depth, overflow: n.overflow, reads: &rs[..], reads_digest });
+            let put = src.put_shared_goal(key, SharedGoal {
+                ans,
+                required_depth: n.entry.required_depth,
+                overflow: n.overflow,
+                reads: &rs[..],
+                reads_digest,
+            });
+            if self.dbsp_active
+                && matches!(put, Ok(true))
+                && !n.overflow
+                && ans.is_some_and(|ans| ans.certainty == Certainty::Yes && Responses::identity_words(ans.words))
+                && let Some(id) = self.intern_goal_input(n.input)
+            {
+                let _ = self.congruence_keys.insert(id, n.input);
+            }
             match put {
                 Ok(true) => self.scratch.stats.shared_puts += 1,
                 Ok(false) => self.scratch.stats.shared_present += 1,
@@ -3305,9 +3703,6 @@ fn const_holds<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cond: Def, args: cra
         crate::facts::ConstHolds::False | crate::facts::ConstHolds::Error => Step::No,
     })
 }
-
-#[allow(dead_code)]
-fn unused(_: Flags) {}
 
 /// The sort and shape of one argument of a refused goal.
 fn arg_shape<T: Tys>(tys: &T, t: Ty) -> crate::error::ArgShape {

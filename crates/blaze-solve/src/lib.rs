@@ -21,11 +21,14 @@ extern crate std;
 
 pub mod assembly;
 pub mod canon;
+pub mod congruence;
+pub mod dbsp_impls;
 pub mod error;
 pub mod eval;
 pub mod facts;
 pub mod fold;
 pub mod fulfill;
+mod guarded;
 pub mod object_shape;
 pub mod prefilter;
 pub mod readlog;
@@ -53,8 +56,19 @@ pub mod testing;
 mod tests;
 
 pub use assembly::{Clause, EnvId, Goal};
+pub use dbsp_impls::{DbspImplIndex, DbspSolverState};
 pub use error::{SolveError, Stop};
 pub use eval::{Answer, Solver};
 pub use facts::{Facts, Read, Source, Stopping};
 pub use term::{Abi, Certainty, Def, FnPtrHeader, Pred, Safety, Ty, TyKind, TypingMode};
 pub use tys::Tys;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DbspSolveStats {
+    /// Consolidated nonzero impl changes integrated into the index.
+    pub delta_impls_applied: u64,
+    /// Distinct cached goals invalidated by impl deltas, counted per batch.
+    pub invalidated_goals: u64,
+    /// Answers reused under a different key by replaying a congruence proof.
+    pub congruence_hits: u64,
+}

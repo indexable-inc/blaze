@@ -1194,10 +1194,7 @@ impl World {
                     list.iter().map(|d| prefilter::fingerprint_impl(portable, self.impls[d].args)).collect();
                 let mut columns = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
                 let stride = prefilter::columns_of(&fps, &mut columns);
-                let digest = list
-                    .iter()
-                    .fold(blaze_hash::Fnv1a64::from_state(0x51), |h, d| h.word(self.impls[d].digest))
-                    .get();
+                let digest = prefilter::bucket_digest(list.iter().zip(&fps).map(|(&d, fp)| (d, self.impls[&d].digest, fp)));
                 self.buckets.insert((tr, s), Bucket { impls: list, columns, stride, digest });
             }
         }
