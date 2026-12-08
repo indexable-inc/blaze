@@ -1507,6 +1507,7 @@ fn staged_case_id(
         .part(dt.edition.as_str().as_bytes())
         .part(&toolchain.0)
         .part(&[u8::from(flags.allow_unsafe)])
+        .part(&[u8::from(flags.no_reflect_patches)])
         .part(flags.target.unwrap_or("").as_bytes())
         .part(&deadline_ms.to_le_bytes());
     match &dt.kind {
@@ -1840,6 +1841,9 @@ fn execute_single_doctest(
     }
     if flags.allow_unsafe {
         argv.push("--allow-unsafe".to_owned());
+    }
+    if flags.no_reflect_patches {
+        argv.push("--no-reflect-patches".to_owned());
     }
     if flags.offline {
         argv.push("--offline".to_owned());

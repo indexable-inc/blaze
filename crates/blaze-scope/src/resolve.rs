@@ -4583,17 +4583,20 @@ enum PrepCall<'r, 'a> {
 enum ParCallResult<'a> {
     Serial,
     Empty {
+        kept: crate::expansions::KeptPar<'a>,
         notes: AVec<'a, NamesNote<'a>>,
         eager_checked: AVec<'a, &'a str>,
         called_seen: bool,
     },
     Failed {
+        kept: crate::expansions::KeptPar<'a>,
         notes: AVec<'a, NamesNote<'a>>,
         last: Option<ExpandNote<'a>>,
         env_first: Option<&'a str>,
         eager_checked: AVec<'a, &'a str>,
     },
     Ready {
+        kept: crate::expansions::KeptPar<'a>,
         src: CallSrc<'a>,
         decls: DeclsBuilder<'a, &'a str>,
         made: &'a ExpansionText<'a>,
@@ -4710,13 +4713,13 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
 }
 
 impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
-    /// Expands a deterministic wave of simultaneously-ready macro calls. When `requests.len() >= 4`
+    /// Expands a deterministic wave of simultaneously-ready macro calls. When `requests.len() >= 2`
     /// and a thread-safe `parallel_bump` with `par_workers > 1` is available, runs the pure
     /// expansion/rendering/outlining/lowering phase concurrently across workers via `par.map`,
     /// then commits all results into `Run` sequentially in exact `requests` order (rule 25).
     fn expand_batch<P: Par>(&self, requests: &[(ItemKey, Def)], par: &P, opts: &ResolveOpts<'a>) {
         let par_bump = match opts.parallel_bump {
-            Some(pb) if opts.par_workers > 1 && requests.len() >= 4 && !self.base.kept.keeps() => pb,
+            Some(pb) if opts.par_workers > 1 && requests.len() >= 2 => pb,
             _ => {
                 for &(call, def) in requests {
                     self.expand_call(call, def);
@@ -4725,7 +4728,6 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
             }
         };
         (self.mark)(crate::task::Stage::Expand);
-        let par_alloc = par_bump.alloc();
         let home = self.base.alloc;
         let crate_env = self.base.sources.crate_env(self.base.index);
         let own_proc_key = self.base.sources.proc_macro_key(self.base.index);
@@ -4849,7 +4851,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                             base_shadowed_slice,
                             attr_plant,
                             attr_order,
-                            scratch.alloc(),
+                            scratch,
                             par_bump,
                         ));
                     });
@@ -4862,7 +4864,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                             base_shadowed_slice,
                             attr_plant,
                             attr_order,
-                            par_alloc,
+                            Arena::of(par_bump),
                             par_bump,
                         )
                     })
@@ -4912,14 +4914,16 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
             }
             match res {
                 ParCallResult::Serial => {}
-                ParCallResult::Empty { notes, .. } => {
+                ParCallResult::Empty { notes, kept, .. } => {
+                    self.base.kept.commit(kept);
                     if !notes.is_empty() {
                         self.run.extend_notes(notes);
                     }
                     let expansion = Expansion::from_decls(DeclsBuilder::new_in(home), None, self.base.bump);
                     self.run.expansions.insert(shard_of_item_key(call), call, expansion);
                 }
-                ParCallResult::Failed { notes, last, env_first, .. } => {
+                ParCallResult::Failed { notes, last, env_first, kept, .. } => {
+                    self.base.kept.commit(kept);
                     if !notes.is_empty() {
                         self.run.extend_notes(notes);
                     }
@@ -4928,7 +4932,8 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     let expansion = Expansion::from_refusal(refused, last.map(|n| (n, env_first)), self.base.bump);
                     self.run.expansions.insert(shard_of_item_key(call), call, expansion);
                 }
-                ParCallResult::Ready { src, decls, made, column, out, mods, mut bodies, tokens, synthetic_blocks, notes, .. } => {
+                ParCallResult::Ready { src, decls, made, column, out, mods, mut bodies, tokens, synthetic_blocks, notes, kept, .. } => {
+                    self.base.kept.commit(kept);
                     if !notes.is_empty() {
                         self.run.extend_notes(notes);
                     }
@@ -4991,8 +4996,30 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
 }
 
 /// Pure, thread-safe expansion of one macro call during Phase 2 of wave-batched expansion.
-/// Working temporaries live in per-worker `alloc` (reset after each call); outputs that outlive
-/// the call live in `par_bump` (thread-safe `Root`, lifetime `'a`).
+fn expansion_keyable(body: MacroBody<'_>, shape: CallShape, runner: Option<CrateItemKey>) -> bool {
+    match body {
+        MacroBody::Rules(_) | MacroBody::Macro2 { .. } => true,
+        MacroBody::BuiltinDerive { .. } => shape == CallShape::Derive,
+        MacroBody::Proc { .. } => runner.is_some(),
+        MacroBody::BuiltinFn(_) | MacroBody::BuiltinOther(_) => false,
+    }
+}
+
+fn kept_call_key(
+    kept: &crate::expansions::KeptExpansions<'_, '_>,
+    own_key: blaze_expand::CallKey,
+    def: &MacroDefinition<'_>,
+    call: &Call<'_>,
+) -> blaze_expand::CallKey {
+    match kept.planted() {
+        crate::expansions::Planted::None => own_key,
+        crate::expansions::Planted::KeyWithoutTheDefinition => {
+            blaze_expand::call_key_of(blaze_expand::MacroContent(ContentId([0; 32])), def.site(), call)
+        }
+    }
+}
+
+/// Working temporaries live in per-worker scratch. Outputs live in the shared bump.
 #[expect(clippy::too_many_arguments, reason = "parallel macro expansion inputs, each named")]
 fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     base: &Base<'_, 'a, S>,
@@ -5002,9 +5029,12 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     base_shadowed: &[&'a str],
     attr_plant: AttrPlant,
     attr_order: AttrOrder,
-    alloc: Alloc<'_>,
+    scratch: Arena<'_>,
     par_bump: Bump<'a>,
 ) -> ParCallResult<'a> {
+    use crate::expansions::{KeptPar, Lookup};
+
+    let alloc = scratch.alloc();
     let par_alloc = par_bump.alloc();
     let call = in_call.call;
     let src = in_call.src;
@@ -5015,6 +5045,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     let mut last: Option<ExpandNote<'a>> = None;
     let eager_checked_cell: core::cell::RefCell<AVec<'a, &'a str>> = core::cell::RefCell::new(AVec::new_in(par_alloc));
     let refused_env = crate::refused::EnvRefusal::new_in(par_bump);
+    let pending = core::cell::Cell::new(KeptPar::None);
 
     let format_args_builtin = matches!(
         mac.body,
@@ -5026,7 +5057,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     );
     if src.kind == CallShape::FnLike && in_call.in_block {
         if matches!(mac.body, MacroBody::BuiltinFn(name) if LITERAL_BUILTINS.iter().any(|b| *b == name)) {
-            return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
+            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
         }
         let def_may = match mac.body {
             MacroBody::Rules(rules) => Some(run.prepares.may_declare(def_key, &[rules])),
@@ -5045,14 +5076,14 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
             blaze_zir::nested::may_declare(src.input)
         };
         if def_may == Some(false) && !input_may {
-            return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
+            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: false };
         }
     }
 
     let fail_with = |note_val: ExpandNote<'a>, notes: &mut AVec<'a, NamesNote<'a>>, last: &mut Option<ExpandNote<'a>>, eager_checked: AVec<'a, &'a str>| {
         *last = Some(note_val);
         notes.push(NamesNote::Expand { call, at: Some(src.loc), note: note_val });
-        ParCallResult::Failed { notes: core::mem::replace(notes, AVec::new_in(par_alloc)), last: *last, env_first: refused_env.first(), eager_checked }
+        ParCallResult::Failed { kept: pending.get(), notes: core::mem::replace(notes, AVec::new_in(par_alloc)), last: *last, env_first: refused_env.first(), eager_checked }
     };
 
     let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
@@ -5098,7 +5129,16 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
 
     let cfg_atom = |name: &str, value: Option<&str>| base.cfg.atoms().binary_search(&(name, value)).is_ok();
-    let atom = &mut |name: &str, value: Option<&str>| Ok::<bool, Infallible>(cfg_atom(name, value));
+    let keyed = base.kept.keeps() && expansion_keyable(mac.body, src.kind, in_call.runner);
+    let mut asked = blaze_expand::kept::Asked::new_in(alloc);
+    let mut asked_fits = true;
+    let atom = &mut |name: &str, value: Option<&str>| {
+        let answer = cfg_atom(name, value);
+        if keyed && asked.push(name, value, answer).is_err() {
+            asked_fits = false;
+        }
+        Ok::<bool, Infallible>(answer)
+    };
     let (args, item): (Option<TokenStream<'_>>, TokenStream<'_>);
     let derive_facts;
     let call_of = match src.kind {
@@ -5158,7 +5198,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::Derive => {
             let mut derives = match ItemAttrs::new(input).with_cfg_version(base.cfg.cfg_version_enabled()).derives(atom) {
                 Ok(Some(derives)) => derives,
-                Ok(None) => return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
+                Ok(None) => return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
                 Err(error) => return fail_with(ExpandNote::ItemAttrs { macro_name: mac.name, error }, &mut notes, &mut last, eager_checked_cell.into_inner()),
             };
             let named = match lex(src.name, edition, alloc) {
@@ -5182,8 +5222,9 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
 
     let own_key = blaze_expand::call_key(def.def(), &call_of);
+    let call_key = keyed.then(|| kept_call_key(base.kept, own_key, def.def(), &call_of));
     let needs_serial = core::cell::Cell::new(false);
-    let par_host = ParHost {
+    let par_host = || ParHost {
         cfg: base.cfg,
         crate_env,
         file: shown(in_call.file_path, base.shown_from),
@@ -5196,6 +5237,28 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         alloc: par_alloc,
         needs_serial: &needs_serial,
     };
+    let mut found = None;
+    if let Some(key) = call_key {
+        match base.kept.lookup(key, mac.name, cfg_atom, |expansion| {
+            expansion.reads.askable().ok()?;
+            let held = match base.script {
+                Some(out) => expansion.reads.hold(&ScriptCx { inner: par_host(), out }, edition, alloc),
+                None => expansion.reads.hold(&par_host(), edition, alloc),
+            };
+            held.ok().map(|held| held == blaze_expand::Held::Holds)
+        }, par_alloc) {
+            Lookup::Missing => {}
+            Lookup::Moved => pending.set(KeptPar::Moved),
+            Lookup::Found { earlier_idx, expansion } => {
+                pending.set(KeptPar::Found { key, earlier_idx });
+                found = Some(expansion);
+            }
+            Lookup::Serial => return ParCallResult::Serial,
+        }
+    }
+    let expansion = if let Some(expansion) = found {
+        expansion
+    } else {
     let shadowed = |name: &str| {
         eager_checked_cell.borrow_mut().push(par_bump.alloc_str(name));
         base_shadowed.binary_search(&name).is_ok()
@@ -5217,10 +5280,10 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
     let expanded = match base.script {
         Some(out) => {
-            let script_host = ScriptCx { inner: par_host, out };
+            let script_host = ScriptCx { inner: par_host(), out };
             eager.expand(def, &call_of, &crate::refused::Watched { inner: &script_host, env: &refused_env })
         }
-        None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host, env: &refused_env }),
+        None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host(), env: &refused_env }),
     };
     if needs_serial.get() {
         return ParCallResult::Serial;
@@ -5233,6 +5296,14 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
             }
             return fail_with(why, &mut notes, &mut last, eager_checked_cell.into_inner());
         }
+    };
+    if base.kept.keeps() {
+        pending.set(crate::expansions::encode(
+            call_key, matches!(pending.get(), KeptPar::Moved), &asked, asked_fits,
+            &expansion, def.def(), &call_of, scratch, par_bump,
+        ));
+    }
+    expansion
     };
 
     if let Some(failed) = blaze_expand::Failed::of(&expansion, par_bump) {
@@ -5315,14 +5386,14 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     let mut pre_block_items: Option<(AString<'_>, AVec<'_, crate::crate_roots::Copied>, AVec<'_, u32>)> = None;
     if in_call.in_block && projected.has_surface_errors() {
         match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
-            Ok(None) => return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
+            Ok(None) => return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true },
             Ok(Some((items, copies, synthetic_blocks))) => {
                 pre_block_items = Some((items, copies, synthetic_blocks));
             }
             Err(refused) => {
                 let not_items = ExpandNote::NotItems { macro_name: mac.name, message: refused.message() };
                 notes.push(NamesNote::Expand { call, at: Some(src.loc), note: not_items });
-                return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
+                return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
             }
         }
     }
@@ -5383,7 +5454,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         if let Some(error) = again.outline.errors().first() {
             let not_items = ExpandNote::NotItems { macro_name: mac.name, message: again.outline.message(error) };
             notes.push(NamesNote::Expand { call, at: Some(src.loc), note: not_items });
-            return ParCallResult::Empty { notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
+            return ParCallResult::Empty { kept: pending.get(), notes, eager_checked: eager_checked_cell.into_inner(), called_seen: true };
         }
         (rendered_text, items, again, column, Some(copies), AVec::from_slice_in(&syn_blocks, par_alloc))
     } else {
@@ -5459,6 +5530,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     let tokens = if !mods.is_empty() || !bodies.is_empty() { Some(get_tokens()) } else { cached_tokens.get().copied() };
     let decls = core::mem::replace(&mut out.decls, DeclsBuilder::new_in(par_alloc));
     ParCallResult::Ready {
+        kept: pending.get(),
         src,
         decls,
         made,
@@ -6883,13 +6955,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     if kept.keeps() {
         part(ExpandPart::Kept, mac.name, src.input.len());
     }
-    let keyed = kept.keeps()
-        && match mac.body {
-            MacroBody::Rules(_) | MacroBody::Macro2 { .. } => true,
-            MacroBody::BuiltinDerive { .. } => src.kind == CallShape::Derive,
-            MacroBody::Proc { .. } => runner.is_some(),
-            MacroBody::BuiltinFn(_) | MacroBody::BuiltinOther(_) => false,
-        };
+    let keyed = kept.keeps() && expansion_keyable(mac.body, src.kind, runner);
     part(ExpandPart::Define, mac.name, 0);
     let written;
     let def: Kept<'_> = match run.prepares.get(def_key).filter(|_| declarative) {
@@ -7079,38 +7145,24 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // tokens (as the body layer seals them, blaze-zir `body/by_name.rs`): every call has it, kept
     // or not, so a mark names the expansion it came from.
     let own_key = blaze_expand::call_key(def.def(), &call_of);
-    let call_key = keyed.then(|| match kept.planted() {
-        crate::expansions::Planted::None => own_key,
-        crate::expansions::Planted::KeyWithoutTheDefinition => {
-            blaze_expand::call_key_of(blaze_expand::MacroContent(blaze_id::ContentId([0; 32])), def.def().site(), &call_of)
-        }
-    });
+    let call_key = keyed.then(|| kept_call_key(kept, own_key, def.def(), &call_of));
     // A kept expansion is taken when its read list is answered today as it was: each cfg atom
     // the item walk asked, then each read the expansion made.
     let mut found: Option<blaze_expand::Expansion<'_>> = None;
     if let Some(key) = call_key {
-        let entry = kept.find(&key).unwrap_or_else(|e| panic!("the kept expansion of a call of `{}` did not open: {e}", mac.name));
-        if let Some((index, entry)) = entry {
-            let mut taken = None;
-            if entry.asked().all(|asked| cfg_atom(asked.name, asked.value) == asked.answer) {
-                let expansion = entry.expansion(alloc).unwrap_or_else(|e| panic!("the kept expansion of a call of `{}` did not read: {e}", mac.name));
-                let held = match base.script {
-                    _ if expansion.reads.list().is_empty() => Ok(blaze_expand::Held::Holds),
-                    Some(out) => expansion.reads.hold(&ScriptCx { inner: host(), out }, edition, alloc),
-                    None => expansion.reads.hold(&host(), edition, alloc),
-                };
-                // A read that cannot be asked today is no answer: the call is expanded, and
-                // says so itself.
-                if held == Ok(blaze_expand::Held::Holds) {
-                    taken = Some(expansion);
-                }
-            }
-            match taken {
-                Some(expansion) => {
-                    kept.found(key, index);
-                    found = Some(expansion);
-                }
-                None => kept.moved(),
+        use crate::expansions::Lookup;
+        match kept.lookup(key, mac.name, cfg_atom, |expansion| {
+            let held = match base.script {
+                Some(out) => expansion.reads.hold(&ScriptCx { inner: host(), out }, edition, alloc),
+                None => expansion.reads.hold(&host(), edition, alloc),
+            };
+            Some(held == Ok(blaze_expand::Held::Holds))
+        }, alloc) {
+            Lookup::Missing => {}
+            Lookup::Moved | Lookup::Serial => kept.moved(),
+            Lookup::Found { earlier_idx, expansion } => {
+                kept.found(key, earlier_idx);
+                found = Some(expansion);
             }
         }
     }
@@ -7170,26 +7222,13 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         }
     };
     // Kept for the crate's next solve, unless a read of it cannot be asked again.
-    match call_key {
-        Some(key) => {
+    if kept.keeps() {
+        if call_key.is_some() {
             part(ExpandPart::Keep, mac.name, expansion.tokens.len());
-            let entry = match expansion.reads.askable() {
-                // The entry's token record counts origins in record tokens of the call's sources.
-                Ok(()) if asked_fits => {
-                    let sources = blaze_expand::SourceIndexes::of(def.def(), &call_of, alloc);
-                    blaze_expand::kept::write_entry(arena, &asked, &expansion, &sources.maps()).ok()
-                }
-                _ => None,
-            };
-            // Written in the call's work, kept at its exact size: an entry grows as it is
-            // written, and its growth stays behind in the scratch, never in `home`.
-            match entry {
-                Some(entry) => kept.made(key, home_bump.alloc_slice_copy(&entry[..])),
-                None => kept.unkept(),
-            }
         }
-        None if kept.keeps() => kept.unkept(),
-        None => {}
+        kept.commit(crate::expansions::encode(
+            call_key, false, &asked, asked_fits, &expansion, def.def(), &call_of, arena, home_bump,
+        ));
     }
     expansion
     }
@@ -8438,11 +8477,21 @@ pub(crate) mod parallel_determinism_tests {
         workers: usize,
         in_map: AtomicUsize,
         map_calls: AtomicUsize,
+        stage: AtomicUsize,
+        par_waves: AtomicUsize,
+        two_call_waves: AtomicUsize,
     }
 
     impl ThreadPar {
         pub(crate) fn new(workers: usize) -> Self {
-            Self { workers, in_map: AtomicUsize::new(0), map_calls: AtomicUsize::new(0) }
+            Self {
+                workers,
+                in_map: AtomicUsize::new(0),
+                map_calls: AtomicUsize::new(0),
+                stage: AtomicUsize::new(crate::task::Stage::Try as usize),
+                par_waves: AtomicUsize::new(0),
+                two_call_waves: AtomicUsize::new(0),
+            }
         }
     }
 
@@ -8467,14 +8516,24 @@ pub(crate) mod parallel_determinism_tests {
     unsafe impl<F, T> Sync for RawMap<F, T> {}
 
     impl Par for ThreadPar {
+        fn stage(&self, stage: crate::task::Stage) {
+            self.stage.store(stage as usize, Ordering::Relaxed);
+        }
+
         fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
-            if self.workers <= 1 || n < 4 {
+            if self.workers <= 1 || n < 2 {
                 for i in 0..n {
                     out.push(f(i));
                 }
                 return;
             }
             self.map_calls.fetch_add(1, Ordering::Relaxed);
+            if self.stage.load(Ordering::Relaxed) == crate::task::Stage::Expand as usize {
+                self.par_waves.fetch_add(1, Ordering::Relaxed);
+                if n == 2 {
+                    self.two_call_waves.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let slot_root = Root::new(RootOpts::TEST_ARENA).expect("slot root");
             let mut slots: blaze_own::Vec<UnsafeCell<Option<T>>, _> = blaze_own::Vec::with_capacity_in(n, slot_root.shared());
             slots.resize_with(n, || UnsafeCell::new(None));
@@ -8525,6 +8584,107 @@ pub(crate) mod parallel_determinism_tests {
     impl<'a> SourceTexts<'a> for FixtureSources<'a> {
         fn read(&self, _krate: usize, path: &str) -> Option<&'a str> {
             self.0.iter().find(|(p, _)| *p == path).map(|(_, t)| *t)
+        }
+    }
+
+    #[test]
+    fn parallel_macro_waves_keep_the_same_cold_and_warm_records() {
+        use blaze_ids::producer::{Expander, Producers};
+
+        const BUILTINS: &str = "
+#![no_core]
+#![feature(no_core, rustc_attrs, decl_macro)]
+#[rustc_builtin_macro]
+pub macro Debug($item:item) {}
+#[rustc_builtin_macro]
+pub macro Clone($item:item) {}
+#[rustc_builtin_macro]
+pub macro PartialEq($item:item) {}
+#[rustc_builtin_macro]
+pub macro global_allocator($item:item) {}
+";
+        const MIXED: &str = "
+#[derive(Debug, Clone, PartialEq)]
+pub struct Triple { #[cfg(on)] a: u8, b: u8 }
+#[macro_export]
+macro_rules! exported { () => { pub struct Exported; }; }
+mod local {
+    macro_rules! make { ($name:ident) => { pub struct $name; }; }
+    make!(Local);
+    make!(Other);
+}
+exported!();
+#[global_allocator]
+static ALLOC: Triple = Triple { a: 1, b: 2 };
+";
+        const TWO: &str = "#[derive(Debug, Clone)] pub struct Pair(u8);";
+        let holder = Root::new(RootOpts::TEST_ARENA).expect("record arena");
+        let holder_alloc = holder.shared();
+        let producer = Producers::for_tests(b"parallel kept waves").get::<Expander>();
+
+        for (fixture, expected_keys) in [(MIXED, 6), (TWO, 2)] {
+            let source = blaze_own::format_in!(holder_alloc, "{BUILTINS}{fixture}");
+            let files = [("/pkg/src/lib.rs", source.as_str())];
+            let sources = FixtureSources(&files);
+            let input = CrateInput {
+                name: "parallel_kept",
+                key: CrateItemKey(ContentId::of("parallel kept waves", b"crate")),
+                edition: Edition::E2021,
+                implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+                root: files[0].0,
+                shown_from: "/pkg",
+                features: &[],
+                deps: &[],
+                cfg: &[("on", None)],
+                script: None,
+            };
+            let solve = |workers, earlier: Option<&[u8]>| {
+                let frame = Frame::new(Tag::Nameres).expect("names frame");
+                let erased = Erased::new(&frame);
+                let bump = erased.bump();
+                let alloc = bump.alloc();
+                let shared = TestSharedBump::new(128 << 20);
+                let parallel_bump = Bump::of(&shared);
+                let prepares = Prepares::new_in(if workers > 1 { parallel_bump } else { bump });
+                let kept = crate::expansions::KeptExpansions::open(producer, earlier.map(|bytes| aligned(bytes, bump)), alloc).expect("kept set");
+                let graph = graph_of(core::slice::from_ref(&input), Sysroot::default(), alloc).expect("graph");
+                let by_prefix = HashMap::new_in(alloc);
+                let built = Built { crates: &[None], by_prefix: &by_prefix, asked: None };
+                let par = ThreadPar::new(workers);
+                let names = resolve_one_with(
+                    &graph, &input, CrateId(0), 0, &built, &sources, &par, prepares, &kept,
+                    ResolveOpts { write_inner: false, parallel_bump: (workers > 1).then_some(parallel_bump), par_workers: workers },
+                    bump,
+                ).expect("resolve");
+                if workers > 1 {
+                    assert!(par.par_waves.load(Ordering::Relaxed) > 0, "an expansion wave must run through the threaded map");
+                    if fixture == TWO {
+                        assert!(par.two_call_waves.load(Ordering::Relaxed) > 0, "the two derives must run in a threaded wave");
+                    }
+                }
+                let names_bytes = crate::names_record::encode(Arena::of(bump), &names).expect("names record");
+                let items_bytes = crate::items_record::encode(&names, alloc).expect("items record");
+                let kept_bytes = kept.record(alloc).expect("kept record");
+                if fixture == MIXED {
+                    assert!(names.expansions.iter().any(|(_, expansion)| {
+                        expansion.made.is_some_and(|made| made.text.contains("__rust_alloc"))
+                    }), "the attribute macro must expand");
+                }
+                (
+                    blaze_own::Vec::from_slice_in(&names_bytes, holder_alloc),
+                    blaze_own::Vec::from_slice_in(&items_bytes, holder_alloc),
+                    blaze_own::Vec::from_slice_in(&kept_bytes, holder_alloc),
+                    kept.counts(),
+                )
+            };
+            let cold = solve(1, None);
+            assert_eq!(cold.3.made, expected_keys);
+            assert_eq!(solve(4, None), cold);
+            let warm = solve(1, Some(&cold.2));
+            assert_eq!(warm.3.found, expected_keys);
+            assert_eq!(warm.3.made, 0);
+            assert_eq!(solve(4, Some(&cold.2)), warm);
+            assert_eq!((&warm.0, &warm.1, &warm.2), (&cold.0, &cold.1, &cold.2));
         }
     }
 

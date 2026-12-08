@@ -478,7 +478,7 @@ impl Par for FilePar<'_> {
 
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut blaze_own::AVec<'_, T>) {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
-        if par_workers <= 1 || n < 4 {
+        if par_workers <= 1 || n < 2 {
             self.meter.map(n, f, out);
             return;
         }

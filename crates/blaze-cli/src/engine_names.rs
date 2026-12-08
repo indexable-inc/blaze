@@ -391,6 +391,8 @@ pub(crate) struct Handles<'h, 'f> {
     pub(crate) producers: blaze_ids::producer::Producers,
     pub(crate) probes: crate::scripts::CommandProbes<'h>,
     pub(crate) side: Option<&'h crate::proc_runner::MacroSide<'h, 'h, 'f>>,
+    pub(crate) reflect_patches: blaze_proc_macro::hook::ComptimePatch,
+    pub(crate) elided_macros: &'h [ContentId],
     pub(crate) outlined: &'h [Outlined<'h>],
     pub(crate) workers: core::num::NonZeroU32,
     /// Where each crate's resolution says it runs (engine_status.rs).

@@ -25,10 +25,10 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_core::lock::Lock;
-use blaze_expand::CallKey;
+use blaze_expand::{Call, CallKey, ExpandCx, Expansion, Held, MacroDefinition, SourceIndexes};
 use blaze_expand::kept::{KeptError, KeptSet, SetEntry, SetSource, write_set};
 use blaze_ids::producer::{Expander, ProducerId};
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, Arena, Bump};
 
 /// One of this solve's expansions: found in the earlier set (its index there), or made now
 /// (its entry's bytes, [`blaze_expand::kept::write_entry`]'s).
@@ -36,6 +36,47 @@ use blaze_own::{AVec, Alloc};
 enum Now<'a> {
     Found(usize),
     Made(&'a [u8]),
+}
+
+/// A read-only answer from the previous solve.
+pub(crate) enum Lookup<'a> {
+    Missing,
+    Moved,
+    Found { earlier_idx: usize, expansion: Expansion<'a> },
+    Serial,
+}
+
+/// A worker's pending contribution to the crate's kept set and counters.
+#[derive(Clone, Copy)]
+pub(crate) enum KeptPar<'a> {
+    None,
+    Moved,
+    Found { key: CallKey, earlier_idx: usize },
+    Made { key: CallKey, entry_bytes: &'a [u8], moved: bool },
+    Unkept { moved: bool },
+}
+
+pub(crate) fn encode<'a>(
+    key: Option<CallKey>,
+    moved: bool,
+    asked: &blaze_expand::kept::Asked<'_>,
+    asked_fits: bool,
+    expansion: &Expansion<'_>,
+    def: &MacroDefinition<'_>,
+    call: &Call<'_>,
+    scratch: Arena<'_>,
+    home: Bump<'a>,
+) -> KeptPar<'a> {
+    if let Some(key) = key
+        && asked_fits
+        && expansion.reads.askable().is_ok()
+    {
+        let sources = SourceIndexes::of(def, call, scratch.alloc());
+        if let Ok(entry) = blaze_expand::kept::write_entry(scratch, asked, expansion, &sources.maps()) {
+            return KeptPar::Made { key, entry_bytes: home.alloc_slice_copy(&entry), moved };
+        }
+    }
+    KeptPar::Unkept { moved }
 }
 
 /// What one solve did with its kept expansions.
@@ -156,6 +197,53 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
         match set.position(&self.kept(*key)) {
             Some(index) => Ok(Some((index, set.entry(index)?))),
             None => Ok(None),
+        }
+    }
+
+    /// Validate an earlier entry without touching this solve's set or counters.
+    pub(crate) fn lookup<'b>(
+        &self,
+        key: CallKey,
+        name: &str,
+        cfg_atom: impl Fn(&str, Option<&str>) -> bool,
+        hold: impl FnOnce(&Expansion<'_>) -> Option<bool>,
+        alloc: Alloc<'b>,
+    ) -> Lookup<'b> {
+        let Some((earlier_idx, entry)) = self.find(&key)
+            .unwrap_or_else(|e| panic!("the kept expansion of a call of `{name}` did not open: {e}"))
+        else {
+            return Lookup::Missing;
+        };
+        if !entry.asked().all(|asked| cfg_atom(asked.name, asked.value) == asked.answer) {
+            return Lookup::Moved;
+        }
+        let expansion = entry.expansion(alloc)
+            .unwrap_or_else(|e| panic!("the kept expansion of a call of `{name}` did not read: {e}"));
+        let held = if expansion.reads.list().is_empty() { Some(true) } else { hold(&expansion) };
+        match held {
+            Some(true) => Lookup::Found { earlier_idx, expansion },
+            Some(false) => Lookup::Moved,
+            None => Lookup::Serial,
+        }
+    }
+
+    pub(crate) fn commit(&self, pending: KeptPar<'a>) {
+        match pending {
+            KeptPar::None => {}
+            KeptPar::Moved => self.moved(),
+            KeptPar::Found { key, earlier_idx } => self.found(key, earlier_idx),
+            KeptPar::Made { key, entry_bytes, moved } => {
+                if moved {
+                    self.moved();
+                }
+                self.made(key, entry_bytes);
+            }
+            KeptPar::Unkept { moved } => {
+                if moved {
+                    self.moved();
+                }
+                self.unkept();
+            }
         }
     }
 

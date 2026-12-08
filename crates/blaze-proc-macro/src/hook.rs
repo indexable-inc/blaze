@@ -138,6 +138,7 @@ struct MacroCrate {
     /// `name version`.
     label: String,
     module: Result<ModuleRecord, ModuleError>,
+    elided_exports: Option<Vec<Exported>>,
     /// Module store root (`<home>/.blaze`) for late-published modules compiled on demand by a
     /// `MacroModule` task after `ProcRunner` was initialized.
     module_store: Option<std::path::PathBuf>,
@@ -441,6 +442,7 @@ pub struct ProcMacros<'r> {
     patch_hits: AtomicU64,
     patch_declined: AtomicU64,
     patch_bugs: AtomicU64,
+    patch_elided_crates: AtomicU64,
     /// Each package a call was expanded in, with its crate name's results and its own
     /// verdicts on them: keyed by the package's address, which a slot keeps alive, so a
     /// package is found lock-free by identity with no hash of it a call.
@@ -503,6 +505,7 @@ impl<'r> ProcMacros<'r> {
             patch_hits: AtomicU64::new(0),
             patch_declined: AtomicU64::new(0),
             patch_bugs: AtomicU64::new(0),
+            patch_elided_crates: AtomicU64::new(0),
             slots: AtomicList::new(shared),
             tables: AtomicList::new(shared),
         }
@@ -524,6 +527,7 @@ impl<'r> ProcMacros<'r> {
             hits: self.patch_hits.load(Ordering::Relaxed),
             declined: self.patch_declined.load(Ordering::Relaxed),
             bugs: self.patch_bugs.load(Ordering::Relaxed),
+            elided_crates: self.patch_elided_crates.load(Ordering::Relaxed),
         }
     }
 
@@ -585,21 +589,40 @@ impl<'r> ProcMacros<'r> {
     /// gave it) under `key`, the crate key its definitions carry. A crate with no module is
     /// registered all the same: its calls are refused, and it is reported once.
     pub fn add_crate(&mut self, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>) {
-        self.add_crate_in(None, key, name, version, module);
+        self.add_crate_in(None, key, name, version, module, None);
+    }
+
+    /// Registers synthetic exports after the caller has checked source coverage for this crate.
+    pub fn add_elided_crate(&mut self, key: CrateItemKey, name: &str, version: &str) -> bool {
+        if self.comptime_patch != ComptimePatch::On {
+            return false;
+        }
+        let Some(exports) = crate::comptime_patch::patched_module_exports(name) else {
+            return false;
+        };
+        let missing = ModuleError::Missing {
+            name: name.to_owned(),
+            version: version.to_owned(),
+            key: String::from("elided by comptime patch"),
+        };
+        self.add_crate_in(None, key, name, version, Err(missing), Some(exports));
+        self.patch_elided_crates.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Registers a macro crate backed by `store` so that if its module is initially `Missing`
     /// (because a `MacroModule` task is still self-compiling it on demand in the same command),
     /// the first consumer call after `MacroModule` finishes picks up the published module cleanly.
     pub fn add_crate_from_store(&mut self, store: &Path, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>) {
-        self.add_crate_in(Some(store.to_path_buf()), key, name, version, module);
+        self.add_crate_in(Some(store.to_path_buf()), key, name, version, module, None);
     }
 
-    fn add_crate_in(&mut self, module_store: Option<std::path::PathBuf>, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>) {
+    fn add_crate_in(&mut self, module_store: Option<std::path::PathBuf>, key: CrateItemKey, name: &str, version: &str, module: Result<ModuleRecord, ModuleError>, elided_exports: Option<Vec<Exported>>) {
         self.crates.push(MacroCrate {
             key,
             label: format!("{name} {version}"),
             module,
+            elided_exports,
             module_store,
             published: PublishOnce::new(),
             reported: AtomicBool::new(false),
@@ -635,8 +658,7 @@ impl<'r> ProcMacros<'r> {
     }
 
     /// The macros `key`'s module exports:
-    /// - `Ok(Some(macros))` when `key` is registered and has a loaded module (including an empty
-    ///   slice when the module exports zero macros),
+    /// - `Ok(Some(macros))` for a registered module or a crate with synthetic patch exports,
     /// - `Ok(None)` when `key` is not registered with this runner,
     /// - `Err(error)` when `key` is registered but its module is missing or unreadable (never
     ///   silently collapsed to `Ok(None)`, rule 3).
@@ -644,7 +666,15 @@ impl<'r> ProcMacros<'r> {
         let Some(krate) = self.crates.iter().find(|it| it.key == key) else {
             return Ok(None);
         };
-        krate.resolve_module().map(|module| Some(module.macros.as_slice()))
+        match krate.resolve_module() {
+            Ok(module) => Ok(Some(module.macros.as_slice())),
+            Err(ModuleError::Missing { .. }) if self.comptime_patch == ComptimePatch::On
+                && let Some(exports) = &krate.elided_exports =>
+            {
+                Ok(Some(exports.as_slice()))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Each registered crate: its key, `name version`, and whether it has a module.

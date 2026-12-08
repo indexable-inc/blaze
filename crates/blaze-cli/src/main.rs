@@ -633,6 +633,7 @@ pub(crate) struct Flags<'a> {
     verify: bool,
     /// `--no-verify`: opt out of automatic proof-carrying verification during `blaze check`.
     no_verify: bool,
+    pub(crate) no_reflect_patches: bool,
     /// Canonical subcommand parsed from argv (`"check"`, `"build"`, `"run"`, `"test"`, ...).
     pub(crate) subcommand: &'a str,
     /// All `-p <pkg>` values in CLI order (for reconstructing invoked commands in fix hints).
@@ -712,12 +713,18 @@ pub(crate) struct Flags<'a> {
 }
 
 impl<'a> Flags<'a> {
+    pub(crate) fn reflect_patches(&self) -> blaze_proc_macro::hook::ComptimePatch {
+        use blaze_proc_macro::hook::ComptimePatch;
+        if self.no_reflect_patches { ComptimePatch::Off } else { ComptimePatch::On }
+    }
+
     pub(crate) fn empty() -> Flags<'a> {
         Flags {
             view: None,
             fix: None,
             verify: false,
             no_verify: false,
+            no_reflect_patches: false,
             dir: None,
             manifest_path: None,
             color: Choice::Auto,
@@ -798,6 +805,7 @@ impl<'a> Flags<'a> {
             || self.compile_all
             || self.bundle
             || self.live
+            || self.no_reflect_patches
             || !self.program.is_empty();
         if !has_extra {
             return work::held_str(sub, frame);
@@ -874,6 +882,9 @@ impl<'a> Flags<'a> {
         }
         if self.live {
             out.push_str(" --live");
+        }
+        if self.no_reflect_patches {
+            out.push_str(" --no-reflect-patches");
         }
         if !self.program.is_empty() {
             out.push_str(" --");
@@ -1059,6 +1070,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("no-verify") {
         flags.no_verify = true;
     }
+    if parsed.flag("no-reflect-patches") {
+        flags.no_reflect_patches = true;
+    }
     for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
         flags.grants_specs.push(spec);
     }
@@ -1110,7 +1124,12 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
     }
-    match (parsed.flag("from-source"), parsed.flag("require-attested")) {
+    let reflect_requires_source = flags.subcommand == "run" && flags.no_reflect_patches;
+    let require_attested = parsed.flag("require-attested");
+    if reflect_requires_source && require_attested {
+        return Err(CliError::Usage("--no-reflect-patches requires a source build and conflicts with --require-attested"));
+    }
+    match (parsed.flag("from-source") || reflect_requires_source, require_attested) {
         (true, true) => {
             return Err(CliError::Usage("`blaze run` takes `--from-source` or `--require-attested`, not both"));
         }
@@ -3594,6 +3613,28 @@ mod tests {
     }
 
     #[test]
+    fn reflect_patch_flag_parses_across_core_commands() {
+        use blaze_proc_macro::hook::ComptimePatch;
+
+        for sub in ["check", "build", "run", "test"] {
+            for (extra, expected) in [(None, ComptimePatch::On), (Some("--no-reflect-patches"), ComptimePatch::Off)] {
+                let mut world = SimWorld::new(1, Limits::USUAL);
+                world.args = ["blaze", sub].into_iter().chain(extra).map(Into::into).collect();
+                let args = Io::simulated(world).need_args().expect("args");
+                let parsed = flags(&args).expect("parsed command");
+                assert_eq!(parsed.reflect_patches(), expected, "{sub}");
+                if sub == "run" && expected == ComptimePatch::Off {
+                    assert!(parsed.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource);
+                }
+            }
+        }
+        let mut world = SimWorld::new(1, Limits::USUAL);
+        world.args = ["blaze", "run", "--no-reflect-patches", "--require-attested"].into_iter().map(Into::into).collect();
+        let args = Io::simulated(world).need_args().expect("args");
+        assert!(matches!(flags(&args), Err(CliError::Usage(message)) if message.contains("--no-reflect-patches")));
+    }
+
+    #[test]
     fn manifest_path_flag_parses_across_core_commands_and_ignores_passthrough() {
         let args_of = |words: &[&str]| {
             let mut world = SimWorld::new(1, Limits::USUAL);
@@ -3941,6 +3982,7 @@ mod tests {
         assert_eq!(parse_rerun(&["blaze", "run"]), "run");
         assert_eq!(parse_rerun(&["blaze", "test"]), "test");
         assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
+        assert_eq!(parse_rerun(&["blaze", "check", "--no-reflect-patches"]), "check --no-reflect-patches");
         assert_eq!(
             parse_rerun(&["blaze", "test", "-p", "grep", "-p", "ignore", "--", "my_test"]),
             "test -p grep -p ignore -- my_test"

@@ -731,9 +731,25 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     };
     let mut procs = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::On);
     assert_eq!(procs.comptime_patch(), crate::hook::ComptimePatch::On);
-    procs.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
-
     let alloc = blaze_own::testing::heap().alloc();
+    use crate::comptime_patch::{ElisionVerdict, check_sources_elision};
+    let source = "#[derive(Serialize, serde::Deserialize)] #[serde(rename_all = \"camelCase\")] pub struct Config { pub max_retries: u32, pub endpoint: String }";
+    assert_eq!(
+        check_sources_elision("serde_derive", &[(source, EDITION)], alloc),
+        ElisionVerdict::Elided { checked_calls: 2 },
+    );
+    assert!(procs.add_elided_crate(key, "serde_derive", "1.0.219"));
+    let exports = procs.exports(key).expect("synthetic exports").expect("registered crate");
+    assert_eq!(exports.len(), 2);
+    assert_eq!(exports[0].name, "Serialize");
+    assert_eq!(exports[1].name, "Deserialize");
+    for (index, export) in exports.iter().enumerate() {
+        assert_eq!(export.index as usize, index);
+        assert_eq!(export.kind, ProcKind::Derive);
+        assert_eq!(export.helpers.as_slice(), ["serde"]);
+    }
+    assert_eq!(procs.crates().next(), Some((key, "serde_derive 1.0.219", false)));
+    assert_eq!(procs.comptime_patch_stats().elided_crates, 1);
     let at = blaze_expand::DefAt {
         site: blaze_expand::DefSite { krate: key, module: None },
         edition: EDITION,
@@ -779,9 +795,8 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     assert_eq!(procs.comptime_patch_stats().hits, 2);
     assert_eq!(procs.comptime_patch_stats().declined, 0);
 
-    // Exotic `#[serde(tag = "type")]` is declined by the predicate: the real macro's call,
-    // which has no module here, so it is refused as a missing module (not a patch bug).
-    let exotic = lex("#[serde(tag = \"type\")] pub enum Msg { A { x: u32 } }", EDITION, alloc).unwrap();
+    // A call outside the proof must refuse loudly if it reaches an elided crate.
+    let exotic = lex("#[serde(remote = \"External\")] pub enum Msg { A { x: u32 } }", EDITION, alloc).unwrap();
     let exotic_call = ProcCall { kind: ProcKind::Derive, input: &exotic, attr_args: None, file: Ok(CALL_FILE_SHOWN), call_path: CallPath::Written };
     assert!(procs.run(&ser_def, &exotic_call, EDITION, &pkg, alloc).is_err());
     assert_eq!(procs.comptime_patch_stats().declined, 1);
@@ -794,6 +809,8 @@ fn comptime_patch_expands_serde_without_module_and_counts_declined() {
     // A hook made with the patch off: the same call is the real macro's, refused as a missing
     // module, and the patch is never asked.
     let mut off = hook(&runtime, &records, Limits::STANDARD, crate::hook::ComptimePatch::Off);
+    assert!(!off.add_elided_crate(key, "serde_derive", "1.0.219"));
+    assert_eq!(off.comptime_patch_stats().elided_crates, 0);
     off.add_crate(key, "serde_derive", "1.0.219", Err(missing()));
     assert!(matches!(off.refusal_of(&ser_def), Some(crate::hook::Finding::MissingModule { .. })));
     assert!(off.run(&ser_def, &call, EDITION, &pkg, alloc).is_err());

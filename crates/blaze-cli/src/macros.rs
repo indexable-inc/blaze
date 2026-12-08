@@ -19,11 +19,14 @@
 use std::alloc::Global;
 
 use blaze_drive::{Input, Kind, Name, Task, TaskFailure, Want, Why};
+use blaze_expand::{Delim, Edition, TokenKind};
 use blaze_ids::ContentId;
 use blaze_keyed::proof::{Snapshot, scope};
 use blaze_keyed::tracked::{CoarseDigest, KeyProof, MacroGrain, Tracked};
+use blaze_manifest::lock::{Checksum, Lock, LockId};
 use blaze_own::Alloc;
-use blaze_manifest::lock::LockId;
+use blaze_proc_macro::comptime_patch::{COMPTIME_PATCH_VERSION, ElisionVerdict, check_sources_elision, is_patched_crate, normalize_crate_name};
+use blaze_proc_macro::hook::ComptimePatch;
 use blaze_proc_macro::module::{LockedPackages, ModuleError, find_module};
 use blaze_unit_graph::{Unit, UnitKind};
 use blaze_world::procs::{MacroIdentity, Unidentified, git_folders, identify};
@@ -40,6 +43,7 @@ const SUBJECT_DOMAIN: &str = "blaze-cli macro crate 1";
 // task records (Rule 21).
 const SOURCE_DOMAIN: &str = "blaze-cli macro crate source 10";
 const OUT_DOMAIN: &str = "blaze-cli macro module out 1";
+const ELIDED_OUT_DOMAIN: &str = "blaze-cli macro module elided 1";
 /// The rule a refusal of this task names.
 const RULE: &str = "macros.rs";
 /// The module store's folder under blaze's folder in the home (`<home>/.blaze`): its listing
@@ -112,6 +116,192 @@ pub(crate) fn subject(unit: &Unit<'_>) -> ContentId {
     subject_of(unit.name.as_str(), unit.version.as_str())
 }
 
+pub(crate) fn elided_module_out(name: &str, version: &str) -> ContentId {
+    elided_subject_out(subject_of(name, version))
+}
+
+fn elided_subject_out(subject: ContentId) -> ContentId {
+    let mut hash = blaze_ids::Hasher::new(ELIDED_OUT_DOMAIN);
+    hash.part(COMPTIME_PATCH_VERSION).id(&subject);
+    hash.finish()
+}
+
+pub(crate) fn elided_crate_key(name: &str, version: &str) -> blaze_id::CrateItemKey {
+    blaze_proc_macro::hook::crate_key(&std::format!("{:x}", elided_module_out(name, version)))
+}
+
+pub(crate) fn is_elision_candidate(unit: &Unit<'_>, lock: &Lock<'_>) -> bool {
+    let name = unit.name.as_str();
+    matches!(unit.kind, UnitKind::ProcMacro)
+        && is_patched_crate(name)
+        // The catalog cannot tell which derive_more exports the unit's features enable.
+        && !matches!(normalize_crate_name(name).as_str(), "derive_more" | "derive_more_impl")
+        && lock.packages.get(unit.package.index()).is_some_and(|package| {
+            package.source.is_crates_io() && matches!(package.checksum, Checksum::Sha256(_))
+        })
+}
+
+/// Every unit sharing a module subject must have covered consumers, including through re-exports.
+pub(crate) fn compute_elided_proc_macros(
+    reflect_patches: ComptimePatch,
+    graph: &blaze_unit_graph::UnitGraph<'_>,
+    lock: &Lock<'_>,
+    mut check_unit_sources: impl FnMut(usize, &Unit<'_>, &mut dyn FnMut(&str, Edition) -> bool) -> bool,
+    scratch: Alloc<'_>,
+) -> std::vec::Vec<ContentId, Global> {
+    let mut elided = std::vec::Vec::new_in(Global);
+    if reflect_patches == ComptimePatch::Off {
+        return elided;
+    }
+    let patched = graph.units.iter().enumerate().filter(|(_, unit)| {
+        matches!(unit.kind, UnitKind::ProcMacro) && is_patched_crate(unit.name.as_str())
+    });
+    if !patched.clone().any(|(_, unit)| is_elision_candidate(unit, lock)) {
+        return elided;
+    }
+    let mut reverse = blaze_own::Vec::with_capacity_in(graph.units.len(), scratch);
+    reverse.resize_with(graph.units.len(), || blaze_own::Vec::new_in(scratch));
+    for (at, unit) in graph.units.iter().enumerate() {
+        for dep in unit.deps.iter() {
+            reverse[dep.unit.index()].push(at);
+        }
+    }
+    let mut declined = blaze_own::Vec::new_in(scratch);
+    let mut visited = blaze_own::Vec::with_capacity_in(graph.units.len(), scratch);
+    visited.resize(graph.units.len(), false);
+    let mut pending = blaze_own::Vec::new_in(scratch);
+    for (at, unit) in patched {
+        let subject = subject(unit);
+        if !is_elision_candidate(unit, lock) {
+            declined.push(subject);
+            continue;
+        }
+        visited.fill(false);
+        visited[at] = true;
+        pending.clear();
+        pending.extend_from_slice(&reverse[at]);
+        let mut covered = true;
+        let mut check_source = |text: &str, edition: Edition| {
+            !has_source_indirection(text, edition, scratch)
+                && matches!(check_sources_elision(unit.name.as_str(), &[(text, edition)], scratch), ElisionVerdict::Elided { .. })
+        };
+        while let Some(consumer) = pending.pop() {
+            if core::mem::replace(&mut visited[consumer], true) {
+                continue;
+            }
+            if !check_unit_sources(consumer, &graph.units[consumer], &mut check_source) {
+                covered = false;
+                break;
+            }
+            pending.extend_from_slice(&reverse[consumer]);
+        }
+        if covered {
+            elided.push(subject);
+        } else {
+            declined.push(subject);
+        }
+    }
+    declined.sort_unstable();
+    elided.retain(|subject| declined.binary_search(subject).is_err());
+    elided.sort_unstable();
+    elided.dedup();
+    elided
+}
+
+/// A custom module path or include can load sources outside the files this plan can check.
+fn has_source_indirection(text: &str, edition: Edition, scratch: Alloc<'_>) -> bool {
+    if !(text.contains("include") || (text.contains('#') && text.contains("path"))) {
+        return false;
+    }
+    let Ok(stream) = blaze_expand::lex(text, edition, scratch) else { return true };
+    stream.tokens().windows(2).enumerate().any(|(at, pair)| {
+        let (TokenKind::Ident { .. }, TokenKind::Punct { char, .. }) = (pair[0].kind, pair[1].kind) else {
+            return false;
+        };
+        matches!((stream.text_at(at), char), ("path", '=') | ("include", '!'))
+    })
+}
+
+/// Read only sources available to this plan. A native host consumer or an unopened pack
+/// requires the real module. The checkout outlines bind the bytes to the current sweep.
+pub(crate) fn plan_elision(
+    cx: &Cx,
+    root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    names: &crate::names::NamesWorld<'_>,
+    outlined: &[crate::engine_tasks::Outlined<'_>],
+    lock: &Lock<'_>,
+    mode: ComptimePatch,
+    scratch: Alloc<'_>,
+) -> std::vec::Vec<ContentId, Global> {
+    let world = names.world();
+    let frame = cx.frame();
+    let mut bytes = bstd::mem::Bytes::new_in(frame, "reflect patch consumer source");
+    compute_elided_proc_macros(mode, names.graph(), lock, |at, unit, check_source| {
+        let Some(Some(krate)) = world.crate_of_unit.get(at) else { return false };
+        let Some(krate) = world.crates.get(*krate as usize) else { return false };
+        if unit.for_host || world.corrections.iter().any(|correction| {
+            correction.package == unit.name.as_str() && correction.version == unit.version.as_str()
+        }) {
+            return false;
+        }
+        let input = &krate.input;
+        let prefix = |path: &str, dir: &str| {
+            dir.is_empty() || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))
+        };
+        if let Some(root_path) = input.root.strip_prefix("/0/") {
+            let Some(dir) = input.shown_from.strip_prefix("/0/") else { return false };
+            let mut saw_root = false;
+            for file in outlined {
+                if crate::data_include::is_data(file.edition) {
+                    continue;
+                }
+                let Ok(path) = core::str::from_utf8(&file.path) else { return false };
+                if !prefix(path, dir.trim_end_matches('/')) {
+                    continue;
+                }
+                let Ok(record) = &file.made else { return false };
+                if record.out == crate::engine_check::absent_module_out() {
+                    continue;
+                }
+                bytes.truncate(0);
+                if crate::sweep::read_checkout_file(cx, root, path, &mut bytes).is_err() {
+                    return false;
+                }
+                let digest = ContentId::of(crate::sweep::FILE_DOMAIN, bytes.as_slice());
+                if crate::engine_tasks::edition_source(digest, file.edition) != file.source {
+                    return false;
+                }
+                let Ok(text) = core::str::from_utf8(bytes.as_slice()) else { return false };
+                if !check_source(text, input.edition) {
+                    return false;
+                }
+                saw_root |= path == root_path;
+            }
+            return saw_root;
+        }
+        let Some((_, blaze_world::Place::Pack { view, dir })) = names.placed().iter().find(|(id, _)| *id == unit.package) else {
+            return false;
+        };
+        let Some((_, root_path)) = input.root.strip_prefix('/').and_then(|path| path.split_once('/')) else { return false };
+        let mut saw_root = false;
+        for entry in view.entries().filter(|entry| prefix(entry.path, dir)) {
+            if matches!(entry.mode, blaze_fetch::Mode::Link | blaze_fetch::Mode::Submodule) {
+                return false;
+            }
+            if !entry.path.ends_with(".rs") && entry.path != root_path {
+                continue;
+            }
+            let Ok(bytes) = entry.read_in(scratch) else { return false };
+            let Ok(text) = core::str::from_utf8(bytes.as_slice()) else { return false };
+            if !check_source(text, input.edition) {
+                return false;
+            }
+            saw_root |= entry.path == root_path;
+        }
+        saw_root
+    }, scratch)
+}
+
 /// The `MacroModule` parts of a graph record `graph_record` made over the graph source
 /// `graph_source`: one per proc-macro unit, by subject, sorted and without repeats. The decoded
 /// graph is scratch, made over `scratch` and dropped here.
@@ -139,6 +329,31 @@ pub(crate) fn macro_subjects<'g>(graph: &'g blaze_unit_graph::UnitGraph<'_>) -> 
 const GRAPH_SOURCE_FACT_TAG: u16 = 1;
 const MACRO_FILES_FACT_TAG: u16 = 2;
 const DEP_PROBES_FACT_TAG: u16 = 3;
+const ELISION_FACT_TAG: u16 = 4;
+
+pub(crate) fn seal_part_source_with_elision<'s>(
+    snap: Snapshot<'s>,
+    base_source: ContentId,
+    reflect_patches: ComptimePatch,
+    elided: bool,
+) -> KeyProof<'s, MacroGrain> {
+    let mut hash = blaze_ids::Hasher::new(ELIDED_OUT_DOMAIN);
+    hash.part(COMPTIME_PATCH_VERSION)
+        .part(&[u8::from(reflect_patches == ComptimePatch::On), u8::from(elided)]);
+    let digest = hash.finish();
+    let mut tracked = Tracked::<'s, '_, MacroGrain, ()>::new(snap, &(), base_source);
+    let _ = tracked.read(ELISION_FACT_TAG, base_source, |_| ((), digest));
+    tracked.seal(base_source)
+}
+
+pub(crate) fn part_source_with_elision(base_source: ContentId, reflect_patches: ComptimePatch, elided: bool) -> ContentId {
+    scope(|snap| {
+        let proof = seal_part_source_with_elision(snap, base_source, reflect_patches, elided);
+        let key = proof.key();
+        proof.discard();
+        key
+    })
+}
 
 /// Seals a proc-macro `MacroModule` task key proof under [`MacroGrain`] in snapshot `'s`, folding
 /// the explicit [`CoarseDigest`] unit-graph source through [`Tracked`].
@@ -264,6 +479,7 @@ pub(crate) fn list(
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     probes: Option<crate::scripts::CommandProbes<'_>>,
     planned_probes: Option<&[(blaze_unit_graph::UnitId, crate::engine_scripts::PlannedProbe)]>,
+    elided_macros: &[ContentId],
     scratch: Alloc<'_>,
 ) -> Result<MacroCrates, MacrosError> {
     let decoded = blaze_unit_graph::record::decode(sections.graph, scratch).map_err(MacrosError::Graph)?;
@@ -276,6 +492,9 @@ pub(crate) fn list(
             continue;
         }
         let subj = subject(unit);
+        if elided_macros.binary_search(&subj).is_ok() {
+            continue;
+        }
         // A member macro crate's identity is its files' digest, read from its folder; a path
         // package that is no member has no folder here and is named as not identified.
         let identity = identify(lock.lock, &locked, &folders, &decoded.graph, unit, compiler_id.as_str(), |id| Ok(place.member_files(id)), scratch).map_err(MacrosError::Procs)?;
@@ -415,6 +634,7 @@ pub(crate) fn run<'b>(
     place: Place<'_, '_>,
     scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
     compile: Option<crate::native_module_compile::CompileInputs<'_>>,
+    elided: bool,
     slot: crate::engine_status::SlotHandle<'_>,
     task: &Task<'_>,
     frame: &Frame,
@@ -422,6 +642,11 @@ pub(crate) fn run<'b>(
 ) -> Result<Did<'b>, CliError> {
     let cx = cx.span("macro module: look the module up");
     let name = task.name;
+    if elided {
+        let mut made = Made::new_in(name, held);
+        made.out = elided_subject_out(name.subject);
+        return Ok(Did::Done(made));
+    }
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
     let Some(home) = place.home else {
         return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under the home, and HOME is not set"));
@@ -437,7 +662,7 @@ pub(crate) fn run<'b>(
         // The task's frame carries no header: erased here, for this task's scratch.
         let scratch = blaze_own::Erased::new(frame);
         let listed = match lock {
-            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, scratch.handle()),
+            Some(lock) => list(&cx, read.unit_graph(graph.name)?, lock, &modules, &place, scripts_producer, compile.and_then(|c| c.probes), None, &[], scratch.handle()),
             None => Err(MacrosError::NoLock),
         };
         match listed {
@@ -645,5 +870,92 @@ mod tracked_key_tests {
             matches!(did_failed, Did::FailedSaying(_, words) if words.contains("type mismatch")),
             "deterministic crate compile failure must still return Did::FailedSaying",
         );
+    }
+}
+
+#[cfg(test)]
+mod elision_tests {
+    use super::{ComptimePatch, Edition, Lock, LockId, compute_elided_proc_macros, has_source_indirection};
+    use blaze_own::{Alloc, String, Vec};
+    use blaze_unit_graph::{HostFeatureSide, Resolver, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+
+    fn unit<'a>(at: u32, name: &str, kind: UnitKind<'a>, alloc: Alloc<'a>) -> Unit<'a> {
+        let for_host = matches!(kind, UnitKind::ProcMacro);
+        Unit {
+            package: LockId(at),
+            name: String::from_str_in(name, alloc),
+            version: String::from_str_in("1.0.219", alloc),
+            kind,
+            for_host,
+            feature_side: if for_host { HostFeatureSide::Host } else { HostFeatureSide::Target },
+            edition: edition::PackageEdition::of_manifest("2024").expect("Rust edition"),
+            crate_name: String::from_str_in(name, alloc),
+            root: String::from_str_in("src/lib.rs", alloc),
+            features: Vec::new_in(alloc),
+            cfg: Vec::new_in(alloc),
+            deps: Vec::new_in(alloc),
+            build_script: None,
+            links: None,
+        }
+    }
+
+    #[test]
+    fn scans_transitive_consumers_and_declines_mixed_package_origins() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let lock = Lock::read(br#"
+version = 4
+[[package]]
+name = "serde_derive"
+version = "1.0.219"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+[[package]]
+name = "serde_derive"
+version = "1.0.219"
+[[package]]
+name = "bridge"
+version = "1.0.219"
+[[package]]
+name = "consumer"
+version = "1.0.219"
+"#, alloc).expect("lock with a registry package and a local package of the same subject");
+        let mut graph = UnitGraph { units: Vec::new_in(alloc), resolver: Resolver::V2, meta: Vec::new_in(alloc), left_out: Vec::new_in(alloc) };
+        graph.units.push(unit(0, "serde_derive", UnitKind::ProcMacro, alloc));
+        let mut bridge = unit(2, "bridge", UnitKind::Lib, alloc);
+        bridge.deps.push(UnitDep { name: String::from_str_in("serde_derive", alloc), unit: UnitId(0) });
+        graph.units.push(bridge);
+        let mut consumer = unit(3, "consumer", UnitKind::Lib, alloc);
+        consumer.deps.push(UnitDep { name: String::from_str_in("bridge", alloc), unit: UnitId(1) });
+        graph.units.push(consumer);
+
+        let covered = |at, _: &Unit<'_>, check: &mut dyn FnMut(&str, Edition) -> bool| {
+            check(if at == 1 { "pub use serde_derive::Serialize;" } else { "#[derive(bridge::Serialize)] struct S(u8);" }, Edition::E2024)
+        };
+        let unsupported = |at, unit: &Unit<'_>, check: &mut dyn FnMut(&str, Edition) -> bool| {
+            if at == 2 {
+                check("#[derive(bridge::Serialize)] #[serde(tag = \"kind\")] enum E { A }", Edition::E2024)
+            } else {
+                covered(at, unit, check)
+            }
+        };
+        assert_eq!(compute_elided_proc_macros(ComptimePatch::On, &graph, &lock, covered, alloc), [super::subject(&graph.units[0])]);
+        assert!(compute_elided_proc_macros(ComptimePatch::On, &graph, &lock, unsupported, alloc).is_empty());
+        assert!(compute_elided_proc_macros(ComptimePatch::Off, &graph, &lock, |_, _, _| panic!("disabled plan read sources"), alloc).is_empty());
+
+        graph.units.push(unit(1, "serde_derive", UnitKind::ProcMacro, alloc));
+        assert!(compute_elided_proc_macros(ComptimePatch::On, &graph, &lock, covered, alloc).is_empty());
+    }
+
+    #[test]
+    fn source_indirections_decline_through_comments_and_nested_tokens() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for source in [
+            r#"#[path /* comment */ = "../outside.rs"] mod child;"#,
+            r#"#[cfg_attr(unix, r#path = "child.data")] mod child;"#,
+            r#"outer! { include!("generated.rs"); }"#,
+        ] {
+            assert!(has_source_indirection(source, Edition::E2024, alloc), "{source}");
+        }
+        assert!(!has_source_indirection(r#"let text = "#[path=...]";"#, Edition::E2024, alloc));
     }
 }

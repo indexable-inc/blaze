@@ -124,6 +124,7 @@ pub(crate) fn command(
         manifest.store_home.as_str(),
         manifest.cargo_home.as_deref(),
         manifest.sdk_root.as_deref(),
+        manifest.reflect_patches,
         cert,
         toolchain,
         scope,

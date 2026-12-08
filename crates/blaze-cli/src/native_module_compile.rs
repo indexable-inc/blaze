@@ -1344,6 +1344,7 @@ impl PublishedSafety {
 /// Immutable inputs borrowed from the coordinator for on-demand native self-compilation.
 #[derive(Clone, Copy)]
 pub(crate) struct CompileInputs<'a> {
+    pub reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     /// Decodable host `UnitGraph` section bytes (`graph_payload::sections(payload)?.graph`).
     pub graph: &'a [u8],
     /// Raw `Cargo.lock` bytes, alive for the duration of the command.
@@ -1363,8 +1364,9 @@ pub(crate) struct CompileInputs<'a> {
     pub probes: Option<crate::scripts::CommandProbes<'a>>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct DepScriptProbes<'a> {
+    reflect_patches: blaze_proc_macro::hook::ComptimePatch,
     shared: Option<crate::scripts::CommandProbes<'a>>,
     expected_probes: Option<Hex64>,
     wave: Option<&'a NativeWaveCache>,
@@ -1373,6 +1375,7 @@ struct DepScriptProbes<'a> {
 impl<'a> DepScriptProbes<'a> {
     fn from_inputs(inputs: CompileInputs<'a>) -> Self {
         Self {
+            reflect_patches: inputs.reflect_patches,
             shared: inputs.probes,
             expected_probes: None,
             wave: None,
@@ -1380,11 +1383,7 @@ impl<'a> DepScriptProbes<'a> {
     }
 
     fn with_expected(self, expected_probes: Option<Hex64>) -> Self {
-        Self {
-            shared: self.shared,
-            expected_probes,
-            wave: self.wave,
-        }
+        Self { expected_probes, ..self }
     }
 
     fn with_wave<'b>(self, wave: &'b NativeWaveCache) -> DepScriptProbes<'b>
@@ -1392,6 +1391,7 @@ impl<'a> DepScriptProbes<'a> {
         'a: 'b,
     {
         DepScriptProbes {
+            reflect_patches: self.reflect_patches,
             shared: self.shared,
             expected_probes: self.expected_probes,
             wave: Some(wave),
@@ -3382,7 +3382,7 @@ fn compile_unit_to_native(
                 runtime: rt,
                 store: ds,
                 limits: blaze_proc_macro::host::Limits::STANDARD,
-                comptime_patch: blaze_proc_macro::hook::ComptimePatch::On,
+                comptime_patch: dep_probes.reflect_patches,
             },
         )),
         _ => None,

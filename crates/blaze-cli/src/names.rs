@@ -727,6 +727,8 @@ pub(crate) enum NeededBy {
     ScriptJob,
     /// A build script's module lookup made (engine_scripts.rs `prepare_lookup`).
     ModuleLookup,
+    /// The proc-macro module plan needs to inspect consumers of built-in reflect patches.
+    ReflectElision,
 }
 
 impl NeededBy {
@@ -735,6 +737,7 @@ impl NeededBy {
             NeededBy::NamesTask => "names: make the world (needed by a names task)",
             NeededBy::ScriptJob => "names: make the world (needed by a script job)",
             NeededBy::ModuleLookup => "names: make the world (needed by a build script's module lookup)",
+            NeededBy::ReflectElision => "names: make the world (needed by reflect patch planning)",
         }
     }
 }

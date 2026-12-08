@@ -17,6 +17,7 @@
 //! | `--status-every S` | taken (engine_status.rs; the engine's alone) |
 //! | `--fix <selector>..` | taken (engine_check.rs `serve`: a quiet check, fix.rs `apply`, a second check, through main.rs `fix_then_check`; the listed findings are in the request's frame, which outlives both checks) |
 //! | `--verify` / `--no-verify` | taken (prove_command.rs `run_verify_after_check`: runs scoped in-process BitVec-LRAT/CIC verification by default after `check` returns `Status::OK` with zero-read warm no-op caching and incremental changed-file-only re-verification on edits via `.blaze/answer`, silent when no specs/proofs exist; `--no-verify` opts out and invalidates the clean receipt) |
+//! | `--no-reflect-patches` | taken (`Opts::reflect_patches`: compile and run real proc macros) |
 //! | `--stats` | taken (engine_check.rs `stats_line`: one line on stderr; the profile holds the rest) |
 //! | `--origin`, `--origin-key` | taken (`Opts::origin`: the store opened with the named origin) |
 //! | `-p` / `--package` | taken (engine_check.rs `serve`: scoped check of the named workspace package(s)) |

@@ -56,6 +56,20 @@ pub fn table(build_id: &[u8]) -> Producers {
     Producers::of_build(&seed)
 }
 
+/// A request that disables patches has its own producer keys for checked and native code and
+/// for proc-macro and build-script modules. The default patch mode uses the binary's table.
+pub(crate) fn table_with_reflect_patches(
+    build_id: &[u8],
+    mode: blaze_proc_macro::hook::ComptimePatch,
+) -> Producers {
+    if mode == blaze_proc_macro::hook::ComptimePatch::On {
+        return table(build_id);
+    }
+    let mut hash = Hasher::new("blaze-cli producers without reflect patches 1");
+    hash.part(build_id).part(blaze_proc_macro::comptime_patch::COMPTIME_PATCH_VERSION);
+    table(&hash.finish().0)
+}
+
 /// Pack `FileItems` producer digest (`front_load::pack_file_items_key`; Rule 21, Rule 52, Rule 54),
 /// bound to the running binary's linker build ID and compiler build cfg with zero `build.rs`.
 pub(crate) fn pack_file_items_source() -> [u8; 32] {
@@ -132,12 +146,18 @@ mod tests {
 
     #[test]
     fn all_twelve_producers_are_nonzero_deterministic_and_track_build_id() {
+        use blaze_proc_macro::hook::ComptimePatch;
+
         let t1 = table(b"build-a");
         let t2 = table(b"build-b");
+        let unpatched = table_with_reflect_patches(b"build-a", ComptimePatch::Off);
         assert_eq!(table(b"build-a"), t1, "table must be deterministic for the same build_id");
+        assert_eq!(table_with_reflect_patches(b"build-a", ComptimePatch::On), t1);
+        assert_eq!(table_with_reflect_patches(b"build-a", ComptimePatch::Off), unpatched);
 
         for row in Row::ALL {
             assert_ne!(t1.row(row).0, [0u8; 32], "{row:?} must be non-zero");
+            assert_ne!(t1.row(row), unpatched.row(row), "patch mode must move {row:?}");
             assert_ne!(
                 t1.row(row),
                 t2.row(row),
