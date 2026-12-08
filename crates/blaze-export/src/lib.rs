@@ -59,8 +59,10 @@ pub use export::{
     export_records, export_records_dylib, export_records_dylib_par,
     export_records_dylib_par_with_sections, export_records_dylib_with_sections,
     export_records_macho_delta, export_records_par, export_records_par_into_sink_with_slots,
-    export_records_par_into_slices_with_slots, export_records_par_macho_delta,
-    export_records_par_with_sections, export_records_par_with_slots, export_records_with_sections,
+    export_records_par_into_sink_with_slots_and_link_mode, export_records_par_into_slices_with_slots,
+    export_records_par_into_slices_with_slots_and_link_mode, export_records_par_macho_delta,
+    export_records_par_with_link_mode, export_records_par_with_sections,
+    export_records_par_with_slots, export_records_with_link_mode, export_records_with_sections,
     export_records_with_slots, materialize_record_bytes, raw_record_digest, read_macho_uuid,
     read_producer, records_delta_inputs_digest, summarize_records_incremental, summarize_records_macho_delta,
 };
@@ -76,7 +78,7 @@ pub use par::{
 };
 pub use patch::plan_records_par_incremental_patch;
 pub use input::{
-    CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, Entry, InitStatic, Panic,
+    CExport, DEFAULT_PRODUCER, Data, DataPlace, DataWord, ElfLinkMode, Entry, InitStatic, Panic,
     Platform, Profile, RecordFunction, RecordsProgramIn, SectionStatic, Tier, TlsRuntime,
 };
 

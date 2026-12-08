@@ -16,6 +16,7 @@
 //! - `xchg` (reg-reg 64/32), `test` (reg-reg 64/32), `lea r64/r32, [base (+|-) disp]`;
 //! - ALU `add`, `or`, `and`, `sub`, `xor`, `cmp` (reg-reg 64/32, reg-imm32 64/32);
 //! - 128-bit XMM unaligned load/store: `movups`, `movdqu`;
+//! - floating-point control loads/stores: `ldmxcsr`, `stmxcsr`, `fldcw`, `fnstcw`;
 //! - local numeric labels (`2:`) with forward (`2f`) and backward (`2b`) `jmp`/`jcc`;
 //! - `call`/`jmp` to `$symN` (emitting direct `rel32` or RIP-relative GOT per `got_mode`),
 //!   `[qword ptr] [base (+|-) disp]`, or `r64`.
@@ -24,7 +25,7 @@
 
 use blaze_own::{Alloc, Vec};
 
-use super::super::super::enc_x64::{self as x64, Cc, XReg};
+use super::super::super::enc_x64::{self as x64, Cc, FpControlMem, XReg};
 
 /// The most bytes one statement holds once its comments are gone.
 const STATEMENT_MOST: usize = 256;
@@ -46,6 +47,7 @@ pub(super) struct SymSite {
 /// Optional Intel memory-operand size prefix.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MemSize {
+    Word,
     Dword,
     Qword,
     Xmmword,
@@ -176,12 +178,14 @@ fn parse_local_label_ref(token: &[u8]) -> Option<(u32, bool)> {
     Some((num, forward))
 }
 
-/// Strips an optional Intel size qualifier (`qword ptr`, `dword ptr`, `xmmword ptr`).
+/// Strips an optional Intel size qualifier (`word ptr`, `dword ptr`, `qword ptr`, `xmmword ptr`).
 fn strip_size_ptr(mut s: &[u8]) -> Result<(Option<MemSize>, &[u8]), &'static str> {
     s = s.trim_ascii();
     let split = s.iter().position(u8::is_ascii_whitespace).unwrap_or(s.len());
     let (first, tail) = s.split_at(split);
-    let size = if first.eq_ignore_ascii_case(b"qword") {
+    let size = if first.eq_ignore_ascii_case(b"word") {
+        Some(MemSize::Word)
+    } else if first.eq_ignore_ascii_case(b"qword") {
         Some(MemSize::Qword)
     } else if first.eq_ignore_ascii_case(b"dword") {
         Some(MemSize::Dword)
@@ -202,7 +206,7 @@ fn strip_size_ptr(mut s: &[u8]) -> Result<(Option<MemSize>, &[u8]), &'static str
     Ok((Some(size), rest.trim_ascii_start()))
 }
 
-/// Parses `[qword|dword|xmmword ptr] fs:[0]` or `[qword|dword|xmmword ptr] [base (+|-) disp]`.
+/// Parses `[qword ptr] fs:[0]` or `[word|dword|qword|xmmword ptr] [base (+|-) disp]`.
 fn parse_mem(token: &[u8]) -> Result<MemOp, &'static str> {
     let (size, rest) = strip_size_ptr(token)?;
     if rest.len() >= 3 && rest[..2].eq_ignore_ascii_case(b"fs") && rest[2] == b':' {
@@ -698,6 +702,32 @@ fn statement(mut stmt: &[u8], st: &mut State<'_, '_>) -> Result<(), &'static str
         return Ok(());
     }
 
+    let fp_control = if is("stmxcsr") {
+        Some((FpControlMem::StoreMxcsr, MemSize::Dword))
+    } else if is("ldmxcsr") {
+        Some((FpControlMem::LoadMxcsr, MemSize::Dword))
+    } else if is("fnstcw") {
+        Some((FpControlMem::StoreX87Control, MemSize::Word))
+    } else if is("fldcw") {
+        Some((FpControlMem::LoadX87Control, MemSize::Word))
+    } else {
+        None
+    };
+    if let Some((op, width)) = fp_control {
+        let MemOp::BaseDisp { base, disp, size } = parse_mem(rest)? else {
+            return Err(
+                "a floating-point control operand other than `[base (+|-) disp]` in an x86-64 `asm!` template",
+            );
+        };
+        if size.is_some_and(|size| size != width) {
+            return Err(
+                "a floating-point control operand of the wrong memory width in an x86-64 `asm!` template",
+            );
+        }
+        x64::fp_control_mem(st.code, op, base, disp);
+        return Ok(());
+    }
+
     // 128-bit XMM unaligned load/store: `movups` / `movdqu`.
     if is("movups") || is("movdqu") {
         let is_ups = is("movups");
@@ -808,6 +838,54 @@ mod tests {
         );
         let rt = bytes("mov rax, 15\nsyscall").unwrap();
         assert_eq!(rt.as_slice(), &[0x48, 0xc7, 0xc0, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05]);
+    }
+
+    /// Exact machine code for the x86-64 stack switch in `blaze-check::coro`.
+    #[test]
+    fn assembles_coroutine_stack_switch() {
+        let switch = bytes(
+            "push rbp\n\
+             push rbx\n\
+             push r12\n\
+             push r13\n\
+             push r14\n\
+             push r15\n\
+             sub rsp, 8\n\
+             stmxcsr dword ptr [rsp]\n\
+             fnstcw word ptr [rsp + 4]\n\
+             mov [rdi], rsp\n\
+             mov rsp, rsi\n\
+             ldmxcsr dword ptr [rsp]\n\
+             fldcw word ptr [rsp + 4]\n\
+             add rsp, 8\n\
+             pop r15\n\
+             pop r14\n\
+             pop r13\n\
+             pop r12\n\
+             pop rbx\n\
+             pop rbp\n\
+             ret",
+        )
+        .unwrap();
+        assert_eq!(
+            switch.as_slice(),
+            &[
+                0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, // push registers
+                0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+                0x0f, 0xae, 0x1c, 0x24, // stmxcsr [rsp]
+                0xd9, 0x7c, 0x24, 0x04, // fnstcw [rsp + 4]
+                0x48, 0x89, 0x27, // mov [rdi], rsp
+                0x48, 0x89, 0xf4, // mov rsp, rsi
+                0x0f, 0xae, 0x14, 0x24, // ldmxcsr [rsp]
+                0xd9, 0x6c, 0x24, 0x04, // fldcw [rsp + 4]
+                0x48, 0x83, 0xc4, 0x08, // add rsp, 8
+                0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, // pop registers
+                0xc3, // ret
+            ]
+        );
+        assert_eq!(bytes("fldcw [r12 + 4]").unwrap().as_slice(), &[0x41, 0xd9, 0x6c, 0x24, 0x04]);
+        assert!(bytes("ldmxcsr word ptr [rsp]").unwrap_err().contains("wrong memory width"));
+        assert!(bytes("fnstcw dword ptr [rsp]").unwrap_err().contains("wrong memory width"));
     }
 
     /// Exact machine code for `blaze-launch-rt::arch::resolver` (Unix x86-64) in DirectBl and GotSlot modes.

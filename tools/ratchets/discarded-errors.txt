@@ -58,7 +58,7 @@ blaze-emit	299
 blaze-engine	267
 blaze-env	7
 blaze-expand	59
-blaze-export	223
+blaze-export	221
 blaze-fact-shim	11
 blaze-fetch	106
 blaze-flow	88

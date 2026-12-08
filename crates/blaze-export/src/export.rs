@@ -18,8 +18,8 @@ use blaze_tier::record::{
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
 use crate::input::{
-    DEFAULT_PRODUCER, Data, DataPlace, Entry, InitStatic, Panic, Platform, Profile, RecordFunction,
-    RecordsProgramIn, SectionStatic, Tier,
+    DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
+    RecordFunction, RecordsProgramIn, SectionStatic, Tier,
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
@@ -32,7 +32,7 @@ use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, ImageSink,
     OffsetSink, OutputImage, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
-use crate::start::{main_of, start, tls_init_only};
+use crate::start::{main_of, start_with_mode, tls_init_only};
 use crate::{elf, macho};
 
 /// What a panic does in the exported file, said in its report. Unwind tables are written under
@@ -285,6 +285,19 @@ pub fn export_records<'a>(program: &RecordsProgramIn<'_>, platform: Platform, ou
     export_records_par(program, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
 }
 
+/// Exports `program` (`bzcode10`) for `platform` under Linux ELF link mode `link_mode`
+/// ([`ElfLinkMode::DynamicGlibc`] or [`ElfLinkMode::StaticPie`]).
+pub fn export_records_with_link_mode<'a>(
+    program: &RecordsProgramIn<'_>,
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<Exported, ExportError> {
+    export_records_par_with_link_mode(program, &[], platform, link_mode, out, alloc, &SequentialExportRunner)
+        .map(|(exported, _)| exported)
+}
+
 /// Exports `program` (`bzcode10`) for `platform` with custom `#[link_section]` statics (`sections`).
 pub fn export_records_with_sections<'a>(
     program: &RecordsProgramIn<'_>,
@@ -347,9 +360,22 @@ pub fn export_records_par<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    export_records_par_with_link_mode(program, &[], platform, ElfLinkMode::DynamicGlibc, out, alloc, runner)
+}
+
+/// Parallel [`export_records_with_link_mode`] with optional custom `#[link_section]` statics.
+pub fn export_records_par_with_link_mode<'a, R: ExportRunner>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_vec(program, &[], platform, out, false, runner)
+            export_records_par_vec(program, sections, platform, link_mode, out, false, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -364,12 +390,7 @@ pub fn export_records_par_with_sections<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    with alloc = alloc {
-        with_export_output(out, |out| {
-            export_records_par_vec(program, sections, platform, out, false, runner)
-                .map(|(exported, times, _)| (exported, times))
-        })
-    }
+    export_records_par_with_link_mode(program, sections, platform, ElfLinkMode::DynamicGlibc, out, alloc, runner)
 }
 
 /// Parallel [`export_records_par`] that also captures a canonical Mach-O [`SlotTable`] when
@@ -383,7 +404,9 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_vec(program, &[], platform, out, platform == Platform::MacosArm64, runner)
+            export_records_par_vec(
+                program, &[], platform, ElfLinkMode::DynamicGlibc, out, platform == Platform::MacosArm64, runner,
+            )
         })
     }
 }
@@ -399,8 +422,27 @@ pub fn export_records_par_into_sink_with_slots<'a, R: ExportRunner, S: ImageSink
     runner: &R,
 ) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error>
 where S::Error: Send {
+    export_records_par_into_sink_with_slots_and_link_mode(
+        program, sections, platform, ElfLinkMode::DynamicGlibc, incremental, sink, alloc, runner,
+    )
+}
+
+/// Like [`export_records_par_into_sink_with_slots`], with an explicit Linux ELF link mode.
+pub fn export_records_par_into_sink_with_slots_and_link_mode<'a, R: ExportRunner, S: ImageSink>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error>
+where S::Error: Send {
     with alloc = alloc {
-        match export_records_par_inner(program, sections, platform, incremental, &mut ContiguousSink(sink), true, runner) {
+        match export_records_par_inner(
+            program, sections, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner,
+        ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
             Err(EmitError::Storage(error)) => Err(error),
@@ -418,8 +460,26 @@ pub fn export_records_par_into_slices_with_slots<'a, R: ExportRunner, S: SliceOu
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
+    export_records_par_into_slices_with_slots_and_link_mode(
+        program, sections, platform, ElfLinkMode::DynamicGlibc, incremental, sink, alloc, runner,
+    )
+}
+
+/// Like [`export_records_par_into_slices_with_slots`], with an explicit Linux ELF link mode.
+pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunner, S: SliceOutputSink>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    incremental: IncrementalLayoutConfig,
+    sink: &mut S,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
     with alloc = alloc {
-        match export_records_par_inner(program, sections, platform, incremental, &mut OffsetSink(sink), true, runner) {
+        match export_records_par_inner(
+            program, sections, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner,
+        ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
             Err(EmitError::Storage(error)) => Err(error),
@@ -431,12 +491,15 @@ fn export_records_par_vec<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     platform: Platform,
+    link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     capture_slots: bool,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
-    match export_records_par_inner(program, sections, platform, IncrementalLayoutConfig::COMPACT, &mut sink, capture_slots, runner) {
+    match export_records_par_inner(
+        program, sections, platform, link_mode, IncrementalLayoutConfig::COMPACT, &mut sink, capture_slots, runner,
+    ) {
         Ok(export) => Ok(export),
         Err(EmitError::Export(error)) => Err(error),
         Err(EmitError::Storage(error)) => match error {},
@@ -470,12 +533,16 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     platform: Platform,
+    link_mode: ElfLinkMode,
     incremental: IncrementalLayoutConfig,
     sink: &mut S,
     capture_slots: bool,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), EmitError<S::Error>> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
+    if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
+        return Err(ExportError::StaticPieUnsupportedPlatform { platform }.into());
+    }
     let producer = program.producer.unwrap_or(DEFAULT_PRODUCER);
     if producer.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "producer string" }.into());
@@ -500,7 +567,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     {
         return Err(ExportError::BootstrapInitNotPlaced { symbol }.into());
     }
-    let start = LinearGuard::new(start(program.entry, program.tls, platform)?, move |s| {
+    let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
         with alloc = alloc { s.free() }
     });
     let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + start.records.len()), move |v| v.drop_with(alloc));
@@ -556,7 +623,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
+            (elf::plan_for_arch_with_mode(arch, link_mode, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -710,6 +777,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             };
             let (identity, fn_got_rela_at) = elf::write_native_with_producer_for_direct_par_into_sink(
                 arch,
+                link_mode,
                 &laid,
                 &members,
                 &text_plan,

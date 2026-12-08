@@ -23,7 +23,21 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, Emitted, RecordView, Reloc, RelocKind, declare, encode, read, seal};
 
 use crate::error::ExportError;
-use crate::input::{Entry, Platform, TlsRuntime};
+use crate::input::{ElfLinkMode, Entry, Platform, TlsRuntime};
+
+/// Sentinel magic for the 40-byte static-PIE `_start` descriptor (`[link_start_vaddr, rela_vaddr,
+/// rela_len, init_array_vaddr, init_array_len]`), verified and overwritten in-place by `elf.rs`.
+pub(crate) const STATIC_PIE_DESC_MAGIC: [u64; 5] = [
+    0x425A_5350_4945_0001,
+    0x425A_5350_4945_0002,
+    0x425A_5350_4945_0003,
+    0x425A_5350_4945_0004,
+    0x425A_5350_4945_0005,
+];
+/// Byte offset of the 40-byte descriptor inside the AArch64 static-PIE `_start` record.
+pub(crate) const STATIC_PIE_DESC_OFF_A64: usize = 200;
+/// Byte offset of the 40-byte descriptor inside the x86-64 static-PIE `_start` record.
+pub(crate) const STATIC_PIE_DESC_OFF_X64: usize = 168;
 
 const START_DOMAIN: &str = "blaze-export start 1";
 
@@ -488,8 +502,164 @@ pub fn main_of(entry: Entry) -> Symbol {
     }
 }
 
-/// The `bzcode10` start records `entry` needs on `platform` (ARM64 macOS/Linux and x86-64 Linux).
+/// Pure-machine-code AArch64 static-PIE `_start` stub (zero external imports):
+/// 1. Computes `load_bias = adr(_start) - desc.link_start_vaddr`.
+/// 2. Applies every `R_AARCH64_RELATIVE` (1027) entry in `.rela.dyn` against `load_bias`.
+/// 3. Reads `(argc, argv, envp)` from initial `sp` (with 16-byte SP alignment), runs any
+///    `.init_array` entries, calls `c_main(argc, argv, envp)`, and exits via Linux `exit_group`
+///    syscall (`x8 = 94`, `svc #0`).
+fn static_pie_start_a64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
+    let insts: [u32; 50] = [
+        0x1000_0009, // 0x00: adr x9, #0 (runtime _start address)
+        MOV_X29_0,   // 0x04: mov x29, #0
+        MOV_X30_0,   // 0x08: mov x30, #0
+        0x9100_03F3, // 0x0C: mov x19, sp (preserve initial stack block)
+        0x927C_EE7F, // 0x10: and sp, x19, #-16 (16-byte AAPCS64 stack alignment)
+        0xF940_652A, // 0x14: ldr x10, [x9, #200] (desc[0]: link_start_vaddr)
+        0xCB0A_012A, // 0x18: sub x10, x9, x10 (x10 = load_bias)
+        0xF940_692B, // 0x1C: ldr x11, [x9, #208] (desc[1]: rela_vaddr)
+        0xF940_6D2C, // 0x20: ldr x12, [x9, #216] (desc[2]: rela_len)
+        0xB400_01AC, // 0x24: cbz x12, 0x58 (.Lreloc_done)
+        0x8B0A_016B, // 0x28: add x11, x11, x10 (rela_ptr)
+        0x8B0C_016C, // 0x2C: add x12, x11, x12 (rela_end)
+        0xF940_016D, // 0x30: .Lreloc_loop: ldr x13, [x11, #0] (r_offset)
+        0xB940_096E, // 0x34: ldr w14, [x11, #8] (r_type)
+        0xF940_096F, // 0x38: ldr x15, [x11, #16] (r_addend)
+        0x7110_0DDF, // 0x3C: cmp w14, #1027 (R_AARCH64_RELATIVE)
+        0x5400_0061, // 0x40: b.ne 0x4C (.Lreloc_next)
+        0x8B0A_01EF, // 0x44: add x15, x15, x10 (load_bias + r_addend)
+        0xF82D_694F, // 0x48: str x15, [x10, x13] (*(load_bias + r_offset) = relocated)
+        0x9100_616B, // 0x4C: .Lreloc_next: add x11, x11, #24
+        0xEB0C_017F, // 0x50: cmp x11, x12
+        0x54FF_FEE3, // 0x54: b.lo 0x30 (.Lreloc_loop)
+        0xF940_0276, // 0x58: .Lreloc_done: ldr x22, [x19] (argc)
+        0x9100_2277, // 0x5C: add x23, x19, #8 (argv)
+        0x8B16_0EF8, // 0x60: add x24, x23, x22, lsl #3
+        0x9100_2318, // 0x64: add x24, x24, #8 (envp)
+        0xF940_7134, // 0x68: ldr x20, [x9, #224] (desc[3]: init_array_vaddr)
+        0xF940_7535, // 0x6C: ldr x21, [x9, #232] (desc[4]: init_array_len)
+        0xB400_0175, // 0x70: cbz x21, 0x9C (.Linit_done)
+        0x8B0A_0294, // 0x74: add x20, x20, x10 (init_ptr)
+        0x8B15_0295, // 0x78: add x21, x20, x21 (init_end)
+        0xF840_8690, // 0x7C: .Linit_loop: ldr x16, [x20], #8
+        0xB400_00B0, // 0x80: cbz x16, 0x94 (.Linit_next)
+        0xAA16_03E0, // 0x84: mov x0, x22 (argc)
+        0xAA17_03E1, // 0x88: mov x1, x23 (argv)
+        0xAA18_03E2, // 0x8C: mov x2, x24 (envp)
+        BLR_X16,     // 0x90: blr x16
+        0xEB15_029F, // 0x94: .Linit_next: cmp x20, x21
+        0x54FF_FF23, // 0x98: b.lo 0x7C (.Linit_loop)
+        MOV_X29_0,   // 0x9C: .Linit_done: mov x29, #0
+        MOV_X30_0,   // 0xA0: mov x30, #0
+        0xAA16_03E0, // 0xA4: mov x0, x22 (argc)
+        0xAA17_03E1, // 0xA8: mov x1, x23 (argv)
+        0xAA18_03E2, // 0xAC: mov x2, x24 (envp)
+        ADRP_X16,    // 0xB0: adrp x16, c_main (site at 176)
+        LDR_X16,     // 0xB4: ldr x16, [x16, c_main@PAGEOFF]
+        BLR_X16,     // 0xB8: blr x16 (relaxed to `bl c_main`)
+        0xD280_0BC8, // 0xBC: mov x8, #94 (__NR_exit_group)
+        0xD400_0001, // 0xC0: svc #0
+        BRK_0,       // 0xC4: brk #0 (unreachable)
+    ];
+    let mut e = Emitted::new_in(alloc);
+    for inst in insts {
+        e.code.extend_from_slice(&inst.to_le_bytes());
+    }
+    debug_assert_eq!(e.code.len(), STATIC_PIE_DESC_OFF_A64);
+    for word in STATIC_PIE_DESC_MAGIC {
+        e.code.extend_from_slice(&word.to_le_bytes());
+    }
+    let idx = push_target(&mut e, func(c_main))?;
+    e.relocs.push(Reloc { at: 0xB0, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
+    e.relocs.push(Reloc { at: 0xB4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
+    finish_start(symbol, e)
+}
+
+/// Pure-machine-code System V AMD64 (`x86_64`) static-PIE `_start` stub (zero external imports):
+/// 1. Computes `load_bias = lea(_start) - desc.link_start_vaddr`.
+/// 2. Applies every `R_X86_64_RELATIVE` (8) entry in `.rela.dyn` against `load_bias`.
+/// 3. Reads `(argc, argv, envp)` from initial `rsp` (with 16-byte RSP alignment), runs any
+///    `.init_array` entries, calls `c_main(argc, argv, envp)`, and exits via Linux `exit_group`
+///    syscall (`eax = 231`, `syscall`).
+fn static_pie_start_x64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
+    let code: [u8; STATIC_PIE_DESC_OFF_X64] = [
+        0x4C, 0x8D, 0x05, 0xF9, 0xFF, 0xFF, 0xFF, // 0x00: lea r8, [rip - 7] (runtime _start)
+        0x31, 0xED, // 0x07: xor ebp, ebp
+        0x49, 0x89, 0xE4, // 0x09: mov r12, rsp
+        0x48, 0x83, 0xE4, 0xF0, // 0x0C: and rsp, -16
+        0x4C, 0x8D, 0x0D, 0x91, 0x00, 0x00, 0x00, // 0x10: lea r9, [rip + 0x91] (&desc at 0xA8)
+        0x4D, 0x89, 0xC2, // 0x17: mov r10, r8
+        0x4D, 0x2B, 0x11, // 0x1A: sub r10, [r9] (r10 = load_bias)
+        0x49, 0x8B, 0x49, 0x10, // 0x1D: mov rcx, [r9 + 16] (rela_len)
+        0x48, 0x85, 0xC9, // 0x21: test rcx, rcx
+        0x74, 0x27, // 0x24: jz 0x4D (.Lreloc_done)
+        0x49, 0x8B, 0x41, 0x08, // 0x26: mov rax, [r9 + 8] (rela_vaddr)
+        0x4C, 0x01, 0xD0, // 0x2A: add rax, r10 (rela_ptr)
+        0x48, 0x01, 0xC1, // 0x2D: add rcx, rax (rela_end)
+        0x83, 0x78, 0x08, 0x08, // 0x30: .Lreloc_loop: cmp dword ptr [rax + 8], 8 (R_X86_64_RELATIVE)
+        0x75, 0x0E, // 0x34: jne 0x44 (.Lreloc_next)
+        0x48, 0x8B, 0x10, // 0x36: mov rdx, [rax] (r_offset)
+        0x48, 0x8B, 0x70, 0x10, // 0x39: mov rsi, [rax + 16] (r_addend)
+        0x4C, 0x01, 0xD6, // 0x3D: add rsi, r10 (load_bias + r_addend)
+        0x49, 0x89, 0x34, 0x12, // 0x40: mov [r10 + rdx], rsi
+        0x48, 0x83, 0xC0, 0x18, // 0x44: .Lreloc_next: add rax, 24
+        0x48, 0x39, 0xC8, // 0x48: cmp rax, rcx
+        0x72, 0xE3, // 0x4B: jb 0x30 (.Lreloc_loop)
+        0x4D, 0x8B, 0x2C, 0x24, // 0x4D: .Lreloc_done: mov r13, [r12] (argc)
+        0x4D, 0x8D, 0x74, 0x24, 0x08, // 0x51: lea r14, [r12 + 8] (argv)
+        0x4F, 0x8D, 0x7C, 0xEE, 0x08, // 0x56: lea r15, [r14 + r13*8 + 8] (envp)
+        0x49, 0x8B, 0x59, 0x20, // 0x5B: mov rbx, [r9 + 32] (init_array_len)
+        0x48, 0x85, 0xDB, // 0x5F: test rbx, rbx
+        0x74, 0x27, // 0x62: jz 0x8B (.Linit_done)
+        0x4D, 0x8B, 0x61, 0x18, // 0x64: mov r12, [r9 + 24] (init_array_vaddr)
+        0x4D, 0x01, 0xD4, // 0x68: add r12, r10 (init_ptr)
+        0x4C, 0x01, 0xE3, // 0x6B: add rbx, r12 (init_end)
+        0x49, 0x8B, 0x04, 0x24, // 0x6E: .Linit_loop: mov rax, [r12]
+        0x49, 0x83, 0xC4, 0x08, // 0x72: add r12, 8
+        0x48, 0x85, 0xC0, // 0x76: test rax, rax
+        0x74, 0x0B, // 0x79: jz 0x86 (.Linit_next)
+        0x4C, 0x89, 0xEF, // 0x7B: mov rdi, r13 (argc)
+        0x4C, 0x89, 0xF6, // 0x7E: mov rsi, r14 (argv)
+        0x4C, 0x89, 0xFA, // 0x81: mov rdx, r15 (envp)
+        0xFF, 0xD0, // 0x84: call rax
+        0x49, 0x39, 0xDC, // 0x86: .Linit_next: cmp r12, rbx
+        0x72, 0xE3, // 0x89: jb 0x6E (.Linit_loop)
+        0x4C, 0x89, 0xEF, // 0x8B: .Linit_done: mov rdi, r13 (argc)
+        0x4C, 0x89, 0xF6, // 0x8E: mov rsi, r14 (argv)
+        0x4C, 0x89, 0xFA, // 0x91: mov rdx, r15 (envp)
+        0xE8, 0x00, 0x00, 0x00, 0x00, // 0x94: call c_main (Pc32 disp at 0x95)
+        0x89, 0xC7, // 0x99: mov edi, eax
+        0xB8, 0xE7, 0x00, 0x00, 0x00, // 0x9B: mov eax, 231 (__NR_exit_group)
+        0x0F, 0x05, // 0xA0: syscall
+        0x0F, 0x0B, // 0xA2: ud2
+        0x0F, 0x1F, 0x40, 0x00, // 0xA4: 4-byte NOP padding to 8-byte aligned 0xA8
+    ];
+    let mut e = Emitted::new_in(alloc);
+    e.code.extend_from_slice(&code);
+    for word in STATIC_PIE_DESC_MAGIC {
+        e.code.extend_from_slice(&word.to_le_bytes());
+    }
+    let idx = push_target(&mut e, func(c_main))?;
+    e.relocs.push(Reloc { at: 0x95, in_relro: false, kind: RelocKind::Pc32, target: idx, addend: -4 });
+    finish_start(symbol, e)
+}
+
+/// The `bzcode10` start records `entry` needs on `platform` (ARM64 macOS/Linux and x86-64 Linux),
+/// defaulting to [`ElfLinkMode::DynamicGlibc`] on Linux.
 pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Result<Start, ExportError> using alloc: Alloc<'_> {
+    start_with_mode(entry, tls, platform, ElfLinkMode::DynamicGlibc)
+}
+
+/// The `bzcode10` start records `entry` needs on `platform` under Linux ELF link mode `elf_mode`.
+pub fn start_with_mode(
+    entry: Entry,
+    tls: Option<TlsRuntime>,
+    platform: Platform,
+    elf_mode: ElfLinkMode,
+) -> Result<Start, ExportError> using alloc: Alloc<'_> {
+    if elf_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
+        return Err(ExportError::StaticPieUnsupportedPlatform { platform });
+    }
     let mut records = LinearGuard::new(Vec::new(), move |records| free_records(records, alloc));
     let mut tls_init_mod = None;
     let mut wrapper_init = None;
@@ -513,9 +683,9 @@ pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Resul
         }
         None => main_of(entry),
     };
-    let entry = match platform {
-        Platform::MacosArm64 => c_main,
-        Platform::LinuxArm64 => {
+    let entry = match (platform, elf_mode) {
+        (Platform::MacosArm64, _) => c_main,
+        (Platform::LinuxArm64, ElfLinkMode::DynamicGlibc) => {
             let start_sym = start_symbol("_start");
             let code = [
                 MOV_X29_0, MOV_X30_0, MOV_X5_X0, LDR_X1_SP, ADD_X2_SP_8, MOV_X6_SP, ADRP_X0, LDR_X0, MOV_X3_0, MOV_X4_0, ADRP_X16,
@@ -525,7 +695,13 @@ pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Resul
             records.push((start_sym, bytes));
             start_sym
         }
-        Platform::LinuxX86_64 => {
+        (Platform::LinuxArm64, ElfLinkMode::StaticPie) => {
+            let start_sym = start_symbol("_start_static_pie");
+            let bytes = static_pie_start_a64(start_sym, c_main)?;
+            records.push((start_sym, bytes));
+            start_sym
+        }
+        (Platform::LinuxX86_64, ElfLinkMode::DynamicGlibc) => {
             let start_sym = start_symbol("_start");
             let code: [u8; 35] = [
                 0x31, 0xED, // xor ebp, ebp
@@ -547,6 +723,12 @@ pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Resul
                 &[(23, RelocKind::Pc32, func(c_main), -4)],
                 Some((29, RelocKind::GotPc32, "__libc_start_main", -4)),
             )?;
+            records.push((start_sym, bytes));
+            start_sym
+        }
+        (Platform::LinuxX86_64, ElfLinkMode::StaticPie) => {
+            let start_sym = start_symbol("_start_static_pie");
+            let bytes = static_pie_start_x64(start_sym, c_main)?;
             records.push((start_sym, bytes));
             start_sym
         }

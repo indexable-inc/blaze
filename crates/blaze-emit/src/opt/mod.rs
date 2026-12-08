@@ -1318,7 +1318,11 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 for _ in 0..PASS_ROUNDS {
                     st.counters.auto_vectorize_runs = st.counters.auto_vectorize_runs.saturating_add(1);
                     let o = st.ran(MidendPass::AutoVectorizeLoops, auto_vectorize_loops_with_width(st.view(), vec_bytes, alloc))?;
-                    if o.stats.loops_vectorized == 0 {
+                    // This pass proposes one loop at a time. The same input proposes the same loop.
+                    if o.stats.loops_vectorized == 0
+                        || (!st.plants(MidendPass::AutoVectorizeLoops)
+                            && !x64_accepts_vector_pass(&o.func.view(), machine))
+                    {
                         break;
                     }
                     did_vectorize = true;
@@ -1336,7 +1340,10 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
             }
             for _ in 0..PASS_ROUNDS {
                 let o = st.ran(MidendPass::VectorizeMemchrLoops, vectorize_memchr_loops(st.view(), alloc))?;
-                if o.stats.loops_vectorized == 0 {
+                if o.stats.loops_vectorized == 0
+                    || (!st.plants(MidendPass::VectorizeMemchrLoops)
+                        && !x64_accepts_vector_pass(&o.func.view(), machine))
+                {
                     break;
                 }
                 st.take(MidendPass::VectorizeMemchrLoops, o.func)?;
@@ -1346,7 +1353,9 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
         // but requires at least two stores (or existing vectors) to form a packed tree.
         if store_count(st.view()) >= 2 || has_vector_ty(st.view()) || st.plants(MidendPass::SlpVectorize) {
             let o = st.ran(MidendPass::SlpVectorize, slp_vectorize(st.view(), alloc))?;
-            if o.stats.trees_vectorized > 0 || st.plants(MidendPass::SlpVectorize) {
+            if st.plants(MidendPass::SlpVectorize)
+                || (o.stats.trees_vectorized > 0 && x64_accepts_vector_pass(&o.func.view(), machine))
+            {
                 st.take(MidendPass::SlpVectorize, o.func)?;
             }
         }
@@ -1444,8 +1453,9 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                     MidendPass::CoOptimizeRegions,
                     co_optimize_regions(st.view(), port_model, alloc),
                 )?;
-                if o.stats.final_cost < o.stats.initial_cost
-                    || st.plants(MidendPass::CoOptimizeRegions)
+                if st.plants(MidendPass::CoOptimizeRegions)
+                    || (o.stats.final_cost < o.stats.initial_cost
+                        && x64_accepts_vector_pass(&o.func.view(), machine))
                 {
                     rvsdg_changed = true;
                     st.take(MidendPass::CoOptimizeRegions, o.func)?;
@@ -1950,6 +1960,17 @@ impl blaze_lir::legalize::QuadRoutines for NoQuad {
 /// whole function is taken to its lanes (`blaze-lir` `legalize`) before the selector runs. A
 /// compare's mask is the selector's.
 fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
+    x64_vector_needs_lanes(view, machine, true)
+}
+
+/// A vector-producing pass may publish its candidate only when x86-64 can select its vector form.
+/// This includes functions whose input contains a vector target intrinsic, since lane legalization
+/// cannot generally split those intrinsics.
+fn x64_accepts_vector_pass(view: &View<'_>, machine: Machine) -> bool {
+    machine.arch != Arch::X86_64 || !x64_vector_needs_lanes(view, machine, false)
+}
+
+fn x64_vector_needs_lanes(view: &View<'_>, machine: Machine, preserve_intrinsics: bool) -> bool {
     let (fma, avx2, avx512) = (
         machine.features & Machine::FMA != 0,
         machine.features & Machine::AVX2 != 0,
@@ -1960,12 +1981,13 @@ fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
             || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
             || lir_helpers::is_vec_mask_ty(ty).is_some()
     };
-    let has_vec_target_intrinsic = (0..view.len()).any(|inst| x86_64::x64_is_vec_target_intrinsic(view, inst));
+    let check_ops = !preserve_intrinsics
+        || !(0..view.len()).any(|inst| x86_64::x64_is_vec_target_intrinsic(view, inst));
     view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
         || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))
         || (0..view.len()).any(|inst| {
             x86_64::x64_vec64_unbuilt(view, inst)
-                || (!has_vec_target_intrinsic && !x86_64::x64_inst_vec_supported(view, inst, fma, avx2, avx512))
+                || (check_ops && !x86_64::x64_inst_vec_supported(view, inst, fma, avx2, avx512))
         })
 }
 
