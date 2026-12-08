@@ -1302,13 +1302,14 @@ fn edge_at<'l, R>(
     // Declared before `shown`: the request's options and what it prints share one lifetime
     // (`checking` takes `&mut Shown<'f>`), so the origin must outlive the printer's state.
     let origin = crate::store::NamedOrigin::of(cx, fs, net, flags.origin, flags.origin_key, heap)?;
-    // Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`): validate URL,
-    // acquire keyless GitHub OIDC JWT (for OrgPrivate), and launch non-blocking `BootBloomPrefetch`
-    // + `BootSeedPrefetch` in parallel with workspace `locate` / `Units` scan (Rule 100).
+    // Overlap opted-in Remote CAS Ribbon and seed prefetch with workspace discovery.
     crate::store::remote_cas_client::with_remote_cas_session(
+        cx,
+        fs,
         env,
         flags.remote_cache,
         flags.offline || cx.is_simulated(),
+        frame,
         heap,
         |remote_cas| {
     // The open checkout's parts, each a phase (rule 17): its 22 ms on tempo (score-c1725wave42)

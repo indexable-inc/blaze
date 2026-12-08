@@ -1947,6 +1947,24 @@ const ROOT_OPTS: &[OptSpec<'static>] = &[
     OptSpec { long: "workers", value_name: "N", help: "Limit concurrent worker threads", .. },
 ];
 
+const LOGIN_CMD: CommandSpec<'static> = CommandSpec {
+    name: "login",
+    about: "Enable Org Code DB sync with a saved bearer token",
+    usage_args: "--org <ORG> [--url <URL>] [--token <TOKEN>]",
+    opts: &[
+        OptSpec { long: "url", value_name: "URL", help: "Code DB URL (or BLAZE_CODE_DB_URL)", .. },
+        OptSpec { long: "org", value_name: "ORG", help: "Organization slug", .. },
+        OptSpec { long: "token", value_name: "TOKEN", help: "Bearer token (or BLAZE_TOKEN)", .. },
+    ],
+    ..
+};
+
+const LOGOUT_CMD: CommandSpec<'static> = CommandSpec {
+    name: "logout",
+    about: "Remove the saved Org Code DB credentials",
+    ..
+};
+
 const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec {
         name: "check",
@@ -1983,6 +2001,8 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "rpc", about: RPC_CMD.about, spec: &RPC_CMD, .. },
     SubcommandSpec { name: "mcp", about: MCP_CMD.about, spec: &MCP_CMD, .. },
     SubcommandSpec { name: "deploy", about: DEPLOY_CMD.about, spec: &DEPLOY_CMD, .. },
+    SubcommandSpec { name: "login", about: LOGIN_CMD.about, spec: &LOGIN_CMD, .. },
+    SubcommandSpec { name: "logout", about: LOGOUT_CMD.about, spec: &LOGOUT_CMD, .. },
     SubcommandSpec { name: "update", about: UPDATE_CMD.about, spec: &UPDATE_CMD, .. },
     SubcommandSpec { name: "env", about: ENV_CMD.about, spec: &ENV_CMD, .. },
     SubcommandSpec { name: "home", about: HOME_CMD.about, spec: &HOME_CMD, .. },

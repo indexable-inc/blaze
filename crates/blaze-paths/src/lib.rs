@@ -257,6 +257,7 @@ pub mod home {
         pub const C_CACHE: &str = "c-cache";
         pub const COMPLETIONS: &str = "completions";
         pub const ENV_SECRET: &str = "env-secret";
+        pub const AUTH_JSON: &str = "auth.json";
         pub const JOURNAL: &str = "journal";
         pub const NATIVE_SYSROOT: &str = "native-sysroot-v1";
         pub const NATIVE_WORK: &str = "native-work";
@@ -300,6 +301,7 @@ pub mod home {
         pub const C_CACHE: &ConstPath = &ROOT.join(names::C_CACHE);
         pub const COMPLETIONS: &ConstPath = &ROOT.join(names::COMPLETIONS);
         pub const ENV_SECRET: &ConstPath = &ROOT.join(names::ENV_SECRET);
+        pub const AUTH_JSON: &ConstPath = &ROOT.join(names::AUTH_JSON);
         pub const V2: &ConstPath = &ROOT.join(names::V2);
         pub const V2_LIVE: &ConstPath = &V2.join(names::V2_LIVE);
     }
@@ -326,6 +328,7 @@ pub mod home {
     pub const C_CACHE: &str = paths::C_CACHE.as_str();
     pub const COMPLETIONS: &str = paths::COMPLETIONS.as_str();
     pub const ENV_SECRET: &str = paths::ENV_SECRET.as_str();
+    pub const AUTH_JSON: &str = paths::AUTH_JSON.as_str();
     pub const V2: &str = paths::V2.as_str();
     pub const V2_LIVE: &str = paths::V2_LIVE.as_str();
 }
