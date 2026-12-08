@@ -1835,36 +1835,25 @@ fn intern_from_collected<'k, 'a>(
     drop(base_names);
     drop(cell_owners);
     drop(extra_names);
-    tasks.reserve(names_to_intern.len(), 0);
-    for name in names_to_intern {
-        let _ = tasks.intern(name)?;
-    }
+    tasks.intern_sorted_names(&names_to_intern)?;
+    drop(names_to_intern);
 
     if !extra_cells.is_empty() {
         extra_cells.sort_unstable();
         extra_cells.dedup();
     }
-    let mut last_of: Option<(Name, crate::task_table::TaskId)> = None;
     if monotonic && extra_cells.is_empty() {
         // Cold fast path: `TaskId` is strictly monotonic with `Name` and `base_cells` is already
-        // strictly ascending and deduplicated by `(Name, Cell)` — zero copy, zero sort!
-        tasks.reserve(0, base_cells.len());
-        for &cid in base_cells.iter() {
-            let of = match last_of {
-                Some((pn, ptid)) if pn == cid.of => ptid,
-                _ => {
-                    let Some(tid) = tasks.id_of(cid.of) else { continue };
-                    last_of = Some((cid.of, tid));
-                    tid
-                }
-            };
-            let _ = tasks.intern_cell_parts(of, cid.cell)?;
-        }
+        // strictly ascending and deduplicated by `(Name, Cell)` — O(N + M) two-pointer chunk fill
+        // with zero copy, zero sort, zero `id_of` probes, and zero SwissTable construction!
+        tasks.intern_cold_sorted_cell_ids(&base_cells)?;
         return Ok(true);
     }
 
+    let mut last_of: Option<(Name, crate::task_table::TaskId)> = None;
     let est_cells = base_cells.len().saturating_add(extra_cells.len());
-    let mut cells_to_intern: SVec<'a, (u32, Cell)> = Vec::with_capacity_in(est_cells, alloc);
+    let mut cells_to_intern: SVec<'a, (crate::task_table::TaskId, Cell)> =
+        Vec::with_capacity_in(est_cells, alloc);
     merge_3_sorted(
         base_cells.iter().copied(),
         extra_cells.iter(),
@@ -1881,16 +1870,13 @@ fn intern_from_collected<'k, 'a>(
             if old_had_cells && tasks.cell_no_of_parts(of, cid.cell).is_some() {
                 return;
             }
-            cells_to_intern.push((of.0, cid.cell));
+            cells_to_intern.push((of, cid.cell));
         },
     );
     if old_had_tasks {
         cells_to_intern.sort_unstable();
     }
-    tasks.reserve(0, cells_to_intern.len());
-    for (of, cell) in cells_to_intern {
-        let _ = tasks.intern_cell_parts(crate::task_table::TaskId(of), cell)?;
-    }
+    tasks.intern_sorted_cells(&cells_to_intern)?;
     Ok(monotonic)
 }
 
