@@ -959,6 +959,12 @@ pub trait AnalysisFacts {
         false
     }
 
+    /// Returns `true` if `adt` is statically uninhabited (e.g. a 0-variant enum like
+    /// `core::convert::Infallible`).
+    fn witness_uninhabited_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
+
     fn witness_constructor(&self, _item: ItemKey) -> bool {
         false
     }
@@ -8263,11 +8269,16 @@ fn witness_layout_arguments(
     cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
     args: List,
     allow_multi: bool,
+    strip_ptr: bool,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     for &arg in cx.tys.list(args).map_err(|_| PolyError::Ty(TyError::ListNotInRecord(args)))? {
-        let target = match cx.tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
-            PNode::Ptr(_, p) | PNode::Ref(_, p) => p,
-            _ => arg,
+        let target = if strip_ptr {
+            match cx.tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                PNode::Ptr(_, p) | PNode::Ref(_, p) => p,
+                _ => arg,
+            }
+        } else {
+            arg
         };
         let supported = match cx.tys.node(target).map_err(|_| PolyError::Ty(TyError::NotInRecord(target)))? {
             PNode::Param(_) => true,
@@ -8344,6 +8355,15 @@ fn mark_compound_embedded_params(
                     });
                 if !embedded && let Some(payloads) = facts.witness_enum(k)
                     && (allow_multi || witness_enum_is_single_payload(tys, args, payloads, facts))
+                    && payloads.iter().all(|&payload| match payload {
+                        WitnessEnumPayload::Parameter(idx) => args.get(idx as usize).is_some_and(|&arg| match tys.node(arg) {
+                            Ok(PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..)) => false,
+                            Ok(PNode::Adt(ak, _)) => !facts.witness_uninhabited_adt(ak),
+                            Ok(_) => true,
+                            Err(_) => false,
+                        }),
+                        WitnessEnumPayload::Empty | WitnessEnumPayload::Concrete => true,
+                    })
                 {
                     for (i, &arg) in args.iter().enumerate() {
                         if payloads.contains(&WitnessEnumPayload::Parameter(i as u32)) {
@@ -8509,12 +8529,15 @@ pub fn analyze_witness_plan<'a>(
             sig_cx.walk_drop_ty(sig.output)?;
         }
 
-        // Collect direct `Expr::Call { callee, .. }` callee expression indices so `FnDef` types of
-        // directly called trait methods are validated by the witness callee pass rather than treated
-        // as escaped fn-item values.
+        // Collect direct `Expr::Call { callee, .. }` `(call_expr, callee_expr)` pairs so `FnDef`
+        // types of directly called methods/builtins/ctors are validated by the witness callee pass
+        // rather than treated as escaped fn-item values, while keeping each call's own `ExprId`
+        // so its argument and return types are also checked for witness ABI crossings.
+        let mut direct_calls: AVec<'_, (blaze_typeck::ExprId, blaze_typeck::ExprId)> = Vec::new_in(alloc);
         let mut direct_call_callees: AVec<'_, u32> = Vec::new_in(alloc);
-        for &expr in view.exprs.iter() {
+        for (idx, &expr) in view.exprs.iter().enumerate() {
             if let blaze_typeck::Expr::Call { callee, .. } = expr {
+                direct_calls.push((blaze_typeck::ExprId(idx as u32), callee));
                 direct_call_callees.push(callee.0);
             }
         }
@@ -8640,11 +8663,21 @@ pub fn analyze_witness_plan<'a>(
                         cx.mark_all_params(ParamUse::CONST_PARAM);
                     }
                 }
-                blaze_typeck::Expr::Call { callee, .. } => {
+                blaze_typeck::Expr::Call { callee, args } => {
                     if let Some(&callee_ty) = checked.expr_ty.get(callee.ix())
                         && !matches!(checked_tys.node(callee_ty), Ok(PNode::FnDef(..)))
                     {
                         cx.walk_ty(callee_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        if let Some(ret_ty) = expr_ty {
+                            cx.walk_ty(ret_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                        if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
+                            for &arg in arg_exprs {
+                                if let Some(&arg_ty) = checked.expr_ty.get(arg.ix()) {
+                                    cx.walk_ty(arg_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                                }
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -8727,8 +8760,92 @@ pub fn analyze_witness_plan<'a>(
             cx.walk_list(list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
         }
 
+        // Helper: marks every concrete value argument and return type of call expression
+        // `call_expr` as `Concrete` (skipping the receiver when `skip_receiver` is `true` for a
+        // verified direct witness trait call). Prevents witness-erased parameters (`WitnessByVal`)
+        // from crossing concrete call ABI boundaries (e.g. `Option::map<U, F>` calling concrete
+        // `FnOnce::call_once::<F, (T,)>` whose return type is `U` via associated type projection).
+        let walk_call_boundary = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
+                                  call_expr: blaze_typeck::ExprId,
+                                  overloaded_call: bool,
+                                  skip_receiver: bool|
+         -> Result<(), PolyError> {
+            with alloc = alloc {
+                let adj_exprs = checked.adjusts.column::<0>();
+                let adj_tys = checked.adjusts.column::<2>();
+                let mut mark_expr_concrete = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>, e: blaze_typeck::ExprId| -> Result<(), PolyError> {
+                    if let Some(&ty) = checked.expr_ty.get(e.ix()) {
+                        cx.walk_ty(ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                    }
+                    for (row, &ae) in adj_exprs.iter().enumerate() {
+                        if ae == e {
+                            cx.walk_ty(adj_tys[row], WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                        }
+                    }
+                    Ok(())
+                };
+                // Return type of the call expression itself.
+                if let Some(&ret_ty) = checked.expr_ty.get(call_expr.ix()) {
+                    cx.walk_ty(ret_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                }
+                let Some(&expr) = view.exprs.get(call_expr.ix()) else {
+                    return Ok(());
+                };
+                match expr {
+                    blaze_typeck::Expr::Call { callee, args } => {
+                        let arg_exprs = view.expr_lists.get(args.range()).unwrap_or(&[]);
+                        if overloaded_call {
+                            if !skip_receiver {
+                                mark_expr_concrete(cx, callee)?;
+                            }
+                            for &arg in arg_exprs {
+                                mark_expr_concrete(cx, arg)?;
+                            }
+                        } else {
+                            let start = usize::from(skip_receiver);
+                            for &arg in arg_exprs.iter().skip(start) {
+                                mark_expr_concrete(cx, arg)?;
+                            }
+                        }
+                    }
+                    blaze_typeck::Expr::MethodCall { receiver, args, .. } => {
+                        if !skip_receiver {
+                            mark_expr_concrete(cx, receiver)?;
+                        }
+                        if let Some(arg_exprs) = view.expr_lists.get(args.range()) {
+                            for &arg in arg_exprs {
+                                mark_expr_concrete(cx, arg)?;
+                            }
+                        }
+                    }
+                    blaze_typeck::Expr::Binary { lhs, rhs, .. }
+                    | blaze_typeck::Expr::AssignOp { lhs, rhs, .. } => {
+                        if !skip_receiver {
+                            mark_expr_concrete(cx, lhs)?;
+                        }
+                        mark_expr_concrete(cx, rhs)?;
+                    }
+                    blaze_typeck::Expr::Unary { operand, .. } => {
+                        if !skip_receiver {
+                            mark_expr_concrete(cx, operand)?;
+                        }
+                    }
+                    blaze_typeck::Expr::Index { base, index } => {
+                        if !skip_receiver {
+                            mark_expr_concrete(cx, base)?;
+                        }
+                        mark_expr_concrete(cx, index)?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        };
+
         // 7. Classify every callee (`checked.callees` + direct `Expr::Call` `FnDef`s).
         let mut visit_witness_callee = |cx: &mut CheckedWalkCx<'_, '_, '_, '_>,
+                                        call_expr: blaze_typeck::ExprId,
+                                        overloaded_call: bool,
                                         callee_item: ItemKey,
                                         arg_list: List|
          -> Result<(), PolyError> {
@@ -8738,17 +8855,18 @@ pub fn analyze_witness_plan<'a>(
                         builtin,
                         blaze_build::WitnessBuiltin::Drop | blaze_build::WitnessBuiltin::Forget
                     );
-                    return witness_layout_arguments(cx, arg_list, allow_multi);
+                    return witness_layout_arguments(cx, arg_list, allow_multi, false);
                 }
                 if let Some(which) = facts.intrinsic_which(callee_item) {
                     return match which {
+                        Which::Offset | Which::ArithOffset => witness_layout_arguments(cx, arg_list, false, true),
                         Which::SizeOf | Which::AlignOf | Which::SizeOfVal | Which::AlignOfVal
                         | Which::Copy | Which::CopyNonoverlapping | Which::WriteBytes
-                        | Which::ReadViaCopy | Which::WriteViaMove | Which::Offset
-                        | Which::ArithOffset | Which::PtrOffsetFrom | Which::PtrOffsetFromUnsigned
+                        | Which::ReadViaCopy | Which::WriteViaMove
+                        | Which::PtrOffsetFrom | Which::PtrOffsetFromUnsigned
                         | Which::VolatileCopyMemory | Which::VolatileCopyNonoverlappingMemory
-                        | Which::VolatileSetMemory => witness_layout_arguments(cx, arg_list, false),
-                        Which::Forget => witness_layout_arguments(cx, arg_list, true),
+                        | Which::VolatileSetMemory => witness_layout_arguments(cx, arg_list, false, false),
+                        Which::Forget => witness_layout_arguments(cx, arg_list, true, false),
                         _ if IntrinsicClass::of(which) == IntrinsicClass::LayoutOnly => {
                             cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::VALUE_OP)
                         }
@@ -8762,6 +8880,7 @@ pub fn analyze_witness_plan<'a>(
                     .list(arg_list)
                     .map_err(|_| PolyError::Ty(TyError::ListNotInRecord(arg_list)))?;
                 if items.is_empty() {
+                    walk_call_boundary(cx, call_expr, overloaded_call, false)?;
                     return Ok(());
                 }
                 if let Some(trait_key) = facts.trait_of_method(callee_item) {
@@ -8812,25 +8931,28 @@ pub fn analyze_witness_plan<'a>(
                     if !witness_ok {
                         cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::TRAIT_DISPATCH)?;
                     }
+                    walk_call_boundary(cx, call_expr, overloaded_call, witness_ok)?;
                     return Ok(());
                 }
                 // Any non-trait generic callee whose args mention a generic param conservatively stays Concrete.
                 cx.walk_list(arg_list, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                walk_call_boundary(cx, call_expr, overloaded_call, false)?;
                 Ok(())
             }
         };
 
         {
+            let call_exprs = checked.callees.column::<0>();
             let items = checked.callees.column::<1>();
             let arg_lists = checked.callees.column::<2>();
             for row in 0..checked.callees.len() {
-                visit_witness_callee(&mut cx, items[row], arg_lists[row])?;
+                visit_witness_callee(&mut cx, call_exprs[row], true, items[row], arg_lists[row])?;
             }
-            for &callee_idx in direct_call_callees.iter() {
-                if let Some(&ty) = checked.expr_ty.get(callee_idx as usize)
+            for &(call_expr, callee_expr) in direct_calls.iter() {
+                if let Some(&ty) = checked.expr_ty.get(callee_expr.ix())
                     && let Ok(PNode::FnDef(k, l)) = checked_tys.node(ty)
                 {
-                    visit_witness_callee(&mut cx, k, l)?;
+                    visit_witness_callee(&mut cx, call_expr, false, k, l)?;
                 }
             }
         }

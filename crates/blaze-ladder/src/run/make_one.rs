@@ -6104,6 +6104,11 @@ impl<P: FrontEnd> crate::front2::poly_canon::AnalysisFacts for WitnessFacts<'_, 
                 self.program.adt_drop_impl(self.row, tr, key, self.alloc), Ok(None)
             ))
     }
+    fn witness_uninhabited_adt(&self, key: ItemKey) -> bool {
+        self.program.adt(key).is_some_and(|adt| {
+            adt.kind == blaze_typeck::AdtKind::Enum && adt.variants.is_empty()
+        })
+    }
     fn witness_enum(&self, key: ItemKey) -> Option<[crate::front2::poly_canon::WitnessEnumPayload; 2]> {
         let adt = self.program.adt(key)?;
         if adt.kind != blaze_typeck::AdtKind::Enum || adt.variants.len() != 2
@@ -6332,6 +6337,7 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
     // Unsized DSTs and uninhabited types (`!`) stay strictly concrete.
     let mut active_witness: AVec<'f, Option<CanonLevel>> = AVec::with_capacity_in(raw_args.len(), fn_alloc);
     active_witness.resize(raw_args.len(), None);
+    let mut witness_enum_sibling_ok = true;
     {
         let MakerCore { checked, tables, work, .. } = &mut *core;
         let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
@@ -6389,13 +6395,103 @@ fn prepare_witness_trampoline_plan<'f, P: FrontEnd>(
                     _ => {}
                 }
             }
+            // Verify every witness enum that holds an active `WitnessByVal` parameter has only
+            // sized, inhabited concrete sibling payloads (matching `layout_witness_enum`'s
+            // invariant so enums like `ControlFlow<B, !>` / `Result<Infallible, E>` in
+            // `FromResidual` cleanly monomorphize instead of refusing in LIR lowering).
+            if active_witness.iter().any(|a| matches!(a, Some(CanonLevel::WitnessByVal))) {
+                let wfacts = WitnessFacts {
+                    program: &*program, row: i, alloc: fn_alloc, phantom_data, manually_drop, own_box,
+                    non_null: program.lang_named("non_null"), drop_trait, adts: adts.as_slice(),
+                };
+                let mut check_witness_enums = |tys: blaze_typeck::PTys<'_>, roots: &[PTy], lists: &[List]| -> bool {
+                    let mut bad_enum = false;
+                    walk_ty_roots(tys, roots, lists, fn_alloc, |node| {
+                        if bad_enum {
+                            return;
+                        }
+                        let PNode::Adt(k, l) = node else { return };
+                        let Some(payloads) = crate::front2::poly_canon::AnalysisFacts::witness_enum(&wfacts, k) else {
+                            return;
+                        };
+                        let Ok(args) = tys.list(l) else {
+                            bad_enum = true;
+                            return;
+                        };
+                        let has_byval = payloads.iter().any(|&p| {
+                            let crate::front2::poly_canon::WitnessEnumPayload::Parameter(idx) = p else {
+                                return false;
+                            };
+                            args.get(idx as usize).is_some_and(|&arg| {
+                                matches!(tys.node(arg), Ok(PNode::Param(gp)) if active_witness.get(gp as usize).copied().flatten() == Some(CanonLevel::WitnessByVal))
+                            })
+                        });
+                        if !has_byval {
+                            return;
+                        }
+                        for &p in payloads.iter() {
+                            let crate::front2::poly_canon::WitnessEnumPayload::Parameter(idx) = p else {
+                                continue;
+                            };
+                            let Some(&arg) = args.get(idx as usize) else {
+                                bad_enum = true;
+                                return;
+                            };
+                            if matches!(tys.node(arg), Ok(PNode::Param(gp)) if active_witness.get(gp as usize).copied().flatten() == Some(CanonLevel::WitnessByVal)) {
+                                continue;
+                            }
+                            let Ok(concrete) = blaze_build::instance::ground(
+                                tys,
+                                arg,
+                                raw_args.as_slice(),
+                                &mut work.ground,
+                                fn_alloc,
+                                world.facts(),
+                            ) else {
+                                bad_enum = true;
+                                return;
+                            };
+                            let mut lcx = blaze_build::layout::LayoutCx {
+                                ground: &mut work.ground,
+                                facts: world.facts(),
+                                scratch: fn_alloc,
+                            };
+                            let Ok(lid) = layouts.of(concrete, &mut lcx) else {
+                                bad_enum = true;
+                                return;
+                            };
+                            let l = layouts.get(lid);
+                            if l.tail != blaze_build::layout::Tail::Sized || l.uninhabited {
+                                bad_enum = true;
+                                return;
+                            }
+                        }
+                    });
+                    !bad_enum
+                };
+                let sig = program.sig(i);
+                witness_enum_sibling_ok = check_witness_enums(sig.types, sig.inputs, &[]);
+                if witness_enum_sibling_ok {
+                    witness_enum_sibling_ok = check_witness_enums(sig.types, &[sig.output], &[]);
+                }
+                if witness_enum_sibling_ok
+                    && let Some(done) = bodies.checked.get(i).and_then(Option::as_ref)
+                {
+                    let mut roots = guard(CapVec::new(), fn_alloc);
+                    let mut lists = guard(CapVec::new(), fn_alloc);
+                    with alloc = fn_alloc { collect_checked_ty_roots(done, &mut roots.0, &mut lists.0); }
+                    witness_enum_sibling_ok = check_witness_enums(done.types.view(), roots.0.as_slice(), lists.0.as_slice());
+                }
+            }
         }
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
     }
 
-    if active_witness.iter().zip(plan.levels.iter()).any(|(active, level)| {
-        matches!(level, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) && active.is_none()
-    }) {
+    if !witness_enum_sibling_ok
+        || active_witness.iter().zip(plan.levels.iter()).any(|(active, level)| {
+            matches!(level, CanonLevel::WitnessRef | CanonLevel::WitnessByVal) && active.is_none()
+        })
+    {
         return Ok(None);
     }
 

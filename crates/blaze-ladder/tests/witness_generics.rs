@@ -2138,3 +2138,275 @@ pub fn main() -> u64 {
         5,
     );
 }
+
+/// Regression tests for the four P0 `poly::WitnessByVal` failure classes:
+/// - `Option::map<U, F>`-shaped call returning an associated type `U` from a concrete callee
+///   MUST NOT erase `U` to `WitnessByVal` (preventing register-shift `SIGBUS`/`SIGSEGV`).
+/// - `ControlFlow<B, !>` / `ControlFlow<B, Infallible>` (`FromResidual`) and `Result<T, Infallible>`
+///   with an uninhabited sibling variant MUST stay concrete (preventing `layout_witness_enum`
+///   `Unsupported` refusals), while inhabited `Result<T, E>` continues sharing 1× witness body.
+#[test]
+fn witness_byval_option_map_from_residual_and_uninhabited_sibling_stay_sound_natively() {
+    let body = r#"
+enum Infallible {}
+enum ControlFlow<B, C> { Continue(C), Break(B) }
+
+trait Apply<T> {
+    type Output;
+    fn apply(self, x: T) -> Self::Output;
+}
+
+struct MakeWide(u64);
+impl Apply<u64> for MakeWide {
+    type Output = [u64; 3];
+    fn apply(self, x: u64) -> [u64; 3] {
+        [x + self.0, x + self.0 + 1, x + self.0 + 2]
+    }
+}
+
+struct MakeByte(u8);
+impl Apply<u64> for MakeByte {
+    type Output = u8;
+    fn apply(self, x: u64) -> u8 {
+        (x as u8) + self.0
+    }
+}
+
+struct MakeDrop { bias: u64, drops: *mut u64 }
+impl Apply<u64> for MakeDrop {
+    type Output = DropSmall;
+    fn apply(self, x: u64) -> DropSmall {
+        DropSmall { val: x + self.bias, drops: self.drops }
+    }
+}
+
+#[inline(never)]
+fn map_opt<T, U, F: Apply<T, Output = U>>(opt: Option<T>, f: F) -> Option<U> {
+    match opt {
+        Option::Some(x) => Option::Some(f.apply(x)),
+        Option::None => Option::None,
+    }
+}
+
+#[inline(never)]
+fn from_residual_never<B, C>(residual: ControlFlow<B, !>) -> ControlFlow<B, C> {
+    match residual {
+        ControlFlow::Break(b) => ControlFlow::Break(b),
+    }
+}
+
+#[inline(never)]
+fn from_residual_infallible<B, C>(residual: ControlFlow<B, Infallible>) -> ControlFlow<B, C> {
+    match residual {
+        ControlFlow::Break(b) => ControlFlow::Break(b),
+        ControlFlow::Continue(inf) => match inf {},
+    }
+}
+
+#[inline(never)]
+fn score_result_or_uninhabited<T: Measurable, E>(r: Result<T, E>) -> u64 {
+    match r {
+        Result::Ok(v) => v.measure() + 10,
+        Result::Err(_) => 5,
+    }
+}
+
+#[no_mangle]
+pub fn main() -> u64 {
+    let mut drops = 0u64;
+    let dp = &mut drops as *mut u64;
+
+    // 1. Option::map-shaped concrete call returning U (u8, [u64; 3], DropSmall):
+    let m1 = map_opt(Option::Some(10u64), MakeByte(5));
+    let m2 = map_opt(Option::Some(2u64), MakeWide(1));
+    let m3 = map_opt(Option::Some(20u64), MakeDrop { bias: 7, drops: dp });
+    let m4 = map_opt::<u64, DropSmall, MakeDrop>(Option::None, MakeDrop { bias: 9, drops: dp });
+    let s_map = match m1 { Option::Some(b) => b as u64, Option::None => 999 }
+        + match m2 { Option::Some([a, b, c]) => a + b + c, Option::None => 999 }
+        + match m3 { Option::Some(d) => d.val, Option::None => 999 }
+        + match m4 { Option::Some(_) => 999, Option::None => 1 };
+    if drops != 1 { return 900201; }
+
+    // 2. FromResidual on ControlFlow<B, !> and ControlFlow<B, Infallible>:
+    let cf1: ControlFlow<u8, [u64; 3]> = from_residual_never(ControlFlow::Break(9u8));
+    let cf2: ControlFlow<[u64; 3], u8> = from_residual_infallible(ControlFlow::Break([1u64, 2, 3]));
+    let s_cf = match cf1 { ControlFlow::Break(b) => b as u64, ControlFlow::Continue(_) => 999 }
+        + match cf2 { ControlFlow::Break([a, b, c]) => a + b + c, ControlFlow::Continue(_) => 999 };
+
+    // 3. Result<T, Infallible> cleanly monomorphizes while Result<T, u8> shares its witness body:
+    let r_inf = score_result_or_uninhabited::<u8, Infallible>(Result::Ok(4u8));
+    let r_u8 = score_result_or_uninhabited::<DropSmall, u8>(Result::Ok(DropSmall { val: 6, drops: dp }));
+    if drops != 2 { return 900202; }
+
+    let total = s_map + s_cf + r_inf + r_u8;
+    total + drops * 1_000_000
+}
+"#;
+    let src = format!("{COLLECTION_WITNESS_HEAD}\n{body}");
+    let f = fixture(&src);
+    let ids = ids_of(&f);
+    let b = builder_fast();
+    let mut store = MemoryStore::new_in(alloc());
+    let mut maker = Maker::new(reader(&f), Some(ids.entry), &b, alloc());
+    let (walk, _counts): (Walk<'_>, Counts) =
+        walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
+            .expect("walk_records must compile WitnessByVal regression fixture");
+    let stats = maker.poly_stats();
+    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "map_opt")), 0, "map_opt MUST stay concrete");
+    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_never")), 0, "from_residual_never MUST stay concrete");
+    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_infallible")), 0, "from_residual_infallible MUST stay concrete");
+    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "score_result_or_uninhabited")), 1, "inhabited Result<DropSmall, u8> keeps its witness body");
+    assert_eq!(walk_concrete_rows_for(&walk, fn_named(&f, "score_result_or_uninhabited")).len(), 2, "both Infallible and u8 rows present");
+    assert_eq!(stats.unique_witness_bodies, 1, "only inhabited Result<DropSmall, u8> creates a witness body: {stats:?}");
+    assert_eq!(stats.witness_trampolines, 1, "Result<u8, Infallible> stays concrete while Result<DropSmall, u8> uses trampoline: {stats:?}");
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use blaze_launch_rt::run_mode::Memory as _;
+        let placed = native_harness::place_walk_natively(&walk, &store, false);
+        let thunk = placed.mem.thunk(blaze_run::SlotId(0));
+        // SAFETY: this fixture's `main` is `fn() -> u64`, placed in native ARM64 memory.
+        let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(thunk as usize) };
+        let got = main_fn();
+        // s_map: 15 + 12 + 27 + 1 = 55; s_cf: 9 + 6 = 15; r_inf: 15; r_u8: 116 -> total 201, drops 2
+        assert_eq!(got % 1_000_000, 201, "native score mismatch (raw={got})");
+        assert_eq!(got / 1_000_000, 2, "native drop count mismatch (raw={got})");
+    }
+}
+
+/// Real-`std` native-execution E2E test proving all four P0 `poly::WitnessByVal` regressions
+/// compile and execute cleanly with 0 `NOT RUN`, 0 `SIGBUS`, and 0 `SIGSEGV`:
+/// 1. `core::mem::size_of::<T>()` and `core::ptr::copy_nonoverlapping::<T>()` inside witness-polymorphic generics.
+/// 2. `core::ops::ControlFlow` `?` (`FromResidual`), plus `Option` and `Result` `?`.
+/// 3. `[T; N]::into_iter().map(...).collect()` (`PolymorphicIter::next` -> `Option::map`).
+/// 4. `slice.chunks_exact(4).map(...).count()` (`ChunksExact::next` -> `Option::map`).
+/// 5. `Option::map` with closures and structs across ZST, scalar, aggregate, and `Drop` types.
+#[test]
+fn real_std_witness_byval_iter_chunks_option_map_from_residual_and_builtins_run() {
+    use blaze_ladder::refusal::SourceFile;
+    use blaze_ladder::run::NewFront;
+
+    let home = std::env::var("HOME").expect("HOME is set");
+    let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
+    if !std::path::Path::new(&shelf).exists() {
+        return;
+    }
+
+    const SRC: &str = r#"
+use core::ops::ControlFlow;
+use core::mem::{align_of, size_of};
+use core::ptr::{copy_nonoverlapping, read};
+
+trait Tag {
+    fn tag(&self) -> usize;
+}
+
+impl Tag for () {
+    fn tag(&self) -> usize { 1 }
+}
+impl Tag for u8 {
+    fn tag(&self) -> usize { (*self as usize) + 2 }
+}
+impl Tag for u32 {
+    fn tag(&self) -> usize { (*self as usize) + 3 }
+}
+impl Tag for [u64; 3] {
+    fn tag(&self) -> usize { (self[0] + self[1] + self[2]) as usize }
+}
+
+struct BigPair {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+#[inline(never)]
+fn witness_size_and_copy<T: Tag>(src: *const T, dst: *mut T, x: &T) -> usize {
+    unsafe {
+        copy_nonoverlapping(src, dst, 1);
+        let moved = read(dst);
+        let t = moved.tag();
+        core::mem::forget(moved);
+        size_of::<T>() + align_of::<T>() + x.tag() + t
+    }
+}
+
+fn check_opt(v: Option<u32>) -> Option<u32> {
+    let x = v?;
+    Some(x + 10)
+}
+
+fn check_res(v: Result<u32, u8>) -> Result<u32, u16> {
+    let x = v?;
+    Ok(x * 2)
+}
+
+fn check_cf(v: ControlFlow<u32, u32>) -> ControlFlow<u32, u32> {
+    let x = v?;
+    ControlFlow::Continue(x + 5)
+}
+
+fn main() {
+    // 1. core::mem::size_of + core::ptr::copy_nonoverlapping + core::ptr::read in witness body:
+    let mut u_dst = ();
+    let s_zst = witness_size_and_copy(&(), &mut u_dst, &());
+    assert_eq!(s_zst, 0 + 1 + 1 + 1);
+
+    let b_src = 7u8;
+    let mut b_dst = 0u8;
+    let s_u8 = witness_size_and_copy(&b_src, &mut b_dst, &b_src);
+    assert_eq!(b_dst, 7);
+    assert_eq!(s_u8, 1 + 1 + 9 + 9);
+
+    let a_src = [1u64, 2, 3];
+    let mut a_dst = [0u64; 3];
+    let s_arr = witness_size_and_copy(&a_src, &mut a_dst, &a_src);
+    assert_eq!(a_dst, [1, 2, 3]);
+    assert_eq!(s_arr, 24 + 8 + 6 + 6);
+
+    // 2. [T; N]::into_iter().map(...).collect() (PolymorphicIter::next -> Option::map):
+    let mapped: Vec<u32> = [10u32, 20, 30, 40].into_iter().map(|x| x + 1).collect();
+    assert_eq!(mapped, vec![11, 21, 31, 41]);
+
+    let pairs: Vec<BigPair> = [1u64, 2, 3]
+        .into_iter()
+        .map(|x| BigPair { a: x, b: x * 10, c: x * 100 })
+        .collect();
+    assert_eq!(pairs.len(), 3);
+    assert_eq!(pairs[2].a + pairs[2].b + pairs[2].c, 333);
+
+    // 3. slice.chunks_exact(4).map(...).count() & sums (ChunksExact::next -> Option::map):
+    let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let chunk_count = data.chunks_exact(4).map(|c| c[0] as u32 + c[3] as u32).count();
+    assert_eq!(chunk_count, 2);
+    let chunk_sum: u32 = data.chunks_exact(4).map(|c| c[0] as u32 + c[3] as u32).sum();
+    assert_eq!(chunk_sum, (1 + 4) + (5 + 8));
+
+    // 4. Option::map with closures and structs:
+    let base = 5u64;
+    let om = Some(3u64).map(|x| BigPair { a: x, b: x + base, c: x * base });
+    let om = om.unwrap();
+    assert_eq!(om.a + om.b + om.c, 3 + 8 + 15);
+    assert!(None::<u64>.map(|x| BigPair { a: x, b: 0, c: 0 }).is_none());
+
+    // 5. `?` (FromResidual) on Option, Result, and ControlFlow:
+    assert_eq!(check_opt(Some(5)), Some(15));
+    assert_eq!(check_opt(None), None);
+    assert_eq!(check_res(Ok(6)), Ok(12));
+    assert_eq!(check_res(Err(9u8)), Err(9u16));
+    assert_eq!(check_cf(ControlFlow::Continue(7)), ControlFlow::Continue(12));
+    assert_eq!(check_cf(ControlFlow::Break(42)), ControlFlow::Break(42));
+}
+"#;
+
+    let files = [SourceFile { path: "src/main.rs", text: SRC }];
+    let new = NewFront {
+        package: "wtbv_e2e",
+        edition: "2024",
+        shelf: Some(&shelf),
+        overflow: blaze_build::OverflowChecks::On,
+    };
+    let status = blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
+        .unwrap_or_else(|e| panic!("real-std WitnessByVal E2E failed: {e}"));
+    assert_eq!(status, 0, "real-std WitnessByVal E2E exited non-zero: {status}");
+}
