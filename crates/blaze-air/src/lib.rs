@@ -16,6 +16,7 @@ pub mod borrow;
 pub mod gpu;
 pub mod lower_stage_b;
 pub mod native;
+pub mod polyhedral;
 mod record;
 mod sink;
 pub mod sink_bridge;
