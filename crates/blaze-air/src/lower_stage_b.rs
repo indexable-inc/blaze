@@ -283,6 +283,8 @@ impl<A: Allocator> VerifiedStageB<A> {
     }
 
     pub fn into_parts(self) -> (VerifiedFunc<A>, Option<(VerifiedFunc<A>, StateLayout<A>)>) {
+        // Keep `A` concrete under bootstrap compilers that do not propagate transitive Drop through `VerifiedStageB<A>`.
+        let _ = core::any::type_name::<A>();
         (self.func, self.coroutine)
     }
 }

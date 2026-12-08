@@ -980,10 +980,10 @@ pub trait AnalysisFacts {
         None
     }
 
-    /// Returns `(param_layout_uses, has_drop_impl)` for ADT `adt`, if known.
+    /// Returns `(param_layout_uses, may_have_drop)` for ADT `adt`, if known.
     ///
     /// Returning `None` is always sound: unknown ADTs are conservatively treated as
-    /// `AdtParamUse::Concrete` with `has_drop_impl = true`.
+    /// `AdtParamUse::Concrete` with `may_have_drop = true`.
     fn adt_summary(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
         let _ = adt;
         None
@@ -1067,7 +1067,7 @@ pub struct AdtGraphSummary<'a> {
 }
 
 impl<'a> AdtGraphSummary<'a> {
-    /// Looks up `(param_uses, has_drop_impl)` for `adt` in `O(log N)`.
+    /// Looks up `(param_uses, may_have_drop)` for `adt` in `O(log N)`.
     pub fn get(&self, adt: ItemKey) -> Option<(&[AdtParamUse], bool)> {
         let idx = self.keys.binary_search_by_key(&adt, |row| row.0).ok()?;
         let (_, start, len, has_drop) = self.keys[idx];
@@ -1098,6 +1098,7 @@ pub fn analyze_adt_fields<'a>(
     }
     with alloc = alloc {
         let mut stack = Covariant::new(CapVec::new(), alloc);
+        let mut has_drop = false;
         for &field_ty in input.field_tys {
             walk_adt_field_ty(
                 field_ty,
@@ -1106,6 +1107,7 @@ pub fn analyze_adt_fields<'a>(
                 facts,
                 None,
                 &mut out,
+                &mut has_drop,
                 &mut stack,
             )?;
         }
@@ -1159,7 +1161,7 @@ pub fn analyze_adt_graph<'a>(
                     continue;
                 }
                 let a = &adts[orig_idx];
-                let (_, start, len, _) = keys[pos];
+                let (_, start, len, mut has_drop) = keys[pos];
                 let start = start as usize;
                 let len = len as usize;
                 scratch_out.clear();
@@ -1173,8 +1175,13 @@ pub fn analyze_adt_graph<'a>(
                         external_facts,
                         Some(&graph_lookup),
                         &mut scratch_out,
+                        &mut has_drop,
                         &mut stack,
                     )?;
+                }
+                if has_drop && !keys[pos].3 {
+                    keys[pos].3 = true;
+                    changed = true;
                 }
                 for i in 0..len {
                     if uses[start + i].join_assign(scratch_out[i]) {
@@ -1210,12 +1217,13 @@ fn walk_adt_field_ty(
     facts: &dyn AnalysisFacts,
     graph: Option<&AdtGraphView<'_>>,
     out: &mut [AdtParamUse],
-    stack: &mut CapVec<(PTy, WalkCtx)>,
+    has_drop: &mut bool,
+    stack: &mut CapVec<(PTy, WalkCtx, bool)>,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     stack.clear();
-    stack.push((root, root_ctx));
+    stack.push((root, root_ctx, root_ctx == WalkCtx::ByValue));
     let mut visited: usize = 0;
-    while let Some((ty, ctx)) = stack.pop() {
+    while let Some((ty, ctx, check_drop)) = stack.pop() {
         visited += 1;
         if visited > MAX_TYPE_WALK_NODES {
             return Err(PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES });
@@ -1262,33 +1270,34 @@ fn walk_adt_field_ty(
                     },
                 };
                 if let PNode::Slice(elem) = inner_node {
-                    stack.push((elem, next_ctx));
+                    stack.push((elem, next_ctx, false));
                 } else {
-                    stack.push((inner, next_ctx));
+                    stack.push((inner, next_ctx, false));
                 }
             }
             PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
                 let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
+                let child_drop = check_drop && !matches!(node, PNode::Union(_));
                 for &child in items {
-                    stack.push((child, ctx));
+                    stack.push((child, ctx, child_drop));
                 }
             }
             PNode::Array(elem, len) => {
-                stack.push((elem, ctx));
+                stack.push((elem, ctx, check_drop));
                 let len_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((len, len_ctx));
+                stack.push((len, len_ctx, false));
             }
-            PNode::Slice(elem) => stack.push((elem, ctx)),
+            PNode::Slice(elem) => stack.push((elem, ctx, check_drop)),
             PNode::Pat(base, ranges) => {
-                stack.push((base, ctx));
+                stack.push((base, ctx, check_drop));
                 let items = tys.list(ranges).map_err(|_| PolyError::TyList(ranges))?;
                 for &r in items {
-                    stack.push((r, WalkCtx::Concrete));
+                    stack.push((r, WalkCtx::Concrete, false));
                 }
             }
             PNode::ConstValue { ty: cty, .. } => {
                 let c_ctx = if ctx == WalkCtx::Phantom { WalkCtx::Phantom } else { WalkCtx::Concrete };
-                stack.push((cty, c_ctx));
+                stack.push((cty, c_ctx, false));
             }
             PNode::FnPtr(l, header) => {
                 let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
@@ -1300,22 +1309,22 @@ fn walk_adt_field_ty(
                     WalkCtx::ByValue
                 };
                 for &child in items {
-                    stack.push((child, next_ctx));
+                    stack.push((child, next_ctx, false));
                 }
             }
             PNode::Adt(k, l) => {
                 let args = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 if ctx == WalkCtx::Phantom {
                     for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom));
-                    }
-                } else if ctx == WalkCtx::Concrete {
-                    for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete));
+                        stack.push((arg, WalkCtx::Phantom, false));
                     }
                 } else if facts.phantom_data() == Some(k) {
                     for &arg in args {
-                        stack.push((arg, WalkCtx::Phantom));
+                        stack.push((arg, WalkCtx::Phantom, false));
+                    }
+                } else if facts.manually_drop() == Some(k) {
+                    for &arg in args {
+                        stack.push((arg, ctx, false));
                     }
                 } else if facts.non_null() == Some(k) {
                     for &arg in args {
@@ -1323,21 +1332,27 @@ fn walk_adt_field_ty(
                             PNode::Param(_) | PNode::Adt(_, _) => WalkCtx::BehindThinPtr,
                             _ => WalkCtx::ByValue,
                         };
-                        stack.push((arg, child_ctx));
+                        stack.push((arg, child_ctx, false));
                     }
-                } else if let Some((param_uses, _)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
+                } else if let Some((param_uses, inner_has_drop)) = graph.and_then(|g| g.get(k)).or_else(|| facts.adt_summary(k)) {
+                    if check_drop && inner_has_drop {
+                        *has_drop = true;
+                    }
                     if param_uses.len() == args.len() {
                         for (&arg, &pu) in args.iter().zip(param_uses.iter()) {
-                            stack.push((arg, combine_adt_ctx(ctx, pu)));
+                            let child_drop = check_drop && pu >= AdtParamUse::ByValue;
+                            stack.push((arg, combine_adt_ctx(ctx, pu), child_drop));
                         }
                     } else {
+                        *has_drop |= check_drop;
                         for &arg in args {
-                            stack.push((arg, WalkCtx::Concrete));
+                            stack.push((arg, WalkCtx::Concrete, false));
                         }
                     }
                 } else {
+                    *has_drop |= check_drop;
                     for &arg in args {
-                        stack.push((arg, WalkCtx::Concrete));
+                        stack.push((arg, WalkCtx::Concrete, false));
                     }
                 }
             }
@@ -1350,21 +1365,24 @@ fn walk_adt_field_ty(
             | PNode::Coroutine { args: l, .. }
             | PNode::Dynamic(l)
             | PNode::ExTrait(_, l) => {
+                // These types can hide their drop glue behind normalization or captures.
+                *has_drop |= check_drop && !matches!(node, PNode::FnDef(..) | PNode::ExTrait(..));
                 let items = tys.list(l).map_err(|_| PolyError::TyList(l))?;
                 for &child in items {
-                    stack.push((child, WalkCtx::Concrete));
+                    stack.push((child, WalkCtx::Concrete, false));
                 }
             }
             PNode::ExProj { args, term, .. } => {
                 let items = tys.list(args).map_err(|_| PolyError::TyList(args))?;
                 for &child in items {
-                    stack.push((child, WalkCtx::Concrete));
+                    stack.push((child, WalkCtx::Concrete, false));
                 }
-                stack.push((term, WalkCtx::Concrete));
+                stack.push((term, WalkCtx::Concrete, false));
             }
             PNode::Future(_, a, b) => {
-                stack.push((a, WalkCtx::Concrete));
-                stack.push((b, WalkCtx::Concrete));
+                *has_drop |= check_drop;
+                stack.push((a, WalkCtx::Concrete, false));
+                stack.push((b, WalkCtx::Concrete, false));
             }
             PNode::ExAuto(_) | PNode::Infer | PNode::Error => {}
         }

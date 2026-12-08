@@ -624,6 +624,15 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         // `ConstFail::Nested` (or an anonymous constant filed as "this caller has no constant
         // evaluator"): the instance refused. Never called inside an evaluation (`const_at` is
         // one seam call with the evaluator taken there), so this is no nested evaluation.
+        // A warm-store read-list replay or cross-worker Reveal::All query may ask for a
+        // closure/coroutine owner (`Fill::OwnerBody`) that is an unfiled impl/trait member fn
+        // or body-local fn on this worker. File its origin before `check::make_all` lowers it
+        // so `member_head_want` finds its container instead of failing with `BodyError::NoHead`.
+        for fill in fills.iter() {
+            if let crate::front2::world_items::Fill::OwnerBody(body_owner) = *fill {
+                let _ = self.locate(body_owner);
+            }
+        }
         let mut records = Records {
             names: self.front.names,
             keys: &mut self.front.keys,

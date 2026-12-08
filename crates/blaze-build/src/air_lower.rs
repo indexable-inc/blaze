@@ -39,7 +39,12 @@ pub struct LoweredAir<A: Allocator> {
 
 impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
     fn drop_with(self, alloc: Alloc<'_>) {
+        // Keep `A` concrete under bootstrap compilers that do not propagate transitive Drop through `LoweredAir<A>`.
+        let _ = core::any::type_name::<A>();
         self.body.drop_with(alloc);
+        core::mem::drop(self.ground_types);
+        core::mem::drop(self.refs);
+        core::mem::drop(self.callees);
     }
 }
 

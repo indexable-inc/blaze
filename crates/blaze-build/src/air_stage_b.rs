@@ -52,6 +52,7 @@ pub fn build_air_stage_b<A: Allocator + Copy>(
     scratch: Alloc<'_>,
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
+    let _ = core::any::type_name::<A>();
     let mut cx = LowerCx::new(air, subst, adts, coroutine, alloc)?;
     cx.check_boundary()?;
     materialize_air_stage_b(cx, alloc, scratch)

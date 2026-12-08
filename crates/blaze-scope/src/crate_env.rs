@@ -336,7 +336,7 @@ impl<'a> CrateEnv<'a> {
                 put(&mut given, name, value);
             }
         }
-        given.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.2.cmp(&b.2)));
+        given.sort_unstable_by(cmp_given_env);
         let mut vars: AVec<'a, (AString<'a>, AString<'a>)> = AVec::with_capacity_in(given.len(), alloc);
         for (name, value, _) in given {
             match vars.last_mut() {
@@ -467,7 +467,7 @@ impl<'a> CrateEnv<'a> {
             let order = given.len() as u32;
             given.push((text(name), text(value), order));
         }
-        given.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.2.cmp(&b.2)));
+        given.sort_unstable_by(cmp_given_env);
         let mut vars: AVec<'b, (AString<'b>, AString<'b>)> = AVec::with_capacity_in(given.len(), a);
         for (name, value, _) in given {
             match vars.last_mut() {
@@ -696,6 +696,10 @@ impl fmt::Write for Into<'_, '_> {
         self.0.push_str(s);
         Ok(())
     }
+}
+
+fn cmp_given_env(a: &(AString<'_>, AString<'_>, u32), b: &(AString<'_>, AString<'_>, u32)) -> core::cmp::Ordering {
+    a.0.as_str().cmp(b.0.as_str()).then(a.2.cmp(&b.2))
 }
 
 #[cfg(test)]

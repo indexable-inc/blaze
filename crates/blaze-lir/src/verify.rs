@@ -168,6 +168,7 @@ impl<A: core::alloc::Allocator> VerifiedFunc<A> {
 
     /// The function, its proof given up: changing it needs a new [`VerifiedFunc::new`].
     pub fn into_func(self) -> crate::Func<A> {
+        let _ = core::any::type_name::<A>();
         self.func
     }
 }

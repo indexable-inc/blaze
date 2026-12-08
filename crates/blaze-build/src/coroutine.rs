@@ -151,6 +151,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let coro_ty = identity(subst.ground, body.owner, ordinal, owner_args)?;
     let ReadyCoroutine { air, state_pointer, unresumed, poll: poll_ty } =
         lower_ready_coroutine(body, checked, root, output, items, subst, adts, alloc)?;
+    let _ = core::any::type_name::<A>();
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
     let air = LinearGuard::new(air, |air| air.drop_with(scratch));
