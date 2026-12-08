@@ -186,6 +186,9 @@ impl<A: Allocator + Clone> Plain<A> {
         let reads = core::mem::replace(&mut self.cfg.reads, Vec::new_in(self.alloc.clone()));
         let out = self.find(&reads, key, now_ns, effects);
         self.cfg.reads = reads;
+        if let Ok(Probe::Hit(Found { key, at: At::Mapped { map, entry }, .. })) = out {
+            self.note_relied_mapped(map, key.0, entry.tag);
+        }
         out
     }
 
