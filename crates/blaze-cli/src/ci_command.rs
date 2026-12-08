@@ -1054,7 +1054,7 @@ pub(crate) fn run(
                 };
                 let silent = blaze_screen::Unwatched;
                 let test_res = crate::engine_start::run_tests_status(
-                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent, false, None,
+                    cx, standing, &packages, None, &launch, clock, rng, phases, &silent, false, None, None,
                 );
                 // The group is closed after `test_res` is taken apart, so a refused write never
                 // returns with the test result (and the error it may hold) still unhandled.
@@ -1248,7 +1248,7 @@ mod tests {
     /// the first two asserts fail.
     #[test]
     fn a_test_run_that_matched_nothing_or_found_errors_fails_ci() {
-        let none = crate::test_loop::Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: true };
+        let none = crate::test_loop::Status { execution: Default::default(), passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: true };
         assert_eq!(super::test_failures_of(&none), 1, "filters that matched no test fail ci");
         let errors = crate::test_loop::Status { matched_none: false, check_errors: 2, ..none };
         assert_eq!(super::test_failures_of(&errors), 1, "a check that found errors fails ci");

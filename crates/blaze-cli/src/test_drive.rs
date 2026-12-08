@@ -61,7 +61,9 @@ use blaze_launch::wire::run::Symbol;
 use blaze_own::{AString, AVec, Alloc, SharedAlloc, String, Vec};
 use blaze_run::head::{Head, ReadDigest};
 use blaze_run::plan::{Address, NotKept};
-use blaze_run::postings::{Ask, FnName, Postings, ReadName};
+use blaze_run::postings::{FnName, ReadName};
+#[cfg(test)]
+use blaze_run::postings::Postings;
 use blaze_run::result::{AtAddress, Captured, OUTPUT_CAP, Slot};
 use blaze_run::zygote::{How, Said, Status as ZygoteExit};
 use blaze_run::{Nanos, TestId};
@@ -4278,7 +4280,7 @@ pub(crate) fn list(cx: &Cx, suites: &[(Found<'_>, TestUnit<'_>)], config: LoopCo
         Format::Text => out.line(cx, format_args!("{tests} tests, {benches} benchmarks")),
         Format::Json => out.line(cx, format_args!("{{\"event\":\"listed_summary\",\"tests\":{tests},\"benches\":{benches}}}")),
     }.map_err(|_| DriveError::Print)?;
-    Ok(Status { passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors, matched_none: false })
+    Ok(Status { execution: Default::default(), passed: 0, failed: 0, ignored: 0, not_run: 0, check_errors, matched_none: false })
 }
 
 pub(crate) struct Suite<'s, 'h> {
@@ -4458,13 +4460,16 @@ pub(crate) struct DirtySuites<'a, 'm, D: blaze_core::Driver> {
     pending_runs: AVec<'a, Effect<'a>>,
     locations: &'a [Location],
     suite_meta: &'a [SuiteTuiMeta<'a>],
+    suite_cone_meta: &'a [(ContentId, crate::affected_tests::ConfigDigest)],
     dirty_suites: &'a [bool],
+    checkout: crate::test_cache::CheckoutHash,
     steps_left: usize,
     most: usize,
     alloc: Alloc<'a>,
     grants_wire: Option<&'a str>,
     backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
     nocapture: bool,
+    explicit_process_mode: bool,
 }
 
 impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
@@ -4488,6 +4493,12 @@ impl<'a, 'm, D: blaze_core::Driver> DirtySuites<'a, 'm, D> {
     /// Disables the live alt-screen TUI for `--nocapture`.
     pub(crate) fn with_nocapture(mut self, nocapture: bool) -> Self {
         self.nocapture = nocapture;
+        self
+    }
+
+    /// Records whether the caller explicitly forced OS process isolation via `BLAZE_TEST_PROCESSES`.
+    pub(crate) fn with_explicit_process_mode(mut self, explicit: bool) -> Self {
+        self.explicit_process_mode = explicit;
         self
     }
 
@@ -4595,6 +4606,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     bump: blaze_own::Bump<'a>,
 ) -> Result<PreparedSuites<'a, 'm, D>, DriveError> {
     let alloc = bump.alloc();
+    let checkout = opts.checkout;
     #[cfg(test)]
     let ignore_grants = opts.plant == crate::test_cache::TestCachePlant::IgnoreGrantsDigest;
     let (mut cache, heads_vec, postings_list, moved) =
@@ -4604,42 +4616,19 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         heads_bump.push(head);
     }
     let heads: &'a [Head<'a>] = heads_bump.into_bump_slice();
-    // `TestLoop::begin_inventory` / `Plan::decide` only ever queries `postings.tests_of(ask)` for
-    // `ask` in `moved`: skip O(all suites * all asks) full postings re-encoding completely when
-    // `moved` is empty, and for multi-suite edits probe ONLY the moved asks directly against each
-    // suite's already-opened `BZPS` postings record (O(|moved| * suites * log P)).
-    let postings: Postings<'a> = if moved.is_empty() || postings_list.is_empty() {
-        Postings::EMPTY
-    } else if postings_list.len() == 1 {
-        postings_list.first().copied().unwrap_or(Postings::EMPTY)
-    } else {
-        let mut pairs: AVec<'a, (Ask, TestId)> = Vec::new_in(alloc);
-        let mut named: AVec<'a, TestId> = Vec::new_in(alloc);
-        for &ask in moved.iter() {
-            for suite_postings in postings_list.iter() {
-                named.clear();
-                suite_postings.tests_of(ask, &mut named);
-                for &test in named.iter() {
-                    pairs.push((ask, test));
-                }
-            }
-        }
-        if pairs.is_empty() {
-            Postings::EMPTY
-        } else {
-            let encoded = blaze_run::postings::encode(pairs.as_slice(), alloc)
-                .map_err(|error| LoopError::Postings { suite: SuiteId(u32::MAX), error })?;
-            let mut held: Vec<u8, blaze_own::Bump<'a>> = Vec::with_capacity_in(encoded.len(), bump);
-            held.extend_from_slice(encoded.as_slice());
-            let slice: &'a [u8] = held.into_bump_slice();
-            Postings::open(slice)
-                .map_err(|error| LoopError::Postings { suite: SuiteId(u32::MAX), error })?
-        }
-    };
+    let postings = crate::affected_tests::moved_postings(moved.as_slice(), postings_list.as_slice(), bump)
+        .map_err(|error| LoopError::Postings { suite: SuiteId(u32::MAX), error })?;
     let select = blaze_run::plan::Plan::new(config.plan, alloc).map_err(LoopError::from)?;
     let mut locations_bump: Vec<Location, blaze_own::Bump<'a>> = Vec::new_in(bump);
     let mut owners_bump: Vec<SuiteId, blaze_own::Bump<'a>> = Vec::new_in(bump);
     let mut suite_meta_bump: Vec<SuiteTuiMeta<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(specs.len(), bump);
+    let mut suite_cone_meta_bump: Vec<(ContentId, crate::affected_tests::ConfigDigest), blaze_own::Bump<'a>> =
+        Vec::with_capacity_in(specs.len(), bump);
+    let selection_mode = if config.plan.run_all {
+        crate::test_args::TestSelectionMode::ForceAll
+    } else {
+        crate::test_args::TestSelectionMode::SmartAffected
+    };
     let mut rows = Vec::new_in(alloc);
     let mut row_meta: AVec<'a, (TestId, SuiteId, bool, bool)> = Vec::new_in(alloc);
     let mut filtered = 0u32;
@@ -4655,7 +4644,30 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         };
         #[cfg(not(test))]
         let effective_grants = spec.grants_digest;
+        let cas_suite_id = crate::test_cache::suite_id(unit, &spec.builder, effective_grants);
+        let cfg_digest = crate::affected_tests::ConfigDigest(spec.digests.suite_cert);
+        suite_cone_meta_bump.push((cas_suite_id, cfg_digest));
+        // Probe persisted `BZAC` reachability cone when present so incremental selection keeps the
+        // reverse dependency cone live on every `blaze test` invocation.
+        let suite_cone_plan = crate::affected_tests::load_suite_cone(lent, cas_suite_id, checkout, alloc)
+            .map_err(|why| DriveError::CacheStore {
+                what: "reading affected-test reachability cone",
+                why: crate::test_cache::CacheError::Store(why),
+            })?
+            .map(|cone| {
+                crate::affected_tests::compute_affected_tests(
+                    &cone,
+                    cfg_digest,
+                    &[],
+                    &[],
+                    selection_mode,
+                    #[cfg(test)]
+                    crate::affected_tests::AffectedPlant::None,
+                    alloc,
+                )
+            });
         let mut suite_selected = 0u32;
+        let mut _suite_cone_unaffected = 0u64;
         for at in 0..tests.len() {
             let mut row = asked(unit, record_row(tests, at)?, &spec.builder, effective_grants, args, config.output);
             // Custom harnesses receive the raw arguments themselves.
@@ -4664,6 +4676,12 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
                     .checked_add(1)
                     .ok_or_else(|| DriveError::TooManyRows { count: usize::try_from(u32::MAX).unwrap_or(usize::MAX).saturating_add(1) })?;
                 continue;
+            }
+            if let Some(ref plan) = suite_cone_plan
+                && let Ok(row_u32) = u32::try_from(at)
+                && !plan.is_affected(suite_id.0, row_u32)
+            {
+                _suite_cone_unaffected = _suite_cone_unaffected.saturating_add(1);
             }
             if specs.len() > 1 {
                 let mut path: String<blaze_own::Bump<'a>> = String::new_in(bump);
@@ -4782,13 +4800,16 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         pending_runs,
         locations,
         suite_meta,
+        suite_cone_meta: suite_cone_meta_bump.into_bump_slice(),
         dirty_suites: dirty_bump.into_bump_slice(),
+        checkout,
         steps_left: most.saturating_sub(steps_used),
         most,
         alloc,
         grants_wire: None,
         backing_heads: None,
         nocapture: false,
+        explicit_process_mode: false,
     }))
 }
 
@@ -4856,7 +4877,7 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                     run_dirty(
                         &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                         tables, watch, make_watch, frame, self.alloc, Some((pool, bin_suite_base, bin_child_base)), &mut self.machine, self.pending_runs,
-                        self.steps_left, self.most, self.locations, self.suite_meta, self.nocapture, &mut self.cache, self.grants_wire, &mut print,
+                        self.steps_left, self.most, self.locations, self.suite_meta, self.nocapture, self.explicit_process_mode, &mut self.cache, self.grants_wire, &mut print,
                     )
                 })
             }
@@ -4865,11 +4886,50 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                 run_dirty(
                     &sel_cx, fs, env, host, clock, err, suites, fronts.as_slice(), backing_heads, heap.shared(), bins, ids, typed, certificate, config, args, lent,
                     tables, watch, make_watch, frame, self.alloc, no_pool, &mut self.machine, self.pending_runs,
-                    self.steps_left, self.most, self.locations, self.suite_meta, self.nocapture, &mut self.cache, self.grants_wire, &mut print,
+                    self.steps_left, self.most, self.locations, self.suite_meta, self.nocapture, self.explicit_process_mode, &mut self.cache, self.grants_wire, &mut print,
                 )
             }
         }?;
         self.cache.commit(ids)?;
+        for (index, suite) in suites.iter().enumerate() {
+            let Some(suite) = suite.as_ref() else { continue };
+            let Some(&(cas_suite_id, cfg_digest)) = self.suite_cone_meta.get(index) else { continue };
+            let mut cone_builder = crate::affected_tests::TestConeBuilder::new(self.alloc);
+            let suite_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+            let suite_anchor = lib_key_to_item_key(LibKey(suite.unit.key.0));
+            cone_builder.add_item(suite_anchor, crate::affected_tests::ItemDigest(suite.unit.key.0.0));
+            for row_idx in 0..suite.unit.tests.len() {
+                if let Ok(Some(row)) = suite.unit.tests.row(row_idx) {
+                    let test_item = lib_key_to_item_key(row.key);
+                    let item_digest = crate::affected_tests::ItemDigest(row.key.0.0);
+                    cone_builder.add_item(test_item, item_digest);
+                    cone_builder.add_edge(test_item, suite_anchor);
+                    let pass_digest = crate::affected_tests::compute_test_pass_digest(
+                        test_item,
+                        cfg_digest,
+                        &[(test_item, item_digest)],
+                    );
+                    let last_state = if status.passed() {
+                        crate::affected_tests::TestPassState::Passed { pass_digest }
+                    } else {
+                        crate::affected_tests::TestPassState::Failed
+                    };
+                    cone_builder.add_test(crate::affected_tests::TestConeEntry {
+                        test_item,
+                        test_id: TestId(row.key.0.0),
+                        suite_idx: suite_u32,
+                        row_idx: u32::try_from(row_idx).unwrap_or(u32::MAX),
+                        last_state,
+                    });
+                }
+            }
+            let cone_map = cone_builder.build(cfg_digest, self.alloc);
+            crate::affected_tests::save_suite_cone(lent, cas_suite_id, self.checkout, &cone_map, self.alloc)
+                .map_err(|why| DriveError::CacheStore {
+                    what: "writing affected-test reachability cone",
+                    why: crate::test_cache::CacheError::Store(why),
+                })?;
+        }
         Ok(status)
     }
 }
@@ -5105,6 +5165,91 @@ impl Drop for MineCleanup<'_, '_> {
     }
 }
 
+#[inline]
+fn lib_key_to_item_key(key: LibKey) -> ItemKey {
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&key.0.0[..16]);
+    ItemKey(u128::from_be_bytes(b))
+}
+
+/// Live SFI/isolation probe wired into [`crate::jit_test_runner::HybridJitZygotes`] during
+/// [`run_dirty`]: routes pure self-contained Lean-4 SFI verified `CodeRecord`s directly to the
+/// zero-fork in-process executor while sending tests requiring OS process isolation to `OneEach`.
+struct LiveRowSfiProbe<'r, 's, 'h> {
+    suites: &'r [Option<Suite<'s, 'h>>],
+    suite_caches: &'r [Option<RefCell<suite_cache::SuiteCache<'h>>>],
+    locations: &'r [Location],
+    nocapture: bool,
+    explicit_process_mode: bool,
+    alloc: Alloc<'r>,
+}
+
+impl crate::jit_test_runner::RowSfiProbe for LiveRowSfiProbe<'_, '_, '_> {
+    fn classify_row(&self, flat: u32) -> crate::jit_test_runner::IsolationRoute {
+        use crate::jit_test_runner::{
+            IsolatedReason, IsolationRoute, TestIsolationInput, classify_test_isolation,
+            verify_sfi_test_record,
+        };
+
+        let Some(loc) = usize::try_from(flat).ok().and_then(|idx| self.locations.get(idx)).copied() else {
+            return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
+        };
+        let Some(suite_idx) = usize::try_from(loc.suite.0).ok() else {
+            return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
+        };
+        let Some(suite) = self.suites.get(suite_idx).and_then(|s| s.as_ref()) else {
+            return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
+        };
+        let Ok(Some(row)) = suite.unit.tests.row(usize::try_from(loc.row).unwrap_or(usize::MAX)) else {
+            return IsolationRoute::IsolatedProcess(IsolatedReason::RequiresLauncherRuntime);
+        };
+        let eager_native = suite.native.ok().flatten().is_some_and(|send| {
+            send.load_mode == crate::engine_native::NativeLoadMode::Eager || !suite.unit.tests.harnessed()
+        });
+        let item_key = lib_key_to_item_key(row.key);
+        let sfi_self_contained_ready = self
+            .suite_caches
+            .get(suite_idx)
+            .and_then(|sc| sc.as_ref())
+            .is_some_and(|sc| {
+                let borrowed = sc.borrow();
+                borrowed
+                    .cached_pure_code_for_item(item_key)
+                    .is_some_and(|bytes| verify_sfi_test_record(bytes, self.alloc).is_ok())
+            });
+        let input = TestIsolationInput {
+            path: row.path,
+            harnessed: suite.unit.tests.harnessed(),
+            eager_native,
+            expose_bins: suite.unit.expose_bins,
+            explicit_isolated_attr: false,
+            mutates_env_or_cwd: false,
+            spawns_subprocess: false,
+            prior_not_kept: None,
+            nocapture: self.nocapture,
+            explicit_process_mode: self.explicit_process_mode,
+            sfi_self_contained_ready,
+        };
+        classify_test_isolation(&input)
+    }
+
+    fn run_in_process_row<'a>(
+        &self,
+        flat: u32,
+        budget: Nanos,
+        alloc: Alloc<'a>,
+    ) -> Option<crate::jit_test_runner::TestExecOutcome<'a>> {
+        let loc = usize::try_from(flat).ok().and_then(|idx| self.locations.get(idx)).copied()?;
+        let suite_idx = usize::try_from(loc.suite.0).ok()?;
+        let suite = self.suites.get(suite_idx).and_then(|s| s.as_ref())?;
+        let row = suite.unit.tests.row(usize::try_from(loc.row).ok()?).ok()??;
+        let item_key = lib_key_to_item_key(row.key);
+        let sc = self.suite_caches.get(suite_idx).and_then(|cell| cell.as_ref())?.borrow();
+        let bytes = sc.cached_pure_code_for_item(item_key)?;
+        Some(crate::jit_test_runner::execute_sfi_code_record(bytes, budget, alloc))
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "the command supplies the dirty test loop, records, and specific runtime capabilities")]
 fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     cx: &Cx,
@@ -5120,7 +5265,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     bins: &[crate::test_bins::BinSuite<'a, 'h>], ids: &ReadableRunIds<'id>, typed: crate::engine_body_record::TypedFrom<'h>, certificate: crate::start_list::Certificate, config: LoopConfig<'r>,
     args: &[&str], lent: &CommandLent, tables: Alloc<'static>, watch: &dyn Watch, make_watch: blaze_ladder::run::make_one::MakeWatch<'static>, frame: &Frame,
     alloc: Alloc<'a>, pool: Option<(&'p MultiSuitePool<'s, 'n>, u32, usize)>, machine: &mut TestLoop<'a, 'r>, pending_runs: AVec<'a, Effect<'a>>,
-    steps_left: usize, most: usize, locations: &[Location], suite_meta: &[SuiteTuiMeta<'a>], nocapture: bool, cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
+    steps_left: usize, most: usize, locations: &[Location], suite_meta: &[SuiteTuiMeta<'a>], nocapture: bool, explicit_process_mode: bool, cache: &mut crate::test_cache::TestCache<'a, 'm, D>,
     grants_wire: Option<&str>,
     print: &mut dyn FnMut(&[u8]) -> Result<(), DriveError>,
 ) -> Result<Status, DriveError> {
@@ -5272,7 +5417,17 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     let mut refuse = Selected { suites: checks.as_mut_slice(), rows: locations };
     let signals = Signals::default();
     signals.arm();
-    let zygotes = OneEach::new(&launched, &signals, now, alloc, tables)?;
+    let one_each = OneEach::new(&launched, &signals, now, alloc, tables)?;
+    let sfi_probe = LiveRowSfiProbe {
+        suites,
+        suite_caches: suite_caches.as_slice(),
+        locations,
+        nocapture,
+        explicit_process_mode,
+        alloc,
+    };
+    let pool_width = usize::try_from(config.plan.width).unwrap_or(1).max(1);
+    let zygotes = crate::jit_test_runner::HybridJitZygotes::new(one_each, &sfi_probe, pool_width, alloc);
     let mut runner = Runner::new(zygotes, &config.plan, TestHost::THIS, alloc);
     let mut verified_loaded = with alloc = alloc {
         let mut loaded = Scratch::with_capacity(suites.len());
@@ -5310,7 +5465,8 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     watch.see(blaze_screen::Step::Says);
     // What a stop says is said before anything returns, and a refusal to say it is kept, never
     // returned in the run's place (a `?` here dropped `status`, the run's own error).
-    let pool = runner.zygotes();
+    let hybrid_stats = runner.zygotes().stats();
+    let pool = runner.zygotes().inner();
     let said = say_stopped(cx, err, &status, pool.failed.as_ref(), pool.failed_unowned.as_ref(), pool.longest, locations, suites);
     // A stop still ends in a summary: the outcomes so far, counted and grouped, just above
     // the command's own error line; a summary that cannot be written is said.
@@ -5334,13 +5490,15 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     drop(launches);
     drop(bin_server);
     drop(_mine_cleanup);
-    let status = match status {
+    let mut status = match status {
         Ok(status) => {
             first_close(said, summed, bin_saved)?;
             status
         }
         Err(stop) => return Err(stopped(stop, said, summed, bin_saved)),
     };
+    status.execution.tests_zero_fork_jit = hybrid_stats.tests_zero_fork_jit;
+    status.execution.tests_isolated_fallback = hybrid_stats.tests_isolated_fallback;
     for (index, sc) in suite_caches.iter().enumerate() {
         let Some(sc) = sc.as_ref() else { continue };
         let sc = sc.borrow();
@@ -6126,6 +6284,15 @@ mod zero_spawn_tests {
                     Err(err) => panic!("cold drive failed: {err}"),
                 };
                 assert_eq!((status.passed, status.failed), (2, 0), "{cold_out}");
+                assert_eq!(
+                    status.execution,
+                    crate::jit_test_runner::TestExecutionStats {
+                        tests_executed: 2,
+                        tests_isolated_fallback: 2,
+                        tests_passed: 2,
+                        ..Default::default()
+                    },
+                );
                 assert_eq!(mock_runs.spawns.get(), 2, "cold run executes both tests");
             }
             if let Err(err) = dirty1.cache.commit(&ids1) {
@@ -6150,7 +6317,10 @@ mod zero_spawn_tests {
         let prepared2 = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), 0, &[], &lent2, &clock, &mut warm_print, blaze_own::testing::bump());
         match prepared2 {
             Ok(PreparedSuites::Done(status)) => {
-                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false });
+                assert_eq!(status, Status {
+                    execution: crate::jit_test_runner::TestExecutionStats { tests_skipped_unaffected: 2, ..Default::default() },
+                    passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 0, matched_none: false,
+                });
                 assert!(warm_out.contains("test result: ok. ran 0:"), "missing ran 0 summary: {warm_out}");
                 assert!(warm_out.contains("2 reused from kept results"), "missing reused count: {warm_out}");
                 assert_eq!(warm_out.matches("test stdout\ntest stderr").count(), 2, "missing replayed pass output: {warm_out}");
@@ -6171,7 +6341,10 @@ mod zero_spawn_tests {
         let prepared_err = prepare_suites_with(&specs1, &ids1, &cert1, tools_digest, make_config(0xaa), 1, &[], &lent2, &clock, &mut err_print, blaze_own::testing::bump());
         match prepared_err {
             Ok(PreparedSuites::Done(status)) => {
-                assert_eq!(status, Status { passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 1, matched_none: false });
+                assert_eq!(status, Status {
+                    execution: crate::jit_test_runner::TestExecutionStats { tests_skipped_unaffected: 2, ..Default::default() },
+                    passed: 2, failed: 0, ignored: 0, not_run: 0, check_errors: 1, matched_none: false,
+                });
                 assert!(!status.passed(), "warm cached run with check_errors > 0 must fail");
                 assert!(!err_out.contains("test result: ok"), "must never print ok on check error: {err_out}");
                 assert!(err_out.contains("test result: FAILED. ran 0:"), "missing FAILED summary: {err_out}");
@@ -6900,7 +7073,7 @@ mod doctest_drive_tests {
         flags.workers = core::num::NonZeroU32::new(1);
         flags.driver = Some(crate::engine_ready_edit::Driver::Phases);
         let summary = match crate::doctest::run_doctests_for_checkout_with_toolchain(
-            &cx, &fs, env.as_ref(), None, &host, &clock, &mut rng, &out, &err, &mut phases, heap, &flags, &[pkg], false, toolchain,
+            &cx, &fs, env.as_ref(), None, &host, &clock, &mut rng, &out, &err, &mut phases, heap, &flags, &[pkg], false, None, toolchain,
         ) {
             Ok(summary) => summary,
             Err(error) => panic!("run_doctests_for_checkout failed: {error}"),

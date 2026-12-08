@@ -6,6 +6,8 @@
 
 use core::ptr::NonNull;
 
+use blaze_sfi_verify::VerifiedAarch64Blob;
+use blaze_sfi_verify::constants_gen::{AARCH64_HOSTCALL_LDR_BITS, AARCH64_HOSTCALL_LDR_MASK};
 #[cfg(unix)]
 use blaze_sys::posix::io::{MapFlags, Prot, mmap, mprotect, munmap};
 
@@ -170,6 +172,209 @@ impl Executable {
     pub fn data(&mut self) -> &mut [u8] {
         // SAFETY: `at + code_pages .. at + code_pages + data` is writable and owned by `self`.
         unsafe { core::slice::from_raw_parts_mut(self.at.as_ptr().add(self.code_pages), self.data) }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InProcessExecOutcome {
+    Returned { remaining_fuel: i64 },
+    Unwound,
+    FuelExhausted,
+    HostcallOutOfBounds { index: u16 },
+    UnsupportedArch,
+    MapFailed(SysError),
+    /// The SFI proof does not certify the entry for execution on the host's stack.
+    UnsupportedHostEntry,
+    /// The entry would exceed the synchronous executor's instruction bound.
+    WorkLimitExceeded,
+}
+
+const HOSTCALL_TABLE_LEN: u16 = 64;
+
+/// Run a verified stackless, hostcall-free unit entry on AArch64. General SFI entries require
+/// additional confinement for stack-relative memory, hostcalls and synchronous CPU exceptions.
+pub fn execute_verified_sfi_unit(
+    verified: VerifiedAarch64Blob<'_>,
+    fuel_budget: i64,
+) -> InProcessExecOutcome {
+    for &word in verified.words() {
+        if word & AARCH64_HOSTCALL_LDR_MASK == AARCH64_HOSTCALL_LDR_BITS {
+            let index = u16::try_from((word >> 10) & 0x0fff).expect("12-bit hostcall index");
+            if index >= HOSTCALL_TABLE_LEN {
+                return InProcessExecOutcome::HostcallOutOfBounds { index };
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        host_unit::execute(verified, fuel_budget)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = fuel_budget;
+        InProcessExecOutcome::UnsupportedArch
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod host_unit {
+    use super::{Executable, HOSTCALL_TABLE_LEN, InProcessExecOutcome, SysError, VerifiedAarch64Blob};
+    use blaze_sfi_verify::constants_gen::{
+        AARCH64_BCOND_BITS, AARCH64_BRK_BITS, AARCH64_BRK_MASK, AARCH64_NOP, AARCH64_RET,
+        AARCH64_SUBS_IMM_BITS, FUEL_REG,
+    };
+
+    const SLICE_LEN: usize = 1 << 16;
+    const TABLE_LEN: usize = HOSTCALL_TABLE_LEN as usize;
+    const MAX_UNIT_INSTRUCTIONS: u64 = 1 << 20;
+    const FUEL_SUBS: u32 = AARCH64_SUBS_IMM_BITS | ((FUEL_REG as u32) << 5) | FUEL_REG as u32;
+    const FUEL_SUBS_MASK: u32 = !(0xfff << 10);
+    const LE_TO_EXIT: u32 = AARCH64_BCOND_BITS | (2 << 5) | 13;
+    const BACK_TWO_WORDS: u32 = 0x17ff_fffe;
+
+    /// These two shapes preserve the host stack, callee-saved registers and LR. The
+    /// fuel loop is lowered to a normal return when its verified exhaustion edge is taken.
+    enum HostStackUnit<'a> {
+        StraightLine(&'a [u32]),
+        FuelLoop(u32),
+    }
+
+    impl<'a> HostStackUnit<'a> {
+        fn admit(verified: VerifiedAarch64Blob<'a>) -> Option<Self> {
+            match verified.words() {
+                [prefix @ .., AARCH64_RET] if prefix.iter().all(|&word| word == AARCH64_NOP) => {
+                    Some(Self::StraightLine(verified.words()))
+                }
+                &[subs, LE_TO_EXIT, BACK_TWO_WORDS, trap]
+                    if subs & FUEL_SUBS_MASK == FUEL_SUBS
+                        && trap & AARCH64_BRK_MASK == AARCH64_BRK_BITS =>
+                {
+                    Some(Self::FuelLoop(subs))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    pub(super) fn execute(verified: VerifiedAarch64Blob<'_>, mut fuel: i64) -> InProcessExecOutcome {
+        let Some(unit) = HostStackUnit::admit(verified) else {
+            return InProcessExecOutcome::UnsupportedHostEntry;
+        };
+        if fuel < 0 {
+            return InProcessExecOutcome::FuelExhausted;
+        }
+        let instructions = match &unit {
+            HostStackUnit::StraightLine(body) => u64::try_from(body.len()).unwrap_or(u64::MAX),
+            HostStackUnit::FuelLoop(subs) => {
+                let charge = u64::from((subs >> 10) & 0x0fff);
+                // Verification of this exact decrement/guard pair proves a nonzero charge.
+                u64::try_from(fuel).expect("nonnegative fuel").div_ceil(charge).max(1).saturating_mul(3)
+            }
+        };
+        if instructions > MAX_UNIT_INSTRUCTIONS {
+            return InProcessExecOutcome::WorkLimitExceeded;
+        }
+
+        let (words, exhausts, replacement);
+        match unit {
+            HostStackUnit::StraightLine(body) => {
+                words = body;
+                exhausts = false;
+            }
+            HostStackUnit::FuelLoop(subs) => {
+                // Preserve both relative branch targets. The former trap is reached only
+                // with nonpositive fuel, and RET returns directly to the host.
+                replacement = [subs, LE_TO_EXIT, BACK_TWO_WORDS, AARCH64_RET];
+                words = &replacement;
+                exhausts = true;
+            }
+        }
+        let mapping = Executable::written(core::mem::size_of_val(words), 0, |bytes, _| {
+            for (dst, word) in bytes.chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+        });
+        let entry = match mapping {
+            Ok(ref code) => code.code_address(),
+            Err(error) => return InProcessExecOutcome::MapFailed(error),
+        };
+
+        // Overflow is impossible: both constants are 64 KiB.
+        let layout = core::alloc::Layout::from_size_align(SLICE_LEN, SLICE_LEN)
+            .expect("64 KiB tenant layout");
+        // SAFETY: layout has nonzero size and valid alignment. The allocation remains live
+        // through the entry call and is reclaimed below with the same layout.
+        let Some(slice) = core::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }) else {
+            return InProcessExecOutcome::MapFailed(SysError {
+                call: "allocate SFI tenant slice", errno: 0, at: 0, len: SLICE_LEN,
+            });
+        };
+        extern "C-unwind" fn refused_hostcall() {
+            std::process::abort()
+        }
+        let hostcalls = [refused_hostcall as extern "C-unwind" fn(); TABLE_LEN];
+
+        // SAFETY: HostStackUnit admits only NOP/RET or the exact verified fuel loop.
+        // The loop only writes x27 and NZCV and reaches RET after a bounded number
+        // of iterations. Neither shape accesses memory or calls a host function,
+        // so no exception can unwind through this assembly. BLR supplies the live
+        // return address and the mapping, slice and call table outlive the call.
+        unsafe {
+            core::arch::asm!(
+                "blr {entry}",
+                entry = in(reg) entry,
+                in("x23") hostcalls.as_ptr(),
+                in("x24") SLICE_LEN,
+                in("x25") SLICE_LEN - 1,
+                in("x26") slice.as_ptr(),
+                inlateout("x27") fuel,
+                clobber_abi("C"),
+            );
+        }
+        // SAFETY: the unique allocation is still live and owned here, and the admitted
+        // guest had no memory accesses. This uses precisely the layout used above.
+        unsafe { std::alloc::dealloc(slice.as_ptr(), layout) };
+        if exhausts {
+            InProcessExecOutcome::FuelExhausted
+        } else {
+            InProcessExecOutcome::Returned { remaining_fuel: fuel }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
+
+        #[test]
+        fn verified_ret_returns_with_its_fuel() {
+            let Ok(proof) = verify_aarch64_blob(&[AARCH64_RET], SfiVerifyPolicy::Basic) else {
+                panic!("verifier rejected RET");
+            };
+            assert_eq!(
+                super::super::execute_verified_sfi_unit(proof, 42),
+                InProcessExecOutcome::Returned { remaining_fuel: 42 },
+            );
+        }
+
+        #[test]
+        fn verified_fuel_loop_exits_without_a_hardware_exception() {
+            let words = [FUEL_SUBS | (3 << 10), LE_TO_EXIT, BACK_TWO_WORDS, AARCH64_BRK_BITS];
+            let Ok(proof) = verify_aarch64_blob(&words, SfiVerifyPolicy::Basic) else {
+                panic!("verifier rejected the fuel loop");
+            };
+            for budget in [0, 3, 10] {
+                assert_eq!(
+                    super::super::execute_verified_sfi_unit(proof, budget),
+                    InProcessExecOutcome::FuelExhausted,
+                );
+            }
+            assert_eq!(
+                super::super::execute_verified_sfi_unit(proof, i64::MAX),
+                InProcessExecOutcome::WorkLimitExceeded,
+            );
+        }
     }
 }
 
