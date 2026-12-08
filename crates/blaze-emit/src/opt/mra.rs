@@ -11,7 +11,7 @@
 //!      `X18` is permanently excluded for macOS/cross-OS portability.
 //!    - GPR callee-saved: `X19..=X28`, plus `X29` (`PReg::FP`) and `X30` (`PReg::LR`) ONLY when
 //!      `opts.allow_x29_leaf && !has_calls`.
-//!    - FP/NEON scratch: `V16..=V28, V0..=V7, V29` (`V30`/`V31` permanently reserved);
+//!    - FP/NEON scratch: `V16..=V28, V0..=V7` (`V29` through `V31` reserved for spills);
 //!      FP/NEON callee-saved: `V8..=V15`.
 //! 2. **Sparse Per-Global-`VReg` Backward BFS + Bounded `PReg` Liveness + Wimmer–Franz Multi-Range Intervals**:
 //!    - Exact per-global-`VReg` backward CFG BFS (`O(n_blocks)` scratch, zero `O(n_blocks * n_vregs)`
@@ -24,9 +24,9 @@
 //!    - Under `opts.block_weights`, values defined outside hot blocks (`weight >= 8`) that cross
 //!      hot blocks with zero hot uses and only cold-exit uses (`weight <= 1`) split before the
 //!      hot loop (rematerialized or spilled once before the loop, reloaded only in the cold exit).
-//! 4. **Linear-Time Counting-Sort Scan, Coalescing, IPRA Avoidance, & Loop-Weighted Eviction**:
-//!    - Coalesces `Mov` and `ParallelCopy` edges weighted by block frequency; avoids per-call
-//!      `CallClobbers`; evicts lowest loop-weighted / Belady farthest-end interval on overflow.
+//! 4. **Chordal Graph Coloring with Decoupled Spilling**:
+//!    - Caps register pressure, then uses partition-refinement LexBFS and reverse-PEO coloring
+//!      with weighted copy affinities and exact physical-register exclusions.
 //! 5. **Proven Non-Recursive Cycle-Breaking `ParallelCopy` Lowering**:
 //!    - Lowers simultaneous GPR, FP/NEON, spill-slot, and rematerialized copies in one bounded
 //!      iterative pass, breaking every permutation cycle via `X16` / `V30`.
@@ -34,6 +34,7 @@
 #[path = "mra_fast.rs"]
 pub mod mra_fast;
 pub use mra_fast::allocate_mfunc_fast;
+pub use super::mra_chordal::ChordalRaStats;
 
 use core::fmt;
 
@@ -50,18 +51,6 @@ use super::mfunc::mverify;
 // Constants & Zero-`as` Numeric Helpers
 // -----------------------------------------------------------------------------
 
-/// Maximum deduplicated coalescing neighbors retained per `VReg` (Rule 18 bounded O(1) lookup).
-const MAX_COPY_EDGES_PER_VREG: usize = 16;
-
-/// Maximum multi-hop fixed-hint propagation rounds along non-overlapping copy chains (Rule 18).
-const MAX_HINT_PROP_ITERS: usize = 4;
-
-/// Maximum active dynamic coalescing reservations tracked during linear scan (Rule 18).
-const MAX_PENDING_RES: usize = 512;
-
-/// Maximum upcoming fixed-`PReg` hint claimants scanned per register candidate (Rule 18).
-const MAX_FIXED_WANT_SCAN: usize = 32;
-
 /// Hot-block weight threshold for cold-exit live-range splitting.
 const HOT_BLOCK_WEIGHT_MIN: u32 = 8;
 
@@ -69,7 +58,7 @@ const HOT_BLOCK_WEIGHT_MIN: u32 = 8;
 const COLD_EXIT_WEIGHT_MAX: u32 = 1;
 
 /// Unassigned register sentinel (`u8`).
-const NO_REG: u8 = u8::MAX;
+pub(super) const NO_REG: u8 = u8::MAX;
 
 /// Unassigned vreg/node sentinel (`u32`).
 const NONE_U32: u32 = u32::MAX;
@@ -148,7 +137,7 @@ const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
 
 
 #[inline]
-fn to_idx(v: u32) -> usize {
+pub(super) fn to_idx(v: u32) -> usize {
     usize::try_from(v).unwrap_or(usize::MAX)
 }
 
@@ -183,12 +172,12 @@ fn block_eff_weight(weights: &[u32], blk: MBlock) -> u64 {
 }
 
 #[inline]
-fn slice_at<T: Copy>(s: &[T], i: usize, def: T) -> T {
+pub(super) fn slice_at<T: Copy>(s: &[T], i: usize, def: T) -> T {
     s.get(i).copied().unwrap_or(def)
 }
 
 #[inline]
-fn slice_set<T>(s: &mut [T], i: usize, v: T) {
+pub(super) fn slice_set<T>(s: &mut [T], i: usize, v: T) {
     if let Some(slot) = s.get_mut(i) {
         *slot = v;
     }
@@ -276,10 +265,8 @@ pub struct MRaOpts<'a> {
     /// containing dynamic stack allocations so moving `SP` never shifts fixed spill slots).
     pub spill_base_reg: PReg,
     /// Fast single-pass linear-scan mode for [`super::EmitProfile::Fast`] cold compilation:
-    /// skips cold-exit splitting, CSR copy-edge graph construction, multi-hop hint propagation,
-    /// `fixed_want` lookahead, and `pending_res` reservations, using an `O(1)` bitmask scan over
-    /// convex-hull intervals while preserving exact liveness, ABI, IPRA `CallClobbers`, and
-    /// `ParallelCopy` lowering.
+    /// uses a bitmask scan in place of cold-exit splitting, interference and copy graph
+    /// construction, and chordal coloring.
     pub fast_mode: bool,
     /// Optional bitmask of GPRs (`bit r` = `Xr`) excluded from general-purpose register
     /// allocation (e.g. `x23..=x27` under [`super::SfiEmitConfig`]; `0` by default).
@@ -317,6 +304,7 @@ pub struct MRaStats {
     pub parallel_copies_lowered: u32,
     /// Number of functions allocated by the single-pass backwards linear-scan fast RA (`mra_fast`).
     pub fast_ra_hits: u32,
+    pub chordal: ChordalRaStats,
 }
 
 /// Summary produced by [`allocate_mfunc`] for downstream frame lowering and IPRA.
@@ -405,20 +393,19 @@ fn worklist_bound(n_blocks: usize, n_edges: usize) -> u64 {
 // -----------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RegBank {
+pub(super) enum RegBank {
     Gpr,
     Fp,
 }
 
 #[derive(Clone, Copy)]
-struct RegPools {
+pub(super) struct RegPools {
     gpr_scratch: [u8; 16],
     gpr_scratch_len: usize,
     gpr_callee: [u8; 12],
     gpr_callee_len: usize,
     fp_scratch: [u8; 21],
     fp_callee: [u8; 8],
-    reserved_gprs: u32,
 }
 
 impl RegPools {
@@ -483,33 +470,11 @@ impl RegPools {
             gpr_callee_len,
             fp_scratch: FP_SCRATCH_POOL,
             fp_callee: CALLEE_SAVED_FPS,
-            reserved_gprs: reserved,
         }
     }
 
     #[inline]
-    fn is_allocatable(&self, bank: RegBank, hw: u8) -> bool {
-        match bank {
-            RegBank::Gpr => {
-                if hw < 32 && (self.reserved_gprs & (1u32 << u32::from(hw))) != 0 {
-                    return false;
-                }
-                if hw <= 15 {
-                    return true;
-                }
-                for &r in subslice(&self.gpr_callee, 0, self.gpr_callee_len) {
-                    if r == hw {
-                        return true;
-                    }
-                }
-                false
-            }
-            RegBank::Fp => hw <= 28,
-        }
-    }
-
-    #[inline]
-    fn scratch_slice(&self, bank: RegBank) -> &[u8] {
+    pub(super) fn scratch_slice(&self, bank: RegBank) -> &[u8] {
         match bank {
             RegBank::Gpr => subslice(&self.gpr_scratch, 0, self.gpr_scratch_len),
             RegBank::Fp => &self.fp_scratch,
@@ -517,7 +482,7 @@ impl RegPools {
     }
 
     #[inline]
-    fn callee_slice(&self, bank: RegBank) -> &[u8] {
+    pub(super) fn callee_slice(&self, bank: RegBank) -> &[u8] {
         match bank {
             RegBank::Gpr => subslice(&self.gpr_callee, 0, self.gpr_callee_len),
             RegBank::Fp => &self.fp_callee,
@@ -526,7 +491,7 @@ impl RegPools {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AllocLoc {
+pub(super) enum AllocLoc {
     Unassigned,
     Reg(PReg),
     Spill { off: u32, size: MemSize },
@@ -560,30 +525,29 @@ struct RangeNode {
 }
 
 #[derive(Clone, Copy)]
-struct VRegMeta {
-    bank: RegBank,
+pub(super) struct VRegMeta {
+    pub(super) bank: RegBank,
     class: VRegClass,
     def_count: u32,
     use_count: u32,
-    def_inst: u32,
+    pub(super) def_inst: u32,
     def_lin: u32,
     def_block: u32,
     weight: u64,
     live_len: u64,
-    used_in_hot: bool,
-    def_in_hot: bool,
+    pub(super) used_in_hot: bool,
+    pub(super) def_in_hot: bool,
     used_in_non_cold: bool,
-    is_remat: bool,
-    is_cold_split: bool,
-    first_start: u32,
-    last_end: u32,
+    pub(super) is_remat: bool,
+    pub(super) is_cold_split: bool,
+    pub(super) last_end: u32,
     range_start_idx: u32,
-    range_len: u32,
-    forbidden_phys: RegSet,
-    fixed_hint_reg: u8,
-    fixed_hint_weight: u64,
-    fixed_hint2_reg: u8,
-    fixed_hint2_weight: u64,
+    pub(super) range_len: u32,
+    pub(super) forbidden_phys: RegSet,
+    pub(super) fixed_hint_reg: u8,
+    pub(super) fixed_hint_weight: u64,
+    pub(super) fixed_hint2_reg: u8,
+    pub(super) fixed_hint2_weight: u64,
 }
 
 impl VRegMeta {
@@ -604,7 +568,6 @@ impl VRegMeta {
             used_in_non_cold: false,
             is_remat: false,
             is_cold_split: false,
-            first_start: NONE_U32,
             last_end: 0,
             range_start_idx: 0,
             range_len: 0,
@@ -653,7 +616,7 @@ impl VRegMeta {
     /// Idempotently propagates an indirect fixed-register hint along a copy edge (monotonic max,
     /// never inflating weights across repeated propagation iterations).
     #[inline]
-    fn propagate_fixed_hint(&mut self, hw: u8, w: u64) -> bool {
+    pub(super) fn propagate_fixed_hint(&mut self, hw: u8, w: u64) -> bool {
         if hw == NO_REG || w == 0 {
             return false;
         }
@@ -702,14 +665,14 @@ impl VRegMeta {
     /// spanning hundreds of instructions keep registers over low-use values while still preferring
     /// short high-density inner-loop temporaries.
     #[inline]
-    fn spill_density(self) -> u64 {
+    pub(super) fn spill_density(self) -> u64 {
         let denom = (self.live_len / 8).min(48).saturating_add(16);
         let numer = self.weight.saturating_mul(1024);
         (numer / denom).max(1)
     }
 
     #[inline]
-    fn spill_mem_size(self) -> MemSize {
+    pub(super) fn spill_mem_size(self) -> MemSize {
         match self.class {
             VRegClass::Gpr32 | VRegClass::Gpr64 | VRegClass::Nzcv => MemSize::X64,
             VRegClass::Fp32 => MemSize::S32,
@@ -720,85 +683,9 @@ impl VRegMeta {
 }
 
 #[derive(Clone, Copy)]
-struct PendingRes {
-    vreg: u32,
-    from_vreg: u32,
-    hw: u8,
-    bank: RegBank,
-    weight: u64,
-}
-
-#[derive(Clone, Copy)]
 struct CallSite {
     def_pt: u32,
     clobbers: CallClobbers,
-}
-
-#[derive(Clone, Copy)]
-struct EvictScore {
-    non_remat_count: u32,
-    hot_count: u32,
-    eff_weight: u64,
-    max_end: u32,
-}
-
-impl EvictScore {
-    /// Returns `true` iff `self` is strictly cheaper to evict than `other`.
-    #[inline]
-    fn is_cheaper_than(self, other: Self) -> bool {
-        // 1. Always rematerialize pure-remat registers (`non_remat_count == 0`) before spilling
-        //    ANY non-rematerializable interval to the stack.
-        let self_spills = self.non_remat_count > 0;
-        let other_spills = other.non_remat_count > 0;
-        if self_spills != other_spills {
-            return !self_spills;
-        }
-        // 2. Always evict intervals with ZERO hot-block activity (`hot_count == 0`, or fewer hot
-        //    overlapping intervals) before evicting ANY hot-loop value.
-        if self.hot_count != other.hot_count {
-            return self.hot_count < other.hot_count;
-        }
-        // 3. Within the same tier, evict lowest length-normalized loop-weighted density first.
-        if self.eff_weight != other.eff_weight {
-            return self.eff_weight < other.eff_weight;
-        }
-        // 4. Fewer distinct spilled intervals next.
-        if self.non_remat_count != other.non_remat_count {
-            return self.non_remat_count < other.non_remat_count;
-        }
-        // 5. Belady tie-breaker: evict the interval whose last use is farthest away (larger `max_end`).
-        self.max_end > other.max_end
-    }
-}
-
-/// Inserts or upgrades a dynamic coalescing reservation in `pending_res` (bounded by
-/// [`MAX_PENDING_RES`]), deduplicating `(vreg, hw, bank)` and evicting the lowest-weight entry
-/// when full so low-weight prologue copies never starve hot-loop `ParallelCopy` edges.
-fn insert_pending_res(pending_res: &mut Vec<PendingRes, Alloc<'_>>, entry: PendingRes) {
-    for existing in pending_res.iter_mut() {
-        if existing.vreg == entry.vreg && existing.hw == entry.hw && existing.bank == entry.bank {
-            if entry.weight > existing.weight {
-                existing.weight = entry.weight;
-                existing.from_vreg = entry.from_vreg;
-            }
-            return;
-        }
-    }
-    if pending_res.len() < MAX_PENDING_RES {
-        pending_res.push(entry);
-        return;
-    }
-    let mut min_idx: Option<usize> = None;
-    let mut min_w = entry.weight;
-    for (i, existing) in pending_res.iter().enumerate() {
-        if existing.weight < min_w {
-            min_w = existing.weight;
-            min_idx = Some(i);
-        }
-    }
-    if let Some(i) = min_idx {
-        slice_set(pending_res, i, entry);
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1935,14 +1822,14 @@ fn ranges_overlap(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
 }
 
 #[inline]
-fn meta_ranges<'a>(vreg_ranges: &'a [(u32, u32)], meta: VRegMeta) -> &'a [(u32, u32)] {
+pub(super) fn meta_ranges(vreg_ranges: &[(u32, u32)], meta: VRegMeta) -> &[(u32, u32)] {
     let s = to_idx(meta.range_start_idx);
     let e = to_idx(meta.range_start_idx.saturating_add(meta.range_len));
     subslice(vreg_ranges, s, e)
 }
 
 /// Spill-slot bump allocator (16-byte aligned base, 8B scalar / 16B `Vec128` slots).
-struct SpillSlots {
+pub(super) struct SpillSlots {
     base_off: u32,
     cur_rel_off: u32,
     count: u32,
@@ -1954,7 +1841,7 @@ impl SpillSlots {
         Self { base_off, cur_rel_off: 0, count: 0 }
     }
 
-    fn alloc_slot(&mut self, size: MemSize) -> Result<u32, MRaError> {
+    pub(super) fn alloc_slot(&mut self, size: MemSize) -> Result<u32, MRaError> {
         let align = if matches!(size, MemSize::Q128) { 16u32 } else { 8u32 };
         let slot_bytes = align;
         let rel = align_up(self.cur_rel_off, align)
@@ -3303,8 +3190,6 @@ blaze_own::soa! {
         meta: VRegMeta => metas / metas_mut,
         range_head: u32 => range_heads / range_heads_mut,
         alloc_loc: AllocLoc => alloc_locs / alloc_locs_mut,
-        copy_cursor: u32 => copy_cursors / copy_cursors_mut,
-        copy_edge_len: u16 => copy_edge_lens / copy_edge_lens_mut,
     }
 }
 
@@ -3315,6 +3200,15 @@ pub fn allocate_mfunc<'a>(
     func: &mut MFunc<'a>,
     opts: MRaOpts<'_>,
     alloc: Alloc<'a>,
+) -> Result<MRaOut, MRaError> {
+    allocate_mfunc_with::<false>(func, opts, alloc, |_, _, _| {})
+}
+
+pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
+    func: &mut MFunc<'a>,
+    opts: MRaOpts<'_>,
+    alloc: Alloc<'a>,
+    observe: impl FnOnce(&[VRegMeta], &[(u32, u32)], &[AllocLoc]),
 ) -> Result<MRaOut, MRaError> {
     if opts.fast_mode {
         return mra_fast::allocate_mfunc_fast(func, opts, alloc);
@@ -3562,8 +3456,6 @@ pub fn allocate_mfunc<'a>(
                 meta: VRegMeta::new(cls),
                 range_head: NONE_U32,
                 alloc_loc: AllocLoc::Unassigned,
-                copy_cursor: 0,
-                copy_edge_len: 0,
             },
         );
     }
@@ -3574,8 +3466,6 @@ pub fn allocate_mfunc<'a>(
         vreg_meta,
         vreg_range_heads,
         alloc_loc,
-        copy_cursor,
-        copy_edge_len,
     ) = vreg_ra.columns_mut();
 
     let mut global_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
@@ -3943,7 +3833,7 @@ pub fn allocate_mfunc<'a>(
     slice_set(&mut phys_span_off, 64, u32_of(phys_spans.len()).ok_or(MRaError::FunctionTooLarge)?);
 
     // Compact `vreg_range_heads` merged with pass-through `live_out` spans into contiguous CSR
-    // `vreg_ranges`, and populate `first_start`/`last_end`/`live_len`/`forbidden_phys`, `is_remat`,
+    // `vreg_ranges`, and populate `last_end`/`live_len`/`forbidden_phys`, `is_remat`,
     // and `is_cold_split`.
     let mut vreg_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(
         vreg_range_nodes.len().saturating_add(sparse_liveness.pass_through_ranges.len()),
@@ -4023,13 +3913,11 @@ pub fn allocate_mfunc<'a>(
             });
         }
         let slice = subslice(&vreg_ranges, to_idx(start_idx), to_idx(end_idx));
-        let first_s = slice.first().map_or(NONE_U32, |r| r.0);
         let last_e = slice.last().map_or(0, |r| r.1);
         let mut live_len: u64 = 0;
         for &(rs, re) in slice {
             live_len = live_len.saturating_add(u64::from(re.saturating_sub(rs)).saturating_add(1));
         }
-        meta.first_start = first_s;
         meta.last_end = last_e;
         meta.live_len = live_len.max(1);
 
@@ -4141,15 +4029,19 @@ pub fn allocate_mfunc<'a>(
         }
     }
 
+    // The compact ranges and exclusions carry the liveness facts into coloring.
+    drop(vreg_range_nodes);
+    drop(phys_range_nodes);
+    drop(phys_spans);
+    drop(sparse_liveness);
+
     // -------------------------------------------------------------------------
-    // Phase 4: CSR Coalescing Graph, Multi-Hop Hint Propagation, & Linear Scan
+    // Phase 4: Pressure Capping, Interference Graph, & Chordal Coloring
     // -------------------------------------------------------------------------
-    allocate_linear_scan_full(
-        raw_copy_edges.as_mut_slice(),
+    super::mra_chordal::allocate::<PLANT_SKIP_CONFLICT_EDGE>(
+        &raw_copy_edges,
         vreg_meta,
         &vreg_ranges,
-        copy_cursor,
-        copy_edge_len,
         max_half_pt,
         &pools,
         alloc_loc,
@@ -4157,8 +4049,11 @@ pub fn allocate_mfunc<'a>(
         &mut stats,
         alloc,
     )?;
+    observe(vreg_meta, &vreg_ranges, alloc_loc);
+    drop(raw_copy_edges);
+    drop(vreg_ranges);
 
-    // Tally final per-`VReg` allocation stats accurately (after any retroactive evictions).
+    // Tally final per-`VReg` allocation stats, including cold splits.
     for (vi, &loc) in alloc_loc.iter().enumerate() {
         if !vreg_meta.get(vi).is_some_and(|m| m.range_len > 0) {
             continue;
@@ -4327,802 +4222,6 @@ pub fn allocate_mfunc<'a>(
     })
 }
 
-/// Full CSR coalescing, multi-hop hint propagation, and Belady-eviction linear scan register
-/// allocator (Phase 4 of [`allocate_mfunc`]).
-#[expect(clippy::too_many_arguments, reason = "Phase 4 register-allocation tables and scratch state")]
-fn allocate_linear_scan_full<'a>(
-    raw_copy_edges: &mut [(u32, u32, u64)],
-    vreg_meta: &mut [VRegMeta],
-    vreg_ranges: &[(u32, u32)],
-    copy_cursor: &mut [u32],
-    copy_edge_len: &mut [u16],
-    max_half_pt: usize,
-    pools: &RegPools,
-    alloc_loc: &mut [AllocLoc],
-    spills: &mut SpillSlots,
-    stats: &mut MRaStats,
-    alloc: Alloc<'a>,
-) -> Result<(), MRaError> {
-    let n_vregs = vreg_meta.len();
-    // Build deduplicated, non-overlapping CSR coalescing adjacency list (top `MAX_COPY_EDGES_PER_VREG`
-    // partners per `VReg` sorted by descending weight).
-    let mut write_e = 0usize;
-    for read_e in 0..raw_copy_edges.len() {
-        let Some(&(u, v, w)) = raw_copy_edges.get(read_e) else {
-            break;
-        };
-        let ui = to_idx(u);
-        let vi = to_idx(v);
-        if ui == vi || w == 0 {
-            continue;
-        }
-        let (Some(&um), Some(&vm)) = (vreg_meta.get(ui), vreg_meta.get(vi)) else {
-            continue;
-        };
-        if um.range_len == 0
-            || vm.range_len == 0
-            || um.is_cold_split
-            || vm.is_cold_split
-            || um.bank != vm.bank
-        {
-            continue;
-        }
-        let ur = meta_ranges(vreg_ranges, um);
-        let vr = meta_ranges(vreg_ranges, vm);
-        if !ranges_overlap(ur, vr) {
-            slice_set(raw_copy_edges, write_e, (u, v, w));
-            write_e += 1;
-        }
-    }
-    let valid_copy_edges = raw_copy_edges.get(..write_e).unwrap_or(&[]);
-
-    let mut copy_edge_off: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs + 1, alloc);
-    for _ in 0..=n_vregs {
-        copy_edge_off.push(0);
-    }
-    for &(u, v, _) in valid_copy_edges.iter() {
-        let ui = to_idx(u);
-        let vi = to_idx(v);
-        if let Some(slot) = copy_edge_off.get_mut(ui) {
-            *slot = slot.saturating_add(1);
-        }
-        if let Some(slot) = copy_edge_off.get_mut(vi) {
-            *slot = slot.saturating_add(1);
-        }
-    }
-    let mut dir_edge_total: u32 = 0;
-    for vi in 0..n_vregs {
-        let deg = slice_at(&copy_edge_off, vi, 0);
-        slice_set(&mut copy_edge_off, vi, dir_edge_total);
-        slice_set(copy_cursor, vi, dir_edge_total);
-        dir_edge_total = dir_edge_total
-            .checked_add(deg)
-            .ok_or(MRaError::FunctionTooLarge)?;
-    }
-    slice_set(&mut copy_edge_off, n_vregs, dir_edge_total);
-
-    let mut copy_edges: Vec<(u32, u64), Alloc<'a>> =
-        Vec::with_capacity_in(to_idx(dir_edge_total), alloc);
-    for _ in 0..to_idx(dir_edge_total) {
-        copy_edges.push((NONE_U32, 0));
-    }
-    for &(u, v, w) in valid_copy_edges.iter() {
-        let ui = to_idx(u);
-        let vi = to_idx(v);
-        let upos = to_idx(slice_at(copy_cursor, ui, u32::MAX));
-        if let Some(slot) = copy_edges.get_mut(upos) {
-            *slot = (v, w);
-            if let Some(cur) = copy_cursor.get_mut(ui) {
-                *cur = cur.saturating_add(1);
-            }
-        }
-        let vpos = to_idx(slice_at(copy_cursor, vi, u32::MAX));
-        if let Some(slot) = copy_edges.get_mut(vpos) {
-            *slot = (u, w);
-            if let Some(cur) = copy_cursor.get_mut(vi) {
-                *cur = cur.saturating_add(1);
-            }
-        }
-    }
-    for vi in 0..n_vregs {
-        let s = to_idx(slice_at(&copy_edge_off, vi, 0));
-        let e = to_idx(slice_at(&copy_edge_off, vi + 1, 0));
-        let mut out_len = 0usize;
-        for k in s..e {
-            let (partner, w) = slice_at(&copy_edges, k, (NONE_U32, 0));
-            if partner == NONE_U32 || w == 0 {
-                continue;
-            }
-            let mut found: Option<usize> = None;
-            for m in 0..out_len {
-                if slice_at(&copy_edges, s + m, (NONE_U32, 0)).0 == partner {
-                    found = Some(m);
-                    break;
-                }
-            }
-            let mut pos = if let Some(m) = found {
-                if let Some(slot) = copy_edges.get_mut(s + m) {
-                    slot.1 = slot.1.saturating_add(w);
-                }
-                m
-            } else if out_len < MAX_COPY_EDGES_PER_VREG {
-                let p = out_len;
-                slice_set(&mut copy_edges, s + p, (partner, w));
-                out_len += 1;
-                p
-            } else {
-                let last = out_len - 1;
-                let last_e = slice_at(&copy_edges, s + last, (NONE_U32, 0));
-                if w > last_e.1 || (w == last_e.1 && partner < last_e.0) {
-                    slice_set(&mut copy_edges, s + last, (partner, w));
-                    last
-                } else {
-                    continue;
-                }
-            };
-            while pos > 0 {
-                let cur_e = slice_at(&copy_edges, s + pos, (NONE_U32, 0));
-                let prev_e = slice_at(&copy_edges, s + pos - 1, (NONE_U32, 0));
-                if cur_e.1 > prev_e.1 || (cur_e.1 == prev_e.1 && cur_e.0 < prev_e.0) {
-                    slice_set(&mut copy_edges, s + pos, prev_e);
-                    slice_set(&mut copy_edges, s + pos - 1, cur_e);
-                    pos -= 1;
-                } else {
-                    break;
-                }
-            }
-        }
-        slice_set(copy_edge_len, vi, u16::try_from(out_len).unwrap_or(0));
-    }
-
-    // Bounded multi-hop fixed-hint propagation along non-overlapping copy edges (`<= 4` hops)
-    // so chains like `x5 -> raw5 -> v5 -> v_phi` and `v_init -> v_phi -> v_ret -> x0` inherit
-    // physical-register hints end-to-end without inflating weights.
-    for _ in 0..MAX_HINT_PROP_ITERS {
-        let mut changed = false;
-        for vi in 0..n_vregs {
-            let Some(&meta) = vreg_meta.get(vi) else {
-                continue;
-            };
-            if meta.range_len == 0 || meta.is_cold_split {
-                continue;
-            }
-            let es = to_idx(slice_at(&copy_edge_off, vi, 0));
-            let elen = usize::from(slice_at(copy_edge_len, vi, 0));
-            let bank_bit_base: u8 = match meta.bank {
-                RegBank::Gpr => 0,
-                RegBank::Fp => 32,
-            };
-            for &(partner, edge_w) in subslice(&copy_edges, es, es.saturating_add(elen)) {
-                let Some(&pm) = vreg_meta.get(to_idx(partner)) else {
-                    continue;
-                };
-                let cands = [
-                    (pm.fixed_hint_reg, pm.fixed_hint_weight),
-                    (pm.fixed_hint2_reg, pm.fixed_hint2_weight),
-                ];
-                for (hw, pw) in cands {
-                    if hw == NO_REG || pw == 0 || !pools.is_allocatable(meta.bank, hw) {
-                        continue;
-                    }
-                    let full_bit = bank_bit_base.saturating_add(hw);
-                    if meta.forbidden_phys.contains(Reg(full_bit)) {
-                        continue;
-                    }
-                    let prop_w = pw.min(edge_w).max(1);
-                    if let Some(vm) = vreg_meta.get_mut(vi)
-                        && vm.propagate_fixed_hint(hw, prop_w)
-                    {
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // O(N + V) counting sort of all active (non-cold-split, non-empty) `VReg`s by `first_start`.
-    let mut bucket_counts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(max_half_pt, alloc);
-    for _ in 0..max_half_pt {
-        bucket_counts.push(0);
-    }
-    let mut active_vreg_count = 0usize;
-    for meta in vreg_meta.iter() {
-        if meta.range_len > 0 && !meta.is_cold_split {
-            let b = to_idx(meta.first_start).min(max_half_pt - 1);
-            if let Some(slot) = bucket_counts.get_mut(b) {
-                *slot = slot.saturating_add(1);
-            }
-            active_vreg_count += 1;
-        }
-    }
-    let mut prefix: u32 = 0;
-    for slot in bucket_counts.iter_mut() {
-        let c = *slot;
-        *slot = prefix;
-        prefix = prefix.saturating_add(c);
-    }
-    let mut sorted_vregs: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(active_vreg_count, alloc);
-    for _ in 0..active_vreg_count {
-        sorted_vregs.push(0);
-    }
-    for (vi, meta) in vreg_meta.iter().enumerate() {
-        if meta.range_len > 0 && !meta.is_cold_split {
-            let b = to_idx(meta.first_start).min(max_half_pt - 1);
-            let pos = to_idx(slice_at(&bucket_counts, b, u32::MAX));
-            if let Some(slot) = bucket_counts.get_mut(b) {
-                *slot = slot.saturating_add(1);
-            }
-            slice_set(&mut sorted_vregs, pos, u32_of(vi).unwrap_or(0));
-        }
-    }
-
-    // Within each equal-`first_start` group (e.g. entry `ParallelCopy` definitions), prioritize
-    // higher `fixed_hint_weight` (breaking ties by smaller `VReg` id) so hotter fixed-reg hints
-    // claim their target physical register first.
-    let mut g_start = 0usize;
-    while g_start < sorted_vregs.len() {
-        let Some(v_first) = sorted_vregs.get(g_start).copied() else {
-            break;
-        };
-        let fs = vreg_meta.get(to_idx(v_first)).map_or(NONE_U32, |m| m.first_start);
-        let mut g_end = g_start + 1;
-        while let Some(&v_cur) = sorted_vregs.get(g_end) {
-            if vreg_meta.get(to_idx(v_cur)).is_some_and(|m| m.first_start == fs) {
-                g_end += 1;
-            } else {
-                break;
-            }
-        }
-        let g_len = g_end - g_start;
-        if (2..=64).contains(&g_len) {
-            for i in (g_start + 1)..g_end {
-                let key = slice_at(&sorted_vregs, i, 0);
-                let key_w = vreg_meta.get(to_idx(key)).map_or(0, |m| m.fixed_hint_weight);
-                let mut j = i;
-                while j > g_start {
-                    let prev = slice_at(&sorted_vregs, j - 1, 0);
-                    let prev_w = vreg_meta.get(to_idx(prev)).map_or(0, |m| m.fixed_hint_weight);
-                    if key_w > prev_w || (key_w == prev_w && key < prev) {
-                        slice_set(&mut sorted_vregs, j, prev);
-                        j -= 1;
-                    } else {
-                        break;
-                    }
-                }
-                slice_set(&mut sorted_vregs, j, key);
-            }
-        }
-        g_start = g_end;
-    }
-
-    // Build per-physical-register CSR list of active VRegs with a `fixed_hint_reg`, ordered by
-    // ascending `first_start` (matching `sorted_vregs`), so unhinted temporaries avoid stealing
-    // physical registers wanted by upcoming fixed-`PReg` defs/uses (e.g. `X0..X8` / `V0..V7`).
-    let mut fixed_want_counts = [0u32; 64];
-    for &v_u32 in sorted_vregs.iter() {
-        let Some(&meta) = vreg_meta.get(to_idx(v_u32)) else {
-            continue;
-        };
-        if meta.fixed_hint_reg != NO_REG && meta.fixed_hint_weight > 0 {
-            let base: u8 = match meta.bank {
-                RegBank::Gpr => 0,
-                RegBank::Fp => 32,
-            };
-            let bit = usize::from(base.saturating_add(meta.fixed_hint_reg));
-            if let Some(slot) = fixed_want_counts.get_mut(bit) {
-                *slot = slot.saturating_add(1);
-            }
-        }
-    }
-    let mut fixed_want_off = [0u32; 65];
-    let mut fixed_want_total: u32 = 0;
-    for (r, &cnt) in fixed_want_counts.iter().enumerate() {
-        slice_set(&mut fixed_want_off, r, fixed_want_total);
-        fixed_want_total = fixed_want_total.saturating_add(cnt);
-    }
-    slice_set(&mut fixed_want_off, 64, fixed_want_total);
-    let mut fixed_want_cursor = [0u32; 64];
-    for (cur, &off) in fixed_want_cursor.iter_mut().zip(fixed_want_off.iter()) {
-        *cur = off;
-    }
-    let mut fixed_want_vregs: Vec<(u32, u64), Alloc<'a>> =
-        Vec::with_capacity_in(to_idx(fixed_want_total), alloc);
-    for _ in 0..to_idx(fixed_want_total) {
-        fixed_want_vregs.push((NONE_U32, 0));
-    }
-    for &v_u32 in sorted_vregs.iter() {
-        let Some(&meta) = vreg_meta.get(to_idx(v_u32)) else {
-            continue;
-        };
-        if meta.fixed_hint_reg != NO_REG && meta.fixed_hint_weight > 0 {
-            let base: u8 = match meta.bank {
-                RegBank::Gpr => 0,
-                RegBank::Fp => 32,
-            };
-            let bit = usize::from(base.saturating_add(meta.fixed_hint_reg));
-            if let Some(cur) = fixed_want_cursor.get_mut(bit) {
-                let pos = to_idx(*cur);
-                if let Some(slot) = fixed_want_vregs.get_mut(pos) {
-                    *slot = (v_u32, meta.fixed_hint_weight);
-                    *cur = cur.saturating_add(1);
-                }
-            }
-        }
-    }
-    for (cur, &off) in fixed_want_cursor.iter_mut().zip(fixed_want_off.iter()) {
-        *cur = off;
-    }
-
-    // Track non-expired intervals currently assigned to each physical register (`0..64`),
-    // plus dynamic coalescing reservations for unallocated partners so temporaries never steal
-    // a loop phi's physical register inside its lifetime hole.
-    let mut active_list: Vec<(u32, u8), Alloc<'a>> = Vec::with_capacity_in(64, alloc);
-    let mut pending_res: Vec<PendingRes, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
-    let mut used_callee_bits: u64 = 0;
-
-    for &v_u32 in sorted_vregs.iter() {
-        let vi = to_idx(v_u32);
-        let Some(&meta) = vreg_meta.get(vi) else {
-            continue;
-        };
-        let cur_start = meta.first_start;
-        let cur_ranges = meta_ranges(vreg_ranges, meta);
-
-        // Expire finished intervals (swap-with-last, zero `Vec::remove`).
-        let mut idx = 0usize;
-        while idx < active_list.len() {
-            let Some((av, _)) = active_list.get(idx).copied() else {
-                break;
-            };
-            if vreg_meta.get(to_idx(av)).is_some_and(|m| m.last_end < cur_start) {
-                swap_remove_fast(&mut active_list, idx);
-            } else {
-                idx += 1;
-            }
-        }
-
-        // Expire resolved, evicted, or finished coalescing reservations (swap-with-last).
-        let mut ridx = 0usize;
-        while ridx < pending_res.len() {
-            let Some(r) = pending_res.get(ridx).copied() else {
-                break;
-            };
-            let expected_preg = match r.bank {
-                RegBank::Gpr => PReg::Gpr(r.hw),
-                RegBank::Fp => PReg::V(r.hw),
-            };
-            let still_valid = slice_at(alloc_loc, to_idx(r.vreg), AllocLoc::Unassigned)
-                == AllocLoc::Unassigned
-                && slice_at(alloc_loc, to_idx(r.from_vreg), AllocLoc::Unassigned)
-                    == AllocLoc::Reg(expected_preg)
-                && vreg_meta.get(to_idx(r.vreg)).is_some_and(|m| m.last_end >= cur_start);
-            if !still_valid {
-                swap_remove_fast(&mut pending_res, ridx);
-            } else {
-                ridx += 1;
-            }
-        }
-
-        // Helper closure: checks whether hardware register `hw` in `meta.bank` is legal & free for `vi`.
-        let bank_bit_base: u8 = match meta.bank {
-            RegBank::Gpr => 0,
-            RegBank::Fp => 32,
-        };
-        let is_reg_free = |hw: u8, active: &[(u32, u8)]| -> bool {
-            if !pools.is_allocatable(meta.bank, hw) {
-                return false;
-            }
-            let full_bit = bank_bit_base.saturating_add(hw);
-            if meta.forbidden_phys.contains(Reg(full_bit)) {
-                return false;
-            }
-            for &(av, a_hw) in active {
-                if a_hw == hw
-                    && let Some(&am) = vreg_meta.get(to_idx(av))
-                    && am.bank == meta.bank
-                {
-                    let ar = meta_ranges(vreg_ranges, am);
-                    if ranges_overlap(cur_ranges, ar) {
-                        return false;
-                    }
-                }
-            }
-            true
-        };
-
-        let es = to_idx(slice_at(&copy_edge_off, vi, 0));
-        let elen = usize::from(slice_at(copy_edge_len, vi, 0));
-        let v_edges = subslice(&copy_edges, es, es.saturating_add(elen));
-
-        // Cost of choosing `hw` when unallocated coalescing partners of `vi` forbid `hw` (e.g.
-        // a back-edge value crossing a call forbids caller-saved regs).
-        let partner_forbid_cost = |hw: u8| -> u64 {
-            let full_bit = bank_bit_base.saturating_add(hw);
-            let mut cost: u64 = 0;
-            for &(partner, ew) in v_edges {
-                let pi = to_idx(partner);
-                if slice_at(alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned
-                    && vreg_meta.get(pi).is_some_and(|m| m.forbidden_phys.contains(Reg(full_bit)))
-                {
-                    cost = cost.saturating_add(ew);
-                }
-            }
-            cost
-        };
-
-        // 1. Try coalescing hints (already-allocated CSR copy partners + top-2 fixed `PReg` hints,
-        //    merged by `hw` and sorted by descending weight).
-        let mut chosen_hw: Option<u8> = None;
-        let mut coalesced = false;
-
-        let mut hint_cands: [(u8, u64); MAX_COPY_EDGES_PER_VREG + 2] =
-            [(NO_REG, 0); MAX_COPY_EDGES_PER_VREG + 2];
-        let mut hint_len = 0usize;
-
-        let mut add_hint_cand = |hw: u8, w: u64| {
-            if hw == NO_REG || w == 0 {
-                return;
-            }
-            if let Some(slots) = hint_cands.get_mut(..hint_len) {
-                for slot in slots {
-                    if slot.0 == hw {
-                        slot.1 = slot.1.saturating_add(w);
-                        return;
-                    }
-                }
-            }
-            if hint_len < hint_cands.len() {
-                slice_set(&mut hint_cands, hint_len, (hw, w));
-                hint_len += 1;
-            }
-        };
-
-        if meta.fixed_hint_reg != NO_REG {
-            add_hint_cand(meta.fixed_hint_reg, meta.fixed_hint_weight);
-        }
-        if meta.fixed_hint2_reg != NO_REG {
-            add_hint_cand(meta.fixed_hint2_reg, meta.fixed_hint2_weight);
-        }
-        for &(partner, ew) in v_edges {
-            let phw = match alloc_loc.get(to_idx(partner)).copied() {
-                Some(AllocLoc::Reg(PReg::Gpr(r))) if meta.bank == RegBank::Gpr => Some(r),
-                Some(AllocLoc::Reg(PReg::V(r))) if meta.bank == RegBank::Fp => Some(r),
-                _ => None,
-            };
-            if let Some(hw) = phw {
-                add_hint_cand(hw, ew);
-            }
-        }
-
-        for i in 1..hint_len {
-            let key = slice_at(&hint_cands, i, (NO_REG, 0));
-            let mut j = i;
-            while j > 0 {
-                let prev = slice_at(&hint_cands, j - 1, (NO_REG, 0));
-                if key.1 > prev.1 || (key.1 == prev.1 && key.0 < prev.0) {
-                    slice_set(&mut hint_cands, j, prev);
-                    j -= 1;
-                } else {
-                    break;
-                }
-            }
-            slice_set(&mut hint_cands, j, key);
-        }
-
-        for &(hw, hw_weight) in subslice(&hint_cands, 0, hint_len) {
-            if is_reg_free(hw, &active_list) && partner_forbid_cost(hw) < hw_weight {
-                chosen_hw = Some(hw);
-                coalesced = true;
-                break;
-            }
-        }
-
-        // 2 & 3. Search scratch pool, then callee-saved pool (including `X29`/`X30` in zero-call leaves),
-        // picking the free register with minimal steal/conflict penalty (O(1) fast path on 0!).
-        if chosen_hw.is_none() {
-            let steal_cost_for = |hw: u8, cursors: &mut [u32; 64]| -> u64 {
-                let mut cost: u64 = 0;
-                for res in pending_res.iter() {
-                    if res.hw == hw
-                        && res.bank == meta.bank
-                        && res.vreg != v_u32
-                        && slice_at(alloc_loc, to_idx(res.vreg), AllocLoc::Unassigned)
-                            == AllocLoc::Unassigned
-                        && let Some(&rm) = vreg_meta.get(to_idx(res.vreg))
-                    {
-                        let rr = meta_ranges(vreg_ranges, rm);
-                        if ranges_overlap(cur_ranges, rr) {
-                            cost = cost.saturating_add(res.weight);
-                        }
-                    }
-                }
-                let full_bit = usize::from(bank_bit_base.saturating_add(hw));
-                if full_bit < 64 {
-                    let end_u32 = slice_at(&fixed_want_off, full_bit + 1, 0);
-                    let end = to_idx(end_u32);
-                    let mut c = to_idx(slice_at(cursors, full_bit, end_u32));
-                    while c < end {
-                        let u = slice_at(&fixed_want_vregs, c, (NONE_U32, 0)).0;
-                        if u == NONE_U32
-                            || slice_at(alloc_loc, to_idx(u), AllocLoc::Unassigned)
-                                != AllocLoc::Unassigned
-                            || vreg_meta.get(to_idx(u)).is_some_and(|m| m.last_end < cur_start)
-                        {
-                            c += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    slice_set(cursors, full_bit, u32_of(c).unwrap_or(end_u32));
-                    let scan_lim = end.min(c.saturating_add(MAX_FIXED_WANT_SCAN));
-                    for &(u, fw) in subslice(&fixed_want_vregs, c, scan_lim) {
-                        if u == NONE_U32
-                            || u == v_u32
-                            || slice_at(alloc_loc, to_idx(u), AllocLoc::Unassigned)
-                                != AllocLoc::Unassigned
-                        {
-                            continue;
-                        }
-                        let Some(&um) = vreg_meta.get(to_idx(u)) else {
-                            continue;
-                        };
-                        if um.first_start > meta.last_end {
-                            break;
-                        }
-                        let ur = meta_ranges(vreg_ranges, um);
-                        if ranges_overlap(cur_ranges, ur) {
-                            cost = cost.saturating_add(fw);
-                        }
-                    }
-                }
-                cost
-            };
-
-            let mut best_hw: Option<u8> = None;
-            let mut best_pen = u64::MAX;
-
-            for &hw in pools.scratch_slice(meta.bank) {
-                if !is_reg_free(hw, &active_list) {
-                    continue;
-                }
-                let pen = steal_cost_for(hw, &mut fixed_want_cursor)
-                    .saturating_add(partner_forbid_cost(hw));
-                if pen == 0 {
-                    best_hw = Some(hw);
-                    best_pen = 0;
-                    break;
-                }
-                if pen < best_pen {
-                    best_pen = pen;
-                    best_hw = Some(hw);
-                }
-            }
-
-            if best_pen > 0 {
-                for &hw in pools.callee_slice(meta.bank) {
-                    if !is_reg_free(hw, &active_list) {
-                        continue;
-                    }
-                    let full_bit = bank_bit_base.saturating_add(hw);
-                    let already_dirty =
-                        full_bit < 64 && (used_callee_bits & (1u64 << full_bit)) != 0;
-                    let callee_pen: u64 = if already_dirty { 1 } else { 4 };
-                    let pen = steal_cost_for(hw, &mut fixed_want_cursor)
-                        .saturating_add(partner_forbid_cost(hw))
-                        .saturating_add(callee_pen);
-                    if pen < best_pen {
-                        best_pen = pen;
-                        best_hw = Some(hw);
-                    }
-                }
-            }
-
-            chosen_hw = best_hw;
-        }
-
-        if let Some(hw) = chosen_hw {
-            let preg = match meta.bank {
-                RegBank::Gpr => PReg::Gpr(hw),
-                RegBank::Fp => PReg::V(hw),
-            };
-            slice_set(alloc_loc, vi, AllocLoc::Reg(preg));
-            active_list.push((v_u32, hw));
-            let is_callee_hw = match meta.bank {
-                RegBank::Gpr => (19..=30).contains(&hw),
-                RegBank::Fp => (8..=15).contains(&hw),
-            };
-            if is_callee_hw {
-                let full_bit = bank_bit_base.saturating_add(hw);
-                if full_bit < 64 {
-                    used_callee_bits |= 1u64 << full_bit;
-                }
-            }
-            for &(partner, ew) in v_edges {
-                let pi = to_idx(partner);
-                if slice_at(alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned {
-                    let full_bit = bank_bit_base.saturating_add(hw);
-                    if pools.is_allocatable(meta.bank, hw)
-                        && vreg_meta
-                            .get(pi)
-                            .is_some_and(|m| !m.forbidden_phys.contains(Reg(full_bit)))
-                    {
-                        insert_pending_res(
-                            &mut pending_res,
-                            PendingRes {
-                                vreg: partner,
-                                from_vreg: v_u32,
-                                hw,
-                                bank: meta.bank,
-                                weight: ew,
-                            },
-                        );
-                    }
-                }
-            }
-            if coalesced {
-                stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
-            }
-            continue;
-        }
-
-        // 4. All allocatable registers busy: rematerialize first, then evict non-hot intervals
-        //    before any hot-loop interval, then lowest length-normalized loop-weighted spill
-        //    density (Belady farthest-end tie-breaker).
-        let cur_is_hot = if meta.is_remat {
-            meta.used_in_hot
-        } else {
-            meta.used_in_hot || meta.def_in_hot
-        };
-        let cur_score = EvictScore {
-            non_remat_count: if meta.is_remat { 0 } else { 1 },
-            hot_count: if cur_is_hot { 1 } else { 0 },
-            eff_weight: meta.spill_density(),
-            max_end: meta.last_end,
-        };
-
-        let mut best_evict_hw: Option<u8> = None;
-        let mut best_evict_score = cur_score;
-
-        // Evaluate every non-forbidden allocatable register in `meta.bank`.
-        let mut eval_pool = |pool: &[u8]| {
-            for &hw in pool {
-                let full_bit = bank_bit_base.saturating_add(hw);
-                if meta.forbidden_phys.contains(Reg(full_bit)) {
-                    continue;
-                }
-                let mut spill_w: u64 = 0;
-                let mut remat_w: u64 = 0;
-                let mut non_remat: u32 = 0;
-                let mut hot_non_remat: u32 = 0;
-                let mut hot_remat: u32 = 0;
-                let mut max_e: u32 = 0;
-                let mut overlaps_any = false;
-                for &(av, a_hw) in active_list.iter() {
-                    if a_hw == hw
-                        && let Some(&am) = vreg_meta.get(to_idx(av))
-                        && am.bank == meta.bank
-                    {
-                        let ar = meta_ranges(vreg_ranges, am);
-                        if ranges_overlap(cur_ranges, ar) {
-                            overlaps_any = true;
-                            let d = am.spill_density();
-                            if am.is_remat {
-                                remat_w = remat_w.saturating_add(d);
-                                if am.used_in_hot {
-                                    hot_remat = hot_remat.saturating_add(1);
-                                }
-                            } else {
-                                spill_w = spill_w.saturating_add(d);
-                                non_remat = non_remat.saturating_add(1);
-                                if am.used_in_hot || am.def_in_hot {
-                                    hot_non_remat = hot_non_remat.saturating_add(1);
-                                }
-                            }
-                            if am.last_end > max_e {
-                                max_e = am.last_end;
-                            }
-                        }
-                    }
-                }
-                if overlaps_any {
-                    let cand_score = EvictScore {
-                        non_remat_count: non_remat,
-                        hot_count: if non_remat > 0 { hot_non_remat } else { hot_remat },
-                        eff_weight: if non_remat > 0 { spill_w } else { remat_w },
-                        max_end: max_e,
-                    };
-                    if cand_score.is_cheaper_than(best_evict_score) {
-                        best_evict_score = cand_score;
-                        best_evict_hw = Some(hw);
-                    }
-                }
-            }
-        };
-        eval_pool(pools.scratch_slice(meta.bank));
-        eval_pool(pools.callee_slice(meta.bank));
-
-        if let Some(evict_hw) = best_evict_hw {
-            // Evict every overlapping interval on `evict_hw` -> `Remat` or `Spill`.
-            let mut j = 0usize;
-            while j < active_list.len() {
-                let Some((av, a_hw)) = active_list.get(j).copied() else {
-                    break;
-                };
-                if a_hw == evict_hw
-                    && let Some(&am) = vreg_meta.get(to_idx(av))
-                    && am.bank == meta.bank
-                {
-                    let ar = meta_ranges(vreg_ranges, am);
-                    if ranges_overlap(cur_ranges, ar) {
-                        if am.is_remat {
-                            slice_set(
-                                alloc_loc,
-                                to_idx(av),
-                                AllocLoc::Remat { def_inst: am.def_inst },
-                            );
-                        } else {
-                            let sz = am.spill_mem_size();
-                            let off = spills.alloc_slot(sz)?;
-                            slice_set(alloc_loc, to_idx(av), AllocLoc::Spill { off, size: sz });
-                        }
-                        swap_remove_fast(&mut active_list, j);
-                        continue;
-                    }
-                }
-                j += 1;
-            }
-            let preg = match meta.bank {
-                RegBank::Gpr => PReg::Gpr(evict_hw),
-                RegBank::Fp => PReg::V(evict_hw),
-            };
-            slice_set(alloc_loc, vi, AllocLoc::Reg(preg));
-            active_list.push((v_u32, evict_hw));
-            let is_callee_hw = match meta.bank {
-                RegBank::Gpr => (19..=30).contains(&evict_hw),
-                RegBank::Fp => (8..=15).contains(&evict_hw),
-            };
-            if is_callee_hw {
-                let full_bit = bank_bit_base.saturating_add(evict_hw);
-                if full_bit < 64 {
-                    used_callee_bits |= 1u64 << full_bit;
-                }
-            }
-            for &(partner, ew) in v_edges {
-                let pi = to_idx(partner);
-                if slice_at(alloc_loc, pi, AllocLoc::Unassigned) == AllocLoc::Unassigned {
-                    let full_bit = bank_bit_base.saturating_add(evict_hw);
-                    if pools.is_allocatable(meta.bank, evict_hw)
-                        && vreg_meta
-                            .get(pi)
-                            .is_some_and(|m| !m.forbidden_phys.contains(Reg(full_bit)))
-                    {
-                        insert_pending_res(
-                            &mut pending_res,
-                            PendingRes {
-                                vreg: partner,
-                                from_vreg: v_u32,
-                                hw: evict_hw,
-                                bank: meta.bank,
-                                weight: ew,
-                            },
-                        );
-                    }
-                }
-            }
-        } else if meta.is_remat {
-            slice_set(alloc_loc, vi, AllocLoc::Remat { def_inst: meta.def_inst });
-        } else {
-            let sz = meta.spill_mem_size();
-            let off = spills.alloc_slot(sz)?;
-            slice_set(alloc_loc, vi, AllocLoc::Spill { off, size: sz });
-        }
-    }
-    Ok(())
-}
-
 /// Records coalescing edges and physical-register hints from copy-like instructions (`Mov`,
 /// `FpAlu::Mov`, `VecAlu::Mov`, and `ParallelCopy`) weighted by block frequency & back-edge priority.
 fn collect_copy_hints(
@@ -5182,7 +4281,7 @@ fn collect_copy_hints(
 // -----------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use blaze_own::{Alloc, Vec};
     use blaze_tier::{CallClobbers, Os, Reg, RegSet};
 
@@ -5370,7 +4469,7 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn compile_executable(
+    pub(in crate::opt) fn compile_executable(
         func: &MFunc<'static>,
         out: &MRaOut,
         alloc: Alloc<'static>,
@@ -7064,8 +6163,8 @@ mod tests {
 
         // 8 entry/exit-only non-hot values (`!used_in_hot`, defined FIRST so they occupy registers
         // before the hot loop values) + 22 hot values + `v_acc` + `v_rem` = 32 live across `b_loop`
-        // (> 28 GPRs). Exit has weight 2 so cold-exit pre-splitting does NOT trigger; eviction is
-        // decided strictly by `EvictScore` (`hot_count` + damped `spill_density`).
+        // (> 28 GPRs). Exit has weight 2 so cold-exit pre-splitting does not trigger;
+        // the pressure sweep chooses victims by hot activity and damped spill density.
         let mut non_hot_vals: Vec<VReg, Alloc<'static>> = Vec::with_capacity_in(8, alloc);
         for _ in 0..8 {
             non_hot_vals.push(func.alloc_vreg(VRegClass::Gpr64));
@@ -7225,7 +6324,7 @@ mod tests {
         assert!(!func.is_ssa);
         assert_eq!(
             out.stats.vregs_cold_split, 0,
-            "weight-2 exit must exercise EvictScore hot-vs-cold eviction, not cold-exit pre-splitting"
+            "weight-2 exit must exercise the pressure sweep's hot-vs-cold spill priority"
         );
         assert!(out.stats.spill_slots_used >= 4, "overflowing non-hot values must spill");
         assert_eq!(mverify(&func), Ok(()));
@@ -8345,7 +7444,7 @@ mod tests {
         func.end_block(blocks[last]);
         func.rebuild_cfg(alloc);
 
-        // Lock in a tight 24 MiB headroom ceiling above `func`'s own baseline live bytes.
+        // Lock in a 12 MiB headroom ceiling above `func`'s own baseline live bytes.
         let baseline_live = budget.inner().live_bytes();
         budget
             .inner()
@@ -8353,7 +7452,7 @@ mod tests {
 
         let t0 = std::time::Instant::now();
         let out = allocate_mfunc(&mut func, MRaOpts::default(), alloc)
-            .expect("16384x16384 mega-function must allocate cleanly under tight 24 MiB budget");
+            .expect("16384x16384 mega-function must allocate cleanly under tight 12 MiB budget");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let peak_delta = budget.inner().peak_bytes().saturating_sub(baseline_live);
 
@@ -8887,15 +7986,21 @@ mod tests {
         base.wrapping_add(n - 1).wrapping_add(k.wrapping_mul(base)).wrapping_add(k * (k + 1) / 2)
     }
 
-    /// A callee that writes junk into every caller-saved GPR it may (`x0..=x17`; `x18` is the
-    /// platform's on macOS) and returns: a value the caller kept in one of them is lost.
+    /// A callee that overwrites caller-saved GPRs (`x0..=x17`; macOS reserves `x18`)
+    /// and caller-saved FP registers.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-    fn junk_callee(alloc: Alloc<'static>) -> blaze_launch_rt::exec::Executable {
+    pub(in crate::opt) fn junk_callee(alloc: Alloc<'static>) -> blaze_launch_rt::exec::Executable {
         let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: false, ret_live_gprs: DEFAULT_RET_LIVE_GPRS, alloc });
         let b0 = f.new_block(false);
         f.begin_block(b0);
         for r in 0u8..=17 {
             f.push_inst(MOp::MovImm { dst: MReg::gpr(r), imm: 0xdead_0000 + u64::from(r), wide: true }, MInstFlags::NONE);
+        }
+        for r in (0u8..=7).chain(16..=31) {
+            f.push_inst(MOp::FpAlu {
+                op: super::FpAluOp::MovFromGpr, dst: MReg::vec(r), rn: MReg::gpr(0),
+                rm: None, ra: None, double: true,
+            }, MInstFlags::NONE);
         }
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(b0);
