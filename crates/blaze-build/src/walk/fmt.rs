@@ -84,7 +84,7 @@ const PIECE_MAX: usize = u16::MAX as usize;
 const PLAIN_PLACEHOLDER: u8 = 0xC0;
 
 /// The pinned `rt::Argument` constructor for `t`, by name (the refusal names it).
-pub(crate) const fn argument_new_name(t: FmtTrait) -> &'static str {
+pub const fn argument_new_name(t: FmtTrait) -> &'static str {
     match t {
         FmtTrait::Display => "new_display",
         FmtTrait::Debug => "new_debug",
@@ -99,10 +99,10 @@ pub(crate) const fn argument_new_name(t: FmtTrait) -> &'static str {
     }
 }
 
-/// Appends literal `text` to template `out` in the pinned encoding (module doc), split into
-/// pieces of at most `u16::MAX` bytes at char boundaries. An empty text adds nothing (a zero
-/// length byte would end the template).
-pub(crate) fn encode_text(text: &str, out: &mut blaze_own::cap::Vec<u8>) using alloc: blaze_own::Alloc<'_> {
+/// Appends literal `text` in the pinned encoding (module doc), split into pieces of at most
+/// `u16::MAX` bytes at char boundaries. An empty text adds nothing (a zero length byte would end
+/// the template).
+fn encode_text_with(text: &str, mut emit: impl FnMut(&[u8])) {
     let mut rest = text;
     while !rest.is_empty() {
         let mut cut = rest.len().min(PIECE_MAX);
@@ -111,14 +111,23 @@ pub(crate) fn encode_text(text: &str, out: &mut blaze_own::cap::Vec<u8>) using a
         }
         let (piece, tail) = rest.split_at(cut);
         if piece.len() <= SHORT_MAX {
-            out.push(piece.len() as u8);
+            let [lo, ..] = piece.len().to_le_bytes();
+            emit(&[lo]);
         } else {
-            out.push(0x80);
-            out.extend_from_slice(&(piece.len() as u16).to_le_bytes());
+            emit(&[0x80]);
+            let [lo, hi, ..] = piece.len().to_le_bytes();
+            emit(&[lo, hi]);
         }
-        out.extend_from_slice(piece.as_bytes());
+        emit(piece.as_bytes());
         rest = tail;
     }
+}
+
+/// Appends literal `text` to template `out` in the pinned encoding (module doc), split into
+/// pieces of at most `u16::MAX` bytes at char boundaries. An empty text adds nothing (a zero
+/// length byte would end the template).
+pub(crate) fn encode_text(text: &str, out: &mut blaze_own::cap::Vec<u8>) using alloc: blaze_own::Alloc<'_> {
+    encode_text_with(text, |s| out.extend_from_slice(s));
 }
 
 /// `FormattingOptions::flags`' bits (library/core/src/fmt/mod.rs `mod flags`; module doc).
@@ -142,7 +151,7 @@ const DEFAULT_FLAGS: u32 = ' ' as u32 | ALIGN_UNKNOWN;
 /// A placeholder's options as `fmt::write` reads them: the flags word (with its width-set and
 /// precision-set bits), the width and the precision.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Options {
+pub struct Options {
     flags: u32,
     width: Option<Count>,
     precision: Option<Count>,
@@ -150,7 +159,7 @@ pub(crate) struct Options {
 
 /// A width or precision (std::fmt, "Syntax": `count := parameter | integer`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Count {
+pub enum Count {
     /// Written in the spec (`{:5}`, `{:.3}`).
     Is(u16),
     /// Read from an argument (`{:w$}`, `{:1$}`, `{:.*}`): a `usize` the front end lists as a
@@ -161,7 +170,7 @@ pub(crate) enum Count {
 
 /// Why a format spec has no placeholder encoding here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SpecError {
+pub enum SpecError {
     /// A width past `u16::MAX`.
     Width,
     /// A `.` without digits after it, or a precision past `u16::MAX`.
@@ -171,7 +180,7 @@ pub(crate) enum SpecError {
 }
 
 impl SpecError {
-    pub(crate) const fn what(self) -> &'static str {
+    pub const fn what(self) -> &'static str {
         match self {
             SpecError::Width => "a format width past `u16::MAX` (a spec rustc refuses)",
             SpecError::Precision => "a format precision without digits or past `u16::MAX` (a spec rustc refuses)",
@@ -182,7 +191,7 @@ impl SpecError {
 
 /// The options of format spec `spec` (the text after a placeholder's `:`), by the grammar of
 /// core::fmt's doc ("Syntax"): `[[fill]align][sign]['#']['0'][width]['.' precision]type`.
-pub(crate) fn parse_spec(spec: &str) -> Result<Options, SpecError> {
+pub fn parse_spec(spec: &str) -> Result<Options, SpecError> {
     let align_of = |c: char| match c {
         '<' => Some(ALIGN_LEFT),
         '>' => Some(ALIGN_RIGHT),
@@ -275,13 +284,8 @@ fn count(s: &str, too_big: SpecError) -> Result<(Option<Count>, &str), SpecError
     Ok((None, s))
 }
 
-/// Appends placeholder `o` (formatting the next argument) to template `out` in the pinned
-/// encoding (module doc): `0xC0` with default options, else the head byte naming the fields
-/// present, then the flags, width and precision, each little-endian. A count read from an
-/// argument writes the index of that argument's `rt::Argument` in the `args` array, the next
-/// of `next_count` (one per count, in template order), with its "indirect" bit (4 for the
-/// width, 5 for the precision).
-pub(crate) fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut blaze_own::cap::Vec<u8>) using alloc: blaze_own::Alloc<'_> {
+/// Appends placeholder `o` (formatting the next argument) in the pinned encoding (module doc).
+fn encode_placeholder_with(o: Options, next_count: &mut u16, mut emit: impl FnMut(&[u8])) {
     let has_flags = o.flags != DEFAULT_FLAGS;
     let indirect = |c: Option<Count>| u8::from(c == Some(Count::Arg));
     let head = PLAIN_PLACEHOLDER
@@ -290,9 +294,9 @@ pub(crate) fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut bla
         | u8::from(o.precision.is_some()) << 2
         | indirect(o.width) << 4
         | indirect(o.precision) << 5;
-    out.push(head);
+    emit(&[head]);
     if has_flags {
-        out.extend_from_slice(&o.flags.to_le_bytes());
+        emit(&o.flags.to_le_bytes());
     }
     for c in [o.width, o.precision].into_iter().flatten() {
         let field = match c {
@@ -303,13 +307,90 @@ pub(crate) fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut bla
                 at
             }
         };
-        out.extend_from_slice(&field.to_le_bytes());
+        emit(&field.to_le_bytes());
     }
 }
 
+/// Appends placeholder `o` (formatting the next argument) to template `out` in the pinned
+/// encoding (module doc): `0xC0` with default options, else the head byte naming the fields
+/// present, then the flags, width and precision, each little-endian. A count read from an
+/// argument writes the index of that argument's `rt::Argument` in the `args` array, the next
+/// of `next_count` (one per count, in template order), with its "indirect" bit (4 for the
+/// width, 5 for the precision).
+pub(crate) fn encode_placeholder(o: Options, next_count: &mut u16, out: &mut blaze_own::cap::Vec<u8>) using alloc: blaze_own::Alloc<'_> {
+    encode_placeholder_with(o, next_count, |s| out.extend_from_slice(s));
+}
+
 /// How many of `o`'s width and precision are read from an argument.
-const fn counts_of(o: Options) -> usize {
-    matches!(o.width, Some(Count::Arg)) as usize + matches!(o.precision, Some(Count::Arg)) as usize
+pub const fn counts_of(o: Options) -> usize {
+    (if matches!(o.width, Some(Count::Arg)) { 1 } else { 0 })
+        + (if matches!(o.precision, Some(Count::Arg)) { 1 } else { 0 })
+}
+
+/// Why a `format_args!` template failed validation/encoding against its `FmtUse` rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TemplateError {
+    /// A placeholder spec is invalid (rustc refuses it).
+    Spec(SpecError),
+    /// The template's placeholders and counts disagree with `uses`.
+    Mismatch,
+    /// More than `u16::MAX` placeholders and counts (the template's count index is 16 bits).
+    TooManyUses,
+}
+
+/// Validates `pieces` against `uses` and encodes the pinned nightly `core::fmt::Arguments`
+/// template bytes into `out`, returning whether the template has any placeholders.
+///
+/// One home (rule 30): shared by both `blaze-build`'s walk and `blaze-body-build`'s LIR builder.
+pub fn encode_template_in<A: Allocator>(
+    pieces: &[FmtPiece<'_>],
+    uses: &[FmtUse],
+    out: &mut blaze_own::Vec<u8, A>,
+) -> Result<bool, TemplateError> {
+    let mut at = 0usize;
+    let mut placeholders = 0usize;
+    for p in pieces.iter() {
+        if let FmtPiece::Arg { spec } = *p {
+            let o = parse_spec(spec).map_err(TemplateError::Spec)?;
+            let n_counts = counts_of(o);
+            let counts = uses.get(at..at + n_counts).ok_or(TemplateError::Mismatch)?;
+            at += counts.len();
+            let value = uses.get(at).ok_or(TemplateError::Mismatch)?;
+            at += 1;
+            if counts.iter().any(|u| u.trait_ != FmtTrait::Count) || value.trait_ == FmtTrait::Count {
+                return Err(TemplateError::Mismatch);
+            }
+            placeholders += 1;
+        }
+    }
+    if at != uses.len() {
+        return Err(TemplateError::Mismatch);
+    }
+    if uses.len() > usize::from(u16::MAX) {
+        return Err(TemplateError::TooManyUses);
+    }
+    let has_placeholders = placeholders > 0;
+    if has_placeholders {
+        let values = uses.iter().filter(|u| u.trait_ != FmtTrait::Count).count();
+        let mut next_count = u16::try_from(values).map_err(|_| TemplateError::TooManyUses)?;
+        for p in pieces.iter() {
+            match *p {
+                FmtPiece::Text(t) => encode_text_with(t, |s| out.extend_from_slice(s)),
+                FmtPiece::Arg { spec } => {
+                    let o = parse_spec(spec).map_err(TemplateError::Spec)?;
+                    encode_placeholder_with(o, &mut next_count, |s| out.extend_from_slice(s));
+                }
+            }
+        }
+        out.push(0);
+    } else {
+        for p in pieces.iter() {
+            if let FmtPiece::Text(t) = *p {
+                out.extend_from_slice(t.as_bytes());
+            }
+        }
+    }
+    Ok(has_placeholders)
 }
 
 impl<A: Allocator + Copy> Walk<'_, '_, '_, '_, A> {

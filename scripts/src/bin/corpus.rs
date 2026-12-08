@@ -24,10 +24,10 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
 
     source          "harness" | "top" | "local-cache" | "list" (default "harness", or "list" if list set)
     limit           optional max crate count (default 100 for "top"/"local-cache", all for "harness"/"list")
-    list            optional path to crate list file (JSON or `<name> <version>` lines; caches `--source top`)
+    list            optional path to crate list file (JSON or `<name> <version>` lines; overrides `<root>/top-N.txt` cache)
     harness_path    path to harness corpus.json (default "harness/corpus.json"; CLI: --harness)
     local_cache     read-only cargo cache dir (default "/home/ix/.cargo/registry/cache"; CLI: --local-cache)
-    kind            "check" | "test" (default "check"; CLI: --kind)
+    kind            "check" | "test" (default "check"; CLI: --kind; "check" checks lib/bin bodies without #[cfg(test)]/dev-deps)
     mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode)
     blaze           path to blaze binary (default "blaze"; CLI: --blaze)
     root            tmpfs root strictly under /tmp/ or /dev/shm/ (default "/tmp/blaze-corpus-run"; CLI: --root)
@@ -67,6 +67,10 @@ const SCRIPT: &str = "corpus";
 const USER_AGENT: &str = "blaze-corpus/0.1 (https://github.com/indexable-inc/blaze)";
 const CRATES_IO_PAGE_SIZE: usize = 100;
 const CRATES_IO_RATE_LIMIT: Duration = Duration::from_millis(1100);
+const CRATES_IO_MAX_RETRIES: usize = 5;
+const CRATES_IO_429_BASE_BACKOFF_SECS: u64 = 2;
+const CRATES_IO_5XX_BASE_BACKOFF_SECS: u64 = 1;
+const CRATES_IO_MAX_BACKOFF_SECS: u64 = 30;
 const CURL_TIMEOUT: Duration = Duration::from_secs(30);
 const TAR_TIMEOUT: Duration = Duration::from_secs(30);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +89,7 @@ const DEFAULT_TOP_LIMIT: usize = 100;
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 const MIB_BYTES: u64 = 1024 * 1024;
 const TMPFS_CHECK_INTERVAL_CRATES: usize = 4;
+const PROGRESS_SUMMARY_INTERVAL: usize = 25;
 const REMOVE_RETRY_ATTEMPTS: usize = 5;
 const REMOVE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_COPY_DEPTH: usize = 64;
@@ -1123,21 +1128,192 @@ fn load_list_file(path: &Path, limit: Option<usize>) -> Result<Vec<CrateSpec>, S
     Ok(out)
 }
 
-/// Fetches Top-N crates.io packages by downloads using `curl` with polite rate-limiting.
+/// Default cache file for `--source top --limit N` inside the validated tmpfs root (`<root>/top-N.txt`).
+fn default_top_cache_path(validated_root: &Path, limit: usize) -> PathBuf {
+    validated_root.join(format!("top-{limit}.txt"))
+}
+
+/// Classification of an HTTP status code from crates.io API calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpOutcome {
+    Ok,
+    Retryable(u16),
+    Fatal(u16),
+}
+
+fn classify_http_status(code: u16) -> HttpOutcome {
+    if (200..300).contains(&code) {
+        HttpOutcome::Ok
+    } else if code == 429 || (500..600).contains(&code) {
+        HttpOutcome::Retryable(code)
+    } else {
+        HttpOutcome::Fatal(code)
+    }
+}
+
+/// Splits `curl -w "\n%{http_code}"` stdout into `(body, status_code)`.
+fn parse_curl_http_response(raw: &str) -> Result<(&str, u16), String> {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let (body, code_str) = match trimmed.rsplit_once('\n') {
+        Some((b, c)) => (b, c.trim()),
+        None => ("", trimmed.trim()),
+    };
+    let code = code_str
+        .parse::<u16>()
+        .map_err(|_| format!("invalid HTTP status trailer from curl: {code_str:?}"))?;
+    Ok((body, code))
+}
+
+/// Exponential backoff duration for crates.io API retries (polite 2s base on 429, 1s base on 5xx/transient).
+fn retry_backoff_for_attempt(attempt: usize, http_code: Option<u16>) -> Duration {
+    let base = if http_code == Some(429) {
+        CRATES_IO_429_BASE_BACKOFF_SECS
+    } else {
+        CRATES_IO_5XX_BASE_BACKOFF_SECS
+    };
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(5);
+    let secs = base
+        .saturating_mul(1u64 << shift)
+        .min(CRATES_IO_MAX_BACKOFF_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Fetches one crates.io API page (`page`, `per_page=100`, `sort=downloads`) with retry/backoff on HTTP 429/5xx.
+fn fetch_crates_io_page(page: usize, expected_pages: usize) -> Result<String, String> {
+    let url = format!(
+        "https://crates.io/api/v1/crates?page={page}&per_page={CRATES_IO_PAGE_SIZE}&sort=downloads"
+    );
+    let mut last_err = String::new();
+    for attempt in 1..=CRATES_IO_MAX_RETRIES {
+        if attempt == 1 {
+            write_stderr(&format!(
+                "{SCRIPT}: fetching crates.io page {page}/{expected_pages}...\n"
+            ));
+        }
+        let ran_opt = run_within(
+            &[
+                "curl",
+                "-sSL",
+                "--max-time",
+                "30",
+                "-A",
+                USER_AGENT,
+                "-w",
+                "\n%{http_code}",
+                &url,
+            ],
+            Path::new("/"),
+            CURL_TIMEOUT,
+        )?;
+        let retry_code = match ran_opt {
+            None => {
+                last_err = format!("crates.io API timed out on page {page}");
+                None
+            }
+            Some(ran) if ran.status != 0 => {
+                last_err = format!(
+                    "crates.io API curl error on page {page} (exit {}): {}",
+                    ran.status,
+                    ran.err().trim()
+                );
+                None
+            }
+            Some(ran) => {
+                let raw_out = ran.out();
+                let (body, code) = parse_curl_http_response(&raw_out)?;
+                match classify_http_status(code) {
+                    HttpOutcome::Ok => return Ok(body.to_owned()),
+                    HttpOutcome::Retryable(c) => {
+                        last_err = format!("crates.io API page {page} returned HTTP {c}");
+                        Some(c)
+                    }
+                    HttpOutcome::Fatal(c) => {
+                        return Err(format!(
+                            "crates.io API page {page} failed with non-retryable HTTP {c}"
+                        ));
+                    }
+                }
+            }
+        };
+        if attempt < CRATES_IO_MAX_RETRIES {
+            let wait = retry_backoff_for_attempt(attempt, retry_code);
+            write_stderr(&format!(
+                "{SCRIPT}: {last_err}; retrying in {}s (attempt {}/{CRATES_IO_MAX_RETRIES})...\n",
+                wait.as_secs(),
+                attempt + 1
+            ));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "crates.io API retry requires exponential backoff after HTTP 429/5xx or transient network errors"
+            )]
+            std::thread::sleep(wait);
+        }
+    }
+    Err(format!(
+        "{last_err} (exhausted {CRATES_IO_MAX_RETRIES} attempts)"
+    ))
+}
+
+/// Atomically writes a cached Top-N list as `.json` (when extension is `.json`) or plain `<name> <version>` lines.
+fn write_top_cache(cache: &Path, specs: &[CrateSpec]) -> Result<(), String> {
+    if let Some(parent) = cache.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        return Err(format!("failed to create {}: {e}", parent.display()));
+    }
+    let content = if cache.extension().and_then(|e| e.to_str()) == Some("json") {
+        let items: Vec<Value> = specs
+            .iter()
+            .map(|c| {
+                let mut m = json::map();
+                m.put("name", json::text(&c.name));
+                m.put("version", json::text(&c.version));
+                Value::Map(m)
+            })
+            .collect();
+        let mut root_obj = json::map();
+        root_obj.put("crates", json::list(items));
+        format!("{}\n", json::to_string_pretty(&Value::Map(root_obj)))
+    } else {
+        let mut text = String::with_capacity(specs.len().saturating_mul(24));
+        for c in specs {
+            push_line(&mut text, format_args!("{} {}", c.name, c.version));
+        }
+        text
+    };
+    let tmp_path = cache.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp_path, content)
+        .map_err(|e| format!("failed to write temp cache list {}: {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, cache).map_err(|e| {
+        if tmp_path.exists() && std::fs::remove_file(&tmp_path).is_err() {
+            // Best-effort cleanup of temp cache file.
+        }
+        format!("failed to finalize cache list {}: {e}", cache.display())
+    })
+}
+
+/// Fetches Top-N crates.io packages by downloads using `curl` with polite 1 req/sec pacing,
+/// retry/backoff on HTTP 429/5xx, and cached `<root>/top-N.txt` resume support.
 fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateSpec>, String> {
     if let Some(cache) = cache_list
         && cache.is_file()
     {
-        write_stderr(&format!(
-            "{SCRIPT}: loading cached top-crates list from {}\n",
-            cache.display()
-        ));
-        return load_list_file(cache, Some(limit));
+        let cached = load_list_file(cache, Some(limit))?;
+        if !cached.is_empty() {
+            write_stderr(&format!(
+                "{SCRIPT}: loading cached top-crates list from {} ({} crates)\n",
+                cache.display(),
+                cached.len()
+            ));
+            return Ok(cached);
+        }
     }
 
     let mut out = Vec::with_capacity(limit);
     let mut seen = BTreeSet::new();
-    let max_pages = (limit.div_ceil(CRATES_IO_PAGE_SIZE)).saturating_add(2);
+    let expected_pages = limit.div_ceil(CRATES_IO_PAGE_SIZE).max(1);
+    let max_pages = expected_pages.saturating_add(2);
     for page in 1..=max_pages {
         if out.len() >= limit {
             break;
@@ -1149,31 +1325,8 @@ fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateS
             )]
             std::thread::sleep(CRATES_IO_RATE_LIMIT);
         }
-        let url = format!(
-            "https://crates.io/api/v1/crates?page={page}&per_page={CRATES_IO_PAGE_SIZE}&sort=downloads"
-        );
-        let ran = run_within(
-            &[
-                "curl",
-                "-fsSL",
-                "--max-time",
-                "30",
-                "-A",
-                USER_AGENT,
-                &url,
-            ],
-            Path::new("/"),
-            CURL_TIMEOUT,
-        )?
-        .ok_or_else(|| format!("crates.io API timed out on page {page}"))?;
-        if ran.status != 0 {
-            return Err(format!(
-                "crates.io API request failed on page {page} (exit {}): {}",
-                ran.status,
-                ran.err().trim()
-            ));
-        }
-        let page_crates = parse_crates_json(&ran.out(), None)?;
+        let body = fetch_crates_io_page(page, expected_pages)?;
+        let page_crates = parse_crates_json(&body, None)?;
         if page_crates.is_empty() {
             break;
         }
@@ -1188,26 +1341,12 @@ fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateS
     }
 
     if let Some(cache) = cache_list {
-        let items: Vec<Value> = out
-            .iter()
-            .map(|c| {
-                let mut m = json::map();
-                m.put("name", json::text(&c.name));
-                m.put("version", json::text(&c.version));
-                Value::Map(m)
-            })
-            .collect();
-        let mut root_obj = json::map();
-        root_obj.put("crates", json::list(items));
-        let rendered = json::to_string_pretty(&Value::Map(root_obj));
-        if let Some(parent) = cache.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return Err(format!("failed to create {}: {e}", parent.display()));
-        }
-        std::fs::write(cache, format!("{rendered}\n"))
-            .map_err(|e| format!("failed to write cache list {}: {e}", cache.display()))?;
+        write_top_cache(cache, &out)?;
+        write_stderr(&format!(
+            "{SCRIPT}: cached {} top crates to {}\n",
+            out.len(),
+            cache.display()
+        ));
     }
     Ok(out)
 }
@@ -2395,38 +2534,676 @@ fn resolve_cargo_lock(
     Ok(lock)
 }
 
+/// Result of stripping dev-dependencies and extra test/bench/example targets for `--kind check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StrippedManifest {
+    manifest: String,
+    extra_paths: Vec<String>,
+}
+
+/// Extracts the quoted string value from a simple `path = "..."` TOML line inside a stripped target table.
+fn extract_toml_path_value(trimmed_line: &str) -> Option<String> {
+    let rest = trimmed_line.strip_prefix("path")?;
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let value = rest[..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
 /// Strips `[dev-dependencies]`, `[target.*.dev-dependencies]`, `[[bench]]`, `[[test]]`, and
 /// `[[example]]` sections from an unpacked crate's `Cargo.toml` when running `--kind check`,
-/// so `blaze check` checks 100% of the crate's own library/binary bodies without needing
-/// benchmark/test-only dev-dependencies like `criterion` or `trybuild`.
-fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> String {
-    let mut out = String::with_capacity(toml_text.len());
+/// forces `autotests = false` / `autoexamples = false` / `autobenches = false` in `[package]`,
+/// and records any explicit `path = "..."` entries from stripped target sections so those files
+/// can also be removed from the temporary check workspace (preventing ownerless-body failures).
+fn strip_dev_and_extra_targets_from_toml(toml_text: &str) -> StrippedManifest {
+    let mut out = String::with_capacity(toml_text.len() + 64);
+    let mut extra_paths = Vec::new();
     let mut skip_section = false;
+    let mut skip_is_extra_target = false;
+    let mut in_package = false;
+    let mut saw_autotests = false;
+    let mut saw_autoexamples = false;
+    let mut saw_autobenches = false;
+
+    let flush_package_auto_flags =
+        |buf: &mut String, saw_t: bool, saw_e: bool, saw_b: bool| {
+            if !saw_t {
+                buf.push_str("autotests = false\n");
+            }
+            if !saw_e {
+                buf.push_str("autoexamples = false\n");
+            }
+            if !saw_b {
+                buf.push_str("autobenches = false\n");
+            }
+        };
+
     for raw_line in toml_text.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with('[') && !trimmed.starts_with("[#") {
-            let header = trimmed
-                .split('#')
-                .next()
-                .unwrap_or(trimmed)
-                .trim();
+            if in_package {
+                flush_package_auto_flags(&mut out, saw_autotests, saw_autoexamples, saw_autobenches);
+                in_package = false;
+            }
+            let header = trimmed.split('#').next().unwrap_or(trimmed).trim();
             let inner = header
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .trim();
             let is_array = header.starts_with("[[");
-            skip_section = (is_array && matches!(inner, "bench" | "test" | "example"))
+            in_package = !is_array && inner == "package";
+            skip_is_extra_target = is_array && matches!(inner, "bench" | "test" | "example");
+            skip_section = skip_is_extra_target
                 || inner == "dev-dependencies"
                 || inner.starts_with("dev-dependencies.")
                 || inner.ends_with(".dev-dependencies")
                 || inner.contains(".dev-dependencies.");
         }
-        if !skip_section {
-            out.push_str(raw_line);
-            out.push('\n');
+        if skip_section {
+            if skip_is_extra_target
+                && let Some(p) = extract_toml_path_value(trimmed)
+            {
+                extra_paths.push(p);
+            }
+            continue;
+        }
+        if in_package {
+            if let Some(key) = trimmed.split('=').next().map(str::trim) {
+                if key == "autotests" {
+                    saw_autotests = true;
+                    out.push_str("autotests = false\n");
+                    continue;
+                }
+                if key == "autoexamples" {
+                    saw_autoexamples = true;
+                    out.push_str("autoexamples = false\n");
+                    continue;
+                }
+                if key == "autobenches" {
+                    saw_autobenches = true;
+                    out.push_str("autobenches = false\n");
+                    continue;
+                }
+            }
+        }
+        out.push_str(raw_line);
+        out.push('\n');
+    }
+    if in_package {
+        flush_package_auto_flags(&mut out, saw_autotests, saw_autoexamples, saw_autobenches);
+    }
+    StrippedManifest {
+        manifest: out,
+        extra_paths,
+    }
+}
+
+/// Removes `tests/`, `benches/`, `examples/`, and any explicit non-`src/` extra target files from
+/// a temporary unpacked crate workspace during `--kind check` so `blaze check` never flags stripped
+/// test/bench/example targets as ownerless bodies (`EXIT=3`).
+fn remove_extra_target_files_for_check(unpacked: &Path, extra_paths: &[String]) {
+    for dir_name in ["tests", "benches", "examples"] {
+        let dir = unpacked.join(dir_name);
+        if dir.exists() && remove_tree_writable(&dir).is_err() {
+            // Best-effort cleanup of stripped extra target directories.
+        }
+    }
+    for rel in extra_paths {
+        let p = Path::new(rel);
+        if p.is_absolute() {
+            continue;
+        }
+        let mut safe = true;
+        let mut first_comp: Option<&std::ffi::OsStr> = None;
+        for comp in p.components() {
+            match comp {
+                Component::Normal(part) => {
+                    if first_comp.is_none() {
+                        first_comp = Some(part);
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if !safe || first_comp.is_none() || first_comp == Some(std::ffi::OsStr::new("src")) {
+            continue;
+        }
+        let target = unpacked.join(p);
+        if target.is_file() && std::fs::remove_file(&target).is_err() {
+            // Best-effort cleanup of explicit extra target file.
+        }
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii()
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i + 1 < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth > 0 { bytes.len() } else { i }
+}
+
+fn skip_quoted_string(bytes: &[u8], quote_pos: usize) -> usize {
+    let mut i = quote_pos + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let r_pos = if bytes.get(start) == Some(&b'r') {
+        start
+    } else if matches!(bytes.get(start), Some(&b'b' | &b'c'))
+        && bytes.get(start + 1) == Some(&b'r')
+    {
+        start + 1
+    } else {
+        return None;
+    };
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' {
+            let mut k = j + 1;
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(k) == Some(&b'#') {
+                matched += 1;
+                k += 1;
+            }
+            if matched == hashes {
+                return Some(k);
+            }
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+fn try_skip_char_literal(src: &str, quote_pos: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let next = *bytes.get(quote_pos + 1)?;
+    if next == b'\\' {
+        let mut i = quote_pos + 2;
+        if i >= bytes.len() {
+            return None;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'\'') {
+            return Some(i + 1);
+        }
+        return None;
+    }
+    if next == b'\'' || next == b'\n' {
+        return None;
+    }
+    let ch = src[quote_pos + 1..].chars().next()?;
+    let end = quote_pos + 1 + ch.len_utf8();
+    if bytes.get(end) == Some(&b'\'') {
+        Some(end + 1)
+    } else {
+        None
+    }
+}
+
+/// If `pos` starts a comment, string, raw string, byte/c string, or char literal, returns its end index.
+fn try_skip_non_code(src: &str, pos: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let b = *bytes.get(pos)?;
+    if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+        return Some(skip_line_comment(bytes, pos + 2));
+    }
+    if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+        return Some(skip_block_comment(bytes, pos));
+    }
+    if b == b'"' {
+        return Some(skip_quoted_string(bytes, pos));
+    }
+    let prev_ident = pos > 0 && is_ident_continue(bytes[pos - 1]);
+    if !prev_ident {
+        if let Some(end) = try_skip_raw_string(bytes, pos) {
+            return Some(end);
+        }
+        if matches!(b, b'b' | b'c') && bytes.get(pos + 1) == Some(&b'"') {
+            return Some(skip_quoted_string(bytes, pos + 1));
+        }
+        if b == b'b'
+            && bytes.get(pos + 1) == Some(&b'\'')
+            && let Some(end) = try_skip_char_literal(src, pos + 1)
+        {
+            return Some(end);
+        }
+    }
+    if b == b'\''
+        && let Some(end) = try_skip_char_literal(src, pos)
+    {
+        return Some(end);
+    }
+    None
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i + 2);
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i);
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn find_matching_delim(src: &str, open_pos: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_pos) != Some(&open) {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = open_pos + 1;
+    while i < bytes.len() {
+        if let Some(next) = try_skip_non_code(src, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == open {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_ident_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && is_ident_continue(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Always-false cfg predicate used to neutralize `cfg(test)` and bare `#[test]` in `--kind check`
+/// unpacked workspaces. Using an unset `feature = "..."` (rather than `any()`) ensures `blaze`'s
+/// plan-time `engine_plan_cfg` treats `mod tests;` as `Unknown` (so external `src/.../tests.rs`
+/// files remain owned as cfg-excluded `Outside::FileNotHeld` rather than `ownerless` `EXIT=3`)
+/// while `Names`/`Expand` evaluate it to `false` in both `Target::Lib` and `Target::TestLib`.
+const DISABLED_TEST_CFG_ATOM: &str = "feature = \"__blaze_corpus_disabled_test\"";
+
+/// Rewrites bare `test` cfg predicate atoms to [`DISABLED_TEST_CFG_ATOM`] inside a `cfg(...)` /
+/// `cfg!(...)` predicate, preserving comments, string literals, `feature = "test"`, `test_debug`,
+/// `foo::test`, and `$test`.
+fn rewrite_cfg_predicate(pred: &str) -> String {
+    let bytes = pred.as_bytes();
+    let mut out = String::with_capacity(pred.len() + 32);
+    let mut i = 0usize;
+    let mut prev_sig: Option<u8> = None;
+
+    while i < bytes.len() {
+        if let Some(end) = try_skip_non_code(pred, i) {
+            out.push_str(&pred[i..end]);
+            if !bytes[i].is_ascii_whitespace() && !(bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(&b'/' | &b'*'))) {
+                prev_sig = Some(b'"');
+            }
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            out.push(char::from(bytes[i]));
+            i += 1;
+            continue;
+        }
+        // Preserve raw identifiers like `r#test` verbatim.
+        if bytes[i] == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
+        {
+            let end = scan_ident_end(bytes, i + 2);
+            out.push_str(&pred[i..end]);
+            prev_sig = Some(b'a');
+            i = end;
+            continue;
+        }
+        if is_ident_start(bytes[i]) {
+            let end = scan_ident_end(bytes, i);
+            let ident = &pred[i..end];
+            if ident == "test"
+                && !matches!(prev_sig, Some(b':' | b'=' | b'$' | b'.'))
+            {
+                let after = skip_ws_and_comments(bytes, end);
+                let next_b = bytes.get(after).copied();
+                if !matches!(next_b, Some(b'=' | b'(' | b':')) {
+                    out.push_str(DISABLED_TEST_CFG_ATOM);
+                    prev_sig = Some(b'"');
+                    i = end;
+                    continue;
+                }
+            }
+            out.push_str(ident);
+            prev_sig = Some(b'a');
+            i = end;
+            continue;
+        }
+        if let Some(ch) = pred[i..].chars().next() {
+            out.push(ch);
+            if ch.is_ascii() {
+                prev_sig = Some(bytes[i]);
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
         }
     }
     out
+}
+
+/// Rewrites `cfg_attr(<pred>, <attr...>)` inner arguments: rewrites `<pred>` via
+/// [`rewrite_cfg_predicate`], and also disables nested `cfg(...)`, `cfg_attr(...)`, or bare `test`
+/// in `<attr...>` (e.g. `#[cfg_attr(not(target_arch = "wasm32"), test)]`).
+fn rewrite_cfg_attr_inner(inner: &str) -> String {
+    let bytes = inner.as_bytes();
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(end) = try_skip_non_code(inner, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push((seg_start, i));
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push((seg_start, bytes.len()));
+
+    let mut out = String::with_capacity(inner.len() + 16);
+    for (idx, &(s, e)) in parts.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let slice = &inner[s..e];
+        if idx == 0 {
+            out.push_str(&rewrite_cfg_predicate(slice));
+        } else {
+            out.push_str(&rewrite_nested_attr_item(slice));
+        }
+    }
+    out
+}
+
+fn rewrite_nested_attr_item(item: &str) -> String {
+    let bytes = item.as_bytes();
+    let start = skip_ws_and_comments(bytes, 0);
+    if start >= bytes.len() || !is_ident_start(bytes[start]) {
+        return item.to_owned();
+    }
+    let ident_end = scan_ident_end(bytes, start);
+    let ident = &item[start..ident_end];
+    let after_ident = skip_ws_and_comments(bytes, ident_end);
+
+    if ident == "test" && after_ident >= bytes.len() {
+        let mut out = String::with_capacity(item.len() + DISABLED_TEST_CFG_ATOM.len() + 8);
+        out.push_str(&item[..start]);
+        out.push_str("cfg(");
+        out.push_str(DISABLED_TEST_CFG_ATOM);
+        out.push(')');
+        out.push_str(&item[ident_end..]);
+        return out;
+    }
+    if matches!(ident, "cfg" | "cfg_attr")
+        && bytes.get(after_ident) == Some(&b'(')
+        && let Some(close) = find_matching_delim(item, after_ident, b'(', b')')
+    {
+        let tail = skip_ws_and_comments(bytes, close + 1);
+        if tail >= bytes.len() {
+            let arg_inner = &item[after_ident + 1..close];
+            let rewritten = if ident == "cfg" {
+                rewrite_cfg_predicate(arg_inner)
+            } else {
+                rewrite_cfg_attr_inner(arg_inner)
+            };
+            let mut out = String::with_capacity(item.len() + 16);
+            out.push_str(&item[..after_ident + 1]);
+            out.push_str(&rewritten);
+            out.push_str(&item[close..]);
+            return out;
+        }
+    }
+    item.to_owned()
+}
+
+/// Token-aware rewriter that disables `cfg(test)` predicates (`#[cfg(...)]`, `#![cfg(...)]`,
+/// `#[cfg_attr(...)]`, `#![cfg_attr(...)]`, `cfg!(...)`) and standalone `#[test]` attributes in
+/// temporary unpacked crate sources for `--kind check`.
+///
+/// Why: `blaze check` unconditionally checks `Target::TestLib`/`Target::TestBin` with `cfg(test)`
+/// enabled (`engine_check.rs`, `blaze-unit-graph`) and has no `--lib` flag, while `--mode wrapper`
+/// skips `BodyCheck` on dependencies. Neutralizing `test` -> `any()` in the unpacked temp copy
+/// keeps 100% of real library/binary bodies checked while eliminating false dev-dep failures.
+fn neutralize_cfg_test_in_rust_source(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(end) = try_skip_non_code(src, i) {
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Preserve raw identifiers (`r#cfg`, `r#test`) verbatim.
+        if bytes[i] == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && bytes.get(i + 2).is_some_and(|&b| is_ident_start(b))
+        {
+            let end = scan_ident_end(bytes, i + 2);
+            out.push_str(&src[i..end]);
+            i = end;
+            continue;
+        }
+
+        // Handle attributes `#[...]` and `#![...]`.
+        if bytes[i] == b'#' {
+            let mut j = i + 1;
+            let is_inner = bytes.get(j) == Some(&b'!');
+            if is_inner {
+                j += 1;
+            }
+            j = skip_ws_and_comments(bytes, j);
+            if bytes.get(j) == Some(&b'[')
+                && let Some(close_bracket) = find_matching_delim(src, j, b'[', b']')
+            {
+                let attr_inner = &src[j + 1..close_bracket];
+                let inner_bytes = attr_inner.as_bytes();
+                let name_start = skip_ws_and_comments(inner_bytes, 0);
+                if name_start < inner_bytes.len() && is_ident_start(inner_bytes[name_start]) {
+                    let name_end = scan_ident_end(inner_bytes, name_start);
+                    let name = &attr_inner[name_start..name_end];
+                    let after_name = skip_ws_and_comments(inner_bytes, name_end);
+
+                    if !is_inner && name == "test" && after_name >= inner_bytes.len() {
+                        out.push_str("#[cfg(");
+                        out.push_str(DISABLED_TEST_CFG_ATOM);
+                        out.push_str(")]");
+                        i = close_bracket + 1;
+                        continue;
+                    }
+                    if matches!(name, "cfg" | "cfg_attr")
+                        && inner_bytes.get(after_name) == Some(&b'(')
+                        && let Some(close_paren) =
+                            find_matching_delim(attr_inner, after_name, b'(', b')')
+                        && skip_ws_and_comments(inner_bytes, close_paren + 1) >= inner_bytes.len()
+                    {
+                        let arg_inner = &attr_inner[after_name + 1..close_paren];
+                        let rewritten = if name == "cfg" {
+                            rewrite_cfg_predicate(arg_inner)
+                        } else {
+                            rewrite_cfg_attr_inner(arg_inner)
+                        };
+                        out.push_str(&src[i..j + 1 + after_name + 1]);
+                        out.push_str(&rewritten);
+                        out.push_str(&attr_inner[close_paren..]);
+                        out.push(']');
+                        i = close_bracket + 1;
+                        continue;
+                    }
+                }
+                out.push_str(&src[i..=close_bracket]);
+                i = close_bracket + 1;
+                continue;
+            }
+        }
+
+        // Handle `cfg!(...)` / `cfg![...]` / `cfg!{...}` macro expressions.
+        if bytes[i] == b'c'
+            && src[i..].starts_with("cfg")
+            && (i == 0 || (!is_ident_continue(bytes[i - 1]) && bytes[i - 1] != b'.'))
+            && bytes.get(i + 3).is_none_or(|&b| !is_ident_continue(b))
+        {
+            let bang_pos = skip_ws_and_comments(bytes, i + 3);
+            if bytes.get(bang_pos) == Some(&b'!') {
+                let delim_pos = skip_ws_and_comments(bytes, bang_pos + 1);
+                let delims = match bytes.get(delim_pos).copied() {
+                    Some(b'(') => Some((b'(', b')')),
+                    Some(b'[') => Some((b'[', b']')),
+                    Some(b'{') => Some((b'{', b'}')),
+                    _ => None,
+                };
+                if let Some((open, close)) = delims
+                    && let Some(close_pos) = find_matching_delim(src, delim_pos, open, close)
+                {
+                    let pred = &src[delim_pos + 1..close_pos];
+                    let rewritten = rewrite_cfg_predicate(pred);
+                    out.push_str(&src[i..delim_pos + 1]);
+                    out.push_str(&rewritten);
+                    out.push(char::from(close));
+                    i = close_pos + 1;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Applies [`neutralize_cfg_test_in_rust_source`] to all `.rs` files in a temporary unpacked crate
+/// directory (skipping symlinks and `target/`).
+fn neutralize_cfg_test_in_tree(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| format!("dir entry error in {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("stat failed on {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if entry.file_name() != "target" && entry.file_name() != ".blaze" {
+                    stack.push(path);
+                }
+            } else if meta.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("rs")
+            {
+                let Ok(orig) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let rewritten = neutralize_cfg_test_in_rust_source(&orig);
+                if rewritten != orig {
+                    std::fs::write(&path, rewritten).map_err(|e| {
+                        format!("failed to rewrite {}: {e}", path.display())
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Prepares the per-crate temp workspace strictly under `<root>/work/<name>-<version>`.
@@ -2543,8 +3320,10 @@ fn prepare_crate_workspace(
                 let raw_toml = std::fs::read_to_string(&manifest_path)
                     .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
                 let stripped = strip_dev_and_extra_targets_from_toml(&raw_toml);
-                std::fs::write(&manifest_path, stripped)
+                std::fs::write(&manifest_path, &stripped.manifest)
                     .map_err(|e| format!("failed to write {}: {e}", manifest_path.display()))?;
+                remove_extra_target_files_for_check(&unpacked, &stripped.extra_paths);
+                neutralize_cfg_test_in_tree(&unpacked)?;
             }
             let lock = resolve_cargo_lock(spec, kind == Kind::Test, None, index)?;
             std::fs::write(unpacked.join("Cargo.lock"), lock)
@@ -2554,7 +3333,77 @@ fn prepare_crate_workspace(
     }
 }
 
-/// Shared state tracking tmpfs budget, peak usage, GC runs, and checkpoint appending.
+/// Live outcome counters for periodic Top-N progress summaries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RunningCounts {
+    done: usize,
+    ok: usize,
+    compile_err: usize,
+    timeout: usize,
+    crash_signal: usize,
+    fetch_err: usize,
+    skipped_platform: usize,
+}
+
+impl RunningCounts {
+    fn from_results(results: &[CrateResult]) -> RunningCounts {
+        let mut counts = RunningCounts::default();
+        for r in results {
+            counts.record(r.status);
+        }
+        counts
+    }
+
+    fn record(&mut self, status: Status) {
+        self.done += 1;
+        match status {
+            Status::Ok => self.ok += 1,
+            Status::CompileErr => self.compile_err += 1,
+            Status::Timeout => self.timeout += 1,
+            Status::CrashSignal => self.crash_signal += 1,
+            Status::FetchErr => self.fetch_err += 1,
+            Status::SkippedPlatform => self.skipped_platform += 1,
+        }
+    }
+}
+
+fn format_compact_bytes(bytes: u64) -> String {
+    if bytes >= GIB_BYTES {
+        let gib10 = (u128::from(bytes) * 10 + u128::from(GIB_BYTES) / 2) / u128::from(GIB_BYTES);
+        format!("{}.{}GiB", gib10 / 10, gib10 % 10)
+    } else {
+        let mib10 = (u128::from(bytes) * 10 + u128::from(MIB_BYTES) / 2) / u128::from(MIB_BYTES);
+        format!("{}.{}MiB", mib10 / 10, mib10 % 10)
+    }
+}
+
+/// Formats a crisp periodic summary line emitted every 25 crates (e.g. `[250/1000] ok=198 err=34 timeout=18 tmpfs=4.2GiB`).
+fn format_progress_summary(
+    done: usize,
+    total: usize,
+    counts: &RunningCounts,
+    tmpfs_bytes: u64,
+) -> String {
+    let mut line = format!(
+        "[{done}/{total}] ok={} err={} timeout={}",
+        counts.ok, counts.compile_err, counts.timeout
+    );
+    if counts.crash_signal > 0 && write!(line, " crash={}", counts.crash_signal).is_err() {
+        // String fmt::Write is infallible.
+    }
+    if counts.fetch_err > 0 && write!(line, " fetch={}", counts.fetch_err).is_err() {
+        // String fmt::Write is infallible.
+    }
+    if counts.skipped_platform > 0 && write!(line, " skip={}", counts.skipped_platform).is_err() {
+        // String fmt::Write is infallible.
+    }
+    if write!(line, " tmpfs={}", format_compact_bytes(tmpfs_bytes)).is_err() {
+        // String fmt::Write is infallible.
+    }
+    line
+}
+
+/// Shared state tracking tmpfs budget, peak usage, GC runs, live counts, and checkpoint appending.
 struct RunnerState {
     checkpoint_path: PathBuf,
     root: PathBuf,
@@ -2562,6 +3411,7 @@ struct RunnerState {
     peak_tmpfs_bytes: u64,
     gc_runs: u32,
     completed_since_check: usize,
+    counts: RunningCounts,
     halted_reason: Option<String>,
 }
 
@@ -3055,10 +3905,12 @@ fn run_corpus(args: &Args) {
 
     let specs = match args.source {
         Source::Harness => load_harness_crates(&args.harness_path, args.effective_limit()),
-        Source::Top => load_top_crates(
-            args.effective_limit().unwrap_or(DEFAULT_TOP_LIMIT),
-            args.list.as_deref(),
-        ),
+        Source::Top => {
+            let limit = args.effective_limit().unwrap_or(DEFAULT_TOP_LIMIT);
+            let default_cache = default_top_cache_path(&root, limit);
+            let cache_path = args.list.as_deref().unwrap_or(default_cache.as_path());
+            load_top_crates(limit, Some(cache_path))
+        }
         Source::LocalCache => load_local_cache_crates(&args.local_cache, args.effective_limit()),
         Source::List => match &args.list {
             Some(path) => load_list_file(path, args.effective_limit()),
@@ -3176,6 +4028,7 @@ fn run_corpus(args: &Args) {
     }
 
     let initial_bytes = dir_size_bytes(&root);
+    let initial_counts = RunningCounts::from_results(&resumed_results);
     let state = Mutex::new(RunnerState {
         checkpoint_path: checkpoint_path.clone(),
         root: root.clone(),
@@ -3183,10 +4036,10 @@ fn run_corpus(args: &Args) {
         peak_tmpfs_bytes: initial_bytes,
         gc_runs: 0,
         completed_since_check: 0,
+        counts: initial_counts,
         halted_reason: None,
     });
     let halted = AtomicBool::new(false);
-    let done_counter = AtomicUsize::new(resumed_results.len());
     let total_target = specs.len();
 
     let next_idx = AtomicUsize::new(0);
@@ -3206,7 +4059,6 @@ fn run_corpus(args: &Args) {
                 let sparse_index_ref = &sparse_index;
                 let state_ref = &state;
                 let halted_ref = &halted;
-                let done_counter_ref = &done_counter;
                 let next_idx_ref = &next_idx;
                 let results_buf_ref = &results_buf;
                 let progress_buf_ref = &progress_buf;
@@ -3231,8 +4083,8 @@ fn run_corpus(args: &Args) {
                                 child_env_ref,
                                 sparse_index_ref,
                             );
-                            {
-                                let guard = state_ref
+                            let (done_n, summary_line) = {
+                                let mut guard = state_ref
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 if let Err(e) = append_checkpoint(&guard.checkpoint_path, &res) {
@@ -3241,7 +4093,29 @@ fn run_corpus(args: &Args) {
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     pbuf.push(format!("{SCRIPT}: warning: {e}\n"));
                                 }
-                            }
+                                guard.counts.record(res.status);
+                                let done_n = guard.counts.done;
+                                let summary = if done_n % PROGRESS_SUMMARY_INTERVAL == 0
+                                    || done_n == total_target
+                                {
+                                    let used = dir_size_bytes(&guard.root);
+                                    if used > guard.peak_tmpfs_bytes {
+                                        guard.peak_tmpfs_bytes = used;
+                                    }
+                                    Some(format!(
+                                        "{SCRIPT}: {}\n",
+                                        format_progress_summary(
+                                            done_n,
+                                            total_target,
+                                            &guard.counts,
+                                            used,
+                                        )
+                                    ))
+                                } else {
+                                    None
+                                };
+                                (done_n, summary)
+                            };
                             check_tmpfs_budget(
                                 state_ref,
                                 halted_ref,
@@ -3250,7 +4124,6 @@ fn run_corpus(args: &Args) {
                                 logs_dir_ref,
                                 false,
                             );
-                            let done_n = done_counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
                             let line = format!(
                                 "{SCRIPT}: [{done_n}/{total_target}] {}@{} -> {} ({} ms) {}\n",
                                 res.name,
@@ -3268,6 +4141,9 @@ fn run_corpus(args: &Args) {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 pbuf.push(line);
+                                if let Some(sline) = summary_line {
+                                    pbuf.push(sline);
+                                }
                             }
                             {
                                 let mut rbuf = results_buf_ref
@@ -3768,12 +4644,14 @@ mod tests {
 [package]
 name = \"itoa\"
 version = \"1.0.18\"
+autotests = true
 
 [lib]
 path = \"src/lib.rs\"
 
 [[bench]]
 name = \"bench\"
+path = \"custom/bench.rs\"
 
 [dependencies.foo]
 version = \"1\"
@@ -3785,11 +4663,184 @@ version = \"0.8\"
 cc = \"1\"
 ";
         let stripped = strip_dev_and_extra_targets_from_toml(sample);
-        assert!(stripped.contains("[package]"));
-        assert!(stripped.contains("[lib]"));
-        assert!(stripped.contains("[dependencies.foo]"));
-        assert!(stripped.contains("[build-dependencies]"));
-        assert!(!stripped.contains("[[bench]]"));
-        assert!(!stripped.contains("criterion"));
+        assert!(stripped.manifest.contains("[package]"));
+        assert!(stripped.manifest.contains("autotests = false"));
+        assert!(stripped.manifest.contains("autoexamples = false"));
+        assert!(stripped.manifest.contains("autobenches = false"));
+        assert!(!stripped.manifest.contains("autotests = true"));
+        assert!(stripped.manifest.contains("[lib]"));
+        assert!(stripped.manifest.contains("[dependencies.foo]"));
+        assert!(stripped.manifest.contains("[build-dependencies]"));
+        assert!(!stripped.manifest.contains("[[bench]]"));
+        assert!(!stripped.manifest.contains("criterion"));
+        assert_eq!(stripped.extra_paths, vec!["custom/bench.rs".to_owned()]);
+    }
+
+    #[test]
+    fn remove_extra_target_files_cleans_dirs_and_custom_paths_without_touching_src() {
+        let tmp = TempDir::new("blaze-corpus-unit-extra-").expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::create_dir_all(root.join("tests")).expect("tests dir");
+        std::fs::create_dir_all(root.join("benches")).expect("benches dir");
+        std::fs::create_dir_all(root.join("examples")).expect("examples dir");
+        std::fs::create_dir_all(root.join("extra")).expect("extra dir");
+        std::fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib");
+        std::fs::write(root.join("tests/it.rs"), "#[test] fn a() {}\n").expect("write test");
+        std::fs::write(root.join("benches/b.rs"), "fn main() {}\n").expect("write bench");
+        std::fs::write(root.join("examples/e.rs"), "fn main() {}\n").expect("write example");
+        std::fs::write(root.join("extra/bench.rs"), "fn main() {}\n").expect("write extra");
+
+        remove_extra_target_files_for_check(
+            root,
+            &[
+                "extra/bench.rs".to_owned(),
+                "src/lib.rs".to_owned(),
+                "../escape.rs".to_owned(),
+            ],
+        );
+        assert!(root.join("src/lib.rs").is_file());
+        assert!(!root.join("tests").exists());
+        assert!(!root.join("benches").exists());
+        assert!(!root.join("examples").exists());
+        assert!(!root.join("extra/bench.rs").exists());
+    }
+
+    #[test]
+    fn neutralize_cfg_test_disables_test_items_and_preserves_library_code() {
+        let input = "\
+#![cfg_attr(not(test), no_std)]
+// #[cfg(test)] inside line comment stays untouched
+/* #[cfg(test)] /* nested */ inside block comment */
+
+pub const DOC_STR: &str = \"#[cfg(test)] cfg!(test)\";
+pub const RAW_STR: &str = r#\"#[cfg(test)] #[test]\"#;
+
+#[cfg(feature = \"test\")]
+pub fn feature_named_test() -> bool {
+    let x = 't';
+    let _y: &'static str = \"test\";
+    let test_debug = true;
+    test_debug && x == 't' && !cfg!(test)
+}
+
+#[cfg(test_debug)]
+pub fn debug_only() {}
+
+#[cfg(not(all(loom, test)))]
+pub fn real_impl() {}
+
+#[cfg(any(test, fuzzing))]
+pub fn fuzz_helper() {}
+
+#[cfg(all(test, not(loom)))]
+mod inline_tests {
+    use itertools::Itertools;
+    use proptest::prelude::*;
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn only_allowed_in_test() {}
+
+#[cfg_attr(not(target_arch = \"wasm32\"), test)]
+fn wasm_gated_test() {}
+
+#[test]
+fn bare_unit_test() {}
+";
+        let out = neutralize_cfg_test_in_rust_source(input);
+        let d = DISABLED_TEST_CFG_ATOM;
+        assert!(out.contains(&format!("#![cfg_attr(not({d}), no_std)]")));
+        assert!(out.contains("// #[cfg(test)] inside line comment stays untouched"));
+        assert!(out.contains("/* #[cfg(test)] /* nested */ inside block comment */"));
+        assert!(out.contains("pub const DOC_STR: &str = \"#[cfg(test)] cfg!(test)\";"));
+        assert!(out.contains("pub const RAW_STR: &str = r#\"#[cfg(test)] #[test]\"#;"));
+        assert!(out.contains("#[cfg(feature = \"test\")]"));
+        assert!(out.contains(&format!("!cfg!({d})")));
+        assert!(out.contains("#[cfg(test_debug)]"));
+        assert!(out.contains(&format!("#[cfg(not(all(loom, {d})))]")));
+        assert!(out.contains(&format!("#[cfg(any({d}, fuzzing))]")));
+        assert!(out.contains(&format!("#[cfg(all({d}, not(loom)))]")));
+        assert!(out.contains(&format!("#[cfg_attr({d}, allow(dead_code))]")));
+        assert!(out.contains(&format!("#[cfg_attr(not(target_arch = \"wasm32\"), cfg({d}))]")));
+        assert!(out.contains(&format!("#[cfg({d})]\nfn bare_unit_test() {{}}")));
+    }
+
+    #[test]
+    fn top_cache_txt_round_trips_and_skips_network_on_resume() {
+        let tmp = TempDir::new("blaze-corpus-unit-topcache-").expect("tempdir");
+        let cache = default_top_cache_path(tmp.path(), 1000);
+        assert_eq!(cache, tmp.path().join("top-1000.txt"));
+
+        let specs = vec![
+            CrateSpec {
+                name: "serde".to_owned(),
+                version: "1.0.228".to_owned(),
+                tarball: None,
+            },
+            CrateSpec {
+                name: "indexmap".to_owned(),
+                version: "2.14.2".to_owned(),
+                tarball: None,
+            },
+            CrateSpec {
+                name: "base64".to_owned(),
+                version: "0.23.1".to_owned(),
+                tarball: None,
+            },
+        ];
+        write_top_cache(&cache, &specs).expect("write top-1000.txt");
+        let raw = std::fs::read_to_string(&cache).expect("read top-1000.txt");
+        assert_eq!(raw, "serde 1.0.228\nindexmap 2.14.2\nbase64 0.23.1\n");
+
+        // Resume via load_top_crates reads the cached file directly and honours `limit`.
+        let reloaded = load_top_crates(2, Some(&cache)).expect("load cached top");
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0], specs[0]);
+        assert_eq!(reloaded[1], specs[1]);
+    }
+
+    #[test]
+    fn crates_io_http_retry_and_backoff_handle_429_and_5xx() {
+        let (body, code) = parse_curl_http_response("{\"crates\":[]}\n200\n").expect("parse 200");
+        assert_eq!(body, "{\"crates\":[]}");
+        assert_eq!(code, 200);
+        assert_eq!(classify_http_status(200), HttpOutcome::Ok);
+        assert_eq!(classify_http_status(429), HttpOutcome::Retryable(429));
+        assert_eq!(classify_http_status(503), HttpOutcome::Retryable(503));
+        assert_eq!(classify_http_status(404), HttpOutcome::Fatal(404));
+
+        assert_eq!(retry_backoff_for_attempt(1, Some(429)), Duration::from_secs(2));
+        assert_eq!(retry_backoff_for_attempt(2, Some(429)), Duration::from_secs(4));
+        assert_eq!(retry_backoff_for_attempt(5, Some(429)), Duration::from_secs(30));
+        assert_eq!(retry_backoff_for_attempt(1, Some(502)), Duration::from_secs(1));
+        assert_eq!(retry_backoff_for_attempt(3, Some(502)), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn periodic_progress_summary_formats_compact_counts_and_tmpfs() {
+        let counts = RunningCounts {
+            done: 250,
+            ok: 198,
+            compile_err: 34,
+            timeout: 18,
+            crash_signal: 0,
+            fetch_err: 0,
+            skipped_platform: 0,
+        };
+        let bytes_4_2_gib = (GIB_BYTES * 42) / 10;
+        assert_eq!(
+            format_progress_summary(250, 1000, &counts, bytes_4_2_gib),
+            "[250/1000] ok=198 err=34 timeout=18 tmpfs=4.2GiB"
+        );
+        let counts_with_crash = RunningCounts {
+            crash_signal: 2,
+            skipped_platform: 1,
+            ..counts
+        };
+        assert_eq!(
+            format_progress_summary(250, 1000, &counts_with_crash, 512 * MIB_BYTES),
+            "[250/1000] ok=198 err=34 timeout=18 crash=2 skip=1 tmpfs=512.0MiB"
+        );
     }
 }

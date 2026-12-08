@@ -2806,8 +2806,30 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
         Ok(())
     }
 
+    /// Whether `arg`'s adjustments represent a dual-use `format_args!` argument (used both as a
+    /// formatted value `&T` and as a `FmtTrait::Count` `&usize` after derefs):
+    /// `[Borrow(Not) -> &T, Deref(None) -> T, Deref_1, ..., Deref_k -> usize, Borrow(Not) -> &usize]`.
+    fn fmt_dual_use_rows(&self, arg: ExprId) -> Option<(usize, usize)> {
+        let (lo, hi) = self.adjust_rows(arg);
+        let kinds = self.ck.adjusts.column::<1>().get(lo..hi)?;
+        let [first, second, middle @ .., last] = kinds else {
+            return None;
+        };
+        if !middle.is_empty()
+            && matches!(first, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
+            && matches!(second, AdjustKind::Deref { overloaded: None })
+            && matches!(last, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
+            && middle.iter().all(|k| matches!(k, AdjustKind::Deref { .. }))
+        {
+            Some((lo, hi))
+        } else {
+            None
+        }
+    }
+
     /// Lowers `format_args!(..)` into `Value::FormatArgs { template, args }`, evaluating each
-    /// argument left-to-right and borrowing it into the argument operand list.
+    /// argument left-to-right with the checker's shared-borrow / count-deref adjustments and
+    /// recording the expression id and `FmtUse` rows in `fmt_templates` / `fmt_data`.
     fn format_args_into(&mut self, dest: Place, e: ExprId, args: List, uses: List) -> Result<(), LowerError> using alloc: Alloc<'a> {
         let span = self.span(e);
         let ids = self.exprs_in(args, e)?;
@@ -2815,12 +2837,54 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
             return self.refuse(Construct::Malformed, e);
         };
         let mut arg_ops: Scratch<'a, Operand> = Scratch::with_capacity(ids.len());
-        for &arg in ids {
-            arg_ops.push(self.borrowed(arg, Mutbl::Not)?);
+        let mut dual_counts: Scratch<'a, (u32, Operand)> = Scratch::new();
+        for (idx, &arg) in ids.iter().enumerate() {
+            if let Some((lo, hi)) = self.fmt_dual_use_rows(arg) {
+                let val_v = self.val_prefix(arg, lo, lo + 1)?;
+                let val_ty = match val_v {
+                    Val::Place(_, t) | Val::Op(_, t) => t,
+                };
+                let val_op = self.use_val(val_v, arg)?;
+                arg_ops.push(val_op);
+                let mut count_v = Val::Op(val_op, val_ty);
+                for i in (lo + 1)..hi {
+                    let Some((k, to)) = self.adjust(i) else {
+                        return self.refuse(Construct::Malformed, arg);
+                    };
+                    count_v = self.apply(count_v, k, to, arg)?;
+                }
+                let count_op = self.use_val(count_v, arg)?;
+                let orig = u32::try_from(idx).map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+                dual_counts.push((orig, count_op));
+            } else {
+                let (lo, hi) = self.adjust_rows(arg);
+                let op = if hi > lo {
+                    self.operand(arg)?
+                } else {
+                    self.borrowed(arg, Mutbl::Not)?
+                };
+                arg_ops.push(op);
+            }
         }
-        let pieces_start = u32::try_from(self.fmt_data.len()).unwrap_or(u32::MAX);
+        let mut dual_count_map: Scratch<'a, (u32, u32)> = Scratch::with_capacity(dual_counts.len());
+        for &(orig, count_op) in dual_counts.iter() {
+            let count_idx = u32::try_from(arg_ops.len()).map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+            arg_ops.push(count_op);
+            dual_count_map.push((orig, count_idx));
+        }
+        let fmt_data_start = u32::try_from(self.fmt_data.len())
+            .map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+        let pieces_start = self.fmt_data_base.saturating_add(fmt_data_start);
         for u in use_rows {
-            self.fmt_data.extend_from_slice(&u.arg.to_le_bytes());
+            let op_idx = if u.trait_ == blaze_typeck::FmtTrait::Count {
+                dual_count_map
+                    .iter()
+                    .find_map(|&(orig, count_idx)| (orig == u.arg).then_some(count_idx))
+                    .unwrap_or(u.arg)
+            } else {
+                u.arg
+            };
+            self.fmt_data.extend_from_slice(&op_idx.to_le_bytes());
             let tag = match u.trait_ {
                 blaze_typeck::FmtTrait::Display => 0u8,
                 blaze_typeck::FmtTrait::Debug => 1,
@@ -2835,14 +2899,19 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
             };
             self.fmt_data.extend_from_slice(&[tag, 0, 0, 0]);
         }
-        let pieces_len = u32::try_from(self.fmt_data.len()).unwrap_or(u32::MAX).saturating_sub(pieces_start);
-        let template = u32::try_from(self.fmt_templates.len()).unwrap_or(u32::MAX);
+        let fmt_data_end = u32::try_from(self.fmt_data.len())
+            .map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+        let pieces_end = self.fmt_data_base.saturating_add(fmt_data_end);
+        let pieces_len = pieces_end.saturating_sub(pieces_start);
+        let fmt_tpl_len = u32::try_from(self.fmt_templates.len())
+            .map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+        let template = self.fmt_template_base.saturating_add(fmt_tpl_len);
         self.fmt_templates.push(blaze_body::FmtTemplateRow {
             literals_start: 0,
             literals_len: 0,
             pieces_start,
             pieces_len,
-            flags: 0,
+            flags: e.0,
         });
         let ops = self.b.operands(&arg_ops);
         self.b.assign(dest, Value::FormatArgs { template, args: ops }, span);

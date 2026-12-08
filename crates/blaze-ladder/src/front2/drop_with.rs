@@ -3975,16 +3975,17 @@ pub fn build_drop_with_body_if_needed<P: crate::seam::FrontEnd, A: core::alloc::
         checked,
         alloc: scratch,
     };
-    let raw = match closure_ordinal {
+    let lowered = match closure_ordinal {
         Some(ordinal) => {
             let Some(&ce) = done.closures.column::<0>().get(blaze_own::blaze_int::idx(ordinal)) else {
                 return Ok(None);
             };
-            blaze_body_lower::lower_closure(view, done, &facts, ce, scratch)
+            blaze_body_lower::lower_closure_with_fmt(view, done, &facts, ce, scratch)
         }
-        None => blaze_body_lower::lower(view, done, &facts, scratch),
+        None => blaze_body_lower::lower_with_fmt(view, done, &facts, scratch),
     }
     .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body-lower refused DropWith body" })?;
+    let raw = lowered.body;
 
     let verified = bd::verify(&raw)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "blaze-body verify refused DropWith body" })?;
@@ -4289,9 +4290,13 @@ pub fn build_drop_with_body_if_needed<P: crate::seam::FrontEnd, A: core::alloc::
 
     let elab_verified = bd::verify(&elab)
         .map_err(|_| blaze_build::BuildError::Malformed { what: "elaborated DropWith body failed verify" })?;
+    let fmt = blaze_body_build::FmtTemplates {
+        templates: lowered.fmt_templates.as_slice(),
+        data: lowered.fmt_data.as_slice(),
+    };
     let built = match closure_ordinal {
-        Some(_) => blaze_body_build::build_closure_body(elab_verified, tys, owner, subst, adts, out_alloc),
-        None => blaze_body_build::build(elab_verified, tys, owner, subst, adts, out_alloc),
+        Some(_) => blaze_body_build::build_closure_body_with_fmt(elab_verified, tys, owner, fmt, subst, adts, out_alloc),
+        None => blaze_body_build::build_with_fmt(elab_verified, tys, owner, fmt, subst, adts, out_alloc),
     }
     .map_err(|e| map_body_build_error(owner, e))?;
     Ok(Some(built))

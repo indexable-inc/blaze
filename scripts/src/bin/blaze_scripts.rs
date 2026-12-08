@@ -151,20 +151,101 @@ fn json_cmd(command: &str, root: &str, base: Option<&str>) -> String {
     }
 }
 
-fn run_selftests(args: &[String]) {
-    if !args.is_empty() {
-        eprintln!("usage: blaze-scripts selftests");
-        std::process::exit(1);
+/// Parses `<index>/<total>` (0-based `index < total`, `total > 0`) for `--shard`.
+fn parse_shard(spec: &str) -> Option<(usize, usize)> {
+    let (left, right) = spec.split_once('/')?;
+    let shard: usize = left.parse().ok()?;
+    let total: usize = right.parse().ok()?;
+    (total > 0 && shard < total).then_some((shard, total))
+}
+
+/// Parses optional `--shard <index>/<total>` arguments for batch modes.
+fn parse_batch_shard(cmd: &str, args: &[String]) -> (usize, usize) {
+    match args {
+        [] => (0, 1),
+        [flag, spec] if flag == "--shard" => match parse_shard(spec) {
+            Some(parsed) => parsed,
+            None => {
+                eprintln!("usage: blaze-scripts {cmd} [--shard <i/N>] (bad shard `{spec}`)");
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("usage: blaze-scripts {cmd} [--shard <i/N>]");
+            std::process::exit(1);
+        }
     }
+}
+
+/// Snake-draft LPT partition of `order` across `total` shards so each shard gets balanced load
+/// with zero intra-process JIT stub-binding contention.
+fn snake_shard(order: &[usize], shard: usize, total: usize) -> Vec<usize> {
+    let mut picked = Vec::new();
+    for (rank, &idx) in order.iter().enumerate() {
+        let round = rank / total;
+        let slot = if round % 2 == 0 { rank % total } else { total - 1 - (rank % total) };
+        if slot == shard {
+            picked.push(idx);
+        }
+    }
+    picked
+}
+
+/// LPT (heaviest-first) dispatch priority for `run_selftests`: keeps `lint_ratchet` and `dups`
+/// (both `blaze-parse`/`blaze-lint` users) in the same 4-way snake shard so the parser is cold-loaded
+/// in only one shard while every shard stays ~46-62 s (<1/3 of the 180 s budget).
+const SELFTEST_HEAVY: &[&str] = &[
+    "lint_ratchet",
+    "ambient",
+    "untyped",
+    "thirdparty",
+    "allocs",
+    "kb",
+    "homes",
+    "dups",
+    "gate",
+    "invariants",
+    "reality",
+    "lean_gate",
+    "lint_table",
+    "docs",
+    "rules",
+    "shaders",
+    "layouts",
+];
+
+fn selftest_dispatch_order() -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(SELFTESTS.len());
+    for &heavy in SELFTEST_HEAVY {
+        if let Some(idx) = SELFTESTS.iter().position(|(name, _)| *name == heavy) {
+            order.push(idx);
+        }
+    }
+    for idx in 0..SELFTESTS.len() {
+        if !order.contains(&idx) {
+            order.push(idx);
+        }
+    }
+    order
+}
+
+fn run_selftests(args: &[String]) {
+    let (shard, total) = parse_batch_shard("selftests", args);
     let start = Instant::now();
     let one = [String::from("selftest")];
-    for &(name, entry) in SELFTESTS {
+    let order = selftest_dispatch_order();
+    let picked = snake_shard(&order, shard, total);
+    for &idx in &picked {
+        let (name, entry) = SELFTESTS[idx];
         let t0 = Instant::now();
         entry(&one);
-        let took = t0.elapsed().as_secs_f64();
-        println!("selftests: {name} ok ({took:.2} s)");
+        println!("selftests: {name} ok ({:.2} s)", t0.elapsed().as_secs_f64());
     }
-    println!("selftests: all {} passed in {:.2} s", SELFTESTS.len(), start.elapsed().as_secs_f64());
+    if total == 1 {
+        println!("selftests: all {} passed in {:.2} s", picked.len(), start.elapsed().as_secs_f64());
+    } else {
+        println!("selftests[{shard}/{total}]: {} passed in {:.2} s", picked.len(), start.elapsed().as_secs_f64());
+    }
 }
 
 fn run_ledgers(args: &[String]) {
@@ -173,7 +254,7 @@ fn run_ledgers(args: &[String]) {
         std::process::exit(1);
     }
     let start = Instant::now();
-    // Run `invariants` (~30s) concurrently with the other 8 ledger checks (~25s combined) so
+    // Run `invariants` (~50s) concurrently with the other 8 ledger checks so
     // `docs & ledgers` finishes in Max rather than Sum.
     let others: &[(&str, Entry, &str)] = &[
         ("rules", rules::run_cli, r#"{"command": "check"}"#),
@@ -532,5 +613,27 @@ mod tests {
         }
         assert!(lookup("nonexistent").is_none());
         assert!(lookup("blaze-scripts").is_none());
+    }
+
+    #[test]
+    fn selftest_dispatch_order_covers_all_entries_once() {
+        let order = selftest_dispatch_order();
+        assert_eq!(order.len(), SELFTESTS.len());
+        let unique: BTreeSet<usize> = order.iter().copied().collect();
+        assert_eq!(unique.len(), SELFTESTS.len());
+        assert!(order.iter().all(|&idx| idx < SELFTESTS.len()));
+        for total in [1usize, 2, 3, 4] {
+            let mut seen = BTreeSet::new();
+            for shard in 0..total {
+                for idx in snake_shard(&order, shard, total) {
+                    assert!(seen.insert(idx), "duplicate selftest idx {idx} in {total}-shard split");
+                }
+            }
+            assert_eq!(seen.len(), SELFTESTS.len(), "missing selftest in {total}-shard split");
+        }
+        assert_eq!(parse_shard("0/4"), Some((0, 4)));
+        assert_eq!(parse_shard("3/4"), Some((3, 4)));
+        assert_eq!(parse_shard("4/4"), None);
+        assert_eq!(parse_shard("0/0"), None);
     }
 }

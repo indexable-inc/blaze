@@ -215,6 +215,14 @@ pub mod asm_discard;
 pub mod cabi;
 pub mod data;
 pub mod drop_facts;
+/// Canonical pinned-nightly `core::fmt::Arguments` template validator & byte encoder (rule 30),
+/// shared between `blaze-build`'s walk and `blaze-body-build`'s LIR builder.
+pub mod fmt_encode {
+    pub use crate::walk::fmt::{
+        Count, Options, SpecError, TemplateError, argument_new_name, counts_of, encode_template_in,
+        parse_spec,
+    };
+}
 mod dyn_tail;
 pub(crate) mod guarded;
 pub mod hot_schema;

@@ -7,15 +7,14 @@ bgit	20
 blaze-base-tools	3
 blaze-bstd-convert	3
 blaze-build-script	50
-blaze-cli	49
+blaze-cli	48
 blaze-cli-spec	75
 blaze-core	2
 blaze-ctx	3
 blaze-env	3
 blaze-fmt	9
 blaze-ladder	5
-blaze-launch-rt	1
-blaze-launcher	12
+blaze-launcher	11
 blaze-lint-defs	5
 blaze-manifest	10
 blaze-mcp	1

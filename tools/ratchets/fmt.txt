@@ -45,7 +45,7 @@ blaze-cbor	2	0	8	2	8
 blaze-cert	8	4	120	42	49
 blaze-check	6	15	29	56	85
 blaze-cir	14	0	50	2065	95
-blaze-cli	276	6	797	3225	1237
+blaze-cli	276	6	797	3210	1236
 blaze-cli-spec	1	0	17	14	9
 blaze-code	8	0	30	47	31
 blaze-code-db	1	13	144	19	49
@@ -109,7 +109,7 @@ blaze-kit	3	6	8	45	72
 blaze-ladder	135	14	630	2074	609
 blaze-launch	8	1	100	80	36
 blaze-launch-rt	35	1	140	295	154
-blaze-launcher	1	0	1	72	3
+blaze-launcher	1	0	1	70	3
 blaze-leb128	1	0	1	2	4
 blaze-lex	2	0	21	9	6
 blaze-lint	1	0	76	18	6

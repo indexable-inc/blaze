@@ -17,7 +17,7 @@ blaze-body-build	64
 blaze-body-drops	12
 blaze-body-eval	68
 blaze-body-flow	24
-blaze-body-lower	26
+blaze-body-lower	23
 blaze-borrow	68
 blaze-bstd-convert	355
 blaze-build	143
@@ -40,7 +40,7 @@ blaze-cbor	3
 blaze-cert	162
 blaze-check	2
 blaze-cir	8
-blaze-cli	2655
+blaze-cli	2654
 blaze-cli-spec	17
 blaze-code	3
 blaze-code-db	68
@@ -91,7 +91,7 @@ blaze-keyed	13
 blaze-kit	27
 blaze-ladder	1577
 blaze-launch	11
-blaze-launch-rt	204
+blaze-launch-rt	203
 blaze-launcher	26
 blaze-leb128	2
 blaze-lex	4

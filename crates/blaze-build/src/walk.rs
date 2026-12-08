@@ -41,7 +41,7 @@ mod c_variadic;
 mod tail_call;
 mod casts;
 mod const_scalar;
-mod fmt;
+pub(crate) mod fmt;
 #[cfg(test)]
 pub(crate) use fmt::encode_text as fmt_encode_text_for_tests;
 mod discard;

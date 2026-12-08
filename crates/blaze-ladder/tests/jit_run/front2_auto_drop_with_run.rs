@@ -1114,3 +1114,316 @@ pub extern "C" fn main() -> i32 {
         "soundness control: dropping live Buf on `?` with no Ctx in scope MUST be refused, got {missing_try:?}"
     );
 }
+
+/// E2E proof that `format_args!` inside an automatic `DropWith<C>` body (both directly and inside
+/// a closure — matching the exact shape of the `blaze-own` `DropWith` tests) builds through
+/// `blaze-body-lower -> blaze-body-drops -> blaze-body-build`, executes natively, formats the
+/// exact expected UTF-8 strings (literal-only, `{}` / `{:?}` / `{:x}`, and dynamic width `{:w$}`),
+/// AND runs all automatic `DropWith` teardowns cleanly!
+#[test]
+fn auto_drop_with_format_args_literal_formatted_width_and_closure_runs_end_to_end() {
+    let src = r#"#![feature(no_core, lang_items, rustc_attrs)]
+#![no_core]
+#![no_main]
+#![allow(internal_features)]
+
+#[lang = "sized"]
+pub trait Sized {}
+
+#[lang = "copy"]
+pub trait Copy {}
+
+impl Copy for bool {}
+impl Copy for u8 {}
+impl Copy for u16 {}
+impl Copy for u32 {}
+impl Copy for i32 {}
+impl Copy for usize {}
+impl<T: ?Sized> Copy for *const T {}
+impl<T: ?Sized> Copy for *mut T {}
+impl<T: ?Sized> Copy for &T {}
+
+#[lang = "fn_once"]
+pub trait FnOnce<Args> {
+    type Output;
+    extern "rust-call" fn call_once(self, args: Args) -> Self::Output;
+}
+
+#[lang = "fn_mut"]
+pub trait FnMut<Args>: FnOnce<Args> {
+    extern "rust-call" fn call_mut(&mut self, args: Args) -> Self::Output;
+}
+
+#[lang = "fn"]
+pub trait Fn<Args>: FnMut<Args> {
+    extern "rust-call" fn call(&self, args: Args) -> Self::Output;
+}
+
+#[lang = "unsafe_cell"]
+#[repr(transparent)]
+pub struct UnsafeCell<T> {
+    value: T,
+}
+
+impl<T> UnsafeCell<T> {
+    pub const fn new(value: T) -> Self { Self { value } }
+    pub const fn get(&self) -> *mut T { &self.value as *const T as *mut T }
+}
+
+pub struct Counter { val: UnsafeCell<u32> }
+impl Counter {
+    pub const fn new() -> Self { Self { val: UnsafeCell::new(0) } }
+    pub fn get(&self) -> u32 { unsafe { *self.val.get() } }
+    pub fn inc(&self, by: u32) { unsafe { *self.val.get() = *self.val.get() + by; } }
+}
+
+#[blaze::drop_with]
+pub trait DropWith<C>: Sized {
+    fn drop_with(self, ctx: C);
+}
+
+pub struct Ctx { pub drops: Counter }
+
+#[blaze::linear]
+pub struct Buf { pub id: u32 }
+
+impl<'a> DropWith<&'a Ctx> for Buf {
+    fn drop_with(self, ctx: &'a Ctx) {
+        ctx.drops.inc(self.id);
+    }
+}
+
+#[rustc_builtin_macro]
+macro_rules! format_args {
+    ($fmt:expr) => {{ /* compiler built-in */ }};
+    ($fmt:expr, $($args:tt)*) => {{ /* compiler built-in */ }};
+}
+
+pub struct OutBuf {
+    pub data: [u8; 64],
+    pub len: usize,
+}
+
+impl OutBuf {
+    pub fn new() -> Self { Self { data: [0u8; 64], len: 0 } }
+    pub fn push(&mut self, b: u8) {
+        if self.len < 64 {
+            self.data[self.len] = b;
+            self.len = self.len + 1;
+        }
+    }
+    pub fn push_dec(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut n: usize = 0;
+        if v == 0 {
+            self.push(b'0');
+            return;
+        }
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v = v / 10;
+            n = n + 1;
+        }
+        while n > 0 {
+            n = n - 1;
+            self.push(tmp[n]);
+        }
+    }
+    pub fn push_hex(&mut self, mut v: u32, min_w: usize) {
+        let mut tmp = [0u8; 8];
+        let mut n: usize = 0;
+        if v == 0 {
+            tmp[0] = b'0';
+            n = 1;
+        } else {
+            while v > 0 {
+                let d = (v & 0xF) as u8;
+                tmp[n] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+                v = v >> 4;
+                n = n + 1;
+            }
+        }
+        let mut pad = if min_w > n { min_w - n } else { 0 };
+        while pad > 0 {
+            self.push(b'0');
+            pad = pad - 1;
+        }
+        while n > 0 {
+            n = n - 1;
+            self.push(tmp[n]);
+        }
+    }
+    pub fn eq_bytes(&self, want: &[u8]) -> bool {
+        if self.len != want.len() {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < self.len {
+            if self.data[i] != want[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        true
+    }
+}
+
+pub mod fmt {
+    use super::OutBuf;
+    pub trait Display { fn fmt(&self, out: &mut OutBuf); }
+    pub trait Debug { fn fmt(&self, out: &mut OutBuf); }
+    pub trait LowerHex { fn fmt(&self, out: &mut OutBuf, width: usize); }
+
+    impl Display for u32 {
+        fn fmt(&self, out: &mut OutBuf) { out.push_dec(*self); }
+    }
+    impl Debug for u32 {
+        fn fmt(&self, out: &mut OutBuf) {
+            out.push(b'[');
+            out.push_dec(*self);
+            out.push(b']');
+        }
+    }
+    impl LowerHex for u32 {
+        fn fmt(&self, out: &mut OutBuf, width: usize) { out.push_hex(*self, width); }
+    }
+
+    #[lang = "format_arguments"]
+    pub struct Arguments<'a> {
+        pub template: *const u8,
+        pub args: *const rt::Argument<'a>,
+    }
+
+    pub mod rt {
+        use super::OutBuf;
+        #[lang = "format_argument"]
+        pub struct Argument<'a> {
+            pub value: &'a u8,
+            pub kind: u32,
+            pub count: u16,
+        }
+
+        impl Argument<'_> {
+            pub fn new_display<T: super::Display>(x: &T) -> Argument<'_> {
+                Argument { value: unsafe { &*(x as *const T as *const u8) }, kind: 1, count: 0 }
+            }
+            pub fn new_debug<T: super::Debug>(x: &T) -> Argument<'_> {
+                Argument { value: unsafe { &*(x as *const T as *const u8) }, kind: 2, count: 0 }
+            }
+            pub fn new_lower_hex<T: super::LowerHex>(x: &T) -> Argument<'_> {
+                Argument { value: unsafe { &*(x as *const T as *const u8) }, kind: 3, count: 0 }
+            }
+            pub fn from_usize(x: &usize) -> Argument<'_> {
+                Argument { value: unsafe { &*(x as *const usize as *const u8) }, kind: 9, count: *x as u16 }
+            }
+        }
+    }
+
+    pub fn render(a: Arguments<'_>, out: &mut OutBuf) {
+        let args_bits = a.args as usize;
+        if (args_bits & 1) == 1 {
+            let len = args_bits >> 1;
+            let mut i: usize = 0;
+            while i < len {
+                out.push(unsafe { *a.template.add(i) });
+                i = i + 1;
+            }
+            return;
+        }
+        let mut tp = a.template;
+        let mut next_arg: usize = 0;
+        loop {
+            let tag = unsafe { *tp };
+            tp = unsafe { tp.add(1) };
+            if tag == 0 {
+                break;
+            }
+            if tag < 0x80 {
+                let mut i: usize = 0;
+                let n = tag as usize;
+                while i < n {
+                    out.push(unsafe { *tp.add(i) });
+                    i = i + 1;
+                }
+                tp = unsafe { tp.add(n) };
+            } else {
+                let mut width: usize = 0;
+                if (tag & 1) != 0 {
+                    tp = unsafe { tp.add(4) };
+                }
+                if (tag & 2) != 0 {
+                    let lo = unsafe { *tp } as u16;
+                    let hi = unsafe { *tp.add(1) } as u16;
+                    let w = (lo | (hi << 8)) as usize;
+                    tp = unsafe { tp.add(2) };
+                    width = if (tag & 16) != 0 {
+                        unsafe { (*a.args.add(w)).count as usize }
+                    } else {
+                        w
+                    };
+                }
+                if (tag & 4) != 0 {
+                    tp = unsafe { tp.add(2) };
+                }
+                let entry = unsafe { &*a.args.add(next_arg) };
+                next_arg = next_arg + 1;
+                let val = unsafe { *(entry.value as *const u8 as *const u32) };
+                if entry.kind == 1 {
+                    <u32 as Display>::fmt(&val, out);
+                } else if entry.kind == 2 {
+                    <u32 as Debug>::fmt(&val, out);
+                } else if entry.kind == 3 {
+                    <u32 as LowerHex>::fmt(&val, out, width);
+                }
+            }
+        }
+    }
+}
+
+fn call_closure<F: Fn() -> bool>(f: F) -> bool {
+    f()
+}
+
+fn run_drop_with_fmt(cx: &Ctx) -> bool {
+    let _b = Buf { id: 10 };
+    // 1. Literal-only format_args! inside a DropWith body.
+    let mut o1 = OutBuf::new();
+    fmt::render(format_args!("hello"), &mut o1);
+    if !o1.eq_bytes(b"hello") {
+        return false;
+    }
+    // 2. Display + Debug + dynamic width LowerHex inside a DropWith body.
+    let (x, y, z, w) = (42u32, 7u32, 255u32, 4usize);
+    let mut o2 = OutBuf::new();
+    fmt::render(format_args!("x={}, y={:?}, z={:w$x}", x, y, z, w), &mut o2);
+    if !o2.eq_bytes(b"x=42, y=[7], z=00ff") {
+        return false;
+    }
+    // 3. Closure inside a DropWith body using format_args! + its own DropWith value!
+    call_closure(|| {
+        let _inner = Buf { id: 32 };
+        let k = 99u32;
+        let mut o3 = OutBuf::new();
+        fmt::render(format_args!("c={}", k), &mut o3);
+        o3.eq_bytes(b"c=99")
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let cx = Ctx { drops: Counter::new() };
+    if !run_drop_with_fmt(&cx) {
+        return 1;
+    }
+    // Both outer Buf(10) and closure Buf(32) auto-dropped => 42!
+    cx.drops.get() as i32
+}
+"#;
+    let files = [SourceFile { path: "src/main.rs", text: src }];
+    let got = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
+        .map_err(|e| format!("{e}").replace('\n', " "));
+    assert!(
+        got == Ok(42),
+        "expected DropWith + format_args! (literal, formatted+width, closure) E2E => 42: {got:?}"
+    );
+}
