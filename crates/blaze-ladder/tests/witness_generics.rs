@@ -2252,13 +2252,13 @@ pub fn main() -> u64 {
         walk_records(ids.entry, &ids, &mut store, &b, &producer(), &mut maker, alloc())
             .expect("walk_records must compile WitnessByVal regression fixture");
     let stats = maker.poly_stats();
-    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "map_opt")), 0, "map_opt MUST stay concrete");
-    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_never")), 0, "from_residual_never MUST stay concrete");
-    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_infallible")), 0, "from_residual_infallible MUST stay concrete");
-    assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "score_result_or_uninhabited")), 1, "inhabited Result<DropSmall, u8> keeps its witness body");
-    assert_eq!(walk_concrete_rows_for(&walk, fn_named(&f, "score_result_or_uninhabited")).len(), 2, "both Infallible and u8 rows present");
-    assert_eq!(stats.unique_witness_bodies, 1, "only inhabited Result<DropSmall, u8> creates a witness body: {stats:?}");
-    assert_eq!(stats.witness_trampolines, 1, "Result<u8, Infallible> stays concrete while Result<DropSmall, u8> uses trampoline: {stats:?}");
+    bstd::test::assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "map_opt")), 0, "map_opt MUST stay concrete");
+    bstd::test::assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_never")), 0, "from_residual_never MUST stay concrete");
+    bstd::test::assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "from_residual_infallible")), 0, "from_residual_infallible MUST stay concrete");
+    bstd::test::assert_eq!(walk_has_witness_body_for(&walk, fn_named(&f, "score_result_or_uninhabited")), 1, "inhabited Result<DropSmall, u8> keeps its witness body");
+    bstd::test::assert_eq!(walk_concrete_rows_for(&walk, fn_named(&f, "score_result_or_uninhabited")).len(), 2, "both Infallible and u8 rows present");
+    bstd::test::assert_eq!(stats.unique_witness_bodies, 1, "only inhabited Result<DropSmall, u8> creates a witness body");
+    bstd::test::assert_eq!(stats.witness_trampolines, 1, "Result<u8, Infallible> stays concrete while Result<DropSmall, u8> uses trampoline");
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -2269,8 +2269,8 @@ pub fn main() -> u64 {
         let main_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(thunk as usize) };
         let got = main_fn();
         // s_map: 15 + 12 + 27 + 1 = 55; s_cf: 9 + 6 = 15; r_inf: 15; r_u8: 116 -> total 201, drops 2
-        assert_eq!(got % 1_000_000, 201, "native score mismatch (raw={got})");
-        assert_eq!(got / 1_000_000, 2, "native drop count mismatch (raw={got})");
+        bstd::test::assert_eq!(got % 1_000_000, 201, "native score mismatch");
+        bstd::test::assert_eq!(got / 1_000_000, 2, "native drop count mismatch");
     }
 }
 
@@ -2283,12 +2283,21 @@ pub fn main() -> u64 {
 /// 5. `Option::map` with closures and structs across ZST, scalar, aggregate, and `Drop` types.
 #[test]
 fn real_std_witness_byval_iter_chunks_option_map_from_residual_and_builtins_run() {
+    use blaze_ladder::crates::DirShelf;
     use blaze_ladder::refusal::SourceFile;
     use blaze_ladder::run::NewFront;
 
-    let home = std::env::var("HOME").expect("HOME is set");
+    // SAFETY: `HOME` is a valid NUL-terminated C string; `getenv` returns null or a NUL-terminated string.
+    let home_ptr = unsafe { blaze_sys::posix::proc::getenv(c"HOME".as_ptr()) };
+    if home_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `home_ptr` is non-null and points to a NUL-terminated process environment value.
+    let Ok(home) = unsafe { core::ffi::CStr::from_ptr(home_ptr) }.to_str() else {
+        return;
+    };
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
-    if !std::path::Path::new(&shelf).exists() {
+    if Toolchain::open(&mut DirShelf::new(shelf.clone())).is_err() {
         return;
     }
 
@@ -2408,5 +2417,5 @@ fn main() {
     };
     let status = blaze_ladder::run::run(&files, "src/main.rs", None, new, blaze_own::testing::heap().shared())
         .unwrap_or_else(|e| panic!("real-std WitnessByVal E2E failed: {e}"));
-    assert_eq!(status, 0, "real-std WitnessByVal E2E exited non-zero: {status}");
+    bstd::test::assert_eq!(status, 0, "real-std WitnessByVal E2E exited non-zero");
 }

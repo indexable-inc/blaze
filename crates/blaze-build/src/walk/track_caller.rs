@@ -256,27 +256,41 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
         // a witness must be lowered inline inside the witness body).
         if !self.witness_bounds_spec.0.is_empty() && instance.args != List::EMPTY {
             let view = self.ground.view();
-            let mut stack = Vec::new_in(self.alloc);
-            if let Ok(args) = view.list(instance.args) {
-                stack.extend_from_slice(args);
+            let mut stack = with alloc = self.cap_alloc {
+                crate::guarded::guard(blaze_own::cap::Vec::new(), self.cap_alloc)
+            };
+            let args = view
+                .list(instance.args)
+                .map_err(|_| malformed("a callee's generic arguments past the ground table"))?;
+            with alloc = self.cap_alloc {
+                stack.0.extend_from_slice(args);
             }
-            while let Some(ty) = stack.pop() {
-                let Ok(node) = view.node(ty) else { continue };
+            while let Some(ty) = stack.0.pop() {
+                let node = view
+                    .node(ty)
+                    .map_err(|_| malformed("a callee's generic argument type past the ground table"))?;
                 match node {
                     PNode::Foreign(key) if crate::vtable::witness_byval_param_index(key).is_some() => {
                         return Err(malformed("a witness-erased `WitnessByVal` placeholder leaked into a concrete callee's generic arguments"));
                     }
                     PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner) | PNode::Slice(inner) | PNode::ConstValue { ty: inner, .. } => {
-                        stack.push(inner);
+                        with alloc = self.cap_alloc {
+                            stack.0.push(inner);
+                        }
                     }
                     PNode::Array(elem, len) => {
-                        stack.push(elem);
-                        stack.push(len);
+                        with alloc = self.cap_alloc {
+                            stack.0.push(elem);
+                            stack.0.push(len);
+                        }
                     }
                     PNode::Pat(base, ranges) => {
-                        stack.push(base);
-                        if let Ok(items) = view.list(ranges) {
-                            stack.extend_from_slice(items);
+                        let items = view
+                            .list(ranges)
+                            .map_err(|_| malformed("a pattern type's ranges past the ground table"))?;
+                        with alloc = self.cap_alloc {
+                            stack.0.push(base);
+                            stack.0.extend_from_slice(items);
                         }
                     }
                     PNode::Tuple(l)
@@ -291,19 +305,27 @@ impl<'x, 'c, 't, A: Allocator + Copy> Walk<'x, 'c, 't, '_, A> {
                     | PNode::Opaque(_, l)
                     | PNode::Closure { args: l, .. }
                     | PNode::Coroutine { args: l, .. } => {
-                        if let Ok(items) = view.list(l) {
-                            stack.extend_from_slice(items);
+                        let items = view
+                            .list(l)
+                            .map_err(|_| malformed("a callee's nested generic list past the ground table"))?;
+                        with alloc = self.cap_alloc {
+                            stack.0.extend_from_slice(items);
                         }
                     }
                     PNode::ExProj { args, term, .. } => {
-                        if let Ok(items) = view.list(args) {
-                            stack.extend_from_slice(items);
+                        let items = view
+                            .list(args)
+                            .map_err(|_| malformed("a projection's arguments past the ground table"))?;
+                        with alloc = self.cap_alloc {
+                            stack.0.extend_from_slice(items);
+                            stack.0.push(term);
                         }
-                        stack.push(term);
                     }
                     PNode::Future(_, a, b) => {
-                        stack.push(a);
-                        stack.push(b);
+                        with alloc = self.cap_alloc {
+                            stack.0.push(a);
+                            stack.0.push(b);
+                        }
                     }
                     _ => {}
                 }

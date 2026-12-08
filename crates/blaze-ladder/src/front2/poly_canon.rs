@@ -8353,32 +8353,46 @@ fn mark_compound_embedded_params(
                         pu.len() == args.len()
                             && pu.iter().all(|&u| matches!(u, AdtParamUse::Unused | AdtParamUse::OpaquePtr))
                     });
-                if !embedded && let Some(payloads) = facts.witness_enum(k)
+                if !embedded
+                    && let Some(payloads) = facts.witness_enum(k)
                     && (allow_multi || witness_enum_is_single_payload(tys, args, payloads, facts))
-                    && payloads.iter().all(|&payload| match payload {
-                        WitnessEnumPayload::Parameter(idx) => args.get(idx as usize).is_some_and(|&arg| match tys.node(arg) {
-                            Ok(PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..)) => false,
-                            Ok(PNode::Adt(ak, _)) => !facts.witness_uninhabited_adt(ak),
-                            Ok(_) => true,
-                            Err(_) => false,
-                        }),
-                        WitnessEnumPayload::Empty | WitnessEnumPayload::Concrete => true,
-                    })
                 {
-                    for (i, &arg) in args.iter().enumerate() {
-                        if payloads.contains(&WitnessEnumPayload::Parameter(i as u32)) {
-                            if let Ok(PNode::Param(p)) = tys.node(arg)
-                                && let Some(slot) = local_use.get_mut(p as usize)
-                            {
-                                slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
-                            } else {
-                                // The lowering only recognizes a bare erased payload. It cannot
-                                // embed another runtime layout inside this enum.
-                                stack.push((arg, true, false));
+                    let mut payloads_ok = true;
+                    for &payload in payloads.iter() {
+                        if let WitnessEnumPayload::Parameter(idx) = payload {
+                            let Some(&arg) = args.get(blaze_own::blaze_int::idx(idx)) else {
+                                payloads_ok = false;
+                                break;
+                            };
+                            match tys.node(arg).map_err(|_| PolyError::Ty(TyError::NotInRecord(arg)))? {
+                                PNode::Never | PNode::Str | PNode::Slice(..) | PNode::Dynamic(..) | PNode::Foreign(..) => {
+                                    payloads_ok = false;
+                                    break;
+                                }
+                                PNode::Adt(ak, _) if facts.witness_uninhabited_adt(ak) => {
+                                    payloads_ok = false;
+                                    break;
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    continue;
+                    if payloads_ok {
+                        for (i, &arg) in args.iter().enumerate() {
+                            if payloads.contains(&WitnessEnumPayload::Parameter(i as u32)) {
+                                if let Ok(PNode::Param(p)) = tys.node(arg)
+                                    && let Some(slot) = local_use.get_mut(p as usize)
+                                {
+                                    slot.join_assign(ParamUse::WITNESS_REF | ParamUse::BY_VALUE);
+                                } else {
+                                    // The lowering only recognizes a bare erased payload. It cannot
+                                    // embed another runtime layout inside this enum.
+                                    stack.push((arg, true, false));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                 }
                 let next_embedded = embedded || !pointer_wrapper;
                 for &arg in args {
@@ -8537,7 +8551,8 @@ pub fn analyze_witness_plan<'a>(
         let mut direct_call_callees: AVec<'_, u32> = Vec::new_in(alloc);
         for (idx, &expr) in view.exprs.iter().enumerate() {
             if let blaze_typeck::Expr::Call { callee, .. } = expr {
-                direct_calls.push((blaze_typeck::ExprId(idx as u32), callee));
+                let idx_u32 = u32::try_from(idx).map_err(|_| PolyError::TypeWalkCap { cap: MAX_TYPE_WALK_NODES })?;
+                direct_calls.push((blaze_typeck::ExprId(idx_u32), callee));
                 direct_call_callees.push(callee.0);
             }
         }
@@ -8777,9 +8792,9 @@ pub fn analyze_witness_plan<'a>(
                     if let Some(&ty) = checked.expr_ty.get(e.ix()) {
                         cx.walk_ty(ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                     }
-                    for (row, &ae) in adj_exprs.iter().enumerate() {
+                    for (&ae, &adj_ty) in adj_exprs.iter().zip(adj_tys.iter()) {
                         if ae == e {
-                            cx.walk_ty(adj_tys[row], WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
+                            cx.walk_ty(adj_ty, WalkCtx::Concrete, ParamUse::BY_VALUE, ParamUse::UNANALYZED_CALLEE)?;
                         }
                     }
                     Ok(())
@@ -8945,8 +8960,8 @@ pub fn analyze_witness_plan<'a>(
             let call_exprs = checked.callees.column::<0>();
             let items = checked.callees.column::<1>();
             let arg_lists = checked.callees.column::<2>();
-            for row in 0..checked.callees.len() {
-                visit_witness_callee(&mut cx, call_exprs[row], true, items[row], arg_lists[row])?;
+            for ((&call_expr, &item), &arg_list) in call_exprs.iter().zip(items.iter()).zip(arg_lists.iter()) {
+                visit_witness_callee(&mut cx, call_expr, true, item, arg_list)?;
             }
             for &(call_expr, callee_expr) in direct_calls.iter() {
                 if let Some(&ty) = checked.expr_ty.get(callee_expr.ix())
