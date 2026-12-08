@@ -607,7 +607,7 @@ impl fmt::Display for Phases {
                 let lk = exp.link_times;
                 writeln!(
                     f,
-                    "link phases  assemble={}ms eh_room={}ms order={}ms fold={}ms reloc={}ms fixups={}ms eh={}ms write={}ms uuid={}ms sign={}ms io={}ms",
+                    "link phases  assemble={}ms eh_room={}ms order={}ms fold={}ms reloc={}ms fixups={}ms eh={}ms write={}ms uuid={}ms sign={}ms io={}ms aot_io_backend={} aot_parallel_mmap_atoms={} aot_in_place_patched_atoms={} aot_full_relink_count={}",
                     exp.assemble_ns / 1_000_000,
                     lk.eh_room_ns / 1_000_000,
                     lk.order_ns / 1_000_000,
@@ -619,6 +619,10 @@ impl fmt::Display for Phases {
                     lk.uuid_ns / 1_000_000,
                     lk.sign_ns / 1_000_000,
                     exp.io_ns / 1_000_000,
+                    lk.aot_io_backend.name(),
+                    lk.aot_parallel_mmap_atoms,
+                    lk.aot_in_place_patched_atoms,
+                    lk.aot_full_relink_count,
                 )?;
             }
         }
@@ -813,6 +817,13 @@ mod tests {
             edge_hits: 80,
             unkeyed: 1,
             stubs: 0,
+            link_times: blaze_export::ExportLinkTimes {
+                aot_io_backend: blaze_export::BulkIoBackend::LinuxPwriteFallback,
+                aot_parallel_mmap_atoms: 12,
+                aot_in_place_patched_atoms: 0,
+                aot_full_relink_count: 1,
+                ..blaze_export::ExportLinkTimes::default()
+            },
             ..super::ExportProfile::default()
         });
         let mut top = crate::compile_stats::CompileTopStats::new_in(blaze_own::testing::heap().shared());
@@ -838,6 +849,7 @@ mod tests {
         assert!(profile.contains("build phases mode=aot front=10ms walk=50ms (verify=20ms) lto=30ms assemble=5ms link=15ms io=2ms"), "{profile}");
         assert!(profile.contains("lto phases   bfs=0ms"), "{profile}");
         assert!(profile.contains("link phases  assemble=5ms"), "{profile}");
+        assert!(profile.contains("aot_io_backend=linux-pwrite-fallback aot_parallel_mmap_atoms=12 aot_in_place_patched_atoms=0 aot_full_relink_count=1"), "{profile}");
         assert!(profile.contains("demo::hot_fn"), "{profile}");
 
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("the simulated context");

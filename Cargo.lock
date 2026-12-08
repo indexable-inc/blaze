@@ -807,6 +807,7 @@ dependencies = [
  "blaze-paths",
  "blaze-pins",
  "blaze-sha256",
+ "blaze-sim",
  "blaze-text",
  "blaze-tier",
 ]

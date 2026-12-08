@@ -39,6 +39,7 @@ blaze-tier.workspace = true
 blaze-native.workspace = true
 
 [dev-dependencies]
+blaze-sim.workspace = true
 # `blaze_own::testing::heap()` and `TestHeap`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # The example's entry frame and each test's top frame: memory from the OS, handed down.

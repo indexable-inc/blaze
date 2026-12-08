@@ -188,6 +188,23 @@ pub(crate) fn dedup_imports(imports: &mut CapVec<Import<'_>>) {
     dedup_by(imports, |later, kept| later.symbol == kept.symbol);
 }
 
+/// Space reserved in a full image for subsequent code-only patches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IncrementalLayoutConfig {
+    pub enabled: bool,
+    pub min_slot_cap: u64,
+    pub overflow_pool_bytes: u64,
+}
+
+impl IncrementalLayoutConfig {
+    pub const COMPACT: Self = Self { enabled: false, min_slot_cap: 0, overflow_pool_bytes: 0 };
+    pub const PADDED: Self = Self { enabled: true, min_slot_cap: 64, overflow_pool_bytes: 0 };
+
+    fn slot_capacity(self, len: u64) -> u64 {
+        if self.enabled { padded_slot_capacity(len, self.min_slot_cap) } else { len }
+    }
+}
+
 /// The program laid out: each region's bytes at its image offset, and what the loader fixes.
 #[blaze::linear]
 pub struct Laid<'a, 'r> {
@@ -198,12 +215,17 @@ pub struct Laid<'a, 'r> {
     pub text_at: u64,
     pub text: CapVec<u8>,
     pub(crate) deferred_text_len: u64,
+    pub overflow_at: u64,
+    pub overflow_len: u64,
     /// The const region: `[const_at, const_at + konst.len())`; its first `const_head` bytes zero
     /// for the writer to fill. Empty when nothing is in it and the head is empty.
     pub const_at: u64,
     pub konst: CapVec<u8>,
     /// The GOT: import `i`'s word at `got_at + 8 * i`.
     pub got_at: u64,
+    /// Local function GOT slots, sorted by function symbol.
+    pub fn_got_at: u64,
+    pub fn_got_count: usize,
     /// The data region's file bytes: `[data_at, data_at + data.len())`.
     pub data_at: u64,
     pub data: CapVec<u8>,
@@ -447,6 +469,25 @@ fn x64_disp32(pc: u64, to: u64, addend: i64, symbol: Symbol) -> Result<u32, Expo
     i32::try_from(delta)
         .map(i32::cast_unsigned)
         .map_err(|_| ExportError::Patch(ImageError::OutOfReach { symbol, at: pc, what: "x86-64 pc32 (±2 GiB)" }))
+}
+
+pub(crate) fn emit_got_stub(
+    bytes: &mut [u8], offset: u64, at: u64, got: u64, symbol: Symbol, x86: bool,
+) -> Result<(), ExportError> {
+    let len = if x86 { 6 } else { 12 };
+    let start = usize::try_from(offset).ok();
+    let slot = start.and_then(|start| bytes.get_mut(start..start.checked_add(len)?))
+        .ok_or(ExportError::TooLarge { what: "GOT stub", len: offset })?;
+    if x86 {
+        let disp = x64_disp32(at + 6, got, 0, symbol)?;
+        slot[..2].copy_from_slice(&[0xFF, 0x25]);
+        write32(slot, 2, disp);
+    } else {
+        write32(slot, 0, adrp(STUB_ADRP_X16, at, got, symbol)?);
+        write32(slot, 4, ldr_lo12(STUB_LDR_X16, got));
+        write32(slot, 8, BR_X16);
+    }
+    Ok(())
 }
 
 /// Returns `true` iff an AArch64 `b` or `bl` at `pc` directly reaches `to` (`±128 MiB`, 4-byte aligned).
@@ -778,7 +819,6 @@ impl ConstAndData<'_> {
 /// Lays out the const region (writer's head, GOT, optional initializer array, TLS index words,
 /// TLS `VarRow` table, relro parts, read-only data & TLS templates) and the data region
 /// (writable data, optional TLS `Desc`, then zeroed data), refusing images past [`IMAGE_LIMIT`].
-#[allow(clippy::too_many_arguments)]
 fn lay_out_const_and_data<'r>(
     members: &[Member<'_>],
     order: &[u32],
@@ -786,6 +826,7 @@ fn lay_out_const_and_data<'r>(
     data: &[Data<'r>],
     by_target: &[u32],
     imports_len: usize,
+    fn_got_count: usize,
     tls_plan: Option<TlsPlan>,
     init_plan: InitPlan<'_, 'r>,
     text_end: u64,
@@ -934,7 +975,11 @@ fn lay_out_const_and_data<'r>(
     // TLS `VarRow` table, relro parts, read-only data and TLS templates.
     let const_at = up(text_end + tail, page);
     // Pre-compute exact `konst` and `data` byte sizes so neither vector reallocates on large binaries.
-    let mut est_konst = up(const_at + plan.const_head, 8) - const_at + 8 * imports_len as u64 + total_inits_bytes;
+    let got_len = usize_to_u64(imports_len).saturating_add(usize_to_u64(fn_got_count)).saturating_mul(8);
+    if got_len > IMAGE_LIMIT.saturating_sub(const_at) {
+        return Err(ExportError::TooLarge { what: "the GOT", len: got_len });
+    }
+    let mut est_konst = up(const_at + plan.const_head, 8) - const_at + got_len + total_inits_bytes;
     let est_post_tables = est_konst;
     if !tls_targets.is_empty() {
         est_konst = up(const_at + est_konst, 16) - const_at;
@@ -997,8 +1042,9 @@ fn lay_out_const_and_data<'r>(
         .map_err(|_| ExportError::TooLarge { what: "const region header", len: plan.const_head })?;
     resize_zero(&mut konst, const_head);
     pad_to(&mut konst, const_at, 8);
-    let got_at = const_at + konst.len() as u64;
-    extend_zeros(&mut konst, 8 * imports_len);
+    let got_at = const_at + usize_to_u64(konst.len());
+    let got_len = usize::try_from(got_len).map_err(|_| ExportError::TooLarge { what: "the GOT", len: got_len })?;
+    extend_zeros(&mut konst, got_len);
     let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     let inits_start = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     let tls_init_at = init_plan.tls_init_fn.map(|_| {
@@ -1473,7 +1519,6 @@ impl<'r> ConstAndData<'r> {
     /// `VarRow` `init` and `__mod_init_func` fixups into `fixups`, sorts them by offset, and
     /// assembles the final [`Laid`] image alongside tables for
     /// [`TextEmitPlan`] direct-write emission.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     #[blaze::consumes]
     fn finish_with_indices<'a>(
         self,
@@ -1691,9 +1736,13 @@ impl<'r> ConstAndData<'r> {
             text_at: plan.text_at,
             text: LinearGuard::dismiss(text),
             deferred_text_len,
+            overflow_at: 0,
+            overflow_len: 0,
             const_at,
             konst: LinearGuard::dismiss(konst),
             got_at,
+            fn_got_at: 0,
+            fn_got_count: 0,
             data_at,
             data: LinearGuard::dismiss(bytes),
             zero_at,
@@ -2259,7 +2308,6 @@ fn push_chain_neighbors(ctx: &mut CdSortCtx<'_>, c: usize, only_greater: bool) u
 /// 64 B cache-line + 4 KB / 16 KB page iTLB call-distance locality across both `A ++ B` and
 /// `B ++ A` merge orientations under strict `MAX_CDSORT_CHAIN_LEN` (`128`) and `page_cap`
 /// (`<= 16384` bytes) bounds. All tie-breakers use canonical symbol order (Rule 25).
-#[allow(clippy::too_many_arguments)]
 fn pack_tier_ext_tsp(
     tier_nodes: &[usize],
     members_meta: &BoltMembers,
@@ -2604,7 +2652,6 @@ fn pack_tier_ext_tsp(
 /// construction. Every internal index is in canonical symbol space (`0..by_symbol.len()`),
 /// guaranteeing identical placement regardless of input `members` permutation or worker count
 /// (Rule 25).
-#[allow(clippy::too_many_arguments)]
 fn bolt_order_members<R: ExportRunner>(
     members: &[Member<'_>],
     by_symbol: &[u32],
@@ -3177,7 +3224,6 @@ fn bolt_order_members<R: ExportRunner>(
 
 /// Lays the program out from unified `bzcode10` [`Member`]s. `members` holds every function
 /// (the program's and the start's), in any order; `entry` is the one the loader enters.
-#[allow(clippy::too_many_arguments)]
 pub fn lay_out<'a, 'r>(
     members: &[Member<'r>],
     data: &[Data<'r>],
@@ -3196,7 +3242,6 @@ pub fn lay_out<'a, 'r>(
 
 /// [`lay_out`] with optional Rust thread-local runtime ([`TlsPlan`]) and initializer table
 /// ([`InitPlan`]) plans.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_with_tls<'a, 'r>(
     members: &[Member<'r>],
     data: &[Data<'r>],
@@ -3514,23 +3559,23 @@ fn fold_records_par<R: ExportRunner>(
     rep
 }
 
-/// Pre-planned direct-write `__text` relocation & stub emitter (`mold`-style): holds exact
-/// prefix-sum offsets and O(1) symbol/data/import lookup indices in vectors so Mach-O and ELF
-/// writers can copy machine code and patch all relocations directly
-/// into the final pre-sized output buffer in parallel without allocating or double-copying an
-/// intermediate `Laid::text` buffer (Rule 11 & Rule 25).
-#[blaze::linear]
-pub(crate) fn function_slot_capacity(len: u64) -> u64 {
-    len.saturating_mul(2).max(64).next_power_of_two()
+/// Oversized capacities saturate so layout and overflow allocation can refuse them.
+pub(crate) fn padded_slot_capacity(len: u64, min_slot_cap: u64) -> u64 {
+    len.saturating_mul(2).max(min_slot_cap.max(16)).checked_next_power_of_two().unwrap_or(u64::MAX)
 }
 
 pub(crate) fn fill_traps(bytes: &mut [u8], is_x86_64: bool) {
+    fill_trap_chunk(bytes, 0, is_x86_64);
+}
+
+fn fill_trap_chunk(bytes: &mut [u8], offset: usize, is_x86_64: bool) {
     if is_x86_64 {
         bytes.fill(0xCC);
     } else {
         let trap = 0xD420_0000u32.to_le_bytes();
+        let phase = offset % trap.len();
         for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = trap[i % 4];
+            *byte = trap[(i + phase) % trap.len()];
         }
     }
 }
@@ -3829,6 +3874,7 @@ pub(crate) fn emit_function(
     Ok(())
 } 
 
+/// Function placements and relocation lookups for direct parallel text emission.
 pub(crate) struct TextEmitPlan<'id> {
     _brand: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
     unique_placed: CapVec<(u32, usize)>,
@@ -3843,7 +3889,11 @@ pub(crate) struct TextEmitPlan<'id> {
     fns_text_len: usize,
     total_text_len: usize,
     is_x86_64: bool,
-    padded: bool,
+    incremental: IncrementalLayoutConfig,
+    pub(crate) overflow_at: u64,
+    pub(crate) overflow_len: u64,
+    pub(crate) fn_got_at: u64,
+    pub(crate) fn_got_count: usize,
     stub_at: CapVec<u64>,
     veneers: CapVec<PlacedVeneer>,
     indices: FastIndices,
@@ -3869,38 +3919,151 @@ impl<'id> TextEmitPlan<'id> {
         self.total_text_len
     }
 
-    pub(crate) fn incremental_slots(
-        &self,
-        members: &[Member<'_>],
-        mut slot: impl FnMut(&Member<'_>, u64, u64),
-    ) {
-        for &(i, _) in self.unique_placed.iter() {
-            let i = to_idx(i);
-            slot(&members[i], self.home[i], self.relro_at[i]);
-        }
+    pub(crate) fn unique_atom_count(&self) -> usize {
+        self.unique_placed.len()
     }
 
-    pub(crate) fn incremental_addresses(
-        &self,
-        laid: &Laid<'_, '_>,
-        mut address: impl FnMut(Target, u64),
-        mut stub: impl FnMut(Symbol, u64),
-    ) {
-        for p in laid.placed_data.iter() {
-            address(p.target, p.at);
-        }
-        if let Some((symbol, at)) = self.tls_desc {
-            address(Target { space: Space::Static, symbol }, at);
-        }
-        for (i, &(symbol, _)) in self.tls_targets.iter().enumerate() {
-            address(Target { space: Space::Tls, symbol }, self.tls_indices_at + 8 * usize_to_u64(i));
-        }
-        for (i, imp) in laid.imports.iter().enumerate() {
-            address(Target { space: Space::Outside, symbol: imp.symbol }, self.got_at + 8 * usize_to_u64(i));
-            if self.stub_at[i] != NO_STUB {
-                stub(imp.symbol, self.stub_at[i]);
+    pub(crate) fn slot_capacity(&self, len: u64) -> u64 {
+        self.incremental.slot_capacity(len)
+    }
+
+    pub(crate) fn tls_indices_at(&self) -> u64 {
+        self.tls_indices_at
+    }
+
+    fn emit_slot(
+        &self, members: &[Member<'_>], index: u32, start: usize, dst: &mut [u8],
+    ) -> Result<(), ExportError> {
+        let i = to_idx(index);
+        let m = members.get(i).ok_or(ExportError::TooLarge {
+            what: "partition code member", len: u64::from(index),
+        })?;
+        let len = m.record.code().len();
+        let capacity = self.slot_capacity(usize_to_u64(len));
+        let capacity = usize::try_from(capacity)
+            .map_err(|_| ExportError::TooLarge { what: "partition code slot", len: capacity })?;
+        let slot = dst.get_mut(start..start + capacity).ok_or(ExportError::TooLarge {
+            what: "partition code slot", len: usize_to_u64(start + capacity),
+        })?;
+        let (code, padding) = slot.split_at_mut(len);
+        let indices = self.indices.view();
+        let sites = RelocationSites {
+            target: &|t| indices.target_home(self.home.as_slice(), self.data_home.as_slice(), self.tls_desc, t),
+            got: &|sym| indices.import_of(sym).map(|i| self.got_at + 8 * usize_to_u64(i)),
+            stub: &|sym| indices.import_of(sym)
+                .and_then(|i| self.stub_at.get(i).copied()).filter(|&at| at != NO_STUB),
+            tls: &|sym| self.tls_targets.binary_search_by_key(&sym, |&(s, _)| s)
+                .ok().map(|i| self.tls_indices_at + 8 * usize_to_u64(i)),
+            veneers: self.veneers.as_slice(),
+            is_x86_64: self.is_x86_64,
+        };
+        emit_function(m.symbol, m.record, self.home[i], self.relro_at[i], code, &sites)?;
+        fill_traps(padding, self.is_x86_64);
+        Ok(())
+    }
+
+    pub(crate) fn emit_into_writer_par<R: ExportRunner, W: crate::par::BulkSliceWriter + ?Sized>(
+        &self, members: &[Member<'_>], imports: &[Import<'_>], text_at: u64, writer: &W, runner: &R,
+    ) -> Result<(), crate::par::EmitError<W::Error>> using alloc: Alloc<'_> {
+        use crate::par::{EmitError, for_each_job};
+        const SLAB: usize = 64 << 10;
+        const PARTS: usize = 64;
+        let functions = self.unique_placed.as_slice();
+        let target = self.fns_text_len.div_ceil(PARTS).max(SLAB);
+        let mut parts = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        let mut splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        splits.push(0usize);
+        let mut first = 0;
+        while first < functions.len() {
+            let base = functions[first].1;
+            let end = first + functions[first..].partition_point(|&(_, at)| at - base < target);
+            let mut room = SLAB;
+            for &(idx, _) in &functions[first..end] {
+                let member = &members[to_idx(idx)];
+                let cap = self.slot_capacity(usize_to_u64(member.record.code().len()));
+                let cap = usize::try_from(cap)
+                    .map_err(|_| ExportError::TooLarge { what: "text worker buffer", len: cap })?;
+                room = room.max(cap);
             }
+            parts.push(first..end);
+            let next = splits.last().copied().unwrap_or(0).checked_add(room)
+                .ok_or(ExportError::TooLarge { what: "text scratch slabs", len: u64::MAX })?;
+            splits.push(next);
+            first = end;
         }
+
+        let mut scratch = LinearGuard::new(
+            alloc_zeroed(splits.last().copied().unwrap_or(0)), move |v| v.drop_with(alloc),
+        );
+        let mut results = CapVec::with_capacity(parts.len());
+        for _ in parts.iter() {
+            results.push(None);
+        }
+        let ranges = parts.as_slice();
+        runner.map_splits_mut(scratch.as_mut_slice(), splits.as_slice(), results.as_mut_slice(), |part, slab| {
+            let mut base = 0;
+            let mut filled = 0;
+            for &(index, at) in &functions[ranges[part].clone()] {
+                let len = members[to_idx(index)].record.code().len();
+                let cap = self.slot_capacity(usize_to_u64(len)) as usize;
+                if filled != 0 && at - base + cap > slab.len() {
+                    writer.write_slice_at(text_at + usize_to_u64(base), &slab[..filled])
+                        .map_err(EmitError::Storage)?;
+                    filled = 0;
+                }
+                if filled == 0 {
+                    base = at;
+                }
+                let start = at - base;
+                slab[filled..start].fill(0);
+                self.emit_slot(members, index, start, slab)?;
+                filled = start + cap;
+            }
+            if filled != 0 {
+                writer.write_slice_at(text_at + usize_to_u64(base), &slab[..filled])
+                    .map_err(EmitError::Storage)?;
+            }
+            Ok::<(), EmitError<W::Error>>(())
+        });
+        let result = results.iter_mut().try_for_each(|result| {
+            result.take().ok_or(ExportError::IncompleteWorker { what: "positioned text emission" })?
+        });
+        results.free();
+        result?;
+
+        for v in self.veneers.iter() {
+            let words = [
+                adrp(STUB_ADRP_X16, v.at, v.target_addr, v.symbol)?,
+                add_lo12(VENEER_ADD_X16, v.target_addr), BR_X16, NOP,
+            ];
+            let mut bytes = [0; 16];
+            for (dst, word) in bytes.chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+            writer.write_slice_at(text_at + (v.at - self.text_at), &bytes).map_err(EmitError::Storage)?;
+        }
+        for (k, (imp, &at)) in imports.iter().zip(self.stub_at.iter()).enumerate() {
+            if at == NO_STUB {
+                continue;
+            }
+            let mut bytes = [0; 16];
+            emit_got_stub(&mut bytes, 0, at, self.got_at + 8 * usize_to_u64(k), imp.symbol, self.is_x86_64)?;
+            if self.is_x86_64 {
+                fill_traps(&mut bytes[6..], true);
+            } else {
+                write32(&mut bytes, 12, NOP);
+            }
+            writer.write_slice_at(text_at + (at - self.text_at), &bytes).map_err(EmitError::Storage)?;
+        }
+        let len = self.overflow_len as usize;
+        for_each_job(runner, len.div_ceil(SLAB), |job| {
+            let start = job * SLAB;
+            let mut slab = [0; SLAB];
+            let bytes = &mut slab[..SLAB.min(len - start)];
+            fill_trap_chunk(bytes, start, self.is_x86_64);
+            writer.write_slice_at(text_at + (self.overflow_at - self.text_at) + usize_to_u64(start), bytes)
+                .map_err(EmitError::Storage)
+        })
     }
 
     /// Directly copies every unique function's machine code, applies every ARM64/x86-64
@@ -3920,18 +4083,8 @@ impl<'id> TextEmitPlan<'id> {
             });
         };
         let unique_slice = self.unique_placed.as_slice();
-        let home_slice = self.home.as_slice();
-        let relro_slice = self.relro_at.as_slice();
-        let data_home_slice = self.data_home.as_slice();
-        let tls_targets_slice = self.tls_targets.as_slice();
-        let tls_indices_at = self.tls_indices_at;
-        let tls_desc = self.tls_desc;
-        let got_at = self.got_at;
-        let stub_at_slice = self.stub_at.as_slice();
-        let veneers_slice = self.veneers.as_slice();
-        let indices_view = self.indices.view();
         let is_x86_64 = self.is_x86_64;
-        let padded = self.padded;
+        let got_at = self.got_at;
         let fns_text_len = self.fns_text_len;
 
         // Partition `unique_placed` into balanced byte-range slices (~256 KiB each, up to 256
@@ -3980,40 +4133,14 @@ impl<'id> TextEmitPlan<'id> {
                     return Ok(());
                 };
                 for &(i, rel_off) in part_fns {
-                    let m_idx = to_idx(i);
-                    let Some(m) = members.get(m_idx) else {
-                        continue;
-                    };
-                    let (r, symbol) = (m.record, m.symbol);
-                    let at_home = home_slice.get(m_idx).copied().unwrap_or(0);
-                    let own_relro = relro_slice.get(m_idx).copied().unwrap_or(0);
-                    let start = rel_off - base_rel;
-                    let len = r.code().len();
-                    let capacity = if padded { function_slot_capacity(usize_to_u64(len)) as usize } else { len };
-                    let Some(slot) = slice.get_mut(start..start + capacity) else {
-                        return Err(ExportError::TooLarge {
-                            what: "partition code slot",
-                            len: usize_to_u64(start + capacity),
-                        });
-                    };
-                    let (code, padding) = slot.split_at_mut(len);
-                    let sites = RelocationSites {
-                        target: &|t| indices_view.target_home(home_slice, data_home_slice, tls_desc, t),
-                        got: &|sym| indices_view.import_of(sym).map(|i| got_at + 8 * usize_to_u64(i)),
-                        stub: &|sym| indices_view.import_of(sym)
-                            .and_then(|i| stub_at_slice.get(i).copied()).filter(|&at| at != NO_STUB),
-                        tls: &|sym| tls_targets_slice.binary_search_by_key(&sym, |&(s, _)| s)
-                            .ok().map(|i| tls_indices_at + 8 * usize_to_u64(i)),
-                        veneers: veneers_slice,
-                        is_x86_64,
-                    };
-                    emit_function(symbol, r, at_home, own_relro, code, &sites)?;
-                    fill_traps(padding, is_x86_64);
+                    self.emit_slot(members, i, rel_off - base_rel, slice)?;
                 }
                 Ok(())
             });
         }
-        let result = part_results.iter().copied().flatten().try_for_each(|res| res);
+        let result = part_results.iter_mut().try_for_each(|result| {
+            result.take().ok_or(ExportError::IncompleteWorker { what: "contiguous text emission" })?
+        });
         part_results.free();
         splits.free();
         part_fn_ranges.free();
@@ -4035,20 +4162,30 @@ impl<'id> TextEmitPlan<'id> {
             }
             let word = got_at + 8 * usize_to_u64(k);
             let x = at - self.text_at;
-            let stub = imp.symbol;
+            emit_got_stub(text, x, at, word, imp.symbol, is_x86_64)?;
             if is_x86_64 {
-                let x_usize = usize::try_from(x).map_err(|_| ExportError::TooLarge { what: "x86-64 stub offset", len: x })?;
-                let stub_bytes: [u8; 16] = [0xFF, 0x25, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
-                if let Some(slot) = text.get_mut(x_usize..x_usize + 16) {
-                    slot.copy_from_slice(&stub_bytes);
+                let start = x as usize;
+                if let Some(padding) = text.get_mut(start + 6..start + 16) {
+                    fill_traps(padding, true);
                 }
-                let disp = x64_disp32(at + 6, word, 0, stub)?;
-                write32(text, x + 2, disp);
             } else {
-                write32(text, x, adrp(STUB_ADRP_X16, at, word, stub)?);
-                write32(text, x + 4, ldr_lo12(STUB_LDR_X16, word));
-                write32(text, x + 8, BR_X16);
                 write32(text, x + 12, NOP);
+            }
+        }
+        if self.overflow_len != 0 {
+            let offset = self.overflow_at - self.text_at;
+            let start = usize::try_from(offset)
+                .map_err(|_| ExportError::TooLarge { what: "overflow arena offset", len: offset })?;
+            let end = offset + self.overflow_len;
+            let end = usize::try_from(end)
+                .map_err(|_| ExportError::TooLarge { what: "overflow arena end", len: end })?;
+            let arena = &mut text[start..end];
+            if arena.len() >= MIN_PAR_TEXT_BYTES {
+                runner.for_each_chunk_mut(arena, 16 << 10, |start, chunk| {
+                    fill_trap_chunk(chunk, start, is_x86_64);
+                });
+            } else {
+                fill_traps(arena, is_x86_64);
             }
         }
         Ok(())
@@ -4085,7 +4222,7 @@ fn plan_a64_veneers(
     imports: &[Import<'_>],
     indices_view: FastIndicesView<'_>,
     text_at: u64,
-    padded: bool,
+    incremental: IncrementalLayoutConfig,
     veneers_out: &mut CapVec<PlacedVeneer>,
 ) -> Result<u64, ExportError> using alloc: Alloc<'_> {
     let u_len = unique_placed.len();
@@ -4110,7 +4247,7 @@ fn plan_a64_veneers(
     for u_idx in 0..u_len {
         let member_idx = to_idx(unique_placed[u_idx].0);
         let code_len = u64::try_from(members[member_idx].record.code().len()).unwrap_or(u64::MAX);
-        let aligned_len = if padded { function_slot_capacity(code_len) } else { up(code_len, CODE_ALIGN_BYTES) };
+        let aligned_len = up(incremental.slot_capacity(code_len), CODE_ALIGN_BYTES);
         if chunk_bytes > 0 && chunk_bytes.saturating_add(aligned_len) > A64_VENEER_CHUNK_BYTES {
             chunk_ranges.push((chunk_start, u_idx));
             chunk_start = u_idx;
@@ -4155,7 +4292,7 @@ fn plan_a64_veneers(
                     .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
                 *item = (member_idx, aligned_usize);
                 home[to_idx(member_idx)] = at;
-                cursor = aligned + if padded { function_slot_capacity(code_len) } else { code_len };
+                cursor = aligned + incremental.slot_capacity(code_len);
             }
             let isl = c + 1;
             if island_count[isl] > 0 {
@@ -4308,7 +4445,6 @@ fn plan_a64_veneers(
 /// `(Laid, TextEmitPlan)` WITHOUT allocating or touching the `__text` byte buffer yet so Mach-O
 /// and ELF writers can direct-write machine code + relocations straight into the final output
 /// buffer in parallel (zero double-copy, 100% bit-for-bit deterministic — Rule 25).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     members: &[Member<'r>],
     data: &[Data<'r>],
@@ -4319,7 +4455,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     tls_plan: Option<TlsPlan>,
     init_plan: InitPlan<'_, 'r>,
     is_x86_64: bool,
-    padded: bool,
+    incremental: IncrementalLayoutConfig,
     _balloc: &BrandedAlloc<'id, Alloc<'a>>,
     runner: &R,
     times: &mut ExportLinkTimes,
@@ -4354,7 +4490,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     // Parallel 256-way radix ICF folding (canonical lowest-`pos` representative, verified by `same`).
     let t_fold = runner.now_ns();
     let rep = LinearGuard::new(
-        if padded {
+        if incremental.enabled {
             let mut ids = CapVec::with_capacity(n);
             for i in 0..n {
                 ids.push(to_u32(i));
@@ -4371,8 +4507,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     let t_reloc = runner.now_ns();
     let order_slice = order.as_slice();
     let rep_slice = rep.as_slice();
-    let mut aligned_sizes = CapVec::from_elem(0u64, n);
-    let mut raw_lens = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
+    let mut aligned_sizes = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     runner.for_each_chunk_mut(aligned_sizes.as_mut_slice(), 256, |start, chunk| {
         for (k, slot) in chunk.iter_mut().enumerate() {
             let pos = start + k;
@@ -4380,21 +4515,16 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                 && let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx)))
             {
                 let code_len = usize_to_u64(m.record.code().len());
-                *slot = if padded { function_slot_capacity(code_len) } else { up(code_len, 16) };
+                *slot = if incremental.enabled { incremental.slot_capacity(code_len) } else { up(code_len, 16) };
             }
         }
     });
-    runner.for_each_chunk_mut(raw_lens.as_mut_slice(), 256, |start, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let pos = start + k;
-            if let Some(m) = order_slice.get(pos).and_then(|&idx| members.get(to_idx(idx))) {
-                *slot = usize_to_u64(m.record.code().len());
-            }
-        }
-    });
-    let mut aligned_offsets = CapVec::from_elem(0u64, n);
-    let _total_aligned = parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner);
-    aligned_sizes.free();
+    let mut aligned_offsets = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
+    let total_aligned = parallel_prefix_sum_u64(aligned_sizes.as_slice(), aligned_offsets.as_mut_slice(), runner);
+    LinearGuard::dismiss(aligned_sizes).free();
+    if total_aligned > IMAGE_LIMIT.saturating_sub(up(plan.text_at, 16)) {
+        return Err(ExportError::TooLarge { what: "the function slots", len: total_aligned });
+    }
     let first_pad = up(plan.text_at, 16) - plan.text_at;
 
     // Parallel `pos_home` for every unique position, then parallel `Placed` for every position.
@@ -4410,9 +4540,8 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             }
         }
     });
-    aligned_offsets.free();
+    LinearGuard::dismiss(aligned_offsets).free();
     let pos_home_slice = pos_home.as_slice();
-    let raw_lens_slice = raw_lens.as_slice();
     let mut placed = LinearGuard::new(
         CapVec::from_elem(Placed { symbol: Symbol([0; 32]), at: 0, len: 0, tier: None, folded: false }, n),
         move |v| v.drop_with(alloc),
@@ -4429,14 +4558,14 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             let r = to_idx(r_u32);
             let folded = r != pos;
             let at = pos_home_slice.get(r).copied().unwrap_or(0);
-            let len = raw_lens_slice.get(pos).copied().unwrap_or(0);
+            let len = usize_to_u64(m.record.code().len());
             *slot = Placed { symbol: m.symbol, at, len, tier: m.tier, folded };
         }
     });
 
     let mut home = LinearGuard::new(CapVec::from_elem(0u64, n), move |v| v.drop_with(alloc));
     let mut unique_placed = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
-    let mut text_cursor = 0u64;
+    let mut text_cursor = if incremental.enabled { first_pad + total_aligned } else { 0 };
     for (pos, (&i, &r_u32)) in order.iter().zip(rep.iter()).enumerate() {
         let r = to_idx(r_u32);
         let at = pos_home.get(r).copied().unwrap_or(0);
@@ -4448,11 +4577,11 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             let aligned_usize = usize::try_from(aligned)
                 .map_err(|_| ExportError::TooLarge { what: "the code region", len: aligned })?;
             unique_placed.push((i, aligned_usize));
-            let len = raw_lens.get(pos).copied().unwrap_or(0);
-            text_cursor = aligned + if padded { function_slot_capacity(len) } else { len };
+            if !incremental.enabled {
+                text_cursor = aligned + placed[pos].len;
+            }
         }
     }
-    LinearGuard::dismiss(raw_lens).free();
     LinearGuard::dismiss(pos_home).free();
     let mut fns_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
@@ -4569,34 +4698,67 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             imports.as_slice(),
             indices.view(),
             plan.text_at,
-            padded,
+            incremental,
             &mut veneers,
         )?;
-        fns_text_len = unique_placed.last().map_or(0, |&(i, rel_off)| {
-            let len = members[to_idx(i)].record.code().len();
-            rel_off.saturating_add(if padded { function_slot_capacity(usize_to_u64(len)) as usize } else { len })
-        });
+        if let Some(&(i, rel_off)) = unique_placed.last() {
+            let len = incremental.slot_capacity(usize_to_u64(members[to_idx(i)].record.code().len()));
+            let end = usize_to_u64(rel_off).saturating_add(len);
+            fns_text_len = usize::try_from(end)
+                .map_err(|_| ExportError::TooLarge { what: "the code region", len: end })?;
+        }
     }
+    let (overflow_at, overflow_len) = if incremental.enabled {
+        let at = up(plan.text_at + text_cursor, 16);
+        let requested = if incremental.overflow_pool_bytes == 0 {
+            (usize_to_u64(fns_text_len) / 4).max(65_536)
+        } else {
+            incremental.overflow_pool_bytes
+        };
+        if requested > IMAGE_LIMIT {
+            return Err(ExportError::TooLarge { what: "the overflow arena", len: requested });
+        }
+        let len = up(requested, 16);
+        text_cursor = at + len - plan.text_at;
+        (at, len)
+    } else {
+        (0, 0)
+    };
     let veneer_count = u32::try_from(veneers.len())
         .map_err(|_| ExportError::TooLarge { what: "AArch64 range-extension veneers", len: u64::MAX })?;
     let total_text_len = usize::try_from(text_cursor)
         .map_err(|_| ExportError::TooLarge { what: "the code region", len: text_cursor })?;
     let text_end = plan.text_at + text_cursor;
+    if text_end > IMAGE_LIMIT {
+        return Err(ExportError::TooLarge { what: "the code region", len: text_end });
+    }
+    let fn_got_count = if incremental.enabled { n } else { 0 };
 
     let mut regions = LinearGuard::new(
-        lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), tls_plan, init_plan, text_end, plan, tail)?,
+        lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), fn_got_count, tls_plan, init_plan, text_end, plan, tail)?,
         move |v| { with alloc = alloc { v.free(); } },
     );
     times.reloc_ns = runner.now_ns().saturating_sub(t_reloc);
 
     // Every word the loader fixes: the GOT's, `Abs64` relro relocs, `words()`, and data's.
     let t_fixups = runner.now_ns();
-    let mut fixups = LinearGuard::new(CapVec::with_capacity(imports.len()), move |v| v.drop_with(alloc));
+    let mut fixups = LinearGuard::new(CapVec::with_capacity(imports.len() + fn_got_count), move |v| v.drop_with(alloc));
     for k in 0..imports.len() {
         let k_u64 = u64::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: u64::MAX })?;
         let k_u32 = u32::try_from(k).map_err(|_| ExportError::TooLarge { what: "GOT import index", len: k_u64 })?;
         fixups.push(Fixup { at: regions.got_at + 8 * k_u64, to: FixTo::Bind { import: k_u32 } });
     }
+    let fn_got_at = if fn_got_count > 0 {
+        let start = regions.got_at + 8 * usize_to_u64(imports.len());
+        for (k, &member) in by_symbol.iter().enumerate() {
+            let at = start + 8 * usize_to_u64(k);
+            let target = home[to_idx(member)];
+            fixups.push(Fixup { at, to: FixTo::Rebase { target } });
+        }
+        start
+    } else {
+        0
+    };
     {
         let indices_view = indices.view();
         let home_slice = home.as_slice();
@@ -4670,6 +4832,10 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         LinearGuard::dismiss(placed),
     )?;
     laid.veneers = veneer_count;
+    laid.overflow_at = overflow_at;
+    laid.overflow_len = overflow_len;
+    laid.fn_got_at = fn_got_at;
+    laid.fn_got_count = fn_got_count;
     times.fixups_ns = runner.now_ns().saturating_sub(t_fixups);
     let text_plan = TextEmitPlan {
         _brand: core::marker::PhantomData,
@@ -4685,7 +4851,11 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         fns_text_len,
         total_text_len,
         is_x86_64,
-        padded,
+        incremental,
+        overflow_at,
+        overflow_len,
+        fn_got_at,
+        fn_got_count,
         stub_at: LinearGuard::dismiss(stub_at),
         veneers: LinearGuard::dismiss(veneers),
         indices: LinearGuard::dismiss(indices),
@@ -4696,7 +4866,6 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
 /// Parallel [`lay_out_with_tls`]: unified `bzcode10` (`RecordView`) layout engine supporting
 /// AArch64 and System V AMD64, materializing `Laid::text` via [`lay_out_plan_par`] +
 /// [`TextEmitPlan::emit_into_par`] (100% bit-for-bit identical regardless of worker count, Rule 25).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     members: &[Member<'r>],
     data: &[Data<'r>],
@@ -4713,7 +4882,7 @@ pub(crate) fn lay_out_with_tls_par<'a, 'r, R: ExportRunner>(
     with_brand(|brand| {
         let balloc = BrandedAlloc::new(alloc, brand);
         let (laid, text_plan) = lay_out_plan_par(
-            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, false, &balloc, runner, times,
+            members, data, entry, profile, plan, tail, tls_plan, init_plan, is_x86_64, IncrementalLayoutConfig::COMPACT, &balloc, runner, times,
         )?;
         let laid = LinearGuard::new(laid, move |v| { with alloc = alloc { v.free(); } });
         let text_plan = LinearGuard::new(text_plan, move |v| { with alloc = alloc { v.free(); } });
@@ -4736,15 +4905,18 @@ const SLOT_TABLE_CHECKSUM_DOMAIN: &str = "blaze-export slot table blzslt01";
 
 /// Canonical magic header for serialized [`SlotTable`] binaries (`BLZSLT01`).
 pub const SLOT_TABLE_MAGIC: &[u8; 8] = b"BLZSLT01";
-const SLOT_TABLE_VERSION: u32 = 1;
+const SLOT_TABLE_VERSION: u32 = 3;
 const SLOT_TABLE_FLAG_HAS_META: u32 = 1;
-const SLOT_TABLE_HEADER_LEN: usize = 236;
+const SLOT_TABLE_FLAG_INCREMENTAL_PADDED: u32 = 2;
+const SLOT_TABLE_HEADER_LEN: usize = 364;
 const SLOT_TABLE_CHECKSUM_LEN: usize = 32;
-const SLOT_ENTRY_WIRE_LEN: usize = 90;
-const SLOT_META_WIRE_LEN: usize = 74;
+const SLOT_ENTRY_WIRE_LEN: usize = 130;
+const SLOT_META_WIRE_LEN: usize = 106;
 const GOT_SLOT_WIRE_LEN: usize = 33;
 const DATA_HOME_WIRE_LEN: usize = 41;
 const TLS_SYM_WIRE_LEN: usize = 32;
+const FREE_HOLE_WIRE_LEN: usize = 16;
+const STUB_HOME_WIRE_LEN: usize = 40;
 
 /// Why encoding or decoding a canonical `BLZSLT01` [`SlotTable`] failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4765,6 +4937,8 @@ pub enum SlotTableCodecError {
     InvalidSpaceTag { tag: u8 },
     /// A table expected to be strictly sorted ascending had an out-of-order or duplicate key.
     UnsortedOrDuplicate { table: &'static str },
+    /// Arena, hole or slot geometry is inconsistent with the image.
+    InvalidRange { what: &'static str },
     /// A table count or encoded byte length overflowed `u32` / `usize`.
     TooLarge { what: &'static str },
 }
@@ -4791,6 +4965,9 @@ impl core::fmt::Display for SlotTableCodecError {
             }
             SlotTableCodecError::UnsortedOrDuplicate { table } => {
                 write!(f, "BLZSLT01 slot table {table} entries are unsorted or duplicated")
+            }
+            SlotTableCodecError::InvalidRange { what } => {
+                write!(f, "BLZSLT01 slot table has an invalid {what} range")
             }
             SlotTableCodecError::TooLarge { what } => {
                 write!(f, "BLZSLT01 slot table {what} exceeds representable size")
@@ -4861,6 +5038,14 @@ pub struct SlotEntry {
     pub code_len: u64,
     /// Total aligned slot capacity in bytes (distance to next unique placed slot or end of `__text`).
     pub slot_cap: u64,
+    /// Entry point used by callers and data relocations for the full lifetime of the image.
+    pub home_at: u64,
+    pub home_cap: u64,
+    /// Image offset of the function's local GOT cell, or zero in a compact image.
+    pub got_at: u64,
+    /// File offset of the ELF GOT cell's RELATIVE relocation, or zero if absent.
+    pub rela_at: u64,
+    pub relro_at: u64,
     /// Whether this symbol was folded onto another identical record in the baseline layout.
     pub folded: bool,
     /// `true` iff 2 or more distinct symbols share physical slot `at` (refused on edit so patching
@@ -4886,12 +5071,77 @@ pub struct SlotMeta {
     pub record_digest: [u8; 32],
     /// BLAKE3 digest of `CodeView::frame()` and `CodeView::pad(..)` unwind metadata.
     pub unwind_digest: [u8; 32],
+    pub relro_digest: [u8; 32],
     /// Original full-link code length (the FDE `pc_range` when `has_lsda` is true).
     pub baseline_code_len: u64,
     /// `true` iff this function has landing pads (`unwind.frame().is_some() && unwind.lands()`).
     pub has_lsda: bool,
+    pub has_unwind: bool,
+    /// Full-link relocations from other atoms can reference an address inside this body.
+    pub has_interior_incoming: bool,
     /// `true` iff this slot is a user function (`tier.is_some()`), `false` for export-made start records.
     pub is_user_fn: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum PatchCommitState {
+    Clean = 0,
+    InProgress = 1,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FreeHole {
+    pub at: u64,
+    pub cap: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct IncrementalSlotState {
+    platform: Platform,
+    incremental_padded: bool,
+    commit_state: PatchCommitState,
+    generation: u64,
+    image_len: u64,
+    file_stamp: FileStamp,
+    overflow_at: u64,
+    overflow_cursor: u64,
+    overflow_end: u64,
+    fn_got_at: u64,
+    fn_got_rela_at: u64,
+}
+
+impl IncrementalSlotState {
+    fn from_laid(laid: &Laid<'_, '_>) -> Self {
+        Self {
+            platform: match laid.page {
+                crate::elf::PAGE => Platform::LinuxArm64,
+                crate::elf::PAGE_X86_64 => Platform::LinuxX86_64,
+                _ => Platform::MacosArm64,
+            },
+            incremental_padded: laid.overflow_len != 0,
+            commit_state: PatchCommitState::Clean,
+            generation: 0,
+            image_len: 0,
+            file_stamp: FileStamp::default(),
+            overflow_at: laid.overflow_at,
+            overflow_cursor: laid.overflow_at,
+            overflow_end: laid.overflow_at + laid.overflow_len,
+            fn_got_at: laid.fn_got_at,
+            fn_got_rela_at: 0,
+        }
+    }
 }
 
 /// Compact, deterministic snapshot of a baseline [`Laid`] image's section geometry, non-text
@@ -4915,11 +5165,12 @@ pub struct SlotTable<'a> {
     user_fn_count: u32,
     bound_imports: u32,
     eh_functions: u32,
+    incremental: IncrementalSlotState,
     rows: SlotRowsGuard<'a>,
 }
 
 // The external SlotTable API owns its rows and releases them on Drop. Keep the
-// allocator at that boundary, once for all five allocator-free buffers.
+// allocator at that boundary, once for all allocator-free buffers.
 #[derive(PartialEq, Eq)]
 #[blaze::linear]
 struct SlotRows {
@@ -4928,6 +5179,8 @@ struct SlotRows {
     got_imports: CapVec<GotSlot>,
     data_homes: CapVec<PlacedData>,
     tls_symbols: CapVec<Symbol>,
+    free_holes: CapVec<FreeHole>,
+    stub_homes: CapVec<(Symbol, u64)>,
 }
 
 type SlotRowsGuard<'a> = LinearGuard<(SlotRows, Alloc<'a>), fn((SlotRows, Alloc<'a>))>;
@@ -4946,6 +5199,8 @@ impl SlotRows {
             got_imports: CapVec::new(),
             data_homes: CapVec::new(),
             tls_symbols: CapVec::new(),
+            free_holes: CapVec::new(),
+            stub_homes: CapVec::new(),
         };
         let release: fn((Self, Alloc<'a>)) = Self::release;
         let mut guarded = LinearGuard::new((rows, alloc), release);
@@ -4959,13 +5214,15 @@ impl SlotRows {
 
     fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
         let (rows, alloc) = owned;
-        let Self { slots, slot_meta, got_imports, data_homes, tls_symbols } = rows;
+        let Self { slots, slot_meta, got_imports, data_homes, tls_symbols, free_holes, stub_homes } = rows;
         with alloc = alloc {
             slots.free();
             slot_meta.free();
             got_imports.free();
             data_homes.free();
             tls_symbols.free();
+            free_holes.free();
+            stub_homes.free();
         }
     }
 }
@@ -4989,6 +5246,7 @@ impl PartialEq for SlotTable<'_> {
             && self.user_fn_count == other.user_fn_count
             && self.bound_imports == other.bound_imports
             && self.eh_functions == other.eh_functions
+            && self.incremental == other.incremental
             && self.rows.0 == other.rows.0
     }
 }
@@ -5015,11 +5273,14 @@ impl core::fmt::Debug for SlotTable<'_> {
             .field("user_fn_count", &self.user_fn_count)
             .field("bound_imports", &self.bound_imports)
             .field("eh_functions", &self.eh_functions)
+            .field("incremental", &self.incremental)
             .field("slots", &self.rows.0.slots.as_slice())
             .field("slot_meta", &self.rows.0.slot_meta.as_slice())
             .field("got_imports", &self.rows.0.got_imports.as_slice())
             .field("data_homes", &self.rows.0.data_homes.as_slice())
             .field("tls_symbols", &self.rows.0.tls_symbols.as_slice())
+            .field("free_holes", &self.rows.0.free_holes.as_slice())
+            .field("stub_homes", &self.rows.0.stub_homes.as_slice())
             .finish()
     }
 }
@@ -5053,6 +5314,43 @@ pub(crate) fn hash_record_unwind(record: RecordView<'_>) -> [u8; 32] {
 pub(crate) fn record_has_lsda(record: RecordView<'_>) -> bool {
     record.unwind_frame().is_some()
         && (0..record.unwind_rows()).any(|i| record.unwind_row(i).action != blaze_code::unwind::Action::Continue)
+}
+
+pub(crate) fn hash_record_relro(record: RecordView<'_>) -> [u8; 32] {
+    fn hash_target(h: &mut Hasher, record: RecordView<'_>, idx: u32) {
+        match idx {
+            OWN_RELRO => { h.update(&[0]); }
+            OWN_CODE => { h.update(&[1]); }
+            _ => {
+                let target = record.target(to_idx(idx));
+                h.update(&[2]);
+                h.update(&space_tag(target.space).to_le_bytes());
+                h.update(&target.symbol.0);
+            }
+        }
+    }
+
+    let mut h = Hasher::new("blaze-export delta fn relro 1");
+    h.update(&usize_to_u64(record.relro().len()).to_le_bytes());
+    h.update(record.relro());
+    for i in 0..record.words() {
+        let word = record.word(i);
+        h.update(&[0]);
+        h.update(&word.at.to_le_bytes());
+        h.update(&word.addend.to_le_bytes());
+        hash_target(&mut h, record, word.target);
+    }
+    for i in 0..record.relocs() {
+        let reloc = record.reloc(i);
+        if reloc.in_relro {
+            h.update(&[1]);
+            h.update(&reloc.at.to_le_bytes());
+            h.update(&reloc_kind_tag(reloc.kind).to_le_bytes());
+            h.update(&reloc.addend.to_le_bytes());
+            hash_target(&mut h, record, reloc.target);
+        }
+    }
+    h.finish().0
 }
 
 fn hash_non_text_laid(laid: &Laid<'_, '_>, aux_digest: [u8; 32]) -> [u8; 32] {
@@ -5159,6 +5457,10 @@ impl<'a> SlotReader<'a> {
         Ok(u64::from_le_bytes(arr))
     }
 
+    fn i64(&mut self) -> Result<i64, SlotTableCodecError> {
+        Ok(i64::from_le_bytes(self.u64()?.to_le_bytes()))
+    }
+
     fn bytes16(&mut self) -> Result<[u8; 16], SlotTableCodecError> {
         let s = self.take(16)?;
         <[u8; 16]>::try_from(s).map_err(|_| SlotTableCodecError::Truncated { need: self.pos, have: self.bytes.len() })
@@ -5229,6 +5531,38 @@ fn slot_address_counts(placed: &[Placed]) -> CapVec<(u64, u32)> using alloc: All
     counts
 }
 
+fn mark_interior_incoming(laid: &Laid<'_, '_>, members: &[Member<'_>], paired: &mut [(SlotEntry, SlotMeta)]) {
+    let mut mark = |symbol| {
+        if let Ok(i) = paired.binary_search_by_key(&symbol, |(entry, _)| entry.symbol) {
+            paired[i].1.has_interior_incoming = true;
+        }
+    };
+    for member in members {
+        let record = member.record;
+        for i in 0..record.relocs() {
+            let reloc = record.reloc(i);
+            let entry_addend = if matches!(reloc.kind, RelocKind::Pc32 | RelocKind::GotPc32) { -4 } else { 0 };
+            if reloc.addend != entry_addend
+                && let Some(target) = named(&record, reloc.target)
+                && target.space == Space::Func
+            {
+                mark(target.symbol);
+            }
+        }
+    }
+    // Padded layouts have unique homes in strictly increasing placement order.
+    for fixup in laid.fixups.iter() {
+        if let FixTo::Rebase { target } = fixup.to {
+            let end = laid.placed.partition_point(|p| p.at < target);
+            if let Some(p) = end.checked_sub(1).and_then(|i| laid.placed.get(i))
+                && target < p.at + p.len
+            {
+                mark(p.symbol);
+            }
+        }
+    }
+}
+
 impl<'a> SlotTable<'a> {
     /// Captures the fixed aligned slot table and non-text digest from a baseline [`Laid`] image.
     /// `aux_digest` covers writer-owned non-text metadata (EH tables, symbol table / names,
@@ -5278,6 +5612,11 @@ impl<'a> SlotTable<'a> {
                     at: p.at,
                     code_len: p.len,
                     slot_cap,
+                    home_at: p.at,
+                    home_cap: slot_cap,
+                    got_at: 0,
+                    rela_at: 0,
+                    relro_at: 0,
                     folded: p.folded,
                     shared_slot: count > 1,
                     code_digest: hash_fn_code(code_slice),
@@ -5311,22 +5650,33 @@ impl<'a> SlotTable<'a> {
             user_fn_count: 0,
             bound_imports: u32::try_from(laid.imports.len()).unwrap_or(u32::MAX),
             eh_functions: 0,
+            incremental: IncrementalSlotState::from_laid(laid),
             rows,
         })
     }
 
-    /// Captures a complete Mach-O delta [`SlotTable`] from a full export, reading relocated code
-    /// bytes from `text_bytes` (which may be `&out[text_at..text_end]` in direct-write mode or
-    /// `laid.text.as_slice()`).
-    pub(crate) fn from_laid_with_context_and_text(
+    /// Captures the baseline using bounded reads of relocated function bodies.
+    pub(crate) fn from_laid_with_context_and_reader<E>(
         laid: &Laid<'_, '_>,
-        text_bytes: &[u8],
         members: &[Member<'_>],
         ctx: &SlotExportContext<'_>,
-    ) -> Result<SlotTable<'a>, ExportError> using alloc: Alloc<'a> {
-        let text_len = u64::try_from(text_bytes.len())
-            .map_err(|_| ExportError::TooLarge { what: "SlotTable __text length", len: u64::MAX })?;
+        text_plan: &TextEmitPlan<'_>,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), crate::par::EmitError<E>>,
+    ) -> Result<SlotTable<'a>, crate::par::EmitError<E>> using alloc: Alloc<'a> {
+        let text_len = usize_to_u64(text_plan.total_text_len());
+        let mut scratch = [0; 16 << 10];
         let text_end = laid.text_at.saturating_add(text_len);
+        let functions_end = text_plan.stub_at.iter().copied()
+            .filter(|&at| at != NO_STUB)
+            .min()
+            .unwrap_or(text_end);
+        let mut veneer_ats = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+        if laid.overflow_len == 0 {
+            for veneer in text_plan.veneers.iter() {
+                veneer_ats.push(veneer.at);
+            }
+            veneer_ats.sort_unstable();
+        }
 
         let unique_ats = slot_address_counts(&laid.placed);
         let unique_ats = LinearGuard::new(unique_ats, move |values| values.drop_with(alloc));
@@ -5337,29 +5687,35 @@ impl<'a> SlotTable<'a> {
             let member_idx = usize::try_from(member_idx_u32)
                 .map_err(|_| ExportError::EhNoRecord { symbol: p.symbol })?;
             let member = members.get(member_idx).ok_or(ExportError::EhNoRecord { symbol: p.symbol })?;
-            let rel_u64 = p
-                .at
-                .checked_sub(laid.text_at)
-                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
-            let rel = usize::try_from(rel_u64)
-                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
-            let len_usize = usize::try_from(p.len)
-                .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
-            let end_usize = rel
-                .checked_add(len_usize)
-                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
-            let code_slice = text_bytes
-                .get(rel..end_usize)
-                .ok_or(ExportError::WordOutside { from: p.symbol, at: p.at })?;
+            if p.at < laid.text_at || p.at.checked_add(p.len).is_none_or(|end| end > text_end) {
+                return Err(ExportError::WordOutside { from: p.symbol, at: p.at }.into());
+            }
+            let mut hash = Hasher::new(DELTA_CODE_DOMAIN);
+            hash.update(&p.len.to_le_bytes());
+            let mut pos = 0;
+            while pos < p.len {
+                let count = (p.len - pos).min(usize_to_u64(scratch.len())) as usize;
+                let bytes = &mut scratch[..count];
+                read(p.at + pos, bytes)?;
+                hash.update(bytes);
+                pos += usize_to_u64(count);
+            }
+            let code_digest = hash.finish().0;
 
             let idx = unique_ats
                 .binary_search_by_key(&p.at, |&(at, _)| at)
                 .map_err(|_| ExportError::WordOutside { from: p.symbol, at: p.at })?;
             let count = unique_ats.get(idx).map_or(1, |&(_, c)| c);
-            let next_at = unique_ats
-                .get(idx.saturating_add(1))
-                .map_or(text_end, |&(at, _)| at);
-            let slot_cap = next_at.saturating_sub(p.at);
+            let slot_cap = if laid.overflow_len != 0 {
+                text_plan.slot_capacity(p.len)
+            } else {
+                // In compact images, the body may end at an island or an import stub before
+                // the next function. Never count that executable island as spare capacity.
+                let next_at = unique_ats.get(idx.saturating_add(1)).map_or(text_end, |&(at, _)| at);
+                let next_veneer = veneer_ats.get(veneer_ats.partition_point(|&at| at <= p.at))
+                    .copied().unwrap_or(text_end);
+                next_at.min(next_veneer).min(functions_end).saturating_sub(p.at)
+            };
 
             let is_user_fn = member.tier.is_some();
             if is_user_fn {
@@ -5370,9 +5726,14 @@ impl<'a> SlotTable<'a> {
                 at: p.at,
                 code_len: p.len,
                 slot_cap,
+                home_at: p.at,
+                home_cap: slot_cap,
+                got_at: 0,
+                rela_at: 0,
+                relro_at: text_plan.relro_at[member_idx],
                 folded: p.folded,
                 shared_slot: count > 1,
-                code_digest: hash_fn_code(code_slice),
+                code_digest,
             };
             let record_digest = ctx
                 .raw_record_digests
@@ -5381,25 +5742,46 @@ impl<'a> SlotTable<'a> {
             let meta = SlotMeta {
                 record_digest,
                 unwind_digest: hash_record_unwind(member.record),
+                relro_digest: hash_record_relro(member.record),
                 baseline_code_len: p.len,
                 has_lsda: record_has_lsda(member.record),
+                has_unwind: member.record.unwind_frame().is_some() || member.record.unwind_rows() != 0,
+                has_interior_incoming: false,
                 is_user_fn,
             };
             paired.push((entry, meta));
         }
         paired.sort_unstable_by(|a, b| a.0.symbol.cmp(&b.0.symbol));
+        if laid.overflow_len != 0 {
+            mark_interior_incoming(laid, members, &mut paired);
+        }
 
         let mut rows = SlotRows::guarded(
             paired.len(), paired.len(), laid.imports.len(), laid.placed_data.len(), ctx.tls_symbols.len(),
         );
-        for (entry, meta) in paired.iter() {
-            rows.0.slots.push(*entry);
+        for (i, (entry, meta)) in paired.iter().enumerate() {
+            let mut entry = *entry;
+            if text_plan.fn_got_count != 0 {
+                entry.got_at = text_plan.fn_got_at + 8 * usize_to_u64(i);
+            }
+            rows.0.slots.push(entry);
             rows.0.slot_meta.push(*meta);
         }
         for imp in laid.imports.iter() {
             rows.0.got_imports.push(GotSlot { symbol: imp.symbol, weak: imp.weak });
         }
         rows.0.data_homes.extend_from_slice(laid.placed_data.as_slice());
+        if let Some((symbol, at)) = text_plan.tls_desc {
+            let target = Target { space: Space::Static, symbol };
+            if let Err(i) = rows.0.data_homes.binary_search_by_key(&target, |row| row.target) {
+                rows.0.data_homes.insert_shift(i, PlacedData { target, at });
+            }
+        }
+        for (imp, &at) in laid.imports.iter().zip(text_plan.stub_at.iter()) {
+            if at != NO_STUB {
+                rows.0.stub_homes.push((imp.symbol, at));
+            }
+        }
         rows.0.tls_symbols.extend_from_slice(ctx.tls_symbols);
         rows.0.tls_symbols.sort_unstable();
         dedup_by(&mut rows.0.tls_symbols, |a, b| a == b);
@@ -5422,6 +5804,7 @@ impl<'a> SlotTable<'a> {
             user_fn_count,
             bound_imports: ctx.bound_imports,
             eh_functions: ctx.eh_functions,
+            incremental: IncrementalSlotState::from_laid(laid),
             rows,
         })
     }
@@ -5437,6 +5820,8 @@ impl<'a> SlotTable<'a> {
         let got_len = u32::try_from(self.rows.0.got_imports.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "GOT count" })?;
         let data_len = u32::try_from(self.rows.0.data_homes.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "data homes count" })?;
         let tls_len = u32::try_from(self.rows.0.tls_symbols.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "TLS count" })?;
+        let holes_len = u32::try_from(self.rows.0.free_holes.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "free holes count" })?;
+        let stubs_len = u32::try_from(self.rows.0.stub_homes.len()).map_err(|_| SlotTableCodecError::TooLarge { what: "stub homes count" })?;
 
         let slots_bytes = self.rows.0.slots.len().checked_mul(SLOT_ENTRY_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "slots bytes" })?;
         let meta_bytes = if has_meta {
@@ -5447,17 +5832,24 @@ impl<'a> SlotTable<'a> {
         let got_bytes = self.rows.0.got_imports.len().checked_mul(GOT_SLOT_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "GOT bytes" })?;
         let data_bytes = self.rows.0.data_homes.len().checked_mul(DATA_HOME_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "data bytes" })?;
         let tls_bytes = self.rows.0.tls_symbols.len().checked_mul(TLS_SYM_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "TLS bytes" })?;
+        let holes_bytes = self.rows.0.free_holes.len().checked_mul(FREE_HOLE_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "free holes bytes" })?;
+        let stubs_bytes = self.rows.0.stub_homes.len().checked_mul(STUB_HOME_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "stub homes bytes" })?;
         let total = SLOT_TABLE_HEADER_LEN
             .checked_add(slots_bytes)
             .and_then(|n| n.checked_add(meta_bytes))
             .and_then(|n| n.checked_add(got_bytes))
             .and_then(|n| n.checked_add(data_bytes))
             .and_then(|n| n.checked_add(tls_bytes))
+            .and_then(|n| n.checked_add(holes_bytes))
+            .and_then(|n| n.checked_add(stubs_bytes))
             .and_then(|n| n.checked_add(SLOT_TABLE_CHECKSUM_LEN))
             .ok_or(SlotTableCodecError::TooLarge { what: "total encoded length" })?;
 
         let mut out: AVec<'b, u8> = Vec::with_capacity_in(total, alloc);
-        let flags: u32 = if has_meta { SLOT_TABLE_FLAG_HAS_META } else { 0 };
+        let mut flags: u32 = if has_meta { SLOT_TABLE_FLAG_HAS_META } else { 0 };
+        if self.incremental.incremental_padded {
+            flags |= SLOT_TABLE_FLAG_INCREMENTAL_PADDED;
+        }
         out.extend_from_slice(SLOT_TABLE_MAGIC);
         out.extend_from_slice(&SLOT_TABLE_VERSION.to_le_bytes());
         out.extend_from_slice(&flags.to_le_bytes());
@@ -5482,6 +5874,35 @@ impl<'a> SlotTable<'a> {
         out.extend_from_slice(&got_len.to_le_bytes());
         out.extend_from_slice(&data_len.to_le_bytes());
         out.extend_from_slice(&tls_len.to_le_bytes());
+        let state = self.incremental;
+        let platform: u32 = match state.platform {
+            Platform::MacosArm64 => 0,
+            Platform::LinuxArm64 => 1,
+            Platform::LinuxX86_64 => 2,
+        };
+        let commit: u32 = match state.commit_state {
+            PatchCommitState::Clean => 0,
+            PatchCommitState::InProgress => 1,
+        };
+        out.extend_from_slice(&platform.to_le_bytes());
+        out.extend_from_slice(&commit.to_le_bytes());
+        out.extend_from_slice(&state.generation.to_le_bytes());
+        out.extend_from_slice(&state.image_len.to_le_bytes());
+        let stamp = state.file_stamp;
+        out.extend_from_slice(&stamp.dev.to_le_bytes());
+        out.extend_from_slice(&stamp.ino.to_le_bytes());
+        out.extend_from_slice(&stamp.len.to_le_bytes());
+        out.extend_from_slice(&stamp.mtime.to_le_bytes());
+        out.extend_from_slice(&stamp.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&stamp.ctime.to_le_bytes());
+        out.extend_from_slice(&stamp.ctime_nsec.to_le_bytes());
+        out.extend_from_slice(&state.overflow_at.to_le_bytes());
+        out.extend_from_slice(&state.overflow_cursor.to_le_bytes());
+        out.extend_from_slice(&state.overflow_end.to_le_bytes());
+        out.extend_from_slice(&state.fn_got_at.to_le_bytes());
+        out.extend_from_slice(&state.fn_got_rela_at.to_le_bytes());
+        out.extend_from_slice(&holes_len.to_le_bytes());
+        out.extend_from_slice(&stubs_len.to_le_bytes());
 
         for entry in self.rows.0.slots.iter() {
             let entry_flags: u8 = u8::from(entry.folded) | (u8::from(entry.shared_slot) << 1);
@@ -5489,6 +5910,11 @@ impl<'a> SlotTable<'a> {
             out.extend_from_slice(&entry.at.to_le_bytes());
             out.extend_from_slice(&entry.code_len.to_le_bytes());
             out.extend_from_slice(&entry.slot_cap.to_le_bytes());
+            out.extend_from_slice(&entry.home_at.to_le_bytes());
+            out.extend_from_slice(&entry.home_cap.to_le_bytes());
+            out.extend_from_slice(&entry.got_at.to_le_bytes());
+            out.extend_from_slice(&entry.rela_at.to_le_bytes());
+            out.extend_from_slice(&entry.relro_at.to_le_bytes());
             out.push(entry_flags);
             out.push(0);
             out.extend_from_slice(&entry.code_digest);
@@ -5496,9 +5922,13 @@ impl<'a> SlotTable<'a> {
 
         if has_meta {
             for meta in self.rows.0.slot_meta.iter() {
-                let meta_flags: u8 = u8::from(meta.has_lsda) | (u8::from(meta.is_user_fn) << 1);
+                let meta_flags: u8 = u8::from(meta.has_lsda)
+                    | (u8::from(meta.is_user_fn) << 1)
+                    | (u8::from(meta.has_unwind) << 2)
+                    | (u8::from(meta.has_interior_incoming) << 3);
                 out.extend_from_slice(&meta.record_digest);
                 out.extend_from_slice(&meta.unwind_digest);
+                out.extend_from_slice(&meta.relro_digest);
                 out.extend_from_slice(&meta.baseline_code_len.to_le_bytes());
                 out.push(meta_flags);
                 out.push(0);
@@ -5519,6 +5949,14 @@ impl<'a> SlotTable<'a> {
 
         for sym in self.rows.0.tls_symbols.iter() {
             out.extend_from_slice(&sym.0);
+        }
+        for hole in self.rows.0.free_holes.iter() {
+            out.extend_from_slice(&hole.at.to_le_bytes());
+            out.extend_from_slice(&hole.cap.to_le_bytes());
+        }
+        for &(symbol, at) in self.rows.0.stub_homes.iter() {
+            out.extend_from_slice(&symbol.0);
+            out.extend_from_slice(&at.to_le_bytes());
         }
 
         let checksum = Hasher::new(SLOT_TABLE_CHECKSUM_DOMAIN).update(out.as_slice()).finish().0;
@@ -5562,7 +6000,7 @@ impl<'a> SlotTable<'a> {
             return Err(SlotTableCodecError::UnsupportedVersion { version });
         }
         let flags = r.u32()?;
-        if (flags & !SLOT_TABLE_FLAG_HAS_META) != 0 {
+        if (flags & !(SLOT_TABLE_FLAG_HAS_META | SLOT_TABLE_FLAG_INCREMENTAL_PADDED)) != 0 {
             return Err(SlotTableCodecError::InvalidFlags { what: "header", value: flags });
         }
         let has_meta = (flags & SLOT_TABLE_FLAG_HAS_META) != 0;
@@ -5588,6 +6026,56 @@ impl<'a> SlotTable<'a> {
         let got_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "GOT count" })?;
         let data_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "data count" })?;
         let tls_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "TLS count" })?;
+        let platform = match r.u32()? {
+            0 => Platform::MacosArm64,
+            1 => Platform::LinuxArm64,
+            2 => Platform::LinuxX86_64,
+            value => return Err(SlotTableCodecError::InvalidFlags { what: "platform", value }),
+        };
+        let commit_state = match r.u32()? {
+            0 => PatchCommitState::Clean,
+            1 => PatchCommitState::InProgress,
+            value => return Err(SlotTableCodecError::InvalidFlags { what: "commit state", value }),
+        };
+        let incremental = IncrementalSlotState {
+            platform,
+            incremental_padded: (flags & SLOT_TABLE_FLAG_INCREMENTAL_PADDED) != 0,
+            commit_state,
+            generation: r.u64()?,
+            image_len: r.u64()?,
+            file_stamp: FileStamp {
+                dev: r.u64()?,
+                ino: r.u64()?,
+                len: r.u64()?,
+                mtime: r.i64()?,
+                mtime_nsec: r.i64()?,
+                ctime: r.i64()?,
+                ctime_nsec: r.i64()?,
+            },
+            overflow_at: r.u64()?,
+            overflow_cursor: r.u64()?,
+            overflow_end: r.u64()?,
+            fn_got_at: r.u64()?,
+            fn_got_rela_at: r.u64()?,
+        };
+        let holes_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "free holes count" })?;
+        let stubs_len = usize::try_from(r.u32()?).map_err(|_| SlotTableCodecError::TooLarge { what: "stub homes count" })?;
+        let text_end = text_at.checked_add(text_len).ok_or(SlotTableCodecError::InvalidRange { what: "text" })?;
+        if incremental.incremental_padded {
+            if incremental.overflow_at < text_at
+                || incremental.overflow_at > incremental.overflow_cursor
+                || incremental.overflow_cursor > incremental.overflow_end
+                || incremental.overflow_end != text_end
+                || (incremental.overflow_at | incremental.overflow_cursor | incremental.overflow_end) % 16 != 0
+            {
+                return Err(SlotTableCodecError::InvalidRange { what: "overflow arena" });
+            }
+        } else if incremental.overflow_at != 0 || incremental.overflow_cursor != 0
+            || incremental.overflow_end != 0 || incremental.fn_got_at != 0
+            || incremental.fn_got_rela_at != 0 || holes_len != 0
+        {
+            return Err(SlotTableCodecError::InvalidRange { what: "compact overflow metadata" });
+        }
 
         let slots_bytes = slots_len.checked_mul(SLOT_ENTRY_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "slots bytes" })?;
         let meta_bytes = if has_meta {
@@ -5598,12 +6086,16 @@ impl<'a> SlotTable<'a> {
         let got_bytes = got_len.checked_mul(GOT_SLOT_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "GOT bytes" })?;
         let data_bytes = data_len.checked_mul(DATA_HOME_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "data bytes" })?;
         let tls_bytes = tls_len.checked_mul(TLS_SYM_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "TLS bytes" })?;
+        let holes_bytes = holes_len.checked_mul(FREE_HOLE_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "free holes bytes" })?;
+        let stubs_bytes = stubs_len.checked_mul(STUB_HOME_WIRE_LEN).ok_or(SlotTableCodecError::TooLarge { what: "stub homes bytes" })?;
         let expected_payload = SLOT_TABLE_HEADER_LEN
             .checked_add(slots_bytes)
             .and_then(|n| n.checked_add(meta_bytes))
             .and_then(|n| n.checked_add(got_bytes))
             .and_then(|n| n.checked_add(data_bytes))
             .and_then(|n| n.checked_add(tls_bytes))
+            .and_then(|n| n.checked_add(holes_bytes))
+            .and_then(|n| n.checked_add(stubs_bytes))
             .ok_or(SlotTableCodecError::TooLarge { what: "payload length" })?;
 
         if payload_len < expected_payload {
@@ -5620,7 +6112,7 @@ impl<'a> SlotTable<'a> {
             SlotRows::guarded(slots_len, if has_meta { slots_len } else { 0 }, got_len, data_len, tls_len)
         };
         let mut prev_slot_sym: Option<Symbol> = None;
-        for _ in 0..slots_len {
+        for i in 0..slots_len {
             let symbol = r.symbol()?;
             if let Some(prev) = prev_slot_sym
                 && symbol <= prev
@@ -5631,6 +6123,41 @@ impl<'a> SlotTable<'a> {
             let at = r.u64()?;
             let code_len = r.u64()?;
             let slot_cap = r.u64()?;
+            let home_at = r.u64()?;
+            let home_cap = r.u64()?;
+            let got_at = r.u64()?;
+            let rela_at = r.u64()?;
+            let relro_at = r.u64()?;
+            let valid_slot = |at: u64, cap: u64, start: u64, end: u64| {
+                at >= start && at.checked_add(cap).is_some_and(|after| after <= end)
+            };
+            if code_len > slot_cap || !valid_slot(home_at, home_cap, text_at, text_end)
+                || !valid_slot(at, slot_cap, text_at, text_end)
+            {
+                return Err(SlotTableCodecError::InvalidRange { what: "function slot" });
+            }
+            if incremental.incremental_padded {
+                let expected_got = incremental.fn_got_at.checked_add(8 * usize_to_u64(i));
+                let expected_rela = if incremental.fn_got_rela_at == 0 {
+                    Some(0)
+                } else {
+                    incremental.fn_got_rela_at.checked_add(24 * usize_to_u64(i))
+                };
+                if got_at == 0 || Some(got_at) != expected_got || Some(rela_at) != expected_rela
+                    || got_at < const_at || got_at % 8 != 0
+                    || got_at.checked_add(8).is_none_or(|end| end > incremental.image_len)
+                    || (platform.is_linux() && (rela_at == 0 || rela_at.checked_add(24).is_none_or(|end| end > incremental.image_len)))
+                    || (!platform.is_linux() && rela_at != 0)
+                    || !valid_slot(home_at, home_cap, text_at, incremental.overflow_at)
+                    || (at == home_at && slot_cap != home_cap)
+                    || (at != home_at && !valid_slot(at, slot_cap, incremental.overflow_at, incremental.overflow_cursor))
+                    || (at | slot_cap | home_at | home_cap) % 16 != 0
+                {
+                    return Err(SlotTableCodecError::InvalidRange { what: "incremental function slot" });
+                }
+            } else if at != home_at || slot_cap != home_cap || got_at != 0 || rela_at != 0 {
+                return Err(SlotTableCodecError::InvalidRange { what: "compact function slot" });
+            }
             let entry_flags = r.u8()?;
             let reserved = r.u8()?;
             if (entry_flags & !0b11) != 0 || reserved != 0 {
@@ -5646,6 +6173,11 @@ impl<'a> SlotTable<'a> {
                     at,
                     code_len,
                     slot_cap,
+                    home_at,
+                    home_cap,
+                    got_at,
+                    rela_at,
+                    relro_at,
                     folded: (entry_flags & 0b01) != 0,
                     shared_slot: (entry_flags & 0b10) != 0,
                     code_digest,
@@ -5657,10 +6189,11 @@ impl<'a> SlotTable<'a> {
             for _ in 0..slots_len {
                 let record_digest = r.bytes32()?;
                 let unwind_digest = r.bytes32()?;
+                let relro_digest = r.bytes32()?;
                 let baseline_code_len = r.u64()?;
                 let meta_flags = r.u8()?;
                 let reserved = r.u8()?;
-                if (meta_flags & !0b11) != 0 || reserved != 0 {
+                if (meta_flags & !0b1111) != 0 || reserved != 0 {
                     return Err(SlotTableCodecError::InvalidFlags {
                         what: "slot meta",
                         value: u32::from(meta_flags) | (u32::from(reserved) << 8),
@@ -5670,9 +6203,12 @@ impl<'a> SlotTable<'a> {
                     rows.0.slot_meta.push(SlotMeta {
                         record_digest,
                         unwind_digest,
+                        relro_digest,
                         baseline_code_len,
                         has_lsda: (meta_flags & 0b01) != 0,
                         is_user_fn: (meta_flags & 0b10) != 0,
+                        has_unwind: (meta_flags & 0b0100) != 0,
+                        has_interior_incoming: (meta_flags & 0b1000) != 0,
                     });
                 }
             }
@@ -5723,6 +6259,66 @@ impl<'a> SlotTable<'a> {
             with alloc = alloc { rows.0.tls_symbols.push(symbol); }
         }
 
+        with alloc = alloc {
+            rows.0.free_holes.reserve_exact(holes_len);
+            rows.0.stub_homes.reserve_exact(stubs_len);
+        }
+        let mut previous_end = None;
+        for _ in 0..holes_len {
+            let at = r.u64()?;
+            let cap = r.u64()?;
+            let end = at.checked_add(cap).ok_or(SlotTableCodecError::InvalidRange { what: "free hole" })?;
+            if cap == 0 || (at | cap) % 16 != 0
+                || at < incremental.overflow_at || end > incremental.overflow_cursor
+                || previous_end.is_some_and(|previous| at <= previous)
+            {
+                return Err(SlotTableCodecError::InvalidRange { what: "free hole" });
+            }
+            previous_end = Some(end);
+            with alloc = alloc { rows.0.free_holes.push(FreeHole { at, cap }); }
+        }
+        let mut previous_stub = None;
+        for _ in 0..stubs_len {
+            let symbol = r.symbol()?;
+            let at = r.u64()?;
+            if previous_stub.is_some_and(|previous| symbol <= previous) {
+                return Err(SlotTableCodecError::UnsortedOrDuplicate { table: "stub homes" });
+            }
+            if at < text_at || !at.checked_add(STUB_LEN).is_some_and(|end| end <= text_end) {
+                return Err(SlotTableCodecError::InvalidRange { what: "stub home" });
+            }
+            previous_stub = Some(symbol);
+            with alloc = alloc { rows.0.stub_homes.push((symbol, at)); }
+        }
+
+        if incremental.incremental_padded {
+            with alloc = alloc {
+                let mut ranges = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+                for slot in rows.0.slots.iter() {
+                    if slot.home_cap < 16 || slot.folded || slot.shared_slot {
+                        return Err(SlotTableCodecError::InvalidRange { what: "incremental function home" });
+                    }
+                    ranges.push((slot.home_at, slot.home_at + slot.home_cap));
+                    if slot.at != slot.home_at {
+                        ranges.push((slot.at, slot.at + slot.slot_cap));
+                    }
+                }
+                for hole in rows.0.free_holes.iter() {
+                    ranges.push((hole.at, hole.at + hole.cap));
+                }
+                for &(_, at) in rows.0.stub_homes.iter() {
+                    if at + STUB_LEN > incremental.overflow_at {
+                        return Err(SlotTableCodecError::InvalidRange { what: "incremental stub home" });
+                    }
+                    ranges.push((at, at + STUB_LEN));
+                }
+                ranges.sort_unstable();
+                if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+                    return Err(SlotTableCodecError::InvalidRange { what: "overlapping incremental ranges" });
+                }
+            }
+        }
+
         Ok(SlotTable {
             text_at,
             text_len,
@@ -5741,6 +6337,7 @@ impl<'a> SlotTable<'a> {
             user_fn_count,
             bound_imports,
             eh_functions,
+            incremental,
             rows,
         })
     }
@@ -5757,6 +6354,8 @@ impl<'a> SlotTable<'a> {
             rows.0.got_imports.extend_from_slice(source.got_imports.as_slice());
             rows.0.data_homes.extend_from_slice(source.data_homes.as_slice());
             rows.0.tls_symbols.extend_from_slice(source.tls_symbols.as_slice());
+            rows.0.free_holes.extend_from_slice(source.free_holes.as_slice());
+            rows.0.stub_homes.extend_from_slice(source.stub_homes.as_slice());
         }
         SlotTable {
             text_at: self.text_at,
@@ -5776,6 +6375,7 @@ impl<'a> SlotTable<'a> {
             user_fn_count: self.user_fn_count,
             bound_imports: self.bound_imports,
             eh_functions: self.eh_functions,
+            incremental: self.incremental,
             rows,
         }
     }
@@ -5783,6 +6383,149 @@ impl<'a> SlotTable<'a> {
     /// All placed slots, sorted ascending by [`Symbol`].
     pub fn slots(&self) -> &[SlotEntry] {
         self.rows.0.slots.as_slice()
+    }
+
+    pub fn platform(&self) -> Platform {
+        self.incremental.platform
+    }
+
+    pub fn is_incremental_padded(&self) -> bool {
+        self.incremental.incremental_padded
+    }
+
+    pub fn commit_state(&self) -> PatchCommitState {
+        self.incremental.commit_state
+    }
+
+    pub fn set_commit_state(&mut self, state: PatchCommitState) {
+        self.incremental.commit_state = state;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.incremental.generation
+    }
+
+    #[must_use]
+    pub fn bump_generation(&mut self) -> bool {
+        let Some(next) = self.incremental.generation.checked_add(1) else {
+            return false;
+        };
+        self.incremental.generation = next;
+        true
+    }
+
+    pub fn file_stamp(&self) -> FileStamp {
+        self.incremental.file_stamp
+    }
+
+    pub fn set_file_stamp(&mut self, stamp: FileStamp) {
+        self.incremental.file_stamp = stamp;
+    }
+
+    pub fn image_len(&self) -> u64 {
+        self.incremental.image_len
+    }
+
+    pub fn overflow_range(&self) -> core::ops::Range<u64> {
+        self.incremental.overflow_at..self.incremental.overflow_end
+    }
+
+    pub fn overflow_remaining(&self) -> u64 {
+        let unallocated = self.incremental.overflow_end - self.incremental.overflow_cursor;
+        unallocated + self.free_holes().iter().map(|hole| hole.cap).sum::<u64>()
+    }
+
+    pub fn free_holes(&self) -> &[FreeHole] {
+        self.rows.0.free_holes.as_slice()
+    }
+
+    pub fn stub_at(&self, symbol: Symbol) -> Option<u64> {
+        self.view().stub_at(symbol)
+    }
+
+    /// Allocates a 16-byte aligned slot from the first fitting hole or the unallocated arena tail.
+    pub fn alloc_overflow_or_hole(&mut self, need: u64, min_cap: u64) -> Option<(u64, u64)> {
+        let cap = padded_slot_capacity(need, min_cap);
+        let holes = &mut self.rows.0.free_holes;
+        if let Some(i) = holes.iter().position(|hole| hole.cap >= cap) {
+            let hole = holes[i];
+            if hole.cap == cap {
+                let _ = holes.remove_shift(i);
+            } else {
+                holes[i] = FreeHole { at: hole.at + cap, cap: hole.cap - cap };
+            }
+            return Some((hole.at, cap));
+        }
+        let at = self.incremental.overflow_cursor;
+        let end = at.checked_add(cap)?;
+        if end > self.incremental.overflow_end {
+            return None;
+        }
+        self.incremental.overflow_cursor = end;
+        Some((at, cap))
+    }
+
+    /// Returns an active overflow allocation to the sorted hole list and coalesces its neighbors.
+    #[must_use]
+    pub fn free_relocated_slot(&mut self, at: u64, cap: u64) -> bool {
+        let Some(end) = at.checked_add(cap) else { return false };
+        if cap == 0 || (at | cap) % 16 != 0
+            || at < self.incremental.overflow_at || end > self.incremental.overflow_cursor
+        {
+            return false;
+        }
+        let (_, alloc) = &*self.rows;
+        let alloc = *alloc;
+        let holes = &mut self.rows.0.free_holes;
+        let i = holes.partition_point(|hole| hole.at < at);
+        let prev = i.checked_sub(1).and_then(|j| holes.get(j)).copied();
+        let next = holes.get(i).copied();
+        if prev.is_some_and(|hole| hole.at + hole.cap > at) || next.is_some_and(|hole| hole.at < end) {
+            return false;
+        }
+        let left = prev.filter(|hole| hole.at + hole.cap == at);
+        let right = next.filter(|hole| hole.at == end);
+        let merged = FreeHole {
+            at: left.map_or(at, |hole| hole.at),
+            cap: cap + left.map_or(0, |hole| hole.cap) + right.map_or(0, |hole| hole.cap),
+        };
+        match (left, right) {
+            (Some(_), Some(_)) => {
+                holes[i - 1] = merged;
+                let _ = holes.remove_shift(i);
+            }
+            (Some(_), None) => holes[i - 1] = merged,
+            (None, Some(_)) => holes[i] = merged,
+            (None, None) => {
+                with alloc = alloc { holes.insert_shift(i, merged); }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn set_image_metadata(
+        &mut self,
+        platform: Platform,
+        incremental_padded: bool,
+        image_len: u64,
+        identity: [u8; 16],
+        fn_got_rela_at: u64,
+    ) -> Result<(), ExportError> {
+        let count = usize_to_u64(self.rows.0.slots.len());
+        if platform.is_linux() && incremental_padded && count != 0 {
+            if fn_got_rela_at == 0 || fn_got_rela_at.checked_add(24 * count).is_none_or(|end| end > image_len) {
+                return Err(ExportError::TooLarge { what: "local GOT RELA table", len: fn_got_rela_at });
+            }
+            for (i, slot) in self.rows.0.slots.iter_mut().enumerate() {
+                slot.rela_at = fn_got_rela_at + 24 * usize_to_u64(i);
+            }
+        }
+        self.incremental.platform = platform;
+        self.incremental.incremental_padded = incremental_padded;
+        self.incremental.image_len = image_len;
+        self.incremental.fn_got_rela_at = fn_got_rela_at;
+        self.binary_uuid = identity;
+        Ok(())
     }
 
     /// Looks up `symbol`'s index in [`SlotTable::slots`] in `O(log N)`.
@@ -5794,6 +6537,18 @@ impl<'a> SlotTable<'a> {
     pub fn slot_of(&self, symbol: Symbol) -> Option<&SlotEntry> {
         let idx = self.slot_index(symbol)?;
         self.rows.0.slots.get(idx)
+    }
+
+    pub(crate) fn slot_mut(&mut self, idx: usize) -> Option<&mut SlotEntry> {
+        self.rows.0.slots.get_mut(idx)
+    }
+
+    pub(crate) fn mark_interior_incoming(&mut self, symbol: Symbol) {
+        if let Some(idx) = self.slot_index(symbol)
+            && let Some(meta) = self.rows.0.slot_meta.get_mut(idx)
+        {
+            meta.has_interior_incoming = true;
+        }
     }
 
     /// Returns `true` iff per-slot [`SlotMeta`] (raw record + unwind digests) was captured.
@@ -5841,7 +6596,7 @@ impl<'a> SlotTable<'a> {
         self.uuid_seed
     }
 
-    /// `LC_UUID` of the exact Mach-O binary matching this [`SlotTable`] (`[0; 16]` if unset).
+    /// The matching image's baseline `LC_UUID` or the first 16 bytes of its ELF build ID.
     pub fn binary_uuid(&self) -> [u8; 16] {
         self.binary_uuid
     }
@@ -5870,6 +6625,7 @@ impl<'a> SlotTable<'a> {
             data_homes: self.rows.0.data_homes.as_slice(),
             tls_indices_at: self.tls_indices_at,
             tls_symbols: self.rows.0.tls_symbols.as_slice(),
+            stub_homes: self.rows.0.stub_homes.as_slice(),
         }
     }
 
@@ -5888,6 +6644,114 @@ impl<'a> SlotTable<'a> {
     pub(crate) fn set_binary_uuid(&mut self, uuid: [u8; 16]) {
         self.binary_uuid = uuid;
     }
+}
+
+/// One replacement in the output image and the corresponding slice of the patch bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PatchSpan {
+    pub file_offset: u64,
+    pub data_offset: u32,
+    pub data_len: u32,
+}
+
+impl PatchSpan {
+    pub(crate) fn ranges(self) -> Option<(core::ops::Range<usize>, core::ops::Range<usize>)> {
+        let dst = usize::try_from(self.file_offset).ok()?;
+        let src = usize::try_from(self.data_offset).ok()?;
+        let len = usize::try_from(self.data_len).ok()?;
+        if len == 0 {
+            return None;
+        }
+        Some((dst..dst.checked_add(len)?, src..src.checked_add(len)?))
+    }
+}
+
+#[blaze::linear]
+struct PatchBuffers {
+    spans: CapVec<PatchSpan>,
+    bytes: CapVec<u8>,
+}
+
+type PatchBuffersGuard<'a> = LinearGuard<(PatchBuffers, Alloc<'a>), fn((PatchBuffers, Alloc<'a>))>;
+
+impl PatchBuffers {
+    fn release(#[blaze::consumes] owned: (Self, Alloc<'_>)) {
+        let (Self { spans, bytes }, alloc) = owned;
+        with alloc = alloc {
+            spans.free();
+            bytes.free();
+        }
+    }
+}
+
+/// Disjoint image replacements and the slot table describing the image after applying them.
+pub struct PatchBatch<'a> {
+    buffers: PatchBuffersGuard<'a>,
+    pub patched_atoms: usize,
+    pub relocated_atoms: usize,
+    pub rehashed_pages: usize,
+    pub updated_slots: SlotTable<'a>,
+    pub link_times: ExportLinkTimes,
+}
+
+impl<'a> PatchBatch<'a> {
+    pub(crate) fn new(updated_slots: SlotTable<'a>, alloc: Alloc<'a>) -> Self {
+        let buffers = PatchBuffers { spans: CapVec::new(), bytes: CapVec::new() };
+        let release: fn((PatchBuffers, Alloc<'a>)) = PatchBuffers::release;
+        Self {
+            buffers: LinearGuard::new((buffers, alloc), release),
+            patched_atoms: 0,
+            relocated_atoms: 0,
+            rehashed_pages: 0,
+            updated_slots,
+            link_times: ExportLinkTimes::default(),
+        }
+    }
+
+    pub fn spans(&self) -> &[PatchSpan] {
+        self.buffers.0.spans.as_slice()
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        self.buffers.0.bytes.as_slice()
+    }
+
+    pub(crate) fn buffers_mut(&mut self) -> (&mut CapVec<PatchSpan>, &mut CapVec<u8>) {
+        let buffers = &mut self.buffers.0;
+        (&mut buffers.spans, &mut buffers.bytes)
+    }
+}
+
+pub enum IncrementalPatchResult<'a> {
+    Patched(PatchBatch<'a>),
+    RequiresFullLink(crate::export::DeltaRefusal),
+}
+
+/// Applies a planned patch only after validating every destination and source span.
+pub fn apply_patch_batch_to_slice(image: &mut [u8], batch: &PatchBatch<'_>) -> Result<(), ExportError> {
+    let image_len = usize_to_u64(image.len());
+    if image_len != batch.updated_slots.image_len() {
+        return Err(ExportError::Remeasured {
+            what: "incremental patch image",
+            measured: batch.updated_slots.image_len(),
+            written: image_len,
+        });
+    }
+    let mut previous_end = 0;
+    for &span in batch.spans() {
+        let error = ExportError::TooLarge { what: "incremental patch span", len: span.file_offset };
+        let (dst, src) = span.ranges().ok_or(error)?;
+        if dst.start < previous_end || dst.end > image.len() || src.end > batch.bytes().len() {
+            return Err(error);
+        }
+        previous_end = dst.end;
+    }
+    for &span in batch.spans() {
+        if let Some((dst, src)) = span.ranges() {
+            image[dst].copy_from_slice(&batch.bytes()[src]);
+        }
+    }
+    Ok(())
 }
 
 /// One changed function slot ready to be written into `__TEXT,__text` by the Mach-O delta patcher.
@@ -6187,15 +7051,16 @@ pub(crate) struct SlotTableView<'a> {
     data_homes: &'a [PlacedData],
     tls_indices_at: u64,
     tls_symbols: &'a [Symbol],
+    stub_homes: &'a [(Symbol, u64)],
 }
 
 impl SlotTableView<'_> {
-    fn slot_of(&self, symbol: Symbol) -> Option<&SlotEntry> {
+    pub(crate) fn slot_of(&self, symbol: Symbol) -> Option<&SlotEntry> {
         let idx = self.slots.binary_search_by_key(&symbol, |s| s.symbol).ok()?;
         self.slots.get(idx)
     }
 
-    fn got_of(&self, symbol: Symbol) -> Option<(u64, bool)> {
+    pub(crate) fn got_of(&self, symbol: Symbol) -> Option<(u64, bool)> {
         let idx = self.got_imports.binary_search_by_key(&symbol, |g| g.symbol).ok()?;
         let got = self.got_imports.get(idx)?;
         let idx_u64 = u64::try_from(idx).ok()?;
@@ -6203,18 +7068,23 @@ impl SlotTableView<'_> {
         Some((off, got.weak))
     }
 
-    fn data_home(&self, target: Target) -> Option<u64> {
+    pub(crate) fn data_home(&self, target: Target) -> Option<u64> {
         let idx = self.data_homes.binary_search_by_key(&target, |p| p.target).ok()?;
         self.data_homes.get(idx).map(|p| p.at)
     }
 
-    fn tls_index_word_of(&self, symbol: Symbol) -> Option<u64> {
+    pub(crate) fn tls_index_word_of(&self, symbol: Symbol) -> Option<u64> {
         if self.tls_symbols.is_empty() {
             return None;
         }
         let idx = self.tls_symbols.binary_search(&symbol).ok()?;
         let idx_u64 = u64::try_from(idx).ok()?;
         self.tls_indices_at.checked_add(idx_u64.checked_mul(8)?)
+    }
+
+    pub(crate) fn stub_at(&self, symbol: Symbol) -> Option<u64> {
+        let i = self.stub_homes.binary_search_by_key(&symbol, |&(symbol, _)| symbol).ok()?;
+        self.stub_homes.get(i).map(|&(_, at)| at)
     }
 }
 
@@ -6235,7 +7105,6 @@ pub(crate) enum DeltaSlotRelocError {
 /// `record.code()` into `dst`, pads trailing bytes with ARM64 `NOP`, applies all ARM64
 /// relocations (`Branch26`, `Page21`, `PageOff12`, `GotPage21`, `GotPageOff12`) and loop poll
 /// NOP-ing in place, and returns the BLAKE3 digest of the active relocated code slice.
-#[allow(clippy::too_many_arguments)]
 fn relocate_a64_record_in_slot(
     symbol: Symbol,
     record: RecordView<'_>,
@@ -6536,7 +7405,6 @@ mod bolt_tests {
 
     /// Builds a distinct sealed `bzcode10` record with direct calls, code loads, relro function
     /// pointer words, optional noreturn `brk` trap epilogue, and `NOP` padding to `target_bytes`.
-    #[allow(clippy::too_many_arguments)]
     fn make_fn<'a>(
         tag: u16,
         calls: &[&str],
