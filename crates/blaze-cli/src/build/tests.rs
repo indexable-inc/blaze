@@ -1438,6 +1438,64 @@ fn cli_lto_runner_par_dag_breaks_level_barrier_and_parallelizes_multi_node_scc()
 }
 
 #[test]
+fn deferred_verify_uses_shared_answers_before_dispatch() {
+    use blaze_ladder::body_ids::{Make, make_lir_stub_entry};
+    use blaze_ladder::code_records::reads::{ReadLog, ReadPlant, Verdict};
+    use blaze_ladder::front2::program::lazy::SharedLazyFront;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let item = ItemKey(42);
+    let log = ReadLog::new(ReadPlant::None, alloc);
+    log.ask_foreign_fn(item, Some("puts"));
+    let mut ground = blaze_typeck::PortableTys::new_in(alloc);
+    let reads = log.seal(&mut ground, alloc).expect("seal reads");
+    let stub = make_lir_stub_entry(
+        &mut Vec::new_in(alloc), &[], &[], &mut Vec::new_in(alloc), &mut Vec::new_in(alloc),
+        &reads, alloc,
+    )
+    .expect("encode stub");
+    let (question, answer) = reads.rows().next().expect("one read");
+    let key = CodeKey(ContentId([1; 32]));
+    let under = CodeKey(ContentId([2; 32]));
+
+    for (cached, holds) in [(None, false), (Some(ContentId([0; 32])), false), (Some(answer), true)] {
+        let shared = SharedLazyFront::new_in(heap.shared());
+        if let Some(cached) = cached {
+            assert!(shared.put_verify_answer(question, cached));
+        }
+        let mut verified = crate::test_cache::VerifiedCache::new(alloc);
+        let mut maker = DeferredVerifyMaker {
+            verified: &mut verified,
+            shared: &shared,
+            alloc: heap.shared(),
+            deferred: None,
+        };
+        let verdict = maker.verify_keyed(key, under, item, b"caller", stub.as_slice()).expect("verify");
+        if holds {
+            assert_eq!(verdict, Some(Verdict::Holds));
+            assert!(maker.deferred.is_none());
+            assert!(maker.verified.contains(key, under));
+            // The keyed proof answers the next lookup without reading the entry.
+            assert_eq!(maker.verify_keyed(key, under, item, b"caller", &[]).expect("cached verify"), Some(Verdict::Holds));
+        } else {
+            assert!(matches!(verdict, Some(Verdict::Needs { .. })));
+            assert!(maker.deferred.is_some());
+            assert!(!maker.verified.contains(key, under));
+        }
+    }
+}
+
+#[test]
+fn attribute_parallel_verify_time_by_worker_share() {
+    assert_eq!(attribute_parallel_verify_ns(120, 0, 0), 0);
+    assert_eq!(attribute_parallel_verify_ns(120, 0, 30), 0);
+    assert_eq!(attribute_parallel_verify_ns(120, 10, 30), 30);
+    assert_eq!(attribute_parallel_verify_ns(120, 10, 0), 120);
+    assert_eq!(attribute_parallel_verify_ns(u64::MAX, u64::MAX, u64::MAX), u64::MAX / 2);
+}
+
+#[test]
 fn format_build_phases_line_renders_expected_columns() {
     let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
     let erased = Erased::new(&frame);

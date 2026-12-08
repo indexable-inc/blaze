@@ -113,6 +113,7 @@ build_and_stage_target() {
   # fixes and 3x lower RAM) for ARM64 blaze-launcher and all subsequent cross-compiled targets.
   if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
     compiler="$PWD/$SRC/blaze"
+    export BLAZE_CORES=all
   fi
   [[ -x "$compiler" ]] || die "missing freshly built ARM64 blaze at $compiler (aarch64-unknown-linux-gnu must build first)"
   bounded 3600 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
@@ -157,12 +158,18 @@ case "$1" in
     mkdir -p dist
     read -r -a targets_arr <<< "$RELEASE_TARGETS"
     (( ${#targets_arr[@]} > 0 )) || die "no release targets selected"
-    bounded 600 blaze warm-toolchain --target aarch64-unknown-linux-gnu --stats
+    [[ "${targets_arr[0]}" == aarch64-unknown-linux-gnu ]] || die "aarch64-unknown-linux-gnu must build first"
+    # Cap workers only for the installed 0.20261205.0 bootstrap to limit per-worker frame RSS.
+    bootstrap_version=$(bounded 30 "$compiler" --version)
+    if [[ "$bootstrap_version" == "blaze 0.20261205.0 ("* ]]; then
+      export BLAZE_CORES=16
+    else
+      export BLAZE_CORES=all
+    fi
+    bounded 600 "$compiler" warm-toolchain --target aarch64-unknown-linux-gnu --stats
     # Go straight into sequential target AOT builds (pre-fanout `blaze check` had 0% cross-`-p`
     # reuse under 0.20261205.0, wasted ~45m, and blew ix-cpu-32's ~26 GB RSS commit ceiling).
-    # Cap workers at 16 so per-worker frame RSS stays well below the VM commit limit, while
-    # overlapping lightweight background xz/sha256 archiving across targets.
-    export BLAZE_CORES=16
+    # Overlap lightweight background xz/sha256 archiving across targets.
     archive_pids=()
     archive_names=()
     for idx in "${!targets_arr[@]}"; do

@@ -72,7 +72,7 @@ pub const MAX_POLY_CODE_ENTRIES: usize = 8192;
 /// Maximum per-crate member indexes retained (Rule 18).
 pub const MAX_CRATE_MEMBER_INDEXES: usize = 4_096;
 /// Maximum verified read-list answers shared across parallel workers and epochs (Rule 18).
-pub const MAX_VERIFY_ANSWERS: usize = 262_144;
+pub const MAX_VERIFY_ANSWERS: usize = 1_048_576;
 /// Maximum verified fn-text proofs shared across `FrozenImportCache` instances (Rules 18, 74).
 pub const MAX_VERIFIED_TEXTS: usize = 524_288;
 /// Maximum immutable `FnRow` head-fact entries shared across parallel workers (Rule 18).

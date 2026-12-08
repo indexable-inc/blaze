@@ -84,7 +84,7 @@ pub use blaze_build::synthetic_item::{FIXED_KEYS as SYNTHETIC_FIXED_KEYS, is_syn
 use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
 pub use crate::code_records::PolyCanonicalArtifact;
-use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, VtableDatum, triple};
+use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, ReadRows, StoreError, VtableDatum, triple};
 use crate::guarded::{Covariant, dedup_sorted};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
 
@@ -421,9 +421,8 @@ impl<'b> LirStubView<'b> {
         self.reads
     }
 
-    pub fn reads(&self) -> impl Iterator<Item = Result<(&'b [u8], ContentId), EntryError>> + 'b {
-        let mut c = StubCursor { bytes: self.reads, at: 0 };
-        (0..self.reads_count).map(move |_| c.read_row())
+    pub fn reads(&self) -> ReadRows<'b> {
+        ReadRows::new(self.reads, self.reads_count)
     }
 }
 

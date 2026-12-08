@@ -7,7 +7,7 @@ use blaze_ladder::body_ids::{
     self, BodyIds as _, LIR_STUB_MAGIC, LirStubView, Make as _, RowKind, Scratch, Stepped, Walk, WalkEdgeCache,
 };
 use blaze_ladder::code_records::{CodeKey, entry_of};
-use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
+use blaze_ladder::front2::program::lazy::{SharedLazyFront, SharedLazyFrontHandle};
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
@@ -1148,13 +1148,14 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
     }
 }
 
-/// Coordinator-side `Walk::begin` verifier that ONLY checks `VerifiedCache` in O(1) and defers
-/// every cache miss onto the parallel worker pool via [`VerifyCandidate`].
+/// Coordinator-side `Walk::begin` verifier that checks verified entries and shared read answers
+/// before deferring unanswered rows to the parallel worker pool via [`VerifyCandidate`].
 /// Holds no `&mut Maker`, statically preventing synchronous `Maker::verify` / `SharedTyping::check_one`
 /// stalls on the coordinator thread (Rule 16).
 pub(super) struct DeferredVerifyMaker<'v> {
-    pub(super) verified: &'v crate::test_cache::VerifiedCache,
-    pub(super) shared: SharedAlloc<'static>,
+    pub(super) verified: &'v mut crate::test_cache::VerifiedCache,
+    pub(super) shared: &'v SharedLazyFront,
+    pub(super) alloc: SharedAlloc<'static>,
     pub(super) deferred: Option<VerifyCandidate>,
 }
 
@@ -1201,7 +1202,15 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
         if self.verified.contains(key, under) {
             return Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds));
         }
-        let mut entry_bytes = Vec::with_capacity_in(entry.len(), self.shared);
+        if blaze_ladder::run::make_one::entry_or_stub_reads_all_in_shared(entry, self.shared) {
+            // Workspace-scoped proof requires only the shared answers. Settled classification
+            // inspects the read names and crate closure.
+            if self.verified.workspace.insert((key.0.0, under.0.0)) {
+                self.verified.dirty = true;
+            }
+            return Ok(Some(blaze_ladder::code_records::reads::Verdict::Holds));
+        }
+        let mut entry_bytes = Vec::with_capacity_in(entry.len(), self.alloc);
         entry_bytes.extend_from_slice(entry);
         self.deferred = Some(VerifyCandidate { key, under, entry_bytes });
         Ok(Some(blaze_ladder::code_records::reads::Verdict::Needs {

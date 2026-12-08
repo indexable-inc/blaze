@@ -1404,9 +1404,35 @@ pub struct EntryView<'b> {
     reads_count: u32,
 }
 
+#[derive(Clone)]
 struct Cursor<'b> {
     bytes: &'b [u8],
     at: usize,
+}
+
+/// A resumable cursor over the canonical read-list rows of an entry or LIR stub.
+#[derive(Clone)]
+pub struct ReadRows<'b> {
+    cursor: Cursor<'b>,
+    remaining: u32,
+}
+
+impl<'b> ReadRows<'b> {
+    pub(crate) fn new(bytes: &'b [u8], remaining: u32) -> Self {
+        Self { cursor: Cursor { bytes, at: 0 }, remaining }
+    }
+}
+
+impl<'b> Iterator for ReadRows<'b> {
+    type Item = Result<(&'b [u8], ContentId), EntryError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.cursor.read_row())
+    }
 }
 
 /// A 16-byte little-endian item key.
@@ -1563,9 +1589,8 @@ impl<'b> EntryView<'b> {
     }
 
     /// Each read-list row (question, answer digest), in the entry's order.
-    pub fn reads(&self) -> impl Iterator<Item = Result<(&'b [u8], ContentId), EntryError>> + 'b {
-        let mut c = Cursor { bytes: self.reads, at: 0 };
-        (0..self.reads_count).map(move |_| c.read_row())
+    pub fn reads(&self) -> ReadRows<'b> {
+        ReadRows::new(self.reads, self.reads_count)
     }
 
     /// The count of declared instances.

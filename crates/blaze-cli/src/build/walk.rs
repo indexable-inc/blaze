@@ -173,9 +173,8 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     outcomes: &'h mut crate::guarded::Scratch<'a, RowOutcome>,
     par_outcomes: crate::guarded::Scratch<'static, Option<RowOutcome>>,
     pending_rows: crate::guarded::Scratch<'static, Option<blaze_ladder::body_ids::Pending>>,
-    row_has_verify: crate::guarded::Scratch<'static, bool>,
-    in_flight_verifies: usize,
-    verify_window_start: Option<bstd::clock::Instant>,
+    worker_verify_ns: u64,
+    worker_make_ns: u64,
     clock: &'h bstd::clock::Clock,
     compiled: &'h mut usize,
     cached: &'h mut usize,
@@ -442,9 +441,6 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         while self.pending_rows.len() < need_len {
             with alloc = self.heap.alloc() { self.pending_rows.push(None); }
         }
-        while self.row_has_verify.len() < need_len {
-            with alloc = self.heap.alloc() { self.row_has_verify.push(false); }
-        }
         let rel = row.saturating_sub(self.start_row);
         let tabled = self.walk.tabled(row);
         let symbol = self.walk.symbol(row);
@@ -468,7 +464,8 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(self.walk, row, tabled);
         let mut verify_maker = DeferredVerifyMaker {
             verified: self.verified,
-            shared: self.heap.shared(),
+            shared: self.shared_front,
+            alloc: self.heap.shared(),
             deferred: None,
         };
         let lir_only_instance =
@@ -583,15 +580,6 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
             }
             Ok(Err(pend)) => {
                 let verify_candidate = verify_maker.deferred.take();
-                if verify_candidate.is_some() {
-                    if let Some(flag) = self.row_has_verify.get_mut(rel) {
-                        *flag = true;
-                    }
-                    if self.in_flight_verifies == 0 {
-                        self.verify_window_start = Some(self.clock.now());
-                    }
-                    self.in_flight_verifies = self.in_flight_verifies.saturating_add(1);
-                }
                 let name_slice = self.walk.name(row);
                 let mut name = Vec::with_capacity_in(name_slice.len(), self.heap.shared());
                 name.extend_from_slice(name_slice);
@@ -659,6 +647,8 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         &mut self,
         done: CompileOutcome<crate::engine_body_record::WorkerTypedBatch>,
     ) -> Result<(), CliError> {
+        self.worker_verify_ns = self.worker_verify_ns.saturating_add(done.verify_ns);
+        self.worker_make_ns = self.worker_make_ns.saturating_add(done.make_ns);
         // Buffer worker dep/toolchain `Typed` and `BZAIR01` batches for a single deduplicated
         // post-walk flush so the walk coordinator performs zero synchronous CAS writes.
         if let Some(batch) = done.pending {
@@ -672,7 +662,6 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
         }
         let row = done.row;
         let rel = row.saturating_sub(self.start_row);
-        let had_verify = self.row_has_verify.get_mut(rel).is_some_and(|flag| core::mem::replace(flag, false));
         let pend = self.pending_rows.get_mut(rel).and_then(Option::take).ok_or_else(|| {
             box_err(
                 ExportCliError::Walk {
@@ -945,19 +934,6 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 ));
             }
         }
-        if had_verify {
-            self.in_flight_verifies = self.in_flight_verifies.saturating_sub(1);
-            if self.in_flight_verifies == 0
-                && let Some(started) = self.verify_window_start.take()
-            {
-                let elapsed = self
-                    .clock
-                    .now()
-                    .since(started)
-                    .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-                *self.verify_ns = self.verify_ns.saturating_add(elapsed);
-            }
-        }
         Ok(())
     }
 
@@ -1084,9 +1060,8 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         outcomes,
         par_outcomes: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
         pending_rows: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
-        row_has_verify: with alloc = heap.alloc() { crate::guarded::Scratch::new() },
-        in_flight_verifies: 0,
-        verify_window_start: None,
+        worker_verify_ns: 0,
+        worker_make_ns: 0,
         clock,
         compiled,
         cached,
@@ -1103,6 +1078,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     };
 
     let ref_procs = RefProcs(procs);
+    let walk_par_started = clock.now();
     let walk_res = CodePool::run_walk(
         cx,
         clock,
@@ -1121,13 +1097,12 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         heap.alloc(),
         heap,
     );
-    if let Some(started) = host.verify_window_start.take() {
-        let elapsed = clock
-            .now()
-            .since(started)
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        *host.verify_ns = host.verify_ns.saturating_add(elapsed);
-    }
+    let walk_par_wall_ns = clock
+        .now()
+        .since(walk_par_started)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let parallel_verify_ns = attribute_parallel_verify_ns(walk_par_wall_ns, host.worker_verify_ns, host.worker_make_ns);
+    *host.verify_ns = host.verify_ns.saturating_add(parallel_verify_ns);
     match walk_res {
         Ok(()) => {
             host.flush_staged_puts()?;
@@ -1170,6 +1145,16 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
         }
     }
     Ok(())
+}
+
+/// Estimates verification's share of walk wall time from the two worker phase totals.
+pub(super) fn attribute_parallel_verify_ns(walk_par_wall_ns: u64, worker_verify_ns: u64, worker_make_ns: u64) -> u64 {
+    if worker_verify_ns == 0 {
+        return 0;
+    }
+    let verify = u128::from(worker_verify_ns);
+    let total = verify + u128::from(worker_make_ns);
+    (u128::from(walk_par_wall_ns) * verify / total) as u64
 }
 
 /// Accumulated row counts produced during the reachability walk phases of `export_program`.

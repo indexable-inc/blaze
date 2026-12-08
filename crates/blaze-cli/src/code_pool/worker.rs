@@ -651,6 +651,7 @@ pub(crate) struct CompileOutcome<B = ()> {
     pub built_lir_key: Option<[u8; 32]>,
     pub dep_body_ir: Option<DepBodyIrRecord>,
     pub make_ns: u64,
+    pub verify_ns: u64,
     pub sizes: Option<MakeSizes>,
 }
 
@@ -1013,6 +1014,27 @@ enum EpochEnd<J> {
     Reset(Option<J>),
 }
 
+/// Measures a single worker phase, including when that phase unwinds.
+#[must_use]
+struct WalkPhaseTimer<'t, C: Fn() -> u64> {
+    now_ns: C,
+    started_ns: u64,
+    elapsed_ns: &'t mut u64,
+}
+
+impl<'t, C: Fn() -> u64> WalkPhaseTimer<'t, C> {
+    fn start(now_ns: C, elapsed_ns: &'t mut u64) -> Self {
+        let started_ns = now_ns();
+        Self { now_ns, started_ns, elapsed_ns }
+    }
+}
+
+impl<C: Fn() -> u64> Drop for WalkPhaseTimer<'_, C> {
+    fn drop(&mut self) {
+        *self.elapsed_ns = (self.now_ns)().saturating_sub(self.started_ns);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single Tier-0 worker epoch over source, shared front, procs relay, inbox/done channels, slots, and frame"
@@ -1067,6 +1089,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                             built_lir_key: None,
                             dep_body_ir: None,
                             make_ns: 0,
+                            verify_ns: 0,
                             sizes: None,
                         },
                     },
@@ -1127,6 +1150,8 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
             slots.begin(worker, job.row, elapsed_ms);
         }
 
+        let mut verify_ns = 0;
+        let mut make_ns = 0;
         let made = {
             let _span = wcx.span("blaze code_pool: worker compiles one entry");
             crate::work::unwinding(|| -> Result<ExecOk, WalkError<RunError>> {
@@ -1140,13 +1165,16 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                         prog.attach_shared(shared_front);
                     }
                     prepared = true;
-                    let verdict = Make::verify(
-                        &mut maker,
-                        job.order.tabled,
-                        job.name.as_slice(),
-                        cand.entry_bytes.as_slice(),
-                    )
-                    .map_err(|why| WalkError::Verify { tabled: job.order.tabled, why })?;
+                    let verified = {
+                        let _timer = WalkPhaseTimer::start(|| clock.now_ns(), &mut verify_ns);
+                        Make::verify(
+                            &mut maker,
+                            job.order.tabled,
+                            job.name.as_slice(),
+                            cand.entry_bytes.as_slice(),
+                        )
+                    };
+                    let verdict = verified.map_err(|why| WalkError::Verify { tabled: job.order.tabled, why })?;
                     match verdict {
                         Some(Verdict::Holds) => {
                             return Ok(ExecOk::VerifiedHit { key: cand.key, under: cand.under });
@@ -1175,12 +1203,12 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     }
                 }
                 let sealed = PoolGrant::wrap(job.proof);
+                let _timer = WalkPhaseTimer::start(|| clock.now_ns(), &mut make_ns);
                 job.order.make(&mut maker, &sealed, job.name.as_slice(), &mut scratch)?;
                 Ok(ExecOk::Made)
             })
         };
 
-        let make_ns = clock.now_ns().saturating_sub(t0_ns);
         if let Some(slots) = active_slots {
             slots.end(worker);
         }
@@ -1297,6 +1325,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                         built_lir_key,
                         dep_body_ir,
                         make_ns,
+                        verify_ns,
                         sizes,
                     },
                 },
@@ -2466,6 +2495,27 @@ mod tests {
         let crossed_suite = cross_walk_error(store_err, shared);
         assert_eq!(crossed_suite.scope(), blaze_ladder::scope::Scope::Suite);
         assert_eq!(crossed_suite.at, None);
+    }
+
+    #[test]
+    fn walk_phase_timer_separates_verify_and_make_even_on_unwind() {
+        let tick = core::cell::Cell::new(100);
+        let mut verify_ns = 0;
+        let mut make_ns = 0;
+        {
+            let _timer = super::WalkPhaseTimer::start(|| tick.get(), &mut verify_ns);
+            tick.set(110);
+        }
+        assert_eq!((verify_ns, make_ns), (10, 0), "a verified hit never enters make");
+
+        tick.set(125);
+        let failed = crate::work::unwinding(|| {
+            let _timer = super::WalkPhaseTimer::start(|| tick.get(), &mut make_ns);
+            tick.set(225);
+            panic!("make unwinds");
+        });
+        assert!(failed.is_err());
+        assert_eq!((verify_ns, make_ns), (10, 100), "make and inter-phase work never reach the verify timer");
     }
 
     #[test]

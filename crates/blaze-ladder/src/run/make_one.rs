@@ -66,7 +66,7 @@ use crate::code_records::reads::{self, Answers, ReadKind, ReadLog, ReadPlant, Re
 #[cfg(any(test, feature = "testing"))]
 use crate::code_records::CodeStore;
 use crate::code_records::{CodeKey, PolyCanonicalArtifact, PolyKeyParts, poly_code_key};
-use crate::code_records::{Builder, Callee, CodeBody, CodeRecordError, Declared, DirectIselCounters, EntryView, InstanceNames, VtableDatum, make_body_entry_with_vtables, make_entry_with_vtables_tracked};
+use crate::code_records::{Builder, Callee, CodeBody, CodeRecordError, Declared, DirectIselCounters, EntryError, EntryView, InstanceNames, ReadRows, VtableDatum, make_body_entry_with_vtables, make_entry_with_vtables_tracked};
 use crate::front2::const_at::{ConstNeed, ConstTable, Needs};
 use crate::front2::coroutines::Coroutines;
 use crate::front2::program::lazy::{LazyRefusal, StaticMade};
@@ -79,7 +79,7 @@ use crate::front2::poly_canon::{
     OptTier, ParamKind, ParamUse, PolyDedupDecision, PolyShapeKey, WitnessFreePlan, analyze_adt_graph, analyze_checked_body, analyze_witness_plan,
     analyze_witness_free_plan, evaluate_poly_dedup, propagate_call_graph,
 };
-use crate::front2::program::lazy::shared::{SharedBytes, SharedKeyOrigin, SharedPolyCodeEntry, SharedPolyCodeKey, SharedPolyItem};
+use crate::front2::program::lazy::shared::{SharedBytes, SharedKeyOrigin, SharedLazyFront, SharedPolyCodeEntry, SharedPolyCodeKey, SharedPolyItem};
 
 /// The most closure owners one ensure follows (rule 18).
 const MOST_OWNERS: usize = 4096;
@@ -3112,7 +3112,7 @@ fn verify_row_cached(
     bytes: &[u8],
     answer: ContentId,
     answers: &mut Answers<'_>,
-    shared: Option<&crate::front2::program::lazy::SharedLazyFront>,
+    shared: Option<&SharedLazyFront>,
 ) -> bool {
     let Ok(kind) = reads::valid_question_head(bytes) else {
         return false;
@@ -3130,52 +3130,27 @@ fn verify_row_cached(
     false
 }
 
-/// O(reads) zero-decode check over a `BLZLRS01` stub's raw read-list payload (`reads_count` rows
-/// already framing-validated by [`crate::body_ids::LirStubView::read`]).
-fn stub_reads_all_cached(
-    stub: &crate::body_ids::LirStubView<'_>,
-    answers: &mut Answers<'_>,
-    shared: Option<&crate::front2::program::lazy::SharedLazyFront>,
-) -> bool {
-    let raw = stub.reads_raw_bytes();
-    let mut at = 0usize;
-    for _ in 0..stub.reads_count() {
-        let Some(len_bytes) = raw.get(at..at + 4) else { return false };
-        let q_len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
-        at += 4;
-        let Some(q_end) = at.checked_add(q_len) else { return false };
-        let Some(question) = raw.get(at..q_end) else { return false };
-        at = q_end;
-        let Some(ans_end) = at.checked_add(32) else { return false };
-        let Some(ans_slice) = raw.get(at..ans_end) else { return false };
-        let mut ans = [0u8; 32];
-        ans.copy_from_slice(ans_slice);
-        at = ans_end;
-        if !verify_row_cached(question, ContentId(ans), answers, shared) {
-            return false;
-        }
+fn entry_read_rows(entry: &[u8]) -> Result<ReadRows<'_>, EntryError> {
+    if entry.starts_with(crate::body_ids::LIR_STUB_MAGIC) {
+        crate::body_ids::LirStubView::read(entry).map(|view| view.reads())
+    } else {
+        EntryView::read(entry).map(|view| view.reads())
     }
-    at == raw.len()
 }
 
-/// O(reads) zero-decode check over an [`EntryView`]'s read list.
-fn entry_reads_all_cached(
-    view: &EntryView<'_>,
-    answers: &mut Answers<'_>,
-    shared: Option<&crate::front2::program::lazy::SharedLazyFront>,
-) -> bool {
-    for row in view.reads() {
-        let Ok((question, answer)) = row else {
-            return false;
-        };
-        if !verify_row_cached(question, answer, answers, shared) {
-            return false;
-        }
-    }
-    true
+/// Checks a full entry or LIR stub against shared answers using borrowed question bytes.
+pub fn entry_or_stub_reads_all_in_shared(entry: &[u8], shared: &SharedLazyFront) -> bool {
+    entry_read_rows(entry).is_ok_and(|mut rows| {
+        rows.all(|row| {
+            row.is_ok_and(|(question, answer)| {
+                reads::valid_question_head(question).is_ok_and(is_shared_verify_kind)
+                    && shared.get_verify_answer(question) == Some(answer)
+            })
+        })
+    })
 }
 
-/// Cost per found entry of N rows: each row a binary search of the run's [`Answers`] (a
+/// Cost per found entry of N rows: each row a hash lookup in the run's [`Answers`] (a
 /// question many entries ask, the same ADT's layout, is asked of the front end once a run), or
 /// one decode, one front-end answer and one digest; the preparation above is once per item a
 /// run. Answers are kept only from an entry that held.
@@ -3202,51 +3177,25 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
     entry: &[u8],
     fn_alloc: Alloc<'_>,
 ) -> Result<Verdict, RunError> {
-    enum ParsedEntry<'e> {
-        Stub(crate::body_ids::LirStubView<'e>),
-        Full(EntryView<'e>),
-    }
-
     let shared = program.shared_front();
-    // O(reads) fast path: if every read row already matches cached verified answers in
-    // `core.work.answers` (or `SharedLazyFront::verify_answers`), return `Verdict::Holds`
-    // immediately without freezing `tabled`'s head, decoding questions, or allocating in
-    // `fn_frame`.
-    let parsed = if entry.starts_with(crate::body_ids::LIR_STUB_MAGIC) {
-        match crate::body_ids::LirStubView::read(entry) {
-            Ok(stub) => {
-                if stub_reads_all_cached(&stub, &mut core.work.answers, shared.as_deref()) {
-                    return Ok(Verdict::Holds);
-                }
-                Ok(ParsedEntry::Stub(stub))
+    let mut parsed = entry_read_rows(entry);
+    if let Ok(rows) = &mut parsed {
+        loop {
+            let mut next = rows.clone();
+            let Some(row) = next.next() else { return Ok(Verdict::Holds) };
+            if !row.is_ok_and(|(question, answer)| {
+                verify_row_cached(question, answer, &mut core.work.answers, shared.as_deref())
+            }) {
+                break;
             }
-            Err(e) => Err(e),
+            *rows = next;
         }
-    } else {
-        match EntryView::read(entry) {
-            Ok(view) => {
-                if entry_reads_all_cached(&view, &mut core.work.answers, shared.as_deref()) {
-                    return Ok(Verdict::Holds);
-                }
-                Ok(ParsedEntry::Full(view))
-            }
-            Err(e) => Err(e),
-        }
-    };
+    }
     let Some(i) = program.head_row(tabled)? else {
         return Err(RunError::OneBody { key: tabled, why: "a found code entry's fn has no row today (make_one.rs `verify_instance`)" });
     };
     let refused = |program: &P, error| RunError::CodeRecord { function: program.function(i).named(), error };
-    let mut synth_entry: AVec<'_, u8> = blaze_own::Vec::new_in(fn_alloc);
-    let view = match parsed.map_err(|e| refused(&*program, CodeRecordError::Entry(e)))? {
-        ParsedEntry::Stub(stub) => {
-            build_reads_only_entry(&stub, fn_alloc, &mut synth_entry)
-                .map_err(|e| refused(&*program, e))?;
-            EntryView::read(synth_entry.as_slice())
-                .map_err(|e| refused(&*program, CodeRecordError::Entry(e)))?
-        }
-        ParsedEntry::Full(view) => view,
-    };
+    let rows = parsed.map_err(|e| refused(&*program, CodeRecordError::Entry(e)))?;
     let mut owners: AVec<'_, ItemKey> = blaze_own::Vec::new_in(fn_alloc);
     // The coroutines whose states the rows read: laid again below, as the build's lay laid
     // them, before any row is asked.
@@ -3254,9 +3203,10 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
     let mut held_tys: AVec<'_, PTy> = blaze_own::Vec::new_in(fn_alloc);
     let mut held_kind: Option<ReadKind> = None;
     core.work.needs.clear();
-    for row in view.reads() {
+    // The cursor starts at the first missed row. Its cache lookup already ran above.
+    for (offset, row) in rows.clone().enumerate() {
         let (bytes, answer) = row.map_err(|e| refused(&*program, CodeRecordError::Entry(e)))?;
-        if verify_row_cached(bytes, answer, &mut core.work.answers, shared.as_deref()) {
+        if offset != 0 && verify_row_cached(bytes, answer, &mut core.work.answers, shared.as_deref()) {
             continue;
         }
         // Prepare any body-local items (`LibKey::INNER` set) declared inside `tabled` (same crate
@@ -3595,17 +3545,7 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
             let path = program.item_named(refusal.need.item());
             break 'asked Err(RunError::ConstAt { function: program.function(i).named(), refusal, path });
         }
-        let res = verify_rows(program, core, i, tabled, &view, &relaid, fn_alloc);
-        if let (Ok(Verdict::Holds), Some(shared)) = (&res, shared.as_deref()) {
-            for row in view.reads() {
-                if let Ok((bytes, answer)) = row
-                    && reads::valid_question_head(bytes).is_ok_and(is_shared_verify_kind)
-                {
-                    shared.put_verify_answer(bytes, answer);
-                }
-            }
-        }
-        res
+        verify_rows(program, core, i, tabled, rows, &relaid, shared.as_deref(), fn_alloc)
     };
     // The states laid again above were built into nothing: forgotten, so a make that follows
     // lays and builds them (lay_states.rs `forget_laid`).
@@ -3613,35 +3553,6 @@ fn verify_instance_in<P: FrontEnd, T: Typing<P>>(
         forget_laid_in(&t.coroutines, &recorded, core.work.ground.view());
     }
     verdict
-}
-
-/// Wraps a `BLZLRS01` stub's canonical read-list payload in a minimal zero-code `EntryView`
-/// inside `fn_alloc` so [`reads::verify_today`] verifies `BLZLRS01` stubs through the exact same
-/// single code path as full entries (Rule 30).
-fn build_reads_only_entry<'f>(
-    stub: &crate::body_ids::LirStubView<'_>,
-    fn_alloc: Alloc<'f>,
-    out: &mut AVec<'f, u8>,
-) -> Result<(), CodeRecordError> {
-    let empty_rec = blaze_tier::record::seal(blaze_tier::record::Emitted::new_in(fn_alloc))
-        .map_err(CodeRecordError::Seal)?;
-    let mut rec_bytes: AVec<'f, u8> = blaze_own::Vec::new_in(fn_alloc);
-    blaze_tier::record::encode(&empty_rec, &mut rec_bytes);
-    let rec_len = u32::try_from(rec_bytes.len())
-        .map_err(|_| CodeRecordError::Seal(blaze_tier::record::FormError::TooLarge { what: "reads-only entry record" }))?;
-    out.clear();
-    out.extend_from_slice(&crate::code_records::ENTRY_MAGIC);
-    out.extend_from_slice(&crate::code_records::ENTRY_FORM.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // insts
-    out.extend_from_slice(&rec_len.to_le_bytes());
-    out.extend_from_slice(&rec_bytes);
-    out.extend_from_slice(&0u32.to_le_bytes()); // declared
-    out.extend_from_slice(&0u32.to_le_bytes()); // statics
-    out.extend_from_slice(&0u32.to_le_bytes()); // tls
-    out.extend_from_slice(&0u32.to_le_bytes()); // vtables
-    out.extend_from_slice(&stub.reads_count().to_le_bytes());
-    out.extend_from_slice(stub.reads_raw_bytes());
-    Ok(())
 }
 
 /// Extracts sorted, deduplicated direct `Space::Func` callee symbols from a verified LIR view
@@ -3747,12 +3658,24 @@ fn verify_held<P: FrontEnd, T: Typing<P>>(
     Ok(true)
 }
 
-/// [`verify_instance`]'s asking: every row of `view` asked again (code_reads.rs
+/// [`verify_instance`]'s asking: every remaining row asked again (code_reads.rs
 /// `verify_today`) over the states laid again (`relaid`), by rounds while the program makes
 /// what the rows noted unmade.
-fn verify_rows<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, tabled: ItemKey, view: &EntryView<'_>, relaid: &[(blaze_build::CoroutineOf, ContentId)], fn_alloc: Alloc<'_>) -> Result<Verdict, RunError> {
+#[expect(clippy::too_many_arguments, reason = "verification takes the function, read cursor, laid states, and shared answers")]
+fn verify_rows<P: FrontEnd>(
+    program: &mut P,
+    core: &mut MakerCore,
+    i: usize,
+    tabled: ItemKey,
+    rows: ReadRows<'_>,
+    relaid: &[(blaze_build::CoroutineOf, ContentId)],
+    shared: Option<&SharedLazyFront>,
+    fn_alloc: Alloc<'_>,
+) -> Result<Verdict, RunError> {
     let refused = |program: &P, error| RunError::CodeRecord { function: program.function(i).named(), error };
     let mut rounds = AskProgress::new_in(fn_alloc);
+    // Keep safe answers learned during Needs rounds, and publish once the whole entry holds.
+    let mut publish = guard(CapVec::new(), fn_alloc);
     loop {
         let MakerCore { checked, tables, work, .. } = &mut *core;
         let t = tables.take().ok_or_else(|| tables_gone(tabled))?;
@@ -3760,12 +3683,28 @@ fn verify_rows<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, tab
         let verified = {
             let front = FrontAdts(&*program, i, &[], &work.langs, &bodies);
             let mut today = Today { program: &*program, i, laid: relaid };
-            reads::verify_today(view, &front, &mut today, &mut work.answers, true, &mut work.ground, fn_alloc)
+            reads::verify_today(
+                rows.clone(), &front, &mut today, &mut work.answers, true, &mut work.ground, fn_alloc,
+                |kind, question, answer| {
+                    if shared.is_some() && is_shared_verify_kind(kind) {
+                        with alloc = fn_alloc {
+                            publish.0.push((question, answer));
+                        }
+                    }
+                },
+            )
         };
         *tables = Some(Tables { closures: bodies.closures, coroutines: bodies.coroutines, const_at: bodies.const_at });
         let verified = verified.map_err(|e| refused(&*program, CodeRecordError::Reads(e)))?;
         match verified.verdict {
-            Verdict::Holds => return Ok(Verdict::Holds),
+            Verdict::Holds => {
+                if let Some(shared) = shared {
+                    for &(question, answer) in publish.0.iter() {
+                        shared.put_verify_answer(question, answer);
+                    }
+                }
+                return Ok(Verdict::Holds);
+            }
             // A row asked before the record it reads was made (a lazy front's unmade ADT head:
             // its `repr`, `valid_range`, `discriminant` answer `Missing`, D194): a NEED, never
             // compared. What the rows noted is made and they are asked again; nothing made (the
@@ -9168,12 +9107,12 @@ mod ask_progress_tests {
     use blaze_build::BuildError;
     use blaze_typeck::{ExprId, ItemKey, Question, Shape};
     use super::{
-        CheckCount, MakerState, PolyCanonStats, PolyEntryKey, SecondCheck, build_reads_only_entry,
+        CheckCount, MakerState, PolyCanonStats, PolyEntryKey, SecondCheck,
         decode_read_rows_in, extract_lir_direct_calls, make_instance, read_list_tail_bytes,
         walk_ty_roots, write_merged_read_trailer,
     };
     use crate::body_ids::{LirStubView, Walk, make_lir_stub_entry};
-    use crate::code_records::reads::{ReadList, ReadLog, ReadPlant};
+    use crate::code_records::reads::{ReadLog, ReadPlant};
     use crate::code_records::{Callee, EntryView};
     use crate::crates::{Inputs, Toolchain};
     use crate::front2::keys::checker_of;
@@ -9550,7 +9489,7 @@ fn main() -> i32 {
             "must capture sorted Call, Invoke, and TailCall symbols while excluding FuncAddr and C"
         );
 
-        // Verify `build_reads_only_entry` preserves every read-list row verbatim for `verify_today`.
+        // The verifier reads the same questions and digests directly from the stub.
         let log = ReadLog::new(ReadPlant::None, alloc);
         log.ask_foreign_fn(ItemKey(0xAA), Some("puts"));
         let mut ground = blaze_typeck::PortableTys::new_in(alloc);
@@ -9560,19 +9499,8 @@ fn main() -> i32 {
         let mut vts = blaze_own::Vec::new_in(alloc);
         let stub_bytes = make_lir_stub_entry(&mut decls, &[], &[], &mut dc, &mut vts, &read_list, alloc)
             .expect("encode stub");
-        let stub = LirStubView::read(stub_bytes.as_slice()).expect("decode stub");
-        let mut synth = blaze_own::Vec::new_in(alloc);
-        build_reads_only_entry(&stub, alloc, &mut synth).expect("wrap reads");
-        let entry_view = EntryView::read(synth.as_slice()).expect("decode wrapped EntryView");
-        assert_eq!(entry_view.reads_count(), stub.reads_count());
-        let mut stub_rows = guard(CapVec::new(), alloc);
-        let mut wrapped_rows = guard(CapVec::new(), alloc);
-        with alloc = alloc {
-            stub_rows.0.extend_from_iter(stub.reads().map(|r| r.expect("stub read")));
-            wrapped_rows.0.extend_from_iter(entry_view.reads().map(|r| r.expect("wrapped read")));
-        }
-        assert_eq!(wrapped_rows.0.as_slice(), stub_rows.0.as_slice());
-        assert!(ReadList::empty(alloc).is_empty());
+        let rows = super::entry_read_rows(stub_bytes.as_slice()).expect("read stub");
+        assert!(rows.map(|row| row.expect("valid row")).eq(read_list.rows()));
     }
 
     #[test]
@@ -9678,10 +9606,7 @@ fn main() -> i32 {
 
         let stub_view = LirStubView::read(merged_stub.as_slice()).expect("merged stub valid");
         assert_eq!(stub_view.reads_count(), 3, "union of {{0x10, 0x30}} and {{0x20, 0x30}} has 3 rows");
-        let mut synth = blaze_own::Vec::new_in(alloc);
-        super::build_reads_only_entry(&stub_view, alloc, &mut synth).expect("wrap reads");
-        let entry_view = EntryView::read(synth.as_slice()).expect("merged EntryView valid and strictly sorted");
-        assert_eq!(entry_view.reads_count(), 3);
+        assert_eq!(super::entry_read_rows(merged_stub.as_slice()).expect("read merged stub").count(), 3);
     }
 
     #[test]

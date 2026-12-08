@@ -73,7 +73,7 @@ use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_typeck::{Adt, ExprId, ItemKey, LangItem, List, Mutbl, Name, PNode, PTy, PTys, PatId, PortableTys, ResolveError};
 
-use crate::code_records::EntryView;
+use crate::code_records::{EntryView, ReadRows};
 use crate::guarded::{Covariant, guard};
 use crate::symbols::{SymbolError, decode_instance, encode_instance_into};
 
@@ -1528,7 +1528,7 @@ pub struct Verified {
     pub known: u32,
 }
 
-/// Asks each row of `entry`'s read list again through `world` (the same world the build is
+/// Asks each row of the read list again through `world` (the same world the build is
 /// handed) and `beyond`, its arguments decoded into `ground`; a row `known` holds is answered
 /// there. With `each`, every row is asked though one differed (so a lazy front end notes every
 /// head the list reads unmade, made in one round: run/make_one.rs `verify_instance`); without,
@@ -1538,29 +1538,26 @@ pub struct Verified {
 /// ([`ReadsError::Unanswered`]) does not hold. The
 /// verdict names the first row answered otherwise, in the list's order.
 ///
-/// `known` takes this entry's answers only when EVERY row held: a lazy front end answers some
-/// questions with a default while a head is unmade (its `repr`, `valid_range` and
-/// `discriminant`), and such an answer met in a round that did not hold is never kept for a
-/// later entry or round.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_today(
-    entry: &EntryView<'_>,
+/// `known` takes this entry's matching answers when every row held. On `Needs`, it keeps only
+/// kinds whose answers are valid before the other rows' unmade facts are filled in.
+/// `newly_kept` receives only rows newly added to `known`.
+#[expect(clippy::too_many_arguments, reason = "verification takes a read cursor, today's facts, and explicit scratch")]
+pub fn verify_today<'r>(
+    rows: ReadRows<'r>,
     world: &dyn Adts,
     beyond: &mut dyn Beyond,
     known: &mut Answers<'_>,
     each: bool,
     ground: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
+    mut newly_kept: impl FnMut(ReadKind, &'r [u8], ContentId),
 ) -> Result<Verified, ReadsError> {
     let log = ReadLog::new(ReadPlant::None, scratch);
     let recorded = Recorded::new(world, &log);
     let mut args = Covariant::new(CapVec::new(), scratch);
     let mut out = Verified { verdict: Verdict::Holds, asked: 0, known: 0 };
-    // This entry's rows answered the same today: all rows (`held`) and the subset whose kinds
-    // never return a default when unmade (`held_safe`, kept even when another row hits `Needs`).
     let mut held = guard(CapVec::new(), scratch);
-    let mut held_safe = guard(CapVec::new(), scratch);
-    for row in entry.reads() {
+    for row in rows {
         let (question, answer) = row.map_err(|_| ReadsError::Question)?;
         let (kind, extra, name) = question_head(question)?;
         // A row answered from `known` or a `Laid` row is named by no item: its name is not
@@ -1728,22 +1725,7 @@ pub fn verify_today(
         };
         if today == answer {
             with alloc = scratch {
-                held.0.push((question, today));
-            }
-            match kind {
-                ReadKind::Adt
-                | ReadKind::Const
-                | ReadKind::ConstBlock
-                | ReadKind::Promoted
-                | ReadKind::DropWithImpl
-                | ReadKind::Laid
-                | ReadKind::CoroutineState
-                | ReadKind::CoroutineNiche => {}
-                _ => {
-                    with alloc = scratch {
-                        held_safe.0.push((question, today));
-                    }
-                }
+                held.0.push((kind, question, today));
             }
         } else {
             stale(item, &mut out);
@@ -1752,22 +1734,23 @@ pub fn verify_today(
             }
         }
     }
-    match out.verdict {
-        Verdict::Holds => {
-            for &(question, answer) in held.0.iter() {
-                known.keep(question, answer);
-            }
+    for &(kind, question, answer) in held.0.iter() {
+        let keep = match out.verdict {
+            Verdict::Holds => true,
+            // These answers can be retained across rounds because the verifier has resolved
+            // the question without relying on a fact that may change when heads are made.
+            Verdict::Needs { .. } => !matches!(
+                kind,
+                ReadKind::Adt | ReadKind::Const | ReadKind::ConstBlock | ReadKind::Promoted
+                    | ReadKind::DropWithImpl | ReadKind::Laid | ReadKind::CoroutineState
+                    | ReadKind::CoroutineNiche
+            ),
+            Verdict::Stale { .. } => false,
+        };
+        if keep {
+            known.keep(question, answer);
+            newly_kept(kind, question, answer);
         }
-        // When a round stops on `Verdict::Needs` (an unmade ADT/head on another row), keep
-        // already-verified answers whose kinds return `Stop::Unmade` instead of a default when
-        // unmade (D194), so subsequent `verify_rows` rounds skip re-solving `TrackCaller`,
-        // `Resolve`, `Normalize`, `DropImpl`, etc. in O(1) instead of repeating trait selection.
-        Verdict::Needs { .. } => {
-            for &(question, answer) in held_safe.0.iter() {
-                known.keep(question, answer);
-            }
-        }
-        Verdict::Stale { .. } => {}
     }
     Ok(out)
 }
@@ -1800,12 +1783,84 @@ pub fn verify(
         }
     }
     let mut known = Answers::new_in(scratch);
-    verify_today(entry, world, &mut Calls(resolve), &mut known, false, ground, scratch).map(|v| v.verdict)
+    verify_today(entry.reads(), world, &mut Calls(resolve), &mut known, false, ground, scratch, |_, _, _| {})
+        .map(|v| v.verdict)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_today_reports_only_newly_kept_rows() {
+        struct ForeignFns;
+        impl Adts for ForeignFns {
+            fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
+                panic!("unexpected ADT question")
+            }
+            fn overflow_checks(&self) -> blaze_build::OverflowChecks {
+                blaze_build::OverflowChecks::On
+            }
+            fn ub_checks(&self) -> blaze_build::UbChecks {
+                blaze_build::UbChecks::On
+            }
+            fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
+                panic!("unexpected Drop question")
+            }
+            fn facts(&self) -> &dyn LayoutFacts {
+                panic!("unexpected layout question")
+            }
+        }
+        impl Beyond for ForeignFns {
+            fn resolve(&mut self, _: ItemKey, _: List, _: &mut PortableTys<'_>) -> Result<(ItemKey, List), ResolveError> {
+                panic!("unexpected resolve question")
+            }
+            fn foreign_static(&mut self, _: ItemKey) -> Result<Option<&str>, ReadsError> {
+                panic!("unexpected foreign static question")
+            }
+            fn foreign_fn(&mut self, item: ItemKey) -> Result<Option<&str>, ReadsError> {
+                assert_eq!(item, ItemKey(2), "the known row must bypass the front end");
+                Ok(Some("free"))
+            }
+            fn laid(&mut self, _: ItemKey, _: u32, _: List) -> Result<ContentId, ReadsError> {
+                panic!("unexpected coroutine question")
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let log = ReadLog::new(ReadPlant::None, alloc);
+        log.ask_foreign_fn(ItemKey(1), Some("malloc"));
+        log.ask_foreign_fn(ItemKey(2), Some("free"));
+        let reads = log.seal(&mut ground, alloc).expect("seal reads");
+        let stub = crate::body_ids::make_lir_stub_entry(
+            &mut blaze_own::Vec::new_in(alloc), &[], &[],
+            &mut blaze_own::Vec::new_in(alloc), &mut blaze_own::Vec::new_in(alloc),
+            &reads, alloc,
+        )
+        .expect("encode stub");
+        let view = crate::body_ids::LirStubView::read(stub.as_slice()).expect("read stub");
+        let mut rows = view.reads();
+        let (warm_question, warm_answer) = rows.next().expect("warm row").expect("valid row");
+        let cold_row = rows.next().expect("cold row").expect("valid row");
+        let mut known = Answers::new_in(alloc);
+        known.keep(warm_question, warm_answer);
+
+        let mut newly_kept = None;
+        let first = verify_today(view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc, |kind, question, answer| {
+            assert_eq!(kind, ReadKind::ForeignFn);
+            assert!(newly_kept.replace((question, answer)).is_none());
+        })
+        .expect("verify mixed reads");
+        assert_eq!(first, Verified { verdict: Verdict::Holds, asked: 1, known: 1 });
+        assert_eq!(newly_kept, Some(cold_row));
+
+        let second = verify_today(view.reads(), &ForeignFns, &mut ForeignFns, &mut known, true, &mut ground, alloc, |_, _, _| {
+            panic!("known answers must not be published again");
+        })
+        .expect("verify warm reads");
+        assert_eq!(second, Verified { verdict: Verdict::Holds, asked: 0, known: 2 });
+    }
 
     /// Rule 21 on the read answers: a refused resolve never digests as "no impl" (the answer
     /// the build acts on), a refused `track_caller` never as `None` ("the world does not say"),
