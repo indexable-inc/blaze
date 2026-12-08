@@ -6,8 +6,9 @@ use blaze_surface::{Attr, ErrorOrigin, FileItem, FileItemsView, Item, ItemIndex,
 use parser::{OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
 use crate::{
-    detect_blaze_extensions, BpTreeView, ByTokens, Compress, Edition, Extensions, Feed, ItemIdx, ItemKind,
-    ItemMetadata, ParseError, RangeU32, SideBySide, ZirFile, ZirTag, ZirView,
+    detect_blaze_extensions, BpTreeView, ByTokens, Compress, Edition, Extensions, Feed,
+    ItemFingerprint, ItemIdx, ItemKind, ItemMetadata, ParseError, RangeU32, SideBySide, ZirFile,
+    ZirTag, ZirView,
 };
 
 pub use crate::lower::OutlineScratch;
@@ -328,6 +329,16 @@ impl<'a> OutlineItem<'a> {
     /// ZIR's normalized token hash of the instructions' body input.
     pub fn body_hash(self) -> &'a [u8; 32] {
         &self.outline.view.item_body_hash[self.idx.0 as usize]
+    }
+
+    /// Whether callers can observe this item's body through its signature fingerprint.
+    pub fn exports_body(self) -> bool {
+        self.outline.view.item_exports_body(self.idx.0 as usize)
+    }
+
+    /// Span-free item-relative fingerprint for early-cutoff verification.
+    pub fn fingerprint(self) -> ItemFingerprint {
+        self.outline.view.item_fingerprint(self.idx.0 as usize)
     }
 
     /// The visibility written on the declaration, including the path of a restriction.

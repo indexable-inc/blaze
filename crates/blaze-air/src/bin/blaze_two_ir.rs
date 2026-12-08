@@ -49,15 +49,17 @@ const LEAVES: &[Leaf] = &[
 fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String> using alloc: Alloc<'_> {
     let decoded = file.view();
     let mut edited = String::from(text);
-    let body = (0..file.item_count()).find_map(|item| {
-        let body = file.item_body_range[item];
-        (file.item_kind[item] == ItemKind::Fn as u8
-            && !body.is_empty()
-            && file.tags[body.start as usize] == ZirTag::Block as u8)
-            .then(|| decoded.file_span(ZirInst(body.start)))
-    });
-    if let Some(span) = body {
-        // Change the body without altering the item directory or any signature.
+    let body = (0..file.item_count())
+        .filter(|&item| {
+            let body = file.item_body_range[item];
+            file.item_kind[item] == ItemKind::Fn as u8
+                && !body.is_empty()
+                && file.tags[body.start as usize] == ZirTag::Block as u8
+        })
+        .min_by_key(|&item| (decoded.item_exports_body(item), file.item_parent[item] != blaze_zir::NONE));
+    if let Some(item) = body {
+        let span = decoded.file_span(ZirInst(file.item_body_range[item].start));
+        // Change exactly one function body.
         let end = (span.hi as usize).checked_sub(1)
             .ok_or_else(|| format!("{}: empty function body span", path.display()))?;
         if text.as_bytes().get(end) != Some(&b'}') {
@@ -71,11 +73,27 @@ fn check_body_edit(path: &Path, text: &str, file: &ZirFile) -> Result<(), String
             .map_err(|why| format!("{}: parse edited source: {why:?}", path.display()))?,
         |file: ZirFile| file.drop_with(alloc),
     );
-    if shifted.item_sig_hash.as_slice() != decoded.item_sig_hash {
-        return Err(format!("{}: signature digest drift after edits", path.display()));
+    if shifted.item_count() != file.item_count() {
+        return Err(format!("{}: item count changed after body edit", path.display()));
     }
-    if body.is_some() && shifted.item_body_hash.as_slice() == decoded.item_body_hash {
-        return Err(format!("{}: function body edit did not change a body hash", path.display()));
+    let edit_token = body.map(|item| file.item_tokens[item].end - 1);
+    for item in 0..file.item_count() {
+        // A nested function's edit also changes its containing items' token ranges.
+        let tokens = file.item_tokens[item];
+        let signature = file.item_sig_tokens[item];
+        let edited_sig = edit_token.is_some_and(|at| (signature.start..signature.end).contains(&at));
+        let edited_body = edit_token.is_some_and(|at| (signature.end..tokens.end).contains(&at));
+        let sig_changed = shifted.item_sig_hash[item] != decoded.item_sig_hash[item];
+        let body_changed = shifted.item_body_hash[item] != decoded.item_body_hash[item];
+        if sig_changed != (edited_sig || (edited_body && decoded.item_exports_body(item)))
+            || body_changed != edited_body
+        {
+            return Err(format!(
+                "{}: unexpected signature or body digest after editing item {}",
+                path.display(),
+                decoded.item_name_text(item),
+            ));
+        }
     }
     Ok(())
 }

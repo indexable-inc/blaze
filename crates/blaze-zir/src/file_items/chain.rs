@@ -9,7 +9,7 @@
 //! the items record was first written under, so a record written before the move still reads.
 
 use blaze_ids::{ContentId, Hasher};
-use blaze_surface::{Item, ItemIndex, ItemKind};
+use blaze_surface::{FileItem, FileItemsView, Item, ItemIndex, ItemKind};
 
 use super::Outline;
 
@@ -48,20 +48,23 @@ impl crate::ZirView<'_> {
     /// The name resolver's chain for an index in the exact FileItems projection.
     pub fn item_chain(self, index: ItemIndex) -> Option<ContentId> {
         let file = self.file_items()?;
-        let parents =
-            core::iter::successors(Some(file.item(index)?), |entry| file.item(entry.parent?));
-        Some(chain_digest(
-            CHAIN_DOMAIN,
-            parents.map(|entry| {
-                (
-                    entry.kind().byte(),
-                    entry.name,
-                    entry.disambiguator,
-                    entry.item.name.is_none().then(|| head_of(&entry.item)),
-                )
-            }),
-        ))
+        Some(file_chain(file, file.item(index)?))
     }
+}
+
+pub(crate) fn file_chain<'a>(file: FileItemsView<'a>, entry: FileItem<'a>) -> ContentId {
+    let parents = core::iter::successors(Some(entry), |entry| file.item(entry.parent?));
+    chain_digest(
+        CHAIN_DOMAIN,
+        parents.map(|entry| {
+            (
+                entry.kind().byte(),
+                entry.name,
+                entry.disambiguator,
+                entry.item.name.is_none().then(|| head_of(&entry.item)),
+            )
+        }),
+    )
 }
 
 /// Encode a chain as kind, length-delimited name, disambiguator, and the head of unnamed items.

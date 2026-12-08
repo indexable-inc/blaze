@@ -6,8 +6,10 @@ use core::mem::offset_of;
 use crate::BpTreeView;
 use blaze_surface::{FileItemsView, OwnedFileItems};
 use blaze_format::{FormatError, Persist, Record, SchemaHash, Slice, Writer, WriterIn, field};
-use crate::{Ctx, Edition, Extensions, Hole, ItemKind, ItemMetadata, ItemSpan, MacroCallExtra, MacroPlace, NONE,
-    NodeRow, Origin, RangeU32, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags, lower, repr_flags};
+use crate::{Ctx, Edition, Extensions, Hole, ItemFingerprint, ItemIdentityKey, ItemKind,
+    ItemMetadata, ItemSigHash, ItemBodyHash, ItemSpan, MacroCallExtra, MacroPlace, NONE,
+    NodeRow, Origin, RangeU32, SpanMapView, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags,
+    lower, repr_flags};
 use parser::SyntaxKind as K;
 
 pub const MAGIC: [u8; 8] = *b"BZZIR01\0";
@@ -16,7 +18,7 @@ const RENDERED_EXPANSION: u32 = 1 << 2;
 blaze_format::record! {
     /// One root shared by source files, body slabs and macro expansion slabs.
     #[derive(Clone, Copy)]
-    pub struct ZirRecord: 5 {
+    pub struct ZirRecord: 6 {
         pub magic: [u8; 8],
         pub settings: u32,
         pub source_len: u32,
@@ -287,6 +289,22 @@ impl<'a> ZirView<'a> {
         self.text(RangeU32 { start: self.extra[p], end: self.extra[p] + self.extra[p + 1] })
     }
     pub fn item_metadata(self, item: usize) -> ItemMetadata { self.item_metadata[item] }
+    pub fn item_sig_hash_typed(self, item: usize) -> ItemSigHash {
+        ItemSigHash(self.item_sig_hash[item])
+    }
+    pub fn item_body_hash_typed(self, item: usize) -> ItemBodyHash {
+        ItemBodyHash(self.item_body_hash[item])
+    }
+    pub fn item_exports_body(self, item: usize) -> bool {
+        crate::fingerprint::item_exports_body(self, item)
+    }
+    pub fn item_identity_key(self, item: usize) -> ItemIdentityKey {
+        crate::fingerprint::item_identity_key(self, item)
+    }
+    pub fn item_fingerprint(self, item: usize) -> ItemFingerprint {
+        crate::fingerprint::item_fingerprint(self, item)
+    }
+    pub fn span_map(self) -> SpanMapView<'a> { SpanMapView::from_view(self) }
     fn text(self, range: RangeU32) -> &'a str {
         core::str::from_utf8(&self.strings[range.as_range()]).expect("ZIR UTF-8 checked at publication")
     }

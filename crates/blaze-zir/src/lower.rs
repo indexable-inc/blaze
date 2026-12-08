@@ -1,6 +1,6 @@
 #![blaze::spelling_table = "builtin attribute names and repr arguments read directly from tokens"]
 
-use blaze_own::{AVec, Alloc, DropWith, cap::Vec};
+use blaze_own::{AVec, Alloc, DropWith};
 use parser::{LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
 use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
@@ -358,7 +358,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         }
     }
     finish_spans(&mut file, spans);
-    finish_hashes(&mut file);
+    crate::fingerprint::compute_file_fingerprints_with::<crate::fingerprint::CanonicalPolicy>(&mut file);
     Ok(file)
 }
 
@@ -503,75 +503,6 @@ fn finish_spans(file: &mut ZirFile, spans: &[ItemSpan]) using alloc: Alloc<'_> {
             file.span_overflow.push(ItemSpan { lo, hi: lo + len });
         }
     }
-}
-
-/// Hash normalized token grammar, not absolute instruction/string/pool indices. Binding
-/// references are lexical spellings here; the structural rows carry lexical scope. Resolution
-/// and alpha-renaming are later semantic work and never inputs to per-file lowering.
-fn digest(file: &ZirFile, range: RangeU32, context_key: &[u8; 32]) -> [u8; 32] {
-    let mut h = blaze_blake3::Hasher::new_from_context_key(context_key);
-    h.update(&[file.edition as u8, file.extensions.bits()]);
-    for t in range.start..range.end {
-        let word = file.raw_tokens[t as usize];
-        let text = token_text(file, t);
-        if !file.token_contexts.is_empty() {
-            // Expansion input can mix editions. Its parser words carry their own
-            // contextual kinds and spacing independently of the presentation pool.
-            h.update(&word.to_le_bytes());
-            h.update(&(text.len() as u32).to_le_bytes());
-            h.update(text.as_bytes());
-            continue;
-        }
-        let kind = parser::word_kind(word);
-        // Whitespace-sensitive token joining is normalized to the parser's actual meaning:
-        // only punctuation/lifetimes can be joint. A token at an item boundary is not joined
-        // to an unrelated sibling even when source bytes happen to touch.
-        let joint = t + 1 < range.end
-            && file.token_ranges[t as usize].end == file.token_ranges[(t + 1) as usize].start
-            && parser::token_key::joined(kind, parser::word_kind(file.raw_tokens[(t + 1) as usize]));
-        h.update(&(kind as u16).to_le_bytes());
-        h.update(&(text.len() as u32).to_le_bytes());
-        h.update(text.as_bytes()); h.update(&[joint as u8]);
-    }
-    h.finalize()
-}
-
-fn finish_hashes(file: &mut ZirFile) using alloc: Alloc<'_> {
-    let (signature_domain, body_domain) = if file.token_contexts.is_empty() {
-        ("blaze ZIR normalized signature 1", "blaze ZIR normalized body 1")
-    } else {
-        ("blaze ZIR normalized expansion signature 1", "blaze ZIR normalized expansion body 1")
-    };
-    let signature_key = blaze_blake3::context_key(signature_domain);
-    let body_key = blaze_blake3::context_key(body_domain);
-    for i in 0..file.item_count() {
-        let signature = file.item_sig_tokens[i];
-        let all = file.item_tokens[i];
-        let sig_hash = digest(file, signature, &signature_key);
-        let body_hash = digest(file, RangeU32 { start: signature.end, end: all.end },
-            &body_key);
-        file.item_sig_hash.push(sig_hash);
-        file.item_body_hash.push(body_hash);
-    }
-    // Sort only a scratch permutation, never the source-ordered directory. Counts depend on
-    // equal siblings, not the order or number of unrelated items before them. O(n log n).
-    let mut order = Vec::with_capacity(file.item_count());
-    order.extend_from_iter(0..file.item_count());
-    order.sort_unstable_by(|&a, &b| sibling_key(file, a).cmp(&sibling_key(file, b)).then(a.cmp(&b)));
-    let mut previous = None;
-    let mut count = 0;
-    for &i in order.iter() {
-        if previous.is_some_and(|p| sibling_key(file, p) == sibling_key(file, i)) { count += 1; } else { count = 0; }
-        file.item_disambig[i] = count;
-        previous = Some(i);
-    }
-    order.drop_with(alloc);
-}
-
-fn sibling_key(file: &ZirFile, i: usize) -> (u32, u8, &str, [u8; 32]) {
-    let name = file.item_name_text(i);
-    (file.item_parent[i], file.item_kind[i], name,
-        if name.is_empty() { file.item_sig_hash[i] } else { [0; 32] })
 }
 
 pub(crate) fn item_kind(kind: K, parent: Option<K>) -> Option<ItemKind> {
