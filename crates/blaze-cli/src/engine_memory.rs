@@ -26,6 +26,48 @@ use blaze_drive::Name;
 use blaze_engine::{STAGES, Stage};
 
 use crate::engine_names::NamesStage;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpstreamConstruction {
+    pub(crate) names: bool,
+    pub(crate) heads_once: bool,
+    pub(crate) heads: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn upstream_construction(
+    names: Option<&NamesStage<'_>>,
+    once: Option<&crate::engine_heads_once::HeadsOnce>,
+    heads: &crate::engine_heads::HeadsStage,
+) -> UpstreamConstruction {
+    UpstreamConstruction {
+        names: names.is_some_and(NamesStage::construction_live),
+        heads_once: once.is_some(),
+        heads: heads.construction_live(),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UpstreamRelease {
+    pub(crate) before: UpstreamConstruction,
+    pub(crate) after: UpstreamConstruction,
+    pub(crate) bodies_pending: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static PLANT_KEEP_UPSTREAM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    pub(crate) static UPSTREAM_RELEASE: core::cell::Cell<Option<UpstreamRelease>> = const { core::cell::Cell::new(None) };
+}
+
+pub(crate) fn keep_upstream_construction() -> bool {
+    #[cfg(test)]
+    return PLANT_KEEP_UPSTREAM.get();
+    #[cfg(not(test))]
+    false
+}
 use crate::engine_store::Ledger;
 
 /// How many names tasks the profile lists by their scratch.

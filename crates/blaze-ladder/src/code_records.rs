@@ -49,11 +49,11 @@
 use core::fmt;
 use std::boxed::Box;
 
-use blaze_air::lower_stage_b::VerifiedStageB;
 use blaze_air::sink_bridge::{SinkBridgeError, select_stage_b_cold_direct_isel};
+use blaze_build::PreparedAirStageB;
 use blaze_build::tls;
 use blaze_code::record::{Space, Symbol, Target, TrapRow, TrapSource};
-use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts};
+use blaze_emit::opt::direct_isel::{DirectFastIselSink, DirectIselError, DirectIselOpts, cold_direct_op};
 use blaze_emit::{AddressWord, CallMode, EmitError, EmitProfile, Isa, Named, Names, Os, Outside, RecordEmitError, emit_opt_record_measured, no_address_word};
 use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
@@ -468,6 +468,7 @@ pub enum CodeRecordError {
     Emit(RecordEmitError),
     /// The AIR backend could not stream a verified body into its sink.
     AirSink(SinkBridgeError),
+    AirBuild(blaze_build::BuildError),
     /// The record did not seal.
     Seal(FormError),
     /// A reference has no symbol.
@@ -503,6 +504,7 @@ impl fmt::Display for CodeRecordError {
         match self {
             CodeRecordError::Emit(why) => why.fmt(f),
             CodeRecordError::AirSink(why) => why.fmt(f),
+            CodeRecordError::AirBuild(why) => why.fmt(f),
             CodeRecordError::Seal(why) => why.fmt(f),
             CodeRecordError::Symbol(why) => why.fmt(f),
             CodeRecordError::Store(why) => why.fmt(f),
@@ -650,6 +652,8 @@ fn entry_declarations_require_known_static_and_tls_symbols() {
 pub enum DirectIselAttempt {
     /// Emitted directly via `DirectFastIselSink -> allocate_mfunc_fast -> mverify(PostRa) -> mencode_preverified`.
     Hit,
+    /// Stage A AIR drove the selector without a materialized LIR function.
+    AirStreamHit,
     /// Tier policy selected the FuncSink path before running instruction selection.
     Unsupported,
 }
@@ -659,13 +663,20 @@ pub enum DirectIselAttempt {
 pub struct DirectIselCounters {
     pub hits: u64,
     pub unsupported: u64,
+    pub air_direct_stream_hits: u64,
+    pub verified_func_materializations: u64,
+    pub func_sink_op_block_allocs: u64,
 }
 
 impl DirectIselCounters {
     #[inline]
     pub fn record(&mut self, attempt: DirectIselAttempt) {
         match attempt {
-            DirectIselAttempt::Hit => self.hits = self.hits.saturating_add(1),
+            DirectIselAttempt::Hit | DirectIselAttempt::AirStreamHit => {
+                self.hits = self.hits.saturating_add(1);
+                self.air_direct_stream_hits = self.air_direct_stream_hits
+                    .saturating_add(u64::from(attempt == DirectIselAttempt::AirStreamHit));
+            }
             DirectIselAttempt::Unsupported => self.unsupported = self.unsupported.saturating_add(1),
         }
     }
@@ -798,16 +809,16 @@ fn collect_direct_call_clobbers<'a>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum CodeBody<'a> {
-    Air(&'a VerifiedStageB<'a>),
+pub(crate) enum CodeBody<'a, 'f> {
+    PreparedAir(&'a PreparedAirStageB<'f>),
     Lir(Verified<'a>),
 }
 
-impl<'a> CodeBody<'a> {
-    fn verified(self) -> Verified<'a> {
+impl<'a> CodeBody<'a, '_> {
+    pub(crate) fn lir(self) -> Option<Verified<'a>> {
         match self {
-            Self::Air(air) => air.verified(),
-            Self::Lir(lir) => lir,
+            Self::PreparedAir(_) => None,
+            Self::Lir(lir) => Some(lir),
         }
     }
 }
@@ -833,7 +844,7 @@ fn sink_error(error: SinkBridgeError) -> CodeRecordError {
 /// - `Err(err)` on any backend, symbol or verification failure after selection.
 #[expect(clippy::too_many_arguments, reason = "explicit cold AArch64 direct fast-isel inputs without hidden ambient state")]
 pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
-    body: CodeBody<'_>,
+    func: Verified<'_>,
     names: &'a dyn Names,
     traps: &[TrapSource],
     machine: Machine,
@@ -847,7 +858,12 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
     if machine.arch != Arch::Arm64 {
         return Ok(None);
     }
-    let view = body.verified().view();
+    let mut opts = DirectIselOpts::new(machine, call_mode);
+    opts.scratch_gpr_order = scratch_gpr_order;
+    opts.call_clobbers = inst_call_clobbers;
+    opts.internal_fast = internal_fast;
+
+    let view = func.view();
     if view.blocks() == 0
         || view.head.ptr_bits != 64
         || (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0
@@ -860,13 +876,8 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
         return Ok(None);
     }
 
-    let effective_preserve_all_cold =
+    opts.preserve_all_cold =
         preserve_all_cold && !internal_fast && is_safe_for_cold_preserve_all_direct(view);
-    let mut opts = DirectIselOpts::new(machine, call_mode);
-    opts.scratch_gpr_order = scratch_gpr_order;
-    opts.preserve_all_cold = effective_preserve_all_cold;
-    opts.call_clobbers = inst_call_clobbers;
-    opts.internal_fast = internal_fast;
 
     let mut backward_edge = false;
     for index in 0..view.blocks() {
@@ -876,12 +887,7 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
         }
         for inst in view.block(block) {
             let op = view.op(inst);
-            if matches!(op, Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
-                | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke | Op::InvokeIndirect | Op::Resume
-                | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
-                | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-                | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
-                | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax) {
+            if !cold_direct_op(op) {
                 return Ok(None);
             }
             if op == Op::Select && view.ty(view.operands(inst).value()) != Ty::I1 {
@@ -906,14 +912,19 @@ pub(crate) fn try_emit_direct_fast_isel_a64<'a>(
         return Ok(None);
     }
 
-    let mut out = match body {
-        CodeBody::Air(stage_b) => select_stage_b_cold_direct_isel(stage_b, names, opts, alloc),
-        CodeBody::Lir(func) => select_stage_b_cold_direct_isel(&func, names, opts, alloc),
-    }.map_err(sink_error)?;
+    let out = select_stage_b_cold_direct_isel(&func, names, opts, alloc).map_err(sink_error)?;
+    finish_direct_record(out, traps, alloc).map(Some)
+}
+
+fn finish_direct_record<'a>(
+    mut out: blaze_air::sink_bridge::DirectIselOut<'a>,
+    traps: &[TrapSource],
+    alloc: Alloc<'a>,
+) -> Result<(blaze_tier::Emitted<'a>, u32, CallClobbers), CodeRecordError> {
     apply_trap_sources_direct(&mut out.emitted, traps, alloc);
     let insts = u32::try_from(out.emitted.code.len())
         .map_err(|_| CodeRecordError::Emit(RecordEmitError::Emit(EmitError::TooLarge { what: "code" })))?;
-    Ok(Some((out.emitted, insts, out.clobbers)))
+    Ok((out.emitted, insts, out.clobbers))
 }
 
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
@@ -952,7 +963,7 @@ pub fn make_entry_with_vtables_tracked<'a, 'd>(
 
 #[expect(clippy::too_many_arguments, reason = "the entry's parts, each its own input")]
 pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
-    body: CodeBody<'_>,
+    body: CodeBody<'_, '_>,
     names: &InstanceNames<'_>,
     vtables: &mut AVec<'_, VtableDatum<'_>>,
     routines: crate::front2::builtins_shim::Routines<'d>,
@@ -962,31 +973,29 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     isa: Isa,
     alloc: Alloc<'a>,
 ) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
-    let (mut record, insts, called, attempt) = if isa.arch == Arch::Arm64 {
-        let machine = machine_of_isa(isa);
-        match try_emit_direct_fast_isel_a64(
-            body,
-            names,
-            traps,
-            machine,
-            CallMode::GotSlot,
-            None,
-            false,
-            &[],
-            false,
-            alloc,
-        )? {
-            Some((rec, insts, _clobbers)) => (rec, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit),
-            None => {
-                let (rec, insts, called) = emit_opt_record_measured(body.verified(), names, routines.places(), isa, traps, alloc)
+    let machine = machine_of_isa(isa);
+    let (mut record, insts, called, attempt) = match body {
+        CodeBody::PreparedAir(air) => {
+            let opts = DirectIselOpts::new(machine, CallMode::GotSlot);
+            let selected = air.select(names, opts, alloc).map_err(|error| match error {
+                blaze_build::BuildError::AirSink(why) => sink_error(why),
+                error => CodeRecordError::AirBuild(error),
+            })?;
+            let (record, insts, _) = finish_direct_record(selected, traps, alloc)?;
+            (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::AirStreamHit)
+        }
+        CodeBody::Lir(func) => {
+            let selected = try_emit_direct_fast_isel_a64(
+                func, names, traps, machine, CallMode::GotSlot, None, false, &[], false, alloc,
+            )?;
+            if let Some((record, insts, _)) = selected {
+                (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit)
+            } else {
+                let (record, insts, called) = emit_opt_record_measured(func, names, routines.places(), isa, traps, alloc)
                     .map_err(|why| routines.refusal(why))?;
-                (rec, insts, called, DirectIselAttempt::Unsupported)
+                (record, insts, called, DirectIselAttempt::Unsupported)
             }
         }
-    } else {
-        let (rec, insts, called) = emit_opt_record_measured(body.verified(), names, routines.places(), isa, traps, alloc)
-            .map_err(|why| routines.refusal(why))?;
-        (rec, insts, called, DirectIselAttempt::Unsupported)
     };
     // Which soft-float routines the record calls is the emitter's answer (only legalize maps an
     // `f128` operation to its routine): exactly those are declared, as any instance it reaches.
@@ -1158,7 +1167,7 @@ pub fn emit_code_record_for_machine_with_profile_and_abi_tracked<'a, 'd>(
     {
         let direct_res = if abi_opts.internal_fast_callees.is_empty() {
             try_emit_direct_fast_isel_a64(
-                CodeBody::Lir(func),
+                func,
                 names,
                 traps,
                 abi_opts.machine,

@@ -27,6 +27,7 @@ mod lower;
 pub mod names_digest;
 pub mod nested;
 mod outline;
+mod parallel;
 mod record;
 mod split;
 mod syntax;
@@ -40,7 +41,8 @@ pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use expand::{ExpansionInput, RenderedItems};
 pub use file_items::{
     Assembled, ByBytes, ByTokens, CHAIN_DOMAIN, Children, Feed, TokenEntry, TokenOutline,
-    TokenOutlineRefused, chain_at, chain_digest, head_of, item_chain, outline_token_record,
+    TokenOutlineRefused, chain_at, chain_digest, head_of, item_chain, outline_parallel,
+    outline_parallel_with_ranges, outline_token_record,
 };
 pub use header::{
     GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_header, impl_may_dangle_params,
@@ -51,11 +53,12 @@ pub use outline::{
     outline_item, outline_tokens, outline_with, outline_with_extensions, written_visibility,
 };
 pub use parser::{Edition, Extensions, SyntaxKind, word_kind};
+pub use parallel::OutlinePar;
 pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
 pub use split::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
     common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
-    split_top_level,
+    split_top_level, split_top_level_par,
 };
 pub use syntax::{detect_blaze_extensions, parser_edition, place_bytes, syntax_kind, token_place};
 

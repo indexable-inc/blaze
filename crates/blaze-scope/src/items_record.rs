@@ -38,6 +38,7 @@ pub mod buckets;
 mod cols;
 pub mod grain;
 pub mod owners;
+mod sans_io;
 pub mod values;
 pub mod variants;
 
@@ -411,6 +412,8 @@ pub(crate) mod plant {
         ShortMembers,
         /// The reader hands out a text without comparing its digest with the row's.
         SkipDigest,
+        /// Re-scan each item's source prefix instead of querying the file index.
+        RescanSansIo,
     }
 
     std::thread_local! {
@@ -509,28 +512,38 @@ pub fn extern_block_wasm_import(text: &str, outline: &blaze_zir::file_items::Out
     })
 }
 
-fn foreign_block_in_outline<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, entry: &blaze_surface::Item, item: ItemKey, krate: CrateItemKey) -> Result<Option<(&'t str, bool)>, ItemsRecordError> {
-    let Some(parent) = entry.parent else { return Ok(None) };
-    let block = outline.item(parent);
-    let ItemDetail::ExternBlock { abi } = block.detail else { return Ok(None) };
+type ForeignBlock<'a> = (&'a str, bool);
+type ForeignBlocks<'t, 'b> = HashMap<(At, ItemIndex), ForeignBlock<'t>, Alloc<'b>>;
+
+fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, krate: CrateItemKey) -> Result<ForeignBlock<'t>, ItemsRecordError> {
     let wasm_import = extern_block_wasm_import(text, outline, block);
-    let Some(r) = abi else { return Ok(Some(("C", wasm_import))) };
+    let Some(r) = abi else { return Ok(("C", wasm_import)) };
     let (start, end) = (block.range.start.saturating_add(r.start), block.range.start.saturating_add(r.end));
     let written = text.get(start as usize..end as usize).ok_or(ItemsRecordError::Range { krate, start, len: end.saturating_sub(start) })?;
     let written = written.trim();
     let written = written.strip_prefix("extern").map_or(written, str::trim_start);
     if written.is_empty() {
-        return Ok(Some(("C", wasm_import)));
+        return Ok(("C", wasm_import));
     }
     match written.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-        Some(abi) if !abi.contains(['"', '\\']) => Ok(Some((abi, wasm_import))),
+        Some(abi) if !abi.contains(['"', '\\']) => Ok((abi, wasm_import)),
         _ => Err(ItemsRecordError::ForeignAbi { item }),
     }
 }
 
 /// The enclosing `extern` block's `(abi, wasm_import)` for `item` (at `at`, outline entry `idx`)
 /// in `names`, walking out through enclosing macro calls (`CallSrc::place`).
-pub fn foreign_block<'t>(names: &CrateNames<'t>, mut at: At, mut idx: ItemIndex, item: ItemKey) -> Result<Option<(&'t str, bool)>, ItemsRecordError> {
+pub fn foreign_block<'t>(names: &CrateNames<'t>, at: At, idx: ItemIndex, item: ItemKey) -> Result<Option<ForeignBlock<'t>>, ItemsRecordError> {
+    foreign_block_with(names, at, idx, item, None)
+}
+
+fn foreign_block_with<'t>(
+    names: &CrateNames<'t>,
+    mut at: At,
+    mut idx: ItemIndex,
+    item: ItemKey,
+    cache: Option<&mut ForeignBlocks<'t, '_>>,
+) -> Result<Option<ForeignBlock<'t>>, ItemsRecordError> {
     // Bounded by expansion count + 1 so even a malformed cycle cannot loop forever (rule 18).
     for _ in 0..=names.expansions.len() {
         let (whole, outline) = names.outline_at(at).ok_or(ItemsRecordError::NoOutline { item })?;
@@ -538,11 +551,19 @@ pub fn foreign_block<'t>(names: &CrateNames<'t>, mut at: At, mut idx: ItemIndex,
             .ok()
             .and_then(|i| outline.items().get(i))
             .ok_or(ItemsRecordError::NoOutline { item })?;
-        if let Some(found) = foreign_block_in_outline(whole, outline, entry, item, names.key)? {
+        if let Some(parent) = entry.parent {
+            let block = outline.item(parent);
+            let ItemDetail::ExternBlock { abi } = block.detail else { return Ok(None) };
+            if let Some(cache) = cache.as_ref()
+                && let Some(&found) = cache.get(&(at, parent))
+            {
+                return Ok(Some(found));
+            }
+            let found = read_foreign_block(whole, outline, block, abi, item, names.key)?;
+            if let Some(cache) = cache {
+                cache.insert((at, parent), found);
+            }
             return Ok(Some(found));
-        }
-        if entry.parent.is_some() {
-            return Ok(None);
         }
         let At::Expansion(call) = at else {
             return Ok(None);
@@ -589,41 +610,24 @@ fn body_holds_items(detail: ItemDetail) -> bool {
 
 /// Whether an attribute's path, as written, is `blaze::sans_io` (spaces around `::` allowed).
 fn is_sans_io_attr(path: &str) -> bool {
-    path.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "sans_io")
+    path.trim_start()
+        .strip_prefix("blaze")
+        .and_then(|rest| rest.trim_start().strip_prefix("::"))
+        .is_some_and(|rest| rest.trim() == "sans_io")
 }
 
 /// Skips leading whitespace, `//` line comments, and nested `/* ... */` block comments.
 fn skip_ws_and_comments(mut s: &str) -> &str {
     loop {
         let trimmed = s.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("//") {
-            match rest.find('\n') {
-                Some(nl) => s = &rest[nl + 1..],
-                None => return "",
-            }
-            continue;
+        sans_io::record_scan(s.len() - trimmed.len());
+        if trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            let end = crate::task::skip_attr_token_or_comment(trimmed.as_bytes(), 0).unwrap_or(trimmed.len());
+            sans_io::record_scan(end);
+            s = &trimmed[end..];
+        } else {
+            return trimmed;
         }
-        if let Some(mut rest) = trimmed.strip_prefix("/*") {
-            let mut depth = 1usize;
-            while depth > 0 {
-                let open = rest.find("/*");
-                let close = rest.find("*/");
-                match (open, close) {
-                    (_, None) => return "",
-                    (Some(o), Some(c)) if o < c => {
-                        depth += 1;
-                        rest = &rest[o + 2..];
-                    }
-                    (_, Some(c)) => {
-                        depth -= 1;
-                        rest = &rest[c + 2..];
-                    }
-                }
-            }
-            s = rest;
-            continue;
-        }
-        return trimmed;
     }
 }
 
@@ -643,6 +647,7 @@ fn scan_attr_bracket(s: &str) -> Option<(&str, &str)> {
             b']' => {
                 depth -= 1;
                 if depth == 0 {
+                    sans_io::record_scan(i + 1);
                     return Some((&s[..i], &s[i + 1..]));
                 }
             }
@@ -650,14 +655,15 @@ fn scan_attr_bracket(s: &str) -> Option<(&str, &str)> {
         }
         i += 1;
     }
+    sans_io::record_scan(bytes.len());
     None
 }
 
 /// Returns `true` iff `text`'s leading inner attributes (`#![...]`) include `#![blaze::sans_io]`.
-fn has_leading_inner_sans_io(mut text: &str) -> bool {
-    if !text.contains("sans_io") {
-        return false;
-    }
+fn has_leading_inner_sans_io<'t>(
+    mut text: &'t str,
+    mut attr_bracket: impl FnMut(&'t str) -> Option<(&'t str, &'t str)>,
+) -> bool {
     for _ in 0..256 {
         text = skip_ws_and_comments(text);
         let Some(after_hash) = text.strip_prefix('#') else { return false };
@@ -665,8 +671,8 @@ fn has_leading_inner_sans_io(mut text: &str) -> bool {
         let Some(after_bang) = after_hash.strip_prefix('!') else { return false };
         let after_bang = skip_ws_and_comments(after_bang);
         let Some(after_open) = after_bang.strip_prefix('[') else { return false };
-        let Some((inner, rest)) = scan_attr_bracket(after_open) else { return false };
-        if is_sans_io_attr(inner.trim()) {
+        let Some((inner, rest)) = attr_bracket(after_open) else { return false };
+        if is_sans_io_attr(inner) {
             return true;
         }
         text = rest;
@@ -679,11 +685,12 @@ fn has_leading_inner_sans_io(mut text: &str) -> bool {
 /// starts with `#![blaze::sans_io]` (e.g. `mod core_mod { #![blaze::sans_io] ... }`).
 fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     let limit = target_offset.min(text.len());
-    if !text[..limit].contains("sans_io") {
+    if sans_io::first_marker_end(&text[..text.floor_char_boundary(limit)]).is_none() {
         return false;
     }
+    sans_io::record_scan(limit);
     let bytes = &text.as_bytes()[..limit];
-    let mut stack = [0usize; 64];
+    let mut stack = [0usize; sans_io::DEPTH_LIMIT];
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -704,7 +711,7 @@ fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
     let kept = depth.min(stack.len());
     for &brace in &stack[..kept] {
         if let Some(after) = text.get(brace + 1..)
-            && has_leading_inner_sans_io(after)
+            && has_leading_inner_sans_io(after, scan_attr_bracket)
         {
             return true;
         }
@@ -721,51 +728,59 @@ fn enclosing_block_has_sans_io(text: &str, target_offset: usize) -> bool {
 /// `NameCell::Whole { section: Items }`.
 pub fn module_in_sans_io_scope(names: &CrateNames<'_>, mut module: ItemKey) -> bool {
     if let Some(root_file) = names.files.first()
-        && has_leading_inner_sans_io(root_file.text)
+        && has_leading_inner_sans_io(root_file.text, scan_attr_bracket)
     {
         return true;
     }
-    for _ in 0..64 {
-        let walked = names.tree.by_key.get(&module).map(|&i| &names.tree.modules[i]);
-        if let Some(w) = walked {
-            if let Ok(file_idx) = usize::try_from(w.file)
-                && let Some(file) = names.files.get(file_idx)
-            {
-                if w.file != 0 && has_leading_inner_sans_io(file.text) {
-                    return true;
-                }
-                if let Some(item_idx) = w.item {
-                    let entry = file.outline.item(item_idx);
-                    if let (Ok(start), Ok(end)) = (usize::try_from(entry.range.start), usize::try_from(entry.range.end)) {
-                        if let Some(mod_text) = file.text.get(start..end) {
-                            let head_len = crate::names_cells::module_head(mod_text).len();
-                            if let Some(after_brace) = mod_text.get(head_len + 1..)
-                                && has_leading_inner_sans_io(after_brace)
-                            {
-                                return true;
-                            }
-                        }
-                        if enclosing_block_has_sans_io(file.text, start) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            if let Some(parent_idx) = w.parent {
-                module = names.tree.modules[parent_idx].key;
-                continue;
-            }
-            return false;
-        }
-        if let Some(made) = names.made.get(&module)
-            && let Some(parent) = made.info.parent
+    for _ in 0..sans_io::DEPTH_LIMIT {
+        if module_sans_io_here(names, module, |_| true, |_, text| has_leading_inner_sans_io(text, scan_attr_bracket),
+            |_, text, start| enclosing_block_has_sans_io(text, start))
         {
-            module = parent;
-            continue;
+            return true;
         }
-        return false;
+        let Some(parent) = module_parent(names, module) else { return false };
+        module = parent;
     }
     false
+}
+
+fn module_parent(names: &CrateNames<'_>, module: ItemKey) -> Option<ItemKey> {
+    if let Some(&i) = names.tree.by_key.get(&module) {
+        return names.tree.modules[i].parent.map(|p| names.tree.modules[p].key);
+    }
+    names.made.get(&module)?.info.parent
+}
+
+fn module_sans_io_here(
+    names: &CrateNames<'_>,
+    module: ItemKey,
+    may_contain: impl FnOnce(usize) -> bool,
+    file_leading: impl FnOnce(usize, &str) -> bool,
+    enclosing: impl FnOnce(usize, &str, usize) -> bool,
+) -> bool {
+    let Some(&i) = names.tree.by_key.get(&module) else { return false };
+    let w = &names.tree.modules[i];
+    let Ok(file_idx) = usize::try_from(w.file) else { return false };
+    let Some(file) = names.files.get(file_idx) else { return false };
+    if !may_contain(file_idx) {
+        return false;
+    }
+    if w.file != 0 && file_leading(file_idx, file.text) {
+        return true;
+    }
+    let Some(item) = w.item else { return false };
+    let range = file.outline.item(item).range;
+    let (Ok(start), Ok(end)) = (usize::try_from(range.start), usize::try_from(range.end)) else { return false };
+    if let Some(mod_text) = file.text.get(start..end) {
+        let head_len = crate::names_cells::module_head(mod_text).len();
+        sans_io::record_scan(head_len);
+        if let Some(after_brace) = mod_text.get(head_len + 1..)
+            && has_leading_inner_sans_io(after_brace, scan_attr_bracket)
+        {
+            return true;
+        }
+    }
+    enclosing(file_idx, file.text, start)
 }
 
 /// Returns `true` iff item `key` (in `module`) sits inside a `#![blaze::sans_io]` crate, module
@@ -777,9 +792,8 @@ pub fn item_in_sans_io_scope(names: &CrateNames<'_>, key: ItemKey, module: ItemK
     if let Some((it, At::File(file))) = names.tables.texts.get(&key)
         && let Ok(file_idx) = usize::try_from(*file)
         && let Some(f) = names.files.get(file_idx)
-        && f.text.contains("sans_io")
     {
-        if (*file != 0 && has_leading_inner_sans_io(f.text))
+        if (*file != 0 && has_leading_inner_sans_io(f.text, scan_attr_bracket))
             || span_in(f.text, it.text)
                 .and_then(|(start, _)| usize::try_from(start).ok())
                 .is_some_and(|start| enclosing_block_has_sans_io(f.text, start))
@@ -1003,7 +1017,45 @@ pub fn encode<'n, 'b>(names: &'n CrateNames<'_>, alloc: Alloc<'b>) -> Result<Rec
 /// toolchain/registry crates that never have `SignatureFile` subjects, saving ~6 MB and ~130k
 /// item-chain BLAKE3 hashes on `core`/`alloc`/`std`).
 pub fn encode_for<'n, 'b>(names: &'n CrateNames<'_>, include_grain: bool, alloc: Alloc<'b>) -> Result<RecordBytes<'b>, ItemsRecordError> {
-    encode_with_opts(names, &buckets::OwnNames(names), include_grain, alloc)
+    encode_for_par(names, include_grain, &SerialItemsPar, alloc)
+}
+
+/// Runs independent encoder tasks, joining before returning. Each slot must be passed to
+/// `run` exactly once. Tasks arrive heaviest first and may complete in any order.
+///
+/// The names solver's `task::Par::map` also allows thread-local captures at its audited call
+/// sites. This seam gives workers only `Send` tasks and `Sync` captures.
+pub trait ItemsPar {
+    fn for_each<T: Send>(&self, tasks: &mut [T], run: impl Fn(&mut T) + Sync);
+}
+
+pub struct SerialItemsPar;
+
+impl ItemsPar for SerialItemsPar {
+    fn for_each<T: Send>(&self, tasks: &mut [T], run: impl Fn(&mut T) + Sync) {
+        tasks.iter_mut().for_each(run);
+    }
+}
+
+/// Parallel row preparation with the crate's own names for the bucket index.
+pub fn encode_for_par<'b>(
+    names: &CrateNames<'_>,
+    include_grain: bool,
+    par: &impl ItemsPar,
+    alloc: Alloc<'b>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    encode_with_par(names, &buckets::OwnNames(names), include_grain, par, alloc)
+}
+
+/// Parallel row preparation with caller-supplied names for the bucket index.
+pub fn encode_with_par<'b, H: buckets::HeadNames>(
+    names: &CrateNames<'_>,
+    heads: &H,
+    include_grain: bool,
+    par: &impl ItemsPar,
+    alloc: Alloc<'b>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    encode_with_effects_par(names, heads, include_grain, None, par, alloc)
 }
 
 /// [`encode`], its bucket index resolved by `heads`: the names every impl header's trait path
@@ -1029,8 +1081,68 @@ pub fn encode_with_effects<'n, 'b, H: buckets::HeadNames>(
     effects: Option<&[(ItemKey, blaze_zir::nested::MacroEffect)]>,
     alloc: Alloc<'b>,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> {
+    encode_with_effects_par(names, heads, include_grain, effects, &SerialItemsPar, alloc)
+}
+
+fn encode_with_effects_par<'b, H: buckets::HeadNames>(
+    names: &CrateNames<'_>,
+    heads: &H,
+    include_grain: bool,
+    effects: Option<&[(ItemKey, blaze_zir::nested::MacroEffect)]>,
+    par: &impl ItemsPar,
+    alloc: Alloc<'b>,
+) -> Result<RecordBytes<'b>, ItemsRecordError> {
     with alloc = alloc {
-        encode_in(names, heads, include_grain, effects)
+        encode_in(names, heads, include_grain, effects, par)
+    }
+}
+
+struct ItemWork<'n> {
+    it: &'n crate::task::ItemText<'n>,
+    at: At,
+    file: Option<&'n str>,
+    detail: ItemDetail,
+    module: u32,
+    foreign: Option<ForeignBlock<'n>>,
+    flags: u8,
+    lifetimes: Option<Result<u16, ItemsRecordError>>,
+}
+
+impl ItemWork<'_> {
+    fn prepare(
+        &mut self,
+        files: &[sans_io::SansIoFileIndex],
+        intervals: &[(usize, usize)],
+        edition: Edition,
+        _rescan: bool,
+    ) {
+        if self.flags & SANS_IO == 0
+            && let (Some(text), At::File(file)) = (self.file, self.at)
+            && let Some(index) = files.get(file as usize)
+            && index.mentions_sans_io()
+        {
+            let enclosing = || {
+                let Some((offset, _)) = span_in(text, self.it.text) else { return false };
+                #[cfg(test)]
+                if _rescan {
+                    return enclosing_block_has_sans_io(text, offset as usize);
+                }
+                index.contains(intervals, offset as usize)
+            };
+            if (file != 0 && index.leading) || enclosing() {
+                self.flags |= SANS_IO;
+            }
+        }
+        if self.detail.kind() == ItemKind::Function && self.foreign.is_none() {
+            let head = crate::names_cells::module_head(self.it.text);
+            if head.contains("no_mangle") {
+                self.flags |= EXPORT_NO_MANGLE;
+            }
+            if head.contains("export_name") {
+                self.flags |= EXPORT_NAME;
+            }
+        }
+        self.lifetimes = Some(lifetimes_field(self.it.key, self.detail, self.it.text, edition));
     }
 }
 
@@ -1046,6 +1158,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     heads: &H,
     include_grain: bool,
     effects: Option<&[(ItemKey, blaze_zir::nested::MacroEffect)]>,
+    par: &impl ItemsPar,
 ) -> Result<RecordBytes<'b>, ItemsRecordError> using alloc: Alloc<'b> {
     let tables = &names.tables;
     if names.files.len() >= EXPANSION as usize {
@@ -1136,14 +1249,18 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         strings.plan(i.trait_path)?;
         strings.plan(i.self_path)?;
     }
-    for key in items.iter() {
-        if let Some((it, at)) = tables.texts.get(key) {
-            let foreign = foreign_abi(names, *at, it.item, *key)?;
+    let mut foreign_items = guard(Vec::new(), alloc);
+    {
+        let mut foreign_blocks = HashMap::new_in(alloc);
+        for (row, key) in items.iter().enumerate() {
+            let (it, at) = &tables.texts[key];
+            let foreign = foreign_block_with(names, *at, it.item, *key, Some(&mut foreign_blocks))?;
             if let Some(n) = it.name {
                 strings.plan(n)?;
             }
-            if let Some(abi) = foreign {
-                strings.plan(abi)?;
+            if let Some(fact) = foreign {
+                strings.plan(fact.0)?;
+                foreign_items.0.push((row, fact));
             }
         }
     }
@@ -1224,12 +1341,14 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         }
     };
 
-    // Pre-scan once whether any file of this crate even mentions `sans_io` so 99.9% of crates
-    // skip all `#![blaze::sans_io]` attribute/block scanning with zero overhead.
-    let any_file_mentions_sans_io = names.files.iter().any(|f| f.text.contains("sans_io"));
+    let mut intervals = guard(Vec::new(), alloc);
+    let sans_io_files = sans_io::file_indexes(names, &mut intervals.0);
+    let sans_io_files = sans_io_files.0.as_slice();
+    let intervals = intervals.0.as_slice();
+    let module_sans_io = sans_io::ModuleSansIoCache::new(names, modules, sans_io_files, intervals);
 
     let mut module_rows = RecordBytes::with_capacity_in(modules.len().saturating_mul(MODULE_ROW).next_multiple_of(ALIGN), alloc);
-    for m in modules.iter() {
+    for (ordinal, m) in modules.iter().enumerate() {
         let walked = names.tree.by_key.get(m).map(|i| &names.tree.modules[*i]);
         let made = names.made.get(m);
         let parent = match (walked, made) {
@@ -1248,7 +1367,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
         if walked.is_none() && made.is_some() {
             flags |= MADE;
         }
-        if any_file_mentions_sans_io && module_in_sans_io_scope(names, *m) {
+        if module_sans_io.contains(ordinal) {
             flags |= MOD_SANS_IO;
         }
         let path = match names.path_of(*m) {
@@ -1360,50 +1479,88 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             move |b| b.free(&balloc),
         );
         let mut file_counts = guard(Vec::from_elem(0u32, names.files.len()), alloc);
-        for key in items.iter() {
-            let (it, at) = &tables.texts[key];
+        const CHUNK: usize = 64;
+        const WAVE: usize = CHUNK * 64;
+        let mut work = guard(Vec::with_capacity(WAVE.min(items.len())), alloc);
+        let mut foreign_items = foreign_items.0.as_slice().iter().peekable();
+        let edition = names.edition;
+        #[cfg(test)]
+        let rescan = plant::is(plant::Plant::RescanSansIo);
+        #[cfg(not(test))]
+        let rescan = false;
+        for (wave, keys) in items.chunks(WAVE).enumerate() {
+            work.0.clear();
+            for (within_wave, key) in keys.iter().enumerate() {
+                let ordinal = wave * WAVE + within_wave;
+                let (it, at) = &tables.texts[key];
+                let (whole, outline) = names.outline_at(*at).ok_or(ItemsRecordError::NoOutline { item: *key })?;
+                let entry = outline.items().get(it.item.at()).ok_or(ItemsRecordError::NoOutline { item: *key })?;
+                let module = module_at(it.module)?;
+                let mut flags = 0;
+                if body_holds_items(entry.detail) {
+                    flags |= BODY_HOLDS_ITEMS;
+                }
+                if tables.ctors.contains_key(key) {
+                    flags |= CTOR_OR_WRITTEN_BY;
+                }
+                if module_sans_io.contains(module as usize) {
+                    flags |= SANS_IO;
+                }
+                let foreign = if foreign_items.peek().is_some_and(|&&(row, _)| row == ordinal) {
+                    foreign_items.next().map(|&(_, fact)| fact)
+                } else {
+                    None
+                };
+                work.0.push(ItemWork {
+                    it,
+                    at: *at,
+                    file: matches!(at, At::File(_)).then_some(whole),
+                    detail: entry.detail,
+                    module,
+                    foreign,
+                    flags,
+                    lifetimes: None,
+                });
+            }
+            {
+                let rows = work.0.as_mut_slice();
+                let mut chunks = guard(Vec::with_capacity(rows.len().div_ceil(CHUNK)), alloc);
+                for rows in rows.chunks_mut(CHUNK) {
+                    let weight = rows.iter().map(|row| row.it.text.len()).fold(0usize, usize::saturating_add);
+                    chunks.0.push((core::cmp::Reverse(weight), rows));
+                }
+                chunks.0.sort_unstable_by_key(|(weight, _)| *weight);
+                par.for_each(chunks.0.as_mut_slice(), |(_, rows)| {
+                    for row in rows.iter_mut() {
+                        row.prepare(sans_io_files, intervals, edition, rescan);
+                    }
+                });
+            }
+            // Task order never changes row ordinals or string first-use order.
+            for (key, row) in keys.iter().zip(work.0.as_mut_slice()) {
+            let it = row.it;
+            let at = row.at;
+            let detail = row.detail;
             if matches!(at, At::Expansion(_)) {
                 expansion_items = expansion_items.saturating_add(1);
             }
-            let (_, outline) = names.outline_at(*at).ok_or(ItemsRecordError::NoOutline { item: *key })?;
-            let entry = outline.items().get(it.item.0 as usize).ok_or(ItemsRecordError::NoOutline { item: *key })?;
-            let detail = entry.detail;
-            // The block's ABI, a fact of the item, from the outline the solve made of its text
-            // (and enclosing macro calls when expanded inside an `extern` block).
-            let foreign_info = foreign_block(names, *at, it.item, *key)?;
-            let foreign = foreign_info.map(|(abi, _)| abi);
-            let wasm_import = foreign_info.is_some_and(|(_, wasm)| wasm);
-            let (code, start, len) = place(Some(*at), it.text);
+            let (code, start, len) = place(Some(at), it.text);
             if code < EXPANSION
                 && let Ok(file_idx) = usize::try_from(code)
                 && let Some(slot) = file_counts.0.get_mut(file_idx)
             {
                 *slot = slot.checked_add(1).ok_or(ItemsRecordError::TooBig { what: "a file's items" })?;
             }
-            let (name, mut flags) = match it.name {
-                Some(n) => (strings.put(n)?, NAMED),
-                None => ((0, 0), 0),
+            let mut flags = row.flags;
+            let name = match it.name {
+                Some(n) => {
+                    flags |= NAMED;
+                    strings.put(n)?
+                }
+                None => (0, 0),
             };
-            if body_holds_items(detail) {
-                flags |= BODY_HOLDS_ITEMS;
-            }
-            if tables.ctors.contains_key(key) {
-                flags |= CTOR_OR_WRITTEN_BY;
-            }
-            if any_file_mentions_sans_io && item_in_sans_io_scope(names, *key, it.module) {
-                flags |= SANS_IO;
-            }
-            if detail.kind() == ItemKind::Function && foreign.is_none() {
-                let sig_head = crate::names_cells::module_head(it.text);
-                if sig_head.contains("no_mangle") {
-                    flags |= EXPORT_NO_MANGLE;
-                }
-                if sig_head.contains("export_name") {
-                    flags |= EXPORT_NAME;
-                }
-            }
-            let abi = match foreign {
-                Some(abi) => {
+            let abi = match row.foreign {
+                Some((abi, wasm_import)) => {
                     flags |= FOREIGN;
                     if wasm_import {
                         flags |= WASM_IMPORT;
@@ -1415,15 +1572,15 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
             // The header's place in the same text; `NONE` for no impl (or a header out of it).
             let header = match (it.impl_header, at) {
                 (Some(_), At::File(_)) => (0, 0),
-                (Some(h), _) if code != NONE => text_of(*at).and_then(|(_, base)| span_in(base, h)).unwrap_or((NONE, 0)),
+                (Some(h), _) if code != NONE => text_of(at).and_then(|(_, base)| span_in(base, h)).unwrap_or((NONE, 0)),
                 _ => (NONE, 0),
             };
             let name_len = u16::try_from(name.1).map_err(|_| ItemsRecordError::TooBig { what: "an item's name" })?;
-            let lifetimes = lifetimes_field(*key, detail, it.text, names.edition)?;
+            let lifetimes = row.lifetimes.take().expect("item task completed")?;
             debug_assert_eq!(key.0.0[..8], names.key.prefix());
             item_rows.extend_from_slice(&key.0.0[8..]);
             buf.push(&balloc, cols::ItemCol {
-                module: u64::from(module_at(it.module)?),
+                module: u64::from(row.module),
                 code: u64::from(code),
                 outline: u64::from(it.item.0),
                 name_at: u64::from(name.0),
@@ -1439,6 +1596,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                 abi_at: u64::from(abi.0),
                 abi_len: u64::from(abi.1),
             });
+            }
         }
         let l0 = cols::encode_opt_u64(buf.modules(), 0, "item modules", alloc, &mut col_scratch, &mut item_rows)?;
         let l1 = cols::encode_opt_u64(buf.codes(), 0, "item text codes", alloc, &mut col_scratch, &mut item_rows)?;
@@ -3623,6 +3781,179 @@ mod twins {
     use blaze_sim::{Broke, Config};
 
     use super::FileItemsId;
+
+    #[test]
+    fn prepared_item_rows_are_canonical_and_scan_source_linearly() {
+        use core::cell::Cell;
+        use core::fmt::Write as _;
+        use blaze_surface::Edition;
+        use blaze_unit_graph::{Implicit, Prelude, StdIs};
+        use crate::crate_scope::{Ready, resolve_by_records};
+        use crate::graph::Sysroot;
+        use crate::resolve::{CrateInput, SourceTexts, aligned};
+        use crate::task::Serial;
+        use super::{ItemsPar, ItemsRecord, encode_for, encode_for_par, plant, sans_io};
+
+        struct Shuffled(Cell<bool>);
+        impl ItemsPar for Shuffled {
+            fn for_each<T: Send>(&self, tasks: &mut [T], run: impl Fn(&mut T) + Sync) {
+                if tasks.len() > 1 {
+                    self.0.set(true);
+                }
+                for task in tasks.iter_mut().skip(1).step_by(2).rev() {
+                    run(task);
+                }
+                for task in tasks.iter_mut().step_by(2).rev() {
+                    run(task);
+                }
+            }
+        }
+
+        struct Files<'a>(&'a str);
+        impl<'a> SourceTexts<'a> for Files<'a> {
+            fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
+                if krate != 0 {
+                    return None;
+                }
+                match path {
+                    "/items/lib.rs" => Some(self.0),
+                    "/items/pure.rs" => Some("#![blaze::sans_io]\npub struct FilePure<'a>(&'a u8);"),
+                    "/items/ffi.rs" => Some(r#"
+#[link(wasm_import_module = "env")]
+extern "C" { pub fn import_one(); pub fn import_two(); }
+extern "system" { pub fn host_call(); }
+"#),
+                    _ => None,
+                }
+            }
+        }
+
+        let mut source = std::string::String::from(
+            "#![no_core]\n// sans_io scan fixture\npub mod pure;\npub mod ffi;\n\
+             pub mod inline { #![blaze :: sans_io] pub fn inline_pure() {} }\n\
+             pub struct Owner; impl Owner { pub fn member(&self) {} }\n",
+        );
+        for i in 0..256 {
+            writeln!(source, "// sans_io mention {i}\npub fn ordinary_{i}() {{}}").expect("write fixture");
+        }
+        let texts = Files(&source);
+        let input = CrateInput {
+            name: "items",
+            key: blaze_id::CrateItemKey(ContentId::of("blaze-scope item row preparation", b"items")),
+            edition: Edition::E2021,
+            implicit: Implicit {
+                std: StdIs::Rust,
+                prelude: Prelude::Rust(edition::Edition::Edition2021),
+                proc_macro: false,
+                entry: false,
+            },
+            root: "/items/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        };
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let (solved, _) = resolve_by_records(
+            &[input], Sysroot::default(), &texts, &Serial, &Ready::serial(std::time::Duration::from_secs(60)), bump,
+        ).expect("solve multi-file crate");
+        let names = solved[0].names;
+        let linear = |scanned| scanned <= 2 * source.len();
+        for grain in [false, true] {
+            sans_io::SCAN_BYTES.with(|n| n.set(0));
+            let serial = encode_for(names, grain, alloc).expect("serial encoding");
+            let scanned = sans_io::SCAN_BYTES.with(Cell::get);
+            assert!(scanned >= source.len() && linear(scanned), "source scan counted {scanned} bytes for a {}-byte file", source.len());
+
+            let schedule = Shuffled(Cell::new(false));
+            let shuffled = encode_for_par(names, grain, &schedule, alloc).expect("shuffled encoding");
+            assert!(schedule.0.get(), "the fixture must run more than one task");
+            assert_eq!(serial.as_slice(), shuffled.as_slice(), "grain={grain}");
+
+            let record = ItemsRecord::open(aligned(&serial, bump), alloc).expect("read items");
+            assert_eq!(record.files(), 3);
+            assert_eq!(record.impls(), 1);
+            assert_eq!(record.owned_members(), 1);
+            let mut pure = 0;
+            let mut foreign = 0;
+            let mut ordinary = 0;
+            for i in 0..record.items() {
+                let id = record.identity_at(i).expect("decode identity").expect("item");
+                match id.name {
+                    Some("FilePure" | "inline_pure") if !id.ctor => {
+                        assert!(id.sans_io);
+                        pure += 1;
+                    }
+                    Some("import_one" | "import_two") => {
+                        assert_eq!(id.foreign, Some("C"));
+                        assert!(id.wasm_import);
+                        foreign += 1;
+                    }
+                    Some("host_call") => {
+                        assert_eq!(id.foreign, Some("system"));
+                        assert!(!id.wasm_import);
+                        foreign += 1;
+                    }
+                    Some(name) if name.starts_with("ordinary_") => {
+                        assert!(!id.sans_io);
+                        ordinary += 1;
+                    }
+                    _ => {}
+                }
+                assert_eq!(id.sans_io, super::item_in_sans_io_scope(names, id.key, id.module));
+            }
+            assert_eq!((pure, foreign, ordinary), (2, 3, 256));
+        }
+
+        sans_io::SCAN_BYTES.with(|n| n.set(0));
+        let planted = plant::PLANT.with(|p| {
+            let previous = p.replace(plant::Plant::RescanSansIo);
+            let result = encode_for(names, false, alloc);
+            p.set(previous);
+            result
+        });
+        planted.expect("the plant changes work, not the answers");
+        let scanned = sans_io::SCAN_BYTES.with(Cell::get);
+        assert!(!linear(scanned), "the linear scan oracle accepted planted prefix rescans ({scanned} bytes)");
+    }
+
+    #[test]
+    fn sans_io_intervals_match_prefix_lexing_at_every_boundary() {
+        use super::{enclosing_block_has_sans_io, guard, sans_io::SansIoFileIndex};
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.bump().alloc();
+        let chars = r###"
+        // sans_io
+        /* { /* nested } */ } */
+        { #![doc = r##"]" }}"##] #![blaze :: sans_io]
+          { #![blaze::sans_io] nested }
+          '{' '}' b'}' '\u{7d}' '🦀' 'lifetime "}" // }
+        } outside { #![blaze::sans_io] open
+        "###;
+        let deep = std::format!(
+            "{}{{ #![blaze::sans_io] at_limit }}{{ {{ #![blaze::sans_io] past_limit }} {}",
+            "{".repeat(sans_io::DEPTH_LIMIT - 1),
+            "}".repeat(sans_io::DEPTH_LIMIT),
+        );
+        for text in [chars, deep.as_str(), "{ #![blaze::sans_io] }", "{ #![bad[ } { #![blaze::sans_io] }"] {
+            with alloc = alloc {
+                let mut intervals = guard(blaze_own::cap::Vec::new(), alloc);
+                let index = SansIoFileIndex::new(text, &mut intervals.0);
+                for offset in 0..=text.len() + 1 {
+                    assert_eq!(
+                        index.contains(intervals.0.as_slice(), offset),
+                        enclosing_block_has_sans_io(text, offset),
+                        "scope at byte {offset} of {text:?}",
+                    );
+                }
+            }
+        }
+    }
 
     /// The width of an item row (`T_ITEMS`'s), with its 32-byte key first.
     const WIDTH: usize = 80;

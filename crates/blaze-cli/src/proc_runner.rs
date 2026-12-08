@@ -141,7 +141,7 @@ mod with_sandbox {
     struct LazyCallers {
         slots: &'static [bstd::sync::PublishOnce<Result<CallerPkg, CallerError>>],
         list: CrateList<'static>,
-        placed: &'static [(blaze_manifest::lock::LockId, blaze_world::Place<'static>)],
+        placed: blaze_own::Vec<(blaze_manifest::lock::LockId, blaze_world::Place<'static>), blaze_own::SharedAlloc<'static>>,
         package_of: &'static [Option<blaze_manifest::lock::LockId>],
         checkout: &'static str,
         heap: &'static blaze_own::Heap,
@@ -171,7 +171,7 @@ mod with_sandbox {
                 blaze_world::Origin::Toolchain(_) => None,
             }));
             let checkout: &'static str = &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(checkout, g).into_boxed_str());
-            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.placed(), package_of: package_of.leak_static(), checkout, heap })
+            Ok(LazyCallers { slots: slots.leak_static(), list, placed: names.proc_places(heap.shared()), package_of: package_of.leak_static(), checkout, heap })
         }
 
         fn keep_err(&self, words: &str) -> CallerError {
@@ -206,7 +206,7 @@ mod with_sandbox {
             };
             let files = if CrateGraph::toolchain(&self.list, krate) {
                 sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
-            } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(self.placed, pkg_id)) {
+            } else if let Some(place) = self.package_of.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed, pkg_id)) {
                 crate::proc_callers::shown(place, self.checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
                 let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');

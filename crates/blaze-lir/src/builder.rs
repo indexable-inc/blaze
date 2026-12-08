@@ -137,6 +137,11 @@ pub trait LirSink<A: Allocator + Clone> {
         None
     }
 
+    /// Allocated LIR instruction/block columns owned by this sink.
+    fn allocated_op_block_columns(&self) -> u32 {
+        0
+    }
+
     /// Consumes the sink once all blocks have been emitted.
     /// `places[creation_block]` holds the layout-order index of each begun block (or [`NONE`]).
     fn finish(self, tables: LirTables<A>, places: &[u32]) -> Result<Self::Out, BuildError>;
@@ -203,6 +208,16 @@ impl<A: Allocator + Clone> FuncSink<A> {
         }
     }
 
+    /// Number of instruction and block columns with an allocated backing buffer.
+    fn allocated_columns(&self) -> u32 {
+        [
+            self.ops.capacity(), self.flags.capacity(), self.tys.capacity(),
+            self.data.capacity(), self.extra.capacity(), self.attrs.capacity(),
+            self.locs.capacity(), self.block_starts.capacity(), self.block_kinds.capacity(),
+            self.kinds_by_create.capacity(), self.fixups.capacity(),
+        ].into_iter().filter(|&capacity| capacity != 0).count() as u32
+    }
+
     /// Borrows a complete [`View`] combining these op/block columns with `tables`.
     pub fn view_with<'a>(&'a self, tables: &'a LirTables<A>) -> View<'a> {
         tables.view().with_ops(
@@ -225,6 +240,10 @@ impl<A: Allocator + Clone> Sink<A> for FuncSink<A> {
 
 impl<A: Allocator + Clone> LirSink<A> for FuncSink<A> {
     type Out = Func<A>;
+
+    fn allocated_op_block_columns(&self) -> u32 {
+        self.allocated_columns()
+    }
 
     fn create_block(&mut self, kind: BlockKind) -> Block {
         let block = Block(self.kinds_by_create.len() as u32);
@@ -1219,6 +1238,11 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     /// The block being filled, as made.
     pub fn current(&self) -> Option<Block> {
         (self.current != NONE).then_some(Block(self.current))
+    }
+
+    /// Layout ordinal that the next begun block will receive.
+    pub fn next_block_ordinal(&self) -> Block {
+        Block(self.begun)
     }
 
     /// Whether the current block has its terminator.

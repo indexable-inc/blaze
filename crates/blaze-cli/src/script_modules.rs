@@ -135,16 +135,16 @@ pub(crate) fn part_source_with_dep_probes(
 /// A module lookup a crate's script reads: its subject, the world index of the crate reading
 /// it, and the script unit's package, version, features, and digests (from the graph, held to the
 /// end of the command with the names world). Made in names.rs `world`.
-pub(crate) struct ScriptModule {
+pub(crate) struct ScriptModule<'w> {
     pub subject: ContentId,
     pub crate_at: usize,
     pub script_unit: blaze_unit_graph::UnitId,
     pub ran_as: RanAs,
-    pub package: &'static str,
-    pub version: &'static str,
-    pub features: &'static [&'static str],
-    pub files: Option<&'static str>,
-    pub deps: Option<&'static str>,
+    pub package: &'w str,
+    pub version: &'w str,
+    pub features: &'w [&'w str],
+    pub files: Option<&'w str>,
+    pub deps: Option<&'w str>,
 }
 
 /// What one lookup is for: the run's placement and the script unit's exact graph id, package,

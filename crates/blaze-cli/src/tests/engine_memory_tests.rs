@@ -121,3 +121,64 @@ fn engine_memory_cold_check_frees_shared_arenas_at_stage_boundaries() {
         heads.results_held,
     );
 }
+
+#[test]
+fn names_and_heads_release_construction_at_the_seal_with_bodies_pending() {
+    use crate::engine_memory::{
+        PLANT_KEEP_UPSTREAM, UPSTREAM_RELEASE, UpstreamConstruction, UpstreamRelease,
+    };
+
+    let run = |keep| {
+        UPSTREAM_RELEASE.set(None);
+        let previous = PLANT_KEEP_UPSTREAM.replace(keep);
+        let (checked, _) = chain(39);
+        PLANT_KEEP_UPSTREAM.set(previous);
+        (checked, UPSTREAM_RELEASE.take().expect("the phase driver reached the upstream seal"))
+    };
+    let (released, normal) = run(false);
+    let all_live = UpstreamConstruction { names: true, heads_once: true, heads: true };
+    assert_eq!(normal.before, all_live, "the cold chain must build all three upstream owners");
+    let released_at_seal = |sample: UpstreamRelease| {
+        sample.bodies_pending && sample.after == UpstreamConstruction::default()
+    };
+    assert!(
+        released_at_seal(normal),
+        "construction survived the seal or was observed too late: {normal:?}"
+    );
+
+    let (retained, planted) = run(true);
+    assert_eq!(planted.before, all_live);
+    assert!(planted.bodies_pending, "the control must sample the same boundary: {planted:?}");
+    assert_eq!(planted.after, planted.before, "the plant must retain every upstream owner");
+    assert!(
+        !released_at_seal(planted),
+        "retaining construction must break the same release oracle"
+    );
+
+    for checked in [&released, &retained] {
+        let names = Stage::Names.index();
+        let heads = Stage::Heads.index();
+        let bodies = Stage::Bodies.index();
+        assert!(
+            checked.records.lines[names].puts > 0 && checked.records.lines[heads].puts > 0,
+            "both upstream stages must publish records"
+        );
+        assert!(
+            checked.stages[bodies].entered > 0 && checked.bodies.1 >= 4,
+            "the chain's bodies must check after the seal"
+        );
+        let read = checked.records.reads[bodies];
+        assert!(
+            read.records + read.again > 0,
+            "Bodies must request the CAS records or reuse their existing mapped views: {read}"
+        );
+        assert_eq!(read.copied, 0, "Bodies must borrow the scope records in place: {read}");
+    }
+    assert_eq!(
+        released.records.digest(),
+        retained.records.digest(),
+        "retaining construction must leave the published records byte-identical"
+    );
+    assert_eq!(released.status.0, retained.status.0);
+    assert_eq!(released.bodies, retained.bodies);
+}

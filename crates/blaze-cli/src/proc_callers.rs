@@ -13,8 +13,7 @@
 //!
 //! Lifetimes: the names world is `World<'f>`, its pack views `PackView<'f>`, but the sandbox
 //! serves a fetched package's files as `&'static [u8]` (blaze-proc-macro `Files::Listed`, lent
-//! to the proc-macro worker). The records' bytes ARE held to the end of the command (names.rs
-//! `Folder` reads them into the names frame, which is leaked), so names.rs types its
+//! to the proc-macro worker). The records' bytes are mapped for the command, so names.rs types its
 //! `StoreSources` and `Fetched` at `'static` and hands the world this wrapper, which gives the
 //! same `Place` at the world's shorter `'f` (a `Place` is covariant) and keeps the `'static` one.
 //!
@@ -33,13 +32,12 @@ pub(crate) struct Placed<'a> {
 }
 
 impl Placed<'static> {
-    /// Leaks the sorted package places onto the static heap slice so worker threads can share it.
-    pub(crate) fn leak_slice(self) -> &'static [(LockId, Place<'static>)] {
-        self.by_package.leak_static()
+    pub(crate) fn into_places(self) -> Vec<(LockId, Place<'static>), Alloc<'static>> {
+        self.by_package
     }
 }
 
-/// Looks up `package` in a sorted slice produced by [`Placed::leak_slice`].
+/// Looks up `package` in the sorted package places.
 pub(crate) fn placed_of(placed: &[(LockId, Place<'static>)], package: LockId) -> Option<Place<'static>> {
     let at = placed.partition_point(|(id, _)| *id < package);
     placed.get(at).filter(|(id, _)| *id == package).map(|(_, place)| *place)

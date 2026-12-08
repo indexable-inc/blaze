@@ -1,23 +1,31 @@
 //! Ground layout and reference resolution for verified AIR lowering.
 
 use core::alloc::Allocator;
+use core::ops::Range;
 
 use blaze_air::lower_stage_b::{
     CoroutinePlan, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
     StageBError, StageBLowerCx, StageBOpts, TypeLayout, VerifiedStageB, WitnessPlan,
+    lower_do_machine_to_lir_with_allocator, lower_stage_a_to_b_with_allocator,
+};
+use blaze_air::sink_bridge::{
+    AirDirectPlan, DirectIselOpts, DirectIselOut, Names, SinkBridgeError,
+    plan_stage_a_cold_direct_isel, select_stage_a_cold_direct_isel,
 };
 use blaze_air::tys::{
     AirBodyView, AirTy, AssertKind, BinOp, Callee, CalleeId, LocalKind, Operand, PortableTy,
     PortableTys, Proj, StmtKind, Unwind, VerifiedAirBody,
 };
-use blaze_lir::Ty;
-use blaze_lir::builder::{AsmOperand, AsmPiece, FuncSink, RegKind};
+use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind, Sink};
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, Ext, RefKind};
-use blaze_own::Alloc;
+use blaze_lir::{Ty, VerifiedFunc};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith};
 use blaze_typeck::{ItemKey, LangItem, PNode, PTy};
 
 use crate::air_drop::{self, DropAnalysis};
 use crate::air_lower::LoweredAir;
+use crate::guarded::{Guarded, guard};
 use crate::layout::{Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
 use crate::{Abi, Adts, BuildError, Built, FnTrait, Instance, List, PanicConst, Subst};
 
@@ -29,26 +37,34 @@ pub struct AirCoroutine {
 }
 
 /// A verified target function and its function reference directory.
-pub struct AirStageB<'a, A: Allocator> {
-    pub lir: VerifiedStageB<'a>,
+pub struct AirStageB<A: Allocator> {
+    pub lir: VerifiedStageB<A>,
     pub refs: Vec<Instance, A>,
 }
 
-/// Resolve layout, moves and references for checked AIR. The output can feed either
-/// backend sink. Its function reference places index the returned directory.
-pub fn build_air_stage_b<'a, A: Allocator + Copy>(
+/// Resolve layout, moves and references for checked AIR, then write one verified
+/// function into the destination allocator. Reference places index the returned directory.
+pub fn build_air_stage_b<A: Allocator + Copy>(
     air: &LoweredAir<A>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     coroutine: Option<AirCoroutine>,
-    output: Alloc<'a>,
+    scratch: Alloc<'_>,
     alloc: A,
-) -> Result<AirStageB<'a, A>, BuildError> {
+) -> Result<AirStageB<A>, BuildError> {
     let mut cx = LowerCx::new(air, subst, adts, coroutine, alloc)?;
     cx.check_boundary()?;
+    materialize_air_stage_b(cx, alloc, scratch)
+}
+
+fn materialize_air_stage_b<A: Allocator + Copy>(
+    mut cx: LowerCx<'_, '_, '_, A>,
+    alloc: A,
+    scratch: Alloc<'_>,
+) -> Result<AirStageB<A>, BuildError> {
     let body = cx.body;
     let opts = cx.stage_opts();
-    let result = blaze_air::lower_stage_b::lower_stage_a_to_b_in(&body, &mut cx, opts, output);
+    let result = lower_stage_a_to_b_with_allocator(&body, &mut cx, opts, alloc, scratch);
     if let Some(error) = cx.failure {
         return Err(error);
     }
@@ -61,6 +77,86 @@ pub fn build_air_stage_b<'a, A: Allocator + Copy>(
         }
     }
     Ok(AirStageB { lir, refs: cx.refs })
+}
+
+/// Cold entry policy decides whether the prepared AIR can drive the AArch64
+/// direct selector. Other bodies own one verified function in the caller's arena.
+pub enum ColdAirStageB<'a> {
+    Direct(PreparedAirStageB<'a>),
+    Materialized(AirStageB<Alloc<'a>>),
+}
+
+/// Stage A and the ground facts its Stage B producer needs. The reference
+/// directory is immutable while the caller resolves instance identities.
+pub struct PreparedAirStageB<'a> {
+    air: Guarded<'a, LoweredAir<Alloc<'a>>>,
+    refs: Vec<Instance, Alloc<'a>>,
+    drops: DropAnalysis<Alloc<'a>>,
+    tables: Guarded<'a, ColdFactTables>,
+    opts: StageBOpts,
+    plan: AirDirectPlan<'a>,
+}
+
+impl PreparedAirStageB<'_> {
+    pub fn refs(&self) -> &[Instance] {
+        &self.refs
+    }
+
+    pub fn plan(&self) -> &AirDirectPlan<'_> {
+        &self.plan
+    }
+
+    pub fn select<'o>(
+        &self,
+        names: &'o dyn Names,
+        opts: DirectIselOpts<'o>,
+        alloc: Alloc<'o>,
+    ) -> Result<DirectIselOut<'o>, BuildError> {
+        let body = self.air.0.body.verify().map_err(BuildError::AirBody)?;
+        let mut cx = FrozenCx { tables: &self.tables.0, drops: &self.drops, missing_fact: false };
+        let out =
+            select_stage_a_cold_direct_isel(&body, &mut cx, self.opts, &self.plan, names, opts, alloc);
+        if cx.missing_fact {
+            return Err(BuildError::Malformed {
+                what: "a Stage B fact missing from the cold AIR plan",
+            });
+        }
+        out.map_err(BuildError::AirSink)
+    }
+}
+
+/// Resolve the ABI and collect the exact references the Stage B producer will
+/// request, including generated drop and panic callees. Eligibility and fact
+/// capture use the producer with a sink that retains no LIR instruction columns.
+pub fn prepare_air_stage_b_cold<'a>(
+    #[blaze::consumes] air: LoweredAir<Alloc<'a>>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: Alloc<'a>,
+) -> Result<ColdAirStageB<'a>, BuildError> {
+    let air = guard(air, alloc);
+    let mut cx = LowerCx::new(&air.0, subst, adts, None, alloc)?;
+    cx.check_boundary()?;
+    let body = cx.body;
+    let opts = cx.stage_opts();
+    let mut tables = with alloc = alloc {
+        guard(ColdFactTables::new(air.0.ground_types.len(), body.view().callees.len()), alloc)
+    };
+    let mut planning = PlanningCx { live: &mut cx, tables: &mut tables.0, alloc };
+    let plan = plan_stage_a_cold_direct_isel(&body, &mut planning, opts, alloc);
+    if let Some(error) = cx.failure.take() {
+        return Err(error);
+    }
+    let plan = plan.map_err(|error| match error {
+        SinkBridgeError::StageB(error) => BuildError::AirStageB(error),
+        error => BuildError::AirSink(error),
+    })?;
+    let Some(plan) = plan else {
+        return materialize_air_stage_b(cx, alloc, alloc).map(ColdAirStageB::Materialized);
+    };
+    tables.0.assertion_targets.as_mut_slice().sort_unstable_by_key(|row| row.0);
+    let LowerCx { refs, drops, .. } = cx;
+    Ok(ColdAirStageB::Direct(PreparedAirStageB { air, refs, drops, tables, opts, plan }))
 }
 
 pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
@@ -76,8 +172,7 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
     cx.check_boundary()?;
     let body = cx.body;
     let opts = cx.stage_opts();
-    let result =
-        blaze_air::lower_stage_b::lower_do_machine_to_lir_in(&body, &mut cx, opts, scratch);
+    let result = lower_do_machine_to_lir_with_allocator(&body, &mut cx, opts, alloc, scratch);
     if let Some(error) = cx.failure {
         return Err(error);
     }
@@ -87,34 +182,327 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
             what: "a .do machine with function references at the pre-split API",
         });
     }
-    let func = blaze_air::AirToSink::emit_verified_lir(
-        func.verified(),
-        FuncSink::new_in(alloc),
-        alloc,
-        scratch,
-    )
-    .map_err(BuildError::AirSink)?;
-    Ok((func, shape))
+    Ok((func.into_func(), shape))
 }
 
 pub(crate) fn build_from_stage_b<A: Allocator + Copy>(
-    lir: blaze_lir::Verified<'_>,
+    func: VerifiedFunc<A>,
     refs: Vec<Instance, A>,
-    scratch: Alloc<'_>,
     alloc: A,
-) -> Result<Built<A>, BuildError> {
-    let func =
-        blaze_air::AirToSink::emit_verified_lir(lir, FuncSink::new_in(alloc), alloc, scratch)
-            .map_err(BuildError::AirSink)?;
-    Ok(Built {
-        func: blaze_lir::VerifiedFunc::new(func).map_err(BuildError::Verify)?,
+) -> Built<A> {
+    Built {
+        func,
         refs,
         statics: Vec::new_in(alloc),
         thread_locals: Vec::new_in(alloc),
         vtables: Vec::new_in(alloc),
         traps: Vec::new_in(alloc),
         copy_insts: 0,
-    })
+    }
+}
+
+type FieldRows = Range<usize>;
+
+enum CachedTag {
+    Explicit { offset: u64, ty: Ty, signed: bool, values: Range<usize> },
+    Niche {
+        offset: u64,
+        ty: Ty,
+        data_variant: u32,
+        values: Range<usize>,
+        discriminants: Range<usize>,
+    },
+}
+
+enum CachedLayoutKind {
+    Scalar(Ty),
+    Aggregate,
+    Enum { tag: CachedTag, variants: Range<usize> },
+    Closure { entry_offset: u64 },
+}
+
+struct CachedLayout {
+    size: u64,
+    align: u64,
+    stride: u64,
+    fields: FieldRows,
+    kind: CachedLayoutKind,
+}
+
+/// Arena-owned layout and target facts, indexed by AIR identities. Layout
+/// ranges borrow the flat columns; no operand or instruction data lives here.
+#[blaze::linear]
+struct ColdFactTables {
+    layouts: CapVec<Option<CachedLayout>>,
+    fields: CapVec<FieldLayout>,
+    variants: CapVec<FieldRows>,
+    tag_values: CapVec<u128>,
+    needs_drop: CapVec<Option<NeedsDrop>>,
+    witnesses: CapVec<Option<WitnessPlan>>,
+    drop_targets: CapVec<((AirTy, Option<AirTy>), DropTarget)>,
+    assertion_targets: CapVec<(u32, DropTarget)>,
+}
+
+impl ColdFactTables {
+    fn new(types: usize, callees: usize) -> Self using alloc: Alloc<'_> {
+        let mut layouts = CapVec::with_capacity(types);
+        layouts.extend_from_iter(core::iter::repeat_with(|| None).take(types));
+        Self {
+            layouts,
+            fields: CapVec::new(),
+            variants: CapVec::new(),
+            tag_values: CapVec::new(),
+            needs_drop: CapVec::from_elem(None, types),
+            witnesses: CapVec::from_elem(None, callees),
+            drop_targets: CapVec::new(),
+            assertion_targets: CapVec::new(),
+        }
+    }
+
+    fn save_layout(&mut self, ty: AirTy, layout: TypeLayout<'_>) using alloc: Alloc<'_> {
+        let mut fields = append(&mut self.fields, layout.fields);
+        let kind = match layout.kind {
+            LayoutKind::Scalar(scalar) => CachedLayoutKind::Scalar(scalar),
+            LayoutKind::Aggregate => CachedLayoutKind::Aggregate,
+            LayoutKind::Closure { entry_offset } => CachedLayoutKind::Closure { entry_offset },
+            LayoutKind::FlatEnum { tag, variants } => CachedLayoutKind::Enum {
+                tag: self.save_tag(tag),
+                variants: append(&mut self.variants, variants),
+            },
+            LayoutKind::Enum(layout) => {
+                let start = self.variants.len();
+                for variant in layout.variants {
+                    let rows = append(&mut self.fields, variant);
+                    self.variants.push(rows.start - fields.start..rows.end - fields.start);
+                }
+                fields.end = self.fields.len();
+                CachedLayoutKind::Enum {
+                    tag: self.save_tag(layout.tag),
+                    variants: start..self.variants.len(),
+                }
+            }
+        };
+        self.layouts[ty.index()] = Some(CachedLayout {
+            size: layout.size,
+            align: layout.align,
+            stride: layout.stride,
+            fields,
+            kind,
+        });
+    }
+
+    fn save_tag(&mut self, tag: EnumTag<'_>) -> CachedTag using alloc: Alloc<'_> {
+        match tag {
+            EnumTag::Explicit { offset, ty, signed, values } => CachedTag::Explicit {
+                offset,
+                ty,
+                signed,
+                values: append(&mut self.tag_values, values),
+            },
+            EnumTag::Niche { offset, ty, data_variant, values, discriminants } => CachedTag::Niche {
+                offset,
+                ty,
+                data_variant,
+                values: append(&mut self.tag_values, values),
+                discriminants: append(&mut self.tag_values, discriminants),
+            },
+        }
+    }
+
+    fn layout(&self, ty: AirTy) -> Result<TypeLayout<'_>, StageBError> {
+        let layout = self
+            .layouts
+            .get(ty.index())
+            .and_then(Option::as_ref)
+            .ok_or(StageBError::Layout { ty })?;
+        let kind = match &layout.kind {
+            CachedLayoutKind::Scalar(ty) => LayoutKind::Scalar(*ty),
+            CachedLayoutKind::Aggregate => LayoutKind::Aggregate,
+            CachedLayoutKind::Closure { entry_offset } => {
+                LayoutKind::Closure { entry_offset: *entry_offset }
+            }
+            CachedLayoutKind::Enum { tag, variants } => {
+                let tag = match tag {
+                    CachedTag::Explicit { offset, ty, signed, values } => EnumTag::Explicit {
+                        offset: *offset,
+                        ty: *ty,
+                        signed: *signed,
+                        values: &self.tag_values[values.clone()],
+                    },
+                    CachedTag::Niche { offset, ty, data_variant, values, discriminants } => EnumTag::Niche {
+                        offset: *offset,
+                        ty: *ty,
+                        data_variant: *data_variant,
+                        values: &self.tag_values[values.clone()],
+                        discriminants: &self.tag_values[discriminants.clone()],
+                    },
+                };
+                LayoutKind::FlatEnum { tag, variants: &self.variants[variants.clone()] }
+            }
+        };
+        Ok(TypeLayout {
+            size: layout.size,
+            align: layout.align,
+            stride: layout.stride,
+            fields: &self.fields[layout.fields.clone()],
+            kind,
+        })
+    }
+
+    fn drop_target(&self, ty: AirTy, context: Option<AirTy>) -> Option<DropTarget> {
+        self.drop_targets.iter().find(|row| row.0 == (ty, context)).map(|row| row.1)
+    }
+
+    fn assertion_target(&self, statement: u32) -> Option<DropTarget> {
+        let at = self.assertion_targets.binary_search_by_key(&statement, |row| row.0).ok()?;
+        Some(self.assertion_targets[at].1)
+    }
+}
+
+fn append<T: Clone>(rows: &mut CapVec<T>, new: &[T]) -> Range<usize> using alloc: Alloc<'_> {
+    let start = rows.len();
+    rows.extend_from_slice(new);
+    start..rows.len()
+}
+
+impl DropWith<Alloc<'_>> for ColdFactTables {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.layouts.drop_with(alloc);
+        self.fields.drop_with(alloc);
+        self.variants.drop_with(alloc);
+        self.tag_values.drop_with(alloc);
+        self.needs_drop.drop_with(alloc);
+        self.witnesses.drop_with(alloc);
+        self.drop_targets.drop_with(alloc);
+        self.assertion_targets.drop_with(alloc);
+    }
+}
+
+struct PlanningCx<'p, 'b, 'g, 't, 'a> {
+    live: &'p mut LowerCx<'b, 'g, 't, Alloc<'a>>,
+    tables: &'p mut ColdFactTables,
+    alloc: Alloc<'a>,
+}
+
+impl StageBLowerCx for PlanningCx<'_, '_, '_, '_, '_> {
+    fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+        if self.tables.layouts.get(ty.index()).is_none_or(Option::is_none) {
+            let layout = self.live.layout_of(ty, tys)?;
+            with alloc = self.alloc {
+                self.tables.save_layout(ty, layout);
+            }
+        }
+        self.tables.layout(ty)
+    }
+
+    fn needs_drop(&mut self, ty: AirTy, tys: &PortableTys) -> NeedsDrop {
+        let Some(row) = self.tables.needs_drop.get_mut(ty.index()) else {
+            return self.live.needs_drop(ty, tys);
+        };
+        *row.get_or_insert_with(|| self.live.needs_drop(ty, tys))
+    }
+
+    fn witness_for(&mut self, callee: CalleeId, tys: &PortableTys) -> WitnessPlan {
+        let Some(row) = self.tables.witnesses.get_mut(callee.index()) else {
+            return self.live.witness_for(callee, tys);
+        };
+        *row.get_or_insert_with(|| self.live.witness_for(callee, tys))
+    }
+
+    fn coroutine_layout(&mut self, ty: AirTy, tys: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+        self.live.coroutine_layout(ty, tys)
+    }
+
+    fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
+        self.live.drop_state(statement)
+    }
+
+    fn drop_target(
+        &mut self,
+        ty: AirTy,
+        context: Option<AirTy>,
+        tys: &PortableTys,
+    ) -> Result<DropTarget, StageBError> {
+        if let Some(target) = self.tables.drop_target(ty, context) {
+            return Ok(target);
+        }
+        let target = self.live.drop_target(ty, context, tys)?;
+        with alloc = self.alloc {
+            self.tables.drop_targets.push(((ty, context), target));
+        }
+        Ok(target)
+    }
+
+    fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
+        let target = self.live.assert_target(statement)?;
+        with alloc = self.alloc {
+            self.tables.assertion_targets.push((statement, target));
+        }
+        Ok(target)
+    }
+
+    fn inline_asm<A: Allocator + Clone, S: Sink<A>>(
+        &mut self,
+        builder: &mut blaze_lir::Builder<A, S>,
+        asm: StageBAsm<'_>,
+    ) -> Result<(), StageBError> {
+        self.live.inline_asm(builder, asm)
+    }
+}
+
+struct FrozenCx<'a, 'f> {
+    tables: &'a ColdFactTables,
+    drops: &'a DropAnalysis<Alloc<'f>>,
+    missing_fact: bool,
+}
+
+impl StageBLowerCx for FrozenCx<'_, '_> {
+    fn layout_of(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
+        self.tables.layout(ty)
+    }
+
+    fn needs_drop(&mut self, ty: AirTy, _: &PortableTys) -> NeedsDrop {
+        match self.tables.needs_drop.get(ty.index()).copied().flatten() {
+            Some(needs) => needs,
+            None => {
+                self.missing_fact = true;
+                NeedsDrop::MaybePoly
+            }
+        }
+    }
+
+    fn witness_for(&mut self, callee: CalleeId, _: &PortableTys) -> WitnessPlan {
+        self.tables
+            .witnesses
+            .get(callee.index())
+            .copied()
+            .flatten()
+            .unwrap_or(WitnessPlan::Unavailable)
+    }
+
+    fn coroutine_layout(&mut self, _: AirTy, _: &PortableTys) -> Result<CoroutinePlan, StageBError> {
+        Err(StageBError::CoroutineLayout)
+    }
+
+    fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
+        self.drops.state(statement)
+    }
+
+    fn drop_target(
+        &mut self,
+        ty: AirTy,
+        context: Option<AirTy>,
+        _: &PortableTys,
+    ) -> Result<DropTarget, StageBError> {
+        self.tables.drop_target(ty, context).ok_or(StageBError::MissingDropTarget { ty })
+    }
+
+    fn assert_target(&mut self, statement: u32) -> Result<DropTarget, StageBError> {
+        self.tables.assertion_target(statement).ok_or(StageBError::Unsupported {
+            statement,
+            operation: "assertion without a planned panic target",
+        })
+    }
 }
 
 struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
@@ -392,9 +780,9 @@ fn operand_ty(body: AirBodyView<'_>, operand: Operand) -> AirTy {
 }
 
 impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
-    fn inline_asm(
+    fn inline_asm<B: Allocator + Clone, S: Sink<B>>(
         &mut self,
-        builder: &mut blaze_lir::Builder<Alloc<'_>>,
+        builder: &mut blaze_lir::Builder<B, S>,
         asm: StageBAsm<'_>,
     ) -> Result<(), StageBError> {
         let StageBAsm { tables, descriptor, inputs, statement, has_next, unwind } = asm;

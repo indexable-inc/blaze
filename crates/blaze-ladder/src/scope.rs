@@ -134,6 +134,7 @@ impl CodeRecordError {
             // Each was `matches!`'s `false`.
             CodeRecordError::Emit(_)
             | CodeRecordError::AirSink(_)
+            | CodeRecordError::AirBuild(_)
             | CodeRecordError::Symbol(_)
             | CodeRecordError::NoTabledFn { .. }
             | CodeRecordError::NoReads { .. }

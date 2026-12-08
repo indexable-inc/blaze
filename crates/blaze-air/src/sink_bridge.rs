@@ -3,12 +3,13 @@
 use core::fmt;
 use core::alloc::Allocator;
 
+pub use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_emit::opt::direct_isel::{
-    DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut, DirectIselStats,
+    DirectFastIselSink, DirectIselError, DirectIselStats, cold_direct_op,
 };
 use blaze_emit::opt::misel::{MIseOpts, MIseStats, emit_mfunc_ssa_a64};
 use blaze_lir::builder::{FuncSink, LirSink, Sink};
-use blaze_lir::func::{LirTables, LirTablesView, SlotId, SlotRec};
+use blaze_lir::func::{Conv, FnAttrs, LirTables, LirTablesView, NONE, SigRec, SlotId, SlotRec};
 use blaze_lir::op::{Field, Layout};
 use blaze_lir::simplify::{AegraphOpts, AegraphStats, SimplifyError, aegraph_optimize};
 use blaze_lir::{
@@ -18,10 +19,14 @@ use blaze_lir::{
 use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 use blaze_tier::record::{FormError, Sealed, encode, seal};
-use blaze_tier::{Arch, CallClobbers, Machine, Names, TierError};
+pub use blaze_tier::Names;
+use blaze_tier::{Arch, CallClobbers, Machine, TierError};
 
-use crate::lower_stage_b::VerifiedStageB;
+use crate::lower_stage_b::{
+    StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB, lower_stage_a_to_sink_in,
+};
 use crate::native::{LirAdapter, NativeEmitError};
+use crate::tys::VerifiedAirBody;
 use crate::{AirToSink, StageB, VerifiedAir};
 
 #[derive(Debug)]
@@ -39,6 +44,8 @@ pub enum SinkBridgeError {
     SinkSlot { expected: SlotId, actual: SlotId },
     OperandWords { inst: u32 },
     LirOpAllocations(u32),
+    StageB(StageBError),
+    StageBMaterialization { verified_funcs: u32, op_block_columns: u32 },
 }
 
 impl fmt::Display for SinkBridgeError {
@@ -54,7 +61,7 @@ mod proof {
 
     pub trait Sealed {}
     impl Sealed for Verified<'_> {}
-    impl Sealed for VerifiedStageB<'_> {}
+    impl<A: core::alloc::Allocator> Sealed for VerifiedStageB<A> {}
     impl Sealed for VerifiedAir<'_, StageB> {}
 }
 
@@ -82,19 +89,9 @@ impl AirToSink {
     ) -> Result<S::Out, SinkBridgeError> {
         air.stream_lir(sink, alloc)
     }
-
-    /// Stream a verified LIR function into a sink with its own output allocator.
-    pub fn emit_verified_lir<A: Allocator + Copy, S: LirSink<A>>(
-        lir: Verified<'_>,
-        sink: S,
-        output: A,
-        scratch: Alloc<'_>,
-    ) -> Result<S::Out, SinkBridgeError> {
-        stream_verified_lir(lir, sink, output, scratch)
-    }
 }
 
-impl AirLirStream for VerifiedStageB<'_> {
+impl<A: Allocator> AirLirStream for VerifiedStageB<A> {
     fn pointer_width(&self) -> u32 {
         self.verified().view().head.ptr_bits
     }
@@ -467,9 +464,368 @@ pub fn select_stage_b_cold_direct_isel<'a>(
     Ok(out)
 }
 
+/// Cold selection's block directory and size metadata. Planning retains no instructions.
+pub struct AirDirectPlan<'a> {
+    places: AVec<'a, u32>,
+    kinds: AVec<'a, BlockKind>,
+    slots: AVec<'a, SlotRec>,
+    insts: u32,
+}
+
+impl AirDirectPlan<'_> {
+    pub fn blocks(&self) -> u32 {
+        self.kinds.len() as u32
+    }
+
+    pub fn insts(&self) -> u32 {
+        self.insts
+    }
+
+    pub fn slots(&self) -> &[SlotRec] {
+        &self.slots
+    }
+}
+
+struct PlanSink<'a> {
+    alloc: Alloc<'a>,
+    tys: AVec<'a, u16>,
+    kinds: AVec<'a, BlockKind>,
+    edges: AVec<'a, (Block, Block)>,
+    current: Block,
+    slots: u32,
+    eligible: bool,
+}
+
+impl<'a> Sink<Alloc<'a>> for PlanSink<'a> {
+    type State = Self;
+}
+
+impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
+    type Out = Option<AirDirectPlan<'a>>;
+
+    fn create_block(&mut self, kind: BlockKind) -> Block {
+        let block = Block(self.kinds.len() as u32);
+        self.kinds.push(kind);
+        self.eligible &= !kind.is_landing();
+        block
+    }
+
+    fn begin_block(&mut self, block: Block) {
+        self.current = block;
+    }
+
+    fn push_slot(&mut self, _: SlotRec) -> SlotId {
+        let slot = SlotId(self.slots);
+        self.slots += 1;
+        slot
+    }
+
+    fn push_op(&mut self, _: Value, _: Op, _: Flags, ty: Ty, _: u32, _: &[u32], _: u32, _: u32) {
+        self.tys.push(ty.0);
+    }
+
+    fn push_op_with_tables(
+        &mut self, val: Value, op: Op, _: Flags, ty: Ty, data: u32, extra: &[u32],
+        fixups: &[u32], _: u32, _: u32, tables: &LirTablesView<'_>,
+    ) {
+        use blaze_lir::op::{Word, walk};
+
+        self.tys.push(ty.0);
+        if !self.eligible {
+            return;
+        }
+        self.eligible = cold_direct_op(op) && !soft_float(ty.0)
+            && (op != Op::Select || extra.first().is_some_and(|&v| self.value_ty(Value(v)) == Ty::I1));
+        match op.info().layout {
+            Layout::Data(Field::Value) => self.eligible &= data < val.0,
+            Layout::Extra(fields) => {
+                let mut supported = true;
+                let walked = walk(extra, fields, ty, &self.tys, &mut |word| {
+                    match word {
+                        Word::Value(v) => supported &= v < val.0,
+                        Word::Of(Field::Sig, sig) if matches!(op, Op::Call | Op::CallIndirect) => {
+                            supported &= tables.sigs.get(sig as usize)
+                                .is_some_and(|sig| sig.bits & SigRec::VARIADIC == 0);
+                        }
+                        _ => {}
+                    }
+                    Ok::<(), core::convert::Infallible>(())
+                });
+                self.eligible &= supported && walked.is_ok_and(|words| words == extra.len());
+            }
+            _ => {}
+        }
+        self.edges.extend(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
+    }
+
+    fn value_ty(&self, val: Value) -> Ty {
+        self.tys.get(val.index()).copied().map_or(Ty::NONE, Ty)
+    }
+
+    fn value_count(&self) -> u32 {
+        self.tys.len() as u32
+    }
+
+    fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
+        if !self.eligible || self.kinds.is_empty() || places.contains(&NONE)
+            || tables.head.attrs & FnAttrs::NAKED != 0
+            || tables.sigs.get(tables.head.sig as usize).is_none_or(|sig| {
+                sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0
+            })
+            || tables.compound_tys.iter().copied().any(soft_float)
+            || tables.sig_params.iter().any(|param| soft_float(param.ty))
+            || has_cycle(places, &self.edges, self.alloc)
+        {
+            return Ok(None);
+        }
+        let mut kinds = AVec::new_in(self.alloc);
+        kinds.resize(places.len(), BlockKind::Normal);
+        for (&place, &kind) in places.iter().zip(&self.kinds) {
+            kinds[place as usize] = kind;
+        }
+        let mut directory = AVec::with_capacity_in(places.len(), self.alloc);
+        directory.extend_from_slice(places);
+        let mut slots = AVec::with_capacity_in(tables.slots.len(), self.alloc);
+        slots.extend_from_slice(&tables.slots);
+        Ok(Some(AirDirectPlan {
+            places: directory,
+            kinds,
+            slots,
+            insts: self.value_count(),
+        }))
+    }
+}
+
+fn soft_float(ty: u16) -> bool {
+    use blaze_lir::ty::Scalar;
+    matches!(Ty(ty).elem(), Scalar::F16 | Scalar::F128)
+}
+
+fn has_cycle(places: &[u32], edges: &[(Block, Block)], alloc: Alloc<'_>) -> bool {
+    if edges.iter().all(|&(from, to)| places[from.index()] < places[to.index()]) {
+        return false;
+    }
+    // Kahn's algorithm over the sparse successor lists. Layout-backward edges
+    // occur in some acyclic AIR, so a backward edge alone cannot reject it.
+    let mut heads = AVec::new_in(alloc);
+    let mut preds = AVec::new_in(alloc);
+    let mut next = AVec::with_capacity_in(edges.len(), alloc);
+    heads.resize(places.len(), NONE);
+    preds.resize(places.len(), 0u32);
+    for (i, &(from, to)) in edges.iter().enumerate() {
+        next.push(core::mem::replace(&mut heads[from.index()], i as u32));
+        preds[to.index()] += 1;
+    }
+    let mut ready = AVec::new_in(alloc);
+    ready.extend(preds.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)));
+    let mut visited = 0;
+    while let Some(block) = ready.pop() {
+        visited += 1;
+        let mut edge = heads[block];
+        while edge != NONE {
+            let pred = &mut preds[edges[edge as usize].1.index()];
+            *pred -= 1;
+            if *pred == 0 {
+                ready.push(edges[edge as usize].1.index());
+            }
+            edge = next[edge as usize];
+        }
+    }
+    visited != places.len()
+}
+
+/// Discover generated references and cold selector eligibility through the
+/// Stage B producer before resolving names. Only types and CFG metadata survive
+/// individual instruction callbacks.
+pub fn plan_stage_a_cold_direct_isel<'a>(
+    body: &VerifiedAirBody<'_>,
+    cx: &mut impl StageBLowerCx,
+    opts: StageBOpts,
+    alloc: Alloc<'a>,
+) -> Result<Option<AirDirectPlan<'a>>, SinkBridgeError> {
+    let view = body.view();
+    if opts.ptr_bits != 64 || opts.conv != Conv::C || opts.coroutine_ty.is_some()
+        || view.blocks.iter().any(|block| block.kind != crate::tys::BlockKind::Normal)
+        || view.statements.iter().any(|row| matches!(
+            row.kind, crate::tys::StmtKind::InlineAsm { .. }
+                | crate::tys::StmtKind::Suspend { .. } | crate::tys::StmtKind::Cancelled
+        ))
+    {
+        return Ok(None);
+    }
+    let sink = PlanSink {
+        alloc,
+        tys: AVec::new_in(alloc),
+        kinds: AVec::new_in(alloc),
+        edges: AVec::new_in(alloc),
+        current: Block(NONE),
+        slots: 0,
+        eligible: true,
+    };
+    let (plan, stats) = lower_stage_a_to_sink_in(body, cx, opts, sink, alloc)
+        .map_err(SinkBridgeError::StageB)?;
+    check_no_materialization(stats)?;
+    Ok(plan)
+}
+
+fn check_no_materialization(stats: StageBStats) -> Result<(), SinkBridgeError> {
+    if stats.verified_func_materializations != 0 || stats.func_sink_op_block_allocs != 0 {
+        return Err(SinkBridgeError::StageBMaterialization {
+            verified_funcs: stats.verified_func_materializations,
+            op_block_columns: stats.func_sink_op_block_allocs,
+        });
+    }
+    Ok(())
+}
+
+/// Verify the producer's stream and present the same layout-order block IDs
+/// that the selector sees when handed a finished LIR function.
+struct ColdAirSink<'p, 'a> {
+    plan: &'p AirDirectPlan<'p>,
+    verifier: blaze_lir::StreamVerifier<Alloc<'a>>,
+    direct: DirectFastIselSink<'a>,
+    words: AVec<'a, u32>,
+    next_block: u32,
+    next_slot: u32,
+    changed: bool,
+}
+
+impl<'a> Sink<Alloc<'a>> for ColdAirSink<'_, 'a> {
+    type State = Self;
+}
+
+impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'_, 'a> {
+    type Out = Result<DirectIselOut<'a>, DirectIselError>;
+
+    fn create_block(&mut self, kind: BlockKind) -> Block {
+        let block = self.verifier.create_block(kind);
+        self.changed |= self.plan.places.get(block.index())
+            .and_then(|&layout| self.plan.kinds.get(layout as usize)) != Some(&kind);
+        block
+    }
+
+    fn begin_block(&mut self, _: Block) {
+        self.changed = true;
+    }
+
+    fn begin_block_with_tables(&mut self, block: Block, tables: &LirTablesView<'_>) {
+        let ordinal = self.next_block;
+        self.next_block += 1;
+        self.changed |= self.plan.places.get(block.index()) != Some(&ordinal);
+        self.verifier.begin_block(block, tables);
+        if !self.changed && self.verifier.is_valid() {
+            <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::begin_block_with_tables(
+                &mut self.direct, Block(ordinal), tables,
+            );
+        }
+    }
+
+    fn push_slot(&mut self, rec: SlotRec) -> SlotId {
+        let id = SlotId(self.next_slot);
+        self.next_slot += 1;
+        self.changed |= self.plan.slots.get(id.index()) != Some(&rec);
+        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_slot(&mut self.direct, rec);
+        id
+    }
+
+    fn push_op(&mut self, _: Value, _: Op, _: Flags, _: Ty, _: u32, _: &[u32], _: u32, _: u32) {
+        self.changed = true;
+    }
+
+    fn push_op_with_tables(
+        &mut self, val: Value, op: Op, flags: Flags, ty: Ty, data: u32, extra: &[u32],
+        fixups: &[u32], attrs: u32, loc: u32, tables: &LirTablesView<'_>,
+    ) {
+        self.verifier.push_op(val, op, flags, ty, data, extra, attrs, loc, tables);
+        if self.changed || !self.verifier.is_valid() {
+            return;
+        }
+        let operands = if fixups.is_empty() {
+            extra
+        } else {
+            self.words.clear();
+            self.words.extend_from_slice(extra);
+            for &i in fixups {
+                let target = &mut self.words[i as usize];
+                *target = self.plan.places[*target as usize];
+            }
+            self.words.as_slice()
+        };
+        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
+            &mut self.direct, val, op, flags, ty, data, operands, &[], attrs, loc, tables,
+        );
+    }
+
+    fn value_ty(&self, val: Value) -> Ty {
+        self.verifier.value_ty(val)
+    }
+
+    fn value_count(&self) -> u32 {
+        self.verifier.value_count()
+    }
+
+    fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
+        if self.changed || places != self.plan.places.as_slice()
+            || self.value_count() != self.plan.insts || self.next_slot as usize != self.plan.slots.len()
+        {
+            return Err(BuildError::Operand { op: Op::Param, rule: "a different Stage B layout than planned" });
+        }
+        self.verifier.finish(&tables.view()).map_err(BuildError::Verify)?;
+        Ok(self.direct.finish_selection())
+    }
+}
+
+/// Select directly from Stage A after the plan's reference directory has been resolved.
+pub fn select_stage_a_cold_direct_isel<'a>(
+    body: &VerifiedAirBody<'_>,
+    cx: &mut impl StageBLowerCx,
+    lower: StageBOpts,
+    plan: &AirDirectPlan<'_>,
+    names: &'a dyn Names,
+    opts: DirectIselOpts<'a>,
+    alloc: Alloc<'a>,
+) -> Result<DirectIselOut<'a>, SinkBridgeError> {
+    if opts.machine.arch != Arch::Arm64 {
+        return Err(SinkBridgeError::UnsupportedMachine(opts.machine));
+    }
+    if lower.ptr_bits != 64 {
+        return Err(SinkBridgeError::PointerWidth(lower.ptr_bits));
+    }
+    let mut direct = DirectFastIselSink::new(names, opts, alloc);
+    for &kind in &plan.kinds {
+        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut direct, kind);
+    }
+    let sink = ColdAirSink {
+        plan,
+        verifier: blaze_lir::StreamVerifier::new(alloc),
+        direct,
+        words: AVec::new_in(alloc),
+        next_block: 0,
+        next_slot: 0,
+        changed: false,
+    };
+    let (selected, stats) = lower_stage_a_to_sink_in(body, cx, lower, sink, alloc)
+        .map_err(SinkBridgeError::StageB)?;
+    finish_stage_a_selection(selected, stats)
+}
+
+fn finish_stage_a_selection(
+    selected: Result<DirectIselOut<'_>, DirectIselError>,
+    stats: StageBStats,
+) -> Result<DirectIselOut<'_>, SinkBridgeError> {
+    check_no_materialization(stats)?;
+    let mut out = selected.map_err(SinkBridgeError::Direct)?;
+    if out.stats.lir_op_allocs != 0 {
+        return Err(SinkBridgeError::LirOpAllocations(out.stats.lir_op_allocs));
+    }
+    out.stats.verified_func_materializations = stats.verified_func_materializations;
+    out.stats.func_sink_op_block_allocs = stats.func_sink_op_block_allocs;
+    Ok(out)
+}
+
 /// Materialize verified LIR for a hot-tier caller that supplies target-specific
 /// legalization, optimization, or ABI policy.
-pub fn stage_b_hot_func_sink<'a>(
+fn stage_b_hot_func_sink<'a>(
     air: &impl AirLirStream,
     alloc: Alloc<'a>,
 ) -> Result<blaze_lir::VerifiedFunc<Alloc<'a>>, SinkBridgeError> {
@@ -481,8 +837,14 @@ fn optimize_stage_b<'a>(
     air: &impl AirLirStream,
     alloc: Alloc<'a>,
 ) -> Result<(Func<Alloc<'a>>, AegraphStats), SinkBridgeError> {
-    let checked = stage_b_hot_func_sink(air, alloc)?;
-    let optimized = aegraph_optimize(checked.view(), AegraphOpts::new(true), alloc)
+    let materialized;
+    let view = if let Some(verified) = air.verified_lir() {
+        verified.view()
+    } else {
+        materialized = stage_b_hot_func_sink(air, alloc)?;
+        materialized.view()
+    };
+    let optimized = aegraph_optimize(view, AegraphOpts::new(true), alloc)
         .map_err(SinkBridgeError::Simplify)?;
     Ok((optimized.func, optimized.stats))
 }
@@ -649,7 +1011,7 @@ mod tests {
         }
     }
 
-    fn rich_fixture(alloc: Alloc<'_>) -> VerifiedStageB<'_> {
+    fn rich_body(alloc: Alloc<'_>) -> AirBody {
         with alloc = alloc {
             let mut types = PortableTys::new();
             let word = types.push(PortableTy::I64);
@@ -707,15 +1069,58 @@ mod tests {
                 stmts: Range { start: 0, end: 4 },
                 kind: AirBlockKind::Normal,
             });
-            let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
-            let checked = body.verify().expect("verify rich XOR fixture");
-            lower_stage_a_to_b(
-                &checked,
-                &mut ScalarFacts,
-                StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None },
-            )
-            .expect("lower rich XOR fixture")
+            builder.finish()
         }
+    }
+
+    const LOWER: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
+
+    fn rich_fixture(alloc: Alloc<'_>) -> VerifiedStageB<Alloc<'_>> {
+        let body = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));
+        let checked = body.verify().expect("verify rich XOR fixture");
+        with alloc = alloc {
+            lower_stage_a_to_b(&checked, &mut ScalarFacts, LOWER)
+                .expect("lower rich XOR fixture")
+        }
+    }
+
+    #[test]
+    fn stage_a_direct_record_matches_materialized_control() {
+        let alloc = heap().alloc();
+        let air = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));
+        let body = air.verify().expect("verify rich XOR fixture");
+        let plan = plan_stage_a_cold_direct_isel(&body, &mut ScalarFacts, LOWER, alloc)
+            .expect("plan rich XOR fixture").expect("eligible");
+        let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
+        let streamed = select_stage_a_cold_direct_isel(&body, &mut ScalarFacts, LOWER, &plan, &FixtureNames, opts, alloc)
+            .expect("stream rich XOR fixture");
+        let materialized = with alloc = alloc {
+            lower_stage_a_to_b(&body, &mut ScalarFacts, LOWER).expect("materialize control")
+        };
+        let replayed = select_stage_b_cold_direct_isel(&materialized, &FixtureNames, opts, alloc)
+            .expect("select materialized control");
+
+        assert_eq!(streamed.stats.lir_ops_streamed, plan.insts());
+        assert_eq!(streamed.stats.lir_op_allocs, 0);
+        assert_eq!(streamed.stats.verified_func_materializations, 0);
+        assert_eq!(streamed.stats.func_sink_op_block_allocs, 0);
+        assert_eq!(replayed.stats.lir_op_allocs, 0);
+        assert_eq!(materialized.stats().verified_func_materializations, 1);
+        assert!(materialized.stats().func_sink_op_block_allocs > 0);
+        let mut streamed_bytes = AVec::new_in(alloc);
+        let mut replayed_bytes = AVec::new_in(alloc);
+        encode(&seal(streamed.emitted).expect("seal streamed record"), &mut streamed_bytes);
+        // The planted producer emits equally good code after materializing LIR.
+        // Run its result through the same acceptance guard as the streaming producer.
+        let control = select_stage_b_cold_direct_isel(&materialized, &FixtureNames, opts, alloc)
+            .expect("select materializing plant");
+        assert!(matches!(
+            finish_stage_a_selection(Ok(control), materialized.stats()),
+            Err(SinkBridgeError::StageBMaterialization { verified_funcs: 1, op_block_columns })
+                if op_block_columns == materialized.stats().func_sink_op_block_allocs
+        ));
+        encode(&seal(replayed.emitted).expect("seal replayed record"), &mut replayed_bytes);
+        assert_eq!(streamed_bytes.as_slice(), replayed_bytes.as_slice());
     }
 
     #[derive(Debug)]

@@ -57,7 +57,10 @@ use blaze_typeck::{
 
 pub use air_lower::{LoweredAir, lower_checked_to_air, lower_closure_to_air};
 pub use air_machine::build_do_machine_body;
-pub use air_stage_b::{AirCoroutine, AirStageB, build_air_stage_b};
+pub use air_stage_b::{
+    AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,
+    prepare_air_stage_b_cold,
+};
 pub use coroutine::{
     CoroutineFacts, CoroutineOf, DO_STATUS_ASK, DO_STATUS_DONE, DoMachineError, StateShape,
     coroutine_facts, coroutine_of, coroutines_in, has_do_exprs, identity as coroutine_identity,
@@ -1579,7 +1582,8 @@ fn build_lowered_air<A: Allocator + Copy>(
     let scratch = erased.handle();
     let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, scratch));
     let lowered = build_air_stage_b(&air, subst, adts, None, scratch, alloc)?;
-    air_stage_b::build_from_stage_b(lowered.lir.verified(), lowered.refs, scratch, alloc)
+    let (func, _) = lowered.lir.into_parts();
+    Ok(air_stage_b::build_from_stage_b(func, lowered.refs, alloc))
 }
 
 /// Builds the 1× compiled witness-parameterized generic body (`WITNESS_BODY_ITEM`) for `body`,
