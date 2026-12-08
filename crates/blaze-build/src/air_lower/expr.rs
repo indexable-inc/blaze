@@ -14,6 +14,9 @@ use blaze_typeck::{
 use super::{Lower, ix, malformed};
 use crate::{BuildError, Instance, Intrinsic, WitnessBuiltin, ground, intrinsics::Which};
 
+#[path = "fmt.rs"]
+mod fmt;
+
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     pub(super) fn lower_into(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
 using alloc: Alloc<'a> {
@@ -119,7 +122,7 @@ using alloc: Alloc<'a> {
             matches!(kind, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
                 && self.checked.promoted.binary_search(&expr).is_ok()
         });
-        let (mut current, adjusted) = if let Some((_, ty)) = promoted
+        let (current, adjusted) = if let Some((_, ty)) = promoted
             && !matches!(self.expr(expr)?, Expr::Ref { .. })
         {
             let ty = self.check_type(ty)?;
@@ -127,6 +130,15 @@ using alloc: Alloc<'a> {
         } else {
             (self.raw_operand(expr)?, adjusted)
         };
+        self.apply_adjustments(expr, current, adjusted)
+    }
+
+    fn apply_adjustments(
+        &mut self,
+        expr: ExprId,
+        mut current: Operand,
+        adjusted: &[(AdjustKind, PTy)],
+    ) -> Result<Operand, BuildError> using alloc: Alloc<'a> {
         for &(kind, ty) in adjusted {
             let target = self.check_type(ty)?;
             let span = self.span(expr);
@@ -534,7 +546,7 @@ using alloc: Alloc<'a> {
         Some((self.checked.callees.column::<1>()[row], self.checked.callees.column::<2>()[row]))
     }
 
-    fn ground_args(&mut self, args: List) -> Result<List, BuildError> {
+    pub(super) fn ground_args(&mut self, args: List) -> Result<List, BuildError> {
         let types = self.checked.types.view();
         let args = types.list(args).map_err(|_| malformed("a call's generic argument list"))?;
         let mut result = Vec::new_in(self.backing);
@@ -903,7 +915,7 @@ using alloc: Alloc<'a> {
         self.assign(dest, Value::Aggregate { kind, ty, operands }, self.span(expr))
     }
 
-    fn operand_type(&self, operand: Operand) -> blaze_air::tys::AirTy {
+    pub(super) fn operand_type(&self, operand: Operand) -> AirTy {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => self.air.0.places[place.index()].ty,
             Operand::Const(id) => self.air.0.consts[id.index()].ty,
@@ -1122,9 +1134,30 @@ using alloc: Alloc<'a> {
             }
             Expr::Cast { operand, .. } => {
                 let operand = self.operand(operand)?;
+                if self.operand_type(operand) == ty {
+                    return self.assign(dest, Value::Use(operand), span);
+                }
                 let operand = self.scalar_base_operand(expr, operand)?;
                 let from = self.node(self.operand_type(operand))?;
                 let to = self.node(ty)?;
+                if let PNode::Adt(item, _) = from
+                    && matches!(to, PNode::Int(_) | PNode::Uint(_))
+                {
+                    let source = match operand {
+                        Operand::Copy(place) => place,
+                        Operand::Move(_) | Operand::Const(_) => {
+                            let temp = self.temp(self.operand_type(operand), expr)?;
+                            self.assign(temp, Value::Use(operand), span)?;
+                            temp
+                        }
+                    };
+                    let operand = self.enum_discriminant(expr, source, item)?;
+                    return self.assign(
+                        dest,
+                        Value::Cast { kind: CastKind::IntToInt, operand, ty },
+                        span,
+                    );
+                }
                 let kind = self.cast_kind(expr, from, to)?;
                 self.assign(dest, Value::Cast { kind, operand, ty }, span)
             }
@@ -1146,13 +1179,9 @@ using alloc: Alloc<'a> {
                 let PNode::Array(_, len) = self.node(ty)? else {
                     return Err(malformed("an AIR repeat without an array type"));
                 };
-                let PNode::ConstValue { ty: count_ty, bits } =
-                    self.subst.ground.view().node(len).map_err(|_| malformed("a repeat count"))?
-                else {
-                    return Err(malformed("an AIR repeat count without a value"));
-                };
-                let count_ty = self.air_type(count_ty)?;
-                let Operand::Const(count) = self.constant(count_ty, ConstKind::Scalar { bits })?
+                let kind = self.const_arg_kind(len)?;
+                let count_ty = self.new_type(PNode::Uint(blaze_typeck::UintTy::Usize))?;
+                let Operand::Const(count) = self.constant(count_ty, kind)?
                 else {
                     return Err(malformed("a repeat constant"));
                 };
@@ -1194,7 +1223,7 @@ using alloc: Alloc<'a> {
                 self.inline_asm(expr, dest, pieces, operands, options, clobber_abis, arch)
             }
             Expr::OffsetOf { .. } => Err(self.unsupported(expr, "an AIR offset_of field path")),
-            Expr::FormatArgs { .. } => Err(self.unsupported(expr, "an AIR format_args template")),
+            Expr::FormatArgs { args, uses } => self.format_args(expr, dest, args, uses),
             Expr::Missing | Expr::Underscore => {
                 Err(malformed("a non-value expression used as an AIR value"))
             }
@@ -1298,22 +1327,54 @@ using alloc: Alloc<'a> {
                         .get(i as usize)
                         .copied()
                         .ok_or(malformed("a const generic argument"))?;
-                    let PNode::ConstValue { bits, .. } = self
-                        .subst
-                        .ground
-                        .view()
-                        .node(arg)
-                        .map_err(|_| malformed("a const generic value"))?
-                    else {
-                        return Err(malformed("an unevaluated const generic value"));
-                    };
-                    ConstKind::Scalar { bits }
+                    self.const_arg_kind(arg)?
                 }
                 _ => return Err(self.unsupported(expr, "an unresolved AIR value path")),
             }
         };
         let value = self.constant(ty, kind)?;
         self.assign(dest, Value::Use(value), span)
+    }
+
+    fn const_arg_kind(&self, arg: PTy) -> Result<ConstKind, BuildError> {
+        match self.subst.ground.view().node(arg) {
+            Ok(PNode::ConstValue { bits, .. }) => Ok(ConstKind::Scalar { bits }),
+            Ok(PNode::ConstParam(index)) => Ok(ConstKind::Param(index)),
+            _ => Err(malformed("an AIR const argument without a value or parameter")),
+        }
+    }
+
+    pub(super) fn enum_discriminant(
+        &mut self,
+        expr: ExprId,
+        source: PlaceId,
+        item: ItemKey,
+    ) -> Result<Operand, BuildError>
+    using alloc: Alloc<'a> {
+        let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+        if adt.kind != AdtKind::Enum {
+            return Err(self.unsupported(expr, "an AIR discriminant of a struct or union"));
+        }
+        let facts = self.adts.facts();
+        let missing = |m: crate::layout::Missing| BuildError::MissingRecord { item: m.item };
+        let repr = facts.repr(item).map_err(missing)?;
+        let ty = match repr.int {
+            Some(crate::layout::IntRepr::Signed(ty)) => PNode::Int(ty),
+            Some(crate::layout::IntRepr::Unsigned(ty)) => PNode::Uint(ty),
+            None => PNode::Int(blaze_typeck::IntTy::Isize),
+        };
+        let constant = if adt.variants.len() == 1 {
+            Some(facts.discriminant(item, 0).map_err(missing)?.unwrap_or(0) as u128)
+        } else {
+            None
+        };
+        let ty = self.new_type(ty)?;
+        if let Some(bits) = constant {
+            return self.constant(ty, ConstKind::Scalar { bits });
+        }
+        let tag = self.temp(ty, expr)?;
+        self.assign(tag, Value::Discriminant(source), self.span(expr))?;
+        Ok(Operand::Copy(tag))
     }
 
     pub(super) fn freeze(&mut self, operand: Operand, expr: ExprId) -> Result<Operand, BuildError>

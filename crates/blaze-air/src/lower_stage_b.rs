@@ -5,7 +5,7 @@ use core::alloc::Allocator;
 
 use crate::tys::{
     AggregateKind, AirBodyView, AirTy, BinOp, Block as AirBlock, BlockKind as AirBlockKind, Callee, CalleeId,
-    CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
+    CastKind, ConstId, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, PortableTys, Proj, Range,
     Span, StmtKind, SuspendKind, UnOp, Unwind, Value, VerifiedAirBody,
 };
 use blaze_format::SpanRef;
@@ -172,10 +172,31 @@ pub struct StageBAsm<'a> {
     pub unwind: Unwind,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallPass {
+    Ignore,
+    Scalar(Ty),
+    Wide(Ty),
+    Indirect,
+}
+
 /// Item-relative, target-specific facts supplied by the compiler's caller.
 /// Reference numbers are places in the caller's described reference directory.
 pub trait StageBLowerCx {
+    /// Evaluated bits of a symbolic scalar constant in the current body.
+    fn scalar_constant(&mut self, constant: ConstId) -> Result<u128, StageBError> {
+        Err(StageBError::MissingScalarConstant { constant })
+    }
+
     fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError>;
+    fn call_pass(&mut self, ty: AirTy, tys: &PortableTys) -> Result<CallPass, StageBError> {
+        let layout = self.layout_of(ty, tys)?;
+        match layout.kind {
+            _ if layout.size == 0 => Ok(CallPass::Ignore),
+            LayoutKind::Scalar(scalar) => Ok(CallPass::Scalar(scalar)),
+            _ => Err(StageBError::Layout { ty }),
+        }
+    }
     fn needs_drop(&mut self, ty: AirTy, tys: &PortableTys) -> NeedsDrop;
     fn witness_for(&mut self, callee: CalleeId, tys: &PortableTys) -> WitnessPlan;
     fn coroutine_layout(
@@ -233,6 +254,7 @@ pub struct StageBStats {
 
 #[derive(Debug)]
 pub enum StageBError {
+    MissingScalarConstant { constant: ConstId },
     MissingDropState { statement: u32 },
     MissingDropTarget { ty: AirTy },
     Layout { ty: AirTy },
@@ -451,6 +473,7 @@ using alloc: Alloc<'_> {
         opts,
         plan,
         exception: None,
+        return_address: None,
         terminate: None,
         unresumed_lir: None,
         statement: 0,
@@ -556,6 +579,7 @@ struct Lower<'a, 'b, A: Allocator + Clone, C, S: Sink<A>> {
     opts: StageBOpts,
     plan: Option<CoroutinePlan>,
     exception: Option<SlotId>,
+    return_address: Option<Ssa>,
     terminate: Option<Block>,
     unresumed_lir: Option<Block>,
     statement: u32,
@@ -603,6 +627,19 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let mut arguments = scratch(Vec::new(), alloc);
         let mut returns = scratch(Vec::new(), alloc);
         let do_machine = self.plan.is_some_and(|plan| plan.do_machine.is_some());
+        let return_pass = if do_machine {
+            CallPass::Ignore
+        } else if let Some(local) = self.view.locals.iter().find(|row| row.kind == LocalKind::Return) {
+            self.cx.call_pass(local.ty, self.tys)?
+        } else {
+            CallPass::Ignore
+        };
+        match return_pass {
+            CallPass::Ignore => {}
+            CallPass::Scalar(ty) => returns.push(Param::of(ty)),
+            CallPass::Wide(metadata) => returns.extend_from_slice(&[Param::of(Ty::PTR), Param::of(metadata)]),
+            CallPass::Indirect => params.push(Param::of(Ty::PTR)),
+        }
         let mut throw_storage = has_landing;
         if self.view.statements.iter().any(|row| matches!(
             row.kind,
@@ -636,20 +673,23 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             } else if layout.ty.is_some_and(|ty| !ty.is_none()) {
                 self.stats.ssa_promoted_locals += 1;
             }
-            match local.kind {
-                LocalKind::Param(_) if layout.ty != Some(Ty::NONE) => {
-                    let ty = layout.ty.ok_or(StageBError::Layout { ty: local.ty })?;
-                    let mut param = Param::of(ty);
-                    if ty.is_ptr() && self.cx.noalias(Local(index as u32)) {
-                        param.facts.bits |= blaze_lir::func::ParamFactsRec::NOALIAS;
-                    }
-                    params.push(param);
-                    arguments.push(Local(index as u32));
+            if matches!(local.kind, LocalKind::Param(_)) {
+                let pass = self.cx.call_pass(local.ty, self.tys)?;
+                let id = Local(index as u32);
+                let ty = match pass {
+                    CallPass::Ignore => continue,
+                    CallPass::Scalar(ty) => ty,
+                    CallPass::Wide(_) | CallPass::Indirect => Ty::PTR,
+                };
+                let mut param = Param::of(ty);
+                if ty.is_ptr() && self.cx.noalias(id) {
+                    param.facts.bits |= blaze_lir::func::ParamFactsRec::NOALIAS;
                 }
-                LocalKind::Return if layout.ty != Some(Ty::NONE) && !do_machine => {
-                    returns.push(Param::of(layout.ty.ok_or(StageBError::Layout { ty: local.ty })?));
+                params.push(param);
+                if let CallPass::Wide(metadata) = pass {
+                    params.push(Param::of(metadata));
                 }
-                _ => {}
+                arguments.push((id, pass));
             }
         }
         if do_machine {
@@ -680,18 +720,28 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 self.builder.begin(block.body);
             }
             if i == 0 {
-                for (&local, param) in arguments.iter().zip(params.iter()) {
-                    let value = self.builder.param(param.ty);
-                    let state = &mut self.locals[local.0 as usize];
-                    state.param = Some(value);
-                    state.value = Some(value);
+                if return_pass == CallPass::Indirect {
+                    self.return_address = Some(self.builder.param(Ty::PTR));
                 }
-                for &local in arguments.iter() {
-                    let state = self.locals[local.0 as usize];
-                    if let Some(slot) = state.slot {
-                        let address = self.builder.slot_addr(slot);
-                        let value = state.param.ok_or_else(|| self.unsupported("function parameter"))?;
-                        self.builder.store(Flags::NONE, value, address, 0, MemAttrs::default());
+                // Emit all block parameters before any instructions in the entry.
+                let mut received = scratch(Vec::with_capacity(arguments.len()), alloc);
+                for &(_, pass) in arguments.iter() {
+                    let words = match pass {
+                        CallPass::Scalar(ty) => [self.builder.param(ty), ZST],
+                        CallPass::Indirect => [self.builder.param(Ty::PTR), ZST],
+                        CallPass::Wide(metadata) => [self.builder.param(Ty::PTR), self.builder.param(metadata)],
+                        CallPass::Ignore => return Err(self.unsupported("ignored function parameter")),
+                    };
+                    received.push(words);
+                }
+                for (&(local, pass), &words) in arguments.iter().zip(received.iter()) {
+                    self.locals[local.index()].param = Some(words[0]);
+                    let place = self.root(local)?;
+                    if let CallPass::Wide(_) = pass {
+                        let address = self.address(place)?;
+                        self.write_wide(address, words);
+                    } else {
+                        self.write(place, words[0])?;
                     }
                 }
                 for state in self.locals.iter_mut() {
@@ -714,7 +764,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 self.statement = index as u32;
                 let row = self.view.statements[index];
                 self.builder.set_loc(self.cx.span_ref(row.span));
-                self.emit_statement(row.kind, &returns)?;
+                self.emit_statement(row.kind, return_pass)?;
             }
         }
         if let Some(block) = self.terminate {
@@ -738,10 +788,44 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         self.builder.ptr_add(Flags::NONE, address, offset)
     }
 
+    fn read_wide(&mut self, address: Ssa, metadata: Ty) -> [Ssa; 2] {
+        let data = self.builder.load(Ty::PTR, Flags::NONE, address, 0, MemAttrs::default());
+        let offset = (self.opts.ptr_bits / 8) as i32;
+        let meta = self.builder.load(metadata, Flags::NONE, address, offset, MemAttrs::default());
+        [data, meta]
+    }
+
+    fn write_wide(&mut self, address: Ssa, [data, metadata]: [Ssa; 2]) {
+        self.builder.store(Flags::NONE, data, address, 0, MemAttrs::default());
+        let offset = (self.opts.ptr_bits / 8) as i32;
+        self.builder.store(Flags::NONE, metadata, address, offset, MemAttrs::default());
+    }
+
+    fn copy_aggregate(&mut self, dest: Ssa, source: Ssa, size: u64) {
+        let size = self.builder.iconst(self.builder.usize_ty(), u128::from(size));
+        self.builder.bulk(Op::Memmove, Flags::NONE, dest, source, size, MemAttrs::default());
+    }
+
     fn root(&self, local: Local) -> Result<PlaceId, StageBError> {
         self.view.places.iter().position(|place| place.local == local && place.parent.is_none())
             .map(|index| PlaceId(index as u32))
             .ok_or_else(|| self.unsupported("local root place"))
+    }
+
+    fn slice_words(&mut self, place: PlaceId) -> Result<[Ssa; 2], StageBError> {
+        let address = self.address(place)?;
+        Ok(self.read_wide(address, self.builder.usize_ty()))
+    }
+
+    fn indexed_address(&mut self, data: Ssa, index: Ssa, stride: u64) -> Ssa {
+        let scale = self.builder.iconst(self.builder.usize_ty(), u128::from(stride));
+        let offset = self.builder.binary(Op::Mul, Flags::NONE, index, scale);
+        self.builder.ptr_add(Flags::NONE, data, offset)
+    }
+
+    fn from_end(&mut self, len: Ssa, offset: u32) -> Ssa {
+        let offset = self.builder.iconst(self.builder.usize_ty(), u128::from(offset));
+        self.builder.binary(Op::Sub, Flags::NONE, len, offset)
     }
 
     fn address(&mut self, id: PlaceId) -> Result<Ssa, StageBError> {
@@ -776,29 +860,82 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 Ok(self.add_offset(address, offset))
             }
             Proj::Index(local) => {
-                let base = self.address(parent)?;
+                let base = match self.tys.get(parent_ty) {
+                    Some(PortableTy::Slice(_)) => self.slice_words(parent)?[0],
+                    _ => self.address(parent)?,
+                };
                 let index = self.read(self.root(local)?)?;
                 let stride = self.cx.layout_of(place.ty, self.tys)?.stride;
-                let scale = self.builder.iconst(self.builder.ty(index), u128::from(stride));
-                let offset = self.builder.binary(Op::Mul, Flags::NONE, index, scale);
-                Ok(self.builder.ptr_add(Flags::NONE, base, offset))
+                Ok(self.indexed_address(base, index, stride))
             }
             Proj::ConstIndex { offset, from_end, .. } => {
-                let index = if from_end {
-                    match self.tys.get(parent_ty) {
-                        Some(PortableTy::Array(_, len)) => len.checked_sub(u64::from(offset))
-                            .ok_or(StageBError::Place { place: id })?,
-                        _ => return Err(self.unsupported("from-end slice index")),
-                    }
-                } else {
-                    u64::from(offset)
-                };
                 let stride = self.cx.layout_of(place.ty, self.tys)?.stride;
-                let base = self.address(parent)?;
-                let offset = stride.checked_mul(index).ok_or(StageBError::Place { place: id })?;
-                Ok(self.add_offset(base, offset))
+                match self.tys.get(parent_ty) {
+                    Some(PortableTy::Array(_, len)) => {
+                        let index = if from_end {
+                            len.checked_sub(u64::from(offset)).ok_or(StageBError::Place { place: id })?
+                        } else {
+                            u64::from(offset)
+                        };
+                        let base = self.address(parent)?;
+                        let offset = stride.checked_mul(index).ok_or(StageBError::Place { place: id })?;
+                        Ok(self.add_offset(base, offset))
+                    }
+                    Some(PortableTy::Slice(_)) => {
+                        let [data, len] = self.slice_words(parent)?;
+                        if from_end {
+                            let index = self.from_end(len, offset);
+                            Ok(self.indexed_address(data, index, stride))
+                        } else {
+                            let offset = stride.checked_mul(u64::from(offset))
+                                .ok_or(StageBError::Place { place: id })?;
+                            Ok(self.add_offset(data, offset))
+                        }
+                    }
+                    _ => Err(StageBError::Place { place: id }),
+                }
             }
-            _ => Err(self.unsupported("multi-field or slice projection")),
+            Proj::Subslice { from, to, from_end } => {
+                let word_ty = self.builder.usize_ty();
+                match self.tys.get(parent_ty) {
+                    Some(PortableTy::Array(elem, len)) => {
+                        let end = if from_end { len.checked_sub(u64::from(to)) } else { Some(u64::from(to)) };
+                        let count = end.filter(|end| *end <= len).and_then(|end| end.checked_sub(u64::from(from)))
+                            .ok_or(StageBError::Place { place: id })?;
+                        if self.tys.get(place.ty) != Some(PortableTy::Array(elem, count)) {
+                            return Err(StageBError::Place { place: id });
+                        }
+                        let stride = self.cx.layout_of(elem, self.tys)?.stride;
+                        let offset = stride.checked_mul(u64::from(from))
+                            .ok_or(StageBError::Place { place: id })?;
+                        let base = self.address(parent)?;
+                        Ok(self.add_offset(base, offset))
+                    }
+                    Some(PortableTy::Slice(elem)) if self.tys.get(place.ty) == Some(PortableTy::Slice(elem)) => {
+                        let stride = self.cx.layout_of(elem, self.tys)?.stride;
+                        let offset = stride.checked_mul(u64::from(from))
+                            .ok_or(StageBError::Place { place: id })?;
+                        let [data, len] = self.slice_words(parent)?;
+                        let data = self.add_offset(data, offset);
+                        let len = if from_end {
+                            let fixed = from.checked_add(to).ok_or(StageBError::Place { place: id })?;
+                            self.from_end(len, fixed)
+                        } else {
+                            let count = to.checked_sub(from).ok_or(StageBError::Place { place: id })?;
+                            self.builder.iconst(word_ty, u128::from(count))
+                        };
+                        // Unsized slice places use the address of their data/length pair.
+                        // Construct a fresh pair so the parent metadata is left intact.
+                        let word_bytes = self.opts.ptr_bits / 8;
+                        let slot = self.builder.slot(2 * word_bytes, word_bytes.trailing_zeros() as u8, SlotKind::Temp);
+                        let address = self.builder.slot_addr(slot);
+                        self.write_wide(address, [data, len]);
+                        Ok(address)
+                    }
+                    _ => Err(StageBError::Place { place: id }),
+                }
+            }
+            _ => Err(self.unsupported("multi-field projection")),
         }
     }
 
@@ -837,8 +974,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         if layout.ty.is_some() {
             self.builder.store(Flags::NONE, value, addr, 0, MemAttrs::default());
         } else {
-            let size = self.builder.iconst(self.builder.usize_ty(), u128::from(layout.size));
-            self.builder.bulk(Op::Memmove, Flags::NONE, addr, value, size, MemAttrs::default());
+            self.copy_aggregate(addr, value, layout.size);
         }
         Ok(())
     }
@@ -855,10 +991,19 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             Operand::Copy(place) | Operand::Move(place) => self.read(place),
             Operand::Const(id) => {
                 let row = self.view.consts[id.0 as usize];
-                if let ConstKind::Scalar { bits } = row.kind {
-                    self.constant(row.ty, bits)
-                } else {
-                    Err(self.unsupported("relocatable constant"))
+                match row.kind {
+                    ConstKind::Scalar { bits } => self.constant(row.ty, bits),
+                    ConstKind::Item { .. } => {
+                        let bits = self.cx.scalar_constant(id)?;
+                        self.constant(row.ty, bits)
+                    }
+                    ConstKind::Bytes(bytes) | ConstKind::CStr(bytes)
+                        if self.local_layout(row.ty)?.ty == Some(Ty::PTR) =>
+                    {
+                        let data = self.builder.data(&self.view.data[index_range(bytes)], 0, &[]);
+                        Ok(self.builder.data_addr(data))
+                    }
+                    _ => Err(self.unsupported("relocatable constant")),
                 }
             }
         }
@@ -1171,7 +1316,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             }
             Value::Len(place) => match self.tys.get(self.view.places[place.0 as usize].ty) {
                 Some(PortableTy::Array(_, count)) => self.constant(ty, u128::from(count))?,
-                _ => return Err(self.unsupported("length of wide place")),
+                Some(PortableTy::Slice(_) | PortableTy::Str) => self.slice_words(place)?[1],
+                _ => return Err(self.unsupported("length of a non-array or slice place")),
             },
             Value::SizeOf(of) => {
                 let size = self.cx.layout_of(of, self.tys)?.size;
@@ -1306,24 +1452,51 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         for &arg in self.view.operands[index_range(using_args)].iter()
             .chain(&self.view.operands[index_range(args)])
         {
-            let value = self.operand(arg)?;
-            if value != ZST {
-                arguments.push(value);
+            let ty = self.operand_ty(arg);
+            match self.cx.call_pass(ty, self.tys)? {
+                CallPass::Ignore => {}
+                CallPass::Scalar(_) => arguments.push(self.operand(arg)?),
+                CallPass::Indirect => arguments.push(self.capture_value(arg)?),
+                CallPass::Wide(metadata) => {
+                    let address = self.operand(arg)?;
+                    arguments.extend_from_slice(&self.read_wide(address, metadata));
+                }
             }
         }
-        let mut ret = None;
-        if let Some(dest) = dest {
-            let ty = self.view.places[dest.0 as usize].ty;
-            let layout = self.local_layout(ty)?;
-            let lir = layout.ty.ok_or(StageBError::Layout { ty })?;
-            if !lir.is_none() {
-                ret = Some(Param::of(lir));
+        let ty = dest.map(|place| self.view.places[place.index()].ty);
+        let pass = match ty {
+            Some(ty) => self.cx.call_pass(ty, self.tys)?,
+            None => CallPass::Ignore,
+        };
+        let mut returns = scratch(Vec::new(), alloc);
+        let mut indirect = None;
+        match pass {
+            CallPass::Ignore => {}
+            CallPass::Scalar(ty) => returns.push(Param::of(ty)),
+            CallPass::Wide(metadata) => returns.extend_from_slice(&[Param::of(Ty::PTR), Param::of(metadata)]),
+            CallPass::Indirect => {
+                let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
+                let layout = self.local_layout(ty)?;
+                let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
+                let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
+                let address = self.builder.slot_addr(slot);
+                arguments.insert_shift(0, address);
+                indirect = Some(address);
             }
         }
         let unwind = self.unwind_block(unwind)?;
-        let value = self.call_target(target, conv, &arguments, ret.as_slice(), unwind);
-        if let (Some(dest), Some(_)) = (dest, ret) {
-            self.write(dest, value)?;
+        let value = self.call_target(target, conv, &arguments, &returns, unwind);
+        if let Some(dest) = dest {
+            match pass {
+                CallPass::Ignore => {}
+                CallPass::Scalar(_) => self.write(dest, value)?,
+                CallPass::Indirect => self.write(dest, indirect.ok_or_else(|| self.unsupported("missing indirect result"))?)?,
+                CallPass::Wide(_) => {
+                    let words = [self.builder.project(value, 0), self.builder.project(value, 1)];
+                    let address = self.address(dest)?;
+                    self.write_wide(address, words);
+                }
+            }
         }
         if let Some(next) = next {
             self.jump(next)?;
@@ -1550,7 +1723,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         Ok(())
     }
 
-    fn emit_statement(&mut self, stmt: StmtKind, returns: &[Param]) -> Result<(), StageBError> using alloc: Alloc<'_> {
+    fn emit_statement(&mut self, stmt: StmtKind, return_pass: CallPass) -> Result<(), StageBError> using alloc: Alloc<'_> {
         match stmt {
             StmtKind::Assign { dest, value } => self.assign(dest, value)?,
             StmtKind::BorrowPlace { dest, place, .. } => {
@@ -1607,13 +1780,27 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     let status = self.builder.iconst(Ty::I64, DO_STATUS_DONE);
                     let point = self.builder.iconst(Ty::I64, 0);
                     self.builder.ret(&[status, point]);
-                } else if returns.is_empty() {
+                } else if return_pass == CallPass::Ignore {
                     self.builder.ret(&[]);
                 } else {
                     let index = self.view.locals.iter().position(|local| local.kind == LocalKind::Return)
                         .ok_or_else(|| self.unsupported("missing return local"))?;
-                    let result = self.read(self.root(Local(index as u32))?)?;
-                    self.builder.ret(&[result]);
+                    let place = self.root(Local(index as u32))?;
+                    let result = self.read(place)?;
+                    match return_pass {
+                        CallPass::Ignore => unreachable!(),
+                        CallPass::Scalar(_) => self.builder.ret(&[result]),
+                        CallPass::Wide(metadata) => {
+                            let words = self.read_wide(result, metadata);
+                            self.builder.ret(&words);
+                        }
+                        CallPass::Indirect => {
+                            let address = self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?;
+                            let size = self.local_layout(self.view.places[place.index()].ty)?.size;
+                            self.copy_aggregate(address, result, size);
+                            self.builder.ret(&[]);
+                        }
+                    }
                 }
             }
             StmtKind::Assert { cond, expected, msg, next, unwind, .. } => self.assertion(cond, expected, msg, next, unwind)?,

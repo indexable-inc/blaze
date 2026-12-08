@@ -4,7 +4,7 @@ use core::alloc::Allocator;
 use core::ops::Range;
 
 use blaze_air::lower_stage_b::{
-    CoroutinePlan, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
+    CallPass, CoroutinePlan, DropState, DropTarget, EnumTag, FieldLayout, LayoutKind, NeedsDrop, StageBAsm,
     StageBError, StageBLowerCx, StageBOpts, TypeLayout, VerifiedStageB, WitnessPlan,
     lower_do_machine_to_lir_with_allocator, lower_stage_a_to_b_with_allocator,
 };
@@ -13,7 +13,7 @@ use blaze_air::sink_bridge::{
     plan_stage_a_cold_direct_isel, select_stage_a_cold_direct_isel,
 };
 use blaze_air::tys::{
-    AirBodyView, AirTy, AssertKind, BinOp, Callee, CalleeId, LocalKind, Operand, PortableTy,
+    AirBodyView, AirTy, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, LocalKind, Operand, PortableTy,
     PortableTys, Proj, StmtKind, Unwind, VerifiedAirBody,
 };
 use blaze_lir::builder::{AsmOperand, AsmPiece, RegKind, Sink};
@@ -70,8 +70,14 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
         return Err(error);
     }
     let lir = result.map_err(BuildError::AirStageB)?;
-    for reference in lir.view().refs {
-        if reference.kind != RefKind::Func as u32 || reference.place as usize >= cx.refs.len() {
+    let view = lir.view();
+    for reference in view.refs {
+        let limit = match RefKind::from_raw(reference.kind) {
+            Some(RefKind::Func) => cx.refs.len(),
+            Some(RefKind::Data) => view.datas.len(),
+            _ => 0,
+        };
+        if reference.place as usize >= limit {
             return Err(BuildError::Malformed {
                 what: "an AIR reference without a resolved directory row",
             });
@@ -141,7 +147,11 @@ pub fn prepare_air_stage_b_cold<'a>(
     let body = cx.body;
     let opts = cx.stage_opts();
     let mut tables = with alloc = alloc {
-        guard(ColdFactTables::new(air.0.ground_types.len(), body.view().callees.len()), alloc)
+        guard(ColdFactTables::new(
+            air.0.ground_types.len(),
+            body.view().callees.len(),
+            body.view().consts.len(),
+        ), alloc)
     };
     let mut planning = PlanningCx { live: &mut cx, tables: &mut tables.0, alloc };
     let plan = plan_stage_a_cold_direct_isel(&body, &mut planning, opts, alloc);
@@ -235,26 +245,30 @@ struct CachedLayout {
 #[blaze::linear]
 struct ColdFactTables {
     layouts: CapVec<Option<CachedLayout>>,
+    call_passes: CapVec<Option<CallPass>>,
     fields: CapVec<FieldLayout>,
     variants: CapVec<FieldRows>,
     tag_values: CapVec<u128>,
     needs_drop: CapVec<Option<NeedsDrop>>,
     witnesses: CapVec<Option<WitnessPlan>>,
+    scalar_constants: CapVec<Option<u128>>,
     drop_targets: CapVec<((AirTy, Option<AirTy>), DropTarget)>,
     assertion_targets: CapVec<(u32, DropTarget)>,
 }
 
 impl ColdFactTables {
-    fn new(types: usize, callees: usize) -> Self using alloc: Alloc<'_> {
+    fn new(types: usize, callees: usize, consts: usize) -> Self using alloc: Alloc<'_> {
         let mut layouts = CapVec::with_capacity(types);
         layouts.extend_from_iter(core::iter::repeat_with(|| None).take(types));
         Self {
             layouts,
+            call_passes: CapVec::from_elem(None, types),
             fields: CapVec::new(),
             variants: CapVec::new(),
             tag_values: CapVec::new(),
             needs_drop: CapVec::from_elem(None, types),
             witnesses: CapVec::from_elem(None, callees),
+            scalar_constants: CapVec::from_elem(None, consts),
             drop_targets: CapVec::new(),
             assertion_targets: CapVec::new(),
         }
@@ -369,11 +383,13 @@ fn append<T: Clone>(rows: &mut CapVec<T>, new: &[T]) -> Range<usize> using alloc
 impl DropWith<Alloc<'_>> for ColdFactTables {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.layouts.drop_with(alloc);
+        self.call_passes.drop_with(alloc);
         self.fields.drop_with(alloc);
         self.variants.drop_with(alloc);
         self.tag_values.drop_with(alloc);
         self.needs_drop.drop_with(alloc);
         self.witnesses.drop_with(alloc);
+        self.scalar_constants.drop_with(alloc);
         self.drop_targets.drop_with(alloc);
         self.assertion_targets.drop_with(alloc);
     }
@@ -386,6 +402,17 @@ struct PlanningCx<'p, 'b, 'g, 't, 'a> {
 }
 
 impl StageBLowerCx for PlanningCx<'_, '_, '_, '_, '_> {
+    fn scalar_constant(&mut self, constant: ConstId) -> Result<u128, StageBError> {
+        let row = self.tables.scalar_constants.get_mut(constant.index())
+            .ok_or(StageBError::MissingScalarConstant { constant })?;
+        if let Some(bits) = *row {
+            return Ok(bits);
+        }
+        let bits = self.live.scalar_constant(constant)?;
+        *row = Some(bits);
+        Ok(bits)
+    }
+
     fn layout_of(&mut self, ty: AirTy, tys: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
         if self.tables.layouts.get(ty.index()).is_none_or(Option::is_none) {
             let layout = self.live.layout_of(ty, tys)?;
@@ -394,6 +421,16 @@ impl StageBLowerCx for PlanningCx<'_, '_, '_, '_, '_> {
             }
         }
         self.tables.layout(ty)
+    }
+
+    fn call_pass(&mut self, ty: AirTy, tys: &PortableTys) -> Result<CallPass, StageBError> {
+        let cached = self.tables.call_passes.get_mut(ty.index()).ok_or(StageBError::Layout { ty })?;
+        if let Some(pass) = *cached {
+            return Ok(pass);
+        }
+        let pass = self.live.call_pass(ty, tys)?;
+        *cached = Some(pass);
+        Ok(pass)
     }
 
     fn needs_drop(&mut self, ty: AirTy, tys: &PortableTys) -> NeedsDrop {
@@ -458,8 +495,17 @@ struct FrozenCx<'a, 'f> {
 }
 
 impl StageBLowerCx for FrozenCx<'_, '_> {
+    fn scalar_constant(&mut self, constant: ConstId) -> Result<u128, StageBError> {
+        self.tables.scalar_constants.get(constant.index()).copied().flatten()
+            .ok_or(StageBError::MissingScalarConstant { constant })
+    }
+
     fn layout_of(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
         self.tables.layout(ty)
+    }
+
+    fn call_pass(&mut self, ty: AirTy, _: &PortableTys) -> Result<CallPass, StageBError> {
+        self.tables.call_passes.get(ty.index()).copied().flatten().ok_or(StageBError::Layout { ty })
     }
 
     fn needs_drop(&mut self, ty: AirTy, _: &PortableTys) -> NeedsDrop {
@@ -510,6 +556,7 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     body: VerifiedAirBody<'b>,
     entry: Option<Instance>,
     ground_types: &'b [PTy],
+    air_refs: &'b [ItemKey],
     callees: &'b [Option<Instance>],
     layout_cx: LayoutCx<'g, 't>,
     layouts: Layouts<A>,
@@ -540,6 +587,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             body,
             entry: air.entry,
             ground_types: &air.ground_types,
+            air_refs: &air.refs,
             callees: &air.callees,
             layout_cx: LayoutCx { ground: subst.ground, facts: adts.facts(), scratch },
             layouts: Layouts::new_in(alloc),
@@ -781,6 +829,41 @@ fn operand_ty(body: AirBodyView<'_>, operand: Operand) -> AirTy {
 }
 
 impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
+    fn scalar_constant(&mut self, constant: ConstId) -> Result<u128, StageBError> {
+        let missing = StageBError::MissingScalarConstant { constant };
+        let body = self.body;
+        let row = body.view().consts.get(constant.index()).ok_or(missing)?;
+        let ConstKind::Item { item, args } = row.kind else {
+            return Err(StageBError::MissingScalarConstant { constant });
+        };
+        let key = *self.air_refs.get(item.index())
+            .ok_or(StageBError::MissingScalarConstant { constant })?;
+        let layout = self.layout_of(row.ty, body.tys())?;
+        if !matches!(layout.kind, LayoutKind::Scalar(scalar) if !scalar.is_ptr() && !scalar.is_none())
+            || layout.size > 16
+        {
+            return Err(StageBError::MissingScalarConstant { constant });
+        }
+        let size = layout.size as usize;
+        let types = body.tys().view();
+        let args = types.list(args).ok_or(StageBError::MissingScalarConstant { constant })?;
+        let mut ground = Vec::new_in(self.refs.allocator().clone());
+        for arg in args {
+            ground.push(self.ground_ty(arg).ok_or(StageBError::MissingScalarConstant { constant })?);
+        }
+        let Some(record) = self.adts.const_record(key, &ground) else {
+            self.failure = Some(BuildError::MissingRecord { item: key });
+            return Err(StageBError::MissingScalarConstant { constant });
+        };
+        record.check().map_err(|_| StageBError::MissingScalarConstant { constant })?;
+        let alloc = record.alloc(0).ok_or(StageBError::MissingScalarConstant { constant })?;
+        let bytes = alloc.bytes.get(..size).filter(|_| alloc.relocs.is_empty())
+            .ok_or(StageBError::MissingScalarConstant { constant })?;
+        let mut bits = [0; 16];
+        bits[..size].copy_from_slice(bytes);
+        Ok(u128::from_le_bytes(bits))
+    }
+
     fn inline_asm<B: Allocator + Clone, S: Sink<B>>(
         &mut self,
         builder: &mut blaze_lir::Builder<B, S>,

@@ -4,6 +4,7 @@ use blaze_air::tys::{
     AirTy, Callee, ConstKind, ItemId, PortableTy, PortableTys, Range, RefEntry, ref_kind,
 };
 use blaze_own::{Alloc, LinearGuard, Vec, replace_linear};
+use blaze_typeck::infer::assoc_def;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, UintTy};
 
 use super::{Lower, guard, ix, malformed};
@@ -112,6 +113,11 @@ using alloc: Alloc<'a> {
                 ordinal,
                 args: self.type_list(args, depth)?,
             },
+            PNode::Future(expr, output, interior) => PortableTy::Future {
+                ordinal: expr.0,
+                env: self.convert_type(interior, depth)?,
+                output: self.convert_type(output, depth)?,
+            },
             PNode::Param(index) => PortableTy::Param(index),
             PNode::ConstParam(index) => PortableTy::ConstParam(index),
             PNode::ConstValue { ty, bits } => {
@@ -126,20 +132,26 @@ using alloc: Alloc<'a> {
                 item: self.item(item, ref_kind::TRAIT)?,
                 args: self.type_list(args, depth)?,
             },
+            PNode::ExProj { trait_, name, args, term } => PortableTy::ExProjection {
+                item: self.item(ItemKey(assoc_def(trait_, name)), ref_kind::TRAIT)?,
+                args: self.type_list(args, depth)?,
+                term: self.convert_type(term, depth)?,
+            },
             PNode::ExAuto(item) => PortableTy::ExAuto(self.item(item, ref_kind::TRAIT)?),
+            PNode::Alias { trait_, name, args } => PortableTy::Alias {
+                item: self.item(trait_, ref_kind::TRAIT)?,
+                member: self.item(ItemKey(assoc_def(trait_, name)), ref_kind::TRAIT)?,
+                args: self.type_list(args, depth)?,
+            },
             PNode::Opaque(item, args) => PortableTy::Opaque {
                 item: self.item(item, ref_kind::OPAQUE)?,
                 args: self.type_list(args, depth)?,
             },
             PNode::Foreign(item) => PortableTy::Foreign(self.item(item, ref_kind::FOREIGN)?),
-            PNode::Alias { .. }
-            | PNode::ExProj { .. }
-            | PNode::Future(..)
-            | PNode::Infer
-            | PNode::Error => {
+            PNode::Infer | PNode::Error => {
                 return Err(BuildError::UnsupportedType {
                     expr: self.body.root,
-                    what: "an unresolved type or associated type projection in AIR",
+                    what: "an unresolved or erroneous type in AIR",
                 });
             }
         };

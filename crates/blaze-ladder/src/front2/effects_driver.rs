@@ -407,6 +407,9 @@ pub(crate) trait EffectProvider {
         false
     }
 
+    /// Whether this item is declared on a trait, including receiverless associated functions.
+    fn is_trait_method(&self, key: ItemKey) -> bool;
+
     /// Whether `key` is `core::intrinsics::transmute` or `transmute_unchecked` (pure on
     /// pointer-free scalars/ADTs/arrays, shared-to-shared Freeze refs, and `NonNull` <-> `*mut`).
     fn is_transmute_intrinsic(&self, _key: ItemKey) -> bool {
@@ -457,6 +460,9 @@ pub(crate) trait EffectProvider {
     fn format_item(&self, key: ItemKey, out: &mut AString<'_>) {
         let _ = write!(out, "item#{:x}", key.0);
     }
+
+    /// The refusal that prevented this body's effect scan, if the driver attempted it.
+    fn body_refusal(&self, inst: EffectInst) -> Option<&dyn fmt::Display>;
 }
 
 /// A direct AIR call resolved into the effect provider's item and type tables.
@@ -589,8 +595,11 @@ impl<'b, 's, 'p, P: EffectProvider> CheckedEffectFacts<'b, 's, 'p, P> {
                 .ok_or(EffectDriverError::MissingCalleeArgs(args))?
         };
         Ok(match callee {
-            Callee::Method { .. } => EffectCallee::Method { key, args },
             Callee::Intrinsic { .. } => EffectCallee::Intrinsic { key, args },
+            // AIR's call form describes the syntax. `f(...)` and `T::default()` can both
+            // carry a trait item even though neither was written with a method receiver.
+            Callee::Method { .. } => EffectCallee::Method { key, args },
+            Callee::FnItem { .. } if self.provider.is_trait_method(key) => EffectCallee::Method { key, args },
             _ => EffectCallee::FnItem { key, args },
         })
     }
@@ -1685,6 +1694,11 @@ fn format_chain<P: EffectProvider>(steps: &[Step<EffectInst>], provider: &P, out
         provider.format_inst(step.body, out);
         let _ = write!(out, " @{}..{} (", step.witness.at.lo, step.witness.at.hi);
         format_cause(step.witness.cause, provider, out);
+        if matches!(step.witness.cause, Cause::Unseen(Unseen::NoBody))
+            && let Some(refusal) = provider.body_refusal(step.body)
+        {
+            let _ = write!(out, ": {refusal}");
+        }
         out.push(')');
     }
 }
