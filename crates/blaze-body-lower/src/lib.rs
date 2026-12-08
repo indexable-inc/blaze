@@ -58,7 +58,7 @@ use blaze_typeck::{
 };
 
 pub use bundle::{BundleKeys, DefaultKeys, UnifiedBundle, lower_bundle};
-pub use closure::lower_closure;
+pub use closure::{lower_closure, lower_closure_with_fmt};
 pub use coroutine::{AsyncBodyItems, lower_coroutine};
 
 use scope::{Entry, Pending, Target};
@@ -270,6 +270,13 @@ pub trait BodyFacts: Facts {
     }
 }
 
+/// A lowered [`Body`] paired with its `format_args!` template rows and payload bytes.
+pub struct LoweredBody<A: Allocator> {
+    pub body: Body<A>,
+    pub fmt_templates: Vec<FmtTemplateRow, A>,
+    pub fmt_data: Vec<u8, A>,
+}
+
 /// Lowers the body of a fn (`body`, checked as `ck`) to a [`Body`] in `alloc`.
 ///
 /// Locals are the return place `_0`, then one argument per parameter, then bindings and
@@ -281,6 +288,17 @@ pub fn lower<A: Allocator + Copy, F: BodyFacts>(
     facts: &F,
     alloc: A,
 ) -> Result<Body<A>, LowerError> {
+    lower_with_fmt(body, ck, facts, alloc).map(|l| l.body)
+}
+
+/// Lowers the body of a fn (`body`, checked as `ck`) together with its `format_args!` template
+/// table and payload bytes in `alloc`.
+pub fn lower_with_fmt<A: Allocator + Copy, F: BodyFacts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    alloc: A,
+) -> Result<LoweredBody<A>, LowerError> {
     let erased = Erased::new(&alloc);
     let cap_alloc = erased.handle();
     let backing = alloc;
@@ -293,7 +311,7 @@ pub fn lower<A: Allocator + Copy, F: BodyFacts>(
         let mut l = Lower::new(body, ck, facts, backing);
         l.fn_frame()?;
         let root = body.root;
-        l.finish(root)
+        l.finish_with_fmt(root)
     }
 }
 
@@ -406,9 +424,12 @@ pub(crate) struct Lower<'a, 'b, 'v, 'c, F, A: Allocator + Copy> {
     pub(crate) defers: Scratch<'a, (usize, ExprId)>,
     /// Re-entrancy guard while emitting a `defer` body on scope exit.
     pub(crate) in_defer: bool,
-    /// `format_args!` rows and payload transferred directly to the public bundle.
+    /// `format_args!` rows and payload transferred directly to the public bundle or [`LoweredBody`].
     pub(crate) fmt_templates: Vec<FmtTemplateRow, A>,
     pub(crate) fmt_data: Vec<u8, A>,
+    /// Base ordinals when appending sub-body `format_args!` rows into a shared `UnifiedBundle`.
+    pub(crate) fmt_template_base: u32,
+    pub(crate) fmt_data_base: u32,
     pub(crate) depth: u32,
 }
 
@@ -467,6 +488,8 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
             in_defer: false,
             fmt_templates: Vec::new_in(backing),
             fmt_data: Vec::new_in(backing),
+            fmt_template_base: 0,
+            fmt_data_base: 0,
             depth: 0,
             alloc: backing,
         }
@@ -581,6 +604,20 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
         self.fill_cleanups(span);
         let range = range_of(self.body, root);
         self.b.finish().map_err(|e| LowerError { construct: Construct::Build(e), at: At::Body, range })
+    }
+
+    pub(crate) fn finish_with_fmt(mut self, root: ExprId) -> Result<LoweredBody<A>, LowerError> using alloc: Alloc<'a> {
+        self.lower_into(self.ret, root)?;
+        let span = self.span(root);
+        self.emit_ensures(span)?;
+        self.emit_exit(0, span)?;
+        self.b.terminate(StmtKind::Return, span);
+        self.fill_cleanups(span);
+        let fmt_templates = core::mem::replace(&mut self.fmt_templates, Vec::new_in(self.alloc));
+        let fmt_data = core::mem::replace(&mut self.fmt_data, Vec::new_in(self.alloc));
+        let range = range_of(self.body, root);
+        let body = self.b.finish().map_err(|e| LowerError { construct: Construct::Build(e), at: At::Body, range })?;
+        Ok(LoweredBody { body, fmt_templates, fmt_data })
     }
 
     pub(crate) fn refuse<T>(&self, construct: Construct, e: ExprId) -> Result<T, LowerError> {

@@ -16,7 +16,8 @@ use blaze_own::cap::Vec as CapVec;
 use crate::guarded::Scratch;
 use blaze_typeck::{BodyView, Checked, ClosureKind, Def, Expr, ExprId, ItemKey, PNode, PTy, PTys};
 
-use crate::{At, BodyFacts, Construct, Lower, LowerError, lower_closure, lower_coroutine};
+use crate::closure::lower_closure_at_base;
+use crate::{At, BodyFacts, Construct, Lower, LowerError, lower_coroutine};
 
 /// Resolves an [`ItemKey`] into its [`RefEntry`] metadata `(name, kind, flags, arity)` for the
 /// `BZIR01` closed-world reference table.
@@ -164,8 +165,8 @@ fn lower_bundle_in<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
     l.emit_exit(0, span)?;
     l.b.terminate(blaze_body::StmtKind::Return, span);
     l.fill_cleanups(span);
-    let fmt_templates = core::mem::replace(&mut l.fmt_templates, Vec::new_in(backing));
-    let fmt_data = core::mem::replace(&mut l.fmt_data, Vec::new_in(backing));
+    let mut fmt_templates = core::mem::replace(&mut l.fmt_templates, Vec::new_in(backing));
+    let mut fmt_data = core::mem::replace(&mut l.fmt_data, Vec::new_in(backing));
     let range = crate::range_of(body, root_expr);
     let root = l.b.finish().map_err(|e| LowerError { construct: Construct::Build(e), at: At::Body, range })?;
 
@@ -182,9 +183,13 @@ fn lower_bundle_in<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
         let eid = ExprId(eid_u32);
         match *expr {
             Expr::Closure { is_async: false, .. } => {
-                let cbody = lower_closure(body, ck, facts, eid, backing)?;
+                let tpl_base = u32::try_from(fmt_templates.len()).unwrap_or(u32::MAX);
+                let data_base = u32::try_from(fmt_data.len()).unwrap_or(u32::MAX);
+                let lowered_c = lower_closure_at_base(body, ck, facts, eid, tpl_base, data_base, backing)?;
+                fmt_templates.extend_from_slice(lowered_c.fmt_templates.as_slice());
+                fmt_data.extend_from_slice(lowered_c.fmt_data.as_slice());
                 let body_idx = u32::try_from(sub_bodies.len()).unwrap_or(u32::MAX);
-                sub_bodies.push(cbody);
+                sub_bodies.push(lowered_c.body);
                 let ckind = ck
                     .closures
                     .column::<0>()

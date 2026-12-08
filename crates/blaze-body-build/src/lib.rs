@@ -60,7 +60,7 @@ mod tests;
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_body::{Block as BodyBlock, Local, PTysView, Stmt, Verified, VerifiedUnified};
+use blaze_body::{Block as BodyBlock, FmtTemplateRow, Local, PTysView, Stmt, Verified, VerifiedUnified};
 use blaze_build::drop_facts::NeedsDropError;
 use blaze_build::intrinsics::IntrinsicError;
 use blaze_build::layout::{LayoutError, LayoutId, Layouts};
@@ -211,11 +211,21 @@ pub(crate) enum TySource<'a> {
     Unified(PTysView<'a>),
 }
 
+/// Borrowed `format_args!` template metadata table and payload bytes paired with a lowered body
+/// (`blaze_body_lower::LoweredBody` or `VerifiedUnified::fmt_templates` / `fmt_data`).
+#[derive(Clone, Copy, Default)]
+pub struct FmtTemplates<'a> {
+    pub templates: &'a [FmtTemplateRow],
+    pub data: &'a [u8],
+}
+
 /// The state of one build.
 pub(crate) struct Cx<'a, 'g, 't, A: Allocator + Copy> {
     pub(crate) v: Verified<'a>,
     /// The body's own type table, which its locals, constants and projections name.
     pub(crate) from: TySource<'a>,
+    /// `format_args!` template rows and payload bytes for `Value::FormatArgs` rows in `v`.
+    pub(crate) fmt: FmtTemplates<'a>,
     /// The fn item whose body is being built (needed for anonymous const blocks and ABI).
     pub(crate) item: ItemKey,
     /// The fn item's calling convention (`Rust`, `C`, or `RustCall`).
@@ -279,8 +289,21 @@ pub fn build<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
+    build_with_fmt(body, from, item, FmtTemplates::default(), subst, adts, alloc)
+}
+
+/// Builds `body` like [`build`], supplying its `format_args!` template rows and payload bytes.
+pub fn build_with_fmt<A: Allocator + Copy>(
+    body: Verified<'_>,
+    from: PTys<'_>,
+    item: ItemKey,
+    fmt: FmtTemplates<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
     let abi = adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-    build_with_abi(body, TySource::Borrowed(from), item, abi, false, subst, adts, alloc)
+    build_with_abi(body, TySource::Borrowed(from), fmt, item, abi, false, subst, adts, alloc)
 }
 
 /// Builds a closure's own lowered + drop-elaborated body (from `blaze_body_lower::lower_closure`)
@@ -293,7 +316,21 @@ pub fn build_closure_body<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Built<A>, BuildError> {
-    build_with_abi(body, TySource::Borrowed(from), owner, Abi::Rust, true, subst, adts, alloc)
+    build_closure_body_with_fmt(body, from, owner, FmtTemplates::default(), subst, adts, alloc)
+}
+
+/// Builds a closure's own body like [`build_closure_body`], supplying its `format_args!` template
+/// rows and payload bytes.
+pub fn build_closure_body_with_fmt<A: Allocator + Copy>(
+    body: Verified<'_>,
+    from: PTys<'_>,
+    owner: ItemKey,
+    fmt: FmtTemplates<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+) -> Result<Built<A>, BuildError> {
+    build_with_abi(body, TySource::Borrowed(from), fmt, owner, Abi::Rust, true, subst, adts, alloc)
 }
 
 /// Builds the root body of a verified `BZIR01` unified record (`VerifiedUnified`) directly over
@@ -306,7 +343,8 @@ pub fn build_unified<A: Allocator + Copy>(
 ) -> Result<Built<A>, BuildError> {
     let item = ir.owner();
     let abi = adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-    build_with_abi(ir.root_body(), TySource::Unified(ir.tys()), item, abi, false, subst, adts, alloc)
+    let fmt = FmtTemplates { templates: ir.fmt_templates(), data: ir.fmt_data() };
+    build_with_abi(ir.root_body(), TySource::Unified(ir.tys()), fmt, item, abi, false, subst, adts, alloc)
 }
 
 /// Builds embedded closure `closure_ordinal` of a verified `BZIR01` unified record directly over
@@ -326,12 +364,15 @@ pub fn build_unified_closure<A: Allocator + Copy>(
     let body = ir
         .sub_body(entry.body)
         .ok_or(BuildError::Malformed { stmt: None, what: "a closure body index past the unified record" })?;
-    build_with_abi(body, TySource::Unified(ir.tys()), ir.owner(), Abi::Rust, true, subst, adts, alloc)
+    let fmt = FmtTemplates { templates: ir.fmt_templates(), data: ir.fmt_data() };
+    build_with_abi(body, TySource::Unified(ir.tys()), fmt, ir.owner(), Abi::Rust, true, subst, adts, alloc)
 }
 
+#[expect(clippy::too_many_arguments, reason = "internal build entry taking body, types, fmt templates, item, ABI, closure flag, subst, adts, and alloc")]
 fn build_with_abi<A: Allocator + Copy>(
     body: Verified<'_>,
     from: TySource<'_>,
+    fmt: FmtTemplates<'_>,
     item: ItemKey,
     abi: Abi,
     is_closure: bool,
@@ -342,6 +383,7 @@ fn build_with_abi<A: Allocator + Copy>(
     let mut cx = Cx {
         v: body,
         from,
+        fmt,
         item,
         abi,
         track: if is_closure { Track::No } else { Track::Unsaid },

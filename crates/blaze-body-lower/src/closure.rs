@@ -19,7 +19,7 @@ use blaze_typeck::env_fields::{CaptureProj, EnvField};
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, List, Mutbl, PNode, PTy, PatId};
 
 use crate::scope::Entry;
-use crate::{At, BodyFacts, Construct, Lower, LowerError};
+use crate::{At, BodyFacts, Construct, Lower, LowerError, LoweredBody};
 
 /// Lowers the body of closure expression `closure` of `body` (checked as `ck`) to a [`Body`].
 pub fn lower_closure<A: Allocator + Copy, F: BodyFacts>(
@@ -29,11 +29,39 @@ pub fn lower_closure<A: Allocator + Copy, F: BodyFacts>(
     closure: ExprId,
     alloc: A,
 ) -> Result<Body<A>, LowerError> {
+    lower_closure_with_fmt(body, ck, facts, closure, alloc).map(|l| l.body)
+}
+
+/// Lowers the body of closure expression `closure` of `body` (checked as `ck`) together with its
+/// `format_args!` template table and payload bytes.
+pub fn lower_closure_with_fmt<A: Allocator + Copy, F: BodyFacts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    closure: ExprId,
+    alloc: A,
+) -> Result<LoweredBody<A>, LowerError> {
+    lower_closure_at_base(body, ck, facts, closure, 0, 0, alloc)
+}
+
+/// Lowers closure `closure` with explicit starting ordinals for `fmt_templates` / `fmt_data`
+/// (used by [`crate::lower_bundle`] so embedded closures share the unified `BZIR01` tables).
+pub(crate) fn lower_closure_at_base<A: Allocator + Copy, F: BodyFacts>(
+    body: &BodyView<'_>,
+    ck: &Checked<'_>,
+    facts: &F,
+    closure: ExprId,
+    fmt_template_base: u32,
+    fmt_data_base: u32,
+    alloc: A,
+) -> Result<LoweredBody<A>, LowerError> {
     let erased = Erased::new(&alloc);
     let cap_alloc = erased.handle();
     let backing = alloc;
     with alloc = cap_alloc {
         let mut l = Lower::new(body, ck, facts, backing);
+        l.fmt_template_base = fmt_template_base;
+        l.fmt_data_base = fmt_data_base;
         let Expr::Closure { params, body: cb, is_async, .. } = l.expr(closure)? else {
             return l.refuse(Construct::Malformed, closure);
         };
@@ -41,7 +69,7 @@ pub fn lower_closure<A: Allocator + Copy, F: BodyFacts>(
             return l.refuse(Construct::AsyncBlock, closure);
         }
         l.closure_frame(closure, params, cb)?;
-        l.finish(cb)
+        l.finish_with_fmt(cb)
     }
 }
 

@@ -92,6 +92,7 @@ pub fn build_coroutine<A: Allocator + Copy>(
         let mut cx = Cx {
             v: body,
             from: crate::TySource::Borrowed(from),
+            fmt: crate::FmtTemplates::default(),
             item: owner,
             abi: Abi::Rust,
             track: Track::No,

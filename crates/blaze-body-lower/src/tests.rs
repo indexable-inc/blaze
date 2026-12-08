@@ -1666,13 +1666,13 @@ fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip()
     {
         let mut b2 = Bb::new();
         let inner = b2.bool();
-        let defer_e = b2.bool();
+        let defer_e = b2.tuple(&[inner]);
         let s_defer = b2.semi(defer_e);
         let do_op = b2.bool();
-        let do_e = b2.bool();
+        let do_e = b2.tuple(&[do_op]);
         let s_do = b2.semi(do_e);
         let fmt_arg = b2.bool();
-        let fmt_e = b2.bool();
+        let fmt_e = b2.tuple(&[fmt_arg]);
         let s_fmt = b2.semi(fmt_e);
         let root = b2.block(&[s_defer, s_do, s_fmt], None);
         let mut c = checked(&fx, &b2, owner, root);
@@ -1694,6 +1694,7 @@ fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip()
         let bundle = crate::lower_bundle(&view, &c, &Plain, &crate::DefaultKeys, heap()).expect("defer+do+fmt bundle lowers");
         blaze_body::verify(&bundle.root).expect("defer+do+fmt verifies");
         assert_eq!(bundle.fmt_templates.len(), 1);
+        assert_eq!(bundle.fmt_templates[0].flags, fmt_e.0, "FmtTemplateRow::flags must preserve format_args! ExprId");
         let mut txt = TestText::new();
         blaze_body::print(&bundle.root.view(), &mut txt).expect("prints");
         assert!(txt.contains("do "), "expected do terminator:\n{txt}");
@@ -1701,6 +1702,13 @@ fn closed_constructs_offset_of_cstr_do_defer_format_args_and_bundle_round_trip()
         let bytes = bundle.encode_bzir01(c.types.view(), heap()).expect("encodes BZIR01");
         let opened = blaze_body::unified::open(&bytes).expect("opens BZIR01");
         assert_eq!(opened.fmt_templates().len(), 1);
+        assert_eq!(opened.fmt_templates()[0].flags, fmt_e.0);
+
+        // `lower_with_fmt` must also preserve `fmt_templates` and `fmt_data` (not discard them!).
+        let lowered_fmt = crate::lower_with_fmt(&view, &c, &Plain, heap()).expect("lower_with_fmt succeeds");
+        assert_eq!(lowered_fmt.fmt_templates.len(), 1);
+        assert_eq!(lowered_fmt.fmt_templates[0].flags, fmt_e.0);
+        assert_eq!(lowered_fmt.fmt_data.len(), 8);
     }
 }
 

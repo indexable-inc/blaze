@@ -3524,4 +3524,313 @@ fn closure_aggregate_and_field_proj_with_brand_zst_and_multi_capture() {
     }
 }
 
+/// Unit tests for `BodyValue::FormatArgs` in `blaze-body-build`:
+/// 1. Literal-only `format_args!("hello")` builds the pinned "string literal representation"
+///    (`args == (len << 1) | 1`), resolving `template` / `args` by field name (both orders).
+/// 2. Placeholder `format_args!("x={}, y={:?}, z={:w$}", x, y, z, w)` emits the canonical pinned
+///    template byte stream (including indirect width count) and calls `new_display`, `new_debug`,
+///    `new_lower_hex`, and `from_usize` in order, verified both via `build_with_fmt` and via
+///    `build_unified` (`BZIR01` round-trip).
+#[test]
+fn format_args_literal_only_and_placeholders_build_and_verify() {
+    use blaze_body::{
+        BlockKind as BodyBlockKind, BodyBuilder, BorrowKind, FmtTemplateRow, LocalDecl, LocalKind,
+        Operand, Role, Span, StmtKind, UnifiedInput, Value,
+    };
+    use blaze_build::layout::{LayoutFacts, Missing, ReprAttrs, ValidRange};
+    use blaze_build::{Abi, Adts, FmtPiece, OverflowChecks, Panic, Subst};
+    use blaze_typeck::{
+        Adt, AdtKind, CtorKind, ExprId, Field, FmtTrait, ItemKey, List, Mutbl, Name, PNode, PTy,
+        PortableTys, UintTy, Variant,
+    };
+
+    const FN_ITEM: ItemKey = ItemKey(0xF000_0001);
+    const ARGS_ADT: ItemKey = ItemKey(0xF000_0002);
+    const ARG_ADT: ItemKey = ItemKey(0xF000_0003);
+    const NEW_DISPLAY: ItemKey = ItemKey(0xF000_0010);
+    const NEW_DEBUG: ItemKey = ItemKey(0xF000_0011);
+    const NEW_LOWER_HEX: ItemKey = ItemKey(0xF000_0012);
+    const FROM_USIZE: ItemKey = ItemKey(0xF000_0013);
+    const LIT_EXPR: ExprId = ExprId(10);
+    const FMT_EXPR: ExprId = ExprId(11);
+
+    struct FmtWorld {
+        tys: PortableTys<'static>,
+        args_variants: [Variant; 1],
+        args_fields: [Field; 2],
+        arg_variants: [Variant; 1],
+        arg_fields: [Field; 2],
+    }
+
+    const LIT_PIECES: [FmtPiece<'static>; 1] = [FmtPiece::Text("hello")];
+    const FMT_PIECES: [FmtPiece<'static>; 6] = [
+        FmtPiece::Text("x="),
+        FmtPiece::Arg { spec: "" },
+        FmtPiece::Text(", y="),
+        FmtPiece::Arg { spec: "?" },
+        FmtPiece::Text(", z="),
+        FmtPiece::Arg { spec: "w$x" },
+    ];
+
+    impl LayoutFacts for FmtWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            if key == ARGS_ADT {
+                Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.args_variants,
+                    fields: &self.args_fields,
+                    types: self.tys.view(),
+                })
+            } else if key == ARG_ADT {
+                Some(Adt {
+                    kind: AdtKind::Struct,
+                    generics: 0,
+                    variants: &self.arg_variants,
+                    fields: &self.arg_fields,
+                    types: self.tys.view(),
+                })
+            } else {
+                None
+            }
+        }
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> { Ok(ReprAttrs::RUST) }
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Ok(None) }
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> { Ok(ValidRange::default()) }
+    }
+
+    impl Adts for FmtWorld {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> { <Self as LayoutFacts>::adt(self, key) }
+        fn facts(&self) -> &dyn LayoutFacts { self }
+        fn panic(&self) -> Panic { Panic::Abort }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> blaze_build::UbChecks { blaze_build::UbChecks::Off }
+        fn abi(&self, _: ItemKey) -> Option<Abi> { Some(Abi::Rust) }
+        fn drop_impl(&self, _: PTy, _: &mut PortableTys<'_>) -> Result<Option<ItemKey>, blaze_build::BuildError> { Ok(None) }
+        fn format_template(&self, owner: ItemKey, expr: ExprId) -> Option<&[FmtPiece<'_>]> {
+            if owner != FN_ITEM {
+                return None;
+            }
+            if expr == LIT_EXPR {
+                Some(&LIT_PIECES)
+            } else if expr == FMT_EXPR {
+                Some(&FMT_PIECES)
+            } else {
+                None
+            }
+        }
+        fn fmt_argument_adt(&self) -> Option<ItemKey> { Some(ARG_ADT) }
+        fn fmt_argument_new(&self, trait_: FmtTrait) -> Option<ItemKey> {
+            match trait_ {
+                FmtTrait::Display => Some(NEW_DISPLAY),
+                FmtTrait::Debug => Some(NEW_DEBUG),
+                FmtTrait::LowerHex => Some(NEW_LOWER_HEX),
+                FmtTrait::Count => Some(FROM_USIZE),
+                _ => None,
+            }
+        }
+    }
+
+    let make_world = |reverse_fields: bool| -> FmtWorld {
+        let mut tys = PortableTys::new_in(heap());
+        let u8_t = tys.intern(PNode::Uint(UintTy::U8)).unwrap();
+        let u64_t = tys.intern(PNode::Uint(UintTy::U64)).unwrap();
+        let ptr_u8 = tys.intern(PNode::Ptr(Mutbl::Not, u8_t)).unwrap();
+        let arg_adt_t = tys.intern(PNode::Adt(ARG_ADT, List::EMPTY)).unwrap();
+        let ptr_arg = tys.intern(PNode::Ptr(Mutbl::Not, arg_adt_t)).unwrap();
+        let f_template = Field { name: Name::of("template"), ty: ptr_u8 };
+        let f_args = Field { name: Name::of("args"), ty: ptr_arg };
+        let args_fields = if reverse_fields { [f_args, f_template] } else { [f_template, f_args] };
+        FmtWorld {
+            tys,
+            args_variants: [Variant { key: ARGS_ADT, name: Name::of("Arguments"), ctor: CtorKind::Braces, fields: List { start: 0, len: 2 } }],
+            args_fields,
+            arg_variants: [Variant { key: ARG_ADT, name: Name::of("Argument"), ctor: CtorKind::Braces, fields: List { start: 0, len: 2 } }],
+            arg_fields: [
+                Field { name: Name::of("value"), ty: ptr_u8 },
+                Field { name: Name::of("code"), ty: u64_t },
+            ],
+        }
+    };
+
+    // Case 1: Literal-only `format_args!("hello")` with both field orders (`(template, args)` and
+    // reversed `(args, template)`): evaluates and returns `(5 << 1) | 1 == 11` in `args` field.
+    for reverse_fields in [false, true] {
+        let world = make_world(reverse_fields);
+        let mut from = PortableTys::new_in(heap());
+        let usize_t = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let arg_t = from.intern(PNode::Adt(ARG_ADT, List::EMPTY)).unwrap();
+        let ptr_arg_t = from.intern(PNode::Ptr(Mutbl::Not, arg_t)).unwrap();
+        let args_t = from.intern(PNode::Adt(ARGS_ADT, List::EMPTY)).unwrap();
+        let mut bb = BodyBuilder::new_with_types_in(from.view(), heap());
+        let ret = bb.new_local(LocalDecl { ty: usize_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let tmp = bb.new_local(LocalDecl { ty: args_t, kind: LocalKind::Temp(LIT_EXPR, Role::Value), mutbl: Mutbl::Mut });
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let ret_p = bb.local_place(ret);
+        let tmp_p = bb.local_place(tmp);
+        let ops = bb.operands(&[]);
+        bb.assign(tmp_p, Value::FormatArgs { template: 0, args: ops }, Span::default());
+        let args_field_idx = if reverse_fields { 0 } else { 1 };
+        let args_p = bb.project(tmp_p, blaze_body::Proj::Field { index: args_field_idx, ty: ptr_arg_t });
+        bb.assign(ret_p, Value::Cast { kind: blaze_body::CastKind::ExposeAddr, operand: Operand::Copy(args_p), ty: usize_t }, Span::default());
+        bb.terminate(StmtKind::Return, Span::default());
+        let body = bb.finish().expect("valid literal format_args body");
+        let verified = blaze_body::verify(&body).expect("verifies");
+        let tpl = [FmtTemplateRow {
+            literals_start: 0,
+            literals_len: 0,
+            pieces_start: 0,
+            pieces_len: 0,
+            flags: LIT_EXPR.0,
+        }];
+        let fmt = crate::FmtTemplates { templates: &tpl, data: &[] };
+        let mut g = PortableTys::new_in(heap());
+        let built = crate::build_with_fmt(
+            verified,
+            from.view(),
+            FN_ITEM,
+            fmt,
+            &mut Subst { args: &[], ground: &mut g, scratch: heap() },
+            &world,
+            heap(),
+        )
+        .expect("literal-only format_args builds");
+        blaze_lir::verify(built.func.view()).expect("LIR verifies");
+        assert!(built.refs.is_empty(), "literal-only format_args must not call any Argument ctor");
+        let view = built.func.view();
+        assert_eq!(view.datas.len(), 1, "one static template data row");
+        assert_eq!(view.data_bytes_of(blaze_lir::func::DataId(0)), b"hello");
+        let out = run_in(view, &[], 1_000, heap()).expect("evaluates");
+        let vals = returned(out);
+        assert_eq!(vals.len(), 1, "returns exposed `args` word");
+        assert_eq!(vals[0], Val::Int(11), "args must encode (5 << 1) | 1 == 11 (reverse={reverse_fields})");
+    }
+
+    // Case 2: Placeholders + indirect width `format_args!("x={}, y={:?}, z={:w$x}", x, y, z, w)`
+    // through BOTH `build_with_fmt` AND `build_unified` (BZIR01 round-trip).
+    {
+        let world = make_world(false);
+        let mut from = PortableTys::new_in(heap());
+        let u32_t = from.intern(PNode::Uint(UintTy::U32)).unwrap();
+        let usize_t = from.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let ref_u32 = from.intern(PNode::Ref(Mutbl::Not, u32_t)).unwrap();
+        let ref_usize = from.intern(PNode::Ref(Mutbl::Not, usize_t)).unwrap();
+        let args_t = from.intern(PNode::Adt(ARGS_ADT, List::EMPTY)).unwrap();
+
+        let mut bb = BodyBuilder::new_with_types_in(from.view(), heap());
+        let ret = bb.new_local(LocalDecl { ty: args_t, kind: LocalKind::Return, mutbl: Mutbl::Mut });
+        let lx = bb.new_local(LocalDecl { ty: u32_t, kind: LocalKind::Arg(0), mutbl: Mutbl::Not });
+        let ly = bb.new_local(LocalDecl { ty: u32_t, kind: LocalKind::Arg(1), mutbl: Mutbl::Not });
+        let lz = bb.new_local(LocalDecl { ty: u32_t, kind: LocalKind::Arg(2), mutbl: Mutbl::Not });
+        let lw = bb.new_local(LocalDecl { ty: usize_t, kind: LocalKind::Arg(3), mutbl: Mutbl::Not });
+        let rx = bb.new_local(LocalDecl { ty: ref_u32, kind: LocalKind::Temp(ExprId(1), Role::Borrow), mutbl: Mutbl::Mut });
+        let ry = bb.new_local(LocalDecl { ty: ref_u32, kind: LocalKind::Temp(ExprId(2), Role::Borrow), mutbl: Mutbl::Mut });
+        let rz = bb.new_local(LocalDecl { ty: ref_u32, kind: LocalKind::Temp(ExprId(3), Role::Borrow), mutbl: Mutbl::Mut });
+        let rw = bb.new_local(LocalDecl { ty: ref_usize, kind: LocalKind::Temp(ExprId(4), Role::Borrow), mutbl: Mutbl::Mut });
+
+        let entry = bb.new_block(BodyBlockKind::Normal);
+        bb.start(entry);
+        let (ret_p, lx_p, ly_p, lz_p, lw_p) = (
+            bb.local_place(ret),
+            bb.local_place(lx),
+            bb.local_place(ly),
+            bb.local_place(lz),
+            bb.local_place(lw),
+        );
+        let (rx_p, ry_p, rz_p, rw_p) = (
+            bb.local_place(rx),
+            bb.local_place(ry),
+            bb.local_place(rz),
+            bb.local_place(rw),
+        );
+        let o0 = bb.origin(false);
+        let o1 = bb.origin(false);
+        let o2 = bb.origin(false);
+        let o3 = bb.origin(false);
+        bb.borrow(rx_p, BorrowKind::Shared, lx_p, o0, Span::default());
+        bb.borrow(ry_p, BorrowKind::Shared, ly_p, o1, Span::default());
+        bb.borrow(rz_p, BorrowKind::Shared, lz_p, o2, Span::default());
+        bb.borrow(rw_p, BorrowKind::Shared, lw_p, o3, Span::default());
+        let ops = bb.operands(&[
+            Operand::Copy(rx_p),
+            Operand::Copy(ry_p),
+            Operand::Copy(rz_p),
+            Operand::Copy(rw_p),
+        ]);
+        bb.assign(ret_p, Value::FormatArgs { template: 0, args: ops }, Span::default());
+        bb.terminate(StmtKind::Return, Span::default());
+        let body = bb.finish().expect("valid formatted format_args body");
+
+        // Uses in template order: Display(0), Debug(1), Count(3) (width for z), LowerHex(2).
+        let mut fmt_data: blaze_own::Vec<u8, _> = blaze_own::Vec::new_in(heap());
+        for (arg, tag) in [(0u32, 0u8), (1u32, 1u8), (3u32, 9u8), (2u32, 2u8)] {
+            fmt_data.extend_from_slice(&arg.to_le_bytes());
+            fmt_data.extend_from_slice(&[tag, 0, 0, 0]);
+        }
+        let fmt_templates = [FmtTemplateRow {
+            literals_start: 0,
+            literals_len: 0,
+            pieces_start: 0,
+            pieces_len: u32::try_from(fmt_data.len()).unwrap(),
+            flags: FMT_EXPR.0,
+        }];
+        let input = UnifiedInput {
+            owner: FN_ITEM,
+            flags: 0,
+            tys: from.view(),
+            record_schemas: &[],
+            record_names: &[],
+            root_body: body.view(),
+            sub_bodies: &[],
+            refs: &[],
+            ref_strings: &[],
+            closures: &[],
+            coroutines: &[],
+            sub_consts: &[],
+            local_items: &[],
+            opaques: &[],
+            fmt_templates: &fmt_templates,
+            fmt_data: fmt_data.as_slice(),
+            item_sites: &[],
+            poly_usage: &[],
+            inline_for_tpl: &[],
+        };
+        let bzir = blaze_body::unified::encode(&input, heap()).expect("encodes BZIR01");
+        let opened = blaze_body::unified::open(&bzir).expect("opens BZIR01");
+        let mut g = PortableTys::new_in(heap());
+        let built = crate::build_unified(
+            opened,
+            &mut Subst { args: &[], ground: &mut g, scratch: heap() },
+            &world,
+            heap(),
+        )
+        .expect("build_unified builds format_args! with placeholders & indirect width");
+        blaze_lir::verify(built.func.view()).expect("LIR verifies");
+
+        // Verify the 4 constructor instances in canonical order: values first, then counts!
+        assert_eq!(built.refs.len(), 4, "must call Display, Debug, LowerHex, then from_usize");
+        assert_eq!(built.refs[0].item, NEW_DISPLAY);
+        assert_eq!(built.refs[1].item, NEW_DEBUG);
+        assert_eq!(built.refs[2].item, NEW_LOWER_HEX);
+        assert_eq!(built.refs[3].item, FROM_USIZE);
+        assert_eq!(built.refs[3].args.len, 0, "from_usize takes no generic type arguments");
+
+        // Verify template bytes: "x=" (2, b'x', b'='), 0xC0, ", y=" (4, ...), 0xC0,
+        // ", z=" (4, ...), indirect width at index 3 (0xD3, flags 0x6800_0020, 3u16 LE), 0x00.
+        let view = built.func.view();
+        assert_eq!(view.datas.len(), 1);
+        let expected: &[u8] = &[
+            2, b'x', b'=',
+            0xC0,
+            4, b',', b' ', b'y', b'=',
+            0xC0,
+            4, b',', b' ', b'z', b'=',
+            0xD3, 0x20, 0x00, 0x00, 0x68, 3, 0,
+            0,
+        ];
+        assert_eq!(view.data_bytes_of(blaze_lir::func::DataId(0)), expected);
+    }
+}
+
 mod become_refusals;

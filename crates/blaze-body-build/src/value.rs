@@ -4,20 +4,22 @@
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
-use blaze_body::{AggregateKind, BinOp, BorrowKind, CastKind, Const, ConstKind, Local, Operand, Place, Proj, UnOp, Value as BodyValue};
+use blaze_body::{AggregateKind, BinOp, BorrowKind, CastKind, Const, ConstKind, Local, Operand, Ops, Place, Proj, UnOp, Value as BodyValue};
+use blaze_build::abi;
 use blaze_build::data::{DataRecord, DataTarget};
+use blaze_build::fmt_encode::{TemplateError, argument_new_name, encode_template_in};
 use blaze_build::intrinsics::{lir, pack_tbi_ptr, read_discriminant, resize_in, strip_tbi_ptr};
 use blaze_build::layout::{
     Fields, Layout, LayoutCx, LayoutId, Prim, Scalar as LayoutScalar, TBI_TAG_SHIFT, Variants, mask as layout_mask,
 };
 use blaze_build::vtable::{self, HEADER_WORDS, VtableRef};
-use blaze_build::{FnTrait, Instance, ground, reify_shim_instance};
-use blaze_lir::builder::{DataReloc, MemAttrs};
-use blaze_lir::func::{BlockKind, RefId, RefKind, SlotKind};
+use blaze_build::{Abi, FnTrait, Instance, ground, reify_shim_instance};
+use blaze_lir::builder::{DataReloc, MemAttrs, Variadic};
+use blaze_lir::func::{BlockKind, Conv, Ext, RefId, RefKind, SlotKind};
 use blaze_lir::{Flags, FloatCond, IntCond, Op, Scalar, Ty, Value};
-use blaze_typeck::{AdtKind, ExprId, List, PNode, PTy, PTys, UintTy};
+use blaze_typeck::{AdtKind, ExprId, FmtTrait, FmtUse, List, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
-use crate::{BuildError, Cx, Held, V};
+use crate::{BuildError, Cx, Held, Pass, V};
 
 /// Where a place is: a value local's values, or memory.
 #[derive(Clone, Copy)]
@@ -1427,11 +1429,301 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 let usize_ty = self.b.usize_ty();
                 V::One(self.b.iconst(usize_ty, u128::from(off)))
             }
-            BodyValue::FormatArgs { .. } => {
-                return Err(self.unsupported("`format_args!` value construction in LIR builder"));
+            BodyValue::FormatArgs { template, args } => {
+                return self.format_args(dest, dlay, template, args);
             }
         };
         self.write(dest, x, dlay)
+    }
+
+    /// Builds `Value::FormatArgs { template, args }` into `dest` (`core::fmt::Arguments`),
+    /// reusing the canonical pinned-nightly template encoder ([`encode_template_in`], rule 30):
+    /// - Literal-only templates write the "string literal representation" (`template` = static UTF-8
+    ///   bytes, `args` = `(len << 1) | 1`).
+    /// - Placeholder templates emit the encoded template byte stream, build an array of
+    ///   `core::fmt::rt::Argument`s (values in placeholder order, then counts via `from_usize`),
+    ///   and write `(template, args)` by field name into `dest`.
+    fn format_args(&mut self, dest: Place, dlay: LayoutId, template: u32, args: Ops) -> Result<(), BuildError> {
+        let stmt = self.row()?;
+        let tpl_idx = usize::try_from(template)
+            .map_err(|_| self.malformed("a `format_args!` template index past usize"))?;
+        let row = *self
+            .fmt
+            .templates
+            .get(tpl_idx)
+            .ok_or(self.malformed("a `format_args!` template index past `fmt_templates`"))?;
+        let expr = ExprId(row.flags);
+
+        let p_start = usize::try_from(row.pieces_start)
+            .map_err(|_| self.malformed("a `format_args!` pieces offset past usize"))?;
+        let p_len = usize::try_from(row.pieces_len)
+            .map_err(|_| self.malformed("a `format_args!` pieces length past usize"))?;
+        let p_end = p_start
+            .checked_add(p_len)
+            .ok_or(self.malformed("a `format_args!` pieces range overflow"))?;
+        let raw_uses = self
+            .fmt
+            .data
+            .get(p_start..p_end)
+            .ok_or(self.malformed("a `format_args!` uses slice past `fmt_data`"))?;
+        if raw_uses.len() % 8 != 0 {
+            return Err(self.malformed("a `format_args!` uses payload not a multiple of 8 bytes"));
+        }
+        let mut uses: Vec<FmtUse, A> = Vec::with_capacity_in(raw_uses.len() / 8, self.alloc);
+        for chunk in raw_uses.chunks_exact(8) {
+            let [b0, b1, b2, b3, tag, _, _, _] = *chunk else {
+                return Err(self.malformed("a `format_args!` use chunk was not 8 bytes"));
+            };
+            let arg = u32::from_le_bytes([b0, b1, b2, b3]);
+            let trait_ = match tag {
+                0 => FmtTrait::Display,
+                1 => FmtTrait::Debug,
+                2 => FmtTrait::LowerHex,
+                3 => FmtTrait::UpperHex,
+                4 => FmtTrait::Octal,
+                5 => FmtTrait::Binary,
+                6 => FmtTrait::LowerExp,
+                7 => FmtTrait::UpperExp,
+                8 => FmtTrait::Pointer,
+                9 => FmtTrait::Count,
+                _ => return Err(self.malformed("an unknown `FmtTrait` tag in `fmt_data`")),
+            };
+            uses.push(FmtUse { arg, trait_ });
+        }
+
+        let ops: Vec<Operand, A> = {
+            let cap = usize::try_from(args.len()).unwrap_or(0);
+            let mut out = Vec::with_capacity_in(cap, self.alloc);
+            out.extend(self.v.ops(args));
+            out
+        };
+        let mut arg_vals: Vec<(V, PTy), A> = Vec::with_capacity_in(ops.len(), self.alloc);
+        for &o in ops.iter() {
+            arg_vals.push(self.operand(o)?);
+        }
+
+        let pieces = self
+            .adts
+            .format_template(self.item, expr)
+            .ok_or(self.unsupported("`format_args!` whose template the world does not give (`Adts::format_template`)"))?;
+        let mut bytes: Vec<u8, A> = Vec::new_in(self.alloc);
+        let has_placeholders = encode_template_in(pieces, uses.as_slice(), &mut bytes).map_err(|why| match why {
+            TemplateError::Spec(s) => self.unsupported(s.what()),
+            TemplateError::Mismatch => {
+                self.malformed("a `format_args!` template whose placeholders and counts are not its uses")
+            }
+            TemplateError::TooManyUses => {
+                self.unsupported("a `format_args!` with more than `u16::MAX` placeholders and counts")
+            }
+        })?;
+
+        // Find `core::fmt::Arguments`'s `template` and `args` fields by NAME (never guessed order).
+        let dty = self.place_ty(dest)?;
+        let PNode::Adt(adt, adt_args) = self.node(dty)? else {
+            return Err(self.unsupported("a `format_args!` whose `Arguments` type is not a struct of two pointers"));
+        };
+        let adt_args_vec: Vec<PTy, A> = {
+            let mut out = Vec::new_in(self.alloc);
+            let slice = self
+                .subst
+                .ground
+                .view()
+                .list(adt_args)
+                .map_err(|_| self.malformed("`Arguments` generic args past the ground table"))?;
+            out.extend_from_slice(slice);
+            out
+        };
+        let (template_idx, template_raw_ty, args_idx, args_raw_ty, info_tys) = {
+            let info = self
+                .adts
+                .facts()
+                .adt(adt)
+                .ok_or(self.unsupported("a `format_args!` whose `Arguments` ADT facts are missing"))?;
+            if info.kind != AdtKind::Struct {
+                return Err(self.unsupported("a `format_args!` whose `Arguments` type is not a struct of two pointers"));
+            }
+            let v0 = info
+                .variants
+                .first()
+                .ok_or(self.unsupported("a `core::fmt::Arguments` without a struct variant"))?;
+            let f_start = usize::try_from(v0.fields.start).unwrap_or(0);
+            let f_len = usize::try_from(v0.fields.len).unwrap_or(0);
+            let fields = info
+                .fields
+                .get(f_start..f_start + f_len)
+                .ok_or(self.malformed("`core::fmt::Arguments` fields past `AdtInfo::fields`"))?;
+            let mut template_found: Option<(u32, PTy)> = None;
+            let mut args_found: Option<(u32, PTy)> = None;
+            let want_template = Name::of("template");
+            let want_args = Name::of("args");
+            for (idx, f) in fields.iter().enumerate() {
+                if let Ok(fi) = u32::try_from(idx) {
+                    if f.name == want_template {
+                        template_found = Some((fi, f.ty));
+                    } else if f.name == want_args {
+                        args_found = Some((fi, f.ty));
+                    }
+                }
+            }
+            let (ti, tt) = template_found
+                .ok_or(self.unsupported("a `core::fmt::Arguments` without its `template` field"))?;
+            let (ai, at) = args_found
+                .ok_or(self.unsupported("a `core::fmt::Arguments` without its `args` field"))?;
+            (ti, tt, ai, at, info.types)
+        };
+        let template_g = ground(info_tys, template_raw_ty, adt_args_vec.as_slice(), self.subst.ground, self.subst.scratch, self.adts.facts())
+            .map_err(|e| self.facts(e))?;
+        let args_g = ground(info_tys, args_raw_ty, adt_args_vec.as_slice(), self.subst.ground, self.subst.scratch, self.adts.facts())
+            .map_err(|e| self.facts(e))?;
+        let template_lay = self.layout(template_g)?;
+        let args_lay = self.layout(args_g)?;
+        let template_lir_ty = self
+            .layouts
+            .get(template_lay)
+            .scalar
+            .map(|s| lir(s.prim).0)
+            .ok_or(self.unsupported("a `core::fmt::Arguments::template` field that is not one scalar"))?;
+        let args_lir_ty = self
+            .layouts
+            .get(args_lay)
+            .scalar
+            .map(|s| lir(s.prim).0)
+            .ok_or(self.unsupported("a `core::fmt::Arguments::args` field that is not one scalar"))?;
+
+        let data = self.b.data(bytes.as_slice(), 0, &[]);
+        let tp_ptr = self.b.data_addr(data);
+        let tp_val = if template_lir_ty == Ty::PTR {
+            tp_ptr
+        } else {
+            self.b.convert(Op::Expose, Flags::NONE, template_lir_ty, tp_ptr)
+        };
+
+        if !has_placeholders {
+            // "String literal representation": `args` holds `(len << 1) | 1`.
+            let len_u128 = u128::try_from(bytes.len())
+                .map_err(|_| self.malformed("a `format_args!` literal length past u128"))?;
+            let tagged = (len_u128 << 1) | 1;
+            let raw = self.b.iconst(Ty::I64, tagged);
+            let args_val = if args_lir_ty == Ty::PTR {
+                self.b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, raw)
+            } else {
+                raw
+            };
+            return self.write_fields(
+                dest,
+                dlay,
+                None,
+                &[(template_idx, V::One(tp_val), template_lay), (args_idx, V::One(args_val), args_lay)],
+            );
+        }
+
+        // The `rt::Argument` array: one per placeholder in template order, then one per count.
+        let arg_adt = self
+            .adts
+            .fmt_argument_adt()
+            .ok_or(BuildError::NoLangFn { stmt, name: "format_argument" })?;
+        let g_arg = self
+            .subst
+            .ground
+            .intern(PNode::Adt(arg_adt, List::EMPTY))
+            .map_err(|_| self.malformed("the ground table is full"))?;
+        let arg_lay = self.layout(g_arg)?;
+        let arg_l = *self.layouts.get(arg_lay);
+        let stride = u32::try_from(arg_l.size)
+            .map_err(|_| self.unsupported("a `core::fmt::rt::Argument` larger than 4 GiB"))?;
+        let count = u32::try_from(uses.len())
+            .map_err(|_| self.malformed("more `format_args!` placeholders than fit"))?;
+        let total = stride
+            .checked_mul(count)
+            .ok_or(self.unsupported("a `format_args!` argument array past 4 GiB"))?;
+        let slot = self.b.slot(total, arg_l.align, SlotKind::Temp);
+        let arr = self.b.slot_addr(slot);
+        let rpass = self.pass_of(g_arg)?;
+
+        let in_order = uses
+            .iter()
+            .filter(|u| u.trait_ != FmtTrait::Count)
+            .chain(uses.iter().filter(|u| u.trait_ == FmtTrait::Count));
+        for (i, u) in in_order.enumerate() {
+            let arg_idx = usize::try_from(u.arg)
+                .map_err(|_| self.malformed("a format use past its arguments"))?;
+            let &(val_ref, g_ref) = arg_vals
+                .get(arg_idx)
+                .ok_or(self.malformed("a format use past its arguments"))?;
+            let ref_lay = self.layout(g_ref)?;
+            if self.layouts.get(ref_lay).pair.is_some() {
+                return Err(self.unsupported("a `format_args!` argument of an unsized type (its reference is wide)"));
+            }
+            let PNode::Ref(Mutbl::Not, t) = self.node(g_ref)? else {
+                return Err(self.malformed("a `format_args!` argument without its shared borrow"));
+            };
+            let name = argument_new_name(u.trait_);
+            let item = self
+                .adts
+                .fmt_argument_new(u.trait_)
+                .ok_or(BuildError::NoLangFn { stmt, name })?;
+            let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
+            if abi != Abi::Rust {
+                return Err(self.unsupported("an `rt::Argument` constructor not of the Rust ABI"));
+            }
+            let targs = match u.trait_ {
+                FmtTrait::Count => List::EMPTY,
+                _ => self
+                    .subst
+                    .ground
+                    .intern_list(&[t])
+                    .map_err(|_| self.malformed("the ground table is full"))?,
+            };
+            let instance = Instance { item, args: targs };
+            let tracked_loc = self.caller_arg(instance, name)?;
+            let func_ref = self.func_ref(instance);
+            let idx_u64 = u64::try_from(i)
+                .map_err(|_| self.malformed("an argument array index past u64"))?;
+            let elem_off = u64::from(stride)
+                .checked_mul(idx_u64)
+                .and_then(|o| i32::try_from(o).ok())
+                .ok_or(self.malformed("an argument array offset past 2 GiB"))?;
+
+            let mut passes: Vec<Pass, A> = Vec::with_capacity_in(2, self.alloc);
+            let mut call_args: Vec<Value, A> = Vec::with_capacity_in(3, self.alloc);
+            if matches!(rpass, Pass::Ref | Pass::Memory { .. }) {
+                call_args.push(self.addr(arr, elem_off));
+            }
+            let ref_pass = self.pass_of(g_ref)?;
+            call_args.push(self.scalar(val_ref)?);
+            passes.push(ref_pass);
+            if let Some(loc) = tracked_loc {
+                call_args.push(loc);
+                passes.push(Pass::Scalar { ty: Ty::PTR, ext: Ext::None, agg: false });
+            }
+            let (params, rets) = abi::sig_of_in(passes.as_slice(), rpass, self.alloc);
+            let sig = self.b.sig(Conv::C, Variadic::No, params.as_slice(), rets.as_slice());
+            let call_res = self.b.call(Flags::NONE, func_ref, sig, call_args.as_slice());
+            match rpass {
+                Pass::Ignore | Pass::Ref | Pass::Memory { .. } => {}
+                Pass::Scalar { .. } => self.store_v(arr, elem_off, arg_lay, V::One(call_res))?,
+                Pass::Wide { .. } => {
+                    let a = self.b.project(call_res, 0);
+                    let b = self.b.project(call_res, 1);
+                    self.store_v(arr, elem_off, arg_lay, V::Two(a, b))?;
+                }
+                Pass::Words { .. } | Pass::Hfa { .. } => {
+                    return Err(self.malformed("a Rust-ABI `rt::Argument` constructor with a C-only return pass"));
+                }
+            }
+        }
+
+        let args_val = if args_lir_ty == Ty::PTR {
+            arr
+        } else {
+            self.b.convert(Op::Expose, Flags::NONE, args_lir_ty, arr)
+        };
+        self.write_fields(
+            dest,
+            dlay,
+            None,
+            &[(template_idx, V::One(tp_val), template_lay), (args_idx, V::One(args_val), args_lay)],
+        )
     }
 
     /// Computes the byte offset of `Value::OffsetOf { ty, fields_start, fields_len }` across
