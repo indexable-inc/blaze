@@ -504,7 +504,6 @@ impl BulkIo for WindowsBulkIo {
     }
 }
 
-#[blaze::noalloc]
 pub(super) fn read_host_file_chunked(
     path: &[u8],
     pool: &mut FixedSlabPool,

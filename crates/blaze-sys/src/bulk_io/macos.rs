@@ -204,8 +204,9 @@ impl BulkReader for MacosBulkReader<'_> {
             });
         }
         let mut successes = 0usize;
-        for (index, (request, outcome)) in requests.iter().zip(outcomes).enumerate() {
-            *outcome = self.read_request(request, index, pool);
+        for index in 0..requests.len() {
+            let outcome = &mut outcomes[index];
+            *outcome = self.read_request(&requests[index], index, pool);
             successes = successes.saturating_add(usize::from(outcome.is_ok()));
         }
         Ok(successes)
@@ -487,7 +488,6 @@ impl BulkIo for MacosBulkIo {
     }
 }
 
-#[blaze::noalloc]
 pub(super) fn read_host_file_chunked(
     path: &[u8],
     pool: &mut FixedSlabPool,

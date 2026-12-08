@@ -113,7 +113,7 @@ impl<'a> Cursor<'a> {
         let token = *self
             .tokens
             .get(self.at)
-            .ok_or(Error::Syntax { token: self.position(), expected: "identifier" })?;
+            .ok_or_else(|| Error::Syntax { token: self.position(), expected: "identifier" })?;
         if !identifier(token.text) {
             return Err(self.unsupported());
         }
@@ -277,7 +277,7 @@ impl DropWith<Alloc<'_>> for LoopScope {
 
 struct Compiler<'a, 'air> {
     file: &'a ZirFile,
-    enums: &'a matching::Enums<'a>,
+    enums: &'air matching::Enums<'a>,
     cursor: Cursor<'a>,
     air: &'air mut AirFunc<StageA>,
     bindings: Vec<Binding<'a>>,
@@ -312,9 +312,9 @@ fn signature<'a>(
     }
     // These are token ranges, while item_sig_range/item_body_range address the
     // structural instruction plane. Never use an instruction ID as a token ID.
-    let sig = *file.item_sig_tokens.get(item).ok_or(Error::InvalidItem(item))?;
-    let all = *file.item_tokens.get(item).ok_or(Error::InvalidItem(item))?;
-    let body = *file.item_body_range.get(item).ok_or(Error::InvalidItem(item))?;
+    let sig = *file.item_sig_tokens.get(item).ok_or_else(|| Error::InvalidItem(item))?;
+    let all = *file.item_tokens.get(item).ok_or_else(|| Error::InvalidItem(item))?;
+    let body = *file.item_body_range.get(item).ok_or_else(|| Error::InvalidItem(item))?;
     if body.start == body.end && receiver.is_none() {
         return Err(Error::InvalidItem(item));
     }
@@ -440,12 +440,25 @@ pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> us
     let mut param_tys = guard(Vec::with_capacity(params.len()), alloc);
     param_tys.extend_from_iter(params.iter().map(|param| param.ty));
     let mut air = guard(AirFunc::new(&param_tys, return_ty), alloc);
-    let mut compiler = guard(
+    compile_body(file, &enums, item, return_ty, &params, LinearGuard::dismiss(cursor), &mut air)?;
+    Ok(LinearGuard::dismiss(air))
+}
+
+fn compile_body<'a>(
+    file: &'a ZirFile,
+    enums: &matching::Enums<'a>,
+    item: usize,
+    return_ty: Ty,
+    params: &[Parameter<'a>],
+    #[blaze::consumes] cursor: Cursor<'a>,
+    air: &mut AirFunc<StageA>,
+) -> Result<(), Error> using alloc: Alloc<'_> {
+    let mut compiler = LinearGuard::new(
         Compiler {
             file,
-            enums: &enums,
-            cursor: LinearGuard::dismiss(cursor),
-            air: &mut air,
+            enums,
+            cursor,
+            air,
             bindings: Vec::new(),
             terminated: false,
             unsafe_depth: 0,
@@ -455,7 +468,7 @@ pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> us
             closures: Vec::new(),
             active_closures: Vec::new(),
         },
-        alloc,
+        |compiler: Compiler<'a, '_>| compiler.drop_with(alloc),
     );
     compiler.frames.push(Frame {
         item,
@@ -477,8 +490,7 @@ pub fn compile(file: &ZirFile, item: usize) -> Result<AirFunc<StageA>, Error> us
     if !compiler.cursor.peek().is_empty() {
         return Err(compiler.cursor.unsupported());
     }
-    drop(compiler);
-    Ok(LinearGuard::dismiss(air))
+    Ok(())
 }
 
 impl<'a> Compiler<'a, '_> {
@@ -534,7 +546,8 @@ impl<'a> Compiler<'a, '_> {
         if let Some(slot) = return_slot {
             self.emit(Op::StorePlace, Ty::Unit, &[slot, value]);
             let jump = self.emit(Op::Jump, Ty::Unit, &[0]);
-            self.frames.last_mut().expect("function frame").exits.push(jump);
+            let frame = self.frames.len() - 1;
+            self.frames[frame].exits.push(jump);
         } else {
             self.emit(Op::Return, Ty::Unit, &[value]);
         }
@@ -549,7 +562,7 @@ impl<'a> Compiler<'a, '_> {
         };
         let output = self.frame().return_ty;
         let residual = if ty == output { None } else {
-            Some(self.enums.residual(ty, output).ok_or(Error::Type { inst: value as usize })?)
+            Some(self.enums.residual(ty, output).ok_or_else(|| Error::Type { inst: value as usize })?)
         };
         let discr = self.emit(Op::Discriminant, Ty::I64, &[value]);
         let tag = self.constant(i64::from(tag), Ty::I64);
@@ -723,7 +736,7 @@ impl<'a> Compiler<'a, '_> {
             return self.cursor.expect(";");
         }
         let ty =
-            declared.or_else(|| rhs.map(|v| self.air.tys[v as usize])).ok_or(Error::Syntax {
+            declared.or_else(|| rhs.map(|v| self.air.tys[v as usize])).ok_or_else(|| Error::Syntax {
                 token: self.cursor.position(),
                 expected: "type or initializer",
             })?;
@@ -822,7 +835,7 @@ impl<'a> Compiler<'a, '_> {
             while self.cursor.eat(",") && self.cursor.peek() != "]" {
                 let value = self.expression(0)?;
                 if self.air.tys[value as usize] != Ty::I64 { return Err(Error::Type { inst: value as usize }); }
-                len = len.checked_add(1).ok_or(Error::Type { inst: value as usize })?;
+                len = len.checked_add(1).ok_or_else(|| Error::Type { inst: value as usize })?;
                 array = self.emit(Op::ArrayAppend, Ty::Array(len), &[array, value]);
             }
             self.cursor.expect("]")?;
@@ -1121,7 +1134,8 @@ impl<'a> Compiler<'a, '_> {
             self.emit(Op::UnsafeExit, Ty::Unit, &[]);
         }
         let jump = self.emit(Op::Jump, Ty::Unit, &[0]);
-        let scope = self.loops.last_mut().expect("checked loop scope");
+        let index = self.loops.len() - 1;
+        let scope = &mut self.loops[index];
         if breaking { scope.breaks.push(jump); } else { scope.continues.push(jump); }
         Ok(())
     }

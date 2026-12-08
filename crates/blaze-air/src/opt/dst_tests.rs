@@ -126,9 +126,11 @@ impl<'a> EvalMem<'a> {
     }
 
     fn write_bytes(&mut self, buf: u32, offset: i64, data: &[u8]) -> bool {
-        let Some(b) = self.bufs.get_mut(buf as usize) else {
+        let index = buf as usize;
+        if index >= self.bufs.len() {
             return false;
-        };
+        }
+        let b = &mut self.bufs[index];
         let Ok(start) = usize::try_from(offset) else {
             return false;
         };
@@ -1088,7 +1090,8 @@ fn build_raw_dependence_loop<'a>(distance_bytes: u16, alloc: Alloc<'a>) -> Func<
     b.jump((header, &[next_iv]));
 
     b.begin(exit);
-    let last_idx = b.binary(Op::Sub, Flags::NONE, len, one_i64);
+    let one_exit = b.iconst(Ty::I64, 1);
+    let last_idx = b.binary(Op::Sub, Flags::NONE, len, one_exit);
     let four_exit = b.iconst(Ty::I64, 4);
     let last_off = b.binary(Op::Mul, Flags::NONE, last_idx, four_exit);
     let last_ptr = b.ptr_add(Flags::NONE, a, last_off);

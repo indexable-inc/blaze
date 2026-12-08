@@ -51,7 +51,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use blaze_hash::Fnv1a64;
 use blaze_hash::cap::{OrderMap, Set};
 use blaze_own::cap::{Arc, CompactVec};
-use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec};
 
 use crate::DbspSolveStats;
 use crate::assembly::{Goal, Via};
@@ -305,27 +305,27 @@ pub(crate) struct NewGoal {
 /// an insertion of the new one. Within a solve, both sources describe the same immutable facts.
 /// The storage capability supplied at construction owns the index and shared answers.
 pub struct DbspSolverState<'a> {
-    cache: Guarded<'a, DbspCache>,
+    cache: Guarded<'a, DbspCache<'a>>,
     epoch: Option<Guarded<'a, Arc<AtomicU64>>>,
     stats: DbspSolveStats,
 }
 
 #[blaze::linear]
-struct DbspCache {
-    index: DbspImplIndex,
-    goals: DbspGoalTable,
+struct DbspCache<'a> {
+    index: DbspImplIndex<'a>,
+    goals: DbspGoalTable<'a>,
 }
 
 impl<'a> DbspSolverState<'a> {
-    pub fn new_in(storage: Alloc<'a>) -> Self {
+    pub fn new_in(storage: SharedAlloc<'a>) -> Self {
         let cache = DbspCache {
             index: DbspImplIndex::new(),
-            goals: DbspGoalTable { entries: OrderMap::new() },
+            goals: DbspGoalTable { entries: OrderMap::new(), storage },
         };
-        Self { cache: guard(cache, storage), epoch: None, stats: DbspSolveStats::default() }
+        Self { cache: guard(cache, storage.local()), epoch: None, stats: DbspSolveStats::default() }
     }
 
-    pub fn index(&self) -> &DbspImplIndex {
+    pub fn index(&self) -> &DbspImplIndex<'a> {
         &self.cache.0.index
     }
 
@@ -357,9 +357,7 @@ impl<'a> DbspSolverState<'a> {
             epoch.0.store(self.stats.delta_impls_applied, Ordering::Relaxed);
         }
         for digest in invalidated.iter() {
-            if let Some(entry) = cache.goals.entries.swap_remove(digest) {
-                entry.drop_with(storage);
-            }
+            let _ = cache.goals.entries.swap_remove(digest);
         }
         Ok(invalidated)
     }
@@ -389,7 +387,7 @@ impl<'a> DbspSolverState<'a> {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for DbspCache {
+impl<'a> DropWith<Alloc<'a>> for DbspCache<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let Self { index, goals } = self;
@@ -470,41 +468,51 @@ impl<'a> DropWith<Alloc<'a>> for OwnedGoal {
     }
 }
 
-#[blaze::linear]
-struct DbspGoalTable {
-    entries: OrderMap<u128, OwnedGoal>,
+type GuardedGoal<'a> = LinearGuard<
+    (OwnedGoal, SharedAlloc<'a>),
+    for<'b> fn((OwnedGoal, SharedAlloc<'b>)),
+>;
+
+fn release_goal(#[blaze::consumes] (goal, storage): (OwnedGoal, SharedAlloc<'_>)) {
+    goal.drop_with(storage.local());
 }
 
-impl DbspGoalTable {
+#[blaze::linear]
+struct DbspGoalTable<'storage> {
+    entries: OrderMap<u128, GuardedGoal<'storage>>,
+    storage: SharedAlloc<'storage>,
+}
+
+impl<'storage> DbspGoalTable<'storage> {
     fn checked(&self, key: GoalKey<'_>) -> Result<Option<&OwnedGoal>, ShareRefused> {
         let Some(entry) = self.entries.get(&key.digest) else { return Ok(None) };
-        entry.check(key)?;
-        Ok(Some(entry))
+        entry.0.check(key)?;
+        Ok(Some(&entry.0))
     }
 
     fn record(
         &mut self,
-        index: &mut DbspImplIndex,
+        index: &mut DbspImplIndex<'storage>,
         key: GoalKey<'_>,
         goal: SharedGoal<'_>,
-    ) -> Result<bool, ShareRefused> using alloc: Alloc<'_> {
+    ) -> Result<bool, ShareRefused> using alloc: Alloc<'storage> {
         if self.contains(key)? {
             return Ok(false);
         }
         if self.entries.len() >= DBSP_MAX_GOALS {
             return Err(ShareRefused::Full { most: DBSP_MAX_GOALS });
         }
-        let entry = LinearGuard::new(OwnedGoal::copy(key, goal), move |entry: OwnedGoal| entry.drop_with(alloc));
+        let owned = with alloc = self.storage.local() { OwnedGoal::copy(key, goal) };
+        let release: for<'a> fn((OwnedGoal, SharedAlloc<'a>)) = release_goal;
+        let entry = LinearGuard::new((owned, self.storage), release);
         self.entries.reserve(1);
         index.record_goal(key.digest, goal.reads);
-        if let Some(old) = self.entries.insert(key.digest, LinearGuard::dismiss(entry)) {
-            old.drop_with(alloc);
-        }
+        let _ = self.entries.insert(key.digest, entry);
         Ok(true)
     }
 }
 
-impl GoalShare for DbspGoalTable {
+impl GoalShare for DbspGoalTable<'_> {
     fn opts(&self) -> ShareOpts {
         ShareOpts::default()
     }
@@ -526,20 +534,16 @@ impl GoalShare for DbspGoalTable {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for DbspGoalTable {
+impl<'a> DropWith<Alloc<'a>> for DbspGoalTable<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { mut entries } = self;
-        while let Some((_, entry)) = entries.pop() {
-            entry.drop_with(alloc);
-        }
-        entries.drop_with(alloc);
+        self.entries.drop_with(alloc);
     }
 }
 
 struct DbspSource<'s, 'a, F> {
     base: &'s F,
-    cache: &'s mut Guarded<'a, DbspCache>,
+    cache: &'s mut Guarded<'a, DbspCache<'a>>,
 }
 
 impl<T: Tys, F: Facts> Source<T> for DbspSource<'_, '_, F> {
@@ -567,9 +571,8 @@ impl<T: Tys, F: Facts> Source<T> for DbspSource<'_, '_, F> {
     fn forget_stale_shared_goal(&mut self, digest: u128) {
         let storage = self.cache.1;
         let cache = &mut self.cache.0;
-        if let Some(entry) = cache.goals.entries.swap_remove(&digest) {
+        if cache.goals.entries.swap_remove(&digest).is_some() {
             with alloc = storage { cache.index.retract_goal(digest) };
-            entry.drop_with(storage);
         }
     }
 }

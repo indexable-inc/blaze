@@ -221,14 +221,20 @@ fn scalar_abi_and_checked_errors() {
         ("x >> y", [[1, -1], [1, 64]]),
         ("x + y", [[i64::MAX, 1], [i64::MIN, -1]]),
     ] {
-        let air = program(&format!("fn fixture(x: i64, y: i64) -> i64 {{ {expression} }}"));
+        let source = format!("fn fixture(x: i64, y: i64) -> i64 {{ {expression} }}");
+        let air = program(&source);
         let proof = with alloc = alloc { air.verify() }.expect("verified checked arithmetic");
         let native = NativeFunction::new(&proof, alloc).expect("native checked arithmetic");
         assert_eq!(native.stats().lir_op_allocs, 0);
         for args in inputs {
-            let result = with alloc = alloc { proof.evaluate(&args) }
-                .map(|outcome| LinearGuard::new(outcome, |outcome: blaze_air::Outcome| outcome.drop_with(alloc)));
-            let error = result.err().expect("expected an AIR arithmetic error");
+            let result = with alloc = alloc { proof.evaluate(&args) };
+            let error = match result {
+                Err(error) => error,
+                Ok(outcome) => {
+                    outcome.drop_with(alloc);
+                    panic!("{expression} {args:?}: expected an AIR arithmetic error");
+                }
+            };
             let inst = error.describe(alloc, |error| match error {
                 blaze_air::Error::Arithmetic { inst } => *inst,
                 _ => panic!("{expression} {args:?}: expected an AIR arithmetic error, got {error}"),

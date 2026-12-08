@@ -477,6 +477,7 @@ struct PutAt {
     len: u32,
     tag: Tag,
     namespace: Namespace,
+    refresh: bool,
     /// Its place in `Inner::order`: a repoint keeps its slot until a snapshot seals it or a
     /// commit writes it.
     order: u32,
@@ -803,6 +804,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// once, in order, into the arena (a record's head and its payload, blaze-cli
     /// engine_store.rs). Only a refusal joins them, to name the first differing byte.
     pub fn put_parts(&self, key: &Key, namespace: Namespace, tag: Tag, parts: &[&[u8]]) -> Result<Put, LentError> {
+        self.stage_parts(key, namespace, tag, parts, false)
+    }
+
+    /// Publishes an immutable record under this command's lease. An equal committed record
+    /// can be collected before the command publishes its roots, so stage these bytes even
+    /// when a previous generation holds them.
+    pub fn refresh_parts(&self, key: &Key, namespace: Namespace, tag: Tag, parts: &[&[u8]]) -> Result<Put, LentError> {
+        self.stage_parts(key, namespace, tag, parts, true)
+    }
+
+    fn stage_parts(&self, key: &Key, namespace: Namespace, tag: Tag, parts: &[&[u8]], refresh: bool) -> Result<Put, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
         if !inner.store.core().writes().contains(&namespace) {
@@ -816,6 +828,9 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         if let Some(at) = inner.puts.get(&key.0.0).copied() {
             let kept = inner.kept(&at);
             if parts_equal(kept, parts) && at.namespace == namespace && at.tag == tag {
+                if refresh && !at.refresh {
+                    inner.puts.insert(key.0.0, PutAt { refresh, ..at });
+                }
                 inner.counts.puts_same += 1;
                 return Ok(Put::Same);
             }
@@ -824,15 +839,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         if let Some(found) = inner.store.get(key).map_err(stopped("checking a put against the store"))? {
             let got = inner.store.got(found);
-            if parts_equal(got.bytes, parts) && got.tag == tag {
+            if !parts_equal(got.bytes, parts) || got.tag != tag {
+                let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
+                return Err(held.against_parts(key, namespace, tag, parts));
+            }
+            if !refresh {
                 inner.counts.puts_same += 1;
                 return Ok(Put::Same);
             }
-            let held = Held { namespace: got.namespace, tag: got.tag, bytes: got.bytes, own: false };
-            return Err(held.against_parts(key, namespace, tag, parts));
         }
         let (place, block, len) = self.copy_in(inner, key, tag, parts)?;
-        let at = PutAt { place, block, len, tag, namespace, order: inner.order.len() as u32 };
+        let at = PutAt { place, block, len, tag, namespace, refresh, order: inner.order.len() as u32 };
         inner.puts.insert(key.0.0, at);
         inner.order.push(key.0.0);
         inner.uncommitted_bytes += total as u64;
@@ -950,7 +967,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let (place, block, len) = self
                 .copy_in_with_crc(inner, &key, tag, &[bytes], Some(crc))
                 .map_err(|err| (idx, err))?;
-            let at = PutAt { place, block, len, tag, namespace, order: inner.order.len() as u32 };
+            let at = PutAt { place, block, len, tag, namespace, refresh: false, order: inner.order.len() as u32 };
             inner.puts.insert(key.0.0, at);
             inner.order.push(key.0.0);
             inner.uncommitted_bytes += bytes.len() as u64;
@@ -1119,7 +1136,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let kept = pending.filter(|&at| at >= inner.sealed);
         let (place, block, len) = self.copy_in(inner, name, ReservedTag::Pointer.tag(), &[&target.0.0])?;
         let order = kept.unwrap_or(inner.order.len());
-        inner.puts.insert(name.0.0, PutAt { place, block, len, tag: ReservedTag::Pointer.tag(), namespace: Namespace::LOCAL, order: order as u32 });
+        inner.puts.insert(name.0.0, PutAt { place, block, len, tag: ReservedTag::Pointer.tag(), namespace: Namespace::LOCAL, refresh: false, order: order as u32 });
         if kept.is_none() {
             inner.order.push(name.0.0);
         }
@@ -1250,9 +1267,21 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let mut batches: Vec<Batch, &A> = Vec::with_capacity_in(writes.len(), &self.alloc);
             batches.extend(writes.iter().map(|namespace| Batch::new(*namespace)));
             let mut first = Batch::new(Namespace::LOCAL);
+            let mut refreshed = Vec::new_in(&self.alloc);
             for key in &inner.order[inner.committed..upto] {
                 let Some(at) = inner.puts.get(key).copied() else { continue };
-                let bytes = inner.kept(&at);
+                let Place::Chunk(chunk) = at.place else {
+                    unreachable!("a private arena put is stored in a chunk");
+                };
+                let bytes = block_bytes(&inner.chunks[chunk as usize][at.block as usize..], at.len as usize);
+                if at.refresh {
+                    let key = Key(ContentId(*key));
+                    refreshed.push(LentRecord {
+                        key, tag: at.tag, namespace: at.namespace, bytes,
+                        crc: record_crc(&key.0, at.tag, bytes), refresh: true,
+                    });
+                    continue;
+                }
                 if self.plant == LentPlant::PointerFirst && at.tag == ReservedTag::Pointer.tag() {
                     // The planted bug: the pointers laid apart, for a commit before their targets'.
                     first.put(Key(ContentId(*key)), at.tag, bytes).map_err(|why| LentError::Store { doing: "laying out the pointers first (planted)", why: why.into_store(at.tag) })?;
@@ -1269,7 +1298,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             }
             let mut refs: Vec<&Batch, &A> = Vec::with_capacity_in(batches.len(), &self.alloc);
             refs.extend(batches.iter().filter(|batch| !batch.is_empty()));
-            (inner.store.commit_scoped_par(scope, &refs, &[], par).map_err(stopped("committing"))?, batch_bytes)
+            (inner.store.commit_scoped_par(scope, &refs, &refreshed, par).map_err(stopped("committing"))?, batch_bytes)
         };
         inner.committed = upto;
         inner.uncommitted_bytes = 0;
@@ -1297,8 +1326,10 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         // and to the `Lent`'s end if a get lent from it (room reserved when it was made).
         // (`LentPlant::FreesLent` is the private arena's control alone: a shared arena that lent
         // is always kept, as its drop would free what a lend still reads.)
-        for (arena, lent) in shared.drain(..).zip(shared_lent.drain(..)) {
-            if lent {
+        shared.reverse();
+        shared_lent.reverse();
+        while let Some(arena) = shared.pop() {
+            if shared_lent.pop().expect("each arena has a lend flag") {
                 kept_arenas.push(arena);
             } else {
                 counts.held_bytes = counts.held_bytes.saturating_sub(u64::from(arena.blocks()) * 16);
@@ -1335,7 +1366,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
             let bytes = shared[slab as usize]
                 .bytes(u32::MAX, at.block, at.len)
                 .expect("an own put in the shared arena lies in the current arena, published whole (lent.rs copy_in)");
-            records.push(LentRecord { key: Key(ContentId(*key)), tag: at.tag, namespace: at.namespace, crc, bytes });
+            records.push(LentRecord { key: Key(ContentId(*key)), tag: at.tag, namespace: at.namespace, crc, bytes, refresh: at.refresh });
         }
         if self.plant == LentPlant::PointerFirst && records.iter().any(|it| it.tag == ReservedTag::Pointer.tag()) {
             // The planted bug: the pointers laid apart, for a commit before their targets'.
@@ -1688,7 +1719,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         }
         inner.shared_lent.clear();
         inner.shared_pending.clear();
-        for arena in inner.shared.drain(..) {
+        inner.shared.reverse();
+        while let Some(arena) = inner.shared.pop() {
             match Arc::try_unwrap(arena) {
                 Ok(owned) => {
                     inner.counts.held_bytes = inner.counts.held_bytes.saturating_sub(u64::from(owned.blocks()) * 16);

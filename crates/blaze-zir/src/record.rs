@@ -133,6 +133,13 @@ impl From<FormatError> for ZirRecordError {
 }
 
 impl ZirFile {
+    fn surface_bytes(&self) -> &[u8] {
+        match &self.surface_record {
+            Some(record) => record.as_bytes(),
+            None => &[],
+        }
+    }
+
     pub fn item_source_range(&self, item: usize) -> Option<RangeU32> {
         self.view().item_source_range(item)
     }
@@ -174,7 +181,7 @@ impl ZirFile {
             hygiene: &self.hygiene, token_inputs: &self.token_inputs, token_contexts: &self.token_contexts,
             origin_map: &self.origin_map, holes: &self.holes,
             surface_record: SurfaceRecord {
-                bytes: self.surface_record.as_ref().map_or(&[], OwnedFileItems::as_bytes),
+                bytes: self.surface_bytes(),
                 parsed: self.surface_record.as_ref().map(OwnedFileItems::view),
             },
             surface_digest: self.surface_digest,
@@ -690,7 +697,7 @@ impl Persist for ZirFile {
         out.pad(8); let token_contexts = out.push_slice(&self.token_contexts);
         out.pad(8); let origin_map = out.push_slice(&self.origin_map);
         out.pad(8); let holes = out.push_slice(&self.holes);
-        let surface_bytes = self.surface_record.as_ref().map_or(&[], OwnedFileItems::as_bytes);
+        let surface_bytes = self.surface_bytes();
         let surface_record = out.push_buffer(surface_bytes);
         let surface_names = out.push_slice(&self.surface_names);
         out.pad(8);

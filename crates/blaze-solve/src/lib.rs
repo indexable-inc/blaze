@@ -13,7 +13,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
-#![feature(allocator_api, portable_simd, register_tool, custom_inner_attributes)]
+#![feature(allocator_api, portable_simd, register_tool, custom_inner_attributes, default_field_values)]
 #![register_tool(blaze)]
 
 #[cfg(any(test, feature = "testing"))]

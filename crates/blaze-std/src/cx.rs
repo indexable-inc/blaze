@@ -111,7 +111,8 @@ impl LocalCancel {
 
     #[inline]
     fn arc(&self) -> &Arc<Cancel> {
-        &self.0.0
+        let Canceller(cancel) = core::ops::Deref::deref(&self.0);
+        cancel
     }
 
     #[inline]

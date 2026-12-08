@@ -1012,9 +1012,9 @@ macro_rules! define_body {
                 let align = blaze_format::ALIGN;
                 let start = self.data.len().checked_next_multiple_of(align)
                     .and_then(|start| u32::try_from(start).ok())
-                    .ok_or(AirBodyRecordError::Header)?;
+                    .ok_or_else(|| AirBodyRecordError::Header)?;
                 let end = u32::try_from(bytes.len()).ok().and_then(|len| start.checked_add(len))
-                    .ok_or(AirBodyRecordError::Header)?;
+                    .ok_or_else(|| AirBodyRecordError::Header)?;
                 let padding = start as usize - self.data.len();
                 self.data.extend_from_slice(&[0; blaze_format::ALIGN][..padding]);
                 self.data.extend_from_slice(bytes);
@@ -1615,6 +1615,7 @@ impl Columns<'_> {
 macro_rules! air_body_record {
     ($($column:ident: $ty:ty => $width:literal,)*) => {
         blaze_format::record! {
+            #[derive(Clone, Copy)]
             struct AirBodyRecord: 1 {
                 magic: [u8; 8],
                 version: u32,
@@ -1676,7 +1677,9 @@ macro_rules! air_body_record {
             if root.magic != BZAIR_MAGIC || root.version != BZAIR_VERSION {
                 return Err(AirBodyRecordError::Header);
             }
-            let lir = field!(root, AirBodyRecord, lir).target().ok_or(AirBodyRecordError::Header)?;
+            let Some(lir) = field!(root, AirBodyRecord, lir).target() else {
+                return Err(AirBodyRecordError::Header);
+            };
             let columns = Columns {
                 tys: PortableTysView {
                     nodes: field!(root, AirBodyRecord, nodes).items().as_slice(),

@@ -268,7 +268,7 @@ pub fn open_stage_b_record(bytes: &[u8]) -> Result<OpenAirRecord<'_>, AirRecordE
         return Err(AirRecordError::Invalid("item metadata"));
     }
     let lir = field!(root, AirRecord, lir).target()
-        .ok_or(AirRecordError::Invalid("LIR metadata"))?;
+        .ok_or_else(|| AirRecordError::Invalid("LIR metadata"))?;
     let columns = OpenAirRecord {
         record_flags: root.record_flags,
         metadata: root.metadata,
@@ -314,14 +314,14 @@ impl OpenAirRecord<'_> {
             for inst in start..end {
                 let byte = self.ops[inst];
                 let op = Op::from_byte(byte).filter(|_| byte < 0x80)
-                    .ok_or(AirRecordError::Invalid("opcode"))?;
+                    .ok_or_else(|| AirRecordError::Invalid("opcode"))?;
                 if op.terminator() != (inst == end - 1) {
                     return Err(AirRecordError::Invalid("block terminator"));
                 }
                 if offset != self.data[inst] as usize || self.attrs[inst] != 0 || self.flags[inst] != 0 {
                     return Err(AirRecordError::Invalid("instruction operands"));
                 }
-                offset = offset.checked_add(op.arity()).ok_or(AirRecordError::Invalid("operand extent"))?;
+                offset = offset.checked_add(op.arity()).ok_or_else(|| AirRecordError::Invalid("operand extent"))?;
                 decode_ty(self.tys[inst])?;
             }
         }
@@ -356,7 +356,7 @@ impl OpenAirRecord<'_> {
             stage: core::marker::PhantomData,
         }, |func| func.drop_with(alloc));
         for &byte in self.ops {
-            func.ops.push(Op::from_byte(byte).ok_or(AirRecordError::Invalid("opcode"))?);
+            func.ops.push(Op::from_byte(byte).ok_or_else(|| AirRecordError::Invalid("opcode"))?);
         }
         for &word in self.tys {
             func.tys.push(decode_ty(word)?);

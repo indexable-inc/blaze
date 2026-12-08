@@ -426,9 +426,7 @@ pub const RIBBON_TRAILER_DOMAIN: &[u8] = b"blaze-remote-cas-ribbon-v1\0";
 pub const MAX_RIBBON_SLOTS: u32 = 16_777_216;
 
 fn copy_vec<T: Copy>(values: &[T]) -> Result<Vec<T>, DeltaSyncError> using alloc: Alloc<'_> {
-    let mut result = Vec::new();
-    result.try_extend_from_slice(values).map_err(|_| DeltaSyncError::Allocation)?;
-    Ok(result)
+    Vec::try_from_slice(values).map_err(|_| DeltaSyncError::Allocation)
 }
 
 fn filled_vec<T: Copy>(len: usize, value: T) -> Result<Vec<T>, DeltaSyncError> using alloc: Alloc<'_> {
@@ -914,7 +912,8 @@ impl RatelessSketch {
                 return Ok(PeelOutcome::NeedMore { next_symbol_count });
             }
             let key = symbol.key_sum;
-            let output = if symbol.count == 1 { &mut only_local } else { &mut only_remote };
+            let output: &mut Vec<[u8; 32]> =
+                if symbol.count == 1 { &mut *only_local } else { &mut *only_remote };
             output.try_push(key).map_err(|_| DeltaSyncError::Allocation)?;
             let mut mapper = KeyMapper::new(&key, self.seed);
             while mapper.idx < u64::from(symbol_count(symbols.len())) {
@@ -1435,8 +1434,10 @@ impl DeltaSyncMachine {
             RecordNamespace::PublicOss => fixed_url(PUBLIC_RIBBON_URL),
             RecordNamespace::OrgPrivate { org_id } => org_private_ribbon_url(org_id.as_str())?,
         };
-        let mut actions = Vec::new();
-        push(&mut actions, DeltaSyncAction::PrefetchRibbon { url, requires_oidc: requires_oidc(namespace) })?;
+        let actions = copy_vec(&[DeltaSyncAction::PrefetchRibbon {
+            url,
+            requires_oidc: requires_oidc(namespace),
+        }])?;
         Ok(Self {
             config, ribbon: RibbonFilter::empty(), ribbon_ready: false, finished: false,
             stats: DeltaSyncStats::ZERO, actions, awaiting_ribbon: Vec::new(),
@@ -1970,10 +1971,20 @@ mod tests {
 
     const PUBLIC: RecordNamespace = RecordNamespace::PublicOss;
 
-    fn must<T>(result: Result<T, DeltaSyncError>) -> T {
+    fn must<#[blaze::linear] T>(result: Result<T, DeltaSyncError>) -> T {
         match result {
             Ok(value) => value,
             Err(_) => panic!("delta sync operation failed"),
+        }
+    }
+
+    fn decode_error(bytes: &[u8], limits: DeltaSyncLimits) -> DeltaSyncError using alloc: Alloc<'_> {
+        match decode_iblt_message(bytes, limits) {
+            Err(error) => error,
+            Ok(message) => {
+                message.free();
+                panic!("expected IBLT decoding to fail");
+            }
         }
     }
 
@@ -2049,12 +2060,12 @@ mod tests {
 
             let trailer_at = wire.len() - IBLT_TRAILER_BYTES;
             wire.as_mut_slice()[trailer_at] ^= 1;
-            assert!(matches!(decode_iblt_message(wire.as_slice(), limits), Err(DeltaSyncError::InvalidDigest)));
+            assert!(decode_error(wire.as_slice(), limits) == DeltaSyncError::InvalidDigest);
             // Recompute the trailer so ordering, rather than integrity, decides acceptance.
             let (payload, trailer) = wire.as_mut_slice().split_at_mut(trailer_at);
             payload[IBLT_HEADER_BYTES + 8 + 32..].copy_from_slice(&keys[0]);
             trailer.copy_from_slice(&domain_hash(IBLT_TRAILER_DOMAIN, payload));
-            assert!(matches!(decode_iblt_message(wire.as_slice(), limits), Err(DeltaSyncError::NonCanonicalKeys)));
+            assert!(decode_error(wire.as_slice(), limits) == DeltaSyncError::NonCanonicalKeys);
             wire.drop_with(alloc);
         }
         counting.assert_empty();

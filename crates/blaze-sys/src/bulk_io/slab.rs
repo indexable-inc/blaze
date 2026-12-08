@@ -178,7 +178,7 @@ impl FixedSlabPool {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn is_2mib_aligned(&self) -> bool {
-        (self.base.as_ptr() as usize).is_multiple_of(SLAB_ALIGN)
+        (self.base.as_ptr() as usize & (SLAB_ALIGN - 1)) == 0
     }
 
     /// Borrows slot `slot_index` as an immutable byte slice.

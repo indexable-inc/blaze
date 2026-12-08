@@ -11,10 +11,10 @@ fn line_tokenizers_include_only_existing_lines() {
     let wide_text = format!("{wide_line}\n\n終");
     for text in ["", "\n", "\n\n", "a\n", "a\nb", "é\r\n終", &wide_text] {
         let expected = text.split_inclusive('\n').collect::<std::vec::Vec<_>>();
-        let lines = tokenize::split_lines(text, heap()).expect("line slices");
+        let lines = tokenize::split_lines(text, heap().alloc()).expect("line slices");
         assert_eq!(&lines[..], &expected[..]);
 
-        let tokens = tokenize::split_line_tokens(text, heap()).expect("line tokens");
+        let tokens = tokenize::split_line_tokens(text, heap().alloc()).expect("line tokens");
         let mut start = 0;
         assert_eq!(tokens.len(), expected.len());
         for (token, line) in tokens.iter().zip(expected) {

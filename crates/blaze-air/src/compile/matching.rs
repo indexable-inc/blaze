@@ -20,15 +20,6 @@ impl DropWith<Alloc<'_>> for Variant<'_> {
     }
 }
 
-fn guard_variants<'a, 'source>(
-    #[blaze::consumes] variants: Vec<Variant<'source>>,
-    alloc: Alloc<'a>,
-) -> LinearGuard<Vec<Variant<'source>>, impl FnOnce(Vec<Variant<'source>>) + 'a> {
-    LinearGuard::new(variants, move |variants: Vec<Variant<'source>>| {
-        variants.drop_with_alloc_elems(alloc);
-    })
-}
-
 struct Enum<'a> {
     id: u32,
     name: &'a str,
@@ -112,7 +103,9 @@ impl<'a> Enums<'a> {
         cursor.expect("enum")?;
         cursor.name()?;
         cursor.expect("{")?;
-        let mut variants = guard_variants(Vec::new(), alloc);
+        let mut variants = LinearGuard::new(Vec::new(), |variants: Vec<Variant<'a>>| {
+            variants.drop_with_alloc_elems(alloc);
+        });
         let empty = guard(Self(Vec::new()), alloc);
         while !cursor.eat("}") {
             let name = cursor.name()?;

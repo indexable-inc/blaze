@@ -544,7 +544,7 @@ impl OutlineScratch<'_> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::DropWith;
+    use blaze_own::{DropWith, LinearGuard};
 
     use super::*;
 
@@ -554,7 +554,11 @@ mod tests {
             macro_rules! make { () => {} }\nmake!();\ntrait Alias = Sized;\n\
             mod children { pub(in crate::children) fn member() {} }";
         let alloc = blaze_own::testing::heap().alloc();
-        let file = outline(text, Edition::CURRENT, alloc).expect("source outline");
+        let file = match outline(text, Edition::CURRENT, alloc) {
+            Ok(file) => file,
+            Err(error) => panic!("expected a source outline: {error:?}"),
+        };
+        let file = LinearGuard::new(file, |file: ZirFile| file.drop_with(alloc));
         let view = file.view();
         let outline = view.outline();
         let mut roots = outline.children(None);
@@ -587,10 +591,11 @@ mod tests {
         assert!(matches!(member.visibility(), WrittenVis::In(path) if path.of(text) == "crate::children"));
         assert!(roots.next().is_none());
 
-        let replay = outline_tokens(text, view.raw_tokens, view.token_ranges, view.edition, view.extensions, alloc)
-            .expect("token outline");
+        let replay = match outline_tokens(text, view.raw_tokens, view.token_ranges, view.edition, view.extensions, alloc) {
+            Ok(replay) => replay,
+            Err(error) => panic!("expected a token outline: {error:?}"),
+        };
         assert!(view == replay.view());
         replay.drop_with(alloc);
-        file.drop_with(alloc);
     }
 }

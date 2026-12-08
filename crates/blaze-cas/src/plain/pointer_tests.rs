@@ -289,10 +289,10 @@ fn compaction_between_commits_keeps_the_newest_value() {
         let (key, record) = current.get_pointed(TAG, &name(0)).expect("a snapshot pointer").expect("held target");
         assert_eq!(key, target(last));
         assert_eq!(record.bytes, value(last).as_slice());
-        assert!(matches!(
-            current.get_pointed(ReservedTag::Code.tag(), &name(0)),
-            Err(super::SnapshotError::Lent { why: LentError::TargetTag { .. }, .. }),
-        ));
+        match current.get_pointed(ReservedTag::Code.tag(), &name(0)) {
+            Err(super::SnapshotError::Lent { why: LentError::TargetTag { .. }, .. }) => {}
+            other => panic!("expected a target tag error, got {other:?}"),
+        }
         if round == 0 {
             first = Some(current);
         }

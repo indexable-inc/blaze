@@ -21,6 +21,7 @@ enum Plant {
     None,
     OmitReach(Kind),
     IgnoreMissingStoredHead,
+    DeduplicateCurrentHead,
 }
 
 points! {
@@ -30,6 +31,7 @@ points! {
         CutAfterRootStaging,
         Compacted,
         StoredHeadRecovered,
+        CurrentHeadRead,
         CarriedScopeSaveSkipped,
     }
 }
@@ -280,6 +282,28 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let [(scope, names), (signature, head), (_, body)] = old.tasks;
     assert_eq!(stored.header(signature).expect("old signature row").and_then(|row| row.record), Some(head));
 
+    // A rerun of Heads produces the exact bytes still held by the old answer's segment.
+    let heads_lent = open(7);
+    let mut heads_store = CommandStore::new(&cx, &heads_lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("Heads writer");
+    let signature_bytes = blaze_drive::record::write_plain(signature, signature.subject, head.0, &[], &[], alloc.into());
+    if plant == Plant::DeduplicateCurrentHead {
+        heads_store.put(&cx, head, &signature_bytes).expect("put using older equal record");
+    } else {
+        let mut puts = [crate::engine_store::Put {
+            key: head,
+            name: signature,
+            source: signature.subject,
+            out: head.0,
+            reads: &[],
+            payload: &[],
+            head: crate::engine_store::PutHead::Build(None),
+            extras: None,
+            sidecars: &[],
+        }];
+        crate::engine_store::put_all(&cx, &mut heads_store, &mut puts, Stage::Heads, &mut crate::engine_store::Ledger::new(), frame.alloc())
+            .expect("publish current Heads record");
+    }
+
     // The second handle removes the old checkout's roots and collects the old segment.
     // Tiny byte budgets and independently committed small segments force actual CAS slices.
     {
@@ -334,9 +358,19 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     bstd::error::ignored(hard, CheckedRefusal);
     drop(store);
 
+    // Force the phase flip even in the plant where the equal head put staged no bytes.
+    heads_store.put(&cx, blaze_drive::key::content_key(marker), marker).expect("Heads checkpoint marker");
+    heads_lent.commit().expect("Heads checkpoint after the old head was collected");
+    assert!(heads_lent.generation() > snapshot.generation());
+    if let Err(why) = RequestTable::probe_stored_member(&cx, &mut heads_store, &stored, overlay, signature, tools.0[signature.kind.index()]) {
+        let failure = Broke::Oracle(format!("current Heads overlay lost its republished record: {why}"));
+        bstd::error::ignored(why, CheckedRefusal);
+        return Err(failure);
+    }
+    tape.reach(GcPoint::CurrentHeadRead);
+
     // Rebuild the signature alone, leaving the names hole for the save preflight to name.
     let mut store = CommandStore::new(&cx, &reader, false, 0, None, clock.clone(), &err, erased.handle()).expect("retry writer");
-    let signature_bytes = blaze_drive::record::write_plain(signature, signature.subject, head.0, &[], &[], alloc.into());
     store.put(&cx, head, &signature_bytes).expect("rebuild signature");
     drop(store);
     let before = reader.uncommitted_bytes();
@@ -377,6 +411,11 @@ fn multi_hop_engine_answer_oracle_rejects_missing_payload_edges() {
 #[test]
 fn multi_hop_engine_answer_oracle_rejects_disabled_stored_head_recovery() {
     control(GC_CASES, Plant::None, Plant::IgnoreMissingStoredHead, "stored head recovery did not exclude", history);
+}
+
+#[test]
+fn current_heads_overlay_survives_collection_of_an_equal_old_record() {
+    control(GC_CASES, Plant::None, Plant::DeduplicateCurrentHead, "current Heads overlay lost its republished record", history);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

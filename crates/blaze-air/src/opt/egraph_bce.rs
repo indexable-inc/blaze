@@ -4228,7 +4228,7 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
     }
     let mut dp_plans = LinearGuard::new(dp_plans_raw, move |mut v| {
         for slot in v.as_mut_slice() {
-            if let Some(p) = slot.take() {
+            if let Some(p) = blaze_own::take_option(slot) {
                 p.drop_with_alloc(alloc);
             }
         }
@@ -4247,7 +4247,9 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
             &mut stats,
             alloc,
         ) {
-            dp_plans[b_u32 as usize] = Some(dp_plan);
+            if let Some(old) = blaze_own::replace_linear(&mut dp_plans[b_u32 as usize], Some(dp_plan)) {
+                old.drop_with_alloc(alloc);
+            }
             any_dp_rewrite = true;
         }
     }

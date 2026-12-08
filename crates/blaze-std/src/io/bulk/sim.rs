@@ -12,11 +12,10 @@ use alloc::vec::Vec;
 use core::ops::Deref;
 
 use blaze_rng::SplitMix64;
-use blaze_sys::Errno;
 
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SliceWriter,
+    DisjointWrite, Errno, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SliceWriter,
     validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 

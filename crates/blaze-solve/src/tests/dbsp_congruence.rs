@@ -399,7 +399,7 @@ fn weighted_join_delta_equals_difference_of_cold_joins() {
 /// answers as compiling the active declarations into a fresh World.
 fn parity(tape: &Tape, plant: DbspPlant) -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut state = DbspSolverState::new_in(alloc);
+    let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
     let mut revision = Revision::initial();
     let mut world = revision.world()?;
     let initial = initial_delta(&revision, &world)?;
@@ -487,7 +487,7 @@ fn concrete_edit_only_invalidates_its_shape_and_trait() -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut revision = Revision::initial();
     let world = revision.world()?;
-    let mut state = DbspSolverState::new_in(alloc);
+    let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
     let initial = initial_delta(&revision, &world)?;
     state.apply_impl_delta(&initial).map_err(harness)?.drop_with(alloc);
     let mut body = Body::new();
@@ -528,7 +528,7 @@ fn concrete_edit_only_invalidates_its_shape_and_trait() -> Result<(), Broke> {
 fn stale_non_impl_read_is_replaced_in_the_shared_cache() -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut revision = Revision::initial();
-    let mut state = DbspSolverState::new_in(alloc);
+    let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
     let arena = TestArena::new(TestArenaOpts { .. });
     let mut body = Body::new_in(arena.arena().alloc());
     let ty = self_ty(&mut body.tys, 0)?;
@@ -560,7 +560,7 @@ fn stale_non_impl_read_is_replaced_in_the_shared_cache() -> Result<(), Broke> {
 #[test]
 fn bucket_digest_identifies_candidate_rows() -> Result<(), Broke> {
     let alloc = blaze_own::testing::heap().alloc();
-    let mut state = DbspSolverState::new_in(alloc);
+    let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
     let trait_id = Def(1);
     let shape = Shape::Uint(UintTy::U8);
     let row = ImplRow {
@@ -663,7 +663,7 @@ fn projection(tape: &Tape, plant: CongruencePlant) -> Result<(), Broke> {
     revision.slots[slot] = Some(false);
     revision.slots[PROJECT + unrelated] = Some(true);
     let world = revision.world()?;
-    let mut state = DbspSolverState::new_in(alloc);
+    let mut state = DbspSolverState::new_in(blaze_own::testing::heap().shared());
     let initial = initial_delta(&revision, &world)?;
     state.apply_impl_delta(&initial).map_err(harness)?.drop_with(alloc);
     let mut body = Body::new();

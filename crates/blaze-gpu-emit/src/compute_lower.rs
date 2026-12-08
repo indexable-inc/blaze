@@ -547,10 +547,11 @@ fn lower_compute_body<'id, A: Allocator>(
     if let Some([m, n, k]) = tile {
         let tile_body = module.create_region(alloc, RegionKind::TileBody, &[]);
         module.seal_region(alloc, tile_body, root_nodes.as_slice(), &[final_res, cur_state]);
+        let input = module.region_params(root)[0];
         let tile = module.push_node(
             alloc,
             NodeKind::Tile {
-                input: module.region_params(root)[0],
+                input,
                 tile_m: m.max(1),
                 tile_n: n.max(1),
                 tile_k: k.max(1),

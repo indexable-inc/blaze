@@ -256,7 +256,7 @@ impl LoopDomain {
 
     /// Decides whether the domain contains an integer point within the given solver budget.
     pub fn feasibility(&self, budget: SolverBudget) -> Feasibility using alloc: Alloc<'_> {
-        let mut rows = LinearGuard::new(Vec::new(), |rows: Vec<Row>| rows.drop_with(alloc));
+        let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         if append_domain(&mut rows, self, 0, self.depth as usize, budget).is_none() {
             return Feasibility::Unknown;
         }
@@ -792,7 +792,7 @@ impl Solver {
         dark: bool,
         depth: usize,
     ) -> Option<Feasibility> using alloc: Alloc<'_> {
-        let mut shadow = LinearGuard::new(Vec::new(), |rows: Vec<Row>| rows.drop_with(alloc));
+        let mut shadow = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         for row in rows.iter().filter(|row| row.coeffs[column] == 0) {
             push_row(&mut shadow, row, self.budget)?;
         }
@@ -821,7 +821,7 @@ impl Solver {
     }
 
     fn solve_gray(&mut self, rows: &[Row], column: usize, depth: usize) -> Option<Feasibility> using alloc: Alloc<'_> {
-        let mut splinter = LinearGuard::new(Vec::new(), |rows: Vec<Row>| rows.drop_with(alloc));
+        let mut splinter = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         for (lower, upper) in opposite_sign_pairs(rows, column) {
             let a = lower.coeffs[column].checked_neg()?;
             let b = upper.coeffs[column];
@@ -1077,7 +1077,7 @@ fn dependence(
     direction: Direction,
     policy: SolverPolicy,
 ) -> Result<Feasibility, PolyhedralError> using alloc: Alloc<'_> {
-    let mut rows = LinearGuard::new(Vec::new(), |rows: Vec<Row>| rows.drop_with(alloc));
+    let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
     for (index, a) in accesses.iter().enumerate() {
         for (offset, b) in accesses[index..].iter().enumerate() {
             if a.array_id != b.array_id || (a.kind == AccessKind::Read && b.kind == AccessKind::Read) {
@@ -1178,7 +1178,7 @@ fn prove_bounds(
     let index = Row::expression(idx, domain, 0, params);
     let mut lower = index;
     lower.rhs = lower.rhs.checked_sub(1).ok_or(PolyhedralError::Overflow)?;
-    let mut rows = LinearGuard::new(Vec::new(), |rows: Vec<Row>| rows.drop_with(alloc));
+    let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
     require_unsat(
         bounds_violation(&mut rows, domain, &lower, policy),
         PolyhedralError::BoundsViolation { is_lower: true },
@@ -1367,7 +1367,7 @@ mod tests {
         budget: SolverBudget,
         policy: SolverPolicy,
     ) -> Feasibility using alloc: Alloc<'_> {
-        let mut rows = LinearGuard::new(Vec::new(), |rows: Vec<Row>| rows.drop_with(alloc));
+        let mut rows = LinearGuard::new(Vec::from_slice(&[]), |rows: Vec<Row>| rows.drop_with(alloc));
         for row in input {
             if push_row(&mut rows, row, budget).is_none() {
                 return Feasibility::Unknown;

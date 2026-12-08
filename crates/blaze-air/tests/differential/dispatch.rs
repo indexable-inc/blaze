@@ -1,7 +1,7 @@
 use super::{Divergence, Observation, compare, compile_fixture, control::ReplayStream, execute, lower_in_place, observe, reject_air, rejected};
 use blaze_air::{AirFunc, AirToSink, Error, Op, StageB};
 use blaze_sim::{Broken, Config, Planted, Tape};
-use blaze_own::{Heap, LinearGuard};
+use blaze_own::Heap;
 
 #[path = "closures.rs"]
 mod closures;
@@ -100,14 +100,12 @@ fn trait_impl_method_dispatch_matches_rust() {
     let alloc = Heap::process().alloc();
     let immutable = SOURCE.replace("let mut meter:", "let meter:");
     let stage_a = compile_fixture(&immutable).expect("resolve immutable receiver");
-    let error = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
-        .map(super::guard_air).err().expect("reject immutable receiver");
+    let error = super::expect_lower_error(stage_a, alloc, "reject immutable receiver");
     assert!(error.describe(alloc, |error| matches!(error, Error::Immutable { .. })));
 
     let consumed = SOURCE.replace("Meter::finish(meter) +", "meter.finish() + meter.read(y) +");
     let stage_a = compile_fixture(&consumed).expect("resolve consumed receiver");
-    let error = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
-        .map(super::guard_air).err().expect("reject consumed receiver");
+    let error = super::expect_lower_error(stage_a, alloc, "reject consumed receiver");
     assert!(error.describe(alloc, |error| matches!(error, Error::Uninitialized { .. })));
 }
 

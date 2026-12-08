@@ -1139,7 +1139,7 @@ pub fn from_stage_a<A: Allocator + Copy>(
         origins.push(origin);
     }
 
-    for _ in &func.block_starts {
+    for _ in 0..func.block_starts.len() {
         builder.block();
     }
     let block = |start| {
@@ -1339,7 +1339,7 @@ mod tests {
     #[test]
     fn stage_a_projects_moves_loans_region_edges_and_branches() {
         let alloc = blaze_own::testing::heap().alloc();
-        let func = with alloc = alloc {
+        let (func, loan) = with alloc = alloc {
             let mut func = AirFunc::<StageA>::new(&[], Ty::I64);
             for ty in [Ty::I64, Ty::MutRef] {
                 func.places.push(crate::Place { ty, mutable: true, drop_id: None });
@@ -1361,11 +1361,13 @@ mod tests {
             func.push(Op::BorrowPlace, Ty::SharedRef, &[0]);
             func.push(Op::DropPlace, Ty::Unit, &[0]);
             func.push(Op::Return, Ty::Unit, &[initial]);
-            func
+            (func, loan)
         };
 
+        let mut func = blaze_own::LinearGuard::new(func, |func: AirFunc<StageA>| {
+            blaze_own::DropWith::drop_with(func, alloc);
+        });
         let air = from_stage_a(&func, alloc).unwrap();
-        blaze_own::DropWith::drop_with(func, alloc);
         assert_eq!(air.loan(Loan(0)).kind, BorrowKind::Mut);
         assert_eq!(air.loan(Loan(0)).place, Place(1));
         assert_eq!(air.loan(Loan(1)).kind, BorrowKind::Shared);

@@ -163,6 +163,7 @@ enum RecoveryBroken {
     RecordMismatch { step: &'static str, id: u32 },
     ExpectedIndexGone { step: &'static str },
     MissingLeafPublished,
+    LandedLeafRefused,
     DeadStreamRetained { temperature: Temperature, segments: u32, bytes_out: u64 },
     Stuck(&'static str),
     BadHistory(&'static str),
@@ -187,6 +188,7 @@ impl fmt::Display for RecoveryBroken {
             RecoveryBroken::MissingLeafPublished => {
                 write!(f, "recheck published an answer with a missing leaf")
             }
+            RecoveryBroken::LandedLeafRefused => write!(f, "recheck refused the leaf landed by the concurrent writer"),
             RecoveryBroken::DeadStreamRetained { temperature, segments, bytes_out } => {
                 write!(f, "GC did not drop the dead {temperature:?} segment as a whole ({segments} replaced, {bytes_out} bytes copied)")
             }
@@ -1420,7 +1422,7 @@ fn the_oracle_catches_poison_on_dangling_root_plant() {
     blaze_sim::controls(SimConfig::cases(16), run_recovery_history);
 }
 
-fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> RecoveryResult<()> {
+fn run_leaf_recheck(tape: &Tape, plant: Plant, land_leaf: bool) -> RecoveryResult<()> {
     // Both root representations must reject an absent leaf during recheck. Exercise both ways a
     // concurrent writer can invalidate the roots used by the first writer's reuse analysis.
     for indexed in [false, true] {
@@ -1444,10 +1446,6 @@ fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> Re
             commit_rec(&mut sim, &mut initial, "commit recheck fixture")?;
             drop(initial);
 
-            let plant = match control {
-                MissingLeafRecheckPlant::None => Plant::None,
-                MissingLeafRecheckPlant::AcceptMissingLeaf => Plant::RecheckAllowsMissingLeaf,
-            };
             let mut writer = recover_gc(&mut sim, d, 2, 1, plant, cap, &frame)?;
             if writer.root_named("prior") != Some(prior) || writer.get(&missing).is_some() {
                 return Err(bad_history("recheck fixture must start with a live prior root and an absent leaf"));
@@ -1473,6 +1471,10 @@ fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> Re
                 return Err(bad_history("recheck writer still has effects in flight at its flip lock"));
             }
             let mut other = recover_gc(&mut sim, d, 3, 1, Plant::None, cap, &frame)?;
+            if land_leaf {
+                other.put(missing, Namespace::LOCAL, TAG, &replacement_bytes)
+                    .map_err(|why| recovery_error("land concurrent leaf", why.into_store(TAG)))?;
+            }
             let current_prior = if replace {
                 other.put(replacement, Namespace::LOCAL, TAG, &replacement_bytes)
                     .map_err(|why| recovery_error("put replacement leaf", why.into_store(TAG)))?;
@@ -1489,8 +1491,15 @@ fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> Re
             }
             drop(other);
 
-            settle(&mut sim, &mut writer, &mut fx, "recheck with missing leaf", recovery_error, bad_history)?;
+            if writer.get(&missing).is_some() {
+                return Err(bad_history("the committing writer must still have its stale manifest"));
+            }
+            settle(&mut sim, &mut writer, &mut fx, "recheck held root commit", recovery_error, bad_history)?;
             match writer.take_committed() {
+                Some(Ok(_)) if land_leaf => {}
+                Some(Err(StoreError::SweptUnder { key, segment: 0 })) if land_leaf && key == missing.0 => {
+                    return Err(Broken::Oracle(RecoveryBroken::LandedLeafRefused));
+                }
                 Some(Err(StoreError::SweptUnder { key, segment: 0 })) if key == missing.0 => {}
                 Some(Ok(_)) if writer.root_named("answer").is_some() && writer.get(&missing).is_none() => {
                     return Err(Broken::Oracle(RecoveryBroken::MissingLeafPublished));
@@ -1501,14 +1510,15 @@ fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> Re
             }
             drop(writer);
             let reader = recover_gc(&mut sim, d, 4, 2, Plant::None, cap, &frame)?;
-            if reader.root_named("answer").is_some() || reader.root_named("prior") != current_prior {
-                return Err(bad_history("recheck published the refused answer or overwrote the concurrent root edit"));
+            if reader.root_named("answer").is_some() != land_leaf || reader.root_named("prior") != current_prior {
+                return Err(bad_history("recheck published the wrong root state"));
             }
             if reader.get(&present).map(|got| got.bytes) != Some(bytes.as_slice()) {
                 return Err(Broken::Oracle(RecoveryBroken::RecordMismatch { step: "missing leaf recheck", id: 0 }));
             }
-            if reader.get(&missing).is_some() {
-                return Err(bad_history("recheck manufactured an absent leaf"));
+            let expected = land_leaf.then_some(replacement_bytes.as_slice());
+            if reader.get(&missing).map(|got| got.bytes) != expected {
+                return Err(bad_history("recheck did not preserve the concurrent leaf state"));
             }
             if replace && reader.get(&replacement).map(|got| got.bytes) != Some(replacement_bytes.as_slice()) {
                 return Err(Broken::Oracle(RecoveryBroken::RecordMismatch { step: "missing leaf recheck", id: 2 }));
@@ -1524,6 +1534,14 @@ fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> Re
     Ok(())
 }
 
+fn run_missing_leaf_recheck(tape: &Tape, control: MissingLeafRecheckPlant) -> RecoveryResult<()> {
+    let plant = match control {
+        MissingLeafRecheckPlant::None => Plant::None,
+        MissingLeafRecheckPlant::AcceptMissingLeaf => Plant::RecheckAllowsMissingLeaf,
+    };
+    run_leaf_recheck(tape, plant, false)
+}
+
 #[test]
 fn missing_leaf_recheck_refuses_concurrent_root_replacement_and_removal() {
     blaze_sim::check(SimConfig::cases(4).must_reach(&[
@@ -1537,4 +1555,22 @@ fn missing_leaf_recheck_refuses_concurrent_root_replacement_and_removal() {
 #[test]
 fn the_oracle_catches_missing_leaf_recheck_falling_through() {
     blaze_sim::controls(SimConfig::cases(4), run_missing_leaf_recheck);
+}
+
+blaze_sim::plants! {
+    enum LandedLeafPlant breaks RecoveryBroken {
+        None,
+        SkipCarryProbe => RecoveryBroken::LandedLeafRefused,
+    }
+}
+
+#[test]
+fn root_recheck_maps_a_leaf_landed_after_commit_started() {
+    blaze_sim::controls(SimConfig::cases(4), |tape, control: LandedLeafPlant| {
+        let plant = match control {
+            LandedLeafPlant::None => Plant::None,
+            LandedLeafPlant::SkipCarryProbe => Plant::SkipCarryProbe,
+        };
+        run_leaf_recheck(tape, plant, true)
+    });
 }

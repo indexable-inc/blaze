@@ -122,7 +122,9 @@ fn source_file(text: &str, alloc: Alloc<'static>) -> Result<ZirFile, Failure> {
     outline_auto_extensions(text, Edition::Edition2021, Bodies::Parsed, alloc).map_err(|_| Failure::Outline)
 }
 
-fn guarded<T: DropWith<Alloc<'static>>>(value: T, alloc: Alloc<'static>) -> LinearGuard<T, impl FnOnce(T)> {
+fn guarded<T: DropWith<Alloc<'static>>>(
+    #[blaze::consumes] value: T, alloc: Alloc<'static>,
+) -> LinearGuard<T, impl FnOnce(T)> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
@@ -480,7 +482,8 @@ fn persisted_outline_corpus() {
         "trait T<'a> { type A; fn f(&'a self); } impl<'a> T<'a> for () { type A = (); fn f(&'a self) {} }",
         include_str!("../src/syntax.rs"),
     ] {
-        let file = guarded(source_file(source, alloc).expect("corpus source"), alloc);
+        let Ok(file) = source_file(source, alloc) else { panic!("expected valid corpus source") };
+        let file = guarded(file, alloc);
         let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
         let view = reopen(&file, &bytes).expect("corpus record");
         topology(view).expect("corpus topology");

@@ -45,6 +45,17 @@ fn guard_air<S>(air: AirFunc<S>) -> AirGuard<S> {
     LinearGuard::new(air, free)
 }
 
+fn expect_lower_error(stage_a: AirGuard<StageA>, alloc: Alloc<'_>, context: &str) -> Error {
+    let result = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() };
+    match result {
+        Err(error) => error,
+        Ok(stage_b) => {
+            stage_b.drop_with(alloc);
+            panic!("{context}: expected lowering to fail");
+        }
+    }
+}
+
 blaze_sim::plants! {
     enum MatchPlant breaks Divergence {
         None,
@@ -515,7 +526,8 @@ fn execute(
 }
 
 fn evaluate(source: &str, args: &[i64]) -> Result<Observation, Broken<Divergence>> {
-    execute(source, &lower_fixture(source)?, args)?.map_err(|why| reject_air("evaluate", source, why))
+    let stage_b = lower_fixture(source)?;
+    execute(source, &stage_b, args)?.map_err(|why| reject_air("evaluate", source, why))
 }
 
 fn compare(
@@ -665,7 +677,9 @@ fn backend_proof_refuses_a_stage_a_operation_in_stage_b() {
         stage_b.ops.iter().position(|op| *op == Op::Store).expect("a real lowered local store");
     // Same operand shape and type; the stage boundary alone must refuse the leaked op.
     stage_b.ops[instruction] = Op::StorePlace;
-    let error = with alloc = alloc { stage_b.verify() }.err().expect("reject Stage A op");
+    let Err(error) = (with alloc = alloc { stage_b.verify() }) else {
+        panic!("expected verification to reject a Stage A opcode");
+    };
     assert!(error.describe(alloc, |error| matches!(error, Error::Stage { inst } if *inst == instruction)));
 }
 

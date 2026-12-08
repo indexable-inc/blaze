@@ -1569,6 +1569,8 @@ pub struct LentRecord<'b> {
     pub namespace: Namespace,
     pub crc: u32,
     pub bytes: &'b [u8],
+    /// Publish this put under the current commit's lease even if an older segment has the bytes.
+    pub refresh: bool,
 }
 
 impl LentRecord<'_> {
@@ -5971,7 +5973,11 @@ impl<A: Allocator + Clone> Plain<A> {
                 let index = r_idx.saturate::<u32>();
                 all.push((rec.entry(), RecordFrom::Lent { index }, default));
             }
-            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(a.2.cmp(&b.2)));
+            let refresh = |src| match src {
+                RecordFrom::Lent { index } => records[index as usize].refresh,
+                _ => false,
+            };
+            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(refresh(b.1).cmp(&refresh(a.1))).then(a.2.cmp(&b.2)));
             let mut unique = blaze_own::Vec::with_capacity_in(all.len(), &self.alloc);
             let mut has_pointers = false;
             let mut first_this_proc_err: Option<StoreError> = None;
@@ -6018,8 +6024,8 @@ impl<A: Allocator + Clone> Plain<A> {
                         let payload = resolve_record(src, &self.sealed, batches, records);
                         return Err(StoreError::TwoValues(two_values(&Key(entry.key), Holder::Committed, kept_entry.tag, kept_payload, entry.tag, payload)));
                     }
-                    CommittedCheck::SkipSame => continue,
-                    CommittedCheck::Keep => {}
+                    CommittedCheck::SkipSame if !refresh(src) => continue,
+                    CommittedCheck::SkipSame | CommittedCheck::Keep => {}
                 }
                 let single_end = header_u64.saturating_add(u64::from(entry.len));
                 if single_end > OFFSET_MOST {
@@ -6237,15 +6243,15 @@ impl<A: Allocator + Clone> Plain<A> {
             let mut all = Vec::with_capacity_in(est, &self.alloc);
             for batch in own.into_iter().chain(batches.iter().copied().filter(|it| it.namespace == namespace)) {
                 let temperature = batch.temperature.unwrap_or(default);
-                all.extend(batch.entries.iter().map(|it| (*it, batch.payload(it), temperature)));
+                all.extend(batch.entries.iter().map(|it| (*it, batch.payload(it), temperature, false)));
             }
-            all.extend(records.iter().filter(|it| it.namespace == namespace).map(|it| (it.entry(), it.bytes, default)));
-            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(a.2.cmp(&b.2)));
+            all.extend(records.iter().filter(|it| it.namespace == namespace).map(|it| (it.entry(), it.bytes, default, it.refresh)));
+            all.sort_unstable_by(|a, b| a.0.key.cmp(&b.0.key).then(b.3.cmp(&a.3)).then(a.2.cmp(&b.2)));
             let mut unique = blaze_own::Vec::with_capacity_in(all.len(), &self.alloc);
             let mut has_pointers = false;
             let mut first_this_proc_err: Option<StoreError> = None;
             let mut last: Option<(Entry, &[u8])> = None;
-            for (entry, payload, temperature) in all {
+            for (entry, payload, temperature, refresh) in all {
                 if let Some((kept, kept_payload)) = last
                     && kept.key == entry.key
                 {
@@ -6260,7 +6266,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if ReservedTag::Pointer.is(entry.tag) {
                     has_pointers = true;
                 }
-                unique.push((entry, payload, temperature));
+                unique.push((entry, payload, temperature, refresh));
             }
             let unique_slice = unique.as_slice();
             let statuses = self.check_committed_par(
@@ -6270,7 +6276,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 |idx| {
                     unique_slice
                         .get(idx)
-                        .map_or(Entry { key: ContentId([0; 32]), tag: Tag(0), at: 0, len: 0, crc: 0 }, |&(e, _, _)| e)
+                        .map_or(Entry { key: ContentId([0; 32]), tag: Tag(0), at: 0, len: 0, crc: 0 }, |&(e, _, _, _)| e)
                 },
                 par,
             );
@@ -6282,14 +6288,14 @@ impl<A: Allocator + Clone> Plain<A> {
             let entry_u64 = ENTRY.widen_to::<u64>();
             let footer_u64 = FOOTER.widen_to::<u64>();
             let mut kept_unique = blaze_own::Vec::with_capacity_in(unique_slice.len(), &self.alloc);
-            for (&(entry, payload, temperature), &status) in unique_slice.iter().zip(statuses.iter()) {
+            for (&(entry, payload, temperature, refresh), &status) in unique_slice.iter().zip(statuses.iter()) {
                 match status {
                     CommittedCheck::Conflict(mapped, kept) => {
                         let kept_payload = self.maps.get(mapped).map_or(&[][..], |m| m.payload(&kept));
                         return Err(StoreError::TwoValues(two_values(&Key(entry.key), Holder::Committed, kept.tag, kept_payload, entry.tag, payload)));
                     }
-                    CommittedCheck::SkipSame => continue,
-                    CommittedCheck::Keep => {}
+                    CommittedCheck::SkipSame if !refresh => continue,
+                    CommittedCheck::SkipSame | CommittedCheck::Keep => {}
                 }
                 let single_end = header_u64.saturating_add(u64::from(entry.len));
                 if single_end > OFFSET_MOST {
@@ -8674,15 +8680,8 @@ impl<A: Allocator + Clone> Plain<A> {
         (live, all)
     }
 
-    /// Re-checks every key transitively named by `edits` (new/updated roots, any evicted/missing
-    /// relied/renewed roots when `restore_relied` is true, their listed indexes, and every key
-    /// each index lists) against the current on-disk manifest `m` and this commit's `segs`:
-    /// - `extra_touches`: committed segments STILL present in `m.segments` whose `touched`
-    ///   generation MUST be bumped so any concurrent compaction slice planned after a concurrent
-    ///   root update/eviction aborts instead of retiring them.
-    /// - `extra_carry`: `(seg_id, key)` pairs whose committed segment in `self.maps` is ALREADY
-    ///   absent from `m.segments` (and not already in `segs`) and must be carried forward into a
-    ///   fresh segment of this commit.
+    /// Rechecks the keys and indexes of edited roots against the current on-disk manifest and
+    /// this commit's segments. Returns live segments to touch and retired keys to carry forward.
     fn recheck_roots_against_manifest(
         &self,
         edits: &[RootEdit],
@@ -8700,6 +8699,21 @@ impl<A: Allocator + Clone> Plain<A> {
         let mut touches = self.own_vec();
         let mut carry = self.own_vec();
         let reads: &[Namespace] = &self.cfg.reads;
+        // Carry-probe mappings are in by_id before the flip installs the manifest they belong to.
+        // The ordinary probe order still walks self.manifest.
+        let probe_current = |spaces: &[Namespace], key: &Key| {
+            m.segments.iter().rev()
+                .filter(|seg| seg.local && spaces.contains(&seg.namespace))
+                .filter_map(|seg| self.by_id.get(&seg.id).copied())
+                .find_map(|at| self.probe(at, key))
+        };
+        let read_local = |key: &Key| {
+            self.get_mapped_in(&[Namespace::LOCAL], key).or_else(|| {
+                let (at, entry) = probe_current(&[Namespace::LOCAL], key)?;
+                let mapped = self.maps.get(at)?;
+                Some(Got { tag: entry.tag, namespace: Namespace::LOCAL, bytes: mapped.payload(&entry) })
+            })
+        };
         for edit in edits {
             let root = match edit {
                 RootEdit::Set { key, renew_only: false, .. } => *key,
@@ -8719,7 +8733,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 if reads.iter().any(|space| self.held_get(*space, &Key(k)).is_some()) {
                     return Ok(());
                 }
-                if let Some((at, _)) = self.find_in(reads, &Key(k))
+                if let Some((at, _)) = self.find_in(reads, &Key(k)).or_else(|| probe_current(reads, &Key(k)))
                     && let Some(map) = self.maps.get(at)
                 {
                     let seg_id = map.seg().id;
@@ -8747,7 +8761,7 @@ impl<A: Allocator + Clone> Plain<A> {
                 Ok(())
             };
             check(root.0)?;
-            let Some(got) = self.get_mapped_in(&[Namespace::LOCAL], &root) else {
+            let Some(got) = read_local(&root) else {
                 return Err(StoreError::RootGone { generation: m.generation, key: root.0 });
             };
             let reach = reach_of(got.tag);
@@ -8767,7 +8781,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     continue;
                 }
                 let index = ContentId(bytes);
-                let Some(held) = self.get_mapped_in(&[Namespace::LOCAL], &Key(index)) else {
+                let Some(held) = read_local(&Key(index)) else {
                     return Err(StoreError::IndexGone { generation: m.generation, root: root.0, index });
                 };
                 if reach_of(held.tag) != TagReach::IndexKeys {
@@ -9374,6 +9388,26 @@ impl<A: Allocator + Clone> Plain<A> {
         };
         let own_segments = &self.manifest.segments;
         let own_roots = &self.manifest.roots;
+        // Select segments under the flip lock and map them after unlocking. Keep the staging
+        // buffer separate from the store fields borrowed by the rest of the flip.
+        let can_probe = self.plant() != Plant::SkipCarryProbe && self.carry_probe_rounds < CARRY_ROUNDS;
+        let reads = &self.cfg.reads;
+        let by_id = &self.by_id;
+        let dropped = &self.dropped;
+        let unchecked = &self.unchecked;
+        let stage_carry_probe = |m: &Manifest, pending: &mut SegmentVec<A>| {
+            pending.clear();
+            if can_probe {
+                pending.extend(m.segments.iter().filter(|seg| {
+                    seg.local
+                        && reads.contains(&seg.namespace)
+                        && !by_id.contains_key(&seg.id)
+                        && !dropped.contains(&seg.id)
+                        && !unchecked.contains_key(&seg.id)
+                }).copied());
+            }
+            !pending.is_empty()
+        };
         let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, roots_conflict: bool, stats: &mut Sliced| -> bool {
             // As planned: named, here, of the same generation, and touched by no commit since
             // (a root that reuses a record the plan judged dead: [`Plain::reused`]).
@@ -9543,7 +9577,13 @@ impl<A: Allocator + Clone> Plain<A> {
                             (touches, carries)
                         }
                         Err(why) => {
-                            refused = Some(why);
+                            if matches!(why, StoreError::SweptUnder { .. })
+                                && stage_carry_probe(&m, &mut self.carry_probe_segs)
+                            {
+                                carry_probe_retry = true;
+                            } else {
+                                refused = Some(why);
+                            }
                             (self.own_vec(), self.own_vec())
                         }
                     }
@@ -9685,7 +9725,7 @@ impl<A: Allocator + Clone> Plain<A> {
                         }
                     }
                 }
-                if refused.is_some() || map_all_retry {
+                if refused.is_some() || map_all_retry || carry_probe_retry {
                 } else if commit_too_slow {
                     // A concurrent compaction may have retired and unlinked one of this commit's
                     // segments as an orphan while we held no lease protecting it: do not flip.
@@ -9708,20 +9748,7 @@ impl<A: Allocator + Clone> Plain<A> {
                     // mapped yet: map them outside the lock and re-probe before entering `carry()`,
                     // so live records moved by a tier merge (especially `ReservedTag::Pointer`,
                     // which `carry()` must never duplicate) never spuriously fail `SweptUnder`.
-                    self.carry_probe_segs.clear();
-                    if self.plant() != Plant::SkipCarryProbe && self.carry_probe_rounds < CARRY_ROUNDS {
-                        for seg in m.segments.iter() {
-                            if seg.local
-                                && self.cfg.reads.contains(&seg.namespace)
-                                && !self.by_id.contains_key(&seg.id)
-                                && !self.dropped.contains(&seg.id)
-                                && !self.unchecked.contains_key(&seg.id)
-                            {
-                                self.carry_probe_segs.push(*seg);
-                            }
-                        }
-                    }
-                    if !self.carry_probe_segs.is_empty() {
+                    if stage_carry_probe(&m, &mut self.carry_probe_segs) {
                         carry_probe_retry = true;
                     } else if self.carry_rounds >= CARRY_ROUNDS || !self.cfg.writes.contains(&Namespace::LOCAL) {
                         refused = Some(StoreError::SweptUnder { key, segment });

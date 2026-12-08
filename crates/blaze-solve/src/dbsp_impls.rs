@@ -14,6 +14,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::DbspSolveStats;
 use crate::facts::{ImplHeader, ImplPolarity, ImplSet, Question, Read};
+use crate::guarded::{Guarded, guard};
 use crate::prefilter::{self, Columns, Fingerprint, WIDTH};
 use crate::term::{Def, FloatTy, IntTy, Shape, UintTy};
 
@@ -310,33 +311,31 @@ impl<'a> DropWith<Alloc<'a>> for Bucket {
 }
 
 #[blaze::linear]
-struct TraitImpls {
-    rows: OrderMap<SelfHeadKey, ZSet<ImplRow>>,
-    buckets: OrderMap<SelfHeadKey, Bucket>,
+struct TraitImpls<'storage> {
+    rows: OrderMap<SelfHeadKey, Guarded<'storage, ZSet<ImplRow>>>,
+    buckets: OrderMap<SelfHeadKey, Guarded<'storage, Bucket>>,
 }
 
-impl TraitImpls {
+impl<'storage> TraitImpls<'storage> {
     const fn new() -> Self {
         Self { rows: OrderMap::new(), buckets: OrderMap::new() }
     }
 
-    fn set_weight(&mut self, head: SelfHeadKey, row: ImplRow, weight: ZWeight) using alloc: Alloc<'_> {
+    fn set_weight(&mut self, head: SelfHeadKey, row: ImplRow, weight: ZWeight) using alloc: Alloc<'storage> {
         let entries = insert_if_absent(&mut self.rows, head, ZSet::new);
         entries.set_weight(row, weight);
-        if entries.is_empty()
-            && let Some(entries) = self.rows.swap_remove(&head)
-        {
-            entries.drop_with(alloc);
+        if entries.is_empty() {
+            let _ = self.rows.swap_remove(&head);
         }
     }
 
     fn append(&self, head: SelfHeadKey, rows: &mut Vec<ImplRow>) using alloc: Alloc<'_> {
         if let Some(bucket) = self.rows.get(&head) {
-            rows.extend_from_iter(bucket.entries().map(|entry| entry.key));
+            rows.extend_from_iter(bucket.0.entries().map(|entry| entry.key));
         }
     }
 
-    fn refresh(&mut self, head: SelfHeadKey, rows: &mut Vec<ImplRow>) using alloc: Alloc<'_> {
+    fn refresh(&mut self, head: SelfHeadKey, rows: &mut Vec<ImplRow>) using alloc: Alloc<'storage> {
         const INTS: [IntTy; 6] = [IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128, IntTy::Isize];
         const UINTS: [UintTy; 6] = [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128, UintTy::Usize];
         const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy::F128];
@@ -355,9 +354,7 @@ impl TraitImpls {
             _ => self.append(head, rows),
         }
         if rows.is_empty() {
-            if let Some(bucket) = self.buckets.swap_remove(&head) {
-                bucket.drop_with(alloc);
-            }
+            let _ = self.buckets.swap_remove(&head);
             // A query without its own matching heads shares the blanket view.
             return;
         }
@@ -371,34 +368,25 @@ impl TraitImpls {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for TraitImpls {
+impl<'a> DropWith<Alloc<'a>> for TraitImpls<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let Self { rows, buckets } = self;
-        drop_values(rows, alloc);
-        drop_values(buckets, alloc);
+        rows.drop_with(alloc);
+        buckets.drop_with(alloc);
     }
 }
 
-fn insert_if_absent<'m, K: Copy + Eq + Hash, V: for<'a> DropWith<Alloc<'a>>>(
-    map: &'m mut OrderMap<K, V>,
+// Store a teardown guard with each value so the map can safely replace or drop entries.
+fn insert_if_absent<'m, 'storage, K: Copy + Eq + Hash, #[blaze::linear] V: for<'a> DropWith<Alloc<'a>>>(
+    map: &'m mut OrderMap<K, Guarded<'storage, V>>,
     key: K,
     make: impl FnOnce() -> V,
-) -> &'m mut V using alloc: Alloc<'_> {
-    if !map.contains_key(&key)
-        && let Some(old) = map.insert(key, make())
-    {
-        old.drop_with(alloc);
+) -> &'m mut V using alloc: Alloc<'storage> {
+    if !map.contains_key(&key) {
+        let _ = map.insert(key, guard(make(), alloc));
     }
-    map.get_mut(&key).expect("key was inserted")
-}
-
-fn drop_values<K: Copy, V: for<'a> DropWith<Alloc<'a>>>(#[blaze::consumes] map: OrderMap<K, V>, alloc: Alloc<'_>) {
-    let mut map = map;
-    while let Some((_, value)) = map.pop() {
-        value.drop_with(alloc);
-    }
-    map.drop_with(alloc);
+    &mut map.get_mut(&key).expect("key was inserted").0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -408,17 +396,18 @@ enum Dependency {
 }
 
 /// Integrated impl rows, materialized query buckets and reverse cached-goal
-/// reads. All buffers use the allocator supplied to the mutating operation.
+/// reads. Mutating operations use the same storage allocator for the index's
+/// lifetime, and each guarded map value retains it for cleanup.
 #[blaze::linear]
-pub struct DbspImplIndex {
-    impls: OrderMap<TraitId, TraitImpls>,
+pub struct DbspImplIndex<'storage> {
+    impls: OrderMap<TraitId, Guarded<'storage, TraitImpls<'storage>>>,
     active_impls: Set<Def>,
-    readers: OrderMap<Dependency, OrderSet<u128>>,
-    trait_readers: OrderMap<TraitId, OrderMap<u128, usize>>,
-    reads: OrderMap<u128, OrderSet<Dependency>>,
+    readers: OrderMap<Dependency, Guarded<'storage, OrderSet<u128>>>,
+    trait_readers: OrderMap<TraitId, Guarded<'storage, OrderMap<u128, usize>>>,
+    reads: OrderMap<u128, Guarded<'storage, OrderSet<Dependency>>>,
 }
 
-impl DbspImplIndex {
+impl<'storage> DbspImplIndex<'storage> {
     pub const fn new() -> Self {
         Self {
             impls: OrderMap::new(),
@@ -432,9 +421,9 @@ impl DbspImplIndex {
     pub fn bucket_impls(&self, trait_id: TraitId, shape: Shape) -> ImplSet<'_> {
         if let Some(impls) = self.impls.get(&trait_id)
             && let Some(bucket) =
-                impls.buckets.get(&SelfHeadKey(shape)).or_else(|| impls.buckets.get(&SelfHeadKey::BLANKET))
+                impls.0.buckets.get(&SelfHeadKey(shape)).or_else(|| impls.0.buckets.get(&SelfHeadKey::BLANKET))
         {
-            return bucket.view();
+            return bucket.0.view();
         }
         // Empty query results share a digest even if another head of this trait
         // has rows. Inserting that first unrelated row cannot spoil a replay.
@@ -446,10 +435,10 @@ impl DbspImplIndex {
     }
 
     pub fn impl_weight(&self, trait_id: TraitId, head: SelfHeadKey, row: &ImplRow) -> ZWeight {
-        self.impls.get(&trait_id).and_then(|i| i.rows.get(&head)).map_or(0, |rows| rows.weight(row))
+        self.impls.get(&trait_id).and_then(|i| i.0.rows.get(&head)).map_or(0, |rows| rows.0.weight(row))
     }
 
-    pub fn record_goal(&mut self, digest: u128, reads: &[Read]) using alloc: Alloc<'_> {
+    pub fn record_goal(&mut self, digest: u128, reads: &[Read]) using alloc: Alloc<'storage> {
         self.retract_goal(digest);
         for read in reads {
             match read.question {
@@ -466,30 +455,27 @@ impl DbspImplIndex {
         }
     }
 
-    fn record_read(&mut self, digest: u128, dep: Dependency) using alloc: Alloc<'_> {
+    fn record_read(&mut self, digest: u128, dep: Dependency) using alloc: Alloc<'storage> {
         if insert_if_absent(&mut self.reads, digest, OrderSet::new).insert(dep) {
             self.apply_read_delta(digest, dep, 1);
         }
     }
 
-    pub fn retract_goal(&mut self, digest: u128) using alloc: Alloc<'_> {
+    pub fn retract_goal(&mut self, digest: u128) using alloc: Alloc<'storage> {
         if let Some(deps) = self.reads.swap_remove(&digest) {
-            for &dep in deps.iter() {
+            for &dep in deps.0.iter() {
                 self.apply_read_delta(digest, dep, -1);
             }
-            deps.drop_with(alloc);
         }
     }
 
-    fn apply_read_delta(&mut self, digest: u128, dep: Dependency, weight: ZWeight) using alloc: Alloc<'_> {
+    fn apply_read_delta(&mut self, digest: u128, dep: Dependency, weight: ZWeight) using alloc: Alloc<'storage> {
         if weight > 0 {
             insert_if_absent(&mut self.readers, dep, OrderSet::new).insert(digest);
         } else if let Some(readers) = self.readers.get_mut(&dep) {
-            readers.swap_remove(&digest);
-            if readers.is_empty()
-                && let Some(readers) = self.readers.swap_remove(&dep)
-            {
-                readers.drop_with(alloc);
+            readers.0.swap_remove(&digest);
+            if readers.0.is_empty() {
+                let _ = self.readers.swap_remove(&dep);
             }
         }
         if let Dependency::Bucket(trait_id, head) = dep {
@@ -498,29 +484,27 @@ impl DbspImplIndex {
         }
     }
 
-    fn apply_trait_read_delta(&mut self, change: ZEntry<GoalDepKey>) using alloc: Alloc<'_> {
+    fn apply_trait_read_delta(&mut self, change: ZEntry<GoalDepKey>) using alloc: Alloc<'storage> {
         let key = change.key;
         if change.weight > 0 {
             let readers = insert_if_absent(&mut self.trait_readers, key.trait_id, OrderMap::new);
             let count = readers.get(&key.goal_digest).copied().unwrap_or(0);
             let _ = readers.insert(key.goal_digest, count + 1);
         } else if let Some(readers) = self.trait_readers.get_mut(&key.trait_id) {
-            if let Some(count) = readers.get_mut(&key.goal_digest) {
+            if let Some(count) = readers.0.get_mut(&key.goal_digest) {
                 *count -= 1;
                 if *count == 0 {
-                    let _ = readers.swap_remove(&key.goal_digest);
+                    let _ = readers.0.swap_remove(&key.goal_digest);
                 }
             }
-            if readers.is_empty()
-                && let Some(readers) = self.trait_readers.swap_remove(&key.trait_id)
-            {
-                readers.drop_with(alloc);
+            if readers.0.is_empty() {
+                let _ = self.trait_readers.swap_remove(&key.trait_id);
             }
         }
     }
 
     pub fn apply_impl_delta(&mut self, delta: &[ImplChange], stats: &mut DbspSolveStats) -> Result<Set<u128>, ZSetError>
-    using alloc: Alloc<'_> {
+    using alloc: Alloc<'storage> {
         self.apply_impl_delta_with_plant(delta, DbspPlant::None, stats)
     }
 
@@ -534,7 +518,7 @@ impl DbspImplIndex {
         delta: &[ImplChange],
         plant: DbspPlant,
         stats: &mut DbspSolveStats,
-    ) -> Result<Set<u128>, ZSetError> using alloc: Alloc<'_> {
+    ) -> Result<Set<u128>, ZSetError> using alloc: Alloc<'storage> {
         let edits = delta
             .iter()
             .copied()
@@ -598,21 +582,19 @@ impl DbspImplIndex {
         let mut rows = LinearGuard::new(Vec::<ImplRow>::new(), move |v: Vec<ImplRow>| v.drop_with(alloc));
         for &trait_id in blankets.iter() {
             if let Some(impls) = self.impls.get(&trait_id) {
-                for &head in impls.buckets.keys().chain(impls.rows.keys()) {
+                for &head in impls.0.buckets.keys().chain(impls.0.rows.keys()) {
                     touched.insert((trait_id, head));
                 }
             }
         }
         for &(trait_id, head) in touched.iter() {
             if let Some(impls) = self.impls.get_mut(&trait_id) {
-                impls.refresh(head, &mut rows);
+                impls.0.refresh(head, &mut rows);
             }
         }
         for &(trait_id, _) in touched.iter() {
-            if self.impls.get(&trait_id).is_some_and(|impls| impls.rows.is_empty())
-                && let Some(impls) = self.impls.swap_remove(&trait_id)
-            {
-                impls.drop_with(alloc);
+            if self.impls.get(&trait_id).is_some_and(|impls| impls.0.rows.is_empty()) {
+                let _ = self.impls.swap_remove(&trait_id);
             }
         }
         stats.delta_impls_applied = applied;
@@ -629,11 +611,11 @@ impl DbspImplIndex {
         touched: &OrderSet<(TraitId, SelfHeadKey)>,
         blankets: &Set<TraitId>,
         headers: impl Iterator<Item = Def>,
-    ) -> Set<u128> using alloc: Alloc<'_> {
+    ) -> Set<u128> using alloc: Alloc<'storage> {
         let mut invalid = LinearGuard::new(Set::<u128>::new(), move |v: Set<u128>| v.drop_with(alloc));
         for &trait_id in blankets.iter() {
             self.invalidate_readers(&mut invalid, |index| {
-                index.trait_readers.get(&trait_id).and_then(|readers| readers.first()).map(|(&digest, _)| digest)
+                index.trait_readers.get(&trait_id).and_then(|readers| readers.0.first()).map(|(&digest, _)| digest)
             });
         }
         for &(trait_id, head) in touched.iter() {
@@ -649,11 +631,11 @@ impl DbspImplIndex {
     }
 
     fn first_reader(&self, dep: Dependency) -> Option<u128> {
-        self.readers.get(&dep).and_then(|readers| readers.first()).copied()
+        self.readers.get(&dep).and_then(|readers| readers.0.first()).copied()
     }
 
     fn invalidate_readers(&mut self, result: &mut Set<u128>, first: impl Fn(&Self) -> Option<u128>)
-    using alloc: Alloc<'_> {
+    using alloc: Alloc<'storage> {
         while let Some(digest) = first(self) {
             result.insert(digest);
             self.retract_goal(digest);
@@ -661,14 +643,14 @@ impl DbspImplIndex {
     }
 }
 
-impl<'a> DropWith<Alloc<'a>> for DbspImplIndex {
+impl<'a> DropWith<Alloc<'a>> for DbspImplIndex<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
         let Self { impls, active_impls, readers, trait_readers, reads } = self;
-        drop_values(impls, alloc);
+        impls.drop_with(alloc);
         active_impls.drop_with(alloc);
-        drop_values(readers, alloc);
-        drop_values(trait_readers, alloc);
-        drop_values(reads, alloc);
+        readers.drop_with(alloc);
+        trait_readers.drop_with(alloc);
+        reads.drop_with(alloc);
     }
 }

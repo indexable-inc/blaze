@@ -499,10 +499,21 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// Parallel twin of [`PlainPlace::put_parts`]: commits past [`COMMIT_BYTES`] through `par`,
     /// never splitting a root-staging transaction once root edits are pending.
     pub fn put_parts_par<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P) -> Result<(), PlaceError> {
+        self.stage_drive_parts(key, all_names_public, parts, par, false)
+    }
+
+    pub(crate) fn stage_drive_parts<P: Par>(&mut self, key: Key, all_names_public: bool, parts: &[&[u8]], par: &P, refresh: bool) -> Result<(), PlaceError> {
         if self.lent.uncommitted_bytes() > self.watermark {
             self.flush_intermediate_par(par)?;
         }
-        self.lent.put_parts(&CasKey(key.0), self.namespace(all_names_public), ReservedTag::Drive.tag(), parts)?;
+        let key = CasKey(key.0);
+        let namespace = self.namespace(all_names_public);
+        let tag = ReservedTag::Drive.tag();
+        if refresh {
+            self.lent.refresh_parts(&key, namespace, tag, parts)?;
+        } else {
+            self.lent.put_parts(&key, namespace, tag, parts)?;
+        }
         Ok(())
     }
 

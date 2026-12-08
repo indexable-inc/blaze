@@ -51,7 +51,7 @@ fn controls_detect_wrong_closure_capture() {
 #[test]
 fn closure_capture_loans_and_moves_are_checked() {
     use crate::{Error, evaluate};
-    use blaze_own::{Heap, LinearGuard};
+    use blaze_own::Heap;
 
     let mutable = "fn fixture(mut x: i64) -> i64 { let mut f = |n| { x = x + n; x }; f(2); f(3) }";
     assert_eq!(evaluate(mutable, &[10]).expect("exclusive capture").value, 15);
@@ -65,12 +65,10 @@ fn closure_capture_loans_and_moves_are_checked() {
     let shared = "fn fixture(mut x: i64) -> i64 { let f = |n| x + n; x = 1; f(0) }";
     let alloc = Heap::process().alloc();
     let stage_a = compile_fixture(shared).expect("shared capture");
-    let error = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
-        .map(crate::guard_air).err().expect("reject conflicting loan");
+    let error = crate::expect_lower_error(stage_a, alloc, "reject conflicting loan");
     assert!(error.describe(alloc, |error| matches!(error, Error::BorrowConflict { .. })));
     let moved = "fn fixture(mut x: i64) -> i64 { let r = &mut x; let f = move |n| *r + n; *r + f(0) }";
     let stage_a = compile_fixture(moved).expect("moved capture");
-    let error = with alloc = alloc { LinearGuard::dismiss(stage_a).lower() }
-        .map(crate::guard_air).err().expect("reject used move");
+    let error = crate::expect_lower_error(stage_a, alloc, "reject used move");
     assert!(error.describe(alloc, |error| matches!(error, Error::Uninitialized { .. })));
 }

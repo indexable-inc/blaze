@@ -15,7 +15,7 @@ use blaze_zir::{
 };
 
 fn guarded<T: DropWith<Alloc<'static>>>(
-    value: T, alloc: Alloc<'static>,
+    #[blaze::consumes] value: T, alloc: Alloc<'static>,
 ) -> LinearGuard<T, impl FnOnce(T)> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
@@ -93,7 +93,8 @@ fn causal_source(edit: Option<(&str, &str, &str)>) -> FixedString<32768> {
 fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() {
     let alloc = blaze_own::testing::heap().alloc();
     let source = causal_source(None);
-    let old = guarded(parse(&source, alloc).expect("500 valid items"), alloc);
+    let Ok(old) = parse(&source, alloc) else { panic!("expected 500 valid items") };
+    let old = guarded(old, alloc);
     let old_bytes = blaze_format::to_bytes(&*old, blaze_format::Own(alloc));
     let old = old.view();
     assert_eq!(old.item_kind.len(), 500);
@@ -101,7 +102,8 @@ fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() {
     let mut moved_source = FixedString::<32768>::new();
     prefix(&mut moved_source, 100);
     moved_source.write_str(&source).unwrap();
-    let moved = guarded(parse(&moved_source, alloc).expect("shifted source"), alloc);
+    let Ok(moved) = parse(&moved_source, alloc) else { panic!("expected valid shifted source") };
+    let moved = guarded(moved, alloc);
     let moved_bytes = blaze_format::to_bytes(&*moved, blaze_format::Own(alloc));
     let moved = moved.view();
     let plan = guarded(with alloc = alloc { verify_early_cutoff(old, moved) }, alloc);
@@ -128,7 +130,8 @@ fn causal_500_item_file_line1_edit_and_body_only_and_exported_sig() {
         ("f_250", "pub fn f_250() -> u64", "250", ItemCutoff::SignatureChanged),
     ] {
         let edited = causal_source(Some((name, head, body)));
-        let file = guarded(parse(&edited, alloc).expect("valid edit"), alloc);
+        let Ok(file) = parse(&edited, alloc) else { panic!("expected a valid edit") };
+        let file = guarded(file, alloc);
         let new = file.view();
         let plan = guarded(with alloc = alloc { verify_early_cutoff(old, new) }, alloc);
         let mut expected = unchanged(499);

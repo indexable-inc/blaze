@@ -401,7 +401,7 @@ pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Resul
 /// Safely reads an arbitrary host file from offset 0 to EOF into slot 0 of `pool`, invoking
 /// `on_chunk` for each non-empty chunk without `mmap` aliasing hazards (works on Linux, macOS,
 /// and Windows; retries `EINTR`/`EAGAIN` up to `MAX_SHORT_IO_RETRIES`).
-#[blaze::noalloc]
+/// The callback may allocate, for example to append the chunks to an owned buffer.
 pub fn read_host_file_chunked(
     path: &[u8],
     pool: &mut FixedSlabPool,

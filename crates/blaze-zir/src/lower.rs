@@ -338,7 +338,7 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     }
     // Rendered expansions hand the projected rows from this scratch directly to their
     // consumer. Persisting a second copy of those same rows would do no work for that path.
-    if let Some(surface) = surface && !file.rendered_expansion {
+    let mut file = if let Some(surface) = surface && !file.rendered_expansion {
         let text = core::str::from_utf8(&file.strings[..file.source_len as usize]).expect("source UTF-8");
         let id = blaze_ids::ContentId::of(crate::FILE_ITEMS_DOMAIN, text.as_bytes());
         let encoded = match surface.to_file_items(text, id, alloc) {
@@ -352,14 +352,18 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         file.surface_names.extend_from_iter((0..surface.len()).map(|index| {
             surface.names_digest(blaze_surface::ItemIndex(index as u32)).0
         }));
-        match blaze_surface::OwnedFileItems::copy_from(&encoded) {
-            Ok(encoded) => file.surface_record = Some(encoded),
+        let record = match blaze_surface::OwnedFileItems::copy_from(&encoded) {
+            Ok(record) => record,
             Err(error) => {
                 file.drop_with(alloc);
                 return Err(ParseError::SurfaceRecord(error));
             }
-        }
-    }
+        };
+        file.surface_record.drop_with(alloc);
+        ZirFile { surface_record: Some(record), ..file }
+    } else {
+        file
+    };
     finish_spans(&mut file, spans);
     crate::fingerprint::compute_file_fingerprints_with::<crate::fingerprint::CanonicalPolicy>(&mut file);
     Ok(file)

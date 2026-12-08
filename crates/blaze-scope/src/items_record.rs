@@ -3923,7 +3923,7 @@ extern "system" { pub fn host_call(); }
 
     #[test]
     fn sans_io_intervals_match_prefix_lexing_at_every_boundary() {
-        use super::{enclosing_block_has_sans_io, guard, sans_io::SansIoFileIndex};
+        use super::{enclosing_block_has_sans_io, guard, sans_io::{DEPTH_LIMIT, SansIoFileIndex}};
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.bump().alloc();
@@ -3937,8 +3937,8 @@ extern "system" { pub fn host_call(); }
         "###;
         let deep = std::format!(
             "{}{{ #![blaze::sans_io] at_limit }}{{ {{ #![blaze::sans_io] past_limit }} {}",
-            "{".repeat(sans_io::DEPTH_LIMIT - 1),
-            "}".repeat(sans_io::DEPTH_LIMIT),
+            "{".repeat(DEPTH_LIMIT - 1),
+            "}".repeat(DEPTH_LIMIT),
         );
         for text in [chars, deep.as_str(), "{ #![blaze::sans_io] }", "{ #![bad[ } { #![blaze::sans_io] }"] {
             with alloc = alloc {

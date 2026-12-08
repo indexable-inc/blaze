@@ -4400,7 +4400,7 @@ fn run_commit_meter_case(seed: u64, plant: Plant) -> Result<(), String> {
         lent_bufs.push((k, v));
     }
     let lent_recs: blaze_own::Vec<LentRecord<'_>, &blaze_mem::Frame> = blaze_own::Vec::from_iter_in(
-        lent_bufs.iter().map(|(k, v)| LentRecord { key: *k, namespace: Namespace::LOCAL, tag: TAG, bytes: v.as_slice(), crc: record_crc(&k.0, TAG, v) }),
+        lent_bufs.iter().map(|(k, v)| LentRecord { key: *k, namespace: Namespace::LOCAL, tag: TAG, bytes: v.as_slice(), crc: record_crc(&k.0, TAG, v), refresh: false }),
         &root,
     );
     for (k, v) in &lent_bufs {

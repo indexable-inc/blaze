@@ -203,7 +203,7 @@ fn map_rendered_inputs(
     }
 
     let mut first = 0;
-    for range in &file.token_ranges {
+    for range in file.token_ranges.iter() {
         while places.get(first).is_some_and(|&(_, end, _)| end <= range.start) {
             first += 1;
         }
@@ -243,7 +243,7 @@ using alloc: Alloc<'_> {
     if file.token_inputs.len() == file.origin_map.len()
         && file.token_inputs.iter().enumerate().all(|(word, range)| range.start as usize == word && range.len() == 1)
     {
-        core::mem::replace(&mut file.token_inputs, blaze_own::cap::Vec::new()).drop_with(alloc);
+        file.token_inputs.clear_and_free();
     }
     Ok(())
 }

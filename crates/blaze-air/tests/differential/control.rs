@@ -142,7 +142,8 @@ fn match_case(
         let field = operand(&air, payload, 1);
         air.extra[field] = 0;
     }
-    with_record(MATCH, &lower_in_place(MATCH, air)?, |air| {
+    let lowered = lower_in_place(MATCH, air)?;
+    with_record(MATCH, &lowered, |air| {
         let alloc = Heap::process().alloc();
         let proof = with alloc = alloc { air.verify() }
             .map_err(|why| reject_air("verify match", MATCH, why))?;
@@ -303,7 +304,8 @@ fn question_case(
     let mut air = compile_fixture(source)?;
     track_fixture_locals(&mut air);
     plant_question(&mut air, plant);
-    with_record(source, &lower_in_place(source, air)?, |air| {
+    let lowered = lower_in_place(source, air)?;
+    with_record(source, &lowered, |air| {
         let alloc = Heap::process().alloc();
         let proof = with alloc = alloc { air.verify() }
             .map_err(|why| reject_air("verify question", source, why))?;

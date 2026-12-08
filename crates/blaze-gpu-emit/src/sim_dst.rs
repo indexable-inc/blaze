@@ -278,23 +278,37 @@ fn dst_gpu_air_kernels_verify_spirv_and_cpu_oracle() {
             emit_wgsl(&module, safe.verified(), gpu, opts, &alloc).unwrap().free(&alloc);
             let portable_safe =
                 verify_safe_gpu_air(&module, &verified, portable, policy, &alloc).unwrap();
+            let ptx_error = match emit_ptx(
+                &module,
+                &verified,
+                gpu,
+                PtxEmitOpts::new().with_target(PtxTarget::Sm90a),
+                &alloc,
+            ) {
+                Ok(ptx) => {
+                    ptx.free(&alloc);
+                    panic!("PTX unexpectedly accepted CuTe tile storage");
+                }
+                Err(error) => error,
+            };
             assert!(matches!(
-                emit_ptx(
-                    &module,
-                    &verified,
-                    gpu,
-                    PtxEmitOpts::new().with_target(PtxTarget::Sm90a),
-                    &alloc
-                ),
-                Err(LowerGpuError::UnsupportedOperation {
+                ptx_error,
+                LowerGpuError::UnsupportedOperation {
                     what: "PTX: CuTe tile storage is unsupported"
-                })
+                }
             ));
+            let spirv_error = match emit_spirv(&module, &verified, gpu, opts, &alloc) {
+                Ok(spirv) => {
+                    spirv.free(&alloc);
+                    panic!("SPIR-V unexpectedly accepted CuTe tile storage");
+                }
+                Err(error) => error,
+            };
             assert!(matches!(
-                emit_spirv(&module, &verified, gpu, opts, &alloc),
-                Err(LowerGpuError::UnsupportedOperation {
+                spirv_error,
+                LowerGpuError::UnsupportedOperation {
                     what: "SPIR-V: CuTe tile storage is unsupported"
-                })
+                }
             ));
             for target in [PtxTarget::Sm90a, PtxTarget::Sm100a] {
                 let ptx = emit_ptx(

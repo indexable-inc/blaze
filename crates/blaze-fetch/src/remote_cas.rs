@@ -11,7 +11,7 @@ use core::cmp::Ordering;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, UnmanagedVec};
 
 use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
 

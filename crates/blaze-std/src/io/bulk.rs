@@ -15,6 +15,7 @@ pub mod sim;
 #[cfg(test)]
 mod tests;
 
+use blaze_sys::Errno;
 pub use blaze_sys::bulk_io::{
     AtomicBulkStats, BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader,
     BulkStats, BulkWriter, DisjointWrite, FixedSlabPool, FixedSlabPoolOpts, FixedSliceWrite,

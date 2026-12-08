@@ -1461,8 +1461,8 @@ fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
             }
             if live_ans {
                 let base = (g as u32) * 100;
-                if check.get(&key(5001 + base)).expect("read p0").is_none()
-                    || check.get(&key(5002 + base)).expect("read p1").is_none()
+                if check.get(&key(5001 + base)).is_none()
+                    || check.get(&key(5002 + base)).is_none()
                 {
                     dangling_pages += 1;
                 }

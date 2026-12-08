@@ -4033,7 +4033,7 @@ impl<'id> TextEmitPlan<'id> {
 
         for v in self.veneers.iter() {
             let words = [
-                adrp(STUB_ADRP_X16, v.at, v.target_addr, v.symbol)?,
+                adrp(STUB_ADRP_X16, v.at, v.target_addr, v.symbol).map_err(ExportError::from)?,
                 add_lo12(VENEER_ADD_X16, v.target_addr), BR_X16, NOP,
             ];
             let mut bytes = [0; 16];
@@ -4117,7 +4117,7 @@ impl<'id> TextEmitPlan<'id> {
         }
 
         let num_parts = part_fn_ranges.len();
-        let mut part_results = CapVec::from_elem(None, num_parts);
+        let mut part_results = CapVec::from_elem(None::<Result<(), ExportError>>, num_parts);
         let splits_slice = splits.as_slice();
         let ranges_slice = part_fn_ranges.as_slice();
 

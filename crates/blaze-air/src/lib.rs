@@ -563,20 +563,26 @@ impl DropWith<Alloc<'_>> for Value {
 }
 
 fn clear_slot(slot: &mut Option<Value>, alloc: Alloc<'_>) {
-    if let Some(value) = slot.take() {
+    if let Some(value) = blaze_own::take_option(slot) {
         value.drop_with(alloc);
+    }
+}
+
+fn store_slot(slot: &mut Option<Value>, #[blaze::consumes] value: Value, alloc: Alloc<'_>) {
+    if let Some(old) = blaze_own::replace_linear(slot, Some(value)) {
+        old.drop_with(alloc);
     }
 }
 
 fn indexed_place(slots: &[Option<Value>], generations: &[u64], place: usize, index: usize, inst: usize)
     -> Result<(usize, usize), Error>
 {
-    let value = slots.get(place).and_then(Option::as_ref).ok_or(Error::Operand { inst })?;
+    let value = slots.get(place).and_then(Option::as_ref).ok_or_else(|| Error::Operand { inst })?;
     let (base, offset, len) = match value {
         Value::Array(values) => (place, 0, values.len()),
         Value::Local { .. } => {
             let (base, range) = value.local(slots, generations, inst)?;
-            let (start, end) = range.ok_or(Error::Type { inst })?;
+            let (start, end) = range.ok_or_else(|| Error::Type { inst })?;
             match slots[base].as_ref() {
                 Some(Value::Array(values)) if start <= end && end <= values.len() =>
                     (base, start, end - start),
@@ -609,14 +615,18 @@ impl VerifiedAir<'_, StageB> {
             return Err(Error::Type { inst: 0 });
         }
         let mut values = Vec::with_capacity(f.ops.len());
-        values.extend_from_iter((0..f.ops.len()).map(|_| Value::Scalar(0)));
+        for _ in 0..f.ops.len() {
+            values.push(Value::Scalar(0));
+        }
         let mut values = LinearGuard::new(values, |values: Vec<Value>| {
             values.drop_with_alloc_elems(alloc);
         });
         let mut slots = Vec::with_capacity(f.places.len());
-        slots.extend_from_iter((0..f.places.len()).map(|_| None));
+        for _ in 0..f.places.len() {
+            slots.push(None);
+        }
         let mut slots = LinearGuard::new(slots, |mut slots: Vec<Option<Value>>| {
-            for slot in slots.iter_mut() {
+            for slot in slots.as_mut_slice() {
                 clear_slot(slot, alloc);
             }
             slots.drop_with(alloc);
@@ -656,7 +666,7 @@ impl VerifiedAir<'_, StageB> {
                     let Value::Enum { fields, .. } = &values[a[0] as usize] else {
                         return Err(Error::Type { inst: pc });
                     };
-                    let &(ty, value) = fields.get(a[1] as usize).ok_or(Error::Bounds { inst: pc })?;
+                    let &(ty, value) = fields.get(a[1] as usize).ok_or_else(|| Error::Bounds { inst: pc })?;
                     if ty != f.tys[pc] { return Err(Error::Type { inst: pc }); }
                     Some(Value::Scalar(value))
                 }
@@ -671,10 +681,10 @@ impl VerifiedAir<'_, StageB> {
                     } else {
                         binary(op, lhs, rhs)
                     };
-                    Some(Value::Scalar(value.ok_or(Error::Arithmetic { inst: pc })?))
+                    Some(Value::Scalar(value.ok_or_else(|| Error::Arithmetic { inst: pc })?))
                 }
                 Op::Neg => Some(Value::Scalar(
-                    values[a[0] as usize].scalar(pc)?.checked_neg().ok_or(Error::Arithmetic { inst: pc })?,
+                    values[a[0] as usize].scalar(pc)?.checked_neg().ok_or_else(|| Error::Arithmetic { inst: pc })?,
                 )),
                 Op::Not => Some(Value::Scalar(if f.tys[pc] == Ty::Bool {
                     i64::from(values[a[0] as usize].scalar(pc)? == 0)
@@ -683,18 +693,18 @@ impl VerifiedAir<'_, StageB> {
                 })),
                 Op::Load => Some(
                     slots[a[0] as usize].as_ref()
-                        .ok_or(Error::Uninitialized { inst: pc, place: a[0] })?.clone_in(),
+                        .ok_or_else(|| Error::Uninitialized { inst: pc, place: a[0] })?.clone_in(),
                 ),
                 Op::Take => {
                     generations[a[0] as usize] += 1;
-                    Some(slots[a[0] as usize]
-                        .take()
-                        .ok_or(Error::Uninitialized { inst: pc, place: a[0] })?)
+                    let Some(value) = blaze_own::take_option(&mut slots[a[0] as usize]) else {
+                        return Err(Error::Uninitialized { inst: pc, place: a[0] });
+                    };
+                    Some(value)
                 }
                 Op::Store => {
                     let value = values[a[1] as usize].clone_in();
-                    clear_slot(&mut slots[a[0] as usize], alloc);
-                    slots[a[0] as usize] = Some(value);
+                    store_slot(&mut slots[a[0] as usize], value, alloc);
                     None
                 }
                 Op::Address | Op::RawAddress => Some(Value::Local {
@@ -704,14 +714,13 @@ impl VerifiedAir<'_, StageB> {
                 Op::Read | Op::RawRead => {
                     let (place, range) = values[a[0] as usize].local(&slots, &generations, pc)?;
                     if range.is_some() { return Err(Error::Type { inst: pc }); }
-                    Some(Value::Scalar(slots[place].as_ref().ok_or(Error::Operand { inst: pc })?.scalar(pc)?))
+                    Some(Value::Scalar(slots[place].as_ref().ok_or_else(|| Error::Operand { inst: pc })?.scalar(pc)?))
                 }
                 Op::Write | Op::RawWrite => {
                     let (place, range) = values[a[0] as usize].local(&slots, &generations, pc)?;
                     if range.is_some() { return Err(Error::Type { inst: pc }); }
                     let value = values[a[1] as usize].scalar(pc)?;
-                    clear_slot(&mut slots[place], alloc);
-                    slots[place] = Some(Value::Scalar(value));
+                    store_slot(&mut slots[place], Value::Scalar(value), alloc);
                     None
                 }
                 Op::ArrayEmpty => Some(Value::Array(Vec::new())),
@@ -755,12 +764,12 @@ impl VerifiedAir<'_, StageB> {
                     Some(Value::Local { place: a[0] as usize, generation: generations[a[0] as usize], range: Some((start, end)) })
                 }
                 Op::Len => {
-                    let value = slots[a[0] as usize].as_ref().ok_or(Error::Operand { inst: pc })?;
+                    let value = slots[a[0] as usize].as_ref().ok_or_else(|| Error::Operand { inst: pc })?;
                     let len = match value {
                         Value::Array(array) => array.len(),
                         Value::Local { .. } => {
                             let (_, range) = value.local(&slots, &generations, pc)?;
-                            let (start, end) = range.ok_or(Error::Type { inst: pc })?;
+                            let (start, end) = range.ok_or_else(|| Error::Type { inst: pc })?;
                             end - start
                         }
                         _ => return Err(Error::Type { inst: pc }),
@@ -777,7 +786,7 @@ impl VerifiedAir<'_, StageB> {
                 }
                 Op::Drop => {
                     generations[a[0] as usize] += 1;
-                    if let Some(value) = slots[a[0] as usize].take() {
+                    if let Some(value) = blaze_own::take_option(&mut slots[a[0] as usize]) {
                         value.drop_with(alloc);
                         if let Some(id) = f.places[a[0] as usize].drop_id {
                             drops.push(id);

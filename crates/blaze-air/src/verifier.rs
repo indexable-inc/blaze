@@ -105,7 +105,7 @@ using alloc: Alloc<'_> {
         if f.data[i] as usize != offset {
             return Err(Error::Operand { inst: i });
         }
-        offset = offset.checked_add(op.arity()).ok_or(Error::Operand { inst: i })?;
+        offset = offset.checked_add(op.arity()).ok_or_else(|| Error::Operand { inst: i })?;
         if offset > f.extra.len() {
             return Err(Error::Operand { inst: i });
         }
@@ -135,7 +135,9 @@ using alloc: Alloc<'_> {
         Vec::with_capacity(nb),
         move |preds: Vec<Vec<usize>>| preds.drop_with_alloc_elems(alloc),
     );
-    preds.extend_from_iter((0..nb).map(|_| Vec::new()));
+    for _ in 0..nb {
+        preds.push(Vec::new());
+    }
     for block in 0..nb {
         let end = f.block_starts.get(block + 1).copied().map_or(n, |i| i as usize);
         for dest in successors(f, end - 1) {
@@ -161,7 +163,7 @@ using alloc: Alloc<'_> {
             break;
         }
     }
-    let cells = nb.checked_mul(nb).ok_or(Error::Columns)?;
+    let cells = nb.checked_mul(nb).ok_or_else(|| Error::Columns)?;
     let mut dom = scratch(Vec::from_elem(true, cells), alloc);
     dom[..nb].fill(false);
     dom[0] = true;
@@ -289,7 +291,7 @@ using alloc: Alloc<'_> {
                 if f.tys[i] != Ty::Array(a[1]) || f.tys[a[0] as usize] != Ty::I64 { return Err(bad_type()); }
             }
             Op::Index | Op::SetIndex | Op::Slice | Op::Len => {
-                let place = f.places.get(a[0] as usize).ok_or(Error::Operand { inst: i })?;
+                let place = f.places.get(a[0] as usize).ok_or_else(|| Error::Operand { inst: i })?;
                 if !matches!(place.ty, Ty::Array(_) | Ty::Slice | Ty::MutSlice) { return Err(bad_type()); }
                 for value in if op == Op::Len { &a[1..1] } else if op == Op::Slice { &a[1..] } else { &a[1..2] } {
                     if !matches!(f.tys[*value as usize], Ty::I64 | Ty::U64) { return Err(bad_type()); }
@@ -333,7 +335,7 @@ using alloc: Alloc<'_> {
             | Op::StorageLive
             | Op::Dead
             | Op::StorageDead => {
-                let place = f.places.get(a[0] as usize).ok_or(Error::Operand { inst: i })?;
+                let place = f.places.get(a[0] as usize).ok_or_else(|| Error::Operand { inst: i })?;
                 match op {
                     Op::Load | Op::LoadPlace | Op::Take | Op::MovePlace => {
                         if f.tys[i] != place.ty {
@@ -484,8 +486,8 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
     }
     // Backward reference liveness includes local slots, so taking a reference
     // and reading it after a write keeps the loan live across that write.
-    let width = n.checked_add(f.places.len()).ok_or(Error::Columns)?;
-    let cells = n.checked_mul(width).ok_or(Error::Columns)?;
+    let width = n.checked_add(f.places.len()).ok_or_else(|| Error::Columns)?;
+    let cells = n.checked_mul(width).ok_or_else(|| Error::Columns)?;
     let mut live = scratch(Vec::from_elem(false, cells), alloc);
     let mut set = scratch(Vec::from_elem(false, width), alloc);
     loop {
@@ -546,17 +548,19 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
             }
         });
     });
-    states.extend_from_iter((0..n).map(|_| None));
-    states[0] = Some(State {
+    states.push(Some(State {
         initialized: Vec::from_elem(false, f.places.len()),
         assigned: Vec::from_elem(false, f.places.len()),
         unsafe_depth: 0,
-    });
+    }));
+    for _ in 1..n {
+        states.push(None);
+    }
     let mut pending = scratch(Vec::from_slice(&[0usize]), alloc);
     let mut loans = scratch(Vec::new(), alloc);
     while let Some(i) = pending.pop() {
         let mut state = LinearGuard::new(
-            states[i].as_ref().ok_or(Error::Operand { inst: i })?.clone_in(),
+            states[i].as_ref().ok_or_else(|| Error::Operand { inst: i })?.clone_in(),
             move |state: State| state.drop_with(alloc),
         );
         let a = f.operands(i);
@@ -564,10 +568,10 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
         match op {
             Op::UnsafeEnter => {
                 state.unsafe_depth = state.unsafe_depth.checked_add(1).filter(|depth| *depth as usize <= n)
-                    .ok_or(Error::Unsafe { inst: i })?;
+                    .ok_or_else(|| Error::Unsafe { inst: i })?;
             }
             Op::UnsafeExit => {
-                state.unsafe_depth = state.unsafe_depth.checked_sub(1).ok_or(Error::Unsafe { inst: i })?;
+                state.unsafe_depth = state.unsafe_depth.checked_sub(1).ok_or_else(|| Error::Unsafe { inst: i })?;
             }
             Op::RawRead | Op::RawWrite if state.unsafe_depth == 0 => return Err(Error::Unsafe { inst: i }),
             _ => (),
@@ -593,14 +597,14 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
             }
             Op::Address | Op::BorrowPlace | Op::RawAddress | Op::Slice => Some((a[0], f.tys[i].exclusive(), None)),
             Op::Read | Op::Write | Op::RawRead | Op::RawWrite => {
-                let origin = origins[a[0] as usize].ok_or(Error::Operand { inst: i })?;
+                let origin = origins[a[0] as usize].ok_or_else(|| Error::Operand { inst: i })?;
                 Some((f.operands(origin)[0], matches!(op, Op::Write | Op::RawWrite), Some(origin)))
             }
             Op::Index | Op::SetIndex | Op::Len => {
                 let place = a[0] as usize;
                 if !state.initialized[place] { return Err(Error::Uninitialized { inst: i, place: a[0] }); }
                 if is_ref(f.places[place].ty) {
-                    let origin = slot_origins[place].ok_or(Error::Operand { inst: i })?;
+                    let origin = slot_origins[place].ok_or_else(|| Error::Operand { inst: i })?;
                     Some((f.operands(origin)[0], op == Op::SetIndex, Some(origin)))
                 } else { Some((a[0], op == Op::SetIndex, None)) }
             }
@@ -660,9 +664,12 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
             _ => (),
         }
         for dest in successors(f, i) {
-            match &mut states[dest] {
+            let slot = &mut states[dest];
+            match slot {
                 None => {
-                    states[dest] = Some(state.clone_in());
+                    if let Some(old) = blaze_own::replace_linear(slot, Some(state.clone_in())) {
+                        old.drop_with(alloc);
+                    }
                     pending.push(dest);
                 }
                 Some(old) => {
@@ -683,6 +690,14 @@ mod tests {
     use crate::{StageB, compiler::fixture};
 
     const SOURCE: &str = "fn f() -> i64 { let mut a = [1, 2]; let b = [3; 2]; a[0] = b[1]; { let s = &mut a[..]; s[0] = 4; } let mut x = a[0]; let p = (&mut x) as *mut i64; unsafe { *p = 5; *p } }";
+
+    fn reject(f: &AirFunc<crate::StageB>, alloc: Alloc<'_>) -> Error {
+        let result = with alloc = alloc { f.verify() };
+        match result {
+            Err(error) => error,
+            Ok(_) => panic!("expected verification to fail"),
+        }
+    }
 
     fn stage_b<'a>(
         alloc: Alloc<'a>,
@@ -724,7 +739,7 @@ mod tests {
                 let start = f.data[i] as usize;
                 f.extra[start + operand] = u32::MAX;
                 assert!(
-                    matches!(f.verify(), Err(Error::Operand { .. })),
+                    reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Operand { .. })),
                     "{op:?} operand {operand}"
                 );
             }
@@ -742,7 +757,7 @@ mod tests {
                 let start = f.data[i] as usize;
                 f.extra[start + operand] = i as u32;
                 assert!(
-                    matches!(f.verify(), Err(Error::Dominance { .. } | Error::Operand { .. })),
+                    reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Dominance { .. } | Error::Operand { .. })),
                     "{op:?}"
                 );
             }
@@ -758,7 +773,7 @@ mod tests {
                 let i = f.ops.iter().position(|candidate| *candidate == op)
                     .expect("operation exists");
                 f.tys[i] = Ty::Array(99);
-                assert!(matches!(f.verify(), Err(Error::Type { .. })), "{op:?}");
+                assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Type { .. })), "{op:?}");
             }
             for op in [Op::Index, Op::SetIndex, Op::Slice] {
                 let mut f = stage_b(alloc);
@@ -766,19 +781,19 @@ mod tests {
                     .expect("operation exists");
                 let start = f.data[i] as usize;
                 f.extra[start] = u32::MAX;
-                assert!(matches!(f.verify(), Err(Error::Operand { .. })), "{op:?}");
+                assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Operand { .. })), "{op:?}");
             }
             let mut f = stage_b(alloc);
             let i = f.ops.iter().position(|op| *op == Op::SetIndex).expect("indexed write");
             let place = f.operands(i)[0] as usize;
             f.places[place].mutable = false;
-            assert!(matches!(f.verify(), Err(Error::Immutable { .. })));
+            assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Immutable { .. })));
 
             let mut f = stage_b(alloc);
             let i = f.ops.iter().position(|op| *op == Op::ArrayAppend).expect("append");
             let element = f.operands(i)[1] as usize;
             f.tys[element] = Ty::U64;
-            assert!(matches!(f.verify(), Err(Error::Type { .. })));
+            assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Type { .. })));
         }
     }
 
@@ -789,12 +804,12 @@ mod tests {
             let mut f = stage_b(alloc);
             let enter = f.ops.iter().position(|op| *op == Op::UnsafeEnter).expect("unsafe entry");
             f.ops[enter] = Op::Nop;
-            assert!(matches!(f.verify(), Err(Error::Unsafe { .. })));
+            assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Unsafe { .. })));
 
             let mut f = stage_b(alloc);
             let read = f.ops.iter().position(|op| *op == Op::RawRead).expect("raw read");
             f.ops[read] = Op::Read;
-            assert!(matches!(f.verify(), Err(Error::Type { .. })));
+            assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Type { .. })));
 
             let mut f = stage_b(alloc);
             let slice = f.ops.iter().position(|op| *op == Op::Slice).expect("slice");
@@ -804,7 +819,7 @@ mod tests {
                     place.ty = Ty::Slice;
                 }
             }
-            assert!(matches!(f.verify(), Err(Error::Type { .. })));
+            assert!(reject(&f, alloc).describe(alloc, |error| matches!(error, Error::Type { .. })));
 
             for source in [
                 "fn f() -> i64 { let p: *const i64; { let x = 1; p = &raw const x; } unsafe { *p } }",
@@ -812,12 +827,17 @@ mod tests {
                 "fn f() -> i64 { let x = 1; let y = 2; let mut p = &raw const x; p = &raw const y; unsafe { *p } }",
             ] {
                 let a = fixture(source).expect("lifetime source compiles");
-                assert!(
-                    matches!(a.lower(), Err(
-                        Error::BorrowConflict { .. } | Error::Uninitialized { .. } | Error::Type { .. }
-                    )),
-                    "{source}"
-                );
+                let error = match a.lower() {
+                    Err(error) => error,
+                    Ok(stage_b) => {
+                        stage_b.drop_with(alloc);
+                        panic!("{source}: expected lowering to fail");
+                    }
+                };
+                assert!(error.describe(alloc, |error| matches!(
+                    error,
+                    Error::BorrowConflict { .. } | Error::Uninitialized { .. } | Error::Type { .. }
+                )), "{source}");
             }
         }
     }
