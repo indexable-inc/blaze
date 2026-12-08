@@ -987,14 +987,14 @@ pub(crate) fn probe_direct_mmap_for_start<D: Driver>(
     if today_head.line.form == EntryForm::Comptime {
         return None;
     }
-    let img_key = crate::boot_image::ImageKey::full(
+    let img_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
         &today.certificate,
         today_head,
         held_bytes,
         geom,
         builder.isa,
         native_library,
-    );
+    ));
     let meta = load_warm_launch_meta(lent, img_key)?;
     // Ensure the actual `BZBI01` image record is still live in CAS.
     let img_ptr = img_key.ptr_key();
@@ -1289,14 +1289,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 if today_head.line.form != EntryForm::Comptime
                     && let (Some(geom), Some(held_bytes)) = (boot_geom, held)
                 {
-                    let img_key = crate::boot_image::ImageKey::full(
+                    let img_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
                         &today.certificate,
                         today_head,
                         held_bytes,
                         geom,
                         builder.isa,
                         native_library,
-                    );
+                    ));
                     let current_identity = blaze_run::warm_reuse::WarmImageIdentity {
                         target_abi_digest: warm_target_abi_digest(
                             builder.isa,
@@ -1378,6 +1378,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         &mut lazy,
                                         row.symbol.0,
                                         opt_bytes,
+                                        |target| base_keys.contains_key(&target.0),
                                         frame,
                                         &mut val_scratch,
                                     ) {
@@ -1569,14 +1570,21 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             overlay_hash.part(&code.symbol.0).part(&code.key.0.0).part(&code.record.0);
                         }
                         let overlay_tag = overlay_hash.finish();
-                        let overlay_key = crate::boot_image::ImageKey::full(
+                        let overlay_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
                             &today.certificate,
                             fresh_head,
                             &overlay_tag.0,
                             geom,
                             builder.isa,
                             native_library,
-                        );
+                        ));
+                        let mut base_keys: ByHash<[u8; 32], (), Alloc<'_>> =
+                            ByHash::with_capacity_in(combined_owned.len() + unchanged_ws.len(), alloc);
+                        for code in combined_owned.iter().map(|og| og.code)
+                            .chain(unchanged_ws.iter().map(|(og, _)| og.code))
+                        {
+                            base_keys.insert(code.symbol.0, ());
+                        }
                         let mut pre_opt: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
                         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                         for code in combined_owned
@@ -1599,6 +1607,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         &mut lazy,
                                         code.symbol.0,
                                         opt_bytes,
+                                        |target| base_keys.contains_key(&target.0),
                                         frame,
                                         &mut val_scratch,
                                     ) {
@@ -1685,14 +1694,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     // Fallback when no unchanged workspace groups overlaid (or overlay build skipped):
                     // use or opt-prebuild the closed-prefix `BZBI01` slab.
                     if hit_head.is_none() && !closed_groups.is_empty() {
-                        let closed_key = crate::boot_image::ImageKey::closed_prefix(
+                        let closed_key = checked_opt_image_key(crate::boot_image::ImageKey::closed_prefix(
                             closed_crates_digest,
                             fresh_head,
                             closed_groups.as_slice(),
                             geom,
                             builder.isa,
                             native_library,
-                        );
+                        ));
                         let existing = match crate::boot_image::find_and_materialize(cx, &folder, lent, closed_key) {
                             Ok(found) => found,
                             Err(why) => {
@@ -1749,6 +1758,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                             &mut lazy,
                                             row.symbol.0,
                                             opt_bytes,
+                                            |target| base_keys.contains_key(&target.0),
                                             frame,
                                             &mut val_scratch,
                                         ) {
@@ -2276,10 +2286,15 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut opt_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
         let mut opt_sig_entries = with alloc = alloc { Scratch::new() };
         let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
+        let mut image_symbols: ByHash<[u8; 32], (), Alloc<'_>> = ByHash::new_in(alloc);
+        for group in needs.first().groups() {
+            image_symbols.insert(group.code.symbol.0, ());
+        }
         tier_table.for_each_promoted(|sym, prom| {
-            if let Some(values) =
-                resolve_opt_values_slice(&mut lazy, sym, prom.code_bytes, frame, &mut val_scratch)
-            {
+            if let Some(values) = resolve_opt_values_slice(
+                &mut lazy, sym, prom.code_bytes, |target| image_symbols.contains_key(&target.0),
+                frame, &mut val_scratch,
+            ) {
                 with alloc = alloc {
                     opt_sig_entries.push((sym, prom.record_id));
                 }
@@ -2305,9 +2320,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 alloc,
             ) {
                 Ok(Some((ptr, rec, opt_bytes))) => {
-                    if let Some(values) =
-                        resolve_opt_values_slice(&mut lazy, sym, opt_bytes, frame, &mut val_scratch)
-                    {
+                    if let Some(values) = resolve_opt_values_slice(
+                        &mut lazy, sym, opt_bytes, |target| image_symbols.contains_key(&target.0),
+                        frame, &mut val_scratch,
+                    ) {
                         let rec_id = blaze_blake3::hash(opt_bytes);
                         opt_cas_keys.push((ptr, rec));
                         with alloc = alloc {
@@ -2337,14 +2353,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let new_opt_count = u32::try_from(opt_sig_entries.len()).unwrap_or(u32::MAX);
         let new_opt_digest = opt_digest_of(&mut opt_sig_entries);
         // 1. Full `Held::Today` warm-boot image (preferring opt records over -O0 when available).
-        let full_key = crate::boot_image::ImageKey::full(
+        let full_key = checked_opt_image_key(crate::boot_image::ImageKey::full(
             &today.certificate,
             head,
             bytes.as_slice(),
             geom,
             builder.isa,
             native_library,
-        );
+        ));
         today_warm_key = Some(full_key);
         match crate::boot_image::load_cas(lent, full_key) {
             Ok(Some((ptr, rec, existing))) => {
@@ -2445,25 +2461,39 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     alloc,
                 );
                 if !closed_groups.is_empty() {
-                    let closed_key = crate::boot_image::ImageKey::closed_prefix(
+                    let closed_key = checked_opt_image_key(crate::boot_image::ImageKey::closed_prefix(
                         closed_crates_digest,
                         head,
                         closed_groups.as_slice(),
                         geom,
                         builder.isa,
                         native_library,
-                    );
+                    ));
+                    let mut closed_symbols: ByHash<[u8; 32], (), Alloc<'_>> =
+                        ByHash::with_capacity_in(closed_groups.len(), alloc);
+                    for group in closed_groups.iter() {
+                        closed_symbols.insert(group.code().symbol.0, ());
+                    }
+                    let mut closed_overrides: ByHash<[u8; 32], OptOverride<'_>, Alloc<'_>> = ByHash::new_in(alloc);
+                    let mut closed_sig = with alloc = alloc { Scratch::new() };
+                    for group in closed_groups.iter() {
+                        let sym = group.code().symbol.0;
+                        if let Some(ov) = opt_overrides.get(&sym)
+                            && read_record(ov.code_bytes).is_ok_and(|view| {
+                                run_parent::opt_functions_known(&view, |target| closed_symbols.contains_key(&target.0))
+                            })
+                        {
+                            closed_overrides.insert(sym, OptOverride {
+                                record_id: ov.record_id, code_bytes: ov.code_bytes, values: ov.values,
+                            });
+                            with alloc = alloc {
+                                closed_sig.push((sym, ov.record_id));
+                            }
+                        }
+                    }
+                    let closed_opt_arg = (!closed_overrides.is_empty()).then_some(&closed_overrides);
                     match crate::boot_image::load_cas(lent, closed_key) {
                         Ok(Some((ptr, rec, existing))) => {
-                            let mut closed_sig = with alloc = alloc { Scratch::new() };
-                            for g in closed_groups.iter() {
-                                let sym = g.code().symbol.0;
-                                if let Some(ov) = opt_overrides.get(&sym) {
-                                    with alloc = alloc {
-                                        closed_sig.push((sym, ov.record_id));
-                                    }
-                                }
-                            }
                             let closed_opt_count = u32::try_from(closed_sig.len()).unwrap_or(u32::MAX);
                             let closed_opt_digest = opt_digest_of(&mut closed_sig);
                             let existing_matches_closed = match crate::boot_image::ImageView::read(existing) {
@@ -2484,7 +2514,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                         closed_groups.as_slice(),
                                         img_front,
                                         img_store,
-                                        opt_arg,
+                                        closed_opt_arg,
                                         no_tierup_arg,
                                         geom,
                                         true,
@@ -2529,7 +2559,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     closed_groups.as_slice(),
                                     img_front,
                                     img_store,
-                                    opt_arg,
+                                    closed_opt_arg,
                                     no_tierup_arg,
                                     geom,
                                     true,
@@ -3428,15 +3458,20 @@ fn resolve_opt_values_in<'r, 'a, 'm, F: Front, StoreD: Driver>(
     }
 }
 
-/// Like [`resolve_opt_values_in`], copying non-empty resolved position bytes into `frame` so
-/// `OptOverride.values` borrows cleanly from the command's arena.
+/// A boot image can substitute Opt only when it binds all of the record's function targets.
+/// The previous live walk cannot answer a new child's first call.
 fn resolve_opt_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
     lazy: &mut Lazy<'r, 'a, TierUpFront<'a, 'm, F, StoreD>, Chosen<'r, 'a>>,
     symbol: [u8; 32],
     opt_bytes: &[u8],
+    in_image: impl FnMut(CodeSymbol) -> bool,
     frame: &'f Frame,
     scratch: &mut AVec<'_, u8>,
 ) -> Option<&'f [u8]> {
+    let view = read_record(opt_bytes).ok()?;
+    if !run_parent::opt_functions_known(&view, in_image) {
+        return None;
+    }
     if !resolve_opt_values_in(lazy, symbol, opt_bytes, scratch) {
         return None;
     }
@@ -3445,6 +3480,15 @@ fn resolve_opt_values_slice<'f, 'r, 'a, 'm, F: Front, StoreD: Driver>(
     } else {
         Some(frame.alloc_slice_copy(scratch.as_slice()))
     }
+}
+
+/// Persist images with checked Opt targets under a fresh key. Older images could already
+/// contain an Opt-only stub with no baseline path to its definition.
+fn checked_opt_image_key(key: crate::boot_image::ImageKey) -> crate::boot_image::ImageKey {
+    crate::boot_image::ImageKey(blaze_ids::ContentId::of(
+        "blaze-cli warm boot image with checked opt targets 1",
+        &key.0.0,
+    ))
 }
 
 bstd::packed_flags! {
@@ -3880,8 +3924,10 @@ fn boot_image_needs_opt_rescan<'id, D: Driver>(
                 &mut ignored_roots,
                 alloc,
             ) {
-                Ok(Some(_)) => return true,
-                Ok(None) => {}
+                Ok(Some((_, _, bytes))) if read_record(bytes).is_ok_and(|view| {
+                    run_parent::opt_functions_known(&view, |target| base_keys.contains_key(&target.0))
+                }) => return true,
+                Ok(_) => {}
                 Err(error) => bstd::error::ignored(error, Ignore::OptionalOptCas),
             }
         }
@@ -4721,13 +4767,29 @@ where
     }
 }
 
+/// Opt bytes whose function targets can all be answered by this run.
+struct OptForTierUp<'b>(&'b [u8]);
+
+impl<'b> OptForTierUp<'b> {
+    fn check<F: Front, D: run_parent::Folder>(
+        bytes: &'b [u8],
+        lazy: &Lazy<'_, '_, F, D>,
+        needs: &Needs<'_>,
+    ) -> Option<Self> {
+        let view = read_record(bytes).ok()?;
+        run_parent::opt_functions_known(&view, |target| {
+            lazy.has_function_row(target) || needs.published_record(&target.0).is_some()
+        }).then_some(Self(bytes))
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "TierUpReady wire encoder carrying slot, symbol, record, code, values, and output buffer")]
 fn append_tier_up_ready(
     seq: &mut u64,
     slot: Slot,
     symbol: [u8; 32],
     record_id: [u8; 32],
-    code_bytes: &[u8],
+    code: OptForTierUp<'_>,
     values: &[u8],
     alloc: Alloc<'_>,
     out: &mut WireOut<Alloc<'_>>,
@@ -4737,7 +4799,7 @@ fn append_tier_up_ready(
         slot,
         symbol: WireSymbol(symbol),
         record: RecordId(record_id),
-        code_record: code_bytes,
+        code_record: code.0,
         values,
     });
     let max_wire_len = usize::try_from(LONGEST_FRAME).unwrap_or(usize::MAX).saturating_add(4);
@@ -5186,14 +5248,14 @@ where
                             ) {
                                 bstd::error::ignored(why, Ignore::OptionalOptCas);
                             }
-                            if needs.published_record(&done.symbol) != Some(RecordId(record_id)) {
+                            if needs.published_record(&done.symbol) == Some(RecordId(record_id)) {
+                                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
+                            } else if OptForTierUp::check(code_bytes, lazy, needs).is_some() {
                                 tier_table.record_promoted(
                                     brand_alloc,
                                     done.symbol,
                                     OptPromoted { record_id, code_bytes },
                                 );
-                            } else {
-                                tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                             }
                         } else if !done.cancelled {
                             tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
@@ -5467,6 +5529,9 @@ where
         && resolve_opt_values_in(lazy, sym, cached_bytes, &mut val_scratch)
     {
         opt_cas_keys.push((p, r));
+        let Some(code) = OptForTierUp::check(cached_bytes, lazy, needs) else {
+            return Ok(());
+        };
         let record_id = blaze_blake3::hash(cached_bytes);
         if needs.published_record(&sym) == Some(RecordId(record_id)) {
             tier_table.mark_opt_verified_identical(brand_alloc, sym);
@@ -5480,7 +5545,7 @@ where
             slot,
             sym,
             record_id,
-            cached_bytes,
+            code,
             val_scratch.as_slice(),
             alloc,
             out,
@@ -6008,13 +6073,15 @@ where
                         {
                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
                             out_flush.compact(out);
-                            if resolve_opt_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch) {
+                            if let Some(code) = OptForTierUp::check(prom.code_bytes, lazy, needs)
+                                && resolve_opt_values_in(lazy, symbol.0, prom.code_bytes, &mut val_scratch)
+                            {
                                 append_tier_up_ready(
                                     tier_up_seq,
                                     Slot(slot.0),
                                     symbol.0,
                                     prom.record_id,
-                                    prom.code_bytes,
+                                    code,
                                     val_scratch.as_slice(),
                                     alloc,
                                     out,
@@ -6470,13 +6537,15 @@ where
                     tier_table.mark_opt_verified_identical(brand_alloc, done.symbol);
                     tier_table.mark_newly_no_tierup(brand_alloc, done.symbol);
                     false
-                } else {
+                } else if OptForTierUp::check(code_bytes, lazy, needs).is_some() {
                     tier_table.record_promoted(
                         brand_alloc,
                         done.symbol,
                         OptPromoted { record_id, code_bytes },
                     );
                     true
+                } else {
+                    false
                 }
             } else {
                 if !done.cancelled {
@@ -6729,13 +6798,15 @@ where
                                                 .map_err(|err| jit_sched_error(sym, err, shared))?;
                                         } else if let Some(prom) = tier_table.promoted_of(&sym) {
                                             let mut val_scratch: AVec<'_, u8> = Vec::new_in(alloc);
-                                            if resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut val_scratch) {
+                                            if let Some(code) = OptForTierUp::check(prom.code_bytes, lazy, needs)
+                                                && resolve_opt_values_in(lazy, sym, prom.code_bytes, &mut val_scratch)
+                                            {
                                                 append_tier_up_ready(
                                                     &mut tier_up_seq,
                                                     req.slot,
                                                     sym,
                                                     prom.record_id,
-                                                    prom.code_bytes,
+                                                    code,
                                                     val_scratch.as_slice(),
                                                     alloc,
                                                     out,
@@ -6774,7 +6845,7 @@ where
                                                     tier_table.mark_opt_verified_identical(brand_alloc, sym);
                                                     tier_table.mark_newly_no_tierup(brand_alloc, sym);
                                                     append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
-                                                } else {
+                                                } else if let Some(code) = OptForTierUp::check(cached_bytes, lazy, needs) {
                                                     tier_table.record_promoted(
                                                         brand_alloc,
                                                         sym,
@@ -6785,11 +6856,13 @@ where
                                                         req.slot,
                                                         sym,
                                                         record_id,
-                                                        cached_bytes,
+                                                        code,
                                                         val_scratch.as_slice(),
                                                         alloc,
                                                         out,
                                                     );
+                                                } else {
+                                                    append_tier_up_skip(&mut tier_up_seq, req.slot, sym, alloc, out);
                                                 }
                                             } else if let Some(dispatch) = prepare_tier_up_dispatch(
                                                 req.slot,

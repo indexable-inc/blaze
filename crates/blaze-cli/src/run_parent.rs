@@ -54,7 +54,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_code::record::Symbol as CodeSymbol;
+use blaze_code::record::{Space, Symbol as CodeSymbol};
 use blaze_emit::{Isa, Os};
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
 use blaze_hex::Hex;
@@ -2423,35 +2423,40 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             return Ok(PooledLookup::Ready);
         }
 
-        // 3. Forward walk from roots up to `MOST_WALKED` when the start-list cap broke the chain.
-        let mut walked = 0usize;
-        let mut at = 0usize;
+        // 3. Expand cached edges when the start-list cap broke the chain. A miss leaves
+        // the row waiting. Only the requested row and its data dependencies may start work.
+        // Step placed rows again here if a cache hit has just made them reachable.
+        at = 0;
         while row.is_none() && at < started.walk.len() {
             if started.walk.how(at) == How::Waiting {
-                if walked == MOST_WALKED {
-                    return Err(ParentError::TooFar { symbol: symbol.0, most: MOST_WALKED });
-                }
-                walked += 1;
-                let cleared = clear(front, started, at)?;
-                let (WalkRow(r), proof) = cleared.into_parts();
-                if let Some(job) = begin_row_pooled(
-                    cx,
-                    front,
-                    started,
-                    &mut **store,
-                    &builder,
-                    ahead,
-                    in_flight,
-                    next_flight_seq,
-                    top_compile,
-                    r,
-                    proof,
-                    FlightKind::Demand,
-                    true,
-                    *alloc,
-                    shared,
-                )? {
-                    return Ok(PooledLookup::Begun(job));
+                let sym = started.walk.symbol(at).0;
+                let placed_key = Cleared::placed(&started.walk, placed.as_slice(), at)
+                    .and_then(|cleared| cleared.into_placed_parts().2);
+                if let Some(key) = placed_key {
+                    started.walk.step_placed::<RunError>(at, key, &**store, front.form(), MOST_WALKED, &mut started.scratch)
+                        .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                } else {
+                    let tabled = started.walk.tabled(at);
+                    let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, at, tabled);
+                    let heavy = heavy(front, &mut started.heavy, &started.start)?;
+                    let _cleared = Cleared::gated(&started.walk, &heavy.ids, at)?;
+                    front.set_local_enclosers(&mut heavy.maker, enclosers);
+                    let begun = started.walk.begin(
+                        at, &heavy.ids, &mut **store, &builder, &builder.producer,
+                        &mut heavy.maker, front.form(), MOST_WALKED, &mut started.scratch,
+                    ).map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                    match begun {
+                        body_ids::Begun::Stepped(one) => {
+                            let body_ids::Stepped::Found(key) = one.stepped else {
+                                unreachable!("Walk::begin on a waiting row can only step a cache hit");
+                            };
+                            ahead.push(Ahead::Found { row: WalkRow(at), key });
+                        }
+                        body_ids::Begun::Make(pending) => {
+                            started.walk.abandon::<RunError>(pending)
+                                .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                        }
+                    }
                 }
                 row = started.walk.row_of(&code);
             }
@@ -3304,6 +3309,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// Whether nothing of the front end has been made: no roots, no walk, no body ids, no maker.
     pub(crate) fn is_cold(&self) -> bool {
         self.started.is_none()
+    }
+
+    /// A reached function has enough instance information to answer its first call.
+    pub(crate) fn has_function_row(&self, symbol: CodeSymbol) -> bool {
+        self.started.as_ref().is_some_and(|started| started.walk.row_of(&symbol).is_some())
     }
 
     /// Whether the body ids and the maker have been made.
@@ -4508,14 +4518,30 @@ fn stored(served: &Served<'_>) -> Option<CodeKey> {
     }
 }
 
-/// A cached optimized record can use data that inlining added, but cannot bring new data of
-/// its own. Return the exact targets checked by the wire writer, only if they can all stand.
+/// Inlining can import function targets from a callee whose baseline was never walked.
+/// Every function target must already be resolvable before the optimized bytes can be sent.
+pub(crate) fn opt_functions_known(
+    view: &blaze_tier::record::RecordView<'_>,
+    mut known: impl FnMut(CodeSymbol) -> bool,
+) -> bool {
+    (0..view.targets()).all(|i| {
+        let target = view.target(i);
+        target.space != Space::Func || known(target.symbol)
+    })
+}
+
+/// A cached optimized record may use data already available to the child and functions the
+/// parent can resolve. Return the exact data targets checked by the wire writer.
 fn opt_publication<'b>(
     bytes: &'b [u8],
+    function_known: impl FnMut(CodeSymbol) -> bool,
     mut placed: impl FnMut(Symbol) -> bool,
     mut named: impl FnMut(Symbol),
 ) -> Option<blaze_tier::record::RecordView<'b>> {
     let view = blaze_tier::record::read(bytes).ok()?;
+    if !opt_functions_known(&view, function_known) {
+        return None;
+    }
     let descriptor = blaze_ladder::symbols::tls_desc_symbol().0;
     let mut ready = true;
     blaze_ladder::code_records::statics::each_code_static_named(&view, |target| {
@@ -4560,6 +4586,12 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
             flight.spec_depth = 0;
             *last_asked = Some(symbol.0);
             return Ok(Resolved::Waiting);
+        }
+        // The pooled lookup already exhausted cached reachability for this need. In
+        // particular, don't enter the single-ask forward walk to compile unrelated rows.
+        if let Some(pos) = settled_unknown.iter().position(|s| *s == symbol.0) {
+            settled_unknown.remove_swap(pos);
+            return Ok(Resolved::Unknown);
         }
         // The forward walk's bound is the need's: under `Pooled` it is kept across the need's
         // waits, and set back once the need is reached or unknown.
@@ -4654,12 +4686,6 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         }
         *walked = 0;
         let Some(row) = row else {
-            // If `begin_pooled_demand` already settled `symbol` as `Unknown`, settle immediately
-            // even while unrelated speculative jobs remain in `in_flight`.
-            if let Some(pos) = settled_unknown.iter().position(|s| *s == symbol.0) {
-                settled_unknown.remove_swap(pos);
-                return Ok(Resolved::Unknown);
-            }
             // Otherwise wait only within the bounded in-flight window (`pick_unknown_in_flight`).
             if codes == Codes::Pooled
                 && let Some(waiting_on) =
@@ -4749,7 +4775,12 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
         // The entire baseline data batch is now filed. An optimized record can use any of it
         // or previously sent data. Keep exact names for the wire, and baseline names for replay.
         let opt_hit = opt_candidate
-            && opt_publication(opt_buf.as_slice(), |target| told.contains(&target.0), |target| last_start_named.push(target)).is_some();
+            && opt_publication(
+                opt_buf.as_slice(),
+                |target| started.walk.row_of(&target).is_some(),
+                |target| told.contains(&target.0),
+                |target| last_start_named.push(target),
+            ).is_some();
         let record_to_send = if opt_hit {
             last_start_named.extend_from_slice(&named[datum_names..]);
             core::mem::swap(named, last_start_named);
@@ -5050,7 +5081,12 @@ fn place_groups<'b, F: Front, D: Folder, A: Allocator>(
             opt_buf.clear();
             if front.opt_record_for(code.symbol, code.key, opt_buf) {
                 let mut named = Vec::new_in(alloc);
-                if let Some(opt_view) = opt_publication(opt_buf.as_slice(), stands, |target| named.push(target)) {
+                if let Some(opt_view) = opt_publication(
+                    opt_buf.as_slice(),
+                    |target| needs.published_record(&target.0).is_some(),
+                    stands,
+                    |target| named.push(target),
+                ) {
                     // The certified canonical names already verify the data batch. Preserve its
                     // descriptor setup even when the opt record itself does not use it.
                     if view.named().any(|target| target.0 == descriptor) {
@@ -6245,6 +6281,101 @@ pub(crate) fn compile_osr_variant_in<'a>(
 #[cfg(test)]
 #[path = "run_parent_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn opt_publication_requires_walk_rows_for_every_function_target() {
+    use blaze_code::record::{Target, Word};
+    use blaze_ladder::symbols::fn_symbol_of_name;
+    use blaze_tier::record::{DeclaredKind, DeclaredRow, Emitted, encode, seal};
+
+    let frame = bstd::mem::Frame::with_reserve(1 << 17, bstd::mem::Tag::Other).expect("the test's frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    // Instance names with no type arguments contain the item and a zero argument count.
+    let names = [1u128, 2].map(|item| {
+        let mut name = [0u8; 20];
+        name[..16].copy_from_slice(&item.to_le_bytes());
+        name
+    });
+    let targets = names.each_ref().map(|name| fn_symbol_of_name(name));
+    let mut record = Emitted::new_in(alloc);
+    record.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+    record.relro.resize(16, 0);
+    for ((name, symbol), (index, item)) in names.iter().zip(targets).zip([(0u32, 1u128), (1, 2)]) {
+        record.targets.push(Target { space: Space::Func, symbol });
+        record.words.push(Word { at: index * 8, target: index, addend: 0 });
+        record.declared.push(DeclaredRow {
+            symbol,
+            kind: DeclaredKind::Instance,
+            item,
+            at: index * 20,
+            len: 20,
+        });
+        record.text.extend_from_slice(name);
+    }
+    let mut bytes = Vec::new_in(alloc);
+    encode(&seal(record).expect("both function targets have declared instance metadata"), &mut bytes);
+
+    let mut walk = Walk::new_in(alloc);
+    walk.root::<RunError>((ItemKey(1), &names[0]), MOST_WALKED).expect("root the first target");
+    assert!(walk.row_of(&targets[0]).is_some());
+    assert!(walk.row_of(&targets[1]).is_none());
+    assert!(
+        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).is_none(),
+        "an optimized record cannot publish a function target absent from the walk"
+    );
+
+    walk.root::<RunError>((ItemKey(2), &names[1]), MOST_WALKED).expect("root the missing target");
+    assert!(
+        opt_publication(&bytes, |target| walk.row_of(&target).is_some(), |_| false, |_| {}).is_some(),
+        "the same sealed record can publish once both function targets have walk rows"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn pooled_demand_walks_past_a_cas_miss_without_compiling_it() {
+    use core::cell::Cell;
+    use blaze_ladder::code_records::MemoryStore;
+    use bstd::io::{Io, Limits, SimWorld};
+    use bstd::mem::TASK_FRAME;
+    use bstd::test::BUDGET;
+    use tests::{ECHO, HUB, LEAF, SHOUT, ToyFolder, ToyFront, builder, symbol_of};
+
+    let io = Io::simulated(SimWorld::new(3, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+    let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("the test's frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.handle();
+    let mut store = MemoryStore::new_in(alloc);
+    let (calls, starts) = (Cell::new(0), Cell::new(0));
+    let front = || ToyFront { calls: &calls, starts: &starts, clean: true, root: HUB };
+    let leaf = symbol_of(LEAF);
+    {
+        let mut folder = ToyFolder::default();
+        let mut lazy = Lazy::new(&cx, front(), &mut folder, &mut store, builder(), alloc);
+        for item in [HUB, SHOUT, LEAF] {
+            assert!(matches!(lazy.resolve(&symbol_of(item)).expect("seed the cached path"), Resolved::Record { .. }));
+        }
+    }
+
+    calls.set(0);
+    let mut folder = ToyFolder::default();
+    let mut lazy = Lazy::new(&cx, front(), &mut folder, &mut store, builder(), alloc);
+    lazy.make_by(Codes::Pooled);
+    let shared = blaze_own::testing::heap().shared();
+    assert!(matches!(lazy.begin_pooled_demand(&leaf, shared).expect("find the cached path"), PooledLookup::Ready));
+
+    let unknown = Symbol([0xfe; 32]);
+    assert!(matches!(lazy.begin_pooled_demand(&unknown, shared).expect("probe an unknown symbol"), PooledLookup::Unknown));
+    assert!(matches!(lazy.resolve(&unknown).expect("publish the lookup result"), Resolved::Unknown));
+    let walk = &lazy.started.as_ref().expect("started").walk;
+    let echo = walk.row_of(&CodeSymbol(symbol_of(ECHO).0)).expect("the uncached sibling was reached");
+    assert_eq!(walk.how(echo), How::Waiting);
+    assert_eq!(lazy.in_flight_len(), 0);
+    assert_eq!(calls.get(), 0);
+}
 
 /// A warm run replayed from today's list: every first call answered with no resolve, statics
 /// included, and the control without the static-naming groups (run_replay_tests.rs).
