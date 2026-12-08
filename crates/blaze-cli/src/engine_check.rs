@@ -5542,7 +5542,8 @@ impl fmt::Display for BaseLine {
 enum FallbackFrom {
     /// This checkout's own whole-workspace answer (`whole_root`) reused by a scoped check.
     OwnWhole,
-    /// This checkout's own scoped answer (`<whole_root>.s.<hex>`) reused by a whole check.
+    /// This checkout's own scoped answer (`<base_root>.s.<hex>[.t.<triple>]`) reused by a whole
+    /// or sibling scoped check.
     OwnScoped,
     /// Another worktree's workspace base from `BASES_ROOT`.
     OtherWorkspace,
@@ -5976,6 +5977,7 @@ fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sh
     root: &Dir<ReadWrite>,
     check_scope: CheckScope<'_>,
     whole_root: &str,
+    answer_root: &str,
     toolchain: blaze_toolchain::ToolchainId,
     target: crate::graph::TargetTriple,
     tools: &blaze_engine::Tools,
@@ -6001,55 +6003,72 @@ fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sh
     {
         return Ok(Some((loaded, FallbackFrom::OwnWhole)));
     }
-    if check_scope.is_whole() {
-        // Reuse this checkout's richest warm scoped answer (`<whole_root>.s.<hex>`, e.g. from
-        // `blaze run` / `blaze test -p`) when no whole-workspace answer stands yet.
-        let scoped_prefix = bstd::mem::format_in!(frame, "{whole_root}.s.");
-        let mut scoped_names: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
-        for (name, _) in lent.roots() {
-            if let Some(rest) = name.as_str().strip_prefix(scoped_prefix.as_str())
-                && !rest.is_empty()
-                && !rest.contains('.')
-            {
-                scoped_names.push(bstd::mem::format_in!(frame, "{}", name.as_str()));
-            }
+    // Reuse this checkout's richest warm scoped answer (`<base_root>.s.<hex>`, or
+    // `<base_root>.s.<hex>.t.<triple>` on cross targets) when no whole-workspace answer stands
+    // yet: lets `blaze check` after `blaze run`, layered `blaze check -p A -> blaze check -p B`,
+    // and `blaze build -p B --bin ...` (`CheckScope::Export`) after `blaze check -p B` reuse
+    // standing checked items instead of rebuilding from `tool-base`.
+    let target_suffix = (!target.is_host()).then(|| bstd::mem::format_in!(frame, ".t.{}", target.as_str()));
+    let base_root = match target_suffix.as_ref() {
+        Some(suffix) => whole_root.strip_suffix(suffix.as_str()).unwrap_or(whole_root),
+        None => whole_root,
+    };
+    let scoped_prefix = bstd::mem::format_in!(frame, "{base_root}.s.");
+    let mut scoped_names: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
+    for (name, _) in lent.roots() {
+        let name_str = name.as_str();
+        if name_str == answer_root {
+            continue;
         }
-        scoped_names.sort_unstable();
-        let mut ranked: Vec<(bool, u32, usize, usize), &'f Frame> = Vec::new_in(frame);
-        for (idx, scoped_name) in scoped_names.iter().enumerate().take(16) {
-            if let Some(Ok(ptr)) = crate::engine_answer::load_pointer_from_lent(lent, scoped_name.as_str())? {
-                if exclude == Some(ptr.key) {
-                    continue;
-                }
-                let current = ptr.certifies_under(tools);
-                if require_current_tools && !current {
-                    continue;
-                }
-                ranked.push((current, ptr.facts.files, ptr.leaves.len(), idx));
-            }
+        let Some(after_prefix) = name_str.strip_prefix(scoped_prefix.as_str()) else {
+            continue;
+        };
+        let Some(scope_hex) = (match target_suffix.as_ref() {
+            Some(suffix) => after_prefix.strip_suffix(suffix.as_str()),
+            None => Some(after_prefix),
+        }) else {
+            continue;
+        };
+        if !scope_hex.is_empty() && !scope_hex.contains('.') {
+            scoped_names.push(bstd::mem::format_in!(frame, "{name_str}"));
         }
-        ranked.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| a.3.cmp(&b.3))
-        });
-        for (_, _, _, idx) in ranked.into_iter() {
-            let scoped_name = scoped_names[idx].as_str();
-            if let Some(loaded) = crate::engine_answer::open_named_base(
-                cx,
-                store,
-                lent,
-                scoped_name,
-                crate::engine_answer::ReachCheck::Sharded(scoped_name),
-                tools,
-                exclude,
-                require_current_tools,
-                alloc,
-                frame,
-            )? {
-                return Ok(Some((loaded, FallbackFrom::OwnScoped)));
+    }
+    const MAX_SCOPED_BASE_CANDIDATES: usize = 64;
+    scoped_names.sort_unstable();
+    let mut ranked: Vec<(bool, u32, usize, usize), &'f Frame> = Vec::new_in(frame);
+    for (idx, scoped_name) in scoped_names.iter().enumerate().take(MAX_SCOPED_BASE_CANDIDATES) {
+        if let Some(Ok(ptr)) = crate::engine_answer::load_pointer_from_lent(lent, scoped_name.as_str())? {
+            if exclude == Some(ptr.key) {
+                continue;
             }
+            let current = ptr.certifies_under(tools);
+            if require_current_tools && !current {
+                continue;
+            }
+            ranked.push((current, ptr.facts.files, ptr.leaves.len(), idx));
+        }
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    for (_, _, _, idx) in ranked.into_iter() {
+        let scoped_name = scoped_names[idx].as_str();
+        if let Some(loaded) = crate::engine_answer::open_named_base(
+            cx,
+            store,
+            lent,
+            scoped_name,
+            crate::engine_answer::ReachCheck::Sharded(scoped_name),
+            tools,
+            exclude,
+            require_current_tools,
+            alloc,
+            frame,
+        )? {
+            return Ok(Some((loaded, FallbackFrom::OwnScoped)));
         }
     }
     if let Some(loaded) = crate::engine_answer::open_base_for_tools(cx, store, lent, root, tools, exclude, require_current_tools, alloc, frame)? {
@@ -6140,7 +6159,7 @@ fn checking<'f, 's: 'f>(
         if !fresh {
             match recovery {
                 StoredRecovery::SkipOwn { exclude } => {
-                    if let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(exclude), false, false, request_mem_of(request_mem_slot)?.shared(), frame)?
+                    if let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, &answer_root, toolchain, place.target, &tools, Some(exclude), false, false, request_mem_of(request_mem_slot)?.shared(), frame)?
                         && from != FallbackFrom::Toolchain
                     {
                         pointer = Some(loaded.pointer);
@@ -6198,7 +6217,7 @@ fn checking<'f, 's: 'f>(
                                 base_line.from = BaseFrom::OwnWhole;
                             }
                             if !loaded_own_whole
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, &answer_root, toolchain, place.target, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
@@ -6220,7 +6239,7 @@ fn checking<'f, 's: 'f>(
                             let why = hole_is_an_error(answer_root.as_str(), why)?;
                             phases.mark_cx(cx, "stored answer's pointer read", frame);
                             if allow_stale_fallback
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, &answer_root, toolchain, place.target, &tools, None, false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                             {
                                 pointer = Some(loaded.pointer);
                                 last_lines = Some(loaded.lines);
@@ -6250,7 +6269,7 @@ fn checking<'f, 's: 'f>(
                             let mut used_fallback = false;
                             if !own_ptr.certifies_under(&tools)
                                 && allow_stale_fallback
-                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(own_ptr.key), true, false, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, &answer_root, toolchain, place.target, &tools, Some(own_ptr.key), true, false, request_mem_of(request_mem_slot)?.shared(), frame)?
                                 && from != FallbackFrom::Toolchain
                             {
                                 pointer = Some(loaded.pointer);
@@ -6273,7 +6292,7 @@ fn checking<'f, 's: 'f>(
                                     Err(why) => {
                                         let why = hole_is_an_error(answer_root.as_str(), why)?;
                                         if allow_stale_fallback
-                                            && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
+                                            && let Some((loaded, from)) = open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, &answer_root, toolchain, place.target, &tools, Some(own_ptr.key), false, true, request_mem_of(request_mem_slot)?.shared(), frame)?
                                         {
                                             pointer = Some(loaded.pointer);
                                             last_lines = Some(loaded.lines);
@@ -6685,6 +6704,7 @@ fn checking<'f, 's: 'f>(
             last_lines = Some(whole_lines);
             preopened_root = None;
             own_whole = true;
+            own_scoped = false;
             base = crate::engine_ready_edit::StoredBase::Own;
             base_line.from = BaseFrom::OwnWhole;
             phases.base = Some(base_line);
@@ -6743,7 +6763,7 @@ fn checking<'f, 's: 'f>(
                         | crate::engine_answer::Unreadable::MissingReach { .. }
                 );
                 let fallback = if !other_checkout && allow_stale_fallback {
-                    open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, toolchain, place.target, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
+                    open_fallback_base(cx, &mut store, &opened.lent, root, check_scope, &whole_root, &answer_root, toolchain, place.target, &tools, Some(ptr.key), false, include_tool_base, request, frame)?
                 } else {
                     None
                 };

@@ -3264,6 +3264,92 @@ fn check_after_run_reuses_own_scoped_base() {
     );
 }
 
+/// Layered scoped checks (`blaze check -p dep` -> `blaze check -p app` -> `blaze build -p app
+/// --bin app`, i.e. `CheckScope::Test` -> `CheckScope::Test` -> `CheckScope::Export`) must adopt
+/// this checkout's richest warm `OwnScoped` base instead of falling back to `tool-base` and
+/// re-checking every transitive dependency from scratch.
+#[test]
+fn scoped_check_and_export_reuse_prior_own_scoped_base() {
+    let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
+    write(
+        &io,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &io,
+        "dep/Cargo.toml",
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write(
+        &io,
+        "dep/src/lib.rs",
+        "pub fn d1() -> u32 { 1 }\npub fn d2() -> u32 { 2 }\npub fn d3() -> u32 { 3 }\npub fn d4() -> u32 { d1() + d2() + d3() }\n",
+    );
+    write(
+        &io,
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    write(
+        &io,
+        "app/src/main.rs",
+        "fn helper() -> u32 { dep::d4() }\nfn main() { let _ = helper(); }\n",
+    );
+
+    // 1. Warm `dep` in its own scoped root (`CheckScope::Test { packages: &["dep"] }`).
+    let mut dep_opts = opts(&io, 2, false);
+    dep_opts.scope = crate::engine_check::CheckScope::Test { packages: &["dep"], bin: None, bin_roots: &[] };
+    let (dep_ids, dep_rep) = engine_opts(&io, dep_opts);
+    assert!(dep_ids.is_empty(), "dep check must be clean: {dep_ids:?}");
+    let dep_bodies = dep_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(dep_bodies >= 4, "dep scope checks dep bodies, got {dep_bodies}");
+
+    // 2. Check `app` (which depends on `dep`): must adopt `dep`'s `OwnScoped` base and enter ONLY
+    //    `app`'s own bodies, reusing 100% of `dep`'s bodies.
+    let mut app_opts = opts(&io, 2, false);
+    app_opts.scope = crate::engine_check::CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+    let (app_ids, app_rep) = engine_opts(&io, app_opts);
+    assert!(app_ids.is_empty(), "app check must be clean: {app_ids:?}");
+    assert!(!app_rep.certified, "app check must NOT certify from narrower dep scoped answer");
+    assert!(app_rep.from_last, "app check must adopt dep's warm OwnScoped base");
+    let app_bodies_after_dep = app_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+
+    // 3. Export `app` binary (`CheckScope::Export`, what `blaze build --aot-experimental -p app
+    //    --bin app` runs): must adopt `app`'s `OwnScoped` base with 0 bodies re-entered.
+    let mut export_opts = opts(&io, 2, false);
+    export_opts.scope = crate::engine_check::CheckScope::Export { package: "app", root: "app/src/main.rs" };
+    let (export_ids, export_rep) = engine_opts(&io, export_opts);
+    assert!(export_ids.is_empty(), "app export check must be clean: {export_ids:?}");
+    assert!(!export_rep.certified, "export scope must NOT certify directly from test scope");
+    assert!(export_rep.from_last, "export scope must adopt app's warm OwnScoped base");
+    let export_bodies_after_app = export_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(
+        export_bodies_after_app == 0,
+        "export after check -p app must reuse 100% of standing dep+app bodies, got {export_bodies_after_app}"
+    );
+
+    // 4. Compare against `--fresh` `app` and `export` checks to prove exact causal reuse.
+    let mut fresh_app_opts = opts(&io, 2, true);
+    fresh_app_opts.scope = crate::engine_check::CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+    let (fresh_ids, fresh_rep) = engine_opts(&io, fresh_app_opts);
+    assert!(fresh_ids.is_empty(), "fresh app check must be clean: {fresh_ids:?}");
+    let fresh_app_bodies = fresh_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(
+        fresh_app_bodies - app_bodies_after_dep == dep_bodies,
+        "all {dep_bodies} warm dep bodies must be reused by check -p app (fresh={fresh_app_bodies}, after_dep={app_bodies_after_dep})"
+    );
+    let mut fresh_export_opts = opts(&io, 2, true);
+    fresh_export_opts.scope = crate::engine_check::CheckScope::Export { package: "app", root: "app/src/main.rs" };
+    let (fresh_exp_ids, fresh_exp_rep) = engine_opts(&io, fresh_export_opts);
+    assert!(fresh_exp_ids.is_empty(), "fresh export check must be clean: {fresh_exp_ids:?}");
+    let fresh_export_bodies = fresh_exp_rep.stages[blaze_engine::Stage::Bodies.index()].entered;
+    assert!(
+        fresh_export_bodies >= 6,
+        "fresh export check must enter dep+app bodies (proving 0-body hit above is causal), got {fresh_export_bodies}"
+    );
+}
+
 /// Proves `--target` end-to-end through `engine_check` + `graph::target_of_for` (`target_desc_for`)
 /// + `names::world_with_mapped` (`blaze_world::open_list`): checking from any host (e.g. macOS)
 /// with `target = TargetTriple::Aarch64UnknownLinuxGnu` or `X86_64UnknownLinuxGnu` evaluates
