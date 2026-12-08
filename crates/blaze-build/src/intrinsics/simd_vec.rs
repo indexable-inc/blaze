@@ -122,21 +122,25 @@ fn shuffle_indices<LA: Allocator + Clone, S: Sink<LA>, A: Allocator + Clone>(
     if source >= view.len() {
         return Err(refused());
     }
-    if view.op(source) == Op::SlotAddr {
-        // The temporary's one filling: the `memcpy` whose destination is this address.
+    let mut cursor = at;
+    let mut hops = 0usize;
+    while source < view.len() && view.op(source) == Op::SlotAddr && hops < 8 {
+        // The temporary's one filling: the `memcpy`/`memmove` whose destination is this address.
         let mut from = None;
         for i in (source + 1..view.len()).rev() {
-            if view.op(i) != Op::Memcpy {
+            if !matches!(view.op(i), Op::Memcpy | Op::Memmove) {
                 continue;
             }
             let mut o = view.operands(i);
             let (dst, src) = (o.value(), o.value());
-            if dst == at {
-                from = Some(src.index());
+            if dst == cursor {
+                from = Some(src);
                 break;
             }
         }
-        source = from.ok_or_else(refused)?;
+        cursor = from.ok_or_else(refused)?;
+        source = cursor.index();
+        hops += 1;
     }
     if source >= view.len() || view.op(source) != Op::DataAddr {
         return Err(refused());

@@ -1661,11 +1661,6 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
                 _ => Target::Unseen(Unseen::Foreign),
             }));
         }
-        if let ItemRow::Trusted { bound, trusted } = head.effects
-            && bound.union(trusted).contains(EffectSet::HOST_ALL)
-        {
-            return Ok(Answer::Have(Target::Row { row: bound, from: RowFrom::Trusted }));
-        }
         let inst = EffectInst::item_with_args(key, args);
         if is_allocator {
             Ok(Answer::Have(Target::Allocator(inst)))
@@ -2150,9 +2145,16 @@ impl<'n, S: NamesSource<'n>> blaze_build::layout::LayoutFacts for EffectLowerFac
         use blaze_build::BuildError;
         let world = super::check::world_at(self.records, self.scope);
         let alloc = ground.alloc();
-        blaze_typeck::normalize_projection(&world, trait_, name, args, ground, alloc)
+        if let Some(norm) = blaze_typeck::normalize_projection(&world, trait_, name, args, ground, alloc)
             .map_err(BuildError::Select)?
-            .ok_or(BuildError::Projection { trait_, name })
+        {
+            return Ok(norm);
+        }
+        // Effect AIR describes a polymorphic body; ungrounded projections stay symbolic
+        // `PNode::Alias`, mirroring `opaque_hidden` keeping `PNode::Opaque`.
+        let full = |_| BuildError::Malformed { what: "the effect AIR projection type table is full" };
+        let args = ground.intern_list(args).map_err(full)?;
+        ground.intern(PNode::Alias { trait_, name, args }).map_err(full)
     }
 
     fn closure(&self, owner: Ck, ordinal: u32) -> Option<blaze_build::layout::ClosureFacts<'_>> {

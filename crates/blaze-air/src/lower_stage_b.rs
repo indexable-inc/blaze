@@ -63,6 +63,7 @@ pub enum LayoutKind<'a> {
     WidePointer(Ty),
     Unsized { metadata: Ty },
     Aggregate,
+    Array { count: u64 },
     Enum(EnumLayout<'a>),
     /// Enum variant fields in a flat caller-owned table.
     FlatEnum { tag: EnumTag<'a>, variants: &'a [core::ops::Range<usize>] },
@@ -284,6 +285,46 @@ pub struct StageBIntrinsic<'a> {
     pub diverges: bool,
     pub statement: u32,
     pub inherited: Option<Ssa>,
+}
+
+impl StageBIntrinsic<'_> {
+    /// Catch an unwind from the try callback before it reaches the enclosing AIR body.
+    pub fn catch_unwind<A: Allocator + Clone, S: Sink<A>>(
+        &self, builder: &mut Builder<A, S>, unwind: bool, result: Ty,
+    ) -> Result<IntrinsicResult, StageBError> {
+        let error = || StageBError::Unsupported {
+            statement: self.statement,
+            operation: "catch_unwind requires three thin pointers",
+        };
+        let [(_, IntrinsicValue::Scalar(try_fn)), (_, IntrinsicValue::Scalar(data)),
+            (_, IntrinsicValue::Scalar(catch_fn))] = *self.inputs else {
+            return Err(error());
+        };
+        if [try_fn, data, catch_fn].iter().any(|&value| builder.ty(value) != Ty::PTR) {
+            return Err(error());
+        }
+        let ptr = Param::of(Ty::PTR);
+        let try_sig = builder.sig(Conv::C, Variadic::No, &[ptr], &[]);
+        if !unwind {
+            builder.call_indirect(Flags::NONE, try_fn, try_sig, &[data]);
+            return Ok(IntrinsicResult::Value(IntrinsicValue::Scalar(builder.iconst(result, 0))));
+        }
+        let catch_sig = builder.sig(Conv::C, Variadic::No, &[ptr, ptr], &[]);
+        let normal = builder.create_block(BlockKind::Normal);
+        let landing = builder.create_block(BlockKind::Catch);
+        let join = builder.create_block(BlockKind::Normal);
+        builder.invoke_indirect(Flags::NONE, try_fn, try_sig, &[data], normal, landing);
+        builder.begin(normal);
+        let returned = builder.iconst(result, 0);
+        builder.jump((join, &[returned]));
+        builder.begin(landing);
+        let exception = builder.param(Ty::PTR);
+        builder.call_indirect(Flags::NONE, catch_fn, catch_sig, &[data, exception]);
+        let caught = builder.iconst(result, 1);
+        builder.jump((join, &[caught]));
+        builder.begin(join);
+        Ok(IntrinsicResult::Value(IntrinsicValue::Scalar(builder.param(result))))
+    }
 }
 
 pub enum IntrinsicResult {
@@ -1147,6 +1188,24 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 self.statement = index as u32;
                 let row = self.view.statements[index];
                 self.builder.set_loc(self.cx.span_ref(row.span));
+                let constructor = match row.kind {
+                    StmtKind::Assign { value: Value::Aggregate { kind: AggregateKind::Adt(variant), ty, .. }, .. } => {
+                        Some((ty, variant))
+                    }
+                    StmtKind::SetDiscriminant { place, variant } => {
+                        Some((self.view.places[place.index()].ty, variant))
+                    }
+                    _ => None,
+                };
+                if let Some((ty, variant)) = constructor
+                    && let Some(EnumTag::Single { variant: present, .. }) = self.cx.layout_of(ty, self.tys)?.enum_tag()
+                    && present != variant
+                {
+                    // Specialization can remove an enum variant whose payload
+                    // became uninhabited. A constructor on that path cannot return.
+                    self.builder.unreachable();
+                    break;
+                }
                 self.emit_statement(row.kind, &returns, return_pass)?;
             }
         }
@@ -1324,6 +1383,19 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         Ok([address.data, metadata])
     }
 
+    fn array_shape(&mut self, ty: AirTy) -> Result<Option<(AirTy, u64)>, StageBError> {
+        Ok(match self.tys.get(ty) {
+            Some(PortableTy::Array(elem, count)) => Some((elem, count)),
+            Some(PortableTy::ArrayGeneric(elem, _)) => {
+                let LayoutKind::Array { count } = self.cx.storage_layout(ty, self.tys)?.kind else {
+                    return Err(StageBError::Layout { ty });
+                };
+                Some((elem, count))
+            }
+            _ => None,
+        })
+    }
+
     fn indexed_address(&mut self, data: Ssa, index: Ssa, stride: u64) -> Ssa {
         let scale = self.builder.iconst(self.builder.usize_ty(), u128::from(stride));
         let offset = self.builder.binary(Op::Mul, Flags::NONE, index, scale);
@@ -1415,8 +1487,8 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             }
             Proj::ConstIndex { offset, from_end, .. } => {
                 let stride = self.cx.storage_layout(place.ty, self.tys)?.stride;
-                match self.tys.get(parent_ty) {
-                    Some(PortableTy::Array(_, len)) => {
+                match (self.array_shape(parent_ty)?, self.tys.get(parent_ty)) {
+                    (Some((_, len)), _) => {
                         let index = if from_end {
                             len.checked_sub(u64::from(offset)).ok_or(StageBError::Place { place: id })?
                         } else {
@@ -1426,7 +1498,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         let offset = stride.checked_mul(index).ok_or(StageBError::Place { place: id })?;
                         Ok(PlaceAddress::thin(self.add_offset(base, offset)))
                     }
-                    Some(PortableTy::Slice(_) | PortableTy::Str) => {
+                    (None, Some(PortableTy::Slice(_) | PortableTy::Str)) => {
                         let [data, len] = self.slice_words(parent)?;
                         if from_end {
                             let index = self.from_end(len, offset);
@@ -1442,12 +1514,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             }
             Proj::Subslice { from, to, from_end } => {
                 let word_ty = self.builder.usize_ty();
-                match self.tys.get(parent_ty) {
-                    Some(PortableTy::Array(elem, len)) => {
+                match (self.array_shape(parent_ty)?, self.tys.get(parent_ty)) {
+                    (Some((elem, len)), _) => {
                         let end = if from_end { len.checked_sub(u64::from(to)) } else { Some(u64::from(to)) };
                         let count = end.filter(|end| *end <= len).and_then(|end| end.checked_sub(u64::from(from)))
                             .ok_or(StageBError::Place { place: id })?;
-                        if self.tys.get(place.ty) != Some(PortableTy::Array(elem, count)) {
+                        if self.array_shape(place.ty)? != Some((elem, count)) {
                             return Err(StageBError::Place { place: id });
                         }
                         let stride = self.cx.storage_layout(elem, self.tys)?.stride;
@@ -1456,7 +1528,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         let base = self.address(parent)?;
                         Ok(PlaceAddress::thin(self.add_offset(base, offset)))
                     }
-                    Some(slice @ (PortableTy::Slice(_) | PortableTy::Str)) if self.tys.get(place.ty) == Some(slice) => {
+                    (None, Some(slice @ (PortableTy::Slice(_) | PortableTy::Str))) if self.tys.get(place.ty) == Some(slice) => {
                         let stride = self.cx.storage_layout(parent_ty, self.tys)?.stride;
                         let offset = stride.checked_mul(u64::from(from))
                             .ok_or(StageBError::Place { place: id })?;
@@ -1998,19 +2070,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
     fn repeat(&mut self, dest: PlaceId, operand: Operand, count: ConstId) -> Result<(), StageBError> {
         let ty = self.view.places[dest.index()].ty;
         let layout = self.local_layout(ty)?;
-        let elem = match self.tys.get(ty) {
-            Some(PortableTy::Array(elem, _) | PortableTy::ArrayGeneric(elem, _)) => elem,
-            _ => return Err(StageBError::Layout { ty }),
-        };
+        let (elem, array_count) = self.array_shape(ty)?.ok_or(StageBError::Layout { ty })?;
         let elem_layout = self.local_layout(elem)?;
         let count = match self.view.consts[count.index()].kind {
             ConstKind::Scalar { bits } => u64::try_from(bits).map_err(|_| StageBError::Layout { ty })?,
-            // A specialized AIR array already carries the evaluated const parameter in its layout.
-            ConstKind::Param(_) if elem_layout.size != 0 => layout.size / elem_layout.size,
-            ConstKind::Param(_) => 0,
+            ConstKind::Param(_) => array_count,
             _ => return Err(self.unsupported("repeat length without a constant value")),
         };
-        if elem_layout.size.checked_mul(count) != Some(layout.size) {
+        if count != array_count || elem_layout.size.checked_mul(count) != Some(layout.size) {
             return Err(StageBError::Layout { ty });
         }
         if layout.size == 0 {
@@ -2167,11 +2234,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 let result = self.local_layout(ty)?.ty.ok_or(StageBError::Layout { ty })?;
                 self.discriminant(place, result)?
             }
-            Value::Len(place) => match self.tys.get(self.view.places[place.0 as usize].ty) {
-                Some(PortableTy::Array(_, count)) => self.constant(ty, u128::from(count))?,
-                Some(PortableTy::Slice(_) | PortableTy::Str) => self.slice_words(place)?[1],
-                _ => return Err(self.unsupported("length of a non-array or slice place")),
-            },
+            Value::Len(place) => {
+                let source = self.view.places[place.index()].ty;
+                match (self.array_shape(source)?, self.tys.get(source)) {
+                    (Some((_, count)), _) => self.constant(ty, u128::from(count))?,
+                    (None, Some(PortableTy::Slice(_) | PortableTy::Str)) => self.slice_words(place)?[1],
+                    _ => return Err(self.unsupported("length of a non-array or slice place")),
+                }
+            }
             Value::SizeOf(of) => {
                 let size = self.local_layout(of)?.size;
                 self.constant(ty, u128::from(size))?

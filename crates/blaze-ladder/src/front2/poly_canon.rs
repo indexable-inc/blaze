@@ -7835,14 +7835,10 @@ fn mark_compound_embedded_params(
 /// Analyzes a checked generic function body for Phase 2 (`CanonLevel::WitnessRef`) and Phase 3
 /// (`CanonLevel::WitnessByVal`) witness-table generics.
 ///
-/// Soundness invariants (Rule 4 `superset-of-rust`):
-/// - Keeps any parameter `Concrete` whenever it observes `REFLECTION` (`TypeId::of`, `type_name`,
-///   `variant_count`, `inline for`), `CONST_PARAM`, `NON_RUST_ABI`, `asm!`, `BY_VALUE`,
-///   `SIZE_ALIGN`, `DROP_GLUE`, `VALUE_OP`, `UNSIZED_META`, `UNANALYZED_CALLEE`, associated-type
-///   projections, `ByValueShim`, `MethodDispatch::None`, `#[track_caller]`, `using` params, or
-///   forwarding `T` to another generic free function.
-/// - Returns `Ok(Some(plan))` ONLY when at least one generic parameter achieves
-///   `CanonLevel::WitnessRef` with `1..=MAX_WITNESS_BOUNDS` verified direct-dispatch witness tables.
+/// Keeps a parameter concrete when the body observes nominal identity or forwards it through an
+/// unsupported call boundary. A candidate has at least one reference- or value-witness parameter
+/// and `1..=MAX_WITNESS_BOUNDS` witness tables. The maker checks the erased target against AIR's
+/// witness ABI before publishing a trampoline.
 #[expect(clippy::too_many_arguments, reason = "pure checked-body witness-plan analysis over signature, HIR view, typeck record, and world facts")]
 pub fn analyze_witness_plan<'a>(
     item: ItemKey,

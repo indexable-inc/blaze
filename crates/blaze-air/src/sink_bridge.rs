@@ -538,6 +538,15 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         }
         self.eligible = cold_direct_op(op) && !soft_float(ty.0)
             && (op != Op::Select || extra.first().is_some_and(|&v| self.value_ty(Value(v)) == Ty::I1));
+        self.eligible &= match op {
+            Op::Load => direct_integer(ty) || matches!(ty, Ty::F32 | Ty::F64 | Ty::I128)
+                || (ty.form() == blaze_lir::ty::Form::Vector && ty.bits(64) == 128),
+            Op::Sext => direct_integer(self.value_ty(Value(data)))
+                && (direct_integer(ty) || ty == Ty::I128),
+            // The prepared direct path does not carry a TLS symbol directory.
+            Op::TlsAddr => false,
+            _ => true,
+        };
         match op.info().layout {
             Layout::Data(Field::Value) => self.eligible &= data < val.0,
             Layout::Extra(fields) => {
@@ -596,6 +605,10 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
             insts: self.value_count(),
         }))
     }
+}
+
+fn direct_integer(ty: Ty) -> bool {
+    matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR)
 }
 
 fn soft_float(ty: u16) -> bool {

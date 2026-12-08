@@ -630,18 +630,18 @@ using alloc: Alloc<'a> {
         Ok(place)
     }
 
-    fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
-        let local = self.air.0.places[place.index()].local;
-        let ty = self.ground_types[self.air.0.places[place.index()].ty.index()];
-        let needs_drop = if self.adts.symbolic_air() {
-            match self.node(self.air.0.places[place.index()].ty)? {
+    fn place_needs_drop(&mut self, place: PlaceId) -> Result<bool, BuildError> {
+        let air_ty = self.air.0.places[place.index()].ty;
+        if self.adts.symbolic_air() {
+            Ok(match self.node(air_ty)? {
                 PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
                 | PNode::Never | PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..)
                 | PNode::FnDef(..) => false,
                 PNode::Tuple(fields) => fields.len != 0,
                 _ => true,
-            }
+            })
         } else {
+            let ty = self.ground_types[air_ty.index()];
             crate::drop_facts::needs_drop(
                 ty,
                 self.subst.ground,
@@ -650,8 +650,13 @@ using alloc: Alloc<'a> {
                 &mut |ty, ground| self.adts.drop_impl(ty, ground),
                 self.subst.scratch,
             )
-            .map_err(crate::shims::needs_drop_error)?
-        };
+            .map_err(crate::shims::needs_drop_error)
+        }
+    }
+
+    fn schedule(&mut self, place: PlaceId, storage: bool, span: Span) -> Result<(), BuildError> {
+        let local = self.air.0.places[place.index()].local;
+        let needs_drop = self.place_needs_drop(place)?;
         let kind = self.air.0.locals[local.index()].kind;
         let context = if let LocalKind::Var(pat) = kind {
             self.checked
@@ -800,19 +805,13 @@ using alloc: Alloc<'a> {
     }
 
     fn drop_range(&mut self, start: usize, end: usize, span: Span) -> Result<(), BuildError> {
-        if self.adts.panic() == crate::Panic::Unwind
-            && self.live[end..].iter().any(|entry| entry.drop != DropAction::None)
-            && self.live[start..end].iter().any(|entry| entry.drop != DropAction::None)
-        {
-            return Err(BuildError::NoCleanup {
-                what: "an AIR drop that can unwind while retaining later temporaries",
-            });
-        }
         for i in (start..end).rev() {
             let live = self.live[i];
             if live.drop != DropAction::None {
                 let next = self.block(BlockKind::Normal)?;
-                let unwind = self.unwind(i, span)?;
+                // Later entries in this range have already been dropped. The
+                // entries above the range are still live on the unwind edge.
+                let unwind = self.unwind_ranges(i, end, span)?;
                 let stmt = live
                     .drop
                     .statement(live.place, next, unwind)
@@ -836,6 +835,10 @@ using alloc: Alloc<'a> {
     }
 
     fn unwind(&mut self, limit: usize, span: Span) -> Result<Unwind, BuildError> {
+        self.unwind_ranges(limit, self.live.len(), span)
+    }
+
+    fn unwind_ranges(&mut self, prefix: usize, suffix: usize, span: Span) -> Result<Unwind, BuildError> {
         if self.adts.panic() == crate::Panic::Abort {
             return Ok(Unwind::Unreachable);
         }
@@ -844,25 +847,19 @@ using alloc: Alloc<'a> {
         }
         let current = self.current.take();
         let mut head = None;
-        for i in 0..limit {
+        for i in (0..prefix).chain(suffix..self.live.len()) {
             let live = self.live[i];
             if live.drop == DropAction::None {
                 continue;
             }
-            if let Some(block) = live.cleanup {
+            if i < prefix && let Some(block) = live.cleanup {
                 head = Some(block);
                 continue;
             }
             let next = if let Some(head) = head {
                 head
-            } else if let Some(resume) = self.resume {
-                resume
             } else {
-                let resume = self.block(BlockKind::Cleanup)?;
-                self.begin(resume)?;
-                self.emit(StmtKind::Resume, span)?;
-                self.resume = Some(resume);
-                resume
+                self.resume_block(span)?
             };
             let block = self.block(BlockKind::Cleanup)?;
             self.begin(block)?;
@@ -871,11 +868,24 @@ using alloc: Alloc<'a> {
                 .statement(live.place, next, Unwind::Terminate)
                 .ok_or(malformed("an AIR cleanup without a drop action"))?;
             self.emit(statement, span)?;
-            self.live[i].cleanup = Some(block);
+            if i < prefix {
+                self.live[i].cleanup = Some(block);
+            }
             head = Some(block);
         }
         self.current = current;
         Ok(head.map_or(Unwind::Continue, Unwind::Cleanup))
+    }
+
+    fn resume_block(&mut self, span: Span) -> Result<Block, BuildError> {
+        if let Some(resume) = self.resume {
+            return Ok(resume);
+        }
+        let resume = self.block(BlockKind::Cleanup)?;
+        self.begin(resume)?;
+        self.emit(StmtKind::Resume, span)?;
+        self.resume = Some(resume);
+        Ok(resume)
     }
 
     fn return_now(&mut self, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>

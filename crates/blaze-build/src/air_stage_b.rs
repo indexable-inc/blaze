@@ -18,7 +18,7 @@ use blaze_air::tys::{
     ASM_CONST_PIECE, AirBodyView, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Operand, PortableTy,
     PortableTys, StmtKind, Unwind, VerifiedAirBody,
 };
-use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, RegKind, Sink};
+use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
 use blaze_own::cap::Vec as CapVec;
@@ -290,6 +290,7 @@ enum CachedLayoutKind {
     WidePointer(Ty),
     Unsized { metadata: Ty },
     Aggregate,
+    Array { count: u64 },
     Enum { tag: CachedTag, variants: Range<usize> },
     Closure { entry_offset: u64 },
 }
@@ -395,6 +396,7 @@ impl ColdFactTables {
             LayoutKind::WidePointer(metadata) => CachedLayoutKind::WidePointer(metadata),
             LayoutKind::Unsized { metadata } => CachedLayoutKind::Unsized { metadata },
             LayoutKind::Aggregate => CachedLayoutKind::Aggregate,
+            LayoutKind::Array { count } => CachedLayoutKind::Array { count },
             LayoutKind::Closure { entry_offset } => CachedLayoutKind::Closure { entry_offset },
             LayoutKind::FlatEnum { tag, variants } => CachedLayoutKind::Enum {
                 tag: self.save_tag(tag),
@@ -454,6 +456,7 @@ impl ColdFactTables {
             CachedLayoutKind::WidePointer(metadata) => LayoutKind::WidePointer(*metadata),
             CachedLayoutKind::Unsized { metadata } => LayoutKind::Unsized { metadata: *metadata },
             CachedLayoutKind::Aggregate => LayoutKind::Aggregate,
+            CachedLayoutKind::Array { count } => LayoutKind::Array { count: *count },
             CachedLayoutKind::Closure { entry_offset } => {
                 LayoutKind::Closure { entry_offset: *entry_offset }
             }
@@ -1002,12 +1005,14 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         alloc: A,
     ) -> Result<Self, BuildError> {
         let body = air.body.verify().map_err(BuildError::AirBody)?;
-        let drops = air_drop::analyze(body, &air.ground_types, subst.ground, adts, alloc)?;
         let scratch = subst.scratch;
         let tracked_entry = match air.entry {
             Some(entry) => adts.track_caller(entry, subst.ground)?,
             None => Some(false),
         };
+        let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
+        let mut layouts = Layouts::new_in(alloc);
+        let drops = air_drop::analyze(body, &air.ground_types, &mut layouts, &mut layout_cx, adts, alloc)?;
         Ok(Self {
             body,
             entry: air.entry,
@@ -1018,8 +1023,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             ground_types: &air.ground_types,
             air_refs: &air.refs,
             callees: &air.callees,
-            layout_cx: LayoutCx { ground: subst.ground, facts: adts.facts(), scratch },
-            layouts: Layouts::new_in(alloc),
+            layout_cx,
+            layouts,
             drops,
             adts,
             coroutine,
@@ -1135,6 +1140,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             Tail::Dyn => (LayoutKind::Unsized { metadata: Ty::PTR }, row.size),
             Tail::Sized => {
                 let kind = match (row.fields, row.variants, row.scalar, row.pair) {
+                    (Fields::Array { count, .. }, _, _, _) => LayoutKind::Array { count },
                     (Fields::Primitive, Variants::Single { .. }, Some(scalar), _) => {
                         let scalar = if portable == PortableTy::Bool { Ty::I1 }
                             else { crate::intrinsics::lir(scalar.prim).0 };
@@ -1906,7 +1912,8 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         let missing = || StageBError::MissingConstantData { constant };
         let row = *body.consts.get(constant.index()).ok_or_else(missing)?;
         if let ConstKind::StaticAddr(id) = row.kind
-            && body.refs[id.index()].flags & blaze_air::tys::ref_flags::IS_THREAD_LOCAL != 0
+            && body.refs.get(id.index()).ok_or_else(missing)?.flags
+                & blaze_air::tys::ref_flags::IS_THREAD_LOCAL != 0
         {
             let item = *self.air_refs.get(id.index()).ok_or_else(missing)?;
             let existing = self.thread_locals.iter().position(|&key| key == item);
@@ -2109,12 +2116,76 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             };
             return Ok(IntrinsicResult::Value(IntrinsicValue::Scalar(value)));
         }
+        if which == Which::CatchUnwind {
+            let unwind = self.adts.panic() != crate::Panic::Abort;
+            if unwind && self.coroutine.is_some() {
+                return Err(refuse("catch_unwind in a coroutine with unwind enabled"));
+            }
+            let result = request.result
+                .ok_or_else(|| refuse("catch_unwind without a result type"))?;
+            let result = match self.storage_layout(result, body.tys())?.kind {
+                LayoutKind::Scalar(result @ (Ty::I1 | Ty::I32)) => result,
+                _ => return Err(refuse("catch_unwind with an invalid result type")),
+            };
+            return request.catch_unwind(builder, unwind, result);
+        }
 
         let mut type_args = body.tys().view().list(args)
             .ok_or_else(|| refuse("an AIR intrinsic's generic arguments past the type table"))?;
         let scratch = self.layout_cx.scratch;
         let mut generics = Vec::with_capacity_in(type_args.len(), scratch);
         let first = type_args.next();
+        if let Some(check) = intrinsics::validity::Check::of(which) {
+            let Some(ty) = first.filter(|_| type_args.len() == 0 && request.inputs.is_empty()) else {
+                return Err(refuse("a validity assertion requires one type argument and no operands"));
+            };
+            let ground = self.ground_ty(ty).ok_or(StageBError::Layout { ty })?;
+            let permitted = intrinsics::validity::permits(check, ground, &mut self.layouts, &mut self.layout_cx)
+                .map_err(|error| {
+                    self.failure = Some(crate::shims::layout_error(error));
+                    StageBError::Layout { ty }
+                })?;
+            if permitted {
+                return Ok(IntrinsicResult::Value(IntrinsicValue::None));
+            }
+            let names = self.adts.type_names().ok_or_else(|| refuse("a validity assertion without type names"))?;
+            let name = crate::type_name::type_name_text(self.layout_cx.ground.view(), ground, names, self.layouts.alloc())
+                .map_err(|error| refuse(error.what()))?;
+            let (before, after) = check.message();
+            let mut message = Vec::new_in(scratch);
+            for part in [before, name.as_str(), after] {
+                message.extend_from_slice(part.as_bytes());
+            }
+            let target = self.lang_target("panic_nounwind", List::EMPTY).map_err(|error| {
+                self.failure = Some(error);
+                refuse("a validity assertion without panic_nounwind")
+            })?;
+            let word = builder.usize_ty();
+            let bytes = builder.ptr_bits() / 8;
+            let align = bytes.trailing_zeros() as u8;
+            let data = builder.data(&message, 0, &[]);
+            let data = builder.data_addr(data);
+            let len = builder.iconst(word, message.len() as u128);
+            let slot = builder.slot(bytes * 2, align, blaze_lir::func::SlotKind::Temp);
+            let arg = builder.slot_addr(slot);
+            builder.store(Flags::NONE, data, arg, 0, MemAttrs::aligned(align));
+            builder.store(Flags::NONE, len, arg, bytes as i32, MemAttrs::aligned(align));
+            let mut values = [arg; 2];
+            let count = if target.tracks_caller {
+                values[1] = match request.inherited {
+                    Some(value) => value,
+                    None => self.caller_location_at(builder, request.statement)?,
+                };
+                2
+            } else {
+                1
+            };
+            let sig = builder.sig(target.conv, Variadic::No, &[Param::of(Ty::PTR); 2][..count], &[]);
+            let reference = builder.reference(RefKind::Func, target.reference);
+            builder.call(Flags::NONE, reference, sig, &values[..count]);
+            builder.unreachable();
+            return Ok(IntrinsicResult::Diverges);
+        }
         for arg in first.into_iter().chain(type_args) {
             let ground = self.ground_ty(arg).ok_or(StageBError::Layout { ty: arg })?;
             let view = self.layout_cx.ground.view();

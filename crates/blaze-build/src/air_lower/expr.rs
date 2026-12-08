@@ -2,8 +2,8 @@ use core::alloc::Allocator;
 
 use blaze_air::tys::{
     AggregateKind, AirTy, AssertKind, BinOp, BlockKind, BorrowKind, Callee, CalleeId, CastKind,
-    ConstKind, LocalKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Value,
-    ref_kind,
+    ConstKind, LocalKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Unwind,
+    Value, ref_kind,
 };
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::{
@@ -24,11 +24,17 @@ using alloc: Alloc<'a> {
         if self.depth == 256 {
             return Err(self.unsupported(expr, "AIR expression nesting exceeds 256 levels"));
         }
-        self.depth += 1;
         let adjusted = self.adjustments(expr);
-        let result = if adjusted.is_empty()
-            || adjusted.iter().all(|(kind, _)| *kind == AdjustKind::NeverToAny)
-        {
+        let diverges = if let Some((kind, _)) = adjusted.first() {
+            *kind == AdjustKind::NeverToAny
+        } else {
+            let ty = self.air.0.places[dest.index()].ty;
+            self.node(ty)? == PNode::Never
+        };
+        self.depth += 1;
+        let result = if diverges {
+            self.lower_never(expr)
+        } else if adjusted.is_empty() {
             self.unadjusted(expr, dest)
         } else {
             let result = self.adjusted_operand(expr, &adjusted);
@@ -204,9 +210,8 @@ using alloc: Alloc<'a> {
                     self.consume(dest)?
                 }
                 AdjustKind::NeverToAny => {
-                    return Err(
-                        self.unsupported(expr, "a diverging expression used as an AIR operand")
-                    );
+                    // The raw operand has already ended the reachable path.
+                    Operand::Move(self.local(target, LocalKind::Temp(expr.0), true)?)
                 }
                 AdjustKind::Deref { overloaded: Some(mutbl) } => {
                     let old = self.to_place(current, expr)?;
@@ -263,6 +268,13 @@ using alloc: Alloc<'a> {
 
     fn raw_operand(&mut self, expr: ExprId) -> Result<Operand, BuildError> using alloc: Alloc<'a>
     {
+        let ty = self.check_type(self.raw_ty(expr)?)?;
+        if self.node(ty)? == PNode::Never {
+            self.lower_never(expr)?;
+            let dead = self.block(BlockKind::Normal)?;
+            self.begin(dead)?;
+            return Ok(Operand::Move(self.local(ty, LocalKind::Temp(expr.0), true)?));
+        }
         match self.expr(expr)? {
             Expr::Local(_)
             | Expr::Field { .. }
@@ -275,18 +287,33 @@ using alloc: Alloc<'a> {
             Expr::Lit(lit) => self.literal(expr, lit),
             Expr::Paren(inner) => self.operand(inner),
             _ => {
-                let raw = self.raw_ty(expr)?;
-                let ty = self.check_type(raw)?;
                 let dest = self.temp(ty, expr)?;
                 self.unadjusted(expr, dest)?;
                 if self.current.is_none() {
-                    return Err(
-                        self.unsupported(expr, "a diverging expression used as an AIR operand")
-                    );
+                    let dead = self.block(BlockKind::Normal)?;
+                    self.begin(dead)?;
                 }
                 self.consume(dest)
             }
         }
+    }
+
+    fn lower_never(&mut self, expr: ExprId) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        match self.expr(expr)? {
+            Expr::Local(_) | Expr::Field { .. } | Expr::TupleField { .. } | Expr::Index { .. }
+            | Expr::Unary { op: RustUn::Deref, .. } => {
+                self.place(expr)?;
+            }
+            _ => {
+                let ty = self.new_type(PNode::Never)?;
+                let dest = self.local(ty, LocalKind::Temp(expr.0), true)?;
+                self.unadjusted(expr, dest)?;
+            }
+        }
+        if self.current.is_some() {
+            self.emit(StmtKind::Unreachable, self.span(expr))?;
+        }
+        Ok(())
     }
 
     pub(super) fn discard(&mut self, expr: ExprId) -> Result<(), BuildError> using alloc: Alloc<'a>
@@ -745,7 +772,22 @@ using alloc: Alloc<'a> {
             {
                 continue;
             }
-            let operand = self.call_argument(arg, &mut activate)?;
+            let constant = if i == 2
+                && direct.is_some_and(|(key, _)| {
+                    matches!(
+                        self.adts.intrinsic(key),
+                        Some(Intrinsic::Table(Which::Simd(crate::intrinsics::simd::SimdOp::Shuffle)))
+                    )
+                })
+            {
+                self.shuffle_constant(arg)?
+            } else {
+                None
+            };
+            let operand = match constant {
+                Some(operand) => operand,
+                None => self.call_argument(arg, &mut activate)?,
+            };
             if spread_tuple && i + 1 == expressions.len() {
                 self.spread_call_tuple(operand, arg, &mut args)?;
             } else {
@@ -987,6 +1029,25 @@ using alloc: Alloc<'a> {
         } else {
             self.freeze(value, expr)
         }
+    }
+
+    fn shuffle_constant(&mut self, expr: ExprId) -> Result<Option<Operand>, BuildError>
+using alloc: Alloc<'a> {
+        let expr = self.unadjusted_parens(expr)?;
+        if !self.adjustments(expr).is_empty() {
+            return Ok(None);
+        }
+        let kind = match self.expr(expr)? {
+            Expr::ConstBlock { .. } => ConstKind::Anon(expr.0),
+            Expr::Path(_) if matches!(self.expr_def(expr), Some(Def::Const(_))) => {
+                self.const_path_kind(expr)?
+            }
+            _ => return Ok(None),
+        };
+        // Keep the evaluated constant as an operand so its data survives
+        // lowering to the shuffle intrinsic.
+        let ty = self.check_type(self.raw_ty(expr)?)?;
+        Ok(Some(self.constant(ty, kind)?))
     }
 
     fn aggregate(
@@ -1285,32 +1346,9 @@ using alloc: Alloc<'a> {
                     return self.unit(dest, span);
                 }
                 let target = self.place(lhs)?;
-                let target_ty = self.ground_types[self.air.0.places[target.index()].ty.index()];
-                let drop = crate::drop_facts::needs_drop(
-                    target_ty,
-                    self.subst.ground,
-                    self.adts.facts(),
-                    self.adts.lang_adt(blaze_typeck::LangItem::ManuallyDrop),
-                    &mut |ty, ground| self.adts.drop_impl(ty, ground),
-                    self.subst.scratch,
-                )
-                .map_err(|_| malformed("assignment target drop facts"))?;
+                let drop = self.place_needs_drop(target)?;
                 if drop {
-                    if self.adts.panic() == crate::Panic::Unwind {
-                        return Err(BuildError::NoCleanup {
-                            what: "AIR assignment replacing a value with a panicking destructor",
-                        });
-                    }
-                    let next = self.block(BlockKind::Normal)?;
-                    self.emit(
-                        StmtKind::DropPlace {
-                            place: target,
-                            next,
-                            unwind: blaze_air::tys::Unwind::Unreachable,
-                        },
-                        span,
-                    )?;
-                    self.begin(next)?;
+                    self.drop_assignment_target(target, source, span)?;
                 }
                 self.assign(target, Value::Use(source), span)?;
                 self.unit(dest, span)
@@ -1446,6 +1484,35 @@ using alloc: Alloc<'a> {
         }
     }
 
+    fn drop_assignment_target(
+        &mut self,
+        target: PlaceId,
+        source: Operand,
+        span: Span,
+    ) -> Result<(), BuildError> {
+        let next = self.block(BlockKind::Normal)?;
+        // DropPlace deinitializes the old value on both edges. For a local
+        // replacement, the cleanup ladder then drops the waiting RHS.
+        let mut unwind = self.unwind(self.live.len(), span)?;
+        if unwind != Unwind::Unreachable && self.air.0.places[target.index()].parent.is_some() {
+            // A projected place may be observed by its owner during cleanup.
+            // Install the replacement before giving control back to that owner.
+            let current = self.current.take();
+            let resume = match unwind {
+                Unwind::Cleanup(block) => block,
+                _ => self.resume_block(span)?,
+            };
+            let replace = self.block(BlockKind::Cleanup)?;
+            self.begin(replace)?;
+            self.assign(target, Value::Use(source), span)?;
+            self.emit(StmtKind::Goto(resume), span)?;
+            self.current = current;
+            unwind = Unwind::Cleanup(replace);
+        }
+        self.emit(StmtKind::DropPlace { place: target, next, unwind }, span)?;
+        self.begin(next)
+    }
+
     fn offset_of(
         &mut self,
         expr: ExprId,
@@ -1518,8 +1585,8 @@ using alloc: Alloc<'a> {
         let mut captures = Vec::new_in(self.backing);
         let mut capture_types = Vec::new_in(self.backing);
         for field in self.checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
-            let mut place = self.binding(field.base)?;
-            for offset in 0..field.len {
+            let (mut place, taken) = self.capture_source(field)?;
+            for offset in taken..field.len {
                 use blaze_typeck::env_fields::CaptureProj;
                 let (kind, ty) = self
                     .checked
@@ -1572,6 +1639,56 @@ using alloc: Alloc<'a> {
         )?;
         let operands = self.ops(&[Operand::Move(tuple)])?;
         self.assign(dest, Value::Aggregate { kind: AggregateKind::Closure, ty, operands }, span)
+    }
+
+    fn capture_source(&mut self, field: blaze_typeck::EnvField) -> Result<(PlaceId, u32), BuildError>
+using alloc: Alloc<'a> {
+        if let Some(place) = self.bindings.get(field.base.ix()).copied().flatten() {
+            return Ok((place, 0));
+        }
+        // A nested closure can capture a place that the enclosing closure
+        // holds only by projection. Start at that field of its environment.
+        let (index, outer) = self
+            .capture_fields
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, outer)| {
+                outer.base == field.base
+                    && outer.len <= field.len
+                    && (0..outer.len).all(|offset| {
+                        outer.proj(self.checked, offset).map(|(proj, _)| proj)
+                            == field.proj(self.checked, offset).map(|(proj, _)| proj)
+                    })
+            })
+            .ok_or(malformed("a nested closure capture without an enclosing binding or capture"))?;
+
+        let receiver = *self.roots.get(1).ok_or(malformed("an enclosing closure without a receiver"))?;
+        let receiver_ty = self.air.0.places[receiver.index()].ty;
+        let closure = if let PNode::Ref(_, pointee) = self.node(receiver_ty)? {
+            let ty = self.air_type(pointee)?;
+            self.project(receiver, Proj::Deref, ty)?
+        } else {
+            receiver
+        };
+        let project = |parent, projection| -> Result<PlaceId, BuildError> {
+            let index = self
+                .air
+                .0
+                .places
+                .iter()
+                .position(|row| row.parent == Some(parent) && row.projection == Some(projection))
+                .ok_or(malformed("an enclosing closure capture without an AIR place"))?;
+            Ok(PlaceId(ix(index)?))
+        };
+        let storage = project(closure, Proj::Field(0))?;
+        let captured = project(storage, Proj::Field(ix(index)?))?;
+        let place = if outer.how == CaptureKind::ByValue {
+            captured
+        } else {
+            project(captured, Proj::Deref)?
+        };
+        Ok((place, outer.len))
     }
 
     fn path(&mut self, expr: ExprId, dest: PlaceId, span: Span) -> Result<(), BuildError>

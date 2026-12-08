@@ -1799,11 +1799,18 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         PolyReusePlan::CanonicalLir { rep_instance } => (rep_instance, None, true),
         PolyReusePlan::Direct { count_unique } => (instance, None, count_unique),
     };
-    let mut pull_owners = 0usize;
-    let (build_i, build_instance) = if witness_trampoline.is_some() {
-        (i, instance)
+    let trampoline = if let Some(plan) = witness_trampoline.as_ref() {
+        build_eligible_witness_trampoline(program, typing, core, fn_alloc, checks, tabled, i, instance, plan)?
     } else {
-        prepare_instance_build(
+        None
+    };
+    let uses_witness = trampoline.is_some();
+    let mut owners = 0usize;
+    let (build_i, build_instance, built_phase) = if let Some(built) = trampoline {
+        (i, instance, built)
+    } else {
+        let mut pull_owners = 0usize;
+        let (build_i, build_instance) = prepare_instance_build(
             program,
             typing,
             core,
@@ -1813,25 +1820,15 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
             tabled,
             instance,
             &mut pull_owners,
-        )?
+        )?;
+        let stream_cold_air = core.work.isa.arch == blaze_emit::Arch::Arm64
+            && matches!(sink, BuildSink::Entry { lir_capture: None, .. });
+        let built = run_build_phase1(
+            program, typing, core, fn_alloc, checks, tabled, build_i, build_instance, None,
+            stream_cold_air, &mut owners, &mut pull_owners,
+        )?;
+        (build_i, build_instance, built)
     };
-    let mut owners = 0usize;
-    let stream_cold_air = core.work.isa.arch == blaze_emit::Arch::Arm64
-        && matches!(sink, BuildSink::Entry { lir_capture: None, .. });
-    let built_phase = run_build_phase1(
-        program,
-        typing,
-        core,
-        fn_alloc,
-        checks,
-        tabled,
-        build_i,
-        build_instance,
-        witness_trampoline.as_ref(),
-        stream_cold_air,
-        &mut owners,
-        &mut pull_owners,
-    )?;
     let entry_start = match &*sink {
         BuildSink::Entry { entry, .. } => entry.len(),
         BuildSink::Lir { .. } => 0,
@@ -1846,7 +1843,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         build_i,
         build_instance,
         built_phase,
-        witness_trampoline.is_some(),
+        uses_witness,
         &mut owners,
         sink,
     )?;
@@ -1900,7 +1897,7 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
         }
             .map_err(|error| RunError::CodeRecord { function: program.function(i).named(), error })?;
     }
-    if witness_trampoline.is_some() {
+    if uses_witness {
         core.work.poly_stats.witness_trampolines += 1;
     } else if build_instance.item == blaze_build::WITNESS_BODY_ITEM {
         core.work.poly_stats.unique_witness_bodies += 1;
@@ -1913,6 +1910,82 @@ fn run_instance_loop<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocato
     // body is checked once a run (the lazy program refuses a second `check_one`). The body is
     // held for the run beside its checked result (`MakerState::checked`, held for the run too).
     Ok(())
+}
+
+/// A checked witness plan is a candidate until AIR can lower its erased target. Probe before
+/// emitting the trampoline, while the exact instance is still available for code generation.
+#[expect(clippy::too_many_arguments, reason = "Witness eligibility runs the ordinary instance build with the erased target and exact instance")]
+fn build_eligible_witness_trampoline<'f, P: FrontEnd, T: Typing<P>>(
+    program: &mut P,
+    typing: &mut T,
+    core: &mut MakerCore,
+    fn_alloc: Alloc<'f>,
+    checks: &mut CheckCount,
+    tabled: ItemKey,
+    i: usize,
+    instance: Instance,
+    plan: &WitnessTrampolinePlan,
+) -> Result<Option<BuiltPhase<'f>>, RunError> {
+    let mut owners = 0;
+    let mut pull_owners = 0;
+    let attempt = (|| {
+        let (target_i, target) = prepare_instance_build(
+            program, typing, core, fn_alloc, checks, i, tabled, plan.witness_target, &mut pull_owners,
+        )?;
+        let target_body = run_build_phase1(
+            program, typing, core, fn_alloc, checks, tabled, target_i, target, None, false,
+            &mut owners, &mut pull_owners,
+        )?;
+        let Some(OwnBuilt::Generated(target_body)) = target_body.own else {
+            return Err(RunError::OneBody { key: tabled, why: "a witness target did not produce its own LIR" });
+        };
+        // Direct calls and new vtables resolve through the ordinary Rust impl solver in phase 2.
+        // Every use of an erased type at those boundaries must go through a witness parameter.
+        let mut roots = AVec::new_in(fn_alloc);
+        let mut lists = AVec::new_in(fn_alloc);
+        lists.extend(target_body.refs.iter().map(|callee| callee.args));
+        for table in &target_body.vtables {
+            roots.push(table.concrete);
+            lists.push(table.args);
+        }
+        let mut escapes = false;
+        let complete = walk_ty_roots(core.work.ground.view(), &roots, &lists, fn_alloc, |node| {
+            escapes |= matches!(node, PNode::Foreign(key) if is_erased_witness_type(key));
+        });
+        if !complete || escapes {
+            return Ok(None);
+        }
+
+        // Keep the facts that made the target eligible so a cached trampoline is rechecked
+        // when those facts change. Phase 1 starts a fresh read log for the trampoline itself.
+        let target_reads = ReadLog::new(ReadPlant::None, fn_alloc);
+        target_reads.absorb(&core.work.reads);
+        let built = run_build_phase1(
+            program, typing, core, fn_alloc, checks, tabled, i, instance, Some(plan), false,
+            &mut owners, &mut pull_owners,
+        )?;
+        core.work.reads.absorb(&target_reads);
+        Ok(Some(built))
+    })();
+    match attempt {
+        Err(RunError::Build {
+            error: BuildError::UnsupportedSig { .. }
+                | BuildError::AirStageB(blaze_air::lower_stage_b::StageBError::Witness { .. }),
+            ..
+        }) => Ok(None),
+        Err(RunError::Front2(Front2Refusal::Asked {
+            error: crate::front2::check::CheckFail::ImplQuestion {
+                error: crate::front2::buckets::ImplQuestionError::NoLibraryKey { key, .. },
+                ..
+            },
+            ..
+        })) if is_erased_witness_type(key) => Ok(None),
+        result => result,
+    }
+}
+
+fn is_erased_witness_type(key: ItemKey) -> bool {
+    key == OPAQUE_THIN_FOREIGN_KEY || blaze_build::vtable::witness_byval_param_index(key).is_some()
 }
 
 /// Pulls every constant needed by `(target_i, target_instance)`, retrying on unchecked coroutine /
@@ -4934,6 +5007,7 @@ const MAX_WALK_NODES: usize = crate::front2::poly_canon::MAX_TYPE_WALK_NODES;
 
 /// Walks every [`PNode`] reachable from `roots` and `lists` inside `tys` using an explicit
 /// worklist stack and an O(1) `visited` set in `alloc` (zero recursion, zero full-arena scan).
+/// Returns whether the walk reached every node within its bound and with valid type handles.
 ///
 /// Complexity: O(|reachable|) time and space instead of O(|tys.nodes()|), completely independent
 /// of unrelated types interned in a shared `Store.tys` arena (Rules 16, 18, 25).
@@ -4943,7 +5017,8 @@ fn walk_ty_roots<'a>(
     lists: &[List],
     alloc: Alloc<'a>,
     mut visit: impl FnMut(PNode),
-) {
+) -> bool {
+    let mut complete = true;
     let mut stack = guard(CapVec::new(), alloc);
     with alloc = alloc {
         stack.0.reserve_exact(roots.len());
@@ -4952,6 +5027,8 @@ fn walk_ty_roots<'a>(
                 for &ty in items.iter().rev() {
                     stack.0.push(ty);
                 }
+            } else {
+                complete = false;
             }
         }
         for &ty in roots.iter().rev() {
@@ -4966,9 +5043,10 @@ fn walk_ty_roots<'a>(
                 continue;
             }
             if seen.0.len() > MAX_WALK_NODES {
-                break;
+                return false;
             }
             let Ok(node) = tys.node(ty) else {
+                complete = false;
                 continue;
             };
             visit(node);
@@ -4979,9 +5057,12 @@ fn walk_ty_roots<'a>(
                         stack.0.push(child);
                     }
                 }
+            } else {
+                complete = false;
             }
         }
     }
+    complete
 }
 
 /// Collects every `PTy` and `List` root referenced by a checked body `done` so [`walk_ty_roots`]

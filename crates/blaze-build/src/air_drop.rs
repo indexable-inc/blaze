@@ -17,8 +17,9 @@ use blaze_flow::flow::{
 use blaze_flow::moves::{self, DropKind, Inits};
 use blaze_flow::record::Plant;
 use blaze_own::Vec;
-use blaze_typeck::{AdtKind, PNode, PTy, PortableTys};
+use blaze_typeck::{AdtKind, PNode, PTy};
 
+use crate::layout::{LayoutCx, Layouts};
 use crate::{Adts, BuildError};
 
 #[derive(Clone, Copy)]
@@ -42,6 +43,7 @@ enum Shape {
 struct Variant {
     discriminant: u128,
     fields: usize,
+    inhabited: bool,
 }
 
 pub(crate) struct DropAnalysis<A: Allocator> {
@@ -77,7 +79,8 @@ impl<A: Allocator> DropAnalysis<A> {
 pub(crate) fn analyze<A: Allocator + Copy>(
     body: VerifiedAirBody<'_>,
     ground_types: &[PTy],
-    ground: &mut PortableTys<'_>,
+    layouts: &mut Layouts<A>,
+    layout_cx: &mut LayoutCx<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
@@ -134,33 +137,27 @@ pub(crate) fn analyze<A: Allocator + Copy>(
             continue;
         }
         let ty = *ground_types.get(row.ty.index()).ok_or_else(|| error("an ADT without a ground type"))?;
-        let Ok(PNode::Adt(item, _)) = ground.view().node(ty) else {
+        let Ok(PNode::Adt(item, _)) = layout_cx.ground.view().node(ty) else {
             return Err(error("an AIR ADT whose ground type is not an ADT"));
         };
         let adt = adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
         *shape = match adt.kind {
             _ if adts.lang_adt(blaze_typeck::LangItem::OwnedBox) == Some(item) => Some(Shape::Box),
-            _ if adts.drop_impl(ty, ground)?.is_some() => Some(Shape::Destructor),
+            _ if adts.drop_impl(ty, layout_cx.ground)?.is_some() => Some(Shape::Destructor),
             AdtKind::Struct => {
                 let variant = adt.variants.first().ok_or_else(|| error("a struct without its variant"))?;
                 Some(Shape::Struct(variant.fields.len as usize))
             }
             AdtKind::Enum => {
+                let id = layouts.of(ty, layout_cx).map_err(crate::shims::layout_error)?;
                 let start = variants.len();
-                let mut previous = None::<i128>;
                 for (index, variant) in adt.variants.iter().enumerate() {
-                    let written = adts.facts().discriminant(item, index as u32)
-                        .map_err(|missing| crate::shims::layout_error(crate::layout::LayoutError {
-                            ty, why: crate::layout::Refusal::Missing(missing),
-                        }))?;
-                    let value = match (written, previous) {
-                        (Some(value), _) => value,
-                        (None, None) => 0,
-                        (None, Some(value)) => value.checked_add(1)
-                            .ok_or_else(|| error("an enum discriminant exceeds i128"))?,
-                    };
-                    previous = Some(value);
-                    variants.push(Variant { discriminant: value as u128, fields: variant.fields.len as usize });
+                    let index = index as u32;
+                    let discriminant = layouts.discriminant(id, index)
+                        .ok_or_else(|| error("an enum variant without a discriminant"))? as u128;
+                    let inhabited = layouts.variant(id, index)
+                        .is_some_and(|variant| !layouts.get(variant).uninhabited);
+                    variants.push(Variant { discriminant, fields: variant.fields.len as usize, inhabited });
                 }
                 Some(Shape::Enum(table_range(start, variants.len()).map_err(error)?))
             }
@@ -289,7 +286,19 @@ struct DropAt<'a, A: Allocator> {
 
 impl<A: Allocator + Copy> DropAt<'_, A> {
     fn kind(&self, place: PlaceId) -> DropKind {
-        moves::drop_kind(self.flow, self.inits, self.stmt, self.places[place.index()])
+        let path = self.places[place.index()];
+        let ty = self.view.places[place.index()].ty;
+        if matches!(self.shapes[ty.index()], Some(Shape::Destructor)) {
+            // A custom destructor consumes the whole place. Child projections
+            // include assignments and borrows through its fields.
+            let block = self.flow.stmt_block[self.stmt.index()];
+            return match self.inits.place_state_at(self.flow, block, self.stmt, path) {
+                (false, _) => DropKind::Nothing,
+                (true, false) => DropKind::Static,
+                (true, true) => DropKind::Flag,
+            };
+        }
+        moves::drop_kind(self.flow, self.inits, self.stmt, path)
     }
 
     fn plan(
@@ -307,7 +316,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                     return State::Uninit;
                 }
             }
-            DropKind::Flag if !self.split[self.places[place.index()].index()] => return State::Maybe,
+            DropKind::Flag if self.whole_drop(place) => return State::Maybe,
             DropKind::Flag => {}
             DropKind::Open => {}
         }
@@ -336,6 +345,12 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         table_range(start, analysis.steps.len())
     }
 
+    fn whole_drop(&self, place: PlaceId) -> bool {
+        let ty = self.view.places[place.index()].ty;
+        !self.split[self.places[place.index()].index()]
+            || matches!(self.shapes[ty.index()], Some(Shape::Destructor))
+    }
+
     fn collect(
         &self,
         place: PlaceId,
@@ -346,9 +361,10 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
         let path = self.places[place.index()];
         let kind = self.kind(place);
         match kind {
-            DropKind::Nothing if !self.inits.drop_may_run(self.flow, self.stmt, path) => {}
+            DropKind::Nothing if self.whole_drop(place)
+                || !self.inits.drop_may_run(self.flow, self.stmt, path) => {}
             DropKind::Static => steps.push(DropStep::Field(DropField { place, flagged: false })),
-            DropKind::Flag if !self.split[path.index()] => {
+            DropKind::Flag if self.whole_drop(place) => {
                 steps.push(DropStep::Field(DropField { place, flagged: true }));
             }
             _ => self.collect_open(place, kind, steps, analysis, alloc)?,
@@ -399,21 +415,27 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                 let mut branch = Vec::new_in(alloc);
                 let mut fields = Vec::new_in(alloc);
                 for (index, variant) in variants.iter().enumerate() {
-                    if variant.fields == 0 {
+                    if !variant.inhabited || variant.fields == 0 {
                         continue;
                     }
                     let downcast = children.iter().find_map(|&(_, child, _)| {
                         (self.flow.place(child).proj == Some(FlowProj::Downcast(index as u32)))
                             .then_some(child)
-                    }).ok_or("partial drop has an unrepresented enum variant")?;
-                    self.push_children(
-                        children_of(self.children, downcast),
-                        core::iter::repeat_n(None, variant.fields),
-                        &mut fields,
-                        Self::field_index,
-                    )?;
-                    for child in fields.drain(..) {
-                        self.collect(child, &mut branch, analysis, alloc)?;
+                    });
+                    if let Some(downcast) = downcast {
+                        self.push_children(
+                            children_of(self.children, downcast),
+                            core::iter::repeat_n(None, variant.fields),
+                            &mut fields,
+                            Self::field_index,
+                        )?;
+                        for child in fields.drain(..) {
+                            self.collect(child, &mut branch, analysis, alloc)?;
+                        }
+                    } else {
+                        // This variant had no projected moves. Its drop glue can
+                        // consume the whole enum on this discriminant edge.
+                        branch.push(DropStep::Field(DropField { place, flagged: false }));
                     }
                     if !branch.is_empty() {
                         arms.push(VariantDrop {
@@ -430,7 +452,7 @@ impl<A: Allocator + Copy> DropAt<'_, A> {
                     steps.push(DropStep::Match { field, variants });
                 }
             }
-            Some(Shape::Destructor) => return Err("a move out of a type that implements `Drop` (E0509)"),
+            Some(Shape::Destructor) => return Ok(()),
             _ => {
                 let mut fields = Vec::new_in(alloc);
                 self.push_fields(place, &mut fields)?;
