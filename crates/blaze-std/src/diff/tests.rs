@@ -5,6 +5,28 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::*;
 
+#[test]
+fn line_tokenizers_include_only_existing_lines() {
+    let wide_line = "界".repeat(crate::simd::simd_width());
+    let wide_text = format!("{wide_line}\n\n終");
+    for text in ["", "\n", "\n\n", "a\n", "a\nb", "é\r\n終", &wide_text] {
+        let expected = text.split_inclusive('\n').collect::<std::vec::Vec<_>>();
+        let lines = tokenize::split_lines(text, heap()).expect("line slices");
+        assert_eq!(&lines[..], &expected[..]);
+
+        let tokens = tokenize::split_line_tokens(text, heap()).expect("line tokens");
+        let mut start = 0;
+        assert_eq!(tokens.len(), expected.len());
+        for (token, line) in tokens.iter().zip(expected) {
+            let end = start + line.len();
+            assert_eq!(token.text, line);
+            assert_eq!(token.start, start);
+            assert_eq!(token.end, end);
+            start = end;
+        }
+    }
+}
+
 fn dp_edit_distance<T: Eq, A: Allocator + Copy>(a: &[T], b: &[T], alloc: A) -> usize {
     let n = a.len();
     let m = b.len();

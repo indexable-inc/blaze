@@ -8,6 +8,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::Int;
+use blaze_memchr::simd::{find_byte, find_json_string_special, skip_json_whitespace};
 use blaze_own::String;
 
 use crate::{Error, Expected, Limits, What, stack::Stack};
@@ -47,38 +48,43 @@ impl<'t> Str<'t> {
         }
         let bytes = self.raw.as_bytes();
         let mut run = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] != b'\\' {
-                i += 1;
-                continue;
-            }
+        while let Some(offset) = bytes.get(run..).and_then(|rest| find_byte(rest, b'\\')) {
+            let i = run + offset;
             out.push_str(&self.raw[run..i]);
-            let (ch, len) = match bytes[i + 1] {
-                b'"' => ('"', 2),
-                b'\\' => ('\\', 2),
-                b'/' => ('/', 2),
-                b'b' => ('\u{8}', 2),
-                b'f' => ('\u{c}', 2),
-                b'n' => ('\n', 2),
-                b'r' => ('\r', 2),
-                b't' => ('\t', 2),
-                b'u' => {
-                    let high = hex4(bytes, i + 2).unwrap_or_else(|| unreachable!("checked when read"));
+            let (ch, len) = match bytes.get(i + 1) {
+                Some(b'"') => ('"', 2),
+                Some(b'\\') => ('\\', 2),
+                Some(b'/') => ('/', 2),
+                Some(b'b') => ('\u{8}', 2),
+                Some(b'f') => ('\u{c}', 2),
+                Some(b'n') => ('\n', 2),
+                Some(b'r') => ('\r', 2),
+                Some(b't') => ('\t', 2),
+                Some(b'u') => {
+                    let high =
+                        hex4(bytes, i + 2).unwrap_or_else(|| unreachable!("checked when read"));
                     match high {
                         0xD800..=0xDBFF => {
-                            let low = hex4(bytes, i + 8).unwrap_or_else(|| unreachable!("checked when read"));
+                            let low = hex4(bytes, i + 8)
+                                .unwrap_or_else(|| unreachable!("checked when read"));
                             let cp = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-                            (char::from_u32(cp).unwrap_or_else(|| unreachable!("a pair is a scalar")), 12)
+                            (
+                                char::from_u32(cp)
+                                    .unwrap_or_else(|| unreachable!("a pair is a scalar")),
+                                12,
+                            )
                         }
-                        _ => (char::from_u32(high).unwrap_or_else(|| unreachable!("checked when read")), 6),
+                        _ => (
+                            char::from_u32(high)
+                                .unwrap_or_else(|| unreachable!("checked when read")),
+                            6,
+                        ),
                     }
                 }
-                other => unreachable!("escape {other:#x} was checked when read"),
+                _ => unreachable!("escape was checked when read"),
             };
             out.push(ch);
-            i += len;
-            run = i;
+            run = i + len;
         }
         out.push_str(&self.raw[run..]);
     }
@@ -162,7 +168,10 @@ impl<'t, S: Allocator> Reader<'t, S> {
     /// is accepted and none recurses.
     pub fn new_in(bytes: &'t [u8], limits: Limits, scratch: S) -> Result<Reader<'t, S>, Error> {
         if bytes.len() > limits.most_bytes {
-            return Err(Error { at: 0, what: What::TooLarge { len: bytes.len(), most: limits.most_bytes } });
+            return Err(Error {
+                at: 0,
+                what: What::TooLarge { len: bytes.len(), most: limits.most_bytes },
+            });
         }
         let text = match core::str::from_utf8(bytes) {
             Ok(text) => text,
@@ -198,8 +207,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
     }
 
     fn spaces(&mut self) {
-        while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
-            self.at += 1;
+        if let Some(rest) = self.text.as_bytes().get(self.at..) {
+            self.at += skip_json_whitespace(rest);
         }
     }
 
@@ -326,6 +335,9 @@ impl<'t, S: Allocator> Reader<'t, S> {
         let mut i = start;
         let mut escaped = false;
         loop {
+            if let Some(rest) = bytes.get(i..) {
+                i += find_json_string_special(rest);
+            }
             match bytes.get(i) {
                 None => return Err(self.err(i, What::End { expected: Expected::Quote })),
                 Some(b'"') => break,
@@ -333,8 +345,8 @@ impl<'t, S: Allocator> Reader<'t, S> {
                     escaped = true;
                     i = self.escape(i)?;
                 }
-                Some(&byte) if byte < 0x20 => return Err(self.err(i, What::Control { byte })),
-                Some(_) => i += 1,
+                // Apart from quotes and escapes, the scan stops at control bytes.
+                Some(&byte) => return Err(self.err(i, What::Control { byte })),
             }
         }
         self.at = i + 1;
@@ -367,7 +379,10 @@ impl<'t, S: Allocator> Reader<'t, S> {
                 }
             }
             Some(_) => {
-                let found = self.text[i + 1..].chars().next().unwrap_or_else(|| unreachable!("a byte is there"));
+                let found = self.text[i + 1..]
+                    .chars()
+                    .next()
+                    .unwrap_or_else(|| unreachable!("a byte is there"));
                 Err(self.err(i + 1, What::BadEscape { found }))
             }
         }
@@ -424,15 +439,18 @@ impl<'t, S: Allocator> Reader<'t, S> {
             return match written.parse::<f64>() {
                 Ok(f) if f.is_finite() => Ok(Event::Float(f)),
                 Ok(_) => Err(self.err(start, What::FloatOutOfRange)),
-                Err(error) => unreachable!("{written:?} is a JSON number, which Rust reads: {error}"),
+                Err(error) => {
+                    unreachable!("{written:?} is a JSON number, which Rust reads: {error}")
+                }
             };
         }
         let mut magnitude: u64 = 0;
         for &d in &bytes[int_start..int_end] {
-            magnitude = match magnitude.checked_mul(10).and_then(|m| m.checked_add(u64::from(d - b'0'))) {
-                Some(m) => m,
-                None => return Err(self.err(start, What::IntegerOutOfRange)),
-            };
+            magnitude =
+                match magnitude.checked_mul(10).and_then(|m| m.checked_add(u64::from(d - b'0'))) {
+                    Some(m) => m,
+                    None => return Err(self.err(start, What::IntegerOutOfRange)),
+                };
         }
         match negative {
             false => Ok(Event::Int(Int::from_u64(magnitude))),

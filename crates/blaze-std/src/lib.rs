@@ -79,6 +79,7 @@
 //! | [`map`], [`set`], [`hash`] | one map and set per need (hashed, by hash, by content, insertion-ordered, flat sorted, B-tree, keyed, shared), and their hashers | blaze-hash, blaze-hashcons, blaze-own |
 //! | [`id`] | content ids, dense indices, the interner; typed ids and the tables they index | blaze-ids, blaze-kit |
 //! | [`bits`], [`paths`] | the bit set and the sparse set of ids; paths as a table | blaze-kit, blaze-own |
+//! | [`simd`] | allocation-free byte scanning and native byte vectors | blaze-memchr |
 //!
 //! Each form of [`vec`], [`boxed`], [`rows`], [`soa`], [`text`], [`map`], [`set`], [`id`],
 //! [`bits`], [`paths`] and [`mem`] is in a table in its module: what to reach for it instead of,
@@ -402,6 +403,7 @@ pub(crate) mod rt;
 pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub mod router;
+pub mod simd;
 /// `#[bstd::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.
 mod simtest;
@@ -892,7 +894,10 @@ pub mod tar {
 /// SIMD/SWAR byte and substring search (`memchr`, `memchr2`, `memchr3`, `memrchr`, `memmem::Finder`; `blaze-memchr`)
 /// and Blaze's generic, multi-signal, cross-script search engine (`engine`; `blaze-search`).
 pub mod search {
-    pub use blaze_memchr::*;
+    pub use blaze_memchr::{
+        Memchr, blaze_int, memchr, memchr_iter, memchr2, memchr3, memmem, memrchr, memrchr2,
+        memrchr3, paths,
+    };
 
     /// Generic, multi-signal, cross-script search engine (`blaze-search`).
     pub mod engine {

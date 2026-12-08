@@ -1095,6 +1095,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-base64",
  "blaze-data",
+ "blaze-memchr",
  "blaze-own",
  "blaze-sim",
  "blaze-text",
