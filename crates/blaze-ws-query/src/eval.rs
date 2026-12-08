@@ -2,14 +2,18 @@
 
 use core::alloc::Allocator;
 use core::fmt;
+use core::ops::ControlFlow;
 
-use blaze_own::{String, Vec};
+use blaze_code_db::fm_index::{FmError, FmIndex, FmView};
+use blaze_own::{DropWith, Erased, LinearGuard, String, Vec};
 
 use crate::index::{
     CallerHit, FieldHit, ItemHit, PkgHit, SigHit, SourceFile, TestHit, WorkspaceGraph,
-    scan_callers_in, scan_fields_in, scan_items_in, scan_sigs_in, scan_tests_in,
+    path_matches_filter, scan_callers_in, scan_fields_in, scan_items_in, scan_sigs_in,
+    scan_tests_in,
 };
 use crate::parser::QueryExpr;
+use crate::search::{FmQueryStats, build_index};
 
 /// Inputs supplied to [`evaluate`].
 pub struct EvalContext<'a, G: Allocator> {
@@ -22,16 +26,11 @@ pub struct EvalContext<'a, G: Allocator> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvalError {
     /// A set operator (`|`, `&`, `-`) combined incompatible result kinds.
-    IncompatibleSetOp {
-        op: &'static str,
-        left: &'static str,
-        right: &'static str,
-    },
+    IncompatibleSetOp { op: &'static str, left: &'static str, right: &'static str },
     /// `deps(...)` or `rdeps(...)` received a non-package sub-expression.
-    ExpectedPackageExpr {
-        func: &'static str,
-        got: &'static str,
-    },
+    ExpectedPackageExpr { func: &'static str, got: &'static str },
+    /// Building the source index or its candidate list failed.
+    SourceIndex(FmError),
 }
 
 impl fmt::Display for EvalError {
@@ -43,6 +42,7 @@ impl fmt::Display for EvalError {
             EvalError::ExpectedPackageExpr { func, got } => {
                 write!(f, "`{func}(...)` expects a package expression, got `{got}`")
             }
+            EvalError::SourceIndex(err) => fmt::Display::fmt(err, f),
         }
     }
 }
@@ -107,7 +107,8 @@ impl<A: Allocator> QueryResult<A> {
 /// Computes the exact subset of workspace package names whose `.rs` files must be loaded to
 /// evaluate `expr` soundly.
 ///
-/// - Returns `Some([])` when `!expr.needs_sources()` (pure package-graph queries read zero `.rs` files).
+/// - Returns `Some([])` when `!expr.needs_sources()`. Pure package-graph queries read zero
+///   `.rs` files.
 /// - Returns `Some(pkgs)` when `pkg(...)` / `deps(...)` / `rdeps(...)` / `changed()` constrains the
 ///   query via `&` (e.g. `sigs(Dir) & pkg(blaze-std)` or `tests(nondet) & deps(pkg(blaze-cli))`).
 /// - Returns `None` when all workspace packages must be scanned.
@@ -133,7 +134,9 @@ pub fn required_packages_in<E: Allocator, G: Allocator, B: Allocator + Copy>(
                 required_packages_in(b, graph, changed_files, alloc)
             };
             match (left_pkgs, right_pkgs) {
-                (Some(la), Some(rb)) => Some(intersect_str_sets(la.as_slice(), rb.as_slice(), alloc)),
+                (Some(la), Some(rb)) => {
+                    Some(intersect_str_sets(la.as_slice(), rb.as_slice(), alloc))
+                }
                 (Some(only), None) | (None, Some(only)) => Some(only),
                 (None, None) => None,
             }
@@ -192,6 +195,112 @@ pub fn evaluate<E: Allocator, G: Allocator, B: Allocator + Copy>(
     ctx: &EvalContext<'_, G>,
     alloc: B,
 ) -> Result<QueryResult<B>, EvalError> {
+    evaluate_with_stats(expr, ctx, alloc).map(|(result, _)| result)
+}
+
+/// Evaluate in the CLI's source scope and report the work done by the FM index.
+pub fn evaluate_with_stats<E: Allocator, G: Allocator, B: Allocator + Copy>(
+    expr: &QueryExpr<E>,
+    ctx: &EvalContext<'_, G>,
+    alloc: B,
+) -> Result<(QueryResult<B>, FmQueryStats), EvalError> {
+    let erased = Erased::new(alloc);
+    let handle = erased.handle();
+    let index = if !ctx.files.is_empty() && needs_index(expr) {
+        let index = with alloc = handle { build_index(ctx.files) }
+            .map_err(EvalError::SourceIndex)?;
+        Some(LinearGuard::new(index, |index: FmIndex| index.drop_with(handle)))
+    } else {
+        None
+    };
+    let view = index.as_ref().map(|index| index.view());
+    let mut stats = FmQueryStats::default();
+    let result = evaluate_inner(expr, ctx, alloc, view.as_ref(), &mut stats)?;
+    Ok((result, stats))
+}
+
+fn needs_index<A: Allocator>(expr: &QueryExpr<A>) -> bool {
+    match expr {
+        QueryExpr::Union(a, b) | QueryExpr::Intersect(a, b) | QueryExpr::Diff(a, b) => {
+            needs_index(a) || needs_index(b)
+        }
+        QueryExpr::Deps(inner) | QueryExpr::Rdeps(inner) => needs_index(inner),
+        _ => anchor(expr).is_some(),
+    }
+}
+
+fn anchor<A: Allocator>(expr: &QueryExpr<A>) -> Option<&str> {
+    let pattern = match expr {
+        QueryExpr::Sigs(target) => target.as_str(),
+        QueryExpr::Fields(target) => {
+            let target = target.as_str();
+            target.split_once("::").map_or(target, |(_, owner)| owner)
+        }
+        QueryExpr::Item(target) => {
+            let target = target.as_str();
+            // The final component is source text for every qualified item form.
+            target.rsplit("::").next().unwrap_or(target)
+        }
+        QueryExpr::Callers(ident) => return (!ident.is_empty()).then_some(ident.as_str()),
+        _ => return None,
+    };
+    pattern.split(['*', '?']).filter(|part| !part.is_empty()).max_by_key(|part| part.len())
+}
+
+fn candidate_files<'a, E: Allocator, B: Allocator + Copy>(
+    expr: &QueryExpr<E>,
+    files: &[SourceFile<'a>],
+    fm: Option<&FmView<'_>>,
+    stats: &mut FmQueryStats,
+    alloc: B,
+) -> Result<Option<Vec<SourceFile<'a>, B>>, EvalError> {
+    let (Some(fm), Some(anchor)) = (fm, anchor(expr)) else {
+        return Ok(None);
+    };
+    let count = fm.count(anchor.as_bytes());
+    stats.fm_index_hits += count as u64;
+    let mut keep = Vec::try_with_capacity_in(files.len(), alloc)
+        .map_err(|_| EvalError::SourceIndex(FmError::Allocation))?;
+    keep.resize(files.len(), false);
+    // A signature query can match a path or stem without any source match.
+    if let QueryExpr::Sigs(pattern) = expr {
+        for (&file, keep) in files.iter().zip(keep.as_mut_slice()) {
+            *keep = path_matches_filter(pattern.as_str(), file.path);
+        }
+    }
+    let mut remaining = keep.as_slice().iter().filter(|&&keep| !keep).count();
+    if count != 0 && remaining != 0 {
+        stats.patterns_located += 1;
+        let flow = fm.for_each_match(anchor.as_bytes(), |hit| {
+            let keep = &mut keep.as_mut_slice()[hit.file_id as usize];
+            if !*keep {
+                *keep = true;
+                remaining -= 1;
+            }
+            if remaining == 0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        debug_assert_eq!(flow.is_break(), remaining == 0);
+    }
+    if remaining == 0 {
+        return Ok(None);
+    }
+    let mut selected = Vec::try_with_capacity_in(files.len() - remaining, alloc)
+        .map_err(|_| EvalError::SourceIndex(FmError::Allocation))?;
+    selected.extend(
+        files.iter().zip(keep.as_slice()).filter_map(|(&file, &keep)| keep.then_some(file)),
+    );
+    Ok(Some(selected))
+}
+
+fn evaluate_inner<E: Allocator, G: Allocator, B: Allocator + Copy>(
+    expr: &QueryExpr<E>,
+    ctx: &EvalContext<'_, G>,
+    alloc: B,
+    fm: Option<&FmView<'_>>,
+    stats: &mut FmQueryStats,
+) -> Result<QueryResult<B>, EvalError> {
+    let selected = candidate_files(expr, ctx.files, fm, stats, alloc)?;
+    let files = selected.as_ref().map_or(ctx.files, Vec::as_slice);
     match expr {
         QueryExpr::Pkg(pattern) => {
             let names = ctx.graph.matching_globs_in(pattern.as_str(), alloc);
@@ -202,7 +311,7 @@ pub fn evaluate<E: Allocator, G: Allocator, B: Allocator + Copy>(
             Ok(QueryResult::Packages(names_to_pkg_hits(names.as_slice(), ctx.graph, alloc)))
         }
         QueryExpr::Deps(inner) => {
-            let seed_res = evaluate(inner, ctx, alloc)?;
+            let seed_res = evaluate_inner(inner, ctx, alloc, fm, stats)?;
             let QueryResult::Packages(seeds) = seed_res else {
                 return Err(EvalError::ExpectedPackageExpr {
                     func: "deps",
@@ -217,7 +326,7 @@ pub fn evaluate<E: Allocator, G: Allocator, B: Allocator + Copy>(
             Ok(QueryResult::Packages(names_to_pkg_hits(dep_names.as_slice(), ctx.graph, alloc)))
         }
         QueryExpr::Rdeps(inner) => {
-            let seed_res = evaluate(inner, ctx, alloc)?;
+            let seed_res = evaluate_inner(inner, ctx, alloc, fm, stats)?;
             let QueryResult::Packages(seeds) = seed_res else {
                 return Err(EvalError::ExpectedPackageExpr {
                     func: "rdeps",
@@ -231,24 +340,34 @@ pub fn evaluate<E: Allocator, G: Allocator, B: Allocator + Copy>(
             let rdep_names = ctx.graph.transitive_rdeps_in(seed_names.as_slice(), alloc);
             Ok(QueryResult::Packages(names_to_pkg_hits(rdep_names.as_slice(), ctx.graph, alloc)))
         }
-        QueryExpr::Sigs(target) => Ok(QueryResult::Sigs(scan_sigs_in(ctx.files, target.as_str(), alloc))),
-        QueryExpr::Fields(target) => Ok(QueryResult::Fields(scan_fields_in(ctx.files, target.as_str(), alloc))),
-        QueryExpr::Item(target) => Ok(QueryResult::Items(scan_items_in(ctx.files, target.as_str(), alloc))),
-        QueryExpr::Callers(ident) => Ok(QueryResult::Callers(scan_callers_in(ctx.files, ident.as_str(), alloc))),
-        QueryExpr::Tests(filter) => Ok(QueryResult::Tests(scan_tests_in(ctx.files, *filter, alloc))),
+        QueryExpr::Sigs(target) => {
+            Ok(QueryResult::Sigs(scan_sigs_in(files, target.as_str(), alloc)))
+        }
+        QueryExpr::Fields(target) => {
+            Ok(QueryResult::Fields(scan_fields_in(files, target.as_str(), alloc)))
+        }
+        QueryExpr::Item(target) => {
+            Ok(QueryResult::Items(scan_items_in(files, target.as_str(), alloc)))
+        }
+        QueryExpr::Callers(ident) => {
+            Ok(QueryResult::Callers(scan_callers_in(files, ident.as_str(), alloc)))
+        }
+        QueryExpr::Tests(filter) => {
+            Ok(QueryResult::Tests(scan_tests_in(ctx.files, *filter, alloc)))
+        }
         QueryExpr::Union(a, b) => {
-            let left = evaluate(a, ctx, alloc)?;
-            let right = evaluate(b, ctx, alloc)?;
+            let left = evaluate_inner(a, ctx, alloc, fm, stats)?;
+            let right = evaluate_inner(b, ctx, alloc, fm, stats)?;
             apply_union(&left, &right, alloc)
         }
         QueryExpr::Intersect(a, b) => {
-            let left = evaluate(a, ctx, alloc)?;
-            let right = evaluate(b, ctx, alloc)?;
+            let left = evaluate_inner(a, ctx, alloc, fm, stats)?;
+            let right = evaluate_inner(b, ctx, alloc, fm, stats)?;
             apply_intersect(&left, &right, alloc)
         }
         QueryExpr::Diff(a, b) => {
-            let left = evaluate(a, ctx, alloc)?;
-            let right = evaluate(b, ctx, alloc)?;
+            let left = evaluate_inner(a, ctx, alloc, fm, stats)?;
+            let right = evaluate_inner(b, ctx, alloc, fm, stats)?;
             apply_diff(&left, &right, alloc)
         }
     }
@@ -364,10 +483,7 @@ fn apply_union<A: Allocator + Copy>(
                 }
             }
             out.as_mut_slice().sort_unstable_by(|x, y| {
-                x.path
-                    .as_str()
-                    .cmp(y.path.as_str())
-                    .then_with(|| x.line.cmp(&y.line))
+                x.path.as_str().cmp(y.path.as_str()).then_with(|| x.line.cmp(&y.line))
             });
             Ok(QueryResult::Callers(out))
         }
@@ -715,7 +831,14 @@ pub fn format_text_into<A: Allocator>(
         QueryResult::Fields(hits) => {
             for f in &hits.as_slice()[..shown] {
                 if f.owner_kind == "enum" {
-                    write!(out, "{}:{}  {}::{}", f.path.as_str(), f.line, f.owner.as_str(), f.name.as_str())?;
+                    write!(
+                        out,
+                        "{}:{}  {}::{}",
+                        f.path.as_str(),
+                        f.line,
+                        f.owner.as_str(),
+                        f.name.as_str()
+                    )?;
                     if !f.ty.is_empty() {
                         if !f.ty.as_str().starts_with('(') {
                             out.write_char(' ')?;
@@ -737,7 +860,14 @@ pub fn format_text_into<A: Allocator>(
         }
         QueryResult::Items(hits) => {
             for it in &hits.as_slice()[..shown] {
-                write!(out, "--- {}:{}-{} ({} ", it.path.as_str(), it.start_line, it.end_line, it.kind)?;
+                write!(
+                    out,
+                    "--- {}:{}-{} ({} ",
+                    it.path.as_str(),
+                    it.start_line,
+                    it.end_line,
+                    it.kind
+                )?;
                 if !it.owner.is_empty() {
                     write!(out, "{}::", it.owner.as_str())?;
                 }
@@ -866,7 +996,11 @@ pub fn format_json_into<A: Allocator>(
                 write_json_str(it.owner.as_str(), out)?;
                 out.write_str(",\"name\":")?;
                 write_json_str(it.name.as_str(), out)?;
-                write!(out, ",\"start_line\":{},\"end_line\":{},\"source\":", it.start_line, it.end_line)?;
+                write!(
+                    out,
+                    ",\"start_line\":{},\"end_line\":{},\"source\":",
+                    it.start_line, it.end_line
+                )?;
                 write_json_str(it.source.as_str(), out)?;
                 out.write_char('}')?;
             }
