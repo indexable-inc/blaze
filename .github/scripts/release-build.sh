@@ -87,7 +87,7 @@ build_canary() {
   local target_args
   target_flags "$target"
   mkdir -p "$(dirname "$bin")"
-  bounded 600 blaze build --aot-experimental "${target_args[@]}" -p blaze-fact-shim --bin blaze-fact-shim -o "$bin" "${remote[@]}"
+  bounded 600 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-fact-shim --bin blaze-fact-shim -o "$bin" "${remote[@]}"
   chmod 755 "$bin"
   verify_binary "$target" "$bin"
   if [[ "$target" == aarch64-unknown-linux-gnu ]]; then
@@ -105,14 +105,17 @@ archive_target() {
 
 build_and_stage_target() {
   local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
-  local launcher="$PWD/target/release/aarch64-unknown-linux-gnu/blaze" target_args
+  local target_args
   target_flags "$TARGET"
-  bounded 12000 blaze build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
+  bounded 12000 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-cli --bin blaze -o "$SRC/blaze" "${remote[@]}"
   chmod 755 "$SRC/blaze"
-  # Use the freshly built ARM64 blaze (f7s4, with BodyIds::crate_fact fixes) to build
-  # blaze-launcher for every target; aarch64-unknown-linux-gnu always runs first in RELEASE_TARGETS.
-  [[ -x "$launcher" ]] || die "missing freshly built ARM64 blaze at $launcher (aarch64-unknown-linux-gnu must build first)"
-  bounded 3600 "$launcher" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
+  # Immediately self-host on the freshly built ARM64 blaze (f7s4, with all current backend/emitter
+  # fixes and 3x lower RAM) for ARM64 blaze-launcher and all subsequent cross-compiled targets.
+  if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
+    compiler="$PWD/$SRC/blaze"
+  fi
+  [[ -x "$compiler" ]] || die "missing freshly built ARM64 blaze at $compiler (aarch64-unknown-linux-gnu must build first)"
+  bounded 3600 "$compiler" build --aot-experimental "${target_args[@]}" -p blaze-launcher --bin blaze-launcher -o "$SRC/blaze-launcher" "${remote[@]}"
   verify_binary "$TARGET" "$SRC/blaze"
   verify_binary "$TARGET" "$SRC/blaze-launcher"
 
@@ -133,7 +136,8 @@ build_and_stage_target() {
 build_target_pipeline() {
   local target=$1
   if [[ "$target" != aarch64-unknown-linux-gnu ]]; then
-    bounded 600 blaze warm-toolchain --target "$target" --stats
+    [[ -x "$compiler" ]] || die "missing freshly built ARM64 blaze at $compiler before cross-target $target"
+    bounded 600 "$compiler" warm-toolchain --target "$target" --stats
   fi
   build_canary "$target"
   build_and_stage_target "$target"
@@ -145,6 +149,7 @@ case "$1" in
     prepare_inputs
     ;;
   build)
+    compiler=blaze
     printf '%s\n' "$BLAZE_RELEASE" > crates/blaze-cli/RELEASE
     if [[ " $RELEASE_TARGETS " == *" x86_64-unknown-linux-gnu "* ]]; then
       export BLAZE_SYSROOT_X86_64_UNKNOWN_LINUX_GNU=/usr/x86_64-linux-gnu
