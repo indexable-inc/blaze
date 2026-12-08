@@ -280,9 +280,6 @@ pub enum CliError {
     UsageText(blaze_own::fixed::FixedString<160>),
     /// A word that is no command of blaze and never will be: the commands that do its work.
     NoSuchCommand { command: &'static str, instead: &'static str },
-    /// A flag of `check` that the engine's check (check_command.rs) does not honour yet: refused
-    /// by name, never quietly ignored and never run on the old checker instead (rule 3).
-    NotOnEngine { flag: &'static str, why: &'static str },
     Missing(Missing),
     /// A variable name blaze reads at its edge is no variable's name ([`env_var`]).
     EnvName(bstd::env::VarNameError),
@@ -473,7 +470,6 @@ impl fmt::Display for CliError {
                 write!(f, ": {what}")
             }
             CliError::UsageText(what) => f.write_str(what.as_str()),
-            CliError::NotOnEngine { flag, why } => write!(f, "`blaze check {flag}`: the engine's check does not take {flag} yet ({why}; check_command.rs)"),
             CliError::NoSuchCommand { command, instead } => write!(f, "blaze has no `{command}` command: {instead}"),
             CliError::Missing(missing) => write!(f, "{missing}"),
             CliError::EnvName(error) => write!(f, "{error} (main.rs `env_var`)"),
@@ -2190,7 +2186,7 @@ fn parse_json_diagnostics<'a>(
 
 fn rpc_error_code(error: &CliError) -> &'static str {
     match error {
-        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } | CliError::NotOnEngine { .. } => {
+        CliError::Usage(_) | CliError::UsageText(_) | CliError::NoSuchCommand { .. } => {
             "invalid_usage"
         }
         CliError::RunPackage(_) => "package_selection",
