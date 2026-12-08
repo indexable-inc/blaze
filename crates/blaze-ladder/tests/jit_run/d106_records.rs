@@ -1965,6 +1965,12 @@ pub extern \"C-unwind\" fn main() -> i32 {
     impl Make for FreshStaticMaker<'static> {
         type Error = blaze_ladder::run::RunError;
         type Grant = GrantFixture;
+        fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+            self.fns.take_poly_artifact()
+        }
+        fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+            self.fns.set_checked_body_digest(digest);
+        }
         fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut blaze_own::Vec<u8, Alloc<'_>>) -> Result<(), Self::Error> {
             self.fns.make(grant, tabled, name, entry)
         }

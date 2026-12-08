@@ -159,6 +159,14 @@ impl<M: Make<Error = RunError, Grant = Grant>> Make for Recording<M> {
     type Error = RunError;
     type Grant = Grant;
 
+    fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+        self.inner.take_poly_artifact()
+    }
+
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.inner.set_checked_body_digest(digest);
+    }
+
     fn make(&mut self, grant: &Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), RunError> {
         let start = entry.len();
         self.inner.make(grant, tabled, name, entry)?;

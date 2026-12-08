@@ -477,8 +477,8 @@ struct PutAt {
     len: u32,
     tag: Tag,
     namespace: Namespace,
-    /// Its place in `Inner::order`: a pointer pointed again before the commit keeps it, one
-    /// pointed again after it takes a new one.
+    /// Its place in `Inner::order`: a repoint keeps its slot until a snapshot seals it or a
+    /// commit writes it.
     order: u32,
 }
 
@@ -491,7 +491,8 @@ struct Inner<D: Driver, A: Allocator + Clone> {
     /// puts ([`Lent::commit`]), so no put's bytes stay in the heap past their commit (rule 51).
     lent: Vec<bool, A>,
     puts: Map<[u8; 32], PutAt, BuildKeyHasher, A>,
-    /// The puts in the order they came: a commit lays out `order[committed..]`.
+    /// The puts in the order they came: a commit lays out the current slots in
+    /// `order[committed..]`. A repoint can supersede an earlier slot.
     order: Vec<[u8; 32], A>,
     committed: usize,
     uncommitted_bytes: u64,
@@ -1105,15 +1106,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
         inner.counts.puts += 1;
-        // Pointed again before the commit: the one place in the order it holds is enough.
-        let kept = inner.puts.get(&name.0.0).map(|was| was.order as usize).filter(|&at| at >= inner.committed);
+        let pending = inner.puts.get(&name.0.0).map(|was| was.order as usize).filter(|&at| at >= inner.committed);
         // Only a value not yet committed is known to be the newest: a committed one (this
         // process's or read from the store) may be older than another process's commit since,
         // so pointing at it again is written, and this commit's row makes it the newest.
-        if kept.is_some() && now == Some(*target) {
+        if pending.is_some() && now == Some(*target) {
             inner.counts.puts_same += 1;
             return Ok(Put::Same);
         }
+        // A sealed run still refers to the previous bytes. Give the repoint a slot
+        // beyond the watermark so the next run will index its new bytes.
+        let kept = pending.filter(|&at| at >= inner.sealed);
         let (place, block, len) = self.copy_in(inner, name, ReservedTag::Pointer.tag(), &[&target.0.0])?;
         let order = kept.unwrap_or(inner.order.len());
         inner.puts.insert(name.0.0, PutAt { place, block, len, tag: ReservedTag::Pointer.tag(), namespace: Namespace::LOCAL, order: order as u32 });
@@ -1322,8 +1325,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         let from = (*committed).min(upto);
         let mut records: Vec<LentRecord<'_>, &A> = Vec::new_in(&self.alloc);
         records.try_reserve_exact(upto - from).map_err(|_| LentError::Arena { bytes: (upto - from) * core::mem::size_of::<LentRecord<'_>>() })?;
-        for key in &order[from..upto] {
-            let Some(at) = puts.get(key) else { continue };
+        for (i, key) in order[from..upto].iter().enumerate() {
+            let Some(at) = puts.get(key).filter(|at| at.order as usize == from + i) else { continue };
             let Place::Shared { slab, crc } = at.place else {
                 // Under `InArena` every own put is the shared arena's (`copy_in`); a chunk's here
                 // is this file's bug, named, never laid out from another place (rule 3).
@@ -1346,8 +1349,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
 
     /// `Visibility::InArena`: seal a run per slab from the puts since the last take and
     /// return the view a snapshot takes of every slab. `None`: no slab (no put since the last
-    /// commit, or `Visibility::AfterCommit`). A pointer pointed again after its name was sealed
-    /// keeps its sealed entry: a snapshot never reads a pointer (`SnapshotError::PointerTag`).
+    /// commit, or `Visibility::AfterCommit`). Older snapshots keep their sealed pointer
+    /// entries, and a new run indexes the most recent repoint.
     pub(super) fn seal_run(&self) -> Result<Option<ArenaView>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
@@ -1361,8 +1364,8 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         entries.try_reserve_exact(count).map_err(|_| LentError::Arena {
             bytes: count.saturating_mul(core::mem::size_of::<(u32, RunEntry)>()),
         })?;
-        for key in &inner.order[from.min(inner.order.len())..] {
-            let Some(at) = inner.puts.get(key) else { continue };
+        for (i, key) in inner.order.iter().enumerate().skip(from) {
+            let Some(at) = inner.puts.get(key).filter(|at| at.order as usize == i) else { continue };
             if let Place::Shared { slab, .. } = at.place
                 && inner.shared_pending[slab as usize] != 0
             {

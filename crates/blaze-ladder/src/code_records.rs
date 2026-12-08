@@ -72,6 +72,8 @@ use edition::PackageEdition;
 use blaze_typeck::ItemKey;
 
 use crate::front2::body_reads::ReadsDigest;
+use crate::front2::poly_canon::{OptTier, PolyShapeKey};
+use crate::front2::program::lazy::SharedBytes;
 use parser::{Edition, LexedStr};
 
 use crate::guarded::{Covariant, dedup_sorted, guard};
@@ -121,6 +123,7 @@ pub struct VtableDatum<'d> {
 pub const ENTRY_MAGIC: [u8; 8] = *b"bzcent01";
 
 const KEY_DOMAIN: &str = "blaze-ladder code record key 2";
+const POLY_KEY_DOMAIN: &str = "blaze-ladder poly code key 1";
 const BODY_DOMAIN: &str = "blaze-ladder checked body 1";
 
 /// A code record's key in the store ([`code_key`]).
@@ -234,6 +237,38 @@ pub struct KeyParts {
     pub ground: ContentId,
 }
 
+/// Canonical code identity before an instance-specific symbol is bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PolyKeyParts {
+    pub item: ItemKey,
+    pub shape_key: PolyShapeKey,
+    pub opt_tier: OptTier,
+    pub body: ContentId,
+    pub sink_variant: u8,
+}
+
+/// A canonical poly entry to publish or retain when its instance finishes.
+#[derive(Clone)]
+pub enum PolyCanonicalArtifact {
+    Publish { key: CodeKey, bytes: SharedBytes },
+    Retain { key: CodeKey, target: CodeKey, bytes: SharedBytes },
+}
+
+/// Keys canonical code separately from instance code, covering the shape, body, sink and
+/// optimization tier as well as every code-changing builder input.
+pub fn poly_code_key(parts: &PolyKeyParts, builder: &Builder) -> CodeKey {
+    let mut h = Hasher::new(POLY_KEY_DOMAIN);
+    h.part(&parts.item.0.to_le_bytes());
+    h.id(&parts.shape_key.0);
+    h.part(&[parts.opt_tier as u8]);
+    h.id(&parts.body);
+    h.part(&[parts.sink_variant]);
+    // GPU triples do not encode the host OS; retain every ISA field in this identity.
+    h.part(&[builder.isa.arch as u8, builder.isa.os as u8]);
+    hash_builder(&mut h, builder, KeyPlant::None);
+    CodeKey(h.finish())
+}
+
 /// A bug the key tests plant, to show the oracle catches it (rule 23).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyPlant {
@@ -264,6 +299,11 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
     h.part(&parts.symbol.0);
     h.id(&parts.body);
     h.id(&parts.ground);
+    hash_builder(&mut h, builder, plant);
+    CodeKey(h.finish())
+}
+
+fn hash_builder(h: &mut Hasher, builder: &Builder, plant: KeyPlant) {
     h.part(triple(builder.isa).as_bytes());
     h.part(&[u8::from(builder.isa.lse)]);
     if plant != KeyPlant::WithoutTier {
@@ -289,7 +329,6 @@ pub fn code_key_planted(parts: &KeyParts, builder: &Builder, plant: KeyPlant) ->
     }
     h.part(&ENTRY_FORM.to_le_bytes());
     h.part(&MAGIC);
-    CodeKey(h.finish())
 }
 
 /// A `core::hash::Hasher` that appends every integer little-endian at a fixed width (`usize`
@@ -1516,6 +1555,11 @@ impl<'b> EntryView<'b> {
     /// The count of read-list rows.
     pub fn reads_count(&self) -> u32 {
         self.reads_count
+    }
+
+    /// Bytes occupied by the trailing count and canonical read rows.
+    pub(crate) fn read_trailer_len(&self) -> usize {
+        4 + self.reads.len()
     }
 
     /// Each read-list row (question, answer digest), in the entry's order.

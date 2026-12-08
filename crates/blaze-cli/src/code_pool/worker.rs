@@ -32,10 +32,10 @@ use blaze_ladder::body_ids::{
     LocalEnclosers, Make, Order, RowKind, WalkError,
 };
 use blaze_ladder::code_records::reads::Verdict;
-use blaze_ladder::code_records::{Builder, CodeKey, content_key};
+use blaze_ladder::code_records::{Builder, CodeKey, PolyCanonicalArtifact, content_key};
 use blaze_ladder::front2::buckets::ShelfSource;
 use blaze_ladder::front2::program::lazy::{
-    BackingHeadsHandle, SharedLazyFront, SharedLazyFrontHandle,
+    BackingHeadsHandle, BackingPolyCodeHandle, SharedLazyFront, SharedLazyFrontHandle,
 };
 use blaze_ladder::front2::source::Records;
 use blaze_ladder::run::closure::{EpochReset, SharedTyping, WorkerEpochBudget};
@@ -327,6 +327,14 @@ where
         entry: &mut AVec<'_, u8>,
     ) -> Result<(), Self::Error> {
         self.inner.make_thread_local(grant, item, entry)
+    }
+
+    fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+        self.inner.take_poly_artifact()
+    }
+
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.inner.set_checked_body_digest(digest);
     }
 
     fn verify(
@@ -637,6 +645,8 @@ pub(crate) struct CompileOutcome<B = ()> {
     pub result: Result<CompileSuccess, CompileError>,
     pub pending: Option<B>,
     pub lir_bytes: Option<Vec<u8, SharedAlloc<'static>>>,
+    /// Publish only after the coordinator accepts this result with `Walk::finish`.
+    pub poly_artifact: Option<blaze_ladder::code_records::PolyCanonicalArtifact>,
     pub content_key: Option<CodeKey>,
     pub built_lir_key: Option<[u8; 32]>,
     pub dep_body_ir: Option<DepBodyIrRecord>,
@@ -1052,6 +1062,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                             result: Err(CompileError::Fatal(err.message)),
                             pending: None,
                             lir_bytes: None,
+                            poly_artifact: None,
                             content_key: None,
                             built_lir_key: None,
                             dep_body_ir: None,
@@ -1179,6 +1190,8 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
 
         let mut sizes = None;
         let mut lir_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
+        let last_poly_artifact = maker.take_poly_artifact();
+        let mut poly_artifact = None;
         let mut dep_body_ir: Option<DepBodyIrRecord> = None;
         let result = match made {
             Ok(Ok(ExecOk::VerifiedHit { key, under })) => {
@@ -1199,6 +1212,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     let _ = maker.take_last_make();
                 }
                 lir_bytes = maker.take_captured_lir();
+                poly_artifact = last_poly_artifact;
                 if job.order.kind == RowKind::Instance {
                     dep_body_ir = crate::work::unwinding(|| {
                         source.maybe_encode_dep_body_ir(&mut maker, job.order.tabled, shared)
@@ -1278,6 +1292,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                         result,
                         pending,
                         lir_bytes,
+                        poly_artifact,
                         content_key: content_key_val,
                         built_lir_key,
                         dep_body_ir,
@@ -1861,17 +1876,20 @@ pub(crate) struct SuiteFront {
     live: blaze_core::lock::Lock<Option<std::sync::Weak<SharedLazyFront, SharedAlloc<'static>>>>,
     alloc: SharedAlloc<'static>,
     backing_heads: Option<BackingHeadsHandle>,
+    backing_poly_code: Option<BackingPolyCodeHandle>,
 }
 
 impl SuiteFront {
     pub(crate) fn new(
         alloc: SharedAlloc<'static>,
         backing_heads: Option<BackingHeadsHandle>,
+        backing_poly_code: Option<BackingPolyCodeHandle>,
     ) -> Self {
         Self {
             live: blaze_core::lock::Lock::new("blaze code_pool: suite shared lazy front", None),
             alloc,
             backing_heads,
+            backing_poly_code,
         }
     }
 
@@ -1881,7 +1899,9 @@ impl SuiteFront {
             return live;
         }
         let made: SharedLazyFrontHandle = std::sync::Arc::new_in(
-            SharedLazyFront::new_in(self.alloc).with_backing_heads(self.backing_heads.clone()),
+            SharedLazyFront::new_in(self.alloc)
+                .with_backing_heads(self.backing_heads.clone())
+                .with_backing_poly_code(self.backing_poly_code.clone()),
             self.alloc,
         );
         let mut live = self.live.lock();
@@ -1917,7 +1937,28 @@ pub(crate) struct SuiteRequest {
 
 /// Completion sent back from a multi-suite worker to [`super::sched::MultiSuitePool`].
 pub(in crate::code_pool) type SuiteDone =
-    (Worker, Result<Vec<u8, SharedAlloc<'static>>, CodeRefusal>);
+    (Worker, Result<SuiteMade, CodeRefusal>);
+
+pub(crate) struct SuiteMade {
+    pub(crate) entry: Vec<u8, SharedAlloc<'static>>,
+    pub(crate) poly_artifact: Option<PolyCanonicalArtifact>,
+}
+
+impl blaze_engine::code_pool::relay::KeptEntry for SuiteMade {
+    type View = Self;
+
+    fn held_bytes(&self) -> usize {
+        let poly_bytes = match self.poly_artifact.as_ref() {
+            Some(PolyCanonicalArtifact::Publish { bytes, .. } | PolyCanonicalArtifact::Retain { bytes, .. }) => bytes.len(),
+            None => 0,
+        };
+        self.entry.len().saturating_add(poly_bytes)
+    }
+
+    fn view(&self) -> &Self {
+        self
+    }
+}
 
 type SuiteWorkerMaker<'w> =
     Maker<'w, PoolGrant<Runnable>, SharedTyping<SnapshotTyped<'w>>>;
@@ -2110,7 +2151,7 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
         let was_warm = allow_retry && makes > 0;
         let outcome = {
             let _span = wcx.span("blaze code_pool: suite worker compiles one entry");
-            crate::work::unwinding(|| -> Result<(), WalkError<RunError>> {
+            crate::work::unwinding(|| -> Result<Option<PolyCanonicalArtifact>, WalkError<RunError>> {
                 let at = usize::try_from(job.suite.0)
                     .map_err(|_| suite_refused(job.order.tabled, SUITE_NO_SUITE))?;
                 let side: &'w SuiteSource<'w> = suites
@@ -2165,7 +2206,8 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
                 )?;
                 maker.prepare_local(job.enclosers.locals(), job.enclosers.enclosers());
                 let sealed = PoolGrant::wrap(job.proof);
-                let res = job.order.make(maker, &sealed, job.name.as_slice(), &mut scratch);
+                let res = job.order.make(maker, &sealed, job.name.as_slice(), &mut scratch)
+                    .map(|()| maker.take_poly_artifact());
                 say_suite_frame_levels(wcx, worker_frame, reached);
                 let cold_resident = makers.len() > before_makers && !makers.evicted();
                 if cold_resident {
@@ -2179,11 +2221,11 @@ fn run_suite_worker_epoch<'w, 't: 'w>(
         };
 
         let reply = match outcome {
-            Ok(Ok(())) => {
+            Ok(Ok(poly_artifact)) => {
                 makes = makes.saturating_add(1);
-                let mut bytes = Vec::with_capacity_in(scratch.len(), shared);
-                bytes.extend_from_slice(scratch.as_slice());
-                Ok(bytes)
+                let mut entry = Vec::with_capacity_in(scratch.len(), shared);
+                entry.extend_from_slice(scratch.as_slice());
+                Ok(SuiteMade { entry, poly_artifact })
             }
             Ok(Err(why)) => {
                 makes = makes.saturating_add(1);

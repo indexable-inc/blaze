@@ -45,7 +45,8 @@ pub(in crate::front2::program) mod seam_rules;
 pub use fill::StaticMade;
 pub use seam_rules::{PositionSource, body_place};
 pub use shared::{
-    BackingHeadsHandle, FrozenHeadSource, SharedFnRowFacts, SharedLazyFront, SharedLazyFrontStats,
+    BackingHeadsHandle, BackingPolyCodeHandle, FrozenHeadSource, LoadedPolyCode, PolyCodeBacking, SharedBytes,
+    SharedFnRowFacts, SharedLazyFront, SharedLazyFrontStats, SharedPolyCodeEntry, SharedPolyCodeKey,
     SharedVerifiedTexts,
 };
 

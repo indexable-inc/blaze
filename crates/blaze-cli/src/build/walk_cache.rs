@@ -4,7 +4,7 @@
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_hash::cap::Set;
 use blaze_ladder::body_ids::{
-    self, BodyIds as _, LIR_STUB_MAGIC, LirStubView, RowKind, Scratch, Stepped, Walk, WalkEdgeCache,
+    self, BodyIds as _, LIR_STUB_MAGIC, LirStubView, Make as _, RowKind, Scratch, Stepped, Walk, WalkEdgeCache,
 };
 use blaze_ladder::code_records::{CodeKey, entry_of};
 use blaze_ladder::front2::program::lazy::SharedLazyFrontHandle;
@@ -1098,6 +1098,14 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
     type Error = RunError;
     type Grant = PoolGrant<crate::run_ids::Runnable>;
 
+    fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+        self.maker.take_poly_artifact()
+    }
+
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.maker.set_checked_body_digest(digest);
+    }
+
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         self.ensure_prepared();
         self.maker.make(grant, tabled, name, entry)
@@ -1309,18 +1317,21 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
     };
     if let Err(why) = verify_maker.make_order(pend.order(), proof, walk.name(row), made_buf) {
         let _ = verify_maker.take_captured_lir();
+        let _ = verify_maker.take_poly_artifact();
         let _ = walk.abandon::<RunError>(pend);
         return Err(why);
     }
     let captured_lir = verify_maker.take_captured_lir();
+    let poly_artifact = verify_maker.take_poly_artifact();
     let (stepped, resolved_lir) = {
         let mut store = LirOnlyCodeStore::new(codes, lir_only_instance, lir_key_ctx);
         if let Some(lir_slice) = captured_lir.as_deref() {
             store.stage_lir(None, lir_slice);
         }
-        let one = walk.finish(
+        let one = walk.finish_with_poly(
             pend,
             made_buf.as_slice(),
+            poly_artifact.as_ref(),
             ids,
             &mut store,
             &body_ids::EntryForm,

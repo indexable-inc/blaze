@@ -25,6 +25,7 @@ use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_mem::Frame;
 
 use super::{
+    arena::Visibility,
     core::{Batch, Plain, PlainConfig, Plant, TAGS},
     driven::{Cut, Driven},
     lent::{Lent, LentError, LentPlant},
@@ -238,6 +239,34 @@ fn of_two_processes_the_later_commit_wins() {
     println!("pointer: two processes, each from a view older than the other's commit: the later commit won {won} times, a value pointed again included");
 }
 
+#[test]
+fn snapshots_keep_their_uncommitted_pointer_targets_across_a_repoint() {
+    let root = test_root();
+    let sim = Sim::new(45, Faults::default());
+    let driven = Driven::planted(sim, Path::new("/sim"), cfg(1, &root), &root, Plant::None).expect("the store opens");
+    let lent = Lent::with_visibility(driven, &root, Visibility::InArena { shared: blaze_mem::Kept(blaze_mem::Tag::Store) });
+    let pointer = name(0);
+    for n in [0, 1] {
+        lent.put(&target(n), Namespace::LOCAL, TAG, &value(n)).expect("a target put");
+    }
+
+    lent.point(TAG, &pointer, &target(0)).expect("the original point");
+    let before = lent.snapshot_in(&root).expect("a snapshot before the repoint");
+    lent.point(TAG, &pointer, &target(1)).expect("the repoint");
+    let after = lent.snapshot_in(&root).expect("a snapshot after the repoint");
+    for (snapshot, n) in [(&before, 0), (&after, 1)] {
+        let (key, record) = snapshot.get_pointed(TAG, &pointer).expect("a readable pointer").expect("the target is present");
+        assert_eq!(key, target(n));
+        assert_eq!(record.bytes, value(n).as_slice());
+    }
+
+    lent.commit().expect("commit the targets and the latest pointer");
+    let committed = lent.snapshot_in(&root).expect("a snapshot after the commit");
+    let (key, record) = committed.get_pointed(TAG, &pointer).expect("a committed pointer").expect("the committed target");
+    assert_eq!(key, target(1));
+    assert_eq!(record.bytes, value(1).as_slice());
+}
+
 /// One name pointed in 48 commits, each a segment of its own, its 20 targets in turn (more
 /// distinct tiny segments than tier 0's `K`, so merges run; from the 21st commit on a segment's
 /// bytes repeat an older one's), compaction after every eighth: the newest value is read after
@@ -251,14 +280,33 @@ fn compaction_between_commits_keeps_the_newest_value() {
     let lent = process(sim, 2, LentPlant::None, Plant::None, &root);
     let mut merges = 0;
     let mut last = 0;
+    let mut first = None;
     for round in 0..48u32 {
         last = round % 20;
         lent.point(TAG, &name(0), &target(last)).expect("a point");
         lent.commit().expect("a commit");
+        let current = lent.snapshot_in(&root).expect("a code snapshot");
+        let (key, record) = current.get_pointed(TAG, &name(0)).expect("a snapshot pointer").expect("held target");
+        assert_eq!(key, target(last));
+        assert_eq!(record.bytes, value(last).as_slice());
+        assert!(matches!(
+            current.get_pointed(ReservedTag::Code.tag(), &name(0)),
+            Err(super::SnapshotError::Lent { why: LentError::TargetTag { .. }, .. }),
+        ));
+        if round == 0 {
+            first = Some(current);
+        }
         if round % 8 == 7 {
             let slices = lent.compact(8).expect("compaction");
             merges += slices.iter().filter(|it| it.segments > 0 && !it.aborted).count();
             assert_eq!(lent.pointed(TAG, &name(0)).expect("a pointer read"), Some(target(last)), "after the compaction of round {round}");
+            let latest = lent.snapshot_in(&root).expect("a snapshot after compaction");
+            let (old_key, old) = first.as_ref().unwrap().get_pointed(TAG, &name(0)).expect("an old pointer").expect("old target");
+            let (new_key, new) = latest.get_pointed(TAG, &name(0)).expect("a new pointer").expect("new target");
+            assert_eq!(old_key, target(0));
+            assert_eq!(new_key, target(last));
+            assert_eq!(old.bytes, value(0).as_slice());
+            assert_eq!(new.bytes, value(last).as_slice());
         }
     }
     assert!(merges > 0, "no compaction merged: the test did not cover a merge");

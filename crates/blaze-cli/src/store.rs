@@ -21,6 +21,7 @@
 use blaze_drive::profile::Profile;
 use blaze_drive::record::Stored;
 use blaze_drive::{Key, Kind, Name};
+use blaze_ladder::code_records::CodeKey;
 use blaze_ids::ContentId;
 
 use core::fmt;
@@ -215,6 +216,17 @@ pub(crate) struct StoreSnapshot {
 pub(crate) type SharedSnapshot = Arc<StoreSnapshot, blaze_mem::Kept>;
 
 impl StoreSnapshot {
+    pub(crate) fn from_lent(lent: &CommandLent) -> Result<SharedSnapshot, blaze_cas::plain::SnapshotError> {
+        let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+        let inner = lent.snapshot_in(alloc)?;
+        Ok(Arc::new_in(Self { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc))
+    }
+
+    pub(crate) fn get_pointed_code(&self, key: CodeKey) -> Result<Option<(CodeKey, &[u8])>, blaze_cas::plain::SnapshotError> {
+        self.inner.get_pointed(blaze_keyed::kind::ReservedTag::Code.tag(), &blaze_cas::Key(key.0))
+            .map(|found| found.map(|(target, proved)| (CodeKey(target.0), proved.bytes)))
+    }
+
     /// A regular snapshot read. It is not an expansion-text demand and therefore does not enter
     /// the Bodies expansion diagnostic.
     pub(crate) fn get(&self, key: Key) -> Result<Option<&[u8]>, blaze_cas::plain::SnapshotError> {

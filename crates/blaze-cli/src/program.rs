@@ -152,7 +152,9 @@ pub(crate) fn run<'h>(
     let exports = native.map_or(&[][..], |send| send.items);
     // The make watch's clock starts here, at the command's edge (rule 75).
     let make_watch = crate::run_parent::command_make_watch();
-    let front = crate::run_parent::CommandFront::new(root, names, ids, typed, builder, heap, roots.handle(), watch, exports, make_watch, Some(verified), backing_heads, impl_shelf);
+    let snapshot = crate::store::StoreSnapshot::from_lent(lent).map_err(crate::store::plain_place::PlaceError::Snapshot)?;
+    let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::handle(snapshot, heap.shared());
+    let front = crate::run_parent::CommandFront::new(root, names, ids, typed, builder, heap, roots.handle(), watch, exports, make_watch, Some(verified), backing_heads, Some(backing_poly_code), impl_shelf);
     crate::own_process::run_own(
         &cx,
         launch,

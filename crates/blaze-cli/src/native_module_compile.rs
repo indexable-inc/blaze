@@ -34,7 +34,7 @@ use blaze_hash::{FixedState, Map, MapOpts, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey as LibKey};
 use blaze_ids::producer::{CodeBuilder, ProducerId, Producers};
 use blaze_ladder::body_ids::{Begun, BodyId, BodyIds, EntryForm, Make, Pending, Read as BodyRead, RowKind, Scratch as WalkScratch, Stepped, Walk, each_item};
-use blaze_ladder::code_records::{Builder, CodeClass, CodeKey, CodeStore, EntryView, MemoryStore, Settings, StoreError, TierName, make_getter_entry, statics};
+use blaze_ladder::code_records::{Builder, CodeClass, CodeKey, CodeStore, EntryView, MemoryStore, PolyCanonicalArtifact, Settings, StoreError, TierName, make_getter_entry, statics};
 use blaze_ladder::crates::ShelfFile;
 use blaze_ladder::front2::body_host::Sourced;
 use blaze_ladder::front2::keys::checker_of;
@@ -4749,6 +4749,14 @@ impl Make for WaveVerifier<'_, '_, '_> {
     type Error = RunError;
     type Grant = crate::code_pool::PoolGrant<SelfCompileGrant>;
 
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.maker.set_checked_body_digest(digest);
+    }
+
+    fn take_poly_artifact(&mut self) -> Option<PolyCanonicalArtifact> {
+        self.maker.take_poly_artifact()
+    }
+
     fn make(
         &mut self,
         grant: &Self::Grant,
@@ -5798,8 +5806,12 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
                 name_copy.extend_from_slice(name);
                 match self.maker.make_order(order, &SelfCompileGrant, name_copy.as_slice(), &mut entry) {
                     Ok(()) => {
+                        let poly_artifact = self.maker.take_poly_artifact();
                         self.walk
-                            .finish::<RunError>(pend, entry.as_slice(), self.ids, self.codes, &EntryForm, WALK_MOST, self.scratch)
+                            .finish_with_poly::<RunError>(
+                                pend, entry.as_slice(), poly_artifact.as_ref(), self.ids,
+                                self.codes, &EntryForm, WALK_MOST, self.scratch,
+                            )
                             .map_err(|e| SelfCompileError::Failed(std::format!("native walk finish: {e}")))?;
                         let mut owned = OwnVec::with_capacity_in(entry.len(), self.shared);
                         owned.extend_from_slice(entry.as_slice());
@@ -5894,7 +5906,10 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
         match done.result {
             Ok(crate::code_pool::CompileSuccess::Made(entry_bytes)) => {
                 self.walk
-                    .finish::<RunError>(pend, entry_bytes.as_slice(), self.ids, self.codes, &EntryForm, WALK_MOST, self.scratch)
+                    .finish_with_poly::<RunError>(
+                        pend, entry_bytes.as_slice(), done.poly_artifact.as_ref(), self.ids,
+                        self.codes, &EntryForm, WALK_MOST, self.scratch,
+                    )
                     .map_err(|e| SelfCompileError::Failed(std::format!("native walk finish: {e}")))?;
                 self.ensure_row_slots();
                 if let Some(slot) = self.results.get_mut(row) {

@@ -229,8 +229,11 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),
     };
     let backing_heads = standing.frozen_heads_for(list)?;
+    let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared()).with_backing_heads(backing_heads),
+        SharedLazyFront::new_in(heap.shared())
+            .with_backing_heads(backing_heads)
+            .with_backing_poly_code(backing_poly_code),
         heap.shared(),
     );
     let export_workers = usize::try_from(standing.workers.get().min(cx.workers()).saturating_sub(1))
@@ -477,8 +480,11 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),
     };
     let backing_heads = standing.frozen_heads_for(list)?;
+    let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared()).with_backing_heads(backing_heads),
+        SharedLazyFront::new_in(heap.shared())
+            .with_backing_heads(backing_heads)
+            .with_backing_poly_code(backing_poly_code),
         heap.shared(),
     );
     let mut maker = CodePool::serial_maker_of_roots::<crate::run_ids::Runnable, _>(

@@ -35,14 +35,14 @@
 //!   is a thin-pointer pointee (`Tail::Sized` or `PNode::Foreign`). Unsized DSTs stay concrete.
 //! - [`CanonLevel::LayoutOnly`] -> [`CanonTy::Layout`]`(`[`LayoutShape`]`)`: only when `T_i` is
 //!   used purely by layout/move/copy/index/size/align/niche with no trait dispatch or reflection,
-//!   **and** the concrete argument is sized, `!needs_drop`, and carries a pure Rust ABI
+//!   **and** the concrete argument is sized, needs no observed drop glue, and carries a pure Rust ABI
 //!   [`LayoutShape`] capturing `(size, align, abi_class, niche, uninhabited)`.
 //!   - `f64` (`Float64`) never collapses with `u64` (`Int64`).
 //!   - `i8` (`Int8Sext`) never collapses with `u8` (`Int8Zext`).
 //!   - Non-transparent `struct S(u64)` (`Indirect`) never collapses with `u64` (`Int64`).
 //!   - `Option<&Foo>` (`niche: NonNull`) never collapses with `Option<u64>` (`niche: None`).
 //!   - `Option<bool>` (`0..=1`) never collapses with `Option<NonZero<u8>>` (`1..=255`).
-//!   - `T: Drop` (`needs_drop == true`) never collapses with non-Drop types.
+//!   - Observed drop glue for `T: Drop` (`needs_drop == true`) keeps the argument concrete.
 //! - [`CanonLevel::Concrete`] -> [`CanonTy::Concrete`]`(arg.ty)`: default whenever uncertain.
 
 use core::fmt;
@@ -55,6 +55,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_lir::Ty as LirTy;
 use blaze_lir::func::Ext;
 use blaze_own::cap::Vec as CapVec;
+use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_build::synthetic_item::OPAQUE_THIN_FOREIGN_KEY;
 use blaze_typeck::{Abi, FloatTy, IntTy, ItemKey, List, Mutbl, PNode, PTy, PTys, PortableTys, UintTy};
@@ -66,6 +67,8 @@ use crate::symbols::{NAME_MOST_BYTES, NAME_MOST_NODES};
 /// BLAKE3 domain for canonicalized function instance symbols (distinct from `symbols::FN_DOMAIN`
 /// so canonical symbols never collide with uncanonicalized symbols; Rule 21).
 const CANON_FN_DOMAIN: &str = "blaze-ladder poly-canon fn instance symbol 1";
+
+const POLY_SHAPE_DOMAIN: &str = "blaze-ladder poly-shape key 1";
 
 /// BLAKE3 domain for Phase 2 reference/Box witness-table generic body symbols (strictly distinct
 /// from both `symbols::FN_DOMAIN` and `CANON_FN_DOMAIN` so witness-erased keys NEVER collide with
@@ -150,7 +153,7 @@ pub enum CanonLevel {
     /// Canonicalizes thin pointees to [`CanonTy::OpaqueThin`].
     OpaquePtr = 1,
     /// Parameter is used only for layout/move/copy/index/size/align/niche with no trait dispatch
-    /// or reflection. Canonicalizes sized `!needs_drop` types to [`CanonTy::Layout`].
+    /// or reflection. Canonicalizes sized types without observed drop glue to [`CanonTy::Layout`].
     LayoutOnly = 2,
     /// Parameter only appears behind fixed 8-byte pointers (`&T`, `&mut T`, `*const T`, `*mut T`,
     /// `&Box<T>`, `&mut Box<T>`) and dispatches direct object-safe trait methods through a hidden
@@ -504,7 +507,7 @@ impl NicheShape {
     pub const CHAR: NicheShape = NicheShape { offset: 0, scalar_bytes: 4, valid_start: 0, valid_end: 0x10_FFFF };
 }
 
-/// Complete, deterministic layout + ABI fingerprint of a sized, non-Drop ground type.
+/// Complete, deterministic layout + ABI fingerprint of a sized ground type.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct LayoutShape {
     /// Byte size (`Layout::size`).
@@ -549,6 +552,11 @@ impl LayoutShape {
     /// `NonZero<T>`, `NonNull<T>`).
     pub const fn with_niche(size: u64, align: u64, abi: AbiClass, niche: NicheShape) -> LayoutShape {
         LayoutShape { size, align, abi, niche: Some(niche), uninhabited: false }
+    }
+
+    /// Whether the shape has the thin-pointer ABI class.
+    pub const fn is_thin_pointer(self) -> bool {
+        matches!(self.abi, AbiClass::Ptr64)
     }
 
     /// Unit `()` layout shape: size 0, align 1, ZST, inhabited, no niche.
@@ -642,7 +650,7 @@ impl ArgInfo {
     /// nullable pointer scalars (`*const T`, `Option<&T>`) or non-pointer non-null scalars
     /// (`NonZero<u64>`).
     pub const fn sized(ty: PTy, shape: LayoutShape, needs_drop: bool) -> ArgInfo {
-        let lir_ptr_scalar = matches!(shape.abi, AbiClass::Ptr64)
+        let lir_ptr_scalar = shape.is_thin_pointer()
             || (matches!(shape.abi, AbiClass::Int64)
                 && matches!(
                     shape.niche,
@@ -705,8 +713,8 @@ pub enum CanonTy {
     Unused,
     /// Generic parameter was `OPAQUE_PTR` and concrete argument is a thin-pointer pointee.
     OpaqueThin,
-    /// Generic parameter was `LAYOUT_ONLY`, concrete argument is sized, `!needs_drop`, and has
-    /// pure Rust ABI [`LayoutShape`].
+    /// Generic parameter was `LAYOUT_ONLY`, concrete argument is sized, has no observed drop
+    /// glue, and has pure Rust ABI [`LayoutShape`].
     Layout(LayoutShape),
     /// Generic parameter kept concrete (either `ParamUse` is `Concrete`, or concrete argument is
     /// unsized / `needs_drop` / non-canonicalizable ABI / const param).
@@ -784,13 +792,22 @@ impl<'a> CanonicalArgs<'a> {
 ///   never observed).
 /// - `OpaquePtr` -> `CanonTy::OpaqueThin` iff `arg.kind == ParamKind::Type && arg.thin_pointee`,
 ///   else `CanonTy::Concrete(arg.ty)`.
-/// - `LayoutOnly` -> `CanonTy::Layout(shape)` iff `arg.kind == ParamKind::Type && !arg.needs_drop`
-///   and `arg.layout == Some(shape)`, else `CanonTy::Concrete(arg.ty)`.
+/// - `LayoutOnly` -> `CanonTy::Layout(shape)` iff this is a type with a known layout and
+///   `!(u.contains(DROP_GLUE) && arg.needs_drop)`, else `CanonTy::Concrete(arg.ty)`.
 /// - `Concrete` -> always `CanonTy::Concrete(arg.ty)`.
 pub fn canonicalize_args<'a>(
     usage: &[ParamUse],
     args: &[ArgInfo],
     alloc: Alloc<'a>,
+) -> Result<CanonicalArgs<'a>, PolyError> {
+    canonicalize_args_planted(usage, args, alloc, NoPlant)
+}
+
+fn canonicalize_args_planted<'a>(
+    usage: &[ParamUse],
+    args: &[ArgInfo],
+    alloc: Alloc<'a>,
+    plant: impl Planted<PolyGuardPlant>,
 ) -> Result<CanonicalArgs<'a>, PolyError> {
     if usage.len() != args.len() {
         return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
@@ -809,7 +826,9 @@ pub fn canonicalize_args<'a>(
                     }
                 }
                 CanonLevel::LayoutOnly => {
-                    if arg.kind == ParamKind::Type && !arg.needs_drop {
+                    let drop_blocks = u.contains(ParamUse::DROP_GLUE) && arg.needs_drop
+                        && !plant.has(PolyGuardPlant::IgnoreDropGlue);
+                    if arg.kind == ParamKind::Type && !drop_blocks {
                         match arg.layout {
                             Some(shape) => CanonTy::Layout(shape),
                             None => CanonTy::Concrete(arg.ty),
@@ -2026,6 +2045,14 @@ fn encode_canonical_instance_in(
     #[blaze::consumes] out: &mut impl CanonicalBytes,
 ) -> Result<(), PolyError> using alloc: Alloc<'_> {
     out.append(&item.0.to_le_bytes(), alloc);
+    encode_canonical_args_in(canon, ground, out)
+}
+
+fn encode_canonical_args_in(
+    canon: &[CanonTy],
+    ground: PTys<'_>,
+    #[blaze::consumes] out: &mut impl CanonicalBytes,
+) -> Result<(), PolyError> using alloc: Alloc<'_> {
     out.append(&(canon.len() as u32).to_le_bytes(), alloc);
 
     // Collect concrete PTys in argument order to share one forest across all concrete args.
@@ -2064,6 +2091,25 @@ fn encode_canonical_instance_in(
         encode_ground_forest(concrete_tys.as_slice(), ground, out)?;
     }
     Ok(())
+}
+
+/// Item-independent identity of canonical arguments. Concrete arguments use their full
+/// structural forest, never their local `PTy` indices; layouts include ABI and every niche bit.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PolyShapeKey(pub ContentId);
+
+impl PolyShapeKey {
+    pub fn from_canon(canon: &[CanonTy], ground: PTys<'_>, scratch: Alloc<'_>) -> Result<Self, PolyError> {
+        with alloc = scratch {
+            let mut bytes = Covariant::new(CapVec::new(), alloc);
+            encode_canonical_args_in(canon, ground, &mut *bytes)?;
+            Ok(Self::from_encoded_args(bytes.as_slice()))
+        }
+    }
+
+    fn from_encoded_args(bytes: &[u8]) -> Self {
+        Self(ContentId::of(POLY_SHAPE_DOMAIN, bytes))
+    }
 }
 
 /// Computes the deterministic canonical [`Symbol`] for `(item, canon)` (Rule 21, Rule 25).
@@ -2288,6 +2334,8 @@ pub struct CanonicalInstance<'a> {
     pub canon: AVec<'a, CanonTy>,
     /// Deterministic layout-erased canonical [`Symbol`] used as the sharing cache key (Rules 21, 25).
     pub symbol: Symbol,
+    /// Item-independent canonical argument identity, including retained concrete arguments.
+    pub shape_key: PolyShapeKey,
     /// Ground representative argument list in `ground` (equals the original list if unchanged).
     pub rep_list: List,
     /// `true` iff at least one parameter collapsed to `Unused`, `OpaqueThin`, or `Layout`.
@@ -2320,7 +2368,19 @@ pub fn canonicalize_instance_key<'a>(
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Result<CanonicalInstance<'a>, PolyError> {
-    let raw = canonicalize_args(usage, args, scratch)?;
+    canonicalize_instance_key_planted(item, usage, args, ground, scratch, alloc, NoPlant)
+}
+
+fn canonicalize_instance_key_planted<'a>(
+    item: ItemKey,
+    usage: &[ParamUse],
+    args: &[ArgInfo],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+    plant: impl Planted<PolyGuardPlant>,
+) -> Result<CanonicalInstance<'a>, PolyError> {
+    let raw = canonicalize_args_planted(usage, args, scratch, plant)?;
     let mut reps = Covariant::new(with alloc = scratch { CapVec::with_capacity(args.len()) }, scratch);
     let mut out_canon: AVec<'a, CanonTy> = Vec::with_capacity_in(args.len(), alloc);
     let mut is_canonicalized = false;
@@ -2364,15 +2424,204 @@ pub fn canonicalize_instance_key<'a>(
     }
 
     let rep_list = ground.intern_list(reps.as_slice()).map_err(|_| PolyError::TableFull)?;
-    let symbol = canonical_fn_symbol(item, out_canon.as_slice(), ground.view(), scratch)?;
+    let (symbol, shape_key) = with alloc = scratch {
+        // Encode the structural forest once for both identities. Only the symbol includes
+        // the item prefix; the shape key is shared across items in its own hash domain.
+        let mut bytes = Covariant::new(CapVec::new(), alloc);
+        encode_canonical_instance_in(item, out_canon.as_slice(), ground.view(), &mut *bytes)?;
+        let symbol = canonical_symbol_of_bytes(bytes.as_slice());
+        let args_at = item.0.to_le_bytes().len();
+        let shape_key = PolyShapeKey::from_encoded_args(&bytes[args_at..]);
+        (symbol, shape_key)
+    };
     Ok(CanonicalInstance {
         canon: out_canon,
         symbol,
+        shape_key,
         rep_list,
         is_canonicalized,
         lir_signature_invariant,
         rep_changed,
     })
+}
+
+/// Optimization policy for shape sharing, separate from the backend's tier vocabulary.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum OptTier {
+    Cold = 0,
+    Baseline = 1,
+    Hot = 2,
+}
+
+impl OptTier {
+    pub const fn allows_layout_dedup(self) -> bool {
+        matches!(self, Self::Cold | Self::Baseline)
+    }
+
+    /// Profile-hot code retains concrete specialization.
+    pub const fn for_build(tier: blaze_tier::TierName, pgo_hot: bool) -> Self {
+        if pgo_hot {
+            Self::Hot
+        } else if matches!(tier, blaze_tier::TierName::Optimizer) {
+            Self::Cold
+        } else {
+            Self::Baseline
+        }
+    }
+}
+
+/// Why an instance must retain its concrete identity in the witness-free sharing path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PolyOptOutReason {
+    NominalIdentity,
+    DistinctDropGlue,
+    MonomorphicTraitDispatch,
+    AbiOrLayoutIncompatible,
+    ValueOrCalleeOpaque,
+    HotPgoSpecialization,
+    NotGenericOrUnchanged,
+}
+
+/// A checked sharing decision. Callers must consume the decision before choosing a code key.
+#[must_use]
+#[derive(Debug)]
+pub enum PolyDedupDecision<'a> {
+    Deduplicate {
+        item: ItemKey,
+        shape_key: PolyShapeKey,
+        opt_tier: OptTier,
+        canonical: CanonicalInstance<'a>,
+    },
+    OptOut { reason: PolyOptOutReason },
+}
+
+/// Safeguards removed by the causal controls; shipped calls use [`NoPlant`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum PolyGuardPlant {
+    #[default]
+    None,
+    IgnoreNominalIdentity,
+    IgnoreDropGlue,
+    IgnoreTraitDispatch,
+    IgnoreAbiAndNiche,
+}
+
+impl Plants for PolyGuardPlant {}
+
+/// Evaluate witness-free sharing with one explicit allocator for the decision's lifetime.
+pub fn evaluate_poly_dedup<'a>(
+    item: ItemKey,
+    args: &[ArgInfo],
+    usage: &[ParamUse],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'a>,
+    opt_tier: OptTier,
+) -> Result<PolyDedupDecision<'a>, PolyError> {
+    evaluate_poly_dedup_planted(item, args, usage, ground, scratch, opt_tier, NoPlant)
+}
+
+/// The same production decision seam with a typed plant supplied by deterministic simulation.
+pub fn evaluate_poly_dedup_planted<'a>(
+    item: ItemKey,
+    args: &[ArgInfo],
+    usage: &[ParamUse],
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'a>,
+    opt_tier: OptTier,
+    plant: impl Planted<PolyGuardPlant>,
+) -> Result<PolyDedupDecision<'a>, PolyError> {
+    if args.len() != usage.len() {
+        return Err(PolyError::ArgCountMismatch { expected: usage.len(), got: args.len() });
+    }
+    let opt_out = |reason| Ok(PolyDedupDecision::OptOut { reason });
+    if !opt_tier.allows_layout_dedup() {
+        return opt_out(PolyOptOutReason::HotPgoSpecialization);
+    }
+
+    let ignore_nominal = plant.has(PolyGuardPlant::IgnoreNominalIdentity);
+    let ignore_trait = plant.has(PolyGuardPlant::IgnoreTraitDispatch);
+    let ignore_abi = plant.has(PolyGuardPlant::IgnoreAbiAndNiche);
+    let mut planted_usage = Vec::new_in(scratch);
+    let mut planted_args = Vec::new_in(scratch);
+    let (usage, args) = if ignore_nominal || ignore_trait || ignore_abi {
+        for (&u, &arg) in usage.iter().zip(args) {
+            let mut u = u;
+            let mut arg = arg;
+            if ignore_nominal {
+                u = ParamUse::from_bits(u.bits() & !ParamUse::REFLECTION.bits());
+            }
+            if ignore_trait {
+                u = ParamUse::from_bits(u.bits() & !(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF).bits());
+            }
+            if ignore_abi {
+                u = ParamUse::from_bits(u.bits() & !(ParamUse::NON_RUST_ABI | ParamUse::UNSIZED_META).bits());
+                if matches!(u.level(), CanonLevel::LayoutOnly | CanonLevel::OpaquePtr) {
+                    arg.thin_pointee = true;
+                    if u.is_layout_only() {
+                        arg.layout = Some(LayoutShape::INT64);
+                        arg.lir_ptr_scalar = false;
+                    }
+                }
+            }
+            planted_usage.push(u);
+            planted_args.push(arg);
+        }
+        (planted_usage.as_slice(), planted_args.as_slice())
+    } else {
+        (usage, args)
+    };
+    for (&u, &arg) in usage.iter().zip(args) {
+        if u.contains(ParamUse::REFLECTION) {
+            return opt_out(PolyOptOutReason::NominalIdentity);
+        }
+        if u.contains(ParamUse::DROP_GLUE) && arg.needs_drop && !plant.has(PolyGuardPlant::IgnoreDropGlue) {
+            return opt_out(PolyOptOutReason::DistinctDropGlue);
+        }
+        if u.intersects(ParamUse::TRAIT_DISPATCH | ParamUse::WITNESS_REF) {
+            return opt_out(PolyOptOutReason::MonomorphicTraitDispatch);
+        }
+        if u.contains(ParamUse::NON_RUST_ABI) {
+            return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+        }
+        if u.contains(ParamUse::UNSIZED_META) {
+            return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+        }
+        let opaque_ops = ParamUse::VALUE_OP | ParamUse::CONST_PARAM | ParamUse::UNANALYZED_CALLEE;
+        let known_bits = (ParamUse::PHANTOM | ParamUse::OPAQUE_PTR | ParamUse::LAYOUT_MASK
+            | ParamUse::CONCRETE_MASK | ParamUse::WITNESS_REF | ParamUse::COMPOUND_EMBED).bits();
+        if u.intersects(opaque_ops) || u.bits() & !known_bits != 0 {
+            return opt_out(PolyOptOutReason::ValueOrCalleeOpaque);
+        }
+        if arg.kind == ParamKind::Type && matches!(u.level(), CanonLevel::LayoutOnly | CanonLevel::OpaquePtr) {
+            if !arg.thin_pointee {
+                return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+            }
+            if u.is_layout_only() && arg.layout.is_none() {
+                return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+            }
+        }
+    }
+
+    let canonical = canonicalize_instance_key_planted(
+        item, usage, args, ground, scratch, scratch, plant,
+    )?;
+    if !canonical.lir_signature_invariant {
+        return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+    }
+    for (&ct, arg) in canonical.canon.iter().zip(args) {
+        if matches!(ct, CanonTy::Concrete(_)) && arg.kind == ParamKind::Type {
+            // A layout that has no exact representative cannot be silently erased, even when
+            // another parameter of this instance could share.
+            if arg.layout.is_some() {
+                return opt_out(PolyOptOutReason::AbiOrLayoutIncompatible);
+            }
+        }
+    }
+    if !canonical.is_canonicalized {
+        return opt_out(PolyOptOutReason::NotGenericOrUnchanged);
+    }
+    Ok(PolyDedupDecision::Deduplicate { item, shape_key: canonical.shape_key, opt_tier, canonical })
 }
 
 const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 4";
@@ -8600,6 +8849,470 @@ mod tests {
         blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("test frame")
     }
 
+    mod poly_dedup_tests {
+        use super::*;
+        use blaze_sim::{Broken, Config, Point, Tape};
+
+        blaze_sim::points! {
+            enum PolyPoint {
+                LayoutShared,
+                OpaqueShared,
+                UnusedDropShared,
+                UnobservedDropShared,
+                ReflectionGuard,
+                DropGuard,
+                TraitGuard,
+                HotGuard,
+                AbiGuard,
+                NicheGuard,
+                UnsizedGuard,
+                SignatureGuard,
+                OpaqueOperationGuard,
+                UnchangedGuard,
+                LayoutIdentity,
+                ForestIdentity,
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum PolyBroken {
+            Decision,
+            Sharing,
+            ReflectionShared,
+            DropShared,
+            TraitShared,
+            AbiShared,
+            ShapeIdentity,
+        }
+
+        impl fmt::Display for PolyBroken {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self {
+                    Self::Decision => "sharing decision differs from the semantic oracle",
+                    Self::Sharing => "equivalent arguments did not share the canonical identity",
+                    Self::ReflectionShared => "reflection-sensitive code shared a shape",
+                    Self::DropShared => "observed type-specific drop glue shared a shape",
+                    Self::TraitShared => "trait dispatch shared without a witness",
+                    Self::AbiShared => "ABI-incompatible code shared a shape",
+                    Self::ShapeIdentity => "shape key omitted a layout or structural input",
+                })
+            }
+        }
+
+        blaze_sim::plants! {
+            impl PolyGuardPlant breaks PolyBroken {
+                None,
+                IgnoreNominalIdentity => PolyBroken::ReflectionShared,
+                IgnoreDropGlue => PolyBroken::DropShared,
+                IgnoreTraitDispatch => PolyBroken::TraitShared,
+                IgnoreAbiAndNiche => PolyBroken::AbiShared,
+            }
+        }
+
+        fn decide<'a>(
+            item: ItemKey,
+            args: &[ArgInfo],
+            usage: &[ParamUse],
+            ground: &mut PortableTys<'_>,
+            alloc: Alloc<'a>,
+            tier: OptTier,
+            plant: PolyGuardPlant,
+        ) -> PolyDedupDecision<'a> {
+            let decision = if plant == PolyGuardPlant::None {
+                evaluate_poly_dedup(item, args, usage, ground, alloc, tier).unwrap()
+            } else {
+                evaluate_poly_dedup_planted(item, args, usage, ground, alloc, tier, plant).unwrap()
+            };
+            if let PolyDedupDecision::Deduplicate { shape_key, canonical, .. } = &decision {
+                assert_eq!(*shape_key, PolyShapeKey::from_canon(canonical.canon.as_slice(), ground.view(), alloc).unwrap());
+                assert_eq!(canonical.symbol, canonical_fn_symbol(item, canonical.canon.as_slice(), ground.view(), alloc).unwrap());
+            }
+            decision
+        }
+
+        fn sharing_key(decision: PolyDedupDecision<'_>, item: ItemKey, tier: OptTier) -> Result<(PolyShapeKey, Symbol), Broken<PolyBroken>> {
+            match decision {
+                PolyDedupDecision::Deduplicate { item: got_item, shape_key, opt_tier, canonical }
+                    if got_item == item && opt_tier == tier && canonical.shape_key == shape_key
+                        && canonical.is_canonicalized && canonical.lir_signature_invariant =>
+                {
+                    Ok((shape_key, canonical.symbol))
+                }
+                _ => Err(Broken::Oracle(PolyBroken::Decision)),
+            }
+        }
+
+        /// The invariant: observed nominal, drop, dispatch and ABI facts force concrete code.
+        /// Equivalent eligible layouts share, including across independent type tables.
+        fn run_poly(tape: &Tape, plant: PolyGuardPlant) -> Result<(), Broken<PolyBroken>> {
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let padding = tape.int_in(0..=8u32, "unrelated interned types");
+            for i in 0..padding {
+                ground.intern(PNode::Foreign(ItemKey(0x9000 + u128::from(i)))).unwrap();
+            }
+            let a = ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
+            let b = ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+            let item = ItemKey(tape.int_in(0xF001..=0xF010u128, "generic item"));
+            let tier = if tape.coin("cold body") { OptTier::Cold } else { OptTier::Baseline };
+            let shape = match tape.below(11, "layout class") {
+                0 => LayoutShape::INT64,
+                1 => LayoutShape::NON_NULL_PTR,
+                2 => LayoutShape::FLOAT64,
+                3 => LayoutShape::plain(16, 8, AbiClass::Indirect),
+                4 => LayoutShape::plain(1, 1, AbiClass::Int8Sext),
+                5 => LayoutShape::plain(1, 1, AbiClass::Int8Zext),
+                6 => LayoutShape::with_niche(1, 1, AbiClass::Int8Zext, NicheShape::BOOL),
+                7 => LayoutShape::with_niche(4, 4, AbiClass::Int32, NicheShape::CHAR),
+                8 => LayoutShape::plain(4, 4, AbiClass::Float32),
+                9 => LayoutShape::plain(16, 8, AbiClass::WideSlice),
+                _ => LayoutShape::PTR64,
+            };
+            let args = [ArgInfo::sized(a, shape, false), ArgInfo::sized(b, shape, false)];
+
+            // Rotate the semantic cases: every passing run must actually exercise every guard,
+            // while table padding, item, tier and shape are tape-controlled and shrinkable.
+            let start = tape.below(16, "first semantic case");
+            for step in 0..16 {
+                let scenario = (start + step) % 16;
+                if scenario <= 3 {
+                    let (u, point, mut left, mut right) = match scenario {
+                        0 => (ParamUse::BY_VALUE, PolyPoint::LayoutShared, args[0], args[1]),
+                        1 => (ParamUse::OPAQUE_PTR, PolyPoint::OpaqueShared, args[0], args[1]),
+                        2 => (ParamUse::PHANTOM, PolyPoint::UnusedDropShared,
+                            ArgInfo::unsized_ty(a, true), ArgInfo::unsized_ty(b, true)),
+                        _ => (ParamUse::SIZE_ALIGN, PolyPoint::UnobservedDropShared, args[0], args[1]),
+                    };
+                    if scenario == 1 || scenario == 3 {
+                        left.needs_drop = true;
+                        right.needs_drop = true;
+                    }
+                    let k1 = sharing_key(decide(item, &[left], &[u], &mut ground, alloc, tier, plant), item, tier)?;
+                    let k2 = sharing_key(decide(item, &[right], &[u], &mut ground, alloc, tier, plant), item, tier)?;
+                    if k1 != k2 {
+                        return Err(Broken::Oracle(PolyBroken::Sharing));
+                    }
+                    if scenario == 0 {
+                        let rep = canonical_representative_pty(CanonTy::Layout(shape), &mut ground).unwrap().unwrap();
+                        let decision = decide(item, &[ArgInfo::sized(rep, shape, false)], &[u], &mut ground, alloc, tier, plant);
+                        if let PolyDedupDecision::Deduplicate { canonical, .. } = &decision {
+                            assert!(!canonical.rep_changed, "an already canonical representative must still share");
+                        }
+                        if sharing_key(decision, item, tier)? != k1 {
+                            return Err(Broken::Oracle(PolyBroken::Sharing));
+                        }
+                    }
+                    tape.reach(point);
+                    continue;
+                }
+                if scenario == 14 {
+                    for field in 0..9 {
+                        let changed = match field {
+                            0 => LayoutShape { size: shape.size + 1, ..shape },
+                            1 => LayoutShape { align: shape.align * 2, ..shape },
+                            2 => LayoutShape { abi: if shape.abi == AbiClass::Float64 { AbiClass::Int64 } else { AbiClass::Float64 }, ..shape },
+                            3 => LayoutShape { uninhabited: true, ..shape },
+                            _ => {
+                                let mut niche = NicheShape::NON_NULL_PTR;
+                                match field {
+                                    4 => niche.offset = 1,
+                                    5 => niche.scalar_bytes = 4,
+                                    6 => niche.valid_start = 2,
+                                    7 => niche.valid_end -= 1,
+                                    _ => niche.valid_end = (1u128 << 100) + 1,
+                                }
+                                LayoutShape { niche: Some(niche), ..shape }
+                            }
+                        };
+                        let k1 = PolyShapeKey::from_canon(&[CanonTy::Layout(shape)], ground.view(), alloc).unwrap();
+                        let k2 = PolyShapeKey::from_canon(&[CanonTy::Layout(changed)], ground.view(), alloc).unwrap();
+                        if k1 == k2 {
+                            return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
+                        }
+                    }
+                    let k1 = sharing_key(decide(item, &args[..1], &[ParamUse::BY_VALUE], &mut ground, alloc, tier, plant), item, tier)?;
+                    let other = ItemKey(item.0 + 1);
+                    let k2 = sharing_key(decide(other, &args[..1], &[ParamUse::BY_VALUE], &mut ground, alloc, tier, plant), other, tier)?;
+                    if k1.0 != k2.0 || k1.1 == k2.1 {
+                        return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
+                    }
+                    tape.reach(PolyPoint::LayoutIdentity);
+                    continue;
+                }
+                if scenario == 15 {
+                    let mut other = PortableTys::new_in(alloc);
+                    let other_b = other.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+                    let other_a = other.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
+                    let roots = ground.intern_list(&[a, b, a]).unwrap();
+                    let other_roots = other.intern_list(&[other_a, other_b, other_a]).unwrap();
+                    let tuple = ground.intern(PNode::Tuple(roots)).unwrap();
+                    let other_tuple = other.intern(PNode::Tuple(other_roots)).unwrap();
+                    let canon = [CanonTy::Concrete(tuple), CanonTy::Concrete(a), CanonTy::Layout(shape)];
+                    let other_canon = [CanonTy::Concrete(other_tuple), CanonTy::Concrete(other_a), CanonTy::Layout(shape)];
+                    let k1 = PolyShapeKey::from_canon(&canon, ground.view(), alloc).unwrap();
+                    let k2 = PolyShapeKey::from_canon(&other_canon, other.view(), alloc).unwrap();
+                    let reordered = [CanonTy::Concrete(a), CanonTy::Concrete(tuple), CanonTy::Layout(shape)];
+                    let different = [CanonTy::Concrete(tuple), CanonTy::Concrete(b), CanonTy::Layout(shape)];
+                    if k1 != k2
+                        || k1 == PolyShapeKey::from_canon(&reordered, ground.view(), alloc).unwrap()
+                        || k1 == PolyShapeKey::from_canon(&different, ground.view(), alloc).unwrap()
+                    {
+                        return Err(Broken::Oracle(PolyBroken::ShapeIdentity));
+                    }
+                    tape.reach(PolyPoint::ForestIdentity);
+                    continue;
+                }
+
+                let mut arg = args[0];
+                let mut use_ = ParamUse::BY_VALUE;
+                let mut decision_tier = tier;
+                let (reason, point, broken) = match scenario {
+                    4 => {
+                        use_ |= ParamUse::REFLECTION;
+                        (PolyOptOutReason::NominalIdentity, PolyPoint::ReflectionGuard, PolyBroken::ReflectionShared)
+                    }
+                    5 => {
+                        arg.needs_drop = true;
+                        use_ |= ParamUse::DROP_GLUE;
+                        (PolyOptOutReason::DistinctDropGlue, PolyPoint::DropGuard, PolyBroken::DropShared)
+                    }
+                    6 => {
+                        use_ |= if tape.coin("witness dispatch") { ParamUse::WITNESS_REF } else { ParamUse::TRAIT_DISPATCH };
+                        (PolyOptOutReason::MonomorphicTraitDispatch, PolyPoint::TraitGuard, PolyBroken::TraitShared)
+                    }
+                    7 => {
+                        decision_tier = OptTier::Hot;
+                        (PolyOptOutReason::HotPgoSpecialization, PolyPoint::HotGuard, PolyBroken::Decision)
+                    }
+                    8 => {
+                        if tape.coin("unsupported layout ABI") {
+                            arg.layout = None;
+                        } else {
+                            use_ |= ParamUse::NON_RUST_ABI;
+                        }
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::AbiGuard, PolyBroken::AbiShared)
+                    }
+                    9 => {
+                        arg.layout = Some(LayoutShape::with_niche(8, 8, AbiClass::Indirect,
+                            NicheShape { offset: 4, ..NicheShape::NON_NULL_PTR }));
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::NicheGuard, PolyBroken::AbiShared)
+                    }
+                    10 => {
+                        if tape.coin("unsized metadata operation") {
+                            use_ |= ParamUse::UNSIZED_META;
+                        } else {
+                            use_ = ParamUse::OPAQUE_PTR;
+                            arg = ArgInfo::unsized_ty(a, false);
+                        }
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::UnsizedGuard, PolyBroken::AbiShared)
+                    }
+                    11 => {
+                        arg = if tape.coin("integer passed as pointer") {
+                            ArgInfo::sized(a, LayoutShape::INT64, false).with_lir_ptr_scalar(true)
+                        } else {
+                            ArgInfo::sized(a, LayoutShape::NON_NULL_PTR, false).with_lir_ptr_scalar(false)
+                        };
+                        (PolyOptOutReason::AbiOrLayoutIncompatible, PolyPoint::SignatureGuard, PolyBroken::AbiShared)
+                    }
+                    12 => {
+                        use_ |= match tape.below(4, "opaque operation kind") {
+                            0 => ParamUse::VALUE_OP,
+                            1 => ParamUse::UNANALYZED_CALLEE,
+                            2 => ParamUse::CONST_PARAM,
+                            _ => ParamUse::from_bits(1 << 15),
+                        };
+                        (PolyOptOutReason::ValueOrCalleeOpaque, PolyPoint::OpaqueOperationGuard, PolyBroken::Decision)
+                    }
+                    _ => {
+                        let int = ground.intern(PNode::Uint(UintTy::Usize)).unwrap();
+                        let value = ground.intern(PNode::ConstValue { ty: int, bits: 3 }).unwrap();
+                        arg = ArgInfo::const_arg(value);
+                        use_ = ParamUse::NONE;
+                        (PolyOptOutReason::NotGenericOrUnchanged, PolyPoint::UnchangedGuard, PolyBroken::Decision)
+                    }
+                };
+                match decide(item, &[arg], &[use_], &mut ground, alloc, decision_tier, plant) {
+                    PolyDedupDecision::OptOut { reason: got } if got == reason => tape.reach(point),
+                    PolyDedupDecision::Deduplicate { .. } => return Err(Broken::Oracle(broken)),
+                    _ => return Err(Broken::Oracle(PolyBroken::Decision)),
+                }
+            }
+            Ok(())
+        }
+
+        const POLY_CONFIG: Config = Config::cases(200).must_reach_points(<PolyPoint as Point>::IDS);
+
+        #[test]
+        fn non_dropping_vec_and_option_methods_share_ref_and_box_keys() {
+            use crate::code_records::{Builder, PolyKeyParts, Settings, TierName, poly_code_key};
+
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let a = ground.intern(PNode::Adt(ItemKey(1), List::EMPTY)).unwrap();
+            let b = ground.intern(PNode::Adt(ItemKey(2), List::EMPTY)).unwrap();
+            let ref_a = ground.intern(PNode::Ref(Mutbl::Not, a)).unwrap();
+            let ref_b = ground.intern(PNode::Ref(Mutbl::Not, b)).unwrap();
+            let a_args = ground.intern_list(&[a]).unwrap();
+            let b_args = ground.intern_list(&[b]).unwrap();
+            let box_c = ground.intern(PNode::Adt(ItemKey(3), a_args)).unwrap();
+            let box_d = ground.intern(PNode::Adt(ItemKey(3), b_args)).unwrap();
+            let args = [
+                ArgInfo::sized(ref_a, LayoutShape::NON_NULL_PTR, false),
+                ArgInfo::sized(ref_b, LayoutShape::NON_NULL_PTR, false),
+                ArgInfo::sized(box_c, LayoutShape::NON_NULL_PTR, true),
+            ];
+            let builder = Builder {
+                isa: blaze_emit::Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: blaze_emit::Os::MacOs },
+                tier: TierName::Fast,
+                settings: Settings::baseline(blaze_build::OverflowChecks::Off, blaze_build::Panic::Unwind),
+                toolchain: blaze_toolchain::ToolchainId([7; 32]),
+                producer: blaze_ids::producer::Producers::for_tests(b"poly layouts")
+                    .get::<blaze_ids::producer::CodeBuilder>(),
+                edition: edition::PackageEdition::of_manifest("2024").unwrap(),
+            };
+            for item in [ItemKey(10), ItemKey(11)] { // Vec::get and Option::is_some
+                let usage = [ParamUse::BY_VALUE | ParamUse::SIZE_ALIGN];
+                let mut table = CanonTable::new_in(alloc);
+                for tier in [OptTier::Cold, OptTier::Baseline] {
+                    let mut first = None;
+                    for arg in args {
+                        let decision = evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, tier).unwrap();
+                        let (shape_key, _) = sharing_key(decision, item, tier).unwrap();
+                        let key = poly_code_key(&PolyKeyParts {
+                            item, shape_key, opt_tier: tier, body: ContentId([5; 32]), sink_variant: 0,
+                        }, &builder);
+                        assert_eq!(*first.get_or_insert((shape_key, key)), (shape_key, key));
+                        table.intern(item, &usage, &[arg], ground.view(), alloc).unwrap();
+                        assert!(matches!(
+                            evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Hot).unwrap(),
+                            PolyDedupDecision::OptOut { reason: PolyOptOutReason::HotPgoSpecialization },
+                        ));
+                    }
+                }
+                assert!(table.stats().deduplicated_instances > 0);
+            }
+            for item in [ItemKey(12), ItemKey(13)] { // Vec::clear and drop_val
+                let usage = [ParamUse::BY_VALUE | ParamUse::DROP_GLUE];
+                let drop_args = [args[2], ArgInfo::sized(box_d, LayoutShape::NON_NULL_PTR, true)];
+                let mut table = CanonTable::new_in(alloc);
+                let (ref_key, _) = table.intern(item, &usage, &args[..1], ground.view(), alloc).unwrap();
+                let mut last = ref_key;
+                for arg in drop_args {
+                    assert!(matches!(
+                        evaluate_poly_dedup(item, &[arg], &usage, &mut ground, alloc, OptTier::Cold).unwrap(),
+                        PolyDedupDecision::OptOut { reason: PolyOptOutReason::DistinctDropGlue },
+                    ));
+                    let (key, is_new) = table.intern(item, &usage, &[arg], ground.view(), alloc).unwrap();
+                    assert!(is_new);
+                    assert_ne!(key, ref_key);
+                    assert_ne!(key, last);
+                    last = key;
+                }
+            }
+        }
+
+        #[test]
+        fn poly_dedup_typed_points_dst() {
+            blaze_sim::check(POLY_CONFIG, |tape| run_poly(tape, PolyGuardPlant::None));
+        }
+
+        #[test]
+        fn poly_dedup_dst_catches_all_four_plants() {
+            blaze_sim::controls(POLY_CONFIG, run_poly);
+        }
+
+        fn causal_guard(plant: PolyGuardPlant, usage: ParamUse, needs_drop: bool, tier: OptTier, reason: PolyOptOutReason) {
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let a = ground.intern(PNode::Adt(ItemKey(0xD001), List::EMPTY)).unwrap();
+            let b = ground.intern(PNode::Adt(ItemKey(0xD002), List::EMPTY)).unwrap();
+            let item = ItemKey(0xF001);
+            let mut keys = [None, None];
+            for (slot, ty) in keys.iter_mut().zip([a, b]) {
+                let arg = ArgInfo::sized(ty, LayoutShape::INT64, needs_drop);
+                assert!(matches!(
+                    evaluate_poly_dedup(item, &[arg], &[usage], &mut ground, alloc, tier).unwrap(),
+                    PolyDedupDecision::OptOut { reason: got } if got == reason
+                ));
+                let planted = evaluate_poly_dedup_planted(item, &[arg], &[usage], &mut ground, alloc, tier, plant).unwrap();
+                *slot = Some(sharing_key(planted, item, tier).unwrap());
+            }
+            assert_eq!(keys[0], keys[1], "removing the guard must cause unsafe sharing");
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_nominal_identity() {
+            causal_guard(PolyGuardPlant::IgnoreNominalIdentity, ParamUse::BY_VALUE | ParamUse::REFLECTION,
+                false, OptTier::Baseline, PolyOptOutReason::NominalIdentity);
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_drop_glue() {
+            causal_guard(PolyGuardPlant::IgnoreDropGlue, ParamUse::BY_VALUE | ParamUse::DROP_GLUE,
+                true, OptTier::Baseline, PolyOptOutReason::DistinctDropGlue);
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_trait_dispatch() {
+            causal_guard(PolyGuardPlant::IgnoreTraitDispatch, ParamUse::BY_VALUE | ParamUse::TRAIT_DISPATCH,
+                false, OptTier::Baseline, PolyOptOutReason::MonomorphicTraitDispatch);
+        }
+
+        #[test]
+        fn the_oracle_catches_ignored_abi_and_niche() {
+            causal_guard(PolyGuardPlant::IgnoreAbiAndNiche, ParamUse::BY_VALUE | ParamUse::NON_RUST_ABI,
+                false, OptTier::Baseline, PolyOptOutReason::AbiOrLayoutIncompatible);
+        }
+
+        #[test]
+        fn build_tier_and_thin_pointer_classification() {
+            use blaze_tier::TierName;
+            assert_eq!(OptTier::for_build(TierName::Reference, false), OptTier::Baseline);
+            assert_eq!(OptTier::for_build(TierName::Fast, false), OptTier::Baseline);
+            assert_eq!(OptTier::for_build(TierName::Optimizer, false), OptTier::Cold);
+            for tier in [TierName::Reference, TierName::Fast, TierName::Optimizer] {
+                assert_eq!(OptTier::for_build(tier, true), OptTier::Hot);
+            }
+            assert!(LayoutShape::PTR64.is_thin_pointer());
+            assert!(LayoutShape::NON_NULL_PTR.is_thin_pointer());
+            assert!(!LayoutShape::INT64.is_thin_pointer());
+            assert!(!LayoutShape::plain(16, 8, AbiClass::WideSlice).is_thin_pointer());
+        }
+
+        #[test]
+        fn decision_validates_arity_and_retains_const_identity() {
+            let frame = test_frame();
+            let erased = blaze_own::Erased::new(&frame);
+            let alloc = erased.handle();
+            let mut ground = PortableTys::new_in(alloc);
+            let ty = ground.intern(PNode::Uint(UintTy::U64)).unwrap();
+            let arg = ArgInfo::sized(ty, LayoutShape::INT64, false);
+            let item = ItemKey(0xF001);
+            assert!(matches!(
+                evaluate_poly_dedup(item, &[arg], &[], &mut ground, alloc, OptTier::Hot),
+                Err(PolyError::ArgCountMismatch { expected: 0, got: 1 })
+            ));
+            assert!(matches!(
+                evaluate_poly_dedup(item, &[], &[], &mut ground, alloc, OptTier::Cold).unwrap(),
+                PolyDedupDecision::OptOut { reason: PolyOptOutReason::NotGenericOrUnchanged }
+            ));
+            let mut keys = [None, None];
+            for (slot, bits) in keys.iter_mut().zip([3, 4]) {
+                let value = ground.intern(PNode::ConstValue { ty, bits }).unwrap();
+                let decision = decide(item, &[arg, ArgInfo::const_arg(value)], &[ParamUse::BY_VALUE, ParamUse::NONE],
+                    &mut ground, alloc, OptTier::Baseline, PolyGuardPlant::None);
+                *slot = Some(sharing_key(decision, item, OptTier::Baseline).unwrap());
+            }
+            assert_ne!(keys[0], keys[1], "retained const values must participate in both identities");
+        }
+    }
+
     /// Verifies that the ADT fixed-point analyzer automatically discovers:
     /// - `PhantomData<T>` -> `Unused`
     /// - `NonNull<T>` -> `OpaquePtr`
@@ -9134,10 +9847,10 @@ mod tests {
             .is_none()
         );
 
-        // `Drop` type stays concrete.
+        // An observed drop of a `Drop` type stays concrete.
         assert!(
             canonicalize_instance_to_ground(
-                &layout_use,
+                &[ParamUse::BY_VALUE | ParamUse::DROP_GLUE],
                 &[ArgInfo::sized(ref_u32, LayoutShape::NON_NULL_PTR, true)],
                 &mut g,
                 alloc,
@@ -10927,8 +11640,9 @@ mod tests {
             );
             assert_eq!(uniq_ptr_int, 2, "Option<*const u8> (Ptr64) vs Option<u64> (Int64) MUST stay distinct");
 
-            // Soundness negative: `needs_drop == true` MUST stay Concrete (2 distinct symbols)!
-            let (uniq_drop, _) = measure_sharing(
+            // Borrowing Option<T> observes its layout but never invokes T's drop glue.
+            assert!(!u_opt[0].contains(ParamUse::DROP_GLUE));
+            let (uniq_drop, hits_drop) = measure_sharing(
                 ItemKey(0xB00A),
                 u_opt.as_slice(),
                 &[
@@ -10937,7 +11651,8 @@ mod tests {
                 ],
                 &mut g,
             );
-            assert_eq!(uniq_drop, 2, "needs_drop types MUST stay distinct under LayoutOnly");
+            assert_eq!(uniq_drop, 1, "same-layout Drop types may share when drop glue is unobserved");
+            assert_eq!(hits_drop, 1, "the second unobserved-Drop layout must hit the shared identity");
 
             // Positive control: `&u8` vs `&u64` share `NON_NULL_PTR` niche -> 1 symbol!
             let (uniq_refs, hits_refs) = measure_sharing(

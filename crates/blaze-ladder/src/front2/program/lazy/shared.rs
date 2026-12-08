@@ -46,6 +46,7 @@ use blaze_own::{SharedAlloc, String as OwnString, Vec as OwnVec};
 use blaze_typeck::ItemKey;
 
 use crate::front2::keys::MemberKind;
+use crate::front2::poly_canon::{OptTier, PolyShapeKey};
 use crate::front2::tables::head::{WANT_BYTES, VerifiedTextCache, VerifiedTextKey};
 use crate::front_words::{At, FnKind};
 
@@ -66,6 +67,8 @@ pub const MAX_PURE_STATICS: usize = 65_536;
 pub const MAX_TYPED_BODIES: usize = 131_072;
 /// Maximum converged polymorphization usage summaries retained across parallel workers (Rule 18).
 pub const MAX_POLY_USAGE: usize = 131_072;
+/// Maximum canonical poly code entries retained across workers in one command.
+pub const MAX_POLY_CODE_ENTRIES: usize = 8192;
 /// Maximum per-crate member indexes retained (Rule 18).
 pub const MAX_CRATE_MEMBER_INDEXES: usize = 4_096;
 /// Maximum verified read-list answers shared across parallel workers and epochs (Rule 18).
@@ -109,6 +112,43 @@ pub trait FrozenHeadSource: Send + Sync {
 
 /// Shared handle to a command-scoped [`FrozenHeadSource`].
 pub type BackingHeadsHandle = Arc<dyn FrozenHeadSource, SharedAlloc<'static>>;
+
+/// Verified canonical bytes together with their content key for retention.
+pub struct LoadedPolyCode {
+    pub target: crate::code_records::CodeKey,
+    pub bytes: SharedBytes,
+}
+
+/// Command-scoped source of canonical poly entries from a verified store snapshot.
+pub trait PolyCodeBacking: Send + Sync {
+    fn load_poly_code(&self, key: crate::code_records::CodeKey, alloc: SharedAlloc<'static>) -> Option<LoadedPolyCode>;
+    fn fault(&self) -> Option<crate::code_records::StoreError> {
+        None
+    }
+}
+
+/// Shared handle to a command-scoped canonical poly code source.
+pub type BackingPolyCodeHandle = Arc<dyn PolyCodeBacking, SharedAlloc<'static>>;
+
+/// Every input needed to share canonical code between workers before binding its symbol.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SharedPolyCodeKey {
+    pub sink_variant: u8,
+    pub item: ItemKey,
+    pub shape_key: PolyShapeKey,
+    pub opt_tier: OptTier,
+    pub body_digest: ContentId,
+    pub config_digest: ContentId,
+}
+
+/// Immutable canonical code and its verification inputs, with optional captured LIR.
+pub struct SharedPolyCodeEntry {
+    pub prefix: SharedBytes,
+    pub reads: OwnVec<(SharedBytes, ContentId), SharedAlloc<'static>>,
+    pub lir: Option<SharedBytes>,
+    /// The canonical entry to publish or retain when an instance using this code finishes.
+    pub artifact: Option<crate::code_records::PolyCanonicalArtifact>,
+}
 
 /// 128-byte cache-line-padded wrapper preventing false sharing across 128-core NUMA/SMP servers
 /// and Apple Silicon P/E clusters.
@@ -154,6 +194,8 @@ pub struct SharedLazyFrontStats {
     pub adt_param_use_puts: u64,
     pub poly_generic_calls: u64,
     pub poly_canonicalized_calls: u64,
+    pub poly_dedup_hits: u64,
+    pub poly_dedup_saved_items: u64,
     pub verified_text_hits: u64,
     pub verified_text_misses: u64,
     pub verified_text_puts: u64,
@@ -202,6 +244,8 @@ struct ShardCounterRow {
     adt_param_use_puts: AtomicU64,
     poly_generic_calls: AtomicU64,
     poly_canonicalized_calls: AtomicU64,
+    poly_dedup_hits: AtomicU64,
+    poly_dedup_saved_items: AtomicU64,
     verified_text_hits: AtomicU64,
     verified_text_misses: AtomicU64,
     verified_text_puts: AtomicU64,
@@ -252,6 +296,8 @@ impl ShardCounterRow {
             adt_param_use_puts: AtomicU64::new(0),
             poly_generic_calls: AtomicU64::new(0),
             poly_canonicalized_calls: AtomicU64::new(0),
+            poly_dedup_hits: AtomicU64::new(0),
+            poly_dedup_saved_items: AtomicU64::new(0),
             verified_text_hits: AtomicU64::new(0),
             verified_text_misses: AtomicU64::new(0),
             verified_text_puts: AtomicU64::new(0),
@@ -319,6 +365,8 @@ impl ShardCounters {
             out.adt_param_use_puts += r.adt_param_use_puts.load(Ordering::Relaxed);
             out.poly_generic_calls += r.poly_generic_calls.load(Ordering::Relaxed);
             out.poly_canonicalized_calls += r.poly_canonicalized_calls.load(Ordering::Relaxed);
+            out.poly_dedup_hits += r.poly_dedup_hits.load(Ordering::Relaxed);
+            out.poly_dedup_saved_items += r.poly_dedup_saved_items.load(Ordering::Relaxed);
             out.verified_text_hits += r.verified_text_hits.load(Ordering::Relaxed);
             out.verified_text_misses += r.verified_text_misses.load(Ordering::Relaxed);
             out.verified_text_puts += r.verified_text_puts.load(Ordering::Relaxed);
@@ -867,6 +915,17 @@ fn shard_of_item_key(key: ItemKey) -> usize {
 }
 
 #[inline]
+fn shard_of_poly_code(key: &SharedPolyCodeKey) -> usize {
+    (shard_of_item_key(key.item)
+        ^ shard_of_bytes(&key.shape_key.0.0)
+        ^ shard_of_bytes(&key.body_digest.0)
+        ^ shard_of_bytes(&key.config_digest.0)
+        ^ usize::from(key.sink_variant)
+        ^ key.opt_tier as usize)
+        & (SHARDS - 1)
+}
+
+#[inline]
 fn shard_of_crate_key(key: CrateItemKey) -> usize {
     (usize::from(key.0.0[0]) ^ (usize::from(key.0.0[1]) << 1) ^ (usize::from(key.0.0[2]) << 2)) & (SHARDS - 1)
 }
@@ -1080,7 +1139,9 @@ pub struct SharedLazyFront {
     alloc: SharedAlloc<'static>,
     profile_witness_calls: bool,
     witness_specializations: OwnVec<crate::run::make_one::CallContextKey, SharedAlloc<'static>>,
+    witness_specializations_digest: ContentId,
     backing_heads: Option<BackingHeadsHandle>,
+    backing_poly_code: Option<BackingPolyCodeHandle>,
     heads: ShardedMap<[u8; WANT_BYTES], SharedBytes>,
     heads_flight: ShardedSingleflight<[u8; WANT_BYTES]>,
     const_bits: ShardedMap<LibKey, (u128, Option<blaze_typeck::PNode>)>,
@@ -1090,6 +1151,7 @@ pub struct SharedLazyFront {
     typed_flight: ShardedSingleflight<ItemKey>,
     poly_usage: ShardedMap<ItemKey, Arc<SharedPolyUsage, SharedAlloc<'static>>>,
     poly_witness_free: ShardedMap<ItemKey, Arc<SharedWitnessFreeUsage, SharedAlloc<'static>>>,
+    poly_code_entries: ShardedMap<SharedPolyCodeKey, Arc<SharedPolyCodeEntry, SharedAlloc<'static>>>,
     adt_param_use: ShardedMap<ItemKey, Arc<SharedAdtParamUse, SharedAlloc<'static>>>,
     crate_members: ShardedMap<CrateItemKey, Arc<SharedMemberIndex, SharedAlloc<'static>>>,
     crate_members_flight: ShardedSingleflight<CrateItemKey>,
@@ -1135,7 +1197,9 @@ impl SharedLazyFront {
             alloc,
             profile_witness_calls: false,
             witness_specializations: OwnVec::new_in(alloc),
+            witness_specializations_digest: ContentId([0; 32]),
             backing_heads: None,
+            backing_poly_code: None,
             heads: ShardedMap::new_in("lazy.shared.heads", max_heads, alloc),
             heads_flight: ShardedSingleflight::new_in("lazy.shared.heads.flight", "lazy.shared.heads.wait", alloc),
             const_bits: ShardedMap::new_in("lazy.shared.const_bits", max_const_bits, alloc),
@@ -1145,6 +1209,7 @@ impl SharedLazyFront {
             typed_flight: ShardedSingleflight::new_in("lazy.shared.typed.flight", "lazy.shared.typed.wait", alloc),
             poly_usage: ShardedMap::new_in("lazy.shared.poly_usage", MAX_POLY_USAGE, alloc),
             poly_witness_free: ShardedMap::new_in("lazy.shared.poly_witness_free", MAX_POLY_USAGE, alloc),
+            poly_code_entries: ShardedMap::new_in("lazy.shared.poly_code_entries", MAX_POLY_CODE_ENTRIES, alloc),
             adt_param_use: ShardedMap::new_in("lazy.shared.adt_param_use", MAX_POLY_USAGE, alloc),
             crate_members: ShardedMap::new_in("lazy.shared.crate_members", MAX_CRATE_MEMBER_INDEXES, alloc),
             crate_members_flight: ShardedSingleflight::new_in(
@@ -1176,11 +1241,64 @@ impl SharedLazyFront {
         self
     }
 
+    /// Attaches canonical poly code from the command's verified store snapshot.
+    pub fn with_backing_poly_code(mut self, backing: impl Into<Option<BackingPolyCodeHandle>>) -> Self {
+        self.backing_poly_code = backing.into();
+        self
+    }
+
+    /// Loads canonical bytes for verification and publication into the shared entry table.
+    pub fn load_backing_poly_code(&self, key: crate::code_records::CodeKey) -> Option<LoadedPolyCode> {
+        self.backing_poly_code.as_ref()?.load_poly_code(key, self.alloc)
+    }
+
+    pub(crate) fn backing_poly_fault(&self) -> Option<crate::code_records::StoreError> {
+        self.backing_poly_code.as_ref()?.fault()
+    }
+
+    /// Returns an immutable shared entry, releasing the shard lock before verification.
+    pub fn get_poly_code_entry(&self, key: &SharedPolyCodeKey) -> Option<Arc<SharedPolyCodeEntry, SharedAlloc<'static>>> {
+        self.poly_code_entries.get_cloned(shard_of_poly_code(key), key)
+    }
+
+    /// Publishes an immutable entry if its key is absent and the shard is below its cap.
+    pub fn put_poly_code_entry(&self, key: SharedPolyCodeKey, entry: SharedPolyCodeEntry) -> bool {
+        self.put_poly_code_handle(key, Arc::new_in(entry, self.alloc))
+    }
+
+    pub(crate) fn put_poly_code_handle(
+        &self,
+        key: SharedPolyCodeKey,
+        entry: Arc<SharedPolyCodeEntry, SharedAlloc<'static>>,
+    ) -> bool {
+        self.poly_code_entries.insert_if_absent(shard_of_poly_code(&key), key, || entry)
+    }
+
+    /// Records a verified reuse; `saved_item` distinguishes a new instance from a repeat.
+    pub fn record_poly_dedup_hit(&self, saved_item: bool) {
+        let row = self.counters.row(current_thread_id() as usize);
+        row.poly_dedup_hits.fetch_add(1, Ordering::Relaxed);
+        if saved_item {
+            row.poly_dedup_saved_items.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Supplies the approved call contexts for this command's code builder.
     pub fn with_witness_specializations(mut self, selected: &[crate::run::make_one::CallContextKey]) -> Self {
         self.witness_specializations.extend_from_slice(selected);
         self.witness_specializations.sort_unstable();
+        let mut digest = blaze_ids::Hasher::new("blaze-ladder witness specializations 1");
+        for context in &self.witness_specializations {
+            digest.id(&context.caller_body_digest);
+            digest.id(&context.callee_body_digest);
+            digest.id(&context.type_arg_shape_digest);
+        }
+        self.witness_specializations_digest = digest.finish();
         self
+    }
+
+    pub(crate) fn witness_specializations_digest(&self) -> ContentId {
+        self.witness_specializations_digest
     }
 
     pub fn witness_specializations(&self) -> &[crate::run::make_one::CallContextKey] {

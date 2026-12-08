@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn suite_front_reuses_live_arc_and_drops_when_unreferenced() {
         let shared = heap().shared();
-        let front = SuiteFront::new(shared, None);
+        let front = SuiteFront::new(shared, None, None);
         let h1 = front.handle();
         let h2 = front.handle();
         assert!(
