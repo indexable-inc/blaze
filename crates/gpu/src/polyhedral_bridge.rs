@@ -171,6 +171,22 @@ impl ProvenTilePlan {
     pub const fn bounds_count(&self) -> u8 {
         self.bounds_count
     }
+
+    /// Searches tensor rewrites using this plan's verified target and tile metadata.
+    pub fn superoptimize_mugraph(
+        &self,
+        graph: &crate::mugraph::MuGraph,
+        budget: crate::mugraph::SuperoptBudget,
+    ) -> Result<crate::mugraph::VerifiedMuGraph, crate::mugraph::MuGraphError>
+    using alloc: blaze_own::Alloc<'_> {
+        crate::mugraph::superoptimize_mugraph_with_tile(
+            graph,
+            &self.target,
+            self.verified_schedule.schedule(),
+            self.swizzle,
+            budget,
+        )
+    }
 }
 
 /// Clears the dependence flag for every certified level of the modeled nest.
@@ -356,6 +372,52 @@ mod tests {
             swizzle,
             goal: OptGoal::MaxThroughput,
         }
+    }
+
+    #[test]
+    fn proven_plan_fuses_attention_with_its_tile_and_swizzle() {
+        use crate::mugraph::{MemLevel, MuGraph, MuOp, SuperoptBudget, TensorShape};
+        use blaze_own::{DropWith, LinearGuard};
+
+        let erased = blaze_own::Erased::new(std::alloc::Global);
+        let alloc = erased.handle();
+        let domain = rectangular_domain(2, 32);
+        let accesses = [AffineAccess::write_2d(0, AffineExpr::var(0), AffineExpr::var(1))];
+        let proof = with alloc = alloc { prove_loop_independence(&domain, &accesses) }.unwrap();
+        let swizzle = Swizzle::xor(5, 0, 5);
+        let config = schedule(swizzle);
+        let target = TargetModel::NVIDIA_SM90;
+        let plan = prove_tiled_schedule(config, &target, proof, [0, 1]).unwrap();
+        let shape = TensorShape { rows: 32, cols: 32 };
+        let layout = CuteLayout::row_major(32, 32);
+        let mut graph = LinearGuard::new(MuGraph::new(), move |graph: MuGraph| graph.drop_with(alloc));
+        let output = with alloc = alloc {
+            let qk = graph.push_node(MuOp::Input { slot: 0, shape }, MemLevel::Global, layout).unwrap();
+            let v = graph.push_node(MuOp::Input { slot: 1, shape }, MemLevel::Global, layout).unwrap();
+            let lhs = graph.push_node(MuOp::SoftMax { src: qk }, MemLevel::Global, layout).unwrap();
+            graph.push_node(MuOp::MatMul { lhs, rhs: v }, MemLevel::Global, layout).unwrap()
+        };
+        graph.set_output(output).unwrap();
+        let optimized = with alloc = alloc {
+            plan.superoptimize_mugraph(&graph, SuperoptBudget::RELEASE_DEFAULT)
+        }.unwrap();
+        let optimized = LinearGuard::new(optimized, move |v: crate::VerifiedMuGraph| v.drop_with(alloc));
+        assert_eq!(*optimized.target(), target);
+        assert_eq!(optimized.stats().global_mem_roundtrips_saved, 1);
+        assert!(optimized.stats().verified_equivalences > 0);
+        assert_eq!(optimized.stats().rejected_inequivalences, 0);
+        let cert = optimized.cert().unwrap();
+        assert_eq!(cert.trials, 3);
+        assert_eq!(cert.sound_bits(), u16::MAX);
+        let fused = optimized.graph();
+        let output = fused.output().unwrap();
+        assert!(matches!(
+            fused.ops()[output.0 as usize],
+            MuOp::OnlineSoftMaxMatMul { tile_k, .. } if tile_k == config.tile_k
+        ));
+        let layout = fused.layout(output).unwrap();
+        assert_eq!(layout.swizzle, swizzle);
+        assert!(layout.check_bank_conflicts(config.elem_bytes, target.bank_config()).is_ok());
     }
 
     #[test]
