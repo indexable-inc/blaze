@@ -21,7 +21,8 @@ use super::cpu_autovec::{
     vectorize_stage_b_with_policy,
 };
 use super::egraph_bce::{
-    EgraphBceFuel, NoBcePlant, UnsoundBcePlant, optimize_egraph_and_bce_with_policy,
+    EgraphBceFuel, LeakColorAcrossBranches, NoBcePlant, UnsoundBcePlant,
+    optimize_egraph_and_bce_with_policy,
 };
 use super::pgo_inline_outline::{
     BlockWeight, BranchWeight, CallSiteWeight, CalleeInfo, CalleeProvider, NoCallees,
@@ -1808,6 +1809,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
 #[derive(Debug)]
 enum PlantDivergence {
     UnsoundBce { before: EvalOutcome, after: EvalOutcome, eliminated: u32 },
+    ColorLeakedToSibling { tag: i64, before: EvalOutcome, after: EvalOutcome, colored_used: u32 },
     RawDependenceCorrupted { len: usize, loops_vectorized: u32 },
     UnexpectedControlState(&'static str),
 }
@@ -1818,6 +1820,11 @@ impl fmt::Display for PlantDivergence {
             Self::UnsoundBce { before, after, eliminated } => write!(
                 f,
                 "unsound BCE eliminated {eliminated} check(s): before={before:?}, after={after:?}"
+            ),
+            Self::ColorLeakedToSibling { tag, before, after, colored_used } => write!(
+                f,
+                "colored branch fact leaked across sibling branch for tag={tag} \
+                 (colored_used={colored_used}): before={before:?}, after={after:?}"
             ),
             Self::RawDependenceCorrupted { len, loops_vectorized } => write!(
                 f,
@@ -2000,6 +2007,464 @@ fn the_oracle_catches_raw_dependence_autovec() {
             return Err(Broken::Oracle(PlantDivergence::UnexpectedControlState(
                 "unexpected divergence in RAW control",
             )));
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Colored Branch-Fact Isolation & Treewidth DP Exact DAG Extraction Tests
+// ---------------------------------------------------------------------------
+
+/// Diamond + nested-branch Stage B kernel testing colored branch-fact scoping:
+/// ```text
+/// fn diamond(ptr: *const i64, idx: u64, len: u64, tag: i64) -> i64 {
+///     if tag == 1 {
+///         // Colored scope A: `tag == 1`
+///         if idx < len {
+///             // Nested colored scope A1: `tag == 1` AND `idx < len`
+///             if !(idx < len) { trap(2); } // MUST be eliminated via colored scope!
+///             let v = ptr[idx];
+///             goto merge(v + (tag + 10));  // `tag + 10` MUST fold to `11` here!
+///         } else {
+///             trap(1);
+///         }
+///     } else {
+///         // Sibling colored scope B: `tag != 1` (MUST NOT inherit `tag == 1` from A!)
+///         if idx < len {
+///             let v = ptr[idx];
+///             goto merge(v + (tag + 10));  // `tag + 10` MUST NOT fold to `11`!
+///         } else {
+///             trap(3);
+///         }
+///     }
+///     merge(res): return res;
+/// }
+/// ```
+fn build_colored_diamond_kernel<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+
+    let entry = b.create_block(BlockKind::Normal);
+    let then_branch = b.create_block(BlockKind::Normal);
+    let then_checked = b.create_block(BlockKind::Normal);
+    let then_load = b.create_block(BlockKind::Normal);
+    let then_trap_outer = b.create_block(BlockKind::Cold);
+    let then_trap_inner = b.create_block(BlockKind::Cold);
+    let else_branch = b.create_block(BlockKind::Normal);
+    let else_load = b.create_block(BlockKind::Normal);
+    let else_trap = b.create_block(BlockKind::Cold);
+    let merge = b.create_block(BlockKind::Normal);
+
+    b.begin(entry);
+    let ptr = b.param(Ty::PTR);
+    let idx = b.param(Ty::I64);
+    let len = b.param(Ty::I64);
+    let tag = b.param(Ty::I64);
+    let c1 = b.iconst(Ty::I64, 1);
+    let c8 = b.iconst(Ty::I64, 8);
+    let c10 = b.iconst(Ty::I64, 10);
+    let is_some = b.icmp(IntCond::Eq, tag, c1);
+    b.br(Flags::NONE, is_some, (then_branch, &[]), (else_branch, &[]));
+
+    b.begin(then_branch);
+    let c_lt_outer = b.icmp(IntCond::Ult, idx, len);
+    b.br(Flags::NONE, c_lt_outer, (then_checked, &[]), (then_trap_outer, &[]));
+
+    b.begin(then_checked);
+    // Redundant nested bounds check: provably true via colored scope `then_checked` (`idx < len`).
+    let c_lt_inner = b.icmp(IntCond::Ult, idx, len);
+    b.br(Flags::NONE, c_lt_inner, (then_load, &[]), (then_trap_inner, &[]));
+
+    b.begin(then_load);
+    let off_t = b.binary(Op::Mul, Flags::NONE, idx, c8);
+    let p_t = b.ptr_add(Flags::NONE, ptr, off_t);
+    let v_t = b.load(Ty::I64, Flags::NONE, p_t, 0, MemAttrs::aligned(0));
+    let k_t = b.binary(Op::Add, Flags::NONE, tag, c10);
+    let res_t = b.binary(Op::Add, Flags::NONE, v_t, k_t);
+    b.jump((merge, &[res_t]));
+
+    b.begin(then_trap_outer);
+    b.trap(1);
+    b.begin(then_trap_inner);
+    b.trap(2);
+
+    b.begin(else_branch);
+    let c_lt_else = b.icmp(IntCond::Ult, idx, len);
+    b.br(Flags::NONE, c_lt_else, (else_load, &[]), (else_trap, &[]));
+
+    b.begin(else_load);
+    let off_e = b.binary(Op::Mul, Flags::NONE, idx, c8);
+    let p_e = b.ptr_add(Flags::NONE, ptr, off_e);
+    let v_e = b.load(Ty::I64, Flags::NONE, p_e, 0, MemAttrs::aligned(0));
+    let k_e = b.binary(Op::Add, Flags::NONE, tag, c10);
+    let res_e = b.binary(Op::Add, Flags::NONE, v_e, k_e);
+    b.jump((merge, &[res_e]));
+
+    b.begin(else_trap);
+    b.trap(3);
+
+    b.begin(merge);
+    let merged = b.param(Ty::I64);
+    b.ret(&[merged]);
+
+    b.finish_verified().expect("valid colored diamond kernel").into_func()
+}
+
+fn count_trap_code(view: View<'_>, code: u32) -> usize {
+    let mut count = 0usize;
+    for inst in 0..view.len() {
+        if view.op(inst) == Op::Trap && view.data[inst] == code {
+            count += 1;
+        }
+    }
+    count
+}
+
+blaze_sim::plants! {
+    enum ColorLeakControlPlant breaks PlantDivergence {
+        None,
+        LeakColorAcrossBranches => PlantDivergence::ColorLeakedToSibling { .. },
+    }
+}
+
+/// Proves colored branch facts eliminate nested branch-local bounds checks (`Trap(2)` removed)
+/// and fold branch-local constants (`tag + 10 -> 11` strictly inside `then_load`) while NEVER
+/// leaking to sibling `else_load` (planted `LeakColorAcrossBranches` caught deterministically!).
+#[test]
+fn colored_branch_facts_diamond_and_leak_control() {
+    let alloc = heap().alloc();
+    let kernel = build_colored_diamond_kernel(alloc);
+
+    let clean_opt = optimize_egraph_and_bce_with_policy::<NoBcePlant>(
+        kernel.view(),
+        EgraphBceFuel::default(),
+        alloc,
+    )
+    .expect("sound colored egraph");
+    assert!(
+        clean_opt.stats.colored_branch_facts_used >= 2,
+        "colored branch facts must eliminate nested check AND fold branch-local tag+10"
+    );
+    assert!(clean_opt.stats.bce_checks_eliminated >= 1, "nested colored BCE check must fold");
+    assert_eq!(count_trap_code(clean_opt.func.view(), 2), 0, "redundant nested Trap(2) must vanish");
+    assert_eq!(count_trap_code(clean_opt.func.view(), 1), 1, "outer Trap(1) must stay");
+    assert_eq!(count_trap_code(clean_opt.func.view(), 3), 1, "sibling else Trap(3) must stay");
+
+    blaze_sim::controls(Config::cases(64), |tape: &Tape, plant: ColorLeakControlPlant| {
+        let len = tape.int_in(2usize..=12, "diamond_len");
+        let idx = tape.int_in(0usize..=len, "diamond_idx");
+        let tag = tape.int_in(0i64..=8, "diamond_tag");
+        let mut elems = [0i64; 12];
+        for slot in &mut elems[..len] {
+            *slot = tape.int_in(-500i64..=500, "elem");
+        }
+
+        let planted = plant.has(ColorLeakControlPlant::LeakColorAcrossBranches);
+        let optimized = if planted {
+            optimize_egraph_and_bce_with_policy::<LeakColorAcrossBranches>(
+                kernel.view(),
+                EgraphBceFuel::default(),
+                alloc,
+            )
+            .expect("planted colored egraph")
+        } else {
+            optimize_egraph_and_bce_with_policy::<NoBcePlant>(
+                kernel.view(),
+                EgraphBceFuel::default(),
+                alloc,
+            )
+            .expect("sound colored egraph")
+        };
+
+        let mut ma = EvalMem::new(alloc);
+        let mut mb = EvalMem::new(alloc);
+        let ba = ma.alloc_i64_slice(&elems[..len]);
+        let bb = mb.alloc_i64_slice(&elems[..len]);
+        let args_a = [
+            SimVal::Ptr { buf: ba, offset: 0 },
+            SimVal::Scalar(idx as u128),
+            SimVal::Scalar(len as u128),
+            SimVal::Scalar(tag as u64 as u128),
+        ];
+        let args_b = [
+            SimVal::Ptr { buf: bb, offset: 0 },
+            SimVal::Scalar(idx as u128),
+            SimVal::Scalar(len as u128),
+            SimVal::Scalar(tag as u64 as u128),
+        ];
+        let before = eval_stage_b(kernel.view(), &args_a, &mut ma, &NoCallees, 0, alloc);
+        let after = eval_stage_b(optimized.func.view(), &args_b, &mut mb, &NoCallees, 0, alloc);
+        ma.free();
+        mb.free();
+
+        let expected_before = if idx >= len {
+            EvalOutcome::Trapped(if tag == 1 { 1 } else { 3 })
+        } else {
+            EvalOutcome::Returned([elems[idx].wrapping_add(tag.wrapping_add(10)) as u64 as u128, 0], 1)
+        };
+        if before.outcome != expected_before {
+            return Err(Broken::Oracle(PlantDivergence::UnexpectedControlState(
+                "original diamond kernel did not match reference semantics",
+            )));
+        }
+        if before.outcome != after.outcome {
+            if planted && tag != 1 && idx < len {
+                let leaked_expected = EvalOutcome::Returned(
+                    [elems[idx].wrapping_add(11) as u64 as u128, 0],
+                    1,
+                );
+                if after.outcome == leaked_expected {
+                    return Err(Broken::Oracle(PlantDivergence::ColorLeakedToSibling {
+                        tag,
+                        before: before.outcome,
+                        after: after.outcome,
+                        colored_used: optimized.stats.colored_branch_facts_used,
+                    }));
+                }
+            }
+            return Err(Broken::Oracle(PlantDivergence::UnexpectedControlState(
+                "colored branch fact altered semantics unexpectedly",
+            )));
+        }
+        Ok(())
+    });
+}
+
+/// Shared-DAG shift-add + cascaded-multiplier Stage B kernel with observable memory effect order:
+/// - `t = shl(x, 1)` -> `u = t + y`, `store(u, out[0])`, `mid = load(out[0])`
+/// - `v = x * 3` -> `store(v, out[0])` (overwrites `out[0]` so store/load ordering is observable!)
+/// - `w = x * 6` (shares either `v << 1` or `(x << 2) + (x << 1)` for cost 2 instead of `Mul` 3)
+/// - `q = shl(x, 2)` -> `r = q ^ y`, `z = x * 5` (shares `q` via `q + x` for cost 2 instead of 3)
+/// - returns `((w + z) + r) ^ mid`
+fn build_shared_dag_shift_add_kernel<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I64);
+    let y = b.param(Ty::I64);
+    let out = b.param(Ty::PTR);
+
+    let c1 = b.iconst(Ty::I64, 1);
+    let c2 = b.iconst(Ty::I64, 2);
+    let c3 = b.iconst(Ty::I64, 3);
+    let c5 = b.iconst(Ty::I64, 5);
+    let c6 = b.iconst(Ty::I64, 6);
+
+    let t = b.binary(Op::Shl, Flags::NONE, x, c1);
+    let u = b.binary(Op::Add, Flags::NONE, t, y);
+    b.store(Flags::NONE, u, out, 0, MemAttrs::aligned(0));
+    let mid = b.load(Ty::I64, Flags::NONE, out, 0, MemAttrs::aligned(0));
+
+    let v = b.binary(Op::Mul, Flags::NONE, x, c3);
+    b.store(Flags::NONE, v, out, 0, MemAttrs::aligned(0));
+
+    let w = b.binary(Op::Mul, Flags::NONE, x, c6);
+    let q = b.binary(Op::Shl, Flags::NONE, x, c2);
+    let r = b.binary(Op::Xor, Flags::NONE, q, y);
+    let z = b.binary(Op::Mul, Flags::NONE, x, c5);
+    let wz = b.binary(Op::Add, Flags::NONE, w, z);
+    let wzr = b.binary(Op::Add, Flags::NONE, wz, r);
+    let res = b.binary(Op::Xor, Flags::NONE, wzr, mid);
+    b.ret(&[res]);
+
+    b.finish_verified().expect("valid shared-DAG shift-add kernel").into_func()
+}
+
+/// Distributivity reverse-sharing Stage B kernel with observable memory effect order:
+/// - `m1 = a * k`, `store(m1, out[0])`, `obs = load(out[0])`
+/// - `m2 = b * k`, `store(m2, out[0])` (overwrites `out[0]`, proving store order is preserved!)
+/// - `s = m1 + m2`, returns `s ^ obs`
+/// Greedy local tree extraction factors `s` into `Mul(Add(a, b), k)` (tree cost 5 < 8), wasting
+/// `+3` DAG cost because `m1` and `m2` are already effect-pinned roots! Exact Treewidth DP keeps
+/// `Add(m1, m2)` and saves `3` exact DAG cost units.
+fn build_shared_dag_distributivity_kernel<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+    let mut b = Builder::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::PTR)],
+        &[Param::of(Ty::I64)],
+    );
+    b.set_signature(sig);
+
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let a = b.param(Ty::I64);
+    let b_param = b.param(Ty::I64);
+    let k = b.param(Ty::I64);
+    let out = b.param(Ty::PTR);
+
+    let m1 = b.binary(Op::Mul, Flags::NONE, a, k);
+    b.store(Flags::NONE, m1, out, 0, MemAttrs::aligned(0));
+    let obs = b.load(Ty::I64, Flags::NONE, out, 0, MemAttrs::aligned(0));
+    let m2 = b.binary(Op::Mul, Flags::NONE, b_param, k);
+    b.store(Flags::NONE, m2, out, 0, MemAttrs::aligned(0));
+    let s = b.binary(Op::Add, Flags::NONE, m1, m2);
+    let res = b.binary(Op::Xor, Flags::NONE, s, obs);
+    b.ret(&[res]);
+
+    b.finish_verified().expect("valid shared-DAG distributivity kernel").into_func()
+}
+
+fn count_op(view: View<'_>, target: Op) -> usize {
+    let mut count = 0usize;
+    for inst in 0..view.len() {
+        if view.op(inst) == target {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Proves Treewidth / Statewalk DP exact DAG + effect extraction achieves strictly lower exact DAG
+/// cost than greedy local extraction (`treewidth_dp_extractions > 0`, `treewidth_dp_cost_saved > 0`,
+/// zero fallbacks for `tw <= 6`) with 100% bit-exact return value & observable memory effect order.
+#[test]
+fn treewidth_dp_shared_dag_beats_greedy_and_preserves_semantics() {
+    let alloc = heap().alloc();
+    let cfg = StageBOptConfig::for_arch(blaze_tier::Arch::Arm64, OptLevel::O3);
+
+    let shift_dag = build_shared_dag_shift_add_kernel(alloc);
+    let shift_opt =
+        optimize_stage_b_pipeline(shift_dag.view(), &cfg, alloc).expect("opt shift shared DAG");
+    assert!(
+        shift_opt.stats.treewidth_dp_extractions > 0,
+        "Treewidth DP must extract shift-add shared DAG"
+    );
+    assert!(
+        shift_opt.stats.treewidth_dp_cost_saved > 0,
+        "Treewidth DP must save DAG cost over greedy on shift-add shared DAG"
+    );
+    assert_eq!(shift_opt.stats.treewidth_dp_fallbacks, 0, "small-tw DAG must not fall back");
+    assert!(
+        count_op(shift_opt.func.view(), Op::Mul) < count_op(shift_dag.view(), Op::Mul),
+        "Treewidth DP must eliminate multiplies by sharing shift subexpressions"
+    );
+
+    let dist_dag = build_shared_dag_distributivity_kernel(alloc);
+    let dist_opt = optimize_stage_b_pipeline(dist_dag.view(), &cfg, alloc)
+        .expect("opt distributivity shared DAG");
+    assert!(
+        dist_opt.stats.treewidth_dp_extractions > 0,
+        "Treewidth DP must extract distributivity shared DAG"
+    );
+    assert!(
+        dist_opt.stats.treewidth_dp_cost_saved >= 3,
+        "Treewidth DP must save >= 3 DAG cost over greedy when mul roots are already pinned"
+    );
+    assert_eq!(dist_opt.stats.treewidth_dp_fallbacks, 0, "small-tw DAG must not fall back");
+
+    blaze_sim::check(Config::cases(64), |tape: &Tape| {
+        let x = tape.int_in(-100_000i64..=100_000, "x");
+        let y = tape.int_in(-100_000i64..=100_000, "y");
+        let a = tape.int_in(-10_000i64..=10_000, "a");
+        let b_val = tape.int_in(-10_000i64..=10_000, "b");
+        let k = tape.int_in(-1_000i64..=1_000, "k");
+
+        // 1. Shift-add + cascaded multiplier shared DAG equivalence + observable store/load order.
+        let mut ma = EvalMem::new(alloc);
+        let mut mb = EvalMem::new(alloc);
+        let oa = ma.alloc_i64_slice(&[0]);
+        let ob = mb.alloc_i64_slice(&[0]);
+        let before = eval_stage_b(
+            shift_dag.view(),
+            &[
+                SimVal::Scalar(x as u64 as u128),
+                SimVal::Scalar(y as u64 as u128),
+                SimVal::Ptr { buf: oa, offset: 0 },
+            ],
+            &mut ma,
+            &NoCallees,
+            0,
+            alloc,
+        );
+        let after = eval_stage_b(
+            shift_opt.func.view(),
+            &[
+                SimVal::Scalar(x as u64 as u128),
+                SimVal::Scalar(y as u64 as u128),
+                SimVal::Ptr { buf: ob, offset: 0 },
+            ],
+            &mut mb,
+            &NoCallees,
+            0,
+            alloc,
+        );
+        let mem_eq = ma.bufs[oa as usize].bytes.as_slice() == mb.bufs[ob as usize].bytes.as_slice();
+        ma.free();
+        mb.free();
+        if !matches!(before.outcome, EvalOutcome::Returned(_, 1))
+            || before.outcome != after.outcome
+            || !mem_eq
+        {
+            return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                kernel: "treewidth_dp_shift_add_dag",
+                before: before.outcome,
+                after: after.outcome,
+                mem_differs: !mem_eq,
+            }));
+        }
+
+        // 2. Distributivity reverse-sharing DAG equivalence + observable store/load order.
+        let mut ma2 = EvalMem::new(alloc);
+        let mut mb2 = EvalMem::new(alloc);
+        let oa2 = ma2.alloc_i64_slice(&[0]);
+        let ob2 = mb2.alloc_i64_slice(&[0]);
+        let before2 = eval_stage_b(
+            dist_dag.view(),
+            &[
+                SimVal::Scalar(a as u64 as u128),
+                SimVal::Scalar(b_val as u64 as u128),
+                SimVal::Scalar(k as u64 as u128),
+                SimVal::Ptr { buf: oa2, offset: 0 },
+            ],
+            &mut ma2,
+            &NoCallees,
+            0,
+            alloc,
+        );
+        let after2 = eval_stage_b(
+            dist_opt.func.view(),
+            &[
+                SimVal::Scalar(a as u64 as u128),
+                SimVal::Scalar(b_val as u64 as u128),
+                SimVal::Scalar(k as u64 as u128),
+                SimVal::Ptr { buf: ob2, offset: 0 },
+            ],
+            &mut mb2,
+            &NoCallees,
+            0,
+            alloc,
+        );
+        let mem_eq2 =
+            ma2.bufs[oa2 as usize].bytes.as_slice() == mb2.bufs[ob2 as usize].bytes.as_slice();
+        ma2.free();
+        mb2.free();
+        if !matches!(before2.outcome, EvalOutcome::Returned(_, 1))
+            || before2.outcome != after2.outcome
+            || !mem_eq2
+        {
+            return Err(Broken::Oracle(OptMismatch::ValueOrMem {
+                kernel: "treewidth_dp_distributivity_dag",
+                before: before2.outcome,
+                after: after2.outcome,
+                mem_differs: !mem_eq2,
+            }));
         }
         Ok(())
     });

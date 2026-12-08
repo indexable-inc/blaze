@@ -105,6 +105,10 @@ impl StageBOptConfig<'static, AffineDependenceOracle, NoCallees> {
 pub struct StageBOptStats {
     pub egraph_rewrites_applied: u32,
     pub bce_checks_eliminated: u32,
+    pub colored_branch_facts_used: u32,
+    pub treewidth_dp_extractions: u32,
+    pub treewidth_dp_cost_saved: u32,
+    pub treewidth_dp_fallbacks: u32,
     pub autovec_loops_vectorized: u32,
     pub autovec_slp_packs: u32,
     pub pgo_hot_inlines: u32,
@@ -197,10 +201,14 @@ pub fn optimize_stage_b_pipeline<'a, D: LoopDependenceOracle, C: CalleeProvider>
         }
     }
 
-    // Pass 2: Bounded E-Graph algebraic simplifier + known-bits & SCEV BCE.
+    // Pass 2: Bounded E-Graph algebraic simplifier + colored branch-fact BCE + Treewidth DP DAG extraction.
     let eg = egraph_bce::optimize_egraph_and_bce(current.view(), config.egraph_fuel, alloc)?;
     stats.egraph_rewrites_applied = eg.stats.egraph_rewrites_applied;
     stats.bce_checks_eliminated = eg.stats.bce_checks_eliminated;
+    stats.colored_branch_facts_used = eg.stats.colored_branch_facts_used;
+    stats.treewidth_dp_extractions = eg.stats.treewidth_dp_extractions;
+    stats.treewidth_dp_cost_saved = eg.stats.treewidth_dp_cost_saved;
+    stats.treewidth_dp_fallbacks = eg.stats.treewidth_dp_fallbacks;
     if eg.changed {
         current = eg.func;
         cfg_mutated = true;
