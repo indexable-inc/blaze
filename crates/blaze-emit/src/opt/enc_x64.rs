@@ -485,6 +485,31 @@ pub(crate) fn tzcnt<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, dst: XReg, sr
 
 // --- Memory Loads & Stores ---
 
+/// Memory operations on the SSE and x87 floating-point control registers.
+pub(crate) enum FpControlMem {
+    StoreMxcsr,
+    LoadMxcsr,
+    StoreX87Control,
+    LoadX87Control,
+}
+
+pub(crate) fn fp_control_mem<A: Allocator>(
+    buf: &mut Vec<u8, A>,
+    op: FpControlMem,
+    base: XReg,
+    disp: i32,
+) {
+    let (opcode, extension): (&[u8], u8) = match op {
+        FpControlMem::StoreMxcsr => (&[0x0f, 0xae], 3),
+        FpControlMem::LoadMxcsr => (&[0x0f, 0xae], 2),
+        FpControlMem::StoreX87Control => (&[0xd9], 7),
+        FpControlMem::LoadX87Control => (&[0xd9], 5),
+    };
+    emit_rex(buf, false, 0, 0, base);
+    buf.extend_from_slice(opcode);
+    emit_mem_base_disp(buf, extension, base, disp);
+}
+
 /// Load `[base + disp]` into `dst` (bytes: 1, 2, 4, or 8; zero-extended to 64-bit).
 pub(crate) fn load_disp<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, dst: XReg, base: XReg, disp: i32) {
     match bytes {
