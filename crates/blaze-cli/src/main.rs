@@ -34,6 +34,7 @@ mod checkout;
 mod clean;
 mod data_include;
 mod deploy;
+mod auth_command;
 mod env_cmd;
 mod fetch;
 mod fix;
@@ -1671,11 +1672,13 @@ fn command(
         "man" => shell_assets::man(cx, args, fs, env, out, heap),
         "prof" => prof::command(cx, args, fs, env, &clock, out, err),
         "top" => top_command::command(cx, args, fs, env, out),
-        "query" => query_command::command(cx, args, fs, out, heap),
+        "query" => query_command::command(cx, args, fs, env, out, heap),
         "codemod" => codemod_command::command(cx, args, fs, out, heap),
         "rpc" => rpc_command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "mcp" => mcp_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
+        "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
+        "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
         "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
         "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
         "home" => env_cmd::run_home(cx, args, fs, env, out, heap),

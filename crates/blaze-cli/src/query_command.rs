@@ -21,6 +21,7 @@ use bstd::Cx;
 use bstd::args::Args;
 use bstd::cli::{ParseOutcome, parse_in};
 use bstd::entry::Status;
+use bstd::env::Env;
 use bstd::fs::{Dir, EntryKind, Fs, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
@@ -71,6 +72,7 @@ pub(crate) fn command(
     cx: &Cx,
     args: &Args,
     fs: &Fs,
+    env: Option<&Env>,
     out: &Out,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
@@ -136,118 +138,125 @@ pub(crate) fn command(
         }
     }
 
-    let root = fs.root();
-    let mut read_buf = Bytes::new_in(frame, "blaze query read");
-    let active = expr.needs_sources().then(active_source_tree).flatten();
-    let live = active.as_deref().filter(|tree| tree.can_serve_authoritatively());
-    let graph = if let Some(tree) = live {
-        tree.drain_deltas(|_| {});
-        load_live_workspace_graph(tree, &mut read_buf, heap_alloc)?
-    } else {
-        load_workspace_graph(cx, &root, &mut read_buf, heap_alloc)?
-    };
-    let changed_owned = if expr.uses_changed() {
-        detect_changed_files(cx, &root, frame, heap_alloc)?
-    } else {
-        OwnVec::new_in(heap_alloc)
-    };
-    let mut changed_refs: OwnVec<&str, Alloc<'static>> =
-        OwnVec::with_capacity_in(changed_owned.len(), heap_alloc);
-    for path in changed_owned.as_slice() {
-        changed_refs.push(path.as_str());
-    }
-
-    // Smart lazy file loading: package-only queries read ZERO `.rs` files.
-    let mut loaded_files: OwnVec<LoadedFile, Alloc<'static>> = OwnVec::new_in(heap_alloc);
-    if expr.needs_sources() {
-        let scoped_pkgs = required_packages_in(&expr, &graph, changed_refs.as_slice(), heap_alloc);
-        let load_all = scoped_pkgs.is_none();
-        let should_scan = |pkg_name: &str| -> bool {
-            load_all
-                || scoped_pkgs
-                    .as_ref()
-                    .is_some_and(|list| list.as_slice().iter().any(|p| p.as_str() == pkg_name))
-        };
-
-        let mut total_bytes = 0usize;
-        for pkg in graph.packages.as_slice() {
-            if !should_scan(pkg.name.as_str()) {
-                continue;
+    crate::store::remote_cas_client::with_remote_cas_session(
+        cx, fs, env, None, cx.is_simulated(), frame, heap, |remote_cas| {
+            let root = fs.root();
+            let mut read_buf = Bytes::new_in(frame, "blaze query read");
+            let active = expr.needs_sources().then(active_source_tree).flatten();
+            let live = active.as_deref().filter(|tree| tree.can_serve_authoritatively());
+            let graph = if let Some(tree) = live {
+                tree.drain_deltas(|_| {});
+                load_live_workspace_graph(tree, &mut read_buf, heap_alloc)?
+            } else {
+                load_workspace_graph(cx, &root, &mut read_buf, heap_alloc)?
+            };
+            let changed_owned = if expr.uses_changed() {
+                detect_changed_files(cx, &root, frame, heap_alloc)?
+            } else {
+                OwnVec::new_in(heap_alloc)
+            };
+            let mut changed_refs: OwnVec<&str, Alloc<'static>> =
+                OwnVec::with_capacity_in(changed_owned.len(), heap_alloc);
+            for path in changed_owned.as_slice() {
+                changed_refs.push(path.as_str());
             }
-            if loaded_files.len() >= MAX_FILES || total_bytes >= MAX_TOTAL_BYTES {
-                break;
-            }
-            if let Some(tree) = live {
-                let excluded: OwnVec<&str, Alloc<'static>> = OwnVec::from_iter_in(
-                    graph.packages.as_slice().iter().filter_map(|other| {
-                        (other.name != pkg.name && !other.dir.is_empty())
-                            .then_some(other.dir.as_str())
-                    }),
-                    heap_alloc,
-                );
-                for (path, text) in tree.collect_rs_files_under(
-                    pkg.dir.as_str(),
-                    excluded.as_slice(),
-                    MAX_FILES - loaded_files.len(),
-                    MAX_TOTAL_BYTES - total_bytes,
-                ) {
-                    total_bytes += text.len();
-                    loaded_files.push(LoadedFile {
-                        krate: OwnString::from_str_in(pkg.name.as_str(), heap_alloc),
-                        path: OwnString::from_str_in(&path, heap_alloc),
-                        text: OwnString::from_str_in(&text, heap_alloc),
-                    });
+
+            // Smart lazy file loading: package-only queries read ZERO `.rs` files.
+            let mut loaded_files: OwnVec<LoadedFile, Alloc<'static>> = OwnVec::new_in(heap_alloc);
+            if expr.needs_sources() {
+                let scoped_pkgs = required_packages_in(&expr, &graph, changed_refs.as_slice(), heap_alloc);
+                let load_all = scoped_pkgs.is_none();
+                let should_scan = |pkg_name: &str| -> bool {
+                    load_all
+                        || scoped_pkgs
+                            .as_ref()
+                            .is_some_and(|list| list.as_slice().iter().any(|p| p.as_str() == pkg_name))
+                };
+
+                let mut total_bytes = 0usize;
+                for pkg in graph.packages.as_slice() {
+                    if !should_scan(pkg.name.as_str()) {
+                        continue;
+                    }
+                    if loaded_files.len() >= MAX_FILES || total_bytes >= MAX_TOTAL_BYTES {
+                        break;
+                    }
+                    if let Some(tree) = live {
+                        let excluded: OwnVec<&str, Alloc<'static>> = OwnVec::from_iter_in(
+                            graph.packages.as_slice().iter().filter_map(|other| {
+                                (other.name != pkg.name && !other.dir.is_empty())
+                                    .then_some(other.dir.as_str())
+                            }),
+                            heap_alloc,
+                        );
+                        for (path, text) in tree.collect_rs_files_under(
+                            pkg.dir.as_str(),
+                            excluded.as_slice(),
+                            MAX_FILES - loaded_files.len(),
+                            MAX_TOTAL_BYTES - total_bytes,
+                        ) {
+                            total_bytes += text.len();
+                            loaded_files.push(LoadedFile {
+                                krate: OwnString::from_str_in(pkg.name.as_str(), heap_alloc),
+                                path: OwnString::from_str_in(&path, heap_alloc),
+                                text: OwnString::from_str_in(&text, heap_alloc),
+                            });
+                        }
+                        continue;
+                    }
+                    walk_package_sources(
+                        cx,
+                        &root,
+                        pkg.name.as_str(),
+                        pkg.dir.as_str(),
+                        &graph,
+                        &mut read_buf,
+                        &mut loaded_files,
+                        &mut total_bytes,
+                        heap_alloc,
+                    );
                 }
-                continue;
             }
-            walk_package_sources(
-                cx,
-                &root,
-                pkg.name.as_str(),
-                pkg.dir.as_str(),
-                &graph,
-                &mut read_buf,
-                &mut loaded_files,
-                &mut total_bytes,
-                heap_alloc,
-            );
-        }
-    }
 
-    let mut source_views: OwnVec<SourceFile<'_>, Alloc<'static>> =
-        OwnVec::with_capacity_in(loaded_files.len(), heap_alloc);
-    for f in loaded_files.as_slice() {
-        source_views.push(SourceFile {
-            krate: f.krate.as_str(),
-            path: f.path.as_str(),
-            text: f.text.as_str(),
-        });
-    }
+            let mut source_views: OwnVec<SourceFile<'_>, Alloc<'static>> =
+                OwnVec::with_capacity_in(loaded_files.len(), heap_alloc);
+            for f in loaded_files.as_slice() {
+                source_views.push(SourceFile {
+                    krate: f.krate.as_str(),
+                    path: f.path.as_str(),
+                    text: f.text.as_str(),
+                });
+            }
 
-    let ctx = EvalContext {
-        graph: &graph,
-        files: source_views.as_slice(),
-        changed_files: changed_refs.as_slice(),
-    };
-    let result = evaluate(&expr, &ctx, heap_alloc)
-        .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+            let ctx = EvalContext {
+                graph: &graph,
+                files: source_views.as_slice(),
+                changed_files: changed_refs.as_slice(),
+            };
+            let result = evaluate(&expr, &ctx, heap_alloc)
+                .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
 
-    let mut rendered = OwnString::new_in(heap_alloc);
-    let fmt_res = if as_json {
-        format_json_into(&result, limit, &mut rendered)
-    } else if as_names {
-        format_names_into(&result, limit, &mut rendered)
-    } else {
-        format_text_into(&result, limit, &mut rendered)
-    };
-    if fmt_res.is_err() {
-        return Err(CliError::Text { what: "cannot format blaze query output" });
-    }
+            let mut rendered = OwnString::new_in(heap_alloc);
+            let fmt_res = if as_json {
+                format_json_into(&result, limit, &mut rendered)
+            } else if as_names {
+                format_names_into(&result, limit, &mut rendered)
+            } else {
+                format_text_into(&result, limit, &mut rendered)
+            };
+            if fmt_res.is_err() {
+                return Err(CliError::Text { what: "cannot format blaze query output" });
+            }
 
-    if !rendered.is_empty() {
-        out.write_all(cx, rendered.as_bytes())?;
-    }
-    Ok(Status::OK)
+            if let Some(remote_cas) = remote_cas {
+                remote_cas.join_ribbon(0)?;
+            }
+            if !rendered.is_empty() {
+                out.write_all(cx, rendered.as_bytes())?;
+            }
+            Ok(Status::OK)
+        },
+    )
 }
 
 fn live_manifest<'a>(tree: &SourceTree, path: &str, buffer: &'a mut Bytes<'_>) -> Option<&'a str> {
@@ -511,7 +520,7 @@ mod tests {
                         cold.add_contribution(&file_contribution(path, after, true));
                     }
                 }
-                command(&cx, &args, &fs, &out, heap).expect("query with empty disk");
+                command(&cx, &args, &fs, None, &out, heap).expect("query with empty disk");
                 io.script(|host| {
                     let output = &host.out;
                     let reply = core::str::from_utf8(&output[output_offset..]).expect("query JSON");

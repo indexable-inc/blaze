@@ -1,39 +1,7 @@
-//! 2040 Zero-Tarball Streaming Remote CAS + Split-Block Bloom Have-Index (`BLZBLM01`)
-//! + 1-RTT Batch Pull (`BLZBAT01`) + Delta-Only GitHub OIDC Push + Pipelined Overlapped
-//! Network/CPU Sans-IO Core.
+//! Sans-IO remote CAS adapter, namespace authorization, and BLZBAT01 batch codecs.
 //!
-//! Enforces strict `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero
-//! `core::fmt`, zero `as` casts, and zero stored allocators (`UnmanagedVec` + `BrandedAlloc` +
-//! `DropWith`):
-//!
-//! 1. **Cache-Line-Aligned Split-Block Bloom Have-Index (`BLZBLM01`, ~64 KiB):**
-//!    [`BloomHaveIndex`] stores 256-bit (`8 x u32`, 32-byte aligned) split blocks
-//!    (`DEFAULT_BLOCKS = 2048` = 64 KiB body, holding 40,000+ keys at <2% FP and 0% FN).
-//!    Supports monotone bitwise-OR union (commutative, associative, idempotent join-semilattice
-//!    across CI shards), deterministic encoding ([`encode_bloom`]), and Rule-74 verify-once
-//!    decoding ([`decode_bloom`] -> [`VerifiedBloomIndex`]) checking `BLZBLM01` magic, version,
-//!    block-count bounds, and a constant-time 32-byte BLAKE3 trailer.
-//! 2. **Namespace-Isolated 1-RTT Batch Pull + Delta-Only Push ([`RemoteCasPlanner`]):**
-//!    - [`RecordNamespace::PublicOss`] routes read-only directly to the global R2 Public Custom
-//!      Domain CDN (`https://cdn.pkg.ix.dev/pub/v1/<hex>`, `$0` Worker CPU, `$0` egress) and
-//!      NEVER accepts private keys.
-//!    - [`RecordNamespace::OrgPrivate`] routes 1-RTT `POST /v1/cas/batch` reads (chunked at
-//!      [`MAX_BATCH_KEYS`] = 256) and delta-only pushes to the authenticated R2 Edge Worker
-//!      (`https://pkg.ix.dev/orgs/<org_id>/v1/cas/batch`) via keyless GitHub OIDC JWT
-//!      (`Authorization: Bearer <oidc-jwt>`).
-//!    - [`verify_fetched_record`] is the Rule-74 verify-once trust boundary before any fetched
-//!      record may enter `~/.blaze/store`.
-//! 3. **Pipelined Overlapped Network + CPU Sans-IO State Machine ([`RemoteCasSync`]):**
-//!    Eliminates stop-the-world restore/compile/push waterfalls by overlapping:
-//!    - Parallel boot prefetch ([`RemoteCasAction::PrefetchBootIndex`]: `GET .../v1/cas/have-index`
-//!      + optional `.blzpgo`) concurrently with checkout/lexing.
-//!    - Non-blocking coalescing pull batcher ([`RemoteCasSync::on_key_needed`]): local hits and
-//!      guaranteed Bloom misses return immediately (`0 ms` network wait -> [`KeyResolution::LocalHit`]
-//!      / [`KeyResolution::CompileLocallyNow`]), while Bloom hits coalesce into CDN GETs and
-//!      64-key / 2 ms private batch POSTs while local CPU compiles misses in parallel.
-//!    - In-flight background delta push ([`RemoteCasSync::on_record_produced`]): newly produced
-//!      records absent from the remote Bloom filter flush in background batches *during* the build
-//!      so end-of-job flush is tiny (`<30 ms`).
+//! Remote CAS uses Ribbon boot indexes and rateless IBLT reconciliation. The split-block
+//! Bloom filter below serves peer swarm availability.
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -42,18 +10,22 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{BrandedAlloc, DropWith, FixedString, Full, LinearGuard, UnmanagedVec};
+use blaze_own::cap::Vec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
+
+use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
+
+pub use crate::delta_sync::{
+    CrossWorktreeSync, DeltaKeyResolution, DeltaSyncError, DeltaSyncLimits, DeltaSyncStats,
+    IbltMessage, PeelOutcome, RatelessSketch, ReconcileStep, RecordTrust, RibbonFilter,
+    VerifiedCasRecord, VerifiedRibbonFilter, WorktreeSyncHit, WorktreeSyncKind, WorktreeSyncPlan,
+    decode_iblt_message, decode_ribbon, encode_iblt_message,
+};
 use blaze_text::{DebugForm, Put, Show, Writes};
 
 // ---------------------------------------------------------------------------
 // Wire & Protocol Constants
 // ---------------------------------------------------------------------------
-
-/// Eight-byte magic header for the canonical split-block Bloom have-index (`BLZBLM01`).
-pub const BLOOM_MAGIC: [u8; 8] = *b"BLZBLM01";
-
-/// Wire format version for `BLZBLM01`.
-pub const BLOOM_VERSION: u32 = 1;
 
 /// Fixed 8-byte-aligned header size of `BLZBLM01` (`magic[8] + version[4] + block_count[4]`).
 pub const BLOOM_HEADER_BYTES: usize = 16;
@@ -121,17 +93,14 @@ pub const MAX_OIDC_JWT_BYTES: usize = 4096;
 /// Maximum byte length of a formatted `Authorization: Bearer <oidc-jwt>` header value.
 pub const MAX_AUTH_HEADER_BYTES: usize = MAX_OIDC_JWT_BYTES + 32;
 
-/// Read-only R2 Public Custom Domain CDN prefix for [`RecordNamespace::PublicOss`] records.
-pub const PUBLIC_CDN_BASE_URL: &str = "https://cdn.pkg.ix.dev/pub/v1/";
-
-/// Read-only R2 Public Custom Domain CDN URL for the public OSS Bloom have-index.
-pub const PUBLIC_CDN_HAVE_INDEX_URL: &str = "https://cdn.pkg.ix.dev/pub/v1/cas/have-index";
-
 /// Authenticated R2 Edge Worker base URL for org-private 1-RTT batch reads and delta pushes.
 pub const EDGE_WORKER_BASE_URL: &str = "https://pkg.ix.dev";
 
-/// Endpoint path suffix for fetching the 64 KiB `BLZBLM01` Bloom have-index.
-pub const HAVE_INDEX_PATH_SUFFIX: &str = "/v1/cas/have-index";
+pub const RIBBON_PATH_SUFFIX: &str = "/v1/cas/ribbon";
+pub const RECONCILE_PATH_SUFFIX: &str = "/v1/cas/reconcile";
+pub const PUBLIC_RIBBON_URL: &str = "https://pkg.ix.dev/v1/cas/ribbon";
+pub const PUBLIC_BATCH_URL: &str = "https://pkg.ix.dev/v1/cas/batch";
+pub const PUBLIC_RECONCILE_URL: &str = "https://pkg.ix.dev/v1/cas/reconcile";
 
 /// Endpoint path suffix for parallel boot prefetch of the latest `.blzpgo` profile.
 pub const PGO_PROFILE_PATH_SUFFIX: &str = "/v1/pgo/latest.blzpgo";
@@ -142,7 +111,6 @@ pub const DEFAULT_FLUSH_BATCH_THRESHOLD: usize = 64;
 /// Default coalescing timer window in milliseconds in [`RemoteCasSync`] (2 ms).
 pub const DEFAULT_FLUSH_WINDOW_MS: u64 = 2;
 
-const BLOOM_TRAILER_DOMAIN: &[u8] = b"blaze-remote-cas-bloom-v1\0";
 const BATCH_TRAILER_DOMAIN: &[u8] = b"blaze-remote-cas-batch-v1\0";
 
 /// Putze-Sanders-Singler / Parquet odd multiplicative lane salts for 256-bit split-block Bloom.
@@ -163,21 +131,11 @@ pub type FixedOrgId = FixedString<MAX_ORG_ID_BYTES>;
 // ---------------------------------------------------------------------------
 // Planted-Bug Seam (Rule 43 / Rule 53 / D165)
 // ---------------------------------------------------------------------------
-
-/// Typed planted-bug controls verified by the 256-seed `blaze-sim` DST oracle.
-///
-/// Production callers instantiate the [`Planted`] seam with [`NoPlant`], so every check compiles
-/// away to `false`.
+/// Planted digest-check fault for the legacy record verifier.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RemoteCasPlant {
     /// Omit the constant-time BLAKE3 content digest check in [`verify_fetched_record_planted`].
     SkipRecordDigestCheck,
-    /// Misroute an [`RecordNamespace::OrgPrivate`] hit onto the public CDN (`PublicOss`).
-    LeakPrivateKeyToPublicCdn,
-    /// Bypass [`VerifiedBloomIndex::might_have`] filtering during delta push planning/enqueueing.
-    SkipBloomDeltaFilter,
-    /// Skip constant-time 32-byte BLAKE3 trailer verification in [`decode_bloom_planted`].
-    SkipBloomTrailerVerify,
 }
 
 impl Plants for RemoteCasPlant {}
@@ -186,9 +144,6 @@ impl Show for RemoteCasPlant {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             RemoteCasPlant::SkipRecordDigestCheck => out.str("SkipRecordDigestCheck"),
-            RemoteCasPlant::LeakPrivateKeyToPublicCdn => out.str("LeakPrivateKeyToPublicCdn"),
-            RemoteCasPlant::SkipBloomDeltaFilter => out.str("SkipBloomDeltaFilter"),
-            RemoteCasPlant::SkipBloomTrailerVerify => out.str("SkipBloomTrailerVerify"),
         };
     }
 }
@@ -200,29 +155,28 @@ impl DebugForm for RemoteCasPlant {
 }
 
 // ---------------------------------------------------------------------------
-// Typed Errors (zero `core::fmt`, `blaze_text::Show` + `DebugForm`)
+// Typed Errors (`blaze_text::Show` + `DebugForm`)
 // ---------------------------------------------------------------------------
 
-/// Typed error returned by the remote CAS Bloom index, batch codecs, planner, verifier, and sync
-/// state machine.
+/// Error from remote CAS wire codecs, verification or synchronization.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RemoteCasError {
     /// Explicit allocator refused a fallible reservation or push.
     AllocFailure,
-    /// `BLZBLM01` or `BLZBAT01` frame ended before its fixed header or declared body/trailer.
+    /// `BLZBAT01` frame ended before its fixed header or declared body/trailer.
     TruncatedFrame { actual: usize, expected_min: usize },
-    /// Frame magic did not match `BLZBLM01` or `BLZBAT01`.
+    /// Frame magic did not match `BLZBAT01`.
     BadMagic,
     /// Frame version was unsupported.
     UnsupportedVersion { found: u32, expected: u32 },
-    /// `BLZBLM01` block count was 0 or exceeded [`MAX_BLOOM_BLOCKS`].
+    /// Bloom block count was 0 or exceeded [`MAX_BLOOM_BLOCKS`].
     InvalidBlockCount { blocks: usize, max: usize },
     /// Two Bloom filters with different block counts cannot be merged in the same lattice.
     BloomBlockCountMismatch { left: usize, right: usize },
     /// Frame total byte length did not match its header-declared size + 32-byte BLAKE3 trailer.
     FrameLengthMismatch { declared: usize, actual: usize },
-    /// Constant-time 32-byte BLAKE3 trailer check failed on a `BLZBLM01` Bloom have-index.
-    BloomTrailerMismatch,
+    /// Error from Ribbon, IBLT, or the delta sync state machine.
+    DeltaSync(DeltaSyncError),
     /// Constant-time 32-byte BLAKE3 trailer check failed on a `BLZBAT01` batch message.
     BatchTrailerMismatch,
     /// `BLZBAT01` message kind byte did not match the expected request/response kind.
@@ -298,9 +252,7 @@ impl Show for RemoteCasError {
                     .str(" bytes, got ")
                     .int(actual);
             }
-            RemoteCasError::BloomTrailerMismatch => {
-                out.str("remote CAS BLZBLM01 BLAKE3 trailer mismatch (corrupted or tampered have-index)");
-            }
+            RemoteCasError::DeltaSync(error) => error.show(out),
             RemoteCasError::BatchTrailerMismatch => {
                 out.str("remote CAS BLZBAT01 BLAKE3 trailer mismatch (corrupted or tampered batch)");
             }
@@ -380,8 +332,19 @@ impl DebugForm for RemoteCasError {
     }
 }
 
+impl From<DeltaSyncError> for RemoteCasError {
+    fn from(error: DeltaSyncError) -> Self {
+        match error {
+            DeltaSyncError::Allocation => Self::AllocFailure,
+            DeltaSyncError::InvalidOidcJwt => Self::InvalidOidcJwt,
+            DeltaSyncError::FormattedTextOverflow => Self::FormattedTextOverflow,
+            error => Self::DeltaSync(error),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// 1. Cache-Line-Aligned Split-Block Bloom Have-Index (`BLZBLM01`)
+// 1. Cache-Line-Aligned Split-Block Bloom Peer Availability
 // ---------------------------------------------------------------------------
 
 /// One 256-bit (`8 x u32`) 32-byte-aligned split Bloom block.
@@ -454,19 +417,6 @@ impl<'id> BloomHaveIndex<'id> {
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<BloomHaveIndex<'id>, RemoteCasError> {
         BloomHaveIndex::try_new(DEFAULT_BLOCKS, alloc)
-    }
-
-    /// Materializes a mutable [`BloomHaveIndex`] from a Rule-74 [`VerifiedBloomIndex`].
-    pub fn try_from_verified<A: Allocator>(
-        verified: &VerifiedBloomIndex<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<BloomHaveIndex<'id>, RemoteCasError> {
-        let mut out = LinearGuard::new(
-            BloomHaveIndex::try_new(verified.block_count(), alloc)?,
-            move |b: BloomHaveIndex<'id>| b.free(alloc),
-        );
-        out.merge_verified(verified)?;
-        Ok(LinearGuard::dismiss(out))
     }
 
     /// Frees the backing block vector in `alloc`.
@@ -587,26 +537,6 @@ impl<'id> BloomHaveIndex<'id> {
         Ok(())
     }
 
-    /// In-place monotone bitwise-OR merge from a verified wire [`VerifiedBloomIndex`].
-    pub fn merge_verified(&mut self, other: &VerifiedBloomIndex<'_>) -> Result<(), RemoteCasError> {
-        let count = self.blocks.len();
-        if count != other.block_count() {
-            return Err(RemoteCasError::BloomBlockCountMismatch {
-                left: count,
-                right: other.block_count(),
-            });
-        }
-        let dst = self.blocks.as_mut_slice();
-        let mut i = 0usize;
-        while i < count {
-            if let Some(wire_block) = other.read_block(i) {
-                dst[i] = dst[i].union(wire_block);
-            }
-            i += 1;
-        }
-        Ok(())
-    }
-
     /// Compares two Bloom bitsets for exact equality across all blocks.
     #[inline]
     pub fn blocks_eq(&self, other: &BloomHaveIndex<'_>) -> bool {
@@ -661,201 +591,12 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for BloomHaveInde
     }
 }
 
-/// Rule-74 verify-once zero-copy proof handle over a validated `BLZBLM01` Bloom have-index.
-///
-/// Can ONLY be constructed by [`decode_bloom`] (or [`decode_bloom_planted`]), which validates
-/// `BLZBLM01` magic, version, block-count bounds, exact byte length, and the constant-time
-/// 32-byte BLAKE3 trailer once on ingress.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct VerifiedBloomIndex<'a> {
-    body: &'a [u8],
-    block_count: usize,
-    trailer: [u8; 32],
-}
-
-impl<'a> VerifiedBloomIndex<'a> {
-    /// Number of 256-bit split blocks in this verified have-index.
-    #[inline]
-    pub const fn block_count(&self) -> usize {
-        self.block_count
-    }
-
-    /// Exact verified `BLZBLM01` wire length in bytes.
-    #[inline]
-    pub const fn wire_len(&self) -> usize {
-        BLOOM_HEADER_BYTES + self.body.len() + BLOOM_TRAILER_BYTES
-    }
-
-    /// Verified 32-byte BLAKE3 trailer digest covering header + body.
-    #[inline]
-    pub const fn trailer(&self) -> &[u8; 32] {
-        &self.trailer
-    }
-
-    /// Zero-copy, zero-allocation membership test against the verified `BLZBLM01` wire bytes.
-    ///
-    /// Returns `false` only when `key` is **guaranteed absent** (0% false negatives).
-    #[inline]
-    pub fn might_have(&self, key: &[u8; 32]) -> bool {
-        if self.block_count == 0 {
-            return false;
-        }
-        let (block_idx, masks) = split_block_probe(key, self.block_count);
-        let Some(block) = self.read_block(block_idx) else {
-            return false;
-        };
-        let mut lane = 0usize;
-        while lane < BLOOM_BLOCK_WORDS {
-            if (block.0[lane] & masks[lane]) != masks[lane] {
-                return false;
-            }
-            lane += 1;
-        }
-        true
-    }
-
-    #[inline]
-    fn read_block(&self, block_idx: usize) -> Option<BloomBlock> {
-        let start = block_idx.checked_mul(BLOOM_BLOCK_BYTES)?;
-        let end = start.checked_add(BLOOM_BLOCK_BYTES)?;
-        let raw = self.body.get(start..end)?;
-        let mut words = [0u32; BLOOM_BLOCK_WORDS];
-        let mut lane = 0usize;
-        while lane < BLOOM_BLOCK_WORDS {
-            let off = lane.checked_mul(4)?;
-            let word_bytes: [u8; 4] = raw.get(off..off.checked_add(4)?)?.try_into().ok()?;
-            words[lane] = u32::from_le_bytes(word_bytes);
-            lane += 1;
-        }
-        Some(BloomBlock(words))
-    }
-}
-
-/// Encodes `index` into the canonical `BLZBLM01` wire representation (`16 + blocks*32 + 32` bytes)
-/// using caller-provided `alloc` (zero stored allocators).
-pub fn encode_bloom<'id, A: Allocator>(
-    index: &BloomHaveIndex<'_>,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<UnmanagedVec<'id, u8>, RemoteCasError> {
-    let block_count = index.block_count();
-    validate_block_count(block_count)?;
-    let block_count_u32 = u32::try_from(block_count).map_err(|_| RemoteCasError::LengthOverflow)?;
-    let body_len = block_count
-        .checked_mul(BLOOM_BLOCK_BYTES)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let total_len = BLOOM_HEADER_BYTES
-        .checked_add(body_len)
-        .and_then(|n| n.checked_add(BLOOM_TRAILER_BYTES))
-        .ok_or(RemoteCasError::LengthOverflow)?;
-
-    let mut out = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, total_len)
-            .map_err(|_| RemoteCasError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, u8>| v.free(alloc),
-    );
-
-    let mut hasher = blaze_ids::b3::Hasher::new();
-    hasher.update(BLOOM_TRAILER_DOMAIN);
-
-    push_and_hash(&mut out, &mut hasher, &BLOOM_MAGIC, alloc)?;
-    push_and_hash(&mut out, &mut hasher, &BLOOM_VERSION.to_le_bytes(), alloc)?;
-    push_and_hash(&mut out, &mut hasher, &block_count_u32.to_le_bytes(), alloc)?;
-
-    for block in index.blocks() {
-        let mut lane = 0usize;
-        while lane < BLOOM_BLOCK_WORDS {
-            push_and_hash(&mut out, &mut hasher, &block.0[lane].to_le_bytes(), alloc)?;
-            lane += 1;
-        }
-    }
-
-    let trailer = hasher.finalize();
-    out.try_extend_from_slice(alloc, &trailer)
-        .map_err(|_| RemoteCasError::AllocFailure)?;
-
-    Ok(LinearGuard::dismiss(out))
-}
-
-/// Rule-74 verify-once decoder for `BLZBLM01`: checks magic, version, block-count bounds, exact
-/// length, and constant-time 32-byte BLAKE3 trailer before returning [`VerifiedBloomIndex`].
-pub fn decode_bloom<'a>(bytes: &'a [u8]) -> Result<VerifiedBloomIndex<'a>, RemoteCasError> {
-    decode_bloom_planted(bytes, NoPlant)
-}
-
-/// [`decode_bloom`] with a typed [`Planted`] seam for DST negative controls.
-pub fn decode_bloom_planted<'a>(
-    bytes: &'a [u8],
-    plant: impl Planted<RemoteCasPlant>,
-) -> Result<VerifiedBloomIndex<'a>, RemoteCasError> {
-    let min_len = BLOOM_HEADER_BYTES + BLOOM_TRAILER_BYTES;
-    if bytes.len() < min_len {
-        return Err(RemoteCasError::TruncatedFrame {
-            actual: bytes.len(),
-            expected_min: min_len,
-        });
-    }
-    let magic = bytes.get(0..8).ok_or(RemoteCasError::BadMagic)?;
-    if magic != BLOOM_MAGIC {
-        return Err(RemoteCasError::BadMagic);
-    }
-    let version = read_u32_le(bytes, 8)?;
-    if version != BLOOM_VERSION {
-        return Err(RemoteCasError::UnsupportedVersion {
-            found: version,
-            expected: BLOOM_VERSION,
-        });
-    }
-    let block_count_u32 = read_u32_le(bytes, 12)?;
-    let block_count = usize::try_from(block_count_u32).map_err(|_| RemoteCasError::LengthOverflow)?;
-    validate_block_count(block_count)?;
-
-    let body_len = block_count
-        .checked_mul(BLOOM_BLOCK_BYTES)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let declared_total = BLOOM_HEADER_BYTES
-        .checked_add(body_len)
-        .and_then(|n| n.checked_add(BLOOM_TRAILER_BYTES))
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    if bytes.len() != declared_total {
-        return Err(RemoteCasError::FrameLengthMismatch {
-            declared: declared_total,
-            actual: bytes.len(),
-        });
-    }
-
-    let trailer_offset = BLOOM_HEADER_BYTES
-        .checked_add(body_len)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let signed_prefix = bytes.get(0..trailer_offset).ok_or(RemoteCasError::LengthOverflow)?;
-    let body = bytes
-        .get(BLOOM_HEADER_BYTES..trailer_offset)
-        .ok_or(RemoteCasError::LengthOverflow)?;
-    let wire_trailer = read_array_32(bytes, trailer_offset)?;
-
-    if !plant.has(RemoteCasPlant::SkipBloomTrailerVerify) {
-        let mut hasher = blaze_ids::b3::Hasher::new();
-        hasher.update(BLOOM_TRAILER_DOMAIN);
-        hasher.update(signed_prefix);
-        let expected_trailer = hasher.finalize();
-        if !ct_eq_32(&expected_trailer, &wire_trailer) {
-            return Err(RemoteCasError::BloomTrailerMismatch);
-        }
-    }
-
-    Ok(VerifiedBloomIndex { body, block_count, trailer: wire_trailer })
-}
-
 // ---------------------------------------------------------------------------
 // 2. Namespace Isolation, OIDC Auth, URL Builders & Verify-Once Records
 // ---------------------------------------------------------------------------
 
-/// Strict namespace isolation boundary for every content-addressed remote CAS record.
-///
-/// - [`RecordNamespace::PublicOss`]: read-only R2 Public Custom Domain CDN
-///   (`https://cdn.pkg.ix.dev/pub/v1/<hex>`, `$0` Worker CPU, `$0` egress). Globally deduplicates
-///   `std`, `serde`, `tokio`, `syn`, etc. across all repos. NEVER accepts private repo keys.
-/// - [`RecordNamespace::OrgPrivate`]: authenticated R2 Edge Worker
-///   (`https://pkg.ix.dev/orgs/<org_id>/v1/cas/batch`) via keyless GitHub OIDC JWT.
+/// A public OSS or organization-private CAS namespace.
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RecordNamespace {
     PublicOss,
@@ -940,6 +681,8 @@ pub enum PushAuth<'a> {
     /// NEVER permitted to push [`RecordNamespace::PublicOss`] (prevents untrusted PRs from
     /// poisoning global OSS cache records).
     GitHubOidcOrg { org_id: FixedOrgId, oidc_jwt: &'a str },
+    /// An already formatted bearer header scoped to a single organization.
+    OrgBearer { org_id: FixedOrgId, header: &'a str },
     /// Trusted CI/release builder authorized to push signed [`RecordNamespace::PublicOss`] records
     /// and (if `org_id` is `Some`) matching [`RecordNamespace::OrgPrivate`] records.
     TrustedBuilder { org_id: Option<FixedOrgId>, oidc_jwt: &'a str },
@@ -953,6 +696,18 @@ impl<'a> PushAuth<'a> {
             PushAuth::GitHubOidcOrg { ref org_id, oidc_jwt } => {
                 let _ = validate_org_id(org_id.as_str())?;
                 validate_oidc_jwt(oidc_jwt)?;
+                Ok(())
+            }
+            PushAuth::OrgBearer { org_id, header } => {
+                let _ = validate_org_id(org_id.as_str())?;
+                let Some(token) = header.strip_prefix("Authorization: Bearer ") else {
+                    return Err(RemoteCasError::InvalidOidcJwt);
+                };
+                if token.is_empty() || token.len() > MAX_OIDC_JWT_BYTES
+                    || token.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                {
+                    return Err(RemoteCasError::InvalidOidcJwt);
+                }
                 Ok(())
             }
             PushAuth::TrustedBuilder { ref org_id, oidc_jwt } => {
@@ -969,9 +724,9 @@ impl<'a> PushAuth<'a> {
     pub fn can_push_namespace(&self, namespace: RecordNamespace) -> bool {
         match (*self, namespace) {
             (PushAuth::ReadOnly, _) => false,
-            (PushAuth::GitHubOidcOrg { .. }, RecordNamespace::PublicOss) => false,
+            (PushAuth::GitHubOidcOrg { .. } | PushAuth::OrgBearer { .. }, RecordNamespace::PublicOss) => false,
             (
-                PushAuth::GitHubOidcOrg { org_id: auth_org, .. },
+                PushAuth::GitHubOidcOrg { org_id: auth_org, .. } | PushAuth::OrgBearer { org_id: auth_org, .. },
                 RecordNamespace::OrgPrivate { org_id },
             ) => auth_org == org_id,
             (PushAuth::TrustedBuilder { .. }, RecordNamespace::PublicOss) => true,
@@ -985,10 +740,16 @@ impl<'a> PushAuth<'a> {
         }
     }
 
-    /// Formats `Authorization: Bearer <oidc-jwt>` using `blaze_text::Put` (zero `core::fmt`).
+    /// Formats `Authorization: Bearer <oidc-jwt>` using `blaze_text::Put`.
     pub fn authorization_header(&self) -> Result<Option<FixedString<MAX_AUTH_HEADER_BYTES>>, RemoteCasError> {
         match *self {
             PushAuth::ReadOnly => Ok(None),
+            PushAuth::OrgBearer { header, .. } => {
+                self.validate()?;
+                let mut out = FixedString::new();
+                out.try_push_str(header).map_err(|_| RemoteCasError::FormattedTextOverflow)?;
+                Ok(Some(out))
+            }
             PushAuth::GitHubOidcOrg { oidc_jwt, .. } | PushAuth::TrustedBuilder { oidc_jwt, .. } => {
                 self.validate()?;
                 let header = format_oidc_authorization_header(oidc_jwt)?;
@@ -1009,39 +770,33 @@ pub fn authorize_push(namespace: RecordNamespace, auth: PushAuth<'_>) -> Result<
     Ok(())
 }
 
-/// Formats the read-only R2 Public Custom Domain CDN URL for a `PublicOss` key:
-/// `https://cdn.pkg.ix.dev/pub/v1/<64-lowercase-hex>`.
-pub fn public_cdn_record_url(key: &[u8; 32]) -> FixedString<MAX_URL_BYTES> {
-    let hex = hex32(key);
-    let mut url = FixedString::<MAX_URL_BYTES>::new();
-    url.str(PUBLIC_CDN_BASE_URL).str(hex.as_str());
+/// Canonical public pull-batch URL.
+pub fn public_batch_url() -> FixedString<MAX_URL_BYTES> {
+    fixed_url(PUBLIC_BATCH_URL)
+}
+
+pub(crate) fn fixed_url(value: &str) -> FixedString<MAX_URL_BYTES> {
+    let mut url = FixedString::new();
+    url.str(value);
     url
 }
 
-/// Formats the authenticated 1-RTT batch endpoint URL for an organization:
-/// `https://pkg.ix.dev/orgs/<org_id>/v1/cas/batch`.
 pub fn org_private_batch_url(org_id: &str) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasError> {
-    let clean = validate_org_id(org_id)?;
-    let mut url = FixedString::<MAX_URL_BYTES>::new();
-    url.str(EDGE_WORKER_BASE_URL)
-        .str("/orgs/")
-        .str(clean.as_str())
-        .str("/v1/cas/batch");
-    if url.is_refused() {
-        return Err(RemoteCasError::FormattedTextOverflow);
-    }
-    Ok(url)
+    org_endpoint_url(org_id, "/v1/cas/batch")
 }
 
-/// Formats the org-private Bloom have-index prefetch URL:
-/// `https://pkg.ix.dev/orgs/<org_id>/v1/cas/have-index`.
-pub fn org_private_have_index_url(org_id: &str) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasError> {
+pub fn org_private_ribbon_url(org_id: &str) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasError> {
+    org_endpoint_url(org_id, RIBBON_PATH_SUFFIX)
+}
+
+pub fn org_private_reconcile_url(org_id: &str) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasError> {
+    org_endpoint_url(org_id, RECONCILE_PATH_SUFFIX)
+}
+
+fn org_endpoint_url(org_id: &str, path: &str) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasError> {
     let clean = validate_org_id(org_id)?;
-    let mut url = FixedString::<MAX_URL_BYTES>::new();
-    url.str(EDGE_WORKER_BASE_URL)
-        .str("/orgs/")
-        .str(clean.as_str())
-        .str(HAVE_INDEX_PATH_SUFFIX);
+    let mut url = FixedString::new();
+    url.str(EDGE_WORKER_BASE_URL).str("/orgs/").str(clean.as_str()).str(path);
     if url.is_refused() {
         return Err(RemoteCasError::FormattedTextOverflow);
     }
@@ -1071,7 +826,7 @@ pub fn public_trusted_push_batch_url() -> FixedString<MAX_URL_BYTES> {
     url
 }
 
-/// Formats `Authorization: Bearer <oidc-jwt>` after validating JWT syntax (zero `core::fmt`).
+/// Formats `Authorization: Bearer <oidc-jwt>` after validating JWT syntax.
 pub fn format_oidc_authorization_header(
     oidc_jwt: &str,
 ) -> Result<FixedString<MAX_AUTH_HEADER_BYTES>, RemoteCasError> {
@@ -1180,562 +935,14 @@ pub fn verify_fetched_record_planted<'a>(
         signature_verified: signature_ok,
     })
 }
-
-// ---------------------------------------------------------------------------
-// Pull & Delta-Push Plans (zero stored allocators, flat CSR storage)
-// ---------------------------------------------------------------------------
-
-/// One read-only public CDN fetch (`GET https://cdn.pkg.ix.dev/pub/v1/<hex>`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PublicCdnFetch {
-    pub key: [u8; 32],
-    pub url: FixedString<MAX_URL_BYTES>,
-}
-
-/// One chunked 1-RTT private `POST /v1/cas/batch` pull slice (`1..=MAX_BATCH_KEYS`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct PrivateBatchFetch {
-    pub org_id: FixedOrgId,
-    pub endpoint_url: FixedString<MAX_URL_BYTES>,
-    key_offset: u32,
-    key_len: u16,
-}
-
-impl PrivateBatchFetch {
-    /// Number of keys in this 1-RTT batch request (`1..=256`).
-    #[inline]
-    pub fn key_count(&self) -> usize {
-        usize::from(self.key_len)
-    }
-}
-
-/// Result of [`RemoteCasPlanner::plan_pull`] (flat CSR buffers, zero stored allocators).
-#[blaze::linear]
-pub struct PullPlan<'id> {
-    public_cdn_fetches: UnmanagedVec<'id, PublicCdnFetch>,
-    private_batches: UnmanagedVec<'id, PrivateBatchFetch>,
-    private_batch_keys: UnmanagedVec<'id, [u8; 32]>,
-    skipped_local_count: usize,
-    skipped_bloom_miss_count: usize,
-    skipped_duplicate_count: usize,
-}
-
-impl<'id> PullPlan<'id> {
-    /// Frees all backing vectors in `alloc`.
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let PullPlan {
-            public_cdn_fetches,
-            private_batches,
-            private_batch_keys,
-            ..
-        } = self;
-        let _g1 = LinearGuard::new(private_batch_keys, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(private_batches, move |v| v.free(alloc));
-        public_cdn_fetches.free(alloc);
-    }
-
-    #[inline]
-    pub fn public_cdn_fetches(&self) -> &[PublicCdnFetch] {
-        self.public_cdn_fetches.as_slice()
-    }
-
-    #[inline]
-    pub fn private_batches(&self) -> &[PrivateBatchFetch] {
-        self.private_batches.as_slice()
-    }
-
-    /// Returns the exact slice of `1..=MAX_BATCH_KEYS` keys carried by `batch`.
-    #[inline]
-    pub fn batch_keys(&self, batch: &PrivateBatchFetch) -> &[[u8; 32]] {
-        let start = usize::try_from(batch.key_offset).unwrap_or(0);
-        let len = usize::from(batch.key_len);
-        let end = start.saturating_add(len);
-        self.private_batch_keys.as_slice().get(start..end).unwrap_or(&[])
-    }
-
-    /// Total number of org-private keys across all 1-RTT batch fetches.
-    #[inline]
-    pub fn private_key_count(&self) -> usize {
-        self.private_batch_keys.len()
-    }
-
-    #[inline]
-    pub const fn skipped_local_count(&self) -> usize {
-        self.skipped_local_count
-    }
-
-    #[inline]
-    pub const fn skipped_bloom_miss_count(&self) -> usize {
-        self.skipped_bloom_miss_count
-    }
-
-    #[inline]
-    pub const fn skipped_duplicate_count(&self) -> usize {
-        self.skipped_duplicate_count
-    }
-}
-
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for PullPlan<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
-
-/// One chunked delta-only `POST /v1/cas/batch` push slice (`1..=MAX_BATCH_KEYS`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct DeltaPushBatch {
-    pub namespace: RecordNamespace,
-    pub endpoint_url: FixedString<MAX_URL_BYTES>,
-    pub total_bytes: u64,
-    record_offset: u32,
-    record_len: u16,
-}
-
-impl DeltaPushBatch {
-    /// Number of delta records in this batch (`1..=256`).
-    #[inline]
-    pub fn record_count(&self) -> usize {
-        usize::from(self.record_len)
-    }
-}
-
-/// Result of [`RemoteCasPlanner::plan_delta_push`] (flat CSR buffers, zero stored allocators).
-#[blaze::linear]
-pub struct DeltaPushPlan<'id> {
-    batches: UnmanagedVec<'id, DeltaPushBatch>,
-    records: UnmanagedVec<'id, ProducedRecord>,
-    delta_bytes: u64,
-    total_candidate_bytes: u64,
-    skipped_already_cached_count: usize,
-    skipped_already_cached_bytes: u64,
-    blocked_public_count: usize,
-    blocked_cross_org_count: usize,
-    skipped_duplicate_count: usize,
-}
-
-impl<'id> DeltaPushPlan<'id> {
-    /// Frees all backing vectors in `alloc`.
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let DeltaPushPlan { batches, records, .. } = self;
-        let _g = LinearGuard::new(records, move |v| v.free(alloc));
-        batches.free(alloc);
-    }
-
-    #[inline]
-    pub fn batches(&self) -> &[DeltaPushBatch] {
-        self.batches.as_slice()
-    }
-
-    #[inline]
-    pub fn all_records(&self) -> &[ProducedRecord] {
-        self.records.as_slice()
-    }
-
-    /// Returns the exact slice of `1..=MAX_BATCH_KEYS` records carried by `batch`.
-    #[inline]
-    pub fn batch_records(&self, batch: &DeltaPushBatch) -> &[ProducedRecord] {
-        let start = usize::try_from(batch.record_offset).unwrap_or(0);
-        let len = usize::from(batch.record_len);
-        let end = start.saturating_add(len);
-        self.records.as_slice().get(start..end).unwrap_or(&[])
-    }
-
-    #[inline]
-    pub const fn delta_bytes(&self) -> u64 {
-        self.delta_bytes
-    }
-
-    #[inline]
-    pub const fn total_candidate_bytes(&self) -> u64 {
-        self.total_candidate_bytes
-    }
-
-    #[inline]
-    pub const fn skipped_already_cached_count(&self) -> usize {
-        self.skipped_already_cached_count
-    }
-
-    #[inline]
-    pub const fn skipped_already_cached_bytes(&self) -> u64 {
-        self.skipped_already_cached_bytes
-    }
-
-    #[inline]
-    pub const fn blocked_public_count(&self) -> usize {
-        self.blocked_public_count
-    }
-
-    #[inline]
-    pub const fn blocked_cross_org_count(&self) -> usize {
-        self.blocked_cross_org_count
-    }
-
-    #[inline]
-    pub const fn skipped_duplicate_count(&self) -> usize {
-        self.skipped_duplicate_count
-    }
-}
-
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for DeltaPushPlan<'id> {
-    #[inline]
-    #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
-    }
-}
-
-/// Pure namespace-isolated 1-RTT pull and delta-only push planner.
-pub struct RemoteCasPlanner;
-
-impl RemoteCasPlanner {
-    /// Plans a zero-tarball pull against `bloom_index`:
-    /// - Skips keys already present in `local_present`.
-    /// - Filters remaining keys through [`VerifiedBloomIndex::might_have`] (zero HTTP calls on
-    ///   guaranteed misses!).
-    /// - Splits hits cleanly into `PublicOss` CDN GETs (`https://cdn.pkg.ix.dev/pub/v1/<hex>`)
-    ///   and `OrgPrivate` 1-RTT batch POSTs chunked into `<= MAX_BATCH_KEYS (256)` keys per batch.
-    pub fn plan_pull<'id, A: Allocator>(
-        needed_keys: &[NamespacedKey],
-        local_present: &[[u8; 32]],
-        bloom_index: &VerifiedBloomIndex<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<PullPlan<'id>, RemoteCasError> {
-        RemoteCasPlanner::plan_pull_planted(needed_keys, local_present, bloom_index, alloc, NoPlant)
-    }
-
-    /// [`RemoteCasPlanner::plan_pull`] with a typed [`Planted`] seam for DST negative controls.
-    pub fn plan_pull_planted<'id, A: Allocator>(
-        needed_keys: &[NamespacedKey],
-        local_present: &[[u8; 32]],
-        bloom_index: &VerifiedBloomIndex<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<PullPlan<'id>, RemoteCasError> {
-        // Sort a scratch copy of `local_present` for O(log M) lookup without requiring caller sort.
-        let mut sorted_local = LinearGuard::new(
-            UnmanagedVec::try_from_slice_in(alloc, local_present)
-                .map_err(|_| RemoteCasError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-        );
-        sorted_local.as_mut_slice().sort_unstable();
-
-        // Filter local hits and guaranteed Bloom misses in a single O(N log M) pass so we only
-        // allocate and sort the surviving remote hits!
-        let mut remote_hits = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, NamespacedKey>| v.free(alloc),
-        );
-        let mut skipped_local_count = 0usize;
-        let mut skipped_bloom_miss_count = 0usize;
-
-        for item in needed_keys {
-            item.namespace.validate()?;
-            if sorted_local.as_slice().binary_search(&item.key).is_ok() {
-                skipped_local_count = skipped_local_count.saturating_add(1);
-                continue;
-            }
-            if !bloom_index.might_have(&item.key) {
-                skipped_bloom_miss_count = skipped_bloom_miss_count.saturating_add(1);
-                continue;
-            }
-            remote_hits
-                .try_push(alloc, *item)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
+impl<'a> From<VerifiedCasRecord<'a>> for VerifiedRemoteRecord<'a> {
+    fn from(record: VerifiedCasRecord<'a>) -> Self {
+        Self {
+            key: *record.key(),
+            namespace: record.namespace(),
+            payload: record.payload(),
+            signature_verified: record.signature_verified(),
         }
-
-        // Canonically sort & deduplicate only the surviving remote hits (Rule 25).
-        remote_hits.as_mut_slice().sort_unstable_by(|a, b| {
-            a.namespace
-                .cmp_canonical(&b.namespace)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-
-        let mut public_cdn_fetches = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PublicCdnFetch>| v.free(alloc),
-        );
-        let mut private_batches = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, PrivateBatchFetch>| v.free(alloc),
-        );
-        let mut private_batch_keys = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-        );
-
-        let mut skipped_duplicate_count = 0usize;
-
-        let mut prev_seen: Option<NamespacedKey> = None;
-        let mut open_org: Option<(FixedOrgId, FixedString<MAX_URL_BYTES>, u32, u16)> = None;
-
-        for item in remote_hits.as_slice() {
-            if prev_seen == Some(*item) {
-                skipped_duplicate_count = skipped_duplicate_count.saturating_add(1);
-                continue;
-            }
-            prev_seen = Some(*item);
-
-            match item.namespace {
-                RecordNamespace::PublicOss => {
-                    public_cdn_fetches
-                        .try_push(
-                            alloc,
-                            PublicCdnFetch {
-                                key: item.key,
-                                url: public_cdn_record_url(&item.key),
-                            },
-                        )
-                        .map_err(|_| RemoteCasError::AllocFailure)?;
-                }
-                RecordNamespace::OrgPrivate { org_id } => {
-                    if plant.has(RemoteCasPlant::LeakPrivateKeyToPublicCdn) {
-                        public_cdn_fetches
-                            .try_push(
-                                alloc,
-                                PublicCdnFetch {
-                                    key: item.key,
-                                    url: public_cdn_record_url(&item.key),
-                                },
-                            )
-                            .map_err(|_| RemoteCasError::AllocFailure)?;
-                        continue;
-                    }
-
-                    let need_new_chunk = match open_org {
-                        Some((cur_org, _, _, cur_len)) => {
-                            cur_org != org_id || usize::from(cur_len) >= MAX_BATCH_KEYS
-                        }
-                        None => true,
-                    };
-
-                    if need_new_chunk {
-                        if let Some((cur_org, cur_url, cur_off, cur_len)) = open_org.take() {
-                            private_batches
-                                .try_push(
-                                    alloc,
-                                    PrivateBatchFetch {
-                                        org_id: cur_org,
-                                        endpoint_url: cur_url,
-                                        key_offset: cur_off,
-                                        key_len: cur_len,
-                                    },
-                                )
-                                .map_err(|_| RemoteCasError::AllocFailure)?;
-                        }
-                        let offset = u32::try_from(private_batch_keys.len())
-                            .map_err(|_| RemoteCasError::LengthOverflow)?;
-                        let endpoint_url = org_private_batch_url(org_id.as_str())?;
-                        open_org = Some((org_id, endpoint_url, offset, 0));
-                    }
-
-                    private_batch_keys
-                        .try_push(alloc, item.key)
-                        .map_err(|_| RemoteCasError::AllocFailure)?;
-                    if let Some((_, _, _, ref mut cur_len)) = open_org {
-                        *cur_len = cur_len
-                            .checked_add(1)
-                            .ok_or(RemoteCasError::LengthOverflow)?;
-                    }
-                }
-            }
-        }
-
-        if let Some((cur_org, cur_url, cur_off, cur_len)) = open_org.take() {
-            private_batches
-                .try_push(
-                    alloc,
-                    PrivateBatchFetch {
-                        org_id: cur_org,
-                        endpoint_url: cur_url,
-                        key_offset: cur_off,
-                        key_len: cur_len,
-                    },
-                )
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-        }
-
-        Ok(PullPlan {
-            public_cdn_fetches: LinearGuard::dismiss(public_cdn_fetches),
-            private_batches: LinearGuard::dismiss(private_batches),
-            private_batch_keys: LinearGuard::dismiss(private_batch_keys),
-            skipped_local_count,
-            skipped_bloom_miss_count,
-            skipped_duplicate_count,
-        })
-    }
-
-    /// Plans a delta-only remote CAS push against `bloom_index` under `auth`:
-    /// - Blocks unauthorized namespaces (`PublicOss` allowed ONLY for [`PushAuth::TrustedBuilder`],
-    ///   `OrgPrivate` allowed ONLY for matching `org_id`).
-    /// - Filters out every key already present in [`VerifiedBloomIndex::might_have`] so ONLY the
-    ///   true delta (e.g. 5–20 newly compiled records) is uploaded instead of a multi-GB tarball.
-    /// - Chunks accepted delta records into `<= MAX_BATCH_KEYS (256)` batches per namespace.
-    pub fn plan_delta_push<'id, A: Allocator>(
-        produced_keys: &[ProducedRecord],
-        bloom_index: &VerifiedBloomIndex<'_>,
-        auth: PushAuth<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<DeltaPushPlan<'id>, RemoteCasError> {
-        RemoteCasPlanner::plan_delta_push_planted(
-            produced_keys,
-            bloom_index,
-            auth,
-            alloc,
-            NoPlant,
-        )
-    }
-
-    /// [`RemoteCasPlanner::plan_delta_push`] with a typed [`Planted`] seam for DST negative controls.
-    pub fn plan_delta_push_planted<'id, A: Allocator>(
-        produced_keys: &[ProducedRecord],
-        bloom_index: &VerifiedBloomIndex<'_>,
-        auth: PushAuth<'_>,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<DeltaPushPlan<'id>, RemoteCasError> {
-        auth.validate()?;
-
-        // Filter unauthorized namespaces and already-cached Bloom keys in O(N) BEFORE sorting,
-        // so a 10,000-record workspace with a 12-record PR edit only sorts 12 delta records!
-        let mut delta_candidates = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ProducedRecord>| v.free(alloc),
-        );
-        let mut total_candidate_bytes = 0u64;
-        let mut skipped_already_cached_count = 0usize;
-        let mut skipped_already_cached_bytes = 0u64;
-        let mut blocked_public_count = 0usize;
-        let mut blocked_cross_org_count = 0usize;
-
-        let skip_bloom = plant.has(RemoteCasPlant::SkipBloomDeltaFilter);
-        for rec in produced_keys {
-            rec.namespace.validate()?;
-            total_candidate_bytes = total_candidate_bytes.saturating_add(rec.byte_len);
-
-            if !auth.can_push_namespace(rec.namespace) {
-                match rec.namespace {
-                    RecordNamespace::PublicOss => {
-                        blocked_public_count = blocked_public_count.saturating_add(1);
-                    }
-                    RecordNamespace::OrgPrivate { .. } => {
-                        blocked_cross_org_count = blocked_cross_org_count.saturating_add(1);
-                    }
-                }
-                continue;
-            }
-
-            if !skip_bloom && bloom_index.might_have(&rec.key) {
-                skipped_already_cached_count = skipped_already_cached_count.saturating_add(1);
-                skipped_already_cached_bytes =
-                    skipped_already_cached_bytes.saturating_add(rec.byte_len);
-                continue;
-            }
-
-            delta_candidates
-                .try_push(alloc, *rec)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-        }
-
-        delta_candidates.as_mut_slice().sort_unstable_by(|a, b| {
-            a.namespace
-                .cmp_canonical(&b.namespace)
-                .then_with(|| a.key.cmp(&b.key))
-        });
-
-        let mut batches = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, DeltaPushBatch>| v.free(alloc),
-        );
-        let mut records = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, ProducedRecord>| v.free(alloc),
-        );
-
-        let mut delta_bytes = 0u64;
-        let mut skipped_duplicate_count = 0usize;
-
-        let mut prev_seen: Option<(RecordNamespace, [u8; 32])> = None;
-        let mut open_batch: Option<(RecordNamespace, FixedString<MAX_URL_BYTES>, u64, u32, u16)> =
-            None;
-
-        for rec in delta_candidates.as_slice() {
-            let ident = (rec.namespace, rec.key);
-            if prev_seen == Some(ident) {
-                skipped_duplicate_count = skipped_duplicate_count.saturating_add(1);
-                continue;
-            }
-            prev_seen = Some(ident);
-
-            let need_new_batch = match open_batch {
-                Some((cur_ns, _, _, _, cur_len)) => {
-                    cur_ns != rec.namespace || usize::from(cur_len) >= MAX_BATCH_KEYS
-                }
-                None => true,
-            };
-
-            if need_new_batch {
-                if let Some((cur_ns, cur_url, cur_bytes, cur_off, cur_len)) = open_batch.take() {
-                    batches
-                        .try_push(
-                            alloc,
-                            DeltaPushBatch {
-                                namespace: cur_ns,
-                                endpoint_url: cur_url,
-                                total_bytes: cur_bytes,
-                                record_offset: cur_off,
-                                record_len: cur_len,
-                            },
-                        )
-                        .map_err(|_| RemoteCasError::AllocFailure)?;
-                }
-                let offset = u32::try_from(records.len())
-                    .map_err(|_| RemoteCasError::LengthOverflow)?;
-                let url = namespace_push_batch_url(rec.namespace)?;
-                open_batch = Some((rec.namespace, url, 0, offset, 0));
-            }
-
-            records
-                .try_push(alloc, *rec)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            delta_bytes = delta_bytes.saturating_add(rec.byte_len);
-            if let Some((_, _, ref mut cur_bytes, _, ref mut cur_len)) = open_batch {
-                *cur_bytes = cur_bytes.saturating_add(rec.byte_len);
-                *cur_len = cur_len
-                    .checked_add(1)
-                    .ok_or(RemoteCasError::LengthOverflow)?;
-            }
-        }
-
-        if let Some((cur_ns, cur_url, cur_bytes, cur_off, cur_len)) = open_batch.take() {
-            batches
-                .try_push(
-                    alloc,
-                    DeltaPushBatch {
-                        namespace: cur_ns,
-                        endpoint_url: cur_url,
-                        total_bytes: cur_bytes,
-                        record_offset: cur_off,
-                        record_len: cur_len,
-                    },
-                )
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-        }
-
-        Ok(DeltaPushPlan {
-            batches: LinearGuard::dismiss(batches),
-            records: LinearGuard::dismiss(records),
-            delta_bytes,
-            total_candidate_bytes,
-            skipped_already_cached_count,
-            skipped_already_cached_bytes,
-            blocked_public_count,
-            blocked_cross_org_count,
-            skipped_duplicate_count,
-        })
     }
 }
 
@@ -2274,14 +1481,14 @@ pub fn decode_push_batch_resp(bytes: &[u8]) -> Result<PushBatchAck, RemoteCasErr
 /// Configuration for [`RemoteCasSync`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RemoteCasSyncConfig {
-    /// Optional organization slug for private batch reads/pushes and org have-index prefetch.
+    /// Optional organization slug for private batch reads/pushes and org Ribbon prefetch.
     pub org_id: Option<FixedOrgId>,
-    /// Coalesce private pulls/pushes and flush immediately once this many items accumulate
+    /// Coalesce pulls and pushes and flush immediately once this many items accumulate
     /// (default [`DEFAULT_FLUSH_BATCH_THRESHOLD`] = 64, bounded by `1..=MAX_BATCH_KEYS`).
     pub flush_batch_threshold: usize,
     /// Coalescing timer flush window in milliseconds (default [`DEFAULT_FLUSH_WINDOW_MS`] = 2 ms).
     pub flush_window_ms: u64,
-    /// Whether to prefetch `.blzpgo` alongside the Bloom have-index at boot.
+    /// Whether to prefetch `.blzpgo` alongside the Ribbon index at boot.
     pub prefetch_pgo: bool,
     /// Maximum single fetched record payload size allowed into `~/.blaze/store`.
     pub max_record_bytes: u64,
@@ -2303,56 +1510,12 @@ impl RemoteCasSyncConfig {
         })
     }
 
-    #[inline]
-    fn clamped_threshold(&self) -> usize {
-        if self.flush_batch_threshold == 0 {
-            1
-        } else if self.flush_batch_threshold > MAX_BATCH_KEYS {
-            MAX_BATCH_KEYS
-        } else {
-            self.flush_batch_threshold
-        }
-    }
-
-    #[inline]
-    fn clamped_window_ms(&self) -> u64 {
-        if self.flush_window_ms == 0 { 1 } else { self.flush_window_ms }
-    }
-}
-
-/// Immediate non-blocking resolution returned by [`RemoteCasSync::on_key_needed`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum KeyResolution {
-    /// Already present in `~/.blaze/store` (`0 ms` network wait, zero compile work).
-    LocalHit,
-    /// Guaranteed miss in [`VerifiedBloomIndex`] (`!bloom.might_have(key)`): start compiling
-    /// locally IMMEDIATELY with `0 ms` network wait!
-    CompileLocallyNow,
-    /// Hit in [`VerifiedBloomIndex`] (or Bloom boot prefetch still in flight): queued into the
-    /// coalescing remote pull batcher while local CPU compiles misses in parallel.
-    QueuedRemoteFetch,
-}
-
-impl Show for KeyResolution {
-    fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        match *self {
-            KeyResolution::LocalHit => out.str("LocalHit"),
-            KeyResolution::CompileLocallyNow => out.str("CompileLocallyNow"),
-            KeyResolution::QueuedRemoteFetch => out.str("QueuedRemoteFetch"),
-        };
-    }
-}
-
-impl DebugForm for KeyResolution {
-    fn debug_form(&self, out: &mut dyn Put) {
-        self.show(out);
-    }
 }
 
 /// Outcome returned by [`RemoteCasSync::on_record_produced`] for in-flight background delta push.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PushEnqueueOutcome {
-    /// Already present in the remote Bloom index or already queued this session (0 bytes uploaded).
+    /// Already present in the remote Ribbon index or already queued this session (0 bytes uploaded).
     SkippedAlreadyCached,
     /// Blocked by [`PushAuth`] (e.g. untrusted PR attempting to push `PublicOss` or cross-org).
     BlockedByAuth,
@@ -2376,33 +1539,27 @@ impl DebugForm for PushEnqueueOutcome {
     }
 }
 
-/// Sans-IO network action emitted by [`RemoteCasSync`] for the thin driver to execute in parallel
-/// with local CPU compilation.
+/// Network work emitted by the remote CAS state machine.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RemoteCasAction {
-    /// Parallel boot prefetch started concurrently with checkout/lexing: fetches the 64 KiB
-    /// `BLZBLM01` have-index (`GET .../v1/cas/have-index`) and optional `.blzpgo` profile.
     PrefetchBootIndex {
-        bloom_url: FixedString<MAX_URL_BYTES>,
+        ribbon_url: FixedString<MAX_URL_BYTES>,
         pgo_url: Option<FixedString<MAX_URL_BYTES>>,
         requires_oidc: bool,
     },
-    /// Zero-Worker-CPU read-only CDN fetch (`GET https://cdn.pkg.ix.dev/pub/v1/<hex>`).
-    FetchPublicCdn {
-        key: [u8; 32],
-        url: FixedString<MAX_URL_BYTES>,
+    PostIbltReconcile {
+        reconcile_url: FixedString<MAX_URL_BYTES>,
+        frame_id: u32,
+        symbol_count: u32,
+        requires_oidc: bool,
     },
-    /// Coalesced 1-RTT private `POST /v1/cas/batch` pull (`1..=256` keys; inspect exact keys via
-    /// [`RemoteCasSync::pull_batch_keys`]).
-    FetchPrivateBatch {
+    FetchBatch {
         batch_id: u32,
-        org_id: FixedOrgId,
+        namespace: RecordNamespace,
         endpoint_url: FixedString<MAX_URL_BYTES>,
         key_count: u16,
         requires_oidc: bool,
     },
-    /// In-flight background delta-only `POST /v1/cas/batch` push (`1..=256` records; inspect exact
-    /// records via [`RemoteCasSync::push_batch_records`]).
     PushDeltaBatch {
         batch_id: u32,
         namespace: RecordNamespace,
@@ -2413,59 +1570,31 @@ pub enum RemoteCasAction {
     },
 }
 
-/// Live accounting counters for [`RemoteCasSync`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RemoteCasStats {
-    pub boot_prefetch_emitted: bool,
-    pub bloom_loaded: bool,
-    pub pgo_loaded: bool,
-    pub bloom_bytes_fetched: u64,
-    pub pgo_bytes_fetched: u64,
-    pub local_hits_skipped: u64,
-    pub bloom_misses_compile_now: u64,
-    pub queued_remote_fetches: u64,
-    pub public_cdn_fetches_emitted: u64,
-    pub private_batch_fetches_emitted: u64,
-    pub remote_false_positive_misses: u64,
-    pub verified_remote_records: u64,
+    pub sync_rtt_count: u64,
+    pub sync_iblt_decoded_deltas: u64,
+    pub sync_ribbon_filtered_hits: u64,
+    pub sync_ribbon_filtered_misses: u64,
+    pub sync_verified_records: u64,
+    pub sync_rejected_untrusted: u64,
+    pub sync_singleflight_coalesced: u64,
+    pub sync_batch_frames_sent: u64,
+    pub sync_local_worktree_hits: u64,
     pub pulled_bytes: u64,
-    pub background_push_batches_during_build: u64,
-    pub final_flush_push_batches: u64,
-    pub delta_pushed_records: u64,
     pub delta_pushed_bytes: u64,
+    pub boot_prefetch_emitted: bool,
+    pub ribbon_loaded: bool,
+    pub pgo_loaded: bool,
+    pub ribbon_bytes_fetched: u64,
+    pub pgo_bytes_fetched: u64,
     pub already_cached_push_skipped: u64,
     pub already_cached_push_bytes_saved: u64,
-    pub blocked_push_count: u64,
 }
 
 impl RemoteCasStats {
-    pub const ZERO: RemoteCasStats = RemoteCasStats {
-        boot_prefetch_emitted: false,
-        bloom_loaded: false,
-        pgo_loaded: false,
-        bloom_bytes_fetched: 0,
-        pgo_bytes_fetched: 0,
-        local_hits_skipped: 0,
-        bloom_misses_compile_now: 0,
-        queued_remote_fetches: 0,
-        public_cdn_fetches_emitted: 0,
-        private_batch_fetches_emitted: 0,
-        remote_false_positive_misses: 0,
-        verified_remote_records: 0,
-        pulled_bytes: 0,
-        background_push_batches_during_build: 0,
-        final_flush_push_batches: 0,
-        delta_pushed_records: 0,
-        delta_pushed_bytes: 0,
-        already_cached_push_skipped: 0,
-        already_cached_push_bytes_saved: 0,
-        blocked_push_count: 0,
-    };
-
-    /// Total wire bytes transferred over the network (Bloom + PGO + pulled records + delta push).
-    #[inline]
     pub const fn total_network_bytes(&self) -> u64 {
-        self.bloom_bytes_fetched
+        self.ribbon_bytes_fetched
             .saturating_add(self.pgo_bytes_fetched)
             .saturating_add(self.pulled_bytes)
             .saturating_add(self.delta_pushed_bytes)
@@ -2474,27 +1603,13 @@ impl RemoteCasStats {
 
 impl Show for RemoteCasStats {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("remote_cas(bloom_bytes=")
-            .int(self.bloom_bytes_fetched)
-            .str(", local_hits=")
-            .int(self.local_hits_skipped)
-            .str(", compile_now=")
-            .int(self.bloom_misses_compile_now)
-            .str(", cdn_fetches=")
-            .int(self.public_cdn_fetches_emitted)
-            .str(", priv_batches=")
-            .int(self.private_batch_fetches_emitted)
-            .str(", pulled_bytes=")
-            .int(self.pulled_bytes)
-            .str(", bg_push_batches=")
-            .int(self.background_push_batches_during_build)
-            .str(", final_push_batches=")
-            .int(self.final_flush_push_batches)
-            .str(", delta_push_bytes=")
-            .int(self.delta_pushed_bytes)
-            .str(", saved_push_bytes=")
-            .int(self.already_cached_push_bytes_saved)
-            .str(")");
+        out.str("remote CAS: ")
+            .int(self.sync_rtt_count)
+            .str(" RTTs, ")
+            .int(self.sync_verified_records)
+            .str(" verified records, ")
+            .int(self.total_network_bytes())
+            .str(" bytes");
     }
 }
 
@@ -2504,655 +1619,194 @@ impl DebugForm for RemoteCasStats {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct BatchSpan {
-    offset: u32,
-    len: u16,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BootBloomState {
-    Prefetching,
-    Ready,
-}
-
-/// Pipelined, overlapped network + CPU sans-IO state machine for zero-tarball Remote CAS.
-///
-/// Stores **zero allocators** (`UnmanagedVec` + `#[blaze::linear]` + [`DropWith`]) and overlaps:
-/// 1. Parallel boot prefetch (`GET .../v1/cas/have-index` + optional `.blzpgo`) with checkout/lexing.
-/// 2. Non-blocking coalescing pull batching (`on_key_needed`: `0 ms` wait on local hits and
-///    guaranteed Bloom misses; 64-key / 2 ms coalesced private batches for remote hits).
-/// 3. In-flight background delta pushes (`on_record_produced`: streams delta batches during the
-///    build so end-of-job flush is `<30 ms`).
+/// Remote CAS protocol adapter. DeltaSyncMachine owns all reconciliation and batch state.
 #[blaze::linear]
-pub struct RemoteCasSync<'id> {
-    config: RemoteCasSyncConfig,
-    boot_state: BootBloomState,
-    build_finished: bool,
-    bloom: BloomHaveIndex<'id>,
-    awaiting_bloom: UnmanagedVec<'id, NamespacedKey>,
-    promoted_compile_now: UnmanagedVec<'id, NamespacedKey>,
-    pending_private_org: Option<FixedOrgId>,
-    pending_private_opened_ms: u64,
-    pending_private_pulls: UnmanagedVec<'id, [u8; 32]>,
-    pending_push_ns: Option<RecordNamespace>,
-    pending_push_opened_ms: u64,
-    pending_push_records: UnmanagedVec<'id, ProducedRecord>,
-    dispatched_pull_keys: UnmanagedVec<'id, [u8; 32]>,
-    dispatched_pull_spans: UnmanagedVec<'id, BatchSpan>,
-    dispatched_push_records: UnmanagedVec<'id, ProducedRecord>,
-    dispatched_push_spans: UnmanagedVec<'id, BatchSpan>,
-    pending_actions: UnmanagedVec<'id, RemoteCasAction>,
-    stats: RemoteCasStats,
+pub struct RemoteCasSync {
+    delta: DeltaSyncMachine,
+    pgo_url: Option<FixedString<MAX_URL_BYTES>>,
+    ribbon_bytes: Option<u64>,
+    pgo_bytes: Option<u64>,
+    already_cached_push_skipped: u64,
+    already_cached_push_bytes_saved: u64,
 }
 
-impl<'id> RemoteCasSync<'id> {
-    /// Starts a new pipelined [`RemoteCasSync`] and immediately enqueues
-    /// [`RemoteCasAction::PrefetchBootIndex`] so the 64 KiB Bloom have-index + optional `.blzpgo`
-    /// fetch runs in parallel with checkout and lexing.
-    pub fn start<A: Allocator>(
-        config: RemoteCasSyncConfig,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<RemoteCasSync<'id>, RemoteCasError> {
-        if let Some(ref org_id) = config.org_id {
-            let _ = validate_org_id(org_id.as_str())?;
-        }
-
-        let bloom = LinearGuard::new(
-            BloomHaveIndex::try_default_64k(alloc)?,
-            move |b: BloomHaveIndex<'id>| b.free(alloc),
-        );
-        let mut pending_actions = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, 4)
-                .map_err(|_| RemoteCasError::AllocFailure)?,
-            move |v: UnmanagedVec<'id, RemoteCasAction>| v.free(alloc),
-        );
-
-        let (bloom_url, pgo_url, requires_oidc) = match config.org_id {
-            Some(ref org_id) => {
-                let b_url = org_private_have_index_url(org_id.as_str())?;
-                let p_url = if config.prefetch_pgo {
-                    Some(org_private_pgo_url(org_id.as_str())?)
-                } else {
-                    None
-                };
-                (b_url, p_url, true)
-            }
-            None => {
-                let mut b_url = FixedString::<MAX_URL_BYTES>::new();
-                b_url.str(PUBLIC_CDN_HAVE_INDEX_URL);
-                (b_url, None, false)
-            }
+impl RemoteCasSync {
+    pub fn start(config: RemoteCasSyncConfig) -> Result<Self, RemoteCasError> using alloc: Alloc<'_> {
+        let pgo_url = match config.org_id {
+            Some(org_id) if config.prefetch_pgo => Some(org_private_pgo_url(org_id.as_str())?),
+            _ => None,
         };
-
-        pending_actions
-            .try_push(
-                alloc,
-                RemoteCasAction::PrefetchBootIndex { bloom_url, pgo_url, requires_oidc },
-            )
-            .map_err(|_| RemoteCasError::AllocFailure)?;
-
-        let mut stats = RemoteCasStats::ZERO;
-        stats.boot_prefetch_emitted = true;
-
-        Ok(RemoteCasSync {
-            config,
-            boot_state: BootBloomState::Prefetching,
-            build_finished: false,
-            bloom: LinearGuard::dismiss(bloom),
-            awaiting_bloom: UnmanagedVec::new(),
-            promoted_compile_now: UnmanagedVec::new(),
-            pending_private_org: None,
-            pending_private_opened_ms: 0,
-            pending_private_pulls: UnmanagedVec::new(),
-            pending_push_ns: None,
-            pending_push_opened_ms: 0,
-            pending_push_records: UnmanagedVec::new(),
-            dispatched_pull_keys: UnmanagedVec::new(),
-            dispatched_pull_spans: UnmanagedVec::new(),
-            dispatched_push_records: UnmanagedVec::new(),
-            dispatched_push_spans: UnmanagedVec::new(),
-            pending_actions: LinearGuard::dismiss(pending_actions),
-            stats,
+        let delta = DeltaSyncMachine::start(DeltaSyncConfig {
+            org_id: config.org_id,
+            limits: DeltaSyncLimits { max_record_bytes: config.max_record_bytes, ..DeltaSyncLimits::SHIPPED },
+            flush_batch_threshold: config.flush_batch_threshold,
+            flush_window_ms: config.flush_window_ms.max(1),
+            initial_iblt_symbols: DEFAULT_INITIAL_IBLT_SYMBOLS,
+            require_signed_public: true,
+        })?;
+        Ok(Self {
+            delta, pgo_url, ribbon_bytes: None, pgo_bytes: None,
+            already_cached_push_skipped: 0, already_cached_push_bytes_saved: 0,
         })
     }
 
-    /// Frees every backing buffer in `alloc`.
-    #[blaze::consumes]
-    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        let RemoteCasSync {
-            bloom,
-            awaiting_bloom,
-            promoted_compile_now,
-            pending_private_pulls,
-            pending_push_records,
-            dispatched_pull_keys,
-            dispatched_pull_spans,
-            dispatched_push_records,
-            dispatched_push_spans,
-            pending_actions,
-            ..
-        } = self;
-        let _g1 = LinearGuard::new(pending_actions, move |v| v.free(alloc));
-        let _g2 = LinearGuard::new(dispatched_push_spans, move |v| v.free(alloc));
-        let _g3 = LinearGuard::new(dispatched_push_records, move |v| v.free(alloc));
-        let _g4 = LinearGuard::new(dispatched_pull_spans, move |v| v.free(alloc));
-        let _g5 = LinearGuard::new(dispatched_pull_keys, move |v| v.free(alloc));
-        let _g6 = LinearGuard::new(pending_push_records, move |v| v.free(alloc));
-        let _g7 = LinearGuard::new(pending_private_pulls, move |v| v.free(alloc));
-        let _g8 = LinearGuard::new(promoted_compile_now, move |v| v.free(alloc));
-        let _g9 = LinearGuard::new(awaiting_bloom, move |v| v.free(alloc));
-        bloom.free(alloc);
+    pub fn on_boot_ribbon_received(&mut self, raw_ribbon_bytes: &[u8]) -> Result<(), RemoteCasError>
+    using alloc: Alloc<'_> {
+        let len = u64::try_from(raw_ribbon_bytes.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
+        self.delta.on_ribbon_received(raw_ribbon_bytes)?;
+        self.ribbon_bytes = Some(len);
+        Ok(())
     }
 
-    /// Delivers the fetched `BLZBLM01` boot have-index bytes, verifies them once (Rule 74), and
-    /// immediately resolves any keys that arrived during parallel boot lexing.
-    pub fn on_boot_bloom_received<A: Allocator>(
-        &mut self,
-        raw_bloom_bytes: &[u8],
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasError> {
-        self.on_boot_bloom_received_planted(raw_bloom_bytes, now_ms, alloc, NoPlant)
+    pub fn on_boot_ribbon_absent(&mut self) -> Result<(), RemoteCasError> using alloc: Alloc<'_> {
+        self.delta.on_ribbon_absent().map_err(RemoteCasError::from)
     }
 
-    /// [`RemoteCasSync::on_boot_bloom_received`] with a typed [`Planted`] seam.
-    pub fn on_boot_bloom_received_planted<A: Allocator>(
-        &mut self,
-        raw_bloom_bytes: &[u8],
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<(), RemoteCasError> {
-        let verified = decode_bloom_planted(raw_bloom_bytes, plant)?;
-        let fresh = BloomHaveIndex::try_from_verified(&verified, alloc)?;
-        let old = blaze_own::replace_linear(&mut self.bloom, fresh);
-        old.free(alloc);
-
-        self.boot_state = BootBloomState::Ready;
-        self.stats.bloom_loaded = true;
-        self.stats.bloom_bytes_fetched = self
-            .stats
-            .bloom_bytes_fetched
-            .saturating_add(u64::try_from(raw_bloom_bytes.len()).unwrap_or(u64::MAX));
-
-        self.drain_awaiting_bloom(now_ms, alloc, plant)
-    }
-
-    /// Handles a clean 404 on the boot have-index (brand-new cold org): marks the Bloom index
-    /// ready (empty) and immediately promotes every queued key to [`KeyResolution::CompileLocallyNow`].
-    pub fn on_boot_bloom_absent<A: Allocator>(
-        &mut self,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasError> {
-        self.boot_state = BootBloomState::Ready;
-        self.stats.bloom_loaded = true;
-        self.drain_awaiting_bloom(now_ms, alloc, NoPlant)
-    }
-
-    /// Records completion of the parallel boot `.blzpgo` prefetch.
-    #[inline]
     pub fn on_boot_pgo_received(&mut self, pgo_byte_len: u64) {
-        self.stats.pgo_loaded = true;
-        self.stats.pgo_bytes_fetched = self.stats.pgo_bytes_fetched.saturating_add(pgo_byte_len);
+        self.pgo_bytes = Some(pgo_byte_len);
     }
 
-    /// Non-blocking incremental key lookup called as each front-end task computes its key.
-    ///
-    /// - Returns [`KeyResolution::LocalHit`] immediately if `is_local_hit` is `true`.
-    /// - Returns [`KeyResolution::CompileLocallyNow`] (`0 ms` network wait!) if the remote Bloom
-    ///   index guarantees the key is absent.
-    /// - Returns [`KeyResolution::QueuedRemoteFetch`] if present in Bloom (coalescing into CDN
-    ///   GETs and 64-key / 2 ms private batch POSTs) or while the boot Bloom prefetch is in flight.
-    pub fn on_key_needed<A: Allocator>(
-        &mut self,
-        key: [u8; 32],
-        ns: RecordNamespace,
-        is_local_hit: bool,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<KeyResolution, RemoteCasError> {
-        self.on_key_needed_planted(key, ns, is_local_hit, now_ms, alloc, NoPlant)
+    pub fn begin_iblt_reconcile(
+        &mut self, local_keys: &[[u8; 32]], seed: u32, initial_symbols: u32,
+    ) -> Result<u32, RemoteCasError> using alloc: Alloc<'_> {
+        self.delta.begin_iblt_reconcile(local_keys, seed, initial_symbols).map_err(RemoteCasError::from)
     }
 
-    /// [`RemoteCasSync::on_key_needed`] with a typed [`Planted`] seam.
-    pub fn on_key_needed_planted<A: Allocator>(
-        &mut self,
-        key: [u8; 32],
-        ns: RecordNamespace,
-        is_local_hit: bool,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<KeyResolution, RemoteCasError> {
-        ns.validate()?;
-        if is_local_hit {
-            self.stats.local_hits_skipped = self.stats.local_hits_skipped.saturating_add(1);
-            return Ok(KeyResolution::LocalHit);
-        }
-        if self.boot_state == BootBloomState::Prefetching {
-            self.awaiting_bloom
-                .try_push(alloc, NamespacedKey { key, namespace: ns })
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            self.stats.queued_remote_fetches = self.stats.queued_remote_fetches.saturating_add(1);
-            return Ok(KeyResolution::QueuedRemoteFetch);
-        }
-        if !self.bloom.might_have(&key) {
-            self.stats.bloom_misses_compile_now =
-                self.stats.bloom_misses_compile_now.saturating_add(1);
-            return Ok(KeyResolution::CompileLocallyNow);
-        }
-        self.enqueue_bloom_hit(key, ns, now_ms, alloc, plant)?;
-        self.stats.queued_remote_fetches = self.stats.queued_remote_fetches.saturating_add(1);
-        Ok(KeyResolution::QueuedRemoteFetch)
+    pub fn reconcile_req_bytes(&self, frame_id: u32) -> Option<&[u8]> {
+        self.delta.reconcile_req_bytes(frame_id)
     }
 
-    /// Periodic virtual-clock tick: flushes any buffered private pull or background delta push
-    /// batch whose age has reached `flush_window_ms` (default 2 ms).
-    pub fn on_tick<A: Allocator>(
-        &mut self,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasError> {
-        let window = self.config.clamped_window_ms();
-        if !self.pending_private_pulls.is_empty()
-            && now_ms.saturating_sub(self.pending_private_opened_ms) >= window
-        {
-            self.flush_private_pulls(alloc)?;
-        }
-        if !self.pending_push_records.is_empty()
-            && now_ms.saturating_sub(self.pending_push_opened_ms) >= window
-        {
-            self.flush_delta_pushes(alloc, false)?;
-        }
-        Ok(())
+    pub fn take_reconcile_action(&mut self, frame_id: u32) -> bool {
+        self.delta.take_reconcile_action(frame_id)
     }
 
-    /// Verifies an incoming remote record payload once (Rule 74) before it may enter
-    /// `~/.blaze/store` and updates pulled byte accounting.
+    pub fn on_iblt_reconcile_response(
+        &mut self, resp_wire: &[u8], local_keys: &[[u8; 32]], ns: RecordNamespace, now_ms: u64,
+    ) -> Result<ReconcileStep, RemoteCasError> using alloc: Alloc<'_> {
+        self.delta.on_iblt_reconcile_response(resp_wire, local_keys, ns, now_ms).map_err(RemoteCasError::from)
+    }
+
+    pub fn on_key_needed(
+        &mut self, key: [u8; 32], ns: RecordNamespace, is_local_hit: bool, now_ms: u64,
+    ) -> Result<DeltaKeyResolution, RemoteCasError> using alloc: Alloc<'_> {
+        self.delta.on_key_needed(NamespacedKey { key, namespace: ns }, is_local_hit, now_ms)
+            .map_err(RemoteCasError::from)
+    }
+
+    pub fn on_tick(&mut self, now_ms: u64) -> Result<(), RemoteCasError> using alloc: Alloc<'_> {
+        self.delta.on_tick(now_ms).map_err(RemoteCasError::from)
+    }
+
     pub fn on_remote_record_received<'a>(
-        &mut self,
-        expected_key: &[u8; 32],
-        expected_ns: RecordNamespace,
-        payload_bytes: &'a [u8],
-        signature_ok: bool,
-    ) -> Result<VerifiedRemoteRecord<'a>, RemoteCasError> {
-        self.on_remote_record_received_planted(
-            expected_key,
-            expected_ns,
-            payload_bytes,
-            signature_ok,
-            NoPlant,
-        )
+        &mut self, key: &[u8; 32], ns: RecordNamespace, payload: &'a [u8],
+        trust: RecordTrust, trusted_pubkeys: &[[u8; 32]],
+    ) -> Result<VerifiedCasRecord<'a>, RemoteCasError> {
+        self.delta.verify_fetched_item(ns, key, payload, trust, trusted_pubkeys).map_err(RemoteCasError::from)
     }
 
-    /// [`RemoteCasSync::on_remote_record_received`] with a typed [`Planted`] seam.
-    pub fn on_remote_record_received_planted<'a>(
-        &mut self,
-        expected_key: &[u8; 32],
-        expected_ns: RecordNamespace,
-        payload_bytes: &'a [u8],
-        signature_ok: bool,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<VerifiedRemoteRecord<'a>, RemoteCasError> {
-        let verified = verify_fetched_record_planted(
-            expected_key,
-            expected_ns,
-            self.config.max_record_bytes,
-            payload_bytes,
-            signature_ok,
-            plant,
-        )?;
-        self.stats.verified_remote_records = self.stats.verified_remote_records.saturating_add(1);
-        self.stats.pulled_bytes = self
-            .stats
-            .pulled_bytes
-            .saturating_add(u64::try_from(payload_bytes.len()).unwrap_or(u64::MAX));
-        Ok(verified)
+    pub fn on_remote_miss(&mut self, key: [u8; 32], ns: RecordNamespace) {
+        self.delta.on_remote_miss(NamespacedKey { key, namespace: ns });
     }
 
-    /// Handles a Bloom false-positive remote 404 / `BatchItemStatus::Missing`: immediately hands
-    /// back [`KeyResolution::CompileLocallyNow`] so the waiting task compiles locally.
-    #[inline]
-    pub fn on_remote_miss(&mut self) -> KeyResolution {
-        self.stats.remote_false_positive_misses =
-            self.stats.remote_false_positive_misses.saturating_add(1);
-        KeyResolution::CompileLocallyNow
+    pub fn record_batch_rtt(&mut self) {
+        self.delta.record_batch_rtt();
     }
 
-    /// Called immediately as each local compile task finishes producing a record *during* the
-    /// build. Checks `!bloom.might_have(key)` and authorization, and enqueues true delta records
-    /// into background [`RemoteCasAction::PushDeltaBatch`] uploads while compilation continues!
-    pub fn on_record_produced<A: Allocator>(
-        &mut self,
-        record: ProducedRecord,
-        auth: PushAuth<'_>,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<PushEnqueueOutcome, RemoteCasError> {
-        self.on_record_produced_planted(record, auth, now_ms, alloc, NoPlant)
-    }
-
-    /// [`RemoteCasSync::on_record_produced`] with a typed [`Planted`] seam.
-    pub fn on_record_produced_planted<A: Allocator>(
-        &mut self,
-        record: ProducedRecord,
-        auth: PushAuth<'_>,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<PushEnqueueOutcome, RemoteCasError> {
-        record.namespace.validate()?;
-        auth.validate()?;
-
-        if !auth.can_push_namespace(record.namespace) {
-            self.stats.blocked_push_count = self.stats.blocked_push_count.saturating_add(1);
-            return Ok(PushEnqueueOutcome::BlockedByAuth);
+    pub fn on_record_produced(
+        &mut self, record: ProducedRecord, auth: PushAuth<'_>, now_ms: u64,
+    ) -> Result<PushEnqueueOutcome, RemoteCasError> using alloc: Alloc<'_> {
+        let outcome = self.delta.on_record_produced(record, auth, now_ms)?;
+        if outcome == PushEnqueueOutcome::SkippedAlreadyCached {
+            self.already_cached_push_skipped = self.already_cached_push_skipped.saturating_add(1);
+            self.already_cached_push_bytes_saved =
+                self.already_cached_push_bytes_saved.saturating_add(record.byte_len);
         }
-
-        if !plant.has(RemoteCasPlant::SkipBloomDeltaFilter) && self.bloom.might_have(&record.key) {
-            self.stats.already_cached_push_skipped =
-                self.stats.already_cached_push_skipped.saturating_add(1);
-            self.stats.already_cached_push_bytes_saved = self
-                .stats
-                .already_cached_push_bytes_saved
-                .saturating_add(record.byte_len);
-            return Ok(PushEnqueueOutcome::SkippedAlreadyCached);
-        }
-
-        // Mark key present in our local Bloom mirror so duplicate local outputs are never re-pushed.
-        self.bloom.insert(&record.key);
-
-        if let Some(cur_ns) = self.pending_push_ns {
-            if cur_ns != record.namespace {
-                self.flush_delta_pushes(alloc, false)?;
-            }
-        }
-        if self.pending_push_records.is_empty() {
-            self.pending_push_ns = Some(record.namespace);
-            self.pending_push_opened_ms = now_ms;
-        }
-
-        self.pending_push_records
-            .try_push(alloc, record)
-            .map_err(|_| RemoteCasError::AllocFailure)?;
-
-        if self.pending_push_records.len() >= self.config.clamped_threshold() {
-            self.flush_delta_pushes(alloc, false)?;
-        }
-
-        Ok(PushEnqueueOutcome::QueuedBackgroundPush)
+        Ok(outcome)
     }
 
-    /// Flushes any tiny remaining tail buffers at build completion (`<30 ms` end-of-job flush).
-    pub fn finish_build<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasError> {
-        self.build_finished = true;
-        if !self.pending_private_pulls.is_empty() {
-            self.flush_private_pulls(alloc)?;
+    pub fn finish_build(&mut self) -> Result<(), RemoteCasError> using alloc: Alloc<'_> {
+        self.delta.finish_build().map_err(RemoteCasError::from)
+    }
+
+    pub fn drain_actions(&mut self) -> Result<Vec<RemoteCasAction>, RemoteCasError> using alloc: Alloc<'_> {
+        let pending = self.delta.pending_actions();
+        let mut actions = LinearGuard::new(
+            Vec::try_with_capacity(pending.len()).map_err(|_| RemoteCasError::AllocFailure)?,
+            move |v: Vec<RemoteCasAction>| v.drop_with(alloc),
+        );
+        for &action in pending {
+            let action = match action {
+                DeltaSyncAction::PrefetchRibbon { url, requires_oidc } =>
+                    RemoteCasAction::PrefetchBootIndex { ribbon_url: url, pgo_url: self.pgo_url, requires_oidc },
+                DeltaSyncAction::PostIbltReconcile { url, frame_id, symbol_count, requires_oidc } =>
+                    RemoteCasAction::PostIbltReconcile { reconcile_url: url, frame_id, symbol_count, requires_oidc },
+                DeltaSyncAction::FetchBatch { batch_id, namespace, endpoint_url, key_count, requires_oidc } =>
+                    RemoteCasAction::FetchBatch { batch_id, namespace, endpoint_url, key_count, requires_oidc },
+                DeltaSyncAction::PushDeltaBatch { batch_id, namespace, endpoint_url, record_count, total_bytes, requires_oidc } =>
+                    RemoteCasAction::PushDeltaBatch { batch_id, namespace, endpoint_url, record_count, total_bytes, requires_oidc },
+            };
+            actions.try_push(action).map_err(|_| RemoteCasError::AllocFailure)?;
         }
-        if !self.pending_push_records.is_empty() {
-            self.flush_delta_pushes(alloc, true)?;
-        }
-        Ok(())
+        self.delta.drain_actions().drop_with(alloc);
+        Ok(LinearGuard::dismiss(actions))
     }
 
-    /// Returns and clears all queued [`RemoteCasAction`]s for the driver to execute concurrently.
-    pub fn drain_actions<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<UnmanagedVec<'id, RemoteCasAction>, RemoteCasError> {
-        let taken = blaze_own::replace_linear(&mut self.pending_actions, UnmanagedVec::new());
-        let _ = alloc;
-        Ok(taken)
+    pub fn drain_compile_now(&mut self) -> Vec<NamespacedKey> {
+        self.delta.drain_compile_now()
     }
 
-    /// Returns and clears keys that arrived during parallel boot prefetch and were immediately
-    /// promoted to [`KeyResolution::CompileLocallyNow`] once the Bloom have-index arrived.
-    pub fn drain_compile_now(&mut self) -> UnmanagedVec<'id, NamespacedKey> {
-        blaze_own::replace_linear(&mut self.promoted_compile_now, UnmanagedVec::new())
-    }
-
-    /// Inspects the exact `1..=MAX_BATCH_KEYS` keys belonging to a [`RemoteCasAction::FetchPrivateBatch`].
     pub fn pull_batch_keys(&self, batch_id: u32) -> Option<&[[u8; 32]]> {
-        let idx = usize::try_from(batch_id).ok()?;
-        let span = self.dispatched_pull_spans.as_slice().get(idx)?;
-        let start = usize::try_from(span.offset).ok()?;
-        let end = start.checked_add(usize::from(span.len))?;
-        self.dispatched_pull_keys.as_slice().get(start..end)
+        self.delta.pull_batch_keys(batch_id)
     }
 
-    /// Inspects the exact `1..=MAX_BATCH_KEYS` records belonging to a [`RemoteCasAction::PushDeltaBatch`].
     pub fn push_batch_records(&self, batch_id: u32) -> Option<&[ProducedRecord]> {
-        let idx = usize::try_from(batch_id).ok()?;
-        let span = self.dispatched_push_spans.as_slice().get(idx)?;
-        let start = usize::try_from(span.offset).ok()?;
-        let end = start.checked_add(usize::from(span.len))?;
-        self.dispatched_push_records.as_slice().get(start..end)
+        self.delta.push_batch_records(batch_id)
     }
 
-    /// Current live sync statistics.
-    #[inline]
-    pub const fn stats(&self) -> RemoteCasStats {
-        self.stats
+    pub fn last_iblt_client_only(&self) -> &[[u8; 32]] {
+        self.delta.last_iblt_client_only()
     }
 
-    /// Read-only view of the live in-memory Bloom index (remote have-index unioned with pushed keys).
-    #[inline]
-    pub fn bloom(&self) -> &BloomHaveIndex<'id> {
-        &self.bloom
-    }
-
-    fn drain_awaiting_bloom<A: Allocator>(
-        &mut self,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<(), RemoteCasError> {
-        let queued = blaze_own::replace_linear(&mut self.awaiting_bloom, UnmanagedVec::new());
-        let queued_guard = LinearGuard::new(queued, move |v| v.free(alloc));
-        for item in queued_guard.as_slice() {
-            if !self.bloom.might_have(&item.key) {
-                self.stats.bloom_misses_compile_now =
-                    self.stats.bloom_misses_compile_now.saturating_add(1);
-                self.promoted_compile_now
-                    .try_push(alloc, *item)
-                    .map_err(|_| RemoteCasError::AllocFailure)?;
-            } else {
-                self.enqueue_bloom_hit(item.key, item.namespace, now_ms, alloc, plant)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn enqueue_bloom_hit<A: Allocator>(
-        &mut self,
-        key: [u8; 32],
-        ns: RecordNamespace,
-        now_ms: u64,
-        alloc: &BrandedAlloc<'id, A>,
-        plant: impl Planted<RemoteCasPlant>,
-    ) -> Result<(), RemoteCasError> {
-        match ns {
-            RecordNamespace::PublicOss => {
-                self.pending_actions
-                    .try_push(
-                        alloc,
-                        RemoteCasAction::FetchPublicCdn {
-                            key,
-                            url: public_cdn_record_url(&key),
-                        },
-                    )
-                    .map_err(|_| RemoteCasError::AllocFailure)?;
-                self.stats.public_cdn_fetches_emitted =
-                    self.stats.public_cdn_fetches_emitted.saturating_add(1);
-                Ok(())
-            }
-            RecordNamespace::OrgPrivate { org_id } => {
-                if plant.has(RemoteCasPlant::LeakPrivateKeyToPublicCdn) {
-                    self.pending_actions
-                        .try_push(
-                            alloc,
-                            RemoteCasAction::FetchPublicCdn {
-                                key,
-                                url: public_cdn_record_url(&key),
-                            },
-                        )
-                        .map_err(|_| RemoteCasError::AllocFailure)?;
-                    self.stats.public_cdn_fetches_emitted =
-                        self.stats.public_cdn_fetches_emitted.saturating_add(1);
-                    return Ok(());
-                }
-                if let Some(cur_org) = self.pending_private_org {
-                    if cur_org != org_id {
-                        self.flush_private_pulls(alloc)?;
-                    }
-                }
-                if self.pending_private_pulls.is_empty() {
-                    self.pending_private_org = Some(org_id);
-                    self.pending_private_opened_ms = now_ms;
-                }
-                self.pending_private_pulls
-                    .try_push(alloc, key)
-                    .map_err(|_| RemoteCasError::AllocFailure)?;
-                if self.pending_private_pulls.len() >= self.config.clamped_threshold() {
-                    self.flush_private_pulls(alloc)?;
-                }
-                Ok(())
-            }
+    pub fn stats(&self) -> RemoteCasStats {
+        let stats = self.delta.stats();
+        RemoteCasStats {
+            sync_rtt_count: stats.sync_rtt_count,
+            sync_iblt_decoded_deltas: stats.sync_iblt_decoded_deltas,
+            sync_ribbon_filtered_hits: stats.sync_ribbon_filtered_hits,
+            sync_ribbon_filtered_misses: stats.sync_ribbon_filtered_misses,
+            sync_verified_records: stats.sync_verified_records,
+            sync_rejected_untrusted: stats.sync_rejected_untrusted,
+            sync_singleflight_coalesced: stats.sync_singleflight_coalesced,
+            sync_batch_frames_sent: stats.sync_batch_frames_sent,
+            sync_local_worktree_hits: stats.sync_local_worktree_hits,
+            pulled_bytes: stats.sync_bytes_pulled,
+            delta_pushed_bytes: stats.sync_bytes_pushed,
+            boot_prefetch_emitted: true,
+            ribbon_loaded: self.ribbon_bytes.is_some(),
+            pgo_loaded: self.pgo_bytes.is_some(),
+            ribbon_bytes_fetched: self.ribbon_bytes.unwrap_or(0),
+            pgo_bytes_fetched: self.pgo_bytes.unwrap_or(0),
+            already_cached_push_skipped: self.already_cached_push_skipped,
+            already_cached_push_bytes_saved: self.already_cached_push_bytes_saved,
         }
     }
 
-    fn flush_private_pulls<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), RemoteCasError> {
-        let Some(org_id) = self.pending_private_org.take() else {
-            return Ok(());
-        };
-        let keys = blaze_own::replace_linear(&mut self.pending_private_pulls, UnmanagedVec::new());
-        let keys_guard = LinearGuard::new(keys, move |v| v.free(alloc));
-        if keys_guard.is_empty() {
-            return Ok(());
-        }
-        let endpoint_url = org_private_batch_url(org_id.as_str())?;
-        let mut cursor = 0usize;
-        while cursor < keys_guard.len() {
-            let chunk_end = cursor.saturating_add(MAX_BATCH_KEYS).min(keys_guard.len());
-            let chunk = &keys_guard.as_slice()[cursor..chunk_end];
-            let offset = u32::try_from(self.dispatched_pull_keys.len())
-                .map_err(|_| RemoteCasError::LengthOverflow)?;
-            let len_u16 =
-                u16::try_from(chunk.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-            self.dispatched_pull_keys
-                .try_extend_from_slice(alloc, chunk)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            let batch_id = u32::try_from(self.dispatched_pull_spans.len())
-                .map_err(|_| RemoteCasError::LengthOverflow)?;
-            self.dispatched_pull_spans
-                .try_push(alloc, BatchSpan { offset, len: len_u16 })
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            self.pending_actions
-                .try_push(
-                    alloc,
-                    RemoteCasAction::FetchPrivateBatch {
-                        batch_id,
-                        org_id,
-                        endpoint_url,
-                        key_count: len_u16,
-                        requires_oidc: true,
-                    },
-                )
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            self.stats.private_batch_fetches_emitted =
-                self.stats.private_batch_fetches_emitted.saturating_add(1);
-            cursor = chunk_end;
-        }
-        Ok(())
-    }
-
-    fn flush_delta_pushes<A: Allocator>(
-        &mut self,
-        alloc: &BrandedAlloc<'id, A>,
-        is_final_flush: bool,
-    ) -> Result<(), RemoteCasError> {
-        let Some(namespace) = self.pending_push_ns.take() else {
-            return Ok(());
-        };
-        let recs = blaze_own::replace_linear(&mut self.pending_push_records, UnmanagedVec::new());
-        let recs_guard = LinearGuard::new(recs, move |v| v.free(alloc));
-        if recs_guard.is_empty() {
-            return Ok(());
-        }
-        let endpoint_url = namespace_push_batch_url(namespace)?;
-        let mut cursor = 0usize;
-        while cursor < recs_guard.len() {
-            let chunk_end = cursor.saturating_add(MAX_BATCH_KEYS).min(recs_guard.len());
-            let chunk = &recs_guard.as_slice()[cursor..chunk_end];
-            let mut chunk_bytes = 0u64;
-            for rec in chunk {
-                chunk_bytes = chunk_bytes.saturating_add(rec.byte_len);
-            }
-            let offset = u32::try_from(self.dispatched_push_records.len())
-                .map_err(|_| RemoteCasError::LengthOverflow)?;
-            let len_u16 =
-                u16::try_from(chunk.len()).map_err(|_| RemoteCasError::LengthOverflow)?;
-            self.dispatched_push_records
-                .try_extend_from_slice(alloc, chunk)
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            let batch_id = u32::try_from(self.dispatched_push_spans.len())
-                .map_err(|_| RemoteCasError::LengthOverflow)?;
-            self.dispatched_push_spans
-                .try_push(alloc, BatchSpan { offset, len: len_u16 })
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-            self.pending_actions
-                .try_push(
-                    alloc,
-                    RemoteCasAction::PushDeltaBatch {
-                        batch_id,
-                        namespace,
-                        endpoint_url,
-                        record_count: len_u16,
-                        total_bytes: chunk_bytes,
-                        requires_oidc: true,
-                    },
-                )
-                .map_err(|_| RemoteCasError::AllocFailure)?;
-
-            if is_final_flush || self.build_finished {
-                self.stats.final_flush_push_batches =
-                    self.stats.final_flush_push_batches.saturating_add(1);
-            } else {
-                self.stats.background_push_batches_during_build = self
-                    .stats
-                    .background_push_batches_during_build
-                    .saturating_add(1);
-            }
-            self.stats.delta_pushed_records = self
-                .stats
-                .delta_pushed_records
-                .saturating_add(u64::from(len_u16));
-            self.stats.delta_pushed_bytes =
-                self.stats.delta_pushed_bytes.saturating_add(chunk_bytes);
-            cursor = chunk_end;
-        }
-        Ok(())
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
     }
 }
 
-impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for RemoteCasSync<'id> {
-    #[inline]
+impl<'a> DropWith<Alloc<'a>> for RemoteCasSync {
     #[blaze::consumes]
-    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
-        self.free(cx);
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { delta, .. } = self;
+        delta.drop_with(alloc);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Internal Pure Helpers (zero `unsafe`, zero `as`, zero `core::fmt`)
+// Internal Pure Helpers (zero `unsafe`, zero `as`)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -3262,13 +1916,6 @@ fn validate_oidc_jwt(jwt: &str) -> Result<(), RemoteCasError> {
         return Err(RemoteCasError::InvalidOidcJwt);
     }
     Ok(())
-}
-
-fn namespace_push_batch_url(ns: RecordNamespace) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasError> {
-    match ns {
-        RecordNamespace::PublicOss => Ok(public_trusted_push_batch_url()),
-        RecordNamespace::OrgPrivate { ref org_id } => org_private_batch_url(org_id.as_str()),
-    }
 }
 
 fn push_and_hash<'id, A: Allocator>(
@@ -3413,22 +2060,15 @@ fn hex32(bytes: &[u8; 32]) -> FixedString<64> {
 
 #[cfg(test)]
 mod tests {
-    use blaze_own::planted::Plant;
+    use blaze_own::Erased;
     use blaze_own::testing::{Counting, TestHeap};
-    use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
-    use blaze_sim::{Broke, Config, Tape};
+    use blaze_own::with_brand;
 
     use super::*;
 
-    const SAMPLE_JWT: &str = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJyZXBvOmFjbWUvYmxhemUifQ.c2lnbmF0dXJl";
-
-    fn oracle(msg: &str) -> Broke {
-        Broke::Oracle(msg.into())
-    }
-
     fn must_ok<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> T {
         match res {
-            Ok(v) => v,
+            Ok(value) => value,
             Err(_) => panic!("{msg}"),
         }
     }
@@ -3436,374 +2076,37 @@ mod tests {
     fn must_err<#[blaze::linear] T, E>(res: Result<T, E>, msg: &str) -> E {
         match res {
             Ok(_) => panic!("{msg}"),
-            Err(e) => e,
+            Err(error) => error,
         }
     }
 
-    /// Fast deterministic synthetic 32-byte key from `(seed, index)` for large workspace tests.
-    fn synth_key(seed: u64, index: u64) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        let mut s = mix64(seed ^ index.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let mut i = 0usize;
-        while i < 4 {
-            s = mix64(s.wrapping_add(0xbf58_476d_1ce4_e5b9));
-            let off = i * 8;
-            out[off..off + 8].copy_from_slice(&s.to_le_bytes());
-            i += 1;
-        }
-        out
-    }
-
     #[test]
-    fn remote_cas_bloom_0_fn_under_2pct_fp_codec_and_union_lattice() {
+    fn swarm_bloom_membership_and_union() {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(&counting, brand);
-            let mut bloom = must_ok(BloomHaveIndex::try_default_64k(&alloc), "alloc 64k bloom");
-            assert!(bloom.block_count() == DEFAULT_BLOCKS);
-            assert!(bloom.body_bytes() == 65_536);
-            assert!(bloom.wire_bytes() == 65_584);
-
-            // Insert 40,000 keys into the 64 KiB split-block Bloom filter.
-            let inserted_n = 40_000u64;
-            let mut i = 0u64;
-            while i < inserted_n {
-                let k = synth_key(0x1111_2222_3333_4444, i);
-                bloom.insert(&k);
-                i += 1;
-            }
-
-            // Verify 0% false negatives in-memory AND after `BLZBLM01` encode -> decode.
-            let wire = must_ok(encode_bloom(&bloom, &alloc), "encode bloom");
-            assert!(wire.len() == 65_584);
-            let verified = must_ok(decode_bloom(wire.as_slice()), "decode bloom");
-            assert!(verified.block_count() == DEFAULT_BLOCKS);
-            assert!(verified.wire_len() == 65_584);
-
-            let mut fn_count = 0u64;
-            let mut j = 0u64;
-            while j < inserted_n {
-                let k = synth_key(0x1111_2222_3333_4444, j);
-                if !bloom.might_have(&k) || !verified.might_have(&k) {
-                    fn_count += 1;
+            let mut left = must_ok(BloomHaveIndex::try_default_64k(&alloc), "left Bloom index");
+            let mut right = must_ok(BloomHaveIndex::try_default_64k(&alloc), "right Bloom index");
+            assert!(left.body_bytes() == 65_536);
+            for index in 0..1024u32 {
+                let key = blaze_ids::b3::hash(&index.to_le_bytes());
+                if index % 2 == 0 {
+                    left.insert(&key);
+                } else {
+                    right.insert(&key);
                 }
-                j += 1;
             }
-            assert!(fn_count == 0);
-
-            // Measure false-positive rate over 20,000 disjoint keys (<2% required).
-            let probe_n = 20_000u64;
-            let mut fp_count = 0u64;
-            let mut p = 0u64;
-            while p < probe_n {
-                let k = synth_key(0x9999_aaaa_bbbb_cccc, p);
-                let in_mem = bloom.might_have(&k);
-                let on_wire = verified.might_have(&k);
-                assert!(in_mem == on_wire);
-                if on_wire {
-                    fp_count += 1;
-                }
-                p += 1;
+            let union = must_ok(left.union_in(&right, &alloc), "Bloom union");
+            must_ok(left.merge_from(&right), "in-place Bloom union");
+            assert!(left.blocks_eq(&union));
+            for index in 0..1024u32 {
+                let key = blaze_ids::b3::hash(&index.to_le_bytes());
+                assert!(left.might_have(&key));
+                assert!(bloom_blocks_might_have(union.blocks(), &key));
             }
-            // < 2% of 20,000 => < 400 false positives (empirically ~0.4% = ~80).
-            assert!(fp_count * 50 < probe_n);
-
-            // Tampering 1 bit in body or trailer MUST fail with BloomTrailerMismatch.
-            let mut tampered = must_ok(
-                UnmanagedVec::try_from_slice_in(&alloc, wire.as_slice()),
-                "clone wire",
-            );
-            tampered.as_mut_slice()[BLOOM_HEADER_BYTES + 123] ^= 0x04;
-            assert!(
-                must_err(decode_bloom(tampered.as_slice()), "tampered body must fail")
-                    == RemoteCasError::BloomTrailerMismatch
-            );
-            tampered.as_mut_slice()[BLOOM_HEADER_BYTES + 123] ^= 0x04;
-            let last = tampered.len() - 1;
-            tampered.as_mut_slice()[last] ^= 0x80;
-            assert!(
-                must_err(decode_bloom(tampered.as_slice()), "tampered trailer must fail")
-                    == RemoteCasError::BloomTrailerMismatch
-            );
-            tampered.free(&alloc);
-            wire.free(&alloc);
-            bloom.free(&alloc);
-
-            // Monotone join-semilattice laws across 3 CI shards: A, B, C.
-            let mut a = must_ok(BloomHaveIndex::try_new(256, &alloc), "shard A");
-            let mut b = must_ok(BloomHaveIndex::try_new(256, &alloc), "shard B");
-            let mut c = must_ok(BloomHaveIndex::try_new(256, &alloc), "shard C");
-            let mut k_idx = 0u64;
-            while k_idx < 300 {
-                a.insert(&synth_key(1, k_idx));
-                b.insert(&synth_key(2, k_idx));
-                c.insert(&synth_key(3, k_idx));
-                k_idx += 1;
-            }
-
-            let ab = must_ok(a.union_in(&b, &alloc), "A | B");
-            let ba = must_ok(b.union_in(&a, &alloc), "B | A");
-            assert!(ab.blocks_eq(&ba));
-            let wire_ab = must_ok(encode_bloom(&ab, &alloc), "encode AB");
-            let wire_ba = must_ok(encode_bloom(&ba, &alloc), "encode BA");
-            assert!(wire_ab.as_slice() == wire_ba.as_slice());
-
-            let aa = must_ok(a.union_in(&a, &alloc), "A | A");
-            assert!(aa.blocks_eq(&a));
-
-            let ab_c = must_ok(ab.union_in(&c, &alloc), "(A | B) | C");
-            let bc = must_ok(b.union_in(&c, &alloc), "B | C");
-            let a_bc = must_ok(a.union_in(&bc, &alloc), "A | (B | C)");
-            assert!(ab_c.blocks_eq(&a_bc));
-
-            // Monotonicity: every key from A, B, C is present in (A | B | C).
-            let mut check_idx = 0u64;
-            while check_idx < 300 {
-                assert!(ab_c.might_have(&synth_key(1, check_idx)));
-                assert!(ab_c.might_have(&synth_key(2, check_idx)));
-                assert!(ab_c.might_have(&synth_key(3, check_idx)));
-                check_idx += 1;
-            }
-
-            // Mismatched block counts fail loudly.
-            let other_size = must_ok(BloomHaveIndex::try_new(64, &alloc), "64 blocks");
-            let mismatch = must_err(a.union_in(&other_size, &alloc), "size mismatch");
-            assert!(
-                mismatch == RemoteCasError::BloomBlockCountMismatch { left: 256, right: 64 }
-            );
-
-            other_size.free(&alloc);
-            a_bc.free(&alloc);
-            bc.free(&alloc);
-            ab_c.free(&alloc);
-            aa.free(&alloc);
-            wire_ba.free(&alloc);
-            wire_ab.free(&alloc);
-            ba.free(&alloc);
-            ab.free(&alloc);
-            c.free(&alloc);
-            b.free(&alloc);
-            a.free(&alloc);
-        });
-        counting.assert_empty();
-    }
-
-    #[test]
-    fn remote_cas_plan_pull_routing_chunking_and_local_miss_skip() {
-        let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let acme = must_ok(RecordNamespace::org_private("acme-eng"), "acme org");
-
-            let mut bloom = must_ok(BloomHaveIndex::try_default_64k(&alloc), "bloom");
-            let mut needed = UnmanagedVec::new();
-            let mut local_present = UnmanagedVec::new();
-
-            // 5 public OSS keys cached remotely (1 also present locally -> skipped).
-            let mut i = 0u64;
-            while i < 5 {
-                let k = synth_key(10, i);
-                bloom.insert(&k);
-                must_ok(
-                    needed.try_push(
-                        &alloc,
-                        NamespacedKey { key: k, namespace: RecordNamespace::PublicOss },
-                    ),
-                    "push pub needed",
-                );
-                if i == 0 {
-                    must_ok(local_present.try_push(&alloc, k), "push local");
-                }
-                i += 1;
-            }
-
-            // 300 org-private keys cached remotely -> must chunk into 2 batches (256 + 44).
-            let mut p = 0u64;
-            while p < 300 {
-                let k = synth_key(20, p);
-                bloom.insert(&k);
-                must_ok(
-                    needed.try_push(&alloc, NamespacedKey { key: k, namespace: acme }),
-                    "push priv needed",
-                );
-                p += 1;
-            }
-
-            // 50 guaranteed misses NOT in Bloom -> skipped with zero HTTP calls.
-            let mut m = 0u64;
-            while m < 50 {
-                let k = synth_key(30, m);
-                must_ok(
-                    needed.try_push(&alloc, NamespacedKey { key: k, namespace: acme }),
-                    "push miss needed",
-                );
-                m += 1;
-            }
-
-            let wire = must_ok(encode_bloom(&bloom, &alloc), "encode bloom");
-            let verified = must_ok(decode_bloom(wire.as_slice()), "decode bloom");
-            let plan = must_ok(
-                RemoteCasPlanner::plan_pull(
-                    needed.as_slice(),
-                    local_present.as_slice(),
-                    &verified,
-                    &alloc,
-                ),
-                "plan pull",
-            );
-
-            assert!(plan.skipped_local_count() == 1);
-            assert!(plan.skipped_bloom_miss_count() == 50);
-            assert!(plan.public_cdn_fetches().len() == 4);
-            for fetch in plan.public_cdn_fetches() {
-                assert!(fetch.url.as_str().starts_with(PUBLIC_CDN_BASE_URL));
-                assert!(fetch.url.as_str().len() == PUBLIC_CDN_BASE_URL.len() + 64);
-            }
-
-            assert!(plan.private_batches().len() == 2);
-            assert!(plan.private_batches()[0].key_count() == MAX_BATCH_KEYS);
-            assert!(plan.private_batches()[1].key_count() == 44);
-            assert!(plan.batch_keys(&plan.private_batches()[0]).len() == MAX_BATCH_KEYS);
-            assert!(plan.batch_keys(&plan.private_batches()[1]).len() == 44);
-            assert!(
-                plan.private_batches()[0].endpoint_url.as_str()
-                    == "https://pkg.ix.dev/orgs/acme-eng/v1/cas/batch"
-            );
-
-            plan.free(&alloc);
-            wire.free(&alloc);
-            local_present.free(&alloc);
-            needed.free(&alloc);
-            bloom.free(&alloc);
-        });
-        counting.assert_empty();
-    }
-
-    #[test]
-    fn remote_cas_plan_delta_push_skips_cached_and_blocks_untrusted_public() {
-        let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let acme_id = must_ok(validate_org_id("acme"), "acme slug");
-            let acme_ns = RecordNamespace::OrgPrivate { org_id: acme_id };
-            let other_ns = must_ok(RecordNamespace::org_private("other-org"), "other slug");
-
-            let mut bloom = must_ok(BloomHaveIndex::try_default_64k(&alloc), "bloom");
-            let mut produced = UnmanagedVec::new();
-
-            // 100 already-cached org-private keys -> skipped by Bloom delta filter.
-            let mut i = 0u64;
-            while i < 100 {
-                let k = synth_key(100, i);
-                bloom.insert(&k);
-                must_ok(
-                    produced.try_push(
-                        &alloc,
-                        ProducedRecord { key: k, namespace: acme_ns, byte_len: 16_384 },
-                    ),
-                    "push cached",
-                );
-                i += 1;
-            }
-
-            // 12 brand-new org-private keys -> true delta (~96 KiB).
-            let mut d = 0u64;
-            while d < 12 {
-                let k = synth_key(200, d);
-                must_ok(
-                    produced.try_push(
-                        &alloc,
-                        ProducedRecord { key: k, namespace: acme_ns, byte_len: 8_192 },
-                    ),
-                    "push delta",
-                );
-                d += 1;
-            }
-
-            // 5 brand-new PublicOss keys + 3 cross-org keys -> blocked for untrusted PR OIDC!
-            let mut u = 0u64;
-            while u < 5 {
-                must_ok(
-                    produced.try_push(
-                        &alloc,
-                        ProducedRecord {
-                            key: synth_key(300, u),
-                            namespace: RecordNamespace::PublicOss,
-                            byte_len: 4_096,
-                        },
-                    ),
-                    "push pub",
-                );
-                u += 1;
-            }
-            let mut x = 0u64;
-            while x < 3 {
-                must_ok(
-                    produced.try_push(
-                        &alloc,
-                        ProducedRecord {
-                            key: synth_key(400, x),
-                            namespace: other_ns,
-                            byte_len: 4_096,
-                        },
-                    ),
-                    "push other org",
-                );
-                x += 1;
-            }
-
-            let wire = must_ok(encode_bloom(&bloom, &alloc), "encode bloom");
-            let verified = must_ok(decode_bloom(wire.as_slice()), "decode bloom");
-
-            let pr_auth = PushAuth::GitHubOidcOrg { org_id: acme_id, oidc_jwt: SAMPLE_JWT };
-            let hdr = must_ok(pr_auth.authorization_header(), "oidc header");
-            assert!(hdr.is_some());
-            if let Some(h) = hdr {
-                assert!(h.as_str().starts_with("Authorization: Bearer "));
-            }
-
-            let pr_plan = must_ok(
-                RemoteCasPlanner::plan_delta_push(produced.as_slice(), &verified, pr_auth, &alloc),
-                "pr delta push",
-            );
-            assert!(pr_plan.all_records().len() == 12);
-            assert!(pr_plan.delta_bytes() == 12 * 8_192);
-            assert!(pr_plan.skipped_already_cached_count() == 100);
-            assert!(pr_plan.blocked_public_count() == 5);
-            assert!(pr_plan.blocked_cross_org_count() == 3);
-            for rec in pr_plan.all_records() {
-                assert!(rec.namespace == acme_ns);
-            }
-
-            // TrustedBuilder IS permitted to push PublicOss + matching org.
-            let trusted_auth = PushAuth::TrustedBuilder {
-                org_id: Some(acme_id),
-                oidc_jwt: SAMPLE_JWT,
-            };
-            let trusted_plan = must_ok(
-                RemoteCasPlanner::plan_delta_push(
-                    produced.as_slice(),
-                    &verified,
-                    trusted_auth,
-                    &alloc,
-                ),
-                "trusted delta push",
-            );
-            assert!(trusted_plan.all_records().len() == 17);
-            assert!(trusted_plan.blocked_public_count() == 0);
-            assert!(trusted_plan.blocked_cross_org_count() == 3);
-
-            // Explicit single-record auth check refuses untrusted PublicOss write.
-            assert!(
-                must_err(authorize_push(RecordNamespace::PublicOss, pr_auth), "block pub")
-                    == RemoteCasError::UnauthorizedPush { namespace: RecordNamespace::PublicOss }
-            );
-
-            trusted_plan.free(&alloc);
-            pr_plan.free(&alloc);
-            wire.free(&alloc);
-            produced.free(&alloc);
-            bloom.free(&alloc);
+            union.free(&alloc);
+            right.free(&alloc);
+            left.free(&alloc);
         });
         counting.assert_empty();
     }
@@ -3968,859 +2271,113 @@ mod tests {
     }
 
     #[test]
-    fn remote_cas_pipelined_sync_overlaps_boot_pull_compile_and_background_push() {
+    fn ribbon_batch_singleflight_across_namespaces() {
         let counting = Counting::new(TestHeap);
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            let cfg = must_ok(RemoteCasSyncConfig::try_new(Some("acme")), "cfg");
-            let acme_id = must_ok(validate_org_id("acme"), "acme id");
-            let acme_ns = RecordNamespace::OrgPrivate { org_id: acme_id };
-            let pr_auth = PushAuth::GitHubOidcOrg { org_id: acme_id, oidc_jwt: SAMPLE_JWT };
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let ns = must_ok(RecordNamespace::org_private("acme"), "private namespace");
+            let config = must_ok(RemoteCasSyncConfig::try_new(Some("acme")), "sync config");
+            let mut sync = must_ok(RemoteCasSync::start(config), "sync start");
+            let actions = must_ok(sync.drain_actions(), "boot action");
+            let [RemoteCasAction::PrefetchBootIndex { ribbon_url, pgo_url, requires_oidc }] = actions.as_slice()
+                else { panic!("expected Ribbon prefetch") };
+            assert!(ribbon_url.as_str() == "https://pkg.ix.dev/orgs/acme/v1/cas/ribbon");
+            assert!(pgo_url.is_some() && *requires_oidc);
+            actions.drop_with(alloc);
 
-            // Build remote 64 KiB Bloom containing 70 cached private keys + 2 public keys.
-            let mut remote_bloom = must_ok(BloomHaveIndex::try_default_64k(&alloc), "remote bloom");
-            let mut i = 0u64;
-            while i < 70 {
-                remote_bloom.insert(&synth_key(500, i));
-                i += 1;
-            }
-            let pub_hit = synth_key(501, 0);
-            let pub_miss = synth_key(502, 0);
-            remote_bloom.insert(&pub_hit);
-            let bloom_wire = must_ok(encode_bloom(&remote_bloom, &alloc), "enc remote bloom");
-
-            // 1. Start sync -> immediately emits PrefetchBootIndex (Bloom + .blzpgo).
-            let mut sync = must_ok(RemoteCasSync::start(cfg, &alloc), "start sync");
-            let boot_actions = must_ok(sync.drain_actions(&alloc), "boot actions");
-            assert!(boot_actions.len() == 1);
-            match boot_actions.as_slice()[0] {
-                RemoteCasAction::PrefetchBootIndex { ref bloom_url, ref pgo_url, requires_oidc } => {
-                    assert!(
-                        bloom_url.as_str() == "https://pkg.ix.dev/orgs/acme/v1/cas/have-index"
-                    );
-                    assert!(pgo_url.is_some());
-                    assert!(requires_oidc);
+            let payload = b"private CAS record";
+            let key = blaze_ids::b3::hash(payload);
+            let other = blaze_ids::b3::hash(b"second private record");
+            let public = blaze_ids::b3::hash(b"public CAS record");
+            let ribbon = must_ok(RibbonFilter::from_keys(&[key, other]), "build Ribbon");
+            let wire = must_ok(ribbon.encode(), "encode Ribbon");
+            assert!(wire.as_slice().starts_with(b"BLZRIB01"));
+            assert!(must_ok(sync.on_key_needed(key, ns, false, 0), "boot pull") == DeltaKeyResolution::QueuedRemoteFetch);
+            assert!(must_ok(sync.on_key_needed(key, ns, false, 0), "coalesced pull") == DeltaKeyResolution::CoalescedInFlight);
+            must_ok(sync.on_boot_ribbon_received(wire.as_slice()), "load Ribbon");
+            must_ok(sync.on_key_needed(other, ns, false, 0), "second private pull");
+            must_ok(sync.on_key_needed(public, RecordNamespace::PublicOss, false, 0), "public pull");
+            must_ok(sync.on_tick(config.flush_window_ms), "flush batches");
+            let actions = must_ok(sync.drain_actions(), "batch actions");
+            assert!(actions.len() == 2);
+            for action in actions.as_slice() {
+                let RemoteCasAction::FetchBatch { batch_id, namespace, endpoint_url, key_count, requires_oidc } = action
+                    else { panic!("expected batch fetch") };
+                let keys = sync.pull_batch_keys(*batch_id).expect("posted keys");
+                assert!(keys.len() == usize::from(*key_count));
+                if *namespace == ns {
+                    assert!(keys.len() == 2 && keys.contains(&key) && keys.contains(&other));
+                    assert!(*requires_oidc && endpoint_url.as_str() == "https://pkg.ix.dev/orgs/acme/v1/cas/batch");
+                } else {
+                    assert!(keys == &[public]);
+                    assert!(!*requires_oidc && endpoint_url.as_str() == PUBLIC_BATCH_URL);
                 }
-                _ => panic!("expected PrefetchBootIndex first"),
+                sync.record_batch_rtt();
             }
-            boot_actions.free(&alloc);
+            actions.drop_with(alloc);
 
-            // Key arriving during parallel boot lexing queues until Bloom arrives.
-            let early_miss = synth_key(599, 0);
-            assert!(
-                must_ok(
-                    sync.on_key_needed(early_miss, acme_ns, false, 1, &alloc),
-                    "early key",
-                ) == KeyResolution::QueuedRemoteFetch
-            );
-
-            // Bloom + PGO arrive concurrently at t = 4 ms -> early_miss promotes to CompileLocallyNow!
-            must_ok(
-                sync.on_boot_bloom_received(bloom_wire.as_slice(), 4, &alloc),
-                "boot bloom received",
-            );
-            sync.on_boot_pgo_received(4096);
-            let promoted = sync.drain_compile_now();
-            assert!(promoted.len() == 1);
-            assert!(promoted.as_slice()[0].key == early_miss);
-            promoted.free(&alloc);
-
-            // 2. Non-blocking coalescing pull batcher:
-            //    - Local hit -> LocalHit (0 ms).
-            assert!(
-                must_ok(
-                    sync.on_key_needed(synth_key(500, 0), acme_ns, true, 5, &alloc),
-                    "local hit",
-                ) == KeyResolution::LocalHit
-            );
-            //    - Guaranteed Bloom miss -> CompileLocallyNow (0 ms network wait!).
-            assert!(
-                must_ok(
-                    sync.on_key_needed(pub_miss, RecordNamespace::PublicOss, false, 5, &alloc),
-                    "pub miss",
-                ) == KeyResolution::CompileLocallyNow
-            );
-            //    - PublicOss Bloom hit -> immediate CDN fetch.
-            assert!(
-                must_ok(
-                    sync.on_key_needed(pub_hit, RecordNamespace::PublicOss, false, 5, &alloc),
-                    "pub hit",
-                ) == KeyResolution::QueuedRemoteFetch
-            );
-            //    - 69 private Bloom hits -> 64-key threshold flushes batch 0 immediately, leaving 5.
-            let mut k = 1u64;
-            while k < 70 {
-                assert!(
-                    must_ok(
-                        sync.on_key_needed(synth_key(500, k), acme_ns, false, 6, &alloc),
-                        "priv hit",
-                    ) == KeyResolution::QueuedRemoteFetch
-                );
-                k += 1;
-            }
-            let mid_actions = must_ok(sync.drain_actions(&alloc), "mid actions");
-            assert!(mid_actions.len() == 2); // 1 PublicCdn + 1 64-key FetchPrivateBatch!
-            match mid_actions.as_slice()[1] {
-                RemoteCasAction::FetchPrivateBatch { batch_id, key_count, .. } => {
-                    assert!(key_count == 64);
-                    assert!(sync.pull_batch_keys(batch_id).map(|s| s.len()) == Some(64));
-                }
-                _ => panic!("expected coalesced 64-key private batch"),
-            }
-            mid_actions.free(&alloc);
-
-            // 2 ms timer tick flushes the remaining 5 private keys.
-            must_ok(sync.on_tick(8, &alloc), "2ms tick flush");
-            let tick_actions = must_ok(sync.drain_actions(&alloc), "tick actions");
-            assert!(tick_actions.len() == 1);
-            match tick_actions.as_slice()[0] {
-                RemoteCasAction::FetchPrivateBatch { key_count, .. } => {
-                    assert!(key_count == 5);
-                }
-                _ => panic!("expected 2ms timer flushed private batch"),
-            }
-            tick_actions.free(&alloc);
-
-            // 3. In-flight background delta push DURING build:
-            //    - Already-cached key skipped immediately.
-            assert!(
-                must_ok(
-                    sync.on_record_produced(
-                        ProducedRecord {
-                            key: synth_key(500, 1),
-                            namespace: acme_ns,
-                            byte_len: 16_384,
-                        },
-                        pr_auth,
-                        10,
-                        &alloc,
-                    ),
-                    "cached prod",
-                ) == PushEnqueueOutcome::SkippedAlreadyCached
-            );
-            //    - Untrusted PR PublicOss write blocked immediately.
-            assert!(
-                must_ok(
-                    sync.on_record_produced(
-                        ProducedRecord {
-                            key: pub_miss,
-                            namespace: RecordNamespace::PublicOss,
-                            byte_len: 4_096,
-                        },
-                        pr_auth,
-                        10,
-                        &alloc,
-                    ),
-                    "blocked pub prod",
-                ) == PushEnqueueOutcome::BlockedByAuth
-            );
-            //    - 66 newly compiled delta records -> 64 flush IN-FLIGHT during build, 2 wait for tail!
-            let mut n = 0u64;
-            while n < 66 {
-                assert!(
-                    must_ok(
-                        sync.on_record_produced(
-                            ProducedRecord {
-                                key: synth_key(700, n),
-                                namespace: acme_ns,
-                                byte_len: 4_096,
-                            },
-                            pr_auth,
-                            11,
-                            &alloc,
-                        ),
-                        "delta prod",
-                    ) == PushEnqueueOutcome::QueuedBackgroundPush
-                );
-                n += 1;
-            }
-            let bg_actions = must_ok(sync.drain_actions(&alloc), "bg push actions");
-            assert!(bg_actions.len() == 1);
-            match bg_actions.as_slice()[0] {
-                RemoteCasAction::PushDeltaBatch { batch_id, record_count, .. } => {
-                    assert!(record_count == 64);
-                    assert!(sync.push_batch_records(batch_id).map(|s| s.len()) == Some(64));
-                }
-                _ => panic!("expected in-flight background PushDeltaBatch"),
-            }
-            bg_actions.free(&alloc);
-
-            // End-of-job flush only sends the remaining 2 tail records!
-            must_ok(sync.finish_build(&alloc), "finish build");
-            let end_actions = must_ok(sync.drain_actions(&alloc), "end actions");
-            assert!(end_actions.len() == 1);
-            match end_actions.as_slice()[0] {
-                RemoteCasAction::PushDeltaBatch { record_count, .. } => {
-                    assert!(record_count == 2);
-                }
-                _ => panic!("expected final tail PushDeltaBatch"),
-            }
-            end_actions.free(&alloc);
-
+            let org_id = config.org_id.expect("org configured");
+            let verified = must_ok(sync.on_remote_record_received(
+                &key, ns, payload, RecordTrust::OrgAuthenticatedBatch { org_id }, &[],
+            ), "authenticated record");
+            assert!(verified.payload() == payload);
+            assert!(must_err(sync.on_remote_record_received(
+                &public, RecordNamespace::PublicOss, b"public CAS record", RecordTrust::Unsigned, &[],
+            ), "unsigned public refused") == RemoteCasError::DeltaSync(DeltaSyncError::UntrustedRecord));
+            sync.on_remote_miss(other, ns);
             let stats = sync.stats();
-            assert!(stats.background_push_batches_during_build == 1);
-            assert!(stats.final_flush_push_batches == 1);
-            assert!(stats.delta_pushed_records == 66);
-            assert!(stats.already_cached_push_skipped == 1);
-            assert!(stats.blocked_push_count == 1);
-
-            // Verify zero-`core::fmt` Show formatting on stats.
-            let mut formatted = FixedString::<512>::new();
-            stats.show(&mut formatted);
-            assert!(!formatted.is_refused());
-            assert!(formatted.as_str().contains("bg_push_batches=1"));
-
-            sync.free(&alloc);
-            bloom_wire.free(&alloc);
-            remote_bloom.free(&alloc);
-        });
+            assert!(stats.ribbon_loaded && stats.sync_rtt_count == 2);
+            assert!(stats.sync_batch_frames_sent == 2 && stats.sync_singleflight_coalesced == 1);
+            assert!(stats.sync_verified_records == 1 && stats.sync_rejected_untrusted == 1);
+            wire.drop_with(alloc);
+            ribbon.free();
+            sync.free();
+        }
         counting.assert_empty();
     }
 
-    // -----------------------------------------------------------------------
-    // 256-Seed `blaze-sim` DST + 4 Planted-Bug Controls
-    // -----------------------------------------------------------------------
-
-    fn remote_cas_dst_case(tape: &Tape, plant: Option<RemoteCasPlant>) -> Result<(), Broke> {
+    #[test]
+    fn iblt_reconcile_emits_canonical_request_and_batches_peeled_delta() {
         let counting = Counting::new(TestHeap);
-        let outcome = with_brand(|brand| {
-            let alloc = BrandedAlloc::new(&counting, brand);
-            run_dst_body(tape, plant, &alloc)
-        });
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut sync = must_ok(RemoteCasSync::start(
+                must_ok(RemoteCasSyncConfig::try_new(None), "public config"),
+            ), "sync start");
+            let local = [[1; 32]];
+            let server_only = [2; 32];
+            let seed = 7;
+            let symbols = 64;
+            let frame_id = must_ok(sync.begin_iblt_reconcile(&local, seed, symbols), "begin reconcile");
+            let actions = must_ok(sync.drain_actions(), "reconcile actions");
+            assert!(matches!(actions.as_slice(), [
+                RemoteCasAction::PrefetchBootIndex { .. },
+                RemoteCasAction::PostIbltReconcile { reconcile_url, frame_id: posted_id, symbol_count, requires_oidc: false },
+            ] if reconcile_url.as_str() == PUBLIC_RECONCILE_URL && *posted_id == frame_id && *symbol_count == symbols));
+            actions.drop_with(alloc);
+            let req_wire = sync.reconcile_req_bytes(frame_id).expect("IBLT request");
+            assert!(req_wire.starts_with(b"BLZIBL01"));
+            let request = must_ok(decode_iblt_message(req_wire, DeltaSyncLimits::SHIPPED), "decode request");
+            let IbltMessage::ReconcileReq(client) = &request else { panic!("expected reconcile request") };
+            let server = must_ok(RatelessSketch::from_keys(&[local[0], server_only], 0, symbols, seed), "server sketch");
+            let difference = must_ok(server.subtract(client), "subtract sketches");
+            let response = IbltMessage::ReconcileResp { seed, outcome: must_ok(difference.peel(), "peel delta") };
+            let wire = must_ok(encode_iblt_message(&response), "encode reconcile response");
+            let step = must_ok(sync.on_iblt_reconcile_response(wire.as_slice(), &local, RecordNamespace::PublicOss, 0), "apply delta");
+            assert!(step == (ReconcileStep::Complete { missing_on_local: 1, missing_on_remote: 0 }));
+            let actions = must_ok(sync.drain_actions(), "peeled batch");
+            let [RemoteCasAction::FetchBatch { batch_id, .. }] = actions.as_slice() else { panic!("expected one batch") };
+            assert!(sync.pull_batch_keys(*batch_id) == Some(&[server_only][..]));
+            assert!(sync.stats().sync_iblt_decoded_deltas == 1 && sync.stats().sync_rtt_count == 1);
+
+            actions.drop_with(alloc);
+            wire.drop_with(alloc);
+            response.free();
+            difference.free();
+            server.free();
+            request.free();
+            sync.free();
+        }
         counting.assert_empty();
-        outcome
-    }
-
-    fn run_dst_body<'id, A: Allocator>(
-        tape: &Tape,
-        plant: Option<RemoteCasPlant>,
-        alloc: &BrandedAlloc<'id, A>,
-    ) -> Result<(), Broke> {
-        let workspace_seed = tape.next_u64("workspace_seed");
-        let edited_count =
-            usize::try_from(tape.int_in(5..=20, "edited_keys")).unwrap_or(10);
-        let pub_pull_hits =
-            usize::try_from(tape.int_in(4..=16, "pub_pull_hits")).unwrap_or(8);
-        let priv_pull_hits =
-            usize::try_from(tape.int_in(10..=80, "priv_pull_hits")).unwrap_or(32);
-        let tamper_fetched = tape.coin("tamper_fetched_record");
-        let tamper_bloom = tape.coin("tamper_bloom_wire");
-        let avg_record_bytes =
-            u64::try_from(tape.int_in(16_384..=65_536, "avg_record_bytes")).unwrap_or(32_768);
-
-        if tamper_fetched {
-            tape.reached("tamper_fetched_record");
-        }
-        if tamper_bloom {
-            tape.reached("tamper_bloom_wire");
-        }
-
-        let acme_id = validate_org_id("acme-ci").map_err(|_| oracle("valid org id failed"))?;
-        let acme_ns = RecordNamespace::OrgPrivate { org_id: acme_id };
-        let other_ns =
-            RecordNamespace::org_private("other-co").map_err(|_| oracle("valid other org"))?;
-        let pr_auth = PushAuth::GitHubOidcOrg { org_id: acme_id, oidc_jwt: SAMPLE_JWT };
-
-        // 1. Construct a 10,000-record workspace (2,000 PublicOss + 8,000 OrgPrivate) on remote CAS.
-        const WORKSPACE_RECORDS: usize = 10_000;
-        const PUBLIC_RECORDS: usize = 2_000;
-
-        let mut shard_a = LinearGuard::new(
-            BloomHaveIndex::try_default_64k(alloc).map_err(|_| oracle("alloc shard A"))?,
-            move |b| b.free(alloc),
-        );
-        let mut shard_b = LinearGuard::new(
-            BloomHaveIndex::try_default_64k(alloc).map_err(|_| oracle("alloc shard B"))?,
-            move |b| b.free(alloc),
-        );
-        let mut shard_c = LinearGuard::new(
-            BloomHaveIndex::try_default_64k(alloc).map_err(|_| oracle("alloc shard C"))?,
-            move |b| b.free(alloc),
-        );
-
-        let mut workspace_keys = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, WORKSPACE_RECORDS)
-                .map_err(|_| oracle("alloc workspace keys"))?,
-            move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-        );
-
-        let mut idx = 0usize;
-        while idx < WORKSPACE_RECORDS {
-            let key = synth_key(workspace_seed, u64::try_from(idx).unwrap_or(0));
-            workspace_keys
-                .try_push(alloc, key)
-                .map_err(|_| oracle("push workspace key"))?;
-            match idx % 3 {
-                0 => shard_a.insert(&key),
-                1 => shard_b.insert(&key),
-                _ => shard_c.insert(&key),
-            }
-            idx += 1;
-        }
-
-        // Verify monotone Bloom join-semilattice laws: commutativity, associativity, idempotence.
-        let ab = LinearGuard::new(
-            shard_a
-                .union_in(&shard_b, alloc)
-                .map_err(|_| oracle("A | B failed"))?,
-            move |b| b.free(alloc),
-        );
-        let ba = LinearGuard::new(
-            shard_b
-                .union_in(&shard_a, alloc)
-                .map_err(|_| oracle("B | A failed"))?,
-            move |b| b.free(alloc),
-        );
-        if !ab.blocks_eq(&ba) {
-            return Err(oracle("Bloom union failed commutativity"));
-        }
-        let aa = LinearGuard::new(
-            shard_a
-                .union_in(&shard_a, alloc)
-                .map_err(|_| oracle("A | A failed"))?,
-            move |b| b.free(alloc),
-        );
-        if !aa.blocks_eq(&shard_a) {
-            return Err(oracle("Bloom union failed idempotence"));
-        }
-        let remote_bloom = LinearGuard::new(
-            ab.union_in(&shard_c, alloc)
-                .map_err(|_| oracle("(A | B) | C failed"))?,
-            move |b| b.free(alloc),
-        );
-        let bc = LinearGuard::new(
-            shard_b
-                .union_in(&shard_c, alloc)
-                .map_err(|_| oracle("B | C failed"))?,
-            move |b| b.free(alloc),
-        );
-        let a_bc = LinearGuard::new(
-            shard_a
-                .union_in(&bc, alloc)
-                .map_err(|_| oracle("A | (B | C) failed"))?,
-            move |b| b.free(alloc),
-        );
-        if !remote_bloom.blocks_eq(&a_bc) {
-            return Err(oracle("Bloom union failed associativity"));
-        }
-
-        let bloom_wire = LinearGuard::new(
-            encode_bloom(&remote_bloom, alloc).map_err(|_| oracle("encode remote bloom"))?,
-            move |v| v.free(alloc),
-        );
-
-        // 2. Test Bloom wire integrity + SkipBloomTrailerVerify control.
-        if tamper_bloom {
-            let mut bad_wire = LinearGuard::new(
-                UnmanagedVec::try_from_slice_in(alloc, bloom_wire.as_slice())
-                    .map_err(|_| oracle("clone bad bloom"))?,
-                move |v| v.free(alloc),
-            );
-            let flip_off = BLOOM_HEADER_BYTES
-                + usize::try_from(tape.below(65_536, "bloom_flip_off")).unwrap_or(0);
-            bad_wire.as_mut_slice()[flip_off] ^= 0x01;
-            let dec = match plant {
-                Some(p) => decode_bloom_planted(bad_wire.as_slice(), Plant(p)),
-                None => decode_bloom(bad_wire.as_slice()),
-            };
-            if dec.is_ok() {
-                return Err(oracle("tampered Bloom have-index accepted without trailer check"));
-            }
-        }
-
-        let verified_bloom = match plant {
-            Some(p) => decode_bloom_planted(bloom_wire.as_slice(), Plant(p)),
-            None => decode_bloom(bloom_wire.as_slice()),
-        }
-        .map_err(|_| oracle("valid BLZBLM01 rejected"))?;
-
-        // 3. Prove 0% false negatives across all 10,000 workspace keys!
-        for key in workspace_keys.as_slice() {
-            if !verified_bloom.might_have(key) {
-                return Err(oracle("Bloom false negative on cached workspace key"));
-            }
-        }
-
-        // 4. Simulate 1-crate PR edit (5..=20 new keys) through BOTH RemoteCasPlanner and
-        //    the pipelined overlapped RemoteCasSync state machine!
-        let mut edited_keys = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, edited_count)
-                .map_err(|_| oracle("alloc edited keys"))?,
-            move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-        );
-        let mut e = 0usize;
-        while e < edited_count {
-            let new_key = synth_key(
-                workspace_seed ^ 0xdead_beef_cafe_babe,
-                u64::try_from(e).unwrap_or(0),
-            );
-            edited_keys
-                .try_push(alloc, new_key)
-                .map_err(|_| oracle("push edited key"))?;
-            e += 1;
-        }
-
-        // Build needed_keys for the PR crate's closure:
-        // - `pub_pull_hits` cached PublicOss keys (not local -> CDN fetch)
-        // - `priv_pull_hits` cached OrgPrivate keys (not local -> 1-RTT batch fetch)
-        // - `edited_count` brand-new keys (not local, not in Bloom -> 0 ms CompileLocallyNow!)
-        // - plus 200 local hits (already in local store -> skipped!)
-        let mut needed = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, NamespacedKey>| v.free(alloc),
-        );
-        let mut local_present = LinearGuard::new(
-            UnmanagedVec::new(),
-            move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-        );
-
-        let mut li = 0usize;
-        while li < 200 {
-            let k = workspace_keys.as_slice()[PUBLIC_RECORDS + 500 + li];
-            local_present
-                .try_push(alloc, k)
-                .map_err(|_| oracle("push local"))?;
-            needed
-                .try_push(alloc, NamespacedKey { key: k, namespace: acme_ns })
-                .map_err(|_| oracle("push local needed"))?;
-            li += 1;
-        }
-        let mut pi = 0usize;
-        while pi < pub_pull_hits {
-            let k = workspace_keys.as_slice()[pi];
-            needed
-                .try_push(
-                    alloc,
-                    NamespacedKey { key: k, namespace: RecordNamespace::PublicOss },
-                )
-                .map_err(|_| oracle("push pub pull"))?;
-            pi += 1;
-        }
-        let mut qi = 0usize;
-        while qi < priv_pull_hits {
-            let k = workspace_keys.as_slice()[PUBLIC_RECORDS + qi];
-            needed
-                .try_push(alloc, NamespacedKey { key: k, namespace: acme_ns })
-                .map_err(|_| oracle("push priv pull"))?;
-            qi += 1;
-        }
-        for k in edited_keys.as_slice() {
-            needed
-                .try_push(alloc, NamespacedKey { key: *k, namespace: acme_ns })
-                .map_err(|_| oracle("push edited needed"))?;
-        }
-
-        // 4a. Verify RemoteCasPlanner::plan_pull namespace isolation & LeakPrivateKeyToPublicCdn.
-        let pull_plan = LinearGuard::new(
-            match plant {
-                Some(p) => RemoteCasPlanner::plan_pull_planted(
-                    needed.as_slice(),
-                    local_present.as_slice(),
-                    &verified_bloom,
-                    alloc,
-                    Plant(p),
-                ),
-                None => RemoteCasPlanner::plan_pull(
-                    needed.as_slice(),
-                    local_present.as_slice(),
-                    &verified_bloom,
-                    alloc,
-                ),
-            }
-            .map_err(|_| oracle("plan_pull failed"))?,
-            move |p| p.free(alloc),
-        );
-
-        for cdn_fetch in pull_plan.public_cdn_fetches() {
-            // Every CDN key MUST belong to the requested PublicOss slice, NEVER OrgPrivate!
-            let is_public_key = workspace_keys.as_slice()[..pub_pull_hits]
-                .iter()
-                .any(|k| k == &cdn_fetch.key);
-            if !is_public_key {
-                return Err(oracle("private OrgPrivate key leaked onto public CDN"));
-            }
-            if !cdn_fetch.url.as_str().starts_with(PUBLIC_CDN_BASE_URL) {
-                return Err(oracle("PublicOss fetch did not route to public CDN"));
-            }
-        }
-        if pull_plan.private_key_count() != priv_pull_hits {
-            return Err(oracle("private batch pull missed cached OrgPrivate hits"));
-        }
-
-        // 4b. Verify RemoteCasPlanner::plan_delta_push skips all 9,980..9,995 cached records,
-        //     blocks PublicOss / cross-org writes, and transfers >98% fewer bytes than tarball!
-        let mut produced = LinearGuard::new(
-            UnmanagedVec::try_with_capacity_in(alloc, WORKSPACE_RECORDS + edited_count + 2)
-                .map_err(|_| oracle("alloc produced"))?,
-            move |v: UnmanagedVec<'id, ProducedRecord>| v.free(alloc),
-        );
-        let mut wi = 0usize;
-        while wi < WORKSPACE_RECORDS {
-            let ns = if wi < PUBLIC_RECORDS {
-                RecordNamespace::PublicOss
-            } else {
-                acme_ns
-            };
-            produced
-                .try_push(
-                    alloc,
-                    ProducedRecord {
-                        key: workspace_keys.as_slice()[wi],
-                        namespace: ns,
-                        byte_len: avg_record_bytes,
-                    },
-                )
-                .map_err(|_| oracle("push workspace produced"))?;
-            wi += 1;
-        }
-        for k in edited_keys.as_slice() {
-            produced
-                .try_push(
-                    alloc,
-                    ProducedRecord { key: *k, namespace: acme_ns, byte_len: avg_record_bytes },
-                )
-                .map_err(|_| oracle("push edited produced"))?;
-        }
-        // Also attempt 1 untrusted PublicOss write and 1 cross-org write!
-        let stray_pub = synth_key(workspace_seed ^ 0x1234, 99);
-        let stray_other = synth_key(workspace_seed ^ 0x5678, 99);
-        produced
-            .try_push(
-                alloc,
-                ProducedRecord {
-                    key: stray_pub,
-                    namespace: RecordNamespace::PublicOss,
-                    byte_len: avg_record_bytes,
-                },
-            )
-            .map_err(|_| oracle("push stray pub"))?;
-        produced
-            .try_push(
-                alloc,
-                ProducedRecord {
-                    key: stray_other,
-                    namespace: other_ns,
-                    byte_len: avg_record_bytes,
-                },
-            )
-            .map_err(|_| oracle("push stray other"))?;
-
-        let push_plan = LinearGuard::new(
-            match plant {
-                Some(p) => RemoteCasPlanner::plan_delta_push_planted(
-                    produced.as_slice(),
-                    &verified_bloom,
-                    pr_auth,
-                    alloc,
-                    Plant(p),
-                ),
-                None => RemoteCasPlanner::plan_delta_push(
-                    produced.as_slice(),
-                    &verified_bloom,
-                    pr_auth,
-                    alloc,
-                ),
-            }
-            .map_err(|_| oracle("plan_delta_push failed"))?,
-            move |p| p.free(alloc),
-        );
-
-        // Strict private/public namespace isolation on push:
-        for rec in push_plan.all_records() {
-            if rec.namespace != acme_ns {
-                return Err(oracle("untrusted PR pushed record outside its own OrgPrivate namespace"));
-            }
-        }
-        if push_plan.blocked_public_count() < PUBLIC_RECORDS + 1 {
-            return Err(oracle("untrusted PR failed to block PublicOss writes"));
-        }
-        if push_plan.blocked_cross_org_count() != 1 {
-            return Err(oracle("untrusted PR failed to block cross-org write"));
-        }
-
-        // Check that NO already-cached OrgPrivate record is re-pushed (catches SkipBloomDeltaFilter!).
-        if push_plan.all_records().len() > edited_count {
-            return Err(oracle("already-cached records were re-uploaded without Bloom delta filter"));
-        }
-
-        // 5. Verify Rule-74 fetched record trust boundary + SkipRecordDigestCheck control.
-        let mut sample_payload = [0u8; 48];
-        let mut bi = 0usize;
-        while bi < 48 {
-            sample_payload[bi] = u8::try_from((workspace_seed.wrapping_add(u64::try_from(bi).unwrap_or(0))) & 0xff).unwrap_or(0);
-            bi += 1;
-        }
-        let sample_key = blaze_ids::b3::hash(&sample_payload);
-        // Unsigned PublicOss MUST always fail.
-        if verify_fetched_record(
-            &sample_key,
-            RecordNamespace::PublicOss,
-            1024,
-            &sample_payload,
-            false,
-        )
-        .is_ok()
-        {
-            return Err(oracle("unsigned PublicOss record was accepted"));
-        }
-        if tamper_fetched {
-            let mut corrupted = sample_payload;
-            corrupted[0] ^= 0x80;
-            let res = match plant {
-                Some(p) => verify_fetched_record_planted(
-                    &sample_key,
-                    acme_ns,
-                    1024,
-                    &corrupted,
-                    true,
-                    Plant(p),
-                ),
-                None => verify_fetched_record(&sample_key, acme_ns, 1024, &corrupted, true),
-            };
-            if res.is_ok() {
-                return Err(oracle("tampered fetched record accepted without digest check"));
-            }
-        }
-
-        // 6. Drive the pipelined, overlapped RemoteCasSync state machine end-to-end and verify:
-        //    - parallel boot prefetch (`PrefetchBootIndex`)
-        //    - overlapped pull + immediate local compile + in-flight background push
-        //    - >98% fewer bytes transferred than full-store tarball restore + save!
-        let mut sync_cfg =
-            RemoteCasSyncConfig::try_new(Some("acme-ci")).map_err(|_| oracle("sync cfg"))?;
-        sync_cfg.flush_batch_threshold = 4; // exercise in-flight background push batches during 5..20 key PRs!
-        let mut sync = LinearGuard::new(
-            RemoteCasSync::start(sync_cfg, alloc).map_err(|_| oracle("start sync"))?,
-            move |s| s.free(alloc),
-        );
-
-        let boot_acts = LinearGuard::new(
-            sync.drain_actions(alloc).map_err(|_| oracle("drain boot"))?,
-            move |v| v.free(alloc),
-        );
-        if boot_acts.len() != 1
-            || !matches!(
-                boot_acts.as_slice()[0],
-                RemoteCasAction::PrefetchBootIndex { requires_oidc: true, .. }
-            )
-        {
-            return Err(oracle("RemoteCasSync failed to emit PrefetchBootIndex at boot"));
-        }
-
-        // Receive verified boot Bloom index + PGO.
-        match plant {
-            Some(p) => sync.on_boot_bloom_received_planted(bloom_wire.as_slice(), 3, alloc, Plant(p)),
-            None => sync.on_boot_bloom_received(bloom_wire.as_slice(), 3, alloc),
-        }
-        .map_err(|_| oracle("sync boot bloom"))?;
-        sync.on_boot_pgo_received(8192);
-
-        // Interleave key lookups, local compilations, and background delta pushes!
-        let mut step = 0usize;
-        let max_steps = pub_pull_hits.max(priv_pull_hits).max(edited_count);
-        while step < max_steps {
-            let now_ms = 4u64.saturating_add(u64::try_from(step).unwrap_or(0));
-            if step < pub_pull_hits {
-                let k = workspace_keys.as_slice()[step];
-                let res = match plant {
-                    Some(p) => sync.on_key_needed_planted(
-                        k,
-                        RecordNamespace::PublicOss,
-                        false,
-                        now_ms,
-                        alloc,
-                        Plant(p),
-                    ),
-                    None => sync.on_key_needed(k, RecordNamespace::PublicOss, false, now_ms, alloc),
-                }
-                .map_err(|_| oracle("pub on_key_needed"))?;
-                if res != KeyResolution::QueuedRemoteFetch {
-                    return Err(oracle("cached PublicOss key did not queue remote CDN fetch"));
-                }
-            }
-            if step < priv_pull_hits {
-                let k = workspace_keys.as_slice()[PUBLIC_RECORDS + step];
-                let res = match plant {
-                    Some(p) => sync.on_key_needed_planted(k, acme_ns, false, now_ms, alloc, Plant(p)),
-                    None => sync.on_key_needed(k, acme_ns, false, now_ms, alloc),
-                }
-                .map_err(|_| oracle("priv on_key_needed"))?;
-                if res != KeyResolution::QueuedRemoteFetch {
-                    return Err(oracle("cached OrgPrivate key did not queue remote batch fetch"));
-                }
-            }
-            if step < edited_count {
-                let new_k = edited_keys.as_slice()[step];
-                let res = sync
-                    .on_key_needed(new_k, acme_ns, false, now_ms, alloc)
-                    .map_err(|_| oracle("edited on_key_needed"))?;
-                // 0 ms wait: guaranteed miss compiles locally immediately while remote batches run!
-                if res != KeyResolution::CompileLocallyNow {
-                    // Only possible on astronomically rare (~1e-7) Bloom FP at 10k keys.
-                    let _ = sync.on_remote_miss();
-                }
-                // Local compile finishes -> immediately enqueue background delta push DURING build!
-                let push_res = match plant {
-                    Some(p) => sync.on_record_produced_planted(
-                        ProducedRecord { key: new_k, namespace: acme_ns, byte_len: avg_record_bytes },
-                        pr_auth,
-                        now_ms,
-                        alloc,
-                        Plant(p),
-                    ),
-                    None => sync.on_record_produced(
-                        ProducedRecord { key: new_k, namespace: acme_ns, byte_len: avg_record_bytes },
-                        pr_auth,
-                        now_ms,
-                        alloc,
-                    ),
-                }
-                .map_err(|_| oracle("on_record_produced"))?;
-                if push_res == PushEnqueueOutcome::BlockedByAuth {
-                    return Err(oracle("authorized OrgPrivate delta push was blocked"));
-                }
-            }
-            step += 1;
-        }
-
-        // Verify in-flight actions emitted BEFORE finish_build prove overlapped pull+compile+push!
-        let inflight_actions = LinearGuard::new(
-            sync.drain_actions(alloc).map_err(|_| oracle("drain inflight"))?,
-            move |v| v.free(alloc),
-        );
-        let mut saw_cdn = false;
-        let mut saw_priv_batch = false;
-        let mut saw_bg_push = false;
-        for act in inflight_actions.as_slice() {
-            match *act {
-                RemoteCasAction::FetchPublicCdn { key, .. } => {
-                    saw_cdn = true;
-                    let is_pub = workspace_keys.as_slice()[..pub_pull_hits]
-                        .iter()
-                        .any(|k| k == &key);
-                    if !is_pub {
-                        return Err(oracle("private OrgPrivate key leaked onto public CDN"));
-                    }
-                }
-                RemoteCasAction::FetchPrivateBatch { .. } => {
-                    saw_priv_batch = true;
-                }
-                RemoteCasAction::PushDeltaBatch { .. } => {
-                    saw_bg_push = true;
-                }
-                RemoteCasAction::PrefetchBootIndex { .. } => {}
-            }
-        }
-        if !saw_cdn || !saw_priv_batch || !saw_bg_push {
-            return Err(oracle("pipelined sync failed to overlap CDN, private batch, and background push"));
-        }
-        tape.reached("overlapped_pull_compile_push");
-
-        sync.finish_build(alloc).map_err(|_| oracle("finish_build"))?;
-        let tail_actions = LinearGuard::new(
-            sync.drain_actions(alloc).map_err(|_| oracle("drain tail"))?,
-            move |v| v.free(alloc),
-        );
-        let _ = tail_actions.len();
-
-        // Compare total Remote CAS bytes vs full-store tarball restore + save (>98% reduction!).
-        let full_store_bytes = u64::try_from(WORKSPACE_RECORDS)
-            .unwrap_or(10_000)
-            .saturating_mul(avg_record_bytes);
-        let full_tarball_restore_and_save = full_store_bytes.saturating_mul(2);
-
-        let pulled_bytes_est = u64::try_from(pub_pull_hits + priv_pull_hits)
-            .unwrap_or(0)
-            .saturating_mul(avg_record_bytes);
-        let cas_total_bytes = sync
-            .stats()
-            .bloom_bytes_fetched
-            .saturating_add(sync.stats().pgo_bytes_fetched)
-            .saturating_add(pulled_bytes_est)
-            .saturating_add(push_plan.delta_bytes());
-
-        // Strictly >98% fewer bytes transferred than full-store tarball restore/save (<2% of tarball).
-        if cas_total_bytes.saturating_mul(50) >= full_tarball_restore_and_save {
-            return Err(oracle("streaming CAS did not achieve >98% byte reduction vs full tarball"));
-        }
-        if push_plan.delta_bytes().saturating_mul(50) >= full_store_bytes {
-            return Err(oracle("delta push did not achieve >98% byte reduction vs full-store save"));
-        }
-
-        Ok(())
-    }
-
-    fn plant_from_tag(tag: &str) -> Option<RemoteCasPlant> {
-        match tag {
-            "none" => None,
-            "skip-record-digest" => Some(RemoteCasPlant::SkipRecordDigestCheck),
-            "leak-private-to-cdn" => Some(RemoteCasPlant::LeakPrivateKeyToPublicCdn),
-            "skip-bloom-delta" => Some(RemoteCasPlant::SkipBloomDeltaFilter),
-            "skip-bloom-trailer" => Some(RemoteCasPlant::SkipBloomTrailerVerify),
-            _ => panic!("unknown RemoteCasPlant tag"),
-        }
-    }
-
-    fn dst_tagged(tape: &Tape, tag: &'static str) -> Result<(), Broke> {
-        remote_cas_dst_case(tape, plant_from_tag(tag))
-    }
-
-    /// The invariant: across 256 deterministic seeds of a 10,000-record workspace with 5..=20-key
-    /// PR edits, the streaming Remote CAS core guarantees 0% Bloom false negatives, monotone
-    /// join-semilattice union laws, strict PublicOss/OrgPrivate isolation, overlapped boot+pull+
-    /// compile+background-push execution, >98% fewer bytes transferred than full-store tarballs,
-    /// and zero leaked allocations.
-    #[test]
-    fn remote_cas_256_seed_workspace_streaming_and_pipelined_dst() {
-        let cfg = Config::cases(256).must_reach(&[
-            "tamper_fetched_record",
-            "tamper_bloom_wire",
-            "overlapped_pull_compile_push",
-        ]);
-        blaze_sim::check(cfg, |tape| remote_cas_dst_case(tape, None));
-    }
-
-    #[test]
-    fn the_oracle_catches_remote_cas_skip_record_digest_check() {
-        blaze_sim::control(
-            Config::cases(256),
-            "none",
-            "skip-record-digest",
-            "tampered fetched record accepted without digest check",
-            dst_tagged,
-        );
-    }
-
-    #[test]
-    fn the_oracle_catches_remote_cas_leak_private_key_to_public_cdn() {
-        blaze_sim::control(
-            Config::cases(256),
-            "none",
-            "leak-private-to-cdn",
-            "private OrgPrivate key leaked onto public CDN",
-            dst_tagged,
-        );
-    }
-
-    #[test]
-    fn the_oracle_catches_remote_cas_skip_bloom_delta_filter() {
-        blaze_sim::control(
-            Config::cases(256),
-            "none",
-            "skip-bloom-delta",
-            "already-cached records were re-uploaded without Bloom delta filter",
-            dst_tagged,
-        );
-    }
-
-    #[test]
-    fn the_oracle_catches_remote_cas_skip_bloom_trailer_verify() {
-        blaze_sim::control(
-            Config::cases(256),
-            "none",
-            "skip-bloom-trailer",
-            "tampered Bloom have-index accepted without trailer check",
-            dst_tagged,
-        );
     }
 }

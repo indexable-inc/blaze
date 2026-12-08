@@ -48,6 +48,7 @@ blaze-semver.workspace = true
 blaze-lex.workspace = true
 
 [dev-dependencies]
+blaze-pqc.workspace = true
 # The simulation: `check` and `control`.
 blaze-sim.workspace = true
 # The tests' git packs: their trailers and index checksums.
