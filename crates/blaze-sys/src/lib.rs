@@ -99,6 +99,7 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
 mod errno;
 #[macro_use]
 mod flags;
+pub mod bulk_io;
 pub mod cpu;
 pub mod effects;
 pub mod fs_watch;

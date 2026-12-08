@@ -652,6 +652,14 @@ impl fmt::Display for Phases {
             memory_line(f, "by the first chunk", calls)?;
         }
         memory_line(f, "by the profile", &blaze_mem::syscalls::snapshot())?;
+        let bulk = crate::source_io::workspace_bulk_stats();
+        if (bulk.fixed_reads | bulk.fixed_writes | bulk.mmap_ro_maps | bulk.short_io_retries) != 0 {
+            writeln!(
+                f,
+                "bulk_io      fixed_reads={} fixed_writes={} mmap_ro_maps={} short_io_retries={}",
+                bulk.fixed_reads, bulk.fixed_writes, bulk.mmap_ro_maps, bulk.short_io_retries,
+            )?;
+        }
         held_line(f, &tag_snap)
     }
 }

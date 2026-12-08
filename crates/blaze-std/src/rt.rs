@@ -1920,7 +1920,7 @@ impl NativeRootDir {
     }
 
     /// Returns the already-pinned root directory descriptor when the root existed at world open.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn opened_fd(&self) -> Option<blaze_sys::Fd> {
         self.opened.get().map(|opened| opened.fd.fd())
     }
