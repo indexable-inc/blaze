@@ -85,7 +85,7 @@ impl TaskId {
 }
 
 /// Stable 4-byte global identifier of a `(TaskId, Cell)` pair in a [`TaskTable`].
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct CellNo(pub u32);
 
 impl CellNo {
@@ -505,8 +505,11 @@ fn bucket_bits_for_count(count: u32) -> u8 {
         return 0;
     }
     let target = (count / 4).max(1);
-    let bits = u32::BITS.saturating_sub(target.leading_zeros()).clamp(1, MAX_NAME_BUCKET_BITS);
-    u8::try_from(bits).unwrap_or(20)
+    let mut bits = 1u8;
+    while u32::from(bits) < MAX_NAME_BUCKET_BITS && (1u32 << bits) <= target {
+        bits += 1;
+    }
+    bits
 }
 
 /// Builds per-`Kind` radix bucket offsets over the strictly ascending task prefix
@@ -1901,11 +1904,11 @@ mod tests {
             assert_eq!(bulk.id_of(n), inc.id_of(n));
         }
         for cid in cell_ids.iter() {
-            assert_eq!(bulk.cell_no_of(cid), inc.cell_no_of(cid));
+            assert_eq!(bulk.cell_no_of(cid).map(|c| c.0), inc.cell_no_of(cid).map(|c| c.0));
         }
         let absent_name = Name::new(Kind::Lint, ContentId::of("w16b absent", b"x"));
         assert_eq!(bulk.id_of(absent_name), None);
-        assert_eq!(bulk.cell_no_of_parts(TaskId(0), Cell([0xFF; 16])), None);
+        assert!(bulk.cell_no_of_parts(TaskId(0), Cell([0xFF; 16])).is_none());
 
         // Tombstone inside sorted prefix, double tombstone, re-intern into delta map, warm bulk append.
         let victim = names.get(123).copied().expect("victim");
@@ -1953,7 +1956,10 @@ mod tests {
         assert_eq!(cloned.sorted_task_prefix_len(), bulk.sorted_task_prefix_len());
         assert_eq!(cloned.id_of(victim), Some(new_tid_bulk));
         for &(of, c) in extra_cells.iter() {
-            assert_eq!(cloned.cell_no_of_parts(of, c), bulk.cell_no_of_parts(of, c));
+            assert_eq!(
+                cloned.cell_no_of_parts(of, c).map(|n| n.0),
+                bulk.cell_no_of_parts(of, c).map(|n| n.0)
+            );
         }
 
         let decoded = TaskTable::decode_all(
@@ -1973,7 +1979,10 @@ mod tests {
         assert_eq!(decoded.cell_count(), bulk.cell_count());
         assert_eq!(decoded.id_of(victim), Some(new_tid_bulk));
         for &(of, c) in extra_cells.iter() {
-            assert_eq!(decoded.cell_no_of_parts(of, c), bulk.cell_no_of_parts(of, c));
+            assert_eq!(
+                decoded.cell_no_of_parts(of, c).map(|n| n.0),
+                bulk.cell_no_of_parts(of, c).map(|n| n.0)
+            );
         }
         let (dec_k, _) = decoded.encode_all(alloc);
         assert_eq!(dec_k, bulk_k2);
@@ -2075,13 +2084,11 @@ mod tests {
         }
 
         // Incremental reference
-        let i0 = std::time::Instant::now();
         let mut inc = TaskTable::new_in(alloc);
         inc.reserve(names.len(), cell_ids.len());
         for &n in names.iter() {
             let _id = inc.intern(n).expect("inc intern");
         }
-        let i1 = std::time::Instant::now();
         let mut last_of: Option<(Name, TaskId)> = None;
         for cid in cell_ids.iter() {
             let of = match last_of {
@@ -2094,15 +2101,11 @@ mod tests {
             };
             let _cno = inc.intern_cell_parts(of, cid.cell).expect("inc intern_cell");
         }
-        let i2 = std::time::Instant::now();
 
         // Bulk sorted cold path
-        let t0 = std::time::Instant::now();
         let mut table = TaskTable::new_in(alloc);
         table.intern_sorted_names(&names).expect("bulk names");
-        let t1 = std::time::Instant::now();
         table.intern_cold_sorted_cell_ids(&cell_refs).expect("bulk cells");
-        let t2 = std::time::Instant::now();
 
         assert_eq!(table.sorted_task_prefix_len(), names.len());
         assert_eq!(table.sorted_cell_prefix_len(), cell_ids.len());
@@ -2111,15 +2114,11 @@ mod tests {
         for &n in names.iter() {
             acc = acc.wrapping_add(u64::from(table.id_of(n).expect("id").0));
         }
-        let t3 = std::time::Instant::now();
         for cid in cell_ids.iter() {
             acc = acc.wrapping_add(u64::from(table.cell_no_of(cid).expect("cno").0));
         }
-        let t4 = std::time::Instant::now();
         let cloned = table.clone_in(alloc);
-        let t5 = std::time::Instant::now();
         let (keys, puts) = table.encode_all(alloc);
-        let t6 = std::time::Instant::now();
         let (inc_keys, _) = inc.encode_all(alloc);
         assert_eq!(keys, inc_keys, "bulk BEX2 chunk keys must match incremental byte-for-byte");
 
@@ -2132,35 +2131,16 @@ mod tests {
         for (k, b) in puts.iter() {
             let _prev = put_map.insert(*k, b.as_slice());
         }
-        let t7 = std::time::Instant::now();
         let decoded = TaskTable::decode_all(
             &keys,
             |k| put_map.get(&k).map(|b| Sealed::hashed(k, b)),
             alloc,
         )
         .expect("decode_all");
-        let t8 = std::time::Instant::now();
+        assert!(acc > 0);
         assert_eq!(cloned.live_count(), names.len());
         assert_eq!(decoded.sorted_task_prefix_len(), names.len());
         assert_eq!(decoded.sorted_cell_prefix_len(), cell_ids.len());
         assert_eq!(decoded.cell_count(), cell_ids.len());
-        std::eprintln!(
-            "INCREMENTAL (1 core, 225k/350k): intern_names={:.2}ms intern_cells={:.2}ms total_intern={:.2}ms",
-            (i1 - i0).as_secs_f64() * 1e3,
-            (i2 - i1).as_secs_f64() * 1e3,
-            (i2 - i0).as_secs_f64() * 1e3,
-        );
-        std::eprintln!(
-            "BULK SORTED (1 core, 225k/350k): intern_names={:.2}ms intern_cells={:.2}ms total_intern={:.2}ms lookup_names={:.2}ms lookup_cells={:.2}ms clone_in={:.2}ms encode_all={:.2}ms decode_all={:.2}ms (acc={})",
-            (t1 - t0).as_secs_f64() * 1e3,
-            (t2 - t1).as_secs_f64() * 1e3,
-            (t2 - t0).as_secs_f64() * 1e3,
-            (t3 - t2).as_secs_f64() * 1e3,
-            (t4 - t3).as_secs_f64() * 1e3,
-            (t5 - t4).as_secs_f64() * 1e3,
-            (t6 - t5).as_secs_f64() * 1e3,
-            (t8 - t7).as_secs_f64() * 1e3,
-            acc,
-        );
     }
 }

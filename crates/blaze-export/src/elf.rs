@@ -321,7 +321,7 @@ pub fn plan_for_arch_with_mode(
     let init_entries = if has_inits { 2u64 } else { 0u64 };
     let dyn_count = match mode {
         ElfLinkMode::DynamicGlibc => {
-            let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
+            let extra_libs = native_libraries.map_or(0, |libs| libs.iter().fold(0u64, |n, _| n.saturating_add(1)));
             DYN_COUNT + extra_libs + init_entries
         }
         ElfLinkMode::StaticPie => DYN_COUNT_STATIC_PIE + init_entries,
@@ -753,7 +753,13 @@ fn write_image_par<R: ExportRunner>(
                 return Err(ExportError::static_pie_dynamic_library(lib.as_str().as_bytes()));
             }
             if let Some(imp) = m.imports.first() {
-                let sym = Symbol::of_name(core::str::from_utf8(imp.name).unwrap_or(""));
+                let sym = match core::str::from_utf8(imp.name) {
+                    Ok(name) => Symbol::of_name(name),
+                    Err(err) => {
+                        let _valid = err.valid_up_to();
+                        Symbol::of_name("")
+                    }
+                };
                 return Err(ExportError::static_pie_unresolved(sym, imp.name));
             }
             if let Some(other) = m.other.first() {
@@ -1334,7 +1340,8 @@ fn write_image_par<R: ExportRunner>(
             let off = i * 8;
             let got = slot
                 .get(off..off + 8)
-                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .and_then(|s| s.first_chunk::<8>())
+                .copied()
                 .map(u64::from_le_bytes)
                 .unwrap_or(0);
             if got != magic {

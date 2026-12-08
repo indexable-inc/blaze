@@ -110,7 +110,7 @@ pub struct Profile<'p> {
 }
 
 /// Linux ELF64 executable linking mode.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ElfLinkMode {
     /// Dynamic PIE (`PT_INTERP`, `DT_NEEDED` for `libc.so.6`/`libm.so.6`/`libgcc_s.so.1`,
     /// entered through glibc `__libc_start_main`). Default, preserving existing behavior.

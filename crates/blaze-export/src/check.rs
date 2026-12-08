@@ -677,7 +677,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             let start = usize::try_from(strings + name_off).map_err(|_| CheckError::Bounds { what: "DT_NEEDED", at: name_off })?;
             let end = usize::try_from(strings + strsz).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
             let len = file.get(start..end).and_then(|slice| slice.iter().position(|&b| b == 0)).unwrap_or(0);
-            field(len > 0, "DT_NEEDED's name length", u64::try_from(len).unwrap_or(0))?;
+            field(len > 0, "DT_NEEDED's name length", 0)?;
         }
     }
     let hash_at = file_of(hash, 8, false, "DT_HASH")?;

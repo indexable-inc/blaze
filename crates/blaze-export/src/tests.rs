@@ -4027,14 +4027,8 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         // It verifies empty_start == empty_end != 0, iterates start..end calling one() + two(), and exits 42!
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let mut name = FixedString::<64>::new();
-            write!(&mut name, "blaze_linkme_e2e_{}", std::process::id()).unwrap();
-            let path = std::env::temp_dir().join(name.as_str());
-            std::fs::write(&path, &mac_out_a[..]).expect("write macho");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
-            let status = std::process::Command::new(&path).status().expect("spawn linkme Mach-O binary");
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(status.code(), Some(42), "Mach-O distributed slice binary must call one()(10) + two()(32) = 42");
+            let code = run_exported_binary("blaze_linkme_e2e", &mac_out_a[..], &[], false);
+            assert_eq!(code, 42, "Mach-O distributed slice binary must call one()(10) + two()(32) = 42");
         }
 
         // ---- 3. Empty distributed slice (0 elements, plain `export`) on BOTH platforms ----
@@ -4067,14 +4061,8 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         assert_eq!(check::macho(&empty_mac).expect("check::macho empty slice").binds, 0);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let mut name = FixedString::<64>::new();
-            write!(&mut name, "blaze_linkme_empty_e2e_{}", std::process::id()).unwrap();
-            let path = std::env::temp_dir().join(name.as_str());
-            std::fs::write(&path, &empty_mac[..]).expect("write empty macho");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
-            let status = std::process::Command::new(&path).status().expect("spawn empty linkme Mach-O binary");
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(status.code(), Some(0), "empty Mach-O distributed slice binary must iterate 0 elements and exit 0");
+            let code = run_exported_binary("blaze_linkme_empty_e2e", &empty_mac[..], &[], false);
+            assert_eq!(code, 0, "empty Mach-O distributed slice binary must iterate 0 elements and exit 0");
         }
 
         // ---- 4. Refusals ----
@@ -4976,42 +4964,54 @@ fn assert_elf_headers_zero_interp_zero_needed(bytes: &[u8]) -> (u64, u64) {
     (rela_vaddr, rela_len)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn run_static_pie_linux_a64(tag: &str, elf_bytes: &[u8], args: &[&str]) -> i32 {
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+fn run_exported_binary(tag: &str, bin_bytes: &[u8], args: &[&str], verify_static_pie_readelf: bool) -> i32 {
     let mut name = FixedString::<96>::new();
-    if let Err(err) = write!(&mut name, "w16c-test-{tag}-{}", std::process::id()) {
+    if let Err(err) = write!(&mut name, "{tag}-{}", std::process::id()) {
         panic!("format temp filename: {err}");
     }
     let path = std::env::temp_dir().join(name.as_str());
-    if let Err(err) = std::fs::write(&path, elf_bytes) {
-        panic!("write static-PIE ELF: {err}");
+    if let Err(err) = std::fs::write(&path, bin_bytes) {
+        panic!("write exported binary: {err}");
     }
     if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
-        panic!("chmod static-PIE ELF: {err}");
+        panic!("chmod exported binary: {err}");
     }
-    // Cross-check with system `readelf -l -d` when installed on PATH.
-    if let Ok(readelf) = std::process::Command::new("readelf").args(["-l", "-d"]).arg(&path).output()
-        && readelf.status.success()
-    {
-        let text = core::str::from_utf8(&readelf.stdout).unwrap_or("");
-        assert!(!text.contains("INTERP"), "readelf -l must report ZERO PT_INTERP:\n{text}");
-        assert!(!text.contains("(NEEDED)"), "readelf -d must report ZERO DT_NEEDED:\n{text}");
-        assert!(text.contains("R_AARCH64") || text.contains("(RELA)") || text.contains("PIE"), "readelf -l -d must recognize PIE:\n{text}");
-    }
-    let status = match std::process::Command::new(&path).args(args).status() {
-        Ok(s) => s,
-        Err(err) => {
-            let rm_res = std::fs::remove_file(&path);
-            panic!("exec static-PIE ELF failed: {err} (cleanup={rm_res:?})");
+    if verify_static_pie_readelf {
+        // Cross-check with system `readelf -l -d` when installed on PATH.
+        if let Ok(readelf) = std::process::Command::new("readelf").args(["-l", "-d"]).arg(&path).output()
+            && readelf.status.success()
+        {
+            let text = core::str::from_utf8(&readelf.stdout).unwrap_or("");
+            assert!(!text.contains("INTERP"), "readelf -l must report ZERO PT_INTERP:\n{text}");
+            assert!(!text.contains("(NEEDED)"), "readelf -d must report ZERO DT_NEEDED:\n{text}");
+            assert!(
+                text.contains("R_AARCH64") || text.contains("(RELA)") || text.contains("PIE"),
+                "readelf -l -d must recognize PIE:\n{text}"
+            );
         }
+    }
+    let status = std::process::Command::new(&path).args(args).status();
+    let rm_res = std::fs::remove_file(&path);
+    let status = match status {
+        Ok(s) => s,
+        Err(err) => panic!("exec exported binary failed: {err} (cleanup={rm_res:?})"),
     };
-    if let Err(err) = std::fs::remove_file(&path) {
-        panic!("cleanup temp static-PIE ELF: {err}");
+    if let Err(err) = rm_res {
+        panic!("cleanup temp exported binary: {err}");
     }
     match status.code() {
         Some(code) => code,
-        None => panic!("static-PIE ELF terminated by signal: {status:?}"),
+        None => panic!("exported binary terminated by signal: {status:?}"),
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn run_static_pie_linux_a64(tag: &str, elf_bytes: &[u8], args: &[&str]) -> i32 {
+    run_exported_binary(tag, elf_bytes, args, true)
 }
 
 /// End-to-end AArch64 static-PIE ELF proof:
