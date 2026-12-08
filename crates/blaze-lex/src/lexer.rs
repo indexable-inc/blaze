@@ -2,9 +2,8 @@
 //! input (rule 4), from a port of its `Cursor` that steps by byte offsets and takes its runs by
 //! mask.
 //!
-//! What is fast: identifier, whitespace and digit runs by the classifier's masks and
-//! `trailing_ones`, a 64-byte block classified once as the cursor reaches it; line comments,
-//! strings, raw strings and block comments by byte search for the only bytes that can end them
+//! Identifier, whitespace and digit runs use the shared byte scanner, as do line comments,
+//! strings, raw strings and block comments searching for the only bytes that can end them
 //! (`\n`; `"` and `\`; `"`; `/` and `*`). What stays a character at a time, exactly as
 //! rustc_lexer has it: numeric bases and exponents, lifetimes against characters, prefixes, and
 //! every non-ASCII character, which calls the same `blaze_unicode` tables rustc_lexer does.
@@ -13,10 +12,11 @@ use core::simd::Simd;
 use core::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 
 use blaze_int::Int;
-use blaze_memchr::{memchr, memchr2, memmem, memrchr};
+use blaze_memchr::simd::{self, scalar_oracle};
+use blaze_memchr::{memchr, memmem, memrchr};
 
 use crate::Cpu;
-use crate::classify::{RUN_DIGITS, RUN_IDENT, RUN_SPACE, Runs, select_at};
+use crate::cpu::Path;
 
 /// The first-byte table `advance_token` dispatches through, and the `char` match it replaced
 /// (the tests' reference).
@@ -192,12 +192,19 @@ fn is_emoji(c: char) -> bool {
 /// The end of a double-quoted string whose opening quote ends at `from`: the offset after its
 /// closing quote, or `None` when the text ends first. rustc_lexer's rule: a `\` followed by `\`
 /// or `"` takes that byte with it.
-pub(crate) fn quoted_end(bytes: &[u8], from: usize, plant: Plant) -> Option<usize> {
+pub(crate) fn quoted_end(cpu: Cpu, bytes: &[u8], from: usize, plant: Plant) -> Option<usize> {
     let mut at = from;
     loop {
-        let found = at + memchr2(b'"', b'\\', bytes.get(at..)?)?;
-        at = found + 1;
-        if bytes[found] == b'"' {
+        let rest = bytes.get(at..)?;
+        let found = if cpu.path == Path::Scalar {
+            scalar_oracle::find_string_or_escape(rest, b'"')
+        } else {
+            simd::find_string_or_escape(rest, b'"')
+        };
+        // The scanner returns rest.len() when there is no quote or escape, so this returns None.
+        let &byte = rest.get(found)?;
+        at += found + 1;
+        if byte == b'"' {
             return Some(at);
         }
         if plant == Plant::EscapedQuoteAtBlockEnd && at % 64 == 0 {
@@ -212,25 +219,35 @@ pub(crate) fn quoted_end(bytes: &[u8], from: usize, plant: Plant) -> Option<usiz
 /// The end of a block comment whose `/*` ends at `from`, and whether it closed: nested `/*`
 /// and `*/` counted as rustc_lexer counts them, a character at a time, which only `/` and `*`
 /// can change (no other character's bytes hold either).
-pub(crate) fn block_comment_end(bytes: &[u8], from: usize) -> (usize, bool) {
+pub(crate) fn block_comment_end(cpu: Cpu, bytes: &[u8], from: usize) -> (usize, bool) {
     let mut depth = 1usize;
     let mut at = from;
     loop {
-        let Some(found) = bytes.get(at..).and_then(|rest| memchr2(b'/', b'*', rest)) else {
+        let found = bytes.get(at..).and_then(|rest| {
+            if cpu.path == Path::Scalar {
+                scalar_oracle::find_byte2(rest, b'/', b'*')
+            } else {
+                simd::find_byte2(rest, b'/', b'*')
+            }
+        });
+        let Some(found) = found else {
             return (bytes.len(), false);
         };
         let found = at + found;
         at = found + 1;
-        let next = bytes.get(at).copied();
-        if bytes[found] == b'/' && next == Some(b'*') {
-            at += 1;
-            depth += 1;
-        } else if bytes[found] == b'*' && next == Some(b'/') {
-            at += 1;
-            depth -= 1;
-            if depth == 0 {
-                return (at, true);
+        match (bytes.get(found), bytes.get(at)) {
+            (Some(b'/'), Some(b'*')) => {
+                at += 1;
+                depth += 1;
             }
+            (Some(b'*'), Some(b'/')) => {
+                at += 1;
+                depth -= 1;
+                if depth == 0 {
+                    return (at, true);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -245,14 +262,11 @@ pub(crate) struct Cursor<'a> {
     frontmatter: bool,
     cpu: Cpu,
     plant: Plant,
-    /// The block whose run masks `runs` holds, by index; `usize::MAX` for none yet.
-    block: usize,
-    runs: [u64; 3],
 }
 
 impl<'a> Cursor<'a> {
     pub(crate) fn new(text: &'a str, pos: usize, frontmatter: bool, cpu: Cpu, plant: Plant) -> Self {
-        Cursor { text, bytes: text.as_bytes(), pos, start: pos, frontmatter, cpu, plant, block: usize::MAX, runs: [0; 3] }
+        Cursor { text, bytes: text.as_bytes(), pos, start: pos, frontmatter, cpu, plant }
     }
 
     pub(crate) fn pos(&self) -> usize {
@@ -323,49 +337,17 @@ impl<'a> Cursor<'a> {
     }
 
     fn eat_until(&mut self, byte: u8) {
-        self.pos = match memchr(byte, &self.bytes[self.pos..]) {
-            Some(index) => self.pos + index,
-            None => self.bytes.len(),
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        let found = if self.cpu.path == Path::Scalar {
+            scalar_oracle::find_byte(rest, byte)
+        } else {
+            simd::find_byte(rest, byte)
         };
+        self.pos = found.map_or(self.bytes.len(), |index| self.pos + index);
     }
 
     fn starts_with(&self, prefix: &[u8]) -> bool {
         self.bytes[self.pos..].starts_with(prefix)
-    }
-
-    /// Past the run of bytes of run class `class` at the cursor: whole 64-byte blocks of masks,
-    /// `trailing_ones` of each from the cursor's lane.
-    #[inline(always)]
-    fn run(&mut self, class: usize) {
-        // The scalar twin tests each byte once, as rustc_lexer does: its masks would be three
-        // predicates on each of 64 bytes per block, for a run of a few.
-        if self.cpu.path == crate::cpu::Path::Scalar {
-            let holds = |byte: u8| match class {
-                RUN_IDENT => byte.is_ascii_alphanumeric() || byte == b'_',
-                RUN_SPACE => matches!(byte, b'\t' | b'\n' | 0x0B | 0x0C | b'\r' | b' '),
-                _ => byte.is_ascii_digit() || byte == b'_',
-            };
-            while self.bytes.get(self.pos).is_some_and(|&byte| holds(byte)) {
-                self.pos += 1;
-            }
-            return;
-        }
-        loop {
-            if self.pos >= self.bytes.len() {
-                return;
-            }
-            let block = self.pos / 64;
-            let lane = self.pos % 64;
-            if block != self.block {
-                self.runs = select_at::<Runs, 3>(self.cpu, self.bytes, block * 64);
-                self.block = block;
-            }
-            let ran = (self.runs[class] >> lane).trailing_ones().widen_to::<usize>();
-            self.pos += ran;
-            if ran < 64 - lane {
-                return;
-            }
-        }
     }
 
     /// `eat_while(is_id_continue)`: ASCII by mask, then a character at a time past each
@@ -373,7 +355,12 @@ impl<'a> Cursor<'a> {
     #[inline(always)]
     fn eat_id_continue(&mut self) {
         loop {
-            self.run(RUN_IDENT);
+            let rest = self.bytes.get(self.pos..).unwrap_or_default();
+            self.pos += if self.cpu.path == Path::Scalar {
+                scalar_oracle::scan_ascii_ident_continue(rest)
+            } else {
+                simd::scan_ascii_ident_continue(rest)
+            };
             match self.bytes.get(self.pos) {
                 Some(&byte) if byte >= 0x80 => {
                     let c = self.first();
@@ -472,14 +459,19 @@ impl<'a> Cursor<'a> {
             (Some(b'*'), next) if !matches!(next, Some(b'*' | b'/')) => Some(DocStyle::Outer),
             _ => None,
         };
-        let (end, terminated) = block_comment_end(self.bytes, self.pos);
+        let (end, terminated) = block_comment_end(self.cpu, self.bytes, self.pos);
         self.pos = end;
         TokenKind::BlockComment { doc_style, terminated }
     }
 
     fn whitespace(&mut self) -> TokenKind {
         loop {
-            self.run(RUN_SPACE);
+            let rest = self.bytes.get(self.pos..).unwrap_or_default();
+            self.pos += if self.cpu.path == Path::Scalar {
+                scalar_oracle::skip_ascii_whitespace(rest)
+            } else {
+                simd::skip_ascii_whitespace(rest)
+            };
             match self.bytes.get(self.pos) {
                 Some(&byte) if byte >= 0x80 => {
                     let c = self.first();
@@ -676,7 +668,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn double_quoted_string(&mut self) -> bool {
-        match quoted_end(self.bytes, self.pos, self.plant) {
+        match quoted_end(self.cpu, self.bytes, self.pos, self.plant) {
             Some(end) => {
                 self.pos = end;
                 true
@@ -697,7 +689,7 @@ impl<'a> Cursor<'a> {
         let n_start_hashes = match self.bytes.get(self.pos) {
             Some(&b'#') => match self.bytes.get(self.pos + 1) {
                 Some(&b'#') => {
-                    let n = count_hashes_simd(&self.bytes[self.pos..], usize::MAX);
+                    let n = simd::count_leading_byte(self.bytes.get(self.pos..)?, b'#', usize::MAX);
                     self.pos += n;
                     n
                 }
@@ -740,7 +732,7 @@ impl<'a> Cursor<'a> {
                 return None;
             }
             self.pos += 1;
-            let matched = count_hashes_simd(&self.bytes[self.pos..], n_start_hashes);
+            let matched = simd::count_leading_byte(self.bytes.get(self.pos..)?, b'#', n_start_hashes);
             self.pos += matched;
             if matched == n_start_hashes {
                 return u8::try_from(n_start_hashes).ok();
@@ -776,9 +768,14 @@ impl<'a> Cursor<'a> {
 
     /// Digits and `_` by mask; whether any was a digit.
     fn eat_decimal_digits(&mut self) -> bool {
-        let from = self.pos;
-        self.run(RUN_DIGITS);
-        self.bytes[from..self.pos].iter().any(u8::is_ascii_digit)
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        let digits = if self.cpu.path == Path::Scalar {
+            scalar_oracle::scan_ascii_digits_or_underscore(rest)
+        } else {
+            simd::scan_ascii_digits_or_underscore(rest)
+        };
+        self.pos += digits;
+        rest.get(..digits).is_some_and(|run| run.iter().any(u8::is_ascii_digit))
     }
 
     fn eat_hexadecimal_digits(&mut self) -> bool {
@@ -878,37 +875,6 @@ const HEX_BYTE: [u8; 256] = {
     }
     table
 };
-
-/// Counts consecutive `#` bytes at the start of `bytes`, up to `limit`, using 16-byte SIMD and
-/// 8-byte SWAR chunk skipping.
-#[inline]
-fn count_hashes_simd(bytes: &[u8], limit: usize) -> usize {
-    let max = bytes.len().min(limit);
-    let mut i = 0;
-    let hashes = Simd::<u8, 16>::splat(b'#');
-    while i + 16 <= max {
-        let v = Simd::<u8, 16>::from_slice(&bytes[i..i + 16]);
-        let eq = v.simd_eq(hashes);
-        if eq.all() {
-            i += 16;
-        } else {
-            return i + eq.to_bitmask().trailing_ones().widen_to::<usize>();
-        }
-    }
-    if i + 8 <= max {
-        let chunk: [u8; 8] = bytes[i..i + 8].try_into().expect("8 bytes");
-        let diff = u64::from_le_bytes(chunk) ^ u64::from_ne_bytes([b'#'; 8]);
-        if diff == 0 {
-            i += 8;
-        } else {
-            return i + (diff.trailing_zeros() >> 3).widen_to::<usize>();
-        }
-    }
-    while i < max && bytes[i] == b'#' {
-        i += 1;
-    }
-    i
-}
 
 #[derive(Clone, Copy)]
 enum Prefix {

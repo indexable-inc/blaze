@@ -219,8 +219,8 @@ impl core::error::Error for Error {}
 /// characters (bytes that do not continue a UTF-8 sequence).
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
     let before = &text[..at.min(text.len())];
-    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
+    let line_start = blaze_memchr::simd::rfind_byte(before, b'\n').map_or(0, |i| i + 1);
+    let line = 1 + blaze_memchr::simd::count_newlines(before);
     let col = 1 + before[line_start..].iter().filter(|&&b| b & 0xC0 != 0x80).count();
     (line, col)
 }
