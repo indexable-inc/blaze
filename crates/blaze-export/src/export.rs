@@ -18,8 +18,8 @@ use blaze_tier::record::{
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
 use crate::input::{
-    DEFAULT_PRODUCER, Data, DataPlace, Entry, InitStatic, Panic, Platform, Profile, RecordFunction,
-    RecordsProgramIn, SectionStatic, Tier,
+    DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
+    RecordFunction, RecordsProgramIn, SectionStatic, Tier,
 };
 use crate::layout::{
     DeltaPlan, DeltaSlotRelocError, InitPlan, Laid, Member, PatchOutcome, PatchSkipReason, PatchedSlot,
@@ -29,7 +29,7 @@ use crate::layout::{
 };
 use crate::native_merge::{self, MergeError};
 use crate::par::{ExportLinkTimes, ExportRunner, SequentialExportRunner};
-use crate::start::{main_of, start, tls_init_only};
+use crate::start::{main_of, start_with_mode, tls_init_only};
 use crate::{elf, macho};
 
 /// What a panic does in the exported file, said in its report. Unwind tables are written under
@@ -282,6 +282,19 @@ pub fn export_records<'a>(program: &RecordsProgramIn<'_>, platform: Platform, ou
     export_records_par(program, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
 }
 
+/// Exports `program` (`bzcode10`) for `platform` under Linux ELF link mode `link_mode`
+/// ([`ElfLinkMode::DynamicGlibc`] or [`ElfLinkMode::StaticPie`]).
+pub fn export_records_with_link_mode<'a>(
+    program: &RecordsProgramIn<'_>,
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<Exported, ExportError> {
+    export_records_par_with_link_mode(program, &[], platform, link_mode, out, alloc, &SequentialExportRunner)
+        .map(|(exported, _)| exported)
+}
+
 /// Exports `program` (`bzcode10`) for `platform` with custom `#[link_section]` statics (`sections`).
 pub fn export_records_with_sections<'a>(
     program: &RecordsProgramIn<'_>,
@@ -346,7 +359,25 @@ pub fn export_records_par<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, &[], platform, out, false, None, None, runner)
+            export_records_par_inner(program, &[], platform, ElfLinkMode::DynamicGlibc, out, false, None, None, runner)
+                .map(|(exported, times, _)| (exported, times))
+        })
+    }
+}
+
+/// Parallel [`export_records_with_link_mode`] with optional custom `#[link_section]` statics.
+pub fn export_records_par_with_link_mode<'a, R: ExportRunner>(
+    program: &RecordsProgramIn<'_>,
+    sections: &[SectionStatic<'_>],
+    platform: Platform,
+    link_mode: ElfLinkMode,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_inner(program, sections, platform, link_mode, out, false, None, None, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -363,7 +394,7 @@ pub fn export_records_par_with_sections<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, sections, platform, out, false, None, None, runner)
+            export_records_par_inner(program, sections, platform, ElfLinkMode::DynamicGlibc, out, false, None, None, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -380,7 +411,7 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, &[], platform, out, true, None, None, runner)
+            export_records_par_inner(program, &[], platform, ElfLinkMode::DynamicGlibc, out, true, None, None, runner)
         })
     }
 }
@@ -399,16 +430,28 @@ pub(crate) fn export_padded(
 ) -> Result<(), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_inner(program, sections, platform, out, false, None, Some(capture), &SequentialExportRunner)
-                .map(|_| ())
+            export_records_par_inner(
+                program,
+                sections,
+                platform,
+                ElfLinkMode::DynamicGlibc,
+                out,
+                false,
+                None,
+                Some(capture),
+                &SequentialExportRunner,
+            )
+            .map(|_| ())
         })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_records_par_inner<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
     platform: Platform,
+    link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
     capture_slots: bool,
     raw_record_digests: Option<&[[u8; 32]]>,
@@ -416,6 +459,9 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
+    if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
+        return Err(ExportError::StaticPieUnsupportedPlatform { platform });
+    }
     let producer = program.producer.unwrap_or(DEFAULT_PRODUCER);
     if producer.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "producer string" });
@@ -440,7 +486,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
     {
         return Err(ExportError::BootstrapInitNotPlaced { symbol });
     }
-    let start = LinearGuard::new(start(program.entry, program.tls, platform)?, move |s| {
+    let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
         with alloc = alloc { s.free() }
     });
     let mut members = LinearGuard::new(Vec::<Member<'_>>::with_capacity(program.functions.len() + start.records.len()), move |v| v.drop_with(alloc));
@@ -496,7 +542,7 @@ fn export_records_par_inner<'a, R: ExportRunner>(
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
-            (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
+            (elf::plan_for_arch_with_mode(arch, link_mode, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
@@ -639,8 +685,9 @@ fn export_records_par_inner<'a, R: ExportRunner>(
                 move |eh| with alloc = alloc { eh.free() },
             );
             times.eh_sections_ns = runner.now_ns().saturating_sub(t_eh);
-            let identity = elf::write_native_with_producer_for_direct_par(
+            let identity = elf::write_native_with_producer_for_direct_par_with_mode(
                 arch,
+                link_mode,
                 &laid,
                 &members,
                 &text_plan,

@@ -11,6 +11,7 @@ use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
 use blaze_native::unwind::UnwindInfoError;
 
+use crate::input::Platform;
 use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +110,41 @@ pub enum ExportError {
     ExportNotPlaced { symbol: Symbol },
     /// A dylib export name or install name is invalid (empty, holds a NUL byte, or is duplicated).
     InvalidExportName { what: &'static str },
+    /// `ElfLinkMode::StaticPie` was requested for a non-Linux platform.
+    StaticPieUnsupportedPlatform { platform: Platform },
+    /// A `StaticPie` ELF cannot reference an unresolved external symbol: zero `PT_INTERP` / zero
+    /// `DT_NEEDED` provides no dynamic loader to bind it (rule 3: no-fallback).
+    StaticPieUnresolvedImport { symbol: Symbol, name: [u8; 64], name_len: u8 },
+    /// A `StaticPie` ELF cannot declare a `DT_NEEDED` dynamic library dependency.
+    StaticPieDynamicLibrary { name: [u8; 64], name_len: u8 },
+    /// A `StaticPie` ELF cannot carry non-`RELATIVE` dynamic relocations (e.g. `TLSDESC` / `TPREL`).
+    StaticPieUnsupportedReloc { at: u64 },
+}
+
+fn copy_inline_utf8(raw: &[u8]) -> ([u8; 64], u8) {
+    let mut buf = [0u8; 64];
+    let mut len = raw.len().min(buf.len());
+    while len > 0 && raw.get(..len).and_then(|s| core::str::from_utf8(s).ok()).is_none() {
+        len -= 1;
+    }
+    if let (Some(dst), Some(src)) = (buf.get_mut(..len), raw.get(..len)) {
+        dst.copy_from_slice(src);
+    }
+    (buf, u8::try_from(len).unwrap_or(64))
+}
+
+impl ExportError {
+    /// Constructs [`ExportError::StaticPieUnresolvedImport`] preserving the offending symbol name.
+    pub fn static_pie_unresolved(symbol: Symbol, raw_name: &[u8]) -> Self {
+        let (name, name_len) = copy_inline_utf8(raw_name);
+        Self::StaticPieUnresolvedImport { symbol, name, name_len }
+    }
+
+    /// Constructs [`ExportError::StaticPieDynamicLibrary`] preserving the offending soname.
+    pub fn static_pie_dynamic_library(raw_name: &[u8]) -> Self {
+        let (name, name_len) = copy_inline_utf8(raw_name);
+        Self::StaticPieDynamicLibrary { name, name_len }
+    }
 }
 
 impl From<ImageError> for ExportError {
@@ -245,6 +281,31 @@ impl fmt::Display for ExportError {
             }
             ExportError::InvalidExportName { what } => {
                 write!(f, "export: invalid {what} (empty, contains NUL, or duplicated)")
+            }
+            ExportError::StaticPieUnsupportedPlatform { platform } => {
+                write!(f, "export: ElfLinkMode::StaticPie is only supported on Linux ELF targets, not {platform:?}")
+            }
+            ExportError::StaticPieUnresolvedImport { symbol, name, name_len } => {
+                let len = usize::from(name_len).min(name.len());
+                let shown = name.get(..len).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("<non-utf8>");
+                write!(
+                    f,
+                    "export: static-PIE ELF refuses unresolved external symbol `{shown}` ({symbol}): zero PT_INTERP and zero DT_NEEDED allow no dynamic imports ({HOLE})"
+                )
+            }
+            ExportError::StaticPieDynamicLibrary { name, name_len } => {
+                let len = usize::from(name_len).min(name.len());
+                let shown = name.get(..len).and_then(|s| core::str::from_utf8(s).ok()).unwrap_or("<non-utf8>");
+                write!(
+                    f,
+                    "export: static-PIE ELF refuses dynamic library dependency `{shown}`: zero PT_INTERP and zero DT_NEEDED allow no shared libraries"
+                )
+            }
+            ExportError::StaticPieUnsupportedReloc { at } => {
+                write!(
+                    f,
+                    "export: static-PIE ELF refuses non-RELATIVE dynamic relocation at {at:#x}: only R_*_RELATIVE self-relocations are supported without ld.so"
+                )
             }
         }
     }

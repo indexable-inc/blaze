@@ -7,6 +7,7 @@
 use core::fmt;
 
 use crate::bytes::{get_be32, get_be64, get16, get32, get64};
+use crate::input::ElfLinkMode;
 use crate::sign;
 
 /// What a checker found wrong, naming the structure and where.
@@ -351,6 +352,8 @@ pub struct ElfFacts {
     pub binds: u32,
     pub tls_relocs: u32,
     pub needed: u32,
+    /// Whether `PT_INTERP` is present (`true` for `DynamicGlibc`, `false` for `StaticPie`).
+    pub has_interp: bool,
     /// `DT_INIT_ARRAY`'s `(vaddr, size)` when present.
     pub init_array: Option<(u64, u64)>,
     /// `PT_TLS`'s `(p_filesz, p_memsz, p_align)` when present.
@@ -368,16 +371,42 @@ struct Load {
 
 const MAX_LOADS: usize = 8;
 
-/// Checks an x86-64 (`EM_X86_64`) ELF executable, refusing any other machine.
+/// Checks an x86-64 (`EM_X86_64`) dynamic glibc ELF executable, refusing any other machine.
 pub fn elf_x86_64(file: &[u8]) -> Result<ElfFacts, CheckError> {
     let facts = elf(file)?;
     field(facts.machine == crate::elf::EM_X86_64, "e_machine (EM_X86_64)", u64::from(facts.machine))?;
     Ok(facts)
 }
 
-/// Checks an AArch64 (`EM_AARCH64`) or x86-64 (`EM_X86_64`) ELF executable (including executables
-/// with merged native C images).
+/// Checks an AArch64 (`EM_AARCH64`) or x86-64 (`EM_X86_64`) static-PIE ELF executable (zero
+/// `PT_INTERP`, zero `DT_NEEDED`, zero external dynamic symbols, `R_*_RELATIVE`-only `.rela.dyn`).
+pub fn elf_static_pie(file: &[u8]) -> Result<ElfFacts, CheckError> {
+    elf_with_mode(file, ElfLinkMode::StaticPie)
+}
+
+/// Checks an x86-64 (`EM_X86_64`) static-PIE ELF executable, refusing any other machine.
+pub fn elf_x86_64_static_pie(file: &[u8]) -> Result<ElfFacts, CheckError> {
+    let facts = elf_static_pie(file)?;
+    field(facts.machine == crate::elf::EM_X86_64, "e_machine (EM_X86_64)", u64::from(facts.machine))?;
+    Ok(facts)
+}
+
+/// Checks an AArch64 (`EM_AARCH64`) or x86-64 (`EM_X86_64`) dynamic glibc ELF executable (including
+/// executables with merged native C images).
 pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
+    elf_with_mode(file, ElfLinkMode::DynamicGlibc)
+}
+
+/// Checks an AArch64 (`EM_AARCH64`) or x86-64 (`EM_X86_64`) ELF executable against `mode`
+/// ([`ElfLinkMode::DynamicGlibc`] or [`ElfLinkMode::StaticPie`]).
+pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckError> {
+    const DT_SYMTAB: u64 = 6;
+    const DT_RELAENT: u64 = 9;
+    const DT_SYMENT: u64 = 11;
+    const DT_GNU_HASH: u64 = 0x6FFF_FEF5;
+    const DT_FLAGS_1: u64 = 0x6FFF_FFFB;
+    const DF_1_PIE: u64 = 0x0800_0000;
+
     within(file, 0, 64, "Elf64_Ehdr")?;
     field(file[..4] == [0x7F, b'E', b'L', b'F'] && file[4] == 2 && file[5] == 1, "e_ident", 0)?;
     field(get16(file, 16) == 3, "e_type", u64::from(get16(file, 16)))?;
@@ -388,6 +417,7 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
         u64::from(machine),
     )?;
     let is_x86_64 = machine == crate::elf::EM_X86_64;
+    let is_static_pie = mode == ElfLinkMode::StaticPie;
     let entry = get64(file, 24);
     let phoff = get64(file, 32);
     field(get16(file, 54) == 56, "e_phentsize", u64::from(get16(file, 54)))?;
@@ -395,7 +425,8 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     within(file, phoff, 56 * phnum, "the program headers")?;
     let mut loads = [Load::default(); MAX_LOADS];
     let mut nloads = 0usize;
-    let (mut interp, mut dynamic, mut relro, mut eh_frame_hdr, mut stack, mut tls) = (None, None, None, None, false, None);
+    let (mut interp, mut dynamic, mut note, mut relro, mut eh_frame_hdr, mut stack, mut tls) =
+        (None, None, None, None, None, false, None);
     for k in 0..phnum {
         let at = phoff + 56 * k;
         let at_idx = usize::try_from(at).map_err(|_| CheckError::Bounds { what: "a program header", at })?;
@@ -416,6 +447,7 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
                 if !align.is_power_of_two() || load.offset % align != load.vaddr % align {
                     return Err(CheckError::Align { what: "a load's offset against its address", at });
                 }
+                field(load.memsz > 0, "a load's memory size", load.memsz)?;
                 field(load.filesz <= load.memsz, "a load's file size past its size", load.filesz)?;
                 within(file, load.offset, load.filesz, "a load's bytes")?;
                 if nloads > 0 && load.vaddr < loads[nloads - 1].vaddr + loads[nloads - 1].memsz {
@@ -426,6 +458,7 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
             }
             2 => dynamic = Some(load),
             3 => interp = Some(load),
+            4 => note = Some(load),
             7 => {
                 field(tls.is_none(), "duplicate PT_TLS", 7)?;
                 if !align.is_power_of_two() || load.offset % align != load.vaddr % align {
@@ -457,19 +490,32 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     let executable = loads.iter().any(|l| l.flags & 1 != 0 && entry >= l.vaddr && entry < l.vaddr + l.filesz);
     field(executable, "e_entry outside an executable load", entry)?;
     field(stack, "PT_GNU_STACK present", 0)?;
-    let Some(interp) = interp else { return Err(CheckError::Missing { what: "PT_INTERP" }) };
-    field(interp.filesz > 0, "PT_INTERP's size", 0)?;
-    let path = file_of(interp.vaddr, interp.filesz, false, "PT_INTERP")?;
-    let interp_start = usize::try_from(path).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
-    let interp_end = usize::try_from(path + interp.filesz).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
-    let interp_bytes = file.get(interp_start..interp_end).ok_or(CheckError::Bounds { what: "PT_INTERP", at: path })?;
-    field(interp_bytes.last().copied() == Some(0), "PT_INTERP's terminator", 0)?;
-    let expected_interp = if is_x86_64 { crate::elf::INTERP_X86_64 } else { crate::elf::INTERP_AARCH64 };
-    field(
-        &interp_bytes[..interp_bytes.len().saturating_sub(1)] == expected_interp.as_bytes(),
-        "PT_INTERP's dynamic linker path",
-        interp.filesz,
-    )?;
+    if let Some(n) = note
+        && n.filesz > 0
+    {
+        file_of(n.vaddr, n.filesz, false, "PT_NOTE")?;
+    }
+    let has_interp = match mode {
+        ElfLinkMode::DynamicGlibc => {
+            let Some(interp) = interp else { return Err(CheckError::Missing { what: "PT_INTERP" }) };
+            field(interp.filesz > 0, "PT_INTERP's size", 0)?;
+            let path = file_of(interp.vaddr, interp.filesz, false, "PT_INTERP")?;
+            let interp_start = usize::try_from(path).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
+            let interp_end = usize::try_from(path + interp.filesz).map_err(|_| CheckError::Bounds { what: "PT_INTERP", at: path })?;
+            let interp_bytes = file.get(interp_start..interp_end).ok_or(CheckError::Bounds { what: "PT_INTERP", at: path })?;
+            field(interp_bytes.last().copied() == Some(0), "PT_INTERP's terminator", 0)?;
+            let expected_interp = if is_x86_64 { crate::elf::INTERP_X86_64 } else { crate::elf::INTERP_AARCH64 };
+            let interp_str = interp_bytes
+                .get(..interp_bytes.len().saturating_sub(1))
+                .ok_or(CheckError::Bounds { what: "PT_INTERP", at: path })?;
+            field(interp_str == expected_interp.as_bytes(), "PT_INTERP's dynamic linker path", interp.filesz)?;
+            true
+        }
+        ElfLinkMode::StaticPie => {
+            field(interp.is_none(), "PT_INTERP forbidden in StaticPie", 3)?;
+            false
+        }
+    };
     let Some(relro) = relro else { return Err(CheckError::Missing { what: "PT_GNU_RELRO" }) };
     file_of(relro.vaddr, relro.filesz, true, "PT_GNU_RELRO")?;
     if let Some(eh) = eh_frame_hdr
@@ -489,9 +535,11 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
     };
     let Some(dynamic) = dynamic else { return Err(CheckError::Missing { what: "PT_DYNAMIC" }) };
     let dyn_at = file_of(dynamic.vaddr, dynamic.filesz, true, "PT_DYNAMIC")?;
-    let (mut rela, mut relasz, mut relacount, mut strtab, mut strsz, mut hash) = (None, None, None, None, None, None);
+    let (mut rela, mut relasz, mut relaent, mut relacount) = (None, None, None, None);
+    let (mut strtab, mut strsz, mut symtab, mut syment, mut hash, mut gnu_hash) = (None, None, None, None, None, None);
     let (mut jmprel, mut pltrelsz, mut pltrel) = (None, None, None);
     let (mut init_array, mut init_arraysz) = (None, None);
+    let mut flags_1 = None;
     let mut needed = 0u32;
     let mut k = 0u64;
     loop {
@@ -507,36 +555,22 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
             2 => pltrelsz = Some(value),
             4 => hash = Some(value),
             5 => strtab = Some(value),
+            DT_SYMTAB => symtab = Some(value),
             7 => rela = Some(value),
             8 => relasz = Some(value),
+            DT_RELAENT => relaent = Some(value),
             10 => strsz = Some(value),
+            DT_SYMENT => syment = Some(value),
             20 => pltrel = Some(value),
             23 => jmprel = Some(value),
             25 => init_array = Some(value),
             27 => init_arraysz = Some(value),
+            DT_GNU_HASH => gnu_hash = Some(value),
             0x6FFF_FFF9 => relacount = Some(value),
+            DT_FLAGS_1 => flags_1 = Some(value),
             _ => {}
         }
         k += 1;
-    }
-    field(needed > 0, "DT_NEEDED count", u64::from(needed))?;
-    let (Some(rela), Some(relasz), Some(strtab), Some(strsz), Some(hash)) = (rela, relasz, strtab, strsz, hash) else {
-        return Err(CheckError::Missing { what: "a dynamic entry (DT_RELA, DT_RELASZ, DT_STRTAB, DT_STRSZ, DT_HASH, DT_NEEDED)" });
-    };
-    let strings = file_of(strtab, strsz, false, "DT_STRTAB")?;
-    let strings_end = usize::try_from(strings + strsz - 1).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
-    field(file.get(strings_end).copied() == Some(0), "the string table's terminator", 0)?;
-    // Verify every `DT_NEEDED` names a non-empty NUL-terminated string inside `DT_STRTAB`.
-    for i in 0..k {
-        let off = usize::try_from(dyn_at + 16 * i).map_err(|_| CheckError::Bounds { what: "PT_DYNAMIC", at: dyn_at })?;
-        if get64(file, off) == 1 {
-            let name_off = get64(file, off + 8);
-            field(name_off < strsz, "DT_NEEDED's name", name_off)?;
-            let start = usize::try_from(strings + name_off).map_err(|_| CheckError::Bounds { what: "DT_NEEDED", at: name_off })?;
-            let end = usize::try_from(strings + strsz).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
-            let len = file.get(start..end).and_then(|slice| slice.iter().position(|&b| b == 0)).unwrap_or(0);
-            field(len > 0, "DT_NEEDED's name length", u64::try_from(len).unwrap_or(0))?;
-        }
     }
     let init_facts = match (init_array, init_arraysz) {
         (None, None) => None,
@@ -550,14 +584,8 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
         }
         _ => return Err(CheckError::Missing { what: "matching DT_INIT_ARRAY / DT_INIT_ARRAYSZ" }),
     };
-    let hash_at = file_of(hash, 8, false, "DT_HASH")?;
-    let hash_idx = usize::try_from(hash_at).map_err(|_| CheckError::Bounds { what: "DT_HASH", at: hash_at })?;
-    let nsyms = u64::from(get32(file, hash_idx + 4));
-    field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
-    let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
+
     let image_end = loads.iter().map(|l| l.vaddr + l.memsz).max().unwrap_or(0);
-    let (mut relative, mut binds, mut tls_relocs) = (0u32, 0u32, 0u32);
-    let mut saw_non_relative = false;
     let (want_rel, want_glob_dat, want_abs64, want_jump_slot, want_tprel, want_tlsdesc) = if is_x86_64 {
         (
             crate::elf::R_X86_64_RELATIVE,
@@ -577,6 +605,88 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
             1031u64, // R_AARCH64_TLSDESC
         )
     };
+
+    if is_static_pie {
+        field(needed == 0, "DT_NEEDED forbidden in StaticPie", u64::from(needed))?;
+        field(symtab.is_none(), "DT_SYMTAB forbidden in StaticPie", symtab.unwrap_or(0))?;
+        field(syment.is_none(), "DT_SYMENT forbidden in StaticPie", syment.unwrap_or(0))?;
+        field(strtab.is_none(), "DT_STRTAB forbidden in StaticPie", strtab.unwrap_or(0))?;
+        field(strsz.is_none(), "DT_STRSZ forbidden in StaticPie", strsz.unwrap_or(0))?;
+        field(hash.is_none(), "DT_HASH forbidden in StaticPie", hash.unwrap_or(0))?;
+        field(gnu_hash.is_none(), "DT_GNU_HASH forbidden in StaticPie", gnu_hash.unwrap_or(0))?;
+        field(jmprel.is_none(), "DT_JMPREL forbidden in StaticPie", jmprel.unwrap_or(0))?;
+        field(pltrelsz.is_none(), "DT_PLTRELSZ forbidden in StaticPie", pltrelsz.unwrap_or(0))?;
+        field(pltrel.is_none(), "DT_PLTREL forbidden in StaticPie", pltrel.unwrap_or(0))?;
+        let f1 = flags_1.ok_or(CheckError::Missing { what: "DT_FLAGS_1 (DF_1_PIE)" })?;
+        field(f1 & DF_1_PIE != 0, "DT_FLAGS_1 missing DF_1_PIE", f1)?;
+        let mut relative = 0u32;
+        match (rela, relasz) {
+            (None, None) => {
+                if let Some(count) = relacount {
+                    field(count == 0, "DT_RELACOUNT", count)?;
+                }
+            }
+            (Some(rela), Some(relasz)) => {
+                field(relaent == Some(24), "DT_RELAENT", relaent.unwrap_or(0))?;
+                field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
+                let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
+                for r in 0..relasz / 24 {
+                    let at = usize::try_from(rela_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_RELA", at: rela_at })?;
+                    let offset = get64(file, at);
+                    let info = get64(file, at + 8);
+                    let addend = get64(file, at + 16);
+                    let rtype = info & 0xFFFF_FFFF;
+                    field(rtype == want_rel, "StaticPie non-RELATIVE relocation type", rtype)?;
+                    file_of(offset, 8, true, "a relocation's word")?;
+                    let target = addend & ((1u64 << 56) - 1);
+                    field(info >> 32 == 0 && target < image_end, "a RELATIVE relocation", addend)?;
+                    relative += 1;
+                }
+                if let Some(count) = relacount {
+                    field(count == u64::from(relative), "DT_RELACOUNT", count)?;
+                }
+            }
+            _ => return Err(CheckError::Missing { what: "matching DT_RELA / DT_RELASZ" }),
+        }
+        return Ok(ElfFacts {
+            machine,
+            entry,
+            relative,
+            binds: 0,
+            tls_relocs: 0,
+            needed: 0,
+            has_interp,
+            init_array: init_facts,
+            tls: tls_facts,
+        });
+    }
+
+    field(needed > 0, "DT_NEEDED count", u64::from(needed))?;
+    let (Some(rela), Some(relasz), Some(strtab), Some(strsz), Some(hash)) = (rela, relasz, strtab, strsz, hash) else {
+        return Err(CheckError::Missing { what: "a dynamic entry (DT_RELA, DT_RELASZ, DT_STRTAB, DT_STRSZ, DT_HASH, DT_NEEDED)" });
+    };
+    let strings = file_of(strtab, strsz, false, "DT_STRTAB")?;
+    let strings_end = usize::try_from(strings + strsz - 1).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
+    field(file.get(strings_end).copied() == Some(0), "the string table's terminator", 0)?;
+    // Verify every `DT_NEEDED` names a non-empty NUL-terminated string inside `DT_STRTAB`.
+    for i in 0..k {
+        let off = usize::try_from(dyn_at + 16 * i).map_err(|_| CheckError::Bounds { what: "PT_DYNAMIC", at: dyn_at })?;
+        if get64(file, off) == 1 {
+            let name_off = get64(file, off + 8);
+            field(name_off < strsz, "DT_NEEDED's name", name_off)?;
+            let start = usize::try_from(strings + name_off).map_err(|_| CheckError::Bounds { what: "DT_NEEDED", at: name_off })?;
+            let end = usize::try_from(strings + strsz).map_err(|_| CheckError::Bounds { what: "DT_STRTAB", at: strings })?;
+            let len = file.get(start..end).and_then(|slice| slice.iter().position(|&b| b == 0)).unwrap_or(0);
+            field(len > 0, "DT_NEEDED's name length", u64::try_from(len).unwrap_or(0))?;
+        }
+    }
+    let hash_at = file_of(hash, 8, false, "DT_HASH")?;
+    let hash_idx = usize::try_from(hash_at).map_err(|_| CheckError::Bounds { what: "DT_HASH", at: hash_at })?;
+    let nsyms = u64::from(get32(file, hash_idx + 4));
+    field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
+    let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
+    let (mut relative, mut binds, mut tls_relocs) = (0u32, 0u32, 0u32);
+    let mut saw_non_relative = false;
     for r in 0..relasz / 24 {
         let at = usize::try_from(rela_at + 24 * r).map_err(|_| CheckError::Bounds { what: "DT_RELA", at: rela_at })?;
         let offset = get64(file, at);
@@ -636,5 +746,5 @@ pub fn elf(file: &[u8]) -> Result<ElfFacts, CheckError> {
         }
         _ => return Err(CheckError::Missing { what: "matching DT_JMPREL / DT_PLTRELSZ / DT_PLTREL" }),
     }
-    Ok(ElfFacts { machine, entry, relative, binds, tls_relocs, needed, init_array: init_facts, tls: tls_facts })
+    Ok(ElfFacts { machine, entry, relative, binds, tls_relocs, needed, has_interp, init_array: init_facts, tls: tls_facts })
 }
