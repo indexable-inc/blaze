@@ -30,6 +30,7 @@ pub enum SinkBridgeError {
     Builder(BuildError),
     Verify(VerifyError),
     Simplify(SimplifyError),
+    StageBOpt(crate::opt::StageBOptError),
     Direct(DirectIselError),
     Machine(TierError),
     Record(FormError),
@@ -397,6 +398,7 @@ pub struct HotStageBEmission<'a> {
     pub record: Sealed<'a>,
     pub clobbers: CallClobbers,
     pub aegraph_stats: AegraphStats,
+    pub stage_b_opt_stats: crate::opt::StageBOptStats,
     pub machine_stats: MIseStats,
 }
 
@@ -479,12 +481,15 @@ pub fn stage_b_hot_func_sink<'a>(
 
 fn optimize_stage_b<'a>(
     air: &impl AirLirStream,
+    arch: Arch,
     alloc: Alloc<'a>,
-) -> Result<(Func<Alloc<'a>>, AegraphStats), SinkBridgeError> {
+) -> Result<(Func<Alloc<'a>>, AegraphStats, crate::opt::StageBOptStats), SinkBridgeError> {
     let checked = stage_b_hot_func_sink(air, alloc)?;
     let optimized = aegraph_optimize(checked.view(), AegraphOpts::new(true), alloc)
         .map_err(SinkBridgeError::Simplify)?;
-    Ok((optimized.func, optimized.stats))
+    let stage_b = crate::opt::optimize_stage_b_default(optimized.func.view(), arch, alloc)
+        .map_err(SinkBridgeError::StageBOpt)?;
+    Ok((stage_b.func, optimized.stats, stage_b.stats))
 }
 
 pub fn emit_stage_b_hot_func_sink<'a>(
@@ -494,13 +499,14 @@ pub fn emit_stage_b_hot_func_sink<'a>(
     alloc: Alloc<'a>,
 ) -> Result<HotStageBEmission<'a>, SinkBridgeError> {
     check_machine(air, opts.machine)?;
-    let (func, aegraph_stats) = optimize_stage_b(air, alloc)?;
+    let (func, aegraph_stats, stage_b_opt_stats) =
+        optimize_stage_b(air, opts.machine.arch, alloc)?;
     let verified = verify_in(func.view(), alloc).map_err(SinkBridgeError::Verify)?;
     opts.fast_mode = false;
     let (emitted, clobbers, machine_stats) = emit_mfunc_ssa_a64(verified, names, opts, alloc)
         .map_err(SinkBridgeError::Machine)?;
     let record = seal(emitted).map_err(SinkBridgeError::Record)?;
-    Ok(HotStageBEmission { record, clobbers, aegraph_stats, machine_stats })
+    Ok(HotStageBEmission { record, clobbers, aegraph_stats, stage_b_opt_stats, machine_stats })
 }
 
 pub fn emit_stage_b_to_tier<'a>(
@@ -788,7 +794,8 @@ mod tests {
             let reopened = blaze_tier::record::read(&bytes).expect("open emitted bzcode10");
             assert_eq!(reopened.code(), &*emission.record().record().code);
         }
-        let (optimized, _) = optimize_stage_b(&verified, alloc).expect("optimize XOR fixture");
+        let (optimized, _, _) =
+            optimize_stage_b(&verified, MACHINE.arch, alloc).expect("optimize XOR fixture");
 
         let rich = rich_fixture(alloc);
         assert!(rich.stats().ssa_promoted_locals > 0);
