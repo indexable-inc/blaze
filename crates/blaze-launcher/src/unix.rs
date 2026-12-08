@@ -124,7 +124,7 @@ enum Sidecar {
         entry: OsString,
         native: Option<OsString>,
         image: Option<PathBuf>,
-        image_digest: Option<String>,
+        image_digest: Option<[u8; 64]>,
         image_gen: u32,
     },
     /// `mode=jit-exec` self-describing executable produced by default `blaze build`: re-execs
@@ -314,7 +314,26 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
             })?),
             None => None,
         };
-        let mut image_digest = line("image_digest").map(str::to_owned);
+        let parse_digest = |raw: &str| -> Option<[u8; 64]> {
+            let bytes = raw.as_bytes();
+            if bytes.len() == 64 && bytes.iter().all(u8::is_ascii_hexdigit) {
+                let mut arr = [0u8; 64];
+                arr.copy_from_slice(bytes);
+                return Some(arr);
+            }
+            None
+        };
+        let mut bad_digest = false;
+        let mut image_digest = match line("image_digest") {
+            Some(raw) => match parse_digest(raw) {
+                Some(arr) => Some(arr),
+                None => {
+                    bad_digest = true;
+                    None
+                }
+            },
+            None => None,
+        };
         let mut image_gen = match line("image_gen") {
             Some(raw) => raw.parse::<u32>().map_err(|_| {
                 format!("the sidecar {label} names image_gen `{raw}`, which is no u32")
@@ -334,7 +353,13 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
                 })?);
             }
             if let Some(raw) = row_line("image_digest") {
-                image_digest = Some(raw.to_owned());
+                match parse_digest(raw) {
+                    Some(arr) => {
+                        image_digest = Some(arr);
+                        bad_digest = false;
+                    }
+                    None => bad_digest = true,
+                }
             }
             if let Some(raw) = row_line("image_gen") {
                 image_gen = raw.parse::<u32>().map_err(|_| {
@@ -342,18 +367,10 @@ fn sidecar(exe: &Path) -> Result<Sidecar, String> {
                 })?;
             }
         }
-        if image.is_some() != (image_gen > 0) {
+        if bad_digest || image.is_some() != (image_gen > 0) || image.is_some() != image_digest.is_some() {
             return Err(format!(
-                "the sidecar {label} has mismatched `image_hex` / `image_gen` ({image_gen})"
+                "the sidecar {label} has malformed or mismatched `image_hex` / `image_digest` / `image_gen` ({image_gen})"
             ));
-        }
-        if image.is_some() != image_digest.is_some() {
-            return Err(format!("the sidecar {label} has mismatched `image_hex` / `image_digest`"));
-        }
-        if let Some(ref digest) = image_digest {
-            if blaze_hex::decode_array::<32>(digest.as_bytes()).is_err() {
-                return Err(format!("the sidecar {label} has malformed `image_digest`"));
-            }
         }
         return Ok(Sidecar::Run { socket, bin, owner, store, entry, native, image, image_digest, image_gen });
     }
@@ -1354,14 +1371,19 @@ pub(crate) fn main() {
             // SAFETY: single-threaded before `run_mode::run` spawns the control thread or runs
             // guest code; `run_mode::run` reads and immediately `unsetenv`s both
             // `BLAZE_LAUNCH_IMAGE` and `BLAZE_LAUNCH_IMAGE_DIGEST`.
-            unsafe {
-                match image {
-                    Some(ref image_path) => env::set_var(blaze_launch::WARM_BOOT_IMAGE_ENV, image_path),
-                    None => env::remove_var(blaze_launch::WARM_BOOT_IMAGE_ENV),
-                }
-                match image_digest {
-                    Some(ref digest) => env::set_var(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest),
-                    None => env::remove_var(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV),
+            let boot_env: [(&str, Option<&OsStr>); 2] = [
+                (blaze_launch::WARM_BOOT_IMAGE_ENV, image.as_deref().map(Path::as_os_str)),
+                (
+                    blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV,
+                    image_digest.as_ref().map(|bytes| OsStr::from_bytes(bytes)),
+                ),
+            ];
+            for (key, value) in boot_env {
+                unsafe {
+                    match value {
+                        Some(val) => env::set_var(key, val),
+                        None => env::remove_var(key),
+                    }
                 }
             }
             let fd: OwnedFd = stream.into();

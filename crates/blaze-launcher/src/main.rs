@@ -30,11 +30,10 @@ fn main() {
 )))]
 fn main() {
     use std::io::Write as _;
-    let _ = writeln!(
-        std::io::stderr(),
-        "error: blaze-launcher slot-based JIT execution is not yet supported on this target \
-         (Windows experimental v0.2) — please track & report issues at \
-         https://github.com/indexable-inc/blaze/issues/1389 or https://discord.gg/KWnzdyJpZ3"
+    let _ = std::io::stderr().write_all(
+        b"error: blaze-launcher slot-based JIT execution is not yet supported on this target \
+          (Windows experimental v0.2) \xe2\x80\x94 please track & report issues at \
+          https://github.com/indexable-inc/blaze/issues/1389 or https://discord.gg/KWnzdyJpZ3\n",
     );
     std::process::exit(127);
 }

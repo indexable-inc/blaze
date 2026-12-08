@@ -509,9 +509,14 @@ fn path_attr(line: &str) -> Option<&str> {
     Some(&rest[..rest.find('"')?])
 }
 
+fn cached_tests() -> &'static Tests {
+    static TESTS: std::sync::OnceLock<Tests> = std::sync::OnceLock::new();
+    TESTS.get_or_init(|| Tests::new(SCRIPT))
+}
+
 /// The sites of one file's text and the modules it declares out of line.
 fn scan_file(text: &str) -> Scanned {
-    scan_file_with(&Tests::new(SCRIPT), text)
+    scan_file_with(cached_tests(), text)
 }
 
 fn scan_file_with(tests: &Tests, text: &str) -> Scanned {
@@ -1048,7 +1053,7 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
             let next_ref = &next;
             let slots_ref = &slots;
             scope.spawn(move || {
-                let tests = Tests::new(SCRIPT);
+                let tests = cached_tests();
                 let mut local: Vec<(usize, Result<Scanned, TreeError>)> = Vec::new();
                 loop {
                     let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1062,7 +1067,7 @@ fn walk(root: &Path) -> Result<Walked, TreeError> {
                         .map_err(|e| TreeError::Unreadable { path, why: e.to_string() })
                         .map(|bytes| {
                             let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
-                            scan_file_with(&tests, &text)
+                            scan_file_with(tests, &text)
                         });
                     local.push((idx, res));
                 }
@@ -1606,7 +1611,7 @@ fn failed(e: &dyn fmt::Display) -> ! {
 
 fn selftest() {
     // Test attributes and `cfg(test)` matchers, through `blaze_script::ratchet::Tests`.
-    let tests = Tests::new(SCRIPT);
+    let tests = cached_tests();
     expect(
         tests.of("#[test]\nfn t() {}\n").test == [true, true, false]
             && tests.of("  #[tokio::test(flavor = \"x\")]\nfn t() {}\n").test == [true, true, false],

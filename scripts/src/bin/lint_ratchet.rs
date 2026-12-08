@@ -997,15 +997,18 @@ fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
 
 // ---- suite = "rustcsites" (`harness/norustc/sites.json`, docs/no-rustc.md) -----------------
 
-fn rustcsites_regex() -> Regex {
-    Regex::new(concat!(
-        r"(?i)Command::new\([^)]*(rustc|rustdoc|cargo|rustup)",
-        r"|toolchain::command\([^,]*(rustc|rustdoc|cargo|rustup)",
-        r#"|var(_os)?\("(RUSTC|RUSTDOC|CARGO)"\)"#,
-        r"|MetadataCommand::new\(\)",
-        r"|\.tool\(Tool::(Rustc|Cargo)",
-    ))
-    .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))
+fn rustcsites_regex() -> &'static Regex {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)Command::new\([^)]*(rustc|rustdoc|cargo|rustup)",
+            r"|toolchain::command\([^,]*(rustc|rustdoc|cargo|rustup)",
+            r#"|var(_os)?\("(RUSTC|RUSTDOC|CARGO)"\)"#,
+            r"|MetadataCommand::new\(\)",
+            r"|\.tool\(Tool::(Rustc|Cargo)",
+        ))
+        .unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))
+    })
 }
 
 fn raw_at(text: &str, at: usize) -> Option<(usize, usize, usize)> {
@@ -1272,7 +1275,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
             let is_bstd_ref = &is_bstd;
             let next_ref = &next;
             let slots_ref = &slots_mutex;
-            let place_ref = place.as_ref();
+            let place_ref = place;
             scope.spawn(move || {
                 let heap = blaze_own::Heap::process();
                 let alloc = heap.alloc();

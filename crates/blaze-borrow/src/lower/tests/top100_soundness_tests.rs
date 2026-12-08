@@ -37,6 +37,7 @@ struct Top100World {
     implied_regions: AVec<'static, (Region, Region)>,
     give_implied: bool,
     variances: AVec<'static, (ItemKey, &'static [Variance])>,
+    c_variadics: AVec<'static, ItemKey>,
 }
 
 impl Default for Top100World {
@@ -54,6 +55,7 @@ impl Default for Top100World {
             implied_regions: AVec::new_in(a),
             give_implied: false,
             variances: AVec::new_in(a),
+            c_variadics: AVec::new_in(a),
         }
     }
 }
@@ -132,8 +134,8 @@ impl Facts for Top100World {
             .map(|&(_, f)| f)
             .or(Some(AdtFacts { copy: true, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }))
     }
-    fn callee(&self, _: ItemKey) -> Option<CalleeFacts> {
-        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: false })
+    fn callee(&self, item: ItemKey) -> Option<CalleeFacts> {
+        Some(CalleeFacts { writes_lifetimes: false, self_ref: false, c_variadic: self.c_variadics.contains(&item) })
     }
     fn deref_impl(&self, adt: ItemKey) -> Option<ItemKey> {
         self.deref_impls.iter().find(|&&(k, _)| k == adt).map(|&(_, imp)| imp)
@@ -803,4 +805,88 @@ fn ex_proj_adt_implied_outlives_and_assoc_supertrait_static_soundness() {
 
     let bad_plain = run_case(Case::DigestOutputSizeBadPlain).expect("NEGATIVE: PlainBound without : 'static must still fail UnprovenOutlives");
     assert!(bad_plain.lines.iter().any(|l| l.contains("UnprovenOutlives")), "NEGATIVE plain assoc bound: {:?}", bad_plain.lines);
+}
+
+/// 5. `Malformed { why: ValueArgs }` on C-variadic calls with lifetime-bearing trailing arguments
+/// (`getrandom@0.4.4` `src/backends/use_file.rs::wake`: `libc::syscall(SYS_futex, &FD, op, max)`):
+/// - POSITIVE: `c_variadic` callee called with fixed `i64` + trailing `&i32` + `i32` passes cleanly.
+/// - NEGATIVE 1: mutating a local while its borrow is still live for a trailing C-variadic argument
+///   still reports a borrow conflict.
+/// - NEGATIVE 2: non-variadic callee with an extra lifetime-bearing argument still refuses `ValueArgs`.
+#[test]
+fn c_variadic_call_accepts_lifetime_bearing_trailing_args_soundly() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        SyscallRefOk,
+        SyscallRefConflict,
+        NonVariadicRefuses,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let i64t = fx.ty(PNode::Int(blaze_typeck::IntTy::I64));
+        let i32t = fx.ty(PNode::Int(blaze_typeck::IntTy::I32));
+        let ri32 = fx.r(Mutbl::Not, i32t);
+        let syscall = fx.func("syscall", 0, &[i64t, ri32, i32t], i64t, Default::default());
+        let caller = fx.func("wake", 0, &[], i64t, Default::default());
+        fx.finish();
+
+        let mut decls = Decls::new();
+        // Fixed signature has only 1 parameter (`num: c_long`); trailing `&i32` and `i32` are `...`.
+        decls.func(syscall, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[i64t], output: i64t, slots: &[] });
+        decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[], output: i64t, slots: &[] });
+
+        let mut world = Top100World::default();
+        if !matches!(case, Case::NonVariadicRefuses) {
+            world.c_variadics.push(syscall);
+        }
+
+        let mut b = Bb::new();
+        let root = match case {
+            Case::SyscallRefOk | Case::NonVariadicRefuses => {
+                let x = b.bind("x");
+                let init_x = b.int_valued(None, 1);
+                let st_x = b.let_(x, None, init_x);
+                let lx = b.local(x);
+                let rx = b.borrow(Mutbl::Not, lx);
+                let sys = b.int_valued(None, 202);
+                let op = b.int_valued(None, 129);
+                let pf = b.path(&["syscall"]);
+                let c = b.call(pf, &[sys, rx, op]);
+                b.block(&[st_x], Some(c))
+            }
+            Case::SyscallRefConflict => {
+                let x = b.bind("x");
+                let init_x = b.int_valued(None, 1);
+                let st_x = b.let_(x, None, init_x);
+                let lx = b.local(x);
+                let rx = b.borrow(Mutbl::Not, lx);
+                let r = b.bind("r");
+                let st_r = b.let_(r, None, rx);
+                let lx2 = b.local(x);
+                let two = b.int_valued(None, 2);
+                let assign = assign_expr(&mut b, x, lx2, two);
+                let st_assign = b.semi(assign);
+                let lr = b.local(r);
+                let sys = b.int_valued(None, 202);
+                let op = b.int_valued(None, 129);
+                let pf = b.path(&["syscall"]);
+                let c = b.call(pf, &[sys, lr, op]);
+                b.block(&[st_x, st_r, st_assign], Some(c))
+            }
+        };
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(Case::SyscallRefOk).expect("POSITIVE: c_variadic syscall(SYS, &x, op) must not hit ValueArgs");
+    assert!(ok.lines.is_empty(), "POSITIVE syscall: {:?}", ok.lines);
+
+    let conflict = run_case(Case::SyscallRefConflict).expect("NEGATIVE: mutating x while &x is passed to c_variadic must be checked");
+    assert!(!conflict.lines.is_empty(), "NEGATIVE conflict must report a borrow error");
+
+    let err = run_case(Case::NonVariadicRefuses);
+    assert!(
+        matches!(err, Err(Refusal { form: Form::OneRule { why: OneRuleWhy::Malformed { why: MalformedWhy::ValueArgs, .. }, .. }, .. })),
+        "NEGATIVE: non-variadic arity mismatch with ref arg must still refuse ValueArgs, got {err:?}"
+    );
 }

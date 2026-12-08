@@ -939,6 +939,7 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
                             if entry.tag == tag && entry.len as usize == bytes.len() && entry.crc == crc {
                                 let kept = mapped.payload(&entry);
                                 if kept == bytes {
+                                    inner.store.core_mut().note_relied_mapped(map_idx, key.0, entry.tag);
                                     inner.counts.puts_same += 1;
                                     continue;
                                 }

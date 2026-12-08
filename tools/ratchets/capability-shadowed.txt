@@ -13,7 +13,7 @@ blaze-cad-field	1
 blaze-cad-out	1
 blaze-cas	7
 blaze-cbor	2
-blaze-cli	155
+blaze-cli	154
 blaze-consteval	5
 blaze-core	1
 blaze-data	1

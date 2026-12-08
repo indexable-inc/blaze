@@ -368,8 +368,8 @@ impl CheckoutCache {
                 })?,
             };
             if node.hash == hash && node.path.as_str() == inner {
-                let entry = node.value.get_or_make(cx, |cx| {
-                    Ok::<_, core::convert::Infallible>(CachedCheckout::load(cx, root, inner, alloc))
+                let entry = node.value.get_or_make(cx, |load_cx| {
+                    Ok::<_, core::convert::Infallible>(CachedCheckout::load(load_cx, root, inner, alloc))
                 })?;
                 return Ok((node.path.as_str(), entry));
             }
@@ -546,14 +546,14 @@ impl<'f> SyncLazyTrees<'f> {
     ) -> Option<(&CachedPack, bool)> {
         let slot = self.slots.get(k.checked_sub(1)?)?;
         let mut newly_opened = false;
-        let got = slot.get_or_make(cx, |cx| {
+        let got = slot.get_or_make(cx, |open_cx| {
             newly_opened = true;
             let from = PackHome { home: self.home, fs, heap: self.heap };
             let opened = match dirs {
-                Some(shared) => open_tree_shared(cx, from, &self.list, k, shared, scratch).map_err(|r| r.0),
+                Some(shared) => open_tree_shared(open_cx, from, &self.list, k, shared, scratch).map_err(|r| r.0),
                 None => {
                     let mut local = PackDirs::default();
-                    open_tree(cx, from, &self.list, k, &mut local, scratch)
+                    open_tree(open_cx, from, &self.list, k, &mut local, scratch)
                 }
             };
             Ok::<_, core::convert::Infallible>(opened.map(|view| CachedPack::new(view, self.heap.shared())))
@@ -1129,16 +1129,16 @@ mod shared_pack_tests {
         drop(sources_dir);
 
         let dirs = SyncPackDirs::default();
-        assert_eq!(dirs.opened_count(), 0);
+        bstd::test::assert_eq!(dirs.opened_count(), 0);
         let from = PackHome { home: Some(home), fs: &fs, heap };
         let row = TreeRow { origin: PackOrigin::Source { key }, kind: PackKind::Crate, files: verified.tree().0 };
 
         for _ in 0..64 {
             let view = open_row_shared(&cx, from, row, 1, &dirs, &frame).unwrap_or_else(|e| panic!("open pack: {}", e.0));
             let file = view.read("src/lib.rs", &frame).expect("read").expect("src/lib.rs");
-            assert_eq!(file.bytes.as_slice(), b"pub fn ok() {}\n");
+            bstd::test::assert_eq!(file.bytes.as_slice(), b"pub fn ok() {}\n");
         }
-        assert_eq!(dirs.opened_count(), 1, "64 suite opens must share one sources Dir, never open 64 drivers");
+        bstd::test::assert_eq!(dirs.opened_count(), 1, "64 suite opens must share one sources Dir, never open 64 drivers");
     }
 
     #[test]
@@ -1157,14 +1157,14 @@ mod shared_pack_tests {
         let cached = CachedPack::new(view, heap.shared());
 
         let ok = cached.get_or_load(&cx, "src/lib.rs", heap.shared()).expect("normal file").expect("present");
-        assert_eq!(ok.as_str(), Some("pub fn ok() {}\n"));
+        bstd::test::assert_eq!(ok.as_str(), Some("pub fn ok() {}\n"));
         assert!(cached.get_or_load(&cx, "v8_extra/foo.rs", heap.shared()).expect("non-submodule miss").is_none());
 
         for bad in ["v8", "v8/src/lib.rs"] {
             let Err(err) = cached.get_or_load(&cx, bad, heap.shared()) else {
                 panic!("submodule path `{bad}` must fail closed");
             };
-            assert_eq!(
+            bstd::test::assert_eq!(
                 err,
                 blaze_fetch::PackRefused::Submodule {
                     path: blaze_fetch::unpack::Cut::of(bad.as_bytes()),

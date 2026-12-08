@@ -11,8 +11,8 @@ opening `/// The invariant:`, `/// The refinement:` or `/// The reference model:
 refinement counts only with a control in its file, a test that plants a bug its oracle must
 catch. A change to this file in a pull request is a promise added, reworded or dropped.
 
-301 invariants, 51 refinements, 13 reference models.
-By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
+303 invariants, 51 refinements, 13 reference models.
+By level: 241 tested, 96 simulated, 1 model-checked, 16 proved.
 
 ## Invariants
 
@@ -48,9 +48,13 @@ By level: 241 tested, 94 simulated, 1 model-checked, 16 proved.
 - **`an_expansion_record_is_not_followed_as_an_index`** *simulated* (`crates/blaze-cas/src/plain/reserved_tag_tests.rs`): a record of the expansion's tag whose bytes look like sorted keys, named where an index belongs, is not followed by the reach walk: the store refuses it by name. Prints "reserved tags: an expansion named as an index is refused".
   Controls: `an_expansion_under_the_index_tag`.
 - **`segment_cap_rotation_handles_oversized_commits_and_carry`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): oversized commits (streamed + non-streamed) and oversized `carry()` rounds rotate seamlessly across multiple segments `<= segment_most()`, survive crashes, and still refuse single records larger than the segment cap.
-  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`, `recheck_ignoring_commit_keys`, `phase_commit_dropping_relied_reads`.
 - **`missing_index_segment_recovers_cleanly_without_poisoning_store`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): missing index/root segments never poison the store: segment loss on open/scrub prunes affected fate groups atomically, and pre-existing dangling roots on disk neither block unrelated commits nor block `plan_gc`/`compact`, which self-heal cleanly.
-  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`, `recheck_ignoring_commit_keys`, `phase_commit_dropping_relied_reads`.
+- **`lent_record_and_batch_commits_survive_concurrent_root_edits_without_segment_zero_swept_under`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): records committed via external `LentRecord`s or `Batch`es (direct or indexed roots) never spuriously fail with `StoreError::SweptUnder { segment: 0 }` when a concurrent writer or background GC edits or removes an unrelated root before the flip lock.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`, `recheck_ignoring_commit_keys`, `phase_commit_dropping_relied_reads`.
+- **`phase_commit_carries_relied_cratescope_and_owned_child_across_concurrent_gc`** *simulated* (`crates/blaze-cas/src/plain/segment_cap_recovery_tests.rs`): immutable `LOCAL` records (`CrateScope` and its owned expansion/sidecar children) relied on via `find_read` or `Put::Same`/`SkipSame` by a running command survive mid-command phase commits even when concurrent GC sweeps their pre-existing unrooted segment.
+  Controls: `commit_no_split_plant`, `poison_on_dangling_root_plant`, `missing_leaf_recheck_falling_through`, `recheck_ignoring_commit_keys`, `phase_commit_dropping_relied_reads`.
 - **`already_named_never_resurrects_unlinked_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): an `already_named` commit (`start_write_par`, including `carry()` and `Pointer` re-commits) or compaction copy (`named_copy`) NEVER resurrects a segment whose file was retired and unlinked on disk — even when `now_ns - started_ns == 0`. Every fresh reader opens cleanly and reads every committed record byte-for-byte.
   Controls: `already_named_resurrection`, `direct_canonical_segment_write`, `rematerialize_and_unsynced_rename_ordering_bugs`.
 - **`large_segment_crash_never_leaves_partial_canonical_segment`** *simulated* (`crates/blaze-cas/src/plain/segment_resurrect_tests.rs`): multi-piece large segment writes (`> SMALL_SEGMENT_COALESCE_BYTES` or `> commit_piece_bytes`) stage into a unique temporary file, barrier it when durable, and only atomically rename to canonical `seg-<id>` once all pieces complete — so a crash or SIGKILL at any step NEVER leaves a 0-byte, partial, or torn canonical `seg-<id>` on disk.

@@ -2,8 +2,6 @@
 //! `bzcode10` [`RecordView`] materialization, `DatumView` conversion, TLS detection/special
 //! emission, and parallel/serial row assembly into `RecordsProgramIn` slices.
 
-use core::fmt::Write as _;
-
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_export::{
@@ -111,12 +109,16 @@ where
     let b = tabled.0.to_be_bytes();
     let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
     let krate = crate_names.get(&prefix).copied().unwrap_or("<unknown>");
-    let short = u64::from_be_bytes([
+    let short_bytes: [u8; 8] = [
         symbol.0[0], symbol.0[1], symbol.0[2], symbol.0[3],
         symbol.0[4], symbol.0[5], symbol.0[6], symbol.0[7],
-    ]);
+    ];
+    let mut hex_buf = [0u8; 16];
+    let hex = blaze_hex::encode_array_str::<8, 16>(&short_bytes, &mut hex_buf);
     buf.clear();
-    let _ = write!(buf, "{krate}::fn_{short:016x}");
+    buf.push_str(krate);
+    buf.push_str("::fn_");
+    buf.push_str(hex);
     bump.alloc_str(buf.as_str())
 }
 
@@ -531,12 +533,16 @@ pub(super) fn format_symbol_name_lib_shared<'n>(
     let b = tabled.0.to_be_bytes();
     let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
     let krate = crate_names.get(&prefix).copied().unwrap_or("<unknown>");
-    let short = u64::from_be_bytes([
+    let short_bytes: [u8; 8] = [
         symbol.0[0], symbol.0[1], symbol.0[2], symbol.0[3],
         symbol.0[4], symbol.0[5], symbol.0[6], symbol.0[7],
-    ]);
+    ];
+    let mut hex_buf = [0u8; 16];
+    let hex = blaze_hex::encode_array_str::<8, 16>(&short_bytes, &mut hex_buf);
     let mut s = String::with_capacity_in(krate.len() + 21, shared);
-    let _ = write!(s, "{krate}::fn_{short:016x}");
+    s.push_str(krate);
+    s.push_str("::fn_");
+    s.push_str(hex);
     s
 }
 

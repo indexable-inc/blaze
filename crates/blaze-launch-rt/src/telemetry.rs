@@ -902,52 +902,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mapped_ring_file_round_trips_across_independent_attach() {
-        let path = std::env::temp_dir().join(format!("blaze-telem-test-{}.ring", std::process::id()));
-        let cpath = std::ffi::CString::new(path.to_str().expect("utf8 path")).expect("cstr");
-        let writer = MappedRing::create(&cpath, 64).expect("create mapped ring");
-        let reader = MappedRing::attach_file(&cpath).expect("attach mapped ring");
-        let ev1 = Event::span_enter(1, Slot(7), 100, 0x1234, SpanId(1), SpanId::NONE);
-        let ev2 = Event::span_exit(1, Slot(7), 250, 150, SpanId(1), SpanId::NONE);
-        assert!(writer.ring().try_push(ev1));
-        assert!(writer.ring().try_push(ev2));
-        assert_eq!(reader.ring().pop(), Some(ev1));
-        assert_eq!(reader.ring().pop(), Some(ev2));
-        assert_eq!(reader.ring().pop(), None);
-        drop(reader);
-        drop(writer);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    /// The launcher creates a ring only where none is (`Absent`): a file that is there but is
-    /// not a ring is refused by what is wrong with it and left as it was. Fails if
-    /// `attach_file`'s `ENOENT => Absent` arm is removed (the missing file is then `Os`), or if
-    /// a corrupt file maps to `Absent` (the launcher would then truncate the evidence).
-    #[test]
-    fn attach_says_absent_only_for_a_missing_file_and_keeps_a_corrupt_one() {
-        let dir = std::env::temp_dir();
-        let missing = dir.join(format!("blaze-telem-absent-{}.ring", std::process::id()));
-        let _ = std::fs::remove_file(&missing);
-        let missing_c = std::ffi::CString::new(missing.to_str().expect("utf8 path")).expect("cstr");
-        assert_eq!(MappedRing::attach_file(&missing_c).err(), Some(TelemetryError::Absent));
-
-        let corrupt = dir.join(format!("blaze-telem-corrupt-{}.ring", std::process::id()));
-        let junk = [0xa5u8; 4096];
-        std::fs::write(&corrupt, junk).expect("write a corrupt ring");
-        let corrupt_c = std::ffi::CString::new(corrupt.to_str().expect("utf8 path")).expect("cstr");
-        let got = MappedRing::attach_file(&corrupt_c).err();
-        assert!(matches!(got, Some(TelemetryError::BadMagic { .. })), "{got:?}");
-        assert_eq!(std::fs::read(&corrupt).expect("the corrupt ring is still there"), junk);
-        let _ = std::fs::remove_file(&corrupt);
-    }
-
-    #[test]
-    fn mapped_ring_create_bounds_disk_and_round_trips_zeroed_init() {
-        let mut buf = [0u8; 64];
-        let prefix = b"/tmp/blaze-telem-sparse-";
-        buf[..prefix.len()].copy_from_slice(prefix);
-        let mut len = prefix.len();
+    fn temp_ring_path<'a>(name_prefix: &[u8], buf: &'a mut [u8; 256]) -> &'a core::ffi::CStr {
+        // Respect `$TMPDIR` (the writable bind-mount inside `blaze test`'s Linux sandbox) and fall
+        // back to `/tmp` when unset, without pulling `std::env` into the test ratchet.
+        // SAFETY: `c"TMPDIR"` is NUL-terminated; when non-null, `getenv` returns a NUL-terminated
+        // process env string that is not mutated by these tests.
+        let dir: &[u8] = unsafe {
+            let ptr = blaze_sys::posix::proc::getenv(c"TMPDIR".as_ptr());
+            if ptr.is_null() {
+                b"/tmp"
+            } else {
+                let bytes = core::ffi::CStr::from_ptr(ptr).to_bytes();
+                if bytes.is_empty() { b"/tmp" } else { bytes }
+            }
+        };
+        let dir = dir.strip_suffix(b"/").unwrap_or(dir);
+        let mut len = dir.len();
+        buf[..len].copy_from_slice(dir);
+        buf[len] = b'/';
+        len += 1;
+        buf[len..len + name_prefix.len()].copy_from_slice(name_prefix);
+        len += name_prefix.len();
         let mut pid = blaze_sys::posix::thread::getpid().cast_unsigned();
         let mut digits = [0u8; 16];
         let mut n = 0;
@@ -966,7 +941,79 @@ mod tests {
         }
         let suffix = b".ring\0";
         buf[len..len + suffix.len()].copy_from_slice(suffix);
-        let cpath = core::ffi::CStr::from_bytes_with_nul(&buf[..len + suffix.len()]).expect("cstr");
+        core::ffi::CStr::from_bytes_with_nul(&buf[..len + suffix.len()]).expect("cstr")
+    }
+
+    fn unlink_ring(cpath: &core::ffi::CStr) {
+        let _ = blaze_sys::posix::proc::unlink_at(
+            blaze_sys::posix::io::CWD,
+            blaze_sys::Path::new(cpath),
+            blaze_sys::posix::proc::Unlink::File,
+        );
+    }
+
+    #[test]
+    fn mapped_ring_file_round_trips_across_independent_attach() {
+        let mut buf = [0u8; 256];
+        let cpath = temp_ring_path(b"blaze-telem-test-", &mut buf);
+        let writer = MappedRing::create(cpath, 64).expect("create mapped ring");
+        let reader = MappedRing::attach_file(cpath).expect("attach mapped ring");
+        let ev1 = Event::span_enter(1, Slot(7), 100, 0x1234, SpanId(1), SpanId::NONE);
+        let ev2 = Event::span_exit(1, Slot(7), 250, 150, SpanId(1), SpanId::NONE);
+        assert!(writer.ring().try_push(ev1));
+        assert!(writer.ring().try_push(ev2));
+        assert_eq!(reader.ring().pop(), Some(ev1));
+        assert_eq!(reader.ring().pop(), Some(ev2));
+        assert_eq!(reader.ring().pop(), None);
+        drop(reader);
+        drop(writer);
+        unlink_ring(cpath);
+    }
+
+    /// The launcher creates a ring only where none is (`Absent`): a file that is there but is
+    /// not a ring is refused by what is wrong with it and left as it was. Fails if
+    /// `attach_file`'s `ENOENT => Absent` arm is removed (the missing file is then `Os`), or if
+    /// a corrupt file maps to `Absent` (the launcher would then truncate the evidence).
+    #[test]
+    fn attach_says_absent_only_for_a_missing_file_and_keeps_a_corrupt_one() {
+        use blaze_sys::posix::io;
+
+        let mut missing_buf = [0u8; 256];
+        let missing_c = temp_ring_path(b"blaze-telem-absent-", &mut missing_buf);
+        unlink_ring(missing_c);
+        assert_eq!(MappedRing::attach_file(missing_c).err(), Some(TelemetryError::Absent));
+
+        let mut corrupt_buf = [0u8; 256];
+        let corrupt_c = temp_ring_path(b"blaze-telem-corrupt-", &mut corrupt_buf);
+        let junk = [0xa5u8; 4096];
+        {
+            let flags = io::OpenFlags::READ_WRITE | io::OpenFlags::CREATE | io::OpenFlags::TRUNCATE;
+            let fd = io::open(blaze_sys::Path::new(corrupt_c), flags, 0o600).expect("create corrupt ring");
+            let mut written = 0usize;
+            while written < junk.len() {
+                written += io::write(fd.fd(), &junk[written..]).expect("write corrupt ring");
+            }
+        }
+        let got = MappedRing::attach_file(corrupt_c).err();
+        assert!(matches!(got, Some(TelemetryError::BadMagic { .. })), "{got:?}");
+        let mut read_back = [0u8; 4096];
+        {
+            let fd = io::open(blaze_sys::Path::new(corrupt_c), io::OpenFlags::READ, 0).expect("open corrupt ring");
+            let mut got_len = 0usize;
+            while got_len < read_back.len() {
+                let n = io::read(fd.fd(), &mut read_back[got_len..]).expect("read corrupt ring");
+                assert!(n > 0, "corrupt ring truncated");
+                got_len += n;
+            }
+        }
+        assert_eq!(read_back, junk, "the corrupt ring is still there");
+        unlink_ring(corrupt_c);
+    }
+
+    #[test]
+    fn mapped_ring_create_bounds_disk_and_round_trips_zeroed_init() {
+        let mut buf = [0u8; 256];
+        let cpath = temp_ring_path(b"blaze-telem-sparse-", &mut buf);
 
         let writer = MappedRing::create(cpath, DEFAULT_CAP).expect("create default telemetry ring");
         let ev = Event::span_enter(1, Slot(3), 42, 0x99, SpanId(1), SpanId::NONE);

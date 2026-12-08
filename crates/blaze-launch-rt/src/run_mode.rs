@@ -3828,14 +3828,14 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         // running any guest code; removes internal launcher variables so comptime guest code
         // never observes them.
         unsafe {
-            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr());
-            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr());
+            blaze_sys::posix::proc::unsetenv(blaze_launch::WARM_BOOT_IMAGE_ENV_C.as_ptr());
+            blaze_sys::posix::proc::unsetenv(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV_C.as_ptr());
         }
         (None, None)
     } else {
-        // SAFETY: `"BLAZE_LAUNCH_IMAGE"` is a static NUL-terminated C string; called on the
+        // SAFETY: `WARM_BOOT_IMAGE_ENV_C` is a static NUL-terminated C string; called on the
         // single initial thread before spawning any launcher thread or running any guest code.
-        let path_ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE".as_ptr()) };
+        let path_ptr = unsafe { blaze_sys::posix::proc::getenv(blaze_launch::WARM_BOOT_IMAGE_ENV_C.as_ptr()) };
         let path_len = if path_ptr.is_null() {
             None
         } else {
@@ -3851,9 +3851,9 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
             };
             Some(copied)
         };
-        // SAFETY: `"BLAZE_LAUNCH_IMAGE_DIGEST"` is a static NUL-terminated C string; called on the
+        // SAFETY: `WARM_BOOT_IMAGE_DIGEST_ENV_C` is a static NUL-terminated C string; called on the
         // single initial thread before spawning any launcher thread or running any guest code.
-        let digest_ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr()) };
+        let digest_ptr = unsafe { blaze_sys::posix::proc::getenv(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV_C.as_ptr()) };
         let digest_len = if digest_ptr.is_null() {
             None
         } else {
@@ -3873,8 +3873,8 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         // running any guest code; removes internal launcher variables so guest code never
         // observes them.
         unsafe {
-            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE".as_ptr());
-            blaze_sys::posix::proc::unsetenv(c"BLAZE_LAUNCH_IMAGE_DIGEST".as_ptr());
+            blaze_sys::posix::proc::unsetenv(blaze_launch::WARM_BOOT_IMAGE_ENV_C.as_ptr());
+            blaze_sys::posix::proc::unsetenv(blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV_C.as_ptr());
         }
         (path_len, digest_len)
     };

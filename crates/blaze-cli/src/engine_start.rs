@@ -2539,9 +2539,11 @@ struct RunStartupPrefetch {
     home_blzpgo_digest: Option<[u8; 32]>,
 }
 
+#[expect(clippy::too_many_arguments, reason = "overlapped startup prefetch takes explicit root_manifest captured on the command thread")]
 fn prefetch_run_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    root_manifest: &str,
     fs: &bstd::fs::Fs,
     home_dir: Option<&str>,
     pgo_shape: ContentId,
@@ -2549,7 +2551,7 @@ fn prefetch_run_startup(
     heap: &'static blaze_own::Heap,
     frame: &bstd::mem::Frame,
 ) -> RunStartupPrefetch {
-    let profile_settings = dev_profile_settings(cx, root, frame).map_err(StartupPrefetchError::from_cli);
+    let profile_settings = dev_profile_settings(cx, root, root_manifest, frame).map_err(StartupPrefetchError::from_cli);
     let ext_pgo = match pgo_profile {
         Some(path) => crate::pgo_store::load_external_blzpgo(cx, fs, path, frame)
             .map(|(bytes, digest)| {
@@ -2681,6 +2683,10 @@ fn run_program_with(
     let home_dir = standing.place.home;
     let pgo_profile = launch.pgo_profile;
     let launch_fs = launch.fs;
+    // Capture active root manifest on the command thread BEFORE spawning worker tasks
+    // (`ACTIVE_CLI_SCOPE` is thread-local, so widened-anchor / `--manifest-path` checkouts
+    // without a top-level `Cargo.toml` must pass `root_manifest` explicitly; Rule 75).
+    let root_manifest = crate::units::active_root_manifest(frame);
     // Overlap independent startup disk I/O (single-pass `[profile.dev]` manifest parse,
     // external `--pgo-profile` read, and home `.blzpgo` digest decode) with
     // `native_image_for_cached` (`Max`, never `Sum`, Rule 100).
@@ -2690,19 +2696,19 @@ fn run_program_with(
             "run: prefetch manifest and pgo",
             2 << 20,
             move |wcx: &Cx| -> Result<RunStartupPrefetch, core::convert::Infallible> {
-                Ok(prefetch_run_startup(wcx, root, launch_fs, home_dir, pgo_shape, pgo_profile, heap, wcx.frame()))
+                Ok(prefetch_run_startup(wcx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, wcx.frame()))
             },
         );
         let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
         let prefetch = match prefetch_handle.join(cx) {
             Ok(p) => p,
-            Err(_) => prefetch_run_startup(cx, root, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame),
+            Err(_) => prefetch_run_startup(cx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame),
         };
         let _ = scope.join(cx);
         (native_res, prefetch)
     } else {
         let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
-        let prefetch = prefetch_run_startup(cx, root, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame);
+        let prefetch = prefetch_run_startup(cx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, frame);
         (native_res, prefetch)
     };
     let native = native_res.map_err(|error| {
@@ -2713,7 +2719,7 @@ fn run_program_with(
     phases.mark_cx(cx, "run_inventory", frame);
     let (profile_panic, overflow) = match prefetch.profile_settings {
         Ok(v) => v,
-        Err(err) => err.into_cli_or(|| dev_profile_settings(cx, root, frame))?,
+        Err(err) => err.into_cli_or(|| dev_profile_settings(cx, root, root_manifest, frame))?,
     };
     let panic = blaze_ladder::panic_strategy::of_profile(profile_panic);
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
@@ -2899,6 +2905,7 @@ fn suite_closure<'a>(list: &blaze_world::crate_list::CrateList<'_>, test: usize,
 /// `blaze_manifest::layout::profile::overflow_checks` identically; Rule 30).
 pub(crate) fn parse_profile_settings(
     text: &str,
+    root_manifest: &str,
     profile: blaze_manifest::layout::profile::BuiltinProfile,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
@@ -2906,7 +2913,6 @@ pub(crate) fn parse_profile_settings(
     use blaze_manifest::layout::{LayoutError, ManifestId, Span};
     use blaze_toml::{Document, Kind, Limits};
 
-    const ROOT_MANIFEST: &str = "Cargo.toml";
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
@@ -2917,7 +2923,7 @@ pub(crate) fn parse_profile_settings(
         start: u32::try_from(r.start).unwrap_or(u32::MAX),
         end: u32::try_from(r.end).unwrap_or(u32::MAX),
     };
-    let manifest = || blaze_own::String::from_str_in(ROOT_MANIFEST, alloc);
+    let manifest = || blaze_own::String::from_str_in(root_manifest, alloc);
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let default_overflow = if profile.default_overflow_checks() {
             blaze_ladder::run::OverflowChecks::On
@@ -2997,42 +3003,45 @@ fn parse_dev_profile_settings(
     text: &str,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    parse_profile_settings(text, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
+    parse_profile_settings(text, "Cargo.toml", blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
 }
 
-/// Reads both `panic` and `overflow-checks` for `profile` from the root `Cargo.toml` in a single
-/// disk read and single TOML parse (Rule 30, Rule 100).
+/// Reads both `panic` and `overflow-checks` for `profile` from `root_manifest` (captured from
+/// [`crate::units::active_root_manifest`] on the command thread) in a single disk read and single
+/// TOML parse (Rule 30, Rule 75, Rule 100).
 pub(crate) fn profile_settings(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    root_manifest: &str,
     profile: blaze_manifest::layout::profile::BuiltinProfile,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = bstd::mem::Bytes::new_in(frame, "the root manifest");
     root.read_all(cx, &bstd::path::Path::new(root_manifest)?, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
-    parse_profile_settings(text, profile, frame)
+    parse_profile_settings(text, root_manifest, profile, frame)
 }
 
-/// Reads both `[profile.dev]` `panic` and `overflow-checks` from the root `Cargo.toml` in a
+/// Reads both `[profile.dev]` `panic` and `overflow-checks` from `root_manifest` in a
 /// single read and single TOML parse on `blaze run` / `blaze test`.
 fn dev_profile_settings(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    root_manifest: &str,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    profile_settings(cx, root, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
+    profile_settings(cx, root, root_manifest, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
 }
 
-/// Reads both `[profile.release]` `panic` and `overflow-checks` from the root `Cargo.toml` in a
+/// Reads both `[profile.release]` `panic` and `overflow-checks` from `root_manifest` in a
 /// single read and single TOML parse on `blaze build --aot-experimental`.
 pub(crate) fn release_profile_settings(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    root_manifest: &str,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    profile_settings(cx, root, blaze_manifest::layout::profile::BuiltinProfile::Release, frame)
+    profile_settings(cx, root, root_manifest, blaze_manifest::layout::profile::BuiltinProfile::Release, frame)
 }
 
 const TEST_INVENTORY_PTR_DOMAIN: &str = "blaze-cli test inventory delta ptr 1";
@@ -3098,12 +3107,13 @@ struct TestStartupPrefetch {
 fn prefetch_test_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    root_manifest: &str,
     launch: &program::Launch<'_>,
     tools: &[Tool; KINDS],
     heap: &'static blaze_own::Heap,
     frame: &bstd::mem::Frame,
 ) -> TestStartupPrefetch {
-    let profile_settings = dev_profile_settings(cx, root, frame).map_err(StartupPrefetchError::from_cli);
+    let profile_settings = dev_profile_settings(cx, root, root_manifest, frame).map_err(StartupPrefetchError::from_cli);
     let erased = blaze_own::Erased::new(frame);
     let grants_wire = crate::program::encode_launch_grants_wire_for(cx, root, launch, erased.handle())
         .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
@@ -3151,6 +3161,10 @@ pub(crate) fn run_tests_status(
         }
         _ => (bin, &[]),
     };
+    // Capture active root manifest on the command thread BEFORE spawning worker tasks
+    // (`ACTIVE_CLI_SCOPE` is thread-local, so widened-anchor / `--manifest-path` checkouts
+    // without a top-level `Cargo.toml` must pass `root_manifest` explicitly; Rule 75).
+    let root_manifest = crate::units::active_root_manifest(frame);
     // Overlap independent test startup I/O (`[profile.dev]` manifest parse, remote-checkout
     // sentinel + grant encoding, and `tools_digest`) with test-inventory loading (`Max`, never
     // `Sum`, Rule 100). Results are only consumed when `!args.list`, preserving identical error
@@ -3162,7 +3176,7 @@ pub(crate) fn run_tests_status(
             "test: prefetch manifest, grants, tools digest",
             2 << 20,
             move |wcx: &Cx| -> Result<TestStartupPrefetch, core::convert::Infallible> {
-                Ok(prefetch_test_startup(wcx, root, launch, &tools_copy, heap, wcx.frame()))
+                Ok(prefetch_test_startup(wcx, root, root_manifest, launch, &tools_copy, heap, wcx.frame()))
             },
         );
         let inventory_res = (|| -> Result<_, CliError> {
@@ -3272,8 +3286,8 @@ pub(crate) fn run_tests_status(
         };
         let (profile, overflow) = match prefetched_profile {
             Some(Ok(v)) => v,
-            Some(Err(err)) => err.into_cli_or(|| dev_profile_settings(cx, root, frame))?,
-            None => dev_profile_settings(cx, root, frame)?,
+            Some(Err(err)) => err.into_cli_or(|| dev_profile_settings(cx, root, root_manifest, frame))?,
+            None => dev_profile_settings(cx, root, root_manifest, frame)?,
         };
         if let Some((test, dependency)) = abort_dependency(profile, list, inventory.suites.iter().map(|(_, unit)| unit.at)) {
             let shown = |at: usize| -> std::boxed::Box<str> { std::boxed::Box::from(bstd::mem::format_in!(frame, "{} {}", list.name(at), list.version(at)).as_str()) };
@@ -4056,12 +4070,13 @@ mod tests {
 
         let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
         assert_eq!(
-            super::parse_profile_settings("[package]\nname = \"a\"\n", BuiltinProfile::Release, &frame).expect("release defaults"),
+            super::parse_profile_settings("[package]\nname = \"a\"\n", "Cargo.toml", BuiltinProfile::Release, &frame).expect("release defaults"),
             (ProfilePanic::Unwind, OverflowChecks::Off)
         );
         assert_eq!(
             super::parse_profile_settings(
                 "[profile.release]\npanic = \"abort\"\noverflow-checks = true\n",
+                "Cargo.toml",
                 BuiltinProfile::Release,
                 &frame,
             )
@@ -4071,14 +4086,14 @@ mod tests {
         // Dev settings in the same manifest must not affect `[profile.release]` and vice versa.
         let both = "[profile.dev]\npanic = \"abort\"\noverflow-checks = false\n[profile.release]\npanic = \"unwind\"\noverflow-checks = true\n";
         assert_eq!(
-            super::parse_profile_settings(both, BuiltinProfile::Dev, &frame).expect("dev"),
+            super::parse_profile_settings(both, "Cargo.toml", BuiltinProfile::Dev, &frame).expect("dev"),
             (ProfilePanic::Abort, OverflowChecks::Off)
         );
         assert_eq!(
-            super::parse_profile_settings(both, BuiltinProfile::Release, &frame).expect("release"),
+            super::parse_profile_settings(both, "Cargo.toml", BuiltinProfile::Release, &frame).expect("release"),
             (ProfilePanic::Unwind, OverflowChecks::On)
         );
-        match super::parse_profile_settings("[profile.release]\noverflow-checks = \"bad\"\n", BuiltinProfile::Release, &frame) {
+        match super::parse_profile_settings("[profile.release]\noverflow-checks = \"bad\"\n", "pkg/Cargo.toml", BuiltinProfile::Release, &frame) {
             Err(crate::CliError::Program(_)) => {}
             other => panic!("expected CliError::Program for bad release overflow-checks, got {other:?}"),
         }
@@ -4154,6 +4169,7 @@ mod tests {
                     Ok(super::prefetch_run_startup(
                         wcx,
                         root_ref,
+                        "Cargo.toml",
                         fs_ref,
                         None,
                         shape,
@@ -4170,6 +4186,7 @@ mod tests {
             let inline = super::prefetch_run_startup(
                 cx,
                 &root,
+                "Cargo.toml",
                 &fs,
                 None,
                 shape,
@@ -4204,6 +4221,95 @@ mod tests {
                 other => panic!("expected PgoProfile round-trip, got {other:?}"),
             }
         });
+    }
+
+    #[test]
+    fn widened_anchor_overlapped_test_run_and_export_prefetch_resolve_subpackage_manifest() {
+        use blaze_ladder::run::OverflowChecks;
+        use blaze_manifest::layout::panic::ProfilePanic;
+        use bstd::fs::{Content, Durable};
+        use bstd::io::{Io, Limits, SimWorld};
+        use bstd::path::Path;
+
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(708, Limits::USUAL));
+        let fs = io.fs().expect("sim fs");
+        let host = io.host().expect("sim host");
+        let clock = io.clock().expect("sim clock");
+        let out = io.out().expect("sim out");
+        let err = io.err().expect("sim err");
+        let shape = blaze_ids::ContentId::of("widened anchor test shape", b"w18b");
+        let tools = [super::Tool(blaze_ids::ContentId([0u8; 32])); super::KINDS];
+
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
+        let root = fs.root();
+        // Widened-anchor silo repo: NO root `Cargo.toml`, ONLY `pkg/Cargo.toml`!
+        root.make_dir(&cx, &Path::new("pkg").expect("pkg dir"), Durable::No).expect("mkdir pkg");
+        root.publish(
+            &cx,
+            &Path::new("pkg/Cargo.toml").expect("pkg/Cargo.toml"),
+            Content::bytes(
+                b"[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+                  [profile.dev]\npanic = \"abort\"\noverflow-checks = false\n\
+                  [profile.release]\npanic = \"unwind\"\noverflow-checks = true\n",
+            ),
+            Durable::No,
+        )
+        .expect("write pkg/Cargo.toml");
+
+        // Bind widened-anchor manifest on the command thread (mirrors `engine_check`),
+        // capture `root_manifest` before spawning worker tasks, then drop the thread-local
+        // guard to mirror a `scope.may_overlap` worker thread where `ACTIVE_CLI_SCOPE` is
+        // unset (`None`).
+        let root_manifest = {
+            let _guard = crate::units::ActiveManifestGuard::enter(Some("pkg/Cargo.toml"), heap.shared());
+            crate::units::active_root_manifest(&frame)
+        };
+        bstd::test::assert_eq!(root_manifest, "pkg/Cargo.toml");
+        bstd::test::assert_eq!(crate::units::active_manifest_path(&frame), None);
+
+        let launch = crate::program::Launch {
+            fs: &fs,
+            env: None,
+            host: &host,
+            clock: &clock,
+            out: &out,
+            err: &err,
+            select: crate::run_package::Select::NONE,
+            open: blaze_run::viewer::OpenExplore::No,
+            live: false,
+            grants: &[],
+            grants_specs: &[],
+            raw_grants: &[],
+            cap_flags: crate::cap_sandbox::CapCliFlags::EMPTY,
+            pgo_profile: None,
+            args: &[],
+        };
+
+        let test_pref = super::prefetch_test_startup(&cx, &root, root_manifest, &launch, &tools, heap, &frame);
+        let run_pref = super::prefetch_run_startup(&cx, &root, root_manifest, &fs, None, shape, None, heap, &frame);
+        let rel_pref = super::release_profile_settings(&cx, &root, root_manifest, &frame);
+
+        let Ok(test_prof) = test_pref.profile_settings else {
+            panic!("widened-anchor test prefetch must open pkg/Cargo.toml cleanly");
+        };
+        let Ok(run_prof) = run_pref.profile_settings else {
+            panic!("widened-anchor run prefetch must open pkg/Cargo.toml cleanly");
+        };
+        let Ok(rel_prof) = rel_pref else {
+            panic!("widened-anchor release prefetch must open pkg/Cargo.toml cleanly");
+        };
+        bstd::test::assert_eq!(test_prof, (ProfilePanic::Abort, OverflowChecks::Off));
+        bstd::test::assert_eq!(run_prof, (ProfilePanic::Abort, OverflowChecks::Off));
+        bstd::test::assert_eq!(rel_prof, (ProfilePanic::Unwind, OverflowChecks::On));
+
+        // Negative control: opening root `"Cargo.toml"` MUST fail with `NotFound`, proving
+        // the widened checkout genuinely has no top-level manifest.
+        match super::dev_profile_settings(&cx, &root, "Cargo.toml", &frame) {
+            Err(crate::CliError::Fs(fs_err)) => bstd::test::assert_eq!(fs_err.kind, bstd::fs::FsKind::NotFound),
+            other => panic!("expected NotFound for absent root Cargo.toml, got {other:?}"),
+        }
     }
 
     #[test]

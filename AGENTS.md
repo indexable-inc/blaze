@@ -21,8 +21,9 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
   (`.iter().map/filter/fold`, `zip_exact`, `reduce`, `machine`, `#[repr(wire)]`) -> 0-cost
   (`defunc`/inline/SROA/`PURE`/`stream_fusion`/`bce_hoist`/TCO). (3) **Optimizer** owns silicon
   (regalloc, `NEON/SVE/SME2/AVX`/GPU, unroll, sched; cheap auto-SoA/heap->stack: crates.io only).
-- **Bootstrap hops only (never arch):** Fast hop ONLY for stage-0/release/cross-host/cold cache,
-  NEVER arch/protocols/types (`62`); trip-wire stopgaps to exact broken pin (`pin != X => fail`).
+- **Shortest critical path (`Any% No-Reset RSG`, never arch):** Fastest sound route (local recovery,
+  not slow CI), recover in place (no resets), advance parallel tracks during slow loops (`Max`, not
+  `Sum`). Fast hops ONLY for bootstrap/recovery/release, NEVER arch (`62`); trip-wire (`pin!=X`).
 - **Tradeoff order:** incremental + lints (huge crates, post-reboot, tests) > remote/P2P (R2/LAN,
   cross-worktree) > memory > cold > non-blocking GC > disk. NEVER cache/alloc/invalidate per crate.
 - **Architecture ([bottom.md](docs/plan/design/bottom.md)):** content-addressed item records written
@@ -48,8 +49,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
   guess, in normal English (no emoji or forced percentage tags).
 - **Use human numbers.** Round times and counts (`~10 minutes`, `~700 files`) and leave out commit
   hashes, run IDs, and PR lists unless asked.
-- **When something fails, explain why and how to prevent it for good** — in plain prose, without
-  performative emojis.
+- **When something fails, explain why and how to prevent it for good** — plain prose, no emojis.
 
 ## Core Rules
 
@@ -81,7 +81,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 
 ### Speed and tracing (skill `perf-and-tracing`)
 - **16. slow-is-p0-traced**: Slow/large is P0: trace vs speed-of-light/HW floor, replace wrong arch; quote cold/warm/inc+cores.
-- **88. sharpen-your-tools**: Fail-fast by cost (µs/ms graph/schema -> ms sigs -> s check -> min build); never hide cheap checks.
+- **88. sharpen-your-tools**: Any% No-Reset RSG & fail-fast by cost: shortest sound path, recover in place, never idle on loops.
 - **100. pipeline-dont-barrier**: Min barriers (Max, not Sum): 0-RTT streams, Bloom deltas, racing, Kahn wake, LPT heaviest-first.
 
 ### Evidence and debugging (skill `debugging`)
@@ -99,7 +99,7 @@ builder, linter, runtime, unikernels): one path on 128-core Linux, Macs, Windows
 - **104. codex-for-big-refactors**: codex gpt-6.2-sol -c model_reasoning_effort=low: explore/edit & pre-build/test diff review (0 ops)
 
 ### Building, lanes and machines (skill `build-and-test`)
-- **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT-first/--bundle+PGO; NEVER --aot-experimental on dev/canary.
+- **2. blaze-builds-blaze**: blaze builds blaze (0 cargo/rustc): JIT/--bundle+PGO; local blaze/stage0 AOT recovers broken bin.
 - **34. work-on-the-mac**: Run agent work on Mac (no VM/AWS); cross-compile all OS targets on 1 fast CI runner (--target).
 - **48. agents-are-a-cost**: Root delegates. Always one warm merge train for ready lanes. Hold lanes on P0 or upgrades.
 - **69. every-command-has-a-timeout**: Timeout every command; skeptical pre-mortem before/during >2m loops; a hang is a bug to report.

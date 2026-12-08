@@ -498,12 +498,13 @@ struct ExportStartupPrefetch {
 fn prefetch_export_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    root_manifest: &str,
     fs: &Fs,
     pgo_profile: Option<&str>,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
 ) -> ExportStartupPrefetch {
-    let release_profile = crate::engine_start::release_profile_settings(cx, root, frame)
+    let release_profile = crate::engine_start::release_profile_settings(cx, root, root_manifest, frame)
         .map_err(crate::engine_start::StartupPrefetchError::from_cli);
     let ext_pgo = match pgo_profile {
         Some(ext_path) => crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)
@@ -706,6 +707,9 @@ fn export_program<'f>(
     let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
     let asked = crate::run_ids::Asked::default();
+    // Capture active root manifest on the command thread BEFORE spawning worker tasks
+    // (`ACTIVE_CLI_SCOPE` is thread-local; Rule 75).
+    let root_manifest = crate::units::active_root_manifest(frame);
     let (front_res, export_prefetch) = {
         let scope = (cx.workers() > 1).then(|| cx.scope());
         let prefetch_handle = scope.as_ref().map(|scope| {
@@ -713,7 +717,7 @@ fn export_program<'f>(
                 "export: prefetch release profile and pgo",
                 2 << 20,
                 move |wcx: &Cx| -> Result<ExportStartupPrefetch, core::convert::Infallible> {
-                    Ok(prefetch_export_startup(wcx, root, fs, pgo_profile, heap, wcx.frame()))
+                    Ok(prefetch_export_startup(wcx, root, root_manifest, fs, pgo_profile, heap, wcx.frame()))
                 },
             )
         });
@@ -747,9 +751,9 @@ fn export_program<'f>(
         let prefetch = match prefetch_handle {
             Some(handle) => match handle.join(cx) {
                 Ok(p) => p,
-                Err(_) => prefetch_export_startup(cx, root, fs, pgo_profile, heap, frame),
+                Err(_) => prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame),
             },
-            None => prefetch_export_startup(cx, root, fs, pgo_profile, heap, frame),
+            None => prefetch_export_startup(cx, root, root_manifest, fs, pgo_profile, heap, frame),
         };
         if let Some(scope) = scope {
             let _ = scope.join(cx);
@@ -780,7 +784,7 @@ fn export_program<'f>(
     // per-add/sub panic branches and small helpers become pure leaves for bottom-up LTO inlining.
     let (panic_profile, overflow) = match export_prefetch.release_profile {
         Ok(v) => v,
-        Err(err) => err.into_cli_or(|| crate::engine_start::release_profile_settings(cx, root, frame))?,
+        Err(err) => err.into_cli_or(|| crate::engine_start::release_profile_settings(cx, root, root_manifest, frame))?,
     };
     let prefetched_ext_pgo = match export_prefetch.ext_pgo {
         Ok(v) => v,

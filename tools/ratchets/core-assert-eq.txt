@@ -5,7 +5,7 @@
 # crate	sites
 bgit	98
 blaze-cas	561
-blaze-cli	6082
+blaze-cli	6081
 blaze-cli-spec	343
 blaze-code-db	261
 blaze-cond	35

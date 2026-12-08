@@ -38,7 +38,7 @@ blaze-causal	51
 blaze-cbor	27
 blaze-cert	468
 blaze-check	198
-blaze-cli	1923
+blaze-cli	1917
 blaze-cli-spec	109
 blaze-code	41
 blaze-code-db	369
@@ -87,7 +87,7 @@ blaze-js	45
 blaze-json	32
 blaze-keyed	594
 blaze-kit	165
-blaze-ladder	1480
+blaze-ladder	1478
 blaze-launch	92
 blaze-launch-rt	260
 blaze-launcher	10

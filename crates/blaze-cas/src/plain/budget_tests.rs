@@ -1432,10 +1432,14 @@ fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
             s.put(k_ans, Namespace::LOCAL, TAG, &value(5000 + base, 512, root)).expect("put answer");
             s.put(k_p0, Namespace::LOCAL, TAG, &value(5001 + base, PAGE, root)).expect("put shard 0");
             s.put(k_p1, Namespace::LOCAL, TAG, &value(5002 + base, PAGE, root)).expect("put shard 1");
-            s.root_for(&format!("{prefix}.answer"), &[k_ans], ROOT_LIFE_NS).expect("answer root");
+            // Register `.reach.*` shards before `.answer` (matching production write order and
+            // `run_fate_lru`): under `Plant::None` the whole headless family shares one fate group
+            // and evicts together (4 roots); under `Plant::FateSplit` S3-FIFO evicts `.reach.00`/`.01`
+            // first and stops under the low watermark while `.answer` remains live and dangling.
             s.root_for(&format!("{prefix}.reach.00"), &[k_p0], ROOT_LIFE_NS).expect("reach 00");
             s.root_for(&format!("{prefix}.reach.01"), &[k_p1], ROOT_LIFE_NS).expect("reach 01");
             s.root_for(&format!("{prefix}.reach.delta"), &[], ROOT_LIFE_NS).expect("reach delta");
+            s.root_for(&format!("{prefix}.answer"), &[k_ans], ROOT_LIFE_NS).expect("answer root");
             s.release_lease();
             commit_ok(&mut sim, &mut s);
         }
@@ -1461,7 +1465,9 @@ fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
             }
             if live_ans {
                 let base = (g as u32) * 100;
-                if check.get(&key(5001 + base)).is_none()
+                if !live_00
+                    || !live_01
+                    || check.get(&key(5001 + base)).is_none()
                     || check.get(&key(5002 + base)).is_none()
                 {
                     dangling_pages += 1;

@@ -62,10 +62,10 @@ impl core::fmt::Display for ComptimeError {
                 f.write_str("BLAZE_LAUNCH_ENTRY names a compile-time entry and descriptor 4 (the compile-time host) is not open")
             }
             ComptimeError::Page { why } => write!(f, "the system's page size did not read (blaze-sys facts.rs `Aux`): {why:?}"),
-            ComptimeError::NoReal { missing } => write!(
-                f,
-                "a compile-time program needs the real C library's functions as values, and blaze-sys does not give them yet: {missing}"
-            ),
+            ComptimeError::NoReal { missing } => {
+                f.write_str("a compile-time program needs the real C library's functions as values, and blaze-sys does not give them yet: ")?;
+                f.write_str(missing)
+            }
             ComptimeError::Install(why) => write!(f, "the compile-time layer did not install (blaze-comptime-sys child::install): {why:?}"),
             ComptimeError::Args(why) => write!(f, "the compile-time host's arguments did not arrive (child::argv): {why:?}"),
             ComptimeError::NoExit => f.write_str("blaze-comptime-sys's table binds no `exit` of the layer (child::binding)"),
