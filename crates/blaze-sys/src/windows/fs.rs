@@ -1177,6 +1177,79 @@ pub fn write_at(file: Handle, offset: u64, src: &[u8]) -> Result<usize, WinError
     Ok(u32_to_usize(wrote))
 }
 
+/// One worker's positioned I/O on an overlapped file. Its event is private to the worker,
+/// so simultaneous operations never wait on another worker's completion.
+pub(crate) struct PositionedIo<'a> {
+    file: &'a super::OwnedHandle,
+    event: super::OwnedHandle,
+}
+
+impl<'a> PositionedIo<'a> {
+    pub(crate) fn new(file: &'a super::OwnedHandle) -> Result<Self, WinError> {
+        // SAFETY: null name and attributes request a private event with default security.
+        let event = unsafe {
+            super::threading::CreateEventW(core::ptr::null(), Bool::TRUE, Bool::FALSE, core::ptr::null())
+        };
+        if event.is_null() {
+            return Err(WinError::last());
+        }
+        // SAFETY: CreateEventW returned a new open handle owned by this worker.
+        let event = unsafe { super::OwnedHandle::from_raw(event) };
+        Ok(Self { file, event })
+    }
+
+    fn operation(&self, offset: u64) -> OVERLAPPED {
+        let (lo, hi) = split_u64(offset);
+        let mut operation = OVERLAPPED { hEvent: self.event.handle(), ..OVERLAPPED::default() };
+        operation.Anonymous.Anonymous.Offset = lo;
+        operation.Anonymous.Anonymous.OffsetHigh = hi;
+        operation
+    }
+
+    fn complete(&self, call: Bool, operation: *const OVERLAPPED) -> Result<usize, WinError> {
+        if !call.is_true() {
+            let error = WinError::last();
+            if error.code() != super::foundation::ERROR_IO_PENDING {
+                return Err(error);
+            }
+        }
+        let mut done = 0u32;
+        // SAFETY: the originating I/O passed this same operation on this file, and the invocation
+        // keeps the operation, event, and data buffer live until the wait completes.
+        unsafe {
+            super::io::GetOverlappedResult(self.file.handle(), operation, &raw mut done, Bool::TRUE)
+        }.ok()?;
+        Ok(u32_to_usize(done))
+    }
+
+    pub(crate) fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, WinError> {
+        let mut operation = self.operation(offset);
+        let operation = &raw mut operation;
+        // SAFETY: the slice holds the clamped byte count; it and `operation` stay live until
+        // `complete` observes the result. The event belongs solely to this worker.
+        let call = unsafe {
+            ReadFile(self.file.handle(), dst.as_mut_ptr(), clamp_usize_to_u32(dst.len()),
+                core::ptr::null_mut(), operation)
+        };
+        match self.complete(call, operation) {
+            Err(error) if error.code() == super::foundation::ERROR_HANDLE_EOF => Ok(0),
+            result => result,
+        }
+    }
+
+    pub(crate) fn write_at(&mut self, offset: u64, src: &[u8]) -> Result<usize, WinError> {
+        let mut operation = self.operation(offset);
+        let operation = &raw mut operation;
+        // SAFETY: the slice holds the clamped byte count; it and `operation` stay live until
+        // `complete` observes the result. The event belongs solely to this worker.
+        let call = unsafe {
+            WriteFile(self.file.handle(), src.as_ptr(), clamp_usize_to_u32(src.len()),
+                core::ptr::null_mut(), operation)
+        };
+        self.complete(call, operation)
+    }
+}
+
 /// `NtFlushBuffersFileEx(FLUSH_FLAGS_FILE_DATA_SYNC_ONLY)`: data-sync barrier ordering prior
 /// writes without flushing unrelated metadata.
 #[blaze::noalloc]

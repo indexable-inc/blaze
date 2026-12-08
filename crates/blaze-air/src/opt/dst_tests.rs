@@ -17,8 +17,8 @@ use blaze_own::{Alloc, DropWith};
 use blaze_sim::{Broken, Config, Planted, Tape};
 
 use super::cpu_autovec::{
-    AffineDependenceOracle, AutovecFuel, IgnoreRawDependencePlant, NoAutovecPlant, TargetSimdWidth,
-    vectorize_stage_b_with_policy,
+    AutovecFuel, IgnoreRawDependencePlant, NoAutovecPlant, PresburgerDependenceOracle,
+    TargetSimdWidth, vectorize_stage_b, vectorize_stage_b_with_policy,
 };
 use super::egraph_bce::{
     EgraphBceFuel, LeakColorAcrossBranches, NoBcePlant, UnsoundBcePlant,
@@ -1049,8 +1049,8 @@ fn build_slp_kernel<'a>(lanes: usize, op: Op, alloc: Alloc<'a>) -> Func<Alloc<'a
     b.finish_verified().expect("valid SLP fixture").into_func()
 }
 
-/// Planted-bug control fixture: loop with true loop-carried RAW dependence `a[i] = a[i - 1] + 1`.
-fn build_raw_dependence_loop<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+/// Loop that reads `distance_bytes` before the element it writes.
+fn build_raw_dependence_loop<'a>(distance_bytes: u16, alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     let mut b = Builder::new_in(64, alloc);
     let sig = b.sig(
         Conv::C,
@@ -1067,8 +1067,8 @@ fn build_raw_dependence_loop<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     b.begin(entry);
     let a = b.param(Ty::PTR);
     let len = b.param(Ty::I64);
-    let one_i64 = b.iconst(Ty::I64, 1);
-    b.jump((header, &[one_i64]));
+    let first = b.iconst(Ty::I64, u128::from(distance_bytes.div_ceil(4)));
+    b.jump((header, &[first]));
 
     b.begin(header);
     let iv = b.param(Ty::I64);
@@ -1078,12 +1078,9 @@ fn build_raw_dependence_loop<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
     b.begin(body);
     let four = b.iconst(Ty::I64, 4);
     let one64 = b.iconst(Ty::I64, 1);
-    let prev_iv = b.binary(Op::Sub, Flags::NONE, iv, one64);
-    let prev_off = b.binary(Op::Mul, Flags::NONE, prev_iv, four);
     let cur_off = b.binary(Op::Mul, Flags::NONE, iv, four);
-    let prev_ptr = b.ptr_add(Flags::NONE, a, prev_off);
     let cur_ptr = b.ptr_add(Flags::NONE, a, cur_off);
-    let prev_val = b.load(Ty::I32, Flags::NONE, prev_ptr, 0, MemAttrs::aligned(0));
+    let prev_val = b.load(Ty::I32, Flags::NONE, cur_ptr, -i32::from(distance_bytes), MemAttrs::aligned(0));
     let one32 = b.iconst(Ty::I32, 1);
     let next_val = b.binary(Op::Add, Flags::NONE, prev_val, one32);
     b.store(Flags::NONE, next_val, cur_ptr, 0, MemAttrs::aligned(0));
@@ -1257,7 +1254,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
             autovec_fuel: AutovecFuel::default(),
             pgo_config: PgoInlineOutlineConfig::aggressive(),
             pgo_profile: PgoProfileView::default(),
-            dependence_oracle: AffineDependenceOracle,
+            dependence_oracle: PresburgerDependenceOracle,
             callees: NoCallees,
         };
 
@@ -1708,7 +1705,7 @@ fn stage_b_opt_pipeline_equivalence_dst() {
                 call_sites: &call_weights,
                 branches: &br_weights,
             },
-            dependence_oracle: AffineDependenceOracle,
+            dependence_oracle: PresburgerDependenceOracle,
             callees: provider,
         };
         let opt_pgo = optimize_stage_b_pipeline(caller.view(), &pgo_cfg, alloc).expect("opt pgo");
@@ -1924,12 +1921,31 @@ blaze_sim::plants! {
     }
 }
 
+#[test]
+fn presburger_proves_independence_at_the_target_vector_width() {
+    let alloc = heap().alloc();
+    for (distance, neon) in [(15, 0), (16, 1), (17, 1)] {
+        let func = build_raw_dependence_loop(distance, alloc);
+        for (width, expected) in [(TargetSimdWidth::Neon128, neon), (TargetSimdWidth::Avx2_256, 0)] {
+            let out = vectorize_stage_b(
+                func.view(),
+                width,
+                &PresburgerDependenceOracle,
+                AutovecFuel::default(),
+                alloc,
+            )
+            .expect("autovec with Presburger dependence proofs");
+            assert_eq!(out.stats.autovec_loops_vectorized, expected, "{width:?}, {distance} bytes");
+        }
+    }
+}
+
 /// The invariant: `cpu_autovec` must NEVER vectorize a loop carrying a backward RAW dependence
 /// (`a[i] = a[i - 1] + 1`).
 #[test]
 fn the_oracle_catches_raw_dependence_autovec() {
     let alloc = heap().alloc();
-    let raw_loop = build_raw_dependence_loop(alloc);
+    let raw_loop = build_raw_dependence_loop(4, alloc);
 
     blaze_sim::controls(Config::cases(64), |tape: &Tape, plant: AutovecControlPlant| {
         let len = tape.int_in(6usize..=20, "raw_len");
@@ -1939,19 +1955,19 @@ fn the_oracle_catches_raw_dependence_autovec() {
 
         let planted = plant.has(AutovecControlPlant::IgnoreRawDependence);
         let optimized = if planted {
-            vectorize_stage_b_with_policy::<AffineDependenceOracle, IgnoreRawDependencePlant>(
+            vectorize_stage_b_with_policy::<PresburgerDependenceOracle, IgnoreRawDependencePlant>(
                 raw_loop.view(),
                 TargetSimdWidth::Neon128,
-                &AffineDependenceOracle,
+                &PresburgerDependenceOracle,
                 AutovecFuel::default(),
                 alloc,
             )
             .expect("planted autovec")
         } else {
-            vectorize_stage_b_with_policy::<AffineDependenceOracle, NoAutovecPlant>(
+            vectorize_stage_b_with_policy::<PresburgerDependenceOracle, NoAutovecPlant>(
                 raw_loop.view(),
                 TargetSimdWidth::Neon128,
-                &AffineDependenceOracle,
+                &PresburgerDependenceOracle,
                 AutovecFuel::default(),
                 alloc,
             )

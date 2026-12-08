@@ -1,5 +1,6 @@
 #![blaze::spelling_table = "builtin attribute names and repr arguments read directly from tokens"]
 
+use blaze_memchr::simd::for_each_newline;
 use blaze_own::{AVec, Alloc, DropWith};
 use parser::{LexedStr, OutlineStep, Step, SyntaxKind as K, Tokens, TopEntryPoint};
 
@@ -101,9 +102,11 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
     lexed: Option<&LexedStr<'_>>,
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
-    file.line_starts.push(0);
-    file.line_starts.extend_from_iter(file.strings[..file.source_len as usize].iter()
-        .enumerate().filter_map(|(i, &b)| (b == b'\n').then_some((i + 1) as u32)));
+    let line_starts = &mut file.line_starts;
+    line_starts.push(0);
+    for_each_newline(&file.strings[..file.source_len as usize], |newline| {
+        line_starts.push((newline + 1) as u32);
+    });
     let token_count = file.raw_tokens.len();
     file.raw_tokens.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
     let (output, surface) = if matches!(entry, TopEntryPoint::SourceFile | TopEntryPoint::MacroItems) {

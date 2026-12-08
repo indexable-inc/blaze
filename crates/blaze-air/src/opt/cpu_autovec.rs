@@ -2,8 +2,7 @@
 //! on Stage B AIR/LIR.
 //!
 //! Features:
-//! - Explicit [`LoopDependenceOracle`] trait with a sound built-in [`AffineDependenceOracle`]
-//!   so Merge-Train #2 can plug in F3's Presburger prover without changing vectorizer code.
+//! - Presburger loop-carried dependence proofs for each vector group.
 //! - Countable inner-loop auto-vectorization for contiguous stride-1 loads/stores, elementwise
 //!   integer/float/bitwise ops, and horizontal reductions (`+`, `*`, `min`, `max`, `&`, `|`, `^`)
 //!   with overflow-free vector trip bounds, minimal runtime alias checks only when pointers may
@@ -19,8 +18,10 @@ use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_tier::Arch;
 
+use crate::polyhedral::{self, AffineExpr, LoopDomain};
+
 use super::{
-    FixupSite, FuncWriter, NONE_U32, StageBOptError, const_int_of, guard_vec, width_mask,
+    FixupSite, FuncWriter, NONE_U32, StageBOptError, const_int_of, guard_vec, sign_extend, width_mask,
 };
 
 /// Target CPU SIMD register width for Stage B auto-vectorization.
@@ -117,7 +118,7 @@ impl AutovecPlantPolicy for IgnoreRawDependencePlant {
 }
 
 // ---------------------------------------------------------------------------
-// Explicit LoopDependenceOracle Seam (F3 Presburger Plug-In Contract)
+// Loop dependence and pointer provenance
 // ---------------------------------------------------------------------------
 
 /// Provenance class of a loop memory base pointer.
@@ -154,30 +155,55 @@ pub enum DependenceVerdict {
     Dependent { distance: Option<i64> },
 }
 
-/// Plug-in loop-dependence oracle interface.
-///
-/// Ships with [`AffineDependenceOracle`] (sound GCD/distance affine prover) and seamlessly
-/// accepts F3's Presburger prover in Merge-Train #2 without modifying vectorizer logic.
+/// Proves memory independence within a vector group or requests a runtime alias check.
 pub trait LoopDependenceOracle {
     fn analyze_loop_dependence(
         &self,
         accesses: &[AffineAccess],
         vector_factor: u32,
         known_trip_count: Option<u64>,
-    ) -> DependenceVerdict;
+        ptr_bits: u32,
+    ) -> DependenceVerdict using alloc: Alloc<'_>;
 }
 
-/// Sound built-in affine loop-dependence prover.
+/// Models uniform contiguous accesses in F3's integer affine domains.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AffineDependenceOracle;
+pub struct PresburgerDependenceOracle;
 
-impl LoopDependenceOracle for AffineDependenceOracle {
+impl LoopDependenceOracle for PresburgerDependenceOracle {
     fn analyze_loop_dependence(
         &self,
         accesses: &[AffineAccess],
         vector_factor: u32,
-        _known_trip_count: Option<u64>,
-    ) -> DependenceVerdict {
+        known_trip_count: Option<u64>,
+        ptr_bits: u32,
+    ) -> DependenceVerdict using alloc: Alloc<'_> {
+        let dependent = DependenceVerdict::Dependent { distance: None };
+        let Some(first) = accesses.first() else {
+            return DependenceVerdict::Independent;
+        };
+        let stride = first.stride_bytes;
+        if !matches!(ptr_bits, 32 | 64)
+            || !is_vectorizable_elem_ty(first.elem_ty)
+            || stride != i64::from(first.elem_ty.bits(ptr_bits) / 8)
+            || i128::from(stride) * i128::from(vector_factor) >= (1i128 << (ptr_bits - 1))
+            || accesses.iter().any(|a| a.stride_bytes != stride || a.elem_ty != first.elem_ty)
+        {
+            return dependent;
+        }
+        let lanes = known_trip_count.map_or(u64::from(vector_factor), |trip| {
+            trip.min(u64::from(vector_factor))
+        });
+        if lanes < 2 {
+            return DependenceVerdict::Independent;
+        }
+        let Ok(mut domain) = LoopDomain::new(1, 0) else {
+            return dependent;
+        };
+        if domain.add_rect_bound(0, 0, lanes as i64).is_err() {
+            return dependent;
+        }
+
         let mut alias_pair: Option<(u32, u32)> = None;
 
         for i in 0..accesses.len() {
@@ -193,30 +219,38 @@ impl LoopDependenceOracle for AffineDependenceOracle {
                         (BasePtrKind::Slot(s1), BasePtrKind::Slot(s2)) if s1 == s2
                     );
                 if same_base {
-                    if a.stride_bytes <= 0
-                        || a.stride_bytes != b.stride_bytes
-                        || a.elem_ty != b.elem_ty
-                    {
-                        return DependenceVerdict::Dependent { distance: None };
-                    }
-                    let delta = i128::from(b.const_offset) - i128::from(a.const_offset);
-                    if delta == 0 {
-                        // Same element in same iteration (`a[i] = a[i] + c`): intra-iteration only.
-                        continue;
-                    }
-                    // Any non-zero offset delta within the vector window (or unaligned overlap)
-                    // may carry a dependence across lanes — e.g. `a[i] = a[i - 1] + 1` has
-                    // `write_off - read_off == +stride` (RAW distance = 1 < vector_factor).
-                    let stride_128 = i128::from(a.stride_bytes);
-                    let window = i128::from(vector_factor) * stride_128;
-                    let abs_delta = delta.abs();
-                    if abs_delta % stride_128 != 0 || abs_delta < window {
-                        let dist = if abs_delta % stride_128 == 0 {
-                            i64::try_from(abs_delta / stride_128).ok()
-                        } else {
-                            None
-                        };
-                        return DependenceVerdict::Dependent { distance: dist };
+                    // The common group start cancels because the strides match. Normalize the
+                    // relative address modulo the pointer width. The group span was bounded
+                    // below half the address space, so only this signed representative can collide.
+                    let delta = sign_extend(
+                        b.const_offset.wrapping_sub(a.const_offset) as u128,
+                        ptr_bits,
+                    ) as i64;
+                    let cell = delta.div_euclid(stride);
+                    let last_cell = cell + i64::from(delta.rem_euclid(stride) != 0);
+                    // A stride-sized access intersects at most two cells of a's byte grid.
+                    // Prove each separately so two pieces of b do not look like distinct writes.
+                    for shift in cell..=last_cell {
+                        let at = AffineExpr::var(0);
+                        let mut shifted = at;
+                        shifted.constant = shift;
+                        let modeled = [
+                            if a.is_write {
+                                polyhedral::AffineAccess::write_1d(0, at)
+                            } else {
+                                polyhedral::AffineAccess::read_1d(0, at)
+                            },
+                            if b.is_write {
+                                polyhedral::AffineAccess::write_1d(0, shifted)
+                            } else {
+                                polyhedral::AffineAccess::read_1d(0, shifted)
+                            },
+                        ];
+                        if !polyhedral::prove_loop_independence(&domain, &modeled)
+                            .is_ok_and(|proof| proof.can_vectorize(0))
+                        {
+                            return dependent;
+                        }
                     }
                     continue;
                 }
@@ -233,7 +267,7 @@ impl LoopDependenceOracle for AffineDependenceOracle {
                             alias_pair = Some((a.base_ptr, b.base_ptr));
                         }
                     }
-                    _ => return DependenceVerdict::Dependent { distance: None },
+                    _ => return dependent,
                 }
             }
         }
@@ -909,7 +943,9 @@ fn analyze_inner_loop<D: LoopDependenceOracle, P: AutovecPlantPolicy>(
     // Query the plug-in `LoopDependenceOracle` (and pairwise for multi-source alias checks).
     let mut alias_checks = [(0u32, 0i64, 0i64, 0u32, 0i64, 0i64); 4];
     let mut alias_check_count = 0usize;
-    let verdict = oracle.analyze_loop_dependence(accesses.as_slice(), vf, known_trip);
+    let verdict = with alloc = alloc {
+        oracle.analyze_loop_dependence(accesses.as_slice(), vf, known_trip, view.head.ptr_bits)
+    };
     let allow_raw_plant: bool = {
         #[cfg(test)]
         {
@@ -952,7 +988,10 @@ fn analyze_inner_loop<D: LoopDependenceOracle, P: AutovecPlantPolicy>(
                         continue;
                     }
                     let pair = [accesses[i], accesses[j]];
-                    match oracle.analyze_loop_dependence(&pair, vf, known_trip) {
+                    let verdict = with alloc = alloc {
+                        oracle.analyze_loop_dependence(&pair, vf, known_trip, view.head.ptr_bits)
+                    };
+                    match verdict {
                         DependenceVerdict::Independent => {}
                         DependenceVerdict::Dependent { .. } => {
                             if !allow_raw_plant {
@@ -967,6 +1006,12 @@ fn analyze_inner_loop<D: LoopDependenceOracle, P: AutovecPlantPolicy>(
                             };
                             let (min_l, max_l) = offset_bounds_for(lb)?;
                             let (min_r, max_r) = offset_bounds_for(rb)?;
+                            let max_span = width_mask(view.head.ptr_bits);
+                            if (i128::from(max_l) - i128::from(min_l)) as u128 > max_span
+                                || (i128::from(max_r) - i128::from(min_r)) as u128 > max_span
+                            {
+                                return None;
+                            }
                             let already = alias_checks[..alias_check_count]
                                 .iter()
                                 .any(|&(a, _, _, b, _, _)| a == lb && b == rb);
@@ -1134,7 +1179,8 @@ fn apply_loop_vectorization<'a>(
                 let init_ptr = if plan.iv_ty == ptr_int {
                     init_v
                 } else {
-                    writer.push_raw(Op::Zext, Flags::NONE, ptr_int, init_v.0, 0, loc)
+                    let extend = if plan.cond == IntCond::Slt { Op::Sext } else { Op::Zext };
+                    writer.push_raw(extend, Flags::NONE, ptr_int, init_v.0, 0, loc)
                 };
                 let count_ptr = if plan.iv_ty == ptr_int {
                     vec_count
@@ -1163,8 +1209,8 @@ fn apply_loop_vectorization<'a>(
                     let min_rc = writer.iconst(ptr_int, min_r as u64 as u128, loc);
                     let pa = writer.binary(Op::Add, Flags::NONE, ptr_int, pa_init, min_lc, loc);
                     let pb = writer.binary(Op::Add, Flags::NONE, ptr_int, pb_init, min_rc, loc);
-                    let extra_l = (max_l - min_l) as u128;
-                    let extra_r = (max_r - min_r) as u128;
+                    let extra_l = (i128::from(max_l) - i128::from(min_l)) as u128;
+                    let extra_r = (i128::from(max_r) - i128::from(min_r)) as u128;
                     let span_l = if extra_l == 0 {
                         span_bytes
                     } else {
@@ -1182,6 +1228,10 @@ fn apply_loop_vectorization<'a>(
                     let no_wrap_a = writer.icmp(IntCond::Uge, ea, pa, loc);
                     let no_wrap_b = writer.icmp(IntCond::Uge, eb, pb, loc);
                     let no_wrap = writer.binary(Op::And, Flags::NONE, Ty::I1, no_wrap_a, no_wrap_b, loc);
+                    let span_l_fits = writer.icmp(IntCond::Uge, span_l, span_bytes, loc);
+                    let span_r_fits = writer.icmp(IntCond::Uge, span_r, span_bytes, loc);
+                    let spans_fit = writer.binary(Op::And, Flags::NONE, Ty::I1, span_l_fits, span_r_fits, loc);
+                    let no_wrap = writer.binary(Op::And, Flags::NONE, Ty::I1, no_wrap, spans_fit, loc);
                     let a_before_b = writer.icmp(IntCond::Ule, ea, pb, loc);
                     let b_before_a = writer.icmp(IntCond::Ule, eb, pa, loc);
                     let disjoint = writer.binary(Op::Or, Flags::NONE, Ty::I1, a_before_b, b_before_a, loc);

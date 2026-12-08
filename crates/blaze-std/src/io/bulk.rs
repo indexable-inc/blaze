@@ -27,6 +27,8 @@ pub use blaze_sys::bulk_io::{
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 pub use blaze_sys::bulk_io::{NativeBulkIo, NativeBulkReader, NativeSliceWriter};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use blaze_sys::bulk_io::read_output_slice_at;
 
 pub use self::sim::{
     SimBulkFaults, SimBulkIo, SimBulkPlant, SimBulkReader, SimRoMap, SimSliceWriter,

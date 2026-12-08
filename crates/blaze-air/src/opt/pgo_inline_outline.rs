@@ -13,7 +13,7 @@
 
 use blaze_lir::cfg::CfgAnalysis;
 use blaze_lir::func::{
-    BlockKind, Conv, Ext, FnAttrs, ParamKind, RefId, SigId, SigRec, SlotKind,
+    BlockKind, Conv, Ext, FnAttrs, Inline, ParamKind, RefId, SigId, SigRec, SlotKind,
 };
 use blaze_lir::{Block, Flags, Func, Op, Ty, Value, View, verify_in};
 use blaze_own::cap::Vec;
@@ -25,21 +25,21 @@ use super::{FixupSite, FuncWriter, NONE_U32, StageBOptError, guard_vec};
 // Clean Typed BPG3 PGO Profile & Callee Provider Seams (F4 Plug-In Contract)
 // ---------------------------------------------------------------------------
 
-/// Normalized block execution count (matching F4 `BPG3` block counters).
+/// Normalized block execution count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockWeight {
     pub block: u32,
     pub count: u64,
 }
 
-/// Normalized call-site execution count (matching F4 `BPG3` call-site counters).
+/// Normalized call-site execution count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallSiteWeight {
     pub inst: u32,
     pub count: u64,
 }
 
-/// Normalized conditional branch edge counts (matching F4 `BPG3` branch counters).
+/// Normalized conditional branch edge counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BranchWeight {
     pub block: u32,
@@ -47,7 +47,8 @@ pub struct BranchWeight {
     pub not_taken_count: u64,
 }
 
-/// Borrowed read-only view of normalized `BPG3` profile weights for one function.
+/// Normalized profile weights for one function. The persisted `BPG3` envelope's embedded
+/// `BPG1` table supplies entry and call-site weights.
 ///
 /// When `entry_count == 0` and all slices are empty, [`inline_hot_calls`] and
 /// [`outline_cold_blocks`] use deterministic static loop-depth + cold/panic heuristics.
@@ -87,6 +88,7 @@ impl<'a> PgoProfileView<'a> {
 /// Metadata + verified Stage B body of one direct callee candidate.
 #[derive(Clone, Copy, Debug)]
 pub struct CalleeInfo<'a> {
+    /// Source name, if the callee directory retains it.
     pub name: &'a str,
     pub is_cold: bool,
     pub is_panic: bool,
@@ -367,6 +369,7 @@ fn callee_is_inlineable(
         || callee.blocks() == 0
         || callee.head.ptr_bits != caller.head.ptr_bits
         || (callee.head.attrs & (FnAttrs::COLD | FnAttrs::NAKED)) != 0
+        || FnAttrs(callee.head.attrs).inline() == Inline::Never
     {
         return None;
     }
@@ -877,12 +880,15 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
                     continue;
                 }
 
-                // Compute site hotness: when explicit PGO site/block count exists, let PGO govern
-                // eligibility (a profiled zero-count site is NOT promoted by static loop depth);
-                // otherwise fall back to static loop-depth + tiny-callee heuristics.
+                // Prefer positional observations. Function entry weight also estimates
+                // entry-block hotness when the profile contains body observations only.
                 let explicit_weight = active_profile
                     .call_site_count(inst as u32)
-                    .or_else(|| active_profile.block_count(b_u32));
+                    .or_else(|| active_profile.block_count(b_u32))
+                    .or_else(|| {
+                        (b_u32 == 0 && active_profile.entry_count > 0)
+                            .then_some(active_profile.entry_count)
+                    });
                 let (site_weight, is_hot) = match explicit_weight {
                     Some(w) => (w, w >= config.hot_site_threshold),
                     None => {

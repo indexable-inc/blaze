@@ -538,6 +538,23 @@ impl PgoTierGuard {
     }
 }
 
+/// Body profiles admitted for Stage B optimization, in symbol order for lookup in ThinLTO.
+pub(crate) fn stage_b_admissions<'a>(
+    bytes: &[u8],
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, BodyId>, PgoRecordError> {
+    let entries = pgo_body_entries_in(bytes, alloc)?;
+    let mut admitted = Vec::new_in(alloc);
+    let mut guard = PgoTierGuard::new(0);
+    for (symbol, weight) in entries {
+        if matches!(guard.admit_body(symbol, weight), GuardDecision::Hit | GuardDecision::Admit) {
+            admitted.push(BodyId(symbol));
+        }
+    }
+    admitted.sort_unstable();
+    Ok(admitted)
+}
+
 /// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
 /// speculative scheduling and proactive opt promotion (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
 pub(crate) fn hot_symbols_in<'a>(

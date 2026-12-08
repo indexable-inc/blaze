@@ -365,6 +365,39 @@ pub trait BulkIo {
     fn stats(&self) -> BulkStats;
 }
 
+/// Reads back an exact range from an open output image without changing its file position.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn read_output_slice_at(fd: crate::Fd, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
+    let expected = dst.len();
+    if offset.checked_add(expected as u64).is_none_or(|end| end > i64::MAX as u64) {
+        return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
+    }
+    let mut transferred = 0;
+    let mut retries = 0;
+    while transferred < expected {
+        let at = offset + transferred as u64;
+        match crate::posix::io::pread(fd, &mut dst[transferred..], at) {
+            Ok(0) => break,
+            Ok(count) => {
+                transferred += count;
+                if transferred == expected {
+                    return Ok(());
+                }
+            }
+            Err(Errno::Intr | Errno::Again) => {}
+            Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+        }
+        if retries == MAX_SHORT_IO_RETRIES {
+            break;
+        }
+        retries += 1;
+    }
+    if expected == transferred {
+        return Ok(());
+    }
+    Err(BulkError::ShortIoExhausted { op: BulkOp::ReadFixed, offset, transferred, expected })
+}
+
 /// Safely reads an arbitrary host file from offset 0 to EOF into slot 0 of `pool`, invoking
 /// `on_chunk` for each non-empty chunk without `mmap` aliasing hazards (works on Linux, macOS,
 /// and Windows; retries `EINTR`/`EAGAIN` up to `MAX_SHORT_IO_RETRIES`).

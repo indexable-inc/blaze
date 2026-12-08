@@ -256,13 +256,21 @@ pub struct LinuxBulkRing {
     params: UringParams,
 }
 
+// SAFETY: queue mappings are uniquely owned and submissions require exclusive access.
+// The kernel's SINGLE_ISSUER restriction on ordinary rings is independent of Rust ownership.
+unsafe impl Send for LinuxBulkRing {}
+
 impl LinuxBulkRing {
     /// Creates a per-core `io_uring` ring and installs a sparse direct file table.
     #[blaze::noalloc]
     pub fn new() -> Result<Self, BulkError> {
+        Self::with_flags(SetupFlags::SINGLE_ISSUER | SetupFlags::COOP_TASKRUN | SetupFlags::SUBMIT_ALL)
+    }
+
+    #[blaze::noalloc]
+    fn with_flags(flags: SetupFlags) -> Result<Self, BulkError> {
         let mut params = UringParams {
-            flags: (SetupFlags::SINGLE_ISSUER | SetupFlags::COOP_TASKRUN | SetupFlags::SUBMIT_ALL)
-                .bits(),
+            flags: flags.bits(),
             ..UringParams::default()
         };
         let fd = io_uring_setup(MAX_RING_BATCH as u32, &mut params)
@@ -992,15 +1000,27 @@ impl LinuxSliceWriter<'static> {
     /// Refuses `O_APPEND` descriptors since Linux `WRITE_FIXED` ignores explicit offsets on them.
     #[blaze::noalloc]
     pub fn from_owned_fd(file: OwnedFd) -> Result<Self, BulkError> {
-        let flags = crate::linux::fdctl::status_flags(file.fd())
+        Self::bind(file, SetupFlags::SINGLE_ISSUER | SetupFlags::COOP_TASKRUN | SetupFlags::SUBMIT_ALL)
+    }
+
+    /// Binds an output descriptor to a ring that can be used by different workers in turn.
+    /// The caller still needs exclusive access for each submission.
+    #[blaze::noalloc]
+    pub fn from_owned_fd_worker_pool(file: OwnedFd) -> Result<Self, BulkError> {
+        Self::bind(file, SetupFlags::SUBMIT_ALL)
+    }
+
+    #[blaze::noalloc]
+    fn bind(file: OwnedFd, flags: SetupFlags) -> Result<Self, BulkError> {
+        let open_flags = crate::linux::fdctl::status_flags(file.fd())
             .map_err(|errno| os(BulkOp::Open, errno))?;
-        if flags.contains(OpenFlags::APPEND) {
+        if open_flags.contains(OpenFlags::APPEND) {
             return Err(invalid(
                 BulkOp::Open,
                 "O_APPEND descriptor cannot perform positioned disjoint writes",
             ));
         }
-        let mut ring = LinuxBulkRing::new()?;
+        let mut ring = LinuxBulkRing::with_flags(flags)?;
         ring.set_file(0, file.fd().raw())?;
         Ok(Self {
             file,
@@ -1027,6 +1047,21 @@ struct PendingWrite {
 }
 
 impl LinuxSliceWriter<'_> {
+    /// Sizes an open output before assigning disjoint slices to worker rings.
+    #[blaze::noalloc]
+    pub fn prepare_file(fd: Fd, total_bytes: u64) -> Result<(), BulkError> {
+        if total_bytes > i64::MAX as u64 {
+            return Err(invalid(BulkOp::Preallocate, "output length exceeds signed file offset"));
+        }
+        if total_bytes > 0 {
+            match fallocate(fd, FallocateFlags::NONE, 0, total_bytes) {
+                Ok(()) | Err(Errno::OpNotSupp) => {}
+                Err(errno) => return Err(os(BulkOp::Preallocate, errno)),
+            }
+        }
+        ftruncate(fd, total_bytes).map_err(|errno| os(BulkOp::Preallocate, errno))
+    }
+
     #[blaze::noalloc]
     fn submit_fixed_chunk(
         &mut self,
@@ -1154,16 +1189,7 @@ impl LinuxSliceWriter<'_> {
 impl SliceWriter for LinuxSliceWriter<'_> {
     #[blaze::noalloc]
     fn prepare_output(&mut self, total_bytes: u64) -> Result<(), BulkError> {
-        if total_bytes > i64::MAX as u64 {
-            return Err(invalid(BulkOp::Preallocate, "output length exceeds signed file offset"));
-        }
-        if total_bytes > 0 {
-            match fallocate(self.file.fd(), FallocateFlags::NONE, 0, total_bytes) {
-                Ok(()) | Err(Errno::OpNotSupp) => {}
-                Err(errno) => return Err(os(BulkOp::Preallocate, errno)),
-            }
-        }
-        ftruncate(self.file.fd(), total_bytes).map_err(|errno| os(BulkOp::Preallocate, errno))
+        Self::prepare_file(self.file.fd(), total_bytes)
     }
 
     #[blaze::noalloc]

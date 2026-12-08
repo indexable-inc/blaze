@@ -845,6 +845,7 @@ dependencies = [
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
+ "blaze-pqc",
  "blaze-semver",
  "blaze-sha1",
  "blaze-sha256",
@@ -2133,6 +2134,7 @@ dependencies = [
 name = "blaze-ws-query"
 version = "0.0.0"
 dependencies = [
+ "blaze-code-db",
  "blaze-lex",
  "blaze-own",
 ]
@@ -2583,7 +2585,10 @@ dependencies = [
  "blaze-pins",
  "blaze-script",
  "blaze-sha256",
+ "blaze-sim",
+ "blaze-surface",
  "blaze-text",
+ "blaze-zir",
  "edition",
 ]
 

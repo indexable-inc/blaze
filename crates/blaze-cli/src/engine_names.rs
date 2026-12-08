@@ -2132,7 +2132,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         };
         // SAFETY: the driver drains both queues before releasing Names construction. Jobs'
         // column views stay in this queue and its joined workers, while results own their data.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "the driver joins both queues before releasing Names construction")]
         let world = unsafe { made.world_for_queue() };
         let at = names.crate_at(name.subject).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::WorldCrates, key: name })?;
         let runner = if stage.dag().is_none_or(|dag| dag.uses_proc_macro(at)) {

@@ -7,7 +7,7 @@
 //! The file's ZIR columns grow with the caller's allocator capability and store no allocator.
 //! Declaration outlines and parser scratch still use allocator-carrying collections.
 #![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes, portable_simd)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::std_use)]

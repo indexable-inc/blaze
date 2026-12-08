@@ -1862,7 +1862,7 @@ impl<'f> NamesWorld<'f> {
     /// # Safety
     /// The queue must join its workers and clear its column, job and export views before the
     /// owning NamesWorld can be released. None of those views may escape into a filed result.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "queue callers must join workers before releasing the owning world")]
     pub(crate) unsafe fn world_for_queue(&self) -> &World<'f> {
         &self.world
     }
@@ -2600,7 +2600,6 @@ impl<'w> blaze_world::Packages<'w> for CheckoutOnly<'_, 'w> {
 /// is `Some`, builds lazily via `open_list_light` + `world_from_list` + `SyncLazyTrees` without
 /// opening any toolchain or fetched package pack up front.
 #[expect(clippy::too_many_arguments, reason = "world builder taking pre-mapped sources, git dirs, and optional lazy list")]
-#[allow(unsafe_code)]
 fn make_world<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -2624,6 +2623,7 @@ fn make_world<'f>(
     // reader and all public views borrow the world. The mixed queue's copied columns
     // can outlive that borrow only until it joins. Proc callers copy directories and
     // script jobs copy their inputs. Construction errors own their diagnostic text.
+    #[expect(unsafe_code, reason = "the world owns the pinned reader and bounds the lifetime of its views")]
     let reader: &'static Reader = unsafe { &*std::rc::Rc::as_ptr(&reader_owner) };
     let frame = &reader.frame;
     let frame_alloc: Alloc<'static> = frame.alloc(blaze_own::Erased::new(frame)).handle();

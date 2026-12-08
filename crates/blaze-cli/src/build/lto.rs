@@ -1792,6 +1792,13 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;
     lto_opts.pgo_bytes = prepared_pgo.bpg1.as_ref().map(ResolvedBpg1::as_slice);
+    let stage_b_admissions = lto_opts.pgo_bytes
+        .map(|bytes| crate::pgo_store::stage_b_admissions(bytes, heap.alloc()))
+        .transpose()
+        .map_err(|why| box_err(ExportCliError::Pgo(crate::pgo_store::PgoStoreError::Decode(why)), heap))?;
+    if let Some(admitted) = &stage_b_admissions {
+        lto_opts.stage_b_admitted = admitted.as_slice();
+    }
     let lto_runner = CliLtoRunner { cx, clock, workers };
     let lto_progress = CliLtoProgress::new(
         watch,

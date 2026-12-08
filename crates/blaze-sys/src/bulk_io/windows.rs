@@ -1,4 +1,4 @@
-//! Synchronous positioned bulk file I/O on Windows.
+//! Positioned bulk file I/O on Windows.
 
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
@@ -8,12 +8,13 @@ use super::{
 use crate::Errno;
 use crate::windows::{
     Handle, OwnedHandle, WinError,
-    foundation::GENERIC_WRITE,
+    foundation::{GENERIC_READ, GENERIC_WRITE},
     fs::{
-        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION, FILE_FLAG_SEQUENTIAL_SCAN,
+        CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
+        FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING, WideCStr, create_file, flush_data_sync, flush_file_buffers, get_file_size,
-        read_at, set_end_of_file, write_at,
+        OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_data_sync, flush_file_buffers,
+        get_file_size, read_at, set_end_of_file,
     },
 };
 
@@ -240,7 +241,7 @@ impl BulkReader for WindowsBulkReader<'_> {
     }
 }
 
-/// Writes disjoint ranges using synchronous file handles and explicit offsets.
+/// Writes disjoint ranges using an overlapped handle and explicit offsets.
 pub struct WindowsSliceWriter<'a> {
     file: OwnedHandle,
     stats: Stats<'a>,
@@ -260,6 +261,13 @@ impl WindowsSliceWriter<'static> {
         let file = open_output(path, CREATE_ALWAYS)?;
         Ok(Self { file, stats: Stats::Local(BulkStats::default()) })
     }
+
+    /// Creates a new staging file, refusing to open an existing directory entry.
+    #[blaze::noalloc]
+    pub fn create_new(path: &[u8]) -> Result<Self, BulkError> {
+        let file = open_output(path, CREATE_NEW)?;
+        Ok(Self { file, stats: Stats::Local(BulkStats::default()) })
+    }
 }
 
 #[blaze::noalloc]
@@ -272,10 +280,10 @@ fn open_output(
     // GENERIC_WRITE includes FILE_WRITE_DATA and is required for FlushFileBuffers.
     let raw = create_file(
         path,
-        GENERIC_WRITE,
+        GENERIC_READ | GENERIC_WRITE,
         FILE_SHARE_READ | FILE_SHARE_DELETE,
         disposition,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
     )
     .map_err(|error| os_error(BulkOp::Open, error))?;
     // SAFETY: CreateFileW returned a new, open file handle.
@@ -296,7 +304,7 @@ fn prepare_len(bytes: u64) -> Result<(), BulkError> {
 
 #[blaze::noalloc]
 fn write_all(
-    file: Handle,
+    file: &OwnedHandle,
     offset: u64,
     bytes: &[u8],
     stats: &mut BulkStats,
@@ -304,6 +312,7 @@ fn write_all(
     if bytes.is_empty() {
         return Ok(());
     }
+    let mut io = PositionedIo::new(file).map_err(|error| os_error(BulkOp::WriteFixed, error))?;
     let mut retries = 0;
     let mut transferred = 0usize;
     while let Some(remaining) = bytes.get(transferred..) {
@@ -313,7 +322,7 @@ fn write_all(
         // The disjoint-slice validators check the end offset before any write.
         let at = offset.wrapping_add(transferred as u64);
         let window = remaining.len().min(u32::MAX as usize);
-        match write_at(file, at, remaining).map_err(WinError::to_errno) {
+        match io.write_at(at, remaining).map_err(WinError::to_errno) {
             Ok(0) => {
                 return Err(BulkError::ShortIoExhausted {
                     op: BulkOp::WriteFixed,
@@ -337,6 +346,53 @@ fn write_all(
     Ok(())
 }
 
+impl WindowsSliceWriter<'_> {
+    /// Writes a single slice. Concurrent calls may write disjoint ranges of the same file.
+    #[blaze::noalloc]
+    pub fn write_positioned_slice(&self, offset: u64, bytes: &[u8]) -> Result<BulkStats, BulkError> {
+        validate_disjoint_writes(&[DisjointWrite { file_offset: offset, bytes }])?;
+        let mut stats = BulkStats::default();
+        write_all(&self.file, offset, bytes, &mut stats)?;
+        Ok(stats)
+    }
+
+    /// Reads an exact slice from the staged image for hashing or signing.
+    #[blaze::noalloc]
+    pub fn read_positioned_slice(&self, offset: u64, dst: &mut [u8]) -> Result<(), BulkError> {
+        let expected = dst.len();
+        let end = offset.checked_add(expected as u64);
+        if end.is_none_or(|end| end > i64::MAX as u64) {
+            return Err(BulkError::InvalidArg { op: BulkOp::ReadFixed, what: "output read range overflows" });
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let mut io = PositionedIo::new(&self.file).map_err(|error| os_error(BulkOp::ReadFixed, error))?;
+        let mut stats = BulkStats::default();
+        let mut retries = 0;
+        let mut transferred = 0;
+        while transferred < expected {
+            let remaining = &mut dst[transferred..];
+            let window = remaining.len().min(u32::MAX as usize);
+            match io.read_at(offset + transferred as u64, remaining).map_err(WinError::to_errno) {
+                Ok(0) => return Err(BulkError::ShortIoExhausted {
+                    op: BulkOp::ReadFixed, offset, transferred, expected,
+                }),
+                Ok(n) => {
+                    transferred += n;
+                    if n == window {
+                        continue;
+                    }
+                }
+                Err(Errno::Intr | Errno::Again) => {}
+                Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+            }
+            retry(&mut stats, &mut retries, BulkOp::ReadFixed, offset, transferred, expected)?;
+        }
+        Ok(())
+    }
+}
+
 impl SliceWriter for WindowsSliceWriter<'_> {
     #[blaze::noalloc]
     fn prepare_output(&mut self, total_bytes: u64) -> Result<(), BulkError> {
@@ -353,7 +409,7 @@ impl SliceWriter for WindowsSliceWriter<'_> {
     ) -> Result<u64, BulkError> {
         let total = validate_disjoint_writes(slices)?;
         for slice in slices {
-            write_all(self.file.handle(), slice.file_offset, slice.bytes, self.stats.get_mut())?;
+            write_all(&self.file, slice.file_offset, slice.bytes, self.stats.get_mut())?;
         }
         Ok(total)
     }
@@ -371,7 +427,7 @@ impl SliceWriter for WindowsSliceWriter<'_> {
             let bytes = slot
                 .get(slice.slot_offset..end)
                 .ok_or(BulkError::BufferTooSmall { needed: end, capacity: slot.len() })?;
-            write_all(self.file.handle(), slice.file_offset, bytes, self.stats.get_mut())?;
+            write_all(&self.file, slice.file_offset, bytes, self.stats.get_mut())?;
         }
         Ok(total)
     }

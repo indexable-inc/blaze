@@ -9,8 +9,7 @@
 //!    bit-exact known-bits (`ones`/`zeros`), integer interval, and SCEV loop-trip bounds-check
 //!    elimination (`bce_hoist` / `bce_eliminated`).
 //! 3. [`cpu_autovec`]: Inner-loop (`NEON` 128-bit & `AVX2` 256-bit) and straight-line SLP CPU
-//!    auto-vectorizer parameterized over [`cpu_autovec::LoopDependenceOracle`] (built-in sound
-//!    [`cpu_autovec::AffineDependenceOracle`], ready for F3 Presburger dependence plugging).
+//!    auto-vectorizer using [`cpu_autovec::PresburgerDependenceOracle`].
 #![blaze::sans_io]
 
 use core::fmt;
@@ -32,8 +31,8 @@ pub mod pgo_inline_outline;
 mod dst_tests;
 
 pub use cpu_autovec::{
-    AffineAccess, AffineDependenceOracle, AutovecFuel, AutovecStats, DependenceVerdict,
-    LoopDependenceOracle, TargetSimdWidth,
+    AffineAccess, AutovecFuel, AutovecStats, DependenceVerdict, LoopDependenceOracle,
+    PresburgerDependenceOracle, TargetSimdWidth,
 };
 pub use egraph_bce::{EgraphBceFuel, EgraphBceStats};
 pub use pgo_inline_outline::{
@@ -58,7 +57,7 @@ pub enum OptLevel {
 }
 
 /// Configuration for the Stage B CPU optimization pipeline.
-pub struct StageBOptConfig<'a, D: LoopDependenceOracle = AffineDependenceOracle, C: CalleeProvider = NoCallees> {
+pub struct StageBOptConfig<'a, D: LoopDependenceOracle = PresburgerDependenceOracle, C: CalleeProvider = NoCallees> {
     pub opt_level: OptLevel,
     pub simd_width: TargetSimdWidth,
     pub egraph_fuel: EgraphBceFuel,
@@ -69,13 +68,13 @@ pub struct StageBOptConfig<'a, D: LoopDependenceOracle = AffineDependenceOracle,
     pub callees: C,
 }
 
-impl Default for StageBOptConfig<'static, AffineDependenceOracle, NoCallees> {
+impl Default for StageBOptConfig<'static, PresburgerDependenceOracle, NoCallees> {
     fn default() -> Self {
         Self::for_arch(Arch::Arm64, OptLevel::O3)
     }
 }
 
-impl StageBOptConfig<'static, AffineDependenceOracle, NoCallees> {
+impl StageBOptConfig<'static, PresburgerDependenceOracle, NoCallees> {
     /// Builds the default `-O2`/`-O3` pipeline config for target `arch`.
     pub fn for_arch(arch: Arch, opt_level: OptLevel) -> Self {
         let simd_width = TargetSimdWidth::for_arch(arch);
@@ -94,7 +93,7 @@ impl StageBOptConfig<'static, AffineDependenceOracle, NoCallees> {
             autovec_fuel: AutovecFuel::default(),
             pgo_config,
             pgo_profile: PgoProfileView::default(),
-            dependence_oracle: AffineDependenceOracle,
+            dependence_oracle: PresburgerDependenceOracle,
             callees: NoCallees,
         }
     }

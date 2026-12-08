@@ -15,9 +15,11 @@
 
 use blaze_ids::{ContentId, Domain};
 use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, TokenKind, skip_body, tokenize};
+use blaze_memchr::simd::try_for_each_newline;
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_surface::Range;
-use core::simd::{Simd, cmp::SimdPartialEq};
+
+pub use blaze_memchr::simd::{common_prefix_len as common_prefix, common_suffix_len as common_suffix};
 
 use crate::parallel::{OutlinePar, SharedResult};
 
@@ -402,48 +404,6 @@ fn resplit_in<'a>(
     Resplit { parts, rescanned: Range::new(from, rescanned_end), synced: synced.is_some() }
 }
 
-/// The number of leading bytes `a` and `b` share, 32 at a time.
-pub fn common_prefix(a: &[u8], b: &[u8]) -> usize {
-    let len = a.len().min(b.len());
-    let mut at = 0;
-    while at + 32 <= len {
-        let differ = Simd::<u8, 32>::from_slice(&a[at..at + 32])
-            .simd_ne(Simd::<u8, 32>::from_slice(&b[at..at + 32]))
-            .to_bitmask();
-        if differ != 0 {
-            return at + wide(differ.trailing_zeros());
-        }
-        at += 32;
-    }
-    while at < len && a[at] == b[at] {
-        at += 1;
-    }
-    at
-}
-
-/// The number of trailing bytes `a` and `b` share, 32 at a time.
-pub fn common_suffix(a: &[u8], b: &[u8]) -> usize {
-    let len = a.len().min(b.len());
-    let (a, b) = (&a[a.len() - len..], &b[b.len() - len..]);
-    let mut shared = 0;
-    while shared + 32 <= len {
-        let from = len - shared - 32;
-        let differ = Simd::<u8, 32>::from_slice(&a[from..from + 32])
-            .simd_ne(Simd::<u8, 32>::from_slice(&b[from..from + 32]))
-            .to_bitmask();
-        if differ != 0 {
-            // Lane 31 is the last byte: the shared run is the lanes above the highest that
-            // differs.
-            return shared + wide(differ.leading_zeros()) - 32;
-        }
-        shared += 32;
-    }
-    while shared < len && a[len - shared - 1] == b[len - shared - 1] {
-        shared += 1;
-    }
-    shared
-}
-
 /// Where each of `chunks` speculative scans of `text` starts ([`speculate`]): 0, then for each
 /// even share of the text, the first line after it that starts with a byte that is no
 /// whitespace and no closing bracket (where a top-level item starts in formatted code). A wrong
@@ -454,26 +414,25 @@ pub fn chunk_starts<'a>(text: &str, chunks: usize, alloc: Alloc<'a>) -> AVec<'a,
     let mut starts: AVec<'a, u32> = Vec::new_in(alloc);
     starts.push(0);
     for share in 1..chunks {
-        let mut at = bytes.len() / chunks * share;
-        if at < wide(*starts.last().expect("0 is first")) {
+        let from = bytes.len() / chunks * share;
+        if from < wide(*starts.last().expect("0 is first")) {
             continue;
         }
-        let found = loop {
-            let Some(line) = blaze_memchr::memchr(b'\n', &bytes[at..]) else { break None };
-            at += line + 1;
+        // Return the chosen line start through the visitor's early-exit value.
+        let next = try_for_each_newline(&bytes[from..], |newline| {
+            let at = from + newline + 1;
             match bytes.get(at) {
                 Some(byte)
                     if !byte.is_ascii_whitespace() && !matches!(byte, b'}' | b')' | b']') =>
                 {
-                    break Some(at);
+                    Err(at)
                 }
-                Some(_) => {}
-                None => break None,
+                _ => Ok(()),
             }
-        };
-        match found {
-            Some(at) => starts.push(offset(at)),
-            None => break,
+        });
+        match next {
+            Err(at) => starts.push(offset(at)),
+            Ok(()) => break,
         }
     }
     starts

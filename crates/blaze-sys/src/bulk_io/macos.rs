@@ -285,13 +285,21 @@ fn check_write_range(offset: u64, len: usize) -> Result<(), BulkError> {
 }
 
 impl MacosSliceWriter<'_> {
+    /// Writes a single positioned slice through a shared staging file. Disjoint slices can
+    /// be issued concurrently. Callers that need counts can use the returned operation stats.
     #[blaze::noalloc]
-    fn write_bytes(&mut self, offset: u64, bytes: &[u8]) -> Result<(), BulkError> {
+    pub fn write_positioned_slice(&self, offset: u64, bytes: &[u8]) -> Result<BulkStats, BulkError> {
+        check_write_range(offset, bytes.len())?;
+        let mut stats = BulkStats::default();
+        Self::write_bytes(self.file.fd(), offset, bytes, &mut stats)?;
+        Ok(stats)
+    }
+
+    #[blaze::noalloc]
+    fn write_bytes(fd: Fd, offset: u64, bytes: &[u8], stats: &mut BulkStats) -> Result<(), BulkError> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let fd = self.file.fd();
-        let stats = self.stats.get_mut();
         let mut progress = IoProgress::new(BulkOp::WriteFixed, offset, bytes.len());
         while let Some(remaining) = bytes.get(progress.transferred..) {
             let window = remaining.len().min(i32::MAX as usize);
@@ -365,7 +373,7 @@ impl SliceWriter for MacosSliceWriter<'_> {
             check_write_range(slice.file_offset, slice.bytes.len())?;
         }
         for slice in slices {
-            self.write_bytes(slice.file_offset, slice.bytes)?;
+            Self::write_bytes(self.file.fd(), slice.file_offset, slice.bytes, self.stats.get_mut())?;
         }
         Ok(total)
     }
@@ -386,7 +394,7 @@ impl SliceWriter for MacosSliceWriter<'_> {
             let Some(bytes) = slot.get(slice.slot_offset..end) else {
                 return Err(BulkError::BufferTooSmall { needed: end, capacity: slot.len() });
             };
-            self.write_bytes(slice.file_offset, bytes)?;
+            Self::write_bytes(self.file.fd(), slice.file_offset, bytes, self.stats.get_mut())?;
         }
         Ok(total)
     }

@@ -13,6 +13,9 @@ use blaze_export::{
 use blaze_own::{AVec, SharedAlloc, String, Vec};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
+use bstd::io::bulk::{BulkError, NativeSliceWriter, SliceWriter};
+#[cfg(target_os = "linux")]
+use bstd::io::bulk::{BulkWriter, FixedSlabPool, FixedSlabPoolOpts, SlabPolicy};
 use bstd::mem::Frame;
 use bstd::path::Path;
 
@@ -422,7 +425,6 @@ pub(super) fn link_export_program(
                 ), FileStamp::default())
             } else {
                 let mut sink = HostSliceOutputSink {
-                    #[cfg(target_os = "linux")]
                     cx,
                     output_path, shared: heap.shared(), stamp: FileStamp::default(),
                 };
@@ -523,7 +525,6 @@ impl SliceOutputSink for SimSliceOutputSink<'_> {
 }
 
 struct HostSliceOutputSink<'a> {
-    #[cfg(target_os = "linux")]
     cx: &'a Cx,
     output_path: &'a str,
     shared: SharedAlloc<'static>,
@@ -533,75 +534,138 @@ struct HostSliceOutputSink<'a> {
 #[cfg(unix)]
 fn posix_slice_backend() -> BulkIoBackend {
     #[cfg(target_os = "linux")]
-    return BulkIoBackend::LinuxPwriteFallback;
+    return BulkIoBackend::LinuxIoUringFixed;
     #[cfg(target_os = "macos")]
     return BulkIoBackend::MacosParallelPwrite;
 }
 
 #[cfg(unix)]
-struct PosixPwriteWriter<'a> {
-    fd: blaze_sys::Fd,
+struct PosixNativeSliceWriter<'a> {
+    fd: &'a blaze_sys::posix::io::OwnedFd,
     path: &'a str,
     shared: SharedAlloc<'static>,
+    #[cfg(target_os = "linux")]
+    cx: &'a Cx,
+    #[cfg(target_os = "linux")]
+    lanes: Vec<bstd::sync::Lock<Option<LinuxSliceLane>>, SharedAlloc<'static>>,
+    #[cfg(target_os = "macos")]
+    writer: NativeSliceWriter<'static>,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxSliceLane {
+    // Drop the ring before the registered slab.
+    writer: NativeSliceWriter<'static>,
+    slab: FixedSlabPool,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxSliceLane {
+    const SLOT_BYTES: usize = 256 << 10;
+
+    fn new(fd: blaze_sys::Fd) -> Result<Self, BulkError> {
+        let fd = blaze_sys::posix::io::dup_at_least(fd, 0, true)
+            .map_err(|errno| BulkError::Os { op: bstd::io::bulk::BulkOp::Open, errno })?;
+        let writer = NativeSliceWriter::from_owned_fd_worker_pool(fd)?;
+        let slab = FixedSlabPool::try_new(FixedSlabPoolOpts {
+            slot_bytes: Self::SLOT_BYTES,
+            slot_count: 1,
+            policy: SlabPolicy::StandardAligned,
+        })?;
+        Ok(Self { writer, slab })
+    }
 }
 
 #[cfg(unix)]
-impl BulkSliceWriter for PosixPwriteWriter<'_> {
+impl<'a> PosixNativeSliceWriter<'a> {
+    fn new(
+        fd: &'a blaze_sys::posix::io::OwnedFd,
+        sink: &'a HostSliceOutputSink<'_>,
+        len: Option<usize>,
+    ) -> Result<Self, OutputIoWorkerError> {
+        let error = |error| bulk_output_error(sink.output_path, error, sink.shared);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(len) = len {
+                NativeSliceWriter::prepare_file(fd.fd(), len as u64).map_err(error)?;
+            }
+            // Bound total pinned buffers to 4 MiB. A patch emitter runs sequentially.
+            let lanes = len.map_or(1, |len| {
+                len.div_ceil(LinuxSliceLane::SLOT_BYTES)
+                    .min(sink.cx.workers() as usize)
+                    .clamp(1, 16)
+            });
+            let mut ring_lanes = Vec::with_capacity_in(lanes, sink.shared);
+            ring_lanes.resize_with(lanes, || bstd::sync::Lock::new("export: fixed write ring", None));
+            Ok(Self { fd, path: sink.output_path, shared: sink.shared, cx: sink.cx, lanes: ring_lanes })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let duplicate = blaze_sys::posix::io::dup_at_least(fd.fd(), 0, true)
+                .map_err(|errno| executable_io(sink.output_path, "duplicate executable descriptor", errno, sink.shared))?;
+            let mut writer = NativeSliceWriter::from_owned_fd(duplicate);
+            if let Some(len) = len {
+                writer.prepare_output(len as u64).map_err(error)?;
+            }
+            Ok(Self { fd, path: sink.output_path, shared: sink.shared, writer })
+        }
+    }
+
+    fn sync_full(&mut self) -> Result<(), OutputIoWorkerError> {
+        #[cfg(target_os = "linux")]
+        return blaze_sys::posix::io::fsync(self.fd.fd())
+            .map_err(|errno| executable_io(self.path, "sync executable", errno, self.shared));
+        #[cfg(target_os = "macos")]
+        self.writer.sync_full().map_err(|error| bulk_output_error(self.path, error, self.shared))
+    }
+}
+
+#[cfg(unix)]
+impl BulkSliceWriter for PosixNativeSliceWriter<'_> {
     type Error = OutputIoWorkerError;
 
     fn backend(&self) -> BulkIoBackend {
         posix_slice_backend()
     }
 
-    fn write_slice_at(&self, mut offset: u64, mut bytes: &[u8]) -> Result<(), Self::Error> {
-        use blaze_sys::{Errno, posix::io::pwrite};
-
-        while !bytes.is_empty() {
-            let error = |errno| executable_io(self.path, "write executable slice", errno, self.shared);
-            match pwrite(self.fd, bytes, offset) {
-                Ok(0) => return Err(error(Errno::Io)),
-                Ok(count) => {
-                    bytes = &bytes[count..];
-                    offset += count as u64;
-                }
-                Err(Errno::Intr) => continue,
-                Err(errno) => return Err(error(errno)),
+    fn write_slice_at(&self, offset: u64, bytes: &[u8]) -> Result<(), Self::Error> {
+        let error = |error| bulk_output_error(self.path, error, self.shared);
+        #[cfg(target_os = "linux")]
+        {
+            if bytes.is_empty() {
+                return Ok(());
             }
+            let stripe = offset / LinuxSliceLane::SLOT_BYTES as u64;
+            let index = (stripe % self.lanes.len() as u64) as usize;
+            let mut slot = self.lanes[index].lock(self.cx)
+                .map_err(|_| OutputIoWorkerError::TaskStopped("export fixed write ring"))?;
+            let lane = match &mut *slot {
+                Some(lane) => lane,
+                vacant => vacant.insert(LinuxSliceLane::new(self.fd.fd()).map_err(error)?),
+            };
+            lane.writer.write_slice_at(&mut lane.slab, offset, bytes).map(|_| ()).map_err(error)
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        self.writer.write_positioned_slice(offset, bytes).map(|_| ()).map_err(error)
     }
 
-    fn read_slice_at(&self, mut offset: u64, mut dst: &mut [u8]) -> Result<(), Self::Error> {
-        use blaze_sys::{Errno, posix::io::pread};
-
-        while !dst.is_empty() {
-            let error = |errno| executable_io(self.path, "read executable slice", errno, self.shared);
-            match pread(self.fd, dst, offset) {
-                Ok(0) => return Err(error(Errno::Io)),
-                Ok(count) => {
-                    dst = &mut dst[count..];
-                    offset += count as u64;
-                }
-                Err(Errno::Intr) => continue,
-                Err(errno) => return Err(error(errno)),
-            }
-        }
-        Ok(())
+    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        bstd::io::bulk::read_output_slice_at(self.fd.fd(), offset, dst)
+            .map_err(|error| bulk_output_error(self.path, error, self.shared))
     }
 }
 
 #[cfg(unix)]
 impl SliceOutputSink for HostSliceOutputSink<'_> {
     type Error = OutputIoWorkerError;
-    type Writer<'w> = PosixPwriteWriter<'w> where Self: 'w;
+    type Writer<'w> = PosixNativeSliceWriter<'w> where Self: 'w;
 
     fn write_slices<R>(
         &mut self,
         len: usize,
         emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
     ) -> Result<Result<R, ExportError>, Self::Error> {
-        use blaze_sys::Errno;
-        use blaze_sys::posix::io::{CWD, OpenFlags, close, fsync, ftruncate, openat};
+        use blaze_sys::posix::io::{CWD, OpenFlags, close, openat};
         use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
 
         let output = self.output_path;
@@ -617,35 +681,15 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
         let fd = openat(CWD, stage, flags, 0o755)
             .map_err(|errno| error("create executable staging file", errno))?;
 
-        #[cfg(target_os = "linux")]
-        let _backend_span = self.cx.span(match blaze_sys::linux::probe::probe_ring() {
-            Ok(ring) if ring.write_fixed() => "export: pwrite (io_uring WRITE_FIXED available)",
-            Ok(_) => "export: pwrite (io_uring WRITE_FIXED unavailable)",
-            Err(_) => "export: pwrite (io_uring probe failed)",
-        });
-
-        let len = len as u64;
+        let _backend_span = self.cx.span(posix_slice_backend().name());
         let result = (|| {
-            #[cfg(target_os = "linux")]
-            let allocated = blaze_sys::posix::io::fallocate(fd.fd(), blaze_sys::posix::io::FallocateFlags::NONE, 0, len);
-            #[cfg(target_os = "macos")]
-            let allocated = blaze_sys::macos_block::preallocate(fd.fd(), len);
-            match allocated {
-                Ok(()) | Err(Errno::OpNotSupp | Errno::NoSys) => {}
-                #[cfg(target_os = "macos")]
-                Err(Errno::NotSup) => {}
-                Err(errno) => return Err(error("preallocate executable", errno)),
-            }
-            ftruncate(fd.fd(), len).map_err(|errno| error("size executable staging file", errno))?;
-            // P8: at this emit call, build the Linux BulkSliceWriter from
-            // blaze_sys::bulk_io on the sized staging fd when the probe reports WRITE_FIXED.
-            // Submit slices from its registered fixed slabs and drain completions before fsync.
-            // Until P8 lands, PosixPwriteWriter reports LinuxPwriteFallback.
-            let result = emit(&PosixPwriteWriter { fd: fd.fd(), path: output, shared });
+            let mut writer = PosixNativeSliceWriter::new(&fd, self, Some(len))?;
+            let result = emit(&writer);
             if result.is_ok() {
                 change_mode(fd.fd(), 0o755).map_err(|errno| error("mark staged executable", errno))?;
-                fsync(fd.fd()).map_err(|errno| error("sync staged executable", errno))?;
+                writer.sync_full()?;
             }
+            drop(writer);
             close(fd).map_err(|errno| error("close staged executable", errno))?;
             if result.is_ok() {
                 rename_at(CWD, stage, CWD, final_name)
@@ -662,7 +706,11 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
 }
 
 #[cfg(windows)]
-struct WindowsSliceWriter(blaze_sys::windows::Handle);
+struct WindowsHostSliceWriter<'a> {
+    writer: NativeSliceWriter<'static>,
+    path: &'a str,
+    shared: SharedAlloc<'static>,
+}
 
 #[cfg(windows)]
 fn windows_output_error(what: &'static str, error: std::io::Error) -> OutputIoWorkerError {
@@ -670,69 +718,54 @@ fn windows_output_error(what: &'static str, error: std::io::Error) -> OutputIoWo
 }
 
 #[cfg(windows)]
-impl BulkSliceWriter for WindowsSliceWriter {
+impl BulkSliceWriter for WindowsHostSliceWriter<'_> {
     type Error = OutputIoWorkerError;
 
     fn backend(&self) -> BulkIoBackend {
-        BulkIoBackend::WindowsPwriteFallback
+        BulkIoBackend::WindowsOverlapped
     }
 
-    fn write_slice_at(&self, mut offset: u64, mut src: &[u8]) -> Result<(), Self::Error> {
-        while !src.is_empty() {
-            let count = blaze_sys::windows::fs::write_at(self.0, offset, src).map_err(|error| {
-                windows_output_error("write executable slice", std::io::Error::from_raw_os_error(error.code() as i32))
-            })?;
-            if count == 0 {
-                return Err(windows_output_error("write executable slice", std::io::ErrorKind::WriteZero.into()));
-            }
-            src = &src[count..];
-            offset += count as u64;
-        }
-        Ok(())
+    fn write_slice_at(&self, offset: u64, src: &[u8]) -> Result<(), Self::Error> {
+        self.writer.write_positioned_slice(offset, src).map(|_| ())
+            .map_err(|error| bulk_output_error(self.path, error, self.shared))
     }
 
-    fn read_slice_at(&self, mut offset: u64, mut dst: &mut [u8]) -> Result<(), Self::Error> {
-        while !dst.is_empty() {
-            let count = blaze_sys::windows::fs::read_at(self.0, offset, dst).map_err(|error| {
-                windows_output_error("read executable slice", std::io::Error::from_raw_os_error(error.code() as i32))
-            })?;
-            if count == 0 {
-                return Err(windows_output_error("read executable slice", std::io::ErrorKind::UnexpectedEof.into()));
-            }
-            dst = &mut dst[count..];
-            offset += count as u64;
-        }
-        Ok(())
+    fn read_slice_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.writer.read_positioned_slice(offset, dst)
+            .map_err(|error| bulk_output_error(self.path, error, self.shared))
     }
 }
 
 #[cfg(windows)]
 impl SliceOutputSink for HostSliceOutputSink<'_> {
     type Error = OutputIoWorkerError;
-    type Writer<'w> = WindowsSliceWriter where Self: 'w;
+    type Writer<'w> = WindowsHostSliceWriter<'w> where Self: 'w;
 
     fn write_slices<R>(
         &mut self,
         len: usize,
         emit: impl FnOnce(&Self::Writer<'_>) -> Result<R, ExportError>,
     ) -> Result<Result<R, ExportError>, Self::Error> {
-        use std::os::windows::io::AsRawHandle;
-
-        let stage = executable_stage_path(self.output_path, std::process::id(), self.shared);
+        let output = self.output_path;
+        let shared = self.shared;
+        let stage = executable_stage_path(output, std::process::id(), shared);
         let stage = stage.as_str();
-        // P8 can replace this synchronous handle with its registered-slab backend at this boundary.
-        // The owned File closes the handle after all positioned calls have joined.
-        let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(stage)
-            .map_err(|error| windows_output_error("create executable staging file", error))?;
-        let result = (|| {
-            file.set_len(len as u64).map_err(|error| windows_output_error("size executable staging file", error))?;
-            let result = emit(&WindowsSliceWriter(blaze_sys::windows::Handle::from_raw(file.as_raw_handle())));
+        let error = |error| bulk_output_error(output, error, shared);
+        let mut writer = WindowsHostSliceWriter {
+            writer: NativeSliceWriter::create_new(stage.as_bytes()).map_err(error)?,
+            path: output,
+            shared,
+        };
+        let _backend_span = self.cx.span(writer.backend().name());
+        let result = (move || {
+            writer.writer.prepare_output(len as u64).map_err(error)?;
+            let result = emit(&writer);
             if result.is_ok() {
-                file.sync_all().map_err(|error| windows_output_error("sync staged executable", error))?;
+                writer.writer.sync_full().map_err(error)?;
             }
-            drop(file);
+            drop(writer);
             if result.is_ok() {
-                std::fs::rename(stage, self.output_path)
+                std::fs::rename(stage, output)
                     .map_err(|error| windows_output_error("publish executable", error))?;
             }
             Ok(result)
@@ -742,6 +775,10 @@ impl SliceOutputSink for HostSliceOutputSink<'_> {
         }
         result
     }
+}
+
+fn bulk_output_error(path: &str, error: BulkError, shared: SharedAlloc<'static>) -> OutputIoWorkerError {
+    OutputIoWorkerError::BulkExecutableIo { path: String::from_str_in(path, shared), error }
 }
 
 fn executable_stage_path(output: &str, pid: u32, shared: SharedAlloc<'static>) -> String<SharedAlloc<'static>> {
@@ -789,6 +826,7 @@ pub(super) enum OutputIoWorkerError {
         what: &'static str,
         errno: blaze_sys::Errno,
     },
+    BulkExecutableIo { path: String<SharedAlloc<'static>>, error: BulkError },
     SliceRange,
     #[cfg(windows)]
     WindowsExecutableIo { what: &'static str, error: std::io::Error },
@@ -823,6 +861,12 @@ impl OutputIoWorkerError {
                 symbol: [0; 32],
                 what: "executable slice range",
                 shown: owned_str("slice extends beyond the executable", heap.alloc()),
+            },
+            OutputIoWorkerError::BulkExecutableIo { path, error } => ExportCliError::Decode {
+                symbol: [0; 32],
+                what: "native executable I/O",
+                shown: super::error::ErrorText::format(
+                    format_args!("`{}`: {error}", path.as_str()), heap.alloc()),
             },
             #[cfg(windows)]
             OutputIoWorkerError::WindowsExecutableIo { what, error } => ExportCliError::Decode {
@@ -1320,13 +1364,13 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
                     return Ok(None);
                 };
                 seal()?;
-                patch_opened_executable(output_path, fd, false, &batch, shared)
+                patch_opened_executable(cx, output_path, fd, false, &batch, shared)
                     .map(Some)
                     .map_err(|e| e.into_cli_error(heap))
             };
             #[cfg(target_os = "macos")]
             let stamp = if platform == Platform::MacosArm64 {
-                patch_cloned_executable(output_path, expected, &batch, shared)
+                patch_cloned_executable(cx, output_path, expected, &batch, shared)
                     .map_err(|e| e.into_cli_error(heap))?
             } else {
                 match patch_in_place()? {
@@ -1454,22 +1498,25 @@ fn open_executable_for_patch(
 
 #[cfg(unix)]
 fn patch_opened_executable(
+    cx: &Cx,
     path: &str,
     fd: blaze_sys::posix::io::OwnedFd,
     mark_executable: bool,
     batch: &blaze_export::PatchBatch<'_>,
     shared: SharedAlloc<'static>,
 ) -> Result<FileStamp, OutputIoWorkerError> {
-    use blaze_sys::posix::io::{close, fsync};
+    use blaze_sys::posix::io::close;
     use blaze_sys::posix::proc::{change_mode, stat_fd};
 
     let error = |what, errno| executable_io(path, what, errno, shared);
-    // P8: use the same blaze_sys::bulk_io fixed-slab writer here for Linux patch spans.
-    blaze_export::flush_patch_batch_to_writer(&PosixPwriteWriter { fd: fd.fd(), path, shared }, batch)?;
+    let sink = HostSliceOutputSink { cx, output_path: path, shared, stamp: FileStamp::default() };
+    let mut writer = PosixNativeSliceWriter::new(&fd, &sink, None)?;
+    blaze_export::flush_patch_batch_to_writer(&writer, batch)?;
     if mark_executable {
         change_mode(fd.fd(), 0o755).map_err(|errno| error("mark staged executable", errno))?;
     }
-    fsync(fd.fd()).map_err(|errno| error("sync patched executable", errno))?;
+    writer.sync_full()?;
+    drop(writer);
     let stamp = stat_fd(fd.fd()).map(file_stamp).map_err(|errno| error("stat patched executable", errno))?;
     close(fd).map_err(|errno| error("close patched executable", errno))?;
     Ok(stamp)
@@ -1477,6 +1524,7 @@ fn patch_opened_executable(
 
 #[cfg(target_os = "macos")]
 fn patch_executable(
+    cx: &Cx,
     path: &str,
     expected: Option<FileStamp>,
     batch: &blaze_export::PatchBatch<'_>,
@@ -1485,11 +1533,12 @@ fn patch_executable(
     let Some(fd) = open_executable_for_patch(path, expected, shared)? else {
         return Err(executable_io(path, "open executable for patch", blaze_sys::Errno::TxtBsy, shared));
     };
-    patch_opened_executable(path, fd, expected.is_none(), batch, shared)
+    patch_opened_executable(cx, path, fd, expected.is_none(), batch, shared)
 }
 
 #[cfg(target_os = "macos")]
 fn patch_cloned_executable(
+    cx: &Cx,
     output: &str,
     expected: FileStamp,
     batch: &blaze_export::PatchBatch<'_>,
@@ -1516,7 +1565,7 @@ fn patch_cloned_executable(
     }
     clone_file(src, dst).map_err(|errno| executable_io(output, "clone executable for patch", errno, shared))?;
     let result = (|| {
-        let staged_stamp = patch_executable(staged, None, batch, shared)?;
+        let staged_stamp = patch_executable(cx, staged, None, batch, shared)?;
         if executable_stamp(output, shared)? != expected {
             return Err(executable_io(output, "executable changed before rename", blaze_sys::Errno::Stale, shared));
         }
