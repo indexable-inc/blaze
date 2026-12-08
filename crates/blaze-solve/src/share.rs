@@ -46,14 +46,26 @@
 //! engine keeps goals as records with their own rows) records the one read alone.
 
 use core::hash::{Hash, Hasher};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use blaze_hash::Fnv1a64;
-use blaze_own::{Alloc, Vec};
+use blaze_hash::cap::{OrderMap, Set};
+use blaze_own::cap::{Arc, CompactVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, Vec};
 
-use crate::assembly::Via;
-use crate::error::BadPred;
-use crate::facts::Read;
-use crate::term::Certainty;
+use crate::DbspSolveStats;
+use crate::assembly::{Goal, Via};
+use crate::dbsp_impls::{DbspImplIndex, DbspPlant, ImplChange, ZSetError};
+use crate::error::{BadPred, Stop};
+use crate::eval::{Answer, Solver};
+use crate::facts::{
+    AdtDef, AssocDef, ConstHolds, Facts, Fetch, FnSigDef, ImplHeader, ImplSet, OpaqueDef, Question,
+    Read, Seal, Source, TraitDef,
+};
+use crate::guarded::{Guarded, guard};
+use crate::term::{Certainty, Def, Lang, Shape, Ty, TypingMode};
+use crate::tys::Tys;
+use crate::witness::Emit;
 
 /// The solver's code id in every shared key: bumped with any change to what a goal answers or
 /// to the key's layout, so a table never serves an answer of other rules (rule 52).
@@ -284,4 +296,334 @@ pub(crate) struct NewGoal {
     pub entry: crate::search::Entry,
     pub overflow: bool,
     pub why: Option<Refuse>,
+}
+
+/// An impl relation and shared goal cache for one incremental fact scope.
+///
+/// The caller seeds the index with the scope's impls and supplies the corresponding headers
+/// through `facts`. Between solves, apply each header change as a retraction of the old row and
+/// an insertion of the new one. Within a solve, both sources describe the same immutable facts.
+/// The storage capability supplied at construction owns the index and shared answers.
+pub struct DbspSolverState<'a> {
+    cache: Guarded<'a, DbspCache>,
+    epoch: Option<Guarded<'a, Arc<AtomicU64>>>,
+    stats: DbspSolveStats,
+}
+
+#[blaze::linear]
+struct DbspCache {
+    index: DbspImplIndex,
+    goals: DbspGoalTable,
+}
+
+impl<'a> DbspSolverState<'a> {
+    pub fn new_in(storage: Alloc<'a>) -> Self {
+        let cache = DbspCache {
+            index: DbspImplIndex::new(),
+            goals: DbspGoalTable { entries: OrderMap::new() },
+        };
+        Self { cache: guard(cache, storage), epoch: None, stats: DbspSolveStats::default() }
+    }
+
+    pub fn index(&self) -> &DbspImplIndex {
+        &self.cache.0.index
+    }
+
+    pub fn stats(&self) -> DbspSolveStats {
+        self.stats
+    }
+
+    /// Integrate one batch and evict every shared answer reached through the changed buckets.
+    /// Release the returned set with the allocator passed to [`Self::new_in`].
+    pub fn apply_impl_delta(&mut self, delta: &[ImplChange]) -> Result<Set<u128>, ZSetError> {
+        self.apply_impl_delta_with_plant(delta, DbspPlant::None)
+    }
+
+    /// The same transaction with an explicitly selected simulation plant.
+    pub fn apply_impl_delta_with_plant(
+        &mut self,
+        delta: &[ImplChange],
+        plant: DbspPlant,
+    ) -> Result<Set<u128>, ZSetError> {
+        let storage = self.cache.1;
+        let before = self.stats.delta_impls_applied;
+        let cache = &mut self.cache.0;
+        let invalidated = with alloc = storage {
+            cache.index.apply_impl_delta_with_plant(delta, plant, &mut self.stats)
+        }?;
+        if self.stats.delta_impls_applied != before
+            && let Some(epoch) = &self.epoch
+        {
+            epoch.0.store(self.stats.delta_impls_applied, Ordering::Relaxed);
+        }
+        for digest in invalidated.iter() {
+            if let Some(entry) = cache.goals.entries.swap_remove(digest) {
+                entry.drop_with(storage);
+            }
+        }
+        Ok(invalidated)
+    }
+
+    /// Run the normal solver with the indexed impl buckets and shared cache of this scope.
+    /// Other facts, including impl headers, are read from `facts`.
+    pub fn evaluate<'s, T: Tys, F: Facts, E: Emit>(
+        &mut self,
+        solver: &mut Solver<'s, E>,
+        tys: &mut T,
+        facts: &F,
+        mode: TypingMode,
+        goal: Goal,
+        reads: &mut Vec<Read, Alloc<'s>>,
+    ) -> Result<Answer, Stop>
+    where
+        'a: 's,
+    {
+        let storage = self.cache.1;
+        let revision = self.stats.delta_impls_applied;
+        let epoch = self.epoch.get_or_insert_with(|| {
+            let epoch = with alloc = storage { Arc::new(AtomicU64::new(revision)) };
+            guard(epoch, storage)
+        });
+        let mut source = DbspSource { base: facts, cache: &mut self.cache };
+        solver.evaluate_dbsp(tys, &mut source, mode, goal, reads, &epoch.0, storage, &mut self.stats)
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for DbspCache {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { index, goals } = self;
+        index.drop_with(alloc);
+        goals.drop_with(alloc);
+    }
+}
+
+const DBSP_MAX_GOALS: usize = 1 << 21;
+
+#[blaze::linear]
+struct OwnedGoal {
+    words: CompactVec<u32>,
+    reads: CompactVec<Read>,
+    key_len: usize,
+    ans: Option<(Certainty, Via)>,
+    required_depth: u32,
+    overflow: bool,
+    reads_digest: u64,
+}
+
+impl OwnedGoal {
+    fn empty() -> Self {
+        Self {
+            words: CompactVec::new(),
+            reads: CompactVec::new(),
+            key_len: 0,
+            ans: None,
+            required_depth: 0,
+            overflow: false,
+            reads_digest: 0,
+        }
+    }
+
+    fn copy(key: GoalKey<'_>, goal: SharedGoal<'_>) -> Self using alloc: Alloc<'_> {
+        let mut entry = LinearGuard::new(Self::empty(), move |entry: Self| entry.drop_with(alloc));
+        entry.words.extend_from_slice(key.words);
+        if let Some(ans) = goal.ans {
+            entry.words.extend_from_slice(ans.words);
+        }
+        entry.reads.extend_from_slice(goal.reads);
+        entry.key_len = key.words.len();
+        entry.ans = goal.ans.map(|ans| (ans.certainty, ans.via));
+        entry.required_depth = goal.required_depth;
+        entry.overflow = goal.overflow;
+        entry.reads_digest = goal.reads_digest;
+        LinearGuard::dismiss(entry)
+    }
+
+    fn check(&self, key: GoalKey<'_>) -> Result<(), ShareRefused> {
+        if &self.words[..self.key_len] != key.words {
+            return Err(ShareRefused::Collision { digest: key.digest });
+        }
+        Ok(())
+    }
+
+    fn borrowed(&self) -> SharedGoal<'_> {
+        SharedGoal {
+            ans: self.ans.map(|(certainty, via)| SharedAns {
+                certainty,
+                via,
+                words: &self.words[self.key_len..],
+            }),
+            required_depth: self.required_depth,
+            overflow: self.overflow,
+            reads: self.reads.as_slice(),
+            reads_digest: self.reads_digest,
+        }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for OwnedGoal {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { words, reads, .. } = self;
+        words.drop_with(alloc);
+        reads.drop_with(alloc);
+    }
+}
+
+#[blaze::linear]
+struct DbspGoalTable {
+    entries: OrderMap<u128, OwnedGoal>,
+}
+
+impl DbspGoalTable {
+    fn checked(&self, key: GoalKey<'_>) -> Result<Option<&OwnedGoal>, ShareRefused> {
+        let Some(entry) = self.entries.get(&key.digest) else { return Ok(None) };
+        entry.check(key)?;
+        Ok(Some(entry))
+    }
+
+    fn record(
+        &mut self,
+        index: &mut DbspImplIndex,
+        key: GoalKey<'_>,
+        goal: SharedGoal<'_>,
+    ) -> Result<bool, ShareRefused> using alloc: Alloc<'_> {
+        if self.contains(key)? {
+            return Ok(false);
+        }
+        if self.entries.len() >= DBSP_MAX_GOALS {
+            return Err(ShareRefused::Full { most: DBSP_MAX_GOALS });
+        }
+        let entry = LinearGuard::new(OwnedGoal::copy(key, goal), move |entry: OwnedGoal| entry.drop_with(alloc));
+        self.entries.reserve(1);
+        index.record_goal(key.digest, goal.reads);
+        if let Some(old) = self.entries.insert(key.digest, LinearGuard::dismiss(entry)) {
+            old.drop_with(alloc);
+        }
+        Ok(true)
+    }
+}
+
+impl GoalShare for DbspGoalTable {
+    fn opts(&self) -> ShareOpts {
+        ShareOpts::default()
+    }
+
+    fn get(&self, key: GoalKey<'_>, see: &mut dyn FnMut(SharedGoal<'_>)) -> Result<bool, ShareRefused> {
+        let Some(entry) = self.checked(key)? else { return Ok(false) };
+        see(entry.borrowed());
+        Ok(true)
+    }
+
+    fn contains(&self, key: GoalKey<'_>) -> Result<bool, ShareRefused> {
+        Ok(self.checked(key)?.is_some())
+    }
+
+    fn put(&self, key: GoalKey<'_>, _goal: SharedGoal<'_>) -> Result<bool, ShareRefused> {
+        // This view can observe existing entries. The source owns the mutable write path
+        // because a write must also register the entry's reverse read dependencies.
+        if self.contains(key)? { Ok(false) } else { Err(ShareRefused::Full { most: self.entries.len() }) }
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for DbspGoalTable {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { mut entries } = self;
+        while let Some((_, entry)) = entries.pop() {
+            entry.drop_with(alloc);
+        }
+        entries.drop_with(alloc);
+    }
+}
+
+struct DbspSource<'s, 'a, F> {
+    base: &'s F,
+    cache: &'s mut Guarded<'a, DbspCache>,
+}
+
+impl<T: Tys, F: Facts> Source<T> for DbspSource<'_, '_, F> {
+    type Facts = Self;
+    const PULLS: bool = false;
+
+    fn facts(&self) -> &Self::Facts {
+        self
+    }
+
+    fn fill(&mut self, _tys: &mut T, _question: Question) -> bool {
+        false
+    }
+
+    fn goals(&self) -> Option<&dyn GoalShare> {
+        Some(&self.cache.0.goals)
+    }
+
+    fn put_shared_goal(&mut self, key: GoalKey<'_>, goal: SharedGoal<'_>) -> Result<bool, ShareRefused> {
+        let storage = self.cache.1;
+        let cache = &mut self.cache.0;
+        with alloc = storage { cache.goals.record(&mut cache.index, key, goal) }
+    }
+
+    fn forget_stale_shared_goal(&mut self, digest: u128) {
+        let storage = self.cache.1;
+        let cache = &mut self.cache.0;
+        if let Some(entry) = cache.goals.entries.swap_remove(&digest) {
+            with alloc = storage { cache.index.retract_goal(digest) };
+            entry.drop_with(storage);
+        }
+    }
+}
+
+impl<F: Facts> Facts for DbspSource<'_, '_, F> {
+    fn trait_def(&self, seal: Seal, t: Def) -> Fetch<TraitDef<'_>> {
+        self.base.trait_def(seal, t)
+    }
+
+    fn impls(&self, seal: Seal, t: Def, shape: Shape) -> Fetch<ImplSet<'_>> {
+        let index = &self.cache.0.index;
+        if !index.has_trait_rows(t) {
+            self.base.trait_def(seal, t)?;
+        }
+        Ok(index.bucket_impls(t, shape))
+    }
+
+    fn impl_header(&self, seal: Seal, i: Def) -> Fetch<ImplHeader<'_>> {
+        self.base.impl_header(seal, i)
+    }
+
+    fn adt(&self, seal: Seal, d: Def) -> Fetch<AdtDef<'_>> {
+        self.base.adt(seal, d)
+    }
+
+    fn adt_always_sized(&self, seal: Seal, d: Def) -> Fetch<bool> {
+        self.base.adt_always_sized(seal, d)
+    }
+
+    fn fn_sig(&self, seal: Seal, d: Def) -> Fetch<FnSigDef<'_>> {
+        self.base.fn_sig(seal, d)
+    }
+
+    fn assoc(&self, seal: Seal, d: Def) -> Fetch<AssocDef> {
+        self.base.assoc(seal, d)
+    }
+
+    fn opaque(&self, seal: Seal, d: Def) -> Fetch<OpaqueDef<'_>> {
+        self.base.opaque(seal, d)
+    }
+
+    fn lang(&self, seal: Seal, l: Lang) -> Fetch<Option<Def>> {
+        self.base.lang(seal, l)
+    }
+
+    fn is_local(&self, seal: Seal, d: Def) -> Fetch<bool> {
+        self.base.is_local(seal, d)
+    }
+
+    fn const_holds(&self, seal: Seal, cond: Def, args: &[Ty]) -> Fetch<ConstHolds> {
+        self.base.const_holds(seal, cond, args)
+    }
+
+    fn specializes(&self, seal: Seal, a: Def, b: Def) -> Fetch<bool> {
+        self.base.specializes(seal, a, b)
+    }
 }

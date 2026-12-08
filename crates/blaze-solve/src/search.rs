@@ -146,6 +146,8 @@ pub struct Inputs<'a> {
     next: Vec<u32, Alloc<'a>>,
     /// Per input: its global cache entry.
     pub success: Vec<Option<Entry>, Alloc<'a>>,
+    answer_epoch: Vec<u64, Alloc<'a>>,
+    epoch: u64,
     pub overflow: Vec<OverflowEntry, Alloc<'a>>,
     /// Per input: its stack index, or `u32::MAX`.
     pub on_stack: Vec<u32, Alloc<'a>>,
@@ -194,6 +196,8 @@ impl<'a> Inputs<'a> {
             map: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             next: Vec::new_in(alloc),
             success: Vec::new_in(alloc),
+            answer_epoch: Vec::new_in(alloc),
+            epoch: 1,
             overflow: Vec::new_in(alloc),
             on_stack: Vec::new_in(alloc),
             nested_pool: Vec::new_in(alloc),
@@ -238,6 +242,7 @@ impl<'a> Inputs<'a> {
         let head = self.map.insert(h, id).unwrap_or(NONE);
         self.next.push(head);
         self.success.push(None);
+        self.answer_epoch.push(0);
         self.on_stack.push(NONE);
         self.prov_head.push(NONE);
         self.seed_val.push(None);
@@ -255,7 +260,8 @@ impl<'a> Inputs<'a> {
             let (s, l) = e.nested;
             self.nested_pool[s as usize..(s + l) as usize].iter().all(|&n| self.on_stack[n as usize] == NONE)
         };
-        if let Some(e) = self.success[input as usize]
+        if self.answer_epoch[input as usize] == self.epoch
+            && let Some(e) = self.success[input as usize]
             && depth >= e.required_depth
             && applicable(&e)
         {
@@ -298,12 +304,26 @@ impl<'a> Inputs<'a> {
             self.overflow.push(OverflowEntry { input, depth, entry });
         } else {
             self.success[input as usize] = Some(entry);
+            self.answer_epoch[input as usize] = self.epoch;
         }
         Ok(entry)
     }
 
     pub fn reads_of(&self, e: &Entry) -> &[u32] {
         &self.reads_pool[e.reads.0 as usize..(e.reads.0 + e.reads.1) as usize]
+    }
+
+    /// The canonical input identities survive a change of fact snapshot. Their answers and
+    /// the pools those answers point into belong to the snapshot that produced them.
+    pub(crate) fn discard_answers(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.answer_epoch.fill(0);
+            self.epoch = 1;
+        }
+        self.overflow.clear();
+        self.nested_pool.clear();
+        self.reads_pool.clear();
     }
 
     pub fn nested_of(&self, e: &Entry) -> Option<&[u32]> {

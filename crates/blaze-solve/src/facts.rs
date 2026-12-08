@@ -428,6 +428,22 @@ pub trait Source<T: crate::tys::Tys> {
     fn goals(&self) -> Option<&dyn crate::share::GoalShare> {
         None
     }
+
+    /// Record a finished goal. A source with an exclusive cache can update its reverse read
+    /// index here while exposing a read-only table through `goals`.
+    fn put_shared_goal(
+        &mut self,
+        key: crate::share::GoalKey<'_>,
+        goal: crate::share::SharedGoal<'_>,
+    ) -> Result<bool, crate::share::ShareRefused> {
+        match self.goals() {
+            Some(table) => table.put(key, goal),
+            None => Ok(false),
+        }
+    }
+
+    /// Forget a shared answer whose recorded facts failed replay.
+    fn forget_stale_shared_goal(&mut self, _digest: u128) {}
 }
 
 /// The source that fills nothing: a missing fact stops the evaluation (`Stop::Need`).
