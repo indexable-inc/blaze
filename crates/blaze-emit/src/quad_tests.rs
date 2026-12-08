@@ -222,13 +222,22 @@ fn f16_moves_and_converts_in_h_registers() {
         f(x)
     };
     let ext = convert(Op::Fpext, Ty::F16, Ty::F32);
-    for (half, want) in [(0x3c00u32, 1.0f32), (0x7bff, 65504.0), (0xb800, -0.5)] {
+    for (half, want) in [
+        (0x3c00u32, 1.0f32), (0x7bff, 65504.0), (0xb800, -0.5),
+        (0x0001, f32::from_bits(0x3380_0000)),
+        (0xfe55, f32::from_bits(0xffca_a000)),
+    ] {
         // Garbage above the 16 bits: AAPCS64 leaves them unspecified.
         let got = call(&ext, f32::from_bits(half | 0x5a5a_0000));
         assert_eq!(got.to_bits(), want.to_bits(), "fpext {half:#06x}");
     }
     let trunc = convert(Op::Fptrunc, Ty::F32, Ty::F16);
-    for (x, want) in [(1.0f32 / 3.0, 0x3555u32), (1e5, 0x7c00), (65519.0, 0x7bff), (-0.5, 0xb800)] {
+    for (x, want) in [
+        (1.0f32 / 3.0, 0x3555u32), (1e5, 0x7c00), (65519.0, 0x7bff), (-0.5, 0xb800),
+        (f32::from_bits(0x3f80_1000), 0x3c00),
+        (f32::from_bits(0x3f80_3000), 0x3c02),
+        (f32::from_bits(0xffca_a000), 0xfe55),
+    ] {
         let got = call(&trunc, x).to_bits() & 0xffff;
         assert_eq!(got, want, "fptrunc {x}");
     }

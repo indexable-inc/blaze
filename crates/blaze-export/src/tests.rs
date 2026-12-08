@@ -4340,6 +4340,7 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
             }
         }
         assert!(seen_sel && seen_msg && seen_exit);
+        check::macho(&out).expect("exported flat-lookup chained imports validate");
 
         // `LC_SYMTAB` `nlist_64`: undefined symbols carry `DYNAMIC_LOOKUP_ORDINAL` (`0xFE`), NOT libSystem (`1`).
         let (symoff, nsyms, stroff) = symtab.expect("LC_SYMTAB present");

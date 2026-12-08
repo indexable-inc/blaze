@@ -68,6 +68,135 @@ fn field(ok: bool, what: &'static str, value: u64) -> Result<(), CheckError> {
     }
 }
 
+fn file_bytes<'a>(file: &'a [u8], at: u64, len: u64, what: &'static str) -> Result<&'a [u8], CheckError> {
+    within(file, at, len, what)?;
+    Ok(&file[at as usize..(at + len) as usize])
+}
+
+/// Extracts the non-allocated DWARF line section from an emitted little-endian ELF64 file.
+pub fn elf_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
+    within(file, 0, 64, "Elf64_Ehdr")?;
+    field(file[..6] == [0x7F, b'E', b'L', b'F', 2, 1], "e_ident", 0)?;
+    let shoff = get64(file, 40);
+    let shnum = u64::from(get16(file, 60));
+    let shstrndx = u64::from(get16(file, 62));
+    if shoff == 0 && shnum == 0 && shstrndx == 0 {
+        return Ok(None);
+    }
+    let shentsize = u64::from(get16(file, 58));
+    field(shentsize == 64, "e_shentsize", shentsize)?;
+    field(shoff != 0 && shoff.is_multiple_of(8), "e_shoff", shoff)?;
+    field(shnum < 0xff00, "e_shnum", shnum)?;
+    field(shstrndx > 0 && shstrndx < shnum, "e_shstrndx", shstrndx)?;
+    let headers = file_bytes(file, shoff, shentsize * shnum, "the section headers")?;
+    let names_at = (shentsize * shstrndx) as usize;
+    let names_type = get32(headers, names_at + 4);
+    field(names_type == 3, ".shstrtab's section type", u64::from(names_type))?;
+    let names_off = get64(headers, names_at + 24);
+    let names_size = get64(headers, names_at + 32);
+    field(names_off >= 64 && names_off.checked_add(names_size).is_some_and(|end| end <= shoff), ".shstrtab's file placement", names_off)?;
+    let names = file_bytes(file, names_off, names_size, ".shstrtab")?;
+    field(names.first() == Some(&0) && names.last() == Some(&0), ".shstrtab's NUL boundaries", names_size)?;
+    let mut line = None;
+    for header in headers.chunks_exact(64).skip(1) {
+        let name_offset = get32(header, 0);
+        let name = names
+            .get(name_offset as usize..)
+            .and_then(|tail| tail.iter().position(|&b| b == 0).map(|len| &tail[..len]))
+            .ok_or(CheckError::Bounds { what: "a section name in .shstrtab", at: u64::from(name_offset) })?;
+        let flags = get64(header, 8);
+        // A caller can use this name for an allocated custom section.
+        if name != b".debug_line" || flags & 2 != 0 {
+            continue;
+        }
+        let kind = get32(header, 4);
+        let address = get64(header, 16);
+        let offset = get64(header, 24);
+        let size = get64(header, 32);
+        let align = get64(header, 48);
+        field(line.is_none(), "duplicate .debug_line", offset)?;
+        field(kind == 1, ".debug_line's section type", u64::from(kind))?;
+        field(flags == 0, ".debug_line's section flags", flags)?;
+        field(address == 0, ".debug_line's virtual address", address)?;
+        field(align == 1, ".debug_line's section alignment", align)?;
+        field(size > 0 && offset >= 64 && offset.checked_add(size).is_some_and(|end| end <= names_off), ".debug_line's file placement", offset)?;
+        line = Some(file_bytes(file, offset, size, ".debug_line")?);
+    }
+    Ok(line)
+}
+
+const MACHO_PAGE: u64 = 0x4000;
+const DWARF_SEGMENT: &[u8; 16] = b"__DWARF\0\0\0\0\0\0\0\0\0";
+const DEBUG_LINE_SECTION: &[u8; 16] = b"__debug_line\0\0\0\0";
+
+fn macho_segment_sections(command: &[u8], at: u64) -> Result<&[u8], CheckError> {
+    let count = u64::from(r32(command, 64, "segment_command_64.nsects")?);
+    let size = command.len() as u64;
+    if size != 72 + 80 * count {
+        return Err(CheckError::Bounds { what: "the segment command's sections", at });
+    }
+    Ok(&command[72..])
+}
+
+fn macho_dwarf_line<'a>(file: &'a [u8], command: &[u8], at: u64) -> Result<Option<&'a [u8]>, CheckError> {
+    if command.get(8..24) != Some(DWARF_SEGMENT.as_slice()) {
+        return Ok(None);
+    }
+    let sections = macho_segment_sections(command, at)?;
+    field(sections.len() == 80, "__DWARF's section count", (sections.len() / 80) as u64)?;
+    field(&sections[..16] == DEBUG_LINE_SECTION, "__DWARF's section name", at)?;
+    let vm = get64(command, 24);
+    let vm_size = get64(command, 32);
+    let fileoff = get64(command, 40);
+    let filesize = get64(command, 48);
+    if !vm.is_multiple_of(MACHO_PAGE) || !vm_size.is_multiple_of(MACHO_PAGE) || !fileoff.is_multiple_of(MACHO_PAGE) {
+        return Err(CheckError::Align { what: "__DWARF's address, size or file offset", at });
+    }
+    let protections = get64(command, 56);
+    field(protections == 0, "__DWARF's maximum and initial protections", protections)?;
+    field(filesize != 0 && filesize == vm_size, "__DWARF's file size against its mapped size", filesize)?;
+    let vm_end = vm.checked_add(vm_size).ok_or(CheckError::Bounds { what: "__DWARF's virtual addresses", at: vm })?;
+    let segment = file_bytes(file, fileoff, filesize, "__DWARF")?;
+    let address = get64(sections, 32);
+    let size = get64(sections, 40);
+    let offset = u64::from(get32(sections, 48));
+    let align = get32(sections, 52);
+    let flags = get32(sections, 64);
+    field(&sections[16..32] == DWARF_SEGMENT, "__debug_line's segment name", offset)?;
+    field(align == 0, "__debug_line's section alignment exponent", u64::from(align))?;
+    field(flags == 0x0200_0000, "__debug_line's section flags", u64::from(flags))?;
+    field(offset == fileoff && address == vm, "__debug_line's start in __DWARF", offset)?;
+    field(size != 0 && address.checked_add(size).is_some_and(|end| end <= vm_end), "__debug_line's virtual address range", address)?;
+    Ok(Some(file_bytes(segment, 0, size, "__debug_line in __DWARF")?))
+}
+
+/// Extracts the DWARF line section from an emitted little-endian Mach-O 64-bit file.
+pub fn macho_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
+    field(r32(file, 0, "mach_header_64.magic")? == 0xFEED_FACF, "mach_header_64.magic", 0)?;
+    let ncmds = r32(file, 16, "ncmds")?;
+    let sizeofcmds = u64::from(r32(file, 20, "sizeofcmds")?);
+    let mut commands = file_bytes(file, 32, sizeofcmds, "the load commands")?;
+    let mut line = None;
+    for _ in 0..ncmds {
+        let at = 32 + sizeofcmds - commands.len() as u64;
+        let kind = r32(commands, 0, "load_command.cmd")?;
+        let size = u64::from(r32(commands, 4, "load_command.cmdsize")?);
+        if size < 8 || !size.is_multiple_of(8) || size > commands.len() as u64 {
+            return Err(CheckError::Bounds { what: "a load command", at });
+        }
+        let (command, remaining) = commands.split_at(size as usize);
+        if kind == 0x19
+            && let Some(section) = macho_dwarf_line(file, command, at)?
+        {
+            field(line.is_none(), "duplicate __DWARF,__debug_line", at)?;
+            line = Some(section);
+        }
+        commands = remaining;
+    }
+    field(commands.is_empty(), "load command bytes after ncmds", commands.len() as u64)?;
+    Ok(line)
+}
+
 /// A Mach-O segment as read.
 #[derive(Clone, Copy, Default)]
 struct MSeg {
@@ -99,7 +228,7 @@ pub struct MachoFacts {
 
 /// Checks a Mach-O arm64 executable.
 pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
-    const PAGE: u64 = 0x4000;
+    const PAGE: u64 = MACHO_PAGE;
     field(r32(file, 0, "mach_header_64.magic")? == 0xFEED_FACF, "mach_header_64.magic", 0)?;
     field(r32(file, 4, "cputype")? == 0x0100_000C, "mach_header_64.cputype", u64::from(get32(file, 4)))?;
     field(r32(file, 12, "filetype")? == 2, "mach_header_64.filetype", u64::from(get32(file, 12)))?;
@@ -108,6 +237,9 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     within(file, 32, sizeofcmds, "the load commands")?;
     let mut segs = [MSeg::default(); MAX_SEGS];
     let mut nsegs = 0usize;
+    let mut segment_file_end = 0u64;
+    let mut segment_vm_end = 0u64;
+    let mut debug_line = None;
     let mut text_section = None;
     let mut mod_init = None;
     let mut entry = None;
@@ -116,18 +248,25 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let mut uuid = None;
     let mut symtab = None;
     let mut starts = None;
-    let (mut dylinker, mut dylib) = (false, false);
+    let mut dylinker = false;
+    let mut dylibs = 0;
     let mut at = 32u64;
     for _ in 0..ncmds {
         let cmd = r32(file, at, "load_command.cmd")?;
         let size = u64::from(r32(file, at + 4, "load_command.cmdsize")?);
-        if size < 8 || size % 8 != 0 || at + size > 32 + sizeofcmds {
+        if size < 8 || !size.is_multiple_of(8) || at + size > 32 + sizeofcmds {
             return Err(CheckError::Bounds { what: "a load command", at });
         }
         match cmd {
             0x19 => {
                 if nsegs == MAX_SEGS {
                     return Err(CheckError::Field { what: "the number of segments", value: nsegs as u64 + 1 });
+                }
+                let command = file_bytes(file, at, size, "a segment command")?;
+                let sections = macho_segment_sections(command, at)?;
+                if let Some(line) = macho_dwarf_line(file, command, at)? {
+                    field(debug_line.is_none(), "duplicate __DWARF,__debug_line", at)?;
+                    debug_line = Some(line);
                 }
                 let mut name = [0u8; 16];
                 name.copy_from_slice(&file[at as usize + 8..at as usize + 24]);
@@ -139,8 +278,6 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     file_size: r64(file, at + 48, "filesize")?,
                     prot: r32(file, at + 60, "initprot")?,
                 };
-                let nsects = u64::from(r32(file, at + 64, "nsects")?);
-                field(size == 72 + 80 * nsects, "segment_command_64.cmdsize", size)?;
                 if seg.vm != 0 || seg.vm_size != 0x1_0000_0000 {
                     if seg.vm % PAGE != 0 || seg.vm_size % PAGE != 0 {
                         return Err(CheckError::Align { what: "a segment's address or size", at });
@@ -151,24 +288,30 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     field(seg.file_size <= seg.vm_size, "a segment's file size past its size", seg.file_size)?;
                     within(file, seg.file, seg.file_size, "a segment's file bytes")?;
                 }
-                if nsegs > 0 && seg.vm < segs[nsegs - 1].vm + segs[nsegs - 1].vm_size {
-                    return Err(CheckError::Field { what: "a segment's address (overlap or out of order)", value: seg.vm });
+                if seg.file_size > 0 {
+                    field(seg.file >= segment_file_end, "a segment's file offset (overlap or out of order)", seg.file)?;
+                    segment_file_end = seg.file.checked_add(seg.file_size).ok_or(CheckError::Bounds { what: "a segment's file bytes", at: seg.file })?;
                 }
-                for k in 0..nsects {
-                    let s = at + 72 + 80 * k;
-                    let addr = r64(file, s + 32, "section addr")?;
-                    let len = r64(file, s + 40, "section size")?;
-                    let offset = u64::from(r32(file, s + 48, "section offset")?);
-                    let flags = r32(file, s + 64, "section flags")?;
-                    if addr < seg.vm || addr + len > seg.vm + seg.vm_size {
+                field(seg.vm >= segment_vm_end, "a segment's address (overlap or out of order)", seg.vm)?;
+                segment_vm_end = seg.vm.checked_add(seg.vm_size).ok_or(CheckError::Bounds { what: "a segment's virtual addresses", at: seg.vm })?;
+                for (k, section) in sections.chunks_exact(80).enumerate() {
+                    let s = at + 72 + 80 * k as u64;
+                    let addr = get64(section, 32);
+                    let len = get64(section, 40);
+                    let offset = u64::from(get32(section, 48));
+                    let flags = get32(section, 64);
+                    if addr < seg.vm || !addr.checked_add(len).is_some_and(|end| end <= segment_vm_end) {
                         return Err(CheckError::Bounds { what: "a section in its segment", at: s });
                     }
-                    if flags & 0xFF != 0x1 {
+                    // Both ordinary and thread-local zero-fill sections occupy only VM space.
+                    if matches!(flags & 0xff, 0x1 | 0x12) {
+                        field(offset == 0, "a zero-fill section's file offset", offset)?;
+                    } else {
                         let placed = offset >= seg.file && offset - seg.file == addr - seg.vm;
                         field(placed, "a section's file offset against its address", offset)?;
-                        within(file, offset, len, "a section's bytes")?;
+                        field((offset - seg.file).checked_add(len).is_some_and(|end| end <= seg.file_size), "a section's file range in its segment", offset)?;
                     }
-                    if &file[s as usize..s as usize + 6] == b"__text" {
+                    if seg.name.starts_with(b"__TEXT\0") && section.starts_with(b"__text\0") {
                         text_section = Some((offset, len));
                     }
                     if flags & 0xFF == 0x9 {
@@ -185,7 +328,11 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                 nsegs += 1;
             }
             0x8000_0028 => entry = Some(r64(file, at + 8, "entry_point_command.entryoff")?),
-            0x1D => signature = Some((u64::from(r32(file, at + 8, "dataoff")?), u64::from(r32(file, at + 12, "datasize")?))),
+            0x1D => {
+                field(size == 16, "LC_CODE_SIGNATURE.cmdsize", size)?;
+                field(signature.is_none(), "duplicate LC_CODE_SIGNATURE", at)?;
+                signature = Some((u64::from(r32(file, at + 8, "dataoff")?), u64::from(r32(file, at + 12, "datasize")?)));
+            }
             0x8000_0034 => fixups = Some((u64::from(r32(file, at + 8, "dataoff")?), u64::from(r32(file, at + 12, "datasize")?))),
             0x26 => starts = Some((u64::from(r32(file, at + 8, "dataoff")?), u64::from(r32(file, at + 12, "datasize")?))),
             0x1B => {
@@ -202,18 +349,20 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                 symtab = Some((symoff, nsyms * 16, stroff, strsize));
             }
             0xE => dylinker = true,
-            0xC => dylib = true,
+            0xC => dylibs += 1,
             _ => {}
         }
         at += size;
     }
+    field(at == 32 + sizeofcmds, "the end of the load commands", at)?;
     let segs = &segs[..nsegs];
     let Some(text) = segs.iter().find(|s| s.name.starts_with(b"__TEXT\0")) else {
         return Err(CheckError::Missing { what: "__TEXT" });
     };
-    let Some(link) = segs.iter().find(|s| s.name.starts_with(b"__LINKEDIT\0")) else {
+    let Some(link) = segs.last().filter(|s| s.name.starts_with(b"__LINKEDIT\0")) else {
         return Err(CheckError::Missing { what: "__LINKEDIT" });
     };
+    field(segment_file_end == file.len() as u64, "__LINKEDIT's file end", segment_file_end)?;
     field(text.file == 0, "__TEXT's file offset", text.file)?;
     field(text.prot == 5, "__TEXT's protection", u64::from(text.prot))?;
     let in_link = |(off, len): (u64, u64), what: &'static str| -> Result<(), CheckError> {
@@ -228,7 +377,7 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let Some(uuid) = uuid else { return Err(CheckError::Missing { what: "LC_UUID" }) };
     field(uuid != [0; 16], "LC_UUID", 0)?;
     field(dylinker, "LC_LOAD_DYLINKER present", 0)?;
-    field(dylib, "LC_LOAD_DYLIB present", 0)?;
+    field(dylibs > 0, "LC_LOAD_DYLIB present", 0)?;
     if let Some((symoff, symlen, stroff, strsize)) = symtab {
         in_link((symoff, symlen), "the symbol table")?;
         in_link((stroff, strsize), "the string table")?;
@@ -245,15 +394,32 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let imports_off = u64::from(r32(blob, 8, "imports_offset")?);
     let symbols_off = u64::from(r32(blob, 12, "symbols_offset")?);
     let imports_count = r32(blob, 16, "imports_count")?;
-    field(r32(blob, 20, "imports_format")? == 1, "imports_format", u64::from(get32(blob, 20)))?;
+    let imports_format = r32(blob, 20, "imports_format")?;
+    let import_size = match imports_format {
+        1 => 4,
+        3 => 16,
+        _ => return Err(CheckError::Field { what: "imports_format", value: u64::from(imports_format) }),
+    };
+    let imports_end = imports_off + u64::from(imports_count) * import_size;
+    field(imports_end <= symbols_off, "the chained imports' end", imports_end)?;
+    within(blob, symbols_off, 0, "the chained import names")?;
     for k in 0..u64::from(imports_count) {
-        let import = r32(blob, imports_off + 4 * k, "dyld_chained_import")?;
-        field(import & 0xFF == 1, "dyld_chained_import.lib_ordinal", u64::from(import & 0xFF))?;
-        let name = symbols_off + u64::from(import >> 9);
+        let at = imports_off + import_size * k;
+        let (ordinal, name_offset) = if imports_format == 1 {
+            let import = u64::from(r32(blob, at, "dyld_chained_import")?);
+            (import & 0xff, import >> 9)
+        } else {
+            let import = r64(blob, at, "dyld_chained_import_addend64")?;
+            field(import & 0xfffe_0000 == 0, "dyld_chained_import_addend64.reserved", import)?;
+            (import & 0xffff, import >> 32)
+        };
+        let expected = if dylibs > 1 { 0xfffe } else { 1 };
+        field(ordinal == expected, "dyld_chained_import.lib_ordinal", ordinal)?;
+        let name = symbols_off + name_offset;
         let Some(end) = blob.get(name as usize..).and_then(|rest| rest.iter().position(|&b| b == 0)) else {
             return Err(CheckError::Bounds { what: "an import's name", at: name });
         };
-        field(end > 1, "an import's name length", end as u64)?;
+        field(end > 0, "an import's name length", end as u64)?;
     }
     let seg_count = r32(blob, starts_off, "seg_count")? as usize;
     field(seg_count == segs.len(), "dyld_chained_starts_in_image.seg_count", seg_count as u64)?;
@@ -409,6 +575,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
 
     within(file, 0, 64, "Elf64_Ehdr")?;
     field(file[..4] == [0x7F, b'E', b'L', b'F'] && file[4] == 2 && file[5] == 1, "e_ident", 0)?;
+    elf_debug_line(file)?;
     field(get16(file, 16) == 3, "e_type", u64::from(get16(file, 16)))?;
     let machine = get16(file, 18);
     field(
