@@ -69,6 +69,7 @@ pub mod intrinsic;
 pub mod layout;
 pub mod mat;
 pub mod math;
+pub mod polyhedral_bridge;
 pub mod ray;
 pub mod schedule;
 pub mod slug;
@@ -121,6 +122,11 @@ pub use layout::{
     make_tv_layout, start_async_copy,
 };
 pub use mat::{Mat2, Mat3, Mat4};
+pub use polyhedral_bridge::{
+    PolyhedralBridgeError, ProvenTilePlan, TileProofKind, apply_independence_proof_to_nest,
+    attach_bounds_proofs, bind_proven_tile_nest, prove_permutable_tiled_schedule,
+    prove_tiled_schedule,
+};
 pub use ray::{
     Candidate, Hit, HostTlas, ProceduralAabb, Ray, RayFlags, RayQuery, RtHit, Tlas, Triangle,
 };
