@@ -749,7 +749,7 @@ impl fmt::Display for MissingReachRoot {
 }
 
 /// Why the stored answer is not read: the request answers in full and writes it anew.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Unreadable {
     /// The root names other than one key (its pointer's).
     Names { bytes: usize },
