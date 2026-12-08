@@ -7164,13 +7164,13 @@ mod nested {
         stage.made.push(Made {
             name: sig_a,
             out: ContentId([9; 32]),
-            reads: std::vec::Vec::new_in(Global),
-            payload: std::vec::Vec::new_in(Global),
+            reads: Default::default(),
+            payload: Default::default(),
             semantic_deps_part: None,
         });
         stage.clear_reentered_rows(&wave_tasks, at_phase);
-        assert_eq!(stage.refused.len(), 1, "re-entered tasks must have stale refusals cleared");
-        assert_eq!(stage.refused.first().map(|r| r.name), Some(sig_unrelated));
+        bstd::test::assert_eq!(stage.refused.len(), 1, "re-entered tasks must have stale refusals cleared");
+        bstd::test::assert_eq!(stage.refused.first().map(|r| r.name), Some(sig_unrelated));
         assert!(stage.made.is_empty(), "re-entered task must have prior Made row cleared");
     }
 }

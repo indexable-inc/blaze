@@ -37,7 +37,7 @@ blaze-cad-out	6	0	0	12	0	0	0	0	0	0
 blaze-cad-picture	8	0	0	6	0	0	0	0	0	0
 blaze-cad-poly	1	0	0	0	0	0	0	0	0	0
 blaze-cad-print	3	0	0	0	0	0	0	0	0	0
-blaze-cas	127	0	10	569	23	1	2	0	0	0
+blaze-cas	127	0	10	567	23	1	2	0	0	0
 blaze-cbor	3	0	0	0	0	0	1	0	0	0
 blaze-cert	7	0	0	2	0	0	0	0	0	2
 blaze-check	2	0	0	31	0	0	48	0	0	0

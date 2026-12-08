@@ -1855,6 +1855,16 @@ struct BlockState {
     seen_fat_arrow: bool,
 }
 
+fn block_state(states: &[BlockState], id: u32) -> Option<&BlockState> {
+    let Ok(idx) = usize::try_from(id) else { return None };
+    states.get(idx)
+}
+
+fn block_state_mut(states: &mut [BlockState], id: u32) -> Option<&mut BlockState> {
+    let Ok(idx) = usize::try_from(id) else { return None };
+    states.get_mut(idx)
+}
+
 /// Per-open-group expression header state, parallel to `stack`, used to distinguish `match`
 /// bodies and struct literals from statement blocks when an `{` opens, and to track outer
 /// attributes (`#[cfg(..)]`) on comma-separated elements inside paren/bracket groups
@@ -2228,7 +2238,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // A statement starting with a group (`#[cfg(x)] (a, m!());`): under way, under the
             // outer attributes before it.
             if let (true, false, Some(b), Open::Other { .. }) = (fresh, keeps, block, open)
-                && let Some(st) = blocks_state.get_mut(usize::try_from(b).unwrap_or(usize::MAX))
+                && let Some(st) = block_state_mut(&mut blocks_state, b)
             {
                 st.attrs = outer_attrs(text, stmt_start, attrs_end);
                 st.seen_fat_arrow = false;
@@ -2273,8 +2283,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                     out.blocks[b as usize].close = offset(at);
                     fresh = match stack.last() {
                         Some(Open::Brace(parent)) => {
-                            let parent_idx = usize::try_from(*parent).unwrap_or(usize::MAX);
-                            if let Some(st) = blocks_state.get(parent_idx)
+                            if let Some(st) = block_state(&blocks_state, *parent)
                                 && st.comma_entries
                             {
                                 !st.is_adt_body && st.seen_fat_arrow
@@ -2569,11 +2578,11 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // turbofish ends the current arm/field so its outer attributes (`#[cfg(..)]`) do not
             // leak onto the next arm/field and the next arm/field's own `#[cfg(..)]` is read.
             TokenKind::Comma
-                if blocks_state.get(usize::try_from(block).unwrap_or(usize::MAX)).is_some_and(|st| {
+                if block_state(&blocks_state, block).is_some_and(|st| {
                     st.comma_entries && !st.in_closure_params && st.angle_depth == 0
                 }) =>
             {
-                if let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX)) {
+                if let Some(st) = block_state_mut(&mut blocks_state, block) {
                     st.attrs = None;
                     st.in_field_type = false;
                     st.seen_fat_arrow = false;
@@ -2588,7 +2597,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 call_start = None;
             }
             TokenKind::Pound if fresh && lead == Lead::None => {
-                if let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX)) {
+                if let Some(st) = block_state_mut(&mut blocks_state, block) {
                     st.seen_fat_arrow = false;
                 }
                 stmt_start.get_or_insert(offset(start));
@@ -2679,7 +2688,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                     // statement/arm so it preserves the existing outer `#[cfg(..)]` and
                     // `seen_fat_arrow` state when it has no new attributes of its own.
                     if (word != "else" || stmt_start.is_some())
-                        && let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX))
+                        && let Some(st) = block_state_mut(&mut blocks_state, block)
                     {
                         st.attrs = outer_attrs(text, stmt_start, attrs_end);
                         st.seen_fat_arrow = false;
@@ -2702,7 +2711,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             }
             TokenKind::Ident | TokenKind::RawIdent => {
                 if fresh
-                    && let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX))
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -2734,7 +2743,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             {
                 sep = 1;
                 if fresh
-                    && let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX))
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -2760,7 +2769,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             // expression too (`let x = $crate::m!()`), as the library's `crate::m!()` is.
             TokenKind::Dollar if (!fresh || lead == Lead::None) && dollar_crate(&text[at..]) => {
                 if fresh
-                    && let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX))
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;
@@ -2776,7 +2785,7 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                 // A statement starting with an operator or a literal (`#[cfg(x)] *p = m!();`):
                 // under way, under the outer attributes before it.
                 if fresh
-                    && let Some(st) = blocks_state.get_mut(usize::try_from(block).unwrap_or(usize::MAX))
+                    && let Some(st) = block_state_mut(&mut blocks_state, block)
                 {
                     st.attrs = outer_attrs(text, stmt_start, attrs_end);
                     st.seen_fat_arrow = false;

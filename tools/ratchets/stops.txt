@@ -43,7 +43,7 @@ blaze-cbor	27
 blaze-cert	468
 blaze-check	198
 blaze-cir	311
-blaze-cli	1919
+blaze-cli	1917
 blaze-cli-spec	109
 blaze-code	41
 blaze-code-db	369
@@ -69,7 +69,7 @@ blaze-env	13
 blaze-expand	471
 blaze-export	253
 blaze-fetch	320
-blaze-file-items	314
+blaze-file-items	303
 blaze-flow	1106
 blaze-flow-lower	420
 blaze-fmt	392

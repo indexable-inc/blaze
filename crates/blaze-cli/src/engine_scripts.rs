@@ -2993,7 +2993,7 @@ mod readiness_tests {
 
         let bytes_with = encode_empty_with_macros(&[standalone_subject.0]);
         let list_with = blaze_world::crate_list::CrateList::open(&bytes_with).expect("open list_with");
-        assert_eq!(list_with.len(), 0, "standalone proc-macro has no target row in CrateList");
+        bstd::test::assert_eq!(list_with.len(), 0, "standalone proc-macro has no target row in CrateList");
         assert!(
             has_unscoped_proc_macros(&list_with),
             "standalone proc-macro in list.macros() must trigger dep-probe planning"
