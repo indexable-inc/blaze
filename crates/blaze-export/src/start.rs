@@ -32,15 +32,22 @@ const X0: Reg = Reg::new(0);
 const X1: Reg = Reg::new(1);
 const X2: Reg = Reg::new(2);
 const X3: Reg = Reg::new(3);
-const STP_FP_LR_32: u32 = a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32).unwrap(); // stp x29, x30, [sp, #-32]!
-const STP_FP_LR_48: u32 = a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48).unwrap(); // stp x29, x30, [sp, #-48]!
-const LDP_FP_LR_32: u32 = a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32).unwrap(); // ldp x29, x30, [sp], #32
-const LDP_FP_LR_48: u32 = a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48).unwrap(); // ldp x29, x30, [sp], #48
-const STP_X0_X1_SP_16: u32 = a64::stp(X0, X1, Reg::SP, 16).unwrap(); // stp x0, x1, [sp, #16]
-const STP_X2_X3_SP_32: u32 = a64::stp(X2, X3, Reg::SP, 32).unwrap(); // stp x2, x3, [sp, #32]
-const LDP_X0_X1_SP_16: u32 = a64::ldp(X0, X1, Reg::SP, 16).unwrap(); // ldp x0, x1, [sp, #16]
-const LDP_X1_X2_SP_16: u32 = a64::ldp(X1, X2, Reg::SP, 16).unwrap(); // ldp x1, x2, [sp, #16]
-const LDP_X2_X3_SP_32: u32 = a64::ldp(X2, X3, Reg::SP, 32).unwrap(); // ldp x2, x3, [sp, #32]
+const fn pair_instruction(word: Option<u32>) -> u32 {
+    match word {
+        Some(word) => word,
+        None => panic!("invalid immediate in a built-in ARM64 load/store pair"),
+    }
+}
+
+const STP_FP_LR_32: u32 = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -32));
+const STP_FP_LR_48: u32 = pair_instruction(a64::stp_pre(Reg::FP, Reg::LR, Reg::SP, -48));
+const LDP_FP_LR_32: u32 = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 32));
+const LDP_FP_LR_48: u32 = pair_instruction(a64::ldp_post(Reg::FP, Reg::LR, Reg::SP, 48));
+const STP_X0_X1_SP_16: u32 = pair_instruction(a64::stp(X0, X1, Reg::SP, 16));
+const STP_X2_X3_SP_32: u32 = pair_instruction(a64::stp(X2, X3, Reg::SP, 32));
+const LDP_X0_X1_SP_16: u32 = pair_instruction(a64::ldp(X0, X1, Reg::SP, 16));
+const LDP_X1_X2_SP_16: u32 = pair_instruction(a64::ldp(X1, X2, Reg::SP, 16));
+const LDP_X2_X3_SP_32: u32 = pair_instruction(a64::ldp(X2, X3, Reg::SP, 32));
 const MOV_W0_0: u32 = a64::movz_w(X0, 0, 0); // mov w0, #0
 const MOV_W3_0: u32 = a64::movz_w(X3, 0, 0); // mov w3, #0
 const MOV_X2_X1: u32 = a64::mov(X2, X1); // mov x2, x1

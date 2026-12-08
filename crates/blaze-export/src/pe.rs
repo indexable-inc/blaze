@@ -18,6 +18,11 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::Vec;
 
 use crate::bytes;
+use crate::error::ExportError;
+use crate::par::{
+    ContiguousSink, EmitError, EmitImage, EmitSink, ExportRunner, ImageSink, OffsetSink,
+    SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
+};
 
 // ---- PE32+ Format Constants ----
 
@@ -367,10 +372,13 @@ pub fn iat_slot_rva(
 /// Computes the standard Windows PE checksum (16-bit end-around carry sum skipping the 4-byte
 /// `CheckSum` field at `checksum_field_offset`, plus `file.len()`).
 pub fn compute_pe_checksum(file: &[u8], checksum_field_offset: usize) -> Option<u32> {
-    let mut sum: u64 = 0;
-    let mut i: usize = 0;
+    finish_checksum(checksum_words(0, file, 0, checksum_field_offset), file.len())
+}
+
+fn checksum_words(mut sum: u64, file: &[u8], start: usize, checksum_field_offset: usize) -> u64 {
+    let mut i = 0;
     while i < file.len() {
-        let word: u16 = if i == checksum_field_offset || i == checksum_field_offset + 2 {
+        let word: u16 = if start + i == checksum_field_offset || start + i == checksum_field_offset + 2 {
             0
         } else if i + 1 < file.len() {
             u16::from_le_bytes([file[i], file[i + 1]])
@@ -381,8 +389,12 @@ pub fn compute_pe_checksum(file: &[u8], checksum_field_offset: usize) -> Option<
         sum = (sum & 0xFFFF) + (sum >> 16);
         i += 2;
     }
-    sum = (sum & 0xFFFF) + (sum >> 16);
-    let len32 = usize_to_u32_checked(file.len())?;
+    sum
+}
+
+fn finish_checksum(sum: u64, len: usize) -> Option<u32> {
+    let sum = (sum & 0xFFFF) + (sum >> 16);
+    let len32 = usize_to_u32_checked(len)?;
     let sum32 = u64_to_u32_checked(sum)?;
     Some(sum32.wrapping_add(len32))
 }
@@ -404,6 +416,67 @@ pub fn emit_pe32plus<'a>(
     spec: &PeSpec<'a>,
     out: &mut Vec<u8>,
 ) -> Result<PeEmitSummary, PeEmitError> using alloc: Alloc<'_> {
+    let mut sink = PeVecImageSink { out, alloc };
+    emit_pe32plus_into_sink(spec, &mut sink, &SequentialExportRunner)?
+}
+
+struct PeVecImageSink<'a, 'b> {
+    out: &'b mut Vec<u8>,
+    alloc: Alloc<'a>,
+}
+
+impl ImageSink for PeVecImageSink<'_, '_> {
+    type Error = PeEmitError;
+
+    fn write_image<R>(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<R, ExportError>,
+    ) -> Result<Result<R, ExportError>, Self::Error> {
+        with alloc = self.alloc {
+            self.out.clear();
+            self.out.try_reserve_exact(len).map_err(|_| PeEmitError::Alloc)?;
+        }
+        match VecImageSink::new(self.out, self.alloc).write_image(len, write) {
+            Ok(image) => Ok(image),
+            Err(never) => match never {},
+        }
+    }
+}
+
+/// Emits a byte-deterministic PE32+ image directly into sink-owned storage.
+pub fn emit_pe32plus_into_sink<R: ExportRunner, S: ImageSink<Error: Send>>(
+    spec: &PeSpec<'_>,
+    sink: &mut S,
+    runner: &R,
+) -> Result<Result<PeEmitSummary, PeEmitError>, S::Error> using alloc: Alloc<'_> {
+    emit_pe32plus_to_output(spec, &mut ContiguousSink(sink), runner)
+}
+
+pub fn emit_pe32plus_into_slices<R: ExportRunner, S: SliceOutputSink>(
+    spec: &PeSpec<'_>,
+    sink: &mut S,
+    runner: &R,
+) -> Result<Result<PeEmitSummary, PeEmitError>, S::Error> using alloc: Alloc<'_> {
+    emit_pe32plus_to_output(spec, &mut OffsetSink(sink), runner)
+}
+
+fn emit_pe32plus_to_output<R: ExportRunner, S: EmitSink>(
+    spec: &PeSpec<'_>,
+    sink: &mut S,
+    runner: &R,
+) -> Result<Result<PeEmitSummary, PeEmitError>, S::Error> using alloc: Alloc<'_> {
+    match plan_and_emit_pe32plus(spec, sink, runner) {
+        Ok(image) => image.map(|result| result.map_err(|_| PeEmitError::ImageTooLarge)),
+        Err(error) => Ok(Err(error)),
+    }
+}
+
+fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
+    spec: &PeSpec<'a>,
+    sink: &mut S,
+    runner: &R,
+) -> Result<Result<Result<PeEmitSummary, ExportError>, S::Error>, PeEmitError> using alloc: Alloc<'_> {
     // 1. Validate inputs up front.
     if spec.text.is_empty() {
         return Err(PeEmitError::EmptyText);
@@ -825,10 +898,10 @@ pub fn emit_pe32plus<'a>(
         size_of_init_data = size_of_init_data.saturating_add(sec.size_of_raw_data);
     }
 
-    // 4. Write the PE32+ image bytes into `out`.
+    // 4. Build the fixed headers and measure the final sink image.
     let total_file_usize = usize::try_from(next_file).map_err(|_| PeEmitError::ImageTooLarge)?;
-    out.clear();
-    out.try_reserve(total_file_usize).map_err(|_| PeEmitError::Alloc)?;
+    let mut header = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
+    let out = &mut *header;
 
     // DOS Header + Stub (0x00..0x80)
     out.extend_from_slice(&DOS_STUB);
@@ -919,55 +992,75 @@ pub fn emit_pe32plus<'a>(
         bytes::u16(out, 0); // NumberOfLinenumbers
         bytes::u32(out, sec.characteristics);
     }
-    pad_to_u32(out, size_of_headers)?;
-
-    // Section raw payloads, each padded to FILE_ALIGNMENT (0x200).
-    write_padded_section(out, spec.text)?;
-    if has_rdata {
-        write_padded_section(out, spec.rdata)?;
-    }
-    if has_idata {
-        write_padded_section(out, &idata_bytes)?;
-    }
-    if has_data && !spec.data.is_empty() {
-        write_padded_section(out, spec.data)?;
-    }
-    if has_edata {
-        write_padded_section(out, &edata_bytes)?;
-    }
-    if has_unwind {
-        write_padded_section(out, &pdata_bytes)?;
-        write_padded_section(out, &xdata_bytes)?;
-    }
-    if has_reloc {
-        write_padded_section(out, &reloc_bytes)?;
+    let headers_len = usize::try_from(size_of_headers).map_err(|_| PeEmitError::ImageTooLarge)?;
+    if header.len() > headers_len {
+        return Err(PeEmitError::ImageTooLarge);
     }
 
-    // 5. Compute and patch the exact Windows PE32+ checksum.
-    let checksum = compute_pe_checksum(out, checksum_offset).ok_or(PeEmitError::ImageTooLarge)?;
-    bytes::set32(out, checksum_offset, checksum);
+    let payloads = [
+        Some(spec.text),
+        has_rdata.then_some(spec.rdata),
+        has_idata.then_some(idata_bytes.as_slice()),
+        has_data.then_some(spec.data),
+        has_edata.then_some(edata_bytes.as_slice()),
+        has_unwind.then_some(pdata_bytes.as_slice()),
+        has_unwind.then_some(xdata_bytes.as_slice()),
+        has_reloc.then_some(reloc_bytes.as_slice()),
+    ];
+    let mut regions: [(usize, &[u8]); 8] = [(0, &[]); 8];
+    for (region, (section, payload)) in regions.iter_mut().zip(
+        sections[..sec_cursor].iter().zip(payloads.into_iter().flatten())
+    ) {
+        let at = usize::try_from(section.pointer_to_raw_data).map_err(|_| PeEmitError::ImageTooLarge)?;
+        let cap = usize::try_from(section.size_of_raw_data).map_err(|_| PeEmitError::ImageTooLarge)?;
+        let end = at.checked_add(payload.len()).ok_or(PeEmitError::ImageTooLarge)?;
+        if payload.len() > cap || end > total_file_usize {
+            return Err(PeEmitError::ImageTooLarge);
+        }
+        *region = (at, payload);
+    }
 
-    Ok(PeEmitSummary {
-        arch: spec.arch,
-        kind: spec.kind,
-        image_base,
-        size_of_headers,
-        size_of_image,
-        entry_rva,
-        text_rva,
-        rdata_rva,
-        idata_rva,
-        iat_rva,
-        iat_size,
-        edata_rva,
-        data_rva,
-        pdata_rva,
-        xdata_rva,
-        reloc_rva,
-        reloc_size,
-        checksum,
-        section_count,
-    })
+    Ok(sink.emit(total_file_usize, |out| {
+        out.copy(0, &header, runner)?;
+        for (at, payload) in regions {
+            out.copy(usize_to_u64(at), payload, runner)?;
+        }
+
+        let mut sum = 0;
+        let mut scratch = [0; 16 << 10];
+        for start in (0..total_file_usize).step_by(scratch.len()) {
+            let count = scratch.len().min(total_file_usize - start);
+            let block = &mut scratch[..count];
+            out.read(usize_to_u64(start), block)?;
+            sum = checksum_words(sum, block, start, checksum_offset);
+        }
+        let checksum = finish_checksum(sum, total_file_usize).ok_or(ExportError::TooLarge {
+            what: "PE32+ checksum", len: u64::from(next_file),
+        })?;
+        out.copy(usize_to_u64(checksum_offset), &checksum.to_le_bytes(), runner)?;
+
+        Ok::<_, EmitError<S::Error>>(PeEmitSummary {
+            arch: spec.arch,
+            kind: spec.kind,
+            image_base,
+            size_of_headers,
+            size_of_image,
+            entry_rva,
+            text_rva,
+            rdata_rva,
+            idata_rva,
+            iat_rva,
+            iat_size,
+            edata_rva,
+            data_rva,
+            pdata_rva,
+            xdata_rva,
+            reloc_rva,
+            reloc_size,
+            checksum,
+            section_count,
+        })
+    }))
 }
 
 struct BuiltIdata {
@@ -2018,23 +2111,6 @@ fn align_up_usize(val: usize, align: usize) -> Result<usize, PeEmitError> {
     val.checked_add(mask)
         .map(|v| v & !mask)
         .ok_or(PeEmitError::ImageTooLarge)
-}
-
-fn pad_to_u32(out: &mut Vec<u8>, target_len: u32) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
-    let target = usize::try_from(target_len).map_err(|_| PeEmitError::ImageTooLarge)?;
-    if out.len() > target {
-        return Err(PeEmitError::ImageTooLarge);
-    }
-    out.resize(target, 0);
-    Ok(())
-}
-
-fn write_padded_section(out: &mut Vec<u8>, data: &[u8]) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
-    out.extend_from_slice(data);
-    let align = usize::try_from(FILE_ALIGNMENT).map_err(|_| PeEmitError::ImageTooLarge)?;
-    let target = align_up_usize(out.len(), align)?;
-    out.resize(target, 0);
-    Ok(())
 }
 
 fn sort_u32(slice: &mut [u32]) {

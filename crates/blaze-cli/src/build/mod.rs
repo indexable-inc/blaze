@@ -1121,26 +1121,27 @@ fn export_program<'f>(
 
     // Release immutable borrows of `codes` and `outcomes`, reclaiming heap buffers before I/O,
     // and overlap any remaining store checkpoint (e.g., late TLS specials) with writing the
-    // output executable + sidecar (`Max`, never `Sum`, Rule 100).
+    // output sidecar (`Max`, never `Sum`, Rule 100).
     drop(assembled);
     drop(outcomes);
     let need_final_checkpoint = lent.needs_commit() || has_late_tls;
-    let io_ns = if need_final_checkpoint && cx.workers() > 1 {
-        let exe_bytes = (!linked.skip_exe_write).then_some(linked.exe_bytes.as_slice());
-        let slot_pair = linked
-            .slot_path
-            .as_ref()
-            .map(|path| path.0.as_str())
-            .zip(linked.next_slot_table_bytes.as_deref());
+    let slot_pair = linked
+        .next_slot_table_bytes
+        .as_deref()
+        .map(|bytes| (linked.slot_path.0.as_str(), bytes));
+    let io_ns = if need_final_checkpoint
+        && cx.workers() > 1
+        && let Some(slot_pair) = slot_pair
+    {
         let phases_ref: &Phases = &*phases;
         let shared = heap.shared();
         let (ckpt_res, io_res) = {
             let scope = cx.scope();
             let io_handle = scope.may_overlap(
-                "export: write linked executable and sidecar",
+                "export: write linked sidecar",
                 1 << 20,
                 move |wcx: &Cx| -> Result<Result<u64, OutputIoWorkerError>, core::convert::Infallible> {
-                    Ok(write_export_outputs_slices_send(wcx, fs, output_path, exe_bytes, slot_pair, phases_ref, shared))
+                    Ok(write_export_outputs_slices_send(wcx, fs, slot_pair, phases_ref, shared))
                 },
             );
             let ckpt_res = checkpoint_export_roots(
@@ -1186,7 +1187,7 @@ fn export_program<'f>(
             )?;
         }
         drop(codes);
-        write_export_outputs(cx, fs, output_path, &linked, phases, heap)?
+        write_export_outputs(cx, fs, &linked, phases, heap)?
     };
     phases.mark_cx(cx, "export_io", frame);
     let link_ns = phases.since(link_began);
@@ -1310,7 +1311,11 @@ fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: Expor
     let io_ms = io_ns / 1_000_000;
     let _ = write!(
         out,
-        "link phases: assemble={assemble_ms}ms eh_room={eh_room_ms}ms order={order_ms}ms fold={fold_ms}ms reloc={reloc_ms}ms fixups={fixups_ms}ms eh={eh_ms}ms write={write_ms}ms uuid={uuid_ms}ms sign={sign_ms}ms io={io_ms}ms"
+        "link phases: assemble={assemble_ms}ms eh_room={eh_room_ms}ms order={order_ms}ms fold={fold_ms}ms reloc={reloc_ms}ms fixups={fixups_ms}ms eh={eh_ms}ms write={write_ms}ms uuid={uuid_ms}ms sign={sign_ms}ms io={io_ms}ms aot_io_backend={} aot_parallel_mmap_atoms={} aot_in_place_patched_atoms={} aot_full_relink_count={}",
+        t.aot_io_backend.name(),
+        t.aot_parallel_mmap_atoms,
+        t.aot_in_place_patched_atoms,
+        t.aot_full_relink_count,
     );
 }
 
@@ -1347,10 +1352,10 @@ fn print_summary(
         if summary.tls_count > 0 {
             format_into(&mut summary_line.0, format_args!(", {} tls", summary.tls_count));
         }
-        if let DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages } = summary.delta_report {
+        if let DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages, relocated_fns } = summary.delta_report {
             format_into(
                 &mut summary_line.0,
-                format_args!(", patched {patched_fns}/{total_fns} functions, {touched_pages} pages re-signed"),
+                format_args!(", patched {patched_fns}/{total_fns} functions, {relocated_fns} relocated functions, {touched_pages} pages re-signed"),
             );
         }
         format_into(&mut summary_line.0, format_args!(", {wall_ms} ms)"));
@@ -1401,11 +1406,10 @@ fn print_summary(
         );
         err.line(cx, format_args!("{}", link_line.as_str()))?;
         match summary.delta_report {
-            DeltaLinkReport::NotApplicable => {}
-            DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages } => {
+            DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages, relocated_fns } => {
                 err.line(
                     cx,
-                    format_args!("link delta: patched {patched_fns}/{total_fns} functions, {touched_pages} pages re-signed"),
+                    format_args!("link delta: patched {patched_fns}/{total_fns} functions, {relocated_fns} relocated functions, {touched_pages} pages re-signed"),
                 )?;
             }
             DeltaLinkReport::FullLink { reason } => {

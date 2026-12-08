@@ -2308,6 +2308,92 @@ fn make_synthetic_x86_64_records(
     (records, names)
 }
 
+fn assert_padded_sink_determinism(program: &RecordsProgramIn<'_>, platform: Platform) {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut baseline = None;
+    for (workers, shuffled) in [(1, false), (4, false), (8, false), (1, true), (4, true), (8, true)] {
+        let mut functions = AVec::new_in(alloc);
+        functions.extend_from_slice(program.functions);
+        if shuffled {
+            functions.reverse();
+            let shift = functions.len() / 3;
+            functions.rotate_left(shift);
+        }
+        let input = RecordsProgramIn { functions: &functions, ..*program };
+        let runner = ThreadExportRunner::new_forced(workers);
+        let mut sink_bytes = CapVec::new();
+        let (exported, times, slots) = crate::export_records_par_into_sink_with_slots(
+            &input, &[], platform, crate::IncrementalLayoutConfig::PADDED,
+            &mut crate::VecImageSink::new(&mut sink_bytes, alloc), alloc, &runner,
+        ).expect("vector sink").expect("padded export");
+        let mut image = AVec::new_in(alloc);
+        image.extend_from_slice(sink_bytes.as_slice());
+        with alloc = alloc { sink_bytes.free(); }
+        let slots = slots.expect("padded slot table");
+        let encoded = slots.encode(alloc).expect("encode BLZSLT01");
+        let mut slice_bytes = CapVec::new();
+        let (slice_exported, slice_times, slice_slots) = crate::export_records_par_into_slices_with_slots(
+            &input, &[], platform, crate::IncrementalLayoutConfig::PADDED,
+            &mut crate::MemSliceSink::new(&mut slice_bytes, alloc), alloc, &runner,
+        ).expect("slice sink").expect("padded slice export");
+        let slice_encoded = slice_slots.expect("padded slice slot table").encode(alloc).expect("encode slice slots");
+        assert_eq!(slice_times.aot_io_backend, crate::BulkIoBackend::InMemory);
+        assert_eq!(slice_exported, exported);
+        assert_eq!(slice_bytes.as_slice(), image.as_slice(), "{platform:?}, {workers} workers, shuffled={shuffled}");
+        assert_eq!(slice_encoded, encoded, "{platform:?}, {workers} workers, shuffled={shuffled}");
+        with alloc = alloc { slice_bytes.free(); }
+        assert_eq!(&encoded[..8], b"BLZSLT01");
+        assert_eq!(&encoded[8..12], &3u32.to_le_bytes());
+        assert!(times.aot_parallel_mmap_atoms > 0);
+        assert_eq!(times.aot_full_relink_count, 1);
+        assert_eq!(crate::summarize_records_incremental(&input, &slots, image.len()).unwrap(), exported);
+        match platform {
+            Platform::MacosArm64 => { check::macho(&image).unwrap(); }
+            Platform::LinuxArm64 => { check::elf(&image).unwrap(); }
+            Platform::LinuxX86_64 => { check::elf_x86_64(&image).unwrap(); }
+        }
+        if let Some((base_image, base_slots)) = &baseline {
+            assert_eq!(&image, base_image, "{platform:?}, {workers} workers, shuffled={shuffled}");
+            assert_eq!(&encoded, base_slots, "{platform:?}, {workers} workers, shuffled={shuffled}");
+        } else {
+            baseline = Some((image, encoded));
+        }
+    }
+}
+
+#[test]
+fn padded_sink_and_v3_slots_are_deterministic_across_workers_and_input_orders() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for platform in [Platform::MacosArm64, Platform::LinuxArm64, Platform::LinuxX86_64] {
+            let (records, names) = if platform.is_x86_64() {
+                make_synthetic_x86_64_records(128, 16)
+            } else {
+                make_synthetic_export_records(128, 16)
+            };
+            let mut functions = AVec::new_in(alloc);
+            for (symbol, bytes) in records.iter() {
+                functions.push(RecordFunction { symbol: *symbol, record: read_v2(bytes), tier: Tier::Optimized });
+            }
+            let mut symbol_names = AVec::new_in(alloc);
+            for (symbol, name) in names.iter() {
+                symbol_names.push((*symbol, name.as_str()));
+            }
+            let program = RecordsProgramIn {
+                name: "padded-determinism", functions: &functions, data: &[],
+                entry: Entry::CMain { main: sym("main") }, panic: Panic::Abort,
+                personality: None, tls: None, profile: None, natives: None, exports: &[],
+                inits: &[], bootstrap_init: None, symbol_names: &symbol_names, producer: None,
+            };
+            assert_padded_sink_determinism(&program, platform);
+            drop(functions);
+            drop(symbol_names);
+            records.drop_with_fn(alloc, |(_, bytes)| bytes.drop_with(alloc));
+            names.drop_with_fn(alloc, |(_, name)| name.drop_with(alloc));
+        }
+    }
+}
+
 /// Rule 23 + Rule 25 proof: verifies `mold`-style parallel prefix-sum direct-write linker and
 /// 256-way parallel radix ICF produce 100% bit-for-bit identical output across `workers = 1` vs
 /// `workers = 4` on Mach-O ARM64 (with SlotTable capture), ELF ARM64, and ELF x86-64, with

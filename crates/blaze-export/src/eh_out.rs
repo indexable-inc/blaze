@@ -1305,7 +1305,6 @@ fn write_unwind_info(
 /// ELF's `.eh_frame_hdr` at image offset `hdr_at`, for the `functions` FDEs of `eh_frame` at
 /// `eh_frame_at` (both the program's FDEs and any merged native image's FDEs, sorted by initial
 /// location as LSB 5.0 requires for binary search).
-#[allow(clippy::too_many_arguments)]
 fn write_eh_frame_hdr(
     covered: &[Covered<'_>],
     given: &[Given],

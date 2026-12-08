@@ -85,6 +85,8 @@ pub enum ExportError {
     /// A second pass wrote `what` at `written` bytes where its first pass measured `measured`:
     /// a bug in the writer, refused in every build (never a debug assertion).
     Remeasured { what: &'static str, measured: u64, written: u64 },
+    /// The parallel runner returned before reporting every result.
+    IncompleteWorker { what: &'static str },
     /// The image grew past what one of its encodings can say (`what`).
     TooLarge { what: &'static str, len: u64 },
     /// `what`'s header and load commands need `need` bytes and the layout kept `room` before the
@@ -218,6 +220,7 @@ impl fmt::Display for ExportError {
                 f,
                 "export: the unwind tables need {need} bytes after the code and the layout kept {room} (a bug in blaze-export eh_out.rs `eh_room`)"
             ),
+            ExportError::IncompleteWorker { what } => write!(f, "parallel worker did not finish {what}"),
             ExportError::Remeasured { what, measured, written } => write!(
                 f,
                 "export: {what} was measured at {measured} bytes and written at {written} (a bug in blaze-export: the measure and the writer disagree)"
