@@ -320,18 +320,38 @@ mod host_unit {
         // of iterations. Neither shape accesses memory or calls a host function,
         // so no exception can unwind through this assembly. BLR supplies the live
         // return address and the mapping, slice and call table outlive the call.
+        // Callee-saved x23..x27 are spilled and restored around the call using only
+        // caller-saved operands so baseline-tier emission (which saves no x20..x28
+        // asm operands) emits this trampoline identically to optimizing tiers.
+        let remaining_fuel: i64;
         unsafe {
             core::arch::asm!(
-                "blr {entry}",
-                entry = in(reg) entry,
-                in("x23") hostcalls.as_ptr(),
-                in("x24") SLICE_LEN,
-                in("x25") SLICE_LEN - 1,
-                in("x26") slice.as_ptr(),
-                inlateout("x27") fuel,
+                "sub sp, sp, #48",
+                "stp x23, x24, [sp, #0]",
+                "stp x25, x26, [sp, #16]",
+                "str x27, [sp, #32]",
+                "mov x23, x10",
+                "mov x24, x11",
+                "mov x25, x12",
+                "mov x26, x13",
+                "mov x27, x14",
+                "blr x9",
+                "mov x0, x27",
+                "ldr x27, [sp, #32]",
+                "ldp x25, x26, [sp, #16]",
+                "ldp x23, x24, [sp, #0]",
+                "add sp, sp, #48",
+                in("x9") entry,
+                in("x10") hostcalls.as_ptr(),
+                in("x11") SLICE_LEN,
+                in("x12") SLICE_LEN - 1,
+                in("x13") slice.as_ptr(),
+                in("x14") fuel,
+                lateout("x0") remaining_fuel,
                 clobber_abi("C"),
             );
         }
+        fuel = remaining_fuel;
         // SAFETY: the unique allocation is still live and owned here, and the admitted
         // guest had no memory accesses. This uses precisely the layout used above.
         unsafe { std::alloc::dealloc(slice.as_ptr(), layout) };

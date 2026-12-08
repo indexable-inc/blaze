@@ -1748,6 +1748,11 @@ fn classify_body_emit_profile(
     persisted_pgo_weight: Option<u64>,
     loop_heat: LoopHeat,
 ) -> EmitProfile {
+    // Inline assembly may name callee-saved registers (e.g. AArch64 x20..x28) that the
+    // baseline tier does not save; route `asm!` bodies through the optimizing tier.
+    if !view.asms.is_empty() {
+        return EmitProfile::Opt;
+    }
     let is_cold = (view.head.attrs & FnAttrs::COLD) != 0;
     let is_noreturn = (view.head.attrs & FnAttrs::NORETURN) != 0;
     if is_cold || is_noreturn {
