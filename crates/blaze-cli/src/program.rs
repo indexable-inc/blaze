@@ -279,11 +279,12 @@ pub fn release_overflow(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> Result
 
 fn profile_overflow(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame: &Frame) -> Result<OverflowChecks, CliError> {
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
+    let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = Bytes::new_in(frame, "the root manifest");
-    root.read_all(cx, &Path::new(ROOT_MANIFEST)?, &mut bytes)?;
+    root.read_all(cx, &Path::new(root_manifest)?, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
     let erased = blaze_own::Erased::new(frame);
-    let on = profile::overflow_checks(text, ManifestId(0), ROOT_MANIFEST, which, erased.handle()).map_err(|e| refused(&e))?;
+    let on = profile::overflow_checks(text, ManifestId(0), root_manifest, which, erased.handle()).map_err(|e| refused(&e))?;
     Ok(if on { OverflowChecks::On } else { OverflowChecks::Off })
 }
 
@@ -304,11 +305,12 @@ pub fn release_profile_panic(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> R
 
 fn profile_panic(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame: &Frame) -> Result<panic::ProfilePanic, CliError> {
     let refused = |why: &dyn core::fmt::Display| CliError::Program(crate::ManifestRefused::of(why, frame));
+    let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = Bytes::new_in(frame, "the root manifest");
-    root.read_all(cx, &Path::new(ROOT_MANIFEST)?, &mut bytes)?;
+    root.read_all(cx, &Path::new(root_manifest)?, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
     let erased = blaze_own::Erased::new(frame);
-    panic::panic_strategy(text, ManifestId(0), ROOT_MANIFEST, which, erased.handle()).map_err(|e| refused(&e))
+    panic::panic_strategy(text, ManifestId(0), root_manifest, which, erased.handle()).map_err(|e| refused(&e))
 }
 
 /// The program's strategy for the record run of `blaze run` (`own_process::run_own`'s caller
@@ -316,9 +318,6 @@ fn profile_panic(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame: &
 pub fn dev_panic(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> Result<blaze_ladder::run::Panic, CliError> {
     Ok(blaze_ladder::panic_strategy::of_profile(dev_profile_panic(cx, root, frame)?))
 }
-
-/// The workspace root's manifest, under the checkout's root.
-const ROOT_MANIFEST: &str = "Cargo.toml";
 
 #[cfg(test)]
 mod tests {

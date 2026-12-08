@@ -286,3 +286,129 @@ fn external_include_keys_have_no_machine_path_and_share_across_checkouts() {
     assert_eq!(second.engine().entered, 0, "second checkout must reuse store records (zero machine-path leakage):\n{}\n--- first:\n{}", second.profile, first.profile);
     assert_eq!(&second.ids, &first.ids, "second checkout's record IDs must match first's");
 }
+
+/// Wave 15A E2E: a multi-package silo repo (no top-level `[workspace]`) with sibling `path = "../..."`
+/// dependencies, transitive sibling `path = "../..."` dependencies, AND repo-internal
+/// `#[path = "../../coordinator/src/credentials.rs"]` compiles cleanly end-to-end under the widened
+/// repo anchor, hits its certificate on repeat, invalidates cleanly when a transitive sibling
+/// dependency or `#[path]` file is edited, shares store records across two different repo checkouts
+/// (Rule 25), and refuses escaping `#[path = "../../../../../../etc/passwd"]`.
+#[test]
+fn sibling_path_deps_and_repo_internal_path_attr_check_end_to_end_and_refuse_escape() {
+    let io = Io::simulated(SimWorld::new(15010, Limits::USUAL));
+    const REPO_A: Checkout = Checkout { dir: "repo_a", shown: "/repo_a" };
+    const REPO_B: Checkout = Checkout { dir: "repo_b", shown: "/repo_b" };
+    let coord_v2_toml = "\
+[package]
+name = \"coordinator-v2\"
+version = \"0.1.0\"
+edition = \"2024\"
+[workspace]
+[dependencies]
+lifecycle = { path = \"../lifecycle\" }
+";
+    let lifecycle_toml = "\
+[package]
+name = \"lifecycle\"
+version = \"0.1.0\"
+edition = \"2024\"
+[dependencies]
+leaf = { path = \"../reencode/v5\" }
+";
+    let v5_toml = "\
+[package]
+name = \"leaf\"
+version = \"0.1.0\"
+edition = \"2024\"
+[workspace]
+";
+    let coord_v2_main = "\
+#![no_core]
+#[path = \"../../coordinator/src/credentials.rs\"]
+mod credentials;
+pub fn sum() -> u32 {
+    let a: u32 = credentials::CRED;
+    let _b: u32 = lifecycle::val();
+    a
+}
+";
+    let creds_v1 = "pub const CRED: u32 = 10;\n";
+    let lifecycle_lib = "#![no_core]\npub fn val() -> u32 { leaf::BASE }\n";
+    let v5_lib = "#![no_core]\npub const BASE: u32 = 32;\n";
+
+    let populate = |io: &Io, repo: Checkout| {
+        // Multi-package silo repo (NO top-level `Cargo.toml`, disjoint from SimWorld home `/h`).
+        write_in(io, repo, "coordinator/src/credentials.rs", creds_v1);
+        write_in(io, repo, "coordinator-v2/Cargo.toml", coord_v2_toml);
+        write_in(io, repo, "coordinator-v2/src/lib.rs", coord_v2_main);
+        write_in(io, repo, "lifecycle/Cargo.toml", lifecycle_toml);
+        write_in(io, repo, "lifecycle/src/lib.rs", lifecycle_lib);
+        write_in(io, repo, "reencode/v5/Cargo.toml", v5_toml);
+        write_in(io, repo, "reencode/v5/src/lib.rs", v5_lib);
+    };
+    populate(&io, REPO_A);
+    populate(&io, REPO_B);
+
+    let check_widened = |io: &Io, repo: Checkout, manifest: &str| -> Checked {
+        let _manifest_guard = crate::units::ActiveManifestGuard::enter(
+            Some(manifest),
+            blaze_own::testing::heap().shared(),
+        );
+        check_at(io, repo)
+    };
+
+    let first = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
+    let out = stdout(&io);
+    assert!((first.failures, first.errors) == (0, 0), "sibling path deps + #[path] must check cleanly:\n{out}\n{}", first.profile);
+
+    // Repeat with unchanged files hits certificate.
+    let repeat = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
+    assert!(repeat.stood(), "unchanged sibling path deps + #[path] must hit certificate:\n{}", repeat.profile);
+
+    // Rule 25: identical repo at a different checkout path (`repo_b`) shares store records (0 tasks entered).
+    let second_checkout = check_widened(&io, REPO_B, "coordinator-v2/Cargo.toml");
+    assert!((second_checkout.failures, second_checkout.errors) == (0, 0), "second checkout must pass:\n{}", second_checkout.profile);
+    assert!(
+        second_checkout.engine().entered == 0,
+        "second checkout must reuse store records (zero machine-path leakage):\n{}\n--- first:\n{}",
+        second_checkout.profile,
+        first.profile
+    );
+
+    // Editing transitive sibling dep `reencode/v5/src/lib.rs` to wrong type invalidates and catches error.
+    let seen = stdout(&io).len();
+    write_in(&io, REPO_A, "reencode/v5/src/lib.rs", "#![no_core]\npub const BASE: bool = true;\n");
+    let broken_dep = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
+    let broken_dep_out = &stdout(&io)[seen..];
+    assert!(!broken_dep.stood(), "editing transitive sibling dep must invalidate certificate");
+    assert!(broken_dep.failures == 0, "type error must not fail tasks:\n{broken_dep_out}");
+    assert!(broken_dep.errors > 0, "type mismatch in transitive sibling dep must error:\n{broken_dep_out}");
+    write_in(&io, REPO_A, "reencode/v5/src/lib.rs", v5_lib);
+
+    // Editing `#[path = "../../coordinator/src/credentials.rs"]` target invalidates and catches error.
+    let seen = stdout(&io).len();
+    write_in(&io, REPO_A, "coordinator/src/credentials.rs", "pub const CRED: bool = false;\n");
+    let broken_attr = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
+    let broken_attr_out = &stdout(&io)[seen..];
+    assert!(!broken_attr.stood(), "editing #[path] sibling file must invalidate certificate");
+    assert!(broken_attr.failures == 0, "type error must not fail tasks:\n{broken_attr_out}");
+    assert!(broken_attr.errors > 0, "type mismatch in #[path] sibling file must error:\n{broken_attr_out}");
+    write_in(&io, REPO_A, "coordinator/src/credentials.rs", creds_v1);
+
+    let recovered = check_widened(&io, REPO_A, "coordinator-v2/Cargo.toml");
+    assert!((recovered.failures, recovered.errors) == (0, 0), "recovered sibling repo must pass cleanly:\n{}", recovered.profile);
+
+    // Negative security control: escaping `#[path = "../../../../../../etc/passwd"]` is refused cleanly.
+    const EVIL: Checkout = Checkout { dir: "sec/evil", shown: "/sec/evil" };
+    write_in(&io, EVIL, "Cargo.toml", "[package]\nname = \"evil\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write_in(&io, EVIL, "src/lib.rs", "#![no_core]\n#[path = \"../../../../../../etc/passwd\"]\nmod passwd;\n");
+    let seen = stdout(&io).len();
+    let sec = check_at(&io, EVIL);
+    let sec_out = &stdout(&io)[seen..];
+    assert!(sec.failures > 0 || sec.errors > 0, "escaping #[path] must be refused:\n{sec_out}\n{}", sec.profile);
+    assert!(
+        sec_out.contains("climbs out of the checkout") || sec.profile.contains("climbs out of the checkout"),
+        "refusal must name climbing out of checkout:\n{sec_out}\n{}",
+        sec.profile
+    );
+}

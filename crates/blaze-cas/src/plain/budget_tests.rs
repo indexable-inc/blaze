@@ -1410,6 +1410,75 @@ fn an_evicted_group_goes_whole_and_its_head_never_dangles() {
     assert_eq!((control.split, control.dangling), (1, 1), "control FateSplit must expire the member under a live head: {control:?}");
 }
 
+/// A multi-root answer family without a bare `<prefix>` head root (such as legacy
+/// `jit.<cert>.{answer,reach.00,reach.01,reach.delta}` roots written before the bare head root
+/// existed) still shares one fate group under S3-FIFO/LRU eviction and expiry so GC can never
+/// evict `.reach.01` while leaving `.answer` live. Control: [`Plant::FateSplit`] splits the
+/// headless family and leaves `.answer` pointing to a swept page.
+#[test]
+fn headless_answer_family_evicts_and_expires_as_one_fate_group() {
+    let run = |plant: Plant, root: &Frame| -> (u32, u32, u32) {
+        let mut sim = Sim::new(4419, Faults::default());
+        const CAP: u64 = 20 << 10;
+        const PAGE: usize = 5500;
+        let groups = ["jit.aaaa000011112222", "jit.bbbb000011112222"];
+        for (g, prefix) in groups.iter().enumerate() {
+            sim.advance(HOUR);
+            let mut s = open_whole(&mut sim, (g as u64) + 1, 1, CAP, false, plant, root);
+            let base = (g as u32) * 100;
+            let k_ans = key(5000 + base);
+            let k_p0 = key(5001 + base);
+            let k_p1 = key(5002 + base);
+            s.put(k_ans, Namespace::LOCAL, TAG, &value(5000 + base, 512, root)).expect("put answer");
+            s.put(k_p0, Namespace::LOCAL, TAG, &value(5001 + base, PAGE, root)).expect("put shard 0");
+            s.put(k_p1, Namespace::LOCAL, TAG, &value(5002 + base, PAGE, root)).expect("put shard 1");
+            s.root_for(&format!("{prefix}.answer"), &[k_ans], ROOT_LIFE_NS).expect("answer root");
+            s.root_for(&format!("{prefix}.reach.00"), &[k_p0], ROOT_LIFE_NS).expect("reach 00");
+            s.root_for(&format!("{prefix}.reach.01"), &[k_p1], ROOT_LIFE_NS).expect("reach 01");
+            s.root_for(&format!("{prefix}.reach.delta"), &[], ROOT_LIFE_NS).expect("reach delta");
+            s.release_lease();
+            commit_ok(&mut sim, &mut s);
+        }
+        let mut gc = open_whole(&mut sim, 30, 1, CAP, false, plant, root);
+        assert!(gc.over_budget(), "scenario must be over budget: {} bytes", gc.bytes());
+        let (_, evicted) = compact_until_clean(&mut sim, &mut gc, 32);
+        drop(gc);
+        sim.advance(Duration::from_nanos(LEASE_NS + GRACE_NS) + MINUTE);
+        let mut sweeper = open_whole(&mut sim, 32, 1, CAP, false, plant, root);
+        let (_, evicted_later) = compact_until_clean(&mut sim, &mut sweeper, 32);
+        drop(sweeper);
+        let check = open_whole(&mut sim, 31, 1, CAP, false, Plant::None, root);
+        let mut split = 0u32;
+        let mut dangling_pages = 0u32;
+        for (g, prefix) in groups.iter().enumerate() {
+            let live_ans = check.root_named(&format!("{prefix}.answer")).is_some();
+            let live_00 = check.root_named(&format!("{prefix}.reach.00")).is_some();
+            let live_01 = check.root_named(&format!("{prefix}.reach.01")).is_some();
+            let live_delta = check.root_named(&format!("{prefix}.reach.delta")).is_some();
+            let count = [live_ans, live_00, live_01, live_delta].into_iter().filter(|&b| b).count();
+            if count != 0 && count != 4 {
+                split += 1;
+            }
+            if live_ans {
+                let base = (g as u32) * 100;
+                if check.get(&key(5001 + base)).expect("read p0").is_none()
+                    || check.get(&key(5002 + base)).expect("read p1").is_none()
+                {
+                    dangling_pages += 1;
+                }
+            }
+        }
+        (split, dangling_pages, evicted + evicted_later)
+    };
+    let root = test_root();
+    let (split, dangling, evicted) = run(Plant::None, &root);
+    bstd::test::assert_eq!((split, dangling), (0, 0), "headless jit.<cert>.{{answer,reach.*}} family must never split: evicted={evicted}");
+    bstd::test::assert_eq!(evicted, 4, "one whole 4-root headless family evicted together, got {evicted}");
+
+    let (ctrl_split, ctrl_dangling, ctrl_evicted) = run(Plant::FateSplit, &root);
+    assert!(ctrl_split >= 1 && ctrl_dangling >= 1, "control FateSplit must split headless family and sweep a page: split={ctrl_split} dangling={ctrl_dangling} evicted={ctrl_evicted}");
+}
+
 #[test]
 fn interleaved_keys_pack_into_one_segment_per_lifetime_stream() {
     use super::{Batch, Temperature};

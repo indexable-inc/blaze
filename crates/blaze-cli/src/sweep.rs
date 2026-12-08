@@ -558,9 +558,14 @@ impl<'f> Rows<'f> {
         Rows { names: FrameTexts::new(), rows: Vec::new_in(frame), workspace: None }
     }
 
+    /// Whether `path` names the workspace's `Cargo.lock` (at root or under a widened/nested manifest dir).
+    fn is_lock_row(path: &str) -> bool {
+        path == LOCK_ROW || path.ends_with("/Cargo.lock")
+    }
+
     /// The workspace of the lock read as `text`, when `path` is the checkout's lock.
     fn lock_read(&mut self, path: &str, text: &[u8], frame: &Frame) {
-        if path == LOCK_ROW {
+        if Self::is_lock_row(path) {
             self.workspace = crate::engine_answer::Workspace::of_lock(text, frame);
         }
     }
@@ -573,7 +578,11 @@ impl<'f> Rows<'f> {
 
     /// The id of the checkout's lock row, when there is one and a file was there.
     pub(crate) fn lock_id(&self) -> Option<ContentId> {
-        self.rows.iter().rev().find(|leaf| leaf.kind == LeafKind::Manifest && self.path(leaf) == LOCK_ROW && !leaf.absent()).map(|leaf| leaf.id)
+        self.rows
+            .iter()
+            .rev()
+            .find(|leaf| leaf.kind == LeafKind::Manifest && Self::is_lock_row(self.path(leaf)) && !leaf.absent())
+            .map(|leaf| leaf.id)
     }
 
     pub fn path(&self, leaf: &Leaf) -> &str {

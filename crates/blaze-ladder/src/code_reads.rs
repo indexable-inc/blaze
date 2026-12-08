@@ -1312,6 +1312,10 @@ impl Adts for Recorded<'_, '_> {
         self.world.intrinsic(item)
     }
 
+    fn witness_builtin(&self, item: ItemKey) -> Option<blaze_build::WitnessBuiltin> {
+        self.world.witness_builtin(item)
+    }
+
     fn facts(&self) -> &dyn LayoutFacts {
         self
     }

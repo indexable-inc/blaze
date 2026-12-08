@@ -41,7 +41,8 @@ pub const TARGET_REFUSED: u16 = 15;
 /// `[workspace.metadata.blaze] std = "bstd"` requires bstd. Its arguments: the member's package
 /// name and its current Rust edition (`2015`, `2018`, `2021`, `2024`).
 pub const STD_NOT_BSTD: u16 = 49;
-/// The workspace's lock, at its root.
+/// The workspace's manifest and lock, at its root.
+const MANIFEST: &str = "Cargo.toml";
 const LOCK: &str = "Cargo.lock";
 
 type ScopeStr = blaze_own::String<blaze_own::SharedAlloc<'static>>;
@@ -86,6 +87,23 @@ impl Drop for ActiveManifestGuard {
 /// Returns the active command's `--manifest-path` copied into `frame`, if set.
 pub(crate) fn active_manifest_path<'f>(frame: &'f Frame) -> Option<&'f str> {
     ACTIVE_CLI_SCOPE.with(|cell| cell.borrow().manifest_path.as_deref().map(|s| &*frame.alloc_str(s)))
+}
+
+/// Active root manifest path relative to the checkout anchor: `active_manifest_path(frame)` when
+/// anchored above a nested/widened workspace (e.g. `"verify-worker/Cargo.toml"`), else `"Cargo.toml"`.
+pub(crate) fn active_root_manifest<'f>(frame: &'f Frame) -> &'f str {
+    active_manifest_path(frame).unwrap_or(MANIFEST)
+}
+
+/// Active `Cargo.lock` path relative to the checkout anchor, matching [`active_root_manifest`].
+pub(crate) fn active_lock_path<'f>(frame: &'f Frame) -> &'f str {
+    match active_manifest_path(frame) {
+        Some(mp) => match mp.strip_suffix(MANIFEST) {
+            Some("") | None => LOCK,
+            Some(prefix) => frame.alloc_str(bstd::mem::format_in!(frame, "{prefix}{LOCK}").as_str()),
+        },
+        None => LOCK,
+    }
 }
 
 /// RAII guard binding explicit `-p` / `--package` selections for the duration of a single CLI
@@ -625,15 +643,23 @@ pub fn lay_with_manifest<'f, 'l>(
         .map(|manifest| manifest_parent(manifest.as_str()))
         .unwrap_or(start);
     let lock_path = lock_path_for(lock_dir, frame);
+    let has_external_path_pkgs = laid_units.as_ref().is_some_and(|u| !u.path_packages.is_empty());
     let mut text = Bytes::new_in(frame, "Cargo.lock");
     let lock_text: Option<&[u8]> = match &facts {
         None => None,
-        Some((_, Some(own))) => {
+        Some((_, Some(own))) if !has_external_path_pkgs => {
             // The members' own lock names the workspace the save keeps its base by
             // (engine_answer.rs `BASES_ROOT`).
             rows.members_read(own, frame);
             Some(own)
         }
+        Some((_, Some(own))) => match sweep::read_manifest(&cx, root, stamps, lock_path, rows, &mut text)? {
+            true => Some(frame.alloc_slice_copy(text.as_slice())),
+            false => {
+                rows.members_read(own, frame);
+                Some(own)
+            }
+        },
         Some((_, None)) => match sweep::read_manifest(&cx, root, stamps, lock_path, rows, &mut text)? {
             false => None,
             true => Some(frame.alloc_slice_copy(text.as_slice())),
@@ -3950,5 +3976,236 @@ build-helper = { path = \"../build-helper\" }
         let d_build_edit = run_script_closure("pub fn bh2_edited() {}", "pub fn nd1() {}");
         bstd::test::assert_eq!(d_base, d_normal_edit, "editing normal dep must NOT change build-script closure digest (Rule 60)");
         bstd::test::assert_ne!(d_base, d_build_edit, "editing build-dep MUST change build-script closure digest (Rule 21)");
+    }
+
+    /// Wave 15A: transitive sibling `path = "../..."` packages without a top-level `[workspace]`
+    /// (`verify-worker -> ../replay-reader -> ../reencode/v5 -> ./vendor/grimrply`) resolve cleanly
+    /// in `UnitGraph` (both with `Cargo.lock` and without `Cargo.lock` via `members_lock`), produce
+    /// identical machine-independent record bytes across checkouts (Rule 25), and still refuse
+    /// anchor-escaping `path = "../../../../../../etc"` with `UnitError::PathOutsideAnchor`.
+    #[test]
+    fn sibling_path_deps_transitive_chain_and_security_escape_refusal() {
+        struct NoRecords;
+        impl<'a> blaze_unit_graph::Records<'a> for NoRecords {
+            fn record(&mut self, _: &blaze_fetch::SourceId<'_>) -> Option<&'a [u8]> {
+                None
+            }
+        }
+        let desc = |heap: &'static blaze_own::Heap| blaze_unit_graph::TargetDesc {
+            triple: blaze_unit_graph::Text::from_str_in("aarch64-unknown-linux-gnu", heap.alloc()),
+            cfg: blaze_own::Vec::new_in(heap.alloc()),
+        };
+
+        const VERIFY_TOML: &str = "\
+[package]
+name = \"grim-verify-worker\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grim-replay-reader = { path = \"../replay-reader\" }
+grimrply = { path = \"../reencode/v5/vendor/grimrply\" }
+";
+        const READER_TOML: &str = "\
+[package]
+name = \"grim-replay-reader\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grim-v5-storage = { path = \"../reencode/v5\" }
+
+[workspace]
+";
+        const V5_TOML: &str = "\
+[package]
+name = \"grim-v5-storage\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+grimrply = { path = \"vendor/grimrply\" }
+
+[workspace]
+";
+        const GRIMRPLY_TOML: &str = "\
+[package]
+name = \"grimrply\"
+version = \"0.1.0\"
+edition = \"2021\"
+";
+        const VERIFY_LOCK: &str = "\
+version = 4
+
+[[package]]
+name = \"grim-verify-worker\"
+version = \"0.1.0\"
+dependencies = [\"grim-replay-reader\", \"grimrply\"]
+
+[[package]]
+name = \"grim-replay-reader\"
+version = \"0.1.0\"
+dependencies = [\"grim-v5-storage\"]
+
+[[package]]
+name = \"grim-v5-storage\"
+version = \"0.1.0\"
+dependencies = [\"grimrply\"]
+
+[[package]]
+name = \"grimrply\"
+version = \"0.1.0\"
+";
+
+        let run_case = |dir_prefix: &str, with_lock: bool| -> (ContentId, [u8; 32], usize) {
+            let io = Io::simulated(SimWorld::new(1501, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let frame = cx.frame();
+            let root = io.need_fs().expect("files").open_dir(&cx, &Path::new(dir_prefix).expect("dir")).expect("open");
+            let put = |path: &str, text: &str| {
+                root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            put("verify-worker/Cargo.toml", VERIFY_TOML);
+            if with_lock {
+                put("verify-worker/Cargo.lock", VERIFY_LOCK);
+            }
+            put("verify-worker/src/main.rs", "fn main() {}\n");
+            put("replay-reader/Cargo.toml", READER_TOML);
+            put("replay-reader/src/lib.rs", "pub fn r() {}\n");
+            put("reencode/v5/Cargo.toml", V5_TOML);
+            put("reencode/v5/src/lib.rs", "pub fn v() {}\n");
+            put("reencode/v5/vendor/grimrply/Cargo.toml", GRIMRPLY_TOML);
+            put("reencode/v5/vendor/grimrply/src/lib.rs", "pub fn g() {}\n");
+
+            let erased = blaze_own::Erased::new(frame);
+            let heap = blaze_own::testing::heap();
+            let mut rows = Rows::new_in(frame);
+            let mut laid = lay_with_manifest(
+                &cx,
+                &root,
+                &FromMeta { swept_at_ns: 0 },
+                &mut rows,
+                blaze_toolchain::ToolchainId([0; 32]),
+                heap,
+                frame,
+                erased.handle(),
+                Some("verify-worker/Cargo.toml"),
+            )
+            .expect("lay transitive sibling path deps");
+            assert!(laid.root.findings.is_empty(), "{:?}", core::str::from_utf8(&laid.root.messages));
+            let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+            let parts = laid.parts.take().expect("parts");
+            let lock = laid.lock.as_ref().expect("lock");
+            let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), false, heap, frame);
+            let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
+            let made = match blaze_drive::unit_graph_task::run(
+                graph.inputs(),
+                lock.lock,
+                NoRecords,
+                blaze_fetch::pack::PackView::open_source_put,
+                unheld,
+                heap.alloc(),
+            ) {
+                Ok(blaze_drive::unit_graph_task::Entry::Made(made)) => made,
+                Err(e) => panic!("expected Made unit graph for transitive sibling path deps: {e}"),
+                Ok(_) => panic!("expected Made unit graph for transitive sibling path deps"),
+            };
+            let decoded = blaze_unit_graph::record::decode(made.record.as_slice(), heap.alloc()).expect("decode");
+            for want in ["grim-verify-worker", "grim-replay-reader", "grim-v5-storage", "grimrply"] {
+                assert!(
+                    decoded.graph.units.iter().any(|u| u.name.as_str() == want),
+                    "unit `{want}` missing from graph"
+                );
+            }
+            for want_root in [
+                "replay-reader/src/lib.rs",
+                "reencode/v5/src/lib.rs",
+                "reencode/v5/vendor/grimrply/src/lib.rs",
+            ] {
+                assert!(
+                    laid.path_roots.iter().any(|(p, _)| *p == want_root),
+                    "expected path_root `{want_root}`"
+                );
+            }
+            (source, blaze_blake3::hash(made.record.as_slice()), made.record.as_slice().len())
+        };
+
+        // Both WITH and WITHOUT Cargo.lock resolve all 4 packages cleanly, and different checkout
+        // prefixes produce byte-identical units_source and UnitGraph records (Rule 25).
+        let (src_a, rec_a, len_a) = run_case("checkout-alpha/grim", true);
+        let (src_b, rec_b, len_b) = run_case("other-machine/nested/grim", true);
+        bstd::test::assert_eq!(src_a, src_b, "units_source must be machine-path independent (Rule 25)");
+        bstd::test::assert_eq!((rec_a, len_a), (rec_b, len_b), "UnitGraph record bytes must be machine-path independent (Rule 25)");
+        let (src_nolock, _, len_nolock) = run_case("checkout-nolock/grim", false);
+        bstd::test::assert_ne!(src_nolock, ContentId([0; 32]));
+        assert!(len_nolock > 0);
+
+        // Negative security control: escaping `path = "../../../../../../etc"` refuses loudly with PathOutsideAnchor.
+        let io = Io::simulated(SimWorld::new(1502, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let frame = cx.frame();
+        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("sec/grim").expect("dir")).expect("open");
+        let evil_toml = "\
+[package]
+name = \"evil-worker\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+etc = { path = \"../../../../../../etc\" }
+";
+        let evil_lock = "\
+version = 4
+
+[[package]]
+name = \"evil-worker\"
+version = \"0.1.0\"
+dependencies = [\"etc\"]
+
+[[package]]
+name = \"etc\"
+version = \"0.1.0\"
+";
+        root.publish(&cx, &Path::new("evil/Cargo.toml").expect("p"), Content::bytes(evil_toml.as_bytes()), Durable::No).expect("w");
+        root.publish(&cx, &Path::new("evil/Cargo.lock").expect("p"), Content::bytes(evil_lock.as_bytes()), Durable::No).expect("w");
+        root.publish(&cx, &Path::new("evil/src/main.rs").expect("p"), Content::bytes(b"fn main() {}\n"), Durable::No).expect("w");
+        let erased = blaze_own::Erased::new(frame);
+        let heap = blaze_own::testing::heap();
+        let mut rows = Rows::new_in(frame);
+        let mut laid = lay_with_manifest(
+            &cx,
+            &root,
+            &FromMeta { swept_at_ns: 0 },
+            &mut rows,
+            blaze_toolchain::ToolchainId([0; 32]),
+            heap,
+            frame,
+            erased.handle(),
+            Some("evil/Cargo.toml"),
+        )
+        .expect("lay evil");
+        let source = sweep::units_source(rows.rows.iter().map(|leaf| (rows.path(leaf), leaf)), frame);
+        let parts = laid.parts.take().expect("parts");
+        let lock = laid.lock.as_ref().expect("lock");
+        let graph = crate::graph::Graph::new(parts, lock, source, desc(heap), desc(heap), false, heap, frame);
+        let unheld = blaze_drive::unit_graph_task::Unheld { failed: &[], refused: &[] };
+        match blaze_drive::unit_graph_task::run(
+            graph.inputs(),
+            lock.lock,
+            NoRecords,
+            blaze_fetch::pack::PackView::open_source_put,
+            unheld,
+            heap.alloc(),
+        ) {
+            Err(blaze_drive::unit_graph_task::UnitGraphTaskError::Resolve(
+                blaze_unit_graph::UnitError::PathOutsideAnchor { package, dep, path },
+            )) => {
+                bstd::test::assert_eq!(package.as_str(), "evil-worker");
+                bstd::test::assert_eq!(dep.as_str(), "etc");
+                bstd::test::assert_eq!(path.as_str(), "../../../../../../etc");
+            }
+            Err(e) => panic!("expected PathOutsideAnchor for escaping path dep, got {e}"),
+            Ok(_) => panic!("expected PathOutsideAnchor for escaping path dep, got Ok"),
+        }
     }
 }
