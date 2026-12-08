@@ -40,6 +40,9 @@ use bstd::fs::{Content, Durable, Fs, FsError, FsKind, HomeError, HomeWhy};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::{Path, PathError as BstdPathError};
 
+use crate::pgo_guard::{
+    DEFAULT_GUARD_LAMBDA_MILLI, GuardDecision, GuardPolicy, GuardStats, PgoBodyGuard, PgoContextGuard,
+};
 use crate::pgo_sketch::{
     CONTEXT_SKETCH_CAP, ContextSketch, FN_CALLSITE_SKETCH_CAP, FnCallsiteKey, FnCallsiteSketch,
     SketchKey,
@@ -68,6 +71,7 @@ pub(crate) enum WitnessSpecialization {
 /// Selects the highest-weight witness contexts within the specialization budget.
 pub(crate) struct WitnessSpecializationPlanner<'a> {
     selected: AVec<'a, CallContextKey>,
+    guard_stats: GuardStats,
 }
 
 impl<'a> WitnessSpecializationPlanner<'a> {
@@ -78,6 +82,7 @@ impl<'a> WitnessSpecializationPlanner<'a> {
         alloc: Alloc<'a>,
     ) -> Self {
         let mut selected = Vec::new_in(alloc);
+        let mut guard = PgoContextGuard::new(0, DEFAULT_GUARD_LAMBDA_MILLI);
         if budget != 0 && let Some(profile) = profile {
             let mut candidates = Vec::new_in(alloc);
             candidates.extend(profile.contexts().filter(|&(_, weight)| weight >= threshold));
@@ -88,14 +93,21 @@ impl<'a> WitnessSpecializationPlanner<'a> {
                 candidates.as_mut_slice().select_nth_unstable_by(budget, rank);
                 candidates.truncate(budget);
             }
-            selected.extend(candidates.iter().map(|&(key, _)| key));
+            selected.extend(candidates.iter().filter_map(|&(key, weight)| {
+                GuardPolicy::should_admit_hot(&mut guard, key, weight, threshold).then_some(key)
+            }));
             selected.sort_unstable();
         }
-        Self { selected }
+        Self { selected, guard_stats: guard.stats() }
     }
 
     pub(crate) fn selected(&self) -> &[CallContextKey] {
         self.selected.as_slice()
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "cross-lane GUARD telemetry inspection"))]
+    pub(crate) fn guard_stats(&self) -> GuardStats {
+        self.guard_stats
     }
 
     #[must_use]
@@ -513,6 +525,19 @@ pub(crate) fn pgo_body_entries_in<'a>(
     Ok(entries)
 }
 
+/// Applies the startup opt-promotion threshold through the body guard.
+pub(crate) struct PgoTierGuard(PgoBodyGuard);
+
+impl PgoTierGuard {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(PgoBodyGuard::new(seed, DEFAULT_GUARD_LAMBDA_MILLI))
+    }
+
+    pub(crate) fn admit_body(&mut self, symbol: [u8; 32], weight: u64) -> GuardDecision {
+        self.0.admission(symbol, weight, PGO_OPT_PROMOTE_THRESHOLD)
+    }
+}
+
 /// Decodes `bpg1_bytes` into an O(1) `symbol -> weight` map in `alloc` for startup PGO-weighted
 /// speculative scheduling and proactive opt promotion (`weight >= PGO_OPT_PROMOTE_THRESHOLD`).
 pub(crate) fn hot_symbols_in<'a>(
@@ -521,8 +546,13 @@ pub(crate) fn hot_symbols_in<'a>(
 ) -> Result<ByHash<[u8; 32], u64, Alloc<'a>>, PgoRecordError> {
     let entries = pgo_body_entries_in(bpg1_bytes, alloc)?;
     let mut map: ByHash<[u8; 32], u64, Alloc<'a>> = ByHash::new_in(alloc);
+    let mut tier = PgoTierGuard::new(0);
     for (sym, weight) in entries {
-        map.insert(sym, weight);
+        let admitted_weight = match tier.admit_body(sym, weight) {
+            GuardDecision::Bypass => weight.min(PGO_OPT_PROMOTE_THRESHOLD - 1),
+            GuardDecision::Hit | GuardDecision::Admit => weight,
+        };
+        map.insert(sym, admitted_weight);
     }
     Ok(map)
 }
@@ -1095,6 +1125,16 @@ mod tests {
         assert_eq!(planner.decide(cold), KeepSharedWitness);
         assert_eq!(planner.decide(also_hot), KeepSharedWitness);
         assert_eq!(planner.decide(hot), Specialize);
+        let stats = planner.guard_stats();
+        assert!(stats.guard_advice_followed > 0);
+        assert_eq!(stats.guard_robust_overrides, 0);
+        assert_eq!(
+            stats.guard_competitive_ratio_bound,
+            crate::pgo_guard::guard_competitive_ratio_bound_milli(
+                CONTEXT_SKETCH_CAP,
+                DEFAULT_GUARD_LAMBDA_MILLI,
+            ),
+        );
 
         let planner = WitnessSpecializationPlanner::new(Some(&control_profile), 400, 1, alloc);
         assert_eq!(planner.decide(hot), KeepSharedWitness);
