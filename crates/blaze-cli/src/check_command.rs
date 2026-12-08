@@ -93,8 +93,10 @@ pub(crate) fn run(
 /// The first flag given that the engine's check does not take, refused by name (rule 3: never
 /// quietly ignored).
 pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError> {
-    if let Some((flag, why, _)) = NOT_TAKEN.into_iter().find(|(_, _, given)| given(flags)) {
-        return Err(CliError::NotOnEngine { flag, why });
+    for &(flag, why, given) in &NOT_TAKEN {
+        if given(flags) {
+            return Err(CliError::NotOnEngine { flag, why });
+        }
     }
     if !flags.grants.is_empty() || !flags.raw_grants.is_empty() || !flags.grants_specs.is_empty() || !flags.program.is_empty() {
         return Err(CliError::Usage("--grant, --grants and the words after -- are `blaze run`'s, `blaze test`'s, or `blaze build`'s"));
