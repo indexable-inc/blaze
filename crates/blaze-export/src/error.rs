@@ -11,6 +11,7 @@ use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
 use blaze_native::unwind::UnwindInfoError;
 
+use crate::input::Platform;
 use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +110,131 @@ pub enum ExportError {
     ExportNotPlaced { symbol: Symbol },
     /// A dylib export name or install name is invalid (empty, holds a NUL byte, or is duplicated).
     InvalidExportName { what: &'static str },
+    /// `ElfLinkMode::StaticPie` was requested for a non-Linux platform.
+    StaticPieUnsupportedPlatform { platform: Platform },
+    /// A `StaticPie` ELF cannot reference an unresolved external symbol: zero `PT_INTERP` / zero
+    /// `DT_NEEDED` provides no dynamic loader to bind it (rule 3: no-fallback).
+    StaticPieUnresolvedImport { symbol: Symbol, name: [u8; 64], name_len: u8 },
+    /// A `StaticPie` ELF cannot declare a `DT_NEEDED` dynamic library dependency.
+    StaticPieDynamicLibrary { name: [u8; 64], name_len: u8 },
+    /// A `StaticPie` ELF cannot carry non-`RELATIVE` dynamic relocations (e.g. `TLSDESC` / `TPREL`).
+    StaticPieUnsupportedReloc { at: u64 },
+}
+
+fn copy_inline_utf8(raw: &[u8]) -> ([u8; 64], u8) {
+    let mut buf = [0u8; 64];
+    let limit = raw.len().min(buf.len());
+    let len = match raw.get(..limit) {
+        Some(prefix) => match core::str::from_utf8(prefix) {
+            Ok(_) => limit,
+            Err(err) => err.valid_up_to(),
+        },
+        None => 0,
+    };
+    if let (Some(dst), Some(src)) = (buf.get_mut(..len), raw.get(..len)) {
+        dst.copy_from_slice(src);
+    }
+    let mut len_u8 = 0u8;
+    let mut rem = len;
+    while rem > 0 && len_u8 < 64 {
+        len_u8 += 1;
+        rem -= 1;
+    }
+    (buf, len_u8)
+}
+
+fn inline_name_str(name: &[u8; 64], name_len: u8) -> &str {
+    let len = usize::from(name_len).min(name.len());
+    let Some(bytes) = name.get(..len) else {
+        return "<non-utf8>";
+    };
+    match core::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let valid = err.valid_up_to();
+            if valid == 0 {
+                "<non-utf8>"
+            } else {
+                match bytes.get(..valid).map(core::str::from_utf8) {
+                    Some(Ok(s)) => s,
+                    _ => "<non-utf8>",
+                }
+            }
+        }
+    }
+}
+
+fn hex_u64_str(val: u64, buf: &mut [u8; 16]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut n = val;
+    let mut start = 15usize;
+    loop {
+        let [low, ..] = n.to_le_bytes();
+        let nibble = usize::from(low & 0xF);
+        if let (Some(dst), Some(&ch)) = (buf.get_mut(start), HEX.get(nibble)) {
+            *dst = ch;
+        }
+        n >>= 4;
+        if n == 0 || start == 0 {
+            break;
+        }
+        start -= 1;
+    }
+    let Some(slice) = buf.get(start..) else {
+        return "0";
+    };
+    match core::str::from_utf8(slice) {
+        Ok(s) => s,
+        Err(err) => {
+            let _valid = err.valid_up_to();
+            "0"
+        }
+    }
+}
+
+fn sym_hex_str(symbol: Symbol, buf: &mut [u8; 12]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for i in 0..6usize {
+        if let Some(&b) = symbol.0.get(i) {
+            let hi = usize::from(b >> 4);
+            let lo = usize::from(b & 0xF);
+            if let (Some(dst), Some(&ch)) = (buf.get_mut(i * 2), HEX.get(hi)) {
+                *dst = ch;
+            }
+            if let (Some(dst), Some(&ch)) = (buf.get_mut(i * 2 + 1), HEX.get(lo)) {
+                *dst = ch;
+            }
+        }
+    }
+    match core::str::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => {
+            let _valid = err.valid_up_to();
+            "000000000000"
+        }
+    }
+}
+
+fn platform_label(platform: Platform) -> &'static str {
+    match platform {
+        Platform::MacosArm64 => "MacosArm64",
+        Platform::LinuxArm64 => "LinuxArm64",
+        Platform::LinuxX86_64 => "LinuxX86_64",
+    }
+}
+
+impl ExportError {
+    /// Constructs [`ExportError::StaticPieUnresolvedImport`] preserving the offending symbol name.
+    pub fn static_pie_unresolved(symbol: Symbol, raw_name: &[u8]) -> Self {
+        let (name, name_len) = copy_inline_utf8(raw_name);
+        Self::StaticPieUnresolvedImport { symbol, name, name_len }
+    }
+
+    /// Constructs [`ExportError::StaticPieDynamicLibrary`] preserving the offending soname.
+    pub fn static_pie_dynamic_library(raw_name: &[u8]) -> Self {
+        let (name, name_len) = copy_inline_utf8(raw_name);
+        Self::StaticPieDynamicLibrary { name, name_len }
+    }
 }
 
 impl From<ImageError> for ExportError {
@@ -245,6 +371,31 @@ impl fmt::Display for ExportError {
             }
             ExportError::InvalidExportName { what } => {
                 write!(f, "export: invalid {what} (empty, contains NUL, or duplicated)")
+            }
+            ExportError::StaticPieUnsupportedPlatform { platform } => {
+                f.write_str("export: ElfLinkMode::StaticPie is only supported on Linux ELF targets, not ")?;
+                f.write_str(platform_label(platform))
+            }
+            ExportError::StaticPieUnresolvedImport { symbol, name, name_len } => {
+                let mut sym_buf = [b'0'; 12];
+                f.write_str("export: static-PIE ELF refuses unresolved external symbol `")?;
+                f.write_str(inline_name_str(&name, name_len))?;
+                f.write_str("` (")?;
+                f.write_str(sym_hex_str(symbol, &mut sym_buf))?;
+                f.write_str("): zero PT_INTERP and zero DT_NEEDED allow no dynamic imports (")?;
+                f.write_str(HOLE)?;
+                f.write_str(")")
+            }
+            ExportError::StaticPieDynamicLibrary { name, name_len } => {
+                f.write_str("export: static-PIE ELF refuses dynamic library dependency `")?;
+                f.write_str(inline_name_str(&name, name_len))?;
+                f.write_str("`: zero PT_INTERP and zero DT_NEEDED allow no shared libraries")
+            }
+            ExportError::StaticPieUnsupportedReloc { at } => {
+                let mut hex_buf = [b'0'; 16];
+                f.write_str("export: static-PIE ELF refuses non-RELATIVE dynamic relocation at 0x")?;
+                f.write_str(hex_u64_str(at, &mut hex_buf))?;
+                f.write_str(": only R_*_RELATIVE self-relocations are supported without ld.so")
             }
         }
     }

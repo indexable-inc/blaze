@@ -109,6 +109,20 @@ pub struct Profile<'p> {
     pub hot: &'p [Symbol],
 }
 
+/// Linux ELF64 executable linking mode.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ElfLinkMode {
+    /// Dynamic PIE (`PT_INTERP`, `DT_NEEDED` for `libc.so.6`/`libm.so.6`/`libgcc_s.so.1`,
+    /// entered through glibc `__libc_start_main`). Default, preserving existing behavior.
+    #[default]
+    DynamicGlibc,
+    /// Self-contained static-PIE (`ET_DYN` with zero `PT_INTERP`, zero `DT_NEEDED`, zero external
+    /// undefined dynamic symbols, and a pure-machine-code `_start` stub that applies all
+    /// `R_*_RELATIVE` self-relocations against the runtime load bias before entering the program
+    /// and invoking raw Linux `exit_group`).
+    StaticPie,
+}
+
 /// The file form written.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {

@@ -16,10 +16,10 @@ use blaze_tier::record::{
 
 use crate::check::{self, CheckError};
 use crate::error::ExportError;
-use crate::export::export_records;
+use crate::export::{export_records, export_records_with_link_mode};
 use crate::input::{
-    Data, DataPlace, DataWord, Entry, InitStatic, Panic, Platform, Profile, RecordFunction,
-    RecordsProgramIn, Tier, TlsRuntime,
+    Data, DataPlace, DataWord, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
+    RecordFunction, RecordsProgramIn, Tier, TlsRuntime,
 };
 use crate::layout::{FixTo, InitPlan, Member, TlsPlan, lay_out, lay_out_with_tls};
 use crate::plant::{self, Plant};
@@ -42,7 +42,10 @@ use crate::{
     export_records_macho_delta, export_records_par_macho_delta, export_records_with_slots,
     read_producer, sign, summarize_records_macho_delta,
 };
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+))]
 use std::os::unix::fs::PermissionsExt;
 
 const STP: u32 = 0xA9BF_7BFD;
@@ -4024,14 +4027,8 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         // It verifies empty_start == empty_end != 0, iterates start..end calling one() + two(), and exits 42!
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let mut name = FixedString::<64>::new();
-            write!(&mut name, "blaze_linkme_e2e_{}", std::process::id()).unwrap();
-            let path = std::env::temp_dir().join(name.as_str());
-            std::fs::write(&path, &mac_out_a[..]).expect("write macho");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
-            let status = std::process::Command::new(&path).status().expect("spawn linkme Mach-O binary");
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(status.code(), Some(42), "Mach-O distributed slice binary must call one()(10) + two()(32) = 42");
+            let code = run_exported_binary("blaze_linkme_e2e", &mac_out_a[..], &[], false);
+            assert_eq!(code, 42, "Mach-O distributed slice binary must call one()(10) + two()(32) = 42");
         }
 
         // ---- 3. Empty distributed slice (0 elements, plain `export`) on BOTH platforms ----
@@ -4064,14 +4061,8 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
         assert_eq!(check::macho(&empty_mac).expect("check::macho empty slice").binds, 0);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            let mut name = FixedString::<64>::new();
-            write!(&mut name, "blaze_linkme_empty_e2e_{}", std::process::id()).unwrap();
-            let path = std::env::temp_dir().join(name.as_str());
-            std::fs::write(&path, &empty_mac[..]).expect("write empty macho");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
-            let status = std::process::Command::new(&path).status().expect("spawn empty linkme Mach-O binary");
-            let _ = std::fs::remove_file(&path);
-            assert_eq!(status.code(), Some(0), "empty Mach-O distributed slice binary must iterate 0 elements and exit 0");
+            let code = run_exported_binary("blaze_linkme_empty_e2e", &empty_mac[..], &[], false);
+            assert_eq!(code, 0, "empty Mach-O distributed slice binary must iterate 0 elements and exit 0");
         }
 
         // ---- 4. Refusals ----
@@ -4927,4 +4918,494 @@ fn count_shared_stencils_detects_identical_monomorphizations_with_distinct_calle
         Member { symbol: sym("distinct"), record: read_v2(&distinct), tier: Some(Tier::Fast) },
     ];
     assert_eq!(crate::layout::count_shared_stencils(&members, alloc), 1);
+}
+
+fn assert_elf_headers_zero_interp_zero_needed(bytes: &[u8]) -> (u64, u64) {
+    let phoff = usize::try_from(r64(bytes, 32)).unwrap_or(usize::MAX);
+    let phnum = usize::from(r16(bytes, 56));
+    let mut dynamic_span = None;
+    for k in 0..phnum {
+        let off = phoff + 56 * k;
+        let kind = r32(bytes, off);
+        assert_ne!(kind, 3, "StaticPie ELF must have ZERO PT_INTERP program headers");
+        if kind == 2 {
+            let p_offset = r64(bytes, off + 8);
+            let p_filesz = r64(bytes, off + 32);
+            dynamic_span = Some((p_offset, p_filesz));
+        }
+    }
+    let Some((dyn_off, dyn_sz)) = dynamic_span else {
+        panic!("StaticPie ELF must carry PT_DYNAMIC");
+    };
+    let dyn_off_usize = usize::try_from(dyn_off).unwrap_or(usize::MAX);
+    let mut rela_vaddr = 0u64;
+    let mut rela_len = 0u64;
+    let mut idx = 0u64;
+    while 16 * (idx + 1) <= dyn_sz {
+        let row = dyn_off_usize + usize::try_from(16 * idx).unwrap_or(usize::MAX);
+        let tag = r64(bytes, row);
+        let val = r64(bytes, row + 8);
+        assert_ne!(tag, 1, "StaticPie ELF must have ZERO DT_NEEDED entries");
+        assert_ne!(tag, 4, "StaticPie ELF must have ZERO DT_HASH entries");
+        assert_ne!(tag, 5, "StaticPie ELF must have ZERO DT_STRTAB entries");
+        assert_ne!(tag, 6, "StaticPie ELF must have ZERO DT_SYMTAB entries");
+        assert_ne!(tag, 0x6FFF_FEF5, "StaticPie ELF must have ZERO DT_GNU_HASH entries");
+        if tag == 7 {
+            rela_vaddr = val;
+        } else if tag == 8 {
+            rela_len = val;
+        } else if tag == 0 {
+            break;
+        }
+        idx += 1;
+    }
+    assert!(!bytes.windows(b"libc.so.6".len()).any(|w| w == b"libc.so.6"), "StaticPie ELF must not embed libc.so.6");
+    assert!(!bytes.windows(b"ld-linux".len()).any(|w| w == b"ld-linux"), "StaticPie ELF must not embed ld-linux path");
+    (rela_vaddr, rela_len)
+}
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "aarch64")
+))]
+fn run_exported_binary(tag: &str, bin_bytes: &[u8], args: &[&str], verify_static_pie_readelf: bool) -> i32 {
+    let mut name = FixedString::<96>::new();
+    if let Err(err) = write!(&mut name, "{tag}-{}", std::process::id()) {
+        panic!("format temp filename: {err}");
+    }
+    let path = std::env::temp_dir().join(name.as_str());
+    if let Err(err) = std::fs::write(&path, bin_bytes) {
+        panic!("write exported binary: {err}");
+    }
+    if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)) {
+        panic!("chmod exported binary: {err}");
+    }
+    if verify_static_pie_readelf {
+        // Cross-check with system `readelf -l -d` when installed on PATH.
+        if let Ok(readelf) = std::process::Command::new("readelf").args(["-l", "-d"]).arg(&path).output()
+            && readelf.status.success()
+        {
+            let text = core::str::from_utf8(&readelf.stdout).unwrap_or("");
+            assert!(!text.contains("INTERP"), "readelf -l must report ZERO PT_INTERP:\n{text}");
+            assert!(!text.contains("(NEEDED)"), "readelf -d must report ZERO DT_NEEDED:\n{text}");
+            assert!(
+                text.contains("R_AARCH64") || text.contains("(RELA)") || text.contains("PIE"),
+                "readelf -l -d must recognize PIE:\n{text}"
+            );
+        }
+    }
+    let status = std::process::Command::new(&path).args(args).status();
+    let rm_res = std::fs::remove_file(&path);
+    let status = match status {
+        Ok(s) => s,
+        Err(err) => panic!("exec exported binary failed: {err} (cleanup={rm_res:?})"),
+    };
+    if let Err(err) = rm_res {
+        panic!("cleanup temp exported binary: {err}");
+    }
+    match status.code() {
+        Some(code) => code,
+        None => panic!("exported binary terminated by signal: {status:?}"),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn run_static_pie_linux_a64(tag: &str, elf_bytes: &[u8], args: &[&str]) -> i32 {
+    run_exported_binary(tag, elf_bytes, args, true)
+}
+
+/// End-to-end AArch64 static-PIE ELF proof:
+/// - Zero `PT_INTERP`, zero `DT_NEEDED`, zero external undefined symbols.
+/// - Contains BOTH a relocated data pointer (`PTR_TO_DATA -> DATA_VAL(10)`) and a relocated
+///   function pointer (`FN_PTR -> add_32`), forcing two `R_AARCH64_RELATIVE` entries in `.rela.dyn`.
+/// - On Linux AArch64, actually executes the binary under kernel ASLR and asserts exit code `42`
+///   (and verifies zero `PT_INTERP` / zero `DT_NEEDED` via ELF header parsing and `readelf -l -d`).
+#[test]
+fn elf_static_pie_aarch64_self_relocates_and_executes_42() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let data_val_target = Target { space: Space::Static, symbol: sym("DATA_VAL") };
+    let ptr_to_data_target = Target { space: Space::Static, symbol: sym("PTR_TO_DATA") };
+    let fn_ptr_target = Target { space: Space::Static, symbol: sym("FN_PTR") };
+
+    // `add_32(x0) -> x0 + 32`: `add x0, x0, #32; ret`
+    const ADD_X0_X0_32: u32 = 0x9100_8000;
+    const LDR_X0_X0: u32 = 0xF940_0000;
+    const LDR_X16_X16: u32 = 0xF940_0210;
+
+    let add_32_rec = rec(&[ADD_X0_X0_32, RET], &[], &[]);
+    let main_rec = rec(
+        &[
+            STP,         // 0
+            MOV_FP,      // 4
+            ADRP_X0,     // 8: &PTR_TO_DATA (relaxed to adrp+add)
+            LDR_X0,      // 12
+            LDR_X0_X0,   // 16: x0 = *PTR_TO_DATA (&DATA_VAL, relocated by _start!)
+            LDR_X0_X0,   // 20: x0 = *(&DATA_VAL) == 10
+            ADRP_X16,    // 24: &FN_PTR (relaxed to adrp+add; next inst is ldr, not blr)
+            LDR_X16,     // 28
+            LDR_X16_X16, // 32: x16 = *FN_PTR (&add_32, relocated by _start!)
+            BLR_X16,     // 36: call add_32(10) -> 42
+            LDP,         // 40
+            RET,         // 44
+        ],
+        &[(8, ptr_to_data_target), (24, fn_ptr_target)],
+        &[],
+    );
+
+    let data_val_bytes = 10u64.to_le_bytes();
+    let ptr_to_data_words = [DataWord { at: 0, target: Some(data_val_target), addend: 0 }];
+    let fn_ptr_words = [DataWord { at: 0, target: Some(func("add_32")), addend: 0 }];
+    let data = [
+        Data { target: data_val_target, bytes: &data_val_bytes, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+        Data { target: ptr_to_data_target, bytes: &ZERO_BYTES, align: 8, words: &ptr_to_data_words, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: fn_ptr_target, bytes: &ZERO_BYTES, align: 8, words: &fn_ptr_words, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    let data_rev = [data[2], data[1], data[0]];
+    let fs = [
+        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("add_32"), record: read_v2(&add_32_rec), tier: Tier::Fast },
+    ];
+    let fs_rev = [fs[1], fs[0]];
+    let prog = program(&fs, &data, None);
+    let prog_rev = program(&fs_rev, &data_rev, None);
+
+    let mut elf_a = Vec::new_in(alloc);
+    let mut elf_b = Vec::new_in(alloc);
+    let summary = match export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_a, alloc) {
+        Ok(s) => s,
+        Err(err) => panic!("export StaticPie AArch64 failed: {err}"),
+    };
+    if let Err(err) = export_records_with_link_mode(&prog_rev, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_b, alloc) {
+        panic!("repeat export StaticPie AArch64 failed: {err}");
+    }
+    assert_eq!(elf_a.as_slice(), elf_b.as_slice(), "StaticPie AArch64 ELF must be deterministic across input orders");
+    assert_eq!(summary.imports, 0, "StaticPie ELF must have zero bound dynamic imports");
+
+    let facts = match check::elf_static_pie(&elf_a) {
+        Ok(f) => f,
+        Err(err) => panic!("check::elf_static_pie failed: {err}"),
+    };
+    assert_eq!(facts.machine, elf::EM_AARCH64);
+    assert!(!facts.has_interp);
+    assert_eq!(facts.needed, 0);
+    assert_eq!(facts.binds, 0);
+    assert_eq!(facts.tls_relocs, 0);
+    assert_eq!(facts.relative, 2, "PTR_TO_DATA and FN_PTR must emit 2 R_AARCH64_RELATIVE entries");
+    assert_eq!(check::elf(&elf_a), Err(CheckError::Missing { what: "PT_INTERP" }));
+
+    let (rela_vaddr, rela_len) = assert_elf_headers_zero_interp_zero_needed(&elf_a);
+    assert_eq!(rela_len, 48, "2 * 24-byte Elf64_Rela entries");
+    let desc_off = usize::try_from(facts.entry).unwrap_or(usize::MAX) + crate::start::STATIC_PIE_DESC_OFF_A64;
+    assert_eq!(r64(&elf_a, desc_off), facts.entry);
+    assert_eq!(r64(&elf_a, desc_off + 8), rela_vaddr);
+    assert_eq!(r64(&elf_a, desc_off + 16), rela_len);
+    assert_eq!(r64(&elf_a, desc_off + 24), 0);
+    assert_eq!(r64(&elf_a, desc_off + 32), 0);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let code = run_static_pie_linux_a64("self-reloc-42", &elf_a, &[]);
+        assert_eq!(code, 42, "StaticPie AArch64 binary must self-relocate PTR_TO_DATA + FN_PTR under ASLR and exit 42");
+    }
+}
+
+/// End-to-end AArch64 static-PIE proof of `.init_array` execution AND `argc`/`argv` forwarding:
+/// - `.init_array` constructor (`ctor`) writes `30` into writable static `ACCUM` (via relocated
+///   `R_AARCH64_RELATIVE` initializer pointer).
+/// - `main(argc, argv, envp)` returns `ACCUM + argc * 4`; invoked with 2 extra args (`argc = 3`),
+///   exits with `30 + 12 = 42`!
+#[test]
+fn elf_static_pie_aarch64_init_array_and_argc_live() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let accum_target = Target { space: Space::Static, symbol: sym("ACCUM") };
+    let init_slot_sym = sym("INIT_SLOT");
+    let init_slot_target = Target { space: Space::Static, symbol: init_slot_sym };
+
+    const MOV_W1_30: u32 = 0x5280_03C1; // mov w1, #30
+    const STR_X1_X0: u32 = 0xF900_0001; // str x1, [x0]
+    const ADRP_X1: u32 = 0x9000_0001;
+    const LDR_X1: u32 = 0xF940_0021;
+    const LDR_X1_X1: u32 = 0xF940_0021; // ldr x1, [x1]
+    const ADD_X0_X1_X0_LSL2: u32 = 0x8B00_0820; // add x0, x1, x0, lsl #2
+
+    let ctor_rec = rec(&[ADRP_X0, LDR_X0, MOV_W1_30, STR_X1_X0, RET], &[(0, accum_target)], &[]);
+    let main_rec = rec(&[ADRP_X1, LDR_X1, LDR_X1_X1, ADD_X0_X1_X0_LSL2, RET], &[(0, accum_target)], &[]);
+
+    let init_words = [DataWord { at: 0, target: Some(func("ctor")), addend: 0 }];
+    let data = [
+        Data { target: accum_target, bytes: &ZERO_BYTES, align: 8, words: &[], outside: &[], place: DataPlace::Writable },
+        Data { target: init_slot_target, bytes: &ZERO_BYTES, align: 8, words: &init_words, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    let fs = [
+        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("ctor"), record: read_v2(&ctor_rec), tier: Tier::Fast },
+    ];
+    let inits = [InitStatic { symbol: init_slot_sym, priority: None }];
+    let prog = RecordsProgramIn { inits: &inits, ..program(&fs, &data, None) };
+
+    let mut elf_bytes = Vec::new_in(alloc);
+    if let Err(err) = export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_bytes, alloc) {
+        panic!("export StaticPie with .init_array failed: {err}");
+    }
+    let facts = match check::elf_static_pie(&elf_bytes) {
+        Ok(f) => f,
+        Err(err) => panic!("check::elf_static_pie with .init_array failed: {err}"),
+    };
+    assert_eq!(facts.relative, 1, ".init_array entry emits 1 R_AARCH64_RELATIVE");
+    assert!(matches!(facts.init_array, Some((_, 8))), "DT_INIT_ARRAY must hold 8-byte initializer pointer");
+    assert_elf_headers_zero_interp_zero_needed(&elf_bytes);
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let code = run_static_pie_linux_a64("init-argc-42", &elf_bytes, &["one", "two"]);
+        assert_eq!(code, 42, "StaticPie must run .init_array (30) and forward argc=3 (30 + 3*4 = 42)");
+    }
+}
+
+/// Static-PIE ELF with ZERO relocations and `Entry::RustMain` (omits `meta` `PT_LOAD` and `DT_RELA`,
+/// skips the relocation loop cleanly, and exits `0` via raw `exit_group`).
+#[test]
+fn elf_static_pie_aarch64_zero_relocs_rust_main_live() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let main_rec = rec(&[RET], &[], &[]);
+    let fs = [RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast }];
+    let prog = RecordsProgramIn { entry: Entry::RustMain { main: sym("main") }, ..program(&fs, &[], None) };
+
+    let mut elf_bytes = Vec::new_in(alloc);
+    if let Err(err) = export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut elf_bytes, alloc) {
+        panic!("export zero-reloc StaticPie failed: {err}");
+    }
+    let facts = match check::elf_static_pie(&elf_bytes) {
+        Ok(f) => f,
+        Err(err) => panic!("check::elf_static_pie zero-reloc failed: {err}"),
+    };
+    assert_eq!((facts.relative, facts.binds, facts.needed, facts.has_interp), (0, 0, 0, false));
+    let (rela_vaddr, rela_len) = assert_elf_headers_zero_interp_zero_needed(&elf_bytes);
+    assert_eq!((rela_vaddr, rela_len), (0, 0));
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let code = run_static_pie_linux_a64("zero-reloc-rust-main", &elf_bytes, &[]);
+        assert_eq!(code, 0, "zero-reloc RustMain StaticPie must exit 0");
+    }
+}
+
+/// Structural and machine-code verification of an x86-64 (`EM_X86_64`) static-PIE ELF:
+/// zero `PT_INTERP`, zero `DT_NEEDED`, valid `R_X86_64_RELATIVE`-only `.rela.dyn`, deterministic
+/// bytes across reversed input orders, and verified x86-64 `_start` self-relocation + `exit_group`
+/// (syscall 231) instruction encoding and patched descriptor.
+#[test]
+fn elf_static_pie_x86_64_structural_and_encoding_verified() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let make_x64_rec = |code: &[u8], relocs: &[(u32, RelocKind, Target, i64)]| -> AVec<'static, u8> {
+        let mut r = Emitted::new_in(alloc);
+        r.code.extend_from_slice(code);
+        for &(at, kind, target, addend) in relocs {
+            let idx = u32::try_from(r.targets.len()).unwrap_or(u32::MAX);
+            r.targets.push(target);
+            r.relocs.push(Reloc { at, in_relro: false, kind, target: idx, addend });
+        }
+        if let Err(err) = declare(&mut r, &TestDeclares) {
+            panic!("declare x64 test record: {err}");
+        }
+        let sealed = match seal(r) {
+            Ok(s) => s,
+            Err(err) => panic!("seal x64 test record: {err}"),
+        };
+        let mut out = Vec::new_in(alloc);
+        encode(&sealed, &mut out);
+        out
+    };
+
+    let data_val_target = Target { space: Space::Static, symbol: sym("X64_DATA_VAL") };
+    let ptr_to_data_target = Target { space: Space::Static, symbol: sym("X64_PTR_TO_DATA") };
+    let fn_ptr_target = Target { space: Space::Static, symbol: sym("X64_FN_PTR") };
+
+    // `helper(rdi) -> rax = rdi + 32`: `lea eax, [rdi + 32]; ret`
+    let helper_rec = make_x64_rec(&[0x8D, 0x47, 0x20, 0xC3], &[]);
+    // `main`: `mov eax, 42; ret` (plus RIP-rel ref to `X64_FN_PTR` so statics are reachable)
+    let main_rec = make_x64_rec(
+        &[
+            0x48, 0x8D, 0x05, 0, 0, 0, 0, // lea rax, [rip + X64_FN_PTR] (disp at 3)
+            0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+            0xC3,                         // ret
+        ],
+        &[(3, RelocKind::Pc32, fn_ptr_target, -4)],
+    );
+
+    let data_val_bytes = 10u64.to_le_bytes();
+    let ptr_to_data_words = [DataWord { at: 0, target: Some(data_val_target), addend: 0 }];
+    let fn_ptr_words = [DataWord { at: 0, target: Some(func("helper")), addend: 0 }];
+    let data = [
+        Data { target: data_val_target, bytes: &data_val_bytes, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+        Data { target: ptr_to_data_target, bytes: &ZERO_BYTES, align: 8, words: &ptr_to_data_words, outside: &[], place: DataPlace::ReadOnly },
+        Data { target: fn_ptr_target, bytes: &ZERO_BYTES, align: 8, words: &fn_ptr_words, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    let data_rev = [data[2], data[1], data[0]];
+    let fs = [
+        RecordFunction { symbol: sym("main"), record: read_v2(&main_rec), tier: Tier::Fast },
+        RecordFunction { symbol: sym("helper"), record: read_v2(&helper_rec), tier: Tier::Fast },
+    ];
+    let fs_rev = [fs[1], fs[0]];
+    let prog = program(&fs, &data, None);
+    let prog_rev = program(&fs_rev, &data_rev, None);
+
+    let mut elf_a = Vec::new_in(alloc);
+    let mut elf_b = Vec::new_in(alloc);
+    let summary = match export_records_with_link_mode(&prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut elf_a, alloc) {
+        Ok(s) => s,
+        Err(err) => panic!("export StaticPie x86-64 failed: {err}"),
+    };
+    if let Err(err) = export_records_with_link_mode(&prog_rev, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut elf_b, alloc) {
+        panic!("repeat export StaticPie x86-64 failed: {err}");
+    }
+    assert_eq!(elf_a.as_slice(), elf_b.as_slice(), "StaticPie x86-64 ELF must be deterministic");
+    assert_eq!(summary.imports, 0);
+
+    let facts = match check::elf_x86_64_static_pie(&elf_a) {
+        Ok(f) => f,
+        Err(err) => panic!("check::elf_x86_64_static_pie failed: {err}"),
+    };
+    assert_eq!(facts.machine, elf::EM_X86_64);
+    assert!(!facts.has_interp);
+    assert_eq!(facts.needed, 0);
+    assert_eq!(facts.binds, 0);
+    assert_eq!(facts.relative, 2, "must emit 2 R_X86_64_RELATIVE entries");
+    assert_eq!(check::elf_x86_64(&elf_a), Err(CheckError::Missing { what: "PT_INTERP" }));
+
+    let (rela_vaddr, rela_len) = assert_elf_headers_zero_interp_zero_needed(&elf_a);
+    assert_eq!(rela_len, 48);
+
+    // Verify x86-64 `_start` self-relocation loop and raw `exit_group` (231) encoding at `facts.entry`.
+    let entry_at = usize::try_from(facts.entry).unwrap_or(usize::MAX);
+    assert_eq!(
+        elf_a.get(entry_at..entry_at + 7),
+        Some([0x4C, 0x8D, 0x05, 0xF9, 0xFF, 0xFF, 0xFF].as_slice()),
+        "x86-64 _start must begin with `lea r8, [rip - 7]`"
+    );
+    assert_eq!(
+        elf_a.get(entry_at + 0x30..entry_at + 0x34),
+        Some([0x83, 0x78, 0x08, 0x08].as_slice()),
+        "x86-64 _start must check `cmp dword ptr [rax + 8], R_X86_64_RELATIVE (8)`"
+    );
+    assert_eq!(
+        elf_a.get(entry_at + 0x9B..entry_at + 0xA2),
+        Some([0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05].as_slice()),
+        "x86-64 _start must invoke Linux exit_group syscall (`mov eax, 231; syscall`)"
+    );
+    let desc_off = entry_at + crate::start::STATIC_PIE_DESC_OFF_X64;
+    assert_eq!(r64(&elf_a, desc_off), facts.entry);
+    assert_eq!(r64(&elf_a, desc_off + 8), rela_vaddr);
+    assert_eq!(r64(&elf_a, desc_off + 16), rela_len);
+    assert_eq!(r64(&elf_a, desc_off + 24), 0);
+    assert_eq!(r64(&elf_a, desc_off + 32), 0);
+}
+
+/// Negative soundness controls for `ElfLinkMode::StaticPie` (Rule 3 `no-fallback`):
+/// - Unresolved external symbols (`exit`) are refused loudly by name on both AArch64 and x86-64.
+/// - Non-Linux platform (`Platform::MacosArm64`) is refused loudly.
+/// - `check::elf_static_pie` rejects `DynamicGlibc` ELFs and corrupted non-RELATIVE relocations.
+#[test]
+fn elf_static_pie_refusals_and_checker_controls() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let (main, second) = tiny();
+    let fs = functions(&main, &second);
+    let prog = program(&fs, &[], None);
+    let mut out = Vec::new_in(alloc);
+
+    // 1. AArch64 StaticPie refuses external `exit` loudly by name.
+    let err_a64 = match export_records_with_link_mode(&prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut out, alloc) {
+        Err(e) => e,
+        Ok(_) => panic!("StaticPie AArch64 must refuse unresolved external symbol `exit`"),
+    };
+    assert!(matches!(err_a64, ExportError::StaticPieUnresolvedImport { symbol, .. } if symbol == sym("exit")));
+    let mut msg_a64 = FixedString::<256>::new();
+    if let Err(err) = write!(&mut msg_a64, "{err_a64}") {
+        panic!("format error: {err}");
+    }
+    assert!(msg_a64.as_str().contains("`exit`"), "refusal message must name `exit`: {}", msg_a64.as_str());
+
+    // 2. x86-64 StaticPie refuses external `exit` loudly by name.
+    let x64_main = {
+        let mut r = Emitted::new_in(alloc);
+        r.code.extend_from_slice(&[0xFF, 0x15, 0, 0, 0, 0, 0xC3]); // call [rip + exit@GOTPCREL]; ret
+        let idx = push_outside(&mut r, "exit", false);
+        r.relocs.push(Reloc { at: 2, in_relro: false, kind: RelocKind::GotPc32, target: idx, addend: -4 });
+        if let Err(err) = declare(&mut r, &TestDeclares) {
+            panic!("declare x64 exit caller: {err}");
+        }
+        let sealed = match seal(r) {
+            Ok(s) => s,
+            Err(err) => panic!("seal x64 exit caller: {err}"),
+        };
+        let mut buf = Vec::new_in(alloc);
+        encode(&sealed, &mut buf);
+        buf
+    };
+    let x64_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&x64_main), tier: Tier::Fast }];
+    let x64_prog = program(&x64_fs, &[], None);
+    let err_x64 = match export_records_with_link_mode(&x64_prog, Platform::LinuxX86_64, ElfLinkMode::StaticPie, &mut out, alloc) {
+        Err(e) => e,
+        Ok(_) => panic!("StaticPie x86-64 must refuse unresolved external symbol `exit`"),
+    };
+    assert!(matches!(err_x64, ExportError::StaticPieUnresolvedImport { symbol, .. } if symbol == sym("exit")));
+
+    // 3. macOS refuses `ElfLinkMode::StaticPie` loudly.
+    assert_eq!(
+        export_records_with_link_mode(&prog, Platform::MacosArm64, ElfLinkMode::StaticPie, &mut out, alloc),
+        Err(ExportError::StaticPieUnsupportedPlatform { platform: Platform::MacosArm64 }),
+    );
+
+    // 4. `check::elf_static_pie` rejects a `DynamicGlibc` ELF (contains `PT_INTERP`).
+    let dyn_elf = exported(&prog, Platform::LinuxArm64);
+    assert!(check::elf(&dyn_elf).is_ok());
+    assert_eq!(
+        check::elf_static_pie(&dyn_elf),
+        Err(CheckError::Field { what: "PT_INTERP forbidden in StaticPie", value: 3 }),
+    );
+
+    // 5. Corrupting a `StaticPie` `.rela.dyn` entry from `R_AARCH64_RELATIVE` to `R_AARCH64_GLOB_DAT`
+    //    must be rejected by `check::elf_static_pie`.
+    let data_target = Target { space: Space::Static, symbol: sym("D") };
+    let ptr_target = Target { space: Space::Static, symbol: sym("P") };
+    let clean_main = rec(&[MOV_W0_42, RET], &[], &[]);
+    let clean_fs = [RecordFunction { symbol: sym("main"), record: read_v2(&clean_main), tier: Tier::Fast }];
+    let ptr_words = [DataWord { at: 0, target: Some(data_target), addend: 0 }];
+    let clean_data = [
+        Data { target: data_target, bytes: &ZERO_BYTES, align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+        Data { target: ptr_target, bytes: &ZERO_BYTES, align: 8, words: &ptr_words, outside: &[], place: DataPlace::ReadOnly },
+    ];
+    let clean_prog = program(&clean_fs, &clean_data, None);
+    let mut corrupted = Vec::new_in(alloc);
+    if let Err(err) = export_records_with_link_mode(&clean_prog, Platform::LinuxArm64, ElfLinkMode::StaticPie, &mut corrupted, alloc) {
+        panic!("export clean StaticPie: {err}");
+    }
+    assert!(check::elf_static_pie(&corrupted).is_ok());
+    // Locate the single `R_AARCH64_RELATIVE` entry via `PT_LOAD` mapping of `DT_RELA` and flip its r_type.
+    let (rela_vaddr, _) = assert_elf_headers_zero_interp_zero_needed(&corrupted);
+    let phoff = usize::try_from(r64(&corrupted, 32)).unwrap_or(usize::MAX);
+    let phnum = usize::from(r16(&corrupted, 56));
+    let mut rela_file_off = None;
+    for k in 0..phnum {
+        let off = phoff + 56 * k;
+        if r32(&corrupted, off) == 1 {
+            let p_offset = r64(&corrupted, off + 8);
+            let p_vaddr = r64(&corrupted, off + 16);
+            let p_filesz = r64(&corrupted, off + 32);
+            if rela_vaddr >= p_vaddr && rela_vaddr + 24 <= p_vaddr + p_filesz {
+                rela_file_off = Some(usize::try_from(p_offset + (rela_vaddr - p_vaddr)).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    let Some(rela_at) = rela_file_off else {
+        panic!("could not map DT_RELA in StaticPie ELF");
+    };
+    let bad_info = ((1u64 << 32) | elf::R_AARCH64_GLOB_DAT).to_le_bytes();
+    if let Some(slot) = corrupted.get_mut(rela_at + 8..rela_at + 16) {
+        slot.copy_from_slice(&bad_info);
+    }
+    assert_eq!(
+        check::elf_static_pie(&corrupted),
+        Err(CheckError::Field { what: "StaticPie non-RELATIVE relocation type", value: elf::R_AARCH64_GLOB_DAT }),
+    );
 }

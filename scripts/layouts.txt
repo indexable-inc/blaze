@@ -507,6 +507,7 @@ crates/blaze-cert/src/pcc.rs	PCC_FORMAT_VERSION	none
 crates/blaze-cert/src/pcc.rs	WIRE_MAGIC	none
 crates/blaze-export/src/pe.rs	DOS_MAGIC	not persisted: PE/COFF MZ DOS header standard magic
 crates/blaze-export/src/pe.rs	PE32_PLUS_MAGIC	not persisted: PE32+ optional header standard magic
+crates/blaze-export/src/start.rs	STATIC_PIE_DESC_MAGIC	not persisted: in-binary StaticPie self-relocation descriptor magic verified by check::elf_static_pie and live execution tests
 crates/blaze-lir/src/portable_pgo.rs	PORTABLE_PGO_MAGIC	none
 crates/blaze-lir/src/portable_pgo.rs	PORTABLE_PGO_VERSION	none
 crates/blaze-native/src/coff.rs	IMPORT_OBJECT_VERSION	not persisted: standard PE/COFF import object header version

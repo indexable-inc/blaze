@@ -19,6 +19,7 @@
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
+use blaze_code::record::Symbol;
 use blaze_native::Platform as NativePlatform;
 use blaze_native::image::{Image, Region};
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -27,7 +28,7 @@ use blaze_own::cap::{String, Vec};
 use crate::bytes;
 use crate::eh_out::EhSections;
 use crate::error::ExportError;
-use crate::input::{DEFAULT_PRODUCER, Platform};
+use crate::input::{DEFAULT_PRODUCER, ElfLinkMode, Platform};
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
 use crate::par::{
@@ -63,6 +64,13 @@ impl ElfArch {
         match platform {
             Platform::LinuxX86_64 => Self::X86_64,
             Platform::MacosArm64 | Platform::LinuxArm64 => Self::Aarch64,
+        }
+    }
+
+    pub const fn platform(self) -> Platform {
+        match self {
+            Self::Aarch64 => Platform::LinuxArm64,
+            Self::X86_64 => Platform::LinuxX86_64,
         }
     }
 
@@ -193,6 +201,9 @@ const DF_1_NOW: u64 = 0x1;
 const DF_1: u64 = DF_1_NOW | 0x0800_0000;
 /// The base dynamic section's entries (excluding extra native `DT_NEEDED` and `DT_INIT_ARRAY`).
 const DYN_COUNT: u64 = 16;
+/// Static-PIE dynamic section's entries (excluding optional `DT_INIT_ARRAY`/`DT_INIT_ARRAYSZ`):
+/// `DT_RELA`, `DT_RELASZ`, `DT_RELAENT`, `DT_RELACOUNT`, `DT_FLAGS`, `DT_FLAGS_1`, `DT_NULL`.
+const DYN_COUNT_STATIC_PIE: u64 = 7;
 
 pub(crate) const R_AARCH64_ABS64: u64 = 257;
 pub(crate) const R_AARCH64_GLOB_DAT: u64 = 1025;
@@ -238,7 +249,7 @@ pub struct ElfExport<'n> {
 }
 
 enum ElfKind<'e> {
-    Executable,
+    Executable(ElfLinkMode),
     Dylib {
         soname: &'e str,
         exports: &'e [ElfExport<'e>],
@@ -295,11 +306,26 @@ pub fn plan_for(native_libraries: Option<&[String]>, has_inits: bool) -> Plan {
 
 /// The layout plan for an ELF file of `arch` with an optional merged native image: reserves room
 /// at the head of the const region for every `DT_NEEDED` soname and optional `DT_INIT_ARRAY` /
-/// `DT_INIT_ARRAYSZ`.
+/// `DT_INIT_ARRAYSZ` (default [`ElfLinkMode::DynamicGlibc`]).
 pub fn plan_for_arch(arch: ElfArch, native_libraries: Option<&[String]>, has_inits: bool) -> Plan {
-    let extra_libs = native_libraries.map_or(0, |libs| u64::try_from(libs.len()).unwrap_or(u64::MAX));
+    plan_for_arch_with_mode(arch, ElfLinkMode::DynamicGlibc, native_libraries, has_inits)
+}
+
+/// The layout plan for an ELF file of `arch` under link mode `mode`.
+pub fn plan_for_arch_with_mode(
+    arch: ElfArch,
+    mode: ElfLinkMode,
+    native_libraries: Option<&[String]>,
+    has_inits: bool,
+) -> Plan {
     let init_entries = if has_inits { 2u64 } else { 0u64 };
-    let dyn_count = DYN_COUNT + extra_libs + init_entries;
+    let dyn_count = match mode {
+        ElfLinkMode::DynamicGlibc => {
+            let extra_libs = native_libraries.map_or(0, |libs| libs.iter().fold(0u64, |n, _| n.saturating_add(1)));
+            DYN_COUNT + extra_libs + init_entries
+        }
+        ElfLinkMode::StaticPie => DYN_COUNT_STATIC_PIE + init_entries,
+    };
     Plan { page: arch.page(), text_at: TEXT_AT, const_head: dyn_count * 16 }
 }
 
@@ -451,6 +477,31 @@ pub fn write_native_with_producer_par<R: ExportRunner>(
     write_native_with_producer_for_par(ElfArch::Aarch64, laid, eh, native, producer, seed, out, runner, times)
 }
 
+/// Writes `laid` as an ELF executable of architecture `arch` into `out` under link mode `mode`.
+pub fn write_for_with_mode(
+    arch: ElfArch,
+    mode: ElfLinkMode,
+    laid: &Laid<'_, '_>,
+    eh: &EhSections,
+    seed: &[u8; 32],
+    out: &mut Vec<u8>,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    let mut times = ExportLinkTimes::default();
+    write_image_par(
+        arch,
+        laid,
+        None,
+        eh,
+        None,
+        DEFAULT_PRODUCER,
+        ElfKind::Executable(mode),
+        seed,
+        out,
+        &SequentialExportRunner,
+        &mut times,
+    )
+}
+
 /// Parallel [`write_native_par`] for architecture `arch` with an explicit compiler provenance string.
 #[allow(clippy::too_many_arguments)]
 pub fn write_native_with_producer_for_par<R: ExportRunner>(
@@ -464,13 +515,57 @@ pub fn write_native_with_producer_for_par<R: ExportRunner>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
-    write_image_par(arch, laid, None, eh, native, producer, ElfKind::Executable, seed, out, runner, times)
+    write_image_par(
+        arch,
+        laid,
+        None,
+        eh,
+        native,
+        producer,
+        ElfKind::Executable(ElfLinkMode::DynamicGlibc),
+        seed,
+        out,
+        runner,
+        times,
+    )
 }
 
 /// Direct-write variant of [`write_native_with_producer_for_par`] (`mold`-style).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_native_with_producer_for_direct_par<R: ExportRunner>(
     arch: ElfArch,
+    laid: &Laid<'_, '_>,
+    members: &[Member<'_>],
+    text_plan: &TextEmitPlan<'_>,
+    eh: &EhSections,
+    native: Option<&MergedElf<'_>>,
+    producer: &str,
+    seed: &[u8; 32],
+    out: &mut Vec<u8>,
+    runner: &R,
+    times: &mut ExportLinkTimes,
+) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
+    write_native_with_producer_for_direct_par_with_mode(
+        arch,
+        ElfLinkMode::DynamicGlibc,
+        laid,
+        members,
+        text_plan,
+        eh,
+        native,
+        producer,
+        seed,
+        out,
+        runner,
+        times,
+    )
+}
+
+/// Direct-write variant of [`write_native_with_producer_for_par`] with an explicit [`ElfLinkMode`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_native_with_producer_for_direct_par_with_mode<R: ExportRunner>(
+    arch: ElfArch,
+    mode: ElfLinkMode,
     laid: &Laid<'_, '_>,
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
@@ -489,7 +584,7 @@ pub(crate) fn write_native_with_producer_for_direct_par<R: ExportRunner>(
         eh,
         native,
         producer,
-        ElfKind::Executable,
+        ElfKind::Executable(mode),
         seed,
         out,
         runner,
@@ -609,13 +704,15 @@ fn write_image_par<R: ExportRunner>(
         return Err(ExportError::InvalidExportName { what: "producer string" });
     }
     let is_dylib = matches!(kind, ElfKind::Dylib { .. });
+    let is_static_pie = matches!(kind, ElfKind::Executable(ElfLinkMode::StaticPie));
+    let has_interp = matches!(kind, ElfKind::Executable(ElfLinkMode::DynamicGlibc));
     let exports: &[ElfExport<'_>] = match kind {
-        ElfKind::Executable => &[],
+        ElfKind::Executable(_) => &[],
         ElfKind::Dylib { exports, .. } => exports,
     };
     // Program imports defined by the native image — or ELF linker-synthesized symbols such as
     // `__dso_handle` (vaddr 0) and `__start_<sec>`/`__stop_<sec>` (`linkme` distributed slices) —
-    // become `R_AARCH64_RELATIVE` and leave `.dynsym`.
+    // become `R_AARCH64_RELATIVE` / `R_X86_64_RELATIVE` and leave `.dynsym`.
     let direct = |import: u32| -> Option<u64> {
         if let Some(at) = native.and_then(|m| {
             m.direct
@@ -628,7 +725,7 @@ fn write_image_par<R: ExportRunner>(
         usize::try_from(import)
             .ok()
             .and_then(|imp_idx| laid.imports.get(imp_idx))
-            .and_then(|imp| laid.resolve_synthetic(crate::input::Platform::LinuxArm64, is_dylib, imp.name))
+            .and_then(|imp| laid.resolve_synthetic(arch.platform(), is_dylib, imp.name))
     };
     let mut kept = LinearGuard::new(Vec::<u32>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
     let mut row_of = LinearGuard::new(Vec::<u32>::with_capacity(laid.imports.len()), move |v| v.drop_with(alloc));
@@ -640,6 +737,34 @@ fn write_image_par<R: ExportRunner>(
         direct_of.push(d);
         if d.is_none() {
             kept.push(idx);
+        }
+    }
+    if is_static_pie {
+        if let Some(&idx) = kept.first() {
+            let imp_idx = usize::try_from(idx)
+                .map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(idx) })?;
+            let Some(import) = laid.imports.get(imp_idx) else {
+                return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
+            };
+            return Err(ExportError::static_pie_unresolved(import.symbol, import.name.as_bytes()));
+        }
+        if let Some(m) = native {
+            if let Some(lib) = m.libraries.first() {
+                return Err(ExportError::static_pie_dynamic_library(lib.as_str().as_bytes()));
+            }
+            if let Some(imp) = m.imports.first() {
+                let sym = match core::str::from_utf8(imp.name) {
+                    Ok(name) => Symbol::of_name(name),
+                    Err(err) => {
+                        let _valid = err.valid_up_to();
+                        Symbol::of_name("")
+                    }
+                };
+                return Err(ExportError::static_pie_unresolved(sym, imp.name));
+            }
+            if let Some(other) = m.other.first() {
+                return Err(ExportError::StaticPieUnsupportedReloc { at: other.at });
+            }
         }
     }
 
@@ -665,113 +790,126 @@ fn write_image_par<R: ExportRunner>(
     let meta_off = file_end;
     let meta_at = vm_end;
 
-    // The meta load: symbols, names, hash, relocations, and (if needed for alignment) TLS `.tdata`.
+    // The meta load: in `DynamicGlibc` / `Dylib`, `.dynsym`, `.dynstr`, SysV `DT_HASH`, `.rela.dyn`,
+    // and optional aligned `.tdata`; in `StaticPie`, ONLY `.rela.dyn` (`R_*_RELATIVE` entries) and
+    // optional aligned `.tdata` (zero dynamic symbol/string/hash tables).
     let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
-    let dynsym_at = 0u64;
-    meta.extend_from_slice(&[0u8; 24]);
-    let mut dynstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
-    dynstr.push(0);
-    let needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
-    dynstr.extend_from_slice(LIBC.as_bytes());
-    dynstr.push(0);
-    let needed_libm = u32_of(dynstr.len(), "DT_STRTAB offset")?;
-    dynstr.extend_from_slice(LIBM.as_bytes());
-    dynstr.push(0);
-    let needed_libgcc_s = u32_of(dynstr.len(), "DT_STRTAB offset")?;
-    dynstr.extend_from_slice(LIBGCC_S.as_bytes());
-    dynstr.push(0);
-    let soname_at = match kind {
-        ElfKind::Executable => None,
-        ElfKind::Dylib { soname, .. } => {
-            let off = u32_of(dynstr.len(), "DT_STRTAB offset")?;
-            dynstr.extend_from_slice(soname.as_bytes());
-            dynstr.push(0);
-            Some(off)
-        }
-    };
     let mut extra_needed = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
-    if let Some(m) = native {
-        for lib in m.libraries.iter() {
-            extra_needed.push(u32_of(dynstr.len(), "DT_STRTAB offset")?);
-            dynstr.extend_from_slice(lib.as_str().as_bytes());
-            dynstr.push(0);
-        }
-    }
-    for &idx in kept.iter() {
-        let imp_idx = usize::try_from(idx).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(idx) })?;
-        let Some(import) = laid.imports.get(imp_idx) else {
-            return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
-        };
-        // `Elf64_Sym`: st_name, st_info, st_other, st_shndx (SHN_UNDEF), st_value, st_size.
-        let info = if import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
-        bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
-        bytes::u8(&mut meta, info);
-        bytes::u8(&mut meta, 0);
-        bytes::u16(&mut meta, 0);
-        bytes::u64(&mut meta, 0);
-        bytes::u64(&mut meta, 0);
-        dynstr.extend_from_slice(import.name.as_bytes());
-        dynstr.push(0);
-    }
+    let mut dynsym_at = 0u64;
+    let mut dynstr_at = 0u64;
+    let mut dynstr_len = 0u64;
+    let mut hash_at = 0u64;
+    let mut needed_libc = 0u32;
+    let mut needed_libm = 0u32;
+    let mut needed_libgcc_s = 0u32;
+    let mut soname_at = None;
     let native_sym_base = 1u64 + u64_of(kept.len(), "ELF symbol count")?;
-    if let Some(m) = native {
-        for imp in m.imports.iter() {
-            let bind = if imp.weak { STB_WEAK } else { STB_GLOBAL };
+    if !is_static_pie {
+        dynsym_at = 0;
+        meta.extend_from_slice(&[0u8; 24]);
+        let mut dynstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+        dynstr.push(0);
+        needed_libc = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+        dynstr.extend_from_slice(LIBC.as_bytes());
+        dynstr.push(0);
+        needed_libm = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+        dynstr.extend_from_slice(LIBM.as_bytes());
+        dynstr.push(0);
+        needed_libgcc_s = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+        dynstr.extend_from_slice(LIBGCC_S.as_bytes());
+        dynstr.push(0);
+        soname_at = match kind {
+            ElfKind::Executable(_) => None,
+            ElfKind::Dylib { soname, .. } => {
+                let off = u32_of(dynstr.len(), "DT_STRTAB offset")?;
+                dynstr.extend_from_slice(soname.as_bytes());
+                dynstr.push(0);
+                Some(off)
+            }
+        };
+        if let Some(m) = native {
+            for lib in m.libraries.iter() {
+                extra_needed.push(u32_of(dynstr.len(), "DT_STRTAB offset")?);
+                dynstr.extend_from_slice(lib.as_str().as_bytes());
+                dynstr.push(0);
+            }
+        }
+        for &idx in kept.iter() {
+            let imp_idx = usize::try_from(idx).map_err(|_| ExportError::TooLarge { what: "a program import index", len: u64::from(idx) })?;
+            let Some(import) = laid.imports.get(imp_idx) else {
+                return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
+            };
+            // `Elf64_Sym`: st_name, st_info, st_other, st_shndx (SHN_UNDEF), st_value, st_size.
+            let info = if import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
             bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
-            bytes::u8(&mut meta, (bind << 4) | STT_NOTYPE);
+            bytes::u8(&mut meta, info);
             bytes::u8(&mut meta, 0);
             bytes::u16(&mut meta, 0);
             bytes::u64(&mut meta, 0);
             bytes::u64(&mut meta, 0);
-            dynstr.extend_from_slice(imp.name);
+            dynstr.extend_from_slice(import.name.as_bytes());
             dynstr.push(0);
         }
-    }
-    let export_sym_base = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
-    for exp in exports {
-        let sym_kind = if exp.is_func { STT_FUNC } else { STT_OBJECT };
-        bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
-        bytes::u8(&mut meta, (STB_GLOBAL << 4) | sym_kind);
-        bytes::u8(&mut meta, 0); // STV_DEFAULT
-        bytes::u16(&mut meta, 1); // non-zero defined section index (relocated by DSO load base)
-        bytes::u64(&mut meta, exp.at);
-        bytes::u64(&mut meta, 0);
-        dynstr.extend_from_slice(exp.name.as_bytes());
-        dynstr.push(0);
-    }
-    let dynstr_at = u64_of(meta.len(), "meta offset")?;
-    meta.extend_from_slice(&dynstr);
-    bytes::pad(&mut meta, 8);
-    let hash_at = u64_of(meta.len(), "meta offset")?;
-    let total_syms = export_sym_base.saturating_add(exports.len());
-    let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
-    let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
-    let mut buckets = LinearGuard::new(Vec::<u32>::with_capacity(usize_of(u64::from(nbucket), "DT_HASH nbucket")?), move |v| v.drop_with(alloc));
-    buckets.resize(usize_of(u64::from(nbucket), "DT_HASH nbucket")?, 0);
-    let mut chains = LinearGuard::new(Vec::<u32>::with_capacity(total_syms), move |v| v.drop_with(alloc));
-    chains.resize(total_syms, 0);
-    for (idx, exp) in exports.iter().enumerate() {
-        let sym_idx = export_sym_base.saturating_add(idx);
-        let sym_idx_u32 = u32_of(sym_idx, "DT_HASH symbol index")?;
-        let b = usize_of(u64::from(elf_sysv_hash(exp.name.as_bytes()) % nbucket), "DT_HASH bucket")?;
-        if let Some(&prev) = buckets.get(b)
-            && let Some(chain_slot) = chains.get_mut(sym_idx)
-        {
-            *chain_slot = prev;
+        if let Some(m) = native {
+            for imp in m.imports.iter() {
+                let bind = if imp.weak { STB_WEAK } else { STB_GLOBAL };
+                bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
+                bytes::u8(&mut meta, (bind << 4) | STT_NOTYPE);
+                bytes::u8(&mut meta, 0);
+                bytes::u16(&mut meta, 0);
+                bytes::u64(&mut meta, 0);
+                bytes::u64(&mut meta, 0);
+                dynstr.extend_from_slice(imp.name);
+                dynstr.push(0);
+            }
         }
-        if let Some(bucket_slot) = buckets.get_mut(b) {
-            *bucket_slot = sym_idx_u32;
+        let export_sym_base = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
+        for exp in exports {
+            let sym_kind = if exp.is_func { STT_FUNC } else { STT_OBJECT };
+            bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
+            bytes::u8(&mut meta, (STB_GLOBAL << 4) | sym_kind);
+            bytes::u8(&mut meta, 0); // STV_DEFAULT
+            bytes::u16(&mut meta, 1); // non-zero defined section index (relocated by DSO load base)
+            bytes::u64(&mut meta, exp.at);
+            bytes::u64(&mut meta, 0);
+            dynstr.extend_from_slice(exp.name.as_bytes());
+            dynstr.push(0);
         }
+        dynstr_at = u64_of(meta.len(), "meta offset")?;
+        dynstr_len = u64_of(dynstr.len(), "DT_STRSZ")?;
+        meta.extend_from_slice(&dynstr);
+        bytes::pad(&mut meta, 8);
+        hash_at = u64_of(meta.len(), "meta offset")?;
+        let total_syms = export_sym_base.saturating_add(exports.len());
+        let nbucket = u32_of(exports.len().max(1), "DT_HASH nbucket")?;
+        let nsyms = u32_of(total_syms, "DT_HASH nchain")?;
+        let mut buckets = LinearGuard::new(Vec::<u32>::with_capacity(usize_of(u64::from(nbucket), "DT_HASH nbucket")?), move |v| v.drop_with(alloc));
+        buckets.resize(usize_of(u64::from(nbucket), "DT_HASH nbucket")?, 0);
+        let mut chains = LinearGuard::new(Vec::<u32>::with_capacity(total_syms), move |v| v.drop_with(alloc));
+        chains.resize(total_syms, 0);
+        for (idx, exp) in exports.iter().enumerate() {
+            let sym_idx = export_sym_base.saturating_add(idx);
+            let sym_idx_u32 = u32_of(sym_idx, "DT_HASH symbol index")?;
+            let b = usize_of(u64::from(elf_sysv_hash(exp.name.as_bytes()) % nbucket), "DT_HASH bucket")?;
+            if let Some(&prev) = buckets.get(b)
+                && let Some(chain_slot) = chains.get_mut(sym_idx)
+            {
+                *chain_slot = prev;
+            }
+            if let Some(bucket_slot) = buckets.get_mut(b) {
+                *bucket_slot = sym_idx_u32;
+            }
+        }
+        bytes::u32(&mut meta, nbucket);
+        bytes::u32(&mut meta, nsyms);
+        for &b in buckets.iter() {
+            bytes::u32(&mut meta, b);
+        }
+        for &c in chains.iter() {
+            bytes::u32(&mut meta, c);
+        }
+        bytes::pad(&mut meta, 8);
     }
-    bytes::u32(&mut meta, nbucket);
-    bytes::u32(&mut meta, nsyms);
-    for &b in buckets.iter() {
-        bytes::u32(&mut meta, b);
-    }
-    for &c in chains.iter() {
-        bytes::u32(&mut meta, c);
-    }
-    bytes::pad(&mut meta, 8);
     let rela_at = u64_of(meta.len(), "meta offset")?;
     let got_at = laid.got_at;
     let got_end = got_at + 8 * u64_of(laid.imports.len(), "program GOT length")?;
@@ -984,6 +1122,7 @@ fn write_image_par<R: ExportRunner>(
     };
 
     let meta_len = u64_of(meta.len(), "meta length")?;
+    let has_meta = meta_len > 0;
     if meta_at + meta_len > 1 << 32 {
         return Err(ExportError::TooLarge { what: "the image's 4 GiB", len: meta_at + meta_len });
     }
@@ -1008,46 +1147,66 @@ fn write_image_par<R: ExportRunner>(
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
     let mut dyn_entries = LinearGuard::new(Vec::<(u64, u64)>::with_capacity(18 + extra_needed.len()), move |v| v.drop_with(alloc));
-    dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
-    dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
-    dyn_entries.push((DT_NEEDED, u64::from(needed_libgcc_s)));
-    for &at in extra_needed.iter() {
-        dyn_entries.push((DT_NEEDED, u64::from(at)));
-    }
-    if let Some(at) = soname_at {
-        dyn_entries.push((DT_SONAME, u64::from(at)));
-    }
     let elf_inits = match laid.inits {
         Some((vaddr, len)) => Some((vaddr, len)),
         None => native.and_then(|m| m.inits).map(|i| (i.vaddr, i.len)),
     };
-    if let Some((vaddr, len)) = elf_inits {
-        dyn_entries.push((DT_INIT_ARRAY, vaddr));
-        dyn_entries.push((DT_INIT_ARRAYSZ, len));
-    }
     let dt_flags = if native.is_some_and(|m| m.static_tls) || (is_dylib && laid.has_tls) {
         DF_BIND_NOW | DF_STATIC_TLS
     } else {
         DF_BIND_NOW
     };
     let dt_flags_1 = if is_dylib { DF_1_NOW } else { DF_1 };
-    dyn_entries.extend_from_slice(&[
-        (DT_HASH, meta_at + hash_at),
-        (DT_STRTAB, meta_at + dynstr_at),
-        (DT_SYMTAB, meta_at + dynsym_at),
-        (DT_STRSZ, u64_of(dynstr.len(), "DT_STRSZ")?),
-        (DT_SYMENT, 24),
-        (DT_RELA, meta_at + rela_at),
-        (DT_RELASZ, rela_len),
-        (DT_RELAENT, 24),
-        (DT_RELACOUNT, relative),
-        (DT_FLAGS, dt_flags),
-        (DT_FLAGS_1, dt_flags_1),
-    ]);
-    if !is_dylib {
-        dyn_entries.push((DT_DEBUG, 0));
+    if is_static_pie {
+        if let Some((vaddr, len)) = elf_inits {
+            dyn_entries.push((DT_INIT_ARRAY, vaddr));
+            dyn_entries.push((DT_INIT_ARRAYSZ, len));
+        }
+        if rela_len > 0 {
+            dyn_entries.extend_from_slice(&[
+                (DT_RELA, meta_at + rela_at),
+                (DT_RELASZ, rela_len),
+                (DT_RELAENT, 24),
+                (DT_RELACOUNT, relative),
+            ]);
+        }
+        dyn_entries.extend_from_slice(&[
+            (DT_FLAGS, dt_flags),
+            (DT_FLAGS_1, dt_flags_1),
+            (DT_NULL, 0),
+        ]);
+    } else {
+        dyn_entries.push((DT_NEEDED, u64::from(needed_libc)));
+        dyn_entries.push((DT_NEEDED, u64::from(needed_libm)));
+        dyn_entries.push((DT_NEEDED, u64::from(needed_libgcc_s)));
+        for &at in extra_needed.iter() {
+            dyn_entries.push((DT_NEEDED, u64::from(at)));
+        }
+        if let Some(at) = soname_at {
+            dyn_entries.push((DT_SONAME, u64::from(at)));
+        }
+        if let Some((vaddr, len)) = elf_inits {
+            dyn_entries.push((DT_INIT_ARRAY, vaddr));
+            dyn_entries.push((DT_INIT_ARRAYSZ, len));
+        }
+        dyn_entries.extend_from_slice(&[
+            (DT_HASH, meta_at + hash_at),
+            (DT_STRTAB, meta_at + dynstr_at),
+            (DT_SYMTAB, meta_at + dynsym_at),
+            (DT_STRSZ, dynstr_len),
+            (DT_SYMENT, 24),
+            (DT_RELA, meta_at + rela_at),
+            (DT_RELASZ, rela_len),
+            (DT_RELAENT, 24),
+            (DT_RELACOUNT, relative),
+            (DT_FLAGS, dt_flags),
+            (DT_FLAGS_1, dt_flags_1),
+        ]);
+        if !is_dylib {
+            dyn_entries.push((DT_DEBUG, 0));
+        }
+        dyn_entries.push((DT_NULL, 0));
     }
-    dyn_entries.push((DT_NULL, 0));
     let dyn_bytes = u64_of(dyn_entries.len(), "PT_DYNAMIC entry count")? * 16;
     let dyn_room = laid.got_at.saturating_sub(laid.const_at);
     if dyn_bytes > dyn_room {
@@ -1063,7 +1222,12 @@ fn write_image_par<R: ExportRunner>(
         (true, false) => 1u64,
         (false, _) => 2u64,
     };
-    let phnum = MAX_PHDRS - u64::from(is_dylib) - u64::from(!has_data) - u64::from(tls_phdr.is_none()) - native_missing;
+    let phnum = MAX_PHDRS
+        - u64::from(!has_interp)
+        - u64::from(!has_data)
+        - u64::from(!has_meta)
+        - u64::from(tls_phdr.is_none())
+        - native_missing;
     let phnum16 = u16::try_from(phnum).map_err(|_| ExportError::TooLarge { what: "e_phnum", len: phnum })?;
     let machine = if arch == ElfArch::X86_64 && plant::on(Plant::WrongElfMachine) {
         EM_AARCH64
@@ -1084,7 +1248,7 @@ fn write_image_par<R: ExportRunner>(
     bytes::u16(out, shnum16); // e_shnum (null, .comment, .shstrtab, plus custom sections)
     bytes::u16(out, 2); // e_shstrndx (.shstrtab)
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
-    if !is_dylib {
+    if has_interp {
         let interp_len = u64_of(interp.len(), "PT_INTERP")? + 1;
         phdr(out, PT_INTERP, PF_R, INTERP_AT, INTERP_AT, interp_len, interp_len, 1);
     }
@@ -1101,7 +1265,9 @@ fn write_image_par<R: ExportRunner>(
         }
         phdr(out, PT_LOAD, PF_R | PF_W, native_file + native_code_len, m.data_at, native_data_filesz, m.end - m.data_at, page);
     }
-    phdr(out, PT_LOAD, PF_R, meta_off, meta_at, meta_len, meta_len, page);
+    if has_meta {
+        phdr(out, PT_LOAD, PF_R, meta_off, meta_at, meta_len, meta_len, page);
+    }
     phdr(out, PT_DYNAMIC, PF_R | PF_W, laid.const_at, laid.const_at, dyn_bytes, dyn_bytes, 8);
     if let Some(t) = tls_phdr {
         phdr(out, PT_TLS, PF_R, t.offset, t.vaddr, t.filesz, t.memsz, t.align);
@@ -1114,7 +1280,7 @@ fn write_image_par<R: ExportRunner>(
     if ph_written != EHDR + phnum * PHDR {
         return Err(ExportError::Remeasured { what: "the ELF program headers", measured: EHDR + phnum * PHDR, written: ph_written });
     }
-    if !is_dylib {
+    if has_interp {
         out.resize(usize_of(INTERP_AT, "INTERP_AT")?, 0);
         out.extend_from_slice(interp.as_bytes());
         out.push(0);
@@ -1150,6 +1316,56 @@ fn write_image_par<R: ExportRunner>(
             return Err(ExportError::TooLarge { what: "ELF __text output slice", len: laid.text_at + laid.text_len_bytes() });
         };
         parallel_copy(runner, &laid.text, text_dst);
+    }
+    if is_static_pie {
+        let desc_rel = match arch {
+            ElfArch::Aarch64 => crate::start::STATIC_PIE_DESC_OFF_A64,
+            ElfArch::X86_64 => crate::start::STATIC_PIE_DESC_OFF_X64,
+        };
+        let desc_at = usize_of(laid.entry, "static-PIE _start")?
+            .checked_add(desc_rel)
+            .ok_or(ExportError::TooLarge { what: "static-PIE _start descriptor", len: laid.entry })?;
+        let desc_len = crate::start::STATIC_PIE_DESC_MAGIC.len() * 8;
+        let desc_end = desc_at
+            .checked_add(desc_len)
+            .ok_or(ExportError::TooLarge { what: "static-PIE _start descriptor", len: laid.entry })?;
+        let Some(slot) = out.get_mut(desc_at..desc_end) else {
+            return Err(ExportError::Remeasured {
+                what: "static-PIE _start descriptor bounds",
+                measured: u64_of(desc_end, "static-PIE _start descriptor")?,
+                written: u64_of(out.len(), "ELF output length")?,
+            });
+        };
+        for (i, &magic) in crate::start::STATIC_PIE_DESC_MAGIC.iter().enumerate() {
+            let off = i * 8;
+            let got = slot
+                .get(off..off + 8)
+                .and_then(|s| s.first_chunk::<8>())
+                .copied()
+                .map(u64::from_le_bytes)
+                .unwrap_or(0);
+            if got != magic {
+                return Err(ExportError::Remeasured {
+                    what: "static-PIE _start descriptor magic",
+                    measured: magic,
+                    written: got,
+                });
+            }
+        }
+        let (init_vaddr, init_len) = elf_inits.unwrap_or((0, 0));
+        let values = [
+            laid.entry,
+            if rela_len > 0 { meta_at + rela_at } else { 0 },
+            rela_len,
+            init_vaddr,
+            init_len,
+        ];
+        for (i, &val) in values.iter().enumerate() {
+            let off = i * 8;
+            if let Some(dst) = slot.get_mut(off..off + 8) {
+                dst.copy_from_slice(&val.to_le_bytes());
+            }
+        }
     }
 
     let eh_frame_at = usize_of(eh.eh_frame_at, "eh_frame_at")?;
