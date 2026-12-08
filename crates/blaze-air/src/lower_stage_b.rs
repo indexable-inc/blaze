@@ -477,13 +477,13 @@ fn finish_verified<A: Allocator + Clone>(
 
 /// Drive a code sink from Stage A without allocating a columnar LIR function.
 /// The consumer checks the machine-level constraints it requires.
-pub fn lower_stage_a_to_sink_in<'a, S: LirSink<Alloc<'a>> + Sink<Alloc<'a>, State = S>>(
+pub fn lower_stage_a_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<Alloc<'a>, State = S>>(
     body: &VerifiedAirBody<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
     sink: S,
     alloc: Alloc<'a>,
-) -> Result<(S::Out, StageBStats), StageBError> {
+) -> Result<(O, StageBStats), StageBError> {
     if opts.coroutine_ty.is_some() || body.view().statements.iter().any(|row| {
         matches!(row.kind, StmtKind::Suspend { .. } | StmtKind::Cancelled)
     }) {

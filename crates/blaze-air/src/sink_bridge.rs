@@ -75,19 +75,19 @@ pub trait AirLirStream: proof::Sealed {
         None
     }
 
-    fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
+    fn stream_lir<'a, O, S: LirSink<Alloc<'a>, Out = O>>(
         &self,
         sink: S,
         alloc: Alloc<'a>,
-    ) -> Result<S::Out, SinkBridgeError>;
+    ) -> Result<O, SinkBridgeError>;
 }
 
 impl AirToSink {
-    pub fn emit_lir<'a, S: LirSink<Alloc<'a>>>(
+    pub fn emit_lir<'a, O, S: LirSink<Alloc<'a>, Out = O>>(
         air: &impl AirLirStream,
         sink: S,
         alloc: Alloc<'a>,
-    ) -> Result<S::Out, SinkBridgeError> {
+    ) -> Result<O, SinkBridgeError> {
         air.stream_lir(sink, alloc)
     }
 }
@@ -101,11 +101,11 @@ impl<A: Allocator> AirLirStream for VerifiedStageB<A> {
         Some(self.verified())
     }
 
-    fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
+    fn stream_lir<'a, O, S: LirSink<Alloc<'a>, Out = O>>(
         &self,
         sink: S,
         alloc: Alloc<'a>,
-    ) -> Result<S::Out, SinkBridgeError> {
+    ) -> Result<O, SinkBridgeError> {
         stream_verified_lir(self.verified(), sink, alloc, alloc)
     }
 }
@@ -121,11 +121,11 @@ impl AirLirStream for Verified<'_> {
         Some(*self)
     }
 
-    fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
+    fn stream_lir<'a, O, S: LirSink<Alloc<'a>, Out = O>>(
         &self,
         sink: S,
         alloc: Alloc<'a>,
-    ) -> Result<S::Out, SinkBridgeError> {
+    ) -> Result<O, SinkBridgeError> {
         stream_verified_lir(*self, sink, alloc, alloc)
     }
 }
@@ -135,11 +135,11 @@ impl AirLirStream for VerifiedAir<'_, StageB> {
         64
     }
 
-    fn stream_lir<'a, S: LirSink<Alloc<'a>>>(
+    fn stream_lir<'a, O, S: LirSink<Alloc<'a>, Out = O>>(
         &self,
         sink: S,
         alloc: Alloc<'a>,
-    ) -> Result<S::Out, SinkBridgeError> {
+    ) -> Result<O, SinkBridgeError> {
         let mut adapter = LirAdapter::<BuilderSink<S>>::with_sink(alloc, BuilderSink(sink));
         AirToSink::emit(self, &mut adapter).map_err(SinkBridgeError::Air)?;
         adapter.finish_lir().map_err(SinkBridgeError::Air)

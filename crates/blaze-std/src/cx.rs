@@ -183,7 +183,7 @@ impl Placement {
     #[inline]
     fn io(&self) -> &Io {
         match self {
-            Placement::Task(task) => &task.world,
+            Placement::Task(task) => &core::ops::Deref::deref(task).world,
             Placement::HostedRoot(io) => io,
         }
     }

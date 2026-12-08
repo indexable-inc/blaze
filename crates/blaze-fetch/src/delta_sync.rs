@@ -2175,12 +2175,26 @@ mod tests {
             move |v: Vec<u8>| v.drop_with(alloc),
         );
         tape.reached("truncated packet");
-        oracle(matches!(peer.on_slice(&head.as_slice()[..head.len() - 1]), Err(DeltaSyncError::InvalidLength)),
-            "truncated sketch accepted")?;
+        let truncated_rejected = match peer.on_slice(&head.as_slice()[..head.len() - 1]) {
+            Err(DeltaSyncError::InvalidLength) => true,
+            Ok(Some(outcome)) => {
+                outcome.drop_with(alloc);
+                false
+            }
+            _ => false,
+        };
+        oracle(truncated_rejected, "truncated sketch accepted")?;
         let oversized = [0; 257];
         tape.reached("oversized packet");
-        oracle(matches!(peer.on_slice(&oversized[..limits.max_frame_bytes + 1]), Err(DeltaSyncError::InvalidLength)),
-            "oversized sketch accepted")?;
+        let oversized_rejected = match peer.on_slice(&oversized[..limits.max_frame_bytes + 1]) {
+            Err(DeltaSyncError::InvalidLength) => true,
+            Ok(Some(outcome)) => {
+                outcome.drop_with(alloc);
+                false
+            }
+            _ => false,
+        };
+        oracle(oversized_rejected, "oversized sketch accepted")?;
 
         // Drop head transmissions, then deliver the tail before the head retransmission.
         for _ in 0..tape.range(1..5, "lost transmissions") {
@@ -2188,8 +2202,18 @@ mod tests {
             oracle(peer.contiguous_symbol_count() == 0, "a dropped packet advanced the prefix")?;
         }
         tape.reached("reordered slices");
-        oracle(matches!(peer.on_slice(tail.as_slice()), Ok(None)) && peer.contiguous_symbol_count() == 0,
-            "a slice past a hole advanced the prefix")?;
+        let waiting_for_head = match peer.on_slice(tail.as_slice()) {
+            Ok(None) => true,
+            Ok(Some(outcome)) => {
+                outcome.drop_with(alloc);
+                false
+            }
+            Err(_) => false,
+        };
+        oracle(
+            waiting_for_head && peer.contiguous_symbol_count() == 0,
+            "a slice past a hole advanced the prefix",
+        )?;
         let recovered = must(peer.on_slice(head.as_slice())).expect("contiguous sketch");
         let recovered = LinearGuard::new(recovered, move |v: PeelOutcome| v.drop_with(alloc));
         oracle(peer.contiguous_symbol_count() == 3 && matches!(&*recovered,

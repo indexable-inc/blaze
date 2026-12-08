@@ -242,15 +242,20 @@ fn patch(image: &[u8], slots: &SlotTable<'_>, symbol: Symbol, record: &[u8]) -> 
 
 #[test]
 fn incremental_patches_in_place_then_relocates_through_canonical_home() {
+    let config = IncrementalLayoutConfig {
+        // The two AArch64 moves need 2 KiB and 64 KiB of padded overflow space.
+        overflow_pool_bytes: 128 * 1024,
+        ..IncrementalLayoutConfig::PADDED
+    };
     for platform in PLATFORMS {
         let symbols = ["main", "helper", "leaf"].map(Symbol::of_name);
         let [main, helper, leaf] = symbols;
-        let (mut image, times, initial) = link(platform, symbols, IncrementalLayoutConfig::PADDED);
+        let (mut image, times, initial) = link(platform, symbols, config);
         assert_eq!(times.aot_full_relink_count, 1);
         assert_eq!(times.aot_parallel_mmap_atoms, u64::try_from(initial.slots().len()).unwrap());
         assert!(initial.is_incremental_padded());
         assert_eq!(initial.commit_state(), PatchCommitState::Clean);
-        assert!(initial.overflow_remaining() >= 65_536);
+        assert_eq!(initial.overflow_remaining(), config.overflow_pool_bytes);
         verify_image(platform, &image);
         for pair in initial.slots().windows(2) {
             assert!(pair[0].symbol < pair[1].symbol);
@@ -320,6 +325,7 @@ fn incremental_patches_in_place_then_relocates_through_canonical_home() {
         verify_image(platform, &image);
         assert_traps(platform, slot_bytes(&image, grown));
         let newest = slot_of(&moved_again.updated_slots, helper);
+        assert!(initial.overflow_range().contains(&newest.at));
         assert_trampoline(platform, &image, newest);
         assert_got_target(platform, &image, newest);
     }

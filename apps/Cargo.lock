@@ -194,6 +194,7 @@ dependencies = [
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
+ "blaze-sim",
  "blaze-tier",
  "blaze-zir",
 ]
@@ -567,9 +568,12 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-code",
+ "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
  "blaze-sfi-verify",
+ "blaze-sim",
+ "blaze-sys",
  "blaze-tier",
 ]
 
@@ -689,6 +693,7 @@ dependencies = [
  "blaze-ids",
  "blaze-lir",
  "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -775,7 +780,9 @@ version = "0.0.0"
 dependencies = [
  "blaze-base64",
  "blaze-data",
+ "blaze-memchr",
  "blaze-own",
+ "blaze-sim",
  "blaze-text",
 ]
 
@@ -849,6 +856,7 @@ dependencies = [
  "blaze-hex",
  "blaze-ids",
  "blaze-own",
+ "blaze-sim",
 ]
 
 [[package]]
@@ -1155,7 +1163,10 @@ dependencies = [
 name = "blaze-silicon"
 version = "0.0.0"
 dependencies = [
+ "blaze-core",
  "blaze-hw-probe",
+ "blaze-std",
+ "blaze-text",
 ]
 
 [[package]]
@@ -1490,6 +1501,7 @@ dependencies = [
  "blaze-lex",
  "blaze-memchr",
  "blaze-own",
+ "blaze-sim",
  "blaze-surface",
  "blaze-tokens",
  "parser",
