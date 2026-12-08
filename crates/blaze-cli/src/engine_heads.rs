@@ -1027,6 +1027,20 @@ impl HeadsStage {
         freed
     }
 
+    /// Drops stale `refused` and `made` entries for tasks re-entered in a later Heads wave so a
+    /// task that recovers once a missing producer defines its cell never keeps an earlier wave's
+    /// refusal in [`Self::refused`] (or a duplicate row in [`Self::made`]).
+    fn clear_reentered_rows<'p>(&mut self, tasks: &[Task], at_phase: SharedAlloc<'p>) {
+        if self.refused.is_empty() && self.made.is_empty() {
+            return;
+        }
+        let mut reentered: SVec<'p, Name> = SVec::with_capacity_in(tasks.len(), at_phase);
+        reentered.extend(tasks.iter().map(|t| t.planned.name));
+        reentered.sort_unstable();
+        self.refused.retain(|one| reentered.binary_search(&one.name).is_err());
+        self.made.retain(|one| reentered.binary_search(&one.name).is_err());
+    }
+
     /// The Heads phase: every task entered once, its result in `buffer`, its tables on `shelf`.
     #[expect(clippy::too_many_arguments, reason = "a phase's edge: each argument one handle of it")]
     pub(crate) fn run_phase<'a, 'p, 'r, 'l>(
@@ -1055,6 +1069,10 @@ impl HeadsStage {
         // records (`core`, `alloc`, `std`, deps) open and validate at most once per request.
         let lazy_snap = heads_snaps.latest_or_push(handles.env.heap.alloc(), || blaze_own::Share::share(&snapshot_owner));
         let _ = self.listings(handles.env.heap, Some(&snapshot_owner), handles.tool);
+        // Clear any stale refusals or prior `Made` records for tasks re-entered in a later Heads
+        // wave so a task that recovers after a missing producer defines its cell never retains
+        // its earlier wave's refusal in `HeadsStage::refused` (or a duplicate entry in `made`).
+        self.clear_reentered_rows(tasks, at_phase);
         // The per-item head tasks first ([`HeadsStage::run_items`]), then the crates' tables.
         // Closed-dep impl tables (`!member` with no member in scope) depend only on earlier Names
         // records and overlap directly with `HeadsSetup` and `HeadsSplit` on the same worker pool.
@@ -4631,27 +4649,35 @@ fn require_producers<'p>(
             Kind::FileItems => view.cell(id) == blaze_drive::key::ABSENT,
             _ => false,
         }) {
-            missing.push((at, id));
+            missing.push((at, id, id));
         }
     }
     if missing.is_empty() { return; }
     // Only the refusal path needs the reverse edges within this wave. A missing
     // producer also prevents any result downstream from being used as a cutoff.
+    // Propagate `root_absent` onto cascaded readers' reads so a mutually recursive SCC
+    // wakes together in the next wave when the root producer defines its cell instead of
+    // deadlocking on each other's ABSENT cells.
     let mut readers = SVec::new_in(at_phase);
     for (at, (_, made)) in accs.iter().enumerate() {
         readers.extend(made.reads.iter().filter(|id| id.of.kind == Kind::Signature).map(|id| (id.of, at, *id)));
     }
     readers.sort_unstable();
     readers.dedup();
-    while let Some((at, absent)) = missing.pop() {
-        let (task, made) = &mut accs[at];
+    while let Some((at, absent, root_absent)) = missing.pop() {
+        let Some((task, made)) = accs.get_mut(at) else { continue };
         if made.failed.is_some() { continue; }
         let why = crate::engine_head_notes::leak(words, format_args!("head {:?} read {:?}, which its producer did not define", task.planned.name, absent));
-        let reads = core::mem::replace(&mut made.reads, SVec::new_in(at_phase));
+        let mut reads = core::mem::replace(&mut made.reads, SVec::new_in(at_phase));
+        if root_absent != absent && !reads.contains(&root_absent) {
+            reads.push(root_absent);
+        }
         made.failed = Some((why, reads, false));
         let name = task.planned.name;
         let from = readers.partition_point(|&(producer, _, _)| producer < name);
-        missing.extend(readers[from..].iter().take_while(|row| row.0 == name).map(|&(_, reader, id)| (reader, id)));
+        if let Some(rest) = readers.get(from..) {
+            missing.extend(rest.iter().take_while(|row| row.0 == name).map(|&(_, reader, id)| (reader, id, root_absent)));
+        }
     }
 }
 
@@ -7074,5 +7100,77 @@ mod nested {
         assert_eq!(got_mods.as_deref(), Some(&[mod_a][..]));
         assert_eq!(got_reads.as_deref(), Some(&[cell_a][..]));
         assert!(stage.prev_impl_deltas.is_empty());
+    }
+
+    #[test]
+    fn reentered_heads_clear_stale_refusals_and_require_producers_propagates_root_absent_to_cycles() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let at_phase = heap.shared();
+        let file = Name::file(b"src/parking_lot.rs");
+
+        // Mutually recursive pair (A <-> B) in wave 0 where A also reads missing root C (from a
+        // later wave, e.g. macro-found file bumped by `serve_found`). `require_producers` must
+        // propagate C onto B's failure reads so A and B wake together when C defines its cell
+        // instead of deadlocking on each other's ABSENT cells.
+        let sig_a = Name::new(Kind::Signature, ContentId::of("test-sig-scc", b"ThreadData"));
+        let sig_b = Name::new(Kind::Signature, ContentId::of("test-sig-scc", b"ThreadDataState"));
+        let sig_c = Name::new(Kind::Signature, ContentId::of("test-sig-scc", b"ThreadParker"));
+        let sig_unrelated = Name::new(Kind::Signature, ContentId::of("test-sig-scc", b"BrokenOther"));
+        let cell_a = CellId { of: sig_a, cell: Cell([0xAA; 16]) };
+        let cell_b = CellId { of: sig_b, cell: Cell([0xBB; 16]) };
+        let cell_c = CellId { of: sig_c, cell: Cell([0xCC; 16]) };
+        let mk_task = |name: Name| Task {
+            planned: Planned { name, phase: Phase::new(Stage::Heads, 0), source: ContentId([0; 32]), file },
+            key: Key(ContentId([0; 32])),
+        };
+        let task_a = mk_task(sig_a);
+        let task_b = mk_task(sig_b);
+        let mut made_a = UnitsMade::new(at_phase);
+        made_a.reads.push(cell_b);
+        made_a.reads.push(cell_c);
+        let mut made_b = UnitsMade::new(at_phase);
+        made_b.reads.push(cell_a);
+        let mut accs = [(task_a, made_a), (task_b, made_b)];
+        let wave_tasks = [task_a, task_b];
+        let today = [(cell_a, ContentId([1; 32])), (cell_b, ContentId([2; 32]))];
+        let answer = blaze_engine::Answer::new_in(at_phase);
+        let tools = blaze_engine::Tools([blaze_drive::Tool(ContentId([0; 32])); blaze_drive::key::KINDS]);
+        let edit = blaze_engine::Edit { files: &[] };
+        let engine = blaze_engine::Engine::new_in(
+            tools,
+            answer,
+            &edit,
+            blaze_engine::Everything,
+            blaze_engine::Plant::None,
+            at_phase,
+        )
+        .expect("empty engine");
+        require_producers(&mut accs, &wave_tasks, &today, engine.view(), at_phase, alloc);
+        let reads_a = accs.first().and_then(|(_, m)| m.failed.as_ref()).map(|(_, r, _)| r.as_slice());
+        let reads_b = accs.get(1).and_then(|(_, m)| m.failed.as_ref()).map(|(_, r, _)| r.as_slice());
+        assert!(reads_a.is_some_and(|r| r.contains(&cell_c)), "A must record missing root C");
+        assert!(
+            reads_b.is_some_and(|r| r.contains(&cell_c)),
+            "B (mutually recursive with A) must also record missing root C so both wake together"
+        );
+
+        // When wave 2 re-enters A and B after C defines its cell, `clear_reentered_rows` must
+        // clear wave 0's stale refusals for A and B while keeping unrelated refusals intact.
+        let mut stage = HeadsStage::new(crate::engine_scope_reads::ScopeReadsAs::DEFAULT);
+        stage.refused.push(crate::engine_head_notes::Refused::whole(sig_a, "ThreadData", "missing C"));
+        stage.refused.push(crate::engine_head_notes::Refused::whole(sig_b, "ThreadDataState", "missing A"));
+        stage.refused.push(crate::engine_head_notes::Refused::whole(sig_unrelated, "BrokenOther", "genuinely broken"));
+        stage.made.push(Made {
+            name: sig_a,
+            out: ContentId([9; 32]),
+            reads: std::vec::Vec::new_in(Global),
+            payload: std::vec::Vec::new_in(Global),
+            semantic_deps_part: None,
+        });
+        stage.clear_reentered_rows(&wave_tasks, at_phase);
+        assert_eq!(stage.refused.len(), 1, "re-entered tasks must have stale refusals cleared");
+        assert_eq!(stage.refused.first().map(|r| r.name), Some(sig_unrelated));
+        assert!(stage.made.is_empty(), "re-entered task must have prior Made row cleared");
     }
 }

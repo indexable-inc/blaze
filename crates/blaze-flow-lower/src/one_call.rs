@@ -1528,7 +1528,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                 &sc.filtered_args[..]
             } else {
                 match sc.args.split_at_checked(sc.inputs.len()) {
-                    Some((fixed, rest)) if c_variadic && !rest.is_empty() && rest.iter().all(|a| a.at.count().get() == 0) => fixed,
+                    // C-variadic trailing arguments (`...`, e.g. `libc::syscall(SYS_futex, &FD, op, max)`):
+                    // `extern "C" fn(..., ...)` cannot bind any lifetime from `...` into its fixed
+                    // parameters, return type, or where-clauses, and each trailing operand's borrow
+                    // is already lowered and live at the call site before `call_in` runs.
+                    Some((fixed, rest)) if c_variadic && !rest.is_empty() => fixed,
                     _ => &sc.args[..],
                 }
             };

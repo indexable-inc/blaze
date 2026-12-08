@@ -1345,3 +1345,49 @@ fn super_and_self_head_macro_calls_resolve_in_enclosing_module_context() {
         assert!(got_mods.contains(exp_mod), "missing Mark impl in {exp_mod:x}, got {got_mods:?}");
     }
 }
+
+/// hyper@1.13.1 `src/body/incoming.rs:167-210`: `#[cfg(feature = "http1")]` on a match arm whose
+/// pattern is a struct variant `Kind::Chan { content_length: len, rx } => { ready!(...) }` must
+/// strip the arm body (and its `ready!` call) before name resolution when `http1` is off, while
+/// an ungated arm in the same `match` still reports unresolved macros.
+const CFG_MATCH_STRUCT_ARM: &str = "#![no_core]
+enum Kind { Empty }
+pub fn poll_frame(k: Kind) -> u8 {
+    match k {
+        Kind::Empty => 0,
+        #[cfg(all(feature = \"http1\", any(feature = \"client\", feature = \"server\")))]
+        Kind::Chan { content_length: len, rx } => {
+            if let Some(chunk) = ready!(rx.poll_next()) {
+                return 1;
+            }
+            0
+        }
+        #[cfg(all(feature = \"http2\", any(feature = \"client\", feature = \"server\")))]
+        Kind::H2 { data_done } => {
+            match ready!(data_done) {
+                _ => 2,
+            }
+        }
+        _ => absent_ready!(0),
+    }
+}
+";
+
+static CFG_MATCH_STRUCT_ARM_TEXTS: Texts = Texts(&[&[("/user/lib.rs", CFG_MATCH_STRUCT_ARM)]]);
+
+#[test]
+fn cfg_off_match_arm_with_struct_pattern_strips_body_macro_calls() {
+    let crates = [input("user", "/user/lib.rs", &[])];
+    let names = resolved(&crates, &CFG_MATCH_STRUCT_ARM_TEXTS);
+    let refused = |first: &str| -> usize {
+        names
+            .krate(0)
+            .done
+            .values()
+            .flat_map(|r| r.scope.errors.iter())
+            .filter(|e| matches!(e, blaze_surface::ScopeError::Macro { path, .. } if path.segments.first().is_some_and(|s| *s == first)))
+            .count()
+    };
+    assert_eq!(refused("ready"), 0, "calls inside cfg-off struct-pattern match arms must not be resolved");
+    assert_ne!(refused("absent_ready"), 0, "control: ungated arm in same match must still report unresolved macro");
+}
