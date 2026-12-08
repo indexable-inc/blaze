@@ -8,10 +8,9 @@
 #   base     `base`: appends `"base": "<sha>"` to the trailing JSON object; `-`: takes none
 #   command  bash, run from the checkout's root; `$BLAZE_SCRIPTS` is the built scripts' directory
 
-# 1. All 17 active gate script selftests in one process (rules, reality, kb, docs, invariants,
-#    lean_gate, lint_table, allocs, untyped, thirdparty, ambient, lint_ratchet, homes, dups,
-#    layouts, shaders, gate).
-selftests | 180 | - | "$BLAZE_SCRIPTS/blaze_scripts" selftests
+# 1. All 17 active gate script selftests across 4 single-threaded LPT shards (zero intra-process
+#    JIT stub-lock contention; isolates `lint_ratchet`+`dups` parser load to shard 0/4).
+selftests | 180 | - | rc=0; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 0/4 & p0=$!; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 1/4 & p1=$!; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 2/4 & p2=$!; "$BLAZE_SCRIPTS/blaze_scripts" selftests --shard 3/4 & p3=$!; wait "$p0" || rc=1; wait "$p1" || rc=1; wait "$p2" || rc=1; wait "$p3" || rc=1; exit "$rc"
 # 2. Docs, rules, ledgers, invariants, Lean sources, lint table, hash domains, and shader digests.
 docs & ledgers | 300 | - | "$BLAZE_SCRIPTS/blaze_scripts" ledgers
 # 3. Workspace structure & dependencies: homes (orphans + switches + homes), thirdparty (check +
