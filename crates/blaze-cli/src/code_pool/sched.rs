@@ -46,7 +46,7 @@ use crate::test_loop::SuiteId;
 
 use super::procs::{PROCS_HAND_WAIT, PoolClock, ProcsRelayError, ProcsSide, WorkerProcsRelay};
 use super::worker::{
-    CachedLirWork, CompileOutcome, CompileRequest, SuiteDone, SuiteRequest, SuiteSource,
+    CachedLirWork, CompileOutcome, CompileRequest, SuiteDone, SuiteMade, SuiteRequest, SuiteSource,
     TierUpOutcome, TierUpWork, WorkerDone, WorkerSource, run_cached_lir_worker_loop,
     run_suite_worker_loop, run_tier_up_worker_loop, run_walk_worker_loop, shared_fmt,
 };
@@ -1301,7 +1301,7 @@ pub(crate) struct MultiSuitePool<'s, 'n> {
     procs: Procs<'n>,
     worker_count: usize,
     channels: Arc<MultiSuiteChannels, SharedAlloc<'static>>,
-    relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal>>,
+    relay: RefCell<PoolRelay<'static, SuiteRequest, CodeRefusal, SuiteMade>>,
     entry_suite: RefCell<SMap<'static, EngineCodeKey, SuiteId>>,
     child_key: RefCell<Scratch<'static, Option<EngineCodeKey>>>,
     fault: Cell<Option<RelayError>>,
@@ -1342,7 +1342,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
         while let Ok((worker, result)) = self.channels.done.try_recv() {
             drained = true;
             match result {
-                Ok(bytes) => relay.made(now, worker, bytes),
+                Ok(made) => relay.made(now, worker, made),
                 Err(why) => relay.refused(now, worker, why),
             }
             .map_err(MultiSuiteError::Relay)?;
@@ -1416,7 +1416,7 @@ impl<'s, 'n> MultiSuitePool<'s, 'n> {
     pub(crate) fn answer<R>(
         &self,
         child: Child,
-        with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal>) -> R,
+        with: impl FnOnce(Option<SuiteId>, Reply<'_, CodeRefusal, SuiteMade>) -> R,
     ) -> Result<Option<R>, MultiSuiteError> {
         if let Some(fault) = self.fault.take() {
             return Err(MultiSuiteError::Relay(fault));
@@ -1873,7 +1873,7 @@ mod tests {
             let make_req = |sym: [u8; 32]| CompileRequest {
                 row: 0,
                 symbol: sym,
-                order: Order { tabled: ItemKey(u128::from(sym[0])), kind: RowKind::Instance },
+                order: Order { tabled: ItemKey(u128::from(sym[0])), kind: RowKind::Instance, checked_body_digest: None },
                 proof: (),
                 name: Vec::new_in(shared),
                 enclosers: LocalEnclosers::default(),

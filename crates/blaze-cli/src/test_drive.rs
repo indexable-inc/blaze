@@ -182,6 +182,7 @@ pub(crate) enum DriveError {
     CodeWorkers(bstd::task::TaskError),
     /// The CAS store refused reading or writing incremental test cache records.
     CacheStore { what: &'static str, why: crate::test_cache::CacheError },
+    PolyCodeSnapshot(blaze_cas::plain::SnapshotError),
     /// The command received a termination signal (SIGINT/SIGTERM), stopped only the already-running
     /// children, and exited without starting remaining tests.
     Interrupted { by: By, stopped: u32 },
@@ -207,6 +208,7 @@ impl fmt::Display for DriveError {
             DriveError::Relay(error) => write!(f, "blaze test: {error}"),
             DriveError::CodeWorkers(error) => write!(f, "blaze test: the command's code workers (D194): {error}"),
             DriveError::CacheStore { what, why } => write!(f, "blaze test: {what}: {why}"),
+            DriveError::PolyCodeSnapshot(why) => write!(f, "blaze test: canonical code: {why}"),
             DriveError::Interrupted { by, stopped } => write!(f, "blaze test: stopped by {} ({stopped} running test(s) stopped; remaining tests not started)", by.name()),
         }
     }
@@ -3332,7 +3334,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                     let came = code.answer(child, |producer, reply| {
                         let cross_suite = producer.is_some_and(|suite| suite != self.suite);
                         match reply {
-                            Reply::Made(entry) => {
+                            Reply::Made(made) => {
+                                let entry = made.entry.as_slice();
                                 let mut sc = self.suite_cache.borrow_mut();
                                 if cross_suite {
                                     match sc.verify_cross_suite_in_flight(park.row, park.epoch, entry, self.ids, alloc) {
@@ -3346,6 +3349,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                                     park.row,
                                     park.epoch,
                                     entry,
+                                    made.poly_artifact.as_ref(),
                                     self.ids,
                                     &mut *codes,
                                     cx,
@@ -4846,8 +4850,12 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
             0
         };
         let total_fronts = suites.len().saturating_add(bins.len());
+        let snapshot = crate::store::StoreSnapshot::from_lent(lent).map_err(DriveError::PolyCodeSnapshot)?;
+        let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::handle(snapshot, heap.shared());
         let mut fronts: AVec<'static, SuiteFront> = Vec::with_capacity_in(total_fronts, heap.alloc());
-        fronts.extend((0..total_fronts).map(|_| SuiteFront::new(heap.shared(), self.backing_heads.clone())));
+        fronts.extend((0..total_fronts).map(|_| {
+            SuiteFront::new(heap.shared(), self.backing_heads.clone(), Some(backing_poly_code.clone()))
+        }));
         let backing_heads = self.backing_heads.as_ref();
         let status = match CODES {
             Codes::Pooled if want_workers > 1 && cx.workers() > 1 => {

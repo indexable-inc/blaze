@@ -1005,6 +1005,8 @@ pub(crate) struct CommandFront<'h, 'c, 'r> {
     shared_front: Option<blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
     /// Check's standing frozen `BZFZ` dependency head store attached to `SharedLazyFront`.
     backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+    /// Canonical poly code from the command's immutable store snapshot.
+    backing_poly_code: Option<blaze_ladder::front2::program::lazy::BackingPolyCodeHandle>,
     /// Paged pre-built impl tables over check's stored `CrateImpls` rows.
     impl_shelf: Option<&'h dyn blaze_ladder::front2::buckets::ShelfSource>,
 }
@@ -1038,6 +1040,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
         make_watch: MakeWatch<'static>,
         verified: Option<crate::test_cache::VerifiedCache>,
         backing_heads: Option<blaze_ladder::front2::program::lazy::BackingHeadsHandle>,
+        backing_poly_code: Option<blaze_ladder::front2::program::lazy::BackingPolyCodeHandle>,
         impl_shelf: Option<&'h dyn blaze_ladder::front2::buckets::ShelfSource>,
     ) -> CommandFront<'h, 'c, 'r> {
         CommandFront {
@@ -1055,6 +1058,7 @@ impl<'h, 'c, 'r> CommandFront<'h, 'c, 'r> {
             verified,
             shared_front: None,
             backing_heads,
+            backing_poly_code,
             impl_shelf,
         }
     }
@@ -1172,6 +1176,14 @@ impl Make for VerifiedRunMaker<'_> {
     type Error = RunError;
     type Grant = crate::code_pool::PoolGrant<Runnable>;
 
+    fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+        self.inner.take_poly_artifact()
+    }
+
+    fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+        self.inner.set_checked_body_digest(digest);
+    }
+
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error> {
         let began = self.clock.map(|c| blaze_core::wait::Clock::now(&c));
         self.flush_pending_local();
@@ -1257,6 +1269,7 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
         self.shared_front = Some(std::sync::Arc::new_in(
             blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared)
                 .with_backing_heads(self.backing_heads.clone())
+                .with_backing_poly_code(self.backing_poly_code.clone())
                 .with_witness_profiling()
                 .with_witness_specializations(selected),
             shared,
@@ -1282,7 +1295,8 @@ impl<'h, 'r> Front for CommandFront<'h, '_, 'r> {
             .get_or_insert_with(|| {
                 std::sync::Arc::new_in(
                     blaze_ladder::front2::program::lazy::SharedLazyFront::new_in(shared)
-                        .with_backing_heads(self.backing_heads.clone()),
+                        .with_backing_heads(self.backing_heads.clone())
+                        .with_backing_poly_code(self.backing_poly_code.clone()),
                     shared,
                 )
             })
@@ -3036,6 +3050,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         symbol: [u8; 32],
         entry: &[u8],
         lir: Option<&[u8]>,
+        poly_artifact: Option<&blaze_ladder::code_records::PolyCanonicalArtifact>,
         pgo_weights: Option<&dyn PgoWeights>,
         spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
@@ -3053,9 +3068,10 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let heavy = started.heavy.as_mut().ok_or_else(|| ParentError::NothingAsked)?;
         let row = pending.row();
         let tabled = started.walk.tabled(row);
-        let one = match started.walk.finish::<RunError>(
+        let one = match started.walk.finish_with_poly::<RunError>(
             pending,
             entry,
+            poly_artifact,
             &heavy.ids,
             &mut *self.store,
             self.front.form(),
@@ -3176,7 +3192,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// a worker ([`body_ids::Order::make`]). The walk finishes the row (puts the entry under its
     /// key, reaches what it declares), and the row is kept to be served when its need is asked
     /// again, as a row stepped ahead is.
-    pub(crate) fn made(&mut self, entry: &[u8]) -> Result<(), ParentError> {
+    pub(crate) fn made(
+        &mut self,
+        entry: &[u8],
+        poly_artifact: Option<&blaze_ladder::code_records::PolyCanonicalArtifact>,
+    ) -> Result<(), ParentError> {
         let sym = self.last_asked.take().ok_or_else(|| ParentError::NothingAsked)?;
         let pos = self.in_flight.iter().position(|f| f.symbol == sym).ok_or_else(|| ParentError::NothingAsked)?;
         let InFlight { pending, symbol, .. } = self.in_flight.remove_swap(pos);
@@ -3185,7 +3205,9 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let row = pending.row();
         let one = started
             .walk
-            .finish::<RunError>(pending, entry, &heavy.ids, &mut *self.store, self.front.form(), MOST_WALKED, &mut started.scratch)
+            .finish_with_poly::<RunError>(
+                pending, entry, poly_artifact, &heavy.ids, &mut *self.store, self.front.form(), MOST_WALKED, &mut started.scratch,
+            )
             .map_err(|why| ParentError::Walk { symbol, why })?;
         let stepped = match one.stepped {
             body_ids::Stepped::Found(key) => Stepped::Found(key),

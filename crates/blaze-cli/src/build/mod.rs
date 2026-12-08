@@ -739,8 +739,11 @@ fn export_program<'f>(
         None => (!roots.is_empty()).then(|| roots.root(0).tabled),
     };
     let backing_heads = standing.frozen_heads_for(list)?;
+    let backing_poly_code = crate::engine_seeds::StandingPolyCodeBacking::from_store(standing.store, heap.shared())?;
     let shared_front: SharedLazyFrontHandle = std::sync::Arc::new_in(
-        SharedLazyFront::new_in(heap.shared()).with_backing_heads(backing_heads),
+        SharedLazyFront::new_in(heap.shared())
+            .with_backing_heads(backing_heads)
+            .with_backing_poly_code(backing_poly_code),
         heap.shared(),
     );
     let export_workers = usize::try_from(standing.workers.get().min(cx.workers()).saturating_sub(1))
@@ -1433,12 +1436,15 @@ fn print_summary(
             + sf.poly_usage_hits
             + sf.poly_usage_misses
             + sf.poly_generic_calls
+            + sf.poly_canonicalized_calls
+            + sf.poly_dedup_hits
+            + sf.poly_dedup_saved_items
             > 0
         {
             err.line(
                 cx,
                 format_args!(
-                    "build shared-front: heads={}/{} (puts={}) const_bits={}/{} pure_consts={}/{} pure_statics={}/{} members={}/{} typed={}/{} (puts={}) poly_usage={}/{} (puts={}) poly_canon={}/{}",
+                    "build shared-front: heads={}/{} (puts={}) const_bits={}/{} pure_consts={}/{} pure_statics={}/{} members={}/{} typed={}/{} (puts={}) poly_usage={}/{} (puts={}) poly_canon={}/{} poly_dedup_hits={} poly_dedup_saved_items={}",
                     sf.head_hits,
                     sf.head_hits + sf.head_misses,
                     sf.head_puts,
@@ -1458,6 +1464,8 @@ fn print_summary(
                     sf.poly_usage_puts,
                     sf.poly_canonicalized_calls,
                     sf.poly_generic_calls,
+                    sf.poly_dedup_hits,
+                    sf.poly_dedup_saved_items,
                 ),
             )?;
         }

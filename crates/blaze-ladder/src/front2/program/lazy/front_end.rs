@@ -454,6 +454,19 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
 }
 
 impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
+    fn prepare_local_read(&mut self, key: ItemKey, enclosers: &[ItemKey]) {
+        self.prepare_local(key, enclosers);
+    }
+
+    fn prepare_static_read(&mut self, key: ItemKey) -> Result<bool, crate::run::RunError> {
+        self.make_static_value(key).map(|_| true).map_err(|error| {
+            crate::run::RunError::Front2(Front2Refusal::Lazy(error))
+        })
+    }
+
+    fn adt_is_gone(&self, adt: ItemKey) -> bool {
+        LazyProgram::adt_is_gone(self, adt)
+    }
     // (1) Rows and bodies.
 
     fn fn_count(&self) -> usize {

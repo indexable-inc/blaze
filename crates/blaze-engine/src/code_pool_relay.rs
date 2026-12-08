@@ -25,9 +25,10 @@
 //! request's deadline for the makes themselves. The bytes kept for later askers are capped
 //! ([`Options::most_bytes`]); past the cap the make is refused by name ([`RelayError::Full`]).
 //!
-//! A made instance's bytes are kept, keyed, until the relay ends: a child that asks a key the
-//! pool already made is answered at once from them (its walk may ask before the first asker's
-//! walk has put the entry in the store). An unkeyed instance's bytes go when its child takes them.
+//! A made instance's entry and publication payload are kept under the same key: a child that
+//! asks a key the pool already made is answered at once while that entry is kept. Its walk may
+//! ask before the first asker's walk has put the entry in the store. An unkeyed instance's
+//! completed make goes when its child takes it.
 //! A refusal is kept, keyed, as made bytes are, and EVERY asker of its key is handed the same
 //! refusal ([`Reply::Refused`], a borrow of the one kept): each test whose instance could not be
 //! made prints the cause itself, never a pointer to another test (rule 19; tempo t2000p: 277 NOT
@@ -75,9 +76,9 @@ pub enum Wait {
 
 /// A child's answer, taken once ([`Relay::answer`]).
 #[derive(Debug)]
-pub enum Reply<'r, E> {
-    /// The made entry's bytes: the child's walk finishes its pending row with them.
-    Made(&'r [u8]),
+pub enum Reply<'r, E, M: ?Sized = [u8]> {
+    /// The made entry: the child's walk finishes its pending row with it.
+    Made(&'r M),
     /// The worker's refusal of the make, the same one to every asker of its key.
     Refused(&'r E),
     /// The ask of `key` waited `waited` (the clock's units) and its code did not come.
@@ -165,9 +166,32 @@ struct Asker {
     got: Option<Got>,
 }
 
-struct Entry<'a, E> {
+/// A completed make held in the relay's bounded cache.
+pub trait KeptEntry {
+    /// What an asker borrows while it finishes its row.
+    type View: ?Sized;
+
+    /// Byte charge for the entry and any payload retained with it.
+    fn held_bytes(&self) -> usize;
+
+    fn view(&self) -> &Self::View;
+}
+
+impl KeptEntry for SVec<'_, u8> {
+    type View = [u8];
+
+    fn held_bytes(&self) -> usize {
+        self.len()
+    }
+
+    fn view(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+struct Entry<E, M> {
     /// `None`: the make was refused.
-    bytes: Option<SVec<'a, u8>>,
+    made: Option<M>,
     /// The make's refusal, handed to every asker (never taken).
     refusal: Option<E>,
     unkeyed: bool,
@@ -176,7 +200,7 @@ struct Entry<'a, E> {
     answered: usize,
 }
 
-pub struct Relay<'a, J, E> {
+pub struct Relay<'a, J, E, M = SVec<'a, u8>> {
     opts: Options<'a>,
     pool: CodePool<'a>,
     askers: SVec<'a, Asker>,
@@ -187,8 +211,8 @@ pub struct Relay<'a, J, E> {
     /// The key each worker makes, and whether it is an unkeyed ask's own.
     building: SVec<'a, Option<(CodeKey, bool)>>,
     jobs: VecDeque<(Worker, CodeKey, J), SharedAlloc<'a>>,
-    entries: SMap<'a, CodeKey, Entry<'a, E>>,
-    /// FIFO order of keyed `bytes` entries in `entries`, for evicting idle entries under `most_bytes`.
+    entries: SMap<'a, CodeKey, Entry<E, M>>,
+    /// FIFO order of keyed made entries, for evicting idle entries under `most_bytes`.
     kept_order: VecDeque<CodeKey, SharedAlloc<'a>>,
     held: usize,
     unkeyed: u64,
@@ -197,7 +221,7 @@ pub struct Relay<'a, J, E> {
     plant: Plant,
 }
 
-impl<'a, J, E> Relay<'a, J, E> {
+impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     pub fn new(now: Time, opts: Options<'a>) -> Result<Self, RelayError> {
         let a = opts.alloc;
         let pool = CodePool::new(PoolOptions {
@@ -277,12 +301,12 @@ impl<'a, J, E> Relay<'a, J, E> {
         self.jobs.pop_front()
     }
 
-    /// `worker` made its key's entry: `bytes`.
-    pub fn made(&mut self, now: Time, worker: Worker, bytes: SVec<'a, u8>) -> Result<(), RelayError> {
+    /// `worker` made its key's entry.
+    pub fn made(&mut self, now: Time, worker: Worker, made: M) -> Result<(), RelayError> {
         let (key, unkeyed) = self.owned(worker)?;
         // An unkeyed make whose one asker ended is answered to no one: nothing is kept.
         if !unkeyed || self.asked(key) {
-            let len = bytes.len();
+            let len = made.held_bytes();
             while self.held.saturating_add(len) > self.opts.most_bytes {
                 if !self.evict_one_kept() {
                     return Err(RelayError::Full { key, bytes: len, most: self.opts.most_bytes });
@@ -293,7 +317,7 @@ impl<'a, J, E> Relay<'a, J, E> {
                 self.kept_order.push_back(key);
             }
             self.entries.insert(key, Entry {
-                bytes: Some(bytes), refusal: None, unkeyed,
+                made: Some(made), refusal: None, unkeyed,
                 #[cfg(test)]
                 answered: 0,
             });
@@ -308,7 +332,7 @@ impl<'a, J, E> Relay<'a, J, E> {
         let (key, unkeyed) = self.owned(worker)?;
         if !unkeyed || self.asked(key) {
             self.entries.insert(key, Entry {
-                bytes: None, refusal: Some(why), unkeyed,
+                made: None, refusal: Some(why), unkeyed,
                 #[cfg(test)]
                 answered: 0,
             });
@@ -341,7 +365,7 @@ impl<'a, J, E> Relay<'a, J, E> {
             && self.entries.get(&key).is_some_and(|entry| entry.unkeyed)
             && let Some(entry) = self.entries.remove(&key)
         {
-            self.held -= entry.bytes.as_ref().map_or(0, |bytes| bytes.len());
+            self.held -= entry.made.as_ref().map_or(0, KeptEntry::held_bytes);
         }
         #[cfg(test)]
         if self.plant == Plant::PublishExited {
@@ -374,15 +398,15 @@ impl<'a, J, E> Relay<'a, J, E> {
     }
 
     /// `child`'s answer, handed to `with` once; `None`: none has come.
-    pub fn answer<R>(&mut self, child: Child, with: impl FnOnce(Reply<'_, E>) -> R) -> Result<Option<R>, RelayError> {
+    pub fn answer<R>(&mut self, child: Child, with: impl FnOnce(Reply<'_, E, M::View>) -> R) -> Result<Option<R>, RelayError> {
         let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
         let Some(got) = asker.got.take() else { return Ok(None) };
         let (key, answered) = match got {
             Got::Late { key, waited } => return Ok(Some(with(Reply::Late { key, waited }))),
             Got::Made(key) => {
                 let entry = self.entries.get(&key).ok_or(RelayError::NotMade(key))?;
-                let bytes = entry.bytes.as_ref().ok_or(RelayError::NotMade(key))?;
-                (key, with(Reply::Made(bytes.as_slice())))
+                let made = entry.made.as_ref().ok_or(RelayError::NotMade(key))?;
+                (key, with(Reply::Made(made.view())))
             }
             Got::Refused(key) => {
                 let entry = self.entries.get(&key).ok_or(RelayError::NotMade(key))?;
@@ -394,7 +418,7 @@ impl<'a, J, E> Relay<'a, J, E> {
         if self.entries.get(&key).is_some_and(|entry| entry.unkeyed)
             && let Some(entry) = self.entries.remove(&key)
         {
-            self.held -= entry.bytes.as_ref().map_or(0, |bytes| bytes.len());
+            self.held -= entry.made.as_ref().map_or(0, KeptEntry::held_bytes);
         }
         Ok(Some(answered))
     }
@@ -422,7 +446,7 @@ impl<'a, J, E> Relay<'a, J, E> {
         })
     }
 
-    /// Evicts the oldest idle kept `bytes` entry so `self.held` stays within `self.opts.most_bytes`.
+    /// Evicts the oldest idle made entry so `self.held` stays within `self.opts.most_bytes`.
     fn evict_one_kept(&mut self) -> bool {
         let remaining = self.kept_order.len();
         for _ in 0..remaining {
@@ -432,7 +456,7 @@ impl<'a, J, E> Relay<'a, J, E> {
             let Some(entry) = self.entries.get(&evict_key) else {
                 continue;
             };
-            if entry.unkeyed || entry.bytes.is_none() {
+            if entry.unkeyed || entry.made.is_none() {
                 continue;
             }
             if self.pinned(evict_key) || !self.pool.evict_ready(evict_key) {
@@ -440,7 +464,7 @@ impl<'a, J, E> Relay<'a, J, E> {
                 continue;
             }
             if let Some(removed) = self.entries.remove(&evict_key) {
-                self.held -= removed.bytes.as_ref().map_or(0, |b| b.len());
+                self.held -= removed.made.as_ref().map_or(0, KeptEntry::held_bytes);
                 return true;
             }
         }

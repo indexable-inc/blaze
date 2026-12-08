@@ -1046,6 +1046,14 @@ pub extern "C-unwind" fn main() -> u64 {
         type Error = RunError;
         type Grant = GrantFixture;
 
+        fn take_poly_artifact(&mut self) -> Option<blaze_ladder::code_records::PolyCanonicalArtifact> {
+            self.inner.take_poly_artifact()
+        }
+
+        fn set_checked_body_digest(&mut self, digest: Option<blaze_ids::ContentId>) {
+            self.inner.set_checked_body_digest(digest);
+        }
+
         fn make(
             &mut self,
             grant: &Self::Grant,

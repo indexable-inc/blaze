@@ -799,9 +799,10 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                     if let Some(lir_slice) = done.lir_bytes.as_deref() {
                         store.stage_lir(done.built_lir_key, lir_slice);
                     }
-                    let res = self.walk.finish::<RunError>(
+                    let res = self.walk.finish_with_poly::<RunError>(
                         pend,
                         entry_bytes.as_slice(),
+                        done.poly_artifact.as_ref(),
                         self.ids,
                         &mut store,
                         &body_ids::EntryForm,

@@ -4264,6 +4264,7 @@ fn run_err_string(why: fmt::Arguments<'_>, alloc: SharedAlloc<'static>) -> blaze
 struct CompileMade {
     entry: Vec<u8, SharedAlloc<'static>>,
     lir: Option<Vec<u8, SharedAlloc<'static>>>,
+    poly_artifact: Option<blaze_ladder::code_records::PolyCanonicalArtifact>,
     make_ns: u64,
     sizes: Option<blaze_ladder::run::make_one::MakeSizes>,
 }
@@ -4608,6 +4609,7 @@ where
             Ok(CompileSuccess::Made(entry)) => Ok(CompileMade {
                 entry,
                 lir: outcome.lir_bytes,
+                poly_artifact: outcome.poly_artifact,
                 make_ns: outcome.make_ns,
                 sizes: outcome.sizes,
             }),
@@ -6400,6 +6402,7 @@ where
                             done.symbol,
                             made.entry.as_slice(),
                             made.lir.as_deref(),
+                            made.poly_artifact.as_ref(),
                             tier_table.has_pgo_weights().then_some(&*tier_table as &dyn PgoWeights),
                             jit_config.max_speculative_queued,
                             shared,
@@ -7958,7 +7961,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir, make_ns: 100, sizes: None }),
+                            result: Ok(CompileMade { entry, lir, poly_artifact: None, make_ns: 100, sizes: None }),
                         }));
                     }
                 }
@@ -8925,7 +8928,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir, make_ns: 50, sizes: None }),
+                            result: Ok(CompileMade { entry, lir, poly_artifact: None, make_ns: 50, sizes: None }),
                         }));
                     }
                 }
@@ -9336,7 +9339,7 @@ mod tests {
                         return Ok(Some(CompileDone {
                             worker,
                             symbol: job.symbol,
-                            result: Ok(CompileMade { entry, lir: None, make_ns: 50, sizes: None }),
+                            result: Ok(CompileMade { entry, lir: None, poly_artifact: None, make_ns: 50, sizes: None }),
                         }));
                     }
                 }

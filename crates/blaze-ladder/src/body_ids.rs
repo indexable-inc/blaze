@@ -83,6 +83,7 @@ pub use blaze_build::synthetic_item::{FIXED_KEYS as SYNTHETIC_FIXED_KEYS, is_syn
 
 use crate::code_records::reads::{ReadList, Verdict};
 use crate::code_records::statics::{STATIC_ENTRY_MAGIC, StaticEntryView};
+pub use crate::code_records::PolyCanonicalArtifact;
 use crate::code_records::{Builder, CodeClass, CodeKey, CodeRecordError, CodeStore, Declared, ENTRY_FORM, EntryError, EntryView, PanicStrategy, StoreError, VtableDatum, triple};
 use crate::guarded::{Covariant, dedup_sorted};
 use crate::symbols::{fn_symbol_of_name, static_symbol, tls_symbol};
@@ -1240,6 +1241,9 @@ pub trait Make {
     type Error;
     /// What the make path accepts as leave to make a row (the trait doc).
     type Grant: Grant;
+
+    /// Supplies the current checked-body identity when the walk could key the instance.
+    fn set_checked_body_digest(&mut self, _digest: Option<ContentId>) {}
     /// Appends to `entry` the entry of the instance `name`, tabled as the fn `tabled`, under
     /// `grant`, its fn's proof.
     fn make(&mut self, grant: &Self::Grant, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
@@ -1249,6 +1253,10 @@ pub trait Make {
     /// Appends to `entry` the TEMPLATE entry of thread-local `item` (code_records.rs
     /// `statics::make_template_entry`): its initial value made a read-only datum.
     fn make_thread_local(&mut self, grant: &Self::Grant, item: ItemKey, entry: &mut AVec<'_, u8>) -> Result<(), Self::Error>;
+    /// Takes the canonical poly entry to publish or retain when the walk finishes the last make.
+    fn take_poly_artifact(&mut self) -> Option<PolyCanonicalArtifact> {
+        None
+    }
     /// Whether `entry`, found under the key of the instance `name` tabled as `tabled`, still
     /// holds: every row of its read list asked again today (code_reads.rs `verify_today`).
     /// Asked only of an entry with rows ([`Form::reads`]), with no grant: nothing is made.
@@ -1368,6 +1376,7 @@ impl Pending {
 pub struct Order {
     pub tabled: ItemKey,
     pub kind: RowKind,
+    pub checked_body_digest: Option<ContentId>,
 }
 
 impl Order {
@@ -1376,7 +1385,10 @@ impl Order {
     /// thread-local, whose item is `tabled`).
     pub fn make<M: Make>(self, make: &mut M, grant: &M::Grant, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), WalkError<M::Error>> {
         match self.kind {
-            RowKind::Instance => make.make(grant, self.tabled, name, entry),
+            RowKind::Instance => {
+                make.set_checked_body_digest(self.checked_body_digest);
+                make.make(grant, self.tabled, name, entry)
+            }
             RowKind::Static => make.make_static(grant, self.tabled, entry),
             RowKind::ThreadLocal => make.make_thread_local(grant, self.tabled, entry),
         }
@@ -2041,8 +2053,31 @@ impl<'a> Walk<'a> {
             }
             return Err(why);
         }
-        let stepped = self.end(pending, made.as_slice(), ids, store, form, most, declared)?;
+        let artifact = make.take_poly_artifact();
+        let stepped = self.end(pending, made.as_slice(), artifact.as_ref(), ids, store, form, most, declared)?;
         Ok(One { stepped, declared: self.declared(row) })
+    }
+
+    /// Publishes immutable canonical bytes or retains the exact target of a verified hit,
+    /// re-materializing the verified bytes if GC swept the target after the snapshot was taken.
+    pub fn publish_poly_artifact(
+        store: &mut dyn CodeStore,
+        class: CodeClass,
+        artifact: &PolyCanonicalArtifact,
+    ) -> Result<(), StoreError> {
+        match artifact {
+            PolyCanonicalArtifact::Publish { key, bytes } => {
+                let content = crate::code_records::content_key(bytes.as_slice());
+                store.put(class, content, bytes.as_slice())?;
+                store.point(class, *key, content)
+            }
+            PolyCanonicalArtifact::Retain { key, target, bytes } => {
+                if store.get(*target)?.is_none() {
+                    store.put(class, *target, bytes.as_slice())?;
+                }
+                store.point(class, *key, *target)
+            }
+        }
     }
 
     /// The first part of [`Walk::one`] for row `row`, on the walk's thread: the instance keyed
@@ -2253,8 +2288,24 @@ impl<'a> Walk<'a> {
         most: usize,
         scratch: &mut Scratch<'a>,
     ) -> Result<One<'w>, WalkError<E>> {
+        self.finish_with_poly(pending, made, None, ids, store, form, most, scratch)
+    }
+
+    /// Finishes a split-phase make and publishes its optional canonical entry in the same class.
+    #[expect(clippy::too_many_arguments, reason = "split-phase walk and its optional canonical code artifact")]
+    pub fn finish_with_poly<'w, E>(
+        &'w mut self,
+        pending: Pending,
+        made: &[u8],
+        artifact: Option<&PolyCanonicalArtifact>,
+        ids: &dyn BodyIds,
+        store: &mut dyn CodeStore,
+        form: &dyn Form,
+        most: usize,
+        scratch: &mut Scratch<'a>,
+    ) -> Result<One<'w>, WalkError<E>> {
         let row = pending.row();
-        let stepped = self.end(pending, made, ids, store, form, most, &mut scratch.declared)?;
+        let stepped = self.end(pending, made, artifact, ids, store, form, most, &mut scratch.declared)?;
         Ok(One { stepped, declared: self.declared(row) })
     }
 
@@ -2406,10 +2457,26 @@ impl<'a> Walk<'a> {
         let class = if toolchain { CodeClass::Toolchain } else { CodeClass::Program };
         let row_u32 = u32::try_from(row).map_err(|_| WalkError::Cap { most })?;
         let kind = self.rows.kinds().get(row).copied().unwrap_or(RowKind::Instance);
+        let checked_body_digest = if keyed.is_ok() && kind == RowKind::Instance {
+            let body = ids.body_check(tabled).ok_or(WalkError::NoBody { tabled })?;
+            let mut digest = Hasher::new("blaze-ladder verified body check 1");
+            digest.id(&body.key);
+            digest.update(&(body.reads.len() as u64).to_le_bytes());
+            for read in body.reads {
+                digest.update(&read.fact).update(&read.digest);
+            }
+            match ids.crate_fact(tabled) {
+                Some(read) => digest.update(&[1]).update(&read.fact).update(&read.digest),
+                None => digest.update(&[0]),
+            };
+            Some(digest.finish())
+        } else {
+            None
+        };
         if let Some(slot) = self.rows.how_mut().get_mut(row) {
             *slot = How::Making;
         }
-        Ok(Began::Make(Pending { row: row_u32, order: Order { tabled, kind }, keyed, class }))
+        Ok(Began::Make(Pending { row: row_u32, order: Order { tabled, kind, checked_body_digest }, keyed, class }))
     }
 
     /// [`Walk::begin`]'s work, its answer holding no borrow of the walk (so `one` may go on
@@ -2518,8 +2585,18 @@ impl<'a> Walk<'a> {
 
     /// [`Walk::finish`]'s work: `made` read for its declared rows, put when keyed, the rows
     /// reached; on an error the row is waiting again.
-    #[allow(clippy::too_many_arguments)]
-    fn end<E>(&mut self, pending: Pending, made: &[u8], ids: &dyn BodyIds, store: &mut dyn CodeStore, form: &dyn Form, most: usize, declared: &mut DeclaredList<'a>) -> Result<Stepped, WalkError<E>> {
+    #[expect(clippy::too_many_arguments, reason = "walk completion uses the pending row, its outputs, and the walk's services")]
+    fn end<E>(
+        &mut self,
+        pending: Pending,
+        made: &[u8],
+        artifact: Option<&PolyCanonicalArtifact>,
+        ids: &dyn BodyIds,
+        store: &mut dyn CodeStore,
+        form: &dyn Form,
+        most: usize,
+        declared: &mut DeclaredList<'a>,
+    ) -> Result<Stepped, WalkError<E>> {
         let row = self.begun(&pending)?;
         let Pending { order, keyed, mut class, .. } = pending;
         let tabled = order.tabled;
@@ -2540,10 +2617,16 @@ impl<'a> Walk<'a> {
                 if class == CodeClass::Toolchain && !declared_all_toolchain(declared, ids) {
                     class = CodeClass::Program;
                 }
-                match keyed {
-                    Ok(key) => store.put(class, content, made).and_then(|()| store.point(class, key, content)).map_err(WalkError::Store),
-                    Err(_) => Ok(()),
+                if let Ok(key) = keyed {
+                    // Finish the canonical entry before exposing this instance's cache hit.
+                    // If canonical publication fails, a retry must make the row again.
+                    if let Some(artifact) = artifact {
+                        Self::publish_poly_artifact(store, class, artifact).map_err(WalkError::Store)?;
+                    }
+                    store.put(class, content, made).map_err(WalkError::Store)?;
+                    store.point(class, key, content).map_err(WalkError::Store)?;
                 }
+                Ok(())
             })
             .and_then(|()| {
                 let stepped = match keyed {
@@ -3452,6 +3535,51 @@ mod tests {
         println!("split_steps_equal_one: {}", printed.trim_end_matches("; "));
     }
 
+    #[test]
+    fn canonical_publication_failure_leaves_the_row_retryable() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let ids = Ids::new([0, 0]);
+        let builder = builder();
+        let producer = model_producer();
+        let mut store = MemoryStore::new_in(alloc);
+        let mut model = Model { alloc, calls: 0 };
+        let mut walk = Walk::new_in(alloc);
+        let mut scratch = Scratch::new_in(alloc);
+        let entry = name_of(MAIN, None, alloc);
+        let row = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("main is reached");
+        let poly_key = CodeKey(ContentId::of("walk test", b"poly pointer"));
+        let rejected = b"first canonical entry";
+        let rejected_key = crate::code_records::content_key(rejected);
+        store.put(CodeClass::Program, rejected_key, b"different bytes").expect("plant a content collision");
+
+        for bytes in [rejected.as_slice(), b"second canonical entry".as_slice()] {
+            let Begun::Make(pending) = walk.begin(row, &ids, &mut store, &builder, &producer, &mut model, &Toy, 64, &mut scratch).expect("row started") else {
+                panic!("a failed canonical publication must not expose an instance cache hit");
+            };
+            let instance_key = pending.key().expect("a keyed row");
+            let mut made = AVec::new_in(alloc);
+            pending.order().make(&mut model, &GRANT, walk.name(row), &mut made).expect("make the row");
+            let artifact = PolyCanonicalArtifact::Publish {
+                key: poly_key,
+                bytes: std::sync::Arc::new_in(blaze_own::Vec::from_slice_in(bytes, shared), shared),
+            };
+            let result = walk.finish_with_poly::<NameError>(pending, made.as_slice(), Some(&artifact), &ids, &mut store, &Toy, 64, &mut scratch);
+            if bytes == rejected {
+                assert!(matches!(result, Err(WalkError::Store(StoreError::TwoValues { key })) if key == rejected_key));
+                assert_eq!(walk.how(row), How::Waiting);
+                assert_eq!(store.pointed(instance_key).expect("read instance pointer"), None);
+                assert_eq!(store.pointed(poly_key).expect("read canonical pointer"), None);
+            } else {
+                let one = result.expect("the retried row finishes");
+                assert!(matches!(one.stepped, Stepped::Made(_)));
+                assert_eq!(store.pointed(poly_key).expect("read canonical pointer"), Some(crate::code_records::content_key(bytes)));
+            }
+        }
+        assert_eq!(model.calls, 2);
+    }
+
     /// Asking the rows one at a time in another order, from two roots (`plain` first, then
     /// `main`; then always the last waiting row) ends with the table `run` from `main` makes:
     /// the same five symbols, each with the same tabled fn, name, key and how, each declaring
@@ -3882,6 +4010,12 @@ mod tests {
     impl Make for VerifyingModel<'_> {
         type Error = NameError;
         type Grant = Fixture;
+        fn take_poly_artifact(&mut self) -> Option<PolyCanonicalArtifact> {
+            self.inner.take_poly_artifact()
+        }
+        fn set_checked_body_digest(&mut self, digest: Option<ContentId>) {
+            self.inner.set_checked_body_digest(digest);
+        }
         fn make(&mut self, grant: &Fixture, tabled: ItemKey, name: &[u8], entry: &mut AVec<'_, u8>) -> Result<(), NameError> {
             self.inner.make(grant, tabled, name, entry)
         }

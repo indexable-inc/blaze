@@ -251,6 +251,16 @@ pub trait FrontEnd {
     fn head_row(&mut self, key: ItemKey) -> Result<Option<usize>, RunError> {
         Ok(self.fn_index(key))
     }
+    /// Registers an item named by a persisted read before asking for its head.
+    fn prepare_local_read(&mut self, _key: ItemKey, _enclosers: &[ItemKey]) {}
+    /// Loads a static value named by a persisted read.
+    fn prepare_static_read(&mut self, key: ItemKey) -> Result<bool, RunError> {
+        Ok(self.static_item(key).is_some())
+    }
+    /// Whether a missing ADT is known to be absent in today's program.
+    fn adt_is_gone(&self, _adt: ItemKey) -> bool {
+        false
+    }
     /// D106: the instance of fn `i` the walk asked for is made; a lazy program may drop that
     /// body's lowering and literals. Nothing by default.
     fn done(&mut self, i: usize) {

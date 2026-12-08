@@ -2008,7 +2008,8 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 let answer_res = bin_pool.pool.answer(child, |producer, reply| {
                     let cross_suite = producer.is_some_and(|s| s != suite_id);
                     match reply {
-                        Reply::Made(entry) => {
+                        Reply::Made(made) => {
+                            let entry = made.entry.as_slice();
                             let mut sc = bin.suite_cache.borrow_mut();
                             if cross_suite {
                                 match sc.verify_cross_suite_in_flight(park.row, park.epoch, entry, ids, self.alloc) {
@@ -2019,7 +2020,9 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                                 }
                             }
                             let mut codes = bin.codes.borrow_mut();
-                            let finished = sc.finish_in_flight(park.row, park.epoch, entry, ids, &mut *codes, cx, watch);
+                            let finished = sc.finish_in_flight(
+                                park.row, park.epoch, entry, made.poly_artifact.as_ref(), ids, &mut *codes, cx, watch,
+                            );
                             match finished {
                                 Ok(()) => BinCame::Made,
                                 Err(cause) => BinCame::Failed(cause),
