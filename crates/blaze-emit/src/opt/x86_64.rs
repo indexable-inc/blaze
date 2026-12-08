@@ -1323,6 +1323,8 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     | Op::Shl
                     | Op::Lshr
                     | Op::Ashr
+                    | Op::Rotl
+                    | Op::Rotr
                     | Op::Bswap
                     | Op::Bitrev
                     | Op::Clz
@@ -1480,8 +1482,14 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             Op::Switch => {
                 let at = to_idx(at_u32(view.data, inst));
                 let scrut_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at)));
-                if !(scrut_ty.is_scalar() && scrut_ty.is_int() && scrut_ty.bits(64) <= 64) {
-                    return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 switch scrutinee" });
+                if !(is_i128_ty(scrut_ty)
+                    || (scrut_ty.is_scalar() && scrut_ty.is_int() && scrut_ty.bits(64) <= 64))
+                {
+                    return Err(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "unsupported x86-64 switch scrutinee",
+                    });
                 }
             }
             Op::Cmpxchg => {
@@ -1965,6 +1973,15 @@ impl<'b, 'a> X64EmitCtx<'b, 'a> {
                 Ok(scratch)
             }
             _ => Err(TierError::Refused { tier: TIER, inst: Some(v), what: "expected x64 GPR pair" }),
+        }
+    }
+
+    fn pair_mem_disp(buf: &mut Vec<u8, Alloc<'a>>, base: XReg, low: i32) -> (XReg, i32, i32) {
+        if let Some(high) = low.checked_add(8) {
+            (base, low, high)
+        } else {
+            x64::lea_base_disp(buf, true, R11, base, low);
+            (R11, 0, 8)
         }
     }
 
@@ -5340,9 +5357,7 @@ fn emit_x64_i128_inst<'a>(
                 (rb, off)
             }
         };
-        let Some(off_hi) = off.checked_add(8) else {
-            return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 i128 store disp overflow" });
-        };
+        let (base_reg, off, off_hi) = X64EmitCtx::pair_mem_disp(&mut code, base_reg, off);
         let r_lo = ctx.load_pair_half(&mut code, val, false, R10, 0)?;
         x64::store_disp(&mut code, 8, r_lo, base_reg, off);
         let r_hi = ctx.load_pair_half(&mut code, val, true, R10, 0)?;
@@ -5663,9 +5678,7 @@ fn emit_x64_i128_inst<'a>(
                     (rb, off)
                 }
             };
-            let Some(off_hi) = off.checked_add(8) else {
-                return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "x86-64 i128 load disp overflow" });
-            };
+            let (base_reg, off, off_hi) = X64EmitCtx::pair_mem_disp(&mut code, base_reg, off);
             x64::load_disp(&mut code, 8, R10, base_reg, off);
             x64::load_disp(&mut code, 8, R11, base_reg, off_hi);
             ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
@@ -5964,6 +5977,41 @@ fn emit_x64_i128_inst<'a>(
                 }
                 ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
             }
+        }
+        Op::Rotl | Op::Rotr => {
+            let at = to_idx(at_u32(view.data, inst));
+            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            x64::push_r64(&mut code, RCX);
+            x64::push_r64(&mut code, RAX);
+            let lo = ctx.load_pair_half(&mut code, lhs, false, R10, 16)?;
+            let hi = ctx.load_pair_half(&mut code, lhs, true, R11, 16)?;
+            if lo != R10 {
+                x64::mov_rr(&mut code, true, R10, lo);
+            }
+            if hi != R11 {
+                x64::mov_rr(&mut code, true, R11, hi);
+            }
+            let count = ctx.load_pair_half(&mut code, rhs, false, RCX, 16)?;
+            if count != RCX {
+                x64::mov_rr(&mut code, false, RCX, count);
+            }
+            // SHLD/SHRD mask CL to six bits. Bit six swaps the two halves.
+            x64::test_ri(&mut code, false, RCX, 64);
+            let skip_swap = x64::jcc_rel32(&mut code, Cc::E);
+            x64::xchg_rr(&mut code, true, R10, R11);
+            let after_swap = code.len();
+            patch_rel32(&mut code, skip_swap, after_swap);
+            x64::mov_rr(&mut code, true, RAX, R10);
+            if op == Op::Rotl {
+                x64::shld_cl(&mut code, R10, R11);
+                x64::shld_cl(&mut code, R11, RAX);
+            } else {
+                x64::shrd_cl(&mut code, R10, R11);
+                x64::shrd_cl(&mut code, R11, RAX);
+            }
+            x64::pop_r64(&mut code, RAX);
+            x64::pop_r64(&mut code, RCX);
+            ctx.store_pair_from_scratch(&mut code, dst_loc, R10, R11);
         }
         Op::Zext => {
             let src_v = at_u32(view.data, inst);
@@ -9722,10 +9770,11 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let scrut_ty = ty_at(view.tys, to_idx(scrutinee));
                     let scrut_bits = scrut_ty.bits(64);
                     let width_words = to_idx(scrut_ty.const_words());
+                    let wide = is_i128_ty(scrut_ty);
 
                     // Check if all case targets have zero edge arguments so we can emit an O(1) PIC jump table!
                     let mut all_cases_zero_args = true;
-                    {
+                    if !wide {
                         let mut pos = cases_at + 1;
                         for _ in 0..num_cases {
                             pos += width_words;
@@ -9738,7 +9787,8 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         }
                     }
 
-                    if all_cases_zero_args
+                    if !wide
+                        && all_cases_zero_args
                         && let Some((min_v, span)) = dense_switch_plan(&view, inst)
                     {
                         // Dense O(1) PIC jump table:
@@ -9817,28 +9867,47 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         }
                     } else {
                         // Sparse switch: linear compare-and-branch chain.
-                        let w64 = scrut_bits == 64;
+                        let w64 = wide || scrut_bits == 64;
+                        let cmp_word = |buf: &mut Vec<u8, Alloc<'a>>, reg: XReg, value: u64| {
+                            if value == 0 {
+                                x64::test_rr(buf, w64, reg, reg);
+                            } else if let Ok(imm) = i32::try_from(value.cast_signed()) {
+                                x64::alu_ri(buf, w64, 7, reg, imm);
+                            } else {
+                                x64::mov_imm64(buf, R11, value);
+                                x64::alu_rr(buf, w64, 0x39, reg, R11);
+                            }
+                        };
                         let mut pos = cases_at + 1;
                         for _ in 0..num_cases {
                             let mut case_val = 0u64;
-                            for w in (0..width_words).rev() {
-                                case_val = (case_val << 32) | u64::from(at_u32(view.extra, pos + w));
+                            for w in (0..width_words.min(2)).rev() {
+                                case_val =
+                                    (case_val << 32) | u64::from(at_u32(view.extra, pos + w));
                             }
+                            let high = wide.then(|| {
+                                u64::from(at_u32(view.extra, pos + 2))
+                                    | (u64::from(at_u32(view.extra, pos + 3)) << 32)
+                            });
                             pos += width_words;
                             let case_block = at_u32(view.extra, pos);
                             let case_argc = to_idx(at_u32(view.extra, pos + 1));
                             let case_args_start = pos + 2;
                             pos += 2 + case_argc;
 
-                            let rscrut = load_gpr(&mut code, scrutinee, R10)?;
-                            if case_val == 0 {
-                                x64::test_rr(&mut code, w64, rscrut, rscrut);
-                            } else if let Ok(imm) = i32::try_from(case_val.cast_signed()) {
-                                x64::alu_ri(&mut code, w64, 7, rscrut, imm);
+                            let low_mismatch = if let Some(high) = high {
+                                // Read one half at a time so R11 stays available for the case constant.
+                                let lo = ctx.load_pair_half(&mut code, scrutinee, false, R10, 0)?;
+                                cmp_word(&mut code, lo, case_val);
+                                let skip = x64::jcc_rel32(&mut code, Cc::Ne);
+                                let hi = ctx.load_pair_half(&mut code, scrutinee, true, R10, 0)?;
+                                cmp_word(&mut code, hi, high);
+                                Some(skip)
                             } else {
-                                x64::mov_imm64(&mut code, R11, case_val);
-                                x64::alu_rr(&mut code, w64, 0x39, rscrut, R11);
-                            }
+                                let rscrut = load_gpr(&mut code, scrutinee, R10)?;
+                                cmp_word(&mut code, rscrut, case_val);
+                                None
+                            };
                             if case_argc == 0 {
                                 let d = x64::jcc_rel32(&mut code, Cc::E);
                                 patches.push(Rel32Patch { disp_at: d, target_block: case_block });
@@ -9847,6 +9916,10 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 emit_edge_x64(&mut code, gpr_moves, xmm_moves, const_writes, case_block, case_args_start, case_argc)?;
                                 let d = x64::jmp_rel32(&mut code);
                                 patches.push(Rel32Patch { disp_at: d, target_block: case_block });
+                                let after = code.len();
+                                patch_rel32(&mut code, skip, after);
+                            }
+                            if let Some(skip) = low_mismatch {
                                 let after = code.len();
                                 patch_rel32(&mut code, skip, after);
                             }

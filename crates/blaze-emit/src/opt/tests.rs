@@ -59,6 +59,104 @@ fn test_alloc() -> Alloc<'static> {
     Alloc::global()
 }
 
+#[test]
+fn x64_opt_keeps_byte_multiply_loop_emittable() {
+    use blaze_lir::vectorize::auto_vectorize_loops_with_width;
+
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64), Param::of(Ty::I8)],
+        &[],
+    );
+    b.set_signature(sig);
+    let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+    b.begin(entry);
+    let dst = b.param(Ty::PTR);
+    let src = b.param(Ty::PTR);
+    let len = b.param(Ty::I64);
+    let factor = b.param(Ty::I8);
+    let zero = b.iconst(Ty::I64, 0);
+    b.jump((header, &[zero]));
+
+    b.begin(header);
+    let index = b.param(Ty::I64);
+    let in_bounds = b.icmp(IntCond::Ult, index, len);
+    b.br(Flags::NONE, in_bounds, (body, &[]), (exit, &[]));
+
+    b.begin(body);
+    let from = b.ptr_add(Flags::NONE, src, index);
+    let to = b.ptr_add(Flags::NONE, dst, index);
+    let byte = b.load(Ty::I8, Flags::NONE, from, 0, MemAttrs::aligned(0));
+    let product = b.binary(Op::Mul, Flags::NONE, byte, factor);
+    b.store(Flags::NONE, product, to, 0, MemAttrs::aligned(0));
+    let one = b.iconst(Ty::I64, 1);
+    let next = b.binary(Op::Add, Flags::NONE, index, one);
+    b.jump((header, &[next]));
+
+    b.begin(exit);
+    b.ret(&[]);
+    let func = b.finish_verified().expect("verified scalar loop");
+    let vectorized = auto_vectorize_loops_with_width(func.view(), 32, alloc)
+        .expect("vectorize byte multiply loop");
+    assert_eq!(vectorized.stats.loops_vectorized, 1);
+    let view = vectorized.func.view();
+    assert!((0..view.len()).any(|i| view.op(i) == Op::Mul && Ty(view.tys[i]).is_vector()));
+    assert!(!super::x64_accepts_vector_pass(&view, machine));
+
+    let staged = super::optimize_opt_midend(
+        func.verified(),
+        Some(&NoNames),
+        machine,
+        3,
+        true,
+        None,
+        super::Plant::None,
+        alloc,
+    )
+    .expect("optimize byte multiply loop");
+    assert!(staged.counters().auto_vectorize_runs > 0);
+    assert!(super::x64_accepts_vector_pass(&staged.view(), machine));
+    let emitted = Optimizer::for_export()
+        .emit(func.verified(), &NoNames, machine, alloc)
+        .expect("emit byte multiply loop through x64 release opt");
+    assert!(!emitted.code.is_empty());
+}
+
+#[test]
+fn x64_vector_candidate_checks_intrinsic_bodies() {
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::X64_LEVEL };
+    let bytes = Ty::vector(blaze_lir::Scalar::I8, 16).unwrap();
+    for (reduce, native) in [(Op::ReduceAdd, true), (Op::ReduceMul, false)] {
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I8)]);
+        let shuffle_sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(bytes), Param::of(bytes)],
+            &[Param::of(bytes)],
+        );
+        let shuffle = b.intrinsic("llvm.x86.ssse3.pshuf.b.128", shuffle_sig);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let base = b.param(Ty::PTR);
+        let values = b.load(bytes, Flags::NONE, base, 0, MemAttrs::aligned(0));
+        let mask = b.load(bytes, Flags::NONE, base, 16, MemAttrs::aligned(0));
+        let shuffled = b.target_intrinsic(shuffle, &[values, mask]);
+        let result = b.convert(reduce, Flags::NONE, Ty::I8, shuffled);
+        b.ret(&[result]);
+        let func = b.finish_verified().expect("verified vector intrinsic and reduction");
+
+        assert!(!super::x64_lanes_needed(&func.view(), machine));
+        assert_eq!(super::x64_accepts_vector_pass(&func.view(), machine), native);
+    }
+}
+
 /// Places an `Emitted` record into executable memory on this Apple Silicon host.
 fn load_exec(emitted: Emitted<'static>) -> (Executable, usize) {
     let sealed = seal(emitted).expect("emitted record must seal cleanly");

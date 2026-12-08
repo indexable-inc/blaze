@@ -491,7 +491,7 @@ fn x64_opt_matches_evaluator_across_random_lir_programs() {
 
 /// Native 2-GPR `i128` operations on hardware against the evaluator on the function as built:
 /// `a = x | y << 64`, `b = y | x << 64` (for a shift, `b = y`, taken modulo 128), the result
-/// folded to one `i64` as `lo ^ hi` (a comparison zero-extended).
+/// folded to one `i64` as `lo ^ hi.rotate_left(1)` (a comparison zero-extended).
 #[test]
 fn x64_i128_ops_match_evaluator() {
     use blaze_lir::flags::IntCond;
@@ -519,6 +519,8 @@ fn x64_i128_ops_match_evaluator() {
         Kind::Op(Op::Shl),
         Kind::Op(Op::Lshr),
         Kind::Op(Op::Ashr),
+        Kind::Op(Op::Rotl),
+        Kind::Op(Op::Rotr),
     ];
     let mut pairs = edge_pairs(64);
     for p in [(0, 64), (u64::MAX, 63), (1, 127), (0x8000_0000_0000_0001, 65), (7, 128), (u64::MAX, 200)] {
@@ -543,10 +545,13 @@ fn x64_i128_ops_match_evaluator() {
                 b.convert(Op::Zext, Flags::NONE, Ty::I64, hit)
             }
             Kind::Op(op) => {
-                let amount = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) { wy } else { c };
+                let amount = if matches!(op, Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr) { wy } else { c };
                 let r = b.binary(op, Flags::NONE, a, amount);
+                let lo = b.convert(Op::Trunc, Flags::NONE, Ty::I64, r);
                 let hi = b.binary(Op::Lshr, Flags::NONE, r, sixty_four);
-                let (lo, hi) = (b.convert(Op::Trunc, Flags::NONE, Ty::I64, r), b.convert(Op::Trunc, Flags::NONE, Ty::I64, hi));
+                let hi = b.convert(Op::Trunc, Flags::NONE, Ty::I64, hi);
+                let one = b.iconst(Ty::I64, 1);
+                let hi = b.binary(Op::Rotl, Flags::NONE, hi, one);
                 b.binary(Op::Xor, Flags::NONE, lo, hi)
             }
         };
@@ -569,6 +574,130 @@ fn x64_i128_ops_match_evaluator() {
         }
     }
     with alloc = alloc { pairs.free(); }
+}
+
+#[test]
+fn x64_i128_switch_compares_both_words() {
+    let alloc = test_alloc();
+    let low = 0x0123_4567_89ab_cdef_u64;
+    let high = 0xfedc_ba98_7654_3210_u64;
+    let combined = (u128::from(high) << 64) | u128::from(low);
+    for pass_edge_args in [false, true] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128); 7], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let [entry, default, zero, low_only, high_only, full] =
+            [(); 6].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let live = [(); 6].map(|_| b.param(Ty::I128));
+        let scrutinee = b.param(Ty::I128);
+        // All six earlier pairs are live at the switch when forwarding edge arguments.
+        // They fill the allocator's twelve allocatable SysV registers before the scrutinee.
+        let default_args = if pass_edge_args { live.as_slice() } else { &[] };
+        let full_args = [scrutinee];
+        let full_args = if pass_edge_args { full_args.as_slice() } else { &[] };
+        b.switch(
+            scrutinee,
+            (default, default_args),
+            &[
+                (0, (zero, &[])),
+                (u128::from(low), (low_only, &[])),
+                (u128::from(high) << 64, (high_only, &[])),
+                (combined, (full, full_args)),
+            ],
+        );
+        b.begin(default);
+        let params = pass_edge_args.then(|| [(); 6].map(|_| b.param(Ty::I128)));
+        let mut result = b.iconst(Ty::I64, 90);
+        if let Some(params) = params {
+            for param in params {
+                let part = b.convert(Op::Trunc, Flags::NONE, Ty::I64, param);
+                result = b.binary(Op::Add, Flags::NONE, result, part);
+            }
+        }
+        b.ret(&[result]);
+        for (block, result) in [(zero, 10), (low_only, 20), (high_only, 30)] {
+            b.begin(block);
+            let result = b.iconst(Ty::I64, result);
+            b.ret(&[result]);
+        }
+        b.begin(full);
+        let result = if pass_edge_args {
+            let arg = b.param(Ty::I128);
+            let shift = b.iconst(Ty::I128, 64);
+            let high_arg = b.binary(Op::Lshr, Flags::NONE, arg, shift);
+            b.convert(Op::Trunc, Flags::NONE, Ty::I64, high_arg)
+        } else {
+            b.iconst(Ty::I64, 40)
+        };
+        b.ret(&[result]);
+        let func = b.finish_checked().unwrap();
+        let emitted = super::x86_64::emit_opt_x64(
+            func.view(),
+            &NoNames,
+            super::CallMode::GotSlot,
+            LINUX_X64.features,
+            false,
+            alloc,
+        )
+        .expect("emit the switch with its original CFG");
+        let exec = place_x64(&emitted).expect("place i128 switch");
+        // SAFETY: this is the SysV signature declared in LIR, with `exec` held live.
+        let run: extern "C" fn(u128, u128, u128, u128, u128, u128, u128) -> u64 =
+            unsafe { exec.as_fn() };
+        let miss = if pass_edge_args { 111 } else { 90 };
+        let full_hit = if pass_edge_args { high } else { 40 };
+        for (input, expected) in [
+            (0, 10),
+            (u128::from(low), 20),
+            (u128::from(high) << 64, 30),
+            (combined, full_hit),
+            (combined ^ (1u128 << 96), miss),
+            (combined ^ (1u128 << 32), miss),
+            (1, miss),
+        ] {
+            assert_eq!(
+                run(1, 2, 3, 4, 5, 6, input),
+                expected,
+                "edge args={pass_edge_args}, input={input:#034x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn x64_i128_load_store_across_disp32_limit() {
+    use blaze_lir::builder::MemAttrs;
+
+    let alloc = test_alloc();
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let (src, dst) = (b.param(Ty::PTR), b.param(Ty::PTR));
+    let value = b.load(Ty::I128, Flags::NONE, src, i32::MAX, MemAttrs::aligned(0));
+    b.store(Flags::NONE, value, dst, i32::MAX, MemAttrs::aligned(0));
+    b.ret(&[]);
+    let func = b.finish_checked().unwrap();
+    let emitted = super::x86_64::emit_opt_x64(
+        func.view(),
+        &NoNames,
+        super::CallMode::GotSlot,
+        LINUX_X64.features,
+        false,
+        alloc,
+    )
+    .expect("emit both i128 accesses with maximum signed displacements");
+    let exec = place_x64(&emitted).expect("place i128 copy");
+    // SAFETY: this is the SysV signature declared in LIR, with `exec` held live.
+    let run: extern "C" fn(*const u128, *mut u128) = unsafe { exec.as_fn() };
+    let input = 0xfedc_ba98_7654_3210_0123_4567_89ab_cdef_u128;
+    let mut output = 0_u128;
+    let bias = usize::try_from(i32::MAX).unwrap();
+    // The generated function adds the bias before accessing either address.
+    run((&raw const input).wrapping_byte_sub(bias), (&raw mut output).wrapping_byte_sub(bias));
+    assert_eq!(output, input);
 }
 
 /// `shuffle` of two 128-bit vectors at each lane width, with identity, broadcast, reversed,
