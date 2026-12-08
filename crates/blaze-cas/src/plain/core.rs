@@ -236,57 +236,90 @@ fn tool_base_prefix(name: &str) -> Option<&str> {
 /// [`TOUCH_NS`]) ranks older than its head rewritten by every save, is evicted first, and the
 /// head names records no root keeps (2026-11-28: `blaze test` after `blaze check` in a home
 /// over its budget found the stored answer's pages, and a row's record, gone).
+/// Extracts the shared answer-group prefix of a multi-root answer family member
+/// (`<prefix>.answer`, `<prefix>.reach`, `<prefix>.reach.<shard|delta>`) so sibling answer roots
+/// always share one fate group even when no bare `<prefix>` head root is live (such as legacy
+/// `jit.<cert>.{answer,reach.*}` roots written before the bare head root was pinned).
+fn answer_family_prefix(name: &str) -> Option<&str> {
+    if let Some(prefix) = name.strip_suffix(".answer")
+        && !prefix.is_empty()
+    {
+        return Some(prefix);
+    }
+    if let Some(prefix) = name.strip_suffix(".reach")
+        && !prefix.is_empty()
+    {
+        return Some(prefix);
+    }
+    if let Some(at) = name.find(".reach.")
+        && at > 0
+    {
+        return name.get(..at);
+    }
+    None
+}
+
 fn fate_head<'n>(name: &'n str, live: impl Fn(&str) -> bool) -> &'n str {
-    for (at, byte) in name.bytes().enumerate() {
+    let base = answer_family_prefix(name).unwrap_or(name);
+    for (at, byte) in base.bytes().enumerate() {
         if byte != b'.' {
             continue;
         }
         // `at` is a `.`: a char boundary.
-        if let Some(prefix) = name.get(..at)
+        if let Some(prefix) = base.get(..at)
             && !prefix.is_empty()
             && live(prefix)
         {
             return prefix;
         }
     }
-    name
+    base
 }
 
 /// Whether a root named `name` (not itself in an eviction plan) belongs to a group the plan
-/// evicts: some proper dot-prefix of it is planned ([`fate_head`]: a plan holds a group whole,
-/// head included, so a member of a planned group has its head among the plan's names).
-fn joins_planned(name: &str, planned: impl Fn(&str) -> bool) -> bool {
-    name.bytes().enumerate().any(|(at, byte)| byte == b'.' && name.get(..at).is_some_and(|prefix| !prefix.is_empty() && planned(prefix)))
+/// evicts: some proper dot-prefix of it is planned, or its [`answer_family_prefix`] (or bare head
+/// name) matches a planned root's family ([`fate_head`]: a plan holds a group whole, head included).
+fn joins_planned(name: &str, planned: impl Fn(&str) -> bool, planned_family: impl Fn(&str) -> bool) -> bool {
+    let base = answer_family_prefix(name).unwrap_or(name);
+    if planned_family(base) {
+        return true;
+    }
+    base.bytes().enumerate().any(|(at, byte)| byte == b'.' && base.get(..at).is_some_and(|prefix| !prefix.is_empty() && planned(prefix)))
 }
 
 /// Gives every root of one fate group ([`fate_head`]) the group's latest expiry, so no member
 /// expires while another lives: a member renewed in place keeps its first expiry (no flip
 /// within [`TOUCH_NS`]), up to a day before the head's. Monotone: only lengthens.
 fn share_fate_expiry<A: Allocator>(roots: &mut [Root], alloc: &A) {
-    let mut names: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(roots.len(), alloc);
-    for (at, root) in roots.iter().enumerate() {
-        names.push((root.name.as_str(), at));
-    }
-    names.sort_unstable();
-    let mut heads: blaze_own::Vec<(usize, usize), &A> = blaze_own::Vec::with_capacity_in(names.len(), alloc);
-    for &(name, at) in names.iter() {
-        let head = fate_head(name, |prefix| names.binary_search_by(|(it, _)| (*it).cmp(prefix)).is_ok());
-        let head_at = names.binary_search_by(|(it, _)| (*it).cmp(head)).ok().and_then(|found| names.get(found)).map_or(at, |&(_, it)| it);
-        heads.push((head_at, at));
-    }
-    drop(names);
-    heads.sort_unstable();
-    let mut from = 0usize;
-    while from < heads.len() {
-        let head = heads.get(from).map_or(0, |it| it.0);
-        let to = heads.get(from..).map_or(heads.len(), |rest| from + rest.iter().take_while(|it| it.0 == head).count());
-        let latest = heads.get(from..to).map_or(0, |run| run.iter().filter_map(|&(_, at)| roots.get(at)).map(|root| root.expires_ns).max().unwrap_or(0));
-        for &(_, at) in heads.get(from..to).unwrap_or(&[]) {
-            if let Some(root) = roots.get_mut(at) {
-                root.expires_ns = root.expires_ns.max(latest);
-            }
+    let mut updates: blaze_own::Vec<(usize, u64), &A> = blaze_own::Vec::with_capacity_in(roots.len(), alloc);
+    {
+        let mut names: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(roots.len(), alloc);
+        for (at, root) in roots.iter().enumerate() {
+            names.push((root.name.as_str(), at));
         }
-        from = to.max(from + 1);
+        names.sort_unstable();
+        let mut grouped: blaze_own::Vec<(&str, usize), &A> = blaze_own::Vec::with_capacity_in(names.len(), alloc);
+        for &(name, at) in names.iter() {
+            let group = fate_head(name, |prefix| names.binary_search_by(|(it, _)| (*it).cmp(prefix)).is_ok());
+            grouped.push((group, at));
+        }
+        grouped.sort_unstable();
+        let mut from = 0usize;
+        while from < grouped.len() {
+            let group = grouped.get(from).map_or("", |it| it.0);
+            let to = grouped.get(from..).map_or(grouped.len(), |rest| from + rest.iter().take_while(|it| it.0 == group).count());
+            let run = grouped.get(from..to).unwrap_or(&[]);
+            let latest = run.iter().filter_map(|&(_, at)| roots.get(at)).map(|root| root.expires_ns).max().unwrap_or(0);
+            for &(_, at) in run {
+                updates.push((at, latest));
+            }
+            from = to.max(from + 1);
+        }
+    }
+    for (at, latest) in updates {
+        if let Some(root) = roots.get_mut(at) {
+            root.expires_ns = root.expires_ns.max(latest);
+        }
     }
 }
 
@@ -7410,8 +7443,8 @@ impl<A: Allocator + Clone> Plain<A> {
         blaze_own::Vec<FifoMove, Kept>,
         blaze_own::Vec<usize, Kept>,
     ) {
-        struct FateRow {
-            head: usize,
+        struct FateRow<'a> {
+            group: &'a str,
             idx: usize,
             tier: u8,
         }
@@ -7435,19 +7468,20 @@ impl<A: Allocator + Clone> Plain<A> {
         }
         live.sort_unstable();
         let find = |name: &str| live.binary_search_by(|(it, _)| (*it).cmp(name)).ok().and_then(|at| live.get(at)).map(|&(_, idx)| idx);
-        let mut rows: blaze_own::Vec<FateRow, &A> = blaze_own::Vec::with_capacity_in(order.len(), &self.alloc);
+        let mut rows: blaze_own::Vec<FateRow<'_>, &A> = blaze_own::Vec::with_capacity_in(order.len(), &self.alloc);
         for &(idx, tier, _) in order.iter() {
             let Some(root) = roots.get(idx) else { continue };
-            let head = if split { idx } else { find(fate_head(root.name.as_str(), |prefix| find(prefix).is_some())).unwrap_or(idx) };
-            rows.push(FateRow { head, idx, tier });
+            let group = if split { root.name.as_str() } else { fate_head(root.name.as_str(), |prefix| find(prefix).is_some()) };
+            rows.push(FateRow { group, idx, tier });
         }
-        rows.sort_unstable_by_key(|row| (row.head, row.idx));
+        rows.sort_unstable_by(|a, b| a.group.cmp(b.group).then_with(|| a.idx.cmp(&b.idx)));
         let mut groups = blaze_own::Vec::new_in(&self.alloc);
         let mut from = 0usize;
         while from < rows.len() {
-            let head = rows.get(from).map_or(0, |row| row.head);
-            let to = rows.get(from..).map_or(rows.len(), |rest| from + rest.iter().take_while(|row| row.head == head).count());
+            let group = rows.get(from).map_or("", |row| row.group);
+            let to = rows.get(from..).map_or(rows.len(), |rest| from + rest.iter().take_while(|row| row.group == group).count());
             let run = rows.get(from..to).unwrap_or(&[]);
+            let head = find(group).unwrap_or_else(|| run.first().map_or(0, |row| row.idx));
             let tier = if run.iter().any(|row| row.tier == KEEP_TIER_DANGLING) {
                 KEEP_TIER_DANGLING
             } else if run.iter().any(|row| row.tier == KEEP_TIER_PROTECTED) {
@@ -9294,7 +9328,18 @@ impl<A: Allocator + Clone> Plain<A> {
                         && (it.generation != edit.generation || it.fifo != edit.old)))
                     // A root set since the plan that joins a group it evicts ([`fate_head`]):
                     // evicting the rest would leave it naming what the group's head held.
-                    || (!split_fates && m.roots.iter().any(|it| !plan.contains(&it.name) && joins_planned(&it.name, |prefix| plan.contains(prefix))))
+                    || (!split_fates && m.roots.iter().any(|it| {
+                        !plan.contains(&it.name)
+                            && joins_planned(
+                                &it.name,
+                                |prefix| plan.contains(prefix),
+                                |family| {
+                                    plan.iter().any(|(planned_name, _)| {
+                                        planned_name == family || answer_family_prefix(planned_name) == Some(family)
+                                    })
+                                },
+                            )
+                    }))
             });
             if roots_conflict || evict_conflict || candidates.iter().any(|id| !m.segments.iter().any(|it| it.id == *id && it.local && Some((it.generation, it.touched)) == planned(id))) {
                 if copy.is_some_and(|id| {

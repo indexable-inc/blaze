@@ -1,7 +1,11 @@
 //! Engine answer publication and collection share a real CAS on a simulated filesystem.
 
 use super::*;
-use crate::engine_check::{EngineCheckError, IGNORE_STORED_HEAD_MISSING, StoredRecovery, missing_carried_save_payload};
+use crate::engine_check::{
+    EngineCheckError, IGNORE_STORED_HEAD_MISSING, IGNORE_STORED_START_PAGE_MISSING, StoredRecovery,
+    missing_carried_save_payload, pin_jit_cert_roots,
+};
+use crate::engine_run_answer::Records as RunAnswerRecords;
 use crate::engine_seeds::{HeadEntry, HeadReadFault, HeadSource, RequestTable};
 use crate::store::{CommandLent, Home, HomeRoot};
 use blaze_cas::plain::{CommitDurability, Liveness, Settings};
@@ -373,4 +377,244 @@ fn multi_hop_engine_answer_oracle_rejects_missing_payload_edges() {
 #[test]
 fn multi_hop_engine_answer_oracle_rejects_disabled_stored_head_recovery() {
     control(GC_CASES, Plant::None, Plant::IgnoreMissingStoredHead, "stored head recovery did not exclude", history);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UnitGraphPlant {
+    None,
+    SplitJitReach,
+    IgnoreMissingStartPage,
+}
+
+points! {
+    enum UnitGraphGcPoint {
+        CutAfterJitStaging,
+        CutAfterJitCommit,
+        JitPinSurvivedGc,
+        StartPageRecoveredSkipOwn,
+        StartPageRecoveredFresh,
+    }
+}
+
+const UNIT_GRAPH_GC_CASES: Config = Config::cases(16).must_reach_points(<UnitGraphGcPoint as Point>::IDS);
+
+fn unit_graph_kept<'a>(serial: Gen, tools: &Tools, graph_key: Key, alloc: SharedAlloc<'a>) -> Kept<'a> {
+    let mut kept = Kept::new_in(alloc);
+    kept.answer.serial = serial;
+    let graph = Name::unit_graph();
+    let file = Name::new(Kind::FileItems, ContentId::of("unit-graph-dst-file", &serial.0.to_le_bytes()));
+    kept.answer.rows.insert(graph, Row {
+        key: tools.key(graph, &graph.subject),
+        phase: Phase::new(Stage::Units, 0),
+        file,
+        source: graph.subject,
+        out: graph_key.0,
+        serial,
+        defines: blaze_own::Vec::new_in(alloc),
+        reads: blaze_own::Vec::new_in(alloc),
+        by_cell: blaze_own::Vec::new_in(alloc),
+        findings: 0,
+        inline: false,
+        failed: false,
+    });
+    kept.records.insert(graph, graph_key);
+    kept.causes.insert(graph, (serial, Cause::New));
+    let mut tasks = blaze_own::Vec::new_in(alloc);
+    tasks.push(graph);
+    kept.answer.by_file.insert(file, tasks);
+    kept
+}
+
+fn unit_graph_gc_history(tape: &Tape, plant: UnitGraphPlant) -> Result<(), Broke> {
+    let io = Io::simulated(SimWorld::new(tape.below(1 << 20, "unit graph world seed"), Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
+    let fs = io.need_fs().expect("fs");
+    let clock = io.need_clock().expect("clock");
+    let err = io.need_err().expect("err");
+    let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/unit-graph-gc-dst"))).expect("home");
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.shared();
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let settings = Settings { max_store_bytes: Some(256 << 10), durable: true, ..Settings::default() };
+    let open = |nonce| {
+        let lent = home.open_store_with_liveness(&settings, crate::store::Facts { boot: Some(1), nonce }, Liveness::Reached, heap.alloc())
+            .expect("open real CAS");
+        lent.set_commit_durability(CommitDurability::Full);
+        lent
+    };
+    let tools = Tools([Tool(ContentId([41; 32])); blaze_drive::key::KINDS]);
+    let toolchain = blaze_toolchain::ToolchainId([2; 32]);
+    let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+    let rows = Rows::new_in(frame);
+    let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame)
+        .expect("journal");
+    let lines = crate::engine_lines::Lines::new_in(alloc).record();
+    let save = |lent: &CommandLent, name, kept: &Kept<'_>| {
+        let mut store = CommandStore::new(&cx, lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer");
+        save_edit(&cx, &mut store, lent, name, toolchain, target, &tools, kept,
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip)
+    };
+
+    let graph_name = Name::unit_graph();
+    let graph_a_key = Key(ContentId::of("unit graph dst payload a", b"v1"));
+    let graph_b_key = Key(ContentId::of("unit graph dst payload b", b"v2"));
+    let kept_a = unit_graph_kept(Gen(1), &tools, graph_a_key, alloc);
+    let kept_b = unit_graph_kept(Gen(2), &tools, graph_b_key, alloc);
+
+    let cert_a = {
+        let writer = open(10);
+        writer.release_lease();
+        let mut store = CommandStore::new(&cx, &writer, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer");
+        let bytes_a = blaze_drive::record::write_plain(graph_name, graph_name.subject, graph_a_key.0, &[], &[], alloc.into());
+        store.put(&cx, graph_a_key, &bytes_a).expect("put unit graph a");
+        let padding = [0x5Au8; 48 << 10];
+        store.put(&cx, blaze_drive::key::content_key(&padding), &padding).expect("put dead padding");
+        drop(store);
+        let saved_a = save(&writer, "stable", &kept_a).expect("save stable");
+        writer.commit().expect("commit stable answer");
+
+        // Pin `saved_a` via `pin_jit_cert_roots` and crash either before or after commit.
+        let pinner = open(11);
+        pinner.release_lease();
+        pin_jit_cert_roots(&pinner, Some("stable"), saved_a.root.0, frame).expect("pin jit cert roots");
+        let cut_after_commit = tape.coin("commit jit pin before mid-run crash");
+        if cut_after_commit {
+            pinner.commit().expect("commit jit cert roots");
+            assert!(io.crash());
+            tape.reach(UnitGraphGcPoint::CutAfterJitCommit);
+        } else {
+            assert!(pinner.has_pending_roots());
+            assert!(io.crash());
+            tape.reach(UnitGraphGcPoint::CutAfterJitStaging);
+        }
+        saved_a.root
+    };
+
+    // After crash recovery: if the cut landed before commit, re-pin cleanly now.
+    let jit_prefix = format!("jit.{}", blaze_hex::Hex(&cert_a.0.0[..8]));
+    let jit_answer = format!("{jit_prefix}.{ANSWER_ROOT}");
+    let jit_reach = format!("{jit_prefix}.{REACH_ROOT}");
+    {
+        let post = open(12);
+        post.release_lease();
+        if post.root_named(&jit_answer).is_none() {
+            pin_jit_cert_roots(&post, Some("stable"), cert_a.0, frame).expect("re-pin after crash");
+        }
+        // Unroot `"stable"` so ONLY `jit.<cert>*` keeps `cert_a`'s `UnitGraph` page alive.
+        for (name, _) in post.roots() {
+            if name.as_str() == "stable" || name.as_str().starts_with("stable.") {
+                post.unroot(name.as_str());
+            }
+        }
+        if plant == UnitGraphPlant::SplitJitReach {
+            post.unroot(&jit_prefix);
+            post.unroot(&jit_reach);
+        }
+        post.commit().expect("commit post-crash roots");
+        post.set_cap(tape.tiny_cap(24u64, 40, "unit graph GC budget in KiB") << 10);
+        let _ = post.compact_foreground(32).expect("compact under tiny cap");
+
+        // Oracle 1: `jit.<cert>` fate group must never split (all three roots share one fate).
+        let ans_live = post.root_named(&jit_answer).is_some();
+        let reach_live = post.root_named(&jit_reach).is_some();
+        let head_live = post.root_named(&jit_prefix).is_some();
+        if head_live != ans_live || ans_live != reach_live {
+            return Err(Broke::Oracle(format!(
+                "jit cert fate group split: head={head_live} answer={ans_live} reach={reach_live}"
+            )));
+        }
+        if ans_live {
+            let root_a = open_root_from_lent(&post, cert_a, alloc).expect("read cert_a root")
+                .map_err(|why| Broke::Oracle(format!("live jit cert root unreadable: {why:?}")))?;
+            let snap_a = post.snapshot_in(alloc).expect("snapshot");
+            let headers_a = pages::Headers::Absent { since: Gen(0) };
+            let stored_a = Stored::new(&root_a, &snap_a, &headers_a, pages::Check::Store, alloc);
+            let got = RunAnswerRecords::record(&stored_a, graph_name)
+                .map_err(|why| Broke::Oracle(format!("live jit cert UnitGraph page refused: {why}")))?;
+            if got != Some(graph_a_key) {
+                return Err(Broke::Oracle(format!("live jit cert UnitGraph key mismatch: {got:?}")));
+            }
+            tape.reach(UnitGraphGcPoint::JitPinSurvivedGc);
+        }
+    }
+
+    // Oracle 2: Save `"evictable"` in its own segment, hold its root directory, then unroot and
+    // compact so its `UnitGraph` page is swept from the store; reading `UnitGraph` via
+    // `engine_run_answer::Records` fails with `PagesError::Missing`, which wraps into
+    // `EngineCheckError::StartPage` and MUST recover cleanly via `StoredRecovery`
+    // (`Normal -> SkipOwn { exclude } -> Fresh`).
+    let (ptr_b_key, root_b_key) = {
+        let writer_b = open(13);
+        writer_b.release_lease();
+        let mut store = CommandStore::new(&cx, &writer_b, false, 0, None, clock.clone(), &err, erased.handle()).expect("writer b");
+        let bytes_b = blaze_drive::record::write_plain(graph_name, graph_name.subject, graph_b_key.0, &[], &[], alloc.into());
+        store.put(&cx, graph_b_key, &bytes_b).expect("put unit graph b");
+        let pad_b = [0xA5u8; 48 << 10];
+        store.put(&cx, blaze_drive::key::content_key(&pad_b), &pad_b).expect("put evictable padding");
+        drop(store);
+        let saved_b = save(&writer_b, "evictable", &kept_b).expect("save evictable");
+        writer_b.commit().expect("commit evictable");
+        (saved_b.pointer_key, saved_b.root)
+    };
+    let reader = open(14);
+    reader.release_lease();
+    let root_b = open_root_from_lent(&reader, root_b_key, alloc).expect("read root_b").expect("root_b");
+    {
+        let gc = open(15);
+        gc.release_lease();
+        for (name, _) in gc.roots() {
+            if name.as_str() == "evictable" || name.as_str().starts_with("evictable.") {
+                gc.unroot(name.as_str());
+            }
+        }
+        gc.commit().expect("unroot evictable");
+        gc.set_cap(tape.tiny_cap(16u64, 32, "evictable GC cap in KiB") << 10);
+        let _ = gc.compact_foreground(32).expect("sweep evictable");
+    }
+    let after = open(16);
+    after.release_lease();
+    let snap_b = after.snapshot_in(alloc).expect("post-gc snapshot");
+    let headers_b = pages::Headers::Absent { since: Gen(0) };
+    let stored_b = Stored::new(&root_b, &snap_b, &headers_b, pages::Check::Store, alloc);
+    let page_err = RunAnswerRecords::record(&stored_b, graph_name)
+        .expect_err("evicted UnitGraph page must report PagesError::Missing");
+    if !matches!(page_err, PagesError::Missing { .. }) {
+        return Err(Broke::Oracle(format!("expected PagesError::Missing for evicted UnitGraph page, got {page_err:?}")));
+    }
+    let start_err: CliError = EngineCheckError::StartPage {
+        name: graph_name,
+        why: blaze_engine::last::LastError::Pages(page_err),
+    }.into();
+    let prev_flag = IGNORE_STORED_START_PAGE_MISSING.replace(plant == UnitGraphPlant::IgnoreMissingStartPage);
+    let first = StoredRecovery::Normal.after_missing(&start_err, Some((ptr_b_key, false)), true);
+    let second = StoredRecovery::SkipOwn { exclude: ptr_b_key }.after_missing(&start_err, Some((ptr_b_key, false)), true);
+    IGNORE_STORED_START_PAGE_MISSING.set(prev_flag);
+    bstd::error::ignored(start_err, CheckedRefusal);
+    if !matches!(first, Some((StoredRecovery::SkipOwn { exclude }, Unreadable::Pages(PagesError::Missing { .. }))) if exclude == ptr_b_key) {
+        return Err(Broke::Oracle(format!("StartPage missing page did not recover to SkipOwn: {first:?}")));
+    }
+    tape.reach(UnitGraphGcPoint::StartPageRecoveredSkipOwn);
+    if !matches!(second, Some((StoredRecovery::Fresh, Unreadable::Pages(PagesError::Missing { .. })))) {
+        return Err(Broke::Oracle(format!("StartPage missing page did not escalate to Fresh: {second:?}")));
+    }
+    tape.reach(UnitGraphGcPoint::StartPageRecoveredFresh);
+    Ok(())
+}
+
+#[test]
+fn unit_graph_stored_answer_survives_jit_gc_and_recovers_missing_start_page() {
+    check(UNIT_GRAPH_GC_CASES, |tape| unit_graph_gc_history(tape, UnitGraphPlant::None));
+}
+
+#[test]
+fn unit_graph_oracle_rejects_split_jit_reach() {
+    control(UNIT_GRAPH_GC_CASES, UnitGraphPlant::None, UnitGraphPlant::SplitJitReach, "jit cert fate group split", unit_graph_gc_history);
+}
+
+#[test]
+fn unit_graph_oracle_rejects_disabled_start_page_recovery() {
+    control(UNIT_GRAPH_GC_CASES, UnitGraphPlant::None, UnitGraphPlant::IgnoreMissingStartPage, "StartPage missing page did not recover", unit_graph_gc_history);
 }
