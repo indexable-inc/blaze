@@ -8,6 +8,7 @@ use blaze_emit::opt::direct_isel::{
     DirectFastIselSink, DirectIselError, DirectIselStats, cold_direct_op,
 };
 use blaze_emit::opt::misel::{MIseOpts, MIseStats, emit_mfunc_ssa_a64};
+use blaze_ids::Hasher;
 use blaze_lir::builder::{FuncSink, LirSink, Sink};
 use blaze_lir::func::{Conv, FnAttrs, LirTables, LirTablesView, NONE, SigRec, SlotId, SlotRec};
 use blaze_lir::op::{Field, Layout};
@@ -20,7 +21,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 use blaze_tier::record::{FormError, Sealed, encode, seal};
 pub use blaze_tier::Names;
-use blaze_tier::{Arch, CallClobbers, Machine, TierError};
+use blaze_tier::{Arch, CallClobbers, Machine, Named, Outside, RoutinePlaces, TierError};
 
 use crate::lower_stage_b::{
     StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB, lower_stage_a_to_sink_in,
@@ -40,6 +41,8 @@ pub enum SinkBridgeError {
     Machine(TierError),
     Record(FormError),
     UnsupportedMachine(Machine),
+    OutlinedInternalFastCalls,
+    OutlinedHelpersRequireBundle,
     PointerWidth(u32),
     SinkBlock { expected: Block, actual: Block },
     SinkSlot { expected: SlotId, actual: SlotId },
@@ -391,12 +394,34 @@ pub struct ColdStageBEmission<'a> {
     pub stats: DirectIselStats,
 }
 
+pub struct OutlinedCodeRecord<'a> {
+    pub kind: crate::opt::OutlinedKind,
+    /// The helper's link name, carried by the tier's `Named::Symbol` variant.
+    pub symbol: Named<'static>,
+    pub record: Sealed<'a>,
+    place: u32,
+}
+
 pub struct HotStageBEmission<'a> {
     pub record: Sealed<'a>,
+    /// Bind these records by symbol when placing the primary record.
+    pub outlined_records: Vec<OutlinedCodeRecord<'a>>,
     pub clobbers: CallClobbers,
     pub aegraph_stats: AegraphStats,
     pub stage_b_opt_stats: crate::opt::StageBOptStats,
     pub machine_stats: MIseStats,
+}
+
+impl<'a> HotStageBEmission<'a> {
+    /// Releases the emission and all of its helper records.
+    pub fn drop_with(self, alloc: Alloc<'a>) {
+        drop_outlined_records(self.outlined_records, alloc);
+    }
+}
+
+fn drop_outlined_records(mut records: Vec<OutlinedCodeRecord<'_>>, alloc: Alloc<'_>) {
+    records.clear();
+    records.drop_with(alloc);
 }
 
 pub enum StageBEmission<'a> {
@@ -412,8 +437,21 @@ impl<'a> StageBEmission<'a> {
         }
     }
 
-    pub fn encode_bzcode10(&self, out: &mut AVec<'_, u8>) {
+    /// Releases the emission and any outlined helper records.
+    pub fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Hot(hot) => hot.drop_with(alloc),
+            Self::Cold(_) => {}
+        }
+    }
+
+    /// Encodes a standalone record. Emissions with helpers require symbol binding.
+    pub fn encode_bzcode10(&self, out: &mut AVec<'_, u8>) -> Result<(), SinkBridgeError> {
+        if matches!(self, Self::Hot(hot) if !hot.outlined_records.is_empty()) {
+            return Err(SinkBridgeError::OutlinedHelpersRequireBundle);
+        }
         encode(self.record(), out);
+        Ok(())
     }
 }
 
@@ -857,7 +895,7 @@ fn optimize_stage_b<'a>(
     air: &impl AirLirStream,
     arch: Arch,
     alloc: Alloc<'a>,
-) -> Result<(Func<Alloc<'a>>, AegraphStats, crate::opt::StageBOptStats), SinkBridgeError> {
+) -> Result<(crate::opt::StageBOptOutput<'a>, AegraphStats), SinkBridgeError> {
     let materialized;
     let view = if let Some(verified) = air.verified_lir() {
         verified.view()
@@ -869,7 +907,27 @@ fn optimize_stage_b<'a>(
         .map_err(SinkBridgeError::Simplify)?;
     let stage_b = crate::opt::optimize_stage_b_default(optimized.func.view(), arch, alloc)
         .map_err(SinkBridgeError::StageBOpt)?;
-    Ok((stage_b.func, optimized.stats, stage_b.stats))
+    Ok((stage_b, optimized.stats))
+}
+
+struct OutlinedNames<'n> {
+    names: &'n dyn Names,
+    records: &'n [OutlinedCodeRecord<'n>],
+}
+
+impl Names for OutlinedNames<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        if let Outside::Func(place) = of
+            && let Some(helper) = self.records.iter().find(|helper| helper.place == place)
+        {
+            return Some(helper.symbol);
+        }
+        self.names.name(of)
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        self.names.routines()
+    }
 }
 
 pub fn emit_stage_b_hot_func_sink<'a>(
@@ -879,14 +937,77 @@ pub fn emit_stage_b_hot_func_sink<'a>(
     alloc: Alloc<'a>,
 ) -> Result<HotStageBEmission<'a>, SinkBridgeError> {
     check_machine(air, opts.machine)?;
-    let (func, aegraph_stats, stage_b_opt_stats) =
-        optimize_stage_b(air, opts.machine.arch, alloc)?;
+    let (stage_b, aegraph_stats) = optimize_stage_b(air, opts.machine.arch, alloc)?;
+    let crate::opt::StageBOptOutput { func, stats: stage_b_opt_stats, outlined_helpers, .. } = stage_b;
+    let outlined_helpers = LinearGuard::new(
+        outlined_helpers,
+        |helpers| crate::opt::drop_outlined_helpers(helpers, alloc),
+    );
     let verified = verify_in(func.view(), alloc).map_err(SinkBridgeError::Verify)?;
     opts.fast_mode = false;
+    let mut outlined_records = LinearGuard::new(
+        with alloc = alloc { Vec::new() },
+        |records| drop_outlined_records(records, alloc),
+    );
+    if !outlined_helpers.is_empty() {
+        // Outlining changes instruction indices in both the primary body and its helpers.
+        if !opts.internal_fast_calls.is_empty() {
+            return Err(SinkBridgeError::OutlinedInternalFastCalls);
+        }
+        opts.call_clobbers = &[];
+        let helper_opts = MIseOpts { internal_fast: false, ..opts };
+        let mut bytes = AVec::new_in(alloc);
+        // The tier exposes the symbol through its record API, while its type lives
+        // in blaze-code. Use an inferred symbol and replace its bytes with the digest.
+        let mut symbol_record = blaze_tier::Emitted::new_in(alloc);
+        let seed = symbol_record.outside("blaze-air/outlined-helper");
+        let mut link_symbol = symbol_record.targets[seed as usize].symbol;
+        for helper in outlined_helpers.as_slice() {
+            // The outlining pass excludes calls to synthesized helpers from extracted regions.
+            let body = verify_in(helper.func.view(), alloc).map_err(SinkBridgeError::Verify)?;
+            let (emitted, _, _) = emit_mfunc_ssa_a64(body, names, helper_opts, alloc)
+                .map_err(SinkBridgeError::Machine)?;
+            let record = seal(emitted).map_err(SinkBridgeError::Record)?;
+            let mut symbol = Hasher::new("blaze-air/outlined-helper");
+            symbol.update(&helper.ref_id.0.to_le_bytes());
+            match helper.kind {
+                crate::opt::OutlinedKind::FastPathSlow => {
+                    symbol.update(&[0]);
+                }
+                crate::opt::OutlinedKind::SeseCold(index) => {
+                    symbol.update(&[1]).update(&index.to_le_bytes());
+                }
+            }
+            // RefIds are local to a function. Include the canonical record so distinct
+            // helper bodies and external bindings cannot share a symbol by construction.
+            bytes.clear();
+            encode(&record, &mut bytes);
+            symbol.update(bytes.as_slice());
+            link_symbol.0 = symbol.finish().0;
+            let place = func.refs[helper.ref_id.index()].place;
+            with alloc = alloc {
+                outlined_records.push(OutlinedCodeRecord {
+                    kind: helper.kind,
+                    symbol: Named::Symbol(link_symbol),
+                    record,
+                    place,
+                });
+            }
+        }
+    }
+    let outlined_names = OutlinedNames { names, records: outlined_records.as_slice() };
+    let names = if outlined_records.is_empty() { names } else { &outlined_names };
     let (emitted, clobbers, machine_stats) = emit_mfunc_ssa_a64(verified, names, opts, alloc)
         .map_err(SinkBridgeError::Machine)?;
     let record = seal(emitted).map_err(SinkBridgeError::Record)?;
-    Ok(HotStageBEmission { record, clobbers, aegraph_stats, stage_b_opt_stats, machine_stats })
+    Ok(HotStageBEmission {
+        record,
+        outlined_records: LinearGuard::dismiss(outlined_records),
+        clobbers,
+        aegraph_stats,
+        stage_b_opt_stats,
+        machine_stats,
+    })
 }
 
 pub fn emit_stage_b_to_tier<'a>(
@@ -926,7 +1047,7 @@ mod tests {
     use blaze_lir::func::{Conv, RefKind, SlotKind};
     use blaze_own::testing::heap;
     use blaze_sim::{Broken, Config, Planted, Tape};
-    use blaze_tier::{Named, Os, Outside, RoutinePlaces};
+    use blaze_tier::Os;
 
     struct FixtureNames;
 
@@ -1213,12 +1334,13 @@ mod tests {
 
         for emission in [&cold, &hot] {
             let mut bytes = AVec::new_in(alloc);
-            emission.encode_bzcode10(&mut bytes);
+            emission.encode_bzcode10(&mut bytes).expect("encode standalone record");
             let reopened = blaze_tier::record::read(&bytes).expect("open emitted bzcode10");
             assert_eq!(reopened.code(), &*emission.record().record().code);
         }
-        let (optimized, _, _) =
+        let (optimized, _) =
             optimize_stage_b(&verified, MACHINE.arch, alloc).expect("optimize XOR fixture");
+        let optimized = optimized.drop_helpers_with(alloc);
 
         let rich = rich_fixture(alloc);
         assert!(rich.stats().ssa_promoted_locals > 0);
@@ -1294,6 +1416,9 @@ mod tests {
             }
             Ok(())
         });
+        hot.drop_with(alloc);
+        cold.drop_with(alloc);
+        rich_hot.drop_with(alloc);
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

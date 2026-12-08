@@ -15,6 +15,8 @@ pub enum Plant {
     WrongElfMachine,
     /// The x86-64 ELF writer emits AArch64 dynamic relocation codes in `.rela.dyn`.
     WrongElfRelocArch,
+    /// Reloc-normalized ICF skips checking relocation target equivalence, folding functions that call/reference different targets.
+    MergeNonIdenticalIcf,
 }
 
 #[cfg(test)]
