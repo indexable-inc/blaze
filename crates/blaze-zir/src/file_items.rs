@@ -33,6 +33,7 @@ pub use crate::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use assembly::Assembled;
 pub use blaze_ids::ContentId;
 pub use chain::{CHAIN_DOMAIN, chain_at, chain_digest, head_of, item_chain};
+pub(crate) use chain::file_chain;
 pub use parser::{Extensions, SyntaxKind};
 pub(crate) use walk::rows::copy_rendered_tokens;
 pub(crate) use walk::rows::project;

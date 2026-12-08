@@ -163,12 +163,18 @@ impl FileSurface<'_> {
 }
 
 /// The key of a text's surface record (rule 65, from text, before the work): the crate's root,
-/// the text, and each body's range and module.
+/// followed by the bytes and module of each body in order.
 pub fn surface_key(root: ItemKey, text: &str, bodies: &[BodyAt]) -> ContentId {
-    let mut h = Hasher::new("blaze-scope surface record 1");
-    h.update(&root.0.0).update(&u64::try_from(text.len()).unwrap_or(u64::MAX).to_le_bytes()).update(text.as_bytes());
+    let mut h = Hasher::new("blaze-scope surface record 2");
+    h.update(&root.0.0).update(&(bodies.len() as u64).to_le_bytes());
     for b in bodies {
-        h.update(&b.range.start.to_le_bytes()).update(&b.range.end.to_le_bytes()).update(&b.module.0.0);
+        h.update(&b.module.0.0);
+        if let Some(own) = text.get(b.range.start as usize..b.range.end as usize) {
+            h.update(&[1]).update(&(own.len() as u64).to_le_bytes()).update(own.as_bytes());
+        } else {
+            // An unreadable range is part of the resulting diagnostic.
+            h.update(&[0]).update(&b.range.start.to_le_bytes()).update(&b.range.end.to_le_bytes());
+        }
     }
     h.finish()
 }
@@ -711,12 +717,28 @@ mod tests {
     use blaze_id::{ContentId, ItemKey};
     use blaze_surface::{Namespace, PathKind, Range};
 
-    use super::{BodyAt, BodyNames, FileSurface, Plant, SurfaceWhy, file_surface};
+    use super::{BodyAt, BodyNames, FileSurface, Plant, SurfaceWhy, file_surface, surface_key};
     use crate::macro_effect::EffectNames;
     use crate::task::{MacroBody, MacroSrc};
 
     fn key(name: &str) -> ItemKey {
         ItemKey(ContentId::of("a surface test key", name.as_bytes()))
+    }
+
+    #[test]
+    fn surface_key_tracks_body_text_across_source_shifts() {
+        let root = key("root");
+        let body = "{ impl Trait for Type {} }";
+        let original = std::format!("fn f() {body}");
+        let shifted = std::format!("{}// preceding comment\n{original}", "\n".repeat(100));
+        let edited = shifted.replace("Type", "Next");
+        let keyed = |text: &str| {
+            let start = text.find('{').expect("body start") as u32;
+            let body = BodyAt { range: Range::new(start, text.len() as u32), module: root };
+            surface_key(root, text, &[body])
+        };
+        assert_eq!(keyed(&original), keyed(&shifted));
+        assert_ne!(keyed(&original), keyed(&edited));
     }
 
     /// Two crates' finished names: `dep` (`format!`, an expression; `emits_impl!`, whose

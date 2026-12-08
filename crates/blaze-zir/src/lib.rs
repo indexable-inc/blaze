@@ -22,6 +22,7 @@ pub mod body_paths;
 mod bp_tree;
 mod expand;
 pub mod file_items;
+pub mod fingerprint;
 mod header;
 mod lower;
 pub mod names_digest;
@@ -41,6 +42,10 @@ pub use expand::{ExpansionInput, RenderedItems};
 pub use file_items::{
     Assembled, ByBytes, ByTokens, CHAIN_DOMAIN, Children, Feed, TokenEntry, TokenOutline,
     TokenOutlineRefused, chain_at, chain_digest, head_of, item_chain, outline_token_record,
+};
+pub use fingerprint::{
+    CutoffPlan, EarlyCutoffStats, FingerprintPolicy, ItemBodyHash, ItemCutoff, ItemDecision,
+    ItemFingerprint, ItemIdentityKey, ItemSigHash, SpanMap, SpanMapView,
 };
 pub use header::{
     GenericsError, HeaderError, ImplHeader, declared_lifetimes, impl_header, impl_may_dangle_params,
