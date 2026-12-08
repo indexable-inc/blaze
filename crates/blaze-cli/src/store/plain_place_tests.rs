@@ -539,7 +539,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
 /// fate group. A successful close preserves all of V2 and every payload through reboot.
 #[test]
 fn bounded_flushes_recover_the_whole_answer_fate_group() {
-    blaze_sim::check(SimConfig::cases(16).must_reach_points(FlushPoint::IDS), |tape| {
+    blaze_sim::check(SimConfig::cases(16).must_reach_points(FlushPoint::IDS), |tape| -> Result<(), Broken<FlushBroken>> {
         for end in [FlushEnd::PowerCut, FlushEnd::TornLogOnNoSpace, FlushEnd::Completed] {
             flush_history(tape, PlacePlant::None, end)?;
         }

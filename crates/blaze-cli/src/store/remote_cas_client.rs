@@ -3005,7 +3005,8 @@ pub(crate) mod tests {
                 self.post_reconcile_calls += 1;
                 self.last_reconcile_url.clear();
                 let _ = self.last_reconcile_url.try_push_str(url);
-                let erased = Erased::new(alloc.alloc());
+                let out_alloc = alloc;
+                let erased = Erased::new(out_alloc.alloc());
                 let cap_alloc = erased.handle();
                 return with alloc = cap_alloc {
                     let delta_error = |error| {
@@ -3049,7 +3050,7 @@ pub(crate) mod tests {
                         encode_iblt_message(&response).map_err(delta_error)?,
                         |bytes: Vec<u8>| bytes.drop_with(cap_alloc),
                     );
-                    out_buf.try_extend_from_slice(alloc, wire.as_slice())
+                    out_buf.try_extend_from_slice(out_alloc, wire.as_slice())
                         .map_err(|_| RemoteCasClientError::AllocFailure)
                 };
             }

@@ -279,11 +279,11 @@ fn read_generations(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<Option<Vec<Gen
         };
         let value = bstd::json::read_in(line, bstd::json::Limits::SHIPPED, alloc)
             .map_err(|e| invalid(e.to_string()))?;
-        let gen = GenerationRecord::from_json(&value).map_err(|e| invalid(String::from(e)))?;
-        if gens.last().is_some_and(|last: &GenerationRecord| last.gen_id >= gen.gen_id) {
+        let generation = GenerationRecord::from_json(&value).map_err(|e| invalid(String::from(e)))?;
+        if gens.last().is_some_and(|last: &GenerationRecord| last.gen_id >= generation.gen_id) {
             return Err(invalid(String::from("generation IDs must be strictly increasing")));
         }
-        gens.push(gen);
+        gens.push(generation);
     }
     Ok(Some(gens))
 }
@@ -297,10 +297,10 @@ fn resolve_selector<'a>(gens: &'a [GenerationRecord], selector: &str) -> Result<
     let missing = || BinShelfError::GenerationNotFound(String::from(selector));
     if let Some(explicit) = selector.strip_prefix('#') {
         let id = explicit.parse::<core::num::NonZeroU64>().map_err(|_| missing())?;
-        return gens.iter().find(|gen| gen.gen_id == id.get()).ok_or_else(missing);
+        return gens.iter().find(|generation| generation.gen_id == id.get()).ok_or_else(missing);
     }
     if let Ok(id) = selector.parse::<core::num::NonZeroU64>()
-        && let Some(found) = gens.iter().find(|gen| gen.gen_id == id.get())
+        && let Some(found) = gens.iter().find(|generation| generation.gen_id == id.get())
     {
         return Ok(found);
     }
@@ -308,22 +308,22 @@ fn resolve_selector<'a>(gens: &'a [GenerationRecord], selector: &str) -> Result<
         return Err(missing());
     }
     let lower = selector.to_ascii_lowercase();
-    let mut matches: Vec<_> = gens.iter().filter(|gen| {
-        gen.binary_blake3.starts_with(&lower) || gen.src_rev.starts_with(selector)
+    let mut matches: Vec<_> = gens.iter().filter(|generation| {
+        generation.binary_blake3.starts_with(&lower) || generation.src_rev.starts_with(selector)
     }).collect();
-    matches.sort_unstable_by_key(|gen| gen.gen_id);
+    matches.sort_unstable_by_key(|generation| generation.gen_id);
     let latest = matches.last().copied().ok_or_else(missing)?;
-    if matches.iter().any(|gen| gen.short_hash != latest.short_hash) {
+    if matches.iter().any(|generation| generation.short_hash != latest.short_hash) {
         return Err(BinShelfError::AmbiguousSelector {
             selector: String::from(selector),
-            matches: matches.iter().map(|gen| std::format!("#{} ({})", gen.gen_id, gen.hash())).collect(),
+            matches: matches.iter().map(|generation| std::format!("#{} ({})", generation.gen_id, generation.hash())).collect(),
         });
     }
     Ok(latest)
 }
 
 fn latest_for_hash<'a>(gens: &'a [GenerationRecord], hash: &ShortHash) -> Option<&'a GenerationRecord> {
-    gens.iter().filter(|gen| &gen.short_hash == hash).max_by_key(|gen| gen.gen_id)
+    gens.iter().filter(|generation| &generation.short_hash == hash).max_by_key(|generation| generation.gen_id)
 }
 
 fn select_rollback_target<'a>(
@@ -331,9 +331,9 @@ fn select_rollback_target<'a>(
     current_hash: Option<&ShortHash>,
 ) -> Result<&'a GenerationRecord, BinShelfError> {
     let active = current_hash.and_then(|hash| latest_for_hash(gens, hash));
-    gens.iter().filter(|gen| {
-        gen.verified && Some(&gen.short_hash) != current_hash && active.is_none_or(|a| gen.gen_id < a.gen_id)
-    }).max_by_key(|gen| gen.gen_id).ok_or(BinShelfError::NoRollbackTarget)
+    gens.iter().filter(|generation| {
+        generation.verified && Some(&generation.short_hash) != current_hash && active.is_none_or(|a| generation.gen_id < a.gen_id)
+    }).max_by_key(|generation| generation.gen_id).ok_or(BinShelfError::NoRollbackTarget)
 }
 
 struct GcPlan<'a> {
@@ -343,14 +343,14 @@ struct GcPlan<'a> {
 }
 
 fn plan_gc_retention<'a>(gens: &'a [GenerationRecord], current_hash: Option<&'a str>, keep_verified: usize) -> GcPlan<'a> {
-    let mut verified: Vec<_> = gens.iter().filter(|gen| gen.verified).collect();
-    verified.sort_unstable_by_key(|gen| core::cmp::Reverse(gen.gen_id));
+    let mut verified: Vec<_> = gens.iter().filter(|generation| generation.verified).collect();
+    verified.sort_unstable_by_key(|generation| core::cmp::Reverse(generation.gen_id));
     let mut retained: Vec<&'a str> = Vec::new();
-    for gen in verified {
+    for generation in verified {
         if retained.len() == keep_verified {
             break;
         }
-        let h = gen.hash();
+        let h = generation.hash();
         if !retained.contains(&h) {
             retained.push(h);
         }
@@ -358,10 +358,10 @@ fn plan_gc_retention<'a>(gens: &'a [GenerationRecord], current_hash: Option<&'a 
     if let Some(cur) = current_hash {
         retained.push(cur);
     }
-    retained.extend(gens.iter().filter(|gen| gen.pinned).map(GenerationRecord::hash));
+    retained.extend(gens.iter().filter(|generation| generation.pinned).map(GenerationRecord::hash));
     retained.sort_unstable();
     retained.dedup();
-    let (kept_gens, evicted_gens) = gens.iter().partition(|gen| retained.binary_search(&gen.hash()).is_ok());
+    let (kept_gens, evicted_gens) = gens.iter().partition(|generation| retained.binary_search(&generation.hash()).is_ok());
     GcPlan { retained_hashes: retained.into_iter().map(String::from).collect(), kept_gens, evicted_gens }
 }
 
@@ -472,8 +472,8 @@ fn write_generations<'a>(
     let tmp = temp_path(&bins, BINS_GENERATIONS);
     let mut file = fs::File::create_new(&tmp).map_err(|e| io_err("creating temporary history", &tmp, e))?;
     let write = || -> Result<(), BinShelfError> {
-        for gen in gens {
-            let line = json_encode(&gen.to_json(alloc), alloc)?;
+        for generation in gens {
+            let line = json_encode(&generation.to_json(alloc), alloc)?;
             file.write_all(line.as_bytes()).and_then(|()| file.write_all(b"\n"))
                 .map_err(|e| io_err("writing history", &tmp, e))?;
         }
@@ -507,15 +507,15 @@ fn write_snapshot_file(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Resul
 
 fn stage_snapshot(
     root: &ShelfRoot,
-    gen: &GenerationRecord,
+    generation: &GenerationRecord,
     binary: &[u8],
     launcher: Option<&[u8]>,
     shim: Option<&[u8]>,
     alloc: Alloc<'_>,
 ) -> Result<(), BinShelfError> {
     let bins = root.bins_dir();
-    let dst = root.snapshot(gen.hash());
-    let stage = temp_path(&bins, gen.hash());
+    let dst = root.snapshot(generation.hash());
+    let stage = temp_path(&bins, generation.hash());
     fs::create_dir(&stage).map_err(|e| io_err("creating snapshot staging directory", &stage, e))?;
     let stage_and_publish = || -> Result<(), BinShelfError> {
         write_snapshot_file(&stage, BLAZE_BIN, binary, 0o555)?;
@@ -525,7 +525,7 @@ fn stage_snapshot(
         if let Some(bytes) = shim {
             write_snapshot_file(&stage, FACT_SHIM_BIN, bytes, 0o555)?;
         }
-        let meta = json_encode(&gen.to_json(alloc), alloc)?;
+        let meta = json_encode(&generation.to_json(alloc), alloc)?;
         write_snapshot_file(&stage, BINS_META, meta.as_bytes(), 0o444)?;
         sync_dir(&stage)?;
         fs::rename(&stage, &dst).map_err(|e| io_err("publishing snapshot", &dst, e))?;
@@ -624,7 +624,7 @@ fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>)
         Err(e) => return Err(io_err("checking snapshot", &snapshot, e)),
     };
     if exists && current == Some(short_hash)
-        && let Some(index) = gens.iter().rposition(|gen| gen.short_hash == short_hash)
+        && let Some(index) = gens.iter().rposition(|generation| generation.short_hash == short_hash)
         && gens[index].verified == opts.verified && gens[index].pinned == opts.pinned
     {
         activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
@@ -636,7 +636,7 @@ fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>)
     } else {
         launcher.as_deref().map(|bytes| String::from(hash_str(&digest(bytes))))
     };
-    let gen_id = gens.last().map_or(0, |gen| gen.gen_id).checked_add(1).ok_or(BinShelfError::GenerationIdExhausted)?;
+    let gen_id = gens.last().map_or(0, |generation| generation.gen_id).checked_add(1).ok_or(BinShelfError::GenerationIdExhausted)?;
     let generation = GenerationRecord {
         gen_id,
         short_hash,
@@ -669,12 +669,12 @@ fn rollback_generation(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<GenerationR
 fn switch_generation(root: &ShelfRoot, selector: Option<&str>, fault: SwitchFault, alloc: Alloc<'_>) -> Result<GenerationRecord, BinShelfError> {
     let _lock = root.lock()?;
     let (mut gens, current) = list_generations(root, alloc)?;
-    let gen = match selector {
+    let generation = match selector {
         Some(selector) => resolve_selector(&gens, selector)?,
         None => select_rollback_target(&gens, current.as_ref())?,
     };
-    let index = gens.binary_search_by_key(&gen.gen_id, |entry| entry.gen_id).expect("selected generation is in history");
-    activate(root, &gen.short_hash, current.as_ref(), fault)?;
+    let index = gens.binary_search_by_key(&generation.gen_id, |entry| entry.gen_id).expect("selected generation is in history");
+    activate(root, &generation.short_hash, current.as_ref(), fault)?;
     Ok(gens.remove(index))
 }
 
@@ -835,7 +835,7 @@ pub(crate) fn run_self_command(
         ShelfRoot::from_blaze_dir(PathBuf::from(dir))
     } else {
         let home = crate::user_home(env)?.filter(|home| !home.is_empty())
-            .ok_or(CliError::Usage("blaze self requires BLAZE_HOME or a user home directory"))?;
+            .ok_or_else(|| CliError::Usage("blaze self requires BLAZE_HOME or a user home directory"))?;
         ShelfRoot::from_user_home(Path::new(home))
     };
     let shelf_error = |error| CliError::SelfShelf(blaze_own::Box::new_in(error, heap.alloc()));
@@ -843,7 +843,7 @@ pub(crate) fn run_self_command(
     let json = parsed.flag("json");
     let output = match action {
         "promote" => {
-            let blaze = Path::new(positionals.first().copied().ok_or(CliError::Usage("self promote requires BLAZE_BIN"))?);
+            let blaze = Path::new(positionals.first().copied().ok_or_else(|| CliError::Usage("self promote requires BLAZE_BIN"))?);
             let sibling = blaze.with_file_name(LAUNCHER_BIN);
             let launcher = parsed.opt("launcher").map(Path::new).or_else(|| {
                 (blaze.file_name().is_some_and(|name| name == BLAZE_BIN) && sibling.is_file()).then_some(sibling.as_path())
@@ -871,12 +871,12 @@ pub(crate) fn run_self_command(
                 verified: parsed.flag("verified"),
                 pinned: parsed.flag("pin"),
             }, alloc).map_err(shelf_error)?;
-            let gen = promoted.generation;
+            let generation = promoted.generation;
             if json {
-                Some(json_object([("generation", gen.to_json(alloc)), ("already_present", Value::Bool(promoted.already_present))], alloc))
+                Some(json_object([("generation", generation.to_json(alloc)), ("already_present", Value::Bool(promoted.already_present))], alloc))
             } else {
                 let verb = if promoted.already_present { "Already active" } else { "Promoted" };
-                out.line(cx, format_args!("{verb} generation #{} ({})", gen.gen_id, gen.hash()))?;
+                out.line(cx, format_args!("{verb} generation #{} ({})", generation.gen_id, generation.hash()))?;
                 None
             }
         }
@@ -885,42 +885,42 @@ pub(crate) fn run_self_command(
             let active = current.as_ref().and_then(|hash| latest_for_hash(&gens, hash));
             if json {
                 let mut rows = blaze_own::Vec::with_capacity_in(gens.len(), alloc);
-                rows.extend(gens.iter().map(|gen| gen.to_json(alloc)));
+                rows.extend(gens.iter().map(|generation| generation.to_json(alloc)));
                 Some(json_object([
                     ("current_hash", current.as_ref().map_or(Value::Null, |hash| json_text(hash_str(hash), alloc))),
-                    ("current_gen_id", active.map_or(Value::Null, |gen| json_number(gen.gen_id))),
+                    ("current_gen_id", active.map_or(Value::Null, |generation| json_number(generation.gen_id))),
                     ("generations", Value::List(rows)),
                 ], alloc))
             } else {
-                let version_width = gens.iter().map(|gen| gen.version.len()).max().unwrap_or(0).max(7);
-                let rev_width = gens.iter().map(|gen| gen.src_rev.len()).max().unwrap_or(0).max(7);
-                let id_width = gens.last().map_or(3, |gen| gen.gen_id.to_string().len().max(3));
+                let version_width = gens.iter().map(|generation| generation.version.len()).max().unwrap_or(0).max(7);
+                let rev_width = gens.iter().map(|generation| generation.src_rev.len()).max().unwrap_or(0).max(7);
+                let id_width = gens.last().map_or(3, |generation| generation.gen_id.to_string().len().max(3));
                 out.line(cx, format_args!(
                     "{:<id_width$}  {:<16}  {:<version_width$}  {:<rev_width$}  {:<8}  CURRENT",
                     "GEN", "HASH", "VERSION", "SRC_REV", "VERIFIED"
                 ))?;
-                for gen in &gens {
-                    let marker = if active.is_some_and(|a| a.gen_id == gen.gen_id) { "*" } else { "" };
-                    let verified = if gen.verified { "yes" } else { "no" };
+                for generation in &gens {
+                    let marker = if active.is_some_and(|a| a.gen_id == generation.gen_id) { "*" } else { "" };
+                    let verified = if generation.verified { "yes" } else { "no" };
                     out.line(cx, format_args!(
                         "{:<id_width$}  {}  {:<version_width$}  {:<rev_width$}  {:<8}  {marker}",
-                        gen.gen_id, gen.hash(), gen.version, gen.src_rev, verified
+                        generation.gen_id, generation.hash(), generation.version, generation.src_rev, verified
                     ))?;
                 }
                 None
             }
         }
         "use" | "rollback" => {
-            let (gen, verb) = if action == "use" {
-                let selector = positionals.first().copied().ok_or(CliError::Usage("self use requires a generation selector"))?;
+            let (generation, verb) = if action == "use" {
+                let selector = positionals.first().copied().ok_or_else(|| CliError::Usage("self use requires a generation selector"))?;
                 (use_generation(&root, selector, alloc).map_err(shelf_error)?, "Activated")
             } else {
                 (rollback_generation(&root, alloc).map_err(shelf_error)?, "Rolled back to")
             };
             if json {
-                Some(gen.to_json(alloc))
+                Some(generation.to_json(alloc))
             } else {
-                out.line(cx, format_args!("{verb} generation #{} ({})", gen.gen_id, gen.hash()))?;
+                out.line(cx, format_args!("{verb} generation #{} ({})", generation.gen_id, generation.hash()))?;
                 None
             }
         }

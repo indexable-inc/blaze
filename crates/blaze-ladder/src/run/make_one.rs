@@ -6873,7 +6873,7 @@ fn prepare_poly_instance_reuse<'f, P: FrontEnd, T: Typing<P>>(
             if let Some(shared) = program.shared_front()
                 && let Some(builder) = core.work.builder_meta
                 && let Some(check_digest) = core.work.checked_body_digest.or_else(|| {
-                    core.checked.get(i).and_then(Option::as_ref)
+                    core.checked.as_slice().get(i).and_then(Option::as_ref)
                         .and_then(|checked| program.body_reads(i, checked)).map(|reads| reads.0)
                 })
                 && let Ok(Some(text)) = cached_poly_body_text_digest(

@@ -54,6 +54,8 @@ use super::roots::{RootName, TOOLCHAIN_LIFE_NS};
 enum Ignore {
     /// A later store error inside a workspace-base decode callback after the first was kept.
     AfterFirstWalkStoreError,
+    /// An AIR probe also sees records of other kinds during the walk.
+    AirClassificationProbe,
 }
 
 impl bstd::error::Why for Ignore {
@@ -61,6 +63,9 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::AfterFirstWalkStoreError => {
                 "after-first-walk-store-error: the workspace-base walk already holds the first store refusal, which is returned; this later one was met while finishing the decode callback"
+            }
+            Ignore::AirClassificationProbe => {
+                "air-classification-probe: records that fail the AIR wire check are classified by the remaining record formats"
             }
         }
     }
@@ -878,8 +883,9 @@ pub(crate) fn classify_toolchain_record(tag: Tag, bytes: &[u8]) -> ToolchainReco
         }
         return ToolchainRecordKind::CodeEntry;
     }
-    if blaze_air::tys::open_air_record(bytes).is_ok() {
-        return ToolchainRecordKind::BodyIr;
+    match blaze_air::tys::open_air_record(bytes) {
+        Ok(_) => return ToolchainRecordKind::BodyIr,
+        Err(error) => bstd::error::ignored(error, Ignore::AirClassificationProbe),
     }
     if bytes.starts_with(&blaze_typeck::checked_record::CHECKED_RECORD_MAGIC)
         || bytes.starts_with(&crate::store::record_codec::MAGIC)

@@ -3693,7 +3693,10 @@ mod tests {
         let mut world = SimWorld::new(1, Limits::USUAL);
         world.args = ["blaze", "run", "--no-reflect-patches", "--require-attested"].into_iter().map(Into::into).collect();
         let args = Io::simulated(world).need_args().expect("args");
-        assert!(matches!(flags(&args), Err(CliError::Usage(message)) if message.contains("--no-reflect-patches")));
+        match bstd::test::expect_err(flags(&args)) {
+            CliError::Usage(message) => assert!(message.contains("--no-reflect-patches")),
+            other => panic!("expected Usage, got {other:?}"),
+        }
     }
 
     fn target_args(words: &[&str]) -> Args {
@@ -3716,16 +3719,19 @@ mod tests {
             ]);
             for args in [&repeated, &comma] {
                 let parsed = flags(args).expect("valid targets");
-                assert_eq!(parsed.targets(), &[X86_64UnknownLinuxGnu, Aarch64UnknownLinuxGnu]);
+                assert!(parsed.targets() == &[X86_64UnknownLinuxGnu, Aarch64UnknownLinuxGnu]);
             }
             for bad in ["", ",x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu, ,aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu,"] {
                 let args = target_args(&["blaze", sub, "--target", bad]);
-                assert!(matches!(flags(&args), Err(CliError::Usage(message)) if message.contains("--target") && message.contains("empty triple")));
+                match bstd::test::expect_err(flags(&args)) {
+                    CliError::Usage(message) => assert!(message.contains("--target") && message.contains("empty triple")),
+                    other => panic!("expected Usage, got {other:?}"),
+                }
             }
         }
         if let Some(host) = graph::TargetTriple::host() {
             let args = target_args(&["blaze", "build", "--target", "native", "--target", host.as_str()]);
-            assert_eq!(flags(&args).expect("host aliases").targets(), &[host]);
+            assert!(flags(&args).expect("host aliases").targets() == &[host]);
         }
     }
 
@@ -3734,7 +3740,10 @@ mod tests {
         let targets = "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu";
         for option in ["-o", "--out", "--output"] {
             let args = target_args(&["blaze", "build", "--target", targets, option, "app"]);
-            assert!(matches!(flags(&args), Err(CliError::Usage(message)) if message.contains("-o") && message.contains("--out") && message.contains("--out-dir")));
+            match bstd::test::expect_err(flags(&args)) {
+                CliError::Usage(message) => assert!(message.contains("-o") && message.contains("--out") && message.contains("--out-dir")),
+                other => panic!("expected Usage, got {other:?}"),
+            }
         }
 
         let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("output paths frame");

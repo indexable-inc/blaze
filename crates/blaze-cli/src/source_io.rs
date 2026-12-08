@@ -556,10 +556,11 @@ fn read_native_batch_strict(
 
         for local in 0..chunk_len {
             let abs_idx = pos.wrapping_add(local);
-            let joined = join_into_buf(native.prefix(), rel_paths[abs_idx].as_str(), &mut path_bufs[local])
-                .ok_or(crate::CliError::Text {
+            let Some(joined) = join_into_buf(native.prefix(), rel_paths[abs_idx].as_str(), &mut path_bufs[local]) else {
+                return Err(crate::CliError::Text {
                     what: "`blaze codemod`: source path exceeds OS path limit",
-                })?;
+                });
+            };
             path_lens[local] = joined.len();
         }
 
@@ -592,9 +593,11 @@ fn read_native_batch_strict(
                         .pool
                         .slot_slice(local)
                         .map_err(|err| bulk_err_to_cli(err, rel_paths[abs_idx].as_str()))?;
-                    let slice = buf.get(..bytes_read).ok_or(crate::CliError::Text {
-                        what: "`blaze codemod`: fixed slab read out of bounds",
-                    })?;
+                    let Some(slice) = buf.get(..bytes_read) else {
+                        return Err(crate::CliError::Text {
+                            what: "`blaze codemod`: fixed slab read out of bounds",
+                        });
+                    };
                     let text = core::str::from_utf8(slice).map_err(|_| crate::CliError::Text {
                         what: "`blaze codemod`: `.rs` source file is not valid UTF-8",
                     })?;

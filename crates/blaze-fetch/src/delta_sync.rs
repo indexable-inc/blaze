@@ -2235,7 +2235,9 @@ mod tests {
         corrupted[0] ^= 1 << bit;
 
         // Only a verified record may contribute bytes to the simulated CAS.
-        let mut cas = [0; 3 * payload.len()];
+        let mut cas = LinearGuard::new(
+            must(filled_vec(3 * payload.len(), 0u8)), move |v: Vec<u8>| v.drop_with(alloc),
+        );
         let mut written = 0;
         let attempts = [
             (payload.as_slice(), RecordTrust::Ed25519Signed { public_key, signature: forged }, "forged signature",
@@ -2248,7 +2250,7 @@ mod tests {
             let result = machine.verify_fetched_item_planted(PUBLIC, &key, bytes, trust, &[public_key], plant);
             if let Ok(verified) = result {
                 let end = written + verified.payload().len();
-                cas[written..end].copy_from_slice(verified.payload());
+                cas.as_mut_slice()[written..end].copy_from_slice(verified.payload());
                 written = end;
             }
             oracle(written == 0, if point == "payload bit flip" {
@@ -2258,11 +2260,11 @@ mod tests {
             })?;
             oracle(matches!(result, Err(error) if error == expected), "record rejected for the wrong reason")?;
         }
-        oracle(machine.stats().sync_rejected_untrusted == 4 && cas.iter().all(|&byte| byte == 0),
+        oracle(machine.stats().sync_rejected_untrusted == 4 && cas.as_slice().iter().all(|&byte| byte == 0),
             "untrusted record was not accounted for")?;
         let valid = must(machine.verify_fetched_item(PUBLIC, &key, payload, signed, &[public_key]));
-        cas[..valid.payload().len()].copy_from_slice(valid.payload());
-        oracle(&cas[..payload.len()] == payload && machine.stats().sync_verified_records == 1
+        cas.as_mut_slice()[..valid.payload().len()].copy_from_slice(valid.payload());
+        oracle(&cas.as_slice()[..payload.len()] == payload && machine.stats().sync_verified_records == 1
             && machine.stats().sync_bytes_pulled == u64::try_from(payload.len()).expect("payload length"),
             "verified record did not reach CAS")?;
 

@@ -500,16 +500,16 @@ mod tests {
         assert!(args.config(1).expect("test config").run_all);
 
         let mut args = parse(&["--affected"], alloc).expect("post-dash --affected");
-        assert!(matches!(
-            args.apply_selection(Some(TestSelectionMode::ForceAll)),
-            Err(crate::CliError::Usage(super::SELECTION_CONFLICT))
-        ));
+        match bstd::test::expect_err(args.apply_selection(Some(TestSelectionMode::ForceAll))) {
+            crate::CliError::Usage(super::SELECTION_CONFLICT) => {}
+            other => panic!("expected selection conflict, got {other:?}"),
+        }
 
         let mut args = parse(&["--all"], alloc).expect("post-dash --all");
-        assert!(matches!(
-            args.apply_selection(Some(TestSelectionMode::SmartAffected)),
-            Err(crate::CliError::Usage(super::SELECTION_CONFLICT))
-        ));
+        match bstd::test::expect_err(args.apply_selection(Some(TestSelectionMode::SmartAffected))) {
+            crate::CliError::Usage(super::SELECTION_CONFLICT) => {}
+            other => panic!("expected selection conflict, got {other:?}"),
+        }
     }
 
     /// What one argument list must give: the settings that matter, or the refusal.

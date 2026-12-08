@@ -914,8 +914,18 @@ fn serve(
             Ok(Status::OK)
         })();
         let finished = session.finish(cx, phases, err);
-        let status = result?;
-        finished?;
+        let status = match result {
+            Ok(status) => {
+                finished?;
+                status
+            }
+            Err(error) => {
+                if let Err(finish_error) = finished {
+                    bstd::error::ignored(finish_error, Ignore::AfterFailure);
+                }
+                return Err(error);
+            }
+        };
         if flags.stats {
             phases.write_multi_target_stats(cx, err)?;
         }
@@ -4828,7 +4838,7 @@ fn check_and_open<R>(
                     let mut first = print::Shown::new(caps, blaze_report::frame::plain::View::Agent, shown_root, frame);
                     first.quiet = true;
                     first.output_only = false;
-                    let _ = check_live(cx, fs, host, rng, args, net, root, opts(), unsafe_policy, &mut first, phases, out, err, None, Some(&mut *reused_store), crate::store::StoreTeardown::Drop)?;
+                    let _ = check_live(cx, fs, host, rng, args, net, root, opts(), unsafe_policy, &mut first, phases, out, err, None, Some(&lazy_sdk), None, Some(&mut *reused_store), crate::store::StoreTeardown::Drop)?;
                     if first.listed.iter().any(|l| l.fix.is_some())
                         && let Ok(applied) = crate::fix::apply(cx, root, &crate::fix::Atomic, &first.listed, &["all"], frame)?
                     {
@@ -6019,7 +6029,7 @@ fn open_stored<'a>(
 }
 
 struct CheckedSetup<'f, 'h> {
-    elided_macros: std::vec::Vec<ContentId, std::alloc::Global>,
+    elided_macros: std::vec::Vec<blaze_ids::ContentId, std::alloc::Global>,
     laid: Option<blaze_own::Box<crate::units::Laid<'f>, blaze_own::Alloc<'static>>>,
     standing_lock: Option<crate::fetch::Lockfile<'f>>,
     standing_members: Option<Vec<crate::graph::CheckoutDir, &'f Frame>>,

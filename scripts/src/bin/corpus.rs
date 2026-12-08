@@ -4364,7 +4364,7 @@ fn report_diff_json(diff: &ReportDiff) -> Value {
 
 fn parse_json_report_results(text: &str) -> Result<Vec<CrateResult>, String> {
     let report = json::parse(text).map_err(|e| format!("invalid JSON report: {e}"))?;
-    let Value::Map(report) = report else {
+    let Value::Map(ref report) = report else {
         return Err("JSON report must be an object".to_owned());
     };
     if report.get("schema_version").and_then(Value::as_u64) != Some(1) {
@@ -5380,7 +5380,7 @@ fn run_report_selftest_cases() {
     let rendered = render_json_report(&current, &meta, &args, Some(&diff));
     let report = json::parse(&rendered)
         .unwrap_or_else(|e| fail(SCRIPT, &format!("report JSON did not parse: {e}")));
-    let Value::Map(report) = report else {
+    let Value::Map(ref report) = report else {
         fail(SCRIPT, "report JSON was not an object");
     };
     check(

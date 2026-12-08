@@ -173,9 +173,7 @@ pub(crate) fn classify_test_isolation(input: &TestIsolationInput<'_>) -> Isolati
     if let Some(not_kept) = input.prior_not_kept {
         let mutates = matches!(
             not_kept,
-            NotKept::Env
-                | NotKept::Filesystem
-                | NotKept::Process
+            NotKept::WroteOutside
                 | NotKept::Foreign
                 | NotKept::Unsandboxed
                 | NotKept::Threads
@@ -508,7 +506,7 @@ impl<'a, 's> JitPoolCore<'a, 's> {
         let Some(pos) = self.active.iter().position(|slot| slot.spec.row == row) else {
             return false;
         };
-        let slot = self.active.swap_remove(pos);
+        let slot = self.active.remove_swap(pos);
         let elapsed = Nanos(now.0.saturating_sub(slot.started_at.0));
         let final_outcome = if now.0 >= slot.deadline.0 && !matches!(outcome, TestExecOutcome::TimedOut { .. }) {
             TestExecOutcome::TimedOut { elapsed, budget: slot.spec.budget }
@@ -526,7 +524,7 @@ impl<'a, 's> JitPoolCore<'a, 's> {
         let mut i = 0usize;
         while i < self.active.len() {
             if now.0 >= self.active[i].deadline.0 {
-                let slot = self.active.swap_remove(i);
+                let slot = self.active.remove_swap(i);
                 let elapsed = Nanos(now.0.saturating_sub(slot.started_at.0));
                 self.record_completed(
                     slot.spec,
@@ -644,7 +642,9 @@ impl<'a, 'p, Z: Zygotes, P: RowSfiProbe> HybridJitZygotes<'a, 'p, Z, P> {
                 TestExecOutcome::Panicked { payload } => {
                     (How::Reported(Said::Panicked { at: None }), payload)
                 }
-                TestExecOutcome::TimedOut { .. } => (How::TimedOut { stacks: false }, String::new_in(self.alloc)),
+                TestExecOutcome::TimedOut { elapsed, .. } => {
+                    (How::TimedOut { after: elapsed }, String::new_in(self.alloc))
+                }
                 TestExecOutcome::SfiTrap { detail, .. } => {
                     (How::Reported(Said::Refused { refusal: Refusal::Call }), detail)
                 }
@@ -724,7 +724,7 @@ impl<Z: Zygotes, P: RowSfiProbe> Zygotes for HybridJitZygotes<'_, '_, Z, P> {
             text: local.text.as_str(),
             entered: &[],
             reads: &[],
-            output: Captured::EMPTY,
+            output: Captured::NONE,
         }))
     }
 
@@ -804,9 +804,9 @@ mod tests {
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 
-        let prior_env = TestIsolationInput { prior_not_kept: Some(NotKept::Env), ..pure };
+        let prior_write = TestIsolationInput { prior_not_kept: Some(NotKept::WroteOutside), ..pure };
         assert_eq!(
-            classify_test_isolation(&prior_env),
+            classify_test_isolation(&prior_write),
             IsolationRoute::IsolatedProcess(IsolatedReason::MutatesProcessState)
         );
 

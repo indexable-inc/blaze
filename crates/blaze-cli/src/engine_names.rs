@@ -4049,8 +4049,7 @@ pub(crate) mod schedule_test {
 
     #[test]
     fn engine_script_names_refuses_readmission_before_and_after_filing() {
-        let frame = Frame::with_reserve(1 << 20, Tag::Nameres).expect("the admissions table's frame");
-        let mut admissions = Admissions(BTreeMap::new_in(&frame));
+        let mut admissions = Admissions(BTreeMap::new_in(Global));
         let task = Name::new(Kind::CrateScope, Name::file(b"free1/src/lib.rs").subject);
         admissions.admit(task).expect("first entry");
         assert!(matches!(admissions.admit(task), Err(EngineCheckError::Twice { task: refused }) if refused == task));

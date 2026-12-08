@@ -279,10 +279,22 @@ pub(crate) fn plan_elision(
             }
             return saw_root;
         }
-        let Some((_, blaze_world::Place::Pack { view, dir })) = names.placed().iter().find(|(id, _)| *id == unit.package) else {
+        let Some((tree, root_path)) = input.root.strip_prefix('/').and_then(|path| path.split_once('/')) else {
             return false;
         };
-        let Some((_, root_path)) = input.root.strip_prefix('/').and_then(|path| path.split_once('/')) else { return false };
+        let Some((shown_tree, dir)) = input.shown_from.strip_prefix('/').and_then(|path| path.split_once('/')) else {
+            return false;
+        };
+        if tree != shown_tree || !names.has_open_packs() {
+            return false;
+        }
+        let Some(pack_index) = tree.parse::<usize>().ok().and_then(|tree| tree.checked_sub(1)) else {
+            return false;
+        };
+        let Some(view) = world.texts.packs().get(pack_index) else {
+            return false;
+        };
+        let dir = dir.trim_end_matches('/');
         let mut saw_root = false;
         for entry in view.entries().filter(|entry| prefix(entry.path, dir)) {
             if matches!(entry.mode, blaze_fetch::Mode::Link | blaze_fetch::Mode::Submodule) {
@@ -954,8 +966,9 @@ version = "1.0.219"
             r#"#[cfg_attr(unix, r#path = "child.data")] mod child;"#,
             r#"outer! { include!("generated.rs"); }"#,
         ] {
-            assert!(has_source_indirection(source, Edition::E2024, alloc), "{source}");
+            assert!(has_source_indirection(source, Edition::E2024, alloc));
         }
-        assert!(!has_source_indirection(r#"let text = "#[path=...]";"#, Edition::E2024, alloc));
+        let source = "let text = \"#[path=...]\";";
+        assert!(!has_source_indirection(source, Edition::E2024, alloc));
     }
 }

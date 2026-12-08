@@ -416,7 +416,7 @@ mod with_sandbox {
             let callers = LazyCallers {
                 slots: &[],
                 list,
-                placed: &[],
+                placed: blaze_own::Vec::new_in(self.heap.shared()),
                 package_of: &[],
                 checkout: "",
                 heap: self.heap,

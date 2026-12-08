@@ -300,7 +300,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             extras: None,
             sidecars: &[],
         }];
-        crate::engine_store::put_all(&cx, &mut heads_store, &mut puts, Stage::Heads, &mut crate::engine_store::Ledger::new(), frame.alloc())
+        crate::engine_store::put_all(&cx, &mut heads_store, &mut puts, Stage::Heads, &mut crate::engine_store::Ledger::new(), erased.handle())
             .expect("publish current Heads record");
     }
 

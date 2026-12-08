@@ -437,8 +437,7 @@ pub(crate) struct Scripts<'f> {
     /// The graph record's bytes, held in the request's frame for the workers (each run decodes
     /// them again in its own frame, [`run`]).
     graph_record: &'f [u8],
-    /// The decoded unit graph: either the names world's (`NamesWorld::graph`) or decoded once
-    /// into `frame` when no `Names` task ran yet ([`Scripts::open_light`]).
+    /// The unit graph decoded into the request's frame.
     graph: &'f UnitGraph<'f>,
     /// Lightweight toolchain + script-cfg world when `Names` has not built the full world yet.
     script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
@@ -617,7 +616,8 @@ impl<'f> Scripts<'f> {
             let _cx = cx.span("scripts: the world's runs by subject");
             names.script_runs(frame)
         };
-        Self::finish_open(cx, env, names.graph(), None, by_subject, graph_record, lock, members, frame)
+        let graph = Self::decode_graph(cx, graph_record, frame)?;
+        Self::finish_open(cx, env, graph, None, by_subject, graph_record, lock, members, frame)
     }
 
     /// Lightweight scripts setup when no `Names` task has built the full world yet: decodes the
@@ -642,12 +642,7 @@ impl<'f> Scripts<'f> {
         }
         let member_slice: &'f [blaze_world::CheckoutPath<'f>] = held_members.into_bump_slice();
         let bump: blaze_own::Bump<'f> = frame.alloc(Erased::new(frame)).bump();
-        let decoded = {
-            let _cx = cx.span("scripts: unit graph decoded");
-            blaze_unit_graph::record::decode(graph_record, bump.alloc()).map_err(|e| SetupError::Setting(said(frame, format_args!("unit graph decode: {e}"))))?
-        };
-        let decoded: &'f blaze_unit_graph::record::Decoded<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(decoded, frame));
-        let graph: &'f UnitGraph<'f> = &decoded.graph;
+        let graph = Self::decode_graph(cx, graph_record, frame)?;
         let mut shelf = {
             let _cx = cx.span("scripts: toolchain shelf opened");
             crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
@@ -666,6 +661,16 @@ impl<'f> Scripts<'f> {
         let sw: &'f blaze_world::ScriptWorld<'f> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(sw, frame));
         let by_subject = names.script_runs(frame);
         Self::finish_open(cx, env, graph, Some(sw), by_subject, graph_record, lock, members, frame)
+    }
+
+    fn decode_graph(cx: &Cx, graph_record: &[u8], frame: &'f Frame) -> Result<&'f UnitGraph<'f>, SetupError<'f>> {
+        let _cx = cx.span("scripts: unit graph decoded");
+        let alloc = frame.alloc(Erased::new(frame)).handle();
+        let decoded = blaze_unit_graph::record::decode(graph_record, alloc)
+            .map_err(|e| SetupError::Setting(said(frame, format_args!("unit graph decode: {e}"))))?;
+        let decoded: &'f blaze_unit_graph::record::Decoded<'f> =
+            blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(decoded, frame));
+        Ok(&decoded.graph)
     }
 
     #[expect(clippy::too_many_arguments, reason = "shared Scripts constructor")]

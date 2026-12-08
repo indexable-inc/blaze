@@ -1304,7 +1304,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     Ty::I128 => Ty::I128,
                     _ => Ty::I64,
                 };
-                let dmask = mask(rty.bits(PTR_BITS));
+                let dmask = mask(rty.bits(self.b.ptr_bits()));
                 let mut arms: Vec<(u128, blaze_lir::Block, u32, Vec<(i32, PTy), A>), A> =
                     Vec::new_in(self.alloc);
                 for v in 0..count {
@@ -2847,7 +2847,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                         Ty::I128 => Ty::I128,
                         _ => Ty::I64,
                     };
-                    let dmask = mask(rty.bits(PTR_BITS));
+                    let dmask = mask(rty.bits(self.b.ptr_bits()));
                     let discr =
                         read_discriminant(&mut self.b, &self.layouts, me_lay, Some((at, 0)), rty)
                             .ok_or(self.malformed(
@@ -3166,7 +3166,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     Ty::I128 => Ty::I128,
                     _ => Ty::I64,
                 };
-                let dmask = mask(rty.bits(PTR_BITS));
+                let dmask = mask(rty.bits(self.b.ptr_bits()));
                 let discr = read_discriminant(
                     &mut self.b,
                     &self.layouts,

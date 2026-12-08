@@ -267,8 +267,23 @@ pub(crate) fn command(
         Ok(Status::OK)
     })();
     let finished = session.finish(cx, phases, err);
-    let status = result?;
-    finished?;
+    let status = match (result, finished) {
+        (Ok(status), Ok(())) => status,
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+        (Err(error), Err(finish_error)) => {
+            #[derive(Clone, Copy)]
+            struct BuildAlreadyFailed;
+
+            impl bstd::error::Why for BuildAlreadyFailed {
+                fn id(self) -> &'static str {
+                    "build-already-failed: the build error takes precedence over the store teardown error"
+                }
+            }
+
+            bstd::error::ignored(finish_error, BuildAlreadyFailed);
+            return Err(error);
+        }
+    };
     if flags.stats {
         phases.write_multi_target_stats(cx, err)?;
     }

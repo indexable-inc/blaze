@@ -980,6 +980,10 @@ impl<'a> BodyScratch<'a> {
             Err(frame) => frame,
         }
     }
+
+    fn will_trim(&self, committed: usize) -> bool {
+        self.frame.as_ref().is_ok_and(|guard| committed > guard.keep_committed())
+    }
 }
 
 impl Drop for BodyScratch<'_> {
@@ -987,7 +991,7 @@ impl Drop for BodyScratch<'_> {
         let frame = self.frame();
         let (peak, committed) = (frame.peak(), frame.committed());
         let refusal = frame.take_refusal().map(|full| (full.used, frame.reserved()));
-        let trimmed = self.frame.as_ref().is_ok_and(|guard| committed > guard.keep_committed());
+        let trimmed = self.will_trim(committed);
         self.usage.peak = self.usage.peak.max(peak);
         self.usage.committed = self.usage.committed.max(committed);
         self.usage.trims += u64::from(trimmed);
@@ -12792,11 +12796,14 @@ where
         drop(result.semantic_deps);
         drop(impl_widener);
         drop(frozen_seen);
+        drop(erased);
         local_mem.record(&mem, one.task.planned.name, one.path(shared.outlined), one.label);
         running.end(shared.board.now(clock));
-        drop(entry);
-        run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(entry_use.committed.saturating_add(item_use.committed) as u64);
-        run_out.frames.scratch_trims += entry_use.trims + item_use.trims;
+        // Sample before the guard resets the frame at the end of the iteration.
+        let entry_committed = entry.frame().committed();
+        let entry_trims = u64::from(entry.will_trim(entry_committed));
+        run_out.frames.scratch_committed_most = run_out.frames.scratch_committed_most.max(entry_committed.saturating_add(item_use.committed) as u64);
+        run_out.frames.scratch_trims += entry_trims + item_use.trims;
         if driver.after_body(stopped, clock) {
             break;
         }

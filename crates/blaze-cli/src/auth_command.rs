@@ -374,16 +374,16 @@ pub(crate) fn run_login(
     let mut argv = Vec::with_capacity_in(args.len(), cx.frame());
     argv.extend(args.each());
     match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), heap.alloc()) {
-        Ok(ParseOutcome::Matched(parsed)) => {
+        Ok(ParseOutcome::Matched(ref parsed)) => {
             let url = match parsed.opt("url") {
                 Some(url) => Some(url),
                 None => crate::env_var(env, BLAZE_CODE_DB_URL_VAR)?,
-            }.ok_or(CliError::Usage("blaze login requires --url or BLAZE_CODE_DB_URL"))?;
-            let org = parsed.opt("org").ok_or(CliError::Usage("blaze login requires --org"))?;
+            }.ok_or_else(|| CliError::Usage("blaze login requires --url or BLAZE_CODE_DB_URL"))?;
+            let org = parsed.opt("org").ok_or_else(|| CliError::Usage("blaze login requires --org"))?;
             let token = match parsed.opt("token") {
                 Some(token) => Some(token),
                 None => crate::env_var(env, BLAZE_TOKEN_VAR)?,
-            }.ok_or(CliError::Usage("blaze login requires --token or BLAZE_TOKEN"))?;
+            }.ok_or_else(|| CliError::Usage("blaze login requires --token or BLAZE_TOKEN"))?;
             let auth = OrgCodeDbAuth::new(url, org, token).map_err(auth_cli_error)?;
             let home = Home::of_env(cx, fs, env)?;
             save_auth_json(cx, home.dir(), &auth, rng, cx.frame()).map_err(auth_cli_error)?;
@@ -441,6 +441,17 @@ mod tests {
     };
 
     const SENTINEL_TOKEN: &str = "blz_tok_SECRET_DO_NOT_LEAK_9f8e7d6c";
+
+    fn must_ok<#[blaze::linear] T, E: Show>(result: Result<T, E>, context: &str) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => {
+                let mut message = FixedString::<256>::new();
+                let _ = message.show(&error);
+                panic!("{context}: {}", message.as_str());
+            }
+        }
+    }
 
     fn native_home(tag: &str, seed: u64, extra_env: &[(&str, &str)]) -> (std::path::PathBuf, Io) {
         let base = std::env::temp_dir().join(std::format!(
@@ -728,12 +739,8 @@ mod tests {
         let resolved = resolve_opt_in_code_db_auth(&cx, &fs, env.as_ref(), None, &frame)
             .expect("resolve logged-in")
             .expect("expected resolved auth");
-        let auth_hdr = resolved
-            .bearer_token
-            .as_ref()
-            .expect("bearer token")
-            .authorization_header()
-            .expect("auth header");
+        let token = resolved.bearer_token.as_ref().expect("bearer token");
+        let auth_hdr = must_ok(token.authorization_header(), "auth header");
         assert_eq!(
             auth_hdr.as_str(),
             "Authorization: Bearer blz_tok_SECRET_DO_NOT_LEAK_9f8e7d6c"
@@ -782,8 +789,8 @@ mod tests {
             let alloc = BrandedAlloc::new(&counting, brand);
             let erased = Erased::new(alloc.alloc());
             let ribbon_wire = with alloc = erased.handle() {
-                let filter = RibbonFilter::from_keys(&[remote_key]).expect("ribbon");
-                let wire = filter.encode().expect("encode ribbon");
+                let filter = must_ok(RibbonFilter::from_keys(&[remote_key]), "ribbon");
+                let wire = must_ok(filter.encode(), "encode ribbon");
                 let copied = wire.as_slice().to_vec();
                 wire.drop_with(alloc);
                 filter.free();
@@ -792,16 +799,15 @@ mod tests {
             let mut transport = RecordingAuthTransport::new(ribbon_wire, remote_key, payload);
             let mut sink = SingleRecordSink { stored: None };
             let mut client = LinearGuard::new(
-                RemoteCasClient::start(resolved.endpoint, false, &alloc).expect("client start"),
+                must_ok(RemoteCasClient::start(resolved.endpoint, false, &alloc), "client start"),
                 |c| c.free(&alloc),
             );
-            assert!(
-                client
-                    .prefetch_boot_ribbon(&mut transport, Some(auth_hdr.as_str()), 0, &alloc)
-                    .expect("ribbon prefetch")
-            );
-            let pulled = client
-                .reconcile_catalog_1rtt(
+            assert!(must_ok(
+                client.prefetch_boot_ribbon(&mut transport, Some(auth_hdr.as_str()), 0, &alloc),
+                "ribbon prefetch",
+            ));
+            let pulled = must_ok(
+                client.reconcile_catalog_1rtt(
                     &mut transport,
                     &mut sink,
                     Some(auth_hdr.as_str()),
@@ -810,8 +816,9 @@ mod tests {
                     64,
                     1,
                     &alloc,
-                )
-                .expect("iblt reconcile");
+                ),
+                "iblt reconcile",
+            );
             assert_eq!(pulled.private_batch_hits, 1);
             assert_eq!(transport.get_calls, 1);
             assert_eq!(transport.post_reconcile_calls, 1);
@@ -824,7 +831,7 @@ mod tests {
             );
             assert_eq!(transport.last_reconcile_auth.as_str(), auth_hdr.as_str());
             assert_eq!(transport.last_batch_auth.as_str(), auth_hdr.as_str());
-            assert!(sink.contains(&remote_key).expect("contains"));
+            assert!(must_ok(sink.contains(&remote_key), "contains"));
         });
         counting.assert_empty();
         let _ = std::fs::remove_dir_all(&base);
@@ -863,9 +870,9 @@ mod tests {
         let reloaded = load_auth_json(&cx, home.dir(), &frame)
             .expect("reload 0600 auth.json")
             .expect("present");
-        assert_eq!(reloaded.endpoint, auth.endpoint);
+        assert!(reloaded.endpoint == auth.endpoint, "stored endpoint changed");
         assert_eq!(
-            reloaded.token().authorization_header().expect("hdr").as_str(),
+            must_ok(reloaded.token().authorization_header(), "auth header").as_str(),
             "Authorization: Bearer blz_tok_SECRET_DO_NOT_LEAK_9f8e7d6c"
         );
 

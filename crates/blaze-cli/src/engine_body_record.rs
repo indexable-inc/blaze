@@ -1074,10 +1074,11 @@ mod tests {
         assert_ne!(k1, k2);
         let opened = super::open_body_ir(a_body(), k1, raw1.as_slice()).expect("open_body_ir");
         assert!(matches!(opened.consts().next().expect("constant").kind, blaze_air::tys::ConstKind::Scalar { bits: 1 }));
-        assert!(matches!(
-            super::open_body_ir(a_body(), k1, raw2.as_slice()),
-            Err(super::BodyIrError::WrongBytes { found, .. }) if found == k2
-        ));
+        match super::open_body_ir(a_body(), k1, raw2.as_slice()) {
+            Err(super::BodyIrError::WrongBytes { found, .. }) => assert_eq!(found, k2),
+            Err(error) => panic!("expected wrong bytes, got {error}"),
+            Ok(opened) => panic!("accepted the wrong AIR record with {} constants", opened.consts().len()),
+        }
     }
 
     #[test]

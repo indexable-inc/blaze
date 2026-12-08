@@ -134,6 +134,16 @@ pub enum LayoutArch {
 }
 
 impl LayoutArch {
+    pub const fn host() -> Self {
+        if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else if cfg!(target_arch = "x86_64") {
+            Self::X86_64
+        } else {
+            Self::Other
+        }
+    }
+
     pub const fn supports_tbi_top_byte(self, ptr_bytes: u8) -> bool {
         matches!(self, Self::Aarch64) && ptr_bytes == 8
     }

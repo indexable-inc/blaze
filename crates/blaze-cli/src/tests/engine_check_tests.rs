@@ -3364,7 +3364,8 @@ pub fn unsupported() -> u32 { "not-a-u32" }
         err.flush(&cx).expect("flush stderr");
         let stderr = io.script(|host| core::mem::take(&mut host.err)).expect("simulated host");
         let stderr = std::string::String::from_utf8(stderr).expect("UTF-8 diagnostics");
-        assert_eq!(status, bstd::entry::Status::OK, "targets {targets:?}\n{}\n{stderr}", stdout(io));
+        let target_names = targets.iter().map(|target| target.as_str()).collect::<std::vec::Vec<_>>().join(", ");
+        assert_eq!(status, bstd::entry::Status::OK, "targets {target_names}\n{}\n{stderr}", stdout(io));
         (phases.multi_target, stderr)
     };
     let digest = |io: &Io, target| {

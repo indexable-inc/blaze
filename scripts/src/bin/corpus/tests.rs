@@ -312,7 +312,6 @@ fn run_dag_wave<P: SchedulerPolicy>(
             }
         } else {
             sched.mark_passed(&id);
-            passed_so_far.insert(id);
             ledger.upsert(LedgerEntry {
                 crate_name: name.to_owned(),
                 crate_version: ver.to_owned(),
@@ -332,6 +331,7 @@ fn run_dag_wave<P: SchedulerPolicy>(
                 first_error: String::new(),
                 signature: "ok".to_owned(),
             });
+            passed_so_far.insert(id);
         }
     }
     Ok((sched, executed_order, ledger))

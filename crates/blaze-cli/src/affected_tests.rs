@@ -1005,7 +1005,7 @@ mod tests {
         let prev_failed_count = tape.int_in(0..=3, "prev_failed_count") as usize;
         let mut failed_indices = std::vec::Vec::new();
         for _ in 0..prev_failed_count {
-            failed_indices.push(tape.below(NUM_TESTS, "failed_test_idx"));
+            failed_indices.push(tape.below(NUM_TESTS as u64, "failed_test_idx") as usize);
         }
 
         for t in 0..NUM_TESTS {

@@ -1220,7 +1220,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                     Answer::Need(need) => Answer::Need(need),
                 });
         }
-        let mut cur = self.ground_ty(ty)?;
+        let ground = self.ground_ty(ty)?;
+        let mut cur = ground;
         for _ in 0..MAX_TYPE_UNWRAP_DEPTH {
             let (resolved_ty, node) = self.resolve_param_ty(cur)?;
             match node {
@@ -1250,7 +1251,7 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                 _ => return self.provider.drop_glue_compound(resolved_ty),
             }
         }
-        Err(EffectDriverError::TypeCycle(ty))
+        Err(EffectDriverError::TypeCycle(ground))
     }
 
     fn bound(&self, callee: Callee, arg: u32) -> Result<Answer<Option<EffectSet>, Self::Need>, Self::Error> {

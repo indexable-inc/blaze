@@ -434,11 +434,14 @@ pub(super) fn link_export_program(
             let (exported, link_times, slots) = result
                 .map_err(|e| e.into_cli_error(heap))?
                 .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
-            let next_slot_table_bytes = slots.map(|mut slots| {
-                slots.set_file_stamp(stamp);
-                slots.set_commit_state(PatchCommitState::Clean);
-                encode_slots(&slots, frame, heap)
-            }).transpose()?;
+            let next_slot_table_bytes = match slots {
+                Some(mut slots) => {
+                    slots.set_file_stamp(stamp);
+                    slots.set_commit_state(PatchCommitState::Clean);
+                    Some(encode_slots(&slots, frame, heap)?)
+                }
+                None => None,
+            };
             (exported, link_times, DeltaLinkReport::FullLink { reason }, next_slot_table_bytes)
         }
     };
@@ -1347,12 +1350,15 @@ pub(super) fn try_incremental_patch_link<R: ExportRunner>(
         if platform.is_linux() {
             seal()?;
         }
-        dir.reserve(cx, &path, image_len as u64, |buf| {
+        let written = dir.reserve(cx, &path, image_len as u64, |buf| {
             buf.copy_from_slice(image.as_slice());
             Ok::<_, core::convert::Infallible>(image_len as u64)
         })
-        .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?
-        .map_err(|never| match never {})?;
+        .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
+        match written {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
     } else {
         drop(mapped);
         #[cfg(unix)]

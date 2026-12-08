@@ -771,10 +771,10 @@ using alloc: Alloc<'a> {
                     let repr = facts
                         .repr(item)
                         .map_err(|missing| BuildError::MissingRecord { item: missing.item })?;
-                    let discr_ty = match repr.discr() {
-                        blaze_typeck::DiscrRepr::Int(ty) => PNode::Int(ty),
-                        blaze_typeck::DiscrRepr::Uint(ty) => PNode::Uint(ty),
-                        blaze_typeck::DiscrRepr::Unread => PNode::Int(blaze_typeck::IntTy::Isize),
+                    let discr_ty = match repr.int {
+                        Some(crate::layout::IntRepr::Signed(ty)) => PNode::Int(ty),
+                        Some(crate::layout::IntRepr::Unsigned(ty)) => PNode::Uint(ty),
+                        None => PNode::Int(blaze_typeck::IntTy::Isize),
                     };
                     let mut discr = 0i128;
                     for i in 0..=variant {

@@ -316,14 +316,15 @@ fn the_largest_body_is_claimed_first_and_results_keep_their_slots() {
         ..Asking::NONE
     };
     let stop = lpt_body_workspace();
-    assert!(matches!(
-        checked(&stop, ask),
+    match checked(&stop, ask) {
         Err(CliError::EngineCheck(engine_check::EngineCheckError::Stopped {
             by: By::Terminate,
             stage: Some(Stage::Bodies),
             ..
-        }))
-    ));
+        })) => {}
+        Err(error) => panic!("the first body must stop the command: {error}"),
+        Ok(_) => panic!("the command answered after the first body"),
+    }
     let (done, started, known) = counts(&profile(&stop), Stage::Bodies);
     assert_eq!((done, started), (1, 1));
     assert!(known > 1, "several body tasks must be eligible at the first claim");
@@ -334,11 +335,11 @@ fn the_largest_body_is_claimed_first_and_results_keep_their_slots() {
     let previous = PLANT_CHECK_ONLY_GUARD.replace(true);
     let answer = with_fault(BodyFault::WidenPanic, || checked(&planted, ask));
     PLANT_CHECK_ONLY_GUARD.set(previous);
-    assert!(
-        matches!(answer, Err(CliError::Pool(_))),
-        "the target must reach widening before a small body completes: {:?}",
-        answer.map(|_| "answered")
-    );
+    match answer {
+        Err(CliError::Pool(_)) => {}
+        Err(error) => panic!("the target must reach widening before a small body completes: {error}"),
+        Ok(_) => panic!("the command answered before the planted widening panic"),
+    }
     let (done, started, _) = counts(&profile(&planted), Stage::Bodies);
     assert_eq!((done, started), (0, 1), "only the first claimed body reached its check");
 

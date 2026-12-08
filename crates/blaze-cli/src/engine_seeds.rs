@@ -85,12 +85,18 @@ enum Ignore {
     /// The snapshot's refusal of a dependency head's key, answered as [`Unreadable`]: the finder
     /// (engine_heads_once.rs `look_up`) fails the head as unreadable, naming the record.
     SaidAsUnreadable,
+    /// The first canonical code read failure has already been published.
+    LaterCodeFault,
+    /// The snapshot failure is reported through the canonical code backing's fault slot.
+    CanonicalCodeRead,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidAsUnreadable => "said-as-unreadable: the snapshot refused a dependency head's key; the read fails as Unreadable, which the finder (engine_heads_once.rs `look_up`) says as the head's unreadable record",
+            Ignore::LaterCodeFault => "later-code-fault: the first canonical code read failure is already recorded",
+            Ignore::CanonicalCodeRead => "canonical-code-read: the backing records a store failure for the unreadable code key",
         }
     }
 }
@@ -289,9 +295,14 @@ impl blaze_ladder::front2::program::lazy::PolyCodeBacking for StandingPolyCodeBa
                 let what = match error {
                     blaze_cas::plain::SnapshotError::Lent { why: blaze_cas::plain::LentError::PointerForm { .. }, .. } => "invalid canonical code pointer payload",
                     blaze_cas::plain::SnapshotError::Lent { why: blaze_cas::plain::LentError::TargetTag { .. }, .. } => "canonical code pointer target has a different tag",
-                    _ => "cannot read canonical code from the store snapshot",
+                    other => {
+                        bstd::error::ignored(other, Ignore::CanonicalCodeRead);
+                        "cannot read canonical code from the store snapshot"
+                    }
                 };
-                let _ = self.fault.set(blaze_ladder::code_records::StoreError::Failed { key, what });
+                if let Err(later) = self.fault.set(blaze_ladder::code_records::StoreError::Failed { key, what }) {
+                    bstd::error::ignored(later, Ignore::LaterCodeFault);
+                }
                 return None;
             }
         };
