@@ -9,6 +9,7 @@ publish = false
 doctest = false
 
 [dependencies]
+blaze-code-db.workspace = true
 blaze-own.workspace = true
 blaze-lex.workspace = true
 

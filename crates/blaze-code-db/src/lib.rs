@@ -36,6 +36,7 @@
 
 pub mod datalog;
 pub mod diff_overlay;
+pub mod fm_index;
 pub mod format;
 pub mod fst;
 pub mod ingest;

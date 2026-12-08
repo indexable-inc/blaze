@@ -1,11 +1,11 @@
 use blaze_own::{Box, String, Vec};
 
+use crate::eval::required_packages_in;
 use crate::{
     EvalContext, EvalError, QueryExpr, QueryResult, SourceFile, TestFilter, TestKind,
     WorkspaceGraph, evaluate, format_json_into, format_names_into, format_text_into, glob_match,
     parse_cargo_toml_pkg, parse_query, parse_workspace_excludes, parse_workspace_members,
 };
-use crate::eval::required_packages_in;
 
 fn sample_graph() -> WorkspaceGraph<blaze_own::Alloc<'static>> {
     let alloc = blaze_own::testing::heap().alloc();
@@ -116,9 +116,18 @@ fn parser_precedence_and_parentheses() {
     assert!(parse_query("sigs(Dir) & pkg(blaze-std)", alloc).expect("sigs").needs_sources());
     assert_eq!(parse_query("tests()", alloc).expect("tests()"), QueryExpr::Tests(TestFilter::All));
     assert_eq!(parse_query("tests(all)", alloc).expect("all"), QueryExpr::Tests(TestFilter::All));
-    assert_eq!(parse_query("tests(pure)", alloc).expect("pure"), QueryExpr::Tests(TestFilter::Pure));
-    assert_eq!(parse_query("tests(sim)", alloc).expect("sim"), QueryExpr::Tests(TestFilter::DetSim));
-    assert_eq!(parse_query("tests(nondet)", alloc).expect("nondet"), QueryExpr::Tests(TestFilter::NonDet));
+    assert_eq!(
+        parse_query("tests(pure)", alloc).expect("pure"),
+        QueryExpr::Tests(TestFilter::Pure)
+    );
+    assert_eq!(
+        parse_query("tests(sim)", alloc).expect("sim"),
+        QueryExpr::Tests(TestFilter::DetSim)
+    );
+    assert_eq!(
+        parse_query("tests(nondet)", alloc).expect("nondet"),
+        QueryExpr::Tests(TestFilter::NonDet)
+    );
     assert_eq!(
         parse_query("item(\"Foo::bar\")", alloc).expect("quoted item"),
         QueryExpr::Item(String::from_str_in("Foo::bar", alloc))
@@ -149,10 +158,9 @@ fn bare_package_shorthand_is_plain_and_uses_changed() {
     );
     assert_eq!(
         parse_query("rdeps(blaze-*)", alloc).expect("rdeps glob"),
-        QueryExpr::Rdeps(Box::new_in(
-            QueryExpr::Pkg(String::from_str_in("blaze-*", alloc)),
-            alloc,
-        )),
+        QueryExpr::Rdeps(
+            Box::new_in(QueryExpr::Pkg(String::from_str_in("blaze-*", alloc)), alloc,)
+        ),
     );
     assert_eq!(
         parse_query("deps(blaze-cli) - blaze-gui", alloc).expect("deps diff bare"),
@@ -234,11 +242,8 @@ fn workspace_graph_globs_deps_rdeps_and_changed() {
     assert!(glob_match("crate_?", "crate_b"));
     assert!(!glob_match("crate_?", "crate_core"));
 
-    let ctx = EvalContext {
-        graph: &graph,
-        files: &[],
-        changed_files: &["crates/crate_a/src/lib.rs"],
-    };
+    let ctx =
+        EvalContext { graph: &graph, files: &[], changed_files: &["crates/crate_a/src/lib.rs"] };
 
     // pkg(crate_?) -> crate_a, crate_b
     let expr = parse_query("pkg(crate_?)", alloc).expect("parse");
@@ -371,7 +376,8 @@ pub const LIMIT: usize = 64;
 
     // fields(Dir) (struct)
     let expr = parse_query("fields(Dir)", alloc).expect("parse fields Dir");
-    let QueryResult::Fields(dir_fields) = evaluate(&expr, &ctx, alloc).expect("eval fields Dir") else {
+    let QueryResult::Fields(dir_fields) = evaluate(&expr, &ctx, alloc).expect("eval fields Dir")
+    else {
         panic!("expected Fields");
     };
     assert_eq!(dir_fields.len(), 2);
@@ -384,7 +390,8 @@ pub const LIMIT: usize = 64;
 
     // fields(Machine) (enum variants)
     let expr = parse_query("fields(Machine)", alloc).expect("parse fields Machine");
-    let QueryResult::Fields(variants) = evaluate(&expr, &ctx, alloc).expect("eval fields Machine") else {
+    let QueryResult::Fields(variants) = evaluate(&expr, &ctx, alloc).expect("eval fields Machine")
+    else {
         panic!("expected Fields");
     };
     assert_eq!(variants.len(), 3);
@@ -534,7 +541,8 @@ fn uses_system_time() {
     assert_eq!(req.len(), 1);
     assert_eq!(req.as_slice()[0].as_str(), "crate_a");
 
-    let QueryResult::Sigs(scoped_sigs) = evaluate(&scoped_expr, &ctx, alloc).expect("eval scoped") else {
+    let QueryResult::Sigs(scoped_sigs) = evaluate(&scoped_expr, &ctx, alloc).expect("eval scoped")
+    else {
         panic!("expected Sigs");
     };
     assert_eq!(scoped_sigs.len(), 1);
@@ -574,10 +582,14 @@ fn host_net() {
     let ctx = EvalContext { graph: &graph, files: &files, changed_files: &[] };
 
     // Text + JSON + Names for sigs
-    let sig_res = evaluate(&parse_query("sigs(lib.rs)", alloc).expect("p"), &ctx, alloc).expect("e");
+    let sig_res =
+        evaluate(&parse_query("sigs(lib.rs)", alloc).expect("p"), &ctx, alloc).expect("e");
     let mut text = String::new_in(alloc);
     format_text_into(&sig_res, None, &mut text).expect("fmt text");
-    assert!(text.as_str().contains("crates/crate_a/src/lib.rs:3  pub fn demo()  // Handles \"quoted\" \\paths."));
+    assert!(
+        text.as_str()
+            .contains("crates/crate_a/src/lib.rs:3  pub fn demo()  // Handles \"quoted\" \\paths.")
+    );
 
     let mut json = String::new_in(alloc);
     format_json_into(&sig_res, None, &mut json).expect("fmt json");
@@ -589,8 +601,221 @@ fn host_net() {
     assert!(limited.as_str().contains("... (1/2 shown; pass --limit 2 for all)"));
 
     // Names for packages
-    let pkg_res = evaluate(&parse_query("pkg(crate_*)", alloc).expect("p"), &ctx, alloc).expect("e");
+    let pkg_res =
+        evaluate(&parse_query("pkg(crate_*)", alloc).expect("p"), &ctx, alloc).expect("e");
     let mut names = String::new_in(alloc);
     format_names_into(&pkg_res, None, &mut names).expect("fmt names");
     assert_eq!(names.as_str(), "crate_a\ncrate_b\ncrate_core\n");
+}
+
+#[test]
+fn fm_evaluation_matches_scanners_for_all_source_atoms() {
+    use crate::index::{scan_callers_in, scan_fields_in, scan_items_in, scan_sigs_in};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let graph = sample_graph();
+    let files = [
+        SourceFile {
+            krate: "crate_b",
+            path: "crates/crate_b/src/fs/mod.rs",
+            text: "pub struct Dir { pub other: bool }\nimpl Dir { pub fn close(&self) {} }\n",
+        },
+        SourceFile {
+            krate: "crate_a",
+            path: "crates/crate_a/src/fs.rs",
+            text: r#"
+/// A directory.
+pub struct Dir { pub fd: i32 }
+impl Dir {
+    /// Reads bytes.
+    pub fn read_all(&self) -> i32 {
+        helper(self.fd)
+    }
+}
+pub enum State { Idle, Ready(u32) }
+pub const LIMIT: usize = 4;
+pub mod nested {
+    pub fn run() { helper(1); }
+}
+fn helper(value: i32) -> i32 { value }
+fn helper_extra() {}
+fn unrelated() {
+    // helper(2) is not a caller.
+    let _text = "helper(3)";
+    helper_extra();
+}
+"#,
+        },
+    ];
+    let ctx = EvalContext { graph: &graph, files: &files, changed_files: &[] };
+
+    for query in [
+        "sigs(Dir)",
+        "sigs(nested)",
+        "sigs(fs)",
+        "sigs(fs.rs)",
+        "sigs(src/fs.rs)",
+        "sigs(crates/crate_a/src/fs.rs)",
+        "sigs(*fs*)",
+        "sigs(D?r)",
+        "sigs(*)",
+        "fields(Dir)",
+        "fields(fs.rs::D?r)",
+        "fields(fs.rs::Dir)",
+        "fields(crates/crate_a/src/fs.rs::State)",
+        "item(Dir::read_all)",
+        "item(fs.rs::LIMIT)",
+        "item(crates/crate_a/src/fs.rs::Dir::read_all)",
+        "item(nested::run)",
+        "item(Dir::read_*)",
+        "callers(helper)",
+        "sigs(Missing)",
+        "fields(fs.rs::Missing)",
+        "item(Dir::missing)",
+        "callers(missing)",
+    ] {
+        let expr = parse_query(query, alloc).expect("parse source atom");
+        let expected = match &expr {
+            QueryExpr::Sigs(target) => {
+                QueryResult::Sigs(scan_sigs_in(&files, target.as_str(), alloc))
+            }
+            QueryExpr::Fields(target) => {
+                QueryResult::Fields(scan_fields_in(&files, target.as_str(), alloc))
+            }
+            QueryExpr::Item(target) => {
+                QueryResult::Items(scan_items_in(&files, target.as_str(), alloc))
+            }
+            QueryExpr::Callers(target) => {
+                QueryResult::Callers(scan_callers_in(&files, target.as_str(), alloc))
+            }
+            _ => panic!("expected a source atom"),
+        };
+        assert_eq!(
+            evaluate(&expr, &ctx, alloc).expect("evaluate source atom"),
+            expected,
+            "{query}"
+        );
+        let (actual, stats) = crate::evaluate_with_stats(&expr, &ctx, alloc)
+            .expect("evaluate source atom with stats");
+        assert_eq!(actual, expected, "{query}");
+        if matches!(
+            query,
+            "sigs(Dir)"
+                | "sigs(nested)"
+                | "fields(Dir)"
+                | "item(Dir::read_all)"
+                | "callers(helper)"
+        ) {
+            assert!(stats.fm_index_hits > 0 && stats.patterns_located > 0, "{query}");
+        }
+        if query == "callers(helper)" {
+            assert_eq!(
+                actual.len(),
+                2,
+                "exact identifier callers exclude definitions and literals"
+            );
+        }
+    }
+}
+
+#[test]
+fn fm_symbol_search_matches_fixture_offsets_and_file_order() {
+    let alloc = blaze_own::testing::heap().alloc();
+    // Each flag says whether the whole fixture line is code. This oracle needs no Rust lexer.
+    let lines = [
+        ("// helper in a line comment", false),
+        ("/// helper in documentation", false),
+        ("/* helper in an outer comment", false),
+        ("   /* helper in a nested comment */", false),
+        ("   helper still in the outer comment */", false),
+        ("let _s = \"helper\";", false),
+        ("let _r = r##\"helper\"##;", false),
+        ("let _b = b\"helper\";", false),
+        ("let _br = br#\"helper\"#;", false),
+        ("  fn helper() {}  ", true),
+        ("  helper(helper);  ", true),
+        ("let café = helper;", true),
+        ("let helper_extra = Helper; let _helper = helper2;", true),
+        ("struct Holder { helper: bool }", true),
+        ("use module::helper;", true),
+    ];
+    let mut source = String::new_in(alloc);
+    for (line, _) in lines {
+        source.push_str(line);
+        source.push_str("\n");
+    }
+    // Deliberately reverse lexical path/crate order; file ids follow input order.
+    let files = [
+        SourceFile { krate: "crate_b", path: "z.rs", text: source.as_str() },
+        SourceFile { krate: "crate_a", path: "a.rs", text: "  helper(); helper();  " },
+        SourceFile { krate: "crate_core", path: "empty.rs", text: "" },
+    ];
+    let mut expected = Vec::new_in(alloc);
+    for (file_id, file) in files.iter().enumerate() {
+        let mut line_start = 0usize;
+        for (line_index, line) in file.text.lines().enumerate() {
+            let is_code = file_id != 0 || lines[line_index].1;
+            if is_code {
+                for (offset, _) in line.match_indices("helper") {
+                    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+                    let before = offset.checked_sub(1).map(|i| line.as_bytes()[i]);
+                    let after = line.as_bytes().get(offset + "helper".len()).copied();
+                    if before.is_none_or(|b| !is_ident(b)) && after.is_none_or(|b| !is_ident(b)) {
+                        expected.push((
+                            file.krate,
+                            file.path,
+                            line.trim(),
+                            file_id as u32,
+                            (line_start + offset) as u32,
+                            (line_index + 1) as u32,
+                        ));
+                    }
+                }
+            }
+            line_start += line.len() + 1;
+        }
+    }
+    assert_eq!(expected.len(), 8, "fixture must contain repeated code identifiers");
+
+    let (hits, stats) =
+        crate::search_symbols(&files, "helper", alloc).expect("search exact symbol");
+    assert!(stats.fm_index_hits > 0 && stats.patterns_located > 0);
+    assert_eq!(hits.len(), expected.len());
+    for (hit, expected) in hits.as_slice().iter().zip(expected.as_slice()) {
+        assert_eq!(
+            (hit.krate, hit.path, hit.snippet, hit.file_id, hit.byte_offset, hit.line),
+            *expected,
+        );
+    }
+    let (missing, _) =
+        crate::search_symbols(&files, "missing_symbol", alloc).expect("search absent symbol");
+    assert!(missing.is_empty());
+    let (empty, _) = crate::search_symbols(&[], "helper", alloc).expect("search no files");
+    assert!(empty.is_empty());
+
+    let raw = [SourceFile { krate: "crate_a", path: "raw.rs", text: "let r#r = 1;" }];
+    for symbol in ["r", "r#r"] {
+        let (hits, _) = crate::search_symbols(&raw, symbol, alloc).expect("search raw identifier");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.as_slice()[0].byte_offset, 4);
+    }
+}
+
+#[test]
+fn fm_substring_search_preserves_overlaps_and_utf8_paths() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let files = [
+        SourceFile { krate: "app", path: "src/éx.rs", text: "fn main() {}\n  aaaaaé " },
+        SourceFile { krate: "app", path: "src/other.rs", text: "aa" },
+    ];
+    let (hits, stats) = crate::search_substrings(&files, "aaa", alloc).unwrap();
+    assert_eq!(hits.len(), 3);
+    for (i, hit) in hits.as_slice().iter().enumerate() {
+        assert_eq!((hit.file_id, hit.byte_offset, hit.line), (0, 15 + i as u32, 2));
+        assert_eq!((hit.path, hit.snippet), ("src/éx.rs", "aaaaaé"));
+    }
+    assert_eq!(stats.fm_index_hits, 3);
+    assert_eq!(stats.patterns_located, 1);
+    assert!(glob_match("*?x.rs", files[0].path));
+    assert!(!glob_match("*?z.rs", files[0].path));
 }

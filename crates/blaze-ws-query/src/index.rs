@@ -242,7 +242,7 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
-        } else if pi < p.len() && p[pi] == b'?' {
+        } else if pi < p.len() && p[pi] == b'?' && text.is_char_boundary(ti) {
             pi += 1;
             // Advance one full UTF-8 character in `text`.
             let ch_len = text[ti..].chars().next().map_or(1, char::len_utf8);
@@ -2387,7 +2387,7 @@ fn name_matches(pattern: &str, candidate: &str) -> bool {
     }
 }
 
-fn path_matches_filter(filter: &str, path: &str) -> bool {
+pub(crate) fn path_matches_filter(filter: &str, path: &str) -> bool {
     if filter.contains('*') || filter.contains('?') {
         return glob_match(filter, path);
     }
