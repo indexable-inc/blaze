@@ -1,6 +1,6 @@
 ---
 name: build-and-test
-description: "How blaze is built, checked, tested and measured, and how a lane runs: `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (JIT-first: default `blaze build` is lazy JIT+PGO with zero stubs (~60s cold, seconds incremental for `blaze-cli`), `--bundle` + PGO hot tier builds self-contained portable binaries/canaries, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is reserved for fast ~10s `blaze-fact-shim` backend/linker smokes and explicit milestone static drops. NEVER use it on `blaze-cli` for local Mac upgrades, dev iteration, or daily canaries (20–56 min compiling ~18k mostly-cold functions). the pinned-toolchain bootstrap seed is strictly for fresh-machine seeding or broken-binary recovery), never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix the store bug as P0; isolated fresh-store unit/DST tests only), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass). When a P0 blocker or local `blaze` upgrade needs 100% CPU or a clean store, message parallel lanes to `HOLD` at zero CPU, preserve their worktrees, and wake them in small batches once unblocked. The root coordinator delegates purely to subagents (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` workers for heavy codebase exploration, bug diagnosis, big/mechanical code edits in an isolated git worktree, and a fast pre-test/pre-build diff review to catch obvious bugs, missing edge cases, or compile errors before burning test/build time — escalating to `medium`/`high` only when stuck on a hard bug, with zero git push/merge/PR/CI/Cloudflare/deploy actions, while our own `inherit`-model workers orchestrate, verify, build once, admit each piece onto the last green head, and land). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
+description: "How blaze is built, checked, tested and measured, and how a lane runs: `blaze` itself builds, checks, tests, and smokes everything — including Blaze (`blaze-cli`, `blaze-launcher`, `scripts`), user projects, demos, `bstd`, and extension crates — with zero `cargo` or `rustc` in normal dev, testing, or landing (JIT-first: default `blaze build` is lazy JIT+PGO with zero stubs (~60s cold, seconds incremental for `blaze-cli`), `--bundle` + PGO hot tier builds self-contained portable binaries/canaries, `--compile-all` eagerly compiles all reachable `CodeRecord`s in parallel with zero AOT linking, and `--aot-experimental` is reserved for fast ~10s `blaze-fact-shim` backend/linker smokes, explicit milestone static drops, and broken-binary recovery. NEVER use `--aot-experimental` on `blaze-cli` for local Mac upgrades, dev iteration, or daily canaries. Stock `cargo +nightly` can no longer compile Blaze's native `using alloc:` syntax, so broken-binary recovery on Mac runs the last known-good local `blaze` / `blaze-stage0` binary with `--aot-experimental` (~5–8 min locally) — never wait hours on a slow remote CI/release build to recover a broken or stale local `blaze` binary — keeping `pins/toolchain` strictly for fresh-machine sysroot/toolchain staging), **Any% No-Reset RSG** critical-path discipline (fastest sound route to the verified goal, recover in place without resetting valid work, advance independent tracks/pre-stage waves/audit seams in parallel during any unavoidable slow loop instead of idling behind a barrier), never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix the store bug as P0; isolated fresh-store unit/DST tests only), fail-fast by cost order (cheapest falsifier first across compiler, CI/release, protocol, test, and agent loops: µs/ms graph/hash/schema -> ms syntax/sigs -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s unit/check -> min build/release; never hide a cheap check behind an expensive stage), all agent work on the Mac (no VM, no AWS host), single-runner cross-compile invariant in CI (never spin up slow OS-specific `macos-*`/`windows-*` build matrices when `--target` + `Sysroot::Pinned` cross-compiles every target in parallel on ONE fast `ix-cpu-32` runner; reserve OS runners strictly for native kernel execution checks), a timeout on every command and a skeptical pre-mortem auditing every seam before launching and while waiting on any >2 min slow loop (CI, releases, full builds, deploys, long benchmarks), preferring all lanes writing and committing in one directory (allowing at most one temporary parallel worktree removed immediately on merge when the primary checkout is locked by an active integration/smoke/merge pass). When a P0 blocker or local `blaze` upgrade needs 100% CPU or a clean store, message parallel lanes to `HOLD` at zero CPU, preserve their worktrees, and wake them in small batches once unblocked. The root coordinator delegates purely to subagents (defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` workers for heavy codebase exploration, bug diagnosis, big/mechanical code edits in an isolated git worktree, and a fast pre-test/pre-build diff review to catch obvious bugs, missing edge cases, or compile errors before burning test/build time — escalating to `medium`/`high` only when stuck on a hard bug, with zero git push/merge/PR/CI/Cloudflare/deploy actions, while our own `inherit`-model workers orchestrate, verify, build once, admit each piece onto the last green head, and land). How tests are written (property tests, deterministic simulation, testing a causal claim) is the `testing` skill; the smoke run before a merge is the `landing` skill. Load before any build, check, test run, CI/release/deploy/benchmark slow loop, bisect or measurement, before running any command that can hang, before splitting work across subagents, and when starting or ending a lane."
 ---
 
 # Building, testing and measuring blaze
@@ -21,28 +21,34 @@ testing, scripts, or Rule-68 landing). Slot-based JIT + persisted `CodeRecord`s 
 burns 20–56 min compiling ~18k mostly-cold functions. Default `blaze build` is lazy JIT + PGO. Use
 `--bundle` + PGO hot tier for self-contained portable binaries/canaries. `--compile-all` eagerly
 compiles all reachable `CodeRecord`s in parallel with zero AOT linking. Reserve `--aot-experimental`
-strictly for fast ~10s `blaze-fact-shim` backend/linker smokes and explicit milestone static drops.
-Unbuilt stubs are NEVER allowed and are always refused loudly by default everywhere (zero silent
-trap stubs, no `--deny-stubs` opt-in flag; `no-fallback`). Never shell out to `rustc` or `cargo`
-from inside `blaze` at runtime (`no-rustc`). **Fast discovery:** verify fixes first with targeted
-`blaze test -p <crate>` unit tests and DSTs in milliseconds/seconds (`sharpen-your-tools`), then
-verify end-to-end on the JIT path (`blaze-smoke 2`, `blaze build`/`run`/`test`, and real-project
-suites). Promote verified binaries into the CAS shelf (`~/.blaze/bins/<hash>/` via `bin_shelf`).
-Never sccache. **Bootstrap seed ONLY for fresh-machine / broken-binary recovery:** the
-pinned-toolchain bootstrap seed (`pins/toolchain`) is strictly for initial fresh-machine seeding or
-recovering from a broken local `blaze` binary — never for normal dev, testing, scripts, or Rule-68
-smokes. If `blaze` hits a bug building, checking, or testing itself, log it in
-`agents/feature-requests.md` and fix `blaze` directly rather than quietly falling back to `cargo`
-(`no-fallback`). **Bootstrap hops only (never architecture):** In the narrow sliver of one-time
-bootstrapping / release-hop bottlenecks (jumping past a slow unoptimized stage-0 compiler,
-publishing an already-built optimized local release binary, cross-compiling a bootstrap artifact
-from a faster host, or seeding an empty initial cache), take the fastest clean bootstrap shortcut —
-**never** take shortcuts in architecture, protocols, types, soundness, or long-term design
-(`sota-first` still governs 100% of code). **Mechanical tripwire on unavoidable stopgaps:** any
-unavoidable one-release bootstrap stopgap (across CI/release scripts, compiler/toolchain flags,
-runtime/protocol pins, or migrations) MUST be mechanically trip-wired to the exact broken version,
-pin, or condition (`if pin != "<broken>" { fail("delete stopgap") }`) so advancing the pin forces
-immediate loud deletion — never leave an undated or unbounded workaround that silently calcifies.
+strictly for fast ~10s `blaze-fact-shim` backend/linker smokes, explicit milestone static drops, and
+broken-binary recovery. Unbuilt stubs are NEVER allowed and are always refused loudly by default
+everywhere (zero silent trap stubs, no `--deny-stubs` opt-in flag; `no-fallback`). Never shell out
+to `rustc` or `cargo` from inside `blaze` at runtime (`no-rustc`). **Fast discovery:** verify fixes
+first with targeted `blaze test -p <crate>` unit tests and DSTs in milliseconds/seconds
+(`sharpen-your-tools`), then verify end-to-end on the JIT path (`blaze-smoke 2`, `blaze
+build`/`run`/`test`, and real-project suites). Promote verified binaries into the CAS shelf
+(`~/.blaze/bins/<hash>/` via `bin_shelf`). Never sccache. **Broken-binary recovery & fresh-machine
+staging (never wait hours on remote CI/release):** Stock `cargo +nightly` can no longer compile
+Blaze (`#3250` migrated ~40+ crates to native `using alloc:` / `with alloc = ...` syntax), so local
+broken-binary recovery on Mac runs the last known-good local `blaze` / `blaze-stage0` binary with
+`--aot-experimental` (~5–8 min locally) rather than waiting hours on a slow remote CI/release build
+— **waiting on slow remote CI/release to recover a broken or stale local `blaze` binary is an
+anti-pattern** (`sharpen-your-tools`). Keep `pins/toolchain` strictly for fresh-machine
+sysroot/toolchain staging, and keep 100% pure JIT-first `blaze` (zero `cargo`/`rustc`) for all
+normal dev, checking, testing, scripts, and Rule-68 smokes. If a working `blaze` hits a bug
+building, checking, or testing itself, log it in `agents/feature-requests.md` and fix `blaze`
+directly rather than quietly falling back (`no-fallback`). **Bootstrap hops only (never
+architecture):** In the narrow sliver of one-time bootstrapping / release-hop bottlenecks (jumping
+past a slow unoptimized stage-0 compiler, publishing an already-built optimized local release
+binary, cross-compiling a bootstrap artifact from a faster host, or seeding an empty initial cache),
+take the fastest clean bootstrap shortcut — **never** take shortcuts in architecture, protocols,
+types, soundness, or long-term design (`sota-first` still governs 100% of code). **Mechanical
+tripwire on unavoidable stopgaps:** any unavoidable one-release bootstrap stopgap (across CI/release
+scripts, compiler/toolchain flags, runtime/protocol pins, or migrations) MUST be mechanically
+trip-wired to the exact broken version, pin, or condition (`if pin != "<broken>" { fail("delete
+stopgap") }`) so advancing the pin forces immediate loud deletion — never leave an undated or
+unbounded workaround that silently calcifies.
 
 See [docs/contributing.md](../../../docs/contributing.md).
 
@@ -219,17 +225,18 @@ background with a notification when it ends; the root coordinator delegates buil
 subagents (`agents-are-a-cost`) and never sits in a foreground wait while the user or lanes need it.
 **Skeptical pre-mortem on every slow loop (`>2 min` — CI workflows, releases, full builds, deploys,
 long benchmarks):** Whenever you are about to launch OR are waiting on any feedback loop longer than
-2 minutes, never sit passively assuming it will go green — actively run a skeptical pre-mortem
-auditing every seam end-to-end both **before launching** AND **while waiting**: (1) **unwired
-callers & live entry points** (verify the exact binary, workflow job, release asset, or deploy
-entrypoint invokes the new path rather than a stale or legacy branch; `failing-e2e-first`); (2)
-**wire, auth, flag, env, and version parity** (verify every protocol header, token/OIDC audience,
-CLI flag, env var, config schema, and target triple matches between producer and consumer across
-OSes); (3) **stale pins & inputs** (toolchain pins, locked digests, runner/container images,
-prebuilt URLs, and checked-in manifests); and (4) **cache & timeout cliffs** (cold-cache fallback
-cost, artifact size/TTL limits, and per-step deadlines). Killing a P0 seam mismatch in seconds —
-cancelling and re-launching immediately rather than waiting out a doomed 30-minute run — beats
-discovering it at the end of the loop every time (`claims-from-evidence`, `sharpen-your-tools`).
+2 minutes, never sit passively assuming it will go green — keep advancing independent tracks
+(`sharpen-your-tools`) and actively run a skeptical pre-mortem auditing every seam end-to-end both
+**before launching** AND **while waiting**: (1) **unwired callers & live entry points** (verify the
+exact binary, workflow job, release asset, or deploy entrypoint invokes the new path rather than a
+stale or legacy branch; `failing-e2e-first`); (2) **wire, auth, flag, env, and version parity**
+(verify every protocol header, token/OIDC audience, CLI flag, env var, config schema, and target
+triple matches between producer and consumer across OSes); (3) **stale pins & inputs** (toolchain
+pins, locked digests, runner/container images, prebuilt URLs, and checked-in manifests); and (4)
+**cache & timeout cliffs** (cold-cache fallback cost, artifact size/TTL limits, and per-step
+deadlines). Killing a P0 seam mismatch in seconds — cancelling and re-launching immediately rather
+than waiting out a doomed 30-minute run — beats discovering it at the end of the loop every time
+(`claims-from-evidence`, `sharpen-your-tools`).
 
 ## act-on-snapshots (rule 80)
 
@@ -263,29 +270,40 @@ case in one run (key every crate of std, check every item), then fix what it lis
 
 ## sharpen-your-tools (rule 88)
 
-**Fail-Fast by Cost Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):**
-In every pipeline — compiler phases, CI/release workflows, network/storage protocols, test suites,
-and agent edit-verify loops — order checks strictly by ascending cost (**µs/ms
-graph/hash/schema/version/pin/flag invariants -> ms syntax/signatures/wire framing -> fast
-`gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff review -> s targeted unit/DST/check -> min
-full build/release/real-project run**) so cheap invariants fail at millisecond 0. **Never hide a
-cheap check behind an expensive stage** (e.g. never wait for a full `std` compile, workspace build,
-or multi-minute release job to discover a broken dependency graph, mismatched pin/hash/schema, bad
-CLI flag, unwired caller, or obvious bug/missing edge case/compile error that a µs/ms check or fast
-pre-test diff review catches up front). Never pay for a huge loop (compiling all of `std`, checking
-the full workspace, or building a standalone AOT/release binary) when a smaller loop (`#![no_std]`
-fixture, single-crate test, or filtered unit/DST/E2E check) proves the exact seam in milliseconds or
-seconds; escalate to the large loop only *after* cheaper falsifiers and the tight loop are green.
-Always optimize the edit-verify feedback loop before iterating on a bug, feature, or perf target: if
-verifying a single change takes minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or
-an end-to-end suite that fails only at the very end), STOP immediately and build a faster loop first
-— an isolated `#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution
-(seconds), fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck —
-**even when doing so requires a substantial rearchitecture up front**. Never accept multi-minute
-blind loops when a smaller interval or rearchitecture can make verification fast. Reach for `blaze
-query` (`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`,
-and `blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function
-symbols so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
+**`Any% No-Reset RSG` Critical-Path Discipline (compiler dev, CI/releases, debugging, and agent
+orchestration):** (1) **Shortest critical path:** always take the fastest sound route from the
+current state to the verified goal — never sit behind an hour-long remote CI/release loop when a
+~5–8 min local recovery build (`blaze-builds-blaze`), in-place repair, or cheaper local falsifier
+unblocks the next step. (2) **Zero idle waiting (`Max`, never `Sum`):** while any unavoidable slow
+loop (CI, release, benchmark, long build) runs, keep advancing independent tracks, auditing seams
+(`every-command-has-a-timeout`), or pre-staging the next wave in parallel via subagents — never idle
+behind a phase barrier (`pipeline-dont-barrier`, `agents-are-a-cost`). (3) **No-reset recovery:**
+recover from failures in place — fix the failing seam, drop only the failing branch from a batch, or
+repair the broken local binary/artifact — rather than throwing away valid work, wiping warm
+caches/worktrees, or resetting from scratch. **Fail-Fast by Cost Order (Cheapest Falsifier First) &
+Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline — compiler phases, CI/release
+workflows, network/storage protocols, test suites, and agent edit-verify loops — order checks
+strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag invariants -> ms
+syntax/signatures/wire framing -> fast `gpt-6.2-sol -c model_reasoning_effort=low` pre-test diff
+review -> s targeted unit/DST/check -> min full build/release/real-project run**) so cheap
+invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** (e.g. never
+wait for a full `std` compile, workspace build, or multi-minute release job to discover a broken
+dependency graph, mismatched pin/hash/schema, bad CLI flag, unwired caller, or obvious bug/missing
+edge case/compile error that a µs/ms check or fast pre-test diff review catches up front). Never pay
+for a huge loop (compiling all of `std`, checking the full workspace, or building a standalone
+AOT/release binary) when a smaller loop (`#![no_std]` fixture, single-crate test, or filtered
+unit/DST/E2E check) proves the exact seam in milliseconds or seconds; escalate to the large loop
+only *after* cheaper falsifiers and the tight loop are green. Always optimize the edit-verify
+feedback loop before iterating on a bug, feature, or perf target: if verifying a single change takes
+minutes (e.g. a full AOT self-rebuild, cache-busting recompiles, or an end-to-end suite that fails
+only at the very end), STOP immediately and build a faster loop first — an isolated
+`#![no_std]`/unit/DST repro (ms), targeted single-crate test or `--jit` execution (seconds),
+fail-fast stage diagnostics, or fixing the cache-busting/architectural bottleneck — **even when
+doing so requires a substantial rearchitecture up front**. Never accept multi-minute blind loops
+when a smaller interval or rearchitecture can make verification fast. Reach for `blaze query`
+(`sigs`/`fields`/`item`/`callers`/`deps`/`rdeps`/`tests`), `blaze inspect`, `blaze codemod`, and
+`blaze prof` before grepping or paging large files; emit local Mach-O/ELF `N_SECT` function symbols
+so `sample`, `nm`, `objdump`, and `lldb` work out of the box, write clean textual IR dumpers
 (`mfmt`), and wire single-function diff/regression harnesses before grinding. Sharpening the loop
 pays for itself on iteration two and compounds across every agent that touches the tree.
 
