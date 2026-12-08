@@ -158,6 +158,92 @@ fn x64_add_runs_on_hardware() {
     assert_eq!(call(&exec, [u64::MAX, 2, 0, 0]), 1);
 }
 
+/// A C-variadic SysV64 definition run on the hardware, called through a real `extern "C" fn(i64,
+/// ...)`: `blaze.va_start_sysv64` fills the 24-byte `va_list` and the register save area holds
+/// what the caller passed. The function folds `gp_offset`, `fp_offset`, the first variadic GPR
+/// (`reg_save_area + gp_offset`), the first variadic XMM (`reg_save_area + fp_offset`) and the
+/// first variadic stack word (`*overflow_arg_area`) into one `i64`, once with one named integer
+/// (`gp_offset` 8, `fp_offset` 48) and once with seven (every GPR and one stack slot named:
+/// `gp_offset` 48, the overflow area past the named stack argument).
+#[test]
+fn x64_c_variadic_definition_sees_its_va_list() {
+    use blaze_lir::builder::MemAttrs;
+    use blaze_lir::func::SlotKind;
+    let alloc = test_alloc();
+    for named in [1usize, 7] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let params = [Param::of(Ty::I64); 7];
+        let sig = b.sig(Conv::C, Variadic::Yes, &params[..named], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let va_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        let va_start = b.intrinsic("blaze.va_start_sysv64", va_sig);
+        let slot = b.slot(24, 3, SlotKind::Named);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let first = b.param(Ty::I64);
+        for _ in 1..named {
+            let _ = b.param(Ty::I64);
+        }
+        let va = b.slot_addr(slot);
+        let _ = b.target_intrinsic(va_start, &[va]);
+        let gp = b.load(Ty::I32, Flags::NONE, va, 0, MemAttrs::aligned(2));
+        let fp = b.load(Ty::I32, Flags::NONE, va, 4, MemAttrs::aligned(2));
+        let ovf = b.load(Ty::PTR, Flags::NONE, va, 8, MemAttrs::aligned(3));
+        let area = b.load(Ty::PTR, Flags::NONE, va, 16, MemAttrs::aligned(3));
+        let gp64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, gp);
+        let fp64 = b.convert(Op::Zext, Flags::NONE, Ty::I64, fp);
+        let gp_at = b.ptr_add(Flags::NONE, area, gp64);
+        let fp_at = b.ptr_add(Flags::NONE, area, fp64);
+        let reg_word = b.load(Ty::I64, Flags::NONE, gp_at, 0, MemAttrs::aligned(3));
+        let xmm_word = b.load(Ty::I64, Flags::NONE, fp_at, 0, MemAttrs::aligned(3));
+        let stack_word = b.load(Ty::I64, Flags::NONE, ovf, 0, MemAttrs::aligned(3));
+        // first + 3*reg + 5*xmm + 7*stack + (gp << 32) + (fp << 44)
+        let mut acc = first;
+        for (v, k) in [(reg_word, 3u128), (xmm_word, 5), (stack_word, 7)] {
+            let kc = b.iconst(Ty::I64, k);
+            let m = b.binary(Op::Mul, Flags::NONE, v, kc);
+            acc = b.binary(Op::Add, Flags::NONE, acc, m);
+        }
+        for (v, sh) in [(gp64, 32u128), (fp64, 44)] {
+            let shc = b.iconst(Ty::I64, sh);
+            let s = b.binary(Op::Shl, Flags::NONE, v, shc);
+            acc = b.binary(Op::Add, Flags::NONE, acc, s);
+        }
+        b.ret(&[acc]);
+        let f = b.finish_checked().unwrap_or_else(|e| panic!("variadic LIR ({named} named): {e:?}"));
+        let emitted = Optimizer::standalone()
+            .emit(verify(f.view()).unwrap(), &NoNames, LINUX_X64, alloc)
+            .unwrap_or_else(|e| panic!("variadic ({named} named): emit: {e:?}"));
+        let exec = place_x64(&emitted).expect("place");
+        let fold = |first: i64, reg: i64, xmm: f64, stack: i64, gp: u64, fp: u64| -> u64 {
+            first
+                .cast_unsigned()
+                .wrapping_add(reg.cast_unsigned().wrapping_mul(3))
+                .wrapping_add(xmm.to_bits().wrapping_mul(5))
+                .wrapping_add(stack.cast_unsigned().wrapping_mul(7))
+                .wrapping_add(gp << 32)
+                .wrapping_add(fp << 44)
+        };
+        if named == 1 {
+            // SAFETY: a placed SysV64 C-variadic function of one named `i64`, live with `exec`.
+            let f: unsafe extern "C" fn(i64, ...) -> i64 = unsafe { exec.as_fn() };
+            // rdi = 11 (named); rsi..r9 = 22, 33, 44, 55, 66; the stack = 77; xmm0 = 2.5.
+            // SAFETY: the function reads only its own frame and the arguments passed.
+            let got = unsafe { f(11, 22i64, 33i64, 44i64, 55i64, 66i64, 77i64, 2.5f64) };
+            assert_eq!(got.cast_unsigned(), fold(11, 22, 2.5, 77, 8, 48), "one named integer");
+        } else {
+            // SAFETY: as above, of seven named `i64`s (the seventh on the stack).
+            let f: unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64, ...) -> i64 = unsafe { exec.as_fn() };
+            // Every GPR named and one stack slot: the first variadic is the next stack word.
+            // SAFETY: the function reads only its own frame and the arguments passed.
+            let got = unsafe { f(1, 2, 3, 4, 5, 6, 7, 99i64, -1.25f64) };
+            // `reg_save_area + 48` is the first XMM's slot: the integer read there is -1.25's bits.
+            let xmm = -1.25f64;
+            assert_eq!(got.cast_unsigned(), fold(1, xmm.to_bits().cast_signed(), xmm, 99, 48, 48), "seven named integers");
+        }
+    }
+}
+
 /// `Op::Fround` (C `round`: half away from zero) run on the hardware against core's `round`,
 /// bit for bit, on baseline SSE2 and on the x86-64 level, across the ties, signed zeros, the
 /// last values with a fraction, the first without one, NaN and the infinities.

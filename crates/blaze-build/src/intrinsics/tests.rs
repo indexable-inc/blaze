@@ -27,9 +27,14 @@ impl Env {
     }
 
     fn call(&mut self, b: &mut Builder<Global, Full>, c: &Call<'_>) -> Result<Out, IntrinsicError> {
+        self.call_for(b, c, VaListKind::Ptr)
+    }
+
+    /// As [`Env::call`], for a target whose `VaList` is `va_list`.
+    fn call_for(&mut self, b: &mut Builder<Global, Full>, c: &Call<'_>, va_list: VaListKind) -> Result<Out, IntrinsicError> {
         let mut cx = LayoutCx { ground: &mut self.g.t, facts: &self.w, scratch: Alloc::global() };
         let needs_drop = |t: PTy| t.0 % 2 == 1;
-        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list: VaListKind::Ptr };
+        let mut icx = IntrinsicCx { layouts: &mut self.ls, cx: &mut cx, needs_drop: &needs_drop, ub_checks: crate::UbChecks::Off, overflow_checks: crate::OverflowChecks::Off, va_list };
         build(b, c, &mut icx)
     }
 }
@@ -878,6 +883,73 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
         let c = Call { which: Which::BlazeRecordSchemaId, generics: &[GenericArg::Ty(ty)], args: &[], ret: u64_, site: None };
         assert_eq!(eval_one(&mut env, &c, Ty::I64), want, "blaze_record_schema_id({ty:?})");
     }
+}
+
+/// `va_arg` on a System V AMD64 `va_list` (psABI §3.5.7), run by the evaluator: INTEGER-class
+/// values come from the register save area while `gp_offset` leaves room (an `i128` needs two
+/// slots), SSE-class ones while `fp_offset` does, everything else from `overflow_arg_area` (a
+/// 16-byte value 16-aligned), and an exhausted offset stays where it is.
+#[test]
+fn va_arg_reads_a_sysv64_va_list_across_registers_and_overflow() {
+    use blaze_typeck::FloatTy;
+    let mut env = Env::new();
+    let i64_ = env.g.n(PNode::Int(IntTy::I64));
+    let f64_ = env.g.n(PNode::Float(FloatTy::F64));
+    let i128_ = env.g.n(PNode::Int(IntTy::I128));
+    let rets = [Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I64, Ty::I128, Ty::I64, Ty::I32, Ty::I32];
+    let f = func(&[], &rets, |b, _| {
+        // The register save area: GPR slot k holds 100 + k, XMM slot j holds (j + 0.5)'s bits.
+        let area_slot = b.slot(176, 4, SlotKind::Temp);
+        let area = b.slot_addr(area_slot);
+        for k in 0..6u32 {
+            let v = b.iconst(Ty::I64, u128::from(100 + k));
+            b.store(Flags::NONE, v, area, i32::try_from(8 * k).unwrap(), MemAttrs::aligned(3));
+        }
+        for j in 0..8u32 {
+            let v = b.iconst(Ty::I64, u128::from((f64::from(j) + 0.5).to_bits()));
+            b.store(Flags::NONE, v, area, i32::try_from(48 + 16 * j).unwrap(), MemAttrs::aligned(3));
+        }
+        // The overflow area: word i holds 900 + i.
+        let ovf_slot = b.slot(64, 4, SlotKind::Temp);
+        let ovf = b.slot_addr(ovf_slot);
+        for i in 0..8u32 {
+            let v = b.iconst(Ty::I64, u128::from(900 + i));
+            b.store(Flags::NONE, v, ovf, i32::try_from(8 * i).unwrap(), MemAttrs::aligned(3));
+        }
+        // Four GPRs and seven XMMs named: two GPR slots and one XMM slot left.
+        let va_slot = b.slot(24, 3, SlotKind::Temp);
+        let va = b.slot_addr(va_slot);
+        let gp0 = b.iconst(Ty::I32, 32);
+        let fp0 = b.iconst(Ty::I32, 160);
+        b.store(Flags::NONE, gp0, va, 0, MemAttrs::aligned(2));
+        b.store(Flags::NONE, fp0, va, 4, MemAttrs::aligned(2));
+        b.store(Flags::NONE, ovf, va, 8, MemAttrs::aligned(3));
+        b.store(Flags::NONE, area, va, 16, MemAttrs::aligned(3));
+        let mut out = Vec::new();
+        for t in [i64_, i64_, i64_, f64_, f64_, i128_, i64_] {
+            let c = Call { which: Which::VaArg, generics: &[GenericArg::Ty(t)], args: &[Arg::Scalar(va)], ret: t, site: None };
+            let v = scalar(env.call_for(b, &c, VaListKind::SysV64).expect("va_arg builds for SysV64"));
+            out.push(if t == f64_ { b.convert(Op::Bitcast, Flags::NONE, Ty::I64, v) } else { v });
+        }
+        out.push(b.load(Ty::I32, Flags::NONE, va, 0, MemAttrs::aligned(2)));
+        out.push(b.load(Ty::I32, Flags::NONE, va, 4, MemAttrs::aligned(2)));
+        out
+    });
+    let bits = |x: f64| u128::from(x.to_bits());
+    assert_eq!(
+        eval(&f, &[]),
+        [
+            104,                    // gp_offset 32: GPR slot 4
+            105,                    // gp_offset 40: GPR slot 5
+            900,                    // gp_offset 48: exhausted, overflow word 0
+            bits(7.5),              // fp_offset 160: XMM slot 7
+            901,                    // fp_offset 176: exhausted, overflow word 1
+            902 | (903 << 64),      // an i128 needs two GPR slots: overflow words 2 and 3 (16-aligned)
+            904,                    // overflow word 4
+            48,                     // gp_offset stays exhausted
+            176,                    // fp_offset stays exhausted
+        ]
+    );
 }
 
 mod bytes;
