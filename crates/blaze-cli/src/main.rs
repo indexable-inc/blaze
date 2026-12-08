@@ -71,6 +71,8 @@ mod shell_assets;
 mod not_checked;
 mod par_split;
 mod peer;
+mod pgo_guard;
+mod pgo_sketch;
 mod pgo_store;
 mod phases;
 mod prebuilt_run;
