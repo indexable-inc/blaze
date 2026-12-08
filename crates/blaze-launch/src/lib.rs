@@ -122,7 +122,9 @@ pub struct CodeId(pub [u8; 32]);
 /// and `blaze-launch-rt` (mmap loader).
 pub const WARM_BOOT_IMAGE_MAGIC: [u8; 8] = *b"BZBI01\0\0";
 pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
+pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr = c"BLAZE_LAUNCH_IMAGE";
 pub const WARM_BOOT_IMAGE_DIGEST_ENV: &str = "BLAZE_LAUNCH_IMAGE_DIGEST";
+pub const WARM_BOOT_IMAGE_DIGEST_ENV_C: &core::ffi::CStr = c"BLAZE_LAUNCH_IMAGE_DIGEST";
 pub const WARM_BOOT_IMAGE_RECORD_DOMAIN: &str = "blaze-cli warm boot image rec 1";
 /// The maximum byte length of a BZBI01 image, embedded or on disk.
 pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;

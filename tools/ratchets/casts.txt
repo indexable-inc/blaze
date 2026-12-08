@@ -22,7 +22,7 @@ blaze-body-flow	24
 blaze-body-lower	22
 blaze-borrow	43
 blaze-bstd-convert	9
-blaze-build	830
+blaze-build	826
 blaze-build-script	119
 blaze-c	4
 blaze-c-front	183

@@ -110,14 +110,13 @@ fn encode_text_with(text: &str, mut emit: impl FnMut(&[u8])) {
             cut -= 1;
         }
         let (piece, tail) = rest.split_at(cut);
-        if let Ok(short) = u8::try_from(piece.len())
-            && usize::from(short) <= SHORT_MAX
-        {
-            emit(&[short]);
+        if piece.len() <= SHORT_MAX {
+            let [lo, ..] = piece.len().to_le_bytes();
+            emit(&[lo]);
         } else {
             emit(&[0x80]);
-            let len16 = u16::try_from(piece.len()).unwrap_or(u16::MAX);
-            emit(&len16.to_le_bytes());
+            let [lo, hi, ..] = piece.len().to_le_bytes();
+            emit(&[lo, hi]);
         }
         emit(piece.as_bytes());
         rest = tail;
@@ -329,7 +328,7 @@ pub const fn counts_of(o: Options) -> usize {
 }
 
 /// Why a `format_args!` template failed validation/encoding against its `FmtUse` rows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TemplateError {
     /// A placeholder spec is invalid (rustc refuses it).
     Spec(SpecError),

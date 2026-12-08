@@ -183,8 +183,10 @@ fn lower_bundle_in<A: Allocator + Copy, F: BodyFacts, K: BundleKeys>(
         let eid = ExprId(eid_u32);
         match *expr {
             Expr::Closure { is_async: false, .. } => {
-                let tpl_base = u32::try_from(fmt_templates.len()).unwrap_or(u32::MAX);
-                let data_base = u32::try_from(fmt_data.len()).unwrap_or(u32::MAX);
+                let tpl_base = u32::try_from(fmt_templates.len())
+                    .map_err(|_| LowerError { construct: Construct::Malformed, at: At::Expr(eid), range })?;
+                let data_base = u32::try_from(fmt_data.len())
+                    .map_err(|_| LowerError { construct: Construct::Malformed, at: At::Expr(eid), range })?;
                 let lowered_c = lower_closure_at_base(body, ck, facts, eid, tpl_base, data_base, backing)?;
                 fmt_templates.extend_from_slice(lowered_c.fmt_templates.as_slice());
                 fmt_data.extend_from_slice(lowered_c.fmt_data.as_slice());

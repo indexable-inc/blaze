@@ -2872,9 +2872,9 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
             arg_ops.push(count_op);
             dual_count_map.push((orig, count_idx));
         }
-        let pieces_start = self
-            .fmt_data_base
-            .saturating_add(u32::try_from(self.fmt_data.len()).unwrap_or(u32::MAX));
+        let fmt_data_start = u32::try_from(self.fmt_data.len())
+            .map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+        let pieces_start = self.fmt_data_base.saturating_add(fmt_data_start);
         for u in use_rows {
             let op_idx = if u.trait_ == blaze_typeck::FmtTrait::Count {
                 dual_count_map
@@ -2899,13 +2899,13 @@ impl<'a, 'b, 'v, 'c, F: BodyFacts, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, F,
             };
             self.fmt_data.extend_from_slice(&[tag, 0, 0, 0]);
         }
-        let pieces_end = self
-            .fmt_data_base
-            .saturating_add(u32::try_from(self.fmt_data.len()).unwrap_or(u32::MAX));
+        let fmt_data_end = u32::try_from(self.fmt_data.len())
+            .map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+        let pieces_end = self.fmt_data_base.saturating_add(fmt_data_end);
         let pieces_len = pieces_end.saturating_sub(pieces_start);
-        let template = self
-            .fmt_template_base
-            .saturating_add(u32::try_from(self.fmt_templates.len()).unwrap_or(u32::MAX));
+        let fmt_tpl_len = u32::try_from(self.fmt_templates.len())
+            .map_err(|_| self.error_at(Construct::Malformed, At::Expr(e)))?;
+        let template = self.fmt_template_base.saturating_add(fmt_tpl_len);
         self.fmt_templates.push(blaze_body::FmtTemplateRow {
             literals_start: 0,
             literals_len: 0,

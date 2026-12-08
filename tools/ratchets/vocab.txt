@@ -14,7 +14,6 @@ blaze-ctx	3
 blaze-env	3
 blaze-fmt	9
 blaze-ladder	5
-blaze-launch-rt	1
 blaze-launcher	11
 blaze-lint-defs	5
 blaze-manifest	10

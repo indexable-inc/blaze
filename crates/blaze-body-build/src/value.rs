@@ -1492,7 +1492,8 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
         }
 
         let ops: Vec<Operand, A> = {
-            let cap = usize::try_from(args.len()).unwrap_or(0);
+            let cap = usize::try_from(args.len())
+                .map_err(|_| self.malformed("`format_args!` argument list length past usize"))?;
             let mut out = Vec::with_capacity_in(cap, self.alloc);
             out.extend(self.v.ops(args));
             out
@@ -1546,8 +1547,10 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
                 .variants
                 .first()
                 .ok_or(self.unsupported("a `core::fmt::Arguments` without a struct variant"))?;
-            let f_start = usize::try_from(v0.fields.start).unwrap_or(0);
-            let f_len = usize::try_from(v0.fields.len).unwrap_or(0);
+            let f_start = usize::try_from(v0.fields.start)
+                .map_err(|_| self.malformed("`core::fmt::Arguments` field start past usize"))?;
+            let f_len = usize::try_from(v0.fields.len)
+                .map_err(|_| self.malformed("`core::fmt::Arguments` field count past usize"))?;
             let fields = info
                 .fields
                 .get(f_start..f_start + f_len)
@@ -1557,12 +1560,12 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let want_template = Name::of("template");
             let want_args = Name::of("args");
             for (idx, f) in fields.iter().enumerate() {
-                if let Ok(fi) = u32::try_from(idx) {
-                    if f.name == want_template {
-                        template_found = Some((fi, f.ty));
-                    } else if f.name == want_args {
-                        args_found = Some((fi, f.ty));
-                    }
+                let fi = u32::try_from(idx)
+                    .map_err(|_| self.malformed("`core::fmt::Arguments` field index past u32"))?;
+                if f.name == want_template {
+                    template_found = Some((fi, f.ty));
+                } else if f.name == want_args {
+                    args_found = Some((fi, f.ty));
                 }
             }
             let (ti, tt) = template_found
@@ -1679,10 +1682,11 @@ impl<A: Allocator + Copy> Cx<'_, '_, '_, A> {
             let func_ref = self.func_ref(instance);
             let idx_u64 = u64::try_from(i)
                 .map_err(|_| self.malformed("an argument array index past u64"))?;
-            let elem_off = u64::from(stride)
+            let elem_off_u64 = u64::from(stride)
                 .checked_mul(idx_u64)
-                .and_then(|o| i32::try_from(o).ok())
-                .ok_or(self.malformed("an argument array offset past 2 GiB"))?;
+                .ok_or(self.malformed("an argument array offset past u64"))?;
+            let elem_off = i32::try_from(elem_off_u64)
+                .map_err(|_| self.malformed("an argument array offset past 2 GiB"))?;
 
             let mut passes: Vec<Pass, A> = Vec::with_capacity_in(2, self.alloc);
             let mut call_args: Vec<Value, A> = Vec::with_capacity_in(3, self.alloc);

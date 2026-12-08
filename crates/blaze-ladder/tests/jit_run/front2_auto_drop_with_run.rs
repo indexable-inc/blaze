@@ -1422,9 +1422,8 @@ pub extern "C" fn main() -> i32 {
     let files = [SourceFile { path: "src/main.rs", text: src }];
     let got = run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared())
         .map_err(|e| format!("{e}").replace('\n', " "));
-    assert_eq!(
-        got,
-        Ok(42),
+    assert!(
+        got == Ok(42),
         "expected DropWith + format_args! (literal, formatted+width, closure) E2E => 42: {got:?}"
     );
 }
