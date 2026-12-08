@@ -96,7 +96,7 @@ mod hot_reload;
 // `blaze run` of a Rust-edition program: in its own process, under the run parent (D103).
 mod own_process;
 // The run parent's sans-IO half; its driver loop waits on the bstd surface its head names.
-#[allow(dead_code, reason = "called once the driver loop lands (run_parent.rs head, NOT HERE 1 to 3)")]
+#[expect(dead_code, reason = "called once the driver loop lands (run_parent.rs head, NOT HERE 1 to 3)")]
 mod run_parent;
 // A run's records sent inline over descriptor 3 (run wire `Bytes`), chosen at each caller's seam
 // line beside the records folder (files stay the default until its tests pass).
@@ -104,7 +104,7 @@ mod run_bytes;
 // Every folder blaze writes under a home's and a checkout's `.blaze`, and which clean removes it.
 mod layout;
 // The run parent's driver loop over bstd's run child; `run_program` is called from program.rs `run` next.
-#[allow(dead_code, reason = "program.rs `run` calls run_program in the next step (wiring run-parent-io-1, 'Not wired')")]
+#[expect(dead_code, reason = "program.rs `run` calls run_program in the next step (wiring run-parent-io-1, 'Not wired')")]
 mod run_loop;
 // What a run that died on a fault or a trap says by name: the function's path, the trap's reason.
 mod run_fault;
@@ -402,6 +402,8 @@ pub enum CliError {
     Deploy(blaze_own::Box<deploy::DeployError, blaze_own::Alloc<'static>>),
     /// `blaze update` / `blaze env` / `blaze home` / `blaze os` failed (env_cmd.rs). Boxed in the process heap (`CliError`'s size cap).
     Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
+    /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
+    SelfShelf(blaze_own::Box<bin_shelf::BinShelfError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -529,6 +531,7 @@ impl fmt::Display for CliError {
             CliError::Peer(error) => write!(f, "{error}"),
             CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
+            CliError::SelfShelf(error) => write!(f, "{error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -1684,7 +1687,7 @@ fn command(
     if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
-    if !matches!(spec.name, "warm-toolchain" | "__complete")
+    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
@@ -1756,6 +1759,7 @@ fn command(
         "deploy" => deploy::command(cx, args, fs, env, net, &clock, out, heap),
         "login" => auth_command::run_login(cx, args, fs, env, rng, out, heap),
         "logout" => auth_command::run_logout(cx, args, fs, env, out, heap),
+        "self" => bin_shelf::run_self_command(cx, args, env, &clock, out, heap),
         "update" => env_cmd::run_update(cx, args, fs, env, &clock, out, err, heap),
         "env" => env_cmd::run_env(cx, args, fs, env, &clock, out, err, heap),
         "home" => env_cmd::run_home(cx, args, fs, env, out, heap),
@@ -2200,6 +2204,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Path(_)
         | CliError::Out(_)
         | CliError::Missing(_)
+        | CliError::SelfShelf(_)
         | CliError::EnvName(_)
         | CliError::EnvNotAllowed(_) => "io_error",
         CliError::Interrupted(_) => "interrupted",

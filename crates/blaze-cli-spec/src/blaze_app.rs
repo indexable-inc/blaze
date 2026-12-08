@@ -1777,6 +1777,98 @@ const OS_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const SELF_JSON_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
+];
+
+const SELF_PROMOTE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "promote",
+    about: "Install a Blaze binary as a new generation and activate it",
+    usage_args: "<BLAZE_BIN> [--launcher <PATH>] [--fact-shim <PATH>] [--version <VER>] [--src-rev <REV>] [--store-format <N>] [--verified] [--pin] [--json]",
+    flags: &[
+        FlagSpec { long: "verified", help: "Record that the binary's provenance was verified", .. },
+        FlagSpec { long: "pin", help: "Pin the promoted binary against garbage collection", .. },
+        FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
+    ],
+    opts: &[
+        OptSpec { long: "launcher", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Companion blaze-launcher binary", .. },
+        OptSpec { long: "fact-shim", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Companion blaze-fact-shim binary", .. },
+        OptSpec { long: "version", value_name: "VER", help: "Release version of the binary", .. },
+        OptSpec { long: "src-rev", value_name: "REV", help: "Source revision of the binary", .. },
+        OptSpec { long: "store-format", value_name: "N", help: "Store format supported by the binary", .. },
+    ],
+    positionals: &[
+        PositionalSpec { name: "BLAZE_BIN", required: true, value_hint: ValueHint::FilePath, help: "Blaze binary to promote", .. },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const SELF_LIST_CMD: CommandSpec<'static> = CommandSpec {
+    name: "list",
+    about: "List installed Blaze binary generations",
+    usage_args: "[--json]",
+    flags: SELF_JSON_FLAGS,
+    accepts_passthrough: false,
+    ..
+};
+
+const SELF_USE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "use",
+    about: "Activate an installed Blaze binary generation",
+    usage_args: "<TARGET> [--json]",
+    flags: SELF_JSON_FLAGS,
+    positionals: &[
+        PositionalSpec {
+            name: "TARGET",
+            required: true,
+            help: "Generation number (1 or #1), binary hash prefix, or source revision prefix",
+            ..
+        },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const SELF_ROLLBACK_CMD: CommandSpec<'static> = CommandSpec {
+    name: "rollback",
+    about: "Activate the previous Blaze binary generation",
+    usage_args: "[--json]",
+    flags: SELF_JSON_FLAGS,
+    accepts_passthrough: false,
+    ..
+};
+
+const SELF_GC_CMD: CommandSpec<'static> = CommandSpec {
+    name: "gc",
+    about: "Remove old unpinned Blaze binary generations",
+    usage_args: "[--keep <N>] [--dry-run] [--json]",
+    flags: &[
+        FlagSpec { long: "dry-run", help: "Show what would be removed without deleting binaries", .. },
+        FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
+    ],
+    opts: &[
+        OptSpec { long: "keep", value_name: "N", default: Some("5"), help: "Number of recent generations to retain", .. },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const SELF_CMD: CommandSpec<'static> = CommandSpec {
+    name: "self",
+    about: "Manage installed Blaze binary generations",
+    usage_args: "<command> [options]",
+    subcommands: &[
+        SubcommandSpec { name: "promote", about: SELF_PROMOTE_CMD.about, spec: &SELF_PROMOTE_CMD, .. },
+        SubcommandSpec { name: "list", about: SELF_LIST_CMD.about, spec: &SELF_LIST_CMD, .. },
+        SubcommandSpec { name: "use", about: SELF_USE_CMD.about, spec: &SELF_USE_CMD, .. },
+        SubcommandSpec { name: "rollback", about: SELF_ROLLBACK_CMD.about, spec: &SELF_ROLLBACK_CMD, .. },
+        SubcommandSpec { name: "gc", about: SELF_GC_CMD.about, spec: &SELF_GC_CMD, .. },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const VERSION_CMD: CommandSpec<'static> = CommandSpec {
     name: "version",
     about: "Print blaze and toolchain versions",
@@ -2015,6 +2107,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "env", about: ENV_CMD.about, spec: &ENV_CMD, .. },
     SubcommandSpec { name: "home", about: HOME_CMD.about, spec: &HOME_CMD, .. },
     SubcommandSpec { name: "os", about: OS_CMD.about, spec: &OS_CMD, .. },
+    SubcommandSpec { name: "self", about: SELF_CMD.about, spec: &SELF_CMD, .. },
     SubcommandSpec { name: "version", about: VERSION_CMD.about, spec: &VERSION_CMD, .. },
     // Hidden internal commands
     SubcommandSpec {
@@ -2739,7 +2832,7 @@ mod tests {
             "\n",
             "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc,\n",
             "            peer, toolchain, warm-toolchain, store, completions, man, prof, top,\n",
-            "            query, codemod, rpc, mcp, deploy, update, env, home, os, version\n",
+            "            query, codemod, rpc, mcp, deploy, update, env, home, os, self, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2760,7 +2853,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, update, env, home, os, version\n",
+            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, update, env, home, os, self, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
@@ -2993,6 +3086,132 @@ mod tests {
         let peers = run_peers.opt_all("peer", alloc).expect("opt_all peer");
         assert_eq!(peers.as_slice(), &["http://10.0.0.5:41729", "https://peer.example.com"]);
         assert!(parse_in(&BLAZE_APP, &["check", "--peer", "http://10.0.0.5:41729"], alloc).is_err());
+    }
+
+    #[test]
+    fn self_promote_parses_binary_companions_metadata_and_flags() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let Ok(ParseOutcome::Matched(bare)) =
+            parse_in(&BLAZE_APP, &["self", "promote", "./blaze"], alloc)
+        else {
+            panic!("expected Matched for `blaze self promote ./blaze`");
+        };
+        assert!(bare.command_path() == ["blaze", "self", "promote"]);
+        assert!(bare.positional(0) == Some("./blaze"));
+        assert!(!bare.flag("verified"));
+        assert!(!bare.flag("pin"));
+        assert!(!bare.flag("json"));
+        assert!(bare.opt("launcher").is_none());
+        assert!(bare.opt("fact-shim").is_none());
+
+        let Ok(ParseOutcome::Matched(full)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "self", "promote", "./blaze", "--launcher", "./blaze-launcher",
+                "--fact-shim", "./blaze-fact-shim", "--version", "0.2",
+                "--src-rev", "abcdef1234", "--store-format", "7", "--verified", "--pin", "--json",
+            ],
+            alloc,
+        ) else {
+            panic!("expected Matched for self promote with companions and metadata");
+        };
+        assert!(full.positional(0) == Some("./blaze"));
+        assert!(full.opt("launcher") == Some("./blaze-launcher"));
+        assert!(full.opt("fact-shim") == Some("./blaze-fact-shim"));
+        assert!(full.opt("version") == Some("0.2"));
+        assert!(full.opt("src-rev") == Some("abcdef1234"));
+        assert!(full.opt("store-format") == Some("7"));
+        assert!(full.flag("verified") && full.flag("pin") && full.flag("json"));
+        assert!(
+            parse_in(&BLAZE_APP, &["self", "promote"], alloc)
+                == Err(CliError::MissingRequiredPositional { name: "BLAZE_BIN" })
+        );
+        assert!(full.active_command().positionals[0].value_hint == bstd::cli::ValueHint::FilePath);
+        for name in ["launcher", "fact-shim"] {
+            let opt = full.active_command().opts.iter().find(|opt| opt.long == name).expect("companion option");
+            assert!(opt.value_hint == bstd::cli::ValueHint::FilePath);
+        }
+    }
+
+    #[test]
+    fn self_list_use_and_rollback_parse_generation_selection_and_json() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for command in ["list", "rollback"] {
+            for json in [false, true] {
+                let words = ["self", command, "--json"];
+                let args = if json { &words[..] } else { &words[..2] };
+                let Ok(ParseOutcome::Matched(parsed)) = parse_in(&BLAZE_APP, args, alloc) else {
+                    panic!("expected Matched for self {command}");
+                };
+                assert!(parsed.command_path() == ["blaze", "self", command]);
+                assert!(parsed.positional(0).is_none());
+                assert!(parsed.flag("json") == json);
+            }
+        }
+        for target in ["1", "#1", "0123abcd", "abcdef1234"] {
+            let Ok(ParseOutcome::Matched(parsed)) =
+                parse_in(&BLAZE_APP, &["self", "use", target, "--json"], alloc)
+            else {
+                panic!("expected Matched for self use {target}");
+            };
+            assert!(parsed.command_path() == ["blaze", "self", "use"]);
+            assert!(parsed.positional(0) == Some(target));
+            assert!(parsed.flag("json"));
+        }
+        assert!(
+            parse_in(&BLAZE_APP, &["self", "use", "--json"], alloc)
+                == Err(CliError::MissingRequiredPositional { name: "TARGET" })
+        );
+    }
+
+    #[test]
+    fn self_gc_parses_retention_default_override_and_dry_run() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let Ok(ParseOutcome::Matched(bare)) = parse_in(&BLAZE_APP, &["self", "gc"], alloc) else {
+            panic!("expected Matched for self gc");
+        };
+        assert!(bare.opt("keep") == Some("5"));
+        assert!(!bare.flag("dry-run") && !bare.flag("json"));
+        let Ok(ParseOutcome::Matched(full)) =
+            parse_in(&BLAZE_APP, &["self", "gc", "--keep", "2", "--dry-run", "--json"], alloc)
+        else {
+            panic!("expected Matched for self gc with retention and output flags");
+        };
+        assert!(full.command_path() == ["blaze", "self", "gc"]);
+        assert!(full.opt("keep") == Some("2"));
+        assert!(full.flag("dry-run") && full.flag("json"));
+        assert!(
+            parse_in(&BLAZE_APP, &["self", "gc", "--keep"], alloc)
+                == Err(CliError::MissingValue { opt: "keep" })
+        );
+    }
+
+    #[test]
+    fn self_rejects_unknown_flags_and_resolves_both_help_levels() {
+        let alloc = blaze_own::testing::heap().alloc();
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["self", "list", "--unknown"], alloc),
+            Err(CliError::UnknownFlag { flag: "unknown", .. }),
+        ));
+        let Ok(ParseOutcome::Help { command, path }) =
+            parse_in(&BLAZE_APP, &["self", "--help"], alloc)
+        else {
+            panic!("expected Help for self");
+        };
+        assert!(command.name == "self");
+        assert!(path.as_slice() == ["blaze", "self"]);
+        for name in ["promote", "list", "use", "rollback", "gc"] {
+            assert!(command.subcommands.iter().any(|entry| entry.name == name));
+            let Ok(ParseOutcome::Help { command, path }) =
+                parse_in(&BLAZE_APP, &["self", name, "--help"], alloc)
+            else {
+                panic!("expected Help for self {name}");
+            };
+            assert!(command.name == name);
+            assert!(path.as_slice() == ["blaze", "self", name]);
+            let help = format_help_with_path_in(command, path.as_slice(), false, alloc).expect("nested help");
+            assert!(help.as_str().contains("--json"));
+        }
     }
 
     #[test]

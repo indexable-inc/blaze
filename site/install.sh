@@ -279,28 +279,44 @@ if [ -n "$tag" ]; then
 elif [ -x "$unpacked/blaze" ]; then
     blaze_ver=$("$unpacked/blaze" --version 2>/dev/null | awk '{print $2; exit}' || true)
 fi
-case "$blaze_ver" in
-    [0-9]*)
-        step "installing blaze-$blaze_ver (linked from blaze)"
-        put "$unpacked/blaze" "blaze-$blaze_ver"
-        rm -f "$bin/.blaze.blaze-new"
-        ln -s "blaze-$blaze_ver" "$bin/.blaze.blaze-new"
-        mv -f "$bin/.blaze.blaze-new" "$bin/blaze"
-        for stale in "$bin"/blaze-[0-9]*; do
-            if [ -f "$stale" ] && [ "$(basename "$stale")" != "blaze-$blaze_ver" ]; then
-                rm -f "$stale"
-            fi
-        done
-        ;;
-    *)
-        step "installing blaze"
-        put "$unpacked/blaze" "blaze"
-        ;;
-esac
+promoted=0
+if "$unpacked/blaze" self --help >/dev/null 2>&1; then
+    step "promoting blaze to a binary generation"
+    set -- self promote "$unpacked/blaze" --verified
+    if [ -n "$blaze_ver" ]; then set -- "$@" --version "$blaze_ver"; fi
+    if [ -f "$unpacked/blaze-launcher" ]; then set -- "$@" --launcher "$unpacked/blaze-launcher"; fi
+    if [ -f "$unpacked/blaze-fact-shim" ]; then set -- "$@" --fact-shim "$unpacked/blaze-fact-shim"; fi
+    BLAZE_HOME="$blaze_home" "$unpacked/blaze" "$@" >"$tmp/promote" 2>"$tmp/error" ||
+        fail "blaze's binary generation could not be installed." "$(cat "$tmp/error")"
+    promoted=1
+else
+    # Archived binaries without `self` retain the atomic versioned install path.
+    case "$blaze_ver" in
+        [0-9]*)
+            step "installing blaze-$blaze_ver (linked from blaze)"
+            put "$unpacked/blaze" "blaze-$blaze_ver"
+            rm -f "$bin/.blaze.blaze-new"
+            ln -s "blaze-$blaze_ver" "$bin/.blaze.blaze-new"
+            mv -f "$bin/.blaze.blaze-new" "$bin/blaze"
+            for stale in "$bin"/blaze-[0-9]*; do
+                if [ -f "$stale" ] && [ "$(basename "$stale")" != "blaze-$blaze_ver" ]; then
+                    rm -f "$stale"
+                fi
+            done
+            ;;
+        *)
+            step "installing blaze"
+            put "$unpacked/blaze" "blaze"
+            ;;
+    esac
+fi
 for program in "$unpacked"/*; do
     base=$(basename "$program")
     case "$base" in
         blaze | blaze-[0-9]*) continue ;;
+        blaze-launcher | blaze-fact-shim)
+            if [ "$promoted" -eq 1 ]; then continue; fi
+            ;;
     esac
     if [ -f "$program" ] && [ -x "$program" ]; then
         step "installing $base"

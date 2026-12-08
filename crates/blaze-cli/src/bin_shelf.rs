@@ -1,64 +1,108 @@
-//! Content-addressed immutable Blaze binary snapshots under `blaze_paths::home::BINS`
-//! (`~/.blaze/bins/<16-hex-blake3>/` holding `blaze`, `blaze-launcher`, `blaze-fact-shim`),
-//! with atomic `current` (`blaze_paths::home::BINS_CURRENT`) and `previous`
-//! (`blaze_paths::home::BINS_PREVIOUS`) symlinks for 0 ms upgrades and rollbacks.
-//!
-//! Invariants:
-//! - Snapshots are immutable: once `<16-hex>/` exists, `promote_snapshot` NEVER overwrites it.
-//! - Symlink updates (`current`, `previous`) are atomic via sibling temp symlink + `rename`.
-//! - Re-promoting the already-active `current` hash is idempotent and NEVER clobbers `previous`.
-//! - `list_retained_hashes` always preserves `current`, `previous`, and the `K` most recent
-//!   snapshots so `blaze gc` never evicts active binaries or rollback targets.
+//! Immutable, content-addressed binaries and their activation history.
+
+#![forbid(unsafe_code)]
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::string::String;
+use std::vec::Vec;
 
+use blaze_data::{Int, Map, Value};
 use blaze_own::Alloc;
 use blaze_own::cap::String as CapString;
 use crate::guarded::{Guarded, guard};
+use blaze_paths::home::names::{BINS, BIN, BINS_CURRENT, BINS_PREVIOUS, BINS_GENERATIONS, BINS_META};
+use blaze_paths::{BLAZE_BIN, LAUNCHER_BIN, FACT_SHIM_BIN};
 
-/// Number of recent binary snapshots retained by default in addition to `current` and `previous`.
 pub(crate) const DEFAULT_KEEP_RECENT: usize = 5;
+const SNAPSHOT_HASH_HEX_LEN: usize = 16;
+type ShortHash = [u8; SNAPSHOT_HASH_HEX_LEN];
+type Json<'a> = Value<Alloc<'a>>;
 
-/// Hex length of a snapshot directory name (first 8 bytes of BLAKE3 digest = 16 lowercase hex).
-pub(crate) const SNAPSHOT_HASH_HEX_LEN: usize = 16;
+#[derive(Clone, Copy)]
+enum BinShelfIgnore {
+    TempCleanup,
+    HelpFormat,
+}
 
-/// Binary file names stored inside each immutable snapshot directory.
-pub(crate) const BLAZE_BIN: &str = blaze_paths::BLAZE_BIN;
-#[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-pub(crate) const LAUNCHER_BIN: &str = blaze_paths::LAUNCHER_BIN;
-#[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-pub(crate) const FACT_SHIM_BIN: &str = blaze_paths::FACT_SHIM_BIN;
+impl bstd::error::Why for BinShelfIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            BinShelfIgnore::TempCleanup => "bin-shelf-temp-cleanup: best-effort cleanup of failed temp staging path; original error is returned",
+            BinShelfIgnore::HelpFormat => "bin-shelf-help-format: formatting help text into infallible frame string",
+        }
+    }
+}
 
-/// Upper bound on directory entries inspected inside `~/.blaze/bins/` (Rule 18).
-const MAX_SNAPSHOTS_SCAN: usize = 4096;
+struct ShelfRoot {
+    blaze_dir: PathBuf,
+}
 
-#[allow(dead_code, reason = "used by promote_snapshot and atomic_replace_symlink")]
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+impl ShelfRoot {
+    fn from_user_home(home_dir: &Path) -> Self {
+        Self::from_blaze_dir(home_dir.join(blaze_paths::home::ROOT))
+    }
 
-/// Why a CAS binary shelf operation failed (Rule 3 & Rule 19: names step, path, and OS cause).
+    fn from_blaze_dir(blaze_dir: PathBuf) -> Self {
+        Self { blaze_dir }
+    }
+
+    fn bins_dir(&self) -> PathBuf {
+        self.blaze_dir.join(BINS)
+    }
+
+    fn bin_dir(&self) -> PathBuf {
+        self.blaze_dir.join(BIN)
+    }
+
+    fn generations_path(&self) -> PathBuf {
+        self.bins_dir().join(BINS_GENERATIONS)
+    }
+
+    fn snapshot(&self, hash: &str) -> PathBuf {
+        self.bins_dir().join(hash)
+    }
+
+    fn current(&self) -> Result<Option<ShortHash>, BinShelfError> {
+        read_link_hash(&self.bins_dir(), BINS_CURRENT)
+    }
+
+    // Keep the entire history update, switch, or sweep under one writer lock.
+    #[cfg(unix)]
+    fn lock(&self) -> Result<fs::File, BinShelfError> {
+        let bins = self.bins_dir();
+        fs::create_dir_all(&bins).map_err(|e| io_err("creating shelf", &bins, e))?;
+        let path = bins.join(".generations.lock");
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(&path).map_err(|e| io_err("opening writer lock", &path, e))?;
+        file.lock().map_err(|e| io_err("locking shelf", &path, e))?;
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    fn lock(&self) -> Result<fs::File, BinShelfError> {
+        Err(BinShelfError::UnsupportedPlatform)
+    }
+}
+
 #[derive(Debug)]
-#[allow(dead_code, reason = "variants used by promote_snapshot / rollback_snapshot CLI and tests")]
 pub(crate) enum BinShelfError {
     Io {
         what: &'static str,
-        path: std::string::String,
-        source: std::io::Error,
+        path: PathBuf,
+        source: io::Error,
     },
-    NotADir {
-        path: std::string::String,
-    },
-    MissingPrevious {
-        bins_dir: std::string::String,
-    },
-    InvalidSnapshotTarget {
-        link: &'static str,
-        target: std::string::String,
-    },
-    MissingSnapshotDir {
-        hash: std::string::String,
-        dir: std::string::String,
-    },
+    InvalidSnapshotTarget { link: PathBuf, target: PathBuf },
+    MissingSnapshotDir(PathBuf),
+    SnapshotConflict(PathBuf),
+    InvalidHistory { path: PathBuf, line: usize, detail: String },
+    Json(String),
+    GenerationNotFound(String),
+    AmbiguousSelector { selector: String, matches: Vec<String> },
+    NoRollbackTarget,
+    GenerationIdExhausted,
     #[cfg(not(unix))]
     UnsupportedPlatform,
 }
@@ -66,357 +110,620 @@ pub(crate) enum BinShelfError {
 impl fmt::Display for BinShelfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BinShelfError::Io { what, path, source } => write!(f, "bin shelf {what} `{path}`: {source}"),
-            BinShelfError::NotADir { path } => write!(f, "bin shelf snapshot path `{path}` exists and is not a directory"),
-            BinShelfError::MissingPrevious { bins_dir } => {
-                write!(f, "bin shelf rollback: no `{}` symlink under `{bins_dir}`", blaze_paths::home::names::BINS_PREVIOUS)
+            Self::Io { what, path, source } => write!(f, "bin shelf {what} {}: {source}", path.display()),
+            Self::InvalidSnapshotTarget { link, target } => {
+                write!(f, "bin shelf link {} has invalid snapshot target {}", link.display(), target.display())
             }
-            BinShelfError::InvalidSnapshotTarget { link, target } => {
-                write!(f, "bin shelf symlink `{link}` points to `{target}`, not a 16-hex snapshot hash")
+            Self::MissingSnapshotDir(path) => write!(f, "missing or incomplete bin shelf snapshot {}", path.display()),
+            Self::SnapshotConflict(path) => write!(f, "bin shelf snapshot {} has different binary contents", path.display()),
+            Self::InvalidHistory { path, line, detail } => write!(f, "{}:{line}: {detail}", path.display()),
+            Self::Json(detail) => write!(f, "encoding bin shelf JSON: {detail}"),
+            Self::GenerationNotFound(selector) => write!(f, "no generation matches {selector:?}"),
+            Self::AmbiguousSelector { selector, matches } => {
+                write!(f, "generation selector {selector:?} matches {}", matches.join(", "))
             }
-            BinShelfError::MissingSnapshotDir { hash, dir } => {
-                write!(f, "bin shelf snapshot `{hash}` is missing or incomplete at `{dir}`")
-            }
+            Self::NoRollbackTarget => f.write_str("no earlier verified generation to roll back to"),
+            Self::GenerationIdExhausted => f.write_str("bin shelf generation IDs exhausted"),
             #[cfg(not(unix))]
-            BinShelfError::UnsupportedPlatform => f.write_str("bin shelf symlinks require a Unix platform"),
+            Self::UnsupportedPlatform => f.write_str("bin shelf mutations require Unix symlinks"),
         }
     }
 }
 
-impl core::error::Error for BinShelfError {}
-
-fn io_err(what: &'static str, path: &std::path::Path, source: std::io::Error) -> BinShelfError {
-    BinShelfError::Io {
-        what,
-        path: path.display().to_string(),
-        source,
+impl core::error::Error for BinShelfError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
     }
 }
 
-/// Outcome of [`promote_snapshot`].
-#[derive(Clone, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-pub(crate) struct PromoteOutcome {
-    pub(crate) hash: [u8; SNAPSHOT_HASH_HEX_LEN],
-    pub(crate) snapshot_dir: std::path::PathBuf,
-    pub(crate) already_present: bool,
-    pub(crate) previous_hash: Option<[u8; SNAPSHOT_HASH_HEX_LEN]>,
+fn io_err(what: &'static str, path: &Path, source: io::Error) -> BinShelfError {
+    BinShelfError::Io { what, path: path.to_path_buf(), source }
 }
 
-#[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-impl PromoteOutcome {
-    pub(crate) fn hash_str(&self) -> &str {
-        core::str::from_utf8(&self.hash).expect("snapshot hash is lowercase ASCII hex")
-    }
-
-    pub(crate) fn previous_str(&self) -> Option<&str> {
-        self.previous_hash
-            .as_ref()
-            .map(|h| core::str::from_utf8(h).expect("snapshot hash is lowercase ASCII hex"))
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, BinShelfError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err("reading", path, e)),
     }
 }
 
-/// Outcome of [`rollback_snapshot`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[allow(dead_code, reason = "CAS binary shelf rollback API; used by install/upgrade tooling and tests")]
-pub(crate) struct RollbackOutcome {
-    pub(crate) restored_hash: [u8; SNAPSHOT_HASH_HEX_LEN],
-    pub(crate) previous_current: Option<[u8; SNAPSHOT_HASH_HEX_LEN]>,
+fn digest(bytes: &[u8]) -> [u8; 64] {
+    blaze_hex::encode_array::<32, 64>(&blaze_blake3::hash(bytes))
 }
 
-#[allow(dead_code, reason = "CAS binary shelf rollback API; used by install/upgrade tooling and tests")]
-impl RollbackOutcome {
-    pub(crate) fn restored_str(&self) -> &str {
-        core::str::from_utf8(&self.restored_hash).expect("snapshot hash is lowercase ASCII hex")
-    }
+fn hash_str(bytes: &[u8]) -> &str {
+    core::str::from_utf8(bytes).expect("digest is ASCII hex")
 }
 
-/// Computes the 16-lowercase-hex BLAKE3 snapshot identifier for `bytes`.
-pub(crate) fn snapshot_hash_of_bytes(bytes: &[u8]) -> [u8; SNAPSHOT_HASH_HEX_LEN] {
-    let digest = blaze_blake3::hash(bytes);
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&digest[..8]);
-    blaze_hex::encode_array::<8, SNAPSHOT_HASH_HEX_LEN>(&prefix)
+fn snapshot_hash_of_bytes(bytes: &[u8]) -> ShortHash {
+    digest(bytes)[..SNAPSHOT_HASH_HEX_LEN].try_into().expect("fixed hash prefix")
 }
 
-/// Returns `true` iff `name` is a valid 16-lowercase-hex snapshot hash directory name.
 pub(crate) fn is_snapshot_hash_name(name: &str) -> bool {
     name.len() == SNAPSHOT_HASH_HEX_LEN && blaze_hex::decode_lower_array::<8>(name.as_bytes()).is_ok()
 }
 
-fn parse_hash_name(name: &str) -> Option<[u8; SNAPSHOT_HASH_HEX_LEN]> {
-    if !is_snapshot_hash_name(name) {
-        return None;
-    }
-    let mut out = [0u8; SNAPSHOT_HASH_HEX_LEN];
-    out.copy_from_slice(name.as_bytes());
-    Some(out)
+fn parse_hash_name(name: &str) -> Option<ShortHash> {
+    is_snapshot_hash_name(name).then(|| name.as_bytes().try_into().expect("validated hash length"))
 }
 
-/// Returns `<home_dir>/.blaze/bins`.
-pub(crate) fn bins_dir_of(home_dir: &std::path::Path) -> std::path::PathBuf {
-    home_dir.join(blaze_paths::home::BINS)
-}
-
-/// Reads the 16-hex snapshot target of `<bins_dir>/<link_name>`, returning `Ok(None)` if absent.
-fn read_link_hash(
-    bins_dir: &std::path::Path,
-    link_name: &'static str,
-) -> Result<Option<[u8; SNAPSHOT_HASH_HEX_LEN]>, BinShelfError> {
-    let link_path = bins_dir.join(link_name);
-    let target = match std::fs::read_link(&link_path) {
+fn read_link_hash(dir: &Path, name: &str) -> Result<Option<ShortHash>, BinShelfError> {
+    let path = dir.join(name);
+    let target = match fs::read_link(&path) {
         Ok(target) => target,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(io_err("reading symlink", &link_path, err)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err("reading symlink", &path, e)),
     };
-    let target_str = target.to_string_lossy();
-    let trimmed = target_str.trim_end_matches('/');
-    let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    let Some(parsed) = parse_hash_name(leaf) else {
-        return Err(BinShelfError::InvalidSnapshotTarget {
-            link: link_name,
-            target: target_str.into_owned(),
-        });
-    };
-    Ok(Some(parsed))
+    target.file_name().and_then(|leaf| leaf.to_str()).and_then(parse_hash_name)
+        .map(Some).ok_or(BinShelfError::InvalidSnapshotTarget { link: path, target })
 }
 
-/// Atomically points `<bins_dir>/<link_name>` at relative target `target_hash` via sibling temp
-/// symlink + `rename`.
-#[allow(dead_code, reason = "CAS binary shelf promotion/rollback API")]
-fn atomic_replace_symlink(
-    bins_dir: &std::path::Path,
-    link_name: &'static str,
-    target_hash: &str,
-) -> Result<(), BinShelfError> {
-    #[cfg(unix)]
-    {
-        let pid = std::process::id();
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = bins_dir.join(std::format!(".{link_name}.{pid}.{seq}.tmp"));
-        let dst_path = bins_dir.join(link_name);
-        let _ = std::fs::remove_file(&tmp_path);
-        std::os::unix::fs::symlink(target_hash, &tmp_path).map_err(|e| io_err("creating temp symlink", &tmp_path, e))?;
-        if let Err(err) = std::fs::rename(&tmp_path, &dst_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(io_err("atomically replacing symlink", &dst_path, err));
+#[derive(Debug, PartialEq, Eq)]
+struct GenerationRecord {
+    gen_id: u64,
+    short_hash: ShortHash,
+    binary_blake3: String,
+    launcher_blake3: Option<String>,
+    version: String,
+    src_rev: String,
+    store_format: u32,
+    created_at: u64,
+    verified: bool,
+    pinned: bool,
+}
+
+fn json_text<'a>(text: &str, alloc: Alloc<'a>) -> Json<'a> {
+    Value::Text(blaze_own::String::from_str_in(text, alloc))
+}
+
+fn json_number<'a>(number: u64) -> Json<'a> {
+    Value::Int(Int::from_u64(number))
+}
+
+fn json_object<'a, const N: usize>(fields: [(&str, Json<'a>); N], alloc: Alloc<'a>) -> Json<'a> {
+    let mut map = Map::new_in(alloc);
+    for (key, value) in fields {
+        drop(map.insert(blaze_own::String::from_str_in(key, alloc), value));
+    }
+    Value::Map(map)
+}
+
+fn json_encode<'a>(value: &Json<'a>, alloc: Alloc<'a>) -> Result<blaze_own::String<Alloc<'a>>, BinShelfError> {
+    bstd::json::to_string_in(value, bstd::json::WriteOptions::COMPACT, alloc)
+        .map_err(|e| BinShelfError::Json(e.to_string()))
+}
+
+impl GenerationRecord {
+    fn hash(&self) -> &str {
+        hash_str(&self.short_hash)
+    }
+
+    fn to_json<'a>(&self, alloc: Alloc<'a>) -> Json<'a> {
+        json_object([
+            ("gen_id", json_number(self.gen_id)),
+            ("short_hash", json_text(self.hash(), alloc)),
+            ("binary_blake3", json_text(&self.binary_blake3, alloc)),
+            ("launcher_blake3", self.launcher_blake3.as_deref().map_or(Value::Null, |s| json_text(s, alloc))),
+            ("version", json_text(&self.version, alloc)),
+            ("src_rev", json_text(&self.src_rev, alloc)),
+            ("store_format", json_number(u64::from(self.store_format))),
+            ("created_at", json_number(self.created_at)),
+            ("verified", Value::Bool(self.verified)),
+            ("pinned", Value::Bool(self.pinned)),
+        ], alloc)
+    }
+
+    fn from_json(value: &Json<'_>) -> Result<Self, &'static str> {
+        let get = |key| value.get(key);
+        let text = |key| get(key).and_then(Value::as_str);
+        let number = |key| get(key).and_then(Value::as_u64);
+        let flag = |key| get(key).and_then(Value::as_bool);
+        let is_digest = |s: &str| blaze_hex::decode_lower_array::<32>(s.as_bytes()).is_ok();
+        let short_hash = text("short_hash").and_then(parse_hash_name).ok_or("invalid short_hash")?;
+        let binary_blake3 = text("binary_blake3")
+            .filter(|s| is_digest(s) && s.starts_with(hash_str(&short_hash)))
+            .ok_or("invalid binary_blake3 or short_hash prefix")?;
+        let launcher_blake3 = match get("launcher_blake3") {
+            Some(Value::Null) => None,
+            Some(Value::Text(s)) if is_digest(s.as_str()) => Some(String::from(s.as_str())),
+            _ => return Err("invalid launcher_blake3"),
+        };
+        Ok(Self {
+            gen_id: number("gen_id").filter(|id| *id != 0).ok_or("invalid gen_id")?,
+            short_hash,
+            binary_blake3: String::from(binary_blake3),
+            launcher_blake3,
+            version: String::from(text("version").ok_or("invalid version")?),
+            src_rev: String::from(text("src_rev").ok_or("invalid src_rev")?),
+            store_format: number("store_format").and_then(|n| u32::try_from(n).ok()).ok_or("invalid store_format")?,
+            created_at: number("created_at").ok_or("invalid created_at")?,
+            verified: flag("verified").ok_or("invalid verified flag")?,
+            pinned: flag("pinned").ok_or("invalid pinned flag")?,
+        })
+    }
+}
+
+fn read_generations(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<Option<Vec<GenerationRecord>>, BinShelfError> {
+    let path = root.generations_path();
+    let Some(bytes) = read_optional(&path)? else { return Ok(None) };
+    let mut gens = Vec::new();
+    for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        let invalid = |detail| BinShelfError::InvalidHistory {
+            path: path.to_path_buf(),
+            line: index + 1,
+            detail,
+        };
+        let value = bstd::json::read_in(line, bstd::json::Limits::SHIPPED, alloc)
+            .map_err(|e| invalid(e.to_string()))?;
+        let gen = GenerationRecord::from_json(&value).map_err(|e| invalid(String::from(e)))?;
+        if gens.last().is_some_and(|last: &GenerationRecord| last.gen_id >= gen.gen_id) {
+            return Err(invalid(String::from("generation IDs must be strictly increasing")));
         }
-        Ok(())
+        gens.push(gen);
     }
-    #[cfg(not(unix))]
+    Ok(Some(gens))
+}
+
+fn list_generations(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<(Vec<GenerationRecord>, Option<ShortHash>), BinShelfError> {
+    let current = root.current()?;
+    Ok((read_generations(root, alloc)?.unwrap_or_default(), current))
+}
+
+fn resolve_selector<'a>(gens: &'a [GenerationRecord], selector: &str) -> Result<&'a GenerationRecord, BinShelfError> {
+    let missing = || BinShelfError::GenerationNotFound(String::from(selector));
+    if let Some(explicit) = selector.strip_prefix('#') {
+        let id = explicit.parse::<core::num::NonZeroU64>().map_err(|_| missing())?;
+        return gens.iter().find(|gen| gen.gen_id == id.get()).ok_or_else(missing);
+    }
+    if let Ok(id) = selector.parse::<core::num::NonZeroU64>()
+        && let Some(found) = gens.iter().find(|gen| gen.gen_id == id.get())
     {
-        let _ = (bins_dir, link_name, target_hash);
-        Err(BinShelfError::UnsupportedPlatform)
+        return Ok(found);
+    }
+    if selector.is_empty() {
+        return Err(missing());
+    }
+    let lower = selector.to_ascii_lowercase();
+    let mut matches: Vec<_> = gens.iter().filter(|gen| {
+        gen.binary_blake3.starts_with(&lower) || gen.src_rev.starts_with(selector)
+    }).collect();
+    matches.sort_unstable_by_key(|gen| gen.gen_id);
+    let latest = matches.last().copied().ok_or_else(missing)?;
+    if matches.iter().any(|gen| gen.short_hash != latest.short_hash) {
+        return Err(BinShelfError::AmbiguousSelector {
+            selector: String::from(selector),
+            matches: matches.iter().map(|gen| std::format!("#{} ({})", gen.gen_id, gen.hash())).collect(),
+        });
+    }
+    Ok(latest)
+}
+
+fn latest_for_hash<'a>(gens: &'a [GenerationRecord], hash: &ShortHash) -> Option<&'a GenerationRecord> {
+    gens.iter().filter(|gen| &gen.short_hash == hash).max_by_key(|gen| gen.gen_id)
+}
+
+fn select_rollback_target<'a>(
+    gens: &'a [GenerationRecord],
+    current_hash: Option<&ShortHash>,
+) -> Result<&'a GenerationRecord, BinShelfError> {
+    let active = current_hash.and_then(|hash| latest_for_hash(gens, hash));
+    gens.iter().filter(|gen| {
+        gen.verified && Some(&gen.short_hash) != current_hash && active.is_none_or(|a| gen.gen_id < a.gen_id)
+    }).max_by_key(|gen| gen.gen_id).ok_or(BinShelfError::NoRollbackTarget)
+}
+
+struct GcPlan<'a> {
+    retained_hashes: Vec<String>,
+    kept_gens: Vec<&'a GenerationRecord>,
+    evicted_gens: Vec<&'a GenerationRecord>,
+}
+
+fn plan_gc_retention<'a>(gens: &'a [GenerationRecord], current_hash: Option<&'a str>, keep_verified: usize) -> GcPlan<'a> {
+    let mut verified: Vec<_> = gens.iter().filter(|gen| gen.verified).collect();
+    verified.sort_unstable_by_key(|gen| core::cmp::Reverse(gen.gen_id));
+    let mut retained: Vec<&'a str> = Vec::new();
+    for gen in verified {
+        if retained.len() == keep_verified {
+            break;
+        }
+        let h = gen.hash();
+        if !retained.contains(&h) {
+            retained.push(h);
+        }
+    }
+    if let Some(cur) = current_hash {
+        retained.push(cur);
+    }
+    retained.extend(gens.iter().filter(|gen| gen.pinned).map(GenerationRecord::hash));
+    retained.sort_unstable();
+    retained.dedup();
+    let (kept_gens, evicted_gens) = gens.iter().partition(|gen| retained.binary_search(&gen.hash()).is_ok());
+    GcPlan { retained_hashes: retained.into_iter().map(String::from).collect(), kept_gens, evicted_gens }
+}
+
+fn snapshot_dirs(bins: &Path) -> Result<Vec<(String, fs::Metadata)>, BinShelfError> {
+    let entries = match fs::read_dir(bins) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_err("listing shelf", bins, e)),
+    };
+    let mut snapshots = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err("reading shelf entry", bins, e))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| is_snapshot_hash_name(name)) else { continue };
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => snapshots.push((String::from(name), meta)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err("checking snapshot", &path, e)),
+        }
+    }
+    Ok(snapshots)
+}
+
+fn legacy_retention(root: &ShelfRoot, keep_recent: usize, current: Option<&ShortHash>) -> Result<Vec<String>, BinShelfError> {
+    let bins = root.bins_dir();
+    let mut snapshots: Vec<_> = snapshot_dirs(&bins)?.into_iter().map(|(name, meta)| {
+        (meta.modified().unwrap_or(std::time::UNIX_EPOCH), name)
+    }).collect();
+    snapshots.sort_unstable_by(|a, b| b.cmp(a));
+    let mut retained: Vec<String> = snapshots.into_iter().take(keep_recent).map(|(_, name)| name).collect();
+    if let Some(hash) = current {
+        retained.push(String::from(hash_str(hash)));
+    }
+    if let Some(hash) = read_link_hash(&bins, BINS_PREVIOUS)? {
+        retained.push(String::from(hash_str(&hash)));
+    }
+    retained.sort_unstable();
+    retained.dedup();
+    Ok(retained)
+}
+
+pub(crate) fn list_retained_hashes(home_dir: &Path, keep_recent: usize, alloc: Alloc<'_>) -> Result<Vec<String>, BinShelfError> {
+    let root = ShelfRoot::from_user_home(home_dir);
+    let current = root.current()?;
+    match read_generations(&root, alloc)? {
+        Some(gens) => Ok(plan_gc_retention(&gens, current.as_ref().map(|hash| hash_str(hash)), keep_recent).retained_hashes),
+        None => legacy_retention(&root, keep_recent, current.as_ref()),
     }
 }
 
-#[allow(dead_code, reason = "CAS binary shelf promotion API")]
-fn write_immutable_bin(
-    dir: &std::path::Path,
-    name: &str,
-    bytes: &[u8],
-) -> Result<(), BinShelfError> {
+
+static TEMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn temp_path(dir: &Path, name: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    dir.join(std::format!(".{name}.{pid}.{seq}.tmp"))
+}
+
+#[derive(Clone, Copy)]
+enum SwitchFault {
+    None,
+    #[cfg(all(test, unix))]
+    FailBeforeRename,
+}
+
+#[cfg(unix)]
+fn atomic_replace_symlink_with_fault(dir: &Path, name: &str, target: &Path, fault: SwitchFault) -> Result<(), BinShelfError> {
+    let tmp = temp_path(dir, name);
     let dst = dir.join(name);
-    std::fs::write(&dst, bytes).map_err(|e| io_err("writing binary", &dst, e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        // Read-only executable (`0o555`) inside a `0o755` directory: immutable to accidental
-        // writes while still removable by `blaze gc` when evicted past retention.
-        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o555))
-            .map_err(|e| io_err("setting immutable executable mode", &dst, e))?;
+    std::os::unix::fs::symlink(target, &tmp).map_err(|e| io_err("creating temp symlink", &tmp, e))?;
+    match fault {
+        SwitchFault::None => {}
+        #[cfg(test)]
+        SwitchFault::FailBeforeRename => return Err(io_err("injected failure before symlink rename", &dst, io::ErrorKind::Interrupted.into())),
+    }
+    publish(&tmp, &dst)
+}
+
+#[cfg(not(unix))]
+fn atomic_replace_symlink_with_fault(_: &Path, _: &str, _: &Path, _: SwitchFault) -> Result<(), BinShelfError> {
+    Err(BinShelfError::UnsupportedPlatform)
+}
+
+fn publish(tmp: &Path, dst: &Path) -> Result<(), BinShelfError> {
+    if let Err(e) = fs::rename(tmp, dst) {
+        if let Err(clean) = fs::remove_file(tmp) {
+            bstd::error::ignored(clean, BinShelfIgnore::TempCleanup);
+        }
+        return Err(io_err("publishing", dst, e));
     }
     Ok(())
 }
 
-/// Promotes `blaze_bin` (and optional `launcher_bin`, `fact_shim_bin`) into an immutable
-/// content-addressed snapshot `<home_dir>/.blaze/bins/<16-hex-blake3>/`, atomically shifting
-/// `current` -> `previous` and pointing `current` -> `<hash>`.
-///
-/// Zero-overwrite: if `<hash>/` already exists, its files are untouched.
-/// Idempotent: if `current` already points at `<hash>`, `previous` is preserved untouched.
-#[allow(dead_code, reason = "CAS binary shelf promotion API; used by install/upgrade tooling and tests")]
-pub(crate) fn promote_snapshot(
-    home_dir: &std::path::Path,
-    blaze_bin: &std::path::Path,
-    launcher_bin: Option<&std::path::Path>,
-    fact_shim_bin: Option<&std::path::Path>,
-) -> Result<PromoteOutcome, BinShelfError> {
-    let blaze_bytes = std::fs::read(blaze_bin).map_err(|e| io_err("reading blaze binary", blaze_bin, e))?;
-    let hash = snapshot_hash_of_bytes(&blaze_bytes);
-    let hash_str = core::str::from_utf8(&hash).expect("snapshot hash is ASCII hex");
-
-    let bins_dir = bins_dir_of(home_dir);
-    std::fs::create_dir_all(&bins_dir).map_err(|e| io_err("creating bins shelf", &bins_dir, e))?;
-    let snap_dir = bins_dir.join(hash_str);
-
-    let already_present = match std::fs::symlink_metadata(&snap_dir) {
-        Ok(meta) if meta.is_dir() => true,
-        Ok(_) => return Err(BinShelfError::NotADir { path: snap_dir.display().to_string() }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let launcher_bytes = match launcher_bin {
-                Some(path) => Some(std::fs::read(path).map_err(|e| io_err("reading launcher binary", path, e))?),
-                None => None,
-            };
-            let shim_bytes = match fact_shim_bin {
-                Some(path) => Some(std::fs::read(path).map_err(|e| io_err("reading fact-shim binary", path, e))?),
-                None => None,
-            };
-
-            let pid = std::process::id();
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let stage_dir = bins_dir.join(std::format!(".{hash_str}.{pid}.{seq}.tmp"));
-            std::fs::create_dir(&stage_dir).map_err(|e| io_err("creating staging dir", &stage_dir, e))?;
-
-            let write_all = || -> Result<(), BinShelfError> {
-                write_immutable_bin(&stage_dir, BLAZE_BIN, &blaze_bytes)?;
-                if let Some(bytes) = launcher_bytes.as_deref() {
-                    write_immutable_bin(&stage_dir, LAUNCHER_BIN, bytes)?;
-                }
-                if let Some(bytes) = shim_bytes.as_deref() {
-                    write_immutable_bin(&stage_dir, FACT_SHIM_BIN, bytes)?;
-                }
-                Ok(())
-            };
-            if let Err(err) = write_all() {
-                let _ = std::fs::remove_dir_all(&stage_dir);
-                return Err(err);
-            }
-
-            match std::fs::rename(&stage_dir, &snap_dir) {
-                Ok(()) => false,
-                Err(err) => {
-                    let _ = std::fs::remove_dir_all(&stage_dir);
-                    if std::fs::symlink_metadata(&snap_dir).is_ok_and(|m| m.is_dir()) {
-                        true
-                    } else {
-                        return Err(io_err("publishing immutable snapshot dir", &snap_dir, err));
-                    }
-                }
-            }
-        }
-        Err(err) => return Err(io_err("statting snapshot dir", &snap_dir, err)),
-    };
-
-    let current_before = read_link_hash(&bins_dir, blaze_paths::home::names::BINS_CURRENT)?;
-    let previous_before = read_link_hash(&bins_dir, blaze_paths::home::names::BINS_PREVIOUS)?;
-
-    if current_before == Some(hash) {
-        return Ok(PromoteOutcome {
-            hash,
-            snapshot_dir: snap_dir,
-            already_present,
-            previous_hash: previous_before,
-        });
-    }
-
-    if let Some(prev) = current_before {
-        let prev_str = core::str::from_utf8(&prev).expect("snapshot hash is ASCII hex");
-        atomic_replace_symlink(&bins_dir, blaze_paths::home::names::BINS_PREVIOUS, prev_str)?;
-    }
-    atomic_replace_symlink(&bins_dir, blaze_paths::home::names::BINS_CURRENT, hash_str)?;
-
-    Ok(PromoteOutcome {
-        hash,
-        snapshot_dir: snap_dir,
-        already_present,
-        previous_hash: current_before,
-    })
+fn sync_dir(dir: &Path) -> Result<(), BinShelfError> {
+    fs::File::open(dir).and_then(|file| file.sync_all()).map_err(|e| io_err("syncing directory", dir, e))
 }
 
-/// Atomically swaps `previous` -> `current` (0 ms rollback to the last known-good compiler).
-/// If `current` existed and differed from `previous`, `previous` is updated to the old `current`.
-#[allow(dead_code, reason = "CAS binary shelf rollback API; used by install/upgrade tooling and tests")]
-pub(crate) fn rollback_snapshot(home_dir: &std::path::Path) -> Result<RollbackOutcome, BinShelfError> {
-    let bins_dir = bins_dir_of(home_dir);
-    let Some(prev_hash) = read_link_hash(&bins_dir, blaze_paths::home::names::BINS_PREVIOUS)? else {
-        return Err(BinShelfError::MissingPrevious { bins_dir: bins_dir.display().to_string() });
+fn write_generations<'a>(
+    root: &ShelfRoot,
+    gens: impl IntoIterator<Item = &'a GenerationRecord>,
+    alloc: Alloc<'_>,
+) -> Result<(), BinShelfError> {
+    let path = root.generations_path();
+    let bins = root.bins_dir();
+    let tmp = temp_path(&bins, BINS_GENERATIONS);
+    let mut file = fs::File::create_new(&tmp).map_err(|e| io_err("creating temporary history", &tmp, e))?;
+    let write = || -> Result<(), BinShelfError> {
+        for gen in gens {
+            let line = json_encode(&gen.to_json(alloc), alloc)?;
+            file.write_all(line.as_bytes()).and_then(|()| file.write_all(b"\n"))
+                .map_err(|e| io_err("writing history", &tmp, e))?;
+        }
+        file.sync_all().map_err(|e| io_err("syncing history", &tmp, e))
     };
-    let prev_str = core::str::from_utf8(&prev_hash).expect("snapshot hash is ASCII hex");
-    let target_dir = bins_dir.join(prev_str);
-    if !target_dir.is_dir() || !target_dir.join(BLAZE_BIN).is_file() {
-        return Err(BinShelfError::MissingSnapshotDir {
-            hash: std::string::String::from(prev_str),
-            dir: target_dir.display().to_string(),
-        });
+    if let Err(e) = write() {
+        if let Err(clean) = fs::remove_file(&tmp) {
+            bstd::error::ignored(clean, BinShelfIgnore::TempCleanup);
+        }
+        return Err(e);
     }
+    drop(file);
+    publish(&tmp, &path)?;
+    sync_dir(&bins)
+}
 
-    let old_current = read_link_hash(&bins_dir, blaze_paths::home::names::BINS_CURRENT)?;
-    atomic_replace_symlink(&bins_dir, blaze_paths::home::names::BINS_CURRENT, prev_str)?;
-    if let Some(old) = old_current
-        && old != prev_hash
+fn write_snapshot_file(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> Result<(), BinShelfError> {
+    let path = dir.join(name);
+    let mut file = fs::File::create_new(&path).map_err(|e| io_err("creating snapshot file", &path, e))?;
+    file.write_all(bytes).map_err(|e| io_err("writing snapshot file", &path, e))?;
+    #[cfg(unix)]
     {
-        let old_str = core::str::from_utf8(&old).expect("snapshot hash is ASCII hex");
-        atomic_replace_symlink(&bins_dir, blaze_paths::home::names::BINS_PREVIOUS, old_str)?;
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| io_err("setting snapshot file permissions", &path, e))?;
     }
-    Ok(RollbackOutcome {
-        restored_hash: prev_hash,
-        previous_current: old_current,
-    })
+    #[cfg(not(unix))]
+    let _ = mode;
+    file.sync_all().map_err(|e| io_err("syncing snapshot file", &path, e))
 }
 
-/// Returns the sorted, deduplicated set of 16-hex snapshot hashes retained as GC roots under
-/// `<home_dir>/.blaze/bins`: always includes `current`, `previous`, and the `keep_recent` most
-/// recently modified snapshots so `blaze gc` never evicts rollback targets.
-pub(crate) fn list_retained_hashes(
-    home_dir: &std::path::Path,
-    keep_recent: usize,
-) -> Result<std::vec::Vec<std::string::String>, BinShelfError> {
-    let bins_dir = bins_dir_of(home_dir);
-    let read_dir = match std::fs::read_dir(&bins_dir) {
-        Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(std::vec::Vec::new()),
-        Err(err) => return Err(io_err("listing bins shelf", &bins_dir, err)),
+fn stage_snapshot(
+    root: &ShelfRoot,
+    gen: &GenerationRecord,
+    binary: &[u8],
+    launcher: Option<&[u8]>,
+    shim: Option<&[u8]>,
+    alloc: Alloc<'_>,
+) -> Result<(), BinShelfError> {
+    let bins = root.bins_dir();
+    let dst = root.snapshot(gen.hash());
+    let stage = temp_path(&bins, gen.hash());
+    fs::create_dir(&stage).map_err(|e| io_err("creating snapshot staging directory", &stage, e))?;
+    let stage_and_publish = || -> Result<(), BinShelfError> {
+        write_snapshot_file(&stage, BLAZE_BIN, binary, 0o555)?;
+        if let Some(bytes) = launcher {
+            write_snapshot_file(&stage, LAUNCHER_BIN, bytes, 0o555)?;
+        }
+        if let Some(bytes) = shim {
+            write_snapshot_file(&stage, FACT_SHIM_BIN, bytes, 0o555)?;
+        }
+        let meta = json_encode(&gen.to_json(alloc), alloc)?;
+        write_snapshot_file(&stage, BINS_META, meta.as_bytes(), 0o444)?;
+        sync_dir(&stage)?;
+        fs::rename(&stage, &dst).map_err(|e| io_err("publishing snapshot", &dst, e))?;
+        sync_dir(&bins)
+    };
+    if let Err(e) = stage_and_publish() {
+        if let Err(clean) = fs::remove_dir_all(&stage) {
+            bstd::error::ignored(clean, BinShelfIgnore::TempCleanup);
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn wire_bin(root: &ShelfRoot, snapshot: &Path) -> Result<(), BinShelfError> {
+    let bin = root.bin_dir();
+    fs::create_dir_all(&bin).map_err(|e| io_err("creating bin directory", &bin, e))?;
+    for name in [BLAZE_BIN, LAUNCHER_BIN, FACT_SHIM_BIN] {
+        let target = Path::new("..").join(BINS).join(BINS_CURRENT).join(name);
+        let link = bin.join(name);
+        if name == BLAZE_BIN || snapshot.join(name).is_file() {
+            if fs::read_link(&link).is_ok_and(|existing| existing == target) {
+                continue;
+            }
+            atomic_replace_symlink_with_fault(&bin, name, &target, SwitchFault::None)?;
+        } else if fs::read_link(&link).is_ok_and(|existing| existing == target) {
+            fs::remove_file(&link).map_err(|e| io_err("removing inactive companion symlink", &link, e))?;
+        }
+    }
+    sync_dir(&bin)
+}
+
+fn activate(
+    root: &ShelfRoot,
+    hash: &ShortHash,
+    current: Option<&ShortHash>,
+    fault: SwitchFault,
+) -> Result<(), BinShelfError> {
+    let name = hash_str(hash);
+    let snapshot = root.snapshot(name);
+    if !fs::symlink_metadata(&snapshot).is_ok_and(|meta| meta.is_dir()) || !snapshot.join(BLAZE_BIN).is_file() {
+        return Err(BinShelfError::MissingSnapshotDir(snapshot));
+    }
+    let bins = root.bins_dir();
+    if current != Some(hash) {
+        if let Some(old) = current {
+            atomic_replace_symlink_with_fault(&bins, BINS_PREVIOUS, Path::new(hash_str(old)), SwitchFault::None)?;
+        }
+        atomic_replace_symlink_with_fault(&bins, BINS_CURRENT, Path::new(name), fault)?;
+        sync_dir(&bins)?;
+    }
+    wire_bin(root, &snapshot)
+}
+
+struct PromoteOpts<'a> {
+    blaze: &'a Path,
+    launcher: Option<&'a Path>,
+    fact_shim: Option<&'a Path>,
+    version: &'a str,
+    src_rev: &'a str,
+    store_format: u32,
+    created_at: u64,
+    verified: bool,
+    pinned: bool,
+}
+
+struct PromoteOutcome {
+    generation: GenerationRecord,
+    already_present: bool,
+}
+
+fn read_binary(path: &Path) -> Result<Vec<u8>, BinShelfError> {
+    fs::read(path).map_err(|e| io_err("reading binary", path, e))
+}
+
+fn promote_generation(root: &ShelfRoot, opts: PromoteOpts<'_>, alloc: Alloc<'_>) -> Result<PromoteOutcome, BinShelfError> {
+    let binary = read_binary(opts.blaze)?;
+    let launcher = opts.launcher.map(read_binary).transpose()?;
+    let shim = opts.fact_shim.map(read_binary).transpose()?;
+    let binary_digest = digest(&binary);
+    let binary_blake3 = hash_str(&binary_digest);
+    let short_hash = parse_hash_name(&binary_blake3[..SNAPSHOT_HASH_HEX_LEN]).expect("digest is lowercase hex");
+    let snapshot = root.snapshot(hash_str(&short_hash));
+
+    let _lock = root.lock()?;
+    let (mut gens, current) = list_generations(root, alloc)?;
+    let exists = match fs::symlink_metadata(&snapshot) {
+        Ok(meta) if meta.is_dir() => {
+            if digest(&read_binary(&snapshot.join(BLAZE_BIN))?) != binary_digest {
+                return Err(BinShelfError::SnapshotConflict(snapshot));
+            }
+            true
+        }
+        Ok(_) => return Err(BinShelfError::MissingSnapshotDir(snapshot)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(io_err("checking snapshot", &snapshot, e)),
+    };
+    if exists && current == Some(short_hash)
+        && let Some(index) = gens.iter().rposition(|gen| gen.short_hash == short_hash)
+        && gens[index].verified == opts.verified && gens[index].pinned == opts.pinned
+    {
+        activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
+        return Ok(PromoteOutcome { generation: gens.remove(index), already_present: true });
+    }
+
+    let launcher_blake3 = if exists {
+        read_optional(&snapshot.join(LAUNCHER_BIN))?.map(|bytes| String::from(hash_str(&digest(&bytes))))
+    } else {
+        launcher.as_deref().map(|bytes| String::from(hash_str(&digest(bytes))))
+    };
+    let gen_id = gens.last().map_or(0, |gen| gen.gen_id).checked_add(1).ok_or(BinShelfError::GenerationIdExhausted)?;
+    let generation = GenerationRecord {
+        gen_id,
+        short_hash,
+        binary_blake3: String::from(binary_blake3),
+        launcher_blake3,
+        version: String::from(opts.version),
+        src_rev: String::from(opts.src_rev),
+        store_format: opts.store_format,
+        created_at: opts.created_at,
+        verified: opts.verified,
+        pinned: opts.pinned,
     };
 
-    let mut retained: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-    if let Some(cur) = read_link_hash(&bins_dir, blaze_paths::home::names::BINS_CURRENT)? {
-        retained.push(std::string::String::from(core::str::from_utf8(&cur).expect("ASCII hex")));
+    if !exists {
+        stage_snapshot(root, &generation, &binary, launcher.as_deref(), shim.as_deref(), alloc)?;
     }
-    if let Some(prev) = read_link_hash(&bins_dir, blaze_paths::home::names::BINS_PREVIOUS)? {
-        retained.push(std::string::String::from(core::str::from_utf8(&prev).expect("ASCII hex")));
-    }
+    write_generations(root, gens.iter().chain(core::iter::once(&generation)), alloc)?;
+    activate(root, &short_hash, current.as_ref(), SwitchFault::None)?;
+    Ok(PromoteOutcome { generation, already_present: false })
+}
 
-    let mut snapshots: std::vec::Vec<(u128, std::string::String)> = std::vec::Vec::new();
-    let mut seen = 0usize;
-    for entry in read_dir {
-        if seen >= MAX_SNAPSHOTS_SCAN {
-            break;
-        }
-        seen += 1;
-        let entry = entry.map_err(|e| io_err("reading bins shelf entry", &bins_dir, e))?;
-        let name_os = entry.file_name();
-        let Some(name) = name_os.to_str() else {
-            continue;
-        };
-        if !is_snapshot_hash_name(name) {
-            continue;
-        }
-        let meta = match std::fs::symlink_metadata(entry.path()) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(io_err("statting snapshot dir", &entry.path(), err)),
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0u128, |d| d.as_nanos());
-        snapshots.push((mtime_ns, std::string::String::from(name)));
-    }
+fn use_generation(root: &ShelfRoot, selector: &str, alloc: Alloc<'_>) -> Result<GenerationRecord, BinShelfError> {
+    switch_generation(root, Some(selector), SwitchFault::None, alloc)
+}
 
-    // Newest first, deterministic reverse-lexicographic tie-break by hash name.
-    snapshots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    for (_, name) in snapshots.into_iter().take(keep_recent) {
-        retained.push(name);
-    }
+fn rollback_generation(root: &ShelfRoot, alloc: Alloc<'_>) -> Result<GenerationRecord, BinShelfError> {
+    switch_generation(root, None, SwitchFault::None, alloc)
+}
 
-    retained.sort();
-    retained.dedup();
-    Ok(retained)
+fn switch_generation(root: &ShelfRoot, selector: Option<&str>, fault: SwitchFault, alloc: Alloc<'_>) -> Result<GenerationRecord, BinShelfError> {
+    let _lock = root.lock()?;
+    let (mut gens, current) = list_generations(root, alloc)?;
+    let gen = match selector {
+        Some(selector) => resolve_selector(&gens, selector)?,
+        None => select_rollback_target(&gens, current.as_ref())?,
+    };
+    let index = gens.binary_search_by_key(&gen.gen_id, |entry| entry.gen_id).expect("selected generation is in history");
+    activate(root, &gen.short_hash, current.as_ref(), fault)?;
+    Ok(gens.remove(index))
+}
+
+struct GcOutcome {
+    retained_hashes: Vec<String>,
+    evicted_hashes: Vec<String>,
+    evicted_generations: usize,
+}
+
+fn gc_generations(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: Alloc<'_>) -> Result<GcOutcome, BinShelfError> {
+    // A dry run must not create either the shelf or a writer lock.
+    let _lock = if dry_run { None } else { Some(root.lock()?) };
+    let current = root.current()?;
+    let history = read_generations(root, alloc)?;
+    let plan = plan_gc_retention(history.as_deref().unwrap_or(&[]), current.as_ref().map(|hash| hash_str(hash)), keep_verified);
+    let retained_hashes = if history.is_some() {
+        plan.retained_hashes
+    } else {
+        legacy_retention(root, keep_verified, current.as_ref())?
+    };
+
+    let bins = root.bins_dir();
+    let mut evicted_hashes: Vec<_> = snapshot_dirs(&bins)?.into_iter().map(|(name, _)| name)
+        .filter(|name| retained_hashes.binary_search(name).is_err()).collect();
+    evicted_hashes.sort_unstable();
+    if !dry_run {
+        let previous = read_link_hash(&bins, BINS_PREVIOUS)?;
+        // Commit the pruned history before unlinking snapshots. A retry can still find any
+        // unreferenced directories if the sweep was interrupted.
+        if !plan.evicted_gens.is_empty() {
+            write_generations(root, plan.kept_gens, alloc)?;
+        }
+        if let Some(hash) = previous.as_ref().map(|hash| hash_str(hash))
+            && retained_hashes.binary_search_by(|name| name.as_str().cmp(hash)).is_err()
+        {
+            let path = bins.join(BINS_PREVIOUS);
+            fs::remove_file(&path).map_err(|e| io_err("removing evicted previous symlink", &path, e))?;
+        }
+        for hash in &evicted_hashes {
+            let path = root.snapshot(hash);
+            match fs::remove_dir_all(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err("removing evicted snapshot", &path, e)),
+            }
+        }
+        sync_dir(&bins)?;
+    }
+    Ok(GcOutcome { retained_hashes, evicted_hashes, evicted_generations: plan.evicted_gens.len() })
 }
 
 /// Resolves `blaze_exe` to its canonical immutable CAS shelf binary path whenever available:
@@ -437,7 +744,7 @@ pub(crate) fn resolve_canonical_blaze<'a>(
     let canonical = std::fs::canonicalize(exe_path).ok();
     let active_path = canonical.as_deref().unwrap_or(exe_path);
 
-    let bins_dir = bins_dir_of(std::path::Path::new(store_home));
+    let bins_dir = ShelfRoot::from_user_home(Path::new(store_home)).bins_dir();
     let canonical_bins = std::fs::canonicalize(&bins_dir).unwrap_or(bins_dir);
 
     // Already inside `<store_home>/.blaze/bins/<16-hex>/blaze` -> immutable CAS path!
@@ -474,171 +781,593 @@ pub(crate) fn resolve_canonical_blaze<'a>(
     copy(blaze_exe)
 }
 
+
+pub(crate) fn run_self_command(
+    cx: &bstd::Cx,
+    args: &bstd::args::Args,
+    env: Option<&bstd::env::Env>,
+    clock: &bstd::clock::Clock,
+    out: &bstd::out::Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<bstd::entry::Status, crate::CliError> {
+    use blaze_cli_spec::blaze_app::BLAZE_APP;
+    use bstd::cli::{ParseOutcome, format_help_with_path_into, parse_in};
+    use bstd::entry::Status;
+    use crate::CliError;
+
+    let frame = cx.frame();
+    let alloc = frame.arena().alloc();
+    let mut argv = blaze_own::Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each());
+    let erased = blaze_own::Erased::new(frame);
+    let help = |command: &bstd::cli::CommandSpec<'_>, path: &[&str]| -> Result<Status, CliError> {
+        let mut buf = blaze_own::String::new_in(frame);
+        if let Err(err) = format_help_with_path_into(command, path, out.is_terminal(), &mut buf) {
+            bstd::error::ignored(err, BinShelfIgnore::HelpFormat);
+        }
+        out.write_all(cx, buf.as_bytes())?;
+        out.flush(cx)?;
+        Ok(Status::OK)
+    };
+    let parsed = match parse_in(&BLAZE_APP, argv.as_slice().get(1..).unwrap_or(&[]), erased.handle())
+        .map_err(crate::parse_error_to_cli)?
+    {
+        ParseOutcome::Matched(parsed) => parsed,
+        ParseOutcome::Help { command, path } => return help(command, path.as_slice()),
+        ParseOutcome::Version { name, version } => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            out.flush(cx)?;
+            return Ok(Status::OK);
+        }
+    };
+    let path = parsed.command_path();
+    let action = match path {
+        ["blaze", "self"] => {
+            let command = BLAZE_APP.subcommands.iter().find(|sub| sub.name == "self")
+                .expect("self is in the Blaze CLI specification");
+            return help(command.spec, path);
+        }
+        ["blaze", "self", action] => *action,
+        _ => return Err(CliError::Usage("expected a blaze self command")),
+    };
+
+    let root = if let Some(dir) = crate::blaze_home(env)? {
+        ShelfRoot::from_blaze_dir(PathBuf::from(dir))
+    } else {
+        let home = crate::user_home(env)?.filter(|home| !home.is_empty())
+            .ok_or(CliError::Usage("blaze self requires BLAZE_HOME or a user home directory"))?;
+        ShelfRoot::from_user_home(Path::new(home))
+    };
+    let shelf_error = |error| CliError::SelfShelf(blaze_own::Box::new_in(error, heap.alloc()));
+    let positionals = parsed.pre_passthrough_positionals();
+    let json = parsed.flag("json");
+    let output = match action {
+        "promote" => {
+            let blaze = Path::new(positionals.first().copied().ok_or(CliError::Usage("self promote requires BLAZE_BIN"))?);
+            let sibling = blaze.with_file_name(LAUNCHER_BIN);
+            let launcher = parsed.opt("launcher").map(Path::new).or_else(|| {
+                (blaze.file_name().is_some_and(|name| name == BLAZE_BIN) && sibling.is_file()).then_some(sibling.as_path())
+            });
+            let source_tag;
+            let src_rev = match parsed.opt("src-rev").or(option_env!("BLAZE_GIT_SHA").filter(|sha| !sha.is_empty())) {
+                Some(rev) => rev,
+                None => {
+                    let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();
+                    source_tag = std::format!("src-{b0:02x}{b1:02x}{b2:02x}{b3:02x}");
+                    source_tag.as_str()
+                }
+            };
+            let store_format = parsed.opt("store-format").map(str::parse::<u32>).transpose()
+                .map_err(|_| CliError::Usage("--store-format requires an unsigned 32-bit integer"))?
+                .unwrap_or(blaze_cas::plain::FORMAT);
+            let promoted = promote_generation(&root, PromoteOpts {
+                blaze,
+                launcher,
+                fact_shim: parsed.opt("fact-shim").map(Path::new),
+                version: parsed.opt("version").unwrap_or(crate::BLAZE_VERSION.trim()),
+                src_rev,
+                store_format,
+                created_at: clock.wall().secs(),
+                verified: parsed.flag("verified"),
+                pinned: parsed.flag("pin"),
+            }, alloc).map_err(shelf_error)?;
+            let gen = promoted.generation;
+            if json {
+                Some(json_object([("generation", gen.to_json(alloc)), ("already_present", Value::Bool(promoted.already_present))], alloc))
+            } else {
+                let verb = if promoted.already_present { "Already active" } else { "Promoted" };
+                out.line(cx, format_args!("{verb} generation #{} ({})", gen.gen_id, gen.hash()))?;
+                None
+            }
+        }
+        "list" => {
+            let (gens, current) = list_generations(&root, alloc).map_err(shelf_error)?;
+            let active = current.as_ref().and_then(|hash| latest_for_hash(&gens, hash));
+            if json {
+                let mut rows = blaze_own::Vec::with_capacity_in(gens.len(), alloc);
+                rows.extend(gens.iter().map(|gen| gen.to_json(alloc)));
+                Some(json_object([
+                    ("current_hash", current.as_ref().map_or(Value::Null, |hash| json_text(hash_str(hash), alloc))),
+                    ("current_gen_id", active.map_or(Value::Null, |gen| json_number(gen.gen_id))),
+                    ("generations", Value::List(rows)),
+                ], alloc))
+            } else {
+                let version_width = gens.iter().map(|gen| gen.version.len()).max().unwrap_or(0).max(7);
+                let rev_width = gens.iter().map(|gen| gen.src_rev.len()).max().unwrap_or(0).max(7);
+                let id_width = gens.last().map_or(3, |gen| gen.gen_id.to_string().len().max(3));
+                out.line(cx, format_args!(
+                    "{:<id_width$}  {:<16}  {:<version_width$}  {:<rev_width$}  {:<8}  CURRENT",
+                    "GEN", "HASH", "VERSION", "SRC_REV", "VERIFIED"
+                ))?;
+                for gen in &gens {
+                    let marker = if active.is_some_and(|a| a.gen_id == gen.gen_id) { "*" } else { "" };
+                    let verified = if gen.verified { "yes" } else { "no" };
+                    out.line(cx, format_args!(
+                        "{:<id_width$}  {}  {:<version_width$}  {:<rev_width$}  {:<8}  {marker}",
+                        gen.gen_id, gen.hash(), gen.version, gen.src_rev, verified
+                    ))?;
+                }
+                None
+            }
+        }
+        "use" | "rollback" => {
+            let (gen, verb) = if action == "use" {
+                let selector = positionals.first().copied().ok_or(CliError::Usage("self use requires a generation selector"))?;
+                (use_generation(&root, selector, alloc).map_err(shelf_error)?, "Activated")
+            } else {
+                (rollback_generation(&root, alloc).map_err(shelf_error)?, "Rolled back to")
+            };
+            if json {
+                Some(gen.to_json(alloc))
+            } else {
+                out.line(cx, format_args!("{verb} generation #{} ({})", gen.gen_id, gen.hash()))?;
+                None
+            }
+        }
+        "gc" => {
+            let keep = parsed.opt("keep").map(str::parse::<usize>).transpose()
+                .map_err(|_| CliError::Usage("--keep requires a nonnegative integer"))?
+                .unwrap_or(DEFAULT_KEEP_RECENT);
+            let dry_run = parsed.flag("dry-run");
+            let result = gc_generations(&root, keep, dry_run, alloc).map_err(shelf_error)?;
+            if json {
+                Some(json_object([
+                    ("dry_run", Value::Bool(dry_run)),
+                    ("retained_hashes", json_hashes(&result.retained_hashes, alloc)),
+                    ("evicted_hashes", json_hashes(&result.evicted_hashes, alloc)),
+                    ("evicted_generations", json_number(u64::try_from(result.evicted_generations).expect("generation count fits u64"))),
+                ], alloc))
+            } else {
+                let verb = if dry_run { "Would remove" } else { "Removed" };
+                out.line(cx, format_args!("{verb} {} snapshots and {} generation records. {} snapshots retained.",
+                    result.evicted_hashes.len(), result.evicted_generations, result.retained_hashes.len()))?;
+                if dry_run {
+                    for hash in &result.evicted_hashes {
+                        out.line(cx, format_args!("  {hash}"))?;
+                    }
+                }
+                None
+            }
+        }
+        _ => return Err(CliError::Usage("unknown blaze self command")),
+    };
+    if let Some(value) = output {
+        let text = json_encode(&value, alloc).map_err(shelf_error)?;
+        out.line(cx, format_args!("{text}"))?;
+    }
+    out.flush(cx)?;
+    Ok(Status::OK)
+}
+
+fn json_hashes<'a>(hashes: &[String], alloc: Alloc<'a>) -> Json<'a> {
+    let mut list = blaze_own::Vec::with_capacity_in(hashes.len(), alloc);
+    list.extend(hashes.iter().map(|hash| json_text(hash, alloc)));
+    Value::List(list)
+}
+
 #[cfg(all(test, unix))]
 mod tests {
-    use core::time::Duration;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use blaze_sim::{Broke, Config as SimConfig, Tape};
 
     use super::*;
 
-    fn write_bin(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let p = dir.join(name);
-        std::fs::write(&p, bytes).expect("write test binary");
-        p
+    fn test_alloc() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    fn write_bin(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, bytes).expect("write test binary");
+        path
+    }
+
+    fn promote_test(
+        root: &ShelfRoot,
+        blaze: &Path,
+        launcher: Option<&Path>,
+        version: &str,
+        src_rev: &str,
+        created_at: u64,
+        verified: bool,
+        pinned: bool,
+    ) -> PromoteOutcome {
+        promote_generation(
+            root,
+            PromoteOpts {
+                blaze,
+                launcher,
+                fact_shim: None,
+                version,
+                src_rev,
+                store_format: blaze_cas::plain::FORMAT,
+                created_at,
+                verified,
+                pinned,
+            },
+            test_alloc(),
+        )
+        .expect("promote generation")
     }
 
     #[test]
-    fn promote_creates_immutable_snapshot_and_is_idempotent_with_zero_overwrite() {
+    fn promote_gen1_then_gen2_keeps_gen1_immutable_and_flips_current_atomically() {
+        let alloc = test_alloc();
         let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-promote-");
-        let home = base.join("home");
+        let root = ShelfRoot::from_user_home(base.join("home").as_path());
         let stage = base.join("stage");
-        std::fs::create_dir_all(&home).expect("mkdir home");
-        std::fs::create_dir_all(&stage).expect("mkdir stage");
+        fs::create_dir_all(&stage).expect("mkdir stage");
 
-        let blaze_v1 = write_bin(&stage, "blaze", b"blaze-binary-v1-payload");
-        let launcher_v1 = write_bin(&stage, "blaze-launcher", b"launcher-v1");
-        let shim_v1 = write_bin(&stage, "blaze-fact-shim", b"shim-v1");
-
-        let p1 = promote_snapshot(&home, &blaze_v1, Some(&launcher_v1), Some(&shim_v1))
-            .expect("initial promote");
+        let b1 = write_bin(&stage, "blaze-1", b"blaze-binary-v1-payload");
+        let l1 = write_bin(&stage, "launcher-1", b"launcher-v1");
+        let p1 = promote_test(&root, &b1, Some(&l1), "0.2-dev", "src-11111111", 1000, true, false);
         assert!(!p1.already_present);
-        assert_eq!(p1.previous_hash, None);
-        assert_eq!(p1.hash_str().len(), SNAPSHOT_HASH_HEX_LEN);
-        assert!(p1.snapshot_dir.join(BLAZE_BIN).is_file());
-        assert!(p1.snapshot_dir.join(LAUNCHER_BIN).is_file());
-        assert!(p1.snapshot_dir.join(FACT_SHIM_BIN).is_file());
-        assert_eq!(
-            std::fs::read_link(home.join(blaze_paths::home::BINS_CURRENT)).expect("current link"),
-            std::path::PathBuf::from(p1.hash_str())
-        );
-        assert!(std::fs::read_link(home.join(blaze_paths::home::BINS_PREVIOUS)).is_err());
+        assert!(p1.generation.gen_id == 1);
 
-        // Re-promoting identical `blaze` binary with different launcher bytes must NOT overwrite
-        // the immutable snapshot directory and must NOT clobber `previous`.
-        let launcher_tamper = write_bin(&stage, "blaze-launcher-other", b"tampered-launcher");
-        let p1_again = promote_snapshot(&home, &blaze_v1, Some(&launcher_tamper), Some(&shim_v1))
-            .expect("idempotent re-promote");
-        assert!(p1_again.already_present);
-        assert_eq!(p1_again.hash, p1.hash);
-        assert_eq!(p1_again.previous_hash, None);
-        assert_eq!(
-            std::fs::read(p1.snapshot_dir.join(LAUNCHER_BIN)).expect("read immutable launcher"),
-            b"launcher-v1",
-            "existing immutable snapshot must never be overwritten"
+        let snap1 = root.snapshot(p1.generation.hash());
+        assert!(fs::metadata(snap1.join(BLAZE_BIN)).expect("stat blaze").permissions().mode() & 0o777 == 0o555);
+        assert!(fs::metadata(snap1.join(LAUNCHER_BIN)).expect("stat launcher").permissions().mode() & 0o777 == 0o555);
+        assert!(fs::metadata(snap1.join(BINS_META)).expect("stat meta").permissions().mode() & 0o777 == 0o444);
+        assert!(fs::read_link(root.bins_dir().join(BINS_CURRENT)).expect("current") == PathBuf::from(p1.generation.hash()));
+        assert!(fs::read_link(root.bin_dir().join(BLAZE_BIN)).expect("bin/blaze") == PathBuf::from("../bins/current/blaze"));
+        assert!(
+            fs::read_link(root.bin_dir().join(LAUNCHER_BIN)).expect("bin/blaze-launcher")
+                == PathBuf::from("../bins/current/blaze-launcher")
         );
+
+        // Idempotent re-promote does not mutate snapshot #1 or create duplicate gen.
+        let l1_tamper = write_bin(&stage, "launcher-tamper", b"tampered-launcher");
+        let p1_dup = promote_test(&root, &b1, Some(&l1_tamper), "0.2-dev", "src-11111111", 1001, true, false);
+        assert!(p1_dup.already_present);
+        assert!(p1_dup.generation.gen_id == 1);
+        assert!(fs::read(snap1.join(LAUNCHER_BIN)).expect("read immutable launcher") == b"launcher-v1");
+
+        // Promote gen #2: gen #1 stays immutable, current flips atomically, previous -> gen #1.
+        let b2 = write_bin(&stage, "blaze-2", b"blaze-binary-v2-payload");
+        let l2 = write_bin(&stage, "launcher-2", b"launcher-v2");
+        let p2 = promote_test(&root, &b2, Some(&l2), "0.2-dev", "src-22222222", 2000, true, false);
+        assert!(!p2.already_present);
+        assert!(p2.generation.gen_id == 2);
+        assert!(p1.generation.short_hash != p2.generation.short_hash);
+
+        assert!(fs::read_link(root.bins_dir().join(BINS_CURRENT)).expect("current") == PathBuf::from(p2.generation.hash()));
+        assert!(fs::read_link(root.bins_dir().join(BINS_PREVIOUS)).expect("previous") == PathBuf::from(p1.generation.hash()));
+        assert!(fs::read(root.bin_dir().join(BLAZE_BIN)).expect("active blaze") == b"blaze-binary-v2-payload");
+        assert!(fs::read(root.bin_dir().join(LAUNCHER_BIN)).expect("active launcher") == b"launcher-v2");
+        assert!(fs::read(snap1.join(BLAZE_BIN)).expect("gen1 blaze untouched") == b"blaze-binary-v1-payload");
+
+        let (gens, cur) = list_generations(&root, alloc).expect("list");
+        assert!(gens.len() == 2);
+        assert!(cur == Some(p2.generation.short_hash));
     }
 
     #[test]
-    fn promote_v2_shifts_v1_to_previous_and_rollback_restores_v1() {
+    fn rollback_flips_back_to_prior_verified_and_preserves_forward_use() {
+        let alloc = test_alloc();
         let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-rollback-");
-        let home = base.join("home");
+        let root = ShelfRoot::from_user_home(base.join("home").as_path());
         let stage = base.join("stage");
-        std::fs::create_dir_all(&home).expect("mkdir home");
-        std::fs::create_dir_all(&stage).expect("mkdir stage");
+        fs::create_dir_all(&stage).expect("mkdir stage");
+
+        // No generations -> rollback fails cleanly.
+        assert!(matches!(rollback_generation(&root, alloc), Err(BinShelfError::NoRollbackTarget)));
 
         let b1 = write_bin(&stage, "blaze-1", b"compiler-v1");
-        let l1 = write_bin(&stage, "launcher-1", b"launcher-v1");
-        let b2 = write_bin(&stage, "blaze-2", b"compiler-v2");
-        let l2 = write_bin(&stage, "launcher-2", b"launcher-v2");
+        let b2 = write_bin(&stage, "blaze-2", b"compiler-v2-unverified");
+        let b3 = write_bin(&stage, "blaze-3", b"compiler-v3");
 
-        // Rollback before any previous exists must fail cleanly.
-        assert!(matches!(rollback_snapshot(&home), Err(BinShelfError::MissingPrevious { .. })));
+        let p1 = promote_test(&root, &b1, None, "0.2-dev", "src-aaaa0001", 100, true, false);
+        assert!(matches!(rollback_generation(&root, alloc), Err(BinShelfError::NoRollbackTarget)));
 
-        let p1 = promote_snapshot(&home, &b1, Some(&l1), None).expect("promote v1");
-        let p2 = promote_snapshot(&home, &b2, Some(&l2), None).expect("promote v2");
-        assert_ne!(p1.hash, p2.hash);
-        assert_eq!(p2.previous_hash, Some(p1.hash));
-        assert_eq!(
-            std::fs::read_link(home.join(blaze_paths::home::BINS_CURRENT)).expect("current"),
-            std::path::PathBuf::from(p2.hash_str())
-        );
-        assert_eq!(
-            std::fs::read_link(home.join(blaze_paths::home::BINS_PREVIOUS)).expect("previous"),
-            std::path::PathBuf::from(p1.hash_str())
-        );
+        let _p2 = promote_test(&root, &b2, None, "0.2-dev", "src-aaaa0002", 200, false, false);
+        let p3 = promote_test(&root, &b3, None, "0.2-dev", "src-aaaa0003", 300, true, false);
 
-        // Re-promoting v2 must preserve `previous == v1`!
-        let p2_dup = promote_snapshot(&home, &b2, Some(&l2), None).expect("re-promote v2");
-        assert!(p2_dup.already_present);
-        assert_eq!(p2_dup.previous_hash, Some(p1.hash));
-        assert_eq!(
-            std::fs::read_link(home.join(blaze_paths::home::BINS_PREVIOUS)).expect("previous preserved"),
-            std::path::PathBuf::from(p1.hash_str())
-        );
+        // Rollback skips unverified #2 and lands on verified #1 in 1 step.
+        let rolled = rollback_generation(&root, alloc).expect("rollback to #1");
+        assert!(rolled.gen_id == 1);
+        assert!(rolled.short_hash == p1.generation.short_hash);
+        assert!(fs::read(root.bin_dir().join(BLAZE_BIN)).expect("active after rollback") == b"compiler-v1");
 
-        // Rollback atomically restores v1 as `current` and shifts v2 to `previous`.
-        let rolled = rollback_snapshot(&home).expect("rollback to v1");
-        assert_eq!(rolled.restored_hash, p1.hash);
-        assert_eq!(rolled.previous_current, Some(p2.hash));
-        assert_eq!(
-            std::fs::read_link(home.join(blaze_paths::home::BINS_CURRENT)).expect("current after rollback"),
-            std::path::PathBuf::from(p1.hash_str())
-        );
-        assert_eq!(
-            std::fs::read_link(home.join(blaze_paths::home::BINS_PREVIOUS)).expect("previous after rollback"),
-            std::path::PathBuf::from(p2.hash_str())
-        );
+        // No prior verified generation before #1 -> fails cleanly without ping-ponging.
+        assert!(matches!(rollback_generation(&root, alloc), Err(BinShelfError::NoRollbackTarget)));
+
+        // Gen #3 is preserved intact so `use 3` goes forward again!
+        let forward = use_generation(&root, "3", alloc).expect("use 3");
+        assert!(forward.gen_id == 3);
+        assert!(forward.short_hash == p3.generation.short_hash);
+        assert!(fs::read(root.bin_dir().join(BLAZE_BIN)).expect("active after forward use") == b"compiler-v3");
     }
 
     #[test]
-    fn list_retained_hashes_keeps_current_previous_and_last_k() {
-        let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-retain-");
-        let home = base.join("home");
+    fn use_resolves_gen_id_hash_and_src_prefixes_and_refuses_ambiguous_prefix() {
+        let alloc = test_alloc();
+        let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-use-");
+        let root = ShelfRoot::from_user_home(base.join("home").as_path());
         let stage = base.join("stage");
-        std::fs::create_dir_all(&home).expect("mkdir home");
-        std::fs::create_dir_all(&stage).expect("mkdir stage");
+        fs::create_dir_all(&stage).expect("mkdir stage");
 
-        // Promote 8 distinct snapshots spaced in time so mtime ordering is strict.
-        let mut hashes: std::vec::Vec<std::string::String> = std::vec::Vec::new();
-        for i in 0..8u8 {
-            let bin = write_bin(&stage, &std::format!("blaze-{i}"), &std::format!("blaze-version-{i}").into_bytes());
-            let out = promote_snapshot(&home, &bin, None, None).expect("promote");
-            hashes.push(std::string::String::from(out.hash_str()));
-            if i < 7 {
-                std::thread::sleep(Duration::from_millis(15));
+        let b1 = write_bin(&stage, "blaze-1", b"compiler-alpha");
+        let b2 = write_bin(&stage, "blaze-2", b"compiler-beta");
+        let p1 = promote_test(&root, &b1, None, "0.2-dev", "src-dead0001", 10, true, false);
+        let _p2 = promote_test(&root, &b2, None, "0.2-dev", "src-dead0002", 20, true, false);
+
+        // Unambiguous hash prefix resolves cleanly.
+        let hash1_prefix = &p1.generation.binary_blake3[..8];
+        let activated = use_generation(&root, hash1_prefix, alloc).expect("use by hash prefix");
+        assert!(activated.gen_id == 1);
+
+        // Unambiguous src_rev prefix resolves cleanly.
+        let activated = use_generation(&root, "src-dead0002", alloc).expect("use by src_rev prefix");
+        assert!(activated.gen_id == 2);
+
+        // `#1` syntax resolves cleanly.
+        let activated = use_generation(&root, "#1", alloc).expect("use #1");
+        assert!(activated.gen_id == 1);
+
+        // Ambiguous prefix shared by gen #1 and gen #2 MUST refuse loudly!
+        let ambig = use_generation(&root, "src-dead", alloc);
+        assert!(
+            matches!(ambig, Err(BinShelfError::AmbiguousSelector { ref matches, .. }) if matches.len() == 2),
+            "expected AmbiguousSelector, got {ambig:?}"
+        );
+
+        // Also test hash-prefix ambiguity directly via `resolve_selector` with synthetic records.
+        let mut h1 = [b'a'; SNAPSHOT_HASH_HEX_LEN];
+        h1[15] = b'1';
+        let mut h2 = [b'a'; SNAPSHOT_HASH_HEX_LEN];
+        h2[15] = b'2';
+        let synth = [
+            GenerationRecord {
+                gen_id: 1,
+                short_hash: h1,
+                binary_blake3: std::format!("{}{}", hash_str(&h1), "0".repeat(48)),
+                launcher_blake3: None,
+                version: String::from("0.2"),
+                src_rev: String::from("rev-1"),
+                store_format: 7,
+                created_at: 1,
+                verified: true,
+                pinned: false,
+            },
+            GenerationRecord {
+                gen_id: 2,
+                short_hash: h2,
+                binary_blake3: std::format!("{}{}", hash_str(&h2), "0".repeat(48)),
+                launcher_blake3: None,
+                version: String::from("0.2"),
+                src_rev: String::from("rev-2"),
+                store_format: 7,
+                created_at: 2,
+                verified: true,
+                pinned: false,
+            },
+        ];
+        assert!(matches!(
+            resolve_selector(&synth, "aaaa"),
+            Err(BinShelfError::AmbiguousSelector { ref matches, .. }) if matches.len() == 2
+        ));
+        assert!(matches!(
+            resolve_selector(&synth, "ffff"),
+            Err(BinShelfError::GenerationNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn gc_keep_2_protects_current_pinned_and_last_two_verified_generations() {
+        let alloc = test_alloc();
+        let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-gc-");
+        let home = base.join("home");
+        let root = ShelfRoot::from_user_home(&home);
+        let stage = base.join("stage");
+        fs::create_dir_all(&stage).expect("mkdir stage");
+
+        // Promote 5 generations:
+        // #1 verified + pinned
+        // #2 verified (evictable)
+        // #3 verified (within last 2 verified)
+        // #4 verified (within last 2 verified)
+        // #5 unverified (current!)
+        let mut hashes = Vec::new();
+        let specs = [
+            (true, true),
+            (true, false),
+            (true, false),
+            (true, false),
+            (false, false),
+        ];
+        for (i, (verified, pinned)) in specs.into_iter().enumerate() {
+            let bin = write_bin(&stage, &std::format!("blaze-{i}"), &std::format!("payload-{i}").into_bytes());
+            let out = promote_test(&root, &bin, None, "0.2-dev", &std::format!("src-000{i}"), u64::try_from(i).expect("idx"), verified, pinned);
+            hashes.push(String::from(out.generation.hash()));
+        }
+
+        // Dry run predicts eviction without deleting anything.
+        let dry = gc_generations(&root, 2, true, alloc).expect("gc dry-run");
+        assert!(dry.evicted_hashes.as_slice() == [hashes[1].as_str()]);
+        assert!(root.snapshot(&hashes[1]).is_dir());
+
+        // Real GC evicts ONLY #2, strictly protecting #5 (current), #1 (pinned), #3 & #4 (last 2 verified).
+        let gc = gc_generations(&root, 2, false, alloc).expect("gc --keep 2");
+        assert!(gc.evicted_hashes.as_slice() == [hashes[1].as_str()]);
+        assert!(gc.evicted_generations == 1);
+        assert!(root.snapshot(&hashes[0]).is_dir(), "pinned #1 must remain");
+        assert!(!root.snapshot(&hashes[1]).exists(), "evicted #2 must be removed");
+        assert!(root.snapshot(&hashes[2]).is_dir(), "last-2 verified #3 must remain");
+        assert!(root.snapshot(&hashes[3]).is_dir(), "last-2 verified #4 must remain");
+        assert!(root.snapshot(&hashes[4]).is_dir(), "current #5 must remain");
+
+        let retained = list_retained_hashes(&home, 2, alloc).expect("list_retained_hashes");
+        assert!(retained.contains(&hashes[0]));
+        assert!(retained.contains(&hashes[2]));
+        assert!(retained.contains(&hashes[3]));
+        assert!(retained.contains(&hashes[4]));
+        assert!(!retained.contains(&hashes[1]));
+    }
+
+    #[test]
+    fn interrupted_atomic_symlink_swap_never_leaves_current_missing() {
+        let alloc = test_alloc();
+        let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-fault-");
+        let root = ShelfRoot::from_user_home(base.join("home").as_path());
+        let stage = base.join("stage");
+        fs::create_dir_all(&stage).expect("mkdir stage");
+
+        let b1 = write_bin(&stage, "blaze-1", b"stable-gen-1");
+        let b2 = write_bin(&stage, "blaze-2", b"candidate-gen-2");
+        let p1 = promote_test(&root, &b1, None, "0.2-dev", "src-0001", 1, true, false);
+        let p2 = promote_test(&root, &b2, None, "0.2-dev", "src-0002", 2, true, false);
+
+        // Switch back to #1 so current is #1.
+        let _ = use_generation(&root, "1", alloc).expect("use 1");
+        assert!(root.current().expect("current") == Some(p1.generation.short_hash));
+
+        // Simulate crash/interruption right before `rename(2)` while switching to #2!
+        let err = switch_generation(&root, Some("2"), SwitchFault::FailBeforeRename, alloc);
+        assert!(err.is_err(), "injected fault must fail switch");
+
+        // `current` MUST still exist and point cleanly to #1, and `bin/blaze` MUST still read #1!
+        assert!(root.current().expect("current after interrupted switch") == Some(p1.generation.short_hash));
+        assert!(fs::read(root.bin_dir().join(BLAZE_BIN)).expect("bin/blaze intact") == b"stable-gen-1");
+
+        // Retrying without fault succeeds cleanly and flips to #2!
+        let switched = use_generation(&root, "2", alloc).expect("retry use 2");
+        assert!(switched.short_hash == p2.generation.short_hash);
+        assert!(fs::read(root.bin_dir().join(BLAZE_BIN)).expect("bin/blaze after retry") == b"candidate-gen-2");
+    }
+
+    #[test]
+    fn bin_shelf_dst_invariants_across_random_operations() {
+        let alloc = test_alloc();
+        blaze_sim::check(SimConfig::cases(24), |tape: &Tape| -> Result<(), Broke> {
+            let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-dst-");
+            let root = ShelfRoot::from_user_home(base.join("home").as_path());
+            let stage = base.join("stage");
+            fs::create_dir_all(&stage).map_err(|e| Broke::Harness(std::format!("mkdir stage: {e}")))?;
+
+            let mut expected_bytes: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
+            let mut created_at = 100u64;
+
+            for step in 0..16u64 {
+                created_at += 1;
+                let op = tape.index(6, "op");
+                match op {
+                    0 | 1 => {
+                        let variant = tape.index(6, "variant");
+                        let payload = std::format!("dst-compiler-variant-{variant}").into_bytes();
+                        let bin_path = write_bin(&stage, &std::format!("blaze-{step}"), &payload);
+                        let verified = tape.coin("verified");
+                        let pinned = tape.coin("pinned");
+                        let out = promote_generation(
+                            &root,
+                            PromoteOpts {
+                                blaze: &bin_path,
+                                launcher: None,
+                                fact_shim: None,
+                                version: "0.2-dev",
+                                src_rev: &std::format!("src-dst-{variant}"),
+                                store_format: blaze_cas::plain::FORMAT,
+                                created_at,
+                                verified,
+                                pinned,
+                            },
+                            alloc,
+                        )
+                        .map_err(|e| Broke::Oracle(std::format!("promote failed: {e}")))?;
+                        expected_bytes.entry(String::from(out.generation.hash())).or_insert(payload);
+                    }
+                    2 => {
+                        let (gens, _) = list_generations(&root, alloc).map_err(|e| Broke::Oracle(std::format!("list: {e}")))?;
+                        if !gens.is_empty() {
+                            let target = &gens[tape.index(gens.len(), "target")];
+                            let fault = if tape.coin("fault") { SwitchFault::FailBeforeRename } else { SwitchFault::None };
+                            let sel = std::format!("{}", target.gen_id);
+                            let res = switch_generation(&root, Some(&sel), fault, alloc);
+                            if matches!(fault, SwitchFault::None) {
+                                res.map_err(|e| Broke::Oracle(std::format!("use failed: {e}")))?;
+                            }
+                        }
+                    }
+                    3 => {
+                        drop(rollback_generation(&root, alloc));
+                    }
+                    4 => {
+                        let keep = tape.index(4, "keep");
+                        let _ = gc_generations(&root, keep, false, alloc)
+                            .map_err(|e| Broke::Oracle(std::format!("gc failed: {e}")))?;
+                    }
+                    _ => {
+                        let _ = gc_generations(&root, 2, true, alloc)
+                            .map_err(|e| Broke::Oracle(std::format!("gc dry-run failed: {e}")))?;
+                    }
+                }
+
+                // Invariant oracle after EVERY step: if `current` is set, it MUST point to a valid
+                // immutable snapshot whose `blaze` bytes match the exact original bytes ever promoted!
+                let (gens, cur) = list_generations(&root, alloc).map_err(|e| Broke::Oracle(std::format!("oracle list: {e}")))?;
+                if let Some(cur_hash) = cur {
+                    let h = hash_str(&cur_hash);
+                    let snap = root.snapshot(h);
+                    if !snap.join(BLAZE_BIN).is_file() || !snap.join(BINS_META).is_file() {
+                        return Err(Broke::Oracle(std::format!("current snapshot {h} missing files")));
+                    }
+                    let active_bytes = fs::read(root.bin_dir().join(BLAZE_BIN))
+                        .map_err(|e| Broke::Oracle(std::format!("bin/blaze unreadable: {e}")))?;
+                    if expected_bytes.get(h) != Some(&active_bytes) {
+                        return Err(Broke::Oracle(std::format!("bin/blaze bytes drifted for {h}")));
+                    }
+                    for g in &gens {
+                        if !root.snapshot(g.hash()).join(BLAZE_BIN).is_file() {
+                            return Err(Broke::Oracle(std::format!("listed gen #{} ({}) missing snapshot dir", g.gen_id, g.hash())));
+                        }
+                    }
+                }
             }
-        }
-
-        // Point `previous` manually back at oldest snapshot `hashes[0]` while `current` is `hashes[7]`,
-        // proving retention keeps `current` + `previous` EVEN WHEN `previous` is outside the top K!
-        let bins_dir = bins_dir_of(&home);
-        atomic_replace_symlink(&bins_dir, blaze_paths::home::names::BINS_PREVIOUS, &hashes[0])
-            .expect("pin old previous");
-
-        let retained = list_retained_hashes(&home, DEFAULT_KEEP_RECENT).expect("list retained");
-        // Must retain: hashes[0] (`previous`), plus last 5 = hashes[3..=7] (which includes `current` = hashes[7]).
-        assert!(retained.contains(&hashes[0]), "previous rollback target must be retained");
-        for h in &hashes[3..8] {
-            assert!(retained.contains(h), "recent snapshot {h} must be retained");
-        }
-        assert!(!retained.contains(&hashes[1]), "evictable old snapshot 1 should not be retained");
-        assert!(!retained.contains(&hashes[2]), "evictable old snapshot 2 should not be retained");
-        assert_eq!(retained.len(), 6, "previous(1) + last 5 recent (including current) = 6");
+            Ok(())
+        });
     }
 
     #[test]
     fn resolve_canonical_blaze_pins_current_symlink_and_mutable_copy_to_immutable_cas_hash() {
         let base = blaze_core::temp::TempDir::for_test("blaze-bin-shelf-canon-");
         let home = base.join("home");
+        let root = ShelfRoot::from_user_home(&home);
         let mutable_dir = base.join("target/release");
-        std::fs::create_dir_all(&home).expect("mkdir home");
-        std::fs::create_dir_all(&mutable_dir).expect("mkdir target/release");
+        fs::create_dir_all(&mutable_dir).expect("mkdir target/release");
 
         let mutable_blaze = write_bin(&mutable_dir, "blaze", b"canonical-blaze-bytes");
-        let promoted = promote_snapshot(&home, &mutable_blaze, None, None).expect("promote");
-        let expected = std::fs::canonicalize(promoted.snapshot_dir.join(BLAZE_BIN))
+        let promoted = promote_test(&root, &mutable_blaze, None, "0.2-dev", "src-canon", 42, true, false);
+        let expected = fs::canonicalize(root.snapshot(promoted.generation.hash()).join(BLAZE_BIN))
             .expect("canonical snapshot blaze");
 
-        let alloc = blaze_own::testing::heap().alloc();
+        let alloc = test_alloc();
         let home_str = home.to_str().expect("utf8 home");
 
-        // 1. Symlink path (`~/.blaze/bins/current/blaze`) resolves to immutable `~/.blaze/bins/<hash>/blaze`.
         let current_bin = home.join(blaze_paths::home::BINS_CURRENT).join(BLAZE_BIN);
         let from_current = resolve_canonical_blaze(current_bin.to_str().expect("utf8"), home_str, alloc);
-        assert_eq!(from_current.0.as_str(), expected.to_str().expect("utf8"));
+        assert!(from_current.0.as_str() == expected.to_str().expect("utf8"));
 
-        // 2. Mutable `target/release/blaze` whose bytes match an active CAS snapshot also resolves
-        //    to the immutable `~/.blaze/bins/<hash>/blaze` path!
         let from_mutable = resolve_canonical_blaze(mutable_blaze.to_str().expect("utf8"), home_str, alloc);
-        assert_eq!(from_mutable.0.as_str(), expected.to_str().expect("utf8"));
+        assert!(from_mutable.0.as_str() == expected.to_str().expect("utf8"));
     }
 }
